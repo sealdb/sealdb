@@ -25,9 +25,10 @@ use sealdb_errno::{
     ERR_FK_INCOMPATIBLE_COLUMNS, ERR_FORBID_SCHEMA_CHANGE, ERR_INVALID_AUTO_RANDOM,
     ERR_KEY_DOES_NOT_EXIST, ERR_NO_SUCH_TABLE, ERR_OPT_ON_TEMPORARY_TABLE,
     ERR_PK_INDEX_CANT_BE_INVISIBLE, ERR_PRIMARY_CANT_HAVE_NULL, ERR_TABLE_EXISTS,
-    ERR_TABLE_MUST_HAVE_COLUMNS, ERR_TOO_MANY_FIELDS, ERR_TTL_DROP_COLUMN, ERR_TTL_FK_REFERENCED,
-    ERR_TTL_INVALID_COLUMN, ERR_TTL_NO_CONFIG, ERR_UNKNOWN_PARTITION,
-    ERR_UNSUPPORTED_DDL_OPERATION, ERR_UNSUPPORTED_MODIFY_CHARSET, ERR_UNSUPPORTED_ON_CACHE_TABLE,
+    ERR_TABLE_MUST_HAVE_COLUMNS, ERR_TOO_LONG_FIELD_COMMENT, ERR_TOO_LONG_TABLE_COMMENT,
+    ERR_TOO_MANY_FIELDS, ERR_TTL_DROP_COLUMN, ERR_TTL_FK_REFERENCED, ERR_TTL_INVALID_COLUMN,
+    ERR_TTL_NO_CONFIG, ERR_UNKNOWN_ERROR, ERR_UNKNOWN_PARTITION, ERR_UNSUPPORTED_DDL_OPERATION,
+    ERR_UNSUPPORTED_MODIFY_CHARSET, ERR_UNSUPPORTED_ON_CACHE_TABLE,
     ERR_UNSUPPORTED_ON_GENERATED_COLUMN, ERR_WARN_TABLE_TYPE_NOT_SUPPORT_FULLTEXT,
     ERR_WRONG_OBJECT, Error, Result,
 };
@@ -370,6 +371,18 @@ pub fn alter_table(
             // ALGORITHM/LOCK and storage table options are accepted and
             // ignored; SealDB DDL is in-place and engine-independent.
             AlterTableSpec::Algorithm(_) | AlterTableSpec::Lock(_) => {}
+            // TiDB `validateCommentLength` for `ALTER TABLE … COMMENT = …`
+            // (1628); the text is validated but not persisted yet.
+            AlterTableSpec::TableComment(comment) => {
+                let (_, table) = resolve_name(&stmt.table, current_db)?;
+                crate::create_table::validate_comment_length(
+                    ERR_TOO_LONG_TABLE_COMMENT,
+                    "table",
+                    &table.to_lowercase(),
+                    Some(comment),
+                    2048,
+                )?;
+            }
             AlterTableSpec::TableOption { name, value } => {
                 if name.eq_ignore_ascii_case("PLACEMENT_POLICY") {
                     let (schema, table) = resolve_name(&stmt.table, current_db)?;
@@ -584,6 +597,21 @@ pub fn alter_table(
                         "ALTER TABLE WITHOUT VALIDATION is currently unsupported"
                     },
                 ));
+            }
+            AlterTableSpec::OrderBy => {
+                // TiDB accepts `ALTER TABLE … ORDER BY …` but never rewrites
+                // the rows; with a clustered primary key the storage order is
+                // already fixed, so it surfaces warning 1105 and otherwise
+                // silently ignores the clause.
+                if target.pk_is_clustered() {
+                    sealdb_expression::note_warning(
+                        ERR_UNKNOWN_ERROR,
+                        format!(
+                            "ORDER BY ignored as there is a user-defined clustered index in the table '{}'",
+                            target.name.o()
+                        ),
+                    );
+                }
             }
             AlterTableSpec::FirstPartition { bound } => {
                 crate::partition::first_partition(
@@ -1104,6 +1132,10 @@ fn add_column(
         new_col.field_type.charset = info.charset.clone();
         new_col.field_type.collate = info.collate.clone();
     }
+    crate::create_table::adjust_lob_tier(&mut new_col.field_type, &column.type_name);
+    // TiDB `columnDefToCol` → `checkColumnFieldLength`: over-long columns are an
+    // error in strict mode and widen to TEXT/BLOB with warning 1246 otherwise.
+    crate::create_table::check_varchar_max_length(new_col.name.o(), &mut new_col.field_type)?;
     // A parenthesized expression default must be replica-safe (TiDB 1674);
     // `ALTER TABLE … ADD COLUMN … DEFAULT (uuid())` is rejected before any row
     // is rewritten.
@@ -1123,6 +1155,14 @@ fn add_column(
         }),
     )?;
     new_col.auto_random = column.auto_random;
+    // TiDB `validateCommentLength` for the new column's comment (1629).
+    new_col.comment = crate::create_table::validate_comment_length(
+        ERR_TOO_LONG_FIELD_COMMENT,
+        "field",
+        &new_col.name.o().to_lowercase(),
+        column.comment.as_deref(),
+        1024,
+    )?;
     if let Some(generated) = &column.generated {
         validate_generated_expr(&column.name, &generated.expr)?;
         if generated.stored {
@@ -1805,7 +1845,20 @@ fn change_column(
         Some(false) => new_ft.flag &= !sealdb_types::field_type::NOT_NULL_FLAG,
         None => {}
     }
+    // TiDB `changeColumn`/`modifyColumn` force NOT NULL back on a PRIMARY KEY
+    // column: the key constraint, not the re-specified type, owns the flag.
+    if is_primary_key_column(&info, old_name) {
+        new_ft.flag |= sealdb_types::field_type::NOT_NULL_FLAG;
+    }
     crate::create_table::check_column_attributes(new_name, &new_ft)?;
+    // TiDB `validateCommentLength` for the re-specified column comment (1629).
+    let comment = crate::create_table::validate_comment_length(
+        ERR_TOO_LONG_FIELD_COMMENT,
+        "field",
+        &new_name.to_lowercase(),
+        comment,
+        1024,
+    )?;
     // TiDB `checkPriKeyConstraint`: an explicit `NULL` on a PRIMARY KEY
     // column is refused even when the column was already NOT NULL (1171).
     if not_null == Some(false) && is_primary_key_column(&info, old_name) {
@@ -1904,6 +1957,12 @@ fn change_column(
     }
     // TiDB `decodeEnumSetBinaryLiteralToUTF8` for `MODIFY COLUMN`.
     crate::create_table::decode_enum_set_binary_literals(&mut new_ft);
+    if let Some(name) = type_name {
+        crate::create_table::adjust_lob_tier(&mut new_ft, name);
+    }
+    // TiDB `getModifiableColumnJob` → `checkColumnFieldLength`: the new type is
+    // checked against the 65535-byte row limit after its charset is resolved.
+    crate::create_table::check_varchar_max_length(new_name, &mut new_ft)?;
     let renaming = !old_name.eq_ignore_ascii_case(new_name);
     if renaming && used_by_partition_function(&info, old_name) {
         return Err(partition_column_dependency(old_name));

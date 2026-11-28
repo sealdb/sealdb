@@ -851,6 +851,9 @@ pub enum ShowStmtKind {
     StatsHistograms,
     /// `SHOW WARNINGS`
     Warnings,
+    /// `SHOW TABLE <tbl> NEXT_ROW_ID`: allocator high-water marks of the
+    /// table's auto ids (row id / auto_increment / auto_random).
+    NextRowId,
     /// `SHOW [GLOBAL|SESSION] VARIABLES [LIKE …|WHERE …]`
     Variables,
 }
@@ -978,6 +981,7 @@ impl ShowStmt {
             ShowStmtKind::StatsTopN => ctx.write_str("SHOW STATS_TOPN"),
             ShowStmtKind::StatsHistograms => ctx.write_str("SHOW STATS_HISTOGRAMS"),
             ShowStmtKind::Warnings => ctx.write_str("SHOW WARNINGS"),
+            ShowStmtKind::NextRowId => ctx.write_str("SHOW TABLE NEXT_ROW_ID"),
             ShowStmtKind::Variables => {
                 ctx.write_str("SHOW ");
                 if self.var_scope == ShowVarScope::Global {

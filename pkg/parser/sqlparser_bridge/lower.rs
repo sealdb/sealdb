@@ -87,6 +87,10 @@ thread_local! {
     /// unbound text here.
     static PROJECTION_TEXT_SOURCE: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// `SHOW TABLE <tbl> NEXT_ROW_ID` rewritten to `SHOW TABLES FROM <marker>`;
+    /// holds the table name it named.
+    static PENDING_SHOW_NEXT_ROW_ID: std::cell::RefCell<Option<TableName>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Parse `f` while capturing select-list projection texts from `name_sql`
@@ -467,6 +471,8 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     // `COMMENT "text"`: MySQL (without ANSI_QUOTES) accepts a double-quoted
     // string where sqlparser's column option only takes single quotes.
     let rewritten = rewrite_comment_double_quotes(&rewritten);
+    // MySQL `ALTER TABLE t COMMENT = '…'` (no sqlparser grammar).
+    let rewritten = rewrite_alter_table_comment(&rewritten);
     // MySQL `CAST(x AS CHAR CHARSET cs)`: no such clause in sqlparser's CAST.
     let rewritten = rewrite_mysql_cast_charset(&rewritten);
     // `ALTER INDEX name [IN]VISIBLE` must precede option stripping below, which
@@ -483,6 +489,7 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     PENDING_AUTO_ID_CACHE.with(|cell| *cell.borrow_mut() = None);
     PENDING_PARTIAL_INDEX_PREDICATES.with(|cell| cell.borrow_mut().clear());
     PENDING_GROUP_BY_ORDER.with(|cell| cell.set(false));
+    PENDING_SHOW_NEXT_ROW_ID.with(|cell| *cell.borrow_mut() = None);
     let rewritten = strip_tidb_create_table_options(&rewritten)?;
     // MySQL `INSERT … PARTITION (p0, p1) (cols) VALUES` — sqlparser wants the
     // column list first.
@@ -517,6 +524,7 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_show_warnings(&rewritten);
     let rewritten = rewrite_show_stats_topn(&rewritten);
     let rewritten = rewrite_show_stats_histograms(&rewritten);
+    let rewritten = rewrite_show_next_row_id(&rewritten);
     // MySQL/TiDB `DROP TABLES …` (plural object keyword).
     let rewritten = rewrite_drop_tables(&rewritten);
     let rewritten = rewrite_alter_add_columns_paren(&rewritten);
@@ -619,6 +627,7 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
             decode_show_ddl_jobs(show);
             decode_show_bindings(show);
             decode_show_warnings(show);
+            decode_show_next_row_id(show);
             decode_show_stats_topn(show);
             decode_show_stats_histograms(show);
         }
@@ -651,6 +660,9 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
                 }
                 AlterPartOp::Validation { with } => {
                     alter.specs.push(AlterTableSpec::Validation { with });
+                }
+                AlterPartOp::OrderBy => {
+                    alter.specs.push(AlterTableSpec::OrderBy);
                 }
                 AlterPartOp::FirstPartition(bound) => {
                     alter.specs.push(AlterTableSpec::FirstPartition { bound });
@@ -2003,7 +2015,14 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
         }
         other => Err(Error::new(
             ERR_UNSUPPORTED,
-            format!("statement {other} is not available in this phase"),
+            format!(
+                "statement {other} is not available in this phase{}",
+                if std::env::var_os("SEALDB_DBG_STMT").is_some() {
+                    format!(" [debug: {other:?}]")
+                } else {
+                    String::new()
+                }
+            ),
         )),
     }
 }
@@ -2019,6 +2038,8 @@ const SHOW_DDL_JOBS_SCHEMA: &str = "__sealdb_ddl_jobs__";
 const SHOW_BINDINGS_SCHEMA: &str = "__sealdb_bindings__";
 const SHOW_WARNINGS_SCHEMA: &str = "__sealdb_warnings__";
 const SHOW_STATS_TOPN_SCHEMA: &str = "__sealdb_stats_topn__";
+/// Marker schema for `SHOW TABLE <tbl> NEXT_ROW_ID` (rewritten to SHOW TABLES).
+const SHOW_NEXT_ROW_ID_SCHEMA: &str = "__sealdb_next_row_id__";
 const SHOW_STATS_HISTOGRAMS_SCHEMA: &str = "__sealdb_stats_histograms__";
 const RENAME_INDEX_MARKER: &str = "__sealdb_rename_index__";
 const RENAME_INDEX_SEP: char = '\u{1f}';
@@ -2649,6 +2670,94 @@ fn hex_member_bytes(hex: &str) -> Option<String> {
     }
     out.push('\'');
     Some(out)
+}
+
+/// `ALTER TABLE t COMMENT [=] '<text>'`: MySQL's grammar has no sqlparser
+/// equivalent, so rewrite it to the `SET (…)` form and recover the text in the
+/// lowering step.
+fn rewrite_alter_table_comment(sql: &str) -> String {
+    let body = sql.trim();
+    let body = body.strip_suffix(';').unwrap_or(body);
+    if !body
+        .get(..11)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("alter table"))
+    {
+        return sql.to_string();
+    }
+    let mut rest = body[11..].trim_start();
+    let Some((table, after_table)) = split_table_token(rest) else {
+        return sql.to_string();
+    };
+    rest = after_table.trim_start();
+    if !rest
+        .get(..7)
+        .is_some_and(|word| word.eq_ignore_ascii_case("comment"))
+        || rest.as_bytes().get(7).is_some_and(|b| is_ident_char(*b))
+    {
+        return sql.to_string();
+    }
+    rest = rest[7..].trim_start();
+    if let Some(after_eq) = rest.strip_prefix('=') {
+        rest = after_eq.trim_start();
+    }
+    if !rest.starts_with('\'') {
+        return sql.to_string();
+    }
+    let rb = rest.as_bytes();
+    let mut j = 1;
+    let mut end = None;
+    while j < rb.len() {
+        if rb[j] == b'\'' {
+            if rb.get(j + 1) == Some(&b'\'') {
+                j += 2;
+                continue;
+            }
+            end = Some(j + 1);
+            break;
+        }
+        j += 1;
+    }
+    let Some(end) = end else {
+        return sql.to_string();
+    };
+    if !rest[end..].trim().is_empty() {
+        return sql.to_string();
+    }
+    format!(
+        "ALTER TABLE {table} SET (sealdb_table_comment = {})",
+        &rest[..end]
+    )
+}
+
+/// Reads a possibly backtick-quoted `[db.]table` token off the front of `s`.
+fn split_table_token(s: &str) -> Option<(&str, &str)> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    loop {
+        if i >= b.len() {
+            return None;
+        }
+        if b[i] == b'`' {
+            i += 1;
+            while i < b.len() && b[i] != b'`' {
+                i += 1;
+            }
+            if i >= b.len() {
+                return None;
+            }
+            i += 1;
+        } else {
+            while i < b.len() && (is_ident_char(b[i]) || b[i] == b'$') {
+                i += 1;
+            }
+        }
+        if b.get(i) == Some(&b'.') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    Some((&s[..i], &s[i..]))
 }
 
 /// Rewrite `COMMENT "text"` to a single-quoted literal: Without `ANSI_QUOTES`
@@ -3996,6 +4105,43 @@ fn decode_show_stats_histograms(show: &mut ShowStmt) {
     }
 }
 
+/// sqlparser has no `SHOW TABLE <tbl> NEXT_ROW_ID`; rewrite the statement to
+/// `SHOW TABLES FROM <marker>` and remember the named table.
+fn rewrite_show_next_row_id(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut i = 0;
+    while i < bytes.len() {
+        if keyword_at(bytes, i, "SHOW") {
+            let after_show = skip_ws(bytes, i + "SHOW".len());
+            if keyword_at(bytes, after_show, "TABLE") {
+                let after_table = skip_ws(bytes, after_show + "TABLE".len());
+                let (first, after_first) = read_quoted_or_ident(bytes, after_table);
+                let mut table = TableName::new(None, first);
+                let mut end = skip_ws(bytes, after_first);
+                if !table.name.is_empty() && end < bytes.len() && bytes[end] == b'.' {
+                    let (second, after_second) =
+                        read_quoted_or_ident(bytes, skip_ws(bytes, end + 1));
+                    if !second.is_empty() {
+                        table = TableName::new(Some(table.name), second);
+                        end = skip_ws(bytes, after_second);
+                    }
+                }
+                if !table.name.is_empty() && keyword_at(bytes, end, "NEXT_ROW_ID") {
+                    PENDING_SHOW_NEXT_ROW_ID.with(|cell| *cell.borrow_mut() = Some(table));
+                    out.push_str("SHOW TABLES FROM `");
+                    out.push_str(SHOW_NEXT_ROW_ID_SCHEMA);
+                    out.push('`');
+                    i = end + "NEXT_ROW_ID".len();
+                    continue;
+                }
+            }
+        }
+        i = push_sql_char(&mut out, sql, i);
+    }
+    out
+}
+
 fn decode_show_stats_topn(show: &mut ShowStmt) {
     if show.kind == ShowStmtKind::Tables
         && show
@@ -4017,6 +4163,19 @@ fn decode_show_warnings(show: &mut ShowStmt) {
     {
         show.kind = ShowStmtKind::Warnings;
         show.db_name = None;
+    }
+}
+
+fn decode_show_next_row_id(show: &mut ShowStmt) {
+    if show.kind == ShowStmtKind::Tables
+        && show
+            .db_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_NEXT_ROW_ID_SCHEMA))
+    {
+        show.kind = ShowStmtKind::NextRowId;
+        show.db_name = None;
+        show.table = PENDING_SHOW_NEXT_ROW_ID.with(|cell| cell.borrow_mut().take());
     }
 }
 
@@ -5696,25 +5855,37 @@ fn index_def_invisible(options: &[sqlparser::ast::IndexOption]) -> bool {
     })
 }
 
+/// A real `COMMENT '<text>'` index option (the marker comments above are not
+/// user-visible comments).
+fn index_def_comment(options: &[sqlparser::ast::IndexOption]) -> Option<String> {
+    options.iter().find_map(|option| match option {
+        sqlparser::ast::IndexOption::Comment(comment)
+            if comment != GLOBAL_INDEX_MARKER && comment != INVISIBLE_INDEX_MARKER =>
+        {
+            Some(comment.clone())
+        }
+        _ => None,
+    })
+}
+
 /// Drops TiDB `CREATE TABLE` extension clauses sqlparser rejects:
 /// `PRIMARY KEY (c) CLUSTERED|NONCLUSTERED`, `INDEX (c) GLOBAL` index
 /// options, and `pre_split_regions=N` / `shard_row_id_bits=N` table options.
 fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
     let lower = sql.to_ascii_lowercase();
-    let start = match lower.find("create table") {
-        Some(pos) => pos,
-        // `ALTER TABLE … ADD [UNIQUE] INDEX (c) GLOBAL` carries the same options.
-        None => match lower.find("alter table") {
-            Some(pos) => pos,
-            // `CREATE [UNIQUE] INDEX i ON t (c) INVISIBLE` shares the marker.
-            None => match lower.find("create index") {
-                Some(pos) => pos,
-                None => match lower.find("create unique index") {
-                    Some(pos) => pos,
-                    None => return Ok(sql.to_string()),
-                },
-            },
-        },
+    let start = [
+        "create table",
+        "create temporary table",
+        "create global temporary table",
+    ]
+    .iter()
+    .filter_map(|needle| lower.find(needle))
+    .min()
+    .or_else(|| lower.find("alter table"))
+    .or_else(|| lower.find("create index"))
+    .or_else(|| lower.find("create unique index"));
+    let Some(start) = start else {
+        return Ok(sql.to_string());
     };
     const GLOBAL: [&str; 2] = ["nonclustered", "clustered"];
     const OPTIONS: [&str; 3] = ["pre_split_regions", "shard_row_id_bits", "auto_id_cache"];
@@ -5732,10 +5903,13 @@ fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
     let mut in_dq = false;
     let mut in_bt = false;
     // Partial-index predicates only exist inside a `CREATE TABLE ( … )` body.
-    let partial_ok = lower[start..].trim_start().starts_with("create table");
+    let head = lower[start..].trim_start();
+    let partial_ok = head.starts_with("create table")
+        || head.starts_with("create temporary table")
+        || head.starts_with("create global temporary table");
     // TiDB only accepts `PRE_SPLIT_REGIONS` in CREATE TABLE; ALTER TABLE
     // reports the whole statement as unsupported (8200).
-    let alter_ok = lower[start..].trim_start().starts_with("alter table");
+    let alter_ok = head.starts_with("alter table");
     let mut depth = 0i32;
     let mut item_start: Option<usize> = None;
     while i < bytes.len() {
@@ -5889,9 +6063,12 @@ fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
                     out.push(' ');
                     continue;
                 }
-                // `AUTO_ID_CACHE` on ALTER TABLE stays in the text: the
-                // generic option parser (`parse_alter_table_options`) reads it.
-                if OPTIONS.contains(&word.as_str()) && !(word == "auto_id_cache" && !partial_ok) {
+                // `AUTO_ID_CACHE` / `SHARD_ROW_ID_BITS` on ALTER TABLE stay in the
+                // text: the generic option parser (`parse_alter_table_options`)
+                // reads them.
+                let keep_for_alter =
+                    !partial_ok && matches!(word.as_str(), "auto_id_cache" | "shard_row_id_bits");
+                if OPTIONS.contains(&word.as_str()) && !keep_for_alter {
                     // `name [=] digits` table option (TiDB accepts both).
                     let mut j = i;
                     while j < bytes.len() && (bytes[j] as char).is_whitespace() {
@@ -7770,7 +7947,9 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
 }
 
 fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+    // UTF-8 continuation/lead bytes (>= 0x80) are part of an identifier: TiDB
+    // accepts non-ASCII names such as `表`.
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
 /// Skip an optional index name after `PRIMARY KEY` / `KEY` / `INDEX`.
@@ -11266,6 +11445,9 @@ enum AlterPartOp {
     Validation {
         with: bool,
     },
+    /// `ORDER BY <cols>` — a no-op in TiDB (with a warning when the table has
+    /// a clustered index); sqlparser has no grammar for it.
+    OrderBy,
 }
 
 /// `ALTER TABLE` table options TiDB accepts in the spec list
@@ -11463,6 +11645,19 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                         out.push_str(&sql[i..after_name]);
                         out.push_str("ALGORITHM=INPLACE");
                         ops.push(Some(AlterPartOp::Validation { with }));
+                        i = skip_ws(bytes, end);
+                        continue;
+                    }
+                }
+                // `ALTER TABLE t ORDER BY <cols>`: sqlparser rejects the
+                // clause; TiDB ignores it (warning when clustered).
+                if keyword_at(bytes, after_name, "ORDER") {
+                    let after_order = skip_ws(bytes, after_name + "ORDER".len());
+                    if keyword_at(bytes, after_order, "BY") {
+                        let end = stmt_end(bytes, after_order + "BY".len());
+                        out.push_str(&sql[i..after_name]);
+                        out.push_str("ALGORITHM=INPLACE");
+                        ops.push(Some(AlterPartOp::OrderBy));
                         i = skip_ws(bytes, end);
                         continue;
                     }
@@ -12045,6 +12240,53 @@ fn parse_alter_ttl_spec(
     )))
 }
 
+/// Parse the `COMMENT [=] 'text'` / `PLACEMENT POLICY [=] name` options that
+/// may trail a partition definition's bound clause. `i` is the index just past
+/// the bound (and any stripped SUBPARTITION list); returns the index after the
+/// recognised options.
+fn parse_partition_def_options(
+    bytes: &[u8],
+    mut i: usize,
+    def: &mut PartitionDef,
+) -> Result<usize> {
+    loop {
+        i = skip_ws(bytes, i);
+        if keyword_at(bytes, i, "COMMENT") {
+            i = skip_ws(bytes, i + "COMMENT".len());
+            if i < bytes.len() && bytes[i] == b'=' {
+                i = skip_ws(bytes, i + 1);
+            }
+            let (value, next) = read_sql_string(bytes, i)?;
+            def.comment = Some(value);
+            i = next;
+            continue;
+        }
+        if keyword_at(bytes, i, "PLACEMENT") {
+            i = skip_ws(bytes, i + "PLACEMENT".len());
+            if !keyword_at(bytes, i, "POLICY") {
+                return Err(Error::unsupported("PLACEMENT POLICY"));
+            }
+            i = skip_ws(bytes, i + "POLICY".len());
+            if i < bytes.len() && bytes[i] == b'=' {
+                i = skip_ws(bytes, i + 1);
+            }
+            let (policy, next) = if i < bytes.len() && matches!(bytes[i], b'\'' | b'"') {
+                read_sql_string(bytes, i)?
+            } else {
+                read_ident(bytes, i)
+            };
+            if policy.is_empty() {
+                return Err(Error::unsupported("PLACEMENT POLICY"));
+            }
+            def.placement_policy = Some(policy);
+            i = next;
+            continue;
+        }
+        break;
+    }
+    Ok(i)
+}
+
 fn parse_add_partition_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<Vec<PartitionDef>> {
     let mut defs = Vec::new();
     for (raw_start, raw_end) in split_top_level_ranges(body) {
@@ -12113,41 +12355,7 @@ fn parse_add_partition_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<V
             return Err(Error::unsupported("ADD PARTITION VALUES"));
         }
         // Optional COMMENT / PLACEMENT POLICY after the bound clause.
-        loop {
-            i = skip_ws(bytes, i);
-            if keyword_at(bytes, i, "COMMENT") {
-                i = skip_ws(bytes, i + "COMMENT".len());
-                if i < bytes.len() && bytes[i] == b'=' {
-                    i = skip_ws(bytes, i + 1);
-                }
-                let (value, next) = read_sql_string(bytes, i)?;
-                def.comment = Some(value);
-                i = next;
-                continue;
-            }
-            if keyword_at(bytes, i, "PLACEMENT") {
-                i = skip_ws(bytes, i + "PLACEMENT".len());
-                if !keyword_at(bytes, i, "POLICY") {
-                    return Err(Error::unsupported("PLACEMENT POLICY"));
-                }
-                i = skip_ws(bytes, i + "POLICY".len());
-                if i < bytes.len() && bytes[i] == b'=' {
-                    i = skip_ws(bytes, i + 1);
-                }
-                let (policy, next) = if i < bytes.len() && matches!(bytes[i], b'\'' | b'"') {
-                    read_sql_string(bytes, i)?
-                } else {
-                    read_ident(bytes, i)
-                };
-                if policy.is_empty() {
-                    return Err(Error::unsupported("PLACEMENT POLICY"));
-                }
-                def.placement_policy = Some(policy);
-                i = next;
-                continue;
-            }
-            break;
-        }
+        let _ = parse_partition_def_options(bytes, i, &mut def)?;
         defs.push(def);
     }
     if defs.is_empty() {
@@ -14112,8 +14320,8 @@ fn parse_range_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<Vec<Parti
             Vec::new()
         };
         // Named SUBPARTITION lists under a PARTITION are stripped with the clause.
-        let _ = skip_named_subpartitions(bytes, after_less_than(bytes, i)?);
-        defs.push(PartitionDef {
+        let opts_at = skip_named_subpartitions(bytes, after_less_than(bytes, i)?);
+        let mut def = PartitionDef {
             name,
             less_than,
             extra_bounds,
@@ -14123,7 +14331,10 @@ fn parse_range_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<Vec<Parti
             values_history: false,
             comment: None,
             placement_policy: None,
-        });
+        };
+        // RANGE partition definitions may carry `COMMENT [=] '…'`.
+        let _ = parse_partition_def_options(bytes, opts_at, &mut def)?;
+        defs.push(def);
     }
     if defs.is_empty() {
         return Err(Error::unsupported("RANGE without partitions"));
@@ -14324,8 +14535,8 @@ fn parse_list_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<Vec<Partit
         let name = item[i..name_end].trim().trim_matches('`').to_string();
         i = skip_ws(bytes, name_end);
         if keyword_at(bytes, i, "DEFAULT") {
-            let _ = skip_named_subpartitions(bytes, i + "DEFAULT".len());
-            defs.push(PartitionDef {
+            let opts_at = skip_named_subpartitions(bytes, i + "DEFAULT".len());
+            let mut def = PartitionDef {
                 name,
                 less_than: None,
                 extra_bounds: Vec::new(),
@@ -14335,14 +14546,16 @@ fn parse_list_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<Vec<Partit
                 values_history: false,
                 comment: None,
                 placement_policy: None,
-            });
+            };
+            let _ = parse_partition_def_options(bytes, opts_at, &mut def)?;
+            defs.push(def);
             continue;
         }
         // Bare `PARTITION p` / `VALUES LESS THAN` — keep the def so DDL can
         // report TiDB 1479 / 1480 instead of a parse-time 1235.
         if !keyword_at(bytes, i, "VALUES") {
-            let _ = skip_named_subpartitions(bytes, i);
-            defs.push(PartitionDef {
+            let opts_at = skip_named_subpartitions(bytes, i);
+            let mut def = PartitionDef {
                 name,
                 less_than: None,
                 extra_bounds: Vec::new(),
@@ -14352,7 +14565,9 @@ fn parse_list_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<Vec<Partit
                 values_history: false,
                 comment: None,
                 placement_policy: None,
-            });
+            };
+            let _ = parse_partition_def_options(bytes, opts_at, &mut def)?;
+            defs.push(def);
             continue;
         }
         i = skip_ws(bytes, i + "VALUES".len());
@@ -14369,8 +14584,8 @@ fn parse_list_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<Vec<Partit
             } else {
                 Vec::new()
             };
-            let _ = skip_named_subpartitions(bytes, after_less_than(bytes, i)?);
-            defs.push(PartitionDef {
+            let opts_at = skip_named_subpartitions(bytes, after_less_than(bytes, i)?);
+            let mut def = PartitionDef {
                 name,
                 less_than,
                 extra_bounds,
@@ -14380,7 +14595,9 @@ fn parse_list_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<Vec<Partit
                 values_history: false,
                 comment: None,
                 placement_policy: None,
-            });
+            };
+            let _ = parse_partition_def_options(bytes, opts_at, &mut def)?;
+            defs.push(def);
             continue;
         }
         if !keyword_at(bytes, i, "IN") {
@@ -14392,8 +14609,8 @@ fn parse_list_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<Vec<Partit
         }
         let close = matching_paren(bytes, i).ok_or_else(|| Error::unsupported("VALUES IN"))?;
         let in_values = parse_list_in_values(&item[i + 1..close], sql, item_abs + i + 1)?;
-        let _ = skip_named_subpartitions(bytes, close + 1);
-        defs.push(PartitionDef {
+        let opts_at = skip_named_subpartitions(bytes, close + 1);
+        let mut def = PartitionDef {
             name,
             less_than: None,
             extra_bounds: Vec::new(),
@@ -14403,7 +14620,9 @@ fn parse_list_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<Vec<Partit
             values_history: false,
             comment: None,
             placement_policy: None,
-        });
+        };
+        let _ = parse_partition_def_options(bytes, opts_at, &mut def)?;
+        defs.push(def);
     }
     if defs.is_empty() {
         return Err(Error::unsupported("LIST without partitions"));
@@ -17611,6 +17830,7 @@ fn lower_create_table(create: &CreateTable) -> Result<Statement> {
             })
         {
             indices.push(IndexDef {
+                comment: None,
                 name: col.name.value.clone(),
                 columns: vec![IndexPart::column(col.name.value.clone())],
                 unique: true,
@@ -17621,6 +17841,7 @@ fn lower_create_table(create: &CreateTable) -> Result<Statement> {
                 invisible: false,
                 where_clause: None,
                 fulltext: false,
+                anonymous: true,
             });
         }
     }
@@ -17631,6 +17852,7 @@ fn lower_create_table(create: &CreateTable) -> Result<Statement> {
         indices.insert(
             0,
             IndexDef {
+                comment: None,
                 name: "PRIMARY".into(),
                 columns: vec![IndexPart::column(name)],
                 unique: true,
@@ -17641,12 +17863,22 @@ fn lower_create_table(create: &CreateTable) -> Result<Statement> {
                 invisible: false,
                 where_clause: None,
                 fulltext: false,
+                anonymous: false,
             },
         );
     }
     validate_create_table_options(&create.table_options)?;
     let (charset, collate) = lower_table_charset_collate(&create.table_options)?;
+    let comment = lower_table_comment(&create.table_options).or_else(|| {
+        // `COMMENT [=] 'text'` may land in `CreateTable.comment` instead of the
+        // generic option list depending on dialect/grammar.
+        create.comment.as_ref().map(|def| match def {
+            sqlparser::ast::CommentDef::WithEq(text)
+            | sqlparser::ast::CommentDef::WithoutEq(text) => text.clone(),
+        })
+    });
     let (shard_row_id_bits, pre_split_regions, auto_id_cache) = take_tidb_table_options();
+    let auto_increment = lower_table_auto_increment(&create.table_options);
     Ok(Statement::CreateTable(CreateTableStmt {
         if_not_exists: create.if_not_exists,
         temporary: create.temporary,
@@ -17660,6 +17892,7 @@ fn lower_create_table(create: &CreateTable) -> Result<Statement> {
         foreign_keys: lower_foreign_keys(&create.constraints)?,
         charset,
         collate,
+        comment,
         partition: None,
         ttl: None,
         affinity: None,
@@ -17668,6 +17901,7 @@ fn lower_create_table(create: &CreateTable) -> Result<Statement> {
         shard_row_id_bits,
         pre_split_regions,
         auto_id_cache,
+        auto_increment,
         checks: Vec::new(),
         placement_policy: None,
     }))
@@ -17721,6 +17955,42 @@ fn validate_alter_charset_option(name: &str, value: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// TiDB `AUTO_INCREMENT = n` table option: the raw digits, so the DDL layer can
+/// report an unrepresentable value instead of a parse error.
+fn lower_table_auto_increment(options: &sqlparser::ast::CreateTableOptions) -> Option<String> {
+    use sqlparser::ast::{CreateTableOptions, SqlOption, Value};
+    let CreateTableOptions::Plain(list) = options else {
+        return None;
+    };
+    for opt in list {
+        let SqlOption::KeyValue { key, value } = opt else {
+            continue;
+        };
+        if !key.value.eq_ignore_ascii_case("AUTO_INCREMENT") {
+            continue;
+        }
+        match value {
+            sqlparser::ast::Expr::Value(v) => match &v.value {
+                Value::Number(raw, _) => return Some(raw.clone()),
+                Value::SingleQuotedString(raw) | Value::DoubleQuotedString(raw) => {
+                    return Some(raw.clone());
+                }
+                _ => {}
+            },
+            sqlparser::ast::Expr::UnaryOp { op, expr } => {
+                if matches!(op, sqlparser::ast::UnaryOperator::Minus)
+                    && let sqlparser::ast::Expr::Value(v) = expr.as_ref()
+                    && let Value::Number(raw, _) = &v.value
+                {
+                    return Some(format!("-{raw}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Reject the table options TiDB refuses in `CREATE TABLE`.
@@ -17818,6 +18088,35 @@ fn lower_table_charset_collate(
     Ok((charset, collate))
 }
 
+/// Table-level `COMMENT [=] '<text>'` option of `CREATE TABLE`.
+fn lower_table_comment(options: &sqlparser::ast::CreateTableOptions) -> Option<String> {
+    let sqlparser::ast::CreateTableOptions::Plain(list) = options else {
+        return None;
+    };
+    list.iter().find_map(|opt| {
+        if let sqlparser::ast::SqlOption::Comment(def) = opt {
+            return Some(match def {
+                sqlparser::ast::CommentDef::WithEq(text)
+                | sqlparser::ast::CommentDef::WithoutEq(text) => text.clone(),
+            });
+        }
+        let sqlparser::ast::SqlOption::KeyValue { key, value } = opt else {
+            return None;
+        };
+        if !key.value.eq_ignore_ascii_case("COMMENT") {
+            return None;
+        }
+        match value {
+            sqlparser::ast::Expr::Value(v) => match &v.value {
+                sqlparser::ast::Value::SingleQuotedString(s)
+                | sqlparser::ast::Value::DoubleQuotedString(s) => Some(s.clone()),
+                other => Some(other.to_string()),
+            },
+            other => Some(other.to_string().trim_matches(['\'', '"']).to_string()),
+        }
+    })
+}
+
 /// `FOREIGN KEY` constraints, in definition order (TiDB keeps them separate
 /// from indexes in `TableInfo.ForeignKeys`).
 fn lower_foreign_keys(constraints: &[TableConstraint]) -> Result<Vec<ForeignKeyDef>> {
@@ -17865,6 +18164,22 @@ fn lower_foreign_key_constraint(
         on_delete_cascade: matches!(
             fk.on_delete,
             Some(sqlparser::ast::ReferentialAction::Cascade)
+        ),
+        on_update_set_null: matches!(
+            fk.on_update,
+            Some(sqlparser::ast::ReferentialAction::SetNull)
+        ),
+        on_update_set_default: matches!(
+            fk.on_update,
+            Some(sqlparser::ast::ReferentialAction::SetDefault)
+        ),
+        on_delete_set_null: matches!(
+            fk.on_delete,
+            Some(sqlparser::ast::ReferentialAction::SetNull)
+        ),
+        on_delete_set_default: matches!(
+            fk.on_delete,
+            Some(sqlparser::ast::ReferentialAction::SetDefault)
         ),
     })
 }
@@ -18101,7 +18416,7 @@ fn lower_user_var_assignment(left: &Expr, right: &Expr, op: &BinaryOperator) -> 
         distinct: false,
         order_by: Vec::new(),
         separator: None,
-}))
+    }))
 }
 
 fn lower_expr(expr: &Expr) -> Result<ExprNode> {
@@ -18168,7 +18483,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                     distinct: false,
                     order_by: Vec::new(),
                     separator: None,
-});
+                });
                 return Ok(if matches!(op, BinaryOperator::LongArrow) {
                     ExprNode::Func(FuncCallExpr {
                         name: "json_unquote".to_string(),
@@ -18176,7 +18491,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                         distinct: false,
                         order_by: Vec::new(),
                         separator: None,
-})
+                    })
                 } else {
                     extract
                 });
@@ -18286,7 +18601,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 distinct: false,
                 order_by: Vec::new(),
                 separator: None,
-}))
+            }))
         }
         Expr::Function(func) => lower_function(func),
         // sqlparser lowers `FLOOR(x)` / `CEIL(x)` to dedicated variants.
@@ -18311,7 +18626,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 distinct: false,
                 order_by: Vec::new(),
                 separator: None,
-}))
+            }))
         }
         Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("null") => {
             Ok(ExprNode::Value(ValueExpr { datum: Datum::Null }))
@@ -18425,7 +18740,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 distinct: false,
                 order_by: Vec::new(),
                 separator: None,
-});
+            });
             Ok(if *negated {
                 ExprNode::Unary(UnaryOpExpr {
                     op: Op::Not,
@@ -18495,7 +18810,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             distinct: false,
             order_by: Vec::new(),
             separator: None,
-})),
+        })),
         Expr::Subquery(subquery) => {
             let query = lower_result_set(subquery)?;
             Ok(ExprNode::ScalarSubquery(ScalarSubqueryExpr {
@@ -18528,7 +18843,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 distinct: false,
                 order_by: Vec::new(),
                 separator: None,
-}))
+            }))
         }
         // `TRIM([BOTH|LEADING|TRAILING] [what] FROM str)`: the internal AST
         // keeps only (name, args), so a directional trim becomes a marker call
@@ -18557,7 +18872,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                     distinct: false,
                     order_by: Vec::new(),
                     separator: None,
-})),
+                })),
                 (dir, what) => {
                     let dir = dir.unwrap_or("both");
                     Ok(ExprNode::Func(FuncCallExpr {
@@ -18571,7 +18886,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                         distinct: false,
                         order_by: Vec::new(),
                         separator: None,
-}))
+                    }))
                 }
             }
         }
@@ -18614,7 +18929,7 @@ fn lower_collate_using(func_name: &str, expr: &Expr, name: &str) -> Result<ExprN
         distinct: false,
         order_by: Vec::new(),
         separator: None,
-}))
+    }))
 }
 
 /// `expr IS [NOT] TRUE|FALSE|UNKNOWN` → dedicated scalar function call; the
@@ -18626,7 +18941,7 @@ fn lower_is_truth(expr: &Expr, name: &str) -> Result<ExprNode> {
         distinct: false,
         order_by: Vec::new(),
         separator: None,
-}))
+    }))
 }
 
 fn lower_function_arg(arg: &FunctionArg) -> Result<ExprNode> {
@@ -18700,7 +19015,7 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
             distinct: false,
             order_by: Vec::new(),
             separator: None,
-}));
+        }));
     }
     let distinct = match &func.args {
         FunctionArguments::List(list) => {
@@ -19330,6 +19645,7 @@ fn lower_create_index(create: &sqlparser::ast::CreateIndex) -> Result<Statement>
         name,
         columns,
         unique: create.unique,
+        comment: index_def_comment(&create.index_options),
         global: index_def_global(&create.index_options),
         invisible: index_def_invisible(&create.index_options),
     }))
@@ -19542,6 +19858,28 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
             Ok(AlterTableSpec::Algorithm(algorithm.to_string()))
         }
         AlterTableOperation::Lock { lock, .. } => Ok(AlterTableSpec::Lock(lock.to_string())),
+        // Marker emitted by `rewrite_alter_table_comment`.
+        AlterTableOperation::SetOptionsParens { options } => {
+            use sqlparser::ast::SqlOption;
+            for opt in options {
+                let SqlOption::KeyValue { key, value } = opt else {
+                    continue;
+                };
+                if !key.value.eq_ignore_ascii_case("sealdb_table_comment") {
+                    continue;
+                }
+                let text = match value {
+                    sqlparser::ast::Expr::Value(v) => match &v.value {
+                        sqlparser::ast::Value::SingleQuotedString(s)
+                        | sqlparser::ast::Value::DoubleQuotedString(s) => s.clone(),
+                        other => other.to_string(),
+                    },
+                    other => other.to_string().trim_matches(['\'', '"']).to_string(),
+                };
+                return Ok(AlterTableSpec::TableComment(text));
+            }
+            Err(Error::unsupported("ALTER TABLE SET (...)"))
+        }
         AlterTableOperation::RenameTable { table_name } => {
             let name = match table_name {
                 RenameTableNameKind::To(name) | RenameTableNameKind::As(name) => name,
@@ -19570,6 +19908,7 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                     .unwrap_or_else(|| default_index_name(&columns));
                 let where_clause = take_partial_index_predicate(&name);
                 Ok(AlterTableSpec::AddIndex(IndexDef {
+                    comment: index_def_comment(&idx.index_options),
                     name,
                     columns,
                     unique: false,
@@ -19580,6 +19919,7 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                     invisible: index_def_invisible(&idx.index_options),
                     where_clause,
                     fulltext: false,
+                    anonymous: idx.name.is_none(),
                 }))
             }
             TableConstraint::Unique(idx) => Ok(AlterTableSpec::AddIndex(lower_unique_index(idx)?)),
@@ -19601,6 +19941,7 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                     .map(|ident| ident.value.clone())
                     .unwrap_or_else(|| default_index_name(&columns));
                 Ok(AlterTableSpec::AddIndex(IndexDef {
+                    comment: None,
                     name,
                     columns,
                     unique: false,
@@ -19611,6 +19952,7 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                     invisible: false,
                     where_clause: None,
                     fulltext: true,
+                    anonymous: idx.opt_index_name.is_none(),
                 }))
             }
             other => Err(Error::unsupported(format!("ALTER TABLE ADD {other}"))),
@@ -19649,6 +19991,7 @@ fn lower_table_indices(constraints: &[TableConstraint]) -> Result<Vec<IndexDef>>
                 auto_names.push(idx.name.is_none());
                 let where_clause = take_partial_index_predicate(&name);
                 indices.push(IndexDef {
+                    comment: index_def_comment(&idx.index_options),
                     name,
                     columns,
                     unique: false,
@@ -19659,6 +20002,7 @@ fn lower_table_indices(constraints: &[TableConstraint]) -> Result<Vec<IndexDef>>
                     invisible: index_def_invisible(&idx.index_options),
                     where_clause,
                     fulltext: false,
+                    anonymous: idx.name.is_none(),
                 });
             }
             TableConstraint::Unique(idx) => {
@@ -19690,6 +20034,7 @@ fn lower_table_indices(constraints: &[TableConstraint]) -> Result<Vec<IndexDef>>
                     .unwrap_or_else(|| default_index_name(&columns));
                 auto_names.push(idx.opt_index_name.is_none());
                 indices.push(IndexDef {
+                    comment: None,
                     name,
                     columns,
                     unique: false,
@@ -19700,6 +20045,7 @@ fn lower_table_indices(constraints: &[TableConstraint]) -> Result<Vec<IndexDef>>
                     invisible: false,
                     where_clause: None,
                     fulltext: true,
+                    anonymous: idx.opt_index_name.is_none(),
                 });
             }
             other => {
@@ -19770,6 +20116,7 @@ fn lower_unique_index(idx: &sqlparser::ast::UniqueConstraint) -> Result<IndexDef
         .unwrap_or_else(|| default_index_name(&columns));
     let where_clause = take_partial_index_predicate(&name);
     Ok(IndexDef {
+        comment: index_def_comment(&idx.index_options),
         name,
         columns,
         unique: true,
@@ -19780,6 +20127,7 @@ fn lower_unique_index(idx: &sqlparser::ast::UniqueConstraint) -> Result<IndexDef
         invisible: index_def_invisible(&idx.index_options),
         where_clause,
         fulltext: false,
+        anonymous: idx.index_name.is_none() && idx.name.is_none(),
     })
 }
 
@@ -19831,6 +20179,7 @@ fn lower_primary_key(idx: &sqlparser::ast::PrimaryKeyConstraint) -> Result<Index
         None => false,
     };
     Ok(IndexDef {
+        comment: None,
         name: "PRIMARY".to_string(),
         columns,
         unique: true,
@@ -19841,6 +20190,7 @@ fn lower_primary_key(idx: &sqlparser::ast::PrimaryKeyConstraint) -> Result<Index
         invisible: index_def_invisible(&idx.index_options),
         where_clause: take_partial_index_predicate("PRIMARY"),
         fulltext: false,
+        anonymous: false,
     })
 }
 

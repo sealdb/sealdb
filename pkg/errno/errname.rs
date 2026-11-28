@@ -158,6 +158,14 @@ pub fn name_of(code: i32) -> &'static str {
         errcode::ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL => "ErrDependentByPartitionFunctional",
         errcode::ERR_TOO_BIG_DISPLAYWIDTH => "ErrTooBigDisplayWidth",
         errcode::ERR_TOO_BIG_PRECISION => "ErrTooBigPrecision",
+        errcode::ERR_TOO_BIG_FIELDLENGTH => "ErrTooBigFieldLength",
+        errcode::ERR_AUTO_CONVERT => "ErrAutoConvert",
+        errcode::ERR_FK_CANNOT_USE_VIRTUAL_COLUMN => "ErrForeignKeyCannotUseVirtualColumn",
+        errcode::ERR_WRONG_FK_OPTION_FOR_GENERATED_COLUMN => "ErrWrongFKOptionForGeneratedColumn",
+        errcode::ERR_TOO_LONG_TABLE_COMMENT => "ErrTooLongTableComment",
+        errcode::ERR_TOO_LONG_FIELD_COMMENT => "ErrTooLongFieldComment",
+        errcode::ERR_TOO_LONG_INDEX_COMMENT => "ErrTooLongIndexComment",
+        errcode::ERR_TOO_LONG_TABLE_PARTITION_COMMENT => "ErrTooLongTablePartitionComment",
         errcode::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT => "ErrWrongParamcountToNativeFct",
         errcode::ERR_BLOB_CANT_HAVE_DEFAULT => "ErrBlobCantHaveDefault",
         errcode::ERR_TTL_INVALID_COLUMN => "ErrTTLInvalidColumn",
@@ -235,7 +243,9 @@ pub fn sqlstate_of(code: i32) -> &'static str {
         | errcode::ERR_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
         | errcode::ERR_DEPENDENT_BY_GENERATED_COLUMN
         | errcode::ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL => "HY000",
-        errcode::ERR_TOO_BIG_DISPLAYWIDTH | errcode::ERR_TOO_BIG_PRECISION => "42000",
+        errcode::ERR_TOO_BIG_DISPLAYWIDTH
+        | errcode::ERR_TOO_BIG_PRECISION
+        | errcode::ERR_TOO_BIG_FIELDLENGTH => "42000",
         errcode::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT => "42000",
         errcode::ERR_BLOB_CANT_HAVE_DEFAULT => "42000",
         errcode::ERR_IDENTIFIER_TOO_LONG => "42000",

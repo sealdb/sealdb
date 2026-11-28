@@ -255,7 +255,7 @@ fn wrong_sub_key() -> &'static str {
 }
 
 /// Maximum bytes per character for the collation charsets TiDB accepts.
-fn charset_maxlen(charset: &str) -> i32 {
+pub(crate) fn charset_maxlen(charset: &str) -> i32 {
     match charset.to_ascii_lowercase().as_str() {
         "binary" | "ascii" | "latin1" => 1,
         "gbk" | "gb18030" | "big5" | "sjis" | "cp932" | "eucjpms" => 2,

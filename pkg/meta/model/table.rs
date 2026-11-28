@@ -253,6 +253,11 @@ pub struct TableInfo {
     /// batch (SHOW CREATE echoes `/*T![auto_id_cache] AUTO_ID_CACHE=n */`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_id_cache: Option<i64>,
+    /// TiDB `TableInfo.AutoIncID` from the `AUTO_INCREMENT = n` table option:
+    /// the first id a fresh table hands out. Restored on `ON COMMIT DELETE
+    /// ROWS` reset and reported by `SHOW CREATE TABLE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_increment: Option<i64>,
     /// TiDB cached-table flag (`ALTER TABLE … CACHE`): the table is held in
     /// memory by TiKV. `SHOW CREATE TABLE` echoes `/* CACHED ON */`, and most
     /// DDL (and any DDL on a partitioned table) is refused with 8242.
@@ -352,6 +357,7 @@ impl TableInfo {
             shard_row_id_bits: 0,
             pre_split_regions: 0,
             auto_id_cache: None,
+            auto_increment: None,
             cached_table: false,
             auto_random_base: None,
             affinity: String::new(),

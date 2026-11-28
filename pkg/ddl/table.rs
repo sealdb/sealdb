@@ -112,6 +112,14 @@ pub fn create_table(
         ));
     }
     meta.create_table_or_view(db.id, &info)?;
+    // TiDB `AUTO_INCREMENT = n`: seed the allocator so the first handed-out id
+    // is `n` (the persisted counter holds the last handed-out value).
+    if let Some(seed) = info.auto_increment
+        && seed > 1
+        && info.columns.iter().any(|col| col.auto_increment)
+    {
+        meta.bump_auto_id(info.id, seed - 1)?;
+    }
     meta.gen_schema_version()?;
     Ok(info)
 }

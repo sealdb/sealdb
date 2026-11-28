@@ -260,7 +260,7 @@
     {
       "name": "ddl/db",
       "wave": "R6",
-      "status": "pending",
+      "status": "green",
       "test": "t/ddl/db.test",
       "result": "r/ddl/db.result",
       "has_result": true,

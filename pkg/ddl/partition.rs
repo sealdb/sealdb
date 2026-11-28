@@ -9,8 +9,8 @@ use crate::list_partition::{
 use crate::table::resolve_name;
 use sealdb_errno::{
     ERR_BAD_DB, ERR_BAD_FIELD, ERR_CANT_DROP_FIELD_OR_KEY, ERR_NO_SUCH_TABLE,
-    ERR_UNSUPPORTED_DDL_OPERATION, ERR_WRONG_NAME_FOR_INDEX, ERR_WRONG_PARTITION_NAME, Error,
-    Result,
+    ERR_TOO_LONG_TABLE_PARTITION_COMMENT, ERR_UNSUPPORTED_DDL_OPERATION, ERR_WRONG_NAME_FOR_INDEX,
+    ERR_WRONG_PARTITION_NAME, Error, Result,
 };
 use sealdb_infoschema::InfoSchema;
 use sealdb_kv::Storage;
@@ -169,6 +169,17 @@ pub fn attach_partitions(
         AstPartitionType::List => PartitionType::List,
         AstPartitionType::Key => PartitionType::Key,
     };
+    // TiDB `validateCommentLength` for partition comments (1793): CREATE and
+    // ALTER ADD PARTITION share this builder.
+    for def in &spec.defs {
+        crate::create_table::validate_comment_length(
+            ERR_TOO_LONG_TABLE_PARTITION_COMMENT,
+            "table partition",
+            &def.name.to_lowercase(),
+            def.comment.as_deref(),
+            1024,
+        )?;
+    }
     if matches!(tp, PartitionType::Key) && spec.expr.is_some() {
         return Err(Error::unsupported("KEY partition expression"));
     }
@@ -510,6 +521,17 @@ pub fn add_partitions(
             "Partition management on a not partitioned table is not possible",
         )
     })?;
+    // TiDB `validateCommentLength` for partition comments (1793) runs while the
+    // new partition definitions are built, before bound checks.
+    for def in defs {
+        crate::create_table::validate_comment_length(
+            ERR_TOO_LONG_TABLE_PARTITION_COMMENT,
+            "table partition",
+            &def.name.to_lowercase(),
+            def.comment.as_deref(),
+            1024,
+        )?;
+    }
     // Wrong VALUES clause for the table type → 1480 (before HASH/KEY add).
     for def in defs {
         if def.values_history {

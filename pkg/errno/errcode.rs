@@ -280,6 +280,27 @@ pub const ERR_TOO_BIG_DISPLAYWIDTH: i32 = 1439;
 /// MySQL `ER_TOO_BIG_PRECISION`: `CAST(x AS TIME(31))` — temporal fractional
 /// precision above 6.
 pub const ERR_TOO_BIG_PRECISION: i32 = 1426;
+/// MySQL `ER_TOO_BIG_FIELDLENGTH`: `VARCHAR`/`VARBINARY` longer than the
+/// 65535-byte row limit in strict mode (TiDB `ErrTooBigFieldLength`).
+pub const ERR_TOO_BIG_FIELDLENGTH: i32 = 1074;
+/// MySQL `ER_AUTO_CONVERT`: an over-long `VARCHAR`/`VARBINARY` silently widens
+/// to `TEXT`/`BLOB` outside strict mode (TiDB `ErrAutoConvert`).
+pub const ERR_AUTO_CONVERT: i32 = 1246;
+/// TiDB `ErrForeignKeyCannotUseVirtualColumn`: a foreign key (on either side)
+/// may not reference a virtual generated column.
+pub const ERR_FK_CANNOT_USE_VIRTUAL_COLUMN: i32 = 3733;
+/// TiDB `ErrWrongFKOptionForGeneratedColumn`: `ON UPDATE CASCADE` / `ON DELETE
+/// SET NULL` (and friends) on a generated column.
+pub const ERR_WRONG_FK_OPTION_FOR_GENERATED_COLUMN: i32 = 3104;
+/// MySQL `ER_TOO_LONG_TABLE_COMMENT`: table comment over 2048 bytes.
+pub const ERR_TOO_LONG_TABLE_COMMENT: i32 = 1628;
+/// MySQL `ER_TOO_LONG_FIELD_COMMENT`: column comment over 1024 bytes.
+pub const ERR_TOO_LONG_FIELD_COMMENT: i32 = 1629;
+/// MySQL `ER_TOO_LONG_INDEX_COMMENT`: index comment over 1024 bytes.
+pub const ERR_TOO_LONG_INDEX_COMMENT: i32 = 1688;
+/// MySQL `ER_TOO_LONG_TABLE_PARTITION_COMMENT`: partition comment over 1024
+/// bytes.
+pub const ERR_TOO_LONG_TABLE_PARTITION_COMMENT: i32 = 1793;
 /// TiDB `ErrCannotConvertString`: binary bytes that are not valid utf8mb4
 /// (`CAST(0xFFFFFF AS CHAR)`).
 pub const ERR_CANNOT_CONVERT_STRING: i32 = 3854;

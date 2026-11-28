@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-11-23（green 137 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-11-29（green 160 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -5788,5 +5788,10 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 ```
 
 ### 状态
-- manifest：`generated_columns` → `green`，green 159 / in_progress 8 / pending 76
-- 下一刀：继续取 R7 的 `in_progress` suite
+- manifest：`ddl/db` → `green`，green 160 / in_progress 8 / pending 75
+- 下一刀：继续取 R6 的 `ddl/*` pending suite（`ddl/constraint`、`ddl/primary_key_handle`、`ddl/modify_column`）
+
+### 2026-11-29 — `ddl/db` 转绿（green 160）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目（`TEXT(n)` 档位按字节宽折算、`SHOW TABLE … NEXT_ROW_ID`、global temp `AUTO_INCREMENT=n` 种子与 `COMMIT` 回卷、`ALTER TABLE … ORDER BY` 忽略告警、主键列 `NOT NULL` 保持、未命名索引去重命名、非 ASCII 标识符解析）。
+- 证据：`run-tests.sh -s memory -t ddl/db --status pending` PASS；`-s tikv` PASS；全量 memory 回归 `PASS: memory=167 tikv=0 skipped=87`。

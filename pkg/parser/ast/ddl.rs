@@ -385,6 +385,8 @@ pub struct IndexDef {
     pub name: String,
     pub columns: Vec<IndexPart>,
     pub unique: bool,
+    /// `COMMENT '<text>'` index option (TiDB `IndexInfo.Comment`).
+    pub comment: Option<String>,
     pub primary: bool,
     /// TiDB `GLOBAL` index option on a partitioned table: the index spans every
     /// partition instead of being partitioned alongside the table.
@@ -403,6 +405,10 @@ pub struct IndexDef {
     /// `FULLTEXT KEY (...)`: TiDB's InnoDB storage engine does not support it,
     /// so DDL drops the definition with warning 1214 instead of storing it.
     pub fulltext: bool,
+    /// The name was derived from the key columns rather than written out. TiDB
+    /// de-duplicates such names against the table (`e` → `e_2`) instead of
+    /// reporting a duplicate key name.
+    pub anonymous: bool,
 }
 
 /// `FOREIGN KEY (a, b) REFERENCES t (c, d) ON UPDATE … ON DELETE …`.
@@ -421,6 +427,13 @@ pub struct ForeignKeyDef {
     pub ref_columns: Vec<String>,
     pub on_update_cascade: bool,
     pub on_delete_cascade: bool,
+    /// `SET NULL` / `SET DEFAULT` reference options. They only change
+    /// diagnostics for now (they are rejected on generated columns); `CASCADE`
+    /// keeps its execution path in the two flags above.
+    pub on_update_set_null: bool,
+    pub on_update_set_default: bool,
+    pub on_delete_set_null: bool,
+    pub on_delete_set_default: bool,
 }
 
 impl IndexDef {
@@ -466,6 +479,11 @@ impl IndexDef {
         if let Some(predicate) = &self.where_clause {
             ctx.write_str(" WHERE ");
             ctx.write_str(predicate);
+        }
+        if let Some(comment) = &self.comment {
+            ctx.write_str(" COMMENT '");
+            ctx.write_str(&comment.replace('\'', "''"));
+            ctx.write_str("'");
         }
         Ok(())
     }
@@ -676,6 +694,8 @@ pub struct CreateTableStmt {
     pub charset: Option<String>,
     /// Table-level `COLLATE = <name>` option.
     pub collate: Option<String>,
+    /// Table-level `COMMENT [=] '<text>'` option (TiDB `TableInfo.Comment`).
+    pub comment: Option<String>,
     /// TiDB `ReferTable` (`CREATE TABLE t LIKE src`).
     pub refer_table: Option<TableName>,
     /// TiDB `Select` (`CREATE TABLE t AS SELECT ...`).
@@ -687,6 +707,9 @@ pub struct CreateTableStmt {
     /// TiDB `AUTO_ID_CACHE [=] n` table option, kept as raw digits so an
     /// out-of-range value reports 1105 instead of a parse error.
     pub auto_id_cache: Option<String>,
+    /// TiDB `AUTO_INCREMENT = n` table option: the first auto id, kept as raw
+    /// digits so an out-of-range value is rejected instead of wrapping.
+    pub auto_increment: Option<String>,
     /// `CHECK (expr) [NOT] ENFORCED` constraints stripped from the CREATE text.
     pub checks: Vec<(String, bool)>,
     /// `PLACEMENT POLICY [=] 'name'` table option (TiDB).
@@ -956,6 +979,8 @@ pub struct CreateIndexStmt {
     pub name: String,
     pub columns: Vec<IndexPart>,
     pub unique: bool,
+    /// `COMMENT '<text>'` index option.
+    pub comment: Option<String>,
     /// TiDB `GLOBAL`: partition-independent index on a partitioned table.
     pub global: bool,
     /// TiDB `INVISIBLE`: the optimizer ignores the new index.
@@ -1178,6 +1203,9 @@ pub enum AlterTableSpec {
         /// `true` for `WITH VALIDATION`, `false` for `WITHOUT VALIDATION`.
         with: bool,
     },
+    /// `ORDER BY <cols>`: TiDB ignores the clause, warning 1105 when the
+    /// table has a user-defined clustered index.
+    OrderBy,
     /// `FIRST PARTITION LESS THAN (bound)` (INTERVAL tables).
     FirstPartition {
         bound: String,
@@ -1210,6 +1238,8 @@ pub enum AlterTableSpec {
         /// Raw attribute text (`key=value[, ...]`), `None` for `DEFAULT`.
         attributes: Option<String>,
     },
+    /// `ALTER TABLE t COMMENT [=] '<text>'` (TiDB `AlterTableComment`).
+    TableComment(String),
 }
 
 impl AlterTableSpec {
@@ -1603,6 +1633,10 @@ impl AlterTableSpec {
                 });
                 Ok(())
             }
+            AlterTableSpec::OrderBy => {
+                ctx.write_str("ORDER BY 1");
+                Ok(())
+            }
             AlterTableSpec::FirstPartition { bound } => {
                 ctx.write_str("FIRST PARTITION LESS THAN (");
                 ctx.write_str(bound);
@@ -1648,8 +1682,20 @@ impl AlterTableSpec {
                 if fk.on_update_cascade {
                     ctx.write_str(" ON UPDATE CASCADE");
                 }
+                if fk.on_update_set_null {
+                    ctx.write_str(" ON UPDATE SET NULL");
+                }
+                if fk.on_update_set_default {
+                    ctx.write_str(" ON UPDATE SET DEFAULT");
+                }
                 if fk.on_delete_cascade {
                     ctx.write_str(" ON DELETE CASCADE");
+                }
+                if fk.on_delete_set_null {
+                    ctx.write_str(" ON DELETE SET NULL");
+                }
+                if fk.on_delete_set_default {
+                    ctx.write_str(" ON DELETE SET DEFAULT");
                 }
                 Ok(())
             }
@@ -1680,6 +1726,12 @@ impl AlterTableSpec {
             }
             AlterTableSpec::Cache { cached } => {
                 ctx.write_str(if *cached { "CACHE" } else { "NOCACHE" });
+                Ok(())
+            }
+            AlterTableSpec::TableComment(comment) => {
+                ctx.write_str("COMMENT = '");
+                ctx.write_str(&comment.replace('\'', "''"));
+                ctx.write_str("'");
                 Ok(())
             }
             AlterTableSpec::ConvertCharset { charset, collate } => {

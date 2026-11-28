@@ -810,6 +810,62 @@ impl Executor for ShowExec {
                 ];
                 self.rows = Vec::new();
             }
+            ShowStmtKind::NextRowId => {
+                let table = self
+                    .stmt
+                    .table
+                    .as_ref()
+                    .ok_or_else(|| Error::new(ERR_NO_SUCH_TABLE, "missing table name"))?;
+                let (schema, name) = resolve_table(table, &self.current_db)?;
+                let info = is.table_by_name(&schema, &name).ok_or_else(|| {
+                    Error::new(
+                        ERR_NO_SUCH_TABLE,
+                        format!("Table '{schema}.{name}' doesn't exist"),
+                    )
+                })?;
+                self.schema = vec![
+                    "DB_NAME".to_string(),
+                    "TABLE_NAME".to_string(),
+                    "COLUMN_NAME".to_string(),
+                    "NEXT_GLOBAL_ROW_ID".to_string(),
+                    "ID_TYPE".to_string(),
+                ];
+                // Allocators hand out from the last persisted high-water mark.
+                let next = self.domain.peek_auto_id(info.id) + 1;
+                // Session temporary tables live under the reserved schema but
+                // belong to the database they shadow.
+                let display_db = if schema.eq_ignore_ascii_case("__sealdb_temporary") {
+                    self.current_db.as_str()
+                } else {
+                    schema.as_str()
+                };
+                let row = |column: &str, id_type: &str| {
+                    vec![
+                        Datum::Bytes(display_db.as_bytes().to_vec()),
+                        Datum::Bytes(name.as_bytes().to_vec()),
+                        Datum::Bytes(column.as_bytes().to_vec()),
+                        Datum::I64(next),
+                        Datum::Bytes(id_type.as_bytes().to_vec()),
+                    ]
+                };
+                if let Some(col) = info.columns.iter().find(|c| c.auto_random.is_some()) {
+                    // AUTO_RANDOM owns the clustered handle allocator.
+                    self.rows = vec![row(col.name.o(), "AUTO_RANDOM")];
+                } else if let Some(col) = info.columns.iter().find(|c| c.auto_increment) {
+                    // TiDB reports both allocators unless the auto_increment
+                    // column is the clustered handle itself.
+                    self.rows = if info.pk_is_clustered() {
+                        vec![row(col.name.o(), "_TIDB_ROWID")]
+                    } else {
+                        vec![
+                            row(col.name.o(), "_TIDB_ROWID"),
+                            row(col.name.o(), "AUTO_INCREMENT"),
+                        ]
+                    };
+                } else {
+                    self.rows = vec![row("_tidb_rowid", "_TIDB_ROWID")];
+                }
+            }
             // Variable values live in the session; `Session::execute_one`
             // materializes `SHOW VARIABLES` before planning. Keep the match
             // exhaustive with the same column layout.

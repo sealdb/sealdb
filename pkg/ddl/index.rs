@@ -44,6 +44,7 @@ pub fn create_index(
             name: stmt.name.clone(),
             columns: stmt.columns.clone(),
             unique: stmt.unique,
+            comment: stmt.comment.clone(),
             primary: false,
             global: stmt.global,
             nonclustered: false,
@@ -51,6 +52,7 @@ pub fn create_index(
             invisible: stmt.invisible,
             where_clause: None,
             fulltext: false,
+            anonymous: false,
         },
         stmt.if_not_exists,
         current_db,
@@ -88,6 +90,31 @@ pub fn add_index(
     crate::create_table::check_index_name(&index.name, index.primary)?;
     let (schema, name) = resolve_name(table, current_db)?;
     let (db_id, mut info) = load_table(is, &schema, &name)?;
+    // TiDB `getAnonymousIndex`: an unnamed index whose derived name is already
+    // taken gets the next `_2`, `_3`, … suffix instead of a duplicate error.
+    let mut index = index.clone();
+    if index.anonymous {
+        let base = index.name.clone();
+        let mut candidate = base.clone();
+        let mut serial = 2;
+        while info
+            .indices
+            .iter()
+            .any(|idx| idx.name.o().eq_ignore_ascii_case(&candidate))
+        {
+            candidate = format!("{base}_{serial}");
+            serial += 1;
+        }
+        index.name = candidate;
+    }
+    // TiDB `validateCommentLength` for the index comment (1688).
+    crate::create_table::validate_comment_length(
+        sealdb_errno::ERR_TOO_LONG_INDEX_COMMENT,
+        "index",
+        &index.name,
+        index.comment.as_deref(),
+        1024,
+    )?;
     // TiDB `checkGlobalIndex`: a GLOBAL index only makes sense on a partitioned
     // table (8200).
     if index.global && info.partition.is_none() {

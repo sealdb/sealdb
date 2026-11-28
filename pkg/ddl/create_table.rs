@@ -1,16 +1,18 @@
 use sealdb_errno::{
-    ERR_AFFINITY, ERR_BAD_FIELD, ERR_BLOB_CANT_HAVE_DEFAULT, ERR_CANNOT_ADD_FOREIGN,
-    ERR_DUP_FIELDNAME, ERR_DUP_KEYNAME, ERR_DUPLICATED_VALUE_IN_TYPE, ERR_FK_DUP_NAME,
-    ERR_GENERATED_COLUMN_FUNCTION_NOT_ALLOWED, ERR_GENERATED_COLUMN_REF_AUTO_INC,
-    ERR_INVALID_AUTO_RANDOM, ERR_INVALID_DEFAULT, ERR_INVALID_ON_UPDATE,
-    ERR_KEY_COLUMN_DOES_NOT_EXIST, ERR_M_BIGGER_THAN_D, ERR_MULTIPLE_PRI_KEY, ERR_NO_SUCH_TABLE,
-    ERR_OPT_ON_TEMPORARY_TABLE, ERR_PRIMARY_CANT_HAVE_NULL, ERR_TABLE_MUST_HAVE_COLUMNS,
-    ERR_TOO_BIG_DISPLAYWIDTH, ERR_TOO_BIG_PRECISION, ERR_TOO_MANY_FIELDS, ERR_TOO_MANY_KEYS,
+    ERR_AFFINITY, ERR_AUTO_CONVERT, ERR_BAD_FIELD, ERR_BLOB_CANT_HAVE_DEFAULT,
+    ERR_CANNOT_ADD_FOREIGN, ERR_DUP_FIELDNAME, ERR_DUP_KEYNAME, ERR_DUPLICATED_VALUE_IN_TYPE,
+    ERR_FK_CANNOT_USE_VIRTUAL_COLUMN, ERR_FK_DUP_NAME, ERR_GENERATED_COLUMN_FUNCTION_NOT_ALLOWED,
+    ERR_GENERATED_COLUMN_REF_AUTO_INC, ERR_INVALID_AUTO_RANDOM, ERR_INVALID_DEFAULT,
+    ERR_INVALID_ON_UPDATE, ERR_KEY_COLUMN_DOES_NOT_EXIST, ERR_M_BIGGER_THAN_D,
+    ERR_MULTIPLE_PRI_KEY, ERR_NO_SUCH_TABLE, ERR_OPT_ON_TEMPORARY_TABLE, ERR_PARSE_ERROR,
+    ERR_PRIMARY_CANT_HAVE_NULL, ERR_TABLE_MUST_HAVE_COLUMNS, ERR_TOO_BIG_DISPLAYWIDTH,
+    ERR_TOO_BIG_FIELDLENGTH, ERR_TOO_BIG_PRECISION, ERR_TOO_LONG_FIELD_COMMENT,
+    ERR_TOO_LONG_INDEX_COMMENT, ERR_TOO_LONG_TABLE_COMMENT, ERR_TOO_MANY_FIELDS, ERR_TOO_MANY_KEYS,
     ERR_TTL_INVALID_COLUMN, ERR_TTL_UNSUPPORTED_PK_TYPE, ERR_UNKNOWN_ERROR,
     ERR_UNSUPPORTED_DDL_OPERATION, ERR_VIEW_WRONG_LIST, ERR_WARN_TABLE_TYPE_NOT_SUPPORT_FULLTEXT,
     ERR_WRONG_AUTO_KEY, ERR_WRONG_COLUMN_NAME, ERR_WRONG_DB_NAME, ERR_WRONG_FK_DEF,
-    ERR_WRONG_NAME_FOR_INDEX, ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT, ERR_WRONG_TABLE_NAME, Error,
-    Result,
+    ERR_WRONG_FK_OPTION_FOR_GENERATED_COLUMN, ERR_WRONG_NAME_FOR_INDEX,
+    ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT, ERR_WRONG_TABLE_NAME, Error, Result,
 };
 use sealdb_infoschema::InfoSchema;
 use sealdb_meta::{ColumnInfo, IndexColumn, IndexInfo, Mutator, TableInfo};
@@ -622,6 +624,71 @@ pub(crate) fn validate_display_width(name: &str, field_type: &FieldType) -> Resu
             format!("Display width out of range for column '{name}' (max = 64)"),
         ));
     }
+    Ok(())
+}
+
+/// TiDB `validateCommentLength`: an over-long comment is `code` in strict mode;
+/// outside strict mode the text is cut at `max_len` bytes with the same warning.
+pub(crate) fn validate_comment_length(
+    code: i32,
+    what: &str,
+    name: &str,
+    comment: Option<&str>,
+    max_len: usize,
+) -> Result<Option<String>> {
+    let Some(text) = comment else {
+        return Ok(None);
+    };
+    if text.len() <= max_len {
+        return Ok(Some(text.to_string()));
+    }
+    let message = format!("Comment for {what} '{name}' is too long (max = {max_len})");
+    if sealdb_expression::sql_mode_flag("STRICT_TRANS_TABLES")
+        || sealdb_expression::sql_mode_flag("STRICT_ALL_TABLES")
+    {
+        return Err(Error::new(code, message));
+    }
+    sealdb_expression::note_warning(code, message);
+    // TiDB slices Go strings by bytes; keep the prefix even if it splits a
+    // multi-byte character (the lossy replacement matches its byte semantics).
+    let truncated = String::from_utf8_lossy(&text.as_bytes()[..max_len]).into_owned();
+    Ok(Some(truncated))
+}
+
+/// TiDB `IsVarcharTooBigFieldLength` + `checkTooBigFieldLengthAndTryAutoConvert`:
+/// a `VARCHAR`/`VARBINARY` whose declared length exceeds the 65535-byte row
+/// limit is 1074 in strict mode; outside strict mode it silently widens to
+/// `TEXT`/`BLOB` with warning 1246 (`VARCHAR(70000000)` → `LONGTEXT`).
+pub(crate) fn check_varchar_max_length(name: &str, ft: &mut FieldType) -> Result<()> {
+    if ft.tp != TYPE_VAR_STRING || ft.flen <= 0 {
+        return Ok(());
+    }
+    let maxlen = crate::expr_index::charset_maxlen(&ft.charset);
+    let max_flen = 65_535 / maxlen;
+    if ft.flen <= max_flen {
+        return Ok(());
+    }
+    if sealdb_expression::sql_mode_flag("STRICT_TRANS_TABLES")
+        || sealdb_expression::sql_mode_flag("STRICT_ALL_TABLES")
+    {
+        return Err(Error::new(
+            ERR_TOO_BIG_FIELDLENGTH,
+            format!(
+                "Column length too big for column '{name}' (max = {max_flen}); use BLOB or TEXT instead"
+            ),
+        ));
+    }
+    let binary = ft.charset == "binary";
+    ft.tp = lob_tp_for_len(i64::from(ft.flen).saturating_mul(i64::from(maxlen)));
+    ft.flen = -1;
+    sealdb_expression::note_warning(
+        ERR_AUTO_CONVERT,
+        format!(
+            "Converting column '{name}' from {} to {}",
+            if binary { "VARBINARY" } else { "VARCHAR" },
+            if binary { "BLOB" } else { "TEXT" }
+        ),
+    );
     Ok(())
 }
 
@@ -1506,6 +1573,31 @@ pub fn build_table_info_with_defaults(
             "A table must have at least 1 column",
         ));
     }
+    // TiDB `checkCreateTableGrammar`: temporary tables cannot carry a
+    // `SHARD_ROW_ID_BITS` / `PRE_SPLIT_REGIONS` table option (8006).
+    if stmt.temporary || stmt.on_commit_delete_rows {
+        if stmt.shard_row_id_bits.is_some() {
+            return Err(Error::new(
+                ERR_OPT_ON_TEMPORARY_TABLE,
+                "`shard_row_id_bits` is unsupported on temporary tables.",
+            ));
+        }
+        if stmt.pre_split_regions.is_some() {
+            return Err(Error::new(
+                ERR_OPT_ON_TEMPORARY_TABLE,
+                "`pre_split_regions` is unsupported on temporary tables.",
+            ));
+        }
+    }
+    // TiDB `validateCommentLength` for the table comment (1628): the name in
+    // the message is the lowercased table name (`Name.L`).
+    let _table_comment = validate_comment_length(
+        ERR_TOO_LONG_TABLE_COMMENT,
+        "table",
+        &stmt.table.name.to_lowercase(),
+        stmt.comment.as_deref(),
+        2048,
+    )?;
     // Table-level `DEFAULT CHARSET` / `COLLATE` is the default charset of every
     // character column that does not name one (MySQL/TiDB semantics). A table
     // that names neither inherits the database default.
@@ -1567,6 +1659,13 @@ pub fn build_table_info_with_defaults(
             info.field_type.collate =
                 sealdb_parser::charset::Collation::default_for_charset(&charset).name;
         }
+        // `TEXT(n)`/`BLOB(n)` pick their storage class from `n × charset
+        // maxlen` (TiDB issue #27862), which the column charset just resolved.
+        adjust_lob_tier(&mut info.field_type, &col.type_name);
+        // TiDB `columnDefToCol` runs `checkColumnFieldLength` after the
+        // column charset is known: an over-long VARCHAR/VARBINARY is 1074 in
+        // strict mode, or widens to TEXT/BLOB with warning 1246 otherwise.
+        check_varchar_max_length(info.name.o(), &mut info.field_type)?;
         if let Some(generated) = &col.generated {
             validate_generated_expr(&col.name, &generated.expr)?;
             info.generated_expr = Some(generated.expr.clone());
@@ -1604,6 +1703,14 @@ pub fn build_table_info_with_defaults(
         } else {
             info.comment = col.comment.clone();
         }
+        // TiDB `validateCommentLength` for the column comment (1629).
+        info.comment = validate_comment_length(
+            ERR_TOO_LONG_FIELD_COMMENT,
+            "field",
+            &info.name.o().to_lowercase(),
+            info.comment.as_deref(),
+            1024,
+        )?;
         validate_display_width(info.name.o(), &info.field_type)?;
         // TiDB `CheckDisplayWidth`: MySQL 8 deprecates the integer display width
         // (`int(11)`); a bare `int` declares none and stays silent.
@@ -1716,6 +1823,17 @@ pub fn build_table_info_with_defaults(
     if let Some(raw) = &stmt.auto_id_cache {
         info.auto_id_cache = Some(parse_auto_id_cache(raw)?);
     }
+    // TiDB `AUTO_INCREMENT = n`: the first id the table hands out. TiDB stores
+    // it as `TableInfo.AutoIncID`; negativity is 1064.
+    if let Some(raw) = &stmt.auto_increment {
+        let value: i64 = raw.trim().parse().map_err(|_| {
+            Error::new(
+                ERR_PARSE_ERROR,
+                format!("Invalid table option auto_increment '{raw}'"),
+            )
+        })?;
+        info.auto_increment = Some(value.max(1));
+    }
     // Table-level `DEFAULT CHARSET` / `COLLATE` (TiDB `TableInfo.Charset/Collate`).
     if let Some((charset, collate)) = table_defaults {
         info.charset = charset;
@@ -1732,6 +1850,14 @@ pub fn build_table_info_with_defaults(
             continue;
         }
         check_index_name(&index.name, index.primary)?;
+        // TiDB `validateCommentLength` for the index comment (1688).
+        validate_comment_length(
+            ERR_TOO_LONG_INDEX_COMMENT,
+            "index",
+            &index.name,
+            index.comment.as_deref(),
+            1024,
+        )?;
         // TiDB `checkAndBuildIndexInfo`: a repeated index name is 1061, or 1068
         // when the new key is another PRIMARY KEY.
         if info
@@ -1941,6 +2067,82 @@ pub(crate) fn add_foreign_key(
                 })
         })
         .collect::<Result<Vec<_>>>()?;
+    // TiDB `addForeignKey` (`getFKInfo`) checks every child-side FK column:
+    //  * a virtual generated column is refused outright (3733);
+    //  * a stored generated column refuses ON UPDATE CASCADE / SET NULL / SET
+    //    DEFAULT and ON DELETE SET NULL / SET DEFAULT (3104);
+    //  * a base column of a stored generated column refuses any of those
+    //    actions with a generic "Cannot add foreign key constraint" (1215).
+    let update_bad = if fk.on_update_cascade {
+        Some("CASCADE")
+    } else if fk.on_update_set_null {
+        Some("SET NULL")
+    } else if fk.on_update_set_default {
+        Some("SET DEFAULT")
+    } else {
+        None
+    };
+    let delete_bad = if fk.on_delete_set_null {
+        Some("SET NULL")
+    } else if fk.on_delete_set_default {
+        Some("SET DEFAULT")
+    } else {
+        None
+    };
+    let delete_any = if fk.on_delete_cascade {
+        Some("CASCADE")
+    } else {
+        delete_bad
+    };
+    for (col, _) in &cols {
+        let Some(c) = info
+            .columns
+            .iter()
+            .find(|c| c.name.o().eq_ignore_ascii_case(col))
+        else {
+            continue;
+        };
+        if c.generated_expr.is_some() {
+            if !c.generated_stored {
+                return Err(Error::new(
+                    ERR_FK_CANNOT_USE_VIRTUAL_COLUMN,
+                    format!(
+                        "Foreign key '{name}' uses virtual column '{}' which is not supported.",
+                        c.name.o()
+                    ),
+                ));
+            }
+            if let Some(opt) = update_bad {
+                return Err(Error::new(
+                    ERR_WRONG_FK_OPTION_FOR_GENERATED_COLUMN,
+                    format!(
+                        "Cannot define foreign key with ON UPDATE {opt} clause on a generated column."
+                    ),
+                ));
+            }
+            if let Some(opt) = delete_bad {
+                return Err(Error::new(
+                    ERR_WRONG_FK_OPTION_FOR_GENERATED_COLUMN,
+                    format!(
+                        "Cannot define foreign key with ON DELETE {opt} clause on a generated column."
+                    ),
+                ));
+            }
+        } else if update_bad.is_some() || delete_any.is_some() {
+            let base_of_stored_generated = info.columns.iter().any(|g| {
+                g.generated_stored
+                    && g.generated_expr
+                        .as_deref()
+                        .is_some_and(|expr| references_identifier(expr, c.name.o()))
+            });
+            if base_of_stored_generated {
+                return Err(Error::new(
+                    ERR_CANNOT_ADD_FOREIGN,
+                    "Cannot add foreign key constraint",
+                ));
+            }
+        }
+    }
     if !fk_index_covers(info, &cols) {
         let idx_id = info.max_idx_id + 1;
         info.indices.push(IndexInfo::new(
@@ -2391,9 +2593,9 @@ pub(crate) fn field_type_from_name(type_name: &str) -> Result<FieldType> {
         },
         // `TEXT(n)` picks the smallest TEXT family member that holds `n` bytes
         // (TiDB: `TEXT(10)` is `tinytext`); a bare `TEXT` stays unbounded.
-        "TEXT" => match parse_len(type_name) {
+        "TEXT" => match parse_len_i64(type_name) {
             Some(len) => FieldType {
-                tp: lob_tp_for_len(len),
+                tp: lob_tp_for_len(len.saturating_mul(4)),
                 flen: -1,
                 ..string_ft()
             },
@@ -2449,7 +2651,7 @@ pub(crate) fn field_type_from_name(type_name: &str) -> Result<FieldType> {
             ..string_ft()
         },
         "BLOB" => FieldType {
-            tp: match parse_len(type_name) {
+            tp: match parse_len_i64(type_name) {
                 Some(len) => lob_tp_for_len(len),
                 None => TYPE_BLOB,
             },
@@ -2566,8 +2768,29 @@ fn numeric_ft() -> FieldType {
     }
 }
 
+/// Re-pick the BLOB/TEXT storage class for a declared `TEXT(n)`/`BLOB(n)`
+/// once the column charset is known: `n` counts characters for TEXT (scaled by
+/// the charset maxlen) and bytes for BLOB.
+pub(crate) fn adjust_lob_tier(ft: &mut FieldType, type_name: &str) {
+    if !matches!(
+        ft.tp,
+        TYPE_TINY_BLOB | TYPE_BLOB | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB
+    ) {
+        return;
+    }
+    let Some(len) = parse_len_i64(type_name) else {
+        return;
+    };
+    let bytes = if ft.charset == "binary" {
+        len
+    } else {
+        len.saturating_mul(i64::from(crate::expr_index::charset_maxlen(&ft.charset)))
+    };
+    ft.tp = lob_tp_for_len(bytes);
+}
+
 /// The smallest BLOB/TEXT storage class that fits `len` bytes.
-fn lob_tp_for_len(len: i32) -> u8 {
+fn lob_tp_for_len(len: i64) -> u8 {
     if len <= 255 {
         TYPE_TINY_BLOB
     } else if len <= 65_535 {
@@ -2600,6 +2823,14 @@ fn split_type(upper: &str) -> (&str, &str) {
 
 fn parse_len(type_name: &str) -> Option<i32> {
     parse_flen_decimal(type_name).map(|(flen, _)| flen)
+}
+
+/// Parenthesised length as `i64`: BLOB/TEXT accept up to 2^32-1 bytes, which
+/// does not fit the `i32` field length used by VARCHAR and the numeric types.
+fn parse_len_i64(type_name: &str) -> Option<i64> {
+    let open = type_name.find('(')?;
+    let close = type_name[open + 1..].find(')')? + open + 1;
+    type_name[open + 1..close].trim().parse::<i64>().ok()
 }
 
 /// `ENUM` / `SET` reject a member list with duplicates (MySQL 1291). A

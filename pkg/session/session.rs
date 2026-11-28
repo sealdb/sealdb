@@ -951,6 +951,13 @@ impl Session {
         info.temporary = true;
         info.on_commit_delete_rows = create.on_commit_delete_rows;
         info.affinity.clear();
+        // TiDB `AUTO_INCREMENT = n` seeds the allocator: the committed state of
+        // a global temporary table starts over at `n` too.
+        if let Some(seed) = info.auto_increment
+            && seed > 1
+        {
+            self.domain.bump_auto_id(info.id, seed - 1)?;
+        }
         self.temp_tables
             .lock()
             .expect("session temp tables lock")
@@ -1325,6 +1332,12 @@ impl Session {
                 self.domain.reset_handle(info.id)?;
                 if info.columns.iter().any(|col| col.auto_increment) {
                     self.domain.reset_auto_id(info.id)?;
+                    // `AUTO_INCREMENT = n` restarts at `n`, not 1.
+                    if let Some(seed) = info.auto_increment
+                        && seed > 1
+                    {
+                        self.domain.bump_auto_id(info.id, seed - 1)?;
+                    }
                 }
             }
         }
@@ -1499,6 +1512,18 @@ impl Session {
                         return Err(sealdb_errno::Error::new(
                             sealdb_errno::ERR_OPT_ON_TEMPORARY_TABLE,
                             "`placement` is unsupported on temporary tables.",
+                        ));
+                    }
+                    if alter.specs.iter().any(|spec| {
+                        matches!(
+                            spec,
+                            sealdb_parser::ast::AlterTableSpec::TableOption { name, .. }
+                                if name.eq_ignore_ascii_case("SHARD_ROW_ID_BITS")
+                        )
+                    }) {
+                        return Err(sealdb_errno::Error::new(
+                            sealdb_errno::ERR_OPT_ON_TEMPORARY_TABLE,
+                            "`shard_row_id_bits` is unsupported on temporary tables.",
                         ));
                     }
                 }
@@ -2338,6 +2363,10 @@ impl Session {
                     .expect("session sysvar overrides lock")
                     .remove("__sealdb_stale_txn");
                 self.wipe_temp_tables_on_commit()?;
+                // A global temporary table's auto id is transaction-scoped in
+                // TiDB: committing rewinds the allocator to its `AUTO_INCREMENT`
+                // start (or 1).
+                self.reset_temp_table_auto_ids()?;
                 self.domain.mdl_unlock_session(self.session_id);
                 return Ok(empty_result());
             }
@@ -6057,11 +6086,7 @@ fn check_select_group_by_ambiguity(select: &SelectStmt) -> Result<()> {
 /// TiDB rejects an explicit `COLLATE` clause on an `ENUM` / `SET` column
 /// (`use collate clause for enum or set`). The check needs the column types,
 /// so it runs here rather than in the parser bridge.
-fn check_collate_on_enum_set(
-    stmt: &Statement,
-    current_db: &str,
-    is: &InfoSchema,
-) -> Result<()> {
+fn check_collate_on_enum_set(stmt: &Statement, current_db: &str, is: &InfoSchema) -> Result<()> {
     match stmt {
         Statement::Select(select) => check_select_collate_on_enum_set(select, current_db, is),
         Statement::Explain(explain) => match explain.stmt.as_ref() {
@@ -8114,7 +8139,7 @@ fn subst_user_vars_in_expr(session: &Session, expr: &ExprNode) -> ExprNode {
                     distinct: false,
                     order_by: Vec::new(),
                     separator: None,
-});
+                });
             }
             let datum = session
                 .user_vars
@@ -8150,7 +8175,7 @@ fn subst_user_vars_in_expr(session: &Session, expr: &ExprNode) -> ExprNode {
                     distinct: false,
                     order_by: Vec::new(),
                     separator: None,
-})
+                })
             }
         }
         ExprNode::Column(col) if is_system_var_column(col) => {
@@ -13669,6 +13694,33 @@ fn rewrite_temp_table_refs(
 ) -> bool {
     if let Statement::Explain(explain) = stmt {
         return rewrite_temp_table_refs(&mut explain.stmt, temps, current_db);
+    }
+    // `SHOW TABLE … NEXT_ROW_ID` only sees GLOBAL temporary tables: local
+    // temporary tables stay invisible and report 1146.
+    if let Statement::Show(show) = stmt
+        && show.kind == sealdb_parser::ast::ShowStmtKind::NextRowId
+    {
+        let Some(table) = show.table.as_mut() else {
+            return false;
+        };
+        let key = match &table.schema {
+            Some(schema) if !schema.eq_ignore_ascii_case(TEMP_TABLE_SCHEMA) => (
+                schema.to_ascii_lowercase(),
+                table.resolve_name().to_ascii_lowercase(),
+            ),
+            Some(_) => return false,
+            None => (
+                current_db.to_ascii_lowercase(),
+                table.resolve_name().to_ascii_lowercase(),
+            ),
+        };
+        if let Some(info) = temps.get(&key)
+            && info.on_commit_delete_rows
+        {
+            table.schema = Some(TEMP_TABLE_SCHEMA.to_string());
+            return true;
+        }
+        return false;
     }
     let mut hit = false;
     {
