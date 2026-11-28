@@ -99,10 +99,10 @@ impl ExecutorBuilder {
                 // aggregate executor evaluates the aggregate arguments against
                 // the reader's rows, so drop the projection entirely.
                 if is_explain_only_projection(exprs)
-                    && select
-                        .fields
-                        .iter()
-                        .any(|field| matches!(&field.expr, ExprNode::Func(func) if crate::aggfuncs::is_agg_name(&func.name)))
+                    && select.fields.iter().any(|field| {
+                        matches!(&field.expr, ExprNode::Func(func) if crate::aggfuncs::is_agg_name(&func.name))
+                            || is_scalar_over_agg(&field.expr)
+                    })
                 {
                     return Ok(child_exec);
                 }
@@ -2376,6 +2376,23 @@ fn is_explain_only_filter(filter: &ExprNode) -> bool {
 /// aggregate output, so re-evaluating the field expressions would call
 /// `count(*)` as a scalar function. Mixed expressions (`count(*)+1`) still need
 /// the regular projection path.
+/// `lower(min(a))` / `cast(sum(b), …)`: a scalar wrapper whose arguments are
+/// aggregates. The aggregate executor evaluates the whole field expression, so
+/// an EXPLAIN-only `Projection` above it is a passthrough.
+fn is_scalar_over_agg(expr: &sealdb_parser::ast::expressions::ExprNode) -> bool {
+    use sealdb_parser::ast::expressions::ExprNode;
+    match expr {
+        ExprNode::Func(func) if !crate::aggfuncs::is_agg_name(&func.name) => {
+            !func.args.is_empty()
+                && func.args.iter().all(|arg| {
+                    matches!(arg, ExprNode::Func(inner) if crate::aggfuncs::is_agg_name(&inner.name))
+                })
+        }
+        ExprNode::Cast(cast) => is_scalar_over_agg(&cast.expr),
+        _ => false,
+    }
+}
+
 fn is_agg_rename_projection(select: &sealdb_parser::ast::SelectStmt) -> bool {
     !select.fields.is_empty()
         && select.fields.iter().all(|field| match &field.expr {

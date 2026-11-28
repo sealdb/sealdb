@@ -20103,7 +20103,7 @@ fn max_min_elimination(
     table: &str,
     agg_db: &str,
     is: Option<&InfoSchema>,
-) -> Option<PhysicalPlan> {
+) -> Option<(PhysicalPlan, String)> {
     let ExprNode::Column(col) = arg_expr else {
         return None;
     };
@@ -20165,12 +20165,15 @@ fn max_min_elimination(
         pushed: Some(bytes_info(&format!("MINMAX_SEL|{sel_est}|{sel}"))),
     };
     let desc = if fn_name == "max" { ":desc" } else { "" };
-    Some(PhysicalPlan::TopN {
-        child: Box::new(reader),
-        by_info: format!("{arg}{desc}"),
-        offset: 0,
-        count: 1,
-    })
+    Some((
+        PhysicalPlan::TopN {
+            child: Box::new(reader),
+            by_info: format!("{arg}{desc}"),
+            offset: 0,
+            count: 1,
+        },
+        arg,
+    ))
 }
 
 fn build_agg_plan(
@@ -20475,14 +20478,58 @@ fn build_agg_plan(
             let info = format!("funcs:{fn_name}({arg})->Column#{out_col}");
             return (PhysicalPlan::hash_agg(plan.clone(), info, est), false);
         }
+        // `SELECT lower(MIN(a))`: the scalar function stays a root `Projection`
+        // above the eliminated aggregate (`Projection lower(Column#6)->Column#7`
+        // over `StreamAgg funcs:min(db.tt.a)->Column#6`). The aggregate
+        // executor still evaluates the whole SELECT expression, so the
+        // projection is a passthrough at runtime.
+        if no_scalar_agg_hint(select)
+            && select.fields.len() == 1
+            && let Some(field) = select.fields.first()
+            && let ExprNode::Func(outer) = &field.expr
+            && !is_agg_expr(&field.expr)
+            && outer.args.len() == 1
+            && let ExprNode::Func(inner_agg) = &outer.args[0]
+            && matches!(
+                inner_agg.name.to_ascii_lowercase().as_str(),
+                "min" | "max"
+            )
+            && inner_agg.args.len() == 1
+            && let Some((topn, inner_arg)) = max_min_elimination(
+                &plan,
+                &inner_agg.name.to_ascii_lowercase(),
+                &inner_agg.args[0],
+                table,
+                &agg_db,
+                is,
+            )
+        {
+            let info = format!(
+                "funcs:{}({inner_arg})->Column#{out_col}",
+                inner_agg.name.to_ascii_lowercase()
+            );
+            let agg = PhysicalPlan::stream_agg(topn, info, String::new(), 1.0);
+            return (
+                PhysicalPlan::Projection {
+                    exprs: vec![format!(
+                        "{}(Column#{out_col})->Column#{}",
+                        outer.name.to_ascii_lowercase(),
+                        out_col + 1
+                    )],
+                    child: Box::new(agg),
+                    est_rows: None,
+                },
+                false,
+            );
+        }
         if matches!(fn_name.as_str(), "min" | "max")
             && no_scalar_agg_hint(select)
             && select.fields.len() == 1
             && let Some(ExprNode::Column(_)) = arg_expr
-            && let Some(topn) =
+            && let Some((topn, inner_arg)) =
                 max_min_elimination(&plan, &fn_name, arg_expr.unwrap(), table, &agg_db, is)
         {
-            let info = format!("funcs:{fn_name}({arg})->Column#{out_col}");
+            let info = format!("funcs:{fn_name}({inner_arg})->Column#{out_col}");
             return (
                 PhysicalPlan::stream_agg(topn, info, String::new(), 1.0),
                 false,

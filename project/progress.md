@@ -5747,3 +5747,21 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   1. `select lower(min(a))`：TiDB 为 `Projection lower(Column#6)->Column#7` 压在消除后的 `StreamAgg` 上；SealDB 仍把 `lower` 融进聚合。
   2. `min/max(a collate utf8mb4_bin)` / `min/max(d collate utf8mb4_bin)` 四个块：TiDB 在 `TopN` 上下各加一层 `Projection`（键为投影列 `Column#7`/`Column#8`）并在 cop 侧带 `Projection`；需要「聚合上方的标量投影」执行支持才能同时改计划与执行。
 - 下一刀：`Projection` 覆盖聚合输出的执行路径（`SELECT scalar_fn(agg)`），再补 `COLLATE` 版本的四段 EXPLAIN。
+
+## 2026-11-28 22:40 — `collation_agg_func` 第二刀：聚合上方的标量投影
+
+### 本轮落地
+| 方向 | 实现 |
+|---|---|
+| `SELECT scalar_fn(agg)` | 新增 `is_scalar_over_agg`：EXPLAIN-only 的 `Projection` 若包裹的是「标量函数套聚合」（`lower(min(a))`、`cast(sum(b))`），执行时直接透传子聚合——聚合执行器本来就按 SELECT 表达式整体求值，所以 `Projection lower(Column#6)->Column#7` 只承担计划形状。 |
+| `MIN`/`MAX` 消除的投影层 | `max_min_elimination` 改为同时回吐实参文本，`lower(min(a))` 现在打印 `Projection lower(Column#6)->Column#7` 压在 `StreamAgg funcs:min(collation_agg_func.tt.a)->Column#6` 上，取值仍为 `a`。 |
+
+### 验证
+```text
+./tests/integrationtest/run-tests.sh -s memory -t collation_agg_func --status in_progress
+  → 差异从 21 行收敛到 4 个 `COLLATE` 块（取值全部正确）
+```
+
+### 状态
+- `collation_agg_func` 仍为 `in_progress`：仅剩 `min/max(a collate utf8mb4_bin)`、`min/max(d collate utf8mb4_bin)` 四个 EXPLAIN 块。TiDB 的形状是 `StreamAgg → Projection(cast) → Projection(col) → TopN(Column#N) → Projection(col, cast) → TableReader(cop Projection/TopN/Selection)`，需要「投影下推到 cop + 以投影列为键的 TopN」可执行，属于 `ResolveCollateProjection` 级别的新增能力，本轮不动。
+- 下一阶段：转向其它 `in_progress` suite（`rule_derive_topn_from_window` / `join_reorder_through_projection` / `index_merge` / `explain_cte`…）。
