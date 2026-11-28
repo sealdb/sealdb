@@ -5765,3 +5765,28 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 ### 状态
 - `collation_agg_func` 仍为 `in_progress`：仅剩 `min/max(a collate utf8mb4_bin)`、`min/max(d collate utf8mb4_bin)` 四个 EXPLAIN 块。TiDB 的形状是 `StreamAgg → Projection(cast) → Projection(col) → TopN(Column#N) → Projection(col, cast) → TableReader(cop Projection/TopN/Selection)`，需要「投影下推到 cop + 以投影列为键的 TopN」可执行，属于 `ResolveCollateProjection` 级别的新增能力，本轮不动。
 - 下一阶段：转向其它 `in_progress` suite（`rule_derive_topn_from_window` / `join_reorder_through_projection` / `index_merge` / `explain_cte`…）。
+
+## 2026-11-28 23:05 — `generated_columns` 转绿（R7 64/110）
+
+### 本轮落地
+| 方向 | 实现 |
+|---|---|
+| 虚拟生成列的聚合 | `VIRTUAL` 生成列不能被 cop 部分聚合直接读取：`select sum(a) group by b` 由根 `HashAgg` 在 cop partial 之上算出虚拟列（根 `Projection cast(...)->Column#N`），涉及两个及以上生成列时再加一层前置 `Projection`；`STORED` 列仍走 cop 聚合。 |
+| 虚拟唯一键的点查 | `Point_Get` / `Batch_Point_Get` 命中虚拟生成列上的唯一键时保留根 `Projection` 回放虚拟键；当索引键表达式就是被投影的基列（`c1 AS (c0)`）时由 `virtual_key_holds_projected_column` 省略该投影。 |
+| 覆盖索引过滤 | 过滤列不是索引前导键、索引行宽严格更小时，`IndexReader` 覆盖过滤改选 `IndexFullScan + index:Selection`，不再退回全表扫描。 |
+| 连接上的星号投影 | 带生成列的表参与连接时 `SELECT *` 保留顶层 `Projection`（`join_tables_have_generated_columns` 驱动 `star_join_projection`），投影列按 FROM 顺序还原；`INL_JOIN` 提示改为按表行数挑 outer，FROM 项落到 inner probe 时补投影（自连接与 DML 内部扫描豁免）。 |
+| HashJoin 条件渲染 | 两表连接重排选出较小侧做 build 时，`equal:` 按 `eq(build, probe)` 打印（`swap_eq_key_build_first` + `eq_operand_table`，仅在两侧均为裸读且 `est_rows(right) < est_rows(left)` 时交换）。 |
+
+### 验证
+```text
+./tests/integrationtest/run-tests.sh -s memory -t generated_columns       → PASS: memory=1
+./tests/integrationtest/run-tests.sh -s tikv   -t generated_columns       → PASS: tikv=1
+./tests/integrationtest/run-tests.sh -s memory -t bindinfo/bind           → PASS: memory=1
+./tests/integrationtest/run-tests.sh -s memory -t explain_generate_column_substitute → PASS: memory=1
+./tests/integrationtest/run-tests.sh -s memory -t planner/core/casetest/index/partialindex → PASS: memory=1
+./tests/integrationtest/run-tests.sh -s memory                            → PASS: memory=167 tikv=0 skipped=87
+```
+
+### 状态
+- manifest：`generated_columns` → `green`，green 159 / in_progress 8 / pending 76
+- 下一刀：继续取 R7 的 `in_progress` suite

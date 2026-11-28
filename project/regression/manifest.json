@@ -1386,7 +1386,7 @@
     {
       "name": "generated_columns",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/generated_columns.test",
       "result": "r/generated_columns.result",
       "has_result": true,

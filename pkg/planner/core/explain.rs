@@ -11033,6 +11033,41 @@ fn single_table_orig_name(plan: &PhysicalPlan) -> Option<&str> {
     }
 }
 
+/// `eq(probe.col, build.col)` → `eq(build.col, probe.col)` (TiDB prints a
+/// hash join's equal key with the build child first). Operands that are not
+/// plain `schema.table.column` references (casts, `Column#N`, scalars) stay as
+/// they are.
+fn eq_operand_table(operand: &str) -> Option<&str> {
+    if !operand
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return None;
+    }
+    let (prefix, _column) = operand.rsplit_once('.')?;
+    let (_, table) = prefix.rsplit_once('.')?;
+    Some(table)
+}
+
+fn swap_eq_key_build_first(key: &str, probe: &str, build: &str) -> String {
+    let Some(rest) = key.strip_prefix("eq(") else {
+        return key.to_string();
+    };
+    let Some(rest) = rest.strip_suffix(')') else {
+        return key.to_string();
+    };
+    let Some((left, right)) = rest.split_once(", ") else {
+        return key.to_string();
+    };
+    let (Some(left_tbl), Some(right_tbl)) = (eq_operand_table(left), eq_operand_table(right)) else {
+        return key.to_string();
+    };
+    if left_tbl.eq_ignore_ascii_case(probe) && right_tbl.eq_ignore_ascii_case(build) {
+        return format!("eq({right}, {left})");
+    }
+    key.to_string()
+}
+
 fn plan_contains_recursive_cte(plan: &PhysicalPlan) -> bool {
     match plan {
         PhysicalPlan::CTE {
@@ -11236,7 +11271,32 @@ fn hash_join_explain_info(
         let cond = explain_join_cond(on);
         return format!("CARTESIAN {outer}, left cond:[{cond}]");
     }
-    let (equal_keys, others) = split_join_conditions(on);
+    let (mut equal_keys, others) = split_join_conditions(on);
+    // TiDB stores an inner HashJoin's equality as `eq(build, probe)` once join
+    // reorder picked the smaller side as build; an unanalyzed pair keeps the
+    // original (ON/WHERE) order. Outer joins never reorder and keep ON order.
+    // Only a two-table reorder counts (both children are bare accesses): the
+    // build of a semi-join-rewrite aggregate keeps the ON order.
+    let bare_read = |plan: &PhysicalPlan| {
+        matches!(
+            plan,
+            PhysicalPlan::TableReader { .. }
+                | PhysicalPlan::IndexReader { .. }
+                | PhysicalPlan::IndexLookUpReader { .. }
+        )
+    };
+    if matches!(tp, JoinType::Inner)
+        && bare_read(_left)
+        && bare_read(_right)
+        && est_rows(_right) + f64::EPSILON < est_rows(_left)
+        && let (Some(probe_tbl), Some(build_tbl)) =
+            (single_table_orig_name(_left), single_table_orig_name(_right))
+    {
+        equal_keys = equal_keys
+            .into_iter()
+            .map(|key| swap_eq_key_build_first(&key, probe_tbl, build_tbl))
+            .collect();
+    }
     if equal_keys.is_empty() {
         // `split_cnf` can keep an AND as one marked item; keep the legacy
         // rendering for those hand-shaped plans.

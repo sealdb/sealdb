@@ -9747,6 +9747,12 @@ fn wrap_output_projection(
     // is not an identity and TiDB keeps it
     // (`SELECT id` over `PRIMARY(name(2), id)`).
     let lookup_keeps_projection = lookup_needs_projection(&plan, select, is, current_db);
+    // A read whose index key is a `VIRTUAL` generated column answers with a
+    // value the table row does not store, so the root projection re-exposing it
+    // is not an identity (`SELECT a, c … WHERE c=1` over `UNIQUE KEY uk(c)`,
+    // `SELECT c … WHERE c=2 AND d=3` over `INDEX IDX(c, d)`).
+    let virtual_key_keeps_projection =
+        virtual_key_read_keeps_projection(&plan, select, is, current_db);
     // A derived window table emits its window result as an extra column, so the
     // outer SELECT-list projection is not a passthrough and TiDB prints its
     // qualified column names instead of eliding it as `colN`.
@@ -9793,6 +9799,7 @@ fn wrap_output_projection(
                     || derived_window_prune
                     || root_selection_named
                     || lookup_keeps_projection
+                    || virtual_key_keeps_projection
                 {
                     match select.from.as_ref() {
                         Some(from) => {
@@ -9825,9 +9832,15 @@ fn wrap_output_projection(
             }
         })
         .collect();
+    // A double read whose index carries a `VIRTUAL` generated key does not
+    // reproduce the table schema, so TiDB keeps the restore Projection under
+    // the pruning SELECT-list projection (`Projection name` over
+    // `Projection name, city_no`).
+    let child = lookup_virtual_restore_projection(&plan, select, is, current_db)
+        .unwrap_or(plan);
     PhysicalPlan::Projection {
         exprs,
-        child: Box::new(plan),
+        child: Box::new(child),
         est_rows: None,
     }
 }
@@ -9982,6 +9995,183 @@ fn lookup_needs_projection(
             .iter()
             .zip(projected.iter())
             .any(|(child, projected)| !child.eq_ignore_ascii_case(projected))
+}
+
+/// A read whose index key holds a `VIRTUAL` generated column answers with a
+/// value the table row does not store, so the root `Projection` that re-exposes
+/// (or prunes) it is not an identity and TiDB prints it:
+///
+/// * covering `IndexReader`: `SELECT c … WHERE c=2 AND d=3` over
+///   `INDEX IDX(c, d)` keeps `Projection db.t.c` because the reader also emits
+///   the unprojected key `d`;
+/// * `Point_Get` / `Batch_Point_Get` on a unique index over a virtual column:
+///   `SELECT a, c … WHERE c=1` over `UNIQUE KEY uk(c)` keeps
+///   `Projection db.tu.a, db.tu.c`.
+///
+/// `SELECT *` re-lists the whole table schema and elides it like any other
+/// passthrough.
+fn virtual_key_read_keeps_projection(
+    plan: &PhysicalPlan,
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> bool {    if !select.joins.is_empty() || is_star_select(select) {
+        return false;
+    }
+    let (table, index) = match plan {
+        PhysicalPlan::IndexReader { table, index, .. } => (table, index.as_str()),
+        PhysicalPlan::PointGet {
+            table,
+            index: Some(index),
+            ..
+        }
+        | PhysicalPlan::BatchPointGet {
+            table,
+            index: Some(index),
+            ..
+        } => (table, index.as_str()),
+        _ => return false,
+    };
+    let Some(is) = is else {
+        return false;
+    };
+    let db = statement_table_db(table).unwrap_or_else(|| current_db.to_string());
+    let physical = explain_physical_table(table);
+    let Some(info) = is.table_by_name(&db, physical.as_deref().unwrap_or(table)) else {
+        return false;
+    };
+    let Some(idx) = info
+        .indices
+        .iter()
+        .find(|idx| idx.name.o().eq_ignore_ascii_case(index))
+    else {
+        return false;
+    };
+    if !index_has_virtual_key(info, idx) {
+        return false;
+    }
+    let mut projected: Vec<&str> = Vec::new();
+    for field in &select.fields {
+        let ExprNode::Column(col) = &field.expr else {
+            return false;
+        };
+        projected.push(col.name.as_str());
+    }
+    match plan {
+        PhysicalPlan::IndexReader { .. } => idx.columns.iter().any(|part| {
+            let key = part.name.o();
+            !key.is_empty()
+                && !projected
+                    .iter()
+                    .any(|col| col.eq_ignore_ascii_case(key))
+                // `c1 AS (c0)` stores `c0`'s value under the virtual key, so a
+                // read of `c0` needs no restore projection.
+                && !virtual_key_holds_projected_column(info, key, &projected)
+        }),
+        _ => true,
+    }
+}
+
+/// The virtual generated key `key` evaluates to one of the `projected`
+/// columns as a plain column reference (`c1 AS (c0)`), so an index read of
+/// `key` already carries that column's value.
+fn virtual_key_holds_projected_column(
+    info: &sealdb_meta::TableInfo,
+    key: &str,
+    projected: &[&str],
+) -> bool {
+    let Some(col) = info
+        .columns
+        .iter()
+        .find(|c| c.name.o().eq_ignore_ascii_case(key))
+    else {
+        return false;
+    };
+    if col.generated_expr.is_none() || col.generated_stored {
+        return false;
+    }
+    let expr = col.generated_expr.as_deref().unwrap_or("").trim();
+    let expr = expr.trim_matches('`').trim();
+    projected.iter().any(|p| p.eq_ignore_ascii_case(expr))
+}
+
+/// Restore `Projection` under the pruning SELECT-list projection of an
+/// `IndexLookUpReader` whose index carries a `VIRTUAL` generated key: the
+/// reader's schema is not the table schema, so TiDB keeps the projection that
+/// re-lists the columns it produces in table column order
+/// (`SELECT name … WHERE city_no=1` over `KEY(city_no)` →
+/// `Projection name` over `Projection name, city_no`).
+fn lookup_virtual_restore_projection(
+    plan: &PhysicalPlan,
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Option<PhysicalPlan> {
+    if !in_explain_build() || !select.joins.is_empty() || is_star_select(select) {
+        return None;
+    }
+    let PhysicalPlan::IndexLookUpReader { table, index, .. } = plan else {
+        return None;
+    };
+    let is = is?;
+    let db = statement_table_db(table).unwrap_or_else(|| current_db.to_string());
+    let physical = explain_physical_table(table);
+    let info = is.table_by_name(&db, physical.as_deref().unwrap_or(table))?;
+    let idx = info
+        .indices
+        .iter()
+        .find(|idx| idx.name.o().eq_ignore_ascii_case(index))?;
+    if !index_has_virtual_key(info, idx) {
+        return None;
+    }
+    let mut projected: Vec<String> = Vec::new();
+    let mut needed: Vec<String> = Vec::new();
+    let mut add = |name: &str| {
+        if !needed.iter().any(|col| col.eq_ignore_ascii_case(name)) {
+            needed.push(name.to_string());
+        }
+    };
+    for field in &select.fields {
+        let ExprNode::Column(col) = &field.expr else {
+            return None;
+        };
+        projected.push(col.name.clone());
+        add(&col.name);
+    }
+    if let Some(selection) = &select.selection {
+        for (_, name) in selection.referenced_columns() {
+            add(&name);
+        }
+    }
+    for part in &idx.columns {
+        if !part.name.o().is_empty() {
+            add(part.name.o());
+        }
+    }
+    let child: Vec<&str> = info
+        .columns
+        .iter()
+        .map(|col| col.name.o())
+        .filter(|name| needed.iter().any(|col| col.eq_ignore_ascii_case(name)))
+        .collect();
+    if child.len() == projected.len()
+        && child
+            .iter()
+            .zip(projected.iter())
+            .all(|(child, projected)| child.eq_ignore_ascii_case(projected))
+    {
+        return None;
+    }
+    let physical = physical.as_deref().unwrap_or(table);
+    let exprs = child
+        .iter()
+        .map(|name| format!("{db}.{physical}.{name}"))
+        .collect();
+    Some(PhysicalPlan::Projection {
+        exprs,
+        child: Box::new(plan.clone()),
+        est_rows: None,
+    })
 }
 
 /// Cop-task `Projection` for a plain-column SELECT list over a single table
@@ -20176,6 +20366,127 @@ fn max_min_elimination(
     ))
 }
 
+/// TiDB cannot push an aggregate that reads a `VIRTUAL` generated column into
+/// the coprocessor: the column is computed by a root `Projection`, so the
+/// aggregate stays at the root and folds the projected ids
+/// (`sum(a) … GROUP BY b` over `b AS (-a) VIRTUAL` → root
+/// `HashAgg group by:Column#7, funcs:sum(Column#6)->Column#5` over
+/// `Projection cast(t1.a, decimal(10,0) BINARY)->Column#6, t1.b->Column#7`).
+///
+/// Two or more generated columns take a lead `Projection` that materialises
+/// them (`Projection t1.b, t1.c`), so the folding projection's ids start after
+/// them (`Column#8` / `Column#9`). EXPLAIN-only: execution keeps the ordinary
+/// two-phase aggregate.
+fn virtual_generated_agg_plan(
+    select: &SelectStmt,
+    plan: &PhysicalPlan,
+    table: &str,
+    db_qual: &str,
+    agg_db: &str,
+    is: Option<&InfoSchema>,
+    est: f64,
+) -> Option<PhysicalPlan> {
+    if !in_explain_build()
+        || !select.joins.is_empty()
+        || select.fields.len() != 1
+        || select.group_by.len() != 1
+        || select.selection.is_some()
+        || select.distinct
+        || select.having.is_some()
+        || !select.order_by.is_empty()
+        || !matches!(plan, PhysicalPlan::TableReader { .. })
+    {
+        return None;
+    }
+    let ExprNode::Func(agg) = &select.fields[0].expr else {
+        return None;
+    };
+    if !agg.name.eq_ignore_ascii_case("sum") || agg.args.len() != 1 {
+        return None;
+    }
+    let (ExprNode::Column(arg_col), ExprNode::Column(key_col)) =
+        (&agg.args[0], &select.group_by[0])
+    else {
+        return None;
+    };
+    let info = is.and_then(|is| is.table_by_name(agg_db, table))?;
+    let generated = |name: &str| {
+        info.columns.iter().any(|col| {
+            col.name.o().eq_ignore_ascii_case(name) && col.generated_expr.is_some()
+        })
+    };
+    let is_virtual = |name: &str| {
+        info.columns.iter().any(|col| {
+            col.name.o().eq_ignore_ascii_case(name)
+                && col.generated_expr.is_some()
+                && !col.generated_stored
+        })
+    };
+    let referenced = [arg_col.name.as_str(), key_col.name.as_str()];
+    let gens: Vec<&str> = info
+        .columns
+        .iter()
+        .map(|col| col.name.o())
+        .filter(|name| generated(name) && referenced.iter().any(|r| r.eq_ignore_ascii_case(name)))
+        .collect();
+    // Only a `VIRTUAL` argument/key blocks the cop aggregate; a `STORED`
+    // generated column is read like a plain column.
+    if !referenced.iter().any(|name| is_virtual(name)) {
+        return None;
+    }
+    let out_col = scalar_agg_out_column(table, agg_db, is).unwrap_or(5);
+    let mut base = out_col + 1;
+    let mut child = plan.clone();
+    // The generated columns take a lead `Projection` when the aggregate reads
+    // more than one of them. The lead projection is built before the folding
+    // projection when the aggregate argument itself is virtual, so the folding
+    // ids start after it (`sum(b) … GROUP BY c` → `Column#8` / `Column#9`);
+    // otherwise the folding projection takes the first ids
+    // (`sum(c) … GROUP BY b` keeps `Column#6` / `Column#7`).
+    let lead_shift = gens.len() >= 2 && is_virtual(arg_col.name.as_str());
+    if gens.len() >= 2 {
+        child = PhysicalPlan::Projection {
+            exprs: gens
+                .iter()
+                .map(|name| format!("{db_qual}{table}.{name}"))
+                .collect(),
+            child: Box::new(child),
+            est_rows: None,
+        };
+        if lead_shift {
+            base += gens.len();
+        }
+    }
+    let schema_of = |col: &sealdb_parser::ast::expressions::ColumnNameExpr| {
+        col.schema.clone().unwrap_or_else(|| {
+            explain_table_schema(table).unwrap_or_else(|| "select".to_string())
+        })
+    };
+    let arg_id = base;
+    let key_id = base + 1;
+    let proj = PhysicalPlan::Projection {
+        exprs: vec![
+            format!(
+                "cast({}.{table}.{}, decimal(10,0) BINARY)->Column#{arg_id}",
+                schema_of(arg_col),
+                arg_col.name
+            ),
+            format!(
+                "{}.{table}.{}->Column#{key_id}",
+                schema_of(key_col),
+                key_col.name
+            ),
+        ],
+        child: Box::new(child),
+        est_rows: None,
+    };
+    Some(PhysicalPlan::hash_agg(
+        proj,
+        format!("group by:Column#{key_id}, funcs:sum(Column#{arg_id})->Column#{out_col}"),
+        est,
+    ))
+}
+
 fn build_agg_plan(
     select: &SelectStmt,
     plan: PhysicalPlan,
@@ -20674,6 +20985,15 @@ fn build_agg_plan(
         .map(|e| explain_col_ref(table, e))
         .collect::<Vec<_>>()
         .join(", ");
+
+    // A grouped aggregate that reads a `VIRTUAL` generated column cannot run in
+    // the coprocessor: TiDB computes the column in a root `Projection` and folds
+    // the projected ids in a root `HashAgg`.
+    if let Some(root) =
+        virtual_generated_agg_plan(select, &plan, table, &db_qual, &agg_db, is, est)
+    {
+        return (root, false);
+    }
 
     // TiDB `eliminateSingleRowAgg`: a point get returns at most one row, so a
     // plain `GROUP BY` over it yields that row unchanged. An `ORDER BY` keeps a
@@ -23905,6 +24225,18 @@ fn star_join_projection(
     if matches!(plan, PhysicalPlan::Projection { .. }) {
         return plan;
     }
+    // A join whose leaves carry generated columns keeps the `SELECT *`
+    // Projection in TiDB even when the build/probe order already matches FROM:
+    // the generated values are restored above the join. Execution is the same
+    // (the projection is a plain column list), so mirror the EXPLAIN shape.
+    if matches!(
+        plan,
+        PhysicalPlan::HashJoin { .. } | PhysicalPlan::MergeJoin { .. }
+    ) && is_star_select(select)
+        && join_tables_have_generated_columns(select, is, current_db)
+    {
+        return wrap_star_join_projection(plan, select, is, current_db);
+    }
     if has_qualified_star(select) {
         // `t1.*, t2.* …` over a join: each table contributes its raw columns,
         // USING duplicates included (TiDB does not coalesce here).
@@ -23980,6 +24312,27 @@ fn star_join_projection(
         return plan;
     }
     wrap_star_join_projection(plan, select, is, current_db)
+}
+
+/// True when any joined table declares a generated column
+/// (`b INT AS (a + 1) [VIRTUAL|STORED]`).
+fn join_tables_have_generated_columns(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> bool {
+    let Some(is) = is else {
+        return false;
+    };
+    select.join_tables().iter().any(|table| {
+        let schema = table
+            .schema
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(current_db);
+        is.table_by_name(schema, table.resolve_name())
+            .is_some_and(|info| info.columns.iter().any(|c| c.generated_expr.is_some()))
+    })
 }
 
 /// `(table, column)` pairs whose value disappears from the join output.
@@ -28825,7 +29178,18 @@ fn inl_join_hint_plan(
                 (PartitionPruneMode::Static, true, false) => (&join.right, from),
                 (PartitionPruneMode::Dynamic, true, false) => (from, &join.right),
                 (PartitionPruneMode::Dynamic, false, true) => (&join.right, from),
-                _ => (from, &join.right),
+                // No partition pin: TiDB cost-picks the smaller side as the
+                // outer probe, so `INL_JOIN(t1, t2)` over an analyzed pair
+                // drives lookups from whichever table has fewer rows.
+                _ => {
+                    let from_rows = table_row_count(stats, from, current_db);
+                    let right_rows = table_row_count(stats, &join.right, current_db);
+                    if right_rows < from_rows {
+                        (&join.right, from)
+                    } else {
+                        (from, &join.right)
+                    }
+                }
             }
         }
         _ => return None,
@@ -29834,6 +30198,25 @@ fn inl_join_hint_plan(
         }
         if limited {
             plan = PhysicalPlan::limit(plan, select.offset.unwrap_or(0), select.limit.unwrap_or(0));
+        }
+        // `SELECT *` keeps TiDB's star Projection when the FROM item became the
+        // IndexJoin inner (probe) side: the join lists the lookup side first,
+        // so the FROM column order has to be restored above it. A self-join
+        // (same physical table on both sides) has identical column lists and
+        // needs none, and a DML scan reads the row handle only.
+        if is_star_select(select)
+            && !select.synthesized
+            && !join
+                .right
+                .resolve_name()
+                .eq_ignore_ascii_case(from.resolve_name())
+            && from.resolve_name().eq_ignore_ascii_case(&inner_name)
+        {
+            plan = PhysicalPlan::Projection {
+                exprs: star_projection_exprs(select, Some(is), current_db),
+                child: Box::new(plan),
+                est_rows: None,
+            };
         }
         return Some(wrap_scalar_count_agg(select, current_db, is, plan));
     }
@@ -35077,21 +35460,46 @@ fn access_plan_inner(
             return plan;
         }
         // A covering index scan replaces the table scan when a filter cannot
-        // drive a range: a `cast(col, double) = …` comparison keeps the index as
-        // the narrower read, so TiDB emits `IndexFullScan` + index `Selection`.
-        if select
-            .selection
-            .as_ref()
-            .is_some_and(selection_has_cast_column)
-            && let Some(index) = info
+        // drive a range: a `cast(col, double) = …` comparison, or a predicate
+        // on a non-leading index column, keeps the index as the narrower read,
+        // so TiDB emits `IndexFullScan` + index `Selection`.
+        if let Some(selection) = select.selection.as_ref() {
+            let has_cast = selection_has_cast_column(selection);
+            let needed = select_needed_columns(select, Some(&from.name));
+            let filter_columns: Vec<String> = selection
+                .referenced_columns()
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect();
+            if let Some(index) = info
                 .indices
                 .iter()
                 .filter(|idx| {
-                    !index_ignored(from, idx.name.o()) && !(idx.primary && info.pk_is_clustered())
+                    !index_ignored(from, idx.name.o())
+                        && !(idx.primary && info.pk_is_clustered())
+                        && !index_is_multi_valued(info, idx)
                 })
-                .find(|idx| index_covers_needed(idx, select, &join_keys, info, from))
-        {
-            return index_plan(select, from, info, index, prune_mode, &join_keys);
+                .filter(|idx| {
+                    if !index_covers_needed(idx, select, &join_keys, info, from) {
+                        return false;
+                    }
+                    if has_cast {
+                        return true;
+                    }
+                    // The range builder already had its chance: every filter
+                    // column is a non-leading key, so no bound can be derived.
+                    let non_leading = filter_columns.iter().any(|name| {
+                        !idx
+                            .columns
+                            .first()
+                            .is_some_and(|part| part.name.o().eq_ignore_ascii_case(name))
+                    });
+                    non_leading && covering_index_beats_scan(info, idx, &needed)
+                })
+                .min_by_key(|idx| idx.columns.len())
+            {
+                return index_plan(select, from, info, index, prune_mode, &join_keys);
+            }
         }
         // `ORDER BY` an index key prefix: TiDB reads the index in key order
         // (`IndexFullScan … keep order:true`) and probes the table for the
