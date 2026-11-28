@@ -4196,6 +4196,35 @@ fn emit_cop_children(
                     },
                     if under_bushy { cop_spine } else { &[] },
                 );
+                // `StreamAgg → TopN → TableReader` from a `MIN`/`MAX`
+                // elimination keeps the null-reject `Selection` inside the cop
+                // task, below the pushed TopN.
+                let mut scan_depth = scan_depth;
+                if let Some((sel_est, sel_info)) = minmax_sel_pushed(pushed.as_ref()) {
+                    let mut deep_spine = scan_spine.clone();
+                    if under_bushy {
+                        deep_spine.push(false);
+                    }
+                    push_explain_row_spine(
+                        rows,
+                        scan_depth + 1,
+                        true,
+                        next_id,
+                        CopRow {
+                            name: "Selection",
+                            est: sel_est,
+                            task: scan_task,
+                            access: String::new(),
+                            info: sel_info,
+                        },
+                        if under_bushy {
+                            &deep_spine
+                        } else {
+                            &[]
+                        },
+                    );
+                    scan_depth += 1;
+                }
                 push_explain_row_spine(
                     rows,
                     scan_depth + 1,
@@ -7970,6 +7999,15 @@ fn tid_sel_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<Strin
     bytes_marker(pushed)?
         .strip_prefix("TID_SEL|")
         .map(|s| s.to_string())
+}
+
+/// `MINMAX_SEL|<est>|<sel info>`: cop `Selection` below the TopN that a scalar
+/// `MIN`/`MAX` elimination pushed into the reader
+/// (`StreamAgg → TopN → TableReader → TopN → Selection → scan`).
+fn minmax_sel_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<(f64, String)> {
+    let rest = bytes_marker(pushed)?.strip_prefix("MINMAX_SEL|")?;
+    let (est, sel) = rest.split_once('|')?;
+    Some((est.parse().ok()?, sel.to_string()))
 }
 
 /// TiDB keeps `not(isnull(..))` selectivity on real stats; pseudo stats scale

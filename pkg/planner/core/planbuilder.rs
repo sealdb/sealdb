@@ -20068,6 +20068,111 @@ fn with_pushed(plan: PhysicalPlan, pushed: Option<ExprNode>) -> PhysicalPlan {
 
 /// Build HashAgg / StreamAgg (and DISTINCT outer HashAgg) with TiDB ExplainInfo.
 /// Returns `(plan, stream_keep_order)`.
+/// No explicit aggregate hint: TiDB's `MaxMinEliminator` keeps the plain
+/// aggregate shape when `HASH_AGG()` / `STREAM_AGG()` / `AGG_TO_COP()` asks for
+/// one.
+fn no_scalar_agg_hint(select: &SelectStmt) -> bool {
+    !select_hint(&select.text, "hash_agg")
+        && !select_hint(&select.text, "stream_agg")
+        && !select_hint(&select.text, "agg_to_cop")
+}
+
+fn col_type_of(
+    is: Option<&InfoSchema>,
+    db: &str,
+    table: &str,
+    column: &str,
+) -> Option<u8> {
+    is.and_then(|is| is.table_by_name(db, table))
+        .and_then(|info| {
+            info.columns
+                .iter()
+                .find(|col| col.name.o.eq_ignore_ascii_case(column))
+        })
+        .map(|col| col.field_type.tp)
+}
+
+/// TiDB `MaxMinEliminator` for a lone `MIN(col)` / `MAX(col)` over a plain
+/// table scan: `TopN(1)` over the scan, with the null-reject `Selection` pushed
+/// into the cop task, so the aggregate folds a single row. `ENUM` / `SET`
+/// compare by name rather than value, so the rule skips them.
+fn max_min_elimination(
+    plan: &PhysicalPlan,
+    fn_name: &str,
+    arg_expr: &ExprNode,
+    table: &str,
+    agg_db: &str,
+    is: Option<&InfoSchema>,
+) -> Option<PhysicalPlan> {
+    let ExprNode::Column(col) = arg_expr else {
+        return None;
+    };
+    let col_type = col_type_of(is, agg_db, table, &col.name)?;
+    if matches!(
+        col_type,
+        sealdb_types::field_type::TYPE_ENUM | sealdb_types::field_type::TYPE_SET
+    ) {
+        return None;
+    }
+    let PhysicalPlan::TableReader {
+        table: scan_table,
+        partitions,
+        partition_names,
+        partition_access,
+        row_count,
+        stats_pseudo,
+        filter_est,
+        range_scan,
+        keep_order,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    let arg = if agg_db.is_empty() {
+        format!("{table}.{}", col.name)
+    } else {
+        format!("{agg_db}.{table}.{}", col.name)
+    };
+    // `JSON` compares through its string form, so the null reject sits on the
+    // cast; TiDB's pseudo estimate keeps 80 % of the rows, other columns keep
+    // 99.9 %.
+    let (sel, factor) = if col_type == sealdb_types::field_type::TYPE_JSON {
+        (
+            format!("not(isnull(cast({arg}, var_string(4294967295))))"),
+            0.8,
+        )
+    } else {
+        (format!("not(isnull({arg}))"), 0.999)
+    };
+    let scan_rows = if *row_count < 0.0 {
+        -*row_count
+    } else {
+        *row_count
+    };
+    let sel_est = scan_rows * factor;
+    let reader = PhysicalPlan::TableReader {
+        table: scan_table.clone(),
+        partitions: partitions.clone(),
+        partition_names: partition_names.clone(),
+        partition_access: partition_access.clone(),
+        row_count: *row_count,
+        stats_pseudo: *stats_pseudo,
+        filter_est: *filter_est,
+        range_scan: range_scan.clone(),
+        keep_order: *keep_order,
+        data_limit: None,
+        pushed: Some(bytes_info(&format!("MINMAX_SEL|{sel_est}|{sel}"))),
+    };
+    let desc = if fn_name == "max" { ":desc" } else { "" };
+    Some(PhysicalPlan::TopN {
+        child: Box::new(reader),
+        by_info: format!("{arg}{desc}"),
+        offset: 0,
+        count: 1,
+    })
+}
+
 fn build_agg_plan(
     select: &SelectStmt,
     plan: PhysicalPlan,
@@ -20350,6 +20455,36 @@ fn build_agg_plan(
             let info = format!("funcs:max({db_qual}{table}._tidb_rowid)->Column#{out_col}");
             return (
                 PhysicalPlan::stream_agg(limit, info, String::new(), est),
+                false,
+            );
+        }
+        // TiDB `MaxMinEliminator`: a lone `MIN(col)` / `MAX(col)` over a plain
+        // table scan rewrites into `StreamAgg → TopN(1) → TableReader` and
+        // pushes the null-reject `Selection` into the cop task, instead of the
+        // partial aggregate. `ENUM` / `SET` compare by name rather than value,
+        // so the rule skips them; an explicit aggregate hint keeps the plain
+        // aggregate shape. A `SET` argument cannot be partially aggregated in
+        // cop at all, so it stays a root `HashAgg` over the plain scan.
+        if no_scalar_agg_hint(select)
+            && select.fields.len() == 1
+            && let Some(ExprNode::Column(col)) = arg_expr
+            && col_type_of(is, &agg_db, table, &col.name)
+                .is_some_and(|tp| tp == sealdb_types::field_type::TYPE_SET)
+            && matches!(plan, PhysicalPlan::TableReader { .. })
+        {
+            let info = format!("funcs:{fn_name}({arg})->Column#{out_col}");
+            return (PhysicalPlan::hash_agg(plan.clone(), info, est), false);
+        }
+        if matches!(fn_name.as_str(), "min" | "max")
+            && no_scalar_agg_hint(select)
+            && select.fields.len() == 1
+            && let Some(ExprNode::Column(_)) = arg_expr
+            && let Some(topn) =
+                max_min_elimination(&plan, &fn_name, arg_expr.unwrap(), table, &agg_db, is)
+        {
+            let info = format!("funcs:{fn_name}({arg})->Column#{out_col}");
+            return (
+                PhysicalPlan::stream_agg(topn, info, String::new(), 1.0),
                 false,
             );
         }
@@ -20805,30 +20940,21 @@ fn build_scalar_special_agg_plan(
                 // `GROUP_CONCAT(… ORDER BY 1)` was already rewritten to the
                 // ordinal's argument, which may be wrapped in `COLLATE`; match
                 // on the operand so the key prints as the projected column.
-                let key_text = collate_arg(key)
-                    .map(|(inner, _)| inner.restore_string())
-                    .unwrap_or_else(|| key.restore_string());
+                let key_name = gc_key_name(key);
                 let text = func
                     .args
                     .iter()
-                    .position(|arg| {
-                        // Ordinals were rewritten to the argument expression,
-                        // which may be a *qualified* copy of an unqualified
-                        // ORDER BY key (`value` vs `t.value`).
-                        let same_cols = match (arg, key) {
-                            (ExprNode::Column(a), ExprNode::Column(b)) => {
-                                a.name.eq_ignore_ascii_case(&b.name)
-                            }
-                            _ => false,
-                        };
-                        same_cols
-                            || collate_arg(arg)
-                                .map(|(inner, _)| inner.restore_string())
-                                .unwrap_or_else(|| arg.restore_string())
-                                .eq_ignore_ascii_case(&key_text)
-                    })
+                    .position(|arg| gc_key_name(arg).eq_ignore_ascii_case(&key_name))
                     .map(|idx| rendered[idx].clone())
-                    .unwrap_or_else(|| explain_col_ref(table, key));
+                    .unwrap_or_else(|| {
+                        if std::env::var_os("SEALDB_DEBUG_GC").is_some() {
+                            eprintln!(
+                                "GC-DEBUG key={:?} key_name={key_name:?} args={:?} rendered={rendered:?}",
+                                key, func.args
+                            );
+                        }
+                        explain_col_ref(table, key)
+                    });
                 if *desc { format!("{text} desc") } else { text }
             })
             .collect::<Vec<_>>()
@@ -20866,6 +20992,19 @@ fn build_scalar_special_agg_plan(
 }
 
 /// `expr COLLATE name` inside an aggregate argument.
+/// Normalized identity of a `GROUP_CONCAT` argument or `ORDER BY` key: a bare
+/// column name, looking through an explicit `COLLATE` wrapper, so a qualified
+/// `t.value` matches the `value` operand of `value collate …`.
+fn gc_key_name(expr: &ExprNode) -> String {
+    if let Some((inner, _)) = collate_arg(expr) {
+        return gc_key_name(inner);
+    }
+    match expr {
+        ExprNode::Column(column) => column.name.to_ascii_lowercase(),
+        other => other.restore_string().to_ascii_lowercase(),
+    }
+}
+
 fn collate_arg(expr: &ExprNode) -> Option<(&ExprNode, String)> {
     let ExprNode::Func(func) = expr else {
         return None;

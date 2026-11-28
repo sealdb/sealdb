@@ -5719,3 +5719,31 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 ### 状态
 - manifest：`collation_check_use_collation` → `green`，green 158 / in_progress 9 / pending 77
 - 下一刀：`collation_agg_func`（单 `MIN`/`MAX` 的 `StreamAgg → TopN(limit 1)` 形状与 `ENUM`/`SET` 豁免）
+
+## 2026-11-28 22:10 — `collation_agg_func` 第一刀：单 `MIN`/`MAX` 消除（未转绿）
+
+### 本轮落地
+| 方向 | 实现 |
+|---|---|
+| `MaxMinEliminator` | `build_agg_plan` 的标量聚合路径新增 `max_min_elimination`：单列 `MIN(col)`/`MAX(col)`（非 `ENUM`/`SET`，且无 `HASH_AGG()`/`STREAM_AGG()`/`AGG_TO_COP()` 提示、SELECT 只此一项）改写成 `StreamAgg → TopN(1) → TableReader(data:TopN) → TopN(cop) → Selection(not(isnull(col))) → TableFullScan`；`MAX` 的 `TopN` 键带 `:desc`；`JSON` 列的判空落在 `cast(col, var_string(4294967295))` 上（伪统计保留 80 %，其余列 99.9 %）。 |
+| `SET` 参数 | `SET` 不能下推到 cop 做部分聚合，改为根 `HashAgg(funcs:min(db.t.c))` 直接压 `TableReader`；`ENUM` 保持 cop `StreamAgg`（TiDB 同样豁免消除）。 |
+| EXPLAIN | `MINMAX_SEL|<est>|<sel>` 标记让 cop 子树在 `TopN` 下补出 `Selection` 一行（含 estRows），`TableFullScan` 顺延一级。 |
+| 执行器 | `TopN` 的执行不再依赖语句自带 `LIMIT`：无 `LIMIT` 时用计划节点的 `offset/count`（`MIN`/`MAX` 消除的 `TopN(1)` 没有对应 SQL `LIMIT`）。 |
+| `GROUP_CONCAT … ORDER BY 1` | 键匹配改用 `gc_key_name`（透传 `__collate` 内层列、列名大小写无关），`group_concat(distinct value collate utf8mb4_bin order by 1)` 现在打印 `order by Column#6` 而非 `order by `value``。 |
+
+### 验证
+```text
+./tests/integrationtest/run-tests.sh -s memory                                   → PASS: memory=166 tikv=0 skipped=88
+./tests/integrationtest/run-tests.sh -s memory -t explain_easy                   → PASS: memory=1
+./tests/integrationtest/run-tests.sh -s memory -t black_list                     → PASS: memory=1
+./tests/integrationtest/run-tests.sh -s memory -t agg_predicate_pushdown         → PASS: memory=1
+./tests/integrationtest/run-tests.sh -s memory -t topn_push_down                 → PASS: memory=1
+```
+
+### 状态
+- manifest：`collation_agg_func` 仍为 `in_progress`（green 158 不变）。
+- 已对齐：`min/max(a)`（char）、`min/max(b)`（ENUM，保持 cop）、`min/max(c)`（SET → 根 `HashAgg`）、`min/max(d)`（JSON，含 cop 判空 `cast`）共 8 个 EXPLAIN 块 + 全部取值。
+- 剩余差异（均只影响 EXPLAIN 形状，取值已正确）：
+  1. `select lower(min(a))`：TiDB 为 `Projection lower(Column#6)->Column#7` 压在消除后的 `StreamAgg` 上；SealDB 仍把 `lower` 融进聚合。
+  2. `min/max(a collate utf8mb4_bin)` / `min/max(d collate utf8mb4_bin)` 四个块：TiDB 在 `TopN` 上下各加一层 `Projection`（键为投影列 `Column#7`/`Column#8`）并在 cop 侧带 `Projection`；需要「聚合上方的标量投影」执行支持才能同时改计划与执行。
+- 下一刀：`Projection` 覆盖聚合输出的执行路径（`SELECT scalar_fn(agg)`），再补 `COLLATE` 版本的四段 EXPLAIN。

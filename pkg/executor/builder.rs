@@ -168,7 +168,12 @@ impl ExecutorBuilder {
                 let sort = SortExec::with_collations(by, collations, built);
                 Ok(trim_order_columns(Box::new(sort)))
             }
-            PhysicalPlan::TopN { child, by_info, .. } => {
+            PhysicalPlan::TopN {
+                child,
+                by_info,
+                offset,
+                count,
+            } => {
                 // ResultReorder injects keys into the planner's local SELECT
                 // clone, so an EXECUTE (or a plan-cache hit) may build a TopN
                 // whose keys are only recorded in the plan.
@@ -176,9 +181,16 @@ impl ExecutorBuilder {
                     .or_else(|| order_by_from_plan_info(by_info))
                     .ok_or_else(|| Error::unsupported("topn without ORDER BY"))?;
                 let collations = order_by_collations(&domain, stmt, current_db, &by);
-                let (limit, offset) =
-                    stmt_limit(stmt).ok_or_else(|| Error::unsupported("topn without LIMIT"))?;
-                let limit = limit.ok_or_else(|| Error::unsupported("topn without LIMIT"))?;
+                // A `MIN`/`MAX` elimination pushes `TopN(1)` below a scalar
+                // aggregate, where the statement itself carries no `LIMIT`; the
+                // plan node's own count/offset drive the top-n then.
+                let (limit, offset) = match stmt_limit(stmt) {
+                    Some((limit, offset)) => (
+                        limit.ok_or_else(|| Error::unsupported("topn without LIMIT"))?,
+                        offset,
+                    ),
+                    None => (*count, *offset),
+                };
                 let built = build_with_order_columns(child, stmt, domain, current_db, txn)?;
                 let topn = TopNExec::with_collations(by, collations, limit, offset, built);
                 Ok(trim_order_columns(Box::new(topn)))
