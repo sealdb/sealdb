@@ -2748,6 +2748,7 @@ impl Session {
         }
         check_group_by_ambiguity(stmt)?;
         check_only_full_group_by(self, stmt, &is)?;
+        check_collate_on_enum_set(stmt, &current_db, &is)?;
         if let Some(result) = system_var_result(self, stmt)? {
             *self
                 .last_warnings
@@ -4635,7 +4636,9 @@ impl Session {
             {
                 return Err(Error::new(
                     ERR_UNKNOWN_ERROR,
-                    format!("Cannot create extended statistics on duplicate column names '{column}'"),
+                    format!(
+                        "Cannot create extended statistics on duplicate column names '{column}'"
+                    ),
                 ));
             }
         }
@@ -4654,9 +4657,12 @@ impl Session {
         let same_columns = |stats: &sealdb_statistics::ExtendedStats| {
             stats.kind.eq_ignore_ascii_case("correlation")
                 && stats.columns.len() == columns.len()
-                && columns
-                    .iter()
-                    .all(|column| stats.columns.iter().any(|other| other.eq_ignore_ascii_case(column)))
+                && columns.iter().all(|column| {
+                    stats
+                        .columns
+                        .iter()
+                        .any(|other| other.eq_ignore_ascii_case(column))
+                })
         };
         if existing.iter().any(same_columns) {
             return Err(Error::new(
@@ -4666,24 +4672,21 @@ impl Session {
                 ),
             ));
         }
-        self.domain
-            .stats()
-            .add_extended_stats(info.id, sealdb_statistics::ExtendedStats {
+        self.domain.stats().add_extended_stats(
+            info.id,
+            sealdb_statistics::ExtendedStats {
                 name: name.to_string(),
                 kind: "correlation".to_string(),
                 columns: columns.to_vec(),
-            });
+            },
+        );
         Ok(())
     }
 
     /// `ALTER TABLE t DROP STATS_EXTENDED name` (TiDB
     /// `handle.DeleteExtendedStats`). Dropping a name that does not exist is a
     /// no-op, as in TiDB's `DELETE … WHERE` statement.
-    fn drop_stats_extended(
-        &self,
-        table: &sealdb_parser::ast::TableName,
-        name: &str,
-    ) -> Result<()> {
+    fn drop_stats_extended(&self, table: &sealdb_parser::ast::TableName, name: &str) -> Result<()> {
         self.require_extended_stats_enabled()?;
         let info = self.stats_extended_table(table)?;
         self.domain.stats().drop_extended_stats(info.id, name);
@@ -6045,6 +6048,89 @@ fn check_select_group_by_ambiguity(select: &SelectStmt) -> Result<()> {
             }
             for (_, arm) in &cte.set_rest {
                 check_select_group_by_ambiguity(arm)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// TiDB rejects an explicit `COLLATE` clause on an `ENUM` / `SET` column
+/// (`use collate clause for enum or set`). The check needs the column types,
+/// so it runs here rather than in the parser bridge.
+fn check_collate_on_enum_set(
+    stmt: &Statement,
+    current_db: &str,
+    is: &InfoSchema,
+) -> Result<()> {
+    match stmt {
+        Statement::Select(select) => check_select_collate_on_enum_set(select, current_db, is),
+        Statement::Explain(explain) => match explain.stmt.as_ref() {
+            Statement::Select(select) => check_select_collate_on_enum_set(select, current_db, is),
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
+fn check_select_collate_on_enum_set(
+    select: &SelectStmt,
+    current_db: &str,
+    is: &InfoSchema,
+) -> Result<()> {
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            check_select_collate_on_enum_set(&cte.query, current_db, is)?;
+            for (_, arm) in &cte.set_rest {
+                check_select_collate_on_enum_set(arm, current_db, is)?;
+            }
+            for (_, arm) in &cte.recursive_rest {
+                check_select_collate_on_enum_set(arm, current_db, is)?;
+            }
+        }
+    }
+    // Only a single base table is resolved here; a join would need per-alias
+    // column lookup (no golden depends on one yet).
+    if select.joins.is_empty()
+        && select.from_item.is_none()
+        && let Some(from) = &select.from
+    {
+        let (db, table) = from.qualified(current_db);
+        if let Some(info) = is.table_by_name(&db, &table) {
+            let mut exprs: Vec<&ExprNode> = select.fields.iter().map(|f| &f.expr).collect();
+            if let Some(selection) = &select.selection {
+                exprs.push(selection);
+            }
+            exprs.extend(select.group_by.iter());
+            if let Some(having) = &select.having {
+                exprs.push(having);
+            }
+            exprs.extend(select.order_by.iter().map(|item| &item.expr));
+            for expr in exprs {
+                let mut columns = Vec::new();
+                expr.collect_collate_columns(&mut columns);
+                for (qualifier, name) in columns {
+                    if let Some(qualifier) = &qualifier
+                        && !qualifier.eq_ignore_ascii_case(&table)
+                        && !qualifier.eq_ignore_ascii_case(&from.name)
+                    {
+                        continue;
+                    }
+                    let Some(column) = info
+                        .columns
+                        .iter()
+                        .find(|column| column.name.o().eq_ignore_ascii_case(&name))
+                    else {
+                        continue;
+                    };
+                    if matches!(
+                        column.field_type.tp,
+                        sealdb_types::field_type::TYPE_ENUM | sealdb_types::field_type::TYPE_SET
+                    ) {
+                        return Err(sealdb_errno::Error::unsupported(
+                            "use collate clause for enum or set",
+                        ));
+                    }
+                }
             }
         }
     }
@@ -8026,7 +8112,9 @@ fn subst_user_vars_in_expr(session: &Session, expr: &ExprNode) -> ExprNode {
                         },
                     )],
                     distinct: false,
-                });
+                    order_by: Vec::new(),
+                    separator: None,
+});
             }
             let datum = session
                 .user_vars
@@ -8060,7 +8148,9 @@ fn subst_user_vars_in_expr(session: &Session, expr: &ExprNode) -> ExprNode {
                         }),
                     ],
                     distinct: false,
-                })
+                    order_by: Vec::new(),
+                    separator: None,
+})
             }
         }
         ExprNode::Column(col) if is_system_var_column(col) => {
@@ -14668,14 +14758,28 @@ fn try_merge_simple_view(
     use sealdb_parser::opcode::Op;
     use std::collections::HashMap;
 
-    if !view_select.joins.is_empty()
-        || view_select.from.is_none()
+    if view_select.from.is_none()
+        || view_select.from_item.is_some()
         || !view_select.group_by.is_empty()
         || view_select.having.is_some()
         || view_select.with.is_some()
         || view_select.distinct
         || view_select.limit.is_some()
         || !view_select.order_by.is_empty()
+        // Only inner/cross joins merge: an outer join's semantics depend on the
+        // join being evaluated as written, so keep those materialized.
+        || view_select
+            .joins
+            .iter()
+            .any(|j| !matches!(
+                j.tp,
+                sealdb_parser::ast::dml::JoinType::Inner | sealdb_parser::ast::dml::JoinType::Cross
+            ))
+        // Merging splices the view's join chain into the outer FROM. When the
+        // outer statement has joins of its own the chain would need rebuilding,
+        // so those views stay materialized.
+        || !select.joins.is_empty()
+        || select.from_item.is_some()
         // Scalar/WITH subqueries in the select list need CTE materialization so
         // `SELECT * FROM view` does not collapse to the base table's columns
         // (cte suite: name_exp_1 / 30 vs bare `a` / 1).
@@ -14766,6 +14870,15 @@ fn try_merge_simple_view(
     }
     if !replaced {
         return Ok(false);
+    }
+
+    // Bring the view body's join chain into the outer statement: the outer
+    // FROM now names the view's base table, and its joins (from the view body)
+    // must stay in place for both columns and the planner's join order.
+    if !view_select.joins.is_empty() {
+        let mut joins = view_select.joins.clone();
+        joins.append(&mut select.joins);
+        select.joins = joins;
     }
 
     for field in &mut select.fields {
@@ -15247,7 +15360,6 @@ mod tests {
         ERR_DATA_OUT_OF_RANGE, ERR_DB_CREATE_EXISTS, ERR_NO_SUCH_TABLE, ERR_TABLE_EXISTS,
     };
     use sealdb_types::Datum;
-
 
     #[test]
     fn test_timestamp_literal_header() {

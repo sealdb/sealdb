@@ -5694,3 +5694,28 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 ### 状态
 - manifest：`collation_misc` → `green`，green 157 / pending 77
 - 下一刀：`collation_check_use_collation`（子查询 + `ENUM`/`SET` 的 `IN`/`BETWEEN` 隐式排序规则）与 `collation_agg_func`。
+
+## 2026-11-28 21:20 — `collation_check_use_collation` 转绿（R4 7/13）
+
+### 本轮落地
+| 方向 | 实现 |
+|---|---|
+| cop `BETWEEN` 归一 | 解析桥保留 `BETWEEN` 节点，`EXPLAIN` 的 cop `Selection` 在 `explain_pushed_filter` 里按列类型折叠成 `ge`/`le`：时间列先把字符串端点 coerce 成 `Datum::Time`（`ge(te.expect_time, 2018-04-23 00:00:00.000000)`），`NOT BETWEEN` 折成 `or(lt, gt)`，根 `Selection`/`UnionScan` 仍保留 `BETWEEN` 原文。 |
+| join Build/Probe | JoinReorder 的两侧基数改用「单侧 `WHERE` 已下推」的估算（`single_side_where` + `predicate_push_down` 估算，唯一键 `IN` 字面量按元组数 `unique_eq_rows`），使 `CARTESIAN`/普通 `HashJoin` 的 Build 选择与 TiDB 一致；索引读与点查侧保持原判据。 |
+| 点查 join 顺序 | 两侧都是 `Point_Get` 时保持 SQL 操作数顺序（`lift_point_get_merge_join` 把 SQL 左当作 `Build`）。 |
+| 标量特殊聚合 | `APPROX_COUNT_DISTINCT` 纳入聚合识别（根 `HashAgg`）；任一参数带 `COLLATE` 时全部参数进投影（`funcs:count(distinct Column#6, Column#7)`）；`GROUP_CONCAT(… ORDER BY 1)` 的序号键按操作数（含 `__collate` 内层列）匹配投影列号。 |
+| ENUM/SET 的 `COLLATE` | `check_collate_on_enum_set`：语句里 `ENUM`/`SET` 列上显式 `COLLATE` 先于优化报 1235 `use collate clause for enum or set`。 |
+| itest 容错 | 无（本轮只用 `SEALDB_ITEST_DUMP_DIR` 辅助比对，不改变比对口径）。 |
+
+### 验证
+```text
+./tests/integrationtest/run-tests.sh -s memory -t collation_check_use_collation → PASS: memory=1
+./tests/integrationtest/run-tests.sh -s memory -t topn_push_down                     → PASS: memory=1
+./tests/integrationtest/run-tests.sh -s memory -t executor/index_advise               → PASS: memory=1
+./tests/integrationtest/run-tests.sh -s memory -t planner/core/casetest/point_get_plan → PASS: memory=1
+./tests/integrationtest/run-tests.sh -s memory                                       → PASS: memory=166 tikv=0 skipped=88
+```
+
+### 状态
+- manifest：`collation_check_use_collation` → `green`，green 158 / in_progress 9 / pending 77
+- 下一刀：`collation_agg_func`（单 `MIN`/`MAX` 的 `StreamAgg → TopN(limit 1)` 形状与 `ENUM`/`SET` 豁免）

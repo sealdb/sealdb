@@ -254,9 +254,11 @@ fn fill_window_agg(
         name: window.name.clone(),
         args: window.args.clone(),
         distinct: false,
-    };
+        order_by: Vec::new(),
+        separator: None,
+};
     if window.spec.frame.is_none() && window.spec.order_by.is_empty() {
-        let mut agg = build_agg_func(&spec)?;
+        let mut agg = build_agg_func(&spec, &[])?;
         for idx in ordered {
             update_agg(agg.as_mut(), schema, &rows[*idx], &window.args)?;
         }
@@ -270,7 +272,7 @@ fn fill_window_agg(
         match frame_span(&window.spec, schema, rows, ordered, i)? {
             None => out[*idx] = empty_frame_value(&window.name),
             Some((start, end)) => {
-                let mut agg = build_agg_func(&spec)?;
+                let mut agg = build_agg_func(&spec, &[])?;
                 for seen in &ordered[start..=end] {
                     update_agg(agg.as_mut(), schema, &rows[*seen], &window.args)?;
                 }

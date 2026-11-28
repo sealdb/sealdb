@@ -827,6 +827,13 @@ impl ExecutorBuilder {
                 let order_columns = take_order_columns(select, &from_columns);
                 let mut exec = HashAggExec::new(select, built)?
                     .with_group_collations(group_by_collations(select, &domain, current_db)?);
+                let scope = CollationScope::for_select(&domain, select, current_db);
+                let agg_modes = exec
+                    .agg_specs()
+                    .iter()
+                    .map(|spec| agg_input_collations(spec, &scope))
+                    .collect::<Result<Vec<_>>>()?;
+                exec = exec.with_agg_collations(agg_modes);
                 if !order_columns.is_empty() {
                     exec = exec.with_order_columns(&order_columns);
                 }
@@ -850,6 +857,13 @@ impl ExecutorBuilder {
                 let order_columns = take_order_columns(select, &from_columns);
                 let mut exec = StreamAggExec::new(select, built)?
                     .with_group_collations(group_by_collations(select, &domain, current_db)?);
+                let scope = CollationScope::for_select(&domain, select, current_db);
+                let agg_modes = exec
+                    .agg_specs()
+                    .iter()
+                    .map(|spec| agg_input_collations(spec, &scope))
+                    .collect::<Result<Vec<_>>>()?;
+                exec = exec.with_agg_collations(agg_modes);
                 if !order_columns.is_empty() {
                     exec = exec.with_order_columns(&order_columns);
                 }
@@ -3017,6 +3031,15 @@ fn expr_list_collations(
     domain: &Domain,
     current_db: &str,
 ) -> Result<Vec<CollateMode>> {
+    collation_modes_for(exprs, select, domain, current_db)
+}
+
+fn collation_modes_for(
+    exprs: &[ExprNode],
+    select: &SelectStmt,
+    domain: &Domain,
+    current_db: &str,
+) -> Result<Vec<CollateMode>> {
     if exprs.is_empty() {
         return Ok(Vec::new());
     }
@@ -3034,6 +3057,28 @@ fn expr_list_collations(
         .collect()
 }
 
+/// Collations of one aggregate's inputs: its arguments followed by the
+/// `GROUP_CONCAT … ORDER BY` keys, so `count(distinct v)` dedups `'abc'`/`'Abc'`
+/// under the column's `utf8mb4_general_ci` while a `utf8mb4_bin` argument keeps
+/// them apart.
+fn agg_input_collations(
+    spec: &FuncCallExpr,
+    scope: &CollationScope,
+) -> Result<Vec<CollateMode>> {
+    let mut exprs: Vec<&ExprNode> = spec.args.iter().collect();
+    exprs.extend(spec.order_by.iter().map(|(expr, _)| expr));
+    exprs
+        .into_iter()
+        .map(|expr| {
+            let info = expr_collation(expr, scope)?;
+            Ok(if info.is_neutral() || info.charset == "binary" {
+                CollateMode::Bin
+            } else {
+                CollateMode::from_name(&info.collation)
+            })
+        })
+        .collect()
+}
 /// Wrap the string operands of a join equality in `__COLL_KEY(expr, coll)`, so
 /// hash-join key bytes follow the collation (`'a'`/`'A'` join under
 /// `utf8mb4_general_ci`). Only the cross-side equality keys are wrapped; every
@@ -3061,7 +3106,9 @@ fn wrap_join_keys(expr: ExprNode, scope: &CollationScope) -> Result<ExprNode> {
                             name: "__COLL_KEY".to_string(),
                             args: vec![expr, collation.clone()],
                             distinct: false,
-                        })
+                            order_by: Vec::new(),
+                            separator: None,
+})
                     };
                     binary.left = Box::new(wrap(*binary.left));
                     binary.right = Box::new(wrap(*binary.right));
@@ -3245,20 +3292,33 @@ fn fold_collation(expr: ExprNode, scope: &CollationScope) -> Result<ExprNode> {
             let value = fold_collation(*between.expr, scope)?;
             let low = fold_collation(*between.low, scope)?;
             let high = fold_collation(*between.high, scope)?;
-            if !between.not {
-                let low_dst = derive_comparison_collation(&value, &low, ">=", scope)?;
-                let high_dst = derive_comparison_collation(&value, &high, "<=", scope)?;
-                if let (Some(a), Some(b)) = (&low_dst, &high_dst)
-                    && !a.is_neutral()
-                    && a.collation == b.collation
-                {
-                    return Ok(ExprNode::Func(
-                        sealdb_parser::ast::expressions::FuncCallExpr {
-                            name: "__STR_BETWEEN".to_string(),
-                            args: vec![collation_literal(&a.collation), value, low, high],
-                            distinct: false,
-                        },
-                    ));
+            // TiDB `ResolveType4Between`: the three operands are first cast to
+            // one comparison type. A string/number mix compares as REAL (so
+            // `'b' BETWEEN enum_col AND 3` is numeric), only an all-string
+            // BETWEEN needs a collation-aware comparison.
+            if between_cmp_kind(&value, &low, &high, scope)? == Some(BetweenKind::String) {
+                let info = aggregate_collations(
+                    "BETWEEN",
+                    [&value, &low, &high]
+                        .into_iter()
+                        .map(|arg| expr_collation_aggregated(arg, scope)),
+                )?;
+                if !info.is_neutral() {
+                    let wrapped = ExprNode::Func(sealdb_parser::ast::expressions::FuncCallExpr {
+                        name: "__STR_BETWEEN".to_string(),
+                        args: vec![collation_literal(&info.collation), value, low, high],
+                        distinct: false,
+                        order_by: Vec::new(),
+                        separator: None,
+});
+                    return Ok(if between.not {
+                        ExprNode::Unary(sealdb_parser::ast::expressions::UnaryOpExpr {
+                            op: sealdb_parser::opcode::Op::Not,
+                            expr: Box::new(wrapped),
+                        })
+                    } else {
+                        wrapped
+                    });
                 }
             }
             Ok(ExprNode::Between(BetweenExpr {
@@ -3287,7 +3347,9 @@ fn fold_collation(expr: ExprNode, scope: &CollationScope) -> Result<ExprNode> {
                             }),
                         ],
                         distinct: false,
-                    },
+                        order_by: Vec::new(),
+                        separator: None,
+},
                 ));
             }
             Ok(ExprNode::Like(PatternLikeExpr {
@@ -3371,12 +3433,6 @@ struct CollationScope {
 impl CollationScope {
     fn empty() -> Self {
         Self { tables: Vec::new() }
-    }
-
-    fn single(info: &sealdb_meta::TableInfo) -> Self {
-        Self {
-            tables: vec![(info.name.o().to_ascii_lowercase(), info.clone())],
-        }
     }
 
     /// Resolve every table named by the query block (aliases included).
@@ -3893,6 +3949,119 @@ fn collation_literal(name: &str) -> ExprNode {
     })
 }
 
+/// Static comparison kind TiDB resolves for `BETWEEN` (`ResolveType4Between`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BetweenKind {
+    String,
+    Int,
+    Real,
+    Decimal,
+    Temporal,
+}
+
+fn between_kind_from_eval(tp: sealdb_types::field_type::EvalType) -> Option<BetweenKind> {
+    use sealdb_types::field_type::EvalType;
+    match tp {
+        EvalType::String => Some(BetweenKind::String),
+        EvalType::Int => Some(BetweenKind::Int),
+        EvalType::Real => Some(BetweenKind::Real),
+        EvalType::Decimal => Some(BetweenKind::Decimal),
+        EvalType::Datetime => Some(BetweenKind::Temporal),
+    }
+}
+
+fn expr_between_kind(expr: &ExprNode, scope: &CollationScope) -> Result<Option<BetweenKind>> {
+    Ok(match expr {
+        ExprNode::Value(value) => Some(match &value.datum {
+            sealdb_types::Datum::Bytes(_)
+            | sealdb_types::Datum::Bit(_)
+            | sealdb_types::Datum::Enum(_) => BetweenKind::String,
+            sealdb_types::Datum::I64(_)
+            | sealdb_types::Datum::U64(_)
+            | sealdb_types::Datum::Year(_) => BetweenKind::Int,
+            sealdb_types::Datum::F64(_) => BetweenKind::Real,
+            sealdb_types::Datum::Decimal(_) => BetweenKind::Decimal,
+            sealdb_types::Datum::Time(_) => BetweenKind::Temporal,
+            sealdb_types::Datum::Null => return Ok(None),
+        }),
+        ExprNode::Column(column) => scope
+            .lookup(column)
+            .and_then(|col| between_kind_from_eval(col.field_type.eval_type())),
+        ExprNode::Cast(cast) => {
+            let target = cast.target.to_ascii_uppercase();
+            Some(
+                if target.starts_with("SIGNED")
+                    || target.starts_with("UNSIGNED")
+                    || target.starts_with("INT")
+                    || target.starts_with("YEAR")
+                {
+                    BetweenKind::Int
+                } else if target.starts_with("DECIMAL") || target.starts_with("NUMERIC") {
+                    BetweenKind::Decimal
+                } else if target.starts_with("FLOAT")
+                    || target.starts_with("DOUBLE")
+                    || target.starts_with("REAL")
+                {
+                    BetweenKind::Real
+                } else if target.contains("DATE") || target.contains("TIME") {
+                    BetweenKind::Temporal
+                } else {
+                    BetweenKind::String
+                },
+            )
+        }
+        ExprNode::Func(func)
+            if func.name.eq_ignore_ascii_case("__collate")
+                || func.name.eq_ignore_ascii_case("__convert_using") =>
+        {
+            match func.args.first() {
+                Some(arg) => expr_between_kind(arg, scope)?,
+                None => None,
+            }
+        }
+        other => {
+            let info = expr_collation(other, scope)?;
+            if info.is_neutral() || info.coercibility == COERCIBILITY_NUMERIC {
+                None
+            } else {
+                Some(BetweenKind::String)
+            }
+        }
+    })
+}
+
+/// TiDB `getBaseCmpType` folded over the three BETWEEN operands.
+fn between_cmp_kind(
+    value: &ExprNode,
+    low: &ExprNode,
+    high: &ExprNode,
+    scope: &CollationScope,
+) -> Result<Option<BetweenKind>> {
+    fn combine(a: BetweenKind, b: BetweenKind) -> BetweenKind {
+        match (a, b) {
+            (BetweenKind::String, BetweenKind::String) => BetweenKind::String,
+            (BetweenKind::Int, BetweenKind::Int) => BetweenKind::Int,
+            (BetweenKind::Temporal, _) | (_, BetweenKind::Temporal) => BetweenKind::Temporal,
+            (BetweenKind::String, BetweenKind::Decimal)
+            | (BetweenKind::Decimal, BetweenKind::String) => BetweenKind::Real,
+            (BetweenKind::Int, BetweenKind::Decimal)
+            | (BetweenKind::Decimal, BetweenKind::Int)
+            | (BetweenKind::Decimal, BetweenKind::Decimal) => BetweenKind::Decimal,
+            _ => BetweenKind::Real,
+        }
+    }
+    let Some(mut kind) = expr_between_kind(value, scope)? else {
+        return Ok(None);
+    };
+    for operand in [low, high] {
+        let Some(next) = expr_between_kind(operand, scope)? else {
+            return Ok(None);
+        };
+        kind = combine(kind, next);
+    }
+    Ok(Some(kind))
+}
+
 /// Collation a comparison would run with (TiDB `CheckAndDeriveCollationFromExprs`),
 /// or `None` for a purely numeric/binary comparison.
 fn derive_comparison_collation(
@@ -3949,7 +4118,9 @@ fn wrap_collation_comparison(
                 right,
             ],
             distinct: false,
-        }));
+            order_by: Vec::new(),
+            separator: None,
+}));
     }
     Ok(ExprNode::Binary(BinaryOpExpr {
         op,

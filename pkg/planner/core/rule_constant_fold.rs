@@ -352,7 +352,9 @@ fn fold_children(
                 .map(|a| fold(a, changed, collapse_conflicts, ctx))
                 .collect(),
             distinct: f.distinct,
-        }),
+            order_by: Vec::new(),
+            separator: None,
+}),
         ExprNode::Cast(c) => ExprNode::Cast(ast::FuncCastExpr {
             expr: Box::new(fold(&c.expr, changed, collapse_conflicts, ctx)),
             target: c.target.clone(),

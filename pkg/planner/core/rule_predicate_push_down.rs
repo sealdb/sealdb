@@ -105,13 +105,26 @@ fn push_into(
             pushed,
             ..
         } => {
+            let table_info = statement_table_info(is, current_db, &table);
+            // TiDB rewrites a homogeneous `BETWEEN` into `>=` / `<=` before
+            // planning (EXPLAIN prints `ge(…), le(…)`, and partition pruning
+            // sees the two ranges). Mixed operand kinds keep the single node.
+            let conjuncts: Vec<ExprNode> = conjuncts
+                .into_iter()
+                .flat_map(|c| match fold_homogeneous_between(&c, table_info) {
+                    // The rewrite yields `ge(…) AND le(…)`: keep the two range
+                    // comparisons as separate conjuncts so each can be pruned /
+                    // folded away on its own.
+                    Some(folded) => folded.split_cnf_all(),
+                    None => vec![c],
+                })
+                .collect();
             let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts
                 .into_iter()
                 .partition(|expr| !expr.has_subquery() && cop_pushable(expr, &table));
             // `c BETWEEN T::MIN AND T::MAX` covers the whole domain of a NOT
             // NULL column: it filters nothing, so TiDB folds it away and the
             // scan stays a bare TableFullScan.
-            let table_info = statement_table_info(is, current_db, &table);
             let pushable: Vec<_> = pushable
                 .into_iter()
                 .filter(|expr| {
@@ -375,13 +388,22 @@ fn push_into(
             range_scan,
             ..
         } => {
-            let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts
-                .into_iter()
-                .partition(|expr| !expr.has_subquery() && cop_pushable(expr, &table));
             // `c BETWEEN T::MIN AND T::MAX` covers the whole domain of a NOT
             // NULL column: it filters nothing, so TiDB folds it away and the
             // scan stays a bare TableFullScan.
             let table_info = statement_table_info(is, current_db, &table);
+            // TiDB rewrites a homogeneous `BETWEEN` before planning, so the
+            // probe-side `Selection` prints `ge(…), le(…)` conjuncts.
+            let conjuncts: Vec<ExprNode> = conjuncts
+                .into_iter()
+                .flat_map(|c| match fold_homogeneous_between(&c, table_info) {
+                    Some(folded) => folded.split_cnf_all(),
+                    None => vec![c],
+                })
+                .collect();
+            let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts
+                .into_iter()
+                .partition(|expr| !expr.has_subquery() && cop_pushable(expr, &table));
             // Every secondary index stores the row handle, so predicates on the
             // handle (or on a common-handle key column) are evaluated in the
             // index cop task and do not need the table probe.
@@ -1406,6 +1428,15 @@ pub(crate) fn cop_pushable(expr: &ExprNode, table: &str) -> bool {
             {
                 return false;
             }
+            // TiDB keeps the INET-family functions (`IS_IPV4` & co) on the TiDB
+            // side: they have no coprocessor implementation, so a predicate
+            // over one stays a root `Selection`.
+            if matches!(
+                name.as_str(),
+                "is_ipv4" | "is_ipv4_compat" | "is_ipv4_mapped" | "is_ipv6"
+            ) {
+                return false;
+            }
             name != "tidb_shard" && func.args.iter().all(|arg| cop_pushable(arg, table))
         }
         ExprNode::Binary(bin) => cop_pushable(&bin.left, table) && cop_pushable(&bin.right, table),
@@ -1429,6 +1460,147 @@ pub(crate) fn cop_pushable(expr: &ExprNode, table: &str) -> bool {
         // root `Selection` with the 0.8 factor over the cop-filtered scan).
         ExprNode::Case(_) => false,
         _ => true,
+    }
+}
+
+/// TiDB rewrites `BETWEEN` into `>=` / `<=` when the value and both bounds
+/// share one comparison kind. Mixed kinds keep the single `between` node:
+/// TiDB resolves one comparison type for all three operands
+/// (`ResolveType4Between`), which two pairwise comparisons cannot reproduce
+/// (`'b' BETWEEN enum_col AND 3`).
+pub(crate) fn fold_homogeneous_between(
+    expr: &ExprNode,
+    info: Option<&sealdb_meta::model::table::TableInfo>,
+) -> Option<ExprNode> {
+    use sealdb_parser::ast::expressions::ExprNode as E;
+    match expr {
+        E::Between(b) => {
+            // TiDB folds `ts BETWEEN 'a' AND 'b'` after coercing the string
+            // endpoints to the column's temporal type, so the fold compares the
+            // *coerced* kinds and prints them as datetime literals.
+            let (low, high) = coerce_temporal_bounds(&b.expr, &b.low, &b.high, info)
+                .unwrap_or_else(|| ((*b.low).clone(), (*b.high).clone()));
+            let b = sealdb_parser::ast::expressions::BetweenExpr {
+                expr: b.expr.clone(),
+                low: Box::new(low),
+                high: Box::new(high),
+                not: b.not,
+            };
+            let b = &b;
+            let kind = between_operand_kind(&b.expr, info);
+            if kind.is_none()
+                || kind != between_operand_kind(&b.low, info)
+                || kind != between_operand_kind(&b.high, info)
+            {
+                return None;
+            }
+            // `NOT BETWEEN` rewrites to `a < low OR a > high` (same shared
+            // comparison type), which is also what EXPLAIN and the estimates
+            // assume.
+            let (first_op, second_op, logic) = if b.not {
+                (Op::Lt, Op::Gt, Op::LogicOr)
+            } else {
+                (Op::Ge, Op::Le, Op::LogicAnd)
+            };
+            let first = ExprNode::Binary(BinaryOpExpr {
+                op: first_op,
+                left: b.expr.clone(),
+                right: b.low.clone(),
+                single_cnf_item: false,
+            });
+            let second = ExprNode::Binary(BinaryOpExpr {
+                op: second_op,
+                left: b.expr.clone(),
+                right: b.high.clone(),
+                single_cnf_item: false,
+            });
+            Some(ExprNode::Binary(BinaryOpExpr {
+                op: logic,
+                left: Box::new(first),
+                right: Box::new(second),
+                single_cnf_item: false,
+            }))
+        }
+        E::Binary(b) if matches!(b.op, Op::LogicAnd | Op::LogicOr) => {
+            let left = fold_homogeneous_between(&b.left, info);
+            let right = fold_homogeneous_between(&b.right, info);
+            if left.is_none() && right.is_none() {
+                return None;
+            }
+            Some(ExprNode::Binary(BinaryOpExpr {
+                op: b.op,
+                left: Box::new(left.unwrap_or_else(|| (*b.left).clone())),
+                right: Box::new(right.unwrap_or_else(|| (*b.right).clone())),
+                single_cnf_item: b.single_cnf_item,
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Coerce string endpoints of a temporal `BETWEEN` to the column's type, as
+/// TiDB's expression building does before the `ge`/`le` rewrite.
+fn coerce_temporal_bounds(
+    column: &ExprNode,
+    low: &ExprNode,
+    high: &ExprNode,
+    info: Option<&sealdb_meta::model::table::TableInfo>,
+) -> Option<(ExprNode, ExprNode)> {
+    use sealdb_parser::ast::expressions::{ExprNode as E, ValueExpr};
+    let E::Column(c) = column else {
+        return None;
+    };
+    let info = info?;
+    let col = info
+        .columns
+        .iter()
+        .find(|col| col.name.o().eq_ignore_ascii_case(&c.name))?;
+    let tp = col.field_type.tp;
+    if !matches!(
+        tp,
+        sealdb_types::TYPE_DATE | sealdb_types::TYPE_DATETIME | sealdb_types::TYPE_TIMESTAMP
+    ) {
+        return None;
+    }
+    let coerce = |expr: &ExprNode| -> Option<ExprNode> {
+        match expr {
+            E::Value(ValueExpr {
+                datum: sealdb_types::Datum::Time(_),
+            }) => Some(expr.clone()),
+            _ => crate::core::planbuilder::temporal_datum(tp, expr).map(|datum| {
+                E::Value(ValueExpr { datum })
+            }),
+        }
+    };
+    Some((coerce(low)?, coerce(high)?))
+}
+
+fn between_operand_kind(
+    expr: &ExprNode,
+    info: Option<&sealdb_meta::model::table::TableInfo>,
+) -> Option<sealdb_statistics::HistValueKind> {
+    use sealdb_parser::ast::expressions::ExprNode as E;
+    use sealdb_statistics::HistValueKind;
+    match expr {
+        E::Value(v) => match &v.datum {
+            Datum::I64(_) | Datum::U64(_) | Datum::F64(_) | Datum::Decimal(_) => {
+                Some(HistValueKind::Number)
+            }
+            Datum::Bytes(_) | Datum::Bit(_) | Datum::Enum(_) => Some(HistValueKind::Text),
+            Datum::Time(_) | Datum::Year(_) => Some(HistValueKind::Time),
+            _ => None,
+        },
+        E::Column(c) => {
+            let info = info?;
+            let column = info
+                .columns
+                .iter()
+                .find(|col| col.name.o().eq_ignore_ascii_case(&c.name))?;
+            Some(sealdb_statistics::kind_of(&column.field_type))
+        }
+        // `-9223372036854775808` parses as unary minus on a positive literal.
+        E::Unary(u) if u.op == Op::UnaryMinus => between_operand_kind(&u.expr, info),
+        _ => None,
     }
 }
 

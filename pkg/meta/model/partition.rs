@@ -1,7 +1,7 @@
 use super::table::TableInfo;
 use crate::model::job::{STATE_PUBLIC, SchemaState};
 use sealdb_errno::{ERR_NO_PARTITION_FOR_GIVEN_VALUE, Error, Result};
-use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
+use sealdb_parser::ast::expressions::{BinaryOpExpr, ExprNode, ValueExpr};
 use sealdb_parser::model::CIStr;
 use sealdb_parser::opcode::Op;
 use sealdb_types::Datum;
@@ -397,6 +397,32 @@ impl PartitionInfo {
                 ids = union(&ids, &self.prune_point(&value));
             }
             return Some(ids);
+        }
+        // TiDB rewrites `k BETWEEN lo AND hi` into `k >= lo AND k <= hi`
+        // before pruning; `NOT BETWEEN` pins nothing.
+        if let ExprNode::Between(b) = expr {
+            if b.not {
+                return None;
+            }
+            let ge = ExprNode::Binary(BinaryOpExpr {
+                op: Op::Ge,
+                left: b.expr.clone(),
+                right: b.low.clone(),
+                single_cnf_item: false,
+            });
+            let le = ExprNode::Binary(BinaryOpExpr {
+                op: Op::Le,
+                left: b.expr.clone(),
+                right: b.high.clone(),
+                single_cnf_item: false,
+            });
+            let both = ExprNode::Binary(BinaryOpExpr {
+                op: Op::LogicAnd,
+                left: Box::new(ge),
+                right: Box::new(le),
+                single_cnf_item: false,
+            });
+            return self.prune_expr(&both);
         }
         let ExprNode::Binary(bin) = expr else {
             return None;

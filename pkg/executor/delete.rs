@@ -614,7 +614,9 @@ fn substitute_outer_columns(
             name: f.name.clone(),
             args: f.args.iter().map(sub).collect(),
             distinct: f.distinct,
-        }),
+            order_by: Vec::new(),
+            separator: None,
+}),
         ExprNode::Cast(c) => ExprNode::Cast(FuncCastExpr {
             expr: Box::new(sub(&c.expr)),
             target: c.target.clone(),

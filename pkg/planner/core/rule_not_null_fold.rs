@@ -175,7 +175,9 @@ fn rewrite(expr: &ExprNode, cols: &Columns<'_>, changed: &mut bool) -> ExprNode 
                 name: f.name.clone(),
                 args: f.args.iter().map(|a| rewrite(a, cols, changed)).collect(),
                 distinct: f.distinct,
-            })
+                order_by: Vec::new(),
+                separator: None,
+})
         }
         ExprNode::IsNull(i) => {
             if let Some(rewritten) = rewrite_isnull(i, cols) {

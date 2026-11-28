@@ -26,7 +26,7 @@ pub use evaluator::{
     DEFAULT_WINDOW_CONCURRENCY, DivByZeroMode, NOTE_WARNING_BASE,
     allow_auto_increment_in_generated, allow_auto_random_explicit_insert, allow_write_row_id,
     block_encryption_mode, check_mb4_value, clear_binary_columns, clear_warnings, collation_ci,
-    collation_mode, column_base_is_binary, current_db_name, current_last_insert_id,
+    collation_mode, column_base_is_binary, compare_under, current_db_name, current_last_insert_id,
     current_user_identity, datum_sql_cmp, datum_sql_eq, eval_expr, eval_expr_with_row, eval_filter,
     eval_where_text, format_timestamp_display, locate_partition_for_row, note_binary_column,
     note_binary_columns_from_table, note_binary_value, note_message, note_warning,

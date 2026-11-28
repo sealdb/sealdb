@@ -1476,7 +1476,8 @@ mod tests {
             in_list.as_select().unwrap().selection.as_ref(),
             Some(crate::ast::ExprNode::InList(_))
         ));
-        // `BETWEEN` lowers to `id >= 1 AND id <= 2` (TiDB predicate shape).
+        // `BETWEEN` keeps its node: the shared comparison type needs column
+        // field types (TiDB `ResolveType4Between`), resolved during planning.
         assert!(matches!(
             parser
                 .parse_one_stmt("SELECT * FROM t WHERE id BETWEEN 1 AND 2")
@@ -1485,7 +1486,7 @@ mod tests {
                 .unwrap()
                 .selection
                 .as_ref(),
-            Some(crate::ast::ExprNode::Binary(bin)) if bin.op == crate::opcode::Op::LogicAnd
+            Some(crate::ast::ExprNode::Between(_))
         ));
         assert!(matches!(
             parser

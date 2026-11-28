@@ -2320,8 +2320,44 @@ impl PlanBuilder {
         // tie-break (build the table scan, probe the covering index scan).
         let left_base = table_row_count(stats, &first.left, current_db);
         let right_base = table_row_count(stats, &first.right, current_db);
-        let left_est = super::explain::est_rows(&left);
-        let right_est = super::explain::est_rows(&right);
+        // TiDB's predicate pushdown runs before JoinReorder, so a WHERE
+        // conjunct reading only one input already shrinks it. The pushdown
+        // below happens after the join node is built, so estimate the
+        // would-be children to keep the Build/Probe choice aligned.
+        let (left_where, right_where) = if select.joins.len() == 1
+            && matches!(first_tp, JoinType::Inner | JoinType::Cross)
+            // Only plain scans need the filtered cardinality; index readers and
+            // point gets already carry their own estimate and Build/Probe rules.
+            && matches!(left, PhysicalPlan::TableReader { .. })
+            && matches!(right, PhysicalPlan::TableReader { .. })
+        {
+            single_side_where(select, &first.left, &first.right, is, current_db)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let side_est = |plan: &PhysicalPlan, conjuncts: &[ExprNode], from: &TableName| -> f64 {
+            let Some(filter) = ExprNode::compose_cnf(conjuncts.to_vec()) else {
+                return super::explain::est_rows(plan);
+            };
+            // A full unique-key equality (`(b, c) IN ((1,1),(2,2))` on a unique
+            // index) keeps one row per tuple, which the pseudo 0.8 selectivity
+            // would undercount.
+            if let Some(info) = is.and_then(|is| {
+                let (db, name) = from.qualified(current_db);
+                is.table_by_name(&db, &name)
+            }) && let Some(rows) = unique_eq_rows(info, &filter)
+            {
+                return rows;
+            }
+            super::explain::est_rows(&predicate_push_down(
+                plan.clone(),
+                &filter,
+                is,
+                current_db,
+            ))
+        };
+        let left_est = side_est(&left, &left_where, &first.left);
+        let right_est = side_est(&right, &right_where, &first.right);
         let left_rows = if left_est < left_base * 0.9 {
             left_est
         } else {
@@ -8648,6 +8684,21 @@ pub(crate) fn explain_column_type(table: &str, column: &str) -> Option<sealdb_ty
         .or_else(|| LAST_TABLE_COL_TYPE.with(|last| last.borrow().get(&key).cloned()))
 }
 
+/// Column type recorded for `column` under any qualifier in the current
+/// statement scope. Used when EXPLAIN has no table context to resolve an
+/// unqualified column reference (`is_ipv4(c1)`).
+pub(crate) fn explain_column_type_any(column: &str) -> Option<sealdb_types::FieldType> {
+    let column = column.to_ascii_lowercase();
+    let find = |map: &std::collections::HashMap<(String, String), sealdb_types::FieldType>| {
+        map.iter()
+            .find(|((_, name), _)| *name == column)
+            .map(|(_, ft)| ft.clone())
+    };
+    TABLE_COL_TYPE
+        .with(|stack| stack.borrow().iter().rev().find_map(|map| find(map)))
+        .or_else(|| LAST_TABLE_COL_TYPE.with(|last| find(&last.borrow())))
+}
+
 /// Schema of `table` as recorded by [`TableDbScope`] (`None` for derived
 /// tables and plans built outside a statement scope).
 pub(crate) fn explain_table_schema(table: &str) -> Option<String> {
@@ -9717,6 +9768,11 @@ fn wrap_output_projection(
         // `SELECT 1, 'a' FROM (SELECT <aggs> …) d`: the pruned seed keeps a
         // projection whose items follow the derived aggregate's outputs.
         ids.outer
+    } else if let Some(base) = join_schema_column_base(select, is, current_db) {
+        // A join's output schema concatenates every input (heap tables add
+        // their hidden `_tidb_rowid`), so derived expression columns start
+        // after all of them (`t0 ⨝ t1` → `Column#7`).
+        base
     } else {
         projection_column_base(&plan, from_table_info(select, is, current_db))
     };
@@ -10767,12 +10823,27 @@ fn tidb_scalar_explain(expr: &ExprNode, nil_as_angle: bool) -> String {
             )
         }
         ExprNode::Func(f) => {
+            // TiDB's string builtins take `var_string(20)` arguments, so a
+            // non-string operand prints its implicit cast
+            // (`is_ipv4(cast(t.c1, var_string(20)))`).
+            let name = f.name.to_ascii_lowercase();
+            let casts_to_string = matches!(
+                name.as_str(),
+                "md5" | "sha" | "sha1" | "sha2" | "is_ipv4" | "is_ipv6"
+            );
             let args: Vec<String> = f
                 .args
                 .iter()
-                .map(|a| tidb_scalar_explain(a, nil_as_angle))
+                .map(|a| {
+                    let rendered = tidb_scalar_explain(a, nil_as_angle);
+                    if casts_to_string && !super::explain::explain_expr_is_string(a, "") {
+                        format!("cast({rendered}, var_string(20))")
+                    } else {
+                        rendered
+                    }
+                })
                 .collect();
-            format!("{}({})", f.name.to_ascii_lowercase(), args.join(", "))
+            format!("{name}({})", args.join(", "))
         }
         other => other.restore_string(),
     }
@@ -11161,6 +11232,40 @@ fn projection_column_base(
         | PhysicalPlan::BatchPointGet { .. } => table.map(table_column_base).unwrap_or(6),
         _ => 1,
     }
+}
+
+/// TiDB plan-column base for a join over base tables. A join's output schema
+/// concatenates each input's DataSource columns (a heap table also emits its
+/// hidden `_tidb_rowid`), so the first derived expression column follows the
+/// whole schema (`t0 ⨝ t1` over two 2-column heap tables → `Column#7`).
+/// `None` when any input is not a resolvable base table (derived tables/views
+/// get their own numbering elsewhere).
+fn join_schema_column_base(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Option<usize> {
+    if select.joins.is_empty() {
+        return None;
+    }
+    let mut schema_width = 0usize;
+    let mut add = |table: &TableName| -> bool {
+        let (db, name) = table.qualified(current_db);
+        let Some(info) = is.and_then(|is| is.table_by_name(&db, &name)) else {
+            return false;
+        };
+        schema_width += table_column_base(info) - 1;
+        true
+    };
+    if !add(select.from.as_ref()?) {
+        return None;
+    }
+    for join in &select.joins {
+        if !add(&join.right) {
+            return None;
+        }
+    }
+    Some(schema_width + 1)
 }
 
 /// TiDB plan column-id base after a fresh single-table `DataSource`.
@@ -13229,7 +13334,7 @@ fn column_temporal_tp(expr: &ExprNode, info: &sealdb_meta::TableInfo) -> Option<
     }
 }
 
-fn temporal_datum(tp: u8, expr: &ExprNode) -> Option<Datum> {
+pub(crate) fn temporal_datum(tp: u8, expr: &ExprNode) -> Option<Datum> {
     let ExprNode::Value(ValueExpr {
         datum: Datum::Bytes(bytes),
     }) = expr
@@ -18548,7 +18653,9 @@ fn strip_predicate_qualifiers(expr: &ExprNode) -> ExprNode {
             name: func.name.clone(),
             args: func.args.iter().map(strip_predicate_qualifiers).collect(),
             distinct: func.distinct,
-        }),
+            order_by: Vec::new(),
+            separator: None,
+}),
         other => other.clone(),
     }
 }
@@ -18631,7 +18738,9 @@ fn rewrite_window_result_refs(
                 .map(|arg| rewrite_window_result_refs(arg, alias, win_col, decimal))
                 .collect(),
             distinct: func.distinct,
-        }),
+            order_by: Vec::new(),
+            separator: None,
+}),
         other => other.clone(),
     }
 }
@@ -20148,6 +20257,14 @@ fn build_agg_plan(
     }
 
     if select.group_by.is_empty() {
+        // Scalar `GROUP_CONCAT` / `COUNT(DISTINCT …)` / `APPROX_COUNT_DISTINCT`
+        // stay at the root: their state cannot be partially aggregated in cop
+        // (distinct / ordering), and TiDB keeps the argument expression visible.
+        if let Some((special, keep_order)) =
+            build_scalar_special_agg_plan(select, &plan, table, current_db, is, est)
+        {
+            return (special, keep_order);
+        }
         // A point get materialises the row before aggregating, so the whole
         // aggregate runs at root (`StreamAgg → Point_Get`) instead of a
         // partial agg pushed into cop.
@@ -20619,6 +20736,177 @@ fn build_agg_plan(
         );
     }
     (agg, if stream { keep_order } else { false })
+}
+
+/// Scalar `GROUP_CONCAT`, `COUNT(DISTINCT …)` and `APPROX_COUNT_DISTINCT`.
+///
+/// TiDB keeps these aggregates at the root (no cop partial state): the
+/// `GROUP_CONCAT` argument is printed as the source expression unless an
+/// explicit `COLLATE` forces a `cast(… , <type> CHARACTER SET … COLLATE …)`
+/// projection, and `COUNT(DISTINCT …)` is a root `StreamAgg` over the same.
+fn build_scalar_special_agg_plan(
+    select: &SelectStmt,
+    plan: &PhysicalPlan,
+    table: &str,
+    current_db: &str,
+    is: Option<&InfoSchema>,
+    est: f64,
+) -> Option<(PhysicalPlan, bool)> {
+    let field = select.fields.first()?;
+    let ExprNode::Func(func) = &field.expr else {
+        return None;
+    };
+    let name = func.name.to_ascii_uppercase();
+    let concat = name == "GROUP_CONCAT";
+    let count_distinct = name == "COUNT" && func.distinct;
+    let approx = name == "APPROX_COUNT_DISTINCT";
+    if !(concat || count_distinct || approx) {
+        return None;
+    }
+    let out_col = scalar_agg_out_column(table, current_db, is).unwrap_or(5);
+    let info = is.and_then(|is| is.table_by_name(current_db, table));
+    // Render each argument, adding a collation cast projection when the
+    // argument carries an explicit `COLLATE`.
+    let mut expr_col = out_col + 1;
+    let mut projection = Vec::new();
+    let mut rendered = Vec::with_capacity(func.args.len());
+    // TiDB projects *every* argument once one of them carries an explicit
+    // `COLLATE`: the aggregate then reads one column per argument
+    // (`funcs:count(distinct Column#6, Column#7)`), so the plain arguments get
+    // a pass-through projection column too.
+    let project_all = func.args.iter().any(|arg| collate_arg(arg).is_some());
+    for arg in &func.args {
+        match collate_arg(arg) {
+            Some((inner, collation)) => {
+                let id = expr_col;
+                expr_col += 1;
+                projection.push(format!(
+                    "cast({}, {})->Column#{id}",
+                    explain_col_ref(table, inner),
+                    collate_cast_type(inner, &collation, info)
+                ));
+                rendered.push(format!("Column#{id}"));
+            }
+            None if project_all => {
+                let id = expr_col;
+                expr_col += 1;
+                projection.push(format!("{}->Column#{id}", explain_col_ref(table, arg)));
+                rendered.push(format!("Column#{id}"));
+            }
+            None => rendered.push(explain_col_ref(table, arg)),
+        }
+    }
+    let mut arg_list = rendered.join(", ");
+    if concat && !func.order_by.is_empty() {
+        let keys = func
+            .order_by
+            .iter()
+            .map(|(key, desc)| {
+                // `GROUP_CONCAT(… ORDER BY 1)` was already rewritten to the
+                // ordinal's argument, which may be wrapped in `COLLATE`; match
+                // on the operand so the key prints as the projected column.
+                let key_text = collate_arg(key)
+                    .map(|(inner, _)| inner.restore_string())
+                    .unwrap_or_else(|| key.restore_string());
+                let text = func
+                    .args
+                    .iter()
+                    .position(|arg| {
+                        // Ordinals were rewritten to the argument expression,
+                        // which may be a *qualified* copy of an unqualified
+                        // ORDER BY key (`value` vs `t.value`).
+                        let same_cols = match (arg, key) {
+                            (ExprNode::Column(a), ExprNode::Column(b)) => {
+                                a.name.eq_ignore_ascii_case(&b.name)
+                            }
+                            _ => false,
+                        };
+                        same_cols
+                            || collate_arg(arg)
+                                .map(|(inner, _)| inner.restore_string())
+                                .unwrap_or_else(|| arg.restore_string())
+                                .eq_ignore_ascii_case(&key_text)
+                    })
+                    .map(|idx| rendered[idx].clone())
+                    .unwrap_or_else(|| explain_col_ref(table, key));
+                if *desc { format!("{text} desc") } else { text }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        arg_list.push_str(&format!(" order by {keys}"));
+    }
+    let func_text = if approx {
+        format!("approx_count_distinct({arg_list})")
+    } else {
+        let distinct = if func.distinct { "distinct " } else { "" };
+        let separator = func.separator.clone().unwrap_or_else(|| ",".to_string());
+        format!("group_concat({distinct}{arg_list} separator \"{separator}\")")
+    };
+    let func_text = if count_distinct {
+        format!("count(distinct {arg_list})")
+    } else {
+        func_text
+    };
+    let func_text = format!("funcs:{func_text}->Column#{out_col}");
+    let child = if projection.is_empty() {
+        plan.clone()
+    } else {
+        PhysicalPlan::Projection {
+            exprs: projection,
+            child: Box::new(plan.clone()),
+            est_rows: None,
+        }
+    };
+    let aggregate = if concat && !func.distinct || approx {
+        PhysicalPlan::hash_agg(child, func_text, est)
+    } else {
+        PhysicalPlan::stream_agg(child, func_text, String::new(), est)
+    };
+    Some((aggregate, false))
+}
+
+/// `expr COLLATE name` inside an aggregate argument.
+fn collate_arg(expr: &ExprNode) -> Option<(&ExprNode, String)> {
+    let ExprNode::Func(func) = expr else {
+        return None;
+    };
+    if !func.name.eq_ignore_ascii_case("__collate") || func.args.len() < 2 {
+        return None;
+    }
+    let collation = match &func.args[1] {
+        ExprNode::Value(v) => match &v.datum {
+            sealdb_types::Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((&func.args[0], collation))
+}
+
+/// TiDB `FieldType.String()` of `CAST(arg <collation>)`: the argument keeps its
+/// own type (`varchar(20)`, `char(10)`) and takes the collation's charset;
+/// JSON is cast through `longtext`.
+fn collate_cast_type(
+    arg: &ExprNode,
+    collation: &str,
+    info: Option<&sealdb_meta::TableInfo>,
+) -> String {
+    let charset = collation
+        .split('_')
+        .next()
+        .filter(|charset| !charset.is_empty())
+        .unwrap_or("utf8mb4");
+    let type_name = info
+        .and_then(|info| column_field_type(arg, info))
+        .map(|field_type| {
+            if field_type.tp == sealdb_types::field_type::TYPE_JSON {
+                "longtext".to_string()
+            } else {
+                field_type.type_name()
+            }
+        })
+        .unwrap_or_else(|| "var_string(20)".to_string());
+    format!("{type_name} CHARACTER SET {charset} COLLATE {collation}")
 }
 
 /// `GROUP_CONCAT` over a single table (`TiDB buildAggregation`).
@@ -22274,6 +22562,33 @@ fn on_conjunct_side(
     }
 }
 
+/// WHERE conjuncts that read only the left / right input of the first join.
+/// TiDB pushes these into the inputs before JoinReorder; the estimate uses the
+/// filtered cardinality even though the plan applies the pushdown afterwards.
+fn single_side_where(
+    select: &SelectStmt,
+    left: &TableName,
+    right: &TableName,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> (Vec<ExprNode>, Vec<ExprNode>) {
+    let Some(selection) = select.selection.as_ref() else {
+        return (Vec::new(), Vec::new());
+    };
+    let left_cols = table_column_names(is, current_db, left);
+    let right_cols = table_column_names(is, current_db, right);
+    let mut left_side = Vec::new();
+    let mut right_side = Vec::new();
+    for conjunct in selection.split_cnf_all() {
+        match on_conjunct_side(&conjunct, left, right, &left_cols, &right_cols) {
+            Some(true) => left_side.push(conjunct),
+            Some(false) => right_side.push(conjunct),
+            None => {}
+        }
+    }
+    (left_side, right_side)
+}
+
 /// Split an ON conjunction into the residual (equijoin/other) part and the
 /// predicates that read only the left / right child.
 fn split_single_side_on(
@@ -22882,7 +23197,9 @@ fn relabel_columns(expr: &ExprNode, table: &str) -> ExprNode {
             name: f.name.clone(),
             args: f.args.iter().map(|a| relabel_columns(a, table)).collect(),
             distinct: f.distinct,
-        }),
+            order_by: Vec::new(),
+            separator: None,
+}),
         ExprNode::Cast(c) => ExprNode::Cast(sealdb_parser::ast::expressions::FuncCastExpr {
             expr: Box::new(relabel_columns(&c.expr, table)),
             target: c.target.clone(),
@@ -23930,6 +24247,7 @@ fn is_agg_expr(expr: &ExprNode) -> bool {
                     | "BIT_AND"
                     | "BIT_OR"
                     | "BIT_XOR"
+                    | "APPROX_COUNT_DISTINCT"
             )
     )
 }
@@ -28499,6 +28817,15 @@ fn inl_join_hint_plan(
     // physical name (`t`) even when the FROM item is aliased (`t t2`).
     let mut inner_preds: Vec<ExprNode> = inner_preds
         .into_iter()
+        // TiDB rewrites a homogeneous `BETWEEN` before planning, so the
+        // probe-side `Selection` prints `ge(…), le(…)` conjuncts.
+        .flat_map(|pred| match super::rule_predicate_push_down::fold_homogeneous_between(
+            &pred,
+            Some(&inner_info),
+        ) {
+            Some(folded) => folded.split_cnf_all(),
+            None => vec![pred],
+        })
         .map(|pred| rebind_table_qualifier(&pred, &inner.name, &inner_tbl).unwrap_or(pred))
         .collect();
     // Post-ANALYZE columns (`ALTER TABLE … ADD COLUMN`) keep a pseudo 0.8
@@ -30255,7 +30582,9 @@ fn rewrite_inl_residual_keys(
                 .map(|a| rewrite_inl_residual_keys(a, keys, outer_table))
                 .collect(),
             distinct: f.distinct,
-        }),
+            order_by: Vec::new(),
+            separator: None,
+}),
         _ => expr.clone(),
     }
 }
@@ -32817,11 +33146,7 @@ fn fold_pinned_join_on(
                 if !column.name.eq_ignore_ascii_case(&col.name) {
                     return None;
                 }
-                if !column
-                    .table
-                    .as_deref()
-                    .is_some_and(|q| in_table(q, table))
-                {
+                if !column.table.as_deref().is_some_and(|q| in_table(q, table)) {
                     return None;
                 }
                 Some(value)
@@ -33724,6 +34049,24 @@ fn table_alias_names(from: &TableName) -> Vec<String> {
     out
 }
 
+/// Clone `select` with a homogeneous `BETWEEN` in WHERE folded into `>=`/`<=`
+/// (TiDB `expression.RewriteExpr`). `None` when nothing changed or the table
+/// definition / column types are unavailable (views, derived tables).
+fn fold_select_between(
+    select: &SelectStmt,
+    from: &TableName,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Option<SelectStmt> {
+    let selection = select.selection.as_ref()?;
+    let (db, name) = from.qualified(current_db);
+    let info = is?.table_by_name(&db, &name)?;
+    let folded = super::rule_predicate_push_down::fold_homogeneous_between(selection, Some(info))?;
+    let mut out = select.clone();
+    out.selection = Some(folded);
+    Some(out)
+}
+
 fn access_plan_inner(
     select: &SelectStmt,
     from: &TableName,
@@ -33749,6 +34092,12 @@ fn access_plan_inner(
     let join_keys = side_join_key_columns(select, from);
     let join_key_exprs = side_join_key_exprs(select, from);
     let select = side_select.as_ref().unwrap_or(select);
+    // TiDB folds a homogeneous `BETWEEN` into `>=` / `<=` during expression
+    // rewriting, i.e. before partition pruning and ranger. The later predicate
+    // pushdown produces the same shape, so this only fixes the access path /
+    // estimate to match the filter EXPLAIN prints.
+    let between_folded = fold_select_between(select, from, is, current_db);
+    let select = between_folded.as_ref().unwrap_or(select);
     if std::env::var("SEALDB_DEBUG_COERCE").is_ok() {
         eprintln!(
             "ACCESS selection={:?}",

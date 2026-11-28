@@ -29,18 +29,14 @@ fn binary_collation_conjunct(conjunct: &ExprNode) -> bool {
         ExprNode::Binary(bin)
             if matches!(
                 bin.op,
-                Op::Eq
-                    | Op::Ne
-                    | Op::Lt
-                    | Op::Le
-                    | Op::Gt
-                    | Op::Ge
-                    | Op::NullSafeEq
+                Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::NullSafeEq
             ) =>
         {
             is_binary_cast(&bin.left) || is_binary_cast(&bin.right)
         }
-        ExprNode::InList(list) => is_binary_cast(&list.expr) || list.list.iter().any(is_binary_cast),
+        ExprNode::InList(list) => {
+            is_binary_cast(&list.expr) || list.list.iter().any(is_binary_cast)
+        }
         _ => false,
     }
 }

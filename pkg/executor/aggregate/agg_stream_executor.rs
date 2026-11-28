@@ -31,6 +31,18 @@ impl StreamAggExec {
         self
     }
 
+    pub(crate) fn with_agg_collations(
+        mut self,
+        modes: Vec<Vec<sealdb_util::collate::CollateMode>>,
+    ) -> Self {
+        self.inner = self.inner.with_agg_collations(modes);
+        self
+    }
+
+    pub(crate) fn agg_specs(&self) -> &[sealdb_parser::ast::expressions::FuncCallExpr] {
+        self.inner.agg_specs()
+    }
+
     /// ORDER BY-only columns, exposed as extra first-row outputs.
     pub(crate) fn with_order_columns(mut self, columns: &[String]) -> Self {
         self.inner = self.inner.with_order_columns(columns);

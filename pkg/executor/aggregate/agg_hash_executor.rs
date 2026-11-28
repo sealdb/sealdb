@@ -53,6 +53,11 @@ pub struct HashAggExec {
     /// Collation of each `GROUP BY` key, so equal-under-collation values
     /// (`'a'`/`'A'` in `utf8mb4_general_ci`) land in one group.
     group_collations: Vec<CollateMode>,
+    /// Inputs of each aggregate, in evaluation order: the arguments followed by
+    /// any `ORDER BY` keys.
+    agg_inputs: Vec<Vec<ExprNode>>,
+    /// Collation of each aggregate input (aligned with `agg_inputs`).
+    agg_collations: Vec<Vec<CollateMode>>,
 }
 
 impl HashAggExec {
@@ -167,6 +172,15 @@ impl HashAggExec {
             .iter()
             .map(|g| rewrite_group_by_alias(g, select))
             .collect();
+        let agg_inputs: Vec<Vec<ExprNode>> = agg_specs
+            .iter()
+            .map(|spec| {
+                let mut inputs = spec.args.clone();
+                inputs.extend(spec.order_by.iter().map(|(expr, _)| expr.clone()));
+                inputs
+            })
+            .collect();
+        let agg_collations = vec![Vec::new(); agg_specs.len()];
         Ok(Self {
             child,
             group_by,
@@ -183,7 +197,23 @@ impl HashAggExec {
             spilled: false,
             emitted: false,
             group_collations: Vec::new(),
+            agg_inputs,
+            agg_collations,
         })
+    }
+
+    /// Collations for each aggregate's inputs, aligned with `agg_specs`: the
+    /// argument collations followed by the `ORDER BY` key collations.
+    pub(crate) fn with_agg_collations(mut self, modes: Vec<Vec<CollateMode>>) -> Self {
+        if modes.len() == self.agg_specs.len() {
+            self.agg_collations = modes;
+        }
+        self
+    }
+
+    /// The aggregate calls this executor evaluates, in output order.
+    pub(crate) fn agg_specs(&self) -> &[FuncCallExpr] {
+        &self.agg_specs
     }
 
     /// Expose additional first-row columns that `ORDER BY` needs but the
@@ -405,6 +435,8 @@ impl HashAggExec {
         let mut groups: BTreeMap<String, GroupState> = BTreeMap::new();
         let group_by = self.group_by.clone();
         let any_exprs = self.any_exprs.clone();
+        let agg_inputs = self.agg_inputs.clone();
+        let agg_collations = self.agg_collations.clone();
         for row in rows {
             let keys = group_by
                 .iter()
@@ -424,7 +456,8 @@ impl HashAggExec {
                         aggs: self
                             .agg_specs
                             .iter()
-                            .map(build_agg_func)
+                            .zip(agg_collations.iter())
+                            .map(|(spec, collations)| build_agg_func(spec, collations))
                             .collect::<Result<Vec<_>>>()?,
                     },
                 );
@@ -432,19 +465,12 @@ impl HashAggExec {
             let group = groups
                 .get_mut(&map_key)
                 .expect("group just inserted or already present");
-            let args: Vec<Option<ExprNode>> = self
-                .agg_specs
-                .iter()
-                .map(|spec| spec.args.first().cloned())
-                .collect();
-            for (arg, agg) in args.into_iter().zip(group.aggs.iter_mut()) {
-                match arg {
-                    None => agg.update(None)?,
-                    Some(expr) => {
-                        let value = self.eval(&expr, input_schema, &row)?;
-                        agg.update(Some(&value))?;
-                    }
-                }
+            for (inputs, agg) in agg_inputs.iter().zip(group.aggs.iter_mut()) {
+                let values = inputs
+                    .iter()
+                    .map(|expr| self.eval(expr, input_schema, &row))
+                    .collect::<Result<Vec<_>>>()?;
+                agg.update_row(&values)?;
             }
         }
         if groups.is_empty() {
@@ -452,7 +478,8 @@ impl HashAggExec {
                 let mut aggs = self
                     .agg_specs
                     .iter()
-                    .map(build_agg_func)
+                    .zip(self.agg_collations.iter())
+                    .map(|(spec, collations)| build_agg_func(spec, collations))
                     .collect::<Result<Vec<_>>>()?;
                 self.push_group(&[], &[], &mut aggs)?;
             }
@@ -685,7 +712,9 @@ fn rewrite_having(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
                 .map(|arg| rewrite_having(arg, select))
                 .collect(),
             distinct: func.distinct,
-        }),
+            order_by: Vec::new(),
+            separator: None,
+}),
         ExprNode::QuantifiedCmp(cmp) => {
             ExprNode::QuantifiedCmp(sealdb_parser::ast::expressions::QuantifiedCmpExpr {
                 expr: Box::new(rewrite_having(&cmp.expr, select)),

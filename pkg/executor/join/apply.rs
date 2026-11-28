@@ -8,7 +8,10 @@ use crate::cte::with_isolated_shared_ctes;
 use crate::internal::exec::{Executor, QueryResult};
 use sealdb_domain::Domain;
 use sealdb_errno::{ERR_SUBQUERY_NO_1_ROW, ERR_UNKNOWN_ERROR, Error, Result};
-use sealdb_expression::{collation_mode, eval_expr_with_row, eval_filter, truthy, with_collation};
+use sealdb_expression::{
+    CollateMode, collation_mode, compare_under, eval_expr_with_row, eval_filter, truthy,
+    with_collation,
+};
 use sealdb_kv::TxnHandle;
 use sealdb_parser::ast::expressions::{
     BetweenExpr, BinaryOpExpr, CaseExpr, ColumnNameExpr, ExistsExpr, ExprNode, FuncCallExpr,
@@ -323,7 +326,9 @@ fn materialize(
                 .map(|arg| materialize(arg, ctx, cache))
                 .collect::<Result<Vec<_>>>()?,
             distinct: func.distinct,
-        })),
+            order_by: Vec::new(),
+            separator: None,
+})),
         ExprNode::Cast(cast) => Ok(ExprNode::Cast(FuncCastExpr {
             expr: Box::new(materialize(&cast.expr, ctx, cache)?),
             target: cast.target.clone(),
@@ -438,6 +443,7 @@ fn eval_in_subquery(
     };
     let inner = bind_result_set(&sub.query, ctx)?;
     let result = run_result_set(&inner, ctx, cache)?;
+    let mode = subquery_output_collation(&sub.query);
     let mut saw_null = false;
     for row in &result.rows {
         // Three-valued key comparison, matching TiDB's null-aware anti join: a
@@ -451,7 +457,11 @@ fn eval_in_subquery(
                 row_null = true;
                 continue;
             }
-            if !left.compare(&value).is_eq() {
+            let ord = match mode {
+                Some(mode) => compare_under(mode, left, &value)?,
+                None => left.compare(&value),
+            };
+            if !ord.is_eq() {
                 mismatch = true;
                 break;
             }
@@ -481,6 +491,7 @@ fn eval_quantified_cmp(
 ) -> Result<Datum> {
     let left_expr = materialize(&cmp.expr, ctx, cache)?;
     let left = eval_expr_with_row(&left_expr, &ctx.outer_schema, &ctx.outer_row)?;
+    let mode = subquery_output_collation(&cmp.query);
     let inner = bind_result_set(&cmp.query, ctx)?;
     let result = run_result_set(&inner, ctx, cache)?;
     if result.rows.is_empty() {
@@ -496,7 +507,7 @@ fn eval_quantified_cmp(
             saw_null = true;
             continue;
         }
-        let matched = cmp_op(&left, cmp.op, &value);
+        let matched = cmp_op(&left, cmp.op, &value, mode)?;
         if cmp.all {
             if !matched {
                 return Ok(bool_datum(false));
@@ -512,9 +523,12 @@ fn eval_quantified_cmp(
     }
 }
 
-fn cmp_op(left: &Datum, op: Op, right: &Datum) -> bool {
-    let ord = left.compare(right);
-    match op {
+fn cmp_op(left: &Datum, op: Op, right: &Datum, mode: Option<CollateMode>) -> Result<bool> {
+    let ord = match mode {
+        Some(mode) => compare_under(mode, left, right)?,
+        None => left.compare(right),
+    };
+    Ok(match op {
         Op::Eq => ord.is_eq(),
         Op::Ne => !ord.is_eq(),
         Op::Lt => ord.is_lt(),
@@ -522,7 +536,40 @@ fn cmp_op(left: &Datum, op: Op, right: &Datum) -> bool {
         Op::Gt => ord.is_gt(),
         Op::Ge => ord.is_ge(),
         _ => false,
+    })
+}
+
+/// Explicit `COLLATE` on the first output expression of a subquery
+/// (`SELECT a COLLATE utf8mb4_general_ci FROM …`). TiDB derives the
+/// IN / ANY / ALL comparison collation from that field type, so the explicit
+/// collation decides the comparison even when the outer column uses another
+/// one.
+fn subquery_output_collation(query: &ResultSetNode) -> Option<CollateMode> {
+    let select = match query {
+        ResultSetNode::Select(select) => select,
+        ResultSetNode::SetOpr(set) => &set.first,
+    };
+    /// Unwrap transparent collation/cast wrappers to find `expr COLLATE name`.
+    fn explicit_collation(expr: &ExprNode) -> Option<String> {
+        match expr {
+            ExprNode::Func(func)
+                if func.name.eq_ignore_ascii_case("__collate")
+                    || func.name.eq_ignore_ascii_case("collate") =>
+            {
+                func.args.get(1).and_then(|arg| match arg {
+                    ExprNode::Value(value) => match &value.datum {
+                        Datum::Bytes(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+            }
+            ExprNode::Cast(cast) => explicit_collation(&cast.expr),
+            _ => None,
+        }
     }
+    let field = select.fields.first()?;
+    explicit_collation(&field.expr).map(|collation| CollateMode::from_name(&collation))
 }
 
 fn eval_scalar_subquery(
@@ -780,7 +827,9 @@ fn bind_expr(
                 .map(|arg| bind_expr(arg, ctx, inner_tables, inner_cols))
                 .collect(),
             distinct: func.distinct,
-        }),
+            order_by: Vec::new(),
+            separator: None,
+}),
         ExprNode::Cast(cast) => ExprNode::Cast(FuncCastExpr {
             expr: Box::new(bind_expr(&cast.expr, ctx, inner_tables, inner_cols)),
             target: cast.target.clone(),

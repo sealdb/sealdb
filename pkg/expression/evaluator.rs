@@ -1656,7 +1656,7 @@ fn marker_collation(arg: &ExprNode) -> CollateMode {
 
 /// Compare two datums under an explicit collation (string pairs use the
 /// collation weights; everything else keeps SQL numeric/temporal comparison).
-fn compare_under(mode: CollateMode, left: &Datum, right: &Datum) -> Result<std::cmp::Ordering> {
+pub fn compare_under(mode: CollateMode, left: &Datum, right: &Datum) -> Result<std::cmp::Ordering> {
     if let (Some(lb), Some(rb)) = (string_operand_bytes(left), string_operand_bytes(right)) {
         return Ok(compare_bytes(mode, lb, rb));
     }
@@ -2103,6 +2103,13 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             };
             Ok(bool_datum(matched))
         }
+        // `expr COLLATE <name>` / `expr CONVERT USING <cs>`: collation is a
+        // comparison attribute, so evaluating the operand keeps its value. An
+        // aggregate argument depends on this (`min(a collate utf8mb4_bin)`).
+        "__collate" | "__convert_using" => match func.args.first() {
+            Some(arg) => eval_expr_with_row(arg, schema, row),
+            None => Ok(Datum::Null),
+        },
         "__STR_BETWEEN" => {
             if func.args.len() != 4 {
                 return Err(Error::new(
@@ -2681,6 +2688,21 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
         "POSITION" => eval_locate(func, schema, row, false),
         "__LOCATE_COLL" => eval_locate(func, schema, row, false),
         "__INSTR_COLL" => eval_locate(func, schema, row, true),
+        // `IS_IPV4(expr)`: 1 for a dotted-quad IPv4 string, 0 otherwise.
+        "IS_IPV4" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "IS_IPV4 requires 1 argument",
+                ));
+            }
+            let value = eval_expr_with_row(&func.args[0], schema, row)?;
+            if value.is_null() {
+                return Ok(Datum::Null);
+            }
+            let bytes = value.as_bytes();
+            Ok(Datum::I64(i64::from(is_ipv4(&bytes))))
+        }
         // MySQL regular-expression functions (ICU in MySQL, POSIX-ish here).
         "REGEXP_LIKE" => eval_regexp_like(func, schema, row),
         "REGEXP_SUBSTR" => eval_regexp_substr(func, schema, row),
@@ -3529,6 +3551,31 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             ))
         }
     }
+}
+
+/// TiDB `isIPv4`: four dot-separated decimal segments in `0..=255`.
+fn is_ipv4(ip: &[u8]) -> bool {
+    let mut dots = 0;
+    let mut acc: u32 = 0;
+    let mut pending = true;
+    for &c in ip {
+        match c {
+            b'0'..=b'9' => {
+                acc = acc.saturating_mul(10) + u32::from(c - b'0');
+                pending = false;
+            }
+            b'.' => {
+                dots += 1;
+                if dots > 3 || acc > 255 || pending {
+                    return false;
+                }
+                acc = 0;
+                pending = true;
+            }
+            _ => return false,
+        }
+    }
+    dots == 3 && acc <= 255 && !pending
 }
 
 /// TiDB `UUID()`: a version-1 (time based) UUID; the clock sequence keeps
@@ -7703,6 +7750,45 @@ fn eval_between(expr: &BetweenExpr, schema: &[String], row: &[Datum]) -> Result<
     let high = eval_expr_with_row(&expr.high, schema, row)?;
     if value.is_null() || low.is_null() || high.is_null() {
         return Ok(Datum::Null);
+    }
+    // TiDB `ResolveType4Between` first casts the three operands to one
+    // comparison type. A string/number mix becomes REAL, so
+    // `'b' BETWEEN enum_col AND 3` is `0.0 BETWEEN 2.0 AND 3.0` (false) rather
+    // than a string/number comparison per bound.
+    let stringish = |d: &Datum| matches!(d, Datum::Bytes(_) | Datum::Enum(_));
+    let numeric = |d: &Datum| {
+        matches!(
+            d,
+            Datum::I64(_)
+                | Datum::U64(_)
+                | Datum::Year(_)
+                | Datum::F64(_)
+                | Datum::Decimal(_)
+                | Datum::Bit(_)
+        )
+    };
+    let temporal = |d: &Datum| matches!(d, Datum::Time(_));
+    let operands = [&value, &low, &high];
+    let any_temporal = operands.iter().any(|d| temporal(d));
+    let any_string = operands.iter().any(|d| stringish(d));
+    let any_numeric = operands.iter().any(|d| numeric(d));
+    if !any_temporal && any_string && any_numeric {
+        // TiDB wraps each operand in `cast(… as double)`, which reads a
+        // string's numeric prefix with a truncation *warning* (never an
+        // evaluation error), and an ENUM/SET by its member index.
+        let to_real = |d: &Datum| -> f64 {
+            match d {
+                Datum::Bytes(b) => {
+                    sealdb_types::datum::mysql_numeric_prefix(&String::from_utf8_lossy(b))
+                }
+                other => other.as_f64().unwrap_or(0.0),
+            }
+        };
+        let v = to_real(&value);
+        let l = to_real(&low);
+        let h = to_real(&high);
+        let inside = v >= l && v <= h;
+        return Ok(bool_datum(if expr.not { !inside } else { inside }));
     }
     let inside = compare_datums(&value, &low)?.is_ge() && compare_datums(&value, &high)?.is_le();
     Ok(bool_datum(if expr.not { !inside } else { inside }))

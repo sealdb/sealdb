@@ -8009,17 +8009,44 @@ fn range_marker(plan: &PhysicalPlan) -> Option<String> {
 }
 
 /// TiDB-style scalar: `gt(Column#5, 3)` / `or(and(…), …)`.
+/// TiDB `FieldType.GetFlen()` of an expression (`-1`/`None` when unknown), used
+/// for the implicit-cast widths TiDB's ExplainInfo prints: an integer operand
+/// casts to `var_string(20)` (`mysql.MaxIntWidth`), and `BINARY expr` keeps the
+/// operand's own width (`cast(is_ipv4(…), binary(1))`).
+fn explain_expr_flen(expr: &sealdb_parser::ast::ExprNode, table: &str) -> Option<i64> {
+    use sealdb_parser::ast::expressions::ExprNode;
+    match expr {
+        ExprNode::Column(col) => {
+            let table = col.table.as_deref().unwrap_or(table);
+            crate::core::planbuilder::explain_column_type(table, &col.name)
+                .map(|ft| i64::from(ft.flen))
+        }
+        ExprNode::Func(f) => match f.name.to_ascii_lowercase().as_str() {
+            // TiDB's `IS_IPV4` / `IS_IPV6` return `int` with flen 1.
+            "is_ipv4" | "is_ipv4_compat" | "is_ipv4_mapped" | "is_ipv6" => Some(1),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Does `expr` evaluate to a string? Used for the implicit cast TiDB's string
-/// builtins print (`md5(cast(s, var_string(20)))`).
-fn explain_expr_is_string(expr: &sealdb_parser::ast::ExprNode, table: &str) -> bool {
+/// builtins print (`md5(cast(s, var_string(20)))`). An empty `table` resolves
+/// an unqualified column by name alone.
+pub(crate) fn explain_expr_is_string(expr: &sealdb_parser::ast::ExprNode, table: &str) -> bool {
     use sealdb_parser::ast::expressions::ExprNode;
     match expr {
         ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
             datum: sealdb_types::Datum::Bytes(_) | sealdb_types::Datum::Bit(_),
         }) => true,
         ExprNode::Column(col) => {
-            let table = col.table.as_deref().unwrap_or(table);
-            crate::core::planbuilder::explain_column_type(table, &col.name).is_some_and(|ft| {
+            let qualifier = col.table.as_deref().unwrap_or(table);
+            let tp = if qualifier.is_empty() {
+                crate::core::planbuilder::explain_column_type_any(&col.name)
+            } else {
+                crate::core::planbuilder::explain_column_type(qualifier, &col.name)
+            };
+            tp.is_some_and(|ft| {
                 sealdb_statistics::kind_of(&ft) == sealdb_statistics::HistValueKind::Text
             })
         }
@@ -8174,8 +8201,17 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
             }
             let target = if upper.contains("DOUBLE") || upper == "FLOAT8" {
                 "double BINARY".to_string()
-            } else if upper.contains("CHAR") || upper.contains("STRING") || upper.contains("BINARY")
-            {
+            } else if sealdb_parser::ast::expressions::is_binary_cast_target(&c.target) {
+                // `BINARY expr` keeps the operand's width in ExplainInfo
+                // (`cast(is_ipv4(…), binary(1))`), falling back to the generic
+                // string type when the source width is unknown.
+                match explain_expr_flen(&c.expr, table) {
+                    Some(flen) if flen >= 0 && !upper.starts_with("VARBINARY") => {
+                        format!("binary({flen})")
+                    }
+                    _ => "var_string(370)".to_string(),
+                }
+            } else if upper.contains("CHAR") || upper.contains("STRING") {
                 "var_string(370)".to_string()
             } else {
                 // TiDB prints the field type name plus the BINARY flag.
@@ -8294,7 +8330,10 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
                     .join(", ");
                 return format!("{name}({args})");
             }
-            let casts_to_string = matches!(name.as_str(), "md5" | "sha" | "sha1" | "sha2");
+            let casts_to_string = matches!(
+                name.as_str(),
+                "md5" | "sha" | "sha1" | "sha2" | "is_ipv4" | "is_ipv6"
+            );
             let args = f
                 .args
                 .iter()
@@ -8348,11 +8387,21 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
                 ),
                 other => explain_scalar_expr(other, table),
             };
-            let like = format!(
-                "like({}, {}, 92)",
-                explain_scalar_expr(&l.expr, table),
-                pattern
-            );
+            // TiDB's `like` signature takes two strings, so a non-string left
+            // operand prints its implicit `cast(…, var_string(20))`
+            // (`like(cast(is_ipv4(…), var_string(20)), …)`); a null literal
+            // stays `<nil>`.
+            let value = explain_scalar_expr(&l.expr, table);
+            let value = if !explain_expr_is_string(&l.expr, table)
+                && !matches!(
+                    l.expr.as_ref(),
+                    ExprNode::Value(v) if v.datum.is_null()
+                ) {
+                format!("cast({value}, var_string(20))")
+            } else {
+                value
+            };
+            let like = format!("like({value}, {pattern}, 92)");
             if l.not { format!("not({like})") } else { like }
         }
         ExprNode::IsNull(i) => {
@@ -8449,6 +8498,24 @@ pub(crate) fn explain_union_scan_filter(
     table: &str,
     filter: &sealdb_parser::ast::ExprNode,
 ) -> String {
+    // The AST keeps `NOT BETWEEN` as one node until planning; TiDB's UnionScan
+    // info prints the negated range pair (`not(and(ge(…), le(…)))`).
+    if let sealdb_parser::ast::expressions::ExprNode::Between(b) = filter {
+        let col = explain_scalar_expr(&b.expr, table);
+        if b.not {
+            return format!(
+                "not(and(ge({col}, {}), le({col}, {})))",
+                explain_scalar_expr(&b.low, table),
+                explain_scalar_expr(&b.high, table)
+            );
+        }
+        // A positive `BETWEEN` reaches the scan as the two range comparisons.
+        return format!(
+            "ge({col}, {}), le({col}, {})",
+            explain_scalar_expr(&b.low, table),
+            explain_scalar_expr(&b.high, table)
+        );
+    }
     if let Some((col, low, high)) = not_between_parts(filter) {
         let col = explain_scalar_expr(col, table);
         return format!(
@@ -8458,6 +8525,112 @@ pub(crate) fn explain_union_scan_filter(
         );
     }
     explain_pushed_filter(table, filter)
+}
+
+fn cop_between_kind(
+    table: &str,
+    expr: &sealdb_parser::ast::expressions::ExprNode,
+) -> Option<sealdb_statistics::HistValueKind> {
+    use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
+    use sealdb_parser::opcode::Op;
+    use sealdb_types::Datum;
+    match expr {
+        ExprNode::Value(ValueExpr { datum }) => match datum {
+            Datum::I64(_) | Datum::U64(_) | Datum::F64(_) | Datum::Decimal(_) => {
+                Some(sealdb_statistics::HistValueKind::Number)
+            }
+            Datum::Bytes(_) | Datum::Bit(_) | Datum::Enum(_) => {
+                Some(sealdb_statistics::HistValueKind::Text)
+            }
+            Datum::Time(_) | Datum::Year(_) => Some(sealdb_statistics::HistValueKind::Time),
+            _ => None,
+        },
+        ExprNode::Column(c) => {
+            let qualifier = c.table.as_deref().unwrap_or(table);
+            let ft = super::planbuilder::explain_column_type(qualifier, &c.name)
+                .or_else(|| super::planbuilder::explain_column_type(table, &c.name))?;
+            Some(sealdb_statistics::kind_of(&ft))
+        }
+        ExprNode::Unary(u) if u.op == Op::UnaryMinus => cop_between_kind(table, &u.expr),
+        _ => None,
+    }
+}
+
+/// Rewrite a homogeneous `BETWEEN` into the `ge`/`le` conjuncts TiDB prints
+/// for coprocessor predicates, coercing temporal string endpoints first.
+fn fold_cop_between(
+    table: &str,
+    expr: &sealdb_parser::ast::expressions::ExprNode,
+) -> Option<sealdb_parser::ast::expressions::ExprNode> {
+    use sealdb_parser::ast::expressions::{BinaryOpExpr, ExprNode, ValueExpr};
+    use sealdb_parser::opcode::Op;
+    use sealdb_types::Datum;
+    match expr {
+        ExprNode::Between(b) => {
+            let kind = cop_between_kind(table, &b.expr)?;
+            let mut low = (*b.low).clone();
+            let mut high = (*b.high).clone();
+            if kind == sealdb_statistics::HistValueKind::Time
+                && let ExprNode::Column(c) = b.expr.as_ref()
+            {
+                let qualifier = c.table.as_deref().unwrap_or(table);
+                let tp = super::planbuilder::explain_column_type(qualifier, &c.name)
+                    .or_else(|| super::planbuilder::explain_column_type(table, &c.name))
+                    .map(|ft| ft.tp);
+                if let Some(tp) = tp {
+                    let coerce = |e: ExprNode| match e {
+                        ExprNode::Value(ValueExpr {
+                            datum: Datum::Time(_),
+                        }) => Some(e),
+                        other => super::planbuilder::temporal_datum(tp, &other)
+                            .map(|datum| ExprNode::Value(ValueExpr { datum })),
+                    };
+                    low = coerce(low)?;
+                    high = coerce(high)?;
+                }
+            }
+            if cop_between_kind(table, &low)? != kind || cop_between_kind(table, &high)? != kind {
+                return None;
+            }
+            let (first_op, second_op, logic) = if b.not {
+                (Op::Lt, Op::Gt, Op::LogicOr)
+            } else {
+                (Op::Ge, Op::Le, Op::LogicAnd)
+            };
+            let first = ExprNode::Binary(BinaryOpExpr {
+                op: first_op,
+                left: b.expr.clone(),
+                right: Box::new(low),
+                single_cnf_item: false,
+            });
+            let second = ExprNode::Binary(BinaryOpExpr {
+                op: second_op,
+                left: b.expr.clone(),
+                right: Box::new(high),
+                single_cnf_item: false,
+            });
+            Some(ExprNode::Binary(BinaryOpExpr {
+                op: logic,
+                left: Box::new(first),
+                right: Box::new(second),
+                single_cnf_item: false,
+            }))
+        }
+        ExprNode::Binary(b) if matches!(b.op, Op::LogicAnd | Op::LogicOr) => {
+            let left = fold_cop_between(table, &b.left);
+            let right = fold_cop_between(table, &b.right);
+            if left.is_none() && right.is_none() {
+                return None;
+            }
+            Some(ExprNode::Binary(BinaryOpExpr {
+                op: b.op,
+                left: Box::new(left.unwrap_or_else(|| (*b.left).clone())),
+                right: Box::new(right.unwrap_or_else(|| (*b.right).clone())),
+                single_cnf_item: b.single_cnf_item,
+            }))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn explain_pushed_filter(table: &str, filter: &sealdb_parser::ast::ExprNode) -> String {
@@ -8472,6 +8645,12 @@ pub(crate) fn explain_pushed_filter(table: &str, filter: &sealdb_parser::ast::Ex
     }
     if is_not_isnull(filter) {
         return explain_selection_info(filter);
+    }
+    // Cop-side predicates print TiDB's post-resolve form: a homogeneous
+    // `BETWEEN` became `ge(…)`/`le(…)` (with the endpoints coerced to the
+    // column's type) before planning.
+    if let Some(folded) = fold_cop_between(table, filter) {
+        return explain_pushed_filter(table, &folded);
     }
     // CNF list → comma-joined (TiDB HAVING pushdown under TableReader).
     let cnf = filter.split_cnf();
@@ -9210,6 +9389,43 @@ pub(crate) fn filter_has_like(filter: &sealdb_parser::ast::ExprNode) -> bool {
     })
 }
 
+/// TiDB `cardinality.Selectivity`: every unconsumed `like` / `not like`
+/// conjunct shares the single `tidb_default_string_match_selectivity` factor
+/// (0.8 by default; the negated form keeps 0.8 for backward compatibility).
+fn str_match_conjunct(expr: &sealdb_parser::ast::ExprNode) -> bool {
+    use sealdb_parser::ast::expressions::ExprNode;
+    matches!(expr, ExprNode::Like(_))
+}
+
+/// Cardinality of a filter holding string-matching conjuncts: the `0.8`
+/// default applies once, while range-buildable conjuncts keep their own pseudo
+/// factors (`like(NULL, …) AND col` → `10000 × 0.66567 × 0.8 = 5325.33`).
+/// `None` when no conjunct is a string match.
+pub(crate) fn str_match_filter_est(
+    filter: &sealdb_parser::ast::ExprNode,
+    base: f64,
+) -> Option<f64> {
+    use sealdb_parser::ast::expressions::ExprNode;
+    let (str_match, rest): (Vec<_>, Vec<_>) =
+        filter.split_cnf().into_iter().partition(str_match_conjunct);
+    if str_match.is_empty() {
+        return None;
+    }
+    let rest_est = if rest.is_empty() {
+        base
+    } else if let Some(est) = pseudo_range_est(&rest, base).or_else(|| datum_range_est(&rest, base))
+    {
+        est
+    } else if let Some(sel) = ExprNode::compose_cnf(rest).and_then(|f| filter_selectivity(&f)) {
+        (base * sel).max(0.0)
+    } else {
+        // Un-estimable residuals join the same `minSelection` as the string
+        // match, so they are not multiplied in a second time.
+        return Some(base * 0.8);
+    };
+    Some((rest_est * 0.8).max(0.0))
+}
+
 /// Range lower/upper bounds as TiDB `ranger` builds them for pseudo stats
 /// (`pkg/planner/cardinality/pseudo.go`, `getPseudoRowCountByColumnRanges`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9308,6 +9524,19 @@ fn pseudo_ranges_of_predicate(
             };
             let key = col_key(&i.expr)?;
             Some((key, vec![(PRangeLow::MinNotNull, PRangeHigh::MaxValue)]))
+        }
+        // A bare column in a condition is `col IS TRUE` (TiDB `ranger`
+        // `buildFromColumn`: `(-inf, 0) ∪ (0, +inf)`), so its pseudo size is
+        // `1/3 - nullRate + 1/3` (0.66567 of the scan).
+        ExprNode::Column(_) => {
+            let key = col_key(expr)?;
+            Some((
+                key,
+                vec![
+                    (PRangeLow::MinNotNull, PRangeHigh::Val(0)),
+                    (PRangeLow::Val(1), PRangeHigh::MaxValue),
+                ],
+            ))
         }
         ExprNode::Between(b) => {
             let key = col_key(&b.expr)?;
@@ -10074,15 +10303,12 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
                 return scan_est * residual_sel;
             }
             // Stats-derived cardinality from plan build (`cardinality.Selectivity`).
-            // `like(NULL,…) AND col` keeps TiDB's 5325.33 even when wrap_residual
-            // pinned a blacklist-driven 0.8 `selectionFactor`.
+            // A string match applies TiDB's 0.8 default once; any range-buildable
+            // conjunct keeps its own pseudo factor (`like(NULL,…) AND col` →
+            // 5325.33, a lone `not like` → 8000).
             if filter_has_like(filter) {
                 let base = est_rows(child);
-                return if base >= 9_999.0 {
-                    5_325.333_333_333
-                } else {
-                    base * 0.532_533_333_333
-                };
+                return str_match_filter_est(filter, base).unwrap_or(base * 0.8);
             }
             if let Some(est) = built_est {
                 return *est;
@@ -10171,15 +10397,11 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             if std::env::var("SEALDB_DEBUG_CLUSTERRANGE").is_ok() {
                 eprintln!("ESTROWS TableReader {table} filter_est={est}");
             }
-            // Prefer the TiDB like+col factor over a stale 0.8 filter_est.
+            // Prefer the TiDB string-match factor over a stale 0.8 filter_est.
             if let Some(filter) = pushed.as_ref()
                 && filter_has_like(filter)
             {
-                if *row_count >= 9_999.0 {
-                    5_325.333_333_333
-                } else {
-                    *row_count * 0.532_533_333_333
-                }
+                str_match_filter_est(filter, *row_count).unwrap_or(*row_count * 0.8)
             } else {
                 *est
             }
@@ -10264,11 +10486,7 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             row_count,
             ..
         } if filter_has_like(filter) => {
-            if *row_count >= 9_999.0 {
-                5_325.333_333_333
-            } else {
-                *row_count * 0.532_533_333_333
-            }
+            str_match_filter_est(filter, *row_count).unwrap_or(*row_count * 0.8)
         }
         PhysicalPlan::TableReader {
             pushed: Some(filter),

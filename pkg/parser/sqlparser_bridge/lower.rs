@@ -13,19 +13,19 @@ use crate::ast::dml::{
     SetOprStmt, SetOprType, UpdateStmt, WithClause,
 };
 use crate::ast::expressions::{
-    BinaryOpExpr, CaseExpr, ExistsExpr, ExprNode, FuncCallExpr, FuncCastExpr, InListExpr,
-    InSubqueryExpr, IsNullExpr, PatternLikeExpr, QuantifiedCmpExpr, ScalarSubqueryExpr,
+    BetweenExpr, BinaryOpExpr, CaseExpr, ExistsExpr, ExprNode, FuncCallExpr, FuncCastExpr,
+    InListExpr, InSubqueryExpr, IsNullExpr, PatternLikeExpr, QuantifiedCmpExpr, ScalarSubqueryExpr,
     UnaryOpExpr, ValueExpr, WindowFrameBound, WindowFrameSpec, WindowFrameUnits, WindowFuncExpr,
     WindowSpec,
 };
 use crate::ast::misc::{
-    AddQueryWatchStmt, AddStatsExtendedStmt, AdminReloadStatsExtendedStmt, AlterInstanceStmt, AlterResourceGroupStmt, AlterUserStmt, AnalyzeTableStmt,
-    BRIEStmt, BeginStmt, BinlogStmt, CalibrateResourceStmt, ChangeStmt, CleanupTableLockStmt,
-    CommitStmt, CompactTableStmt, CreateBindingStmt, CreatePlacementPolicyStmt,
-    CreateResourceGroupStmt, CreateRoleStmt, CreateUserStmt, DeallocateStmt, DistributeTableStmt,
-    DoStmt, DropBindingStmt, DropPlacementPolicyStmt, DropQueryWatchStmt, DropResourceGroupStmt,
-    DropRoleStmt, DropStatsExtendedStmt, DropStatsStmt, DropUserStmt, ExecuteStmt,
-    FlashBackDatabaseStmt,
+    AddQueryWatchStmt, AddStatsExtendedStmt, AdminReloadStatsExtendedStmt, AlterInstanceStmt,
+    AlterResourceGroupStmt, AlterUserStmt, AnalyzeTableStmt, BRIEStmt, BeginStmt, BinlogStmt,
+    CalibrateResourceStmt, ChangeStmt, CleanupTableLockStmt, CommitStmt, CompactTableStmt,
+    CreateBindingStmt, CreatePlacementPolicyStmt, CreateResourceGroupStmt, CreateRoleStmt,
+    CreateUserStmt, DeallocateStmt, DistributeTableStmt, DoStmt, DropBindingStmt,
+    DropPlacementPolicyStmt, DropQueryWatchStmt, DropResourceGroupStmt, DropRoleStmt,
+    DropStatsExtendedStmt, DropStatsStmt, DropUserStmt, ExecuteStmt, FlashBackDatabaseStmt,
     FlashBackTableStmt, FlashBackToTimestampStmt, FlushStmt, FlushStmtType, GrantLevel,
     GrantLevelType, GrantRoleStmt, GrantStmt, ImportIntoStmt, IsolationLevel, KillStmt,
     LoadStatsStmt, LockStatsStmt, LockTablesStmt, OptimizeTableStmt, PasswordExpireOption,
@@ -17994,28 +17994,17 @@ fn lower_select_item(item: &SelectItem) -> Result<SelectField> {
     }
 }
 
-/// TiDB `buildBetween`: `a BETWEEN x AND y` → `a >= x AND a <= y` (and the
-/// negation to `a < x OR a > y`). Folding here keeps partition pruning / range
-/// scans and EXPLAIN in sync.
-fn between_range(inner: &ExprNode, low: &ExprNode, high: &ExprNode, negated: bool) -> ExprNode {
-    let cmp = |op, left: &ExprNode, right: &ExprNode| {
-        ExprNode::Binary(BinaryOpExpr {
-            op,
-            left: Box::new(left.clone()),
-            right: Box::new(right.clone()),
-            single_cnf_item: false,
-        })
-    };
-    let (first_op, second_op, logic) = if negated {
-        (Op::Lt, Op::Gt, Op::LogicOr)
-    } else {
-        (Op::Ge, Op::Le, Op::LogicAnd)
-    };
-    ExprNode::Binary(BinaryOpExpr {
-        op: logic,
-        left: Box::new(cmp(first_op, inner, low)),
-        right: Box::new(cmp(second_op, inner, high)),
-        single_cnf_item: false,
+/// TiDB `buildBetween` resolves one comparison type for all three operands
+/// (`ResolveType4Between`) and only then builds `a >= x AND a <= y`. The parser
+/// has no column types yet, so the `BETWEEN` stays a single node: planning
+/// (`fold_homogeneous_between`) and the executor resolve the shared type, and
+/// EXPLAIN / pruning / selectivity treat it as the two range comparisons.
+fn between_node(inner: ExprNode, low: ExprNode, high: ExprNode, negated: bool) -> ExprNode {
+    ExprNode::Between(BetweenExpr {
+        expr: Box::new(inner),
+        low: Box::new(low),
+        high: Box::new(high),
+        not: negated,
     })
 }
 
@@ -18110,7 +18099,9 @@ fn lower_user_var_assignment(left: &Expr, right: &Expr, op: &BinaryOperator) -> 
             lower_expr(right)?,
         ],
         distinct: false,
-    }))
+        order_by: Vec::new(),
+        separator: None,
+}))
 }
 
 fn lower_expr(expr: &Expr) -> Result<ExprNode> {
@@ -18175,13 +18166,17 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                     name: "json_extract".to_string(),
                     args: vec![lower_expr(left)?, lower_expr(right)?],
                     distinct: false,
-                });
+                    order_by: Vec::new(),
+                    separator: None,
+});
                 return Ok(if matches!(op, BinaryOperator::LongArrow) {
                     ExprNode::Func(FuncCallExpr {
                         name: "json_unquote".to_string(),
                         args: vec![extract],
                         distinct: false,
-                    })
+                        order_by: Vec::new(),
+                        separator: None,
+})
                 } else {
                     extract
                 });
@@ -18211,10 +18206,10 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                     op: lowered_op,
                     expr: Box::new(lower_expr(inner)?),
                 });
-                return Ok(between_range(
-                    &negated_inner,
-                    &lower_expr(low)?,
-                    &lower_expr(high)?,
+                return Ok(between_node(
+                    negated_inner,
+                    lower_expr(low)?,
+                    lower_expr(high)?,
                     false,
                 ));
             }
@@ -18289,7 +18284,9 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                     }),
                 ],
                 distinct: false,
-            }))
+                order_by: Vec::new(),
+                separator: None,
+}))
         }
         Expr::Function(func) => lower_function(func),
         // sqlparser lowers `FLOOR(x)` / `CEIL(x)` to dedicated variants.
@@ -18312,7 +18309,9 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 name: name.to_string(),
                 args,
                 distinct: false,
-            }))
+                order_by: Vec::new(),
+                separator: None,
+}))
         }
         Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("null") => {
             Ok(ExprNode::Value(ValueExpr { datum: Datum::Null }))
@@ -18389,10 +18388,10 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             negated,
             low,
             high,
-        } => Ok(between_range(
-            &lower_expr(expr)?,
-            &lower_expr(low)?,
-            &lower_expr(high)?,
+        } => Ok(between_node(
+            lower_expr(expr)?,
+            lower_expr(low)?,
+            lower_expr(high)?,
             *negated,
         )),
         Expr::Like {
@@ -18424,7 +18423,9 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 name: "regexp_like".to_string(),
                 args: vec![lower_expr(expr)?, lower_expr(pattern)?],
                 distinct: false,
-            });
+                order_by: Vec::new(),
+                separator: None,
+});
             Ok(if *negated {
                 ExprNode::Unary(UnaryOpExpr {
                     op: Op::Not,
@@ -18492,7 +18493,9 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             name: "position".to_string(),
             args: vec![lower_expr(expr)?, lower_expr(r#in)?],
             distinct: false,
-        })),
+            order_by: Vec::new(),
+            separator: None,
+})),
         Expr::Subquery(subquery) => {
             let query = lower_result_set(subquery)?;
             Ok(ExprNode::ScalarSubquery(ScalarSubqueryExpr {
@@ -18523,7 +18526,9 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 name: if *shorthand { "substr" } else { "substring" }.to_string(),
                 args,
                 distinct: false,
-            }))
+                order_by: Vec::new(),
+                separator: None,
+}))
         }
         // `TRIM([BOTH|LEADING|TRAILING] [what] FROM str)`: the internal AST
         // keeps only (name, args), so a directional trim becomes a marker call
@@ -18550,7 +18555,9 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                     name: "trim".to_string(),
                     args: vec![value],
                     distinct: false,
-                })),
+                    order_by: Vec::new(),
+                    separator: None,
+})),
                 (dir, what) => {
                     let dir = dir.unwrap_or("both");
                     Ok(ExprNode::Func(FuncCallExpr {
@@ -18562,7 +18569,9 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                             })),
                         ],
                         distinct: false,
-                    }))
+                        order_by: Vec::new(),
+                        separator: None,
+}))
                 }
             }
         }
@@ -18603,7 +18612,9 @@ fn lower_collate_using(func_name: &str, expr: &Expr, name: &str) -> Result<ExprN
             }),
         ],
         distinct: false,
-    }))
+        order_by: Vec::new(),
+        separator: None,
+}))
 }
 
 /// `expr IS [NOT] TRUE|FALSE|UNKNOWN` → dedicated scalar function call; the
@@ -18613,7 +18624,9 @@ fn lower_is_truth(expr: &Expr, name: &str) -> Result<ExprNode> {
         name: name.to_string(),
         args: vec![lower_expr(expr)?],
         distinct: false,
-    }))
+        order_by: Vec::new(),
+        separator: None,
+}))
 }
 
 fn lower_function_arg(arg: &FunctionArg) -> Result<ExprNode> {
@@ -18685,7 +18698,9 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
                 }),
             ],
             distinct: false,
-        }));
+            order_by: Vec::new(),
+            separator: None,
+}));
     }
     let distinct = match &func.args {
         FunctionArguments::List(list) => {
@@ -18693,6 +18708,28 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
         }
         _ => false,
     };
+    // `GROUP_CONCAT(x [ORDER BY …] [SEPARATOR 's'])`: the argument-list clauses
+    // are not ordinary arguments, so lift them onto the call.
+    let mut order_by: Vec<(ExprNode, bool)> = Vec::new();
+    let mut separator: Option<String> = None;
+    if let FunctionArguments::List(list) = &func.args {
+        for clause in &list.clauses {
+            match clause {
+                FunctionArgumentClause::OrderBy(items) => {
+                    for item in items {
+                        let desc = matches!(item.options.sort, Some(OrderBySort::Desc));
+                        order_by.push((lower_expr(&item.expr)?, desc));
+                    }
+                }
+                FunctionArgumentClause::Separator(value) => {
+                    if let Value::SingleQuotedString(s) = &value.value {
+                        separator = Some(s.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let mut args = match &func.args {
         FunctionArguments::List(list) => list
             .args
@@ -18712,6 +18749,27 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
         args[0] = ExprNode::Value(ValueExpr {
             datum: Datum::Bytes(unit.into_bytes()),
         });
+    }
+    // `GROUP_CONCAT(… ORDER BY 1)`: an integer literal is the ordinal of the
+    // argument list, not a constant sort key.
+    if upper == "GROUP_CONCAT" && !order_by.is_empty() {
+        order_by = order_by
+            .into_iter()
+            .map(|(key, desc)| {
+                let ordinal = match &key {
+                    ExprNode::Value(v) => match &v.datum {
+                        Datum::I64(n) if *n >= 1 => Some(*n as usize),
+                        Datum::U64(n) if *n >= 1 => Some(*n as usize),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match ordinal {
+                    Some(n) if n <= args.len() => (args[n - 1].clone(), desc),
+                    _ => (key, desc),
+                }
+            })
+            .collect();
     }
     // `CHARSET(expr)` marker from `rewrite_charset_function`.
     let name = if name.eq_ignore_ascii_case(SEALDB_CHARSET_FN) {
@@ -18760,6 +18818,8 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
         name,
         args,
         distinct,
+        order_by,
+        separator,
     }))
 }
 

@@ -757,6 +757,76 @@ impl ExprNode {
         ranges
     }
 
+    /// Columns that are the direct operand of an explicit `expr COLLATE name`
+    /// clause (`__collate(col, name)`). TiDB rejects such a clause on an
+    /// `ENUM` / `SET` column (`use collate clause for enum or set`).
+    pub fn collect_collate_columns(&self, out: &mut Vec<(Option<String>, String)>) {
+        match self {
+            ExprNode::Column(_) | ExprNode::Value(_) => {}
+            ExprNode::Binary(b) => {
+                b.left.collect_collate_columns(out);
+                b.right.collect_collate_columns(out);
+            }
+            ExprNode::Unary(u) => u.expr.collect_collate_columns(out),
+            ExprNode::Func(f) => {
+                if f.name.eq_ignore_ascii_case("__collate")
+                    && let Some(ExprNode::Column(col)) = f.args.first()
+                {
+                    out.push((col.table.clone(), col.name.clone()));
+                }
+                for arg in &f.args {
+                    arg.collect_collate_columns(out);
+                }
+            }
+            ExprNode::Cast(c) => c.expr.collect_collate_columns(out),
+            ExprNode::InList(i) => {
+                i.expr.collect_collate_columns(out);
+                for item in &i.list {
+                    item.collect_collate_columns(out);
+                }
+            }
+            ExprNode::Between(b) => {
+                b.expr.collect_collate_columns(out);
+                b.low.collect_collate_columns(out);
+                b.high.collect_collate_columns(out);
+            }
+            ExprNode::Like(l) => {
+                l.expr.collect_collate_columns(out);
+                l.pattern.collect_collate_columns(out);
+            }
+            ExprNode::IsNull(i) => i.expr.collect_collate_columns(out),
+            ExprNode::Case(c) => {
+                if let Some(operand) = &c.operand {
+                    operand.collect_collate_columns(out);
+                }
+                for (when, then) in &c.when_then {
+                    when.collect_collate_columns(out);
+                    then.collect_collate_columns(out);
+                }
+                if let Some(else_expr) = &c.else_expr {
+                    else_expr.collect_collate_columns(out);
+                }
+            }
+            ExprNode::Window(w) => {
+                for arg in &w.args {
+                    arg.collect_collate_columns(out);
+                }
+                for part in &w.spec.partition_by {
+                    part.collect_collate_columns(out);
+                }
+                for item in &w.spec.order_by {
+                    item.expr.collect_collate_columns(out);
+                }
+            }
+            ExprNode::Row(r) => {
+                for expr in &r.exprs {
+                    expr.collect_collate_columns(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn collect_columns(&self, out: &mut Vec<(Option<String>, String)>) {
         match self {
             ExprNode::Column(col) => out.push((col.table.clone(), col.name.clone())),
@@ -1009,9 +1079,25 @@ pub struct FuncCallExpr {
     pub name: String,
     pub args: Vec<ExprNode>,
     pub distinct: bool,
+    /// `ORDER BY` inside the argument list (`GROUP_CONCAT(x ORDER BY y)`),
+    /// with `true` for a descending key.
+    pub order_by: Vec<(ExprNode, bool)>,
+    /// `SEPARATOR 'str'` clause of `GROUP_CONCAT`; `None` means `,`.
+    pub separator: Option<String>,
 }
 
 impl FuncCallExpr {
+    /// Plain function call without an argument-list `ORDER BY`/`SEPARATOR`.
+    pub fn new(name: impl Into<String>, args: Vec<ExprNode>, distinct: bool) -> Self {
+        Self {
+            name: name.into(),
+            args,
+            distinct,
+            order_by: Vec::new(),
+            separator: None,
+        }
+    }
+
     pub fn restore(&self, ctx: &mut RestoreCtx) -> Result<()> {
         // `expr COLLATE name` is collation metadata: TiDB renders the operand
         // itself (`eq(t.a, "aa")`), not the internal wrapper.

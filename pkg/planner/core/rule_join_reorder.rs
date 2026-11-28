@@ -29,6 +29,20 @@ pub fn reorder_hash_join(
             right_table,
         };
     }
+    // Two point gets are already single-row ordered streams: `lift_point_
+    // get_merge_join` mirrors them into a MergeJoin that must keep the SQL
+    // operand order (TiDB builds the SQL-left side there).
+    if is_point_side(&left) && is_point_side(&right) {
+        return PhysicalPlan::HashJoin {
+            est_rows: None,
+            tp,
+            left: Box::new(left),
+            right: Box::new(right),
+            left_table,
+            right_table,
+            on,
+        };
+    }
     let left_cost = table_scan_cost(left_rows);
     let right_cost = table_scan_cost(right_rows);
     // Cost of plan with `left` as probe and `right` as build.
@@ -69,6 +83,13 @@ pub fn reorder_hash_join(
             on,
         }
     }
+}
+
+fn is_point_side(plan: &PhysicalPlan) -> bool {
+    matches!(
+        plan,
+        PhysicalPlan::PointGet { .. } | PhysicalPlan::BatchPointGet { .. }
+    )
 }
 
 fn is_index_reader(plan: &PhysicalPlan) -> bool {
