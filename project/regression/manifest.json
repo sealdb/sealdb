@@ -420,7 +420,7 @@
     {
       "name": "ddl/modify_column",
       "wave": "R6",
-      "status": "pending",
+      "status": "green",
       "test": "t/ddl/modify_column.test",
       "result": "r/ddl/modify_column.result",
       "has_result": true,

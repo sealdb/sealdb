@@ -3099,10 +3099,31 @@ fn convert_column_value(
             ));
         }
     }
+    // A DECIMAL value with more fractional digits than the target scale is
+    // rounded, and TiDB reports `Truncated incorrect DECIMAL value` (1292) per
+    // rounded value — a warning even in strict mode.
+    if decimal_target
+        && ft.decimal >= 0
+        && let Some((text, scale)) = decimal_source_scale(value)
+        && scale > ft.decimal.max(0) as usize
+        && text
+            .split_once('.')
+            .map(|(_, frac)| {
+                frac[ft.decimal.max(0) as usize..]
+                    .bytes()
+                    .any(|b| b != b'0')
+            })
+            .unwrap_or(false)
+    {
+        reorg_warnings.push((
+            sealdb_errno::ERR_TRUNCATED_WRONG_VALUE,
+            format!("Truncated incorrect DECIMAL value: '{text}'"),
+        ));
+    }
     // YEAR keeps the 2-digit mapping (1-69 → 20xx, 70-99 → 19xx) after
     // rounding the source; anything else must be 0 or 1901-2155 (1264).
     if ft.tp == sealdb_types::field_type::TYPE_YEAR
-        && let Some(n) = year_source_value(value)
+        && let Some(n) = year_source_value(value, old_ft.tp)
     {
         return year_column_value(n, col_name, datum_text(value), reorg_warnings);
     }
@@ -3529,14 +3550,30 @@ fn integer_digit_count(value: &sealdb_types::Datum) -> Option<u32> {
 
 /// Rounded numeric value used for a YEAR conversion (TiDB rounds first, then
 /// applies the 2-digit year mapping).
-fn year_source_value(value: &sealdb_types::Datum) -> Option<i128> {
+///
+/// A date/datetime/timestamp source contributes its year component (`DATE
+/// '2019-01-02'` → `2019`), while a TIME source reads as its numeric duration
+/// (`'740:00:12'` → `7400012`, out of range), matching TiDB's reorg casts.
+fn year_source_value(value: &sealdb_types::Datum, old_tp: u8) -> Option<i128> {
     match value {
         sealdb_types::Datum::I64(v) => Some(*v as i128),
         sealdb_types::Datum::Year(v) => Some(*v as i128),
         sealdb_types::Datum::U64(v) => Some(*v as i128),
         sealdb_types::Datum::F64(v) => Some(v.round() as i128),
         sealdb_types::Datum::Decimal(d) => decimal_round_i128(&d.to_string()),
-        sealdb_types::Datum::Time(t) => Some(t.to_number() as i128),
+        sealdb_types::Datum::Time(t) => Some(
+            if matches!(
+                old_tp,
+                sealdb_types::field_type::TYPE_DATE
+                    | sealdb_types::field_type::TYPE_DATETIME
+                    | sealdb_types::field_type::TYPE_TIMESTAMP
+                    | sealdb_types::field_type::TYPE_YEAR
+            ) {
+                t.year as i128
+            } else {
+                t.to_number() as i128
+            },
+        ),
         sealdb_types::Datum::Bytes(bytes) | sealdb_types::Datum::Bit(bytes) => {
             String::from_utf8_lossy(bytes).trim().parse().ok()
         }
@@ -3578,6 +3615,9 @@ fn zero_number(d: &sealdb_types::Datum) -> bool {
         sealdb_types::Datum::I64(v) => *v == 0,
         sealdb_types::Datum::U64(v) => *v == 0,
         sealdb_types::Datum::F64(v) => *v == 0.0,
+        // A YEAR column stores 0 as its own datum; TiDB still reads it as the
+        // numeric zero when converting to DATE/DATETIME.
+        sealdb_types::Datum::Year(v) => *v == 0,
         sealdb_types::Datum::Decimal(d) => d.to_f64().map(|v| v == 0.0).unwrap_or(false),
         _ => false,
     }
@@ -3825,6 +3865,25 @@ fn datum_text(value: &sealdb_types::Datum) -> String {
         }
         sealdb_types::Datum::Enum(e) => String::from_utf8_lossy(&e.label).into_owned(),
         sealdb_types::Datum::Time(t) => t.to_string(),
+    }
+}
+
+/// The textual decimal form of a datum and its scale, for DECIMAL scale
+/// truncation warnings. `None` for values that do not carry a decimal spelling.
+fn decimal_source_scale(value: &sealdb_types::Datum) -> Option<(String, usize)> {
+    match value {
+        sealdb_types::Datum::Decimal(d) => {
+            Some((d.to_string(), d.frac_digits().max(0) as usize))
+        }
+        sealdb_types::Datum::Bytes(bytes) | sealdb_types::Datum::Bit(bytes) => {
+            let text = String::from_utf8_lossy(bytes).trim().to_string();
+            if sealdb_types::mydecimal::MyDecimal::parse(&text).is_err() {
+                return None;
+            }
+            let scale = text.split_once('.').map(|(_, frac)| frac.len()).unwrap_or(0);
+            Some((text, scale))
+        }
+        _ => None,
     }
 }
 

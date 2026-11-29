@@ -10303,7 +10303,8 @@ fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i
         | "tidb_ddl_reorg_worker_cnt"
         | "tidb_ddl_reorg_batch_size"
         | "tidb_ddl_reorg_priority"
-        | "tidb_ddl_reorg_max_write_speed" => {}
+        | "tidb_ddl_reorg_max_write_speed"
+        | "tidb_ddl_error_count_limit" => {}
         // InnoDB knobs TiDB registers as accepted no-ops (`noop.go`); the
         // value is still visible through `SHOW GLOBAL VARIABLES`.
         "innodb_commit_concurrency" => {}

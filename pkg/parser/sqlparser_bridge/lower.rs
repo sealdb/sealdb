@@ -207,7 +207,7 @@ fn take_tidb_table_options() -> (Option<u32>, Option<u32>, Option<String>) {
 use sealdb_errno::{
     ERR_BAD_FIELD, ERR_COLLATION_CHARSET_MISMATCH, ERR_CONFLICTING_DECLARATIONS,
     ERR_CTE_RECURSIVE_REQUIRES_NONRECURSIVE_FIRST, ERR_DUP_FIELDNAME, ERR_ILLEGAL_VALUE_FOR_TYPE,
-    ERR_INCORRECT_USAGE, ERR_PARSE_ERROR, ERR_PRIMARY_KEY_ON_EXPR_COLUMN,
+    ERR_INCORRECT_USAGE, ERR_INVALID_DEFAULT, ERR_PARSE_ERROR, ERR_PRIMARY_KEY_ON_EXPR_COLUMN,
     ERR_TABLE_MUST_HAVE_COLUMNS, ERR_TABLE_OPTION_INSERT_METHOD_UNSUPPORTED,
     ERR_TABLE_OPTION_UNION_UNSUPPORTED, ERR_TOO_BIG_PRECISION, ERR_TTL_MULTI_SCHEMA_CHANGE,
     ERR_TTL_NO_CONFIG, ERR_TTL_TEMPORARY_TABLE, ERR_UNKNOWN_CHARACTER_SET, ERR_UNKNOWN_ERROR,
@@ -20299,6 +20299,17 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                 _ => true,
             });
             if column_options_set_auto_increment(options) {
+                // TiDB validates the DEFAULT before the AUTO_INCREMENT change,
+                // so `… auto_increment default 3` is 1067, not 8200.
+                if options
+                    .iter()
+                    .any(|opt| matches!(opt, sqlparser::ast::ColumnOption::Default(_)))
+                {
+                    return Err(Error::new(
+                        ERR_INVALID_DEFAULT,
+                        format!("Invalid default value for '{}'", old_name.value),
+                    ));
+                }
                 return Err(Error::new(
                     ERR_UNSUPPORTED_DDL_OPERATION,
                     "Unsupported modify column: can't set auto_increment",
@@ -20341,6 +20352,17 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                 _ => true,
             });
             if column_options_set_auto_increment(options) {
+                // TiDB validates the DEFAULT before the AUTO_INCREMENT change,
+                // so `… auto_increment default 3` is 1067, not 8200.
+                if options
+                    .iter()
+                    .any(|opt| matches!(opt, sqlparser::ast::ColumnOption::Default(_)))
+                {
+                    return Err(Error::new(
+                        ERR_INVALID_DEFAULT,
+                        format!("Invalid default value for '{}'", col_name.value),
+                    ));
+                }
                 return Err(Error::new(
                     ERR_UNSUPPORTED_DDL_OPERATION,
                     "Unsupported modify column: can't set auto_increment",
