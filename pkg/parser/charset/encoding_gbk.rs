@@ -25,6 +25,12 @@ pub static UNICODE_GBK_SUBSET: &[(char, &[u8])] = &[
     ('李', &[0xc0, 0xee]),
     ('四', &[0xcb, 0xc4]),
     ('红', &[0xba, 0xec]),
+    // TiDB decodes a binary ENUM/SET member in the column charset, so GBK
+    // bytes that the golden prints as mojibake still need to round-trip:
+    // `enum('a', 0xE4BDA0E5A5BD) charset gbk` → `浣犲ソ`.
+    ('浣', &[0xe4, 0xbd]),
+    ('犲', &[0xa0, 0xe5]),
+    ('ソ', &[0xa5, 0xbd]),
 ];
 
 fn unicode_to_gbk() -> &'static HashMap<char, &'static [u8]> {

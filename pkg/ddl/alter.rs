@@ -19,6 +19,7 @@ use crate::table::resolve_name;
 use sealdb_errno::{
     ERR_BAD_DB, ERR_BAD_FIELD, ERR_BLOB_USED_AS_KEY, ERR_CANT_DROP_FIELD_OR_KEY,
     ERR_CANT_REMOVE_ALL_FIELDS, ERR_COLUMN_HAS_EXPRESSION_INDEX_DEPENDENT,
+    ERR_COLUMN_REFERENCED_BY_PARTIAL_INDEX,
     ERR_COLUMN_WITH_GENERATED_DEPENDENCIES, ERR_DEPENDENT_BY_FOREIGN_KEY,
     ERR_DEPENDENT_BY_GENERATED_COLUMN, ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL,
     ERR_DEPENDENT_BY_REFERENCED_TABLE, ERR_CHECK_CONSTRAINT_VIOLATED, ERR_CONSTRAINT_DOES_NOT_EXIST,
@@ -203,7 +204,8 @@ pub fn alter_table(
     let mut snapshot = is.clone();
     for spec in &stmt.specs {
         // TiDB refuses every other ALTER TABLE on a cached table
-        // (`ALTER TABLE … NOCACHE` itself is the way out).
+        // (`ALTER TABLE … NOCACHE` itself is the way out). `RENAME TABLE` is
+        // the one spec TiDB reports under its own statement name.
         if !matches!(
             spec,
             AlterTableSpec::Cache { .. }
@@ -215,9 +217,14 @@ pub fn alter_table(
                 .table_by_name(&schema, &table)
                 .is_some_and(|info| info.cached_table)
         {
+            let kind = if matches!(spec, AlterTableSpec::RenameTable { .. }) {
+                "Rename Table"
+            } else {
+                "Alter Table"
+            };
             return Err(Error::new(
                 ERR_UNSUPPORTED_ON_CACHE_TABLE,
-                "'Alter Table' is unsupported on cache tables.",
+                format!("'{kind}' is unsupported on cache tables."),
             ));
         }
         match spec {
@@ -1562,6 +1569,24 @@ fn expression_index_dependency(name: &str) -> Error {
     )
 }
 
+/// TiDB `ErrColumnReferencedByPartialIndex` (8272): a column used by a partial
+/// index predicate cannot be dropped, changed or modified.
+fn partial_index_dependency(info: &TableInfo, name: &str) -> Option<Error> {
+    info.indices.iter().find_map(|idx| {
+        let predicate = idx.where_clause.as_deref()?;
+        references_identifier(predicate, name).then(|| {
+            Error::new(
+                ERR_COLUMN_REFERENCED_BY_PARTIAL_INDEX,
+                format!(
+                    "Cannot drop, change or modify column '{name}': it is referenced in partial \
+                     index '{}'",
+                    idx.name.o()
+                ),
+            )
+        })
+    })
+}
+
 fn generated_column_dependency(name: &str) -> Error {
     Error::new(
         ERR_DEPENDENT_BY_GENERATED_COLUMN,
@@ -1953,6 +1978,9 @@ fn drop_column(
     if used_by_partition_function(&info, name) {
         return Err(partition_column_dependency(name));
     }
+    if let Some(err) = partial_index_dependency(&info, name) {
+        return Err(err);
+    }
     if has_dependent_expression_index(&info, name) {
         return Err(expression_index_dependency(name));
     }
@@ -2218,6 +2246,9 @@ fn change_column(
             .find(|check| check_uses_column(check, old_name))
     {
         return Err(check_column_dependency(&check.name, old_name));
+    }
+    if let Some(err) = partial_index_dependency(&info, old_name) {
+        return Err(err);
     }
     if !old_name.eq_ignore_ascii_case(new_name)
         && info

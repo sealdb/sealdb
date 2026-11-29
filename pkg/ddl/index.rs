@@ -51,7 +51,7 @@ pub fn create_index(
             nonclustered: false,
             clustered: false,
             invisible: stmt.invisible,
-            where_clause: None,
+            where_clause: stmt.where_clause.clone(),
             fulltext: false,
             anonymous: false,
         },
@@ -141,6 +141,23 @@ pub fn add_index(
             sealdb_errno::ERR_UNSUPPORTED_DDL_OPERATION,
             "Unsupported Global Index on non-partitioned table",
         ));
+    }
+    // TiDB `checkPartialIndex` (8200): `_tidb_rowid` is not a user column, and
+    // a partitioned table cannot carry an index predicate.
+    if let Some(predicate) = &index.where_clause {
+        if crate::create_table::references_identifier(predicate, "_tidb_rowid") {
+            return Err(Error::new(
+                sealdb_errno::ERR_UNSUPPORTED_DDL_OPERATION,
+                "Unsupported add partial index: column name `_tidb_rowid` referenced in partial \
+                 index condition is not found in table",
+            ));
+        }
+        if info.partition.is_some() {
+            return Err(Error::new(
+                sealdb_errno::ERR_UNSUPPORTED_DDL_OPERATION,
+                "Unsupported add partial index: partial index on partitioned table is not supported",
+            ));
+        }
     }
     if info
         .indices

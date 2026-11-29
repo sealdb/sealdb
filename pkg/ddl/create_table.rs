@@ -905,6 +905,18 @@ pub(crate) fn validate_default_literal(
             format!("Invalid default value for '{name}'"),
         ));
     }
+    // A binary literal default on a character column is a string in the column
+    // charset: bytes the charset cannot decode are 1067
+    // (`char(20) charset utf8mb4 default 0xE4BDA0E5A5BD81`).
+    if field_type.is_character_type()
+        && let Some(bytes) = binary_literal_bytes(trimmed)
+        && decode_default_bytes(field_type, &bytes).is_none()
+    {
+        return Err(Error::new(
+            ERR_INVALID_DEFAULT,
+            format!("Invalid default value for '{name}'"),
+        ));
+    }
     if field_type.tp == TYPE_BIT {
         // `b'111'` on `BIT(2)`: the bit-string's value must fit the width.
         if let Some(bits) = bit_literal_bits(trimmed) {
@@ -1121,6 +1133,16 @@ fn unquoted_default(field_type: &FieldType, trimmed: &str) -> Option<String> {
     // MySQL bit/hex literals are values, not numbers of the column's family.
     let lower = trimmed.get(..2).unwrap_or(trimmed).to_ascii_lowercase();
     if matches!(lower.as_str(), "b'" | "x'" | "0b" | "0x") {
+        if let Some(bytes) = binary_literal_bytes(trimmed) {
+            // On a character column the literal is a string in the column
+            // charset (`char(10) charset gbk DEFAULT 0xC4E3BAC3` → `'你好'`).
+            // An undecodable value keeps its spelling so `validate_default_literal`
+            // can report 1067.
+            if field_type.is_character_type() {
+                return decode_default_bytes(field_type, &bytes)
+                    .map(|text| format!("'{}'", escape_default_string(&text)));
+            }
+        }
         let inner = trimmed
             .strip_prefix(['b', 'B', 'x', 'X'])
             .and_then(|rest| rest.strip_prefix('\''))
@@ -1155,6 +1177,84 @@ fn unquoted_default(field_type: &FieldType, trimmed: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// `0x6162` / `X'6162'` / `0b0110` / `b'0110'` → the literal's raw bytes.
+fn binary_literal_bytes(raw: &str) -> Option<Vec<u8>> {
+    let raw = raw.trim();
+    let lower = raw.get(..2).unwrap_or(raw).to_ascii_lowercase();
+    match lower.as_str() {
+        "0x" => raw_bytes(raw),
+        "0b" => bit_string_bytes(&raw[2..]),
+        "x'" => raw_bytes(raw),
+        "b'" => bit_string_bytes(raw.get(2..)?.strip_suffix('\'')?),
+        _ => None,
+    }
+}
+
+/// `b'101'` body → bytes, left-padded with zero bits to a whole byte
+/// (`b'101'` → `0x05`), the way MySQL / TiDB read a bit literal.
+fn bit_string_bytes(body: &str) -> Option<Vec<u8>> {
+    let bits: Vec<u8> = body
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .map(|b| match b {
+            b'0' => Some(0),
+            b'1' => Some(1),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut out = vec![0u8; bits.len().div_ceil(8)];
+    for (i, bit) in bits.iter().enumerate() {
+        if *bit == 1 {
+            let from_end = bits.len() - 1 - i;
+            let idx = out.len() - 1 - from_end / 8;
+            out[idx] |= 1 << (from_end % 8);
+        }
+    }
+    Some(out)
+}
+
+/// Decode a binary default literal in the column charset; `None` when the
+/// bytes are not valid text there (TiDB reports 1067 instead of replacing).
+fn decode_default_bytes(field_type: &FieldType, bytes: &[u8]) -> Option<String> {
+    match field_type.charset.to_ascii_lowercase().as_str() {
+        "utf8" | "utf8mb4" => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        "ascii" => bytes
+            .is_ascii()
+            .then(|| bytes.iter().map(|&b| b as char).collect()),
+        "gbk" => {
+            let mut i = 0;
+            while i < bytes.len() {
+                let len = sealdb_parser::charset::encoding_gbk::mb_len(&bytes[i..]);
+                if len == 0 {
+                    return None;
+                }
+                i += len;
+            }
+            Some(sealdb_parser::charset::encoding_gbk::decode(bytes))
+        }
+        "latin1" | "binary" => Some(latin1_string(bytes)),
+        _ => Some(decode_charset_replace(bytes, &field_type.charset)),
+    }
+}
+
+/// Escape a stored default value the way the parser reads string literals back.
+fn escape_default_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("''"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            '\x1a' => out.push_str("\\Z"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// TiDB re-evaluates every literal default when `ALTER TABLE` rebuilds the
@@ -1897,6 +1997,18 @@ pub fn build_table_info_with_defaults(
             continue;
         }
         check_index_name(&index.name, index.primary)?;
+        // TiDB `checkPartialIndex` (8200): `_tidb_rowid` is not a user column,
+        // so no index predicate may reference it. (Partitioned tables are
+        // checked once partitions are attached.)
+        if let Some(predicate) = &index.where_clause
+            && references_identifier(predicate, "_tidb_rowid")
+        {
+            return Err(Error::new(
+                ERR_UNSUPPORTED_DDL_OPERATION,
+                "Unsupported add partial index: column name `_tidb_rowid` referenced in partial \
+                 index condition is not found in table",
+            ));
+        }
         // TiDB `validateCommentLength` for the index comment (1688).
         validate_comment_length(
             ERR_TOO_LONG_INDEX_COMMENT,

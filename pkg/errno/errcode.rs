@@ -80,6 +80,9 @@ pub const ERR_TABLE_OPTION_INSERT_METHOD_UNSUPPORTED: i32 = 8233;
 /// TiDB `ErrUnsupportedOnCacheTable`: the operation is not allowed on a table
 /// declared `CACHE` (`'Alter Table' is unsupported on cache tables.`), 8242.
 pub const ERR_UNSUPPORTED_ON_CACHE_TABLE: i32 = 8242;
+/// TiDB `ErrColumnReferencedByPartialIndex`: a column used by a partial index
+/// predicate cannot be dropped, changed or modified, 8272.
+pub const ERR_COLUMN_REFERENCED_BY_PARTIAL_INDEX: i32 = 8272;
 /// MySQL `ER_TRUNCATED_WRONG_VALUE_FOR_FIELD`: a value that cannot be
 /// converted to the column's type (`Incorrect bigint value: '…'`), 1366.
 pub const ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD: i32 = 1366;

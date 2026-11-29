@@ -5973,6 +5973,8 @@ fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
     let alter_ok = head.starts_with("alter table");
     let mut depth = 0i32;
     let mut item_start: Option<usize> = None;
+    // Out-buffer offset where the current top-level ALTER TABLE item starts.
+    let mut alter_item_start = alter_ok.then_some(out.len());
     while i < bytes.len() {
         let c = bytes[i];
         if in_sq || in_dq || in_bt {
@@ -6008,6 +6010,11 @@ fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
                 item_start = Some(i + 1);
                 out.push(',');
                 i += 1;
+            }
+            b',' if depth == 0 && alter_item_start.is_some() => {
+                out.push(',');
+                i += 1;
+                alter_item_start = Some(out.len());
             }
             b'\'' => {
                 in_sq = true;
@@ -6060,6 +6067,29 @@ fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
                     i += 1;
                 }
                 let word = lower[word_start..i].to_string();
+                // TiDB partial index on `ALTER TABLE … ADD INDEX (c) WHERE …`:
+                // sqlparser has no predicate on an added index either, so
+                // record it and drop the predicate up to the next item.
+                if word == "where"
+                    && alter_ok
+                    && depth == 0
+                    && out.trim_end().ends_with(')')
+                    && let Some(start) = alter_item_start
+                {
+                    let end = scan_partial_predicate_end(sql, i);
+                    let predicate = sql[i..end].trim();
+                    if !predicate.is_empty()
+                        && let Some(name) = partial_index_name(&out[start..])
+                    {
+                        PENDING_PARTIAL_INDEX_PREDICATES
+                            .with(|cell| cell.borrow_mut().push((name, predicate.to_string())));
+                    }
+                    while out.ends_with(|ch: char| ch.is_whitespace()) {
+                        out.pop();
+                    }
+                    i = end;
+                    continue;
+                }
                 // TiDB partial index: `UNIQUE KEY idx (c) WHERE <predicate>`.
                 // sqlparser has no predicate on an index, so record it and drop
                 // the predicate up to the item separator (`WHERE` inside a
@@ -14474,6 +14504,10 @@ fn parse_partition_key(
 ) -> Result<(String, Vec<String>, Option<String>)> {
     let trimmed = inner.trim();
     if trimmed.is_empty() {
+        // `PARTITION BY KEY ()` is legal: TiDB partitions by the primary key.
+        if key_partition {
+            return Ok((String::new(), Vec::new(), None));
+        }
         return Err(Error::unsupported("PARTITION BY without columns"));
     }
     if range_columns {
@@ -20094,10 +20128,9 @@ fn lower_unary_op(op: &UnaryOperator) -> Result<Op> {
 }
 
 fn lower_create_index(create: &sqlparser::ast::CreateIndex) -> Result<Statement> {
-    // Completeness wave / not this feature: USING, partial, invisible.
+    // Completeness wave / not this feature: USING, invisible.
     if create.using.is_some()
         || !create.include.is_empty()
-        || create.predicate.is_some()
         || !create.with.is_empty()
         || create.concurrently
     {
@@ -20132,6 +20165,7 @@ fn lower_create_index(create: &sqlparser::ast::CreateIndex) -> Result<Statement>
         comment: index_def_comment(&create.index_options),
         global: index_def_global(&create.index_options),
         invisible: index_def_invisible(&create.index_options),
+        where_clause: create.predicate.as_ref().map(|expr| expr.to_string()),
     }))
 }
 

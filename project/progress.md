@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-11-29（green 163 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-11-29（green 164 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -5816,3 +5816,11 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 回归修复：`AUTO_INCREMENT` 普通表默认分配保持 `AUTO_ID_CACHE=30000`，但全局临时表的会话级分配器与 `_tidb_rowid` 仍逐行（cache=1）；`SHOW CREATE TABLE` 读回自增高水位，避免 `ddl/db_integration` 的 `AUTO_INCREMENT=101` 回退；`local/infoschema` 的本地金样同步到 17 列 `SHOW INDEX`。
 - 证据：`run-tests.sh -s memory -t ddl/primary_key_handle` PASS；`-s tikv -t ddl/primary_key_handle` PASS；`ddl/db` / `ddl/db_integration` / `executor/rowid` / `local/infoschema` 单套 PASS。
 - 状态：manifest `ddl/primary_key_handle` → `green`，green 162 / in_progress 9 / pending 73。
+
+### 2026-11-29 — `ddl/integration` 转绿（green 164）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目（字符集列上二进制/十六进制默认值按列字符集解码、ENUM/SET 二进制成员按列字符集解码、缓存表 8242、分区聚簇索引 1503、`PARTITION BY KEY ()`、partial index 的 `_tidb_rowid`/分区表 8200 与 `DROP/MODIFY/CHANGE COLUMN` 的 8272）。
+- 解析补齐：`CREATE INDEX … WHERE` 的谓词进入 `CreateIndexStmt`；`ALTER TABLE … ADD INDEX … WHERE` 的谓词由解析桥预处理捕获后挂到 `IndexDef.where_clause`（sqlparser 的 ADD INDEX 不支持谓词）。
+- 回归修复：`CREATE INDEX` 不再整体拒绝 `predicate`（此前统一 8200 `CREATE INDEX option`）；partial index 校验统一在 `add_index` 与 `CREATE TABLE` 索引构建阶段执行。
+- 证据：`run-tests.sh -s memory -t ddl/integration --status pending` PASS；`-s tikv -k -t ddl/integration` PASS；全量 memory 回归 `PASS: memory=172 tikv=0 skipped=82`。
+- 状态：manifest `ddl/integration` → `green`，green 164 / in_progress 9 / pending 71。

@@ -5,7 +5,7 @@ use crate::create_table::{
 use sealdb_errno::{
     ERR_BAD_DB, ERR_BAD_TABLE, ERR_CANNOT_DROP_TABLE_REFERENCED_BY_FK, ERR_NO_DB,
     ERR_NO_SUCH_TABLE, ERR_TABLE_EXISTS, ERR_TTL_FK_REFERENCED, ERR_UNKNOWN_ERROR,
-    ERR_WRONG_OBJECT, Error, Result,
+    ERR_UNSUPPORTED_ON_CACHE_TABLE, ERR_WRONG_OBJECT, Error, Result,
 };
 use sealdb_infoschema::InfoSchema;
 use sealdb_kv::{Storage, Transaction};
@@ -99,6 +99,14 @@ pub fn create_table(
             "Unsupported Global Index on non-partitioned table",
         ));
     }
+    // TiDB `checkPartialIndex` (8200): a partitioned table cannot carry an
+    // index predicate.
+    if info.partition.is_some() && info.indices.iter().any(|idx| idx.where_clause.is_some()) {
+        return Err(Error::new(
+            sealdb_errno::ERR_UNSUPPORTED_DDL_OPERATION,
+            "Unsupported add partial index: partial index is not supported on partitioned table",
+        ));
+    }
     // TiDB builds the table info (validating generated columns / expression
     // indexes) before the DDL job checks that the name is free, so a bad
     // definition wins over "already exists".
@@ -181,6 +189,14 @@ pub fn drop_table(
                     return Err(Error::new(
                         ERR_BAD_TABLE,
                         format!("Unknown table '{schema}.{table}'"),
+                    ));
+                }
+                // TiDB refuses `DROP TABLE` on a cached table (8242);
+                // `ALTER TABLE … NOCACHE` is the way out.
+                if !stmt.is_view && tbl.cached_table {
+                    return Err(Error::new(
+                        ERR_UNSUPPORTED_ON_CACHE_TABLE,
+                        "'Drop Table' is unsupported on cache tables.",
                     ));
                 }
                 drops.push((schema, table));
@@ -299,6 +315,13 @@ pub fn truncate_table(
                 )
             }
         })?;
+    // TiDB refuses `TRUNCATE TABLE` on a cached table (8242).
+    if tbl.cached_table {
+        return Err(Error::new(
+            ERR_UNSUPPORTED_ON_CACHE_TABLE,
+            "'Truncate Table' is unsupported on cache tables.",
+        ));
+    }
     clear_table_keys(storage, &tbl.physical_ids())?;
     meta.reset_handle(tbl.id);
     // MySQL `TRUNCATE` restarts `AUTO_INCREMENT` from 1 as well.

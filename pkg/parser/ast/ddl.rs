@@ -1014,6 +1014,8 @@ pub struct CreateIndexStmt {
     pub global: bool,
     /// TiDB `INVISIBLE`: the optimizer ignores the new index.
     pub invisible: bool,
+    /// TiDB partial index predicate (`... WHERE <predicate>`).
+    pub where_clause: Option<String>,
 }
 
 impl CreateIndexStmt {
@@ -1052,6 +1054,10 @@ impl CreateIndexStmt {
         ctx.write_str(")");
         if self.global {
             ctx.write_str(" /*T![global_index] GLOBAL */");
+        }
+        if let Some(predicate) = &self.where_clause {
+            ctx.write_str(" WHERE ");
+            ctx.write_str(predicate);
         }
         Ok(())
     }

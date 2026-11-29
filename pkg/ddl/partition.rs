@@ -324,6 +324,12 @@ pub fn attach_partitions(
     if let Some(expr) = &spec.expr {
         // TiDB stores expression keys in `expr` with an empty column list.
         part = part.with_expr_key(expr.clone());
+    } else if key_cols.is_empty() {
+        // `PARTITION BY KEY ()` partitions by the primary key columns; the
+        // metadata keeps an empty column list (`PartitionInfo::new` prefills
+        // one empty name, which would otherwise read as an unknown column).
+        part.columns.clear();
+        part.expr.clear();
     } else {
         part = part.with_columns(key_cols);
     }
@@ -434,34 +440,87 @@ fn validate_partition_expr(info: &TableInfo, spec: &PartitionOption) -> Result<(
     Ok(())
 }
 
+/// Primary-key columns of a table, in index order.
+fn primary_key_columns(info: &TableInfo) -> Vec<String> {
+    info.indices
+        .iter()
+        .find(|idx| idx.primary)
+        .map(|pk| {
+            pk.columns
+                .iter()
+                .map(|c| c.name.o().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Partitioning columns a table has, from the stored partition info.
+fn stored_partition_key_columns(info: &TableInfo) -> Vec<String> {
+    let Some(part) = &info.partition else {
+        return Vec::new();
+    };
+    let columns: Vec<String> = part.columns.iter().map(|c| c.o().to_string()).collect();
+    if columns.is_empty() && part.expr.is_empty() {
+        // `PARTITION BY KEY ()` uses the primary key columns.
+        return if part.tp == PartitionType::Key {
+            primary_key_columns(info)
+        } else {
+            Vec::new()
+        };
+    }
+    partition_key_column_names(info, &columns, &part.expr)
+}
+
+/// Columns named by a partitioning function: the explicit column list, or
+/// every table column referenced by an expression key.
+fn partition_key_column_names(info: &TableInfo, columns: &[String], expr: &str) -> Vec<String> {
+    if !columns.is_empty() {
+        return columns.iter().map(|c| c.to_ascii_lowercase()).collect();
+    }
+    let expr = expr.to_ascii_lowercase();
+    info.columns
+        .iter()
+        .filter(|c| !c.hidden)
+        .filter(|c| {
+            let name = c.name.o().to_ascii_lowercase();
+            expr.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                .any(|tok| tok == name)
+        })
+        .map(|c| c.name.o().to_ascii_lowercase())
+        .collect()
+}
+
+/// TiDB `checkPartitioningKeysConstraints` (1503): a CLUSTERED index must
+/// contain every partitioning column.
+fn validate_clustered_partition_key(info: &TableInfo, part_cols: &[String]) -> Result<()> {
+    if part_cols.is_empty() || !info.pk_is_clustered() {
+        return Ok(());
+    }
+    let Some(pk) = info.indices.iter().find(|idx| idx.primary) else {
+        return Ok(());
+    };
+    let covers = part_cols.iter().all(|pc| {
+        pk.columns
+            .iter()
+            .any(|ic| ic.length < 0 && ic.name.o().eq_ignore_ascii_case(pc))
+    });
+    if covers {
+        return Ok(());
+    }
+    Err(Error::new(
+        1503,
+        "A CLUSTERED INDEX must include all columns in the table's partitioning function",
+    ))
+}
+
 /// TiDB 8264: a UNIQUE/PRIMARY index on a partitioned table must include every
 /// partitioning column as a full (non-prefix) key part, or be declared GLOBAL.
 pub fn validate_unique_indexes_cover_partition_key(info: &TableInfo) -> Result<()> {
-    let Some(part) = &info.partition else {
-        return Ok(());
-    };
-    let part_cols: Vec<String> = if !part.columns.is_empty() {
-        part.columns
-            .iter()
-            .map(|c| c.o().to_ascii_lowercase())
-            .collect()
-    } else {
-        // Expression key: every table column referenced by the expression.
-        let expr = part.expr.to_ascii_lowercase();
-        info.columns
-            .iter()
-            .filter(|c| !c.hidden)
-            .filter(|c| {
-                let name = c.name.o().to_ascii_lowercase();
-                expr.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-                    .any(|tok| tok == name)
-            })
-            .map(|c| c.name.o().to_ascii_lowercase())
-            .collect()
-    };
+    let part_cols = stored_partition_key_columns(info);
     if part_cols.is_empty() {
         return Ok(());
     }
+    validate_clustered_partition_key(info, &part_cols)?;
     for idx in &info.indices {
         if !idx.unique && !idx.primary {
             continue;
@@ -2559,6 +2618,14 @@ pub fn repartition(
         Some(part) => part.definitions.iter().map(|d| d.id).collect::<Vec<_>>(),
         None => vec![info.id],
     };
+    // TiDB `checkPartialIndex` (8200): a table with a partial index cannot be
+    // (re)partitioned.
+    if info.indices.iter().any(|idx| idx.where_clause.is_some()) {
+        return Err(Error::new(
+            8200,
+            "Unsupported add partial index: partial index is not supported on partitioned table",
+        ));
+    }
     let mut txn = storage.begin()?;
     for id in physical_ids {
         let start = encode_table_prefix(id);
@@ -2570,6 +2637,32 @@ pub fn repartition(
         }
     }
     drop(txn);
+    // TiDB checks the clustered-PK constraint against the new partitioning
+    // function before it validates the `UPDATE INDEXES` list
+    // (`… UPDATE INDEXES (\`primary\` global, missing local)` is 1503, not 1280).
+    {
+        let spec_cols = if !spec.columns.is_empty() {
+            spec.columns.clone()
+        } else if !spec.column.is_empty() {
+            vec![spec.column.clone()]
+        } else {
+            Vec::new()
+        };
+        let part_cols = partition_key_column_names(
+            &info,
+            &spec_cols,
+            spec.expr.as_deref().unwrap_or_default(),
+        );
+        // `PARTITION BY KEY ()` partitions by the primary key columns.
+        let part_cols = if part_cols.is_empty()
+            && spec.tp == sealdb_parser::ast::PartitionType::Key
+        {
+            primary_key_columns(&info)
+        } else {
+            part_cols
+        };
+        validate_clustered_partition_key(&info, &part_cols)?;
+    }
     // TiDB `... UPDATE INDEXES (idx GLOBAL, idx2 LOCAL)`: the explicit option
     // overrides the current locality; unknown or repeated names are 1280.
     let mut seen = std::collections::HashSet::new();
@@ -2593,6 +2686,12 @@ pub fn repartition(
         }
     }
     let new_global = |idx: &sealdb_meta::IndexInfo| -> bool {
+        // TiDB: an `ALTER TABLE … PARTITION BY` without `UPDATE INDEXES`
+        // rebuilds every index but keeps its current locality; with the list,
+        // only the named indexes change locality.
+        if update_indexes.is_empty() {
+            return idx.global;
+        }
         update_indexes
             .iter()
             .find(|u| u.name.eq_ignore_ascii_case(idx.name.o()))

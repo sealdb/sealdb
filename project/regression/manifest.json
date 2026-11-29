@@ -410,7 +410,7 @@
     {
       "name": "ddl/integration",
       "wave": "R6",
-      "status": "pending",
+      "status": "green",
       "test": "t/ddl/integration.test",
       "result": "r/ddl/integration.result",
       "has_result": true,
