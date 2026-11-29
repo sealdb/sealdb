@@ -148,6 +148,42 @@ pub fn alter_table(
                 _ => {}
             }
         }
+        // TiDB resolves a spec's `FIRST`/`AFTER <col>` position against the
+        // table as it was before the statement: a multi-spec ALTER cannot
+        // position a column relative to one it adds (or moves) itself (1054).
+        for spec in &stmt.specs {
+            let (target, position) = match spec {
+                AlterTableSpec::AddColumn {
+                    column, position, ..
+                } => (Some(column.name.as_str()), position),
+                AlterTableSpec::ChangeColumn {
+                    new_name, position, ..
+                } => (Some(new_name.as_str()), position),
+                AlterTableSpec::ModifyColumn {
+                    name, position, ..
+                } => (Some(name.as_str()), position),
+                _ => (None, &ColumnPosition::None),
+            };
+            let ColumnPosition::After(after) = position else {
+                continue;
+            };
+            let Some(after_col) = current
+                .columns
+                .iter()
+                .find(|c| c.name.o().eq_ignore_ascii_case(after))
+            else {
+                return Err(Error::new(
+                    ERR_BAD_FIELD,
+                    format!("Unknown column '{after}' in '{table}'"),
+                ));
+            };
+            if target.is_some_and(|name| name.eq_ignore_ascii_case(after_col.name.o())) {
+                return Err(Error::new(
+                    ERR_BAD_FIELD,
+                    format!("Unknown column '{after}' in '{table}'"),
+                ));
+            }
+        }
         if !drop_names.is_empty() {
             let info = current;
             let visible = info.columns.iter().filter(|c| !c.hidden).count();

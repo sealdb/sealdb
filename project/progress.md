@@ -5841,3 +5841,15 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 回归修复：多对 `RENAME TABLE` 在逐 spec 缓存表拦截之前走独立路径，补上与 `RENAME TABLE` 单表一致的 8242（`ddl/integration` 的 cached-table rename 用例）。
 - 证据：`-s memory -t ddl/bdr_mode --status pending` PASS；`-s tikv -t ddl/bdr_mode` PASS；`-s memory -t local/bdrcheck`（本机冒烟，已录入 `local/bdrcheck.result`）PASS；`-s tikv -t ddl/integration` PASS；全量 memory green 回归 `PASS: memory=175 tikv=0 skipped=80`。
 - 状态：manifest `ddl/bdr_mode` → `green`、`local/bdrcheck` → `local`，green 166 / in_progress 9 / pending 69（255 套）。
+
+### 2026-11-29 — `ddl/bdr_mode` 转绿（green 166）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目（`primary`/`secondary` 两种 BDR 角色的 DDL 限制矩阵、错误 8263）。
+- 新增模块：`pkg/ddl/bdr.rs` 实现 `check_bdr_restricted`，在 `Domain::execute_ddl` 最前面按 `ADMIN SET BDR ROLE` 的角色裁决，对齐 TiDB `deniedByBDR`。
+- 口径要点：`primary` 下 `ADD COLUMN`（可空或有默认值）、普通索引增删/改名/可见性、`ALTER COLUMN SET DEFAULT`、表注释、`ADD PARTITION`、TTL、视图增删放行；`MODIFY/CHANGE COLUMN` 仅在类型不变且带 `DEFAULT` 时放行；`secondary` 只放行 placement policy / resource group。
+- 语法补齐：多表 `RENAME TABLE a TO b, c TO d`（`AlterTableSpec::RenameTables`，按语句前 schema 解析并支持表交换）、`ALTER TABLE … AUTO_RANDOM_BASE`、`ALTER PLACEMENT POLICY`、`ALTER DATABASE … PLACEMENT POLICY`、`ALTER TABLE [PARTITION p] PLACEMENT POLICY`。
+- 错误码：新增 `ERR_BDR_RESTRICTED_DDL`（8263，`HY000`，`ErrBDRRestrictedDDL`）。
+- 回归修复：多表 `RENAME TABLE` 走独立路径前补缓存表 8242 判定（`ddl/integration` 复验）。
+- 新增 suite：`local/bdrcheck`（SealDB 本地冒烟，`role = none` 下全部 DDL 放行）转为 `local` 并有金样。
+- 证据：`run-tests.sh -s memory -t ddl/bdr_mode --status pending` PASS；`-s tikv -t ddl/bdr_mode` PASS；`-s memory -t local/bdrcheck --status pending` PASS；`-s tikv -t ddl/integration` PASS；全量 memory green 回归 `PASS: memory=175 tikv=0 skipped=80`。
+- 状态：manifest `ddl/bdr_mode` → `green`，green 166 / in_progress 9 / pending 69。
