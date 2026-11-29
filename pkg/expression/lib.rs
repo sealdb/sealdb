@@ -12,6 +12,7 @@ pub mod evaluator;
 pub mod funcs;
 pub mod memquota;
 pub mod plancodec;
+pub mod sequence;
 pub mod shard;
 pub mod sql_digest;
 pub mod vectorized;

@@ -31,7 +31,9 @@ use sealdb_errno::{
     ERR_TOO_MANY_FIELDS, ERR_TTL_DROP_COLUMN, ERR_TTL_FK_REFERENCED, ERR_TTL_INVALID_COLUMN,
     ERR_TTL_NO_CONFIG, ERR_UNKNOWN_ERROR, ERR_UNKNOWN_PARTITION, ERR_UNSUPPORTED_DDL_OPERATION,
     ERR_UNSUPPORTED_MODIFY_CHARSET, ERR_UNSUPPORTED_ON_CACHE_TABLE,
-    ERR_UNSUPPORTED_ON_GENERATED_COLUMN, ERR_WARN_TABLE_TYPE_NOT_SUPPORT_FULLTEXT,
+    ERR_UNSUPPORTED_ON_GENERATED_COLUMN,
+    ERR_UNSUPPORTED_USING_SEQUENCE_AS_DEFAULT_VALUE,
+    ERR_WARN_TABLE_TYPE_NOT_SUPPORT_FULLTEXT,
     ERR_WRONG_OBJECT, Error, Result,
 };
 use sealdb_infoschema::InfoSchema;
@@ -1032,9 +1034,15 @@ fn alter_column_default(
     };
     if let Some(default) = default {
         let field_type = info.columns[pos].field_type.clone();
+        let sequence_default = crate::create_table::is_sequence_default_expr(default);
+        if sequence_default {
+            crate::create_table::validate_sequence_default_type(name, &field_type)?;
+        }
         let default = normalize_default(&field_type, default);
-        validate_default_literal(name, &field_type, Some(&default))?;
-        validate_default_fsp(name, &field_type, Some(&default))?;
+        if !sequence_default {
+            validate_default_literal(name, &field_type, Some(&default))?;
+            validate_default_fsp(name, &field_type, Some(&default))?;
+        }
         info.columns[pos].default_expr = Some(default);
     } else {
         info.columns[pos].default_expr = None;
@@ -1189,6 +1197,21 @@ fn add_column(
     // TiDB `columnDefToCol` → `checkColumnFieldLength`: over-long columns are an
     // error in strict mode and widen to TEXT/BLOB with warning 1246 otherwise.
     crate::create_table::check_varchar_max_length(new_col.name.o(), &mut new_col.field_type)?;
+    // A sequence default cannot be used for a newly added column: the existing
+    // rows have no value to backfill from it (8230).
+    if column
+        .default
+        .as_deref()
+        .is_some_and(crate::create_table::is_sequence_default_expr)
+    {
+        return Err(Error::new(
+            ERR_UNSUPPORTED_USING_SEQUENCE_AS_DEFAULT_VALUE,
+            format!(
+                "Unsupported using sequence as default value in add column '{}'",
+                column.name
+            ),
+        ));
+    }
     // A parenthesized expression default must be replica-safe (TiDB 1674);
     // `ALTER TABLE … ADD COLUMN … DEFAULT (uuid())` is rejected before any row
     // is rewritten.
@@ -2532,6 +2555,13 @@ fn change_column(
     // (`DefaultValue` stays nil unless the statement spells DEFAULT), so a
     // MODIFY/CHANGE that omits DEFAULT drops the old default instead of
     // revalidating it against the new type.
+    // A sequence default is an integer-only expression evaluated per row; its
+    // text is not a literal, so the literal checks below are skipped (8228 for
+    // a non-integer column type).
+    let sequence_default = default.is_some_and(crate::create_table::is_sequence_default_expr);
+    if sequence_default {
+        crate::create_table::validate_sequence_default_type(new_name, &new_ft)?;
+    }
     let effective_default = crate::create_table::normalize_lob_default(
         new_name,
         &new_ft,
@@ -2540,8 +2570,10 @@ fn change_column(
             .map(|default| normalize_default(&new_ft, &default)),
     )?;
     validate_display_width(new_name, &new_ft)?;
-    validate_default_literal(new_name, &new_ft, effective_default.as_deref())?;
-    validate_default_fsp(new_name, &new_ft, effective_default.as_deref())?;
+    if !sequence_default {
+        validate_default_literal(new_name, &new_ft, effective_default.as_deref())?;
+        validate_default_fsp(new_name, &new_ft, effective_default.as_deref())?;
+    }
     match effective_default {
         Some(default) => {
             info.columns[pos].origin_default_expr =

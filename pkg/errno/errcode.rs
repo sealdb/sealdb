@@ -231,6 +231,20 @@ pub const ERR_VIEW_RECURSIVE: i32 = 1462;
 pub const ERR_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION: i32 = 1792;
 /// TiDB `ErrCTEMaxRecursionDepth`: recursive CTE exceeded @@cte_max_recursion_depth.
 pub const ERR_CTE_MAX_RECURSION_DEPTH: i32 = 3636;
+/// TiDB `ErrSequenceRunOut`: `NEXTVAL` walked past the sequence's range (4135).
+pub const ERR_SEQUENCE_RUN_OUT: i32 = 4135;
+/// TiDB `ErrSequenceInvalidData`: sequence options disagree, e.g. a
+/// non-positive cache size (4136).
+pub const ERR_SEQUENCE_INVALID_DATA: i32 = 4136;
+/// TiDB `ErrUnknownSequence`: DROP/SHOW/ALTER/NEXTVAL of a missing sequence
+/// (4139).
+pub const ERR_UNKNOWN_SEQUENCE: i32 = 4139;
+/// TiDB `ErrUnsupportedSequenceDefaultValue`: `DEFAULT NEXTVAL(seq)` on a
+/// column type that cannot hold an integer sequence value (8228).
+pub const ERR_UNSUPPORTED_SEQUENCE_DEFAULT_VALUE: i32 = 8228;
+/// TiDB `ErrUnsupportedUsingSequenceAsDefaultValue`: a sequence default added
+/// together with the column by ALTER TABLE (8230).
+pub const ERR_UNSUPPORTED_USING_SEQUENCE_AS_DEFAULT_VALUE: i32 = 8230;
 /// TiDB `ErrFunctionalIndexOnJSONOrGeometryFunction`.
 pub const ERR_FUNCTIONAL_INDEX_ON_JSON_OR_GEOMETRY_FUNCTION: i32 = 3753;
 /// TiDB `ErrPrimaryKeyOnExprColumn`: `PRIMARY KEY ((a + b))`.

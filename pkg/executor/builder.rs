@@ -24,7 +24,8 @@ use sealdb_domain::Domain;
 use sealdb_errno::{Error, Result};
 use sealdb_kv::{LockWait, RowLock, Storage, TxnHandle};
 use sealdb_parser::ast::expressions::{
-    BetweenExpr, BinaryOpExpr, ExprNode, FuncCallExpr, PatternLikeExpr, ValueExpr,
+    BetweenExpr, BinaryOpExpr, CaseExpr, ExprNode, FuncCallExpr, FuncCastExpr, InListExpr,
+    IsNullExpr, PatternLikeExpr, UnaryOpExpr, ValueExpr,
 };
 use sealdb_parser::ast::{
     ByItem, ResultSetNode, SelectLock, SelectLockWait, SelectStmt, SetOprStmt, Statement, TableName,
@@ -156,6 +157,22 @@ impl ExecutorBuilder {
                 // hidden key column, so the SELECT expressions re-evaluate
                 // against it (`plus(t.a, 1)` → the stored `(a+1)` value).
                 let exprs = expr_index_read_exprs(&domain, child, current_db, exprs);
+                // TiDB folds a plain derived table's projection into its parent,
+                // so `select nextval(s), b from (select nextval(s) as b …) d`
+                // evaluates both calls for one row in select-list order. The
+                // plans keep the nested Projection (TiDB's EXPLAIN shape too), so
+                // fold them here when the body calls a sequence function.
+                if let Some(exec) = fold_derived_sequence_projection(
+                    child,
+                    &exprs,
+                    &names,
+                    stmt,
+                    &domain,
+                    current_db,
+                    &txn,
+                )? {
+                    return Ok(exec);
+                }
                 let mut exec = ProjectionExec::new(exprs, names, child_exec);
                 if select.fields.iter().any(|field| field.expr.has_subquery()) {
                     exec = exec.with_subquery(SubqueryEvalCtx::new(
@@ -4479,6 +4496,251 @@ fn illegal_mix_of_collations(
     )
 }
 
+/// Fold a derived table's `Projection` into the parent projection when the body
+/// calls a SEQUENCE function.
+///
+/// TiDB merges a plain derived table into its parent plan, so
+/// `SELECT nextval(s), b FROM (SELECT nextval(s) AS b, a FROM t) d` evaluates the
+/// outer call and then the substituted inner call for one row, in select-list
+/// order. The plans here keep the nested `Projection` (TiDB's EXPLAIN shape as
+/// well), which would evaluate the whole child chunk first, so fold the
+/// expressions at execution time. Sequence calls are the only select-list
+/// expressions whose relative evaluation order is observable.
+fn fold_derived_sequence_projection(
+    child: &PhysicalPlan,
+    outer: &[ExprNode],
+    names: &[String],
+    stmt: &Statement,
+    domain: &Arc<Domain>,
+    current_db: &str,
+    txn: &Arc<TxnHandle>,
+) -> Result<Option<Box<dyn Executor>>> {
+    let PhysicalPlan::CTE {
+        name,
+        columns,
+        seed,
+        recursive_plan,
+        inline,
+        recursive,
+        limit,
+        offset,
+        ..
+    } = child
+    else {
+        return Ok(None);
+    };
+    if !*inline
+        || *recursive
+        || recursive_plan.is_some()
+        || limit.is_some()
+        || offset.is_some()
+        || columns.is_empty()
+    {
+        return Ok(None);
+    }
+    let PhysicalPlan::Projection {
+        child: inner_child, ..
+    } = seed.as_ref()
+    else {
+        return Ok(None);
+    };
+    if columns.is_empty() {
+        return Ok(None);
+    }
+    let with = stmt
+        .with_clause()
+        .ok_or_else(|| Error::unsupported("CTE without WITH"))?;
+    let seed_select = with.seed_select(name)?;
+    // The body's SELECT-list expressions, computed the same way the nested
+    // `Projection` executor would build them.
+    let from_cols = select_from_column_names(&seed_select, domain, current_db);
+    let substituted = seed_select
+        .from
+        .as_ref()
+        .filter(|_| seed_select.from_item.is_none() && seed_select.joins.is_empty())
+        .and_then(|from| {
+            let is = domain.infoschema();
+            let (db, table) = from.qualified(current_db);
+            let info = is.table_by_name(&db, &table)?;
+            sealdb_planner::core::expr_index::substitute_generated_columns(info, &seed_select)
+        });
+    let (mut inner_exprs, _) =
+        expand_projection_fields(substituted.as_ref().unwrap_or(&seed_select), &from_cols);
+    if inner_exprs.len() != columns.len() || !inner_exprs.iter().any(expr_calls_sequence) {
+        return Ok(None);
+    }
+    // The moved expressions keep the derived body's own SELECT-list rewrites.
+    sealdb_planner::mark_json_temporal_cast_fields(
+        &mut inner_exprs,
+        &seed_select,
+        Some(&domain.infoschema()),
+        current_db,
+    );
+    let inner_exprs = resolve_collation_exprs(domain, &seed_select, current_db, inner_exprs)?;
+    let inner_exprs = resolve_binary_case_convert_exprs(domain, &seed_select, current_db, inner_exprs);
+    let inner_exprs = expr_index_read_exprs(domain, inner_child, current_db, inner_exprs);
+    let Some(merged) = fold_derived_exprs(outer, columns, &inner_exprs) else {
+        return Ok(None);
+    };
+    let inner_exec = ExecutorBuilder::build(
+        inner_child,
+        &Statement::Select(seed_select),
+        Arc::clone(domain),
+        current_db,
+        Arc::clone(txn),
+    )?;
+    let exec = ProjectionExec::new(merged, names.to_vec(), inner_exec);
+    Ok(Some(Box::new(exec)))
+}
+
+/// Substitute references to a derived table's output columns with the
+/// expressions of its (folded) body projection. `None` when an expression has a
+/// scope of its own (subquery / window function).
+fn fold_derived_exprs(
+    outer: &[ExprNode],
+    columns: &[String],
+    inner: &[ExprNode],
+) -> Option<Vec<ExprNode>> {
+    outer
+        .iter()
+        .map(|expr| fold_derived_expr(expr, columns, inner))
+        .collect()
+}
+
+fn fold_derived_expr(expr: &ExprNode, columns: &[String], inner: &[ExprNode]) -> Option<ExprNode> {
+    Some(match expr {
+        ExprNode::Column(col) => {
+            let idx = columns.iter().position(|name| {
+                name.rsplit('.')
+                    .next()
+                    .unwrap_or(name.as_str())
+                    .eq_ignore_ascii_case(&col.name)
+            })?;
+            inner.get(idx)?.clone()
+        }
+        ExprNode::Value(value) => ExprNode::Value(value.clone()),
+        ExprNode::Binary(bin) => ExprNode::Binary(BinaryOpExpr {
+            op: bin.op,
+            left: Box::new(fold_derived_expr(&bin.left, columns, inner)?),
+            right: Box::new(fold_derived_expr(&bin.right, columns, inner)?),
+            single_cnf_item: bin.single_cnf_item,
+        }),
+        ExprNode::Unary(unary) => ExprNode::Unary(UnaryOpExpr {
+            op: unary.op,
+            expr: Box::new(fold_derived_expr(&unary.expr, columns, inner)?),
+        }),
+        ExprNode::Func(func) => {
+            // A sequence builtin's argument is a sequence name, not a row column.
+            if sealdb_expression::sequence::is_sequence_func(&func.name) {
+                return Some(ExprNode::Func(func.clone()));
+            }
+            ExprNode::Func(FuncCallExpr {
+                name: func.name.clone(),
+                args: func
+                    .args
+                    .iter()
+                    .map(|arg| fold_derived_expr(arg, columns, inner))
+                    .collect::<Option<Vec<_>>>()?,
+                distinct: func.distinct,
+                order_by: func
+                    .order_by
+                    .iter()
+                    .map(|(item, desc)| Some((fold_derived_expr(item, columns, inner)?, *desc)))
+                    .collect::<Option<Vec<_>>>()?,
+                separator: func.separator.clone(),
+            })
+        }
+        ExprNode::Cast(cast) => ExprNode::Cast(FuncCastExpr {
+            expr: Box::new(fold_derived_expr(&cast.expr, columns, inner)?),
+            target: cast.target.clone(),
+            json: cast.json,
+        }),
+        ExprNode::IsNull(is_null) => ExprNode::IsNull(IsNullExpr {
+            expr: Box::new(fold_derived_expr(&is_null.expr, columns, inner)?),
+            not: is_null.not,
+        }),
+        ExprNode::InList(in_list) => ExprNode::InList(InListExpr {
+            expr: Box::new(fold_derived_expr(&in_list.expr, columns, inner)?),
+            not: in_list.not,
+            list: in_list
+                .list
+                .iter()
+                .map(|item| fold_derived_expr(item, columns, inner))
+                .collect::<Option<Vec<_>>>()?,
+        }),
+        ExprNode::Between(between) => ExprNode::Between(BetweenExpr {
+            expr: Box::new(fold_derived_expr(&between.expr, columns, inner)?),
+            not: between.not,
+            low: Box::new(fold_derived_expr(&between.low, columns, inner)?),
+            high: Box::new(fold_derived_expr(&between.high, columns, inner)?),
+        }),
+        ExprNode::Like(like) => ExprNode::Like(PatternLikeExpr {
+            expr: Box::new(fold_derived_expr(&like.expr, columns, inner)?),
+            not: like.not,
+            pattern: Box::new(fold_derived_expr(&like.pattern, columns, inner)?),
+            ci: like.ci,
+        }),
+        ExprNode::Case(case) => ExprNode::Case(CaseExpr {
+            operand: match &case.operand {
+                Some(operand) => Some(Box::new(fold_derived_expr(operand, columns, inner)?)),
+                None => None,
+            },
+            when_then: case
+                .when_then
+                .iter()
+                .map(|(when, then)| {
+                    Some((
+                        fold_derived_expr(when, columns, inner)?,
+                        fold_derived_expr(then, columns, inner)?,
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()?,
+            else_expr: match &case.else_expr {
+                Some(else_expr) => Some(Box::new(fold_derived_expr(else_expr, columns, inner)?)),
+                None => None,
+            },
+        }),
+        // Subqueries / window functions / row constructors: own scope.
+        _ => return None,
+    })
+}
+
+/// `true` when `expr` calls `nextval` / `lastval` / `setval`.
+fn expr_calls_sequence(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::Func(func) => {
+            sealdb_expression::sequence::is_sequence_func(&func.name)
+                || func.args.iter().any(expr_calls_sequence)
+        }
+        ExprNode::Binary(bin) => {
+            expr_calls_sequence(&bin.left) || expr_calls_sequence(&bin.right)
+        }
+        ExprNode::Unary(unary) => expr_calls_sequence(&unary.expr),
+        ExprNode::Cast(cast) => expr_calls_sequence(&cast.expr),
+        ExprNode::IsNull(is_null) => expr_calls_sequence(&is_null.expr),
+        ExprNode::InList(in_list) => {
+            expr_calls_sequence(&in_list.expr) || in_list.list.iter().any(expr_calls_sequence)
+        }
+        ExprNode::Between(between) => {
+            expr_calls_sequence(&between.expr)
+                || expr_calls_sequence(&between.low)
+                || expr_calls_sequence(&between.high)
+        }
+        ExprNode::Like(like) => {
+            expr_calls_sequence(&like.expr) || expr_calls_sequence(&like.pattern)
+        }
+        ExprNode::Case(case) => {
+            case.operand.iter().any(|expr| expr_calls_sequence(expr))
+                || case
+                    .when_then
+                    .iter()
+                    .any(|(when, then)| expr_calls_sequence(when) || expr_calls_sequence(then))
+                || case.else_expr.iter().any(|expr| expr_calls_sequence(expr))
+        }
+        _ => false,
+    }
+}
+
 /// Attach FROM table name onto bare columns so overflow messages match TiDB
 /// (`db.table.col`).
 fn qualify_expr_table(expr: ExprNode, table: &str) -> ExprNode {
@@ -4497,6 +4759,10 @@ fn qualify_expr_table(expr: ExprNode, table: &str) -> ExprNode {
             ExprNode::Unary(u)
         }
         ExprNode::Func(mut f) => {
+            // Sequence builtins take a sequence name, not a row column.
+            if sealdb_expression::sequence::is_sequence_func(&f.name) {
+                return ExprNode::Func(f);
+            }
             f.args = f
                 .args
                 .into_iter()

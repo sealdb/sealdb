@@ -15,7 +15,8 @@ use sealdb_errno::{
     ERR_TOO_BIG_FIELDLENGTH, ERR_TOO_BIG_PRECISION, ERR_TOO_LONG_FIELD_COMMENT,
     ERR_TOO_LONG_INDEX_COMMENT, ERR_TOO_LONG_TABLE_COMMENT, ERR_TOO_MANY_FIELDS, ERR_TOO_MANY_KEYS,
     ERR_TTL_INVALID_COLUMN, ERR_TTL_UNSUPPORTED_PK_TYPE, ERR_UNKNOWN_ERROR,
-    ERR_UNSUPPORTED_DDL_OPERATION, ERR_VIEW_WRONG_LIST, ERR_WARN_TABLE_TYPE_NOT_SUPPORT_FULLTEXT,
+    ERR_UNSUPPORTED_DDL_OPERATION, ERR_UNSUPPORTED_SEQUENCE_DEFAULT_VALUE, ERR_VIEW_WRONG_LIST,
+    ERR_WARN_TABLE_TYPE_NOT_SUPPORT_FULLTEXT,
     ERR_WRONG_AUTO_KEY, ERR_WRONG_COLUMN_NAME, ERR_WRONG_DB_NAME, ERR_WRONG_FK_DEF,
     ERR_WRONG_FK_OPTION_FOR_GENERATED_COLUMN, ERR_WRONG_NAME_FOR_INDEX,
     ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT, ERR_WRONG_TABLE_NAME, Error, Result,
@@ -844,6 +845,44 @@ fn empty_default_allowed(field_type: &FieldType) -> bool {
 /// TiDB `checkDefaultValue` on a quoted literal: the value must convert to the
 /// column type with truncation/overflow errors raised (`GetColDefaultValue`
 /// evaluates with `LevelError`, so this is independent of `sql_mode`).
+/// Does a column `DEFAULT` call a SEQUENCE (`nextval(seq)`, possibly wrapped in
+/// parentheses)? TiDB validates such a default separately (8228 / 8230) and
+/// evaluates it for every inserted row instead of pinning a literal.
+pub(crate) fn is_sequence_default_expr(default: &str) -> bool {
+    let mut text = default.trim();
+    while let Some(rest) = text.strip_prefix('(') {
+        text = rest.trim_start();
+    }
+    let Some(prefix) = text.get(.."nextval".len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("nextval") {
+        return false;
+    }
+    text["nextval".len()..].trim_start().starts_with('(')
+}
+
+/// TiDB only accepts a sequence default on an integer column (8228 otherwise).
+pub(crate) fn is_integer_column(field_type: &FieldType) -> bool {
+    matches!(
+        field_type.tp,
+        TYPE_TINY | TYPE_SHORT | TYPE_INT24 | TYPE_LONG | TYPE_LONG_LONG
+    )
+}
+
+/// Reject a sequence default that the column type cannot hold (8228).
+pub(crate) fn validate_sequence_default_type(name: &str, field_type: &FieldType) -> Result<()> {
+    if is_integer_column(field_type) {
+        return Ok(());
+    }
+    Err(Error::new(
+        ERR_UNSUPPORTED_SEQUENCE_DEFAULT_VALUE,
+        format!("Unsupported sequence default value for column type '{name}'"),
+    ))
+}
+
+/// TiDB `validate_default_literal` for a column definition, aware of sequence
+/// expression defaults (which are not literals at all).
 pub(crate) fn validate_default_literal(
     name: &str,
     field_type: &FieldType,
@@ -1681,6 +1720,13 @@ pub fn build_table_info_with_defaults(
         // raw bytes in the column charset; rewrite them to UTF-8.
         decode_enum_set_binary_literals(&mut info.field_type);
         validate_enum_set_members(&info.name.o().to_string(), &info.field_type)?;
+        let sequence_default = col
+            .default
+            .as_deref()
+            .is_some_and(is_sequence_default_expr);
+        if sequence_default {
+            validate_sequence_default_type(info.name.o(), &info.field_type)?;
+        }
         let default = col.default.as_deref().map(|default| {
             normalize_expression_default(&normalize_default(&info.field_type, default))
         });
@@ -1732,16 +1778,18 @@ pub fn build_table_info_with_defaults(
                     .to_string(),
             );
         }
-        validate_default_literal(
-            info.name.o(),
-            &info.field_type,
-            info.default_expr.as_deref(),
-        )?;
-        validate_default_fsp(
-            info.name.o(),
-            &info.field_type,
-            info.default_expr.as_deref(),
-        )?;
+        if !sequence_default {
+            validate_default_literal(
+                info.name.o(),
+                &info.field_type,
+                info.default_expr.as_deref(),
+            )?;
+            validate_default_fsp(
+                info.name.o(),
+                &info.field_type,
+                info.default_expr.as_deref(),
+            )?;
+        }
         validate_on_update(info.name.o(), &info.field_type, col.on_update.as_deref())?;
         // TiDB `checkPriKeyConstraint` / `checkDefaultValue`: `DEFAULT NULL` is
         // only legal on a nullable column. On a primary key column the error

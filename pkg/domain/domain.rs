@@ -5,7 +5,7 @@ use sealdb_ddl::execute_ddl;
 use sealdb_errno::{ERR_LOCK_WAIT_TIMEOUT, ERR_UNKNOWN_ERROR, Error, Result};
 use sealdb_infoschema::InfoSchema;
 use sealdb_kv::{MemStorage, Storage};
-use sealdb_meta::{Job, JobState, Mutator};
+use sealdb_meta::{Job, JobState, Mutator, SequenceInfo, TableInfo};
 use sealdb_parser::ast::Statement;
 use sealdb_planner::InstancePlanCache;
 use sealdb_privilege::{Manager, PRIVILEGE_STORAGE_KEY};
@@ -150,6 +150,10 @@ struct Inner {
     auto_random_chunks: HashMap<i64, (i64, i64)>,
     /// The same cache for `_tidb_rowid` on heap tables.
     handle_chunks: HashMap<i64, (i64, i64, i64)>,
+    /// Reserved `NEXTVAL` cache blocks: `table_id → (next, remaining, step)`.
+    /// TiDB reserves `cache_value` values at a time and persists the block
+    /// boundary in `SequenceInfo::next_value`.
+    sequence_blocks: HashMap<i64, (i64, i64, i64)>,
 }
 
 /// Mutator + InfoSchema captured before the first DDL in an explicit
@@ -179,6 +183,28 @@ fn seek_first_auto_id(cursor: i64, increment: i64, offset: i64) -> i64 {
     } else {
         min.saturating_add(increment - rem)
     }
+}
+
+/// First value on a sequence's progression at or after `from`: values are
+/// congruent to `start` modulo the increment, and a negative increment rounds
+/// down. TiDB `SeekToFirstSequenceValue` does the same after RESTART/SETVAL.
+fn sequence_seek(seq: &SequenceInfo, from: i128) -> i128 {
+    let step = i128::from(seq.increment);
+    if step == 0 {
+        return from;
+    }
+    let start = i128::from(seq.start);
+    let modulus = step.abs();
+    let mut delta = (from - start) % modulus;
+    if delta < 0 {
+        delta += modulus;
+    }
+    if step > 0 { from + delta } else { from - delta }
+}
+
+/// Clamp an i128 sequence cursor to the storable `i64` range.
+fn clamp_i128(value: i128) -> i64 {
+    value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
 impl Domain {
@@ -246,6 +272,7 @@ impl Domain {
                 auto_id_chunks: HashMap::new(),
                 auto_random_chunks: HashMap::new(),
                 handle_chunks: HashMap::new(),
+                sequence_blocks: HashMap::new(),
             }),
             storage,
             privilege: Arc::new(privilege),
@@ -1083,6 +1110,14 @@ impl Domain {
         for table_id in inner.meta.take_auto_random_resets() {
             inner.auto_random_chunks.remove(&table_id);
         }
+        // Sequence DDL rebases or removes the persisted block boundary; drop
+        // every reserved block so the next `NEXTVAL` reads the new state.
+        if matches!(
+            stmt,
+            Statement::CreateSequence(_) | Statement::AlterSequence(_) | Statement::DropSequence(_)
+        ) {
+            inner.sequence_blocks.clear();
+        }
         // `TRUNCATE` resets the persisted allocators; drop any reserved
         // session-local chunk too, otherwise the next insert continues from
         // the old cache cursor instead of restarting at 1.
@@ -1133,37 +1168,129 @@ impl Domain {
         inner.jobs.iter().rev().cloned().collect()
     }
 
-    /// Allocate the next value for a SEQUENCE (TiDB `NEXTVAL`).
-    pub fn next_sequence_value(&self, schema: &str, name: &str) -> Result<i64> {
-        let mut inner = self.inner.lock().expect("domain sequence lock");
-        let is = inner.infoschema.clone();
-        let db = is.schema_by_name(schema).ok_or_else(|| {
+    /// Look up a SEQUENCE by name, with TiDB's error codes.
+    fn sequence_table(
+        inner: &Inner,
+        schema: &str,
+        name: &str,
+    ) -> Result<(i64, TableInfo)> {
+        let qualified = format!("{schema}.{name}");
+        let db = inner.infoschema.schema_by_name(schema).ok_or_else(|| {
             sealdb_errno::Error::new(
                 sealdb_errno::ERR_BAD_DB,
                 format!("Unknown database '{schema}'"),
             )
         })?;
-        let table = is.table_by_name(schema, name).ok_or_else(|| {
-            sealdb_errno::Error::new(
-                sealdb_errno::ERR_NO_SUCH_TABLE,
-                format!("Table '{schema}.{name}' doesn't exist"),
-            )
-        })?;
+        let table = match inner.infoschema.table_by_name(schema, name) {
+            Some(table) => table.clone(),
+            None => {
+                return Err(sealdb_errno::Error::new(
+                    sealdb_errno::ERR_UNKNOWN_SEQUENCE,
+                    format!("Unknown SEQUENCE: '{qualified}'"),
+                ));
+            }
+        };
         if !table.is_sequence() {
             return Err(sealdb_errno::Error::new(
                 sealdb_errno::ERR_WRONG_OBJECT,
-                format!("'{schema}.{name}' is not SEQUENCE"),
+                format!("'{qualified}' is not SEQUENCE"),
             ));
         }
-        let mut info = table.clone();
+        Ok((db.id, table))
+    }
+
+    /// Allocate the next value for a SEQUENCE (TiDB `NEXTVAL`). Values are
+    /// reserved in `cache_value` blocks; `SequenceInfo::next_value` is the
+    /// first value of the next block. TiDB only hands out values on the
+    /// `(value - start) % increment == 0` progression, so a rebased cursor
+    /// (RESTART WITH / SETVAL) snaps forward to the next valid value.
+    pub fn next_sequence_value(&self, schema: &str, name: &str) -> Result<i64> {
+        let mut inner = self.inner.lock().expect("domain sequence lock");
+        let (db_id, table) = Self::sequence_table(&inner, schema, name)?;
+        let table_id = table.id;
+        if let Some((next, remaining, step)) = inner.sequence_blocks.get(&table_id).copied()
+            && remaining > 0
+        {
+            inner.sequence_blocks.insert(
+                table_id,
+                (next.saturating_add(step), remaining - 1, step),
+            );
+            return Ok(next);
+        }
+        let qualified = format!("{schema}.{name}");
+        let mut info = table;
         let seq = info.sequence.as_mut().expect("is_sequence");
-        let value = seq.next_val().map_err(sealdb_errno::Error::unsupported)?;
-        inner.meta.update_table(db.id, &info)?;
+        let step = seq.increment;
+        let mut base = sequence_seek(seq, i128::from(seq.next_value));
+        let in_range = if step > 0 {
+            base <= i128::from(seq.max_value)
+        } else {
+            base >= i128::from(seq.min_value)
+        };
+        if !in_range {
+            if !seq.cycle {
+                return Err(sealdb_errno::Error::new(
+                    sealdb_errno::ERR_SEQUENCE_RUN_OUT,
+                    format!("Sequence '{qualified}' has run out"),
+                ));
+            }
+            base = i128::from(if step > 0 { seq.min_value } else { seq.max_value });
+        }
+        // The cached block never leaves `[min_value, max_value]`.
+        let cache = i128::from(if seq.cache { seq.cache_value.max(1) } else { 1 });
+        let room = if step > 0 {
+            (i128::from(seq.max_value) - base) / i128::from(step) + 1
+        } else {
+            (i128::from(seq.min_value) - base) / i128::from(step) + 1
+        };
+        let block = cache.min(room.max(1)).min(i128::from(i64::MAX)) as i64;
+        let block = block.max(1);
+        seq.next_value = clamp_i128(base + i128::from(step) * i128::from(block));
+        inner.sequence_blocks.insert(
+            table_id,
+            (
+                clamp_i128(base + i128::from(step)),
+                block - 1,
+                step,
+            ),
+        );
+        inner.meta.update_table(db_id, &info)?;
+        inner.infoschema = InfoSchema::from_meta(&inner.meta)?;
+        if !inner.defer_persist {
+            persist_meta(self.storage.as_ref(), &mut inner.meta)?;
+        }
+        Ok(clamp_i128(base))
+    }
+
+    /// `SETVAL(seq, value)`: make `value` the sequence's current value; the
+    /// next `NEXTVAL` returns the first value on the progression after it
+    /// (TiDB resets the cached block). Returns the value handed back to the
+    /// caller.
+    pub fn set_sequence_value(&self, schema: &str, name: &str, value: i64) -> Result<i64> {
+        let mut inner = self.inner.lock().expect("domain sequence lock");
+        let (db_id, table) = Self::sequence_table(&inner, schema, name)?;
+        inner.sequence_blocks.remove(&table.id);
+        let mut info = table;
+        let seq = info.sequence.as_mut().expect("is_sequence");
+        let from = if seq.increment > 0 {
+            i128::from(value) + 1
+        } else {
+            i128::from(value) - 1
+        };
+        seq.next_value = clamp_i128(sequence_seek(seq, from));
+        inner.meta.update_table(db_id, &info)?;
         inner.infoschema = InfoSchema::from_meta(&inner.meta)?;
         if !inner.defer_persist {
             persist_meta(self.storage.as_ref(), &mut inner.meta)?;
         }
         Ok(value)
+    }
+
+    /// Validate that `schema.name` names a SEQUENCE (used by `LASTVAL`, which
+    /// reads only session state).
+    pub fn check_sequence(&self, schema: &str, name: &str) -> Result<()> {
+        let inner = self.inner.lock().expect("domain sequence lock");
+        Self::sequence_table(&inner, schema, name).map(|_| ())
     }
 
     /// Flush in-memory Mutator after COMMIT of a txn that ran DDL.

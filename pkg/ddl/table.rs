@@ -171,10 +171,16 @@ pub fn drop_table(
                         format!("Unknown table '{schema}.{table}'"),
                     ));
                 }
+                // A SEQUENCE is not a base table either: `DROP TABLE seq` is an
+                // unknown table (1051), unlike `DROP VIEW seq` (1347).
                 if !stmt.is_view && tbl.is_sequence() {
+                    if stmt.if_exists {
+                        warnings.push((ERR_BAD_TABLE, format!("Unknown table '{schema}.{table}'")));
+                        continue;
+                    }
                     return Err(Error::new(
-                        ERR_WRONG_OBJECT,
-                        format!("'{schema}.{table}' is not BASE TABLE"),
+                        ERR_BAD_TABLE,
+                        format!("Unknown table '{schema}.{table}'"),
                     ));
                 }
                 drops.push((schema, table));

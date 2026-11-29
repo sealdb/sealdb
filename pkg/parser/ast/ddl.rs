@@ -818,8 +818,14 @@ pub struct SequenceOptionSet {
     pub min_value: Option<i64>,
     pub max_value: Option<i64>,
     pub start: Option<i64>,
+    /// `ALTER SEQUENCE … RESTART [WITH n]`: resets the current value without
+    /// changing the sequence's stored `START WITH` (`start` holds the target
+    /// when `WITH` was written).
+    pub restart: bool,
     pub cache: Option<i64>,
     pub cycle: Option<bool>,
+    /// `COMMENT 'text'` (stored in `SequenceInfo.comment`).
+    pub comment: Option<String>,
     pub no_min: bool,
     pub no_max: bool,
     pub no_cache: bool,
@@ -903,7 +909,13 @@ fn restore_seq_options(opts: &SequenceOptionSet, ctx: &mut RestoreCtx) {
         ctx.write_str(&format!(" MAXVALUE {v}"));
     }
     if let Some(v) = opts.start {
-        ctx.write_str(&format!(" START WITH {v}"));
+        if opts.restart {
+            ctx.write_str(&format!(" RESTART WITH {v}"));
+        } else {
+            ctx.write_str(&format!(" START WITH {v}"));
+        }
+    } else if opts.restart {
+        ctx.write_str(" RESTART");
     }
     if opts.no_cache {
         ctx.write_str(" NOCACHE");
@@ -912,6 +924,9 @@ fn restore_seq_options(opts: &SequenceOptionSet, ctx: &mut RestoreCtx) {
     }
     if let Some(cycle) = opts.cycle {
         ctx.write_str(if cycle { " CYCLE" } else { " NOCYCLE" });
+    }
+    if let Some(comment) = &opts.comment {
+        ctx.write_str(&format!(" COMMENT '{}'", comment.replace('\'', "''")));
     }
 }
 

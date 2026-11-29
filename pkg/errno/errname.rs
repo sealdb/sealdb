@@ -124,6 +124,13 @@ pub fn name_of(code: i32) -> &'static str {
         errcode::ERR_IDENTIFIER_TOO_LONG => "ErrTooLongIdent",
         errcode::ERR_VIEW_INVALID => "ErrViewInvalid",
         errcode::ERR_VIEW_RECURSIVE => "ErrViewRecursive",
+        errcode::ERR_SEQUENCE_RUN_OUT => "ErrSequenceRunOut",
+        errcode::ERR_SEQUENCE_INVALID_DATA => "ErrSequenceInvalidData",
+        errcode::ERR_UNKNOWN_SEQUENCE => "ErrUnknownSequence",
+        errcode::ERR_UNSUPPORTED_SEQUENCE_DEFAULT_VALUE => "ErrUnsupportedSequenceDefaultValue",
+        errcode::ERR_UNSUPPORTED_USING_SEQUENCE_AS_DEFAULT_VALUE => {
+            "ErrUnsupportedUsingSequenceAsDefaultValue"
+        }
         errcode::ERR_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION => "ErrCantExecuteInReadOnlyTransaction",
         errcode::ERR_CTE_MAX_RECURSION_DEPTH => "ErrCTEMaxRecursionDepth",
         errcode::ERR_FUNCTIONAL_INDEX_ON_JSON_OR_GEOMETRY_FUNCTION => {

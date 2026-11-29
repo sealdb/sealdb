@@ -1683,8 +1683,84 @@ fn string_operand_bytes(datum: &Datum) -> Option<&[u8]> {
     }
 }
 
+/// Sequence function argument: `nextval(seq)`, `nextval(db.seq)` or
+/// `nextval('db.seq')` — the sequence name as `(schema, name)`.
+fn sequence_call_target(arg: &ExprNode) -> Result<(Option<String>, String)> {
+    match arg {
+        ExprNode::Column(col) => {
+            let schema = col.schema.clone().or_else(|| col.table.clone());
+            Ok((schema, col.name.clone()))
+        }
+        ExprNode::Value(ValueExpr {
+            datum: Datum::Bytes(bytes),
+        }) => {
+            let raw = String::from_utf8_lossy(bytes).into_owned();
+            match raw.split_once('.') {
+                Some((schema, name)) => Ok((Some(schema.to_string()), name.to_string())),
+                None => Ok((None, raw)),
+            }
+        }
+        _ => Err(Error::new(
+            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            "sequence name must be an identifier",
+        )),
+    }
+}
+
 fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     match func.name.to_ascii_uppercase().as_str() {
+        // Sequence functions (`NEXTVAL` / `LASTVAL` / `SETVAL`) dispatch to the
+        // executing session's catalog hooks. When no session installed them
+        // (plan-time constant folding / EXPLAIN outside a statement) the arm is
+        // not taken and the call stays as-is for evaluation at run time.
+        "NEXTVAL" | "LASTVAL" | "SETVAL"
+            if crate::sequence::hooks_available() && !func.args.is_empty() =>
+        {
+            if std::env::var_os("SEALDB_SEQ_DEBUG").is_some() {
+                eprintln!("[seq-debug] eval {}", func.name);
+            }
+            let upper = func.name.to_ascii_uppercase();
+            let (seq_schema, seq_name) = sequence_call_target(&func.args[0])?;
+            match upper.as_str() {
+                "NEXTVAL" => {
+                    if func.args.len() != 1 {
+                        return Err(Error::new(
+                            sealdb_errno::ERR_WRONG_ARGUMENTS,
+                            "NEXTVAL requires 1 argument",
+                        ));
+                    }
+                    let value = crate::sequence::call_nextval(seq_schema.as_deref(), &seq_name)?;
+                    Ok(Datum::I64(value))
+                }
+                "LASTVAL" => {
+                    if func.args.len() != 1 {
+                        return Err(Error::new(
+                            sealdb_errno::ERR_WRONG_ARGUMENTS,
+                            "LASTVAL requires 1 argument",
+                        ));
+                    }
+                    let value = crate::sequence::call_lastval(seq_schema.as_deref(), &seq_name)?;
+                    Ok(Datum::I64(value))
+                }
+                _ => {
+                    if func.args.len() != 2 {
+                        return Err(Error::new(
+                            sealdb_errno::ERR_WRONG_ARGUMENTS,
+                            "SETVAL requires 2 arguments",
+                        ));
+                    }
+                    let raw = eval_expr_with_row(&func.args[1], schema, row)?;
+                    if raw.is_null() {
+                        return Ok(Datum::Null);
+                    }
+                    let value = raw.as_i64()?;
+                    match crate::sequence::call_setval(seq_schema.as_deref(), &seq_name, value)? {
+                        Some(value) => Ok(Datum::I64(value)),
+                        None => Ok(Datum::Null),
+                    }
+                }
+            }
+        }
         // `expr COLLATE name` / `CONVERT(expr USING charset)`: metadata-only
         // wrappers, the value is the operand unchanged.
         "__COLLATE" | "__CONVERT_USING" => {
@@ -3539,6 +3615,13 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
         }
         other => {
             let _ = other;
+            if std::env::var_os("SEALDB_SEQ_DEBUG").is_some() {
+                eprintln!(
+                    "[seq-debug] fallback {} hooks={}",
+                    func.name,
+                    crate::sequence::hooks_available()
+                );
+            }
             // TiDB resolves a function name like a table name: a qualified
             // name (`t.upper`, `db.fn`) is used as written, an unqualified one
             // takes the current database as its prefix, and with no database

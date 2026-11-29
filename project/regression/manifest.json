@@ -480,7 +480,7 @@
     {
       "name": "ddl/sequence",
       "wave": "R6",
-      "status": "pending",
+      "status": "green",
       "test": "t/ddl/sequence.test",
       "result": "r/ddl/sequence.result",
       "has_result": true,

@@ -104,6 +104,87 @@ struct PreparedStmt {
     db: String,
 }
 
+/// Privilege checks for sequence functions: `NEXTVAL`/`SETVAL` need INSERT on
+/// the sequence, `LASTVAL` needs SELECT (TiDB `checkSequencePriv`).
+struct SequencePrivs {
+    manager: Arc<sealdb_privilege::Manager>,
+    user: UserIdentity,
+    roles: Vec<UserIdentity>,
+}
+
+impl SequencePrivs {
+    fn require(&self, db: &str, table: &str, wanted: PrivilegeType) -> Result<()> {
+        if self
+            .manager
+            .request_verification_with_roles(&self.user, &self.roles, db, table, wanted)
+        {
+            return Ok(());
+        }
+        Err(sealdb_privilege::Manager::access_denied(
+            db, table, wanted, &self.user,
+        ))
+    }
+}
+
+/// Catalogue/session callbacks the expression evaluator uses for
+/// `NEXTVAL` / `LASTVAL` / `SETVAL` while one statement runs.
+fn build_sequence_hooks(
+    session: &Session,
+    current_db: &str,
+) -> sealdb_expression::sequence::SequenceHooks {
+    let domain = Arc::clone(&session.domain);
+    let last = Arc::clone(&session.sequence_last);
+    let privs = Arc::new(SequencePrivs {
+        manager: session.privilege_manager(),
+        user: session.current_user(),
+        roles: session
+            .active_roles
+            .lock()
+            .expect("session active roles lock")
+            .clone(),
+    });
+    let privs_next = Arc::clone(&privs);
+    let privs_last = Arc::clone(&privs);
+    let privs_set = Arc::clone(&privs);
+    let domain_next = Arc::clone(&domain);
+    let domain_set = Arc::clone(&domain);
+    let domain_last = Arc::clone(&domain);
+    let last_next = Arc::clone(&last);
+    // TiDB evaluates `SETVAL` once per statement: later rows see NULL.
+    let mut setval_done: HashSet<String> = HashSet::new();
+    sealdb_expression::sequence::SequenceHooks {
+        current_db: current_db.to_string(),
+        nextval: Box::new(move |schema, name| {
+            privs_next.require(schema, name, PrivilegeType::INSERT)?;
+            let value = domain_next.next_sequence_value(schema, name)?;
+            last_next
+                .lock()
+                .expect("session sequence last lock")
+                .insert(format!("{schema}.{name}"), value);
+            Ok(value)
+        }),
+        lastval: Box::new(move |schema, name| {
+            privs_last.require(schema, name, PrivilegeType::SELECT)?;
+            domain_last.check_sequence(schema, name)?;
+            Ok(last
+                .lock()
+                .expect("session sequence last lock")
+                .get(&format!("{schema}.{name}"))
+                .copied()
+                .unwrap_or(0))
+        }),
+        setval: Box::new(move |schema, name, value| {
+            privs_set.require(schema, name, PrivilegeType::INSERT)?;
+            let key = format!("{schema}.{name}");
+            if !setval_done.insert(key) {
+                return Ok(None);
+            }
+            let value = domain_set.set_sequence_value(schema, name, value)?;
+            Ok(Some(value))
+        }),
+    }
+}
+
 pub struct Session {
     parser: Parser,
     planner: PlanBuilder,
@@ -134,6 +215,8 @@ pub struct Session {
     time_zone: Mutex<String>,
     /// Session user variables (`SET @a = …` / `SELECT @a`).
     user_vars: Mutex<HashMap<String, sealdb_types::Datum>>,
+    /// Last value this session took from each SEQUENCE (`LASTVAL`).
+    sequence_last: Arc<Mutex<HashMap<String, i64>>>,
     /// Collation each user variable was assigned with (`(collation, charset)`),
     /// so `COLLATION(@v)` keeps it (TiDB stores it on the var's FieldType).
     user_var_collations: Mutex<HashMap<String, (String, String)>>,
@@ -296,6 +379,7 @@ impl Session {
             sql_mode: Mutex::new(globals.sql_mode),
             time_zone: Mutex::new("SYSTEM".to_string()),
             user_vars: Mutex::new(HashMap::new()),
+            sequence_last: Arc::new(Mutex::new(HashMap::new())),
             user_var_collations: Mutex::new(HashMap::new()),
             temp_tables: Mutex::new(HashMap::new()),
             temp_tables_on_commit_delete: Mutex::new(HashSet::new()),
@@ -548,8 +632,18 @@ impl Session {
                     .expect("session user vars lock")
                     .clone();
                 let before = vars.clone();
-                let (result, updated) =
-                    sealdb_expression::with_user_vars(vars, || self.execute_one(&stmt));
+                let seq_db = self
+                    .current_db
+                    .lock()
+                    .expect("session current_db lock")
+                    .clone();
+                let (result, updated) = sealdb_expression::sequence::with_sequence_hooks(
+                    build_sequence_hooks(self, &seq_db),
+                    || sealdb_expression::with_user_vars(vars, || self.execute_one(&stmt)),
+                );
+                if std::env::var_os("SEALDB_SEQ_DEBUG").is_some() {
+                    eprintln!("[seq-debug] statement done");
+                }
                 {
                     let mut stored = self.user_vars.lock().expect("session user vars lock");
                     for (key, value) in updated {
@@ -2797,10 +2891,6 @@ impl Session {
         apply_sql_select_limit(self, &mut expanded);
         let stmt = &expanded;
         let temp_hint_warnings = self.temp_index_merge_warnings(stmt, &current_db);
-        if let Some(result) = try_eval_nextval(self, stmt, &current_db)? {
-            drop(mdl_guard);
-            return Ok(result);
-        }
         if let Statement::Show(show) = stmt
             && show.kind == sealdb_parser::ast::ShowStmtKind::Warnings
         {
@@ -3971,6 +4061,19 @@ impl Session {
                     }
                 }
             }
+            Statement::Show(show) if show.kind == sealdb_parser::ast::ShowStmtKind::CreateSequence => {
+                if let Some(table) = &show.table {
+                    let (schema, name) = table.qualified(&current_db);
+                    // TiDB `buildShow` asks for `AllPrivMask` on the sequence and
+                    // reports the failure under the `SHOW` command.
+                    if !mgr.request_any_table_verification_with_roles(&user, &roles, &schema, &name)
+                    {
+                        return Err(sealdb_privilege::Manager::access_denied_command(
+                            &schema, &name, "SHOW", &user,
+                        ));
+                    }
+                }
+            }
             Statement::Show(show) if show.kind == sealdb_parser::ast::ShowStmtKind::CreateView => {
                 if let Some(table) = &show.table {
                     let (schema, name) = table.qualified(&current_db);
@@ -4580,6 +4683,31 @@ impl Session {
             Statement::DropTable(drop) => {
                 for table in &drop.tables {
                     require(&mgr, &user, &roles, table, &current_db, PrivilegeType::DROP)?;
+                }
+            }
+            Statement::CreateSequence(create) => {
+                require(
+                    &mgr,
+                    &user,
+                    &roles,
+                    &create.name,
+                    &current_db,
+                    PrivilegeType::CREATE,
+                )?;
+            }
+            Statement::AlterSequence(alter) => {
+                require(
+                    &mgr,
+                    &user,
+                    &roles,
+                    &alter.name,
+                    &current_db,
+                    PrivilegeType::ALTER,
+                )?;
+            }
+            Statement::DropSequence(drop) => {
+                for sequence in &drop.sequences {
+                    require(&mgr, &user, &roles, sequence, &current_db, PrivilegeType::DROP)?;
                 }
             }
             Statement::TruncateTable(truncate) => {
@@ -12995,6 +13123,16 @@ fn validate_expr_column_refs(expr: &ExprNode, visible: &[String], clause: &str) 
         }
         ExprNode::Unary(u) => validate_expr_column_refs(&u.expr, visible, clause),
         ExprNode::Func(f) => {
+            // A sequence builtin's first argument names a SEQUENCE, not a
+            // column of the FROM tables (`SETVAL`'s second argument is a value).
+            if sealdb_expression::sequence::is_sequence_func(&f.name) {
+                if f.name.eq_ignore_ascii_case("setval")
+                    && let Some(value) = f.args.get(1)
+                {
+                    validate_expr_column_refs(value, visible, clause)?;
+                }
+                return Ok(());
+            }
             for arg in &f.args {
                 validate_expr_column_refs(arg, visible, clause)?;
             }
@@ -15296,74 +15434,6 @@ fn parse_load_field(raw: &str, eval_type: sealdb_types::EvalType) -> Result<seal
     }
 }
 
-/// MVB: `SELECT NEXTVAL(seq)` / `SELECT NEXTVAL(db.seq)` without FROM.
-fn try_eval_nextval(
-    session: &Session,
-    stmt: &Statement,
-    current_db: &str,
-) -> Result<Option<QueryResult>> {
-    use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
-    use sealdb_types::Datum;
-    let Statement::Select(select) = stmt else {
-        return Ok(None);
-    };
-    if select.from.is_some()
-        || !select.joins.is_empty()
-        || select.fields.len() != 1
-        || select.selection.is_some()
-        || select.with.is_some()
-    {
-        return Ok(None);
-    }
-    let ExprNode::Func(func) = &select.fields[0].expr else {
-        return Ok(None);
-    };
-    if !func.name.eq_ignore_ascii_case("NEXTVAL") || func.args.len() != 1 {
-        return Ok(None);
-    }
-    let (schema, name) = match &func.args[0] {
-        ExprNode::Column(col) => {
-            // `db.seq` → schema+name; `seq` → current_db+name; `db.t.col` unsupported.
-            if let Some(schema) = &col.schema {
-                (schema.clone(), col.name.clone())
-            } else if let Some(table) = &col.table {
-                (table.clone(), col.name.clone())
-            } else {
-                (current_db.to_string(), col.name.clone())
-            }
-        }
-        ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(b),
-        }) => {
-            let raw = String::from_utf8_lossy(b);
-            if let Some((s, n)) = raw.split_once('.') {
-                (s.to_string(), n.to_string())
-            } else {
-                (current_db.to_string(), raw.to_string())
-            }
-        }
-        _ => return Ok(None),
-    };
-    if schema.is_empty() {
-        return Err(sealdb_errno::Error::new(
-            sealdb_errno::ERR_NO_DB,
-            "No database selected",
-        ));
-    }
-    let value = session.domain.next_sequence_value(&schema, &name)?;
-    let col_name = select.fields[0]
-        .as_name
-        .clone()
-        .unwrap_or_else(|| "NEXTVAL(...)".to_string());
-    Ok(Some(QueryResult {
-        columns: vec![col_name],
-        rows: vec![vec![Datum::I64(value)]],
-        warnings: Vec::new(),
-        affected_rows: 0,
-        info: String::new(),
-    }))
-}
-
 impl Session {
     /// Shared Domain (tests / SHUTDOWN flag).
     pub fn domain(&self) -> Arc<Domain> {
@@ -16428,7 +16498,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(is_seq.display_rows()[0][0], "s");
-        assert_eq!(is_seq.display_rows()[0][1], "100");
+        // `RESTART WITH` only rebases the cursor; the stored START WITH stays.
+        assert_eq!(is_seq.display_rows()[0][1], "10");
         let err = session.execute_stmt("DROP TABLE db1.s").unwrap_err();
         assert_eq!(err.code, sealdb_errno::ERR_WRONG_OBJECT);
         session.execute_stmt("DROP SEQUENCE db1.s").unwrap();

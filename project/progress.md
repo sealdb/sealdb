@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-11-29（green 160 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-11-29（green 163 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -5802,6 +5802,13 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 回归修复：CHECK 表达式改为 `RestoreCtx` 归一化（带反引号/外层括号）后，分区 `EXCHANGE PARTITION` 的存量行粗粒度校验需要剥掉反引号与冗余括号；`ddl/db_partition` 重新 PASS。
 - 证据：`run-tests.sh -s memory -t ddl/constraint` PASS；`-s tikv` PASS；`-s memory -t ddl/db_table` / `ddl/db_partition` PASS；全量 memory 回归 `PASS: memory=169 tikv=0 skipped=85`。
 - 状态：manifest `ddl/constraint` → `green`，green 161 / in_progress 9 / pending 74。
+
+### 2026-11-29 — `ddl/sequence` 转绿（green 163）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目（`CREATE/ALTER/DROP SEQUENCE` 语法与元数据、`nextval`/`lastval`/`setval` 与 `NEXT VALUE FOR`、`SHOW CREATE SEQUENCE`、逐语句鉴权 1142、`DROP … IF EXISTS` 的 Note 4139/1347 与 `Unknown SEQUENCE`、派生表投影按行折叠以求值序列函数）。
+- 回归修复：派生表折叠只在体投影调用序列函数时启用，其余投影仍走原有 `ProjectionExec`；`ddl/sequence` 双引擎 PASS。
+- 证据：`run-tests.sh -s memory -t ddl/sequence --status pending` PASS；`-s tikv -k -t ddl/sequence` PASS。
+- 状态：manifest `ddl/sequence` → `green`，green 163 / in_progress 9 / pending 72。
 
 ### 2026-11-29 — `ddl/primary_key_handle` 转绿（green 162）
 

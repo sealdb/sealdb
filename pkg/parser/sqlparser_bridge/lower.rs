@@ -509,6 +509,8 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_insert_partition_columns(&rewritten);
     // TiDB `!` SimpleExpr → opcode.Not2; sqlparser rejects bare `!`.
     let rewritten = rewrite_mysql_bang(&rewritten);
+    // TiDB `NEXT VALUE FOR seq` is `nextval(seq)` (no sqlparser grammar).
+    let rewritten = rewrite_next_value_for(&rewritten);
     // sqlparser rejects `((SELECT…) UNION ALL (SELECT…)) alias`; unwrap arm parens
     // before paren-from (which would otherwise strip the outer derived parens).
     let rewritten = rewrite_mysql_union_derived_parens(&rewritten);
@@ -6894,6 +6896,79 @@ fn rewrite_as_of_timestamp(sql: &str) -> String {
         i = push_sql_char(&mut out, sql, i);
     }
     out
+}
+
+/// TiDB `NEXT VALUE FOR <sequence>` is a synonym for `nextval(<sequence>)`.
+/// sqlparser has no grammar for it, so spell the call out (the argument stays a
+/// sequence name; the planner never resolves it as a column).
+fn rewrite_next_value_for(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'\'' || c == b'"' || c == b'`' {
+            let end = scan_quoted_end(bytes, i);
+            out.push_str(&sql[i..end]);
+            i = end;
+            continue;
+        }
+        if c == b'-' && bytes.get(i + 1) == Some(&b'-')
+            || c == b'#'
+            || (c == b'/' && bytes.get(i + 1) == Some(&b'*'))
+        {
+            let end = scan_comment_end(sql, i);
+            out.push_str(&sql[i..end]);
+            i = end;
+            continue;
+        }
+        if keyword_at(bytes, i, "NEXT") {
+            let value = skip_ws_and_comments(bytes, i + "NEXT".len());
+            if keyword_at(bytes, value, "VALUE") {
+                let for_kw = skip_ws_and_comments(bytes, value + "VALUE".len());
+                if keyword_at(bytes, for_kw, "FOR") {
+                    let name_start = skip_ws_and_comments(bytes, for_kw + "FOR".len());
+                    if let Some(name_end) = sequence_ref_end(bytes, name_start) {
+                        out.push_str("nextval(");
+                        out.push_str(&sql[name_start..name_end]);
+                        out.push(')');
+                        i = name_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        i = push_sql_char(&mut out, sql, i);
+    }
+    out
+}
+
+/// End (exclusive) of a `name` / `db.name` sequence reference at `start`.
+fn sequence_ref_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = ident_part_end(bytes, start)?;
+    loop {
+        let dot = skip_ws(bytes, i);
+        if bytes.get(dot) != Some(&b'.') {
+            return Some(i);
+        }
+        let next = skip_ws(bytes, dot + 1);
+        i = ident_part_end(bytes, next)?;
+    }
+}
+
+/// End (exclusive) of one identifier part (bare or backtick-quoted).
+fn ident_part_end(bytes: &[u8], start: usize) -> Option<usize> {
+    match bytes.get(start)? {
+        b'`' => Some(scan_quoted_end(bytes, start)),
+        b if is_ident_byte(*b) => {
+            let mut i = start;
+            while i < bytes.len() && (is_ident_byte(bytes[i]) || bytes[i] == b'$') {
+                i += 1;
+            }
+            Some(i)
+        }
+        _ => None,
+    }
 }
 
 /// End (exclusive) of the quoted token starting at `start`.
@@ -17504,7 +17579,7 @@ fn extract_sequence_ddl(sql: &str) -> Result<(String, Vec<Option<Statement>>)> {
                 };
                 let (schema, name, after_name) = read_qualified_name(bytes, j)?;
                 j = skip_ws(bytes, after_name);
-                let (options, end) = parse_sequence_option_tail(bytes, j)?;
+                let (options, end) = parse_sequence_option_tail(bytes, j, true)?;
                 out.push_str("SET NAMES '__sealdb_seq__'");
                 ops.push(Some(Statement::CreateSequence(CreateSequenceStmt {
                     if_not_exists,
@@ -17567,7 +17642,7 @@ fn extract_sequence_ddl(sql: &str) -> Result<(String, Vec<Option<Statement>>)> {
                 };
                 let (schema, name, after_name) = read_qualified_name(bytes, j)?;
                 j = skip_ws(bytes, after_name);
-                let (options, end) = parse_sequence_option_tail(bytes, j)?;
+                let (options, end) = parse_sequence_option_tail(bytes, j, false)?;
                 out.push_str("SET NAMES '__sealdb_seq__'");
                 ops.push(Some(Statement::AlterSequence(AlterSequenceStmt {
                     if_exists,
@@ -17600,7 +17675,11 @@ fn read_qualified_name(bytes: &[u8], start: usize) -> Result<(Option<String>, St
     }
 }
 
-fn parse_sequence_option_tail(bytes: &[u8], mut i: usize) -> Result<(SequenceOptionSet, usize)> {
+fn parse_sequence_option_tail(
+    bytes: &[u8],
+    mut i: usize,
+    allow_table_options: bool,
+) -> Result<(SequenceOptionSet, usize)> {
     let mut options = SequenceOptionSet::default();
     loop {
         i = skip_ws(bytes, i);
@@ -17612,20 +17691,21 @@ fn parse_sequence_option_tail(bytes: &[u8], mut i: usize) -> Result<(SequenceOpt
             if keyword_at(bytes, j, "BY") {
                 j = skip_ws(bytes, j + "BY".len());
             }
+            j = skip_sequence_eq(bytes, j);
             let (num, next) = read_signed_number(bytes, j)?;
             options.increment = Some(num);
             i = next;
             continue;
         }
         if keyword_at(bytes, i, "MINVALUE") {
-            let j = skip_ws(bytes, i + "MINVALUE".len());
+            let j = skip_sequence_eq(bytes, skip_ws(bytes, i + "MINVALUE".len()));
             let (num, next) = read_signed_number(bytes, j)?;
             options.min_value = Some(num);
             i = next;
             continue;
         }
         if keyword_at(bytes, i, "MAXVALUE") {
-            let j = skip_ws(bytes, i + "MAXVALUE".len());
+            let j = skip_sequence_eq(bytes, skip_ws(bytes, i + "MAXVALUE".len()));
             let (num, next) = read_signed_number(bytes, j)?;
             options.max_value = Some(num);
             i = next;
@@ -17636,15 +17716,24 @@ fn parse_sequence_option_tail(bytes: &[u8], mut i: usize) -> Result<(SequenceOpt
             if keyword_at(bytes, j, "WITH") {
                 j = skip_ws(bytes, j + "WITH".len());
             }
+            j = skip_sequence_eq(bytes, j);
             let (num, next) = read_signed_number(bytes, j)?;
             options.start = Some(num);
             i = next;
             continue;
         }
         if keyword_at(bytes, i, "CACHE") {
-            let j = skip_ws(bytes, i + "CACHE".len());
+            let j = skip_sequence_eq(bytes, skip_ws(bytes, i + "CACHE".len()));
             let (num, next) = read_signed_number(bytes, j)?;
             options.cache = Some(num);
+            i = next;
+            continue;
+        }
+        if keyword_at(bytes, i, "COMMENT") {
+            let mut j = skip_ws(bytes, i + "COMMENT".len());
+            j = skip_sequence_eq(bytes, j);
+            let (text, next) = read_sequence_string(bytes, j)?;
+            options.comment = Some(text);
             i = next;
             continue;
         }
@@ -17688,28 +17777,144 @@ fn parse_sequence_option_tail(bytes: &[u8], mut i: usize) -> Result<(SequenceOpt
         }
         if keyword_at(bytes, i, "RESTART") {
             let mut j = skip_ws(bytes, i + "RESTART".len());
+            options.restart = true;
             if keyword_at(bytes, j, "WITH") {
                 j = skip_ws(bytes, j + "WITH".len());
                 let (num, next) = read_signed_number(bytes, j)?;
                 options.start = Some(num);
                 i = next;
-                continue;
+            } else {
+                // RESTART alone goes back to the sequence's stored START WITH.
+                options.start = None;
+                i = j;
             }
-            // RESTART without WITH → restart at original start; encode as start=None sentinel via cache=-1? Use start Some with special: leave start unset and set increment None; handle in DDL as restart_to_start flag.
-            // Encode RESTART as no_cache=false + start = i64::MIN sentinel? Cleaner: use min_value Option and a dedicated field.
-            // For MVB: RESTART alone sets start to current SequenceInfo.start via options.start = None and cycle=None and a comment in options — use cache = Some(0) as restart marker? Ugly.
-            // Use options.start = Some(i64::MIN) as RESTART-without-value sentinel.
-            options.start = Some(i64::MIN);
-            i = j;
             continue;
         }
         break;
     }
+    if allow_table_options
+        && let Some(end) = skip_sequence_table_option_tail(bytes, i)
+    {
+        // TiDB's `CREATE SEQUENCE` grammar ends with
+        // `CreateTableOptionListOpt` and the DDL layer ignores those options
+        // (e.g. `ENGINE=InnoDB`).
+        i = end;
+    }
     Ok((options, i))
 }
 
-fn read_signed_number(bytes: &[u8], start: usize) -> Result<(i64, usize)> {
-    let mut i = skip_ws(bytes, start);
+/// Lenient scanner for the optional `CREATE TABLE`-style option list TiDB
+/// accepts after `CREATE SEQUENCE` options (`ENGINE=InnoDB`,
+/// `DEFAULT CHARSET=utf8mb4`, ...). Returns the end offset only when the rest
+/// of the statement is exactly such a list; otherwise `None` so the caller
+/// leaves the text for sqlparser to reject.
+fn skip_sequence_table_option_tail(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut consumed = false;
+    loop {
+        i = skip_ws(bytes, i);
+        if i >= bytes.len() || bytes[i] == b';' {
+            return consumed.then_some(i);
+        }
+        let (key, mut j) = read_ident(bytes, i);
+        if key.is_empty() {
+            return None;
+        }
+        j = skip_ws(bytes, j);
+        // `DEFAULT CHARSET=…` / `DEFAULT COLLATE=…`.
+        if key.eq_ignore_ascii_case("DEFAULT") {
+            consumed = true;
+            i = j;
+            continue;
+        }
+        if j < bytes.len() && bytes[j] == b'=' {
+            j = skip_ws(bytes, j + 1);
+        }
+        if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"') {
+            let (_, next) = read_sql_string(bytes, j).ok()?;
+            j = next;
+        } else if j < bytes.len() && bytes[j] == b'(' {
+            j = skip_balanced_parens(bytes, j)?;
+        } else if j < bytes.len()
+            && (bytes[j].is_ascii_digit()
+                || bytes[j] == b'-'
+                || bytes[j] == b'+'
+                || bytes[j] == b'.')
+            && let Ok((_, next)) = read_signed_number(bytes, j)
+        {
+            j = next;
+        } else {
+            let (value, mut next) = read_ident(bytes, j);
+            if !value.is_empty() {
+                loop {
+                    let k = skip_ws(bytes, next);
+                    if k < bytes.len() && bytes[k] == b'.' {
+                        let (part, after) = read_ident(bytes, skip_ws(bytes, k + 1));
+                        if part.is_empty() {
+                            return None;
+                        }
+                        next = after;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            j = next;
+        }
+        consumed = true;
+        i = j;
+    }
+}
+
+fn skip_balanced_parens(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            b'\'' | b'"' => {
+                let (_, next) = read_sql_string(bytes, i).ok()?;
+                i = next;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Sequence options accept an optional `=` between the keyword and its
+/// value (`INCREMENT = 2`, `COMMENT = 'x'`), as TiDB's grammar does.
+fn skip_sequence_eq(bytes: &[u8], i: usize) -> usize {
+    let j = skip_ws(bytes, i);
+    if j < bytes.len() && bytes[j] == b'=' {
+        skip_ws(bytes, j + 1)
+    } else {
+        j
+    }
+}
+
+fn read_sequence_string(bytes: &[u8], start: usize) -> Result<(String, usize)> {
+    let i = skip_ws(bytes, start);
+    if i < bytes.len() && bytes[i] == b'_' {
+        // `_utf8mb4'…'` charset introducer.
+        let mut j = i + 1;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        return read_sql_string(bytes, j);
+    }
+    read_sql_string(bytes, i)
+}
+
+fn read_signed_number(bytes: &[u8], start: usize) -> Result<(i64, usize)> {    let mut i = skip_ws(bytes, start);
     let neg = if i < bytes.len() && bytes[i] == b'-' {
         i += 1;
         true
