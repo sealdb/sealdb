@@ -2196,6 +2196,14 @@ fn raw_int_assignment(d: &Datum) -> Option<i128> {
         Datum::Bytes(b) => {
             let text = String::from_utf8_lossy(b);
             let text = text.trim();
+            // An integral literal keeps full 64-bit precision; the float path
+            // would round values beyond 2^53.
+            let digits = text.strip_prefix('-').unwrap_or(text);
+            if !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()) {
+                if let Ok(v) = text.parse::<i128>() {
+                    return Some(v);
+                }
+            }
             // Scientific notation (`'1e100'`) is a complete float literal;
             // convert it as a whole so an out-of-range value is caught
             // (`1264`) instead of keeping its leading digits.

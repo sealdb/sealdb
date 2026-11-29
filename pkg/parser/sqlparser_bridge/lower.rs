@@ -558,6 +558,10 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_create_database_placement(&rewritten);
     let (rewritten, partitions) = extract_create_table_partitions(&rewritten)?;
     let (rewritten, alter_parts) = extract_alter_partitions(&rewritten)?;
+    // TiDB accepts table options anywhere in an `ALTER TABLE` spec list
+    // (`MODIFY COLUMN … , COMMENT = '…', CHARSET = utf8mb4`); sqlparser only
+    // knows `AUTO_INCREMENT`, so rewrite them to internal `SET (…)` markers.
+    let rewritten = rewrite_alter_table_mixed_options(&rewritten);
     // sqlparser rejects `GRANT … IDENTIFIED BY|REQUIRE …`; strip it before the
     // role/grant text splitter would consume the statement up to the grantees.
     let (rewritten, grant_suffix_ops) = extract_grant_auth_suffix(&rewritten)?;
@@ -2749,9 +2753,97 @@ fn rewrite_alter_table_comment(sql: &str) -> String {
     )
 }
 
+/// Rewrite table options mixed into an `ALTER TABLE` spec list
+/// (`MODIFY COLUMN …, COMMENT = 'x', CHARSET = utf8mb4`) into the internal
+/// `SET (sealdb_alter_option_…)` marker the lowering step turns back into
+/// `AlterTableSpec::TableOption`. Whole-option statements were already pulled
+/// out by `extract_alter_partitions`, so only mixed lists reach here.
+fn rewrite_alter_table_mixed_options(sql: &str) -> String {
+    let trimmed = sql.trim();
+    let body = trimmed.strip_suffix(';').unwrap_or(trimmed);
+    if !body
+        .get(..11)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("alter table"))
+    {
+        return sql.to_string();
+    }
+    let rest = body[11..].trim_start();
+    let Some((table, after_table)) = split_table_token(rest) else {
+        return sql.to_string();
+    };
+    let specs = after_table.trim_start();
+    let ranges = split_top_level_ranges_quoted(specs);
+    if ranges.len() < 2 {
+        return sql.to_string();
+    }
+    let mut changed = false;
+    let mut parts: Vec<String> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        let item = &specs[start..end];
+        if let Some(options) = parse_alter_table_options(item) {
+            changed = true;
+            for (name, value) in options {
+                let key = format!("sealdb_alter_option_{}", name.to_ascii_lowercase());
+                let escaped = value.replace('\\', "\\\\").replace('\'', "''");
+                parts.push(format!("SET ({key} = '{escaped}')"));
+            }
+        } else {
+            parts.push(item.trim().to_string());
+        }
+    }
+    if !changed {
+        return sql.to_string();
+    }
+    format!("ALTER TABLE {table} {}", parts.join(", "))
+}
+
+/// Byte ranges of a comma-separated spec list, ignoring commas inside
+/// parentheses and inside quoted strings/identifiers (a table comment may
+/// contain any of them).
+fn split_top_level_ranges_quoted(body: &str) -> Vec<(usize, usize)> {
+    let bytes = body.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q != b'`' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if bytes.get(i + 1) == Some(&q) {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b',' if depth == 0 => {
+                out.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < bytes.len() && !body[start..].trim().is_empty() {
+        out.push((start, bytes.len()));
+    }
+    out
+}
+
 /// Reads a possibly backtick-quoted `[db.]table` token off the front of `s`.
-fn split_table_token(s: &str) -> Option<(&str, &str)> {
-    let b = s.as_bytes();
+fn split_table_token(s: &str) -> Option<(&str, &str)> {    let b = s.as_bytes();
     let mut i = 0;
     loop {
         if i >= b.len() {
@@ -4016,6 +4108,11 @@ fn rewrite_drop_tables(sql: &str) -> String {
     out
 }
 
+/// Marker put in front of a column name expanded from
+/// `ADD COLUMN IF NOT EXISTS …`: sqlparser's MySQL dialect drops the clause, so
+/// the rewrite carries it to `lower_alter_spec` through the name.
+const ADD_COLUMN_IF_NOT_EXISTS_MARKER: &str = "__sealdb_add_if_not_exists__";
+
 /// MySQL `ALTER TABLE t ADD COLUMN (c1 def, c2 def)` (TiDB accepts a
 /// parenthesized column list). sqlparser only knows the single-column form, so
 /// expand it into one `ADD COLUMN` per definition.
@@ -4027,7 +4124,20 @@ fn rewrite_alter_add_columns_paren(sql: &str) -> String {
         if keyword_at(bytes, i, "ADD") {
             let after_add = skip_ws(bytes, i + "ADD".len());
             if keyword_at(bytes, after_add, "COLUMN") {
-                let open = skip_ws(bytes, after_add + "COLUMN".len());
+                let mut open = skip_ws(bytes, after_add + "COLUMN".len());
+                // `ADD COLUMN IF NOT EXISTS (…)` keeps the clause on every
+                // expanded definition.
+                let mut if_not_exists = false;
+                if keyword_at(bytes, open, "IF") {
+                    let not = skip_ws(bytes, open + "IF".len());
+                    if keyword_at(bytes, not, "NOT") {
+                        let exists = skip_ws(bytes, not + "NOT".len());
+                        if keyword_at(bytes, exists, "EXISTS") {
+                            if_not_exists = true;
+                            open = skip_ws(bytes, exists + "EXISTS".len());
+                        }
+                    }
+                }
                 if open < bytes.len()
                     && bytes[open] == b'('
                     && let Some(close) = matching_paren(bytes, open)
@@ -4037,10 +4147,29 @@ fn rewrite_alter_add_columns_paren(sql: &str) -> String {
                         if pos > 0 {
                             out.push_str(", ");
                         }
-                        out.push_str("ADD COLUMN ");
-                        out.push_str(part.trim());
+                        let trimmed = part.trim();
+                        // TiDB's parenthesized list mixes column and index
+                        // definitions; only column definitions get `ADD COLUMN`.
+                        let bytes = trimmed.as_bytes();
+                        let index_def = [
+                            "INDEX", "KEY", "UNIQUE", "PRIMARY", "FULLTEXT", "SPATIAL", "CONSTRAINT",
+                            "FOREIGN", "CHECK",
+                        ]
+                        .iter()
+                        .any(|keyword| keyword_at(bytes, 0, keyword));
+                        out.push_str(if index_def { "ADD " } else { "ADD COLUMN " });
+                        if if_not_exists && !index_def {
+                            out.push_str(ADD_COLUMN_IF_NOT_EXISTS_MARKER);
+                        }
+                        out.push_str(trimmed);
                     }
                     i = close + 1;
+                    continue;
+                }
+                if if_not_exists {
+                    out.push_str("ADD COLUMN ");
+                    out.push_str(ADD_COLUMN_IF_NOT_EXISTS_MARKER);
+                    i = open;
                     continue;
                 }
             }
@@ -20294,32 +20423,39 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
             column_def,
             column_position,
             ..
-        } => Ok(AlterTableSpec::AddColumn {
-            if_not_exists: *if_not_exists,
-            column: ColumnDef {
-                name: column_def.name.value.clone(),
-                type_name: column_def.data_type.to_string(),
-                default: lower_column_default(&column_def.options),
-                generated: lower_generated_column(&column_def.options)?,
-                auto_increment: lower_auto_increment(&column_def.options),
-                auto_random: lower_auto_random(&column_def.options),
-                auto_random_range: lower_auto_random_range(&column_def.options),
-                not_null: lower_not_null(&column_def.options),
-                explicit_null: column_def
-                    .options
-                    .iter()
-                    .any(|opt| matches!(opt.option, sqlparser::ast::ColumnOption::Null)),
-                inline_primary_key: column_def
-                    .options
-                    .iter()
-                    .any(|opt| matches!(opt.option, sqlparser::ast::ColumnOption::PrimaryKey(_))),
-                on_update: lower_column_on_update(&column_def.options),
-                charset: lower_column_charset(&column_def.options),
-                collate: lower_column_collate(&column_def.options),
-                comment: lower_column_comment(&column_def.options),
-            },
-            position: lower_column_position(column_position),
-        }),
+        } => {
+            let mut name = column_def.name.value.clone();
+            let mut if_not_exists = *if_not_exists;
+            if let Some(stripped) = name.strip_prefix(ADD_COLUMN_IF_NOT_EXISTS_MARKER) {
+                name = stripped.to_string();
+                if_not_exists = true;
+            }
+            Ok(AlterTableSpec::AddColumn {
+                if_not_exists,
+                column: ColumnDef {
+                    name,
+                    type_name: column_def.data_type.to_string(),
+                    default: lower_column_default(&column_def.options),
+                    generated: lower_generated_column(&column_def.options)?,
+                    auto_increment: lower_auto_increment(&column_def.options),
+                    auto_random: lower_auto_random(&column_def.options),
+                    auto_random_range: lower_auto_random_range(&column_def.options),
+                    not_null: lower_not_null(&column_def.options),
+                    explicit_null: column_def
+                        .options
+                        .iter()
+                        .any(|opt| matches!(opt.option, sqlparser::ast::ColumnOption::Null)),
+                    inline_primary_key: column_def.options.iter().any(|opt| {
+                        matches!(opt.option, sqlparser::ast::ColumnOption::PrimaryKey(_))
+                    }),
+                    on_update: lower_column_on_update(&column_def.options),
+                    charset: lower_column_charset(&column_def.options),
+                    collate: lower_column_collate(&column_def.options),
+                    comment: lower_column_comment(&column_def.options),
+                },
+                position: lower_column_position(column_position),
+            })
+        }
         AlterTableOperation::DropColumn {
             column_names,
             if_exists,
@@ -20515,6 +20651,11 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
             Ok(AlterTableSpec::Algorithm(algorithm.to_string()))
         }
         AlterTableOperation::Lock { lock, .. } => Ok(AlterTableSpec::Lock(lock.to_string())),
+        // `ALTER TABLE t AUTO_INCREMENT = n` outside the extraction fast path.
+        AlterTableOperation::AutoIncrement { value, .. } => Ok(AlterTableSpec::TableOption {
+            name: "AUTO_INCREMENT".to_string(),
+            value: value.to_string(),
+        }),
         // Marker emitted by `rewrite_alter_table_comment`.
         AlterTableOperation::SetOptionsParens { options } => {
             use sqlparser::ast::SqlOption;
@@ -20522,18 +20663,35 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                 let SqlOption::KeyValue { key, value } = opt else {
                     continue;
                 };
-                if !key.value.eq_ignore_ascii_case("sealdb_table_comment") {
-                    continue;
+                if key.value.eq_ignore_ascii_case("sealdb_table_comment") {
+                    let text = match value {
+                        sqlparser::ast::Expr::Value(v) => match &v.value {
+                            sqlparser::ast::Value::SingleQuotedString(s)
+                            | sqlparser::ast::Value::DoubleQuotedString(s) => s.clone(),
+                            other => other.to_string(),
+                        },
+                        other => other.to_string().trim_matches(['\'', '"']).to_string(),
+                    };
+                    return Ok(AlterTableSpec::TableComment(text));
                 }
-                let text = match value {
-                    sqlparser::ast::Expr::Value(v) => match &v.value {
-                        sqlparser::ast::Value::SingleQuotedString(s)
-                        | sqlparser::ast::Value::DoubleQuotedString(s) => s.clone(),
-                        other => other.to_string(),
-                    },
-                    other => other.to_string().trim_matches(['\'', '"']).to_string(),
-                };
-                return Ok(AlterTableSpec::TableComment(text));
+                // Marker emitted by `rewrite_alter_table_mixed_options`: a table
+                // option (COMMENT / CHARSET / COLLATE / AUTO_INCREMENT / …)
+                // written inside a multi-spec ALTER TABLE.
+                if let Some(name) = key.value.to_ascii_lowercase().strip_prefix("sealdb_alter_option_")
+                {
+                    let text = match value {
+                        sqlparser::ast::Expr::Value(v) => match &v.value {
+                            sqlparser::ast::Value::SingleQuotedString(s)
+                            | sqlparser::ast::Value::DoubleQuotedString(s) => s.clone(),
+                            other => other.to_string(),
+                        },
+                        other => other.to_string().trim_matches(['\'', '"']).to_string(),
+                    };
+                    return Ok(AlterTableSpec::TableOption {
+                        name: name.to_ascii_uppercase(),
+                        value: text,
+                    });
+                }
             }
             Err(Error::unsupported("ALTER TABLE SET (...)"))
         }

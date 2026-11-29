@@ -468,3 +468,6 @@ pub const ERR_ROLE_NOT_GRANTED: i32 = 3530;
 /// TiDB `ErrIllegalPrivilegeLevel` (3619): a dynamic privilege may only be
 /// granted/revoked at the global level (`GRANT BACKUP_ADMIN ON db.*`).
 pub const ERR_ILLEGAL_PRIVILEGE_LEVEL: i32 = 3619;
+/// MySQL `ER_INVALID_USE_OF_NULL` (1138): adding a PRIMARY KEY over a column
+/// that still contains NULL values.
+pub const ERR_INVALID_USE_OF_NULL: i32 = 1138;

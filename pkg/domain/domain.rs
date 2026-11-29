@@ -1109,6 +1109,29 @@ impl Domain {
             };
         }
         result?;
+        // `ALTER TABLE … AUTO_INCREMENT = n` rebases the allocator: drop the
+        // session-local reserved chunk so the next insert starts at `n` instead
+        // of continuing from the old cache cursor. The same goes for a new
+        // `AUTO_ID_CACHE` batch size.
+        if let Statement::AlterTable(alter) = stmt
+            && alter.specs.iter().any(|spec| {
+                matches!(
+                    spec,
+                    sealdb_parser::ast::AlterTableSpec::TableOption { name, .. }
+                        if name.eq_ignore_ascii_case("AUTO_INCREMENT")
+                            || name.eq_ignore_ascii_case("AUTO_ID_CACHE")
+                )
+            })
+        {
+            let (schema, table) = alter.table.qualified(current_db);
+            let ids: Vec<i64> = snapshot
+                .table_by_name(&schema, &table)
+                .map(|info| info.physical_ids())
+                .unwrap_or_default();
+            for id in ids {
+                inner.auto_id_chunks.remove(&id);
+            }
+        }
         for table_id in inner.meta.take_auto_random_resets() {
             inner.auto_random_chunks.remove(&table_id);
         }

@@ -5,9 +5,9 @@
 use crate::reorg::{INDEX_REORG_STATES, is_write_reorg};
 use crate::table::resolve_name;
 use sealdb_errno::{
-    ERR_BAD_DB, ERR_CANT_DROP_FIELD_OR_KEY, ERR_DUP_ENTRY, ERR_DUP_KEYNAME, ERR_NO_SUCH_TABLE,
-    ERR_TOO_MANY_KEYS, ERR_UNSUPPORTED_DDL_OPERATION, ERR_UNSUPPORTED_ON_CACHE_TABLE, Error,
-    Result,
+    ERR_BAD_DB, ERR_CANT_DROP_FIELD_OR_KEY, ERR_DUP_ENTRY, ERR_DUP_KEYNAME,
+    ERR_INVALID_USE_OF_NULL, ERR_NO_SUCH_TABLE, ERR_TOO_MANY_KEYS, ERR_UNSUPPORTED_DDL_OPERATION,
+    ERR_UNSUPPORTED_ON_CACHE_TABLE, Error, Result,
 };
 use sealdb_infoschema::InfoSchema;
 use sealdb_kv::Storage;
@@ -18,6 +18,7 @@ use sealdb_tablecodec::{
     encode_row_key_with_handle, gen_table_record_prefix, next_prefix,
 };
 use sealdb_types::Datum;
+use sealdb_types::field_type::NOT_NULL_FLAG;
 
 pub fn create_index(
     meta: &mut Mutator,
@@ -221,6 +222,26 @@ pub fn add_index(
         }
         crate::alter::backfill_generated_columns(storage, &info, &old_types, &new_col_ids)?;
     }
+    // MySQL/TiDB: adding a PRIMARY KEY makes every key column NOT NULL. A row
+    // that still holds NULL cannot satisfy the key (1138).
+    if index.primary {
+        for part in &idx_cols {
+            let offset = part.offset as usize;
+            let Some(col) = info.columns.get(offset) else {
+                continue;
+            };
+            if col.field_type.flag & NOT_NULL_FLAG != 0 {
+                continue;
+            }
+            if column_has_null(storage, &info, col.id)? {
+                return Err(Error::new(
+                    ERR_INVALID_USE_OF_NULL,
+                    "Invalid use of NULL value",
+                ));
+            }
+            info.columns[offset].field_type.flag |= NOT_NULL_FLAG;
+        }
+    }
     info.max_idx_id += 1;
     let mut built = IndexInfo::new(info.max_idx_id, index.name.clone(), info.name.o(), idx_cols)
         .with_flags(index.unique, index.primary)
@@ -343,6 +364,26 @@ fn load_table(is: &InfoSchema, schema: &str, table: &str) -> Result<(i64, TableI
         )
     })?;
     Ok((db.id, info))
+}
+
+/// True when any stored row of `info` holds NULL in `column_id`.
+fn column_has_null(storage: &dyn Storage, info: &TableInfo, column_id: i64) -> Result<bool> {
+    let mut txn = storage.begin()?;
+    let types = info.col_field_types();
+    for physical_id in info.physical_ids() {
+        let start = gen_table_record_prefix(physical_id);
+        let end = next_prefix(start.as_bytes());
+        for (_, raw) in txn.scan(start.as_bytes(), &end)? {
+            let decoded = decode_row(&raw, &types);
+            if decoded
+                .iter()
+                .any(|(id, value)| *id == column_id && matches!(value, Datum::Null))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn backfill_index(

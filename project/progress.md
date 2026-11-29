@@ -5853,3 +5853,15 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 新增 suite：`local/bdrcheck`（SealDB 本地冒烟，`role = none` 下全部 DDL 放行）转为 `local` 并有金样。
 - 证据：`run-tests.sh -s memory -t ddl/bdr_mode --status pending` PASS；`-s tikv -t ddl/bdr_mode` PASS；`-s memory -t local/bdrcheck --status pending` PASS；`-s tikv -t ddl/integration` PASS；全量 memory green 回归 `PASS: memory=175 tikv=0 skipped=80`。
 - 状态：manifest `ddl/bdr_mode` → `green`，green 166 / in_progress 9 / pending 69。
+
+### 2026-11-29 — `ddl/multi_schema_change` 转绿（green 167）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目。
+- 多 spec 校验：`AlterTableSpec` 列表在多语句化改写时先跑 TiDB `checkMultiSchemaInfo`——同一列被 `ADD/DROP/MODIFY/CHANGE` 两次（8200）、同一索引被 `ADD/DROP` 两次（8200）、索引或新增生成列引用同语句改动列（8200）、`ADD INDEX` 与 `DROP INDEX` 同名（先删后建 1061、先建后删 1091）、`AFTER <被删列>`（8200）、`AUTO_ID_CACHE` 只能独占语句（8200）。
+- 解析补齐：`ALTER TABLE … ADD COLUMN (col, INDEX …)` 括号混合定义与 `IF NOT EXISTS`（marker `__sealdb_add_if_not_exists__`）；多 spec 混写表选项 `COMMENT` / `CHARSET` / `COLLATE` / `AUTO_INCREMENT`（重写为 `SET (sealdb_alter_option_…)` 再回填 `AlterTableSpec::TableOption`）；`AlterTableOperation::AutoIncrement` 落到 `TableOption`。
+- 元数据：`TableInfo.comment`（serde 兼容，空串不落盘），`SHOW CREATE TABLE` 在 `AUTO_ID_CACHE` 后回显 `COMMENT='…'`，`information_schema.tables.TABLE_COMMENT` 与视图 `'VIEW'` 口径对齐；`ALTER TABLE … COMMENT` 落库。
+- 表选项执行：`AUTO_INCREMENT` 只前进（更低值回吐 Note 1105 `using <next> instead` 并保持原值），`CHARSET`/`COLLATE` 改表默认并同步 `information_schema`，其余（`ENGINE`/`ROW_FORMAT`/`SHARD_ROW_ID_BITS`…）接受并忽略；`Domain::execute_ddl` 在 `AUTO_INCREMENT`/`AUTO_ID_CACHE` 变更后失效会话内预取自增块。
+- 索引与列：多 spec `DROP COLUMN` 不再报 1235，而是连带删除覆盖该列的索引（清索引键），后续按名访问该索引报 1176；`ADD PRIMARY KEY` 将键列升为 `NOT NULL`（存量 NULL 报新增的 1138 `Invalid use of NULL value`）；重建索引的临时名按 TiDB `_Idx$_<name>_<n>` 参与 1062 文案。
+- 转换口径：非严格模式下字符列缩长按截断 + 1265 告警而非硬失败；`CHANGE` 的截断错误名在单 spec 用新列名、多 spec 用原列名（TiDB 拆成 MODIFY + RENAME）。
+- 证据：`run-tests.sh -s memory -t ddl/multi_schema_change --status pending` PASS；`-s tikv -t ddl/multi_schema_change --status pending` PASS；全量 memory 回归 `PASS: memory=176 tikv=0 skipped=79`；全量 TiKV 回归 `PASS: memory=0 tikv=173 skipped=82`。
+- 状态：manifest `ddl/multi_schema_change` → `green`，green 167 / in_progress 9 / pending 68（255 套）。

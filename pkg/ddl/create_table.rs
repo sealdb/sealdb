@@ -1737,7 +1737,7 @@ pub fn build_table_info_with_defaults(
     }
     // TiDB `validateCommentLength` for the table comment (1628): the name in
     // the message is the lowercased table name (`Name.L`).
-    let _table_comment = validate_comment_length(
+    let table_comment = validate_comment_length(
         ERR_TOO_LONG_TABLE_COMMENT,
         "table",
         &stmt.table.name.to_lowercase(),
@@ -1958,6 +1958,7 @@ pub fn build_table_info_with_defaults(
     crate::alter::check_generated_order(&names, &columns)?;
     let mut info = TableInfo::new(table_id, stmt.table.name.clone(), columns);
     info.placement_policy = stmt.placement_policy.clone();
+    info.comment = table_comment.unwrap_or_default();
     // TiDB `SHARD_ROW_ID_BITS` / `PRE_SPLIT_REGIONS` table options.
     if let Some(bits) = stmt.shard_row_id_bits {
         info.shard_row_id_bits = bits.min(63) as u8;

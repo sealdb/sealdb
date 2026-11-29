@@ -284,6 +284,10 @@ pub struct TableInfo {
     /// TiDB `PLACEMENT POLICY='name'` table option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_policy: Option<String>,
+    /// TiDB `TableInfo.Comment`: the `COMMENT='…'` table option, echoed by
+    /// `SHOW CREATE TABLE` and `information_schema.tables.TABLE_COMMENT`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
 }
 
 /// One `CHECK` constraint captured at CREATE TABLE time.
@@ -375,6 +379,7 @@ impl TableInfo {
             on_commit_delete_rows: false,
             checks: Vec::new(),
             placement_policy: None,
+            comment: String::new(),
         }
     }
 

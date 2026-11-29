@@ -1235,6 +1235,9 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i64>) -> String {
     if let Some(cache) = info.auto_id_cache {
         out.push_str(&format!(" /*T![auto_id_cache] AUTO_ID_CACHE={cache} */"));
     }
+    if !info.comment.is_empty() {
+        out.push_str(&format!(" COMMENT='{}'", info.comment.replace('\'', "''")));
+    }
     if info.temporary && info.on_commit_delete_rows {
         out.push_str(" ON COMMIT DELETE ROWS");
     }

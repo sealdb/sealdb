@@ -174,8 +174,16 @@ impl Mutator {
         Ok(())
     }
 
-    pub fn reset_auto_id(&mut self, table_id: i64) {
+    /// Set the last handed-out `AUTO_INCREMENT` value outright
+    /// (`ALTER TABLE … AUTO_INCREMENT = n` stores `n - 1`, so the next
+    /// implicit insert hands out `n`).
+    pub fn set_auto_id(&mut self, table_id: i64, value: i64) -> Result<()> {
         let key = encode_string_data_key(format!("NextAutoID:{table_id}").as_bytes()).into_bytes();
+        self.put(key, value.to_string().into_bytes());
+        Ok(())
+    }
+
+    pub fn reset_auto_id(&mut self, table_id: i64) {        let key = encode_string_data_key(format!("NextAutoID:{table_id}").as_bytes()).into_bytes();
         self.remove_key(key);
     }
 

@@ -430,7 +430,7 @@
     {
       "name": "ddl/multi_schema_change",
       "wave": "R6",
-      "status": "pending",
+      "status": "green",
       "test": "t/ddl/multi_schema_change.test",
       "result": "r/ddl/multi_schema_change.result",
       "has_result": true,

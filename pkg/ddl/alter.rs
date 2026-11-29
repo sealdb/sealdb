@@ -27,6 +27,7 @@ use sealdb_errno::{
     ERR_DUP_KEYNAME, ERR_FK_COLUMN_CANNOT_CHANGE, ERR_FK_COLUMN_CANNOT_CHANGE_CHILD,
     ERR_FK_INCOMPATIBLE_COLUMNS, ERR_FORBID_SCHEMA_CHANGE, ERR_INVALID_AUTO_RANDOM,
     ERR_KEY_DOES_NOT_EXIST, ERR_NO_SUCH_TABLE, ERR_OPT_ON_TEMPORARY_TABLE,
+    ERR_PARSE_ERROR,
     ERR_PK_INDEX_CANT_BE_INVISIBLE, ERR_PRIMARY_CANT_HAVE_NULL, ERR_TABLE_EXISTS,
     ERR_TABLE_MUST_HAVE_COLUMNS, ERR_TOO_LONG_FIELD_COMMENT, ERR_TOO_LONG_TABLE_COMMENT,
     ERR_TOO_MANY_FIELDS, ERR_TTL_DROP_COLUMN, ERR_TTL_FK_REFERENCED, ERR_TTL_INVALID_COLUMN,
@@ -44,7 +45,7 @@ use sealdb_meta::{ColumnInfo, Mutator, TableInfo};
 /// Reserved schema holding a session's temporary tables.
 const TEMP_TABLE_SCHEMA: &str = "__sealdb_temporary";
 use sealdb_parser::ast::{
-    AlterTableSpec, AlterTableStmt, CheckDef, ColumnPosition, GeneratedColumn, TableName,
+    AlterTableSpec, AlterTableStmt, CheckDef, ColumnPosition, GeneratedColumn, IndexPart, TableName,
 };
 use sealdb_parser::model::CIStr;
 use sealdb_tablecodec::{decode_row, encode_row, gen_table_record_prefix, next_prefix};
@@ -100,31 +101,68 @@ pub fn alter_table(
         return rename_table_pairs(meta, is, pairs, current_db);
     }
     // TiDB `checkMultiSchemaInfo` (multi-spec ALTER): the same column may not
-    // be added or dropped twice (8200), and the statement may not remove every
-    // visible column (1090 / 1113).
+    // be added, dropped, changed or modified twice (8200), and the statement
+    // may not remove every visible column (1090 / 1113).
     if stmt.specs.len() > 1 {
         let current = is
             .table_by_name(&schema, &table)
             .expect("table existence checked above");
+        // TiDB only supports `AUTO_ID_CACHE` as the sole spec of a statement
+        // (`Unsupported multi schema change for modify auto id cache`). The
+        // injected `ALGORITHM`/`LOCK` marker is not a user spec.
+        if stmt
+            .specs
+            .iter()
+            .filter(|spec| {
+                !matches!(spec, AlterTableSpec::Algorithm(_) | AlterTableSpec::Lock(_))
+            })
+            .count()
+            > 1
+            && stmt.specs.iter().any(|spec| {
+                matches!(spec, AlterTableSpec::TableOption { name, .. }
+                    if name.eq_ignore_ascii_case("AUTO_ID_CACHE"))
+            })
+        {
+            return Err(Error::new(
+                ERR_UNSUPPORTED_DDL_OPERATION,
+                "Unsupported multi schema change for modify auto id cache",
+            ));
+        }
         let mut touched: Vec<String> = Vec::new();
         let mut add_cnt = 0usize;
         let mut drop_names: Vec<String> = Vec::new();
+        // Columns the statement renames/modifies or drops: an index or a
+        // generated column added by it may not refer to them (8200).
+        let mut changed_cols: Vec<String> = Vec::new();
         for spec in &stmt.specs {
             match spec {
-                AlterTableSpec::AddColumn { column, .. } => {
-                    add_cnt += 1;
+                AlterTableSpec::AddColumn {
+                    if_not_exists,
+                    column,
+                    ..
+                } => {
                     // TiDB preprocess `checkAddColumn`: a column that already
-                    // exists is 1060, before the multi-schema checks run.
+                    // exists is 1060, before the multi-schema checks run;
+                    // `IF NOT EXISTS` downgrades it to a note and skips the
+                    // definition.
                     if current
                         .columns
                         .iter()
                         .any(|c| c.name.o().eq_ignore_ascii_case(&column.name))
                     {
+                        if *if_not_exists {
+                            sealdb_expression::note_message(
+                                ERR_DUP_FIELDNAME,
+                                format!("Duplicate column name '{}'", column.name),
+                            );
+                            continue;
+                        }
                         return Err(Error::new(
                             ERR_DUP_FIELDNAME,
                             format!("Duplicate column name '{}'", column.name),
                         ));
                     }
+                    add_cnt += 1;
                     let name = column.name.to_lowercase();
                     if touched.contains(&name) {
                         return Err(Error::new(
@@ -142,8 +180,124 @@ pub fn alter_table(
                             format!("Unsupported operate same column '{lower}'"),
                         ));
                     }
-                    touched.push(lower);
-                    drop_names.push(name.clone());
+                    touched.push(lower.clone());
+                    changed_cols.push(lower);
+                    // `DROP COLUMN IF EXISTS` of a missing column drops nothing
+                    // (1091 note), so it does not count towards 1090.
+                    if current
+                        .columns
+                        .iter()
+                        .any(|c| c.name.o().eq_ignore_ascii_case(name))
+                    {
+                        drop_names.push(name.clone());
+                    }
+                }
+                AlterTableSpec::ModifyColumn { name, .. } => {
+                    let lower = name.to_lowercase();
+                    if touched.contains(&lower) {
+                        return Err(Error::new(
+                            ERR_UNSUPPORTED_DDL_OPERATION,
+                            format!("Unsupported operate same column '{lower}'"),
+                        ));
+                    }
+                    touched.push(lower.clone());
+                    changed_cols.push(lower);
+                }
+                AlterTableSpec::ChangeColumn { old_name, .. } => {
+                    let lower = old_name.to_lowercase();
+                    if touched.contains(&lower) {
+                        return Err(Error::new(
+                            ERR_UNSUPPORTED_DDL_OPERATION,
+                            format!("Unsupported operate same column '{lower}'"),
+                        ));
+                    }
+                    touched.push(lower.clone());
+                    changed_cols.push(lower);
+                }
+                _ => {}
+            }
+        }
+        // TiDB `checkMultiSchemaInfo` continued: one index may not be added (or
+        // dropped) twice, an index added by the statement may not cover a
+        // column it also modifies or drops, a generated column it adds may not
+        // read such a column, and an `AFTER <col>` position may not name a
+        // dropped column (8200).
+        let expr_columns = |text: &str| -> Vec<String> {
+            sealdb_parser::sqlparser_bridge::lower::parse_expr(text)
+                .map(|expr| {
+                    expr.referenced_columns()
+                        .into_iter()
+                        .map(|(_table, name)| name.to_lowercase())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let same_column = |col: &str| {
+            Error::new(
+                ERR_UNSUPPORTED_DDL_OPERATION,
+                format!("Unsupported operate same column '{col}'"),
+            )
+        };
+        let same_index = |name: &str| {
+            Error::new(
+                ERR_UNSUPPORTED_DDL_OPERATION,
+                format!("Unsupported operate same index '{name}'"),
+            )
+        };
+        let mut added_indexes: Vec<String> = Vec::new();
+        let mut dropped_indexes: Vec<String> = Vec::new();
+        for spec in &stmt.specs {
+            let position = match spec {
+                AlterTableSpec::AddColumn { position, .. }
+                | AlterTableSpec::ChangeColumn { position, .. }
+                | AlterTableSpec::ModifyColumn { position, .. } => position,
+                _ => &ColumnPosition::None,
+            };
+            if let ColumnPosition::After(after) = position
+                && drop_names.iter().any(|name| name.eq_ignore_ascii_case(after))
+            {
+                return Err(same_column(&after.to_lowercase()));
+            }
+            match spec {
+                AlterTableSpec::AddIndex(def) => {
+                    if !def.primary && !def.name.is_empty() {
+                        let key = def.name.to_lowercase();
+                        if added_indexes.contains(&key) {
+                            return Err(same_index(&def.name));
+                        }
+                        added_indexes.push(key);
+                    }
+                    let mut refs: Vec<String> = Vec::new();
+                    for part in &def.columns {
+                        match part {
+                            IndexPart::Column(name) | IndexPart::Prefix { name, .. } => {
+                                refs.push(name.to_lowercase());
+                            }
+                            IndexPart::Expression(text) => refs.extend(expr_columns(text)),
+                        }
+                    }
+                    if let Some(col) = refs
+                        .into_iter()
+                        .find(|col| changed_cols.contains(col))
+                    {
+                        return Err(same_column(&col));
+                    }
+                }
+                AlterTableSpec::DropIndex { name, .. } => {
+                    let key = name.to_lowercase();
+                    if dropped_indexes.contains(&key) {
+                        return Err(same_index(name));
+                    }
+                    dropped_indexes.push(key);
+                }
+                AlterTableSpec::AddColumn { column, .. } => {
+                    if let Some(generated) = &column.generated
+                        && let Some(col) = expr_columns(&generated.expr)
+                            .into_iter()
+                            .find(|col| changed_cols.contains(col))
+                    {
+                        return Err(same_column(&col));
+                    }
                 }
                 _ => {}
             }
@@ -243,6 +397,50 @@ pub fn alter_table(
                 }
             }
         }
+        // TiDB resolves `ADD INDEX` / `DROP INDEX` names against the schema as
+        // it was before the statement: an index dropped by the same ALTER still
+        // blocks adding an index of that name (1061), and an index added by it
+        // is not visible to a later `DROP INDEX` (1091).
+        for spec in &stmt.specs {
+            match spec {
+                AlterTableSpec::AddIndex(def) if !def.primary && !def.anonymous => {
+                    let dropped_here = stmt.specs.iter().any(|other| {
+                        matches!(other, AlterTableSpec::DropIndex { name, .. }
+                            if name.eq_ignore_ascii_case(&def.name))
+                    });
+                    if dropped_here
+                        && current
+                            .indices
+                            .iter()
+                            .any(|idx| idx.name.o().eq_ignore_ascii_case(&def.name))
+                    {
+                        return Err(Error::new(
+                            ERR_DUP_KEYNAME,
+                            format!("Duplicate key name '{}'", def.name),
+                        ));
+                    }
+                }
+                AlterTableSpec::DropIndex { name, .. } => {
+                    let added_here = stmt.specs.iter().any(|other| {
+                        matches!(other, AlterTableSpec::AddIndex(def)
+                            if !def.primary && !def.anonymous
+                                && def.name.eq_ignore_ascii_case(name))
+                    });
+                    if added_here
+                        && !current
+                            .indices
+                            .iter()
+                            .any(|idx| idx.name.o().eq_ignore_ascii_case(name))
+                    {
+                        return Err(Error::new(
+                            ERR_CANT_DROP_FIELD_OR_KEY,
+                            format!("index {name} doesn't exist"),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     let mut snapshot = is.clone();
     for spec in &stmt.specs {
@@ -292,7 +490,16 @@ pub fn alter_table(
                 alter_column_default(meta, &snapshot, stmt, name, default.as_deref(), current_db)?
             }
             AlterTableSpec::DropColumn { if_exists, name } => {
-                drop_column(meta, &snapshot, stmt, name, *if_exists, current_db)?;
+                drop_column(
+                    meta,
+                    &snapshot,
+                    stmt,
+                    name,
+                    *if_exists,
+                    current_db,
+                    stmt.specs.len() > 1,
+                    storage,
+                )?;
             }
             AlterTableSpec::AddIndex(index) => {
                 // TiDB's InnoDB cannot store a FULLTEXT index: warn 1214 and
@@ -484,9 +691,9 @@ pub fn alter_table(
             // ignored; SealDB DDL is in-place and engine-independent.
             AlterTableSpec::Algorithm(_) | AlterTableSpec::Lock(_) => {}
             // TiDB `validateCommentLength` for `ALTER TABLE … COMMENT = …`
-            // (1628); the text is validated but not persisted yet.
+            // (1628); the text is then stored as `TableInfo.Comment`.
             AlterTableSpec::TableComment(comment) => {
-                let (_, table) = resolve_name(&stmt.table, current_db)?;
+                let (schema, table) = resolve_name(&stmt.table, current_db)?;
                 crate::create_table::validate_comment_length(
                     ERR_TOO_LONG_TABLE_COMMENT,
                     "table",
@@ -494,22 +701,38 @@ pub fn alter_table(
                     Some(comment),
                     2048,
                 )?;
+                let db = snapshot.schema_by_name(&schema).ok_or_else(|| {
+                    Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'"))
+                })?;
+                let mut info = snapshot
+                    .table_by_name(&schema, &table)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::new(
+                            ERR_NO_SUCH_TABLE,
+                            format!("Table '{schema}.{table}' doesn't exist"),
+                        )
+                    })?;
+                info.comment = comment.clone();
+                meta.update_table(db.id, &info)?;
+                meta.gen_schema_version()?;
             }
             AlterTableSpec::TableOption { name, value } => {
-                if name.eq_ignore_ascii_case("PLACEMENT_POLICY") {
-                    let (schema, table) = resolve_name(&stmt.table, current_db)?;
-                    let db = snapshot.schema_by_name(&schema).ok_or_else(|| {
-                        Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'"))
+                let (schema, table) = resolve_name(&stmt.table, current_db)?;
+                let db = snapshot.schema_by_name(&schema).ok_or_else(|| {
+                    Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'"))
+                })?;
+                let mut info = snapshot
+                    .table_by_name(&schema, &table)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::new(
+                            ERR_NO_SUCH_TABLE,
+                            format!("Table '{schema}.{table}' doesn't exist"),
+                        )
                     })?;
-                    let mut info = snapshot
-                        .table_by_name(&schema, &table)
-                        .cloned()
-                        .ok_or_else(|| {
-                            Error::new(
-                                ERR_NO_SUCH_TABLE,
-                                format!("Table '{schema}.{table}' doesn't exist"),
-                            )
-                        })?;
+                let raw = value.trim_matches(|c| c == '\'' || c == '"').trim();
+                if name.eq_ignore_ascii_case("PLACEMENT_POLICY") {
                     if info.temporary {
                         // TiDB `AlterTablePlacement`: placement is rejected on
                         // every temporary table (8006).
@@ -521,29 +744,69 @@ pub fn alter_table(
                     if value.eq_ignore_ascii_case("default") {
                         info.placement_policy = None;
                     } else {
-                        info.placement_policy =
-                            Some(value.trim_matches(|c| c == '\'' || c == '"').to_string());
+                        info.placement_policy = Some(raw.to_string());
                     }
-                    meta.update_table(db.id, &info)?;
-                    meta.gen_schema_version()?;
                 } else if name.eq_ignore_ascii_case("AUTO_ID_CACHE") {
-                    let (schema, table) = resolve_name(&stmt.table, current_db)?;
-                    let db = snapshot.schema_by_name(&schema).ok_or_else(|| {
-                        Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'"))
-                    })?;
-                    let mut info = snapshot
-                        .table_by_name(&schema, &table)
-                        .cloned()
-                        .ok_or_else(|| {
-                            Error::new(
-                                ERR_NO_SUCH_TABLE,
-                                format!("Table '{schema}.{table}' doesn't exist"),
-                            )
-                        })?;
                     info.auto_id_cache = Some(crate::create_table::parse_auto_id_cache(value)?);
-                    meta.update_table(db.id, &info)?;
-                    meta.gen_schema_version()?;
+                } else if name.eq_ignore_ascii_case("AUTO_INCREMENT") {
+                    // TiDB `ALTER TABLE … AUTO_INCREMENT = n`: without FORCE the
+                    // counter can only move forward; a lower value is kept as-is
+                    // with a note 1105 (`using <next> instead`).
+                    let target: i64 = raw.parse().map_err(|_| {
+                        Error::new(
+                            ERR_PARSE_ERROR,
+                            format!("Invalid table option auto_increment '{raw}'"),
+                        )
+                    })?;
+                    let next = meta.peek_auto_id(info.id) + 1;
+                    if target < next {
+                        sealdb_expression::note_message(
+                            ERR_UNKNOWN_ERROR,
+                            format!(
+                                "Can't reset AUTO_INCREMENT to {target} without FORCE option, \
+                                 using {next} instead"
+                            ),
+                        );
+                        return Ok(());
+                    }
+                    meta.set_auto_id(info.id, target.saturating_sub(1))?;
+                    info.auto_increment = Some(target);
+                } else if name.eq_ignore_ascii_case("COMMENT") {
+                    crate::create_table::validate_comment_length(
+                        ERR_TOO_LONG_TABLE_COMMENT,
+                        "table",
+                        &table.to_lowercase(),
+                        Some(raw),
+                        2048,
+                    )?;
+                    info.comment = raw.to_string();
+                } else if name.eq_ignore_ascii_case("CHARSET")
+                    || name.eq_ignore_ascii_case("CHARACTER")
+                {
+                    // `ALTER TABLE … DEFAULT CHARSET = x`: changes the table
+                    // default only (existing columns keep their charset).
+                    let charset = raw
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if !charset.is_empty() {
+                        let collation =
+                            sealdb_parser::charset::Collation::default_for_charset(&charset);
+                        info.charset = collation.charset;
+                        info.collate = collation.name;
+                    }
+                } else if name.eq_ignore_ascii_case("COLLATE") {
+                    let collation = sealdb_parser::charset::Collation::parse(raw);
+                    info.charset = collation.charset;
+                    info.collate = collation.name;
+                } else {
+                    // ENGINE / ROW_FORMAT / SHARD_ROW_ID_BITS / …: accepted and
+                    // ignored (SealDB DDL is engine-independent).
+                    return Ok(());
                 }
+                meta.update_table(db.id, &info)?;
+                meta.gen_schema_version()?;
             }
             AlterTableSpec::Cache { cached } => {
                 alter_cache(meta, &snapshot, stmt, *cached, current_db)?
@@ -2041,6 +2304,8 @@ fn drop_column(
     name: &str,
     if_exists: bool,
     current_db: &str,
+    multi_spec: bool,
+    storage: &dyn Storage,
 ) -> Result<()> {
     let (schema, table) = resolve_name(&stmt.table, current_db)?;
     let db = is
@@ -2060,6 +2325,11 @@ fn drop_column(
         .position(|c| !c.hidden && c.name.o().eq_ignore_ascii_case(name))
     else {
         if if_exists {
+            // TiDB notes the missing column (1091) instead of failing.
+            sealdb_expression::note_message(
+                ERR_CANT_DROP_FIELD_OR_KEY,
+                format!("Can't DROP '{name}'; check that column/key exists"),
+            );
             return Ok(());
         }
         return Err(Error::new(
@@ -2155,10 +2425,33 @@ fn drop_column(
             .iter()
             .any(|c| c.name.o().eq_ignore_ascii_case(name))
     }) {
-        return Err(Error::unsupported("DROP COLUMN used by INDEX"));
+        // TiDB refuses `DROP COLUMN` of an indexed column for a single-spec
+        // ALTER (1235), but a multi-schema change lets the statement through:
+        // the indexes covering the column are dropped together with it. A later
+        // spec that still addresses such an index sees it gone (1176).
+        if !multi_spec {
+            return Err(Error::unsupported("DROP COLUMN used by INDEX"));
+        }
+        let mut covered: Vec<i64> = info
+            .indices
+            .iter()
+            .filter(|idx| {
+                idx.columns
+                    .iter()
+                    .any(|c| c.name.o().eq_ignore_ascii_case(name))
+            })
+            .map(|idx| idx.id)
+            .collect();
+        covered.sort_unstable();
+        covered.dedup();
+        for idx_id in &covered {
+            drop_index_keys(storage, &info, *idx_id)?;
+        }
+        info.indices.retain(|idx| !covered.contains(&idx.id));
     }
     // TiDB `isDroppableColumn`: the only column of a table cannot be dropped.
-    if info.columns.len() == 1 {
+    // A multi-spec ALTER checks the final column count as a whole instead.
+    if !multi_spec && info.columns.len() == 1 {
         return Err(Error::new(
             ERR_CANT_REMOVE_ALL_FIELDS,
             format!("can't drop only column {name} in table {table}"),
@@ -2167,7 +2460,7 @@ fn drop_column(
     // TiDB `checkVisibleColumnCnt(t, 0, 1)` for a single-spec DROP: when only
     // hidden (functional-index) columns would remain, the table is empty.
     let visible = info.columns.iter().filter(|c| !c.hidden).count();
-    if visible <= 1 {
+    if !multi_spec && visible <= 1 {
         return Err(Error::new(
             ERR_TABLE_MUST_HAVE_COLUMNS,
             "A table must have at least 1 column",
@@ -2746,7 +3039,20 @@ fn change_column(
     let not_null_added = new_ft.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0
         && info.columns[pos].field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG == 0;
     if changed || not_null_added {
-        rewrite_column_rows(storage, &info, info.columns[pos].id, new_name, &new_ft)?;
+        // A single-spec CHANGE runs the reorg under the new column name; a
+        // multi-schema change splits into MODIFY (old name) + RENAME, so its
+        // truncation error keeps the original name.
+        let multi_spec = stmt.specs.len() > 1;
+        let old_name = info.columns[pos].name.o().to_string();
+        let convert_name = if multi_spec { old_name.as_str() } else { new_name };
+        rewrite_column_rows(
+            storage,
+            &info,
+            info.columns[pos].id,
+            convert_name,
+            new_name,
+            &new_ft,
+        )?;
     }
     let previous = info.columns[pos].name.o().to_string();
     info.columns[pos].name = CIStr::new(new_name);
@@ -2795,9 +3101,13 @@ fn change_column(
             })
             .map(|idx| idx.id)
             .collect();
-        for idx_id in affected {
+        for (n, idx_id) in affected.into_iter().enumerate() {
             drop_index_keys(storage, &info, idx_id)?;
-            if let Some(idx) = info.indices.iter().find(|idx| idx.id == idx_id).cloned() {
+            if let Some(mut idx) = info.indices.iter().find(|idx| idx.id == idx_id).cloned() {
+                // TiDB rebuilds a reorged index under a temporary name
+                // (`_Idx$_<name>_<n>`); a duplicate entry found while
+                // rebuilding is reported against that name.
+                idx.name = CIStr::new(format!("_Idx$_{}_{n}", idx.name.o()));
                 backfill_index(storage, &info, &idx)?;
             }
         }
@@ -2833,6 +3143,7 @@ fn rewrite_column_rows(
     info: &TableInfo,
     col_id: i64,
     col_name: &str,
+    null_error_name: &str,
     new_ft: &FieldType,
 ) -> Result<()> {
     let old_types = info.col_field_types();
@@ -2871,7 +3182,7 @@ fn rewrite_column_rows(
                     {
                         return Err(Error::new(
                             sealdb_errno::ERR_WARN_DATA_TRUNCATED,
-                            format!("Data truncated for column '{col_name}' at row {row_no}"),
+                            format!("Data truncated for column '{null_error_name}' at row {row_no}"),
                         ));
                     }
                     value = convert_column_value(
@@ -3152,19 +3463,24 @@ fn convert_column_value(
         }
     }
     // A character column narrowed below the stored text fails the reorg with
-    // 1265 (TiDB raises this even outside strict mode).
+    // 1265 in strict mode; outside strict mode TiDB truncates the value (with a
+    // warning), which the length clamp at the end of this function applies.
     if ft.tp == sealdb_types::field_type::TYPE_STRING
         && ft.charset != "binary"
         && ft.flen > 0
-        && String::from_utf8_lossy(&value.as_bytes()).chars().count() > ft.flen as usize
+        && String::from_utf8_lossy(&value.as_bytes())
+            .chars()
+            .count()
+            > ft.flen as usize
     {
-        return Err(Error::new(
-            sealdb_errno::ERR_WARN_DATA_TRUNCATED,
-            format!(
-                "Data truncated for column '{col_name}', value is '{}'",
-                datum_text(value)
-            ),
-        ));
+        let msg = format!(
+            "Data truncated for column '{col_name}', value is '{}'",
+            datum_text(value)
+        );
+        if strict_sql_mode() {
+            return Err(Error::new(sealdb_errno::ERR_WARN_DATA_TRUNCATED, msg));
+        }
+        reorg_warnings.push((sealdb_errno::ERR_WARN_DATA_TRUNCATED, msg));
     }
     // A decimal target that cannot hold the source's integer digits reports
     // TiDB `ErrDataOutOfRange` (1690) `DECIMAL value is out of range in '(M, D)'`.

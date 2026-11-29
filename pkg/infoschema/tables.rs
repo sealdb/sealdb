@@ -507,7 +507,11 @@ fn tables(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
                 Datum::Null,
                 Datum::Null,
                 Datum::Null,
-                bytes("VIEW"),
+                bytes(if table.comment.is_empty() {
+                    "VIEW"
+                } else {
+                    &table.comment
+                }),
                 tidb_table_id,
                 Datum::Null,
                 bytes(pk_type),
@@ -555,7 +559,7 @@ fn tables(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
             }),
             Datum::Null,
             bytes(create_options),
-            bytes(""),
+            bytes(&table.comment),
             tidb_table_id,
             sharding_info(table, db),
             bytes(pk_type),
