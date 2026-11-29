@@ -1018,6 +1018,9 @@ impl PlanBuilder {
             Statement::CreatePlacementPolicy(_) => Ok(PhysicalPlan::Simple {
                 kind: "CreatePlacementPolicy".to_string(),
             }),
+            Statement::AlterPlacementPolicy(_) => Ok(PhysicalPlan::Simple {
+                kind: "AlterPlacementPolicy".to_string(),
+            }),
             Statement::CreateResourceGroup(_) => Ok(PhysicalPlan::Simple {
                 kind: "CreateResourceGroup".to_string(),
             }),

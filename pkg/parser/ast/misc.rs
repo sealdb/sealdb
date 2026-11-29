@@ -1985,6 +1985,20 @@ pub struct CreatePlacementPolicyStmt {
     pub raw_sql: String,
 }
 
+/// TiDB `AlterPlacementPolicyStmt` (`ALTER PLACEMENT POLICY …`) — accepted
+/// no-op: SealDB records policies only as opaque names.
+#[derive(Clone, Debug)]
+pub struct AlterPlacementPolicyStmt {
+    pub raw_sql: String,
+}
+
+impl AlterPlacementPolicyStmt {
+    pub fn restore(&self, ctx: &mut RestoreCtx) -> Result<()> {
+        ctx.write_str(&self.raw_sql);
+        Ok(())
+    }
+}
+
 impl CreatePlacementPolicyStmt {
     pub fn restore(&self, ctx: &mut RestoreCtx) -> Result<()> {
         ctx.write_str(&self.raw_sql);

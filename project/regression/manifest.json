@@ -200,7 +200,7 @@
     {
       "name": "ddl/bdr_mode",
       "wave": "R6",
-      "status": "pending",
+      "status": "green",
       "test": "t/ddl/bdr_mode.test",
       "result": "r/ddl/bdr_mode.result",
       "has_result": true,
@@ -2582,6 +2582,16 @@
       "has_result": true,
       "skip_tikv": false,
       "owner_hint": "planner/core/rule_*,executor/{join,aggregate,window}"
+    },
+    {
+      "name": "local/bdrcheck",
+      "wave": "local",
+      "status": "local",
+      "test": "t/local/bdrcheck.test",
+      "result": "local/bdrcheck.result",
+      "has_result": true,
+      "skip_tikv": true,
+      "owner_hint": "local"
     }
   ]
 }

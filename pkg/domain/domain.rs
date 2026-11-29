@@ -1088,9 +1088,11 @@ impl Domain {
         fk_checks: bool,
     ) -> Result<()> {
         let mut inner = self.inner.lock().expect("domain ddl lock");
+        let snapshot = inner.infoschema.clone();
+        // A BDR role (`ADMIN SET BDR ROLE`) refuses DDL that cannot replicate.
+        sealdb_ddl::check_bdr_restricted(stmt, &snapshot, current_db, &self.bdr_role())?;
         let id = inner.jobs.last().map(|job| job.id + 1).unwrap_or(1);
         inner.jobs.push(Job::from_stmt(id, stmt, current_db));
-        let snapshot = inner.infoschema.clone();
         let result = execute_ddl(
             &mut inner.meta,
             &snapshot,

@@ -302,6 +302,9 @@ pub struct AlterDatabaseStmt {
     pub name: String,
     pub charset: Option<String>,
     pub collate: Option<String>,
+    /// `PLACEMENT POLICY [=] <name>|DEFAULT` (TiDB
+    /// `ModifySchemaDefaultPlacement`); SealDB accepts it without persisting.
+    pub placement_policy: Option<String>,
 }
 
 impl AlterDatabaseStmt {
@@ -318,6 +321,10 @@ impl AlterDatabaseStmt {
         if let Some(coll) = &self.collate {
             ctx.write_str(" COLLATE ");
             ctx.write_str(coll);
+        }
+        if let Some(policy) = &self.placement_policy {
+            ctx.write_str(" PLACEMENT POLICY = ");
+            ctx.write_str(policy);
         }
         Ok(())
     }
@@ -1153,6 +1160,12 @@ pub enum AlterTableSpec {
     RenameTable {
         new_name: TableName,
     },
+    /// `RENAME TABLE a TO b, c TO d` — several renames applied by one DDL job.
+    /// The pairs keep their written order; each source is resolved against the
+    /// schema as it was before the statement (so swaps work).
+    RenameTables(Vec<(TableName, TableName)>),
+    /// `ALTER TABLE t AUTO_RANDOM_BASE = <n>` (TiDB `RebaseAutoRandomBase`).
+    AutoRandomBase(i64),
     /// `ALTER TABLE t RENAME INDEX old TO new`.
     RenameIndex {
         old_name: String,
@@ -1289,6 +1302,12 @@ pub enum AlterTableSpec {
         partition: Option<String>,
         /// Raw attribute text (`key=value[, ...]`), `None` for `DEFAULT`.
         attributes: Option<String>,
+    },
+    /// `ALTER TABLE t [PARTITION p] PLACEMENT POLICY [=] <name>|DEFAULT`
+    /// (TiDB `AlterTablePartitionPlacement`). `None` policy means `DEFAULT`.
+    PartitionPlacementPolicy {
+        partition: String,
+        policy: Option<String>,
     },
     /// `ALTER TABLE t COMMENT [=] '<text>'` (TiDB `AlterTableComment`).
     TableComment(String),
@@ -1508,6 +1527,23 @@ impl AlterTableSpec {
             AlterTableSpec::RenameTable { new_name } => {
                 ctx.write_str("RENAME TO ");
                 new_name.restore(ctx)
+            }
+            AlterTableSpec::RenameTables(pairs) => {
+                ctx.write_str("RENAME TABLE ");
+                for (i, (old, new)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        ctx.write_str(", ");
+                    }
+                    old.restore(ctx)?;
+                    ctx.write_str(" TO ");
+                    new.restore(ctx)?;
+                }
+                Ok(())
+            }
+            AlterTableSpec::AutoRandomBase(base) => {
+                ctx.write_str("AUTO_RANDOM_BASE = ");
+                ctx.write_str(&base.to_string());
+                Ok(())
             }
             AlterTableSpec::RenameIndex { old_name, new_name } => {
                 ctx.write_str("RENAME INDEX ");
@@ -1806,6 +1842,16 @@ impl AlterTableSpec {
                         ctx.write_str(attributes);
                         ctx.write_str("'");
                     }
+                    None => ctx.write_str("DEFAULT"),
+                }
+                Ok(())
+            }
+            AlterTableSpec::PartitionPlacementPolicy { partition, policy } => {
+                ctx.write_str("PARTITION ");
+                ctx.write_name(partition);
+                ctx.write_str(" PLACEMENT POLICY = ");
+                match policy {
+                    Some(policy) => ctx.write_name(policy),
                     None => ctx.write_str("DEFAULT"),
                 }
                 Ok(())

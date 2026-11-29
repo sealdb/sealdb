@@ -2064,6 +2064,7 @@ impl Session {
             | Statement::RecoverTable(_)
             | Statement::DropPlacementPolicy(_)
             | Statement::CreatePlacementPolicy(_)
+            | Statement::AlterPlacementPolicy(_)
             | Statement::AddQueryWatch(_)
             | Statement::DropQueryWatch(_) => {
                 return Ok(empty_result());
@@ -3957,7 +3958,9 @@ impl Session {
                     return Err(access_denied("", "", PrivilegeType::ALL, &user));
                 }
             }
-            Statement::CreatePlacementPolicy(_) | Statement::DropPlacementPolicy(_) => {
+            Statement::CreatePlacementPolicy(_)
+            | Statement::DropPlacementPolicy(_)
+            | Statement::AlterPlacementPolicy(_) => {
                 if !mgr.request_dynamic_verification_with_roles(&user, &roles, "PLACEMENT_ADMIN") {
                     return Err(specific_access_denied("SUPER or PLACEMENT_ADMIN"));
                 }

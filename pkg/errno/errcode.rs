@@ -429,6 +429,9 @@ pub const ERR_UNSUPPORTED_MODIFY_CHARSET: i32 = 8200;
 /// TiDB `ErrAffinity` (8266): invalid `AFFINITY` table option, or an affinity
 /// that the table kind (partitioned / non-partitioned / temporary) forbids.
 pub const ERR_AFFINITY: i32 = 8266;
+/// TiDB `ErrBDRRestrictedDDL` (8263, `HY000`): the DDL is rejected because the
+/// cluster's BDR role restricts it (`ADMIN SET BDR ROLE primary|secondary`).
+pub const ERR_BDR_RESTRICTED_DDL: i32 = 8263;
 /// TiDB `ErrOptOnTemporaryTable` (8006): an option or operation that is not
 /// supported on temporary tables, e.g. `CREATE GLOBAL BINDING` over one.
 pub const ERR_OPT_ON_TEMPORARY_TABLE: i32 = 8006;

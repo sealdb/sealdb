@@ -93,6 +93,7 @@ pub fn name_of(code: i32) -> &'static str {
         errcode::ERR_FK_COLUMN_CANNOT_CHANGE_CHILD => "ErrForeignKeyColumnCannotChangeChild",
         errcode::ERR_COLUMN_HAS_EXPRESSION_INDEX_DEPENDENT => "ErrColumnHasExprIndexDependent",
         errcode::ERR_UNSUPPORTED_DDL_OPERATION => "ErrUnsupportedDDLOperation",
+        errcode::ERR_BDR_RESTRICTED_DDL => "ErrBDRRestrictedDDL",
         errcode::ERR_NO_PARTITION_FOR_GIVEN_VALUE => "ErrNoPartitionForGivenValue",
         errcode::ERR_UNKNOWN_PARTITION => "ErrUnknownPartition",
         errcode::ERR_ROW_DOES_NOT_MATCH_GIVEN_PARTITION_SET => {

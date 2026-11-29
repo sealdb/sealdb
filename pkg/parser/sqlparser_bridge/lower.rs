@@ -20,7 +20,8 @@ use crate::ast::expressions::{
 };
 use crate::ast::misc::{
     AddQueryWatchStmt, AddStatsExtendedStmt, AdminReloadStatsExtendedStmt, AlterInstanceStmt,
-    AlterResourceGroupStmt, AlterUserStmt, AnalyzeTableStmt, BRIEStmt, BeginStmt, BinlogStmt,
+    AlterPlacementPolicyStmt, AlterResourceGroupStmt, AlterUserStmt, AnalyzeTableStmt, BRIEStmt,
+    BeginStmt, BinlogStmt,
     CalibrateResourceStmt, ChangeStmt, CleanupTableLockStmt, CommitStmt, CompactTableStmt,
     CreateBindingStmt, CreatePlacementPolicyStmt, CreateResourceGroupStmt, CreateRoleStmt,
     CreateUserStmt, DeallocateStmt, DistributeTableStmt, DoStmt, DropBindingStmt,
@@ -662,12 +663,16 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
                         .specs
                         .push(AlterTableSpec::AddPartition { defs, count });
                 }
-                AlterPartOp::PlacementPolicy(policy) => {
-                    alter.specs.push(AlterTableSpec::TableOption {
+                AlterPartOp::PlacementPolicy { partition, policy } => match partition {
+                    Some(partition) => alter.specs.push(AlterTableSpec::PartitionPlacementPolicy {
+                        partition,
+                        policy,
+                    }),
+                    None => alter.specs.push(AlterTableSpec::TableOption {
                         name: "PLACEMENT_POLICY".to_string(),
-                        value: policy,
-                    });
-                }
+                        value: policy.unwrap_or_else(|| "default".to_string()),
+                    }),
+                },
                 AlterPartOp::Unsupported(msg) => {
                     alter
                         .specs
@@ -9029,6 +9034,18 @@ fn extract_misc_allowlist(sql: &str) -> Result<(String, Vec<Option<Statement>>)>
                     continue;
                 }
             }
+            if keyword_at(bytes, after, "PLACEMENT") {
+                let after_pl = skip_ws(bytes, after + "PLACEMENT".len());
+                if keyword_at(bytes, after_pl, "POLICY") {
+                    let (raw_sql, end) = capture_raw_stmt(bytes, i);
+                    out.push_str("SET NAMES '__sealdb_misc__'");
+                    ops.push(Some(Statement::AlterPlacementPolicy(
+                        AlterPlacementPolicyStmt { raw_sql },
+                    )));
+                    i = end;
+                    continue;
+                }
+            }
             if keyword_at(bytes, after, "DATABASE") || keyword_at(bytes, after, "SCHEMA") {
                 let kw_len = if keyword_at(bytes, after, "DATABASE") {
                     "DATABASE".len()
@@ -9883,6 +9900,7 @@ fn parse_alter_database(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)
     }
     let mut charset = None;
     let mut collate = None;
+    let mut placement_policy = None;
     while i < end {
         i = skip_ws(bytes, i);
         if i >= end {
@@ -9890,6 +9908,25 @@ fn parse_alter_database(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)
         }
         if keyword_at(bytes, i, "DEFAULT") {
             i = skip_ws(bytes, i + "DEFAULT".len());
+            continue;
+        }
+        // `PLACEMENT POLICY [=] <name>|DEFAULT` (schema default placement).
+        if keyword_at(bytes, i, "PLACEMENT") {
+            let after_pl = skip_ws(bytes, i + "PLACEMENT".len());
+            if !keyword_at(bytes, after_pl, "POLICY") {
+                return Err(Error::unsupported("ALTER DATABASE PLACEMENT without POLICY"));
+            }
+            let mut j = skip_ws(bytes, after_pl + "POLICY".len());
+            if j < end && bytes[j] == b'=' {
+                j = skip_ws(bytes, j + 1);
+            }
+            let (value, after) = if j < end && matches!(bytes[j], b'\'' | b'"') {
+                read_sql_string(bytes, j)?
+            } else {
+                read_quoted_or_ident(bytes, j)
+            };
+            placement_policy = Some(value);
+            i = after;
             continue;
         }
         if keyword_at(bytes, i, "CHARACTER") {
@@ -9928,7 +9965,7 @@ fn parse_alter_database(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)
         }
         return Err(Error::unsupported("ALTER DATABASE option"));
     }
-    if charset.is_none() && collate.is_none() {
+    if charset.is_none() && collate.is_none() && placement_policy.is_none() {
         return Err(Error::unsupported("ALTER DATABASE without options"));
     }
     Ok((
@@ -9936,6 +9973,7 @@ fn parse_alter_database(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)
             name,
             charset,
             collate,
+            placement_policy,
         }),
         end,
     ))
@@ -11578,8 +11616,11 @@ enum AlterPartOp {
     },
     /// `AFFINITY [=] '<table|partition|none|>'`.
     Affinity(String),
-    /// `PLACEMENT POLICY [=] name|DEFAULT`.
-    PlacementPolicy(String),
+    /// `[PARTITION p] PLACEMENT POLICY [=] name|DEFAULT`.
+    PlacementPolicy {
+        partition: Option<String>,
+        policy: Option<String>,
+    },
     /// CHECK/OPTIMIZE/REPAIR/REBUILD/IMPORT/DISCARD PARTITION → DDL 8200.
     Unsupported(String),
     /// `FIRST PARTITION LESS THAN (bound)`.
@@ -11644,6 +11685,7 @@ const ALTER_TABLE_OPTION_KEYWORDS: &[&str] = &[
     "SHARD_ROW_ID_BITS",
     "PRE_SPLIT_REGIONS",
     "AUTO_ID_CACHE",
+    "AUTO_RANDOM_BASE",
     "TIFLASH_REPLICA",
 ];
 
@@ -11929,27 +11971,56 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                         continue;
                     }
                 }
-                // `ALTER TABLE t PLACEMENT POLICY [=] name|DEFAULT`.
-                if keyword_at(bytes, after_name, "PLACEMENT") {
-                    let after_pl = skip_ws(bytes, after_name + "PLACEMENT".len());
-                    if keyword_at(bytes, after_pl, "POLICY") {
-                        let mut j = skip_ws(bytes, after_pl + "POLICY".len());
-                        if j < bytes.len() && bytes[j] == b'=' {
-                            j = skip_ws(bytes, j + 1);
-                        }
-                        let (name, next) = if j < bytes.len() && matches!(bytes[j], b'\'' | b'"') {
-                            let (v, n) = read_sql_string(bytes, j)?;
-                            (v, n)
+                // `ALTER TABLE t [PARTITION p] PLACEMENT POLICY [=] name|DEFAULT`.
+                {
+                    let mut p = after_name;
+                    let mut partition = None;
+                    if keyword_at(bytes, p, "PARTITION") {
+                        let after_part = skip_ws(bytes, p + "PARTITION".len());
+                        if keyword_at(bytes, after_part, "BY") {
+                            // PARTITION BY is repartitioning, handled below.
                         } else {
-                            read_ident(bytes, j)
-                        };
-                        if !name.is_empty() {
-                            let end = stmt_end(bytes, next);
-                            out.push_str(&sql[i..after_name]);
-                            out.push_str("ALGORITHM=INPLACE");
-                            ops.push(Some(AlterPartOp::PlacementPolicy(name)));
-                            i = skip_ws(bytes, end);
-                            continue;
+                            let (name, next) = read_ident(bytes, after_part);
+                            if !name.is_empty() {
+                                let next = skip_ws(bytes, next);
+                                if keyword_at(bytes, next, "PLACEMENT") {
+                                    partition = Some(name);
+                                    p = next;
+                                }
+                            }
+                        }
+                    }
+                    if keyword_at(bytes, p, "PLACEMENT") {
+                        let after_pl = skip_ws(bytes, p + "PLACEMENT".len());
+                        if keyword_at(bytes, after_pl, "POLICY") {
+                            let mut j = skip_ws(bytes, after_pl + "POLICY".len());
+                            if j < bytes.len() && bytes[j] == b'=' {
+                                j = skip_ws(bytes, j + 1);
+                            }
+                            let (name, next) = if j < bytes.len()
+                                && matches!(bytes[j], b'\'' | b'"')
+                            {
+                                let (v, n) = read_sql_string(bytes, j)?;
+                                (v, n)
+                            } else {
+                                read_ident(bytes, j)
+                            };
+                            if !name.is_empty() {
+                                let end = stmt_end(bytes, next);
+                                let policy = if name.eq_ignore_ascii_case("default") {
+                                    None
+                                } else {
+                                    Some(name)
+                                };
+                                out.push_str(&sql[i..after_name]);
+                                out.push_str("ALGORITHM=INPLACE");
+                                ops.push(Some(AlterPartOp::PlacementPolicy {
+                                    partition,
+                                    policy,
+                                }));
+                                i = skip_ws(bytes, end);
+                                continue;
+                            }
                         }
                     }
                 }
@@ -20170,14 +20241,19 @@ fn lower_create_index(create: &sqlparser::ast::CreateIndex) -> Result<Statement>
 }
 
 fn lower_rename_tables(renames: &[SqlRenameTable]) -> Result<Statement> {
-    if renames.len() != 1 {
-        return Err(Error::unsupported("RENAME TABLE multiple pairs"));
+    let mut pairs = Vec::with_capacity(renames.len());
+    for rename in renames {
+        pairs.push((
+            object_table_name(&rename.old_name)?,
+            object_table_name(&rename.new_name)?,
+        ));
     }
+    let first = pairs
+        .first()
+        .expect("RENAME TABLE always names at least one pair");
     Ok(Statement::AlterTable(AlterTableStmt {
-        table: object_table_name(&renames[0].old_name)?,
-        specs: vec![AlterTableSpec::RenameTable {
-            new_name: object_table_name(&renames[0].new_name)?,
-        }],
+        table: first.0.clone(),
+        specs: vec![AlterTableSpec::RenameTables(pairs)],
         from_rename_table: true,
     }))
 }

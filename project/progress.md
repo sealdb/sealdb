@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-11-29（green 165 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-11-29（green 166 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -5832,3 +5832,12 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 回归修复：`year_source_value` 增加源类型参数，仅日期/日期时间/时间戳源取 `year` 分量，`TIME` 源维持数值时长口径；`tidb_ddl_error_count_limit` 加入 DDL reorg 变量 no-op 列表。
 - 证据：`run-tests.sh -s memory -t ddl/modify_column --status pending` PASS；`-s tikv -t ddl/modify_column --status pending` PASS；全量 memory green 回归 `PASS: memory=165 tikv=0 skipped=81`。
 - 状态：manifest `ddl/modify_column` → `green`，green 165 / in_progress 9 / pending 70。
+
+### 2026-11-29 — `ddl/bdr_mode` 转绿（green 166）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目（BDR 角色 DDL 限制、错误 8263、多表 `RENAME TABLE`、`ALTER PLACEMENT POLICY` / `ALTER DATABASE … PLACEMENT POLICY` / `ALTER TABLE [PARTITION p] PLACEMENT POLICY`、`ALTER TABLE … AUTO_RANDOM_BASE`）。
+- 新增模块：`pkg/ddl/bdr.rs`（`check_bdr_restricted`）在 `Domain::execute_ddl` 入口按集群 BDR 角色裁决——`primary` 走 TiDB `deniedByBDR` 白/黑名单，`secondary` 拒绝全部用户 DDL，仅放行 placement policy / resource group 等复制管理对象。
+- 解析补齐：`AlterTableSpec::RenameTables`（多对原子换名，按语句前 schema 解析，支持交换）、`AlterTableSpec::AutoRandomBase`、`AlterTableSpec::PartitionPlacementPolicy`、`AlterDatabaseStmt.placement_policy`、`Statement::AlterPlacementPolicy`。
+- 回归修复：多对 `RENAME TABLE` 在逐 spec 缓存表拦截之前走独立路径，补上与 `RENAME TABLE` 单表一致的 8242（`ddl/integration` 的 cached-table rename 用例）。
+- 证据：`-s memory -t ddl/bdr_mode --status pending` PASS；`-s tikv -t ddl/bdr_mode` PASS；`-s memory -t local/bdrcheck`（本机冒烟，已录入 `local/bdrcheck.result`）PASS；`-s tikv -t ddl/integration` PASS；全量 memory green 回归 `PASS: memory=175 tikv=0 skipped=80`。
+- 状态：manifest `ddl/bdr_mode` → `green`、`local/bdrcheck` → `local`，green 166 / in_progress 9 / pending 69（255 套）。

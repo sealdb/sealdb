@@ -92,6 +92,13 @@ pub fn alter_table(
             format!("TiDB doesn't support {ddl} for local temporary table"),
         ));
     }
+    // `RENAME TABLE a TO b, c TO d` — one DDL job renames every pair at once;
+    // the pairs are resolved against the pre-statement schema so swaps work.
+    if stmt.from_rename_table
+        && let [AlterTableSpec::RenameTables(pairs)] = stmt.specs.as_slice()
+    {
+        return rename_table_pairs(meta, is, pairs, current_db);
+    }
     // TiDB `checkMultiSchemaInfo` (multi-spec ALTER): the same column may not
     // be added or dropped twice (8200), and the statement may not remove every
     // visible column (1090 / 1113).
@@ -217,7 +224,10 @@ pub fn alter_table(
                 .table_by_name(&schema, &table)
                 .is_some_and(|info| info.cached_table)
         {
-            let kind = if matches!(spec, AlterTableSpec::RenameTable { .. }) {
+            let kind = if matches!(
+                spec,
+                AlterTableSpec::RenameTable { .. } | AlterTableSpec::RenameTables(_)
+            ) {
                 "Rename Table"
             } else {
                 "Alter Table"
@@ -372,6 +382,61 @@ pub fn alter_table(
             )?,
             AlterTableSpec::RenameTable { new_name } => {
                 rename_table(meta, &snapshot, stmt, new_name, current_db)?;
+            }
+            AlterTableSpec::RenameTables(_) => {
+                return Err(Error::unsupported("RENAME TABLE inside ALTER TABLE"));
+            }
+            AlterTableSpec::AutoRandomBase(base) => {
+                let (schema, table) = resolve_name(&stmt.table, current_db)?;
+                let db = snapshot
+                    .schema_by_name(&schema)
+                    .ok_or_else(|| Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'")))?;
+                let mut info = snapshot
+                    .table_by_name(&schema, &table)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::new(
+                            ERR_NO_SUCH_TABLE,
+                            format!("Table '{schema}.{table}' doesn't exist"),
+                        )
+                    })?;
+                info.auto_random_base = Some(*base);
+                meta.update_table(db.id, &info)?;
+                meta.gen_schema_version()?;
+            }
+            AlterTableSpec::PartitionPlacementPolicy { partition, policy } => {
+                let (schema, table) = resolve_name(&stmt.table, current_db)?;
+                let db = snapshot
+                    .schema_by_name(&schema)
+                    .ok_or_else(|| Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'")))?;
+                let mut info = snapshot
+                    .table_by_name(&schema, &table)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::new(
+                            ERR_NO_SUCH_TABLE,
+                            format!("Table '{schema}.{table}' doesn't exist"),
+                        )
+                    })?;
+                let Some(partitions) = info.partition.as_mut() else {
+                    return Err(Error::new(
+                        ERR_UNSUPPORTED_DDL_OPERATION,
+                        "Unsupported partition placement policy on a non-partitioned table",
+                    ));
+                };
+                let Some(def) = partitions
+                    .definitions
+                    .iter_mut()
+                    .find(|def| def.name.o().eq_ignore_ascii_case(partition))
+                else {
+                    return Err(Error::new(
+                        ERR_UNKNOWN_PARTITION,
+                        format!("Unknown partition '{partition}' in table '{table}'"),
+                    ));
+                };
+                def.placement_policy = policy.clone();
+                meta.update_table(db.id, &info)?;
+                meta.gen_schema_version()?;
             }
             AlterTableSpec::RenameIndex { old_name, new_name } => {
                 rename_index(meta, &snapshot, stmt, old_name, new_name, current_db)?
@@ -4179,6 +4244,104 @@ fn rename_table(
     } else {
         meta.drop_table_or_view(db.id, info.id)?;
         meta.create_table_or_view(new_db.id, &info)?;
+    }
+    meta.gen_schema_version()?;
+    Ok(())
+}
+
+/// `RENAME TABLE a TO b, c TO d` (TiDB `RenameTables`).
+///
+/// Every source is resolved against the schema as it was before the statement,
+/// and every target may only collide with a table that this same statement is
+/// renaming away (so `RENAME TABLE t TO tmp, t2 TO t, tmp TO t2` works).
+fn rename_table_pairs(
+    meta: &mut Mutator,
+    is: &InfoSchema,
+    pairs: &[(TableName, TableName)],
+    current_db: &str,
+) -> Result<()> {
+    struct Planned {
+        old_db_id: i64,
+        old_schema: String,
+        new_db_id: i64,
+        new_schema: String,
+        new_name: String,
+        info: sealdb_meta::TableInfo,
+    }
+    let mut planned = Vec::with_capacity(pairs.len());
+    let mut sources: Vec<(String, String)> = Vec::with_capacity(pairs.len());
+    for (old, new) in pairs {
+        let (schema, table) = resolve_name(old, current_db)?;
+        let db = is
+            .schema_by_name(&schema)
+            .ok_or_else(|| Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'")))?;
+        let info = is.table_by_name(&schema, &table).cloned().ok_or_else(|| {
+            Error::new(
+                ERR_NO_SUCH_TABLE,
+                format!("Table '{schema}.{table}' doesn't exist"),
+            )
+        })?;
+        // The multi-pair path is taken before the per-spec cached-table guard,
+        // so refuse renaming a cached table here (TiDB 8242).
+        if info.cached_table {
+            return Err(Error::new(
+                ERR_UNSUPPORTED_ON_CACHE_TABLE,
+                "'Rename Table' is unsupported on cache tables.",
+            ));
+        }
+        let (new_schema, new_table) = resolve_name(new, &schema)?;
+        if info.is_view() && !schema.eq_ignore_ascii_case(&new_schema) {
+            return Err(Error::new(
+                ERR_FORBID_SCHEMA_CHANGE,
+                format!("Changing schema from '{schema}' to '{new_schema}' is not allowed."),
+            ));
+        }
+        let new_db = is
+            .schema_by_name(&new_schema)
+            .ok_or_else(|| Error::new(ERR_BAD_DB, format!("Unknown database '{new_schema}'")))?;
+        sources.push((
+            schema.to_ascii_lowercase(),
+            table.to_ascii_lowercase(),
+        ));
+        planned.push(Planned {
+            old_db_id: db.id,
+            old_schema: schema,
+            new_db_id: new_db.id,
+            new_schema,
+            new_name: new_table,
+            info,
+        });
+    }
+    for (pair, plan) in pairs.iter().zip(&planned) {
+        let (new_schema, new_table) = resolve_name(&pair.1, &plan.old_schema)?;
+        let Some(existing) = is.table_by_name(&new_schema, &new_table) else {
+            continue;
+        };
+        let unchanged = plan
+            .old_schema
+            .eq_ignore_ascii_case(&new_schema)
+            && plan.info.name.o().eq_ignore_ascii_case(&new_table);
+        let moved_away = sources
+            .iter()
+            .any(|(s, t)| s.eq_ignore_ascii_case(&new_schema) && t.eq_ignore_ascii_case(&new_table));
+        if !unchanged && !moved_away && existing.id != plan.info.id {
+            return Err(Error::new(
+                ERR_TABLE_EXISTS,
+                format!("Table '{new_schema}.{new_table}' already exists"),
+            ));
+        }
+    }
+    // Detach every source first so a target named after another source is free.
+    for plan in &planned {
+        meta.drop_table_or_view(plan.old_db_id, plan.info.id)?;
+    }
+    for plan in planned {
+        let mut info = plan.info;
+        info.name = CIStr::new(plan.new_name);
+        for idx in &mut info.indices {
+            idx.table = info.name.clone();
+        }
+        meta.create_table_or_view(plan.new_db_id, &info)?;
     }
     meta.gen_schema_version()?;
     Ok(())
