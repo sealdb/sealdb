@@ -1170,6 +1170,19 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i64>) -> String {
             fk.name, fk.ref_table
         ));
     }
+    // CHECK constraints come last (`CONSTRAINT `x` CHECK ((…))`), with the
+    // `NOT ENFORCED` flag behind a version comment.
+    for check in &info.checks {
+        let enforced = if check.enforced {
+            ""
+        } else {
+            " /*!80016 NOT ENFORCED */"
+        };
+        cols.push(format!(
+            "  CONSTRAINT `{}` CHECK (({})){enforced}",
+            check.name, check.expr
+        ));
+    }
     let mut out = format!(
         "CREATE {}TABLE `{}` (\n{}\n) ENGINE=InnoDB DEFAULT CHARSET={} COLLATE={}",
         if info.temporary {

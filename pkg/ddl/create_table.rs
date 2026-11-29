@@ -1,8 +1,14 @@
 use sealdb_errno::{
     ERR_AFFINITY, ERR_AUTO_CONVERT, ERR_BAD_FIELD, ERR_BLOB_CANT_HAVE_DEFAULT,
-    ERR_CANNOT_ADD_FOREIGN, ERR_DUP_FIELDNAME, ERR_DUP_KEYNAME, ERR_DUPLICATED_VALUE_IN_TYPE,
+    ERR_CANNOT_ADD_FOREIGN, ERR_CHECK_CONSTRAINT_CONTAINS_DISALLOWED_FUNCTION,
+    ERR_CHECK_CONSTRAINT_CONTAINS_SUBQUERY, ERR_CHECK_CONSTRAINT_CONTAINS_VARIABLE,
+    ERR_CHECK_CONSTRAINT_IN_FK_REFER_ACTION, ERR_CHECK_CONSTRAINT_IS_NOT_BOOL,
+    ERR_CHECK_CONSTRAINT_REFERS_AUTO_INCREMENT_COLUMN,
+    ERR_CHECK_CONSTRAINT_REFERS_NON_EXISTING_COLUMN,
+    ERR_COLUMN_CHECK_CONSTRAINT_REFERS_OTHER_COLUMN, ERR_DUPLICATE_CHECK_CONSTRAINT_NAME, ERR_DUP_FIELDNAME, ERR_DUP_KEYNAME, ERR_DUPLICATED_VALUE_IN_TYPE,
     ERR_FK_CANNOT_USE_VIRTUAL_COLUMN, ERR_FK_DUP_NAME, ERR_GENERATED_COLUMN_FUNCTION_NOT_ALLOWED,
-    ERR_GENERATED_COLUMN_REF_AUTO_INC, ERR_INVALID_AUTO_RANDOM, ERR_INVALID_DEFAULT,
+    ERR_GENERATED_COLUMN_REF_AUTO_INC, ERR_IDENTIFIER_TOO_LONG, ERR_INVALID_AUTO_RANDOM,
+    ERR_INVALID_DEFAULT,
     ERR_INVALID_ON_UPDATE, ERR_KEY_COLUMN_DOES_NOT_EXIST, ERR_M_BIGGER_THAN_D,
     ERR_MULTIPLE_PRI_KEY, ERR_NO_SUCH_TABLE, ERR_OPT_ON_TEMPORARY_TABLE, ERR_PARSE_ERROR,
     ERR_PRIMARY_CANT_HAVE_NULL, ERR_TABLE_MUST_HAVE_COLUMNS, ERR_TOO_BIG_DISPLAYWIDTH,
@@ -17,7 +23,8 @@ use sealdb_errno::{
 use sealdb_infoschema::InfoSchema;
 use sealdb_meta::{ColumnInfo, IndexColumn, IndexInfo, Mutator, TableInfo};
 use sealdb_parser::ast::expressions::{ColumnNameExpr, ExprNode, ValueExpr};
-use sealdb_parser::ast::{ColumnDef, CreateTableStmt, ForeignKeyDef, IndexPart, SelectStmt};
+use sealdb_parser::ast::{CheckDef, ColumnDef, CreateTableStmt, ForeignKeyDef, IndexPart, SelectStmt};
+use sealdb_parser::format::RestoreCtx;
 use sealdb_parser::model::CIStr;
 use sealdb_types::Datum;
 use sealdb_types::EvalType;
@@ -1802,14 +1809,6 @@ pub fn build_table_info_with_defaults(
     let names: Vec<String> = columns.iter().map(|c| c.name.o().to_string()).collect();
     crate::alter::check_generated_order(&names, &columns)?;
     let mut info = TableInfo::new(table_id, stmt.table.name.clone(), columns);
-    info.checks = stmt
-        .checks
-        .iter()
-        .map(|(expr, enforced)| sealdb_meta::CheckConstraint {
-            expr: expr.clone(),
-            enforced: *enforced,
-        })
-        .collect();
     info.placement_policy = stmt.placement_policy.clone();
     // TiDB `SHARD_ROW_ID_BITS` / `PRE_SPLIT_REGIONS` table options.
     if let Some(bits) = stmt.shard_row_id_bits {
@@ -2000,7 +1999,561 @@ pub fn build_table_info_with_defaults(
     for (n, fk) in stmt.foreign_keys.iter().enumerate() {
         add_foreign_key(&mut info, fk, n)?;
     }
+    // CHECK constraints are built last so they can see every column (3820 /
+    // 3813) and the foreign keys whose referential actions they may not fight
+    // (3823).
+    build_check_constraints(&mut info, &stmt.checks)?;
     Ok(info)
+}
+
+/// Functions TiDB refuses inside a CHECK constraint expression (3814):
+/// non-deterministic (`RAND`), environment/session bound (`NOW`, `USER`,
+/// `VERSION`, …) and `DEFAULT`.
+const DISALLOWED_CHECK_FUNCS: &[&str] = &[
+    "rand",
+    "load_file",
+    "curdate",
+    "curtime",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "localtime",
+    "localtimestamp",
+    "now",
+    "sysdate",
+    "unix_timestamp",
+    "utc_date",
+    "utc_time",
+    "utc_timestamp",
+    "uuid",
+    "uuid_short",
+    "is_free_lock",
+    "is_used_lock",
+    "release_lock",
+    "release_all_locks",
+    "get_lock",
+    "database",
+    "schema",
+    "connection_id",
+    "last_insert_id",
+    "found_rows",
+    "row_count",
+    "current_user",
+    "session_user",
+    "system_user",
+    "user",
+    "version",
+    "sleep",
+    "default",
+];
+
+/// MySQL identifier limit for a constraint name.
+pub(crate) fn check_constraint_identifier(name: &str) -> Result<()> {
+    if name.chars().count() > 64 {
+        return Err(Error::new(
+            ERR_IDENTIFIER_TOO_LONG,
+            format!("Identifier name '{name}' is too long"),
+        ));
+    }
+    Ok(())
+}
+
+/// TiDB `ErrDuplicateCheckConstraintName` (3822): names compare
+/// case-insensitively and the message repeats the existing name lowercased.
+pub(crate) fn check_constraint_name_free(existing: &[String], name: &str) -> Result<()> {
+    if let Some(taken) = existing
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case(name))
+    {
+        return Err(Error::new(
+            ERR_DUPLICATE_CHECK_CONSTRAINT_NAME,
+            format!("Duplicate check constraint name '{}'.", taken.to_lowercase()),
+        ));
+    }
+    Ok(())
+}
+
+/// Next anonymous name `{table}_chk_{n}`: TiDB continues after the highest
+/// suffix already in use.
+pub(crate) fn next_check_constraint_name(info: &TableInfo) -> String {
+    let prefix = format!("{}_chk_", info.name.o().to_lowercase());
+    let mut max = 0usize;
+    for check in &info.checks {
+        if let Some(suffix) = check.name.to_lowercase().strip_prefix(&prefix)
+            && let Ok(n) = suffix.parse::<usize>()
+        {
+            max = max.max(n);
+        }
+    }
+    loop {
+        max += 1;
+        let candidate = format!("{prefix}{max}");
+        if !info
+            .checks
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+    }
+}
+
+fn check_expr_columns(expr: &ExprNode, out: &mut Vec<String>) {
+    match expr {
+        ExprNode::Column(col) => out.push(col.name.clone()),
+        ExprNode::Binary(bin) => {
+            check_expr_columns(&bin.left, out);
+            check_expr_columns(&bin.right, out);
+        }
+        ExprNode::Unary(unary) => check_expr_columns(&unary.expr, out),
+        ExprNode::Func(func) => {
+            for arg in &func.args {
+                check_expr_columns(arg, out);
+            }
+        }
+        ExprNode::Cast(cast) => check_expr_columns(&cast.expr, out),
+        ExprNode::IsNull(is_null) => check_expr_columns(&is_null.expr, out),
+        ExprNode::InList(in_list) => {
+            check_expr_columns(&in_list.expr, out);
+            for item in &in_list.list {
+                check_expr_columns(item, out);
+            }
+        }
+        ExprNode::Between(between) => {
+            check_expr_columns(&between.expr, out);
+            check_expr_columns(&between.low, out);
+            check_expr_columns(&between.high, out);
+        }
+        ExprNode::Like(like) => {
+            check_expr_columns(&like.expr, out);
+            check_expr_columns(&like.pattern, out);
+        }
+        ExprNode::Case(case) => {
+            if let Some(operand) = &case.operand {
+                check_expr_columns(operand, out);
+            }
+            for (when, then) in &case.when_then {
+                check_expr_columns(when, out);
+                check_expr_columns(then, out);
+            }
+            if let Some(else_expr) = &case.else_expr {
+                check_expr_columns(else_expr, out);
+            }
+        }
+        ExprNode::Row(row) => {
+            for item in &row.exprs {
+                check_expr_columns(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// First disallowed function in traversal order (TiDB reports the first one it
+/// meets while walking the built expression).
+fn first_disallowed_check_func(expr: &ExprNode) -> Option<String> {
+    match expr {
+        ExprNode::Func(func) => {
+            if DISALLOWED_CHECK_FUNCS
+                .iter()
+                .any(|name| func.name.eq_ignore_ascii_case(name))
+            {
+                return Some(func.name.to_ascii_lowercase());
+            }
+            func.args.iter().find_map(first_disallowed_check_func)
+        }
+        ExprNode::Column(col) => {
+            if BARE_DISALLOWED_CHECK_FUNCS
+                .iter()
+                .any(|name| col.name.eq_ignore_ascii_case(name))
+            {
+                return Some(col.name.to_ascii_lowercase());
+            }
+            None
+        }
+        ExprNode::Binary(bin) => {
+            first_disallowed_check_func(&bin.left).or_else(|| first_disallowed_check_func(&bin.right))
+        }
+        ExprNode::Unary(unary) => first_disallowed_check_func(&unary.expr),
+        ExprNode::Cast(cast) => first_disallowed_check_func(&cast.expr),
+        ExprNode::IsNull(is_null) => first_disallowed_check_func(&is_null.expr),
+        ExprNode::InList(in_list) => first_disallowed_check_func(&in_list.expr).or_else(|| {
+            in_list
+                .list
+                .iter()
+                .find_map(first_disallowed_check_func)
+        }),
+        ExprNode::Between(between) => first_disallowed_check_func(&between.expr)
+            .or_else(|| first_disallowed_check_func(&between.low))
+            .or_else(|| first_disallowed_check_func(&between.high)),
+        ExprNode::Like(like) => first_disallowed_check_func(&like.expr),
+        _ => None,
+    }
+}
+
+/// Bare (`CURRENT_USER`, `LOCALTIME`, …) spellings of niladic disallowed
+/// functions: sqlparser lowers them to a column reference.
+const BARE_DISALLOWED_CHECK_FUNCS: &[&str] = &[
+    "current_user",
+    "session_user",
+    "system_user",
+    "user",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "localtime",
+    "localtimestamp",
+    "utc_date",
+    "utc_time",
+    "utc_timestamp",
+];
+
+/// `@name` / `@@scope.name` outside string literals.
+fn check_expr_text_has_variable(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'@' => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn check_expr_has_variable(expr: &ExprNode) -> bool {
+    let mut columns = Vec::new();
+    check_expr_columns(expr, &mut columns);
+    columns.iter().any(|name| name.starts_with('@'))
+}
+
+fn check_expr_has_subquery(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::ScalarSubquery(_) | ExprNode::InSubquery(_) | ExprNode::Exists(_) => true,
+        ExprNode::QuantifiedCmp(_) => true,
+        ExprNode::Binary(bin) => {
+            check_expr_has_subquery(&bin.left) || check_expr_has_subquery(&bin.right)
+        }
+        ExprNode::Unary(unary) => check_expr_has_subquery(&unary.expr),
+        ExprNode::Func(func) => func.args.iter().any(check_expr_has_subquery),
+        ExprNode::Cast(cast) => check_expr_has_subquery(&cast.expr),
+        ExprNode::IsNull(is_null) => check_expr_has_subquery(&is_null.expr),
+        ExprNode::InList(in_list) => {
+            check_expr_has_subquery(&in_list.expr)
+                || in_list.list.iter().any(check_expr_has_subquery)
+        }
+        ExprNode::Between(between) => {
+            check_expr_has_subquery(&between.expr)
+                || check_expr_has_subquery(&between.low)
+                || check_expr_has_subquery(&between.high)
+        }
+        _ => false,
+    }
+}
+
+/// Builtin functions whose result TiDB types as boolean.
+fn check_bool_function(name: &str) -> bool {
+    [
+        "regexp_like",
+        "json_valid",
+        "json_contains",
+        "json_overlaps",
+        "json_memberof",
+        "is_true",
+        "is_false",
+        "istrue",
+        "isnottrue",
+        "isfalse",
+        "isnotfalse",
+        "isunknown",
+        "isnotunknown",
+    ]
+    .iter()
+    .any(|n| name.eq_ignore_ascii_case(n))
+}
+
+fn check_expr_is_boolean(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::Binary(bin) => matches!(
+            bin.op,
+            sealdb_parser::opcode::Op::Eq
+                | sealdb_parser::opcode::Op::NullSafeEq
+                | sealdb_parser::opcode::Op::Ne
+                | sealdb_parser::opcode::Op::Lt
+                | sealdb_parser::opcode::Op::Le
+                | sealdb_parser::opcode::Op::Gt
+                | sealdb_parser::opcode::Op::Ge
+                | sealdb_parser::opcode::Op::LogicAnd
+                | sealdb_parser::opcode::Op::LogicOr
+                | sealdb_parser::opcode::Op::LogicXor
+        ),
+        ExprNode::Unary(unary) => matches!(
+            unary.op,
+            sealdb_parser::opcode::Op::Not | sealdb_parser::opcode::Op::Not2
+        ),
+        ExprNode::Func(func) => check_bool_function(&func.name),
+        ExprNode::IsNull(_)
+        | ExprNode::InList(_)
+        | ExprNode::Between(_)
+        | ExprNode::Like(_)
+        | ExprNode::Exists(_)
+        | ExprNode::InSubquery(_)
+        | ExprNode::QuantifiedCmp(_) => true,
+        _ => false,
+    }
+}
+
+/// `true` / `false` literals (TiDB accepts them as boolean expressions).
+fn check_expr_is_bool_literal(raw: &str) -> bool {
+    let mut text = raw.trim();
+    while text.starts_with('(') && text.ends_with(')') {
+        text = text[1..text.len() - 1].trim();
+    }
+    text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false")
+}
+
+/// Whether the raw expression is wrapped in one redundant outer parentheses
+/// pair (`CHECK ((a > 1))`): TiDB keeps that `ParenthesesExpr` in the stored
+/// text, so SHOW CREATE prints one more layer.
+fn check_expr_fully_parenthesized(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('(') || !trimmed.ends_with(')') {
+        return false;
+    }
+    let b = trimmed.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\'' | b'"' | b'`' => {
+                let quote = b[i];
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' && quote != b'`' {
+                        i += 2;
+                        continue;
+                    }
+                    if b[i] == quote {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i == b.len() - 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let _ = bytes;
+    false
+}
+
+/// TiDB's stored CHECK text: the expression restored with back-quoted names,
+/// lowercased functions and `_utf8mb4` string introducers.
+fn normalize_check_expr(expr: &ExprNode, raw: &str) -> Result<String> {
+    let mut ctx = RestoreCtx::new_check();
+    expr.restore(&mut ctx)?;
+    let text = ctx.into_string();
+    if check_expr_fully_parenthesized(raw) {
+        Ok(format!("({text})"))
+    } else {
+        Ok(text)
+    }
+}
+
+/// Build and validate one CHECK constraint. `alter` selects ALTER ADD CHECK's
+/// error for an unknown column (1054) over CREATE TABLE's (3820).
+pub(crate) fn make_check_constraint(
+    info: &TableInfo,
+    name: &str,
+    def: &CheckDef,
+    existing_names: &[String],
+    alter: bool,
+) -> Result<sealdb_meta::CheckConstraint> {
+    check_constraint_identifier(name)?;
+    check_constraint_name_free(existing_names, name)?;
+    // 3816: user / system variables (`@a`, `@@session.x`). Checked on the raw
+    // text because sqlparser folds `@@scope.name` into a scoped column.
+    if check_expr_text_has_variable(&def.expr) {
+        return Err(Error::new(
+            ERR_CHECK_CONSTRAINT_CONTAINS_VARIABLE,
+            format!(
+                "An expression of a check constraint '{name}' cannot refer to a user or system variable."
+            ),
+        ));
+    }
+    let parsed = sealdb_parser::sqlparser_bridge::lower::parse_expr(&def.expr);
+    let parsed = match parsed {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return Err(Error::new(
+                ERR_CHECK_CONSTRAINT_IS_NOT_BOOL,
+                format!("An expression of non-boolean type specified to a check constraint '{name}'."),
+            ));
+        }
+    };
+    // 3816: user / system variables.
+    if check_expr_has_variable(&parsed) {
+        return Err(Error::new(
+            ERR_CHECK_CONSTRAINT_CONTAINS_VARIABLE,
+            format!(
+                "An expression of a check constraint '{name}' cannot refer to a user or system variable."
+            ),
+        ));
+    }
+    // 3814: disallowed (non-deterministic / session) function.
+    if let Some(func) = first_disallowed_check_func(&parsed) {
+        return Err(Error::new(
+            ERR_CHECK_CONSTRAINT_CONTAINS_DISALLOWED_FUNCTION,
+            format!(
+                "An expression of a check constraint '{name}' contains disallowed function: {func}."
+            ),
+        ));
+    }
+    // 3818: auto-increment column.
+    let mut referenced = Vec::new();
+    check_expr_columns(&parsed, &mut referenced);
+    if referenced.iter().any(|col| {
+        info.columns
+            .iter()
+            .any(|c| c.auto_increment && c.name.o().eq_ignore_ascii_case(col))
+    }) {
+        return Err(Error::new(
+            ERR_CHECK_CONSTRAINT_REFERS_AUTO_INCREMENT_COLUMN,
+            format!("Check constraint '{name}' cannot refer to an auto-increment column."),
+        ));
+    }
+    // 3815: subquery.
+    if check_expr_has_subquery(&parsed) {
+        return Err(Error::new(
+            ERR_CHECK_CONSTRAINT_CONTAINS_SUBQUERY,
+            format!("An expression of a check constraint '{name}' contains disallowed function."),
+        ));
+    }
+    // 3813: a column-level CHECK may only use its own column. TiDB checks this
+    // before reporting an unknown column (3820).
+    if let Some(attached) = &def.column
+        && referenced
+            .iter()
+            .any(|col| !col.eq_ignore_ascii_case(attached))
+    {
+        return Err(Error::new(
+            ERR_COLUMN_CHECK_CONSTRAINT_REFERS_OTHER_COLUMN,
+            format!("Column check constraint '{name}' references other column."),
+        ));
+    }
+    // 3820 / 1054: every named column must exist.
+    for col in &referenced {
+        if info
+            .columns
+            .iter()
+            .any(|c| c.name.o().eq_ignore_ascii_case(col))
+        {
+            continue;
+        }
+        return Err(if alter {
+            Error::new(
+                ERR_BAD_FIELD,
+                format!("Unknown column '{col}' in 'check constraint {name} expression'"),
+            )
+        } else {
+            Error::new(
+                ERR_CHECK_CONSTRAINT_REFERS_NON_EXISTING_COLUMN,
+                format!("Check constraint '{name}' refers to non-existing column '{col}'."),
+            )
+        });
+    }
+    // 3823: the column is rewritten by a foreign key's referential action.
+    for col in &referenced {
+        if check_column_in_fk_refer_action(info, col) {
+            return Err(Error::new(
+                ERR_CHECK_CONSTRAINT_IN_FK_REFER_ACTION,
+                format!(
+                    "Column '{col}' cannot be used in a check constraint '{name}': needed in a foreign key constraint referential action."
+                ),
+            ));
+        }
+    }
+    // 3812: the expression must be boolean.
+    if !check_expr_is_bool_literal(&def.expr) && !check_expr_is_boolean(&parsed) {
+        return Err(Error::new(
+            ERR_CHECK_CONSTRAINT_IS_NOT_BOOL,
+            format!("An expression of non-boolean type specified to a check constraint '{name}'."),
+        ));
+    }
+    Ok(sealdb_meta::CheckConstraint {
+        name: name.to_string(),
+        expr: normalize_check_expr(&parsed, &def.expr)?,
+        enforced: def.enforced,
+        column: def.column.clone(),
+    })
+}
+
+/// TiDB `checkConstraintInFKReferAction`: a child-side column that an
+/// `ON UPDATE`/`ON DELETE` referential action rewrites cannot back a CHECK.
+fn check_column_in_fk_refer_action(info: &TableInfo, column: &str) -> bool {
+    info.foreign_keys.iter().any(|fk| {
+        if !fk.cols.iter().any(|c| c.eq_ignore_ascii_case(column)) {
+            return false;
+        }
+        fk.on_update_cascade || fk.on_delete_cascade
+    })
+}
+
+/// Build a freshly created table's CHECK constraints: table-level constraints
+/// first (declaration order), then column-level ones, with TiDB's anonymous
+/// `{table}_chk_{n}` names.
+pub(crate) fn build_check_constraints(info: &mut TableInfo, defs: &[CheckDef]) -> Result<()> {
+    if defs.is_empty() {
+        return Ok(());
+    }
+    let ordered = defs
+        .iter()
+        .filter(|def| def.column.is_none())
+        .chain(defs.iter().filter(|def| def.column.is_some()));
+    let mut built: Vec<sealdb_meta::CheckConstraint> = Vec::new();
+    let mut auto = 0usize;
+    for def in ordered {
+        let name = match def.name.as_deref().filter(|name| !name.is_empty()) {
+            Some(name) => name.to_string(),
+            None => loop {
+                auto += 1;
+                let candidate = format!("{}_chk_{auto}", info.name.o().to_lowercase());
+                if !built
+                    .iter()
+                    .any(|check| check.name.eq_ignore_ascii_case(&candidate))
+                {
+                    break candidate;
+                }
+            },
+        };
+        let existing: Vec<String> = built.iter().map(|check| check.name.clone()).collect();
+        built.push(make_check_constraint(info, &name, def, &existing, false)?);
+    }
+    info.checks = built;
+    Ok(())
 }
 
 /// TiDB `checkIndexInfo`: a secondary index (or FK constraint) may not carry
@@ -2198,6 +2751,15 @@ fn fk_index_covers(info: &TableInfo, cols: &[(String, i32)]) -> bool {
 
 /// TiDB `BuildTableInfoWithLike`: clone columns/indexes/partitions, new table
 /// and partition IDs so row keys do not collide with the source.
+/// `CREATE TABLE … LIKE`: TiDB regenerates every CHECK constraint name for the
+/// new table (`t_chk_1` stays, an explicit `bbb` becomes `s_chk_3`, …).
+pub fn renumber_check_constraints(info: &mut TableInfo, table_name: &str) {
+    let prefix = table_name.to_lowercase();
+    for (i, check) in info.checks.iter_mut().enumerate() {
+        check.name = format!("{prefix}_chk_{}", i + 1);
+    }
+}
+
 pub(crate) fn build_table_info_with_like(
     name: &str,
     refer: &TableInfo,
@@ -2207,6 +2769,7 @@ pub(crate) fn build_table_info_with_like(
     let mut info = refer.clone();
     info.id = table_id;
     info.name = CIStr::new(name);
+    renumber_check_constraints(&mut info, name);
     for idx in &mut info.indices {
         idx.table = CIStr::new(name);
     }

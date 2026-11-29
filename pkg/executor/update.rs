@@ -10,13 +10,14 @@ use crate::sortexec::sort::sort_rows_by;
 use crate::table_reader::{ScannedRow, scan_table};
 use sealdb_domain::Domain;
 use sealdb_errno::{
-    ERR_BAD_FIELD, ERR_BAD_NULL, ERR_MULTI_UPDATE_KEY_CONFLICT, ERR_NO_DB,
+    ERR_BAD_FIELD, ERR_BAD_NULL, ERR_CHECK_CONSTRAINT_VIOLATED, ERR_MULTI_UPDATE_KEY_CONFLICT,
+    ERR_NO_DB,
     ERR_NO_PARTITION_FOR_GIVEN_VALUE, ERR_NO_REFERENCED_ROW_2, ERR_NO_SUCH_TABLE,
     ERR_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN, ERR_NON_UPDATABLE_TABLE,
     ERR_ROW_DOES_NOT_MATCH_GIVEN_PARTITION_SET, ERR_UNKNOWN_PARTITION, ERR_VIEW_CHECK_FAILED,
     Error, Result,
 };
-use sealdb_expression::{eval_expr_with_row, eval_filter, locate_partition_for_row};
+use sealdb_expression::{eval_expr_with_row, eval_filter, locate_partition_for_row, truthy};
 use sealdb_kv::{LockWait, RowLock, Transaction, TxnHandle};
 use sealdb_meta::{ColumnInfo, TableInfo};
 use sealdb_parser::ast::ddl::TableName;
@@ -308,6 +309,9 @@ impl UpdateExec {
             cast_assigned_values(&assignments, &info, &col_names, &mut new_values)?;
             crate::insert::fill_generated_columns(&info, &mut new_values)?;
             reject_null_not_null(&info, &mut new_values, self.stmt.ignore)?;
+            if enforce_check_constraints(&info, &new_values, self.stmt.ignore)? {
+                continue;
+            }
             crate::insert::bump_auto_increment(&self.domain, &info, &new_values)?;
             let assigned = assigned_columns(&assignments);
             let child = fk_child_violation(
@@ -552,6 +556,9 @@ impl UpdateExec {
                 }
                 crate::insert::fill_generated_columns(info, &mut values)?;
                 reject_null_not_null(info, &mut values, ignore)?;
+                if enforce_check_constraints(info, &values, ignore)? {
+                    continue;
+                }
                 if values != scanned.values {
                     changed += 1;
                     apply_row_update(txn, info, &scanned, values)?;
@@ -740,6 +747,9 @@ impl UpdateExec {
                 }
                 crate::insert::fill_generated_columns(&info, &mut values)?;
                 reject_null_not_null(&info, &mut values, ignore)?;
+                if enforce_check_constraints(&info, &values, ignore)? {
+                    continue;
+                }
                 if values != scanned.values {
                     changed += 1;
                     apply_row_update(txn, &info, &scanned, values)?;
@@ -1244,6 +1254,40 @@ fn assigned_columns(assignments: &[Assignment]) -> HashSet<String> {
 /// `UPDATE IGNORE` drops the offending row instead of failing: child-side
 /// violations warn (`1452`), parent-side ones are skipped silently (TiDB does
 /// not surface a warning for the referenced-row check).
+/// TiDB CHECK constraint enforcement for one row. Returns `Ok(true)` when an
+/// `INSERT IGNORE` / `UPDATE IGNORE` row must be skipped (a 3819 warning).
+pub(crate) fn enforce_check_constraints(
+    info: &TableInfo,
+    values: &[Datum],
+    ignore: bool,
+) -> Result<bool> {
+    if info.checks.is_empty() || !sealdb_meta::enable_check_constraint() {
+        return Ok(false);
+    }
+    let names = col_names(info);
+    for check in &info.checks {
+        if !check.enforced {
+            continue;
+        }
+        let Ok(expr) = sealdb_parser::sqlparser_bridge::lower::parse_expr(&check.expr) else {
+            continue;
+        };
+        let Ok(datum) = eval_expr_with_row(&expr, &names, values) else {
+            continue;
+        };
+        if truthy(&datum) != Some(false) {
+            continue;
+        }
+        let message = format!("Check constraint '{}' is violated.", check.name);
+        if !ignore {
+            return Err(Error::new(ERR_CHECK_CONSTRAINT_VIOLATED, message));
+        }
+        sealdb_expression::note_warning(ERR_CHECK_CONSTRAINT_VIOLATED, message);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub(crate) fn apply_fk_outcome(violation: Option<FkViolation>, ignore: bool) -> Result<bool> {
     let Some((code, message)) = violation else {
         return Ok(false);

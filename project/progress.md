@@ -5795,3 +5795,10 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 
 - 细节：见 [status-report.md](./status-report.md) §1 本轮条目（`TEXT(n)` 档位按字节宽折算、`SHOW TABLE … NEXT_ROW_ID`、global temp `AUTO_INCREMENT=n` 种子与 `COMMIT` 回卷、`ALTER TABLE … ORDER BY` 忽略告警、主键列 `NOT NULL` 保持、未命名索引去重命名、非 ASCII 标识符解析）。
 - 证据：`run-tests.sh -s memory -t ddl/db --status pending` PASS；`-s tikv` PASS；全量 memory 回归 `PASS: memory=167 tikv=0 skipped=87`。
+
+### 2026-11-29 — `ddl/constraint` 转绿（green 161）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目（CHECK 约束的 DDL 建/改/删、3812–3823/3940/3959 校验、`SHOW CREATE TABLE` 回写、INSERT/REPLACE/ON DUP/UPDATE 的 DML 强制、LIKE 重编号与全局临时表、`tidb_enable_check_constraint` 告警）。
+- 回归修复：CHECK 表达式改为 `RestoreCtx` 归一化（带反引号/外层括号）后，分区 `EXCHANGE PARTITION` 的存量行粗粒度校验需要剥掉反引号与冗余括号；`ddl/db_partition` 重新 PASS。
+- 证据：`run-tests.sh -s memory -t ddl/constraint` PASS；`-s tikv` PASS；`-s memory -t ddl/db_table` / `ddl/db_partition` PASS；全量 memory 回归 `PASS: memory=169 tikv=0 skipped=85`。
+- 状态：manifest `ddl/constraint` → `green`，green 161 / in_progress 9 / pending 74。

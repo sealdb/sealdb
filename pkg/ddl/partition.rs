@@ -1140,7 +1140,38 @@ fn row_passes_checks(info: &TableInfo, values: &[sealdb_types::Datum]) -> bool {
     true
 }
 
+/// Strip redundant outer parentheses (`((a > 1))` → `a > 1`), keeping the
+/// text intact when the leading `(` does not pair with the trailing `)`.
+fn strip_outer_parens(expr: &str) -> &str {
+    let mut s = expr.trim();
+    loop {
+        if !(s.starts_with('(') && s.ends_with(')')) {
+            return s;
+        }
+        let mut depth = 0usize;
+        let mut closes_at_end = false;
+        for (i, ch) in s.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        closes_at_end = i == s.len() - 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !closes_at_end {
+            return s;
+        }
+        s = s[1..s.len() - 1].trim();
+    }
+}
+
 fn eval_check_expr(expr: &str, info: &TableInfo, values: &[sealdb_types::Datum]) -> bool {
+    let expr = strip_outer_parens(expr);
     let lower = expr.to_ascii_lowercase();
     if let Some(pos) = lower.find(" or ") {
         return eval_check_expr(&expr[..pos], info, values)
@@ -1175,16 +1206,23 @@ fn resolve_check_operand(
     info: &TableInfo,
     values: &[sealdb_types::Datum],
 ) -> Option<i64> {
+    let tok = strip_outer_parens(tok);
     if let Ok(n) = tok.parse::<i64>() {
         return Some(n);
     }
+    // CHECK texts are normalized with quoted identifiers (`a`); accept both
+    // the bare and backticked spellings, with or without a `db.`/`t.` prefix.
+    let unquoted = tok.trim_matches('`');
+    let name = unquoted.rsplit('.').next().unwrap_or(unquoted);
+    let name = name.trim_matches('`').trim();
     let idx = info
         .columns
         .iter()
-        .position(|c| c.name.o().eq_ignore_ascii_case(tok))?;
+        .position(|c| c.name.o().eq_ignore_ascii_case(name))?;
     match values.get(idx)? {
         sealdb_types::Datum::I64(v) => Some(*v),
         sealdb_types::Datum::U64(v) => i64::try_from(*v).ok(),
+        sealdb_types::Datum::Bytes(b) => std::str::from_utf8(b).ok()?.parse().ok(),
         _ => None,
     }
 }

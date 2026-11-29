@@ -3,7 +3,8 @@
 // Completeness wave / not this feature: generated columns, nested subpartition storage,
 // multi-schema-state jobs.
 use crate::create_table::{
-    affinity_setting, field_type_from_name, is_temporal_type, normalize_default,
+    affinity_setting, field_type_from_name, is_temporal_type, make_check_constraint,
+    next_check_constraint_name, normalize_default,
     referenced_by_foreign_key, references_identifier, requote_default,
     resolve_qualified_column_name, ttl_column_name, validate_column_name, validate_default_fsp,
     validate_default_literal, validate_display_width, validate_generated_auto_increment,
@@ -20,7 +21,8 @@ use sealdb_errno::{
     ERR_CANT_REMOVE_ALL_FIELDS, ERR_COLUMN_HAS_EXPRESSION_INDEX_DEPENDENT,
     ERR_COLUMN_WITH_GENERATED_DEPENDENCIES, ERR_DEPENDENT_BY_FOREIGN_KEY,
     ERR_DEPENDENT_BY_GENERATED_COLUMN, ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL,
-    ERR_DEPENDENT_BY_REFERENCED_TABLE, ERR_DROP_INDEX_NEEDED_IN_FK, ERR_DUP_FIELDNAME,
+    ERR_DEPENDENT_BY_REFERENCED_TABLE, ERR_CHECK_CONSTRAINT_VIOLATED, ERR_CONSTRAINT_DOES_NOT_EXIST,
+    ERR_DROP_COLUMN_WITH_CHECK_CONSTRAINT, ERR_DROP_INDEX_NEEDED_IN_FK, ERR_DUP_FIELDNAME,
     ERR_DUP_KEYNAME, ERR_FK_COLUMN_CANNOT_CHANGE, ERR_FK_COLUMN_CANNOT_CHANGE_CHILD,
     ERR_FK_INCOMPATIBLE_COLUMNS, ERR_FORBID_SCHEMA_CHANGE, ERR_INVALID_AUTO_RANDOM,
     ERR_KEY_DOES_NOT_EXIST, ERR_NO_SUCH_TABLE, ERR_OPT_ON_TEMPORARY_TABLE,
@@ -39,7 +41,7 @@ use sealdb_meta::{ColumnInfo, Mutator, TableInfo};
 /// Reserved schema holding a session's temporary tables.
 const TEMP_TABLE_SCHEMA: &str = "__sealdb_temporary";
 use sealdb_parser::ast::{
-    AlterTableSpec, AlterTableStmt, ColumnPosition, GeneratedColumn, TableName,
+    AlterTableSpec, AlterTableStmt, CheckDef, ColumnPosition, GeneratedColumn, TableName,
 };
 use sealdb_parser::model::CIStr;
 use sealdb_tablecodec::{decode_row, encode_row, gen_table_record_prefix, next_prefix};
@@ -661,6 +663,57 @@ pub fn alter_table(
             }
             AlterTableSpec::DropForeignKey { name } => {
                 drop_foreign_key(meta, &snapshot, stmt, name, current_db)?
+            }
+            AlterTableSpec::AddCheck {
+                name,
+                expr,
+                enforced,
+            } => {
+                if !sealdb_meta::enable_check_constraint() {
+                    sealdb_expression::note_warning(
+                        ERR_UNKNOWN_ERROR,
+                        "tidb_enable_check_constraint is off",
+                    );
+                } else {
+                    add_check(
+                        meta,
+                        &snapshot,
+                        stmt,
+                        name.as_deref(),
+                        expr,
+                        *enforced,
+                        current_db,
+                        storage,
+                    )?;
+                }
+            }
+            AlterTableSpec::AlterCheck { name, enforced } => {
+                if !sealdb_meta::enable_check_constraint() {
+                    sealdb_expression::note_warning(
+                        ERR_UNKNOWN_ERROR,
+                        "tidb_enable_check_constraint is off",
+                    );
+                } else {
+                    alter_check_enforced(
+                        meta,
+                        &snapshot,
+                        stmt,
+                        name,
+                        *enforced,
+                        current_db,
+                        storage,
+                    )?;
+                }
+            }
+            AlterTableSpec::DropCheck { name } => {
+                if !sealdb_meta::enable_check_constraint() {
+                    sealdb_expression::note_warning(
+                        ERR_UNKNOWN_ERROR,
+                        "tidb_enable_check_constraint is off",
+                    );
+                } else {
+                    drop_check(meta, &snapshot, stmt, name, current_db)?;
+                }
             }
             AlterTableSpec::Attributes {
                 partition,
@@ -1535,6 +1588,303 @@ fn is_indexed_column(info: &TableInfo, name: &str) -> bool {
     })
 }
 
+/// `ALTER TABLE … ADD [CONSTRAINT name] CHECK (expr) [[NOT] ENFORCED]`.
+fn add_check(
+    meta: &mut Mutator,
+    is: &InfoSchema,
+    stmt: &AlterTableStmt,
+    name: Option<&str>,
+    expr: &str,
+    enforced: bool,
+    current_db: &str,
+    storage: &dyn Storage,
+) -> Result<()> {
+    let (schema, table) = resolve_name(&stmt.table, current_db)?;
+    let db = is
+        .schema_by_name(&schema)
+        .ok_or_else(|| Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'")))?;
+    let mut info = is.table_by_name(&schema, &table).cloned().ok_or_else(|| {
+        Error::new(
+            ERR_NO_SUCH_TABLE,
+            format!("Table '{schema}.{table}' doesn't exist"),
+        )
+    })?;
+    let name = match name.filter(|name| !name.is_empty()) {
+        Some(name) => name.to_string(),
+        None => next_check_constraint_name(&info),
+    };
+    let existing: Vec<String> = info.checks.iter().map(|check| check.name.clone()).collect();
+    let def = CheckDef {
+        name: Some(name.clone()),
+        expr: expr.to_string(),
+        enforced,
+        column: None,
+    };
+    let check = make_check_constraint(&info, &name, &def, &existing, true)?;
+    if enforced {
+        validate_existing_rows(storage, &info, std::slice::from_ref(&check))?;
+    }
+    info.checks.push(check);
+    meta.update_table(db.id, &info)?;
+    meta.gen_schema_version()?;
+    Ok(())
+}
+
+/// `ALTER TABLE … ALTER CONSTRAINT name [[NOT] ENFORCED]`.
+fn alter_check_enforced(
+    meta: &mut Mutator,
+    is: &InfoSchema,
+    stmt: &AlterTableStmt,
+    name: &str,
+    enforced: bool,
+    current_db: &str,
+    storage: &dyn Storage,
+) -> Result<()> {
+    let (schema, table) = resolve_name(&stmt.table, current_db)?;
+    let db = is
+        .schema_by_name(&schema)
+        .ok_or_else(|| Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'")))?;
+    let mut info = is.table_by_name(&schema, &table).cloned().ok_or_else(|| {
+        Error::new(
+            ERR_NO_SUCH_TABLE,
+            format!("Table '{schema}.{table}' doesn't exist"),
+        )
+    })?;
+    let Some(pos) = info
+        .checks
+        .iter()
+        .position(|check| check.name.eq_ignore_ascii_case(name))
+    else {
+        return Err(unknown_constraint(name));
+    };
+    if enforced && !info.checks[pos].enforced {
+        let mut check = info.checks[pos].clone();
+        check.enforced = true;
+        validate_existing_rows(storage, &info, std::slice::from_ref(&check))?;
+    }
+    info.checks[pos].enforced = enforced;
+    meta.update_table(db.id, &info)?;
+    meta.gen_schema_version()?;
+    Ok(())
+}
+
+/// `ALTER TABLE … DROP CONSTRAINT name`.
+fn drop_check(
+    meta: &mut Mutator,
+    is: &InfoSchema,
+    stmt: &AlterTableStmt,
+    name: &str,
+    current_db: &str,
+) -> Result<()> {
+    let (schema, table) = resolve_name(&stmt.table, current_db)?;
+    let db = is
+        .schema_by_name(&schema)
+        .ok_or_else(|| Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'")))?;
+    let mut info = is.table_by_name(&schema, &table).cloned().ok_or_else(|| {
+        Error::new(
+            ERR_NO_SUCH_TABLE,
+            format!("Table '{schema}.{table}' doesn't exist"),
+        )
+    })?;
+    let Some(pos) = info
+        .checks
+        .iter()
+        .position(|check| check.name.eq_ignore_ascii_case(name))
+    else {
+        return Err(unknown_constraint(name));
+    };
+    info.checks.remove(pos);
+    meta.update_table(db.id, &info)?;
+    meta.gen_schema_version()?;
+    Ok(())
+}
+
+fn unknown_constraint(name: &str) -> Error {
+    Error::new(
+        ERR_CONSTRAINT_DOES_NOT_EXIST,
+        format!("Constraint '{name}' does not exist."),
+    )
+}
+
+/// Evaluate `checks` against every stored row and report the first violation
+/// (3819). Used when a constraint is added or turned ENFORCED, and mirrors the
+/// DML-time enforcement.
+fn validate_existing_rows(
+    storage: &dyn Storage,
+    info: &TableInfo,
+    checks: &[sealdb_meta::CheckConstraint],
+) -> Result<()> {
+    let types = info.col_field_types();
+    let names: Vec<String> = info
+        .columns
+        .iter()
+        .map(|c| c.name.o().to_string())
+        .collect();
+    let mut physical_ids = vec![info.id];
+    if let Some(part) = &info.partition {
+        physical_ids = part.definitions.iter().map(|def| def.id).collect();
+    }
+    let mut txn = storage.begin()?;
+    for id in physical_ids {
+        let start = gen_table_record_prefix(id);
+        let end = next_prefix(start.as_bytes());
+        for (_, raw) in txn.scan(start.as_bytes(), &end)? {
+            let decoded = decode_row(&raw, &types);
+            let mut by_id: std::collections::HashMap<i64, sealdb_types::Datum> =
+                decoded.into_iter().collect();
+            let values: Vec<sealdb_types::Datum> = info
+                .columns
+                .iter()
+                .map(|column| by_id.remove(&column.id).unwrap_or(sealdb_types::Datum::Null))
+                .collect();
+            for check in checks {
+                if !check.enforced {
+                    continue;
+                }
+                let Ok(expr) = sealdb_parser::sqlparser_bridge::lower::parse_expr(&check.expr) else {
+                    continue;
+                };
+                let Ok(datum) = sealdb_expression::eval_expr_with_row(&expr, &names, &values) else {
+                    continue;
+                };
+                if sealdb_expression::truthy(&datum) == Some(false) {
+                    return Err(Error::new(
+                        ERR_CHECK_CONSTRAINT_VIOLATED,
+                        format!("Check constraint '{}' is violated.", check.name),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply `ALTER TABLE … [ADD|ALTER|DROP] CONSTRAINT` specs to a session-local
+/// temporary table (whose metadata lives in the session, not the catalog).
+/// Returns `false` when the statement carries any other kind of spec.
+pub fn apply_temp_check_specs(
+    info: &mut TableInfo,
+    specs: &[AlterTableSpec],
+    storage: &dyn Storage,
+) -> Result<bool> {
+    if specs.is_empty()
+        || specs.iter().any(|spec| {
+            !matches!(
+                spec,
+                AlterTableSpec::AddCheck { .. }
+                    | AlterTableSpec::AlterCheck { .. }
+                    | AlterTableSpec::DropCheck { .. }
+                    | AlterTableSpec::Algorithm(_)
+                    | AlterTableSpec::Lock(_)
+            )
+        })
+    {
+        return Ok(false);
+    }
+    for spec in specs {
+        match spec {
+            AlterTableSpec::AddCheck {
+                name,
+                expr,
+                enforced,
+            } => {
+                if !sealdb_meta::enable_check_constraint() {
+                    sealdb_expression::note_warning(
+                        ERR_UNKNOWN_ERROR,
+                        "tidb_enable_check_constraint is off",
+                    );
+                    continue;
+                }
+                let name = match name.as_deref().filter(|name| !name.is_empty()) {
+                    Some(name) => name.to_string(),
+                    None => next_check_constraint_name(info),
+                };
+                let existing: Vec<String> =
+                    info.checks.iter().map(|check| check.name.clone()).collect();
+                let def = CheckDef {
+                    name: Some(name.clone()),
+                    expr: expr.clone(),
+                    enforced: *enforced,
+                    column: None,
+                };
+                let check = make_check_constraint(info, &name, &def, &existing, true)?;
+                if *enforced {
+                    validate_existing_rows(storage, info, std::slice::from_ref(&check))?;
+                }
+                info.checks.push(check);
+            }
+            AlterTableSpec::AlterCheck { name, enforced } => {
+                if !sealdb_meta::enable_check_constraint() {
+                    sealdb_expression::note_warning(
+                        ERR_UNKNOWN_ERROR,
+                        "tidb_enable_check_constraint is off",
+                    );
+                    continue;
+                }
+                let Some(pos) = info
+                    .checks
+                    .iter()
+                    .position(|check| check.name.eq_ignore_ascii_case(name))
+                else {
+                    return Err(unknown_constraint(name));
+                };
+                if *enforced && !info.checks[pos].enforced {
+                    let mut check = info.checks[pos].clone();
+                    check.enforced = true;
+                    validate_existing_rows(storage, info, std::slice::from_ref(&check))?;
+                }
+                info.checks[pos].enforced = *enforced;
+            }
+            AlterTableSpec::DropCheck { name } => {
+                if !sealdb_meta::enable_check_constraint() {
+                    sealdb_expression::note_warning(
+                        ERR_UNKNOWN_ERROR,
+                        "tidb_enable_check_constraint is off",
+                    );
+                    continue;
+                }
+                let Some(pos) = info
+                    .checks
+                    .iter()
+                    .position(|check| check.name.eq_ignore_ascii_case(name))
+                else {
+                    return Err(unknown_constraint(name));
+                };
+                info.checks.remove(pos);
+            }
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `check`'s expression references `column` (case-insensitively).
+fn check_uses_column(check: &sealdb_meta::CheckConstraint, column: &str) -> bool {
+    let Ok(expr) = sealdb_parser::sqlparser_bridge::lower::parse_expr(&check.expr) else {
+        return false;
+    };
+    expr.referenced_columns()
+        .iter()
+        .any(|(_, name)| name.eq_ignore_ascii_case(column))
+}
+
+/// Whether `check` was declared on `column` (a column-level constraint).
+fn check_is_on_column(check: &sealdb_meta::CheckConstraint, column: &str) -> bool {
+    check
+        .column
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case(column))
+}
+
+fn check_column_dependency(constraint: &str, column: &str) -> Error {
+    Error::new(
+        ERR_DROP_COLUMN_WITH_CHECK_CONSTRAINT,
+        format!(
+            "Check constraint '{constraint}' uses column '{column}', hence column cannot be dropped or renamed."
+        ),
+    )
+}
+
 fn drop_column(
     meta: &mut Mutator,
     is: &InfoSchema,
@@ -1568,6 +1918,15 @@ fn drop_column(
             format!("Can't DROP '{name}'; check that column/key exists"),
         ));
     };
+    // TiDB `getCheckConstraints`: a column-level CHECK is dropped together with
+    // its column, a table-level one that references it refuses the drop (3959).
+    if let Some(check) = info
+        .checks
+        .iter()
+        .find(|check| check_uses_column(check, name) && !check_is_on_column(check, name))
+    {
+        return Err(check_column_dependency(&check.name, name));
+    }
     if used_by_partition_function(&info, name) {
         return Err(partition_column_dependency(name));
     }
@@ -1663,6 +2022,8 @@ fn drop_column(
         ));
     }
     info.columns.remove(pos);
+    info.checks
+        .retain(|check| !check_is_on_column(check, name));
     recompute_column_offsets(&mut info);
     meta.update_table(db.id, &info)?;
     meta.gen_schema_version()?;
@@ -1825,6 +2186,16 @@ fn change_column(
             format!("Unknown column '{old_name}' in '{table}'"),
         ));
     };
+    // TiDB `checkColumnInCheckConstraint`: a renamed column may not be used by
+    // any CHECK constraint (3959).
+    if !old_name.eq_ignore_ascii_case(new_name)
+        && let Some(check) = info
+            .checks
+            .iter()
+            .find(|check| check_uses_column(check, old_name))
+    {
+        return Err(check_column_dependency(&check.name, old_name));
+    }
     if !old_name.eq_ignore_ascii_case(new_name)
         && info
             .columns

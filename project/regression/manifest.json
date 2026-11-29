@@ -14,9 +14,9 @@
   "counts": {
     "total": 254,
     "by_status": {
-      "green": 158,
+      "green": 159,
       "in_progress": 9,
-      "pending": 77,
+      "pending": 76,
       "deferred": 2,
       "local": 8
     },
@@ -250,7 +250,7 @@
     {
       "name": "ddl/constraint",
       "wave": "R6",
-      "status": "pending",
+      "status": "green",
       "test": "t/ddl/constraint.test",
       "result": "r/ddl/constraint.result",
       "has_result": true,

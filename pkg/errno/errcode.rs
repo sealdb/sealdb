@@ -304,6 +304,41 @@ pub const ERR_TOO_LONG_TABLE_PARTITION_COMMENT: i32 = 1793;
 /// TiDB `ErrCannotConvertString`: binary bytes that are not valid utf8mb4
 /// (`CAST(0xFFFFFF AS CHAR)`).
 pub const ERR_CANNOT_CONVERT_STRING: i32 = 3854;
+/// TiDB `ErrCheckConstraintIsNotBool`: a `CHECK` expression whose type is not
+/// boolean (`CHECK (a)`, `CHECK (1 + 1)`).
+pub const ERR_CHECK_CONSTRAINT_IS_NOT_BOOL: i32 = 3812;
+/// TiDB `ErrColumnCheckConstraintRefersOtherColumn`: a column-level `CHECK`
+/// names a column other than the one it is attached to.
+pub const ERR_COLUMN_CHECK_CONSTRAINT_REFERS_OTHER_COLUMN: i32 = 3813;
+/// TiDB `ErrCheckConstraintContainsDisallowedFunction`: a `CHECK` expression
+/// calls a non-deterministic / session function such as `NOW()` (3814).
+pub const ERR_CHECK_CONSTRAINT_CONTAINS_DISALLOWED_FUNCTION: i32 = 3814;
+/// TiDB `ErrCheckConstraintContainsSubquery`: a `CHECK` expression contains a
+/// subquery (3815).
+pub const ERR_CHECK_CONSTRAINT_CONTAINS_SUBQUERY: i32 = 3815;
+/// TiDB `ErrCheckConstraintContainsVariable`: a `CHECK` expression references a
+/// user/system variable (3816).
+pub const ERR_CHECK_CONSTRAINT_CONTAINS_VARIABLE: i32 = 3816;
+/// TiDB `ErrCheckConstraintRefersAutoIncrementColumn`: a `CHECK` expression
+/// references an `AUTO_INCREMENT` column (3818).
+pub const ERR_CHECK_CONSTRAINT_REFERS_AUTO_INCREMENT_COLUMN: i32 = 3818;
+/// TiDB `ErrCheckConstraintViolated`: a row violates an enforced `CHECK` (3819).
+pub const ERR_CHECK_CONSTRAINT_VIOLATED: i32 = 3819;
+/// TiDB `ErrCheckConstraintRefersNonExistingColumn`: a table-level `CHECK`
+/// names a column the table does not have (3820).
+pub const ERR_CHECK_CONSTRAINT_REFERS_NON_EXISTING_COLUMN: i32 = 3820;
+/// TiDB `ErrDuplicateCheckConstraintName`: two `CHECK` constraints share a name
+/// (case-insensitive, 3822).
+pub const ERR_DUPLICATE_CHECK_CONSTRAINT_NAME: i32 = 3822;
+/// TiDB `ErrCheckConstraintInFKReferAction`: a `CHECK` uses a column that a
+/// foreign key's referential action has to update (3823).
+pub const ERR_CHECK_CONSTRAINT_IN_FK_REFER_ACTION: i32 = 3823;
+/// TiDB `ErrConstraintDoesNotExist`: `ALTER TABLE … DROP/ALTER CONSTRAINT`
+/// names a constraint the table does not have (3940).
+pub const ERR_CONSTRAINT_DOES_NOT_EXIST: i32 = 3940;
+/// TiDB `ErrDropColumnWithCheckConstraint`: a column used by a `CHECK` cannot
+/// be dropped or renamed (3959).
+pub const ERR_DROP_COLUMN_WITH_CHECK_CONSTRAINT: i32 = 3959;
 /// TiDB `ErrInvalidDefault`: a column default that is invalid for the column
 /// type/precision (e.g. `TIMESTAMP` default `NOW(1)` for fsp 0).
 pub const ERR_INVALID_DEFAULT: i32 = 1067;

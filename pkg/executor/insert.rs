@@ -324,6 +324,16 @@ impl Executor for InsertExec {
                 self.stmt.rows.len() > 1 || self.select.is_some(),
             )?;
         }
+        // TiDB CHECK constraints are evaluated on the final row (after
+        // AUTO_INCREMENT / generated values are filled). `INSERT IGNORE`
+        // downgrades a violation to warning 3819 and skips the row.
+        let mut kept = Vec::with_capacity(pending.len());
+        for row in pending {
+            if !crate::update::enforce_check_constraints(info, &row.values, self.stmt.ignore)? {
+                kept.push(row);
+            }
+        }
+        let mut pending = kept;
         if !self.stmt.partitions.is_empty() {
             pending =
                 filter_target_partitions(info, &self.stmt.partitions, pending, self.stmt.ignore)?;
@@ -510,6 +520,13 @@ impl Executor for InsertExec {
                         self.stmt.ignore,
                         self.stmt.rows.len() > 1 || self.select.is_some(),
                     )?;
+                    if crate::update::enforce_check_constraints(
+                        info,
+                        &merged,
+                        self.stmt.ignore,
+                    )? {
+                        continue;
+                    }
                     // Foreign keys see the new row exactly like an UPDATE;
                     // `INSERT IGNORE` warns (1452) and keeps the old row.
                     let child = crate::update::fk_child_violation(

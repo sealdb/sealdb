@@ -21,6 +21,9 @@ pub struct RestoreCtx {
     /// TiDB `RestoreBracketAroundBinaryOperation`: non-transactional DML split
     /// statements wrap every binary operation in parentheses (`SET b=(b + 42)`).
     bracket_binary: bool,
+    /// Stored CHECK-constraint expression context: TiDB's `CHECK` restore
+    /// drops table qualifiers and prints `<>` for the inequality operator.
+    check: bool,
 }
 
 impl Default for RestoreCtx {
@@ -38,6 +41,7 @@ impl RestoreCtx {
             cte_names: Vec::new(),
             qualify_db: None,
             bracket_binary: false,
+            check: false,
         }
     }
 
@@ -51,6 +55,7 @@ impl RestoreCtx {
             cte_names: Vec::new(),
             qualify_db: None,
             bracket_binary: false,
+            check: false,
         }
     }
 
@@ -63,6 +68,7 @@ impl RestoreCtx {
             cte_names: Vec::new(),
             qualify_db: None,
             bracket_binary: false,
+            check: false,
         }
     }
 
@@ -76,6 +82,7 @@ impl RestoreCtx {
             cte_names: Vec::new(),
             qualify_db: Some(db.to_string()),
             bracket_binary: false,
+            check: false,
         }
     }
 
@@ -104,6 +111,20 @@ impl RestoreCtx {
     /// Stored generated-column expression context (see [`Self::new_generated`]).
     pub fn in_generated(&self) -> bool {
         self.generated
+    }
+
+    /// Context for `TableInfo.checks[i].expr` and `SHOW CREATE TABLE`'s
+    /// `CONSTRAINT … CHECK (…)` line.
+    pub fn new_check() -> Self {
+        Self {
+            generated: true,
+            check: true,
+            ..Self::new()
+        }
+    }
+
+    pub fn in_check(&self) -> bool {
+        self.check
     }
 
     /// Default schema used to qualify table names in view mode.

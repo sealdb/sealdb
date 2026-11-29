@@ -931,6 +931,7 @@ impl Session {
             let mut info = refer_info.clone();
             info.id = next_temp_table_id();
             info.name = sealdb_parser::model::CIStr::new(table.clone());
+            sealdb_ddl::renumber_check_constraints(&mut info, &table);
             for idx in &mut info.indices {
                 idx.table = sealdb_parser::model::CIStr::new(table.clone());
             }
@@ -1525,6 +1526,40 @@ impl Session {
                             sealdb_errno::ERR_OPT_ON_TEMPORARY_TABLE,
                             "`shard_row_id_bits` is unsupported on temporary tables.",
                         ));
+                    }
+                }
+            }
+        }
+        // Global temporary tables live in the session catalog, so CHECK
+        // constraint ALTERs are applied to the session's copy here instead of
+        // the persisted DDL path (which cannot see the table).
+        if let Statement::AlterTable(alter) = stmt {
+            let current_db = self
+                .current_db
+                .lock()
+                .expect("session current_db lock")
+                .clone();
+            let (schema, table) = alter.table.qualified(&current_db);
+            if !schema.is_empty() {
+                let key = (schema.to_ascii_lowercase(), table.to_ascii_lowercase());
+                let temp = self
+                    .temp_tables
+                    .lock()
+                    .expect("session temp tables lock")
+                    .get(&key)
+                    .cloned();
+                if let Some(mut info) = temp.filter(|info| info.on_commit_delete_rows) {
+                    let storage = self.domain.storage();
+                    if sealdb_ddl::alter::apply_temp_check_specs(
+                        &mut info,
+                        &alter.specs,
+                        storage.as_ref(),
+                    )? {
+                        self.temp_tables
+                            .lock()
+                            .expect("session temp tables lock")
+                            .insert(key, info);
+                        return Ok(empty_result());
                     }
                 }
             }

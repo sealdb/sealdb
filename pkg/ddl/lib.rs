@@ -15,7 +15,7 @@ pub mod sequence;
 pub mod table;
 pub mod view;
 
-pub use create_table::build_table_info;
+pub use create_table::{build_table_info, renumber_check_constraints};
 pub use ddl::execute_ddl;
 pub use index::check_index_ranges;
 pub use index::recover_index;

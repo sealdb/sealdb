@@ -921,6 +921,12 @@ pub struct ColumnNameExpr {
 
 impl ColumnNameExpr {
     pub fn restore(&self, ctx: &mut RestoreCtx) -> Result<()> {
+        // A stored CHECK expression is bound to its table: TiDB restores the
+        // bare column name even when the DDL spelled `db.tbl.col`.
+        if ctx.in_check() {
+            ctx.write_name(&self.name);
+            return Ok(());
+        }
         if let Some(schema) = &self.schema {
             ctx.write_name(schema);
             ctx.write_str(".");
@@ -1021,7 +1027,12 @@ impl BinaryOpExpr {
         if word || !ctx.in_view() {
             ctx.write_str(" ");
         }
-        ctx.write_str(self.op.restore());
+        // TiDB's stored CHECK text prints the inequality as `<>`.
+        if ctx.in_check() && self.op == Op::Ne {
+            ctx.write_str("<>");
+        } else {
+            ctx.write_str(self.op.restore());
+        }
         if word || !ctx.in_view() {
             ctx.write_str(" ");
         }

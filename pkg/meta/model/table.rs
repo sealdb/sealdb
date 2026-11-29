@@ -289,8 +289,18 @@ pub struct TableInfo {
 /// One `CHECK` constraint captured at CREATE TABLE time.
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct CheckConstraint {
+    /// Constraint name (`t_chk_1` when the DDL omitted one). Unique per table,
+    /// case-insensitively.
+    pub name: String,
+    /// Constraint expression in TiDB's stored text form (back-quoted column
+    /// names, lowercased functions, `_utf8mb4` string introducers).
     pub expr: String,
     pub enforced: bool,
+    /// Column the CHECK was declared on, for a column-level constraint. Such a
+    /// constraint is dropped together with its column; a table-level one that
+    /// references the column refuses the drop (3959).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {

@@ -671,6 +671,20 @@ impl TtlInfo {
     }
 }
 
+/// One `CHECK (expr) [NOT] ENFORCED` constraint captured from a CREATE TABLE
+/// definition. Table-level constraints carry no `column`; a column-level one
+/// remembers the column it was attached to so DDL can reject a reference to any
+/// other column (3813) and keep TiDB's declaration ordering.
+#[derive(Clone, Debug)]
+pub struct CheckDef {
+    /// Explicit `CONSTRAINT <name>` — `None` (or empty) means anonymous.
+    pub name: Option<String>,
+    pub expr: String,
+    pub enforced: bool,
+    /// Column the CHECK was attached to; `None` for a table-level constraint.
+    pub column: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct CreateTableStmt {
     pub if_not_exists: bool,
@@ -711,7 +725,7 @@ pub struct CreateTableStmt {
     /// digits so an out-of-range value is rejected instead of wrapping.
     pub auto_increment: Option<String>,
     /// `CHECK (expr) [NOT] ENFORCED` constraints stripped from the CREATE text.
-    pub checks: Vec<(String, bool)>,
+    pub checks: Vec<CheckDef>,
     /// `PLACEMENT POLICY [=] 'name'` table option (TiDB).
     pub placement_policy: Option<String>,
 }
@@ -1224,6 +1238,23 @@ pub enum AlterTableSpec {
     },
     /// `ADD [CONSTRAINT name] FOREIGN KEY (cols) REFERENCES t (cols)`.
     AddForeignKey(ForeignKeyDef),
+    /// `ADD [CONSTRAINT name] CHECK (expr) [[NOT] ENFORCED]`.
+    AddCheck {
+        /// Explicit constraint name, `None` for an anonymous one.
+        name: Option<String>,
+        /// Constraint expression text.
+        expr: String,
+        enforced: bool,
+    },
+    /// `ALTER CONSTRAINT <name> [[NOT] ENFORCED]`.
+    AlterCheck {
+        name: String,
+        enforced: bool,
+    },
+    /// `DROP CONSTRAINT <name>`.
+    DropCheck {
+        name: String,
+    },
     /// `DROP FOREIGN KEY <name>`: remove the constraint (the implicit index
     /// created for it stays unless dropped explicitly).
     DropForeignKey {
@@ -1417,6 +1448,40 @@ impl AlterTableSpec {
                 ctx.write_name(old_name);
                 ctx.write_str(" TO ");
                 ctx.write_name(new_name);
+                Ok(())
+            }
+            AlterTableSpec::AddCheck {
+                name,
+                expr,
+                enforced,
+            } => {
+                ctx.write_str("ADD ");
+                if let Some(name) = name {
+                    ctx.write_str("CONSTRAINT ");
+                    ctx.write_name(name);
+                    ctx.write_str(" ");
+                }
+                ctx.write_str("CHECK (");
+                ctx.write_str(expr);
+                ctx.write_str(")");
+                if !enforced {
+                    ctx.write_str(" NOT ENFORCED");
+                }
+                Ok(())
+            }
+            AlterTableSpec::AlterCheck { name, enforced } => {
+                ctx.write_str("ALTER CONSTRAINT ");
+                ctx.write_name(name);
+                if *enforced {
+                    ctx.write_str(" ENFORCED")
+                } else {
+                    ctx.write_str(" NOT ENFORCED")
+                }
+                Ok(())
+            }
+            AlterTableSpec::DropCheck { name } => {
+                ctx.write_str("DROP CONSTRAINT ");
+                ctx.write_name(name);
                 Ok(())
             }
             AlterTableSpec::RenameTable { new_name } => {

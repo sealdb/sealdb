@@ -1,6 +1,6 @@
 use super::dialect::dialect;
 use crate::ast::ddl::{
-    AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, ColumnDef,
+    AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, CheckDef, ColumnDef,
     ColumnPosition, CreateDatabaseStmt, CreateIndexStmt, CreateSequenceStmt, CreateTableStmt,
     CreateViewStmt, DropDatabaseStmt, DropIndexStmt, DropSequenceStmt, DropTableStmt,
     ForeignKeyDef, GeneratedColumn, IndexDef, IndexPart, IndexUpdate, ListInEntry, ListLiteral,
@@ -74,7 +74,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     /// `CHECK (expr) [NOT] ENFORCED` stripped from CREATE TABLE, one slot per
     /// CREATE so DDL can attach them to `TableInfo.checks`.
-    static PENDING_CREATE_CHECKS: std::cell::RefCell<Vec<Vec<(String, bool)>>> =
+    static PENDING_CREATE_CHECKS: std::cell::RefCell<Vec<Vec<CheckDef>>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// `DROP GLOBAL TEMPORARY TABLE` is rewritten to `DROP TEMPORARY TABLE`
     /// (sqlparser has no GLOBAL form); one flag per temporary DROP records
@@ -103,7 +103,7 @@ pub fn with_projection_text_source<T>(name_sql: &str, f: impl FnOnce() -> T) -> 
 }
 
 /// Take CHECK constraints captured for the next CREATE TABLE.
-pub fn take_pending_create_checks() -> Vec<(String, bool)> {
+pub fn take_pending_create_checks() -> Vec<CheckDef> {
     PENDING_CREATE_CHECKS.with(|cell| {
         let mut v = cell.borrow_mut();
         if v.is_empty() {
@@ -478,6 +478,8 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     // `ALTER INDEX name [IN]VISIBLE` must precede option stripping below, which
     // would otherwise drop the trailing visibility keyword.
     let rewritten = rewrite_alter_index_visibility(&rewritten)?;
+    // `ALTER CONSTRAINT name [NOT] ENFORCED` → marked RENAME COLUMN.
+    let rewritten = rewrite_alter_constraint(&rewritten);
     // `DROP GLOBAL TEMPORARY TABLE` → `DROP TEMPORARY TABLE` + GLOBAL marker.
     let rewritten = rewrite_drop_global_temporary(&rewritten);
     let rewritten = rewrite_auto_random_option(&rewritten);
@@ -3504,6 +3506,52 @@ fn escape_backticks(name: &str) -> String {
 }
 
 const ALTER_INDEX_MARKER: &str = "__sealdb_alter_index__";
+const ALTER_CHECK_MARKER: &str = "__sealdb_alter_check__";
+
+/// sqlparser has no `ALTER TABLE t ALTER CONSTRAINT name [NOT] ENFORCED`.
+/// Rewrite to a marked `RENAME COLUMN` that `lower_alter_spec` turns back into
+/// AlterCheck.
+fn rewrite_alter_constraint(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 24);
+    let mut i = 0;
+    while i < bytes.len() {
+        if keyword_at(bytes, i, "ALTER") {
+            let after_alter = skip_ws(bytes, i + "ALTER".len());
+            if keyword_at(bytes, after_alter, "CONSTRAINT") {
+                let after_constraint = skip_ws(bytes, after_alter + "CONSTRAINT".len());
+                let (name, after_name) = read_ident(bytes, after_constraint);
+                let after_name = skip_ws(bytes, after_name);
+                let (enforced, after_mode) = if keyword_at(bytes, after_name, "NOT") {
+                    let after_not = skip_ws(bytes, after_name + "NOT".len());
+                    if keyword_at(bytes, after_not, "ENFORCED") {
+                        (Some("NOT ENFORCED"), after_not + "ENFORCED".len())
+                    } else {
+                        (None, after_name)
+                    }
+                } else if keyword_at(bytes, after_name, "ENFORCED") {
+                    (Some("ENFORCED"), after_name + "ENFORCED".len())
+                } else {
+                    (None, after_name)
+                };
+                if !name.is_empty()
+                    && let Some(mode) = enforced
+                {
+                    out.push_str("RENAME COLUMN `");
+                    out.push_str(ALTER_CHECK_MARKER);
+                    out.push_str(&escape_backticks(&name));
+                    out.push_str("` TO `");
+                    out.push_str(mode);
+                    out.push('`');
+                    i = after_mode;
+                    continue;
+                }
+            }
+        }
+        i = push_sql_char(&mut out, sql, i);
+    }
+    out
+}
 
 /// sqlparser has no `ALTER TABLE t ALTER INDEX name [IN]VISIBLE`. Rewrite to a
 /// marked `RENAME COLUMN` that `lower_alter_spec` turns back into
@@ -7744,9 +7792,12 @@ fn rewrite_one_update_comma_join(sql: &str, start: usize) -> Result<Option<(Stri
 fn simple_update_table_side(item: &str) -> Option<String> {
     let text = item.trim();
     let tokens: Vec<&str> = text.split_whitespace().collect();
-    if tokens.is_empty() || tokens.len() > 2 {
-        return None;
-    }
+    let names: Vec<&str> = match tokens.as_slice() {
+        [name] => vec![name],
+        [name, alias] => vec![name, alias],
+        [name, as_kw, alias] if as_kw.eq_ignore_ascii_case("as") => vec![name, alias],
+        _ => return None,
+    };
     let identifier = |token: &str| {
         let token = token.trim_matches('`');
         !token.is_empty()
@@ -7754,7 +7805,7 @@ fn simple_update_table_side(item: &str) -> Option<String> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.')
     };
-    if !tokens.iter().all(|token| identifier(token)) {
+    if !names.iter().all(|token| identifier(token)) {
         return None;
     }
     Some(text.to_string())
@@ -12366,7 +12417,7 @@ fn parse_add_partition_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<V
 
 /// Strip `CHECK (expr) [NOT] ENFORCED` from CREATE TABLE column/table defs and
 /// record them for DDL (`TableInfo.checks`). sqlparser has no MySQL CHECK form.
-fn extract_create_table_checks(sql: &str) -> Result<(String, Vec<Vec<(String, bool)>>)> {
+fn extract_create_table_checks(sql: &str) -> Result<(String, Vec<Vec<CheckDef>>)> {
     let bytes = sql.as_bytes();
     let mut out = String::new();
     let mut all_checks = Vec::new();
@@ -12508,45 +12559,262 @@ fn strip_placement_from_create(stmt: &str) -> (String, Option<String>) {
     (out, policy)
 }
 
-fn strip_checks_from_create(stmt: &str) -> (String, Vec<(String, bool)>) {
+/// Keywords that start a table-level constraint inside the column list.
+fn starts_table_constraint(word: &str) -> bool {
+    [
+        "CONSTRAINT",
+        "PRIMARY",
+        "UNIQUE",
+        "KEY",
+        "INDEX",
+        "FULLTEXT",
+        "SPATIAL",
+        "FOREIGN",
+        "CHECK",
+    ]
+    .iter()
+    .any(|kw| word.eq_ignore_ascii_case(kw))
+}
+
+/// Split a CREATE TABLE statement into its column list and the text after it.
+fn split_create_column_list(stmt: &str) -> Option<(usize, usize)> {
     let bytes = stmt.as_bytes();
+    let mut i = 0;
+    // Find the CREATE TABLE head so a leading comment cannot confuse us.
+    while i < bytes.len() {
+        if keyword_at(bytes, i, "CREATE") {
+            let mut j = skip_ws(bytes, i + "CREATE".len());
+            if keyword_at(bytes, j, "GLOBAL") {
+                j = skip_ws(bytes, j + "GLOBAL".len());
+            }
+            if keyword_at(bytes, j, "TEMPORARY") {
+                j = skip_ws(bytes, j + "TEMPORARY".len());
+            }
+            if keyword_at(bytes, j, "TABLE") {
+                j = skip_ws(bytes, j + "TABLE".len());
+                j = skip_create_table_name(bytes, j);
+                j = skip_ws(bytes, j);
+                if j < bytes.len() && bytes[j] == b'(' {
+                    let close = matching_paren(bytes, j)?;
+                    return Some((j, close));
+                }
+                return None;
+            }
+            return None;
+        }
+        if skip_comment_or_literal(bytes, i).is_some() {
+            i += 1;
+            continue;
+        }
+        let ch = stmt[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// Byte span of a trailing `CONSTRAINT [name]` in `prefix`, if any. Returns the
+/// start offset of `CONSTRAINT` and the explicit name (empty when omitted).
+fn trailing_constraint(prefix: &str) -> Option<(usize, Option<String>)> {
+    let bytes = prefix.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    // Read the last token (an identifier, quoted or bare).
+    let (word, token_start) = {
+        let mut start = end;
+        if bytes[start - 1] == b'`' {
+            start -= 1;
+            while start > 0 && bytes[start - 1] != b'`' {
+                start -= 1;
+            }
+            if start > 0 {
+                start -= 1;
+            }
+        } else {
+            while start > 0 && is_ident_byte(bytes[start - 1]) {
+                start -= 1;
+            }
+        }
+        let word = prefix[start..end].trim_matches('`').to_string();
+        (word, start)
+    };
+    if word.is_empty() {
+        return None;
+    }
+    if word.eq_ignore_ascii_case("CONSTRAINT") {
+        return Some((token_start, None));
+    }
+    let mut before = token_start;
+    while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+        before -= 1;
+    }
+    let kw_start = before.saturating_sub("CONSTRAINT".len());
+    if before >= "CONSTRAINT".len()
+        && prefix[kw_start..before].eq_ignore_ascii_case("CONSTRAINT")
+        && (kw_start == 0 || !is_ident_byte(bytes[kw_start - 1]))
+    {
+        return Some((kw_start, Some(word)));
+    }
+    None
+}
+
+/// Strip every `[CONSTRAINT [name]] CHECK (expr) [NOT] ENFORCED` from one column
+/// definition, returning the remaining text and the constraints in order.
+fn strip_checks_from_def(def: &str) -> (String, Vec<(Option<String>, String, bool)>) {
+    let bytes = def.as_bytes();
     let mut out = String::new();
     let mut checks = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if keyword_at(bytes, i, "CHECK") {
             let after = skip_ws(bytes, i + "CHECK".len());
-            if after < bytes.len() && bytes[after] == b'(' {
-                if let Some(close) = matching_paren(bytes, after) {
-                    let expr = stmt[after + 1..close].trim().to_string();
-                    let mut j = skip_ws(bytes, close + 1);
-                    let mut enforced = true;
-                    if keyword_at(bytes, j, "NOT") {
-                        let after_not = skip_ws(bytes, j + "NOT".len());
-                        if keyword_at(bytes, after_not, "ENFORCED") {
-                            enforced = false;
-                            j = skip_ws(bytes, after_not + "ENFORCED".len());
-                        }
-                    } else if keyword_at(bytes, j, "ENFORCED") {
-                        j = skip_ws(bytes, j + "ENFORCED".len());
+            if after < bytes.len()
+                && bytes[after] == b'('
+                && let Some(close) = matching_paren(bytes, after)
+            {
+                let expr = def[after + 1..close].trim().to_string();
+                let mut j = skip_ws(bytes, close + 1);
+                let mut enforced = true;
+                if keyword_at(bytes, j, "NOT") {
+                    let after_not = skip_ws(bytes, j + "NOT".len());
+                    if keyword_at(bytes, after_not, "ENFORCED") {
+                        enforced = false;
+                        j = skip_ws(bytes, after_not + "ENFORCED".len());
                     }
-                    checks.push((expr, enforced));
-                    // Drop a preceding comma if we left `, CHECK`.
-                    let trimmed = out.trim_end();
-                    if trimmed.ends_with(',') {
-                        out.truncate(trimmed.len() - 1);
-                        out.push(' ');
-                    }
-                    i = j;
-                    continue;
+                } else if keyword_at(bytes, j, "ENFORCED") {
+                    j = skip_ws(bytes, j + "ENFORCED".len());
                 }
+                // A preceding `CONSTRAINT [name]` belongs to this CHECK.
+                let (clause_start, name) = match trailing_constraint(&out) {
+                    Some((start, name)) => (start, name),
+                    None => (out.len(), None),
+                };
+                out.truncate(clause_start);
+                while out.ends_with([' ', '\t', '\n', '\r']) {
+                    out.pop();
+                }
+                checks.push((name, expr, enforced));
+                i = j;
+                continue;
             }
         }
-        let ch = stmt[i..].chars().next().unwrap();
+        let ch = def[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
     (out, checks)
+}
+
+/// Leading identifier of a column definition (the column name, unqualified).
+fn column_def_name(def: &str) -> Option<String> {
+    let bytes = def.as_bytes();
+    let mut i = skip_ws(bytes, 0);
+    if i >= bytes.len() {
+        return None;
+    }
+    let (mut name, mut next) = read_ident(bytes, i);
+    i = skip_ws(bytes, next);
+    while i < bytes.len() && bytes[i] == b'.' {
+        i = skip_ws(bytes, i + 1);
+        let (part, after) = read_ident(bytes, i);
+        name = part;
+        next = after;
+        i = skip_ws(bytes, next);
+    }
+    let _ = next;
+    if name.is_empty() { None } else { Some(name) }
+}
+
+/// Byte spans of the top-level comma-separated items (commas excluded).
+fn split_top_level_comma_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                spans.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+        let ch = text[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    spans.push((start, text.len()));
+    spans
+}
+
+fn strip_checks_from_create(stmt: &str) -> (String, Vec<CheckDef>) {
+    let Some((open, close)) = split_create_column_list(stmt) else {
+        return (stmt.to_string(), Vec::new());
+    };
+    let inner = &stmt[open + 1..close];
+    let spans = split_top_level_comma_spans(inner);
+    let mut kept: Vec<String> = Vec::new();
+    let mut checks = Vec::new();
+    for (start, end) in spans.iter().copied() {
+        let def = &inner[start..end];
+        if def.trim().is_empty() {
+            continue;
+        }
+        let first = def
+            .trim_start()
+            .split(|c: char| c.is_whitespace() || c == '(')
+            .next()
+            .unwrap_or_default()
+            .trim_matches('`')
+            .to_string();
+        let (remaining, def_checks) = strip_checks_from_def(def);
+        let column = if starts_table_constraint(&first) {
+            None
+        } else {
+            column_def_name(remaining.trim())
+        };
+        for (name, expr, enforced) in def_checks {
+            checks.push(CheckDef {
+                name: name.filter(|n| !n.is_empty()),
+                expr,
+                enforced,
+                column: column.clone(),
+            });
+        }
+        // A table-level `CHECK`-only definition disappears entirely; keep the
+        // surrounding whitespace otherwise so error positions stay intact.
+        if !remaining.trim().is_empty() {
+            kept.push(remaining);
+        }
+    }
+    if checks.is_empty() && kept.len() == spans.len() {
+        return (stmt.to_string(), checks);
+    }
+    let new_inner = kept.join(",");
+    let new_stmt = format!("{}{}{}", &stmt[..open + 1], new_inner, &stmt[close..]);
+    (new_stmt, checks)
 }
 
 /// sqlparser-rs MySQL dialect does not accept TiDB/MySQL `PARTITION BY`.
@@ -19842,6 +20110,14 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
             if old_column_name.value == RENAME_INDEX_MARKER {
                 let (old_name, new_name) = split_rename_index_marker(&new_column_name.value)?;
                 Ok(AlterTableSpec::RenameIndex { old_name, new_name })
+            } else if let Some(name) = old_column_name
+                .value
+                .strip_prefix(ALTER_CHECK_MARKER)
+            {
+                Ok(AlterTableSpec::AlterCheck {
+                    name: name.to_string(),
+                    enforced: !new_column_name.value.eq_ignore_ascii_case("NOT ENFORCED"),
+                })
             } else if let Some(name) = old_column_name.value.strip_prefix(ALTER_INDEX_MARKER) {
                 Ok(AlterTableSpec::AlterIndexVisibility {
                     name: name.to_string(),
@@ -19853,6 +20129,18 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                     new_name: new_column_name.value.clone(),
                 })
             }
+        }
+        AlterTableOperation::DropConstraint {
+            name,
+            drop_behavior,
+            ..
+        } => {
+            if drop_behavior.is_some() {
+                return Err(Error::unsupported("DROP CONSTRAINT drop behavior"));
+            }
+            Ok(AlterTableSpec::DropCheck {
+                name: name.value.clone(),
+            })
         }
         AlterTableOperation::Algorithm { algorithm, .. } => {
             Ok(AlterTableSpec::Algorithm(algorithm.to_string()))
@@ -19929,6 +20217,11 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
             TableConstraint::ForeignKey(fk) => Ok(AlterTableSpec::AddForeignKey(
                 lower_foreign_key_constraint(fk)?,
             )),
+            TableConstraint::Check(check) => Ok(AlterTableSpec::AddCheck {
+                name: check.name.as_ref().map(|name| name.value.clone()),
+                expr: check.expr.to_string(),
+                enforced: check.enforced.unwrap_or(true),
+            }),
             TableConstraint::FulltextOrSpatial(idx) if idx.fulltext => {
                 let columns = idx
                     .columns
