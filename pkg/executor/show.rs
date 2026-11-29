@@ -468,12 +468,23 @@ impl Executor for ShowExec {
                     "Index_type".to_string(),
                     "Comment".to_string(),
                     "Index_comment".to_string(),
+                    "Visible".to_string(),
+                    "Expression".to_string(),
+                    "Clustered".to_string(),
+                    "Global".to_string(),
                 ];
+                const NOT_NULL_FLAG: u32 = 1;
+                let clustered_pk = info.pk_is_clustered();
                 self.rows = info
                     .indices
                     .iter()
                     .flat_map(|idx| {
                         idx.columns.iter().enumerate().map(|(seq, col)| {
+                            let not_null = info
+                                .columns
+                                .iter()
+                                .find(|c| c.name.o().eq_ignore_ascii_case(col.name.o()))
+                                .is_some_and(|c| c.field_type.flag & NOT_NULL_FLAG != 0);
                             vec![
                                 Datum::Bytes(info.name.o().as_bytes().to_vec()),
                                 Datum::Bytes(if idx.unique || idx.primary {
@@ -485,17 +496,28 @@ impl Executor for ShowExec {
                                 Datum::I64((seq + 1) as i64),
                                 Datum::Bytes(col.name.o().as_bytes().to_vec()),
                                 Datum::Bytes(b"A".to_vec()),
+                                Datum::I64(0),
                                 Datum::Null,
                                 Datum::Null,
-                                Datum::Null,
-                                Datum::Bytes(b"YES".to_vec()),
+                                Datum::Bytes(if not_null { Vec::new() } else { b"YES".to_vec() }),
                                 Datum::Bytes(b"BTREE".to_vec()),
                                 Datum::Bytes(Vec::new()),
                                 Datum::Bytes(Vec::new()),
+                                Datum::Bytes(if idx.invisible { b"NO".to_vec() } else { b"YES".to_vec() }),
+                                Datum::Null,
+                                Datum::Bytes(
+                                    if idx.primary && clustered_pk {
+                                        b"YES".to_vec()
+                                    } else {
+                                        b"NO".to_vec()
+                                    },
+                                ),
+                                Datum::Bytes(if idx.global { b"YES".to_vec() } else { b"NO".to_vec() }),
                             ]
                         })
                     })
                     .collect();
+                self.apply_where_filter()?;
             }
             ShowStmtKind::Charset => {
                 let (_, rows) = sealdb_infoschema::tables::virtual_rows("character_sets", &is)?;
@@ -831,7 +853,11 @@ impl Executor for ShowExec {
                     "ID_TYPE".to_string(),
                 ];
                 // Allocators hand out from the last persisted high-water mark.
-                let next = self.domain.peek_auto_id(info.id) + 1;
+                let next = if info.columns.iter().any(|c| c.auto_random.is_some()) {
+                    self.domain.peek_auto_random(info.id) + 1
+                } else {
+                    self.domain.peek_auto_id(info.id) + 1
+                };
                 // Session temporary tables live under the reserved schema but
                 // belong to the database they shadow.
                 let display_db = if schema.eq_ignore_ascii_case("__sealdb_temporary") {

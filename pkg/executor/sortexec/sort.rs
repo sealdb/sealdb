@@ -4,6 +4,7 @@ use crate::sortexec::sort_spill::{merge_runs, spill_sorted_run};
 use sealdb_errno::Result;
 use sealdb_expression::eval_expr_with_row;
 use sealdb_parser::ast::ByItem;
+use sealdb_parser::format::RestoreCtx;
 use sealdb_types::Datum;
 use sealdb_util::chunk::{Chunk, DataInDiskByRows, mem_row_limit};
 use sealdb_util::collate::CollateMode;
@@ -148,6 +149,20 @@ fn eval_order_key(expr: &sealdb_parser::ast::ExprNode, schema: &[String], row: &
             return enum_sort_key(cell.clone());
         }
     }
+    // `InjectProjBelowSort` adds the ORDER BY expression to the child schema;
+    // bind the key by that projected name (the expression itself references
+    // input columns the projection no longer exposes).
+    if !matches!(expr, sealdb_parser::ast::ExprNode::Column(_)) {
+        let text = restore_expr(expr);
+        let text = text.replace('`', "");
+        if let Some(i) = schema
+            .iter()
+            .position(|name| name.replace('`', "").eq_ignore_ascii_case(&text))
+            && let Some(cell) = row.get(i)
+        {
+            return cell.clone();
+        }
+    }
     let value = eval_expr_with_row(expr, schema, row).unwrap_or(Datum::Null);
     // A bare ENUM column sorts by member index (`enum('c','b','a')` sorts
     // `c < b < a`), while an expression that merely yields an ENUM value
@@ -158,6 +173,12 @@ fn eval_order_key(expr: &sealdb_parser::ast::ExprNode, schema: &[String], row: &
     } else {
         value
     }
+}
+
+fn restore_expr(expr: &sealdb_parser::ast::ExprNode) -> String {
+    let mut ctx = RestoreCtx::new();
+    let _ = expr.restore(&mut ctx);
+    ctx.into_string()
 }
 
 /// Replace a bare `ENUM` value with its member index so sorting uses the

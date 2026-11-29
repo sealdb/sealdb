@@ -147,6 +147,7 @@ struct Inner {
     /// TiDB `AUTO_ID_CACHE` session cache: `table_id → (next, end, step)` for
     /// `AUTO_INCREMENT` allocation.
     auto_id_chunks: HashMap<i64, (i64, i64, i64)>,
+    auto_random_chunks: HashMap<i64, (i64, i64)>,
     /// The same cache for `_tidb_rowid` on heap tables.
     handle_chunks: HashMap<i64, (i64, i64, i64)>,
 }
@@ -161,6 +162,24 @@ pub struct SchemaSnap {
 
 const META_START: &[u8] = b"m";
 const META_END: &[u8] = b"n";
+
+/// TiDB autoid allocator starting step (grows dynamically towards 2,000,000).
+const DEFAULT_AUTO_ID_STEP: i64 = 30_000;
+
+/// First id strictly after `cursor` that honours `@@auto_increment_increment` /
+/// `@@auto_increment_offset` (TiDB `SeekToFirstAutoIDSigned`).
+fn seek_first_auto_id(cursor: i64, increment: i64, offset: i64) -> i64 {
+    let min = cursor.saturating_add(1).max(offset);
+    if increment <= 1 {
+        return min;
+    }
+    let rem = (min - offset) % increment;
+    if rem == 0 {
+        min
+    } else {
+        min.saturating_add(increment - rem)
+    }
+}
 
 impl Domain {
     pub fn new() -> Self {
@@ -225,6 +244,7 @@ impl Domain {
                 defer_persist: false,
                 jobs: Vec::new(),
                 auto_id_chunks: HashMap::new(),
+                auto_random_chunks: HashMap::new(),
                 handle_chunks: HashMap::new(),
             }),
             storage,
@@ -872,7 +892,7 @@ impl Domain {
 
     /// Allocate the next value for a table's `AUTO_INCREMENT` column.
     pub fn next_auto_id(&self, table_id: i64) -> Result<i64> {
-        self.next_auto_id_with_cache(table_id, 1)
+        self.next_auto_id_with_cache(table_id, DEFAULT_AUTO_ID_STEP)
     }
 
     /// `AUTO_INCREMENT` allocation with a TiDB `AUTO_ID_CACHE` batch size.
@@ -898,6 +918,62 @@ impl Domain {
         Ok(first)
     }
 
+    /// Allocate the next `AUTO_RANDOM` base value. TiDB keeps a dedicated
+    /// shard-bit allocator: the base advances honouring `@@auto_increment_increment`
+    /// / `@@auto_increment_offset`, while the global high-water mark advances in
+    /// cache-sized batches.
+    pub fn next_auto_random_id(
+        &self,
+        table_id: i64,
+        increment: i64,
+        offset: i64,
+    ) -> Result<i64> {
+        let increment = increment.max(1);
+        let offset = offset.max(1);
+        let mut inner = self.inner.lock().expect("domain handle lock");
+        let (mut cursor, mut end) = inner
+            .auto_random_chunks
+            .get(&table_id)
+            .copied()
+            .unwrap_or_else(|| {
+                let base = inner.meta.peek_auto_random(table_id);
+                (base, base)
+            });
+        let mut first = seek_first_auto_id(cursor, increment, offset);
+        if first > end {
+            let base = end.max(inner.meta.peek_auto_random(table_id));
+            let new_end = base.saturating_add(DEFAULT_AUTO_ID_STEP).max(first);
+            inner.meta.set_auto_random(table_id, new_end);
+            cursor = base;
+            end = new_end;
+            first = seek_first_auto_id(cursor, increment, offset);
+            if !inner.defer_persist {
+                persist_meta(self.storage.as_ref(), &mut inner.meta)?;
+            }
+        }
+        inner
+            .auto_random_chunks
+            .insert(table_id, (first, end));
+        Ok(first)
+    }
+
+    /// Persisted global high-water mark of the `AUTO_RANDOM` allocator.
+    pub fn peek_auto_random(&self, table_id: i64) -> i64 {
+        let inner = self.inner.lock().expect("domain handle lock");
+        inner.meta.peek_auto_random(table_id)
+    }
+
+    /// Raise the `AUTO_RANDOM` cursor after an explicitly written value.
+    pub fn bump_auto_random(&self, table_id: i64, value: i64) -> Result<()> {
+        let mut inner = self.inner.lock().expect("domain handle lock");
+        inner.auto_random_chunks.remove(&table_id);
+        inner.meta.bump_auto_random(table_id, value)?;
+        if !inner.defer_persist {
+            persist_meta(self.storage.as_ref(), &mut inner.meta)?;
+        }
+        Ok(())
+    }
+
     /// Last handed-out `AUTO_INCREMENT` value (0 when never allocated), used by
     /// `SHOW CREATE TABLE` to print `AUTO_INCREMENT=<value + 1>`.
     pub fn peek_auto_id(&self, table_id: i64) -> i64 {
@@ -905,11 +981,23 @@ impl Domain {
         inner.meta.peek_auto_id(table_id)
     }
 
+    /// Persisted global high-water mark for `SHOW TABLE … NEXT_ROW_ID`.
+    pub fn next_global_auto_id(&self, table_id: i64) -> i64 {
+        let inner = self.inner.lock().expect("domain handle lock");
+        inner.meta.peek_auto_id(table_id).saturating_add(1)
+    }
+
     /// Raise the `AUTO_INCREMENT` counter after an explicit user value.
     pub fn bump_auto_id(&self, table_id: i64, value: i64) -> Result<()> {
         let mut inner = self.inner.lock().expect("domain handle lock");
-        // An explicit id invalidates the reserved chunk (TiDB rebases the
-        // allocator when the base moves).
+        // An explicit id within a reserved chunk only moves the local cursor;
+        // beyond it the persisted allocator itself is rebased.
+        if let Some((next, end, _)) = inner.auto_id_chunks.get_mut(&table_id)
+            && value <= *end
+        {
+            *next = (*next).max(value + 1);
+            return Ok(());
+        }
         inner.auto_id_chunks.remove(&table_id);
         inner.meta.bump_auto_id(table_id, value)?;
         if !inner.defer_persist {
@@ -923,6 +1011,7 @@ impl Domain {
     pub fn reset_auto_id(&self, table_id: i64) -> Result<()> {
         let mut inner = self.inner.lock().expect("domain handle lock");
         inner.auto_id_chunks.remove(&table_id);
+        inner.auto_random_chunks.remove(&table_id);
         inner.handle_chunks.remove(&table_id);
         inner.meta.reset_auto_id(table_id);
         if !inner.defer_persist {
@@ -991,7 +1080,24 @@ impl Domain {
             };
         }
         result?;
-        // TiDB drops stats_meta with the table; stale ANALYZE must not linger
+        for table_id in inner.meta.take_auto_random_resets() {
+            inner.auto_random_chunks.remove(&table_id);
+        }
+        // `TRUNCATE` resets the persisted allocators; drop any reserved
+        // session-local chunk too, otherwise the next insert continues from
+        // the old cache cursor instead of restarting at 1.
+        if let Statement::TruncateTable(truncate) = stmt {
+            let (schema, table) = truncate.table.qualified(current_db);
+            if !schema.is_empty()
+                && let Some(info) = snapshot.table_by_name(&schema, &table)
+            {
+                for id in info.physical_ids() {
+                    inner.auto_id_chunks.remove(&id);
+                    inner.handle_chunks.remove(&id);
+                    inner.auto_random_chunks.remove(&id);
+                }
+            }
+        }
         // across DROP + CREATE of the same name (pseudo card until ANALYZE).
         if let Statement::DropTable(drop) = stmt {
             for name in &drop.tables {

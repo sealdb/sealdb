@@ -946,9 +946,21 @@ pub fn exchange_partition(
 
     let part = info.partition.as_mut().unwrap();
     let other_old_id = other.id;
+    // TiDB `onExchangeTablePartition`: both tables continue from the maximum
+    // auto-increment / AUTO_RANDOM base so exchanged rows are never reissued.
+    let max_auto_id = meta.peek_auto_id(info.id).max(meta.peek_auto_id(other_old_id));
+    let max_auto_random = meta
+        .peek_auto_random(info.id)
+        .max(meta.peek_auto_random(other_old_id));
     std::mem::swap(&mut part.definitions[pos].id, &mut other.id);
     meta.update_table(db.id, &info)?;
     meta.update_table_with_new_id(other_db.id, other_old_id, &other)?;
+    for table_id in [info.id, other.id] {
+        meta.bump_auto_id(table_id, max_auto_id)?;
+        meta.bump_auto_random(table_id, max_auto_random)?;
+        meta.mark_auto_random_reset(table_id);
+    }
+    meta.mark_auto_random_reset(other_old_id);
     meta.gen_schema_version()?;
     Ok(())
 }

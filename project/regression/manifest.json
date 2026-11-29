@@ -14,9 +14,9 @@
   "counts": {
     "total": 254,
     "by_status": {
-      "green": 159,
+      "green": 162,
       "in_progress": 9,
-      "pending": 76,
+      "pending": 73,
       "deferred": 2,
       "local": 8
     },
@@ -450,7 +450,7 @@
     {
       "name": "ddl/primary_key_handle",
       "wave": "R6",
-      "status": "pending",
+      "status": "green",
       "test": "t/ddl/primary_key_handle.test",
       "result": "r/ddl/primary_key_handle.result",
       "has_result": true,

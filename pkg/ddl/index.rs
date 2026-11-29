@@ -6,7 +6,8 @@ use crate::reorg::{INDEX_REORG_STATES, is_write_reorg};
 use crate::table::resolve_name;
 use sealdb_errno::{
     ERR_BAD_DB, ERR_CANT_DROP_FIELD_OR_KEY, ERR_DUP_ENTRY, ERR_DUP_KEYNAME, ERR_NO_SUCH_TABLE,
-    ERR_TOO_MANY_KEYS, ERR_UNSUPPORTED_ON_CACHE_TABLE, Error, Result,
+    ERR_TOO_MANY_KEYS, ERR_UNSUPPORTED_DDL_OPERATION, ERR_UNSUPPORTED_ON_CACHE_TABLE, Error,
+    Result,
 };
 use sealdb_infoschema::InfoSchema;
 use sealdb_kv::Storage;
@@ -87,12 +88,30 @@ pub fn add_index(
     current_db: &str,
     storage: &dyn Storage,
 ) -> Result<()> {
-    crate::create_table::check_index_name(&index.name, index.primary)?;
+    // TiDB allows `ADD INDEX `primary` (…)`: unlike CREATE TABLE, the reserved
+    // name only collides with the PRIMARY KEY at DROP time (which is a no-op).
     let (schema, name) = resolve_name(table, current_db)?;
     let (db_id, mut info) = load_table(is, &schema, &name)?;
     // TiDB `getAnonymousIndex`: an unnamed index whose derived name is already
     // taken gets the next `_2`, `_3`, … suffix instead of a duplicate error.
     let mut index = index.clone();
+    // TiDB `checkAddPrimaryKeyForNonclustered`: an added PRIMARY KEY is never
+    // clustered (8200), and a table that already has one is 1068 regardless of
+    // the key columns requested.
+    if index.primary {
+        if index.clustered {
+            return Err(Error::new(
+                sealdb_errno::ERR_UNSUPPORTED_DDL_OPERATION,
+                "Adding clustered primary key is not supported. Please consider adding NONCLUSTERED primary key instead",
+            ));
+        }
+        if info.indices.iter().any(|idx| idx.primary) || info.pk_is_clustered() {
+            return Err(Error::new(
+                sealdb_errno::ERR_MULTIPLE_PRI_KEY,
+                "Multiple primary key defined",
+            ));
+        }
+    }
     if index.anonymous {
         let base = index.name.clone();
         let mut candidate = base.clone();
@@ -200,6 +219,13 @@ pub fn add_index(
         }
         info.indices.pop();
     }
+    if built.invisible {
+        // TiDB `checkInvisibleIndexOnPK`: the new hidden UNIQUE may become the
+        // implicit primary key when every key column is NOT NULL (3522).
+        let mut probe = info.clone();
+        probe.indices.push(built.clone());
+        crate::alter::check_invisible_primary_key(&probe)?;
+    }
     for state in INDEX_REORG_STATES {
         built.state = state;
         if is_write_reorg(state) {
@@ -227,11 +253,26 @@ pub fn remove_index(
 ) -> Result<()> {
     let (schema, name) = resolve_name(table, current_db)?;
     let (db_id, mut info) = load_table(is, &schema, &name)?;
-    let Some(pos) = info
-        .indices
-        .iter()
-        .position(|idx| idx.name.o().eq_ignore_ascii_case(index_name))
-    else {
+    // `DROP PRIMARY KEY` / `DROP INDEX `primary`` always targets the PRIMARY
+    // key, never a secondary index that happens to share the name.
+    if index_name.eq_ignore_ascii_case("primary") {
+        if info.pk_is_clustered() {
+            return Err(Error::new(
+                ERR_UNSUPPORTED_DDL_OPERATION,
+                "Unsupported drop primary key when the table is using clustered index",
+            ));
+        }
+        if !info.indices.iter().any(|idx| idx.primary) {
+            return Err(Error::new(
+                ERR_CANT_DROP_FIELD_OR_KEY,
+                "Can't DROP 'PRIMARY'; check that column/key exists",
+            ));
+        }
+    }
+    let Some(pos) = info.indices.iter().position(|idx| {
+        idx.name.o().eq_ignore_ascii_case(index_name)
+            && (!index_name.eq_ignore_ascii_case("primary") || idx.primary)
+    }) else {
         if if_exists {
             return Ok(());
         }
@@ -241,6 +282,11 @@ pub fn remove_index(
         ));
     };
     let idx_id = info.indices[pos].id;
+    // Dropping a visible index may hand the implicit primary key role to a
+    // hidden UNIQUE index over NOT NULL columns (3522).
+    let mut probe = info.clone();
+    probe.indices.remove(pos);
+    crate::alter::check_invisible_primary_key(&probe)?;
     drop_index_keys(storage, &info, idx_id)?;
     let removed = info.indices.remove(pos);
     // An expression key part is backed by a hidden generated column owned by

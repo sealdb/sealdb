@@ -5802,3 +5802,10 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 回归修复：CHECK 表达式改为 `RestoreCtx` 归一化（带反引号/外层括号）后，分区 `EXCHANGE PARTITION` 的存量行粗粒度校验需要剥掉反引号与冗余括号；`ddl/db_partition` 重新 PASS。
 - 证据：`run-tests.sh -s memory -t ddl/constraint` PASS；`-s tikv` PASS；`-s memory -t ddl/db_table` / `ddl/db_partition` PASS；全量 memory 回归 `PASS: memory=169 tikv=0 skipped=85`。
 - 状态：manifest `ddl/constraint` → `green`，green 161 / in_progress 9 / pending 74。
+
+### 2026-11-29 — `ddl/primary_key_handle` 转绿（green 162）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目（`AUTO_RANDOM` 转换校验与分配器、`@@auto_increment_increment/offset`、`EXCHANGE PARTITION` 高水位同步、`SHOW INDEX` 17 列、`ADD INDEX (primary)`、`InjectProjBelowSort` 排序键与 `Datum::Bit` 位运算精度）。
+- 回归修复：`AUTO_INCREMENT` 普通表默认分配保持 `AUTO_ID_CACHE=30000`，但全局临时表的会话级分配器与 `_tidb_rowid` 仍逐行（cache=1）；`SHOW CREATE TABLE` 读回自增高水位，避免 `ddl/db_integration` 的 `AUTO_INCREMENT=101` 回退；`local/infoschema` 的本地金样同步到 17 列 `SHOW INDEX`。
+- 证据：`run-tests.sh -s memory -t ddl/primary_key_handle` PASS；`-s tikv -t ddl/primary_key_handle` PASS；`ddl/db` / `ddl/db_integration` / `executor/rowid` / `local/infoschema` 单套 PASS。
+- 状态：manifest `ddl/primary_key_handle` → `green`，green 162 / in_progress 9 / pending 73。

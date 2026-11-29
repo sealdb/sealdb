@@ -185,6 +185,17 @@ fn take_partial_index_predicate(name: &str) -> Option<String> {
     })
 }
 
+/// Column options such as `AUTO_INCREMENT` survive as dialect-specific tokens;
+/// TiDB refuses them in `MODIFY`/`CHANGE COLUMN`.
+fn column_options_set_auto_increment(options: &[sqlparser::ast::ColumnOption]) -> bool {
+    options.iter().any(|opt| match opt {
+        sqlparser::ast::ColumnOption::DialectSpecific(tokens) => tokens
+            .iter()
+            .any(|token| token.to_string().eq_ignore_ascii_case("AUTO_INCREMENT")),
+        _ => false,
+    })
+}
+
 /// Take the TiDB table options seen by the last option-stripping pass.
 fn take_tidb_table_options() -> (Option<u32>, Option<u32>, Option<String>) {
     (
@@ -20007,6 +20018,15 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                 name: column_names[0].value.clone(),
             })
         }
+        AlterTableOperation::DropPrimaryKey { drop_behavior } => {
+            if drop_behavior.is_some() {
+                return Err(Error::unsupported("DROP PRIMARY KEY drop behavior"));
+            }
+            Ok(AlterTableSpec::DropIndex {
+                if_exists: false,
+                name: "PRIMARY".to_string(),
+            })
+        }
         AlterTableOperation::DropIndex { name } => Ok(AlterTableSpec::DropIndex {
             if_exists: false,
             name: name.value.clone(),
@@ -20039,6 +20059,12 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                 sqlparser::ast::ColumnOption::Comment(_) => false,
                 _ => true,
             });
+            if column_options_set_auto_increment(options) {
+                return Err(Error::new(
+                    ERR_UNSUPPORTED_DDL_OPERATION,
+                    "Unsupported modify column: can't set auto_increment",
+                ));
+            }
             if has_other_options {
                 return Err(Error::unsupported("CHANGE COLUMN option"));
             }
@@ -20075,6 +20101,12 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                 sqlparser::ast::ColumnOption::Comment(_) => false,
                 _ => true,
             });
+            if column_options_set_auto_increment(options) {
+                return Err(Error::new(
+                    ERR_UNSUPPORTED_DDL_OPERATION,
+                    "Unsupported modify column: can't set auto_increment",
+                ));
+            }
             if has_other_options {
                 return Err(Error::unsupported("MODIFY COLUMN option"));
             }

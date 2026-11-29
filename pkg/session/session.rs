@@ -167,6 +167,9 @@ pub struct Session {
     autocommit: Mutex<bool>,
     /// TiDB `allow_auto_random_explicit_insert` (default OFF).
     allow_auto_random_explicit_insert: Mutex<bool>,
+    /// TiDB `auto_increment_increment` / `auto_increment_offset` (default 1).
+    auto_increment_increment: Mutex<i64>,
+    auto_increment_offset: Mutex<i64>,
     /// TiDB `tidb_opt_write_row_id` (default OFF): INSERT/REPLACE/UPDATE may
     /// name `_tidb_rowid` explicitly on a heap table.
     write_row_id: Mutex<bool>,
@@ -309,6 +312,8 @@ impl Session {
             window_concurrency: Mutex::new(sealdb_expression::DEFAULT_WINDOW_CONCURRENCY),
             autocommit: Mutex::new(true),
             allow_auto_random_explicit_insert: Mutex::new(false),
+            auto_increment_increment: Mutex::new(1),
+            auto_increment_offset: Mutex::new(1),
             write_row_id: Mutex::new(false),
             enable_auto_increment_in_generated: Mutex::new(false),
             skip_utf8_check: Mutex::new(false),
@@ -3164,8 +3169,20 @@ impl Session {
             .check_mb4_value_in_utf8
             .lock()
             .expect("session check mb4 lock");
+        let auto_increment_increment = *self
+            .auto_increment_increment
+            .lock()
+            .expect("session auto increment increment lock");
+        let auto_increment_offset = *self
+            .auto_increment_offset
+            .lock()
+            .expect("session auto increment offset lock");
         let tmp_table_limit = self.tmp_table_max_size();
         let run_exec = || {
+            sealdb_executor::insert::with_auto_increment(
+                auto_increment_increment,
+                auto_increment_offset,
+                || {
             with_clustered_index_mode(clustered_index, || {
                 with_enable_check_constraint(enable_check, || {
                     sealdb_expression::with_strict_dml(strict_dml, || {
@@ -3221,6 +3238,7 @@ impl Session {
                         })
                     })
                 })
+            })
             })
         };
         let mut result =
@@ -9181,6 +9199,35 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                 };
                 sealdb_executor::cte::set_cte_max_recursion_depth(depth);
             }
+            "auto_increment_increment" | "auto_increment_offset" => {
+                let n = if value.eq_ignore_ascii_case("DEFAULT") {
+                    1
+                } else {
+                    value.parse::<i64>().map_err(|_| {
+                        sealdb_errno::Error::new(
+                            sealdb_errno::ERR_WRONG_ARGUMENTS,
+                            format!("Variable '{name}' can't be set to the value of '{value}'"),
+                        )
+                    })?
+                };
+                if n < 1 {
+                    return Err(sealdb_errno::Error::new(
+                        sealdb_errno::ERR_WRONG_ARGUMENTS,
+                        format!("Variable '{name}' can't be set to the value of '{value}'"),
+                    ));
+                }
+                if name == "auto_increment_increment" {
+                    *session
+                        .auto_increment_increment
+                        .lock()
+                        .expect("session auto increment increment lock") = n;
+                } else {
+                    *session
+                        .auto_increment_offset
+                        .lock()
+                        .expect("session auto increment offset lock") = n;
+                }
+            }
             "default_week_format" => {
                 if !value.eq_ignore_ascii_case("DEFAULT") {
                     value.parse::<i64>().map_err(|_| {
@@ -10119,6 +10166,7 @@ fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i
         // the assignment without persisting a domain-wide default.
         "tidb_mem_oom_action" | "tidb_enable_tmp_storage_on_oom" => {}
         "tidb_mem_quota_query" => {}
+        "auto_increment_increment" | "auto_increment_offset" => {}
         // TiDB scheduler/cache knobs with no observable effect here.
         "tidb_enable_dist_task" | "tidb_schema_cache_size" => {}
         // DDL reorg knobs: index builds are synchronous here, so the fast-reorg
@@ -10959,6 +11007,16 @@ fn read_session_sysvar_typed(session: &Session, name: &str) -> Option<String> {
             .unwrap_or_else(|_| "0".into()),
         "cte_max_recursion_depth" => sealdb_executor::cte::cte_max_recursion_depth().to_string(),
         "group_concat_max_len" => sealdb_executor::aggfuncs::group_concat_max_len().to_string(),
+        "auto_increment_increment" => session
+            .auto_increment_increment
+            .lock()
+            .expect("session auto increment increment lock")
+            .to_string(),
+        "auto_increment_offset" => session
+            .auto_increment_offset
+            .lock()
+            .expect("session auto increment offset lock")
+            .to_string(),
         "tidb_window_concurrency" => session
             .window_concurrency
             .lock()

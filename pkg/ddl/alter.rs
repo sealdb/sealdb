@@ -45,7 +45,7 @@ use sealdb_parser::ast::{
 };
 use sealdb_parser::model::CIStr;
 use sealdb_tablecodec::{decode_row, encode_row, gen_table_record_prefix, next_prefix};
-use sealdb_types::field_type::{TYPE_ENUM, TYPE_SET};
+use sealdb_types::field_type::{TYPE_ENUM, TYPE_LONG_LONG, TYPE_SET};
 use sealdb_types::{EvalType, FieldType};
 
 pub fn alter_table(
@@ -2279,19 +2279,117 @@ fn change_column(
             ));
         }
     }
-    // TiDB `checkAutoRandom` (8216): `AUTO_RANDOM(shard[, range])` keeps its
-    // range bits for the life of the column, and the bits left for the
-    // incremental part must stay large enough.
-    if let Some(shard) = auto_random {
-        let old_range = info.columns[pos].auto_random_range.unwrap_or(64);
+    // TiDB `checkAutoRandom` (8216): `AUTO_RANDOM(shard[, range])` may only be
+    // added by converting a clustered integer AUTO_INCREMENT handle; the shard
+    // bits may not shrink, the type must stay `bigint`, and the range bits are
+    // fixed for the life of the column.
+    let mut converted_from_auto_inc = false;
+    {
+        let col = &info.columns[pos];
+        let old_is_pk = is_clustered_pk_column(&info, old_name);
+        let old_shard = if old_is_pk {
+            col.auto_random.unwrap_or(0)
+        } else {
+            0
+        };
+        let old_range = if old_is_pk {
+            col.auto_random_range.unwrap_or(64)
+        } else {
+            0
+        };
+        let new_shard = auto_random.unwrap_or(0);
         let new_range = auto_random_range.unwrap_or(64);
-        if info.columns[pos].auto_random.is_some() && new_range != old_range {
+        if old_shard != new_shard {
+            if old_shard < new_shard {
+                if old_shard == 0 {
+                    let conv = col.auto_increment && is_pk_handle_column(&info, col);
+                    if !conv {
+                        return Err(Error::new(
+                            ERR_INVALID_AUTO_RANDOM,
+                            "Invalid auto random: auto_random can only be converted from auto_increment clustered primary key",
+                        ));
+                    }
+                    converted_from_auto_inc = true;
+                }
+                if new_shard > 15 {
+                    return Err(Error::new(
+                        ERR_INVALID_AUTO_RANDOM,
+                        format!(
+                            "Invalid auto random: max allowed auto_random shard bits is 15, but got {new_shard} on column `{old_name}`"
+                        ),
+                    ));
+                }
+            } else if new_shard == 0 {
+                return Err(Error::new(
+                    ERR_INVALID_AUTO_RANDOM,
+                    "Invalid auto random: adding/dropping/modifying auto_random is not supported",
+                ));
+            } else {
+                return Err(Error::new(
+                    ERR_INVALID_AUTO_RANDOM,
+                    "Invalid auto random: decreasing auto_random shard bits is not supported",
+                ));
+            }
+        }
+        if old_shard > 0 || new_shard > 0 {
+            if col.field_type.tp != new_ft.tp {
+                return Err(Error::new(
+                    ERR_INVALID_AUTO_RANDOM,
+                    "Invalid auto random: modifying the auto_random column type is not supported",
+                ));
+            }
+            if new_ft.tp != TYPE_LONG_LONG {
+                return Err(Error::new(
+                    ERR_INVALID_AUTO_RANDOM,
+                    format!(
+                        "Invalid auto random: auto_random option must be defined on `bigint` column, but not on `{}` column",
+                        new_ft.type_name()
+                    ),
+                ));
+            }
+            if default.is_some() {
+                return Err(Error::new(
+                    ERR_INVALID_AUTO_RANDOM,
+                    "Invalid auto random: auto_random is incompatible with default",
+                ));
+            }
+        }
+        let range_or_default = |bits: u32| if bits == 0 { 64 } else { bits };
+        if range_or_default(old_range) != range_or_default(new_range) {
             return Err(Error::new(
                 ERR_INVALID_AUTO_RANDOM,
                 "Invalid auto random: alter the range bits of auto_random column is not supported",
             ));
         }
-        crate::create_table::validate_auto_random_bits(Some(shard), auto_random_range, &new_ft)?;
+        if converted_from_auto_inc {
+            // TiDB `checkNewAutoRandomBits`: the next incremental value must
+            // still fit in the bits left after the shard (and sign) bits.
+            let next = meta.peek_auto_id(info.id).saturating_add(1).max(1) as u64;
+            let used_bits = 64 - next.leading_zeros() as u64;
+            let inc_bits = ((new_range as u32).saturating_sub(new_shard) as u64)
+                .saturating_sub(if new_ft.unsigned { 0 } else { 1 });
+            if used_bits > inc_bits {
+                let overflow = used_bits - inc_bits;
+                return Err(Error::new(
+                    ERR_INVALID_AUTO_RANDOM,
+                    format!(
+                        "Invalid auto random: max allowed auto_random shard bits is {}, but got {new_shard} on column `{old_name}`",
+                        new_shard.saturating_sub(overflow as u32)
+                    ),
+                ));
+            }
+        }
+        if auto_random.is_some() {
+            crate::create_table::validate_auto_random_bits(auto_random, auto_random_range, &new_ft)?;
+        }
+    }
+    if converted_from_auto_inc {
+        // TiDB `checkNewAutoRandomBits` → `applyNewAutoRandomBits`: reserve one
+        // auto-increment value (so concurrent DML cannot reuse it) and rebase
+        // the AUTO_RANDOM allocator behind it.
+        let next = meta.peek_auto_id(info.id).saturating_add(1).max(1);
+        meta.bump_auto_id(info.id, next)?;
+        meta.set_auto_random(info.id, next);
     }
     // TiDB `checkModifyCharsetAndCollation` (8200): only utf8/latin1 moving to
     // utf8mb4 (or the same charset) is supported; every other charset change
@@ -2490,8 +2588,12 @@ fn change_column(
     info.columns[pos].name = CIStr::new(new_name);
     info.columns[pos].field_type = new_ft;
     if let Some(shard) = auto_random {
+        let previous_range = info.columns[pos].auto_random_range;
         info.columns[pos].auto_random = Some(shard);
-        info.columns[pos].auto_random_range = auto_random_range;
+        info.columns[pos].auto_random_range = auto_random_range.or(previous_range).or(Some(64));
+        // An AUTO_RANDOM column allocates through the shard-bit allocator, so
+        // it never keeps AUTO_INCREMENT (TiDB `applyNewAutoRandomBits`).
+        info.columns[pos].auto_increment = false;
     }
     if let Some(comment) = comment {
         info.columns[pos].comment = Some(comment.to_string());
@@ -2549,6 +2651,7 @@ fn change_column(
             col.default_expr = Some(requote_default(&col.field_type, &default));
         }
     }
+    check_invisible_primary_key(&info)?;
     meta.update_table(db.id, &info)?;
     meta.gen_schema_version()?;
     Ok(())
@@ -3674,6 +3777,25 @@ fn is_primary_key_column(info: &TableInfo, name: &str) -> bool {
     })
 }
 
+/// TiDB `isClusteredPKColumn`: the column is the integer row handle
+/// (`pk_is_handle`) or part of the common handle's PRIMARY index.
+fn is_clustered_pk_column(info: &TableInfo, name: &str) -> bool {
+    if info.pk_is_handle {
+        return info
+            .handle_column()
+            .is_some_and(|col| col.name.o().eq_ignore_ascii_case(name));
+    }
+    info.common_handle && is_primary_key_column(info, name)
+}
+
+/// TiDB `Column.IsPKHandleColumn`: this very column is the integer row handle.
+fn is_pk_handle_column(info: &TableInfo, col: &sealdb_meta::ColumnInfo) -> bool {
+    info.pk_is_handle
+        && info
+            .handle_column()
+            .is_some_and(|handle| handle.id == col.id)
+}
+
 /// TiDB `checkIndexColumn`: after changing a column to BLOB/TEXT/JSON, every
 /// index on it needs a prefix shorter than the column, else 1170.
 fn check_blob_index_length(
@@ -4112,6 +4234,26 @@ fn implicit_primary_key(info: &TableInfo) -> Option<i64> {
                 })
         })
         .map(|idx| idx.id)
+}
+
+/// TiDB `checkInvisibleIndexOnPK` (3522): whichever index plays the primary key
+/// role — explicit or the implicit first UNIQUE over NOT NULL columns — must
+/// stay visible.
+pub(crate) fn check_invisible_primary_key(info: &TableInfo) -> Result<()> {
+    let Some(pk_id) = implicit_primary_key(info) else {
+        return Ok(());
+    };
+    if info
+        .indices
+        .iter()
+        .any(|idx| idx.id == pk_id && idx.invisible)
+    {
+        return Err(Error::new(
+            ERR_PK_INDEX_CANT_BE_INVISIBLE,
+            "A primary key index cannot be invisible",
+        ));
+    }
+    Ok(())
 }
 
 fn alter_index_visibility(

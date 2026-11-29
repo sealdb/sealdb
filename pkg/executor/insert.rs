@@ -30,7 +30,23 @@ use sealdb_types::field_type::{
 use sealdb_util::chunk::Chunk;
 use std::sync::Arc;
 
+pub const AUTO_ID_CACHE_DEFAULT: i64 = 30_000;
+
+/// TiDB reserves `AUTO_ID_CACHE` ids per batch for regular tables, but a global
+/// temporary table's allocator is session-local and hands them out one by one.
+fn auto_id_cache_step(info: &sealdb_meta::TableInfo) -> i64 {
+    if info.temporary {
+        1
+    } else {
+        info.auto_id_cache.unwrap_or(AUTO_ID_CACHE_DEFAULT)
+    }
+}
+
 thread_local! {
+    /// The session's `@@auto_increment_increment` / `@@auto_increment_offset`
+    /// while the statement runs (TiDB applies them to AUTO_RANDOM base ids).
+    static AUTO_INCREMENT_INCREMENT: std::cell::Cell<i64> = const { std::cell::Cell::new(1) };
+    static AUTO_INCREMENT_OFFSET: std::cell::Cell<i64> = const { std::cell::Cell::new(1) };
     /// One-based row number of the INSERT row currently being cast, used to
     /// render `… at row N` in column-conversion warnings.
     static CAST_ROW_NO: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
@@ -1396,6 +1412,24 @@ fn filter_target_partitions(
 /// Assign `AUTO_INCREMENT` values (TiDB `allocAutoRandomID` / auto-id
 /// fallback): `NULL`, `DEFAULT` and the literal `0` request a new id; an
 /// explicit non-zero value raises the allocator so it is never reused.
+/// Run `f` under the session's `@@auto_increment_increment` / `@@auto_increment_offset`.
+pub fn with_auto_increment<T>(increment: i64, offset: i64, f: impl FnOnce() -> T) -> T {
+    let prev_inc = AUTO_INCREMENT_INCREMENT.with(|c| c.replace(increment));
+    let prev_off = AUTO_INCREMENT_OFFSET.with(|c| c.replace(offset));
+    let result = f();
+    AUTO_INCREMENT_INCREMENT.with(|c| c.set(prev_inc));
+    AUTO_INCREMENT_OFFSET.with(|c| c.set(prev_off));
+    result
+}
+
+pub fn auto_increment_increment() -> i64 {
+    AUTO_INCREMENT_INCREMENT.with(std::cell::Cell::get)
+}
+
+pub fn auto_increment_offset() -> i64 {
+    AUTO_INCREMENT_OFFSET.with(std::cell::Cell::get)
+}
+
 fn fill_auto_increment(
     domain: &sealdb_domain::Domain,
     info: &sealdb_meta::TableInfo,
@@ -1421,9 +1455,9 @@ fn fill_auto_increment(
             }
         };
         if needs_alloc {
-            // TiDB `AUTO_ID_CACHE`: ids are handed out in batches of the
-            // table option (1 by default).
-            let next = domain.next_auto_id_with_cache(info.id, info.auto_id_cache.unwrap_or(1))?;
+            // TiDB `AUTO_ID_CACHE`: ids are handed out in cache-sized batches
+            // (30,000 by default; global temporary tables are not cached).
+            let next = domain.next_auto_id_with_cache(info.id, auto_id_cache_step(info))?;
             if let Some(max) = auto_increment_ceiling(&col.field_type)
                 && next > max
             {
@@ -1486,7 +1520,11 @@ fn fill_auto_random(
             other => numeric_form(other).is_none_or(|v| v == 0.0),
         };
         if needs_alloc {
-            let id = domain.next_auto_id(info.id)? as u64;
+            let id = domain.next_auto_random_id(
+                info.id,
+                auto_increment_increment(),
+                auto_increment_offset(),
+            )? as u64;
             let shard_mask = if bits == 0 || bits >= 63 {
                 0
             } else {
@@ -1505,7 +1543,7 @@ fn fill_auto_random(
                 ));
             }
             if let Some(v) = numeric_form(&current) {
-                domain.bump_auto_id(info.id, v as i64)?;
+                domain.bump_auto_random(info.id, v as i64)?;
             }
         }
     }

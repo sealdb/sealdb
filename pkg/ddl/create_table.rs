@@ -2003,6 +2003,7 @@ pub fn build_table_info_with_defaults(
     // 3813) and the foreign keys whose referential actions they may not fight
     // (3823).
     build_check_constraints(&mut info, &stmt.checks)?;
+    crate::alter::check_invisible_primary_key(&info)?;
     Ok(info)
 }
 

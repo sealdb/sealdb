@@ -79,6 +79,9 @@ pub fn encode_hash_data_key_prefix(key: &[u8]) -> Vec<u8> {
 pub struct Mutator {
     kv: BTreeMap<Vec<u8>, Vec<u8>>,
     removed: HashSet<Vec<u8>>,
+    /// Tables whose in-memory `AUTO_RANDOM` allocator chunk must be dropped
+    /// after the DDL commits (EXCHANGE PARTITION rewrites the global cursor).
+    auto_random_resets: HashSet<i64>,
 }
 
 impl Mutator {
@@ -174,6 +177,52 @@ impl Mutator {
     pub fn reset_auto_id(&mut self, table_id: i64) {
         let key = encode_string_data_key(format!("NextAutoID:{table_id}").as_bytes()).into_bytes();
         self.remove_key(key);
+    }
+
+    /// Reserve `count` consecutive `AUTO_RANDOM` base values: `(first, last)`.
+    pub fn alloc_auto_random_batch(&mut self, table_id: i64, count: i64) -> Result<(i64, i64)> {
+        let key = format!("NextAutoRandomID:{table_id}");
+        let current = self.get_int(key.as_bytes())?;
+        let last = self.inc_int(key.as_bytes(), count)?;
+        Ok((current + 1, last))
+    }
+
+    /// Persisted `AUTO_RANDOM` high-water mark (0 when never allocated).
+    pub fn peek_auto_random(&self, table_id: i64) -> i64 {
+        self.get_int(format!("NextAutoRandomID:{table_id}").as_bytes())
+            .unwrap_or(0)
+    }
+
+    /// Raise the `AUTO_RANDOM` counter to at least `value`.
+    pub fn bump_auto_random(&mut self, table_id: i64, value: i64) -> Result<()> {
+        let key =
+            encode_string_data_key(format!("NextAutoRandomID:{table_id}").as_bytes()).into_bytes();
+        let current = self
+            .get(&key)
+            .and_then(|v| String::from_utf8(v.to_vec()).ok())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        if value > current {
+            self.put(key, value.to_string().into_bytes());
+        }
+        Ok(())
+    }
+
+    /// Reset the persisted `AUTO_RANDOM` base (conversion from AUTO_INCREMENT
+    /// rebases it behind the auto-increment high-water mark).
+    pub fn set_auto_random(&mut self, table_id: i64, value: i64) {
+        let key =
+            encode_string_data_key(format!("NextAutoRandomID:{table_id}").as_bytes()).into_bytes();
+        self.put(key, value.to_string().into_bytes());
+    }
+
+    /// Ask the domain to drop its cached `AUTO_RANDOM` chunk for `table_id`.
+    pub fn mark_auto_random_reset(&mut self, table_id: i64) {
+        self.auto_random_resets.insert(table_id);
+    }
+
+    pub fn take_auto_random_resets(&mut self) -> HashSet<i64> {
+        std::mem::take(&mut self.auto_random_resets)
     }
 
     pub fn load_encoded(&mut self, pairs: Vec<(Vec<u8>, Vec<u8>)>) {

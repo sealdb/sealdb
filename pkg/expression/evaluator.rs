@@ -1355,14 +1355,18 @@ fn eval_binary(expr: &BinaryOpExpr, schema: &[String], row: &[Datum]) -> Result<
                 return Ok(Datum::Null);
             }
             // MySQL evaluates bit operators on unsigned 64-bit integers.
+            // `Datum::Bit` must stay integer: going through `as_f64` loses
+            // precision above 2^53 and turns a 57-one mask into 2^57.
             let l = match &left {
                 Datum::U64(v) => *v,
                 Datum::I64(v) => *v as u64,
+                Datum::Bit(bytes) => bit_bytes_to_u64(bytes),
                 other => other.as_f64()? as i64 as u64,
             };
             let r = match &right {
                 Datum::U64(v) => *v,
                 Datum::I64(v) => *v as u64,
+                Datum::Bit(bytes) => bit_bytes_to_u64(bytes),
                 other => other.as_f64()? as i64 as u64,
             };
             Ok(Datum::U64(match expr.op {
@@ -1373,6 +1377,10 @@ fn eval_binary(expr: &BinaryOpExpr, schema: &[String], row: &[Datum]) -> Result<
         }
         _ => Err(Error::unsupported(format!("binary {}", expr.op.restore()))),
     }
+}
+
+fn bit_bytes_to_u64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
 }
 
 fn eval_logic(op: Op, left: &Datum, right: &Datum) -> Result<Datum> {

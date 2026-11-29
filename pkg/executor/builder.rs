@@ -126,6 +126,14 @@ impl ExecutorBuilder {
                         });
                     expand_projection_fields(substituted.as_ref().unwrap_or(select), &from_cols)
                 };
+                // InjectProjBelowSort puts the SELECT list plus the ORDER BY
+                // scalar keys in the projection under Sort/TopN; the top
+                // projection must re-emit those already-computed columns
+                // instead of evaluating the field expressions again (their
+                // source columns are gone from the Sort output schema).
+                if is_injected_sort_projection(child, names.len()) {
+                    return Ok(Box::new(ProjectionExec::trim_trailing(names, child_exec)));
+                }
                 // `CAST(json_col AS TIME/DATETIME/…)`: the executor rebuilds the
                 // list from the original statement, so mark JSON arguments here
                 // (only a JSON string has a temporal form).
@@ -160,9 +168,10 @@ impl ExecutorBuilder {
                 Ok(Box::new(exec))
             }
             PhysicalPlan::Sort { child, by_info } => {
-                let by = stmt_order_by(stmt)
+                let mut by = stmt_order_by(stmt)
                     .or_else(|| order_by_from_plan_info(by_info))
                     .ok_or_else(|| Error::unsupported("sort without ORDER BY"))?;
+                remap_injected_sort_keys(child, stmt, &mut by);
                 let collations = order_by_collations(&domain, stmt, current_db, &by);
                 let built = build_with_order_columns(child, stmt, domain, current_db, txn)?;
                 let sort = SortExec::with_collations(by, collations, built);
@@ -177,9 +186,10 @@ impl ExecutorBuilder {
                 // ResultReorder injects keys into the planner's local SELECT
                 // clone, so an EXECUTE (or a plan-cache hit) may build a TopN
                 // whose keys are only recorded in the plan.
-                let by = stmt_order_by(stmt)
+                let mut by = stmt_order_by(stmt)
                     .or_else(|| order_by_from_plan_info(by_info))
                     .ok_or_else(|| Error::unsupported("topn without ORDER BY"))?;
+                remap_injected_sort_keys(child, stmt, &mut by);
                 let collations = order_by_collations(&domain, stmt, current_db, &by);
                 // A `MIN`/`MAX` elimination pushes `TopN(1)` below a scalar
                 // aggregate, where the statement itself carries no `LIMIT`; the
@@ -2353,6 +2363,66 @@ fn is_agg_plan(plan: &PhysicalPlan) -> bool {
         PhysicalPlan::Selection { child, .. } => is_agg_plan(child),
         _ => false,
     }
+}
+
+/// Rewrite ORDER BY keys of an `InjectProjBelowSort` plan to the select-list
+/// ordinal they are computed at: the Sort reads the Projection output, whose
+/// names are the raw expression bytes (bit literals do not round-trip through
+/// `restore_string`), so name-based key resolution cannot find them.
+fn remap_injected_sort_keys(child: &PhysicalPlan, stmt: &Statement, by: &mut [ByItem]) {
+    let PhysicalPlan::Projection { exprs, .. } = child else {
+        return;
+    };
+    if !exprs.iter().any(|expr| expr.contains("->Column#")) {
+        return;
+    }
+    let Some(select) = stmt.as_select() else {
+        return;
+    };
+    // Star expansion changes the projection width; those plans keep the
+    // original key expressions.
+    if select.fields.iter().any(|field| {
+        matches!(
+            &field.expr,
+            ExprNode::Value(ValueExpr {
+                datum: sealdb_types::Datum::Bytes(bytes),
+            }) if bytes == b"*"
+        )
+    }) {
+        return;
+    }
+    for item in by {
+        if matches!(item.expr, ExprNode::Column(_) | ExprNode::Value(_)) {
+            continue;
+        }
+        let text = item.expr.restore_string();
+        if let Some(pos) = select
+            .fields
+            .iter()
+            .position(|field| field.expr.restore_string().eq_ignore_ascii_case(&text))
+        {
+            item.expr = ExprNode::Value(ValueExpr {
+                datum: sealdb_types::Datum::U64(pos as u64 + 1),
+            });
+        }
+    }
+}
+
+/// `InjectProjBelowSort`: the Projection under a Sort/TopN carries the SELECT
+/// list plus trailing `expr->Column#N` ORDER BY keys. The top Projection has
+/// to pass those computed columns through rather than re-evaluate the fields.
+fn is_injected_sort_projection(plan: &PhysicalPlan, select_width: usize) -> bool {
+    let child = match plan {
+        PhysicalPlan::Sort { child, .. } | PhysicalPlan::TopN { child, .. } => child,
+        _ => return false,
+    };
+    let PhysicalPlan::Projection { exprs, .. } = child.as_ref() else {
+        return false;
+    };
+    exprs.len() > select_width
+        && exprs[select_width..]
+            .iter()
+            .any(|expr| expr.contains("->Column#"))
 }
 
 /// Projection exprs generated purely for EXPLAIN shape (`… ->Column#N`): no
