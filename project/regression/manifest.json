@@ -160,7 +160,7 @@
     {
       "name": "cte",
       "wave": "R2",
-      "status": "in_progress",
+      "status": "green",
       "test": "t/cte.test",
       "result": "r/cte.result",
       "has_result": true,

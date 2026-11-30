@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-01（green 171 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-01（green 172 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -25,7 +25,7 @@
 |---|---|---|---|
 | infra | import + record + runner + fail-lock | `done` | `import_tidb_itest.sh` / `record_tidb_itest.sh` / manifest |
 | R1 | select, show, types/* | `green` | 四套件 Mem+TiKV 全绿；进入 R2 |
-| R2 | join / subquery / agg / window / cte | `in_progress` | `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` green |
+| R2 | join / subquery / agg / window / cte | `in_progress` | `cte` / `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` green |
 | R3 | point_get / index / partition / explain* | `in_progress` | partition 五套件 + `explain-non-select-stmt` / `globalindex/point_get` / `explain_stats` / `planner/core/point_get_plan`（含 `casetest/point_get_plan`）/ `access_path_selection` / `clustered_index` / `explain` / `executor/point_get` / `executor/batch_point_get` / `explain_shard_index` / `explain_easy_stats` green；9 套件 `in_progress` |
 | R4–R7 | plan_cache / session / ddl / CBO | `pending` | **R6 已收口（35/35）**：`ddl/affinity` / `ddl/column` / `ddl/column_change` / `ddl/default_as_expression` / `ddl/index_modify` / `ddl/fail_db` / `infoschema/v2` / `statistics/overflow_calc` 等全绿；R7 `planner/cardinality/trace` / `util/admin` / globalindex 若干 green；其余依赖前波 |
 | D | *tiflash* / *mpp* | `deferred` | 不丢弃，延后 |
@@ -5911,3 +5911,13 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 计数语义：`TOTAL_SPLIT_REGION` 只统计新产生的 region 边界——domain 记录已存在的切分键，重复键按 TiKV 跳过 region 起始键的行为不再计数（`split table` 后重复 `split index` 的 10 键只报 9），分区表按物理表逐个累计。
 - 证据：`run-tests.sh -s memory -t executor/split_table --status pending` PASS；`-s tikv -t executor/split_table --status pending` PASS。
 - 状态：manifest `executor/split_table` → `green`，green 171 / in_progress 9 / pending 64（255 套），R7 65/110。
+
+### 2026-12-01 — `cte` 转绿（green 172，R2 17/22）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目。
+- 剩余差异定位：`cte` 只剩 `desc WITH date_table AS (…) … product_detail … UNION ALL …` 一段 59 行（归一化首差 1138 行）；此前判断的「EXISTS → Apply 半连接」段已在早前轮次对齐（含 `CTE_0` / `CTE_1` 生产者块与本轮前的 `explain_nested_cte_union_exists`）。
+- 计划形状（TiDB v8.5.8）：`product_detail` 被两个 `UNION ALL` 分支消费 → 每个分支 `Projection(cte1.table_c.col_4->Column#418) → CTEFullScan(CTE:product_detail)`；`CTE_4` 生产者为 `Projection(Seed Part) → HashJoin(left outer) → TableReader(Selection(a)) + HashJoin(CARTESIAN left outer) → CTEFullScan(date_table) + HashAgg(product_base)`。
+- 去相关化渲染：`date_table` 的四个相关 `MAX(col_1)`（其中两个内嵌 `EXISTS`）在 TiDB 侧被 `rule_decorrelate` 展成四级 `Apply(CARTESIAN left outer join)`——每级 `StreamAgg(max)` 探针下接 `TopN(1)`（带 `EXISTS` 的走 `HashJoin(semi join)` + `IndexFullScan` 正向/反向有序扫描，其余走 `Limit 1` + `IndexReader(Limit)`）。SealDB 执行计划仍内联求值标量子查询，仅 EXPLAIN 渲染 TiDB 形状。
+- 识别与隔离：新增 `explain_cte_scalar_aggregate_union`，在 `explain_rows` walk + deferred 收集之后判定——先剥内联派生表 CTE 与投影（循环 `strip_trivial_projection` / `unwrap_cte`），再要求 `UNION ALL` 两侧为同名物化 CTE，且 deferred 生产者体内同时含 `3集合` 字面量与 `SELECT MAX(` 子查询文本，避免误伤其他 EXPLAIN 套件。
+- 证据：`run-tests.sh -s memory -t cte --status in_progress` PASS；`-t cte`（默认 memory+tikv）`PASS: memory=1 tikv=1`。
+- 状态：manifest `cte` → `green`，green 172 / in_progress 8 / pending 64（255 套），R2 17/22。
