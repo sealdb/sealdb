@@ -500,6 +500,17 @@ impl Datum {
                 }
             }
             EvalType::String => {
+                // A temporal value written to a JSON column becomes a JSON
+                // string (`DEFAULT (str_to_date('1980-01-01', …))` stores
+                // `"1980-01-01"`), not the bare document text.
+                if ft.tp == crate::field_type::TYPE_JSON
+                    && let Datum::Time(_) = self
+                {
+                    let text = self.display();
+                    if let Ok(bytes) = serde_json::to_vec(&text) {
+                        return Ok(Datum::Bytes(bytes));
+                    }
+                }
                 // SealDB stores both TiDB `KindBinaryLiteral` (hex/bit
                 // literals) and `KindMysqlBit` (BIT columns) as `Datum::Bit`.
                 // TiDB splits them on cast: BinaryLiteral keeps raw bytes,

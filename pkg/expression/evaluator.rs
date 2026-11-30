@@ -13,7 +13,7 @@ use sealdb_parser::sqlparser_bridge::parse_expr;
 use sealdb_types::Datum;
 use sealdb_types::MyDecimal;
 use sealdb_types::field_type::FieldType;
-use sealdb_types::time::{Time, TimeType, parse_timestamp_literal};
+use sealdb_types::time::{Time, TimeType, parse_datetime_lenient, parse_timestamp_literal};
 use sealdb_util::collate::{CollateMode, compare_bytes, key_bytes, key_bytes_no_trim};
 use std::cell::{Cell, RefCell};
 // `TzOffset::fix()` comes from the `Offset` trait (chrono-tz offsets).
@@ -44,6 +44,10 @@ thread_local! {
     /// Evaluating an `INSERT ... VALUES` row: DECIMAL literals keep their full
     /// text so the column cast can report precision truncation itself.
     static INSERT_VALUE_EVAL: Cell<bool> = const { Cell::new(false) };
+    /// Evaluating a column's `DEFAULT (expr)` body: an invalid temporal value
+    /// is error 1292 instead of `NULL` (TiDB turns the warning into an error
+    /// when the value is written to a column).
+    static DEFAULT_EXPR_EVAL: Cell<bool> = const { Cell::new(false) };
     /// Dedup flag for inequality DST gap warnings (suite: one warn for </<=/>/>=).
     static DST_GAP_WARNED: RefCell<bool> = const { RefCell::new(false) };
     /// IndexReader/IndexLookUp filter doubles DST warnings (TiDB types/time suite).
@@ -552,6 +556,29 @@ enum DstWarnMode {
     PerEval,
 }
 
+/// Parse a string operand of a temporal comparison like TiDB's `types.ParseTime`:
+/// the strict timestamp-literal pattern first, then the lenient assignment
+/// parser, which accepts any non-digit separator between fields
+/// (`'2026-12-01 07.53.12'` written with dots is `07:53:12`, not a fraction).
+/// The fallback only applies to strings that start with a four-digit year, so
+/// pure clock strings keep their previous (non-temporal) comparison behavior.
+fn parse_cmp_time(s: &str) -> Option<Time> {
+    let year_digits = s
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .count();
+    // `parse_datetime_lenient` reads every non-digit as a field separator, so
+    // `07.53.12` keeps its seconds. The strict parser treats the first `.` as a
+    // fractional-seconds marker and would read that string as `07:53:00`.
+    if year_digits >= 4
+        && let Ok(t) = parse_datetime_lenient(s)
+    {
+        return Some(t);
+    }
+    parse_timestamp_literal(s).ok()
+}
+
 /// Compare Time (UTC Timestamp → local) with datetime strings; emit DST gap warnings
 /// only when a TIMESTAMP column is compared with a gap string (not DATE_ADD DATETIME).
 fn try_compare_as_time(
@@ -577,7 +604,7 @@ fn try_compare_as_time(
             }
             Datum::Bytes(b) => {
                 let s = String::from_utf8_lossy(b);
-                let Ok(mut t) = parse_timestamp_literal(&s) else {
+                let Some(mut t) = parse_cmp_time(&s) else {
                     return Ok(None);
                 };
                 t.tp = TimeType::Datetime;
@@ -736,6 +763,22 @@ pub fn with_insert_value_eval<T>(f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(INSERT_VALUE_EVAL.with(|flag| flag.replace(true)));
     f()
+}
+
+/// Marks evaluation of a column's `DEFAULT (expr)` body.
+pub fn with_default_expr_eval<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEFAULT_EXPR_EVAL.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(DEFAULT_EXPR_EVAL.with(|flag| flag.replace(true)));
+    f()
+}
+
+fn default_expr_eval() -> bool {
+    DEFAULT_EXPR_EVAL.with(Cell::get)
 }
 
 /// A decimal literal with more than `DECIMAL_MAX_PRECISION` integer digits is
@@ -1021,7 +1064,11 @@ fn resolve_column(col: &ColumnNameExpr, schema: &[String], row: &[Datum]) -> Res
         }
         Error::new(
             ERR_BAD_FIELD,
-            format!("Unknown column '{}' in 'where clause'", col.name),
+            if default_expr_eval() {
+                format!("Unknown column '{}' in 'expression'", col.name)
+            } else {
+                format!("Unknown column '{}' in 'where clause'", col.name)
+            },
         )
     })?;
     Ok(row.get(idx).cloned().unwrap_or(Datum::Null))
@@ -1945,17 +1992,41 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             if now.fsp > 0 {
                 now.micro = micro;
             }
-            Ok(Datum::Time(utc_to_session_local(now)?))
+            // `NOW()` is the session-local wall clock typed as DATETIME (TiDB
+            // `EvalTime`); keeping `Timestamp` would make later conversions
+            // shift the already-local value a second time.
+            let mut local = utc_to_session_local(now)?;
+            local.tp = TimeType::Datetime;
+            Ok(Datum::Time(local))
         }
         "UTC_TIMESTAMP" => Ok(Datum::Time(Time::from_unix_secs(
             unix_now_secs(),
             TimeType::Timestamp,
         ))),
-        "CURDATE" | "CURRENT_DATE" | "UTC_DATE" => Ok(Datum::Time(Time::from_unix_secs(
+        "CURDATE" | "CURRENT_DATE" => {
+            // The session-local date (TiDB `CURDATE` follows `@@time_zone`).
+            let mut local =
+                utc_to_session_local(Time::from_unix_secs(unix_now_secs(), TimeType::Timestamp))?;
+            local.tp = TimeType::Date;
+            local.hour = 0;
+            local.minute = 0;
+            local.second = 0;
+            local.micro = 0;
+            local.fsp = 0;
+            Ok(Datum::Time(local))
+        }
+        "UTC_DATE" => Ok(Datum::Time(Time::from_unix_secs(
             unix_now_secs(),
             TimeType::Date,
         ))),
-        "CURTIME" | "CURRENT_TIME" | "UTC_TIME" => Ok(Datum::Time(Time::from_unix_secs(
+        "CURTIME" | "CURRENT_TIME" => {
+            let local =
+                utc_to_session_local(Time::from_unix_secs(unix_now_secs(), TimeType::Timestamp))?;
+            let mut out = Time::new(0, 0, 0, local.hour, local.minute, local.second);
+            out.tp = TimeType::Time;
+            Ok(Datum::Time(out))
+        }
+        "UTC_TIME" => Ok(Datum::Time(Time::from_unix_secs(
             unix_now_secs(),
             TimeType::Time,
         ))),
@@ -2990,6 +3061,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
         "DATE_ADD" | "ADDDATE" => eval_date_add_sub(func, schema, row, false),
         "DATE_SUB" | "SUBDATE" => eval_date_add_sub(func, schema, row, true),
         "STR_TO_DATE" => eval_str_to_date(func, schema, row),
+        "DATE_FORMAT" => eval_date_format(func, schema, row),
         "JSON_EXTRACT" | "JSON_EXTRACT_SCALAR" => eval_json_extract(func, schema, row),
         "JSON_CONTAINS" => eval_json_contains(func, schema, row),
         "JSON_OVERLAPS" => eval_json_overlaps(func, schema, row),
@@ -5386,11 +5458,13 @@ fn regexp_args(
     }))
 }
 
-/// Build a regex for MySQL `match_type`: `i` case-insensitive (the default),
-/// `c` case-sensitive, `m` multi-line, `n` `.` matches a newline, `u` unix
-/// line endings (a no-op here), `x` extended/ignore-whitespace.
+/// Build a regex for MySQL `match_type`: `i` case-insensitive, `c`
+/// case-sensitive, `m` multi-line, `n` `.` matches a newline, `u` unix line
+/// endings (a no-op here), `x` extended/ignore-whitespace. Without an explicit
+/// flag, the comparison follows the expression collation like TiDB
+/// (`utf8mb4_bin` makes `REGEXP` case-sensitive).
 fn build_mysql_regexp(pattern: &str, match_type: &str) -> Result<regex::Regex> {
-    let mut insensitive = true;
+    let mut insensitive = collation_ci();
     let mut builder = regex::RegexBuilder::new(pattern);
     for ch in match_type.chars() {
         match ch.to_ascii_lowercase() {
@@ -5473,12 +5547,46 @@ fn eval_regexp_like(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Re
     }
     let text = String::from_utf8_lossy(&values[0].as_bytes()).into_owned();
     let pattern = String::from_utf8_lossy(&values[1].as_bytes()).into_owned();
-    let match_type = values
+    let mut match_type = values
         .get(2)
         .map(|value| String::from_utf8_lossy(&value.as_bytes()).into_owned())
         .unwrap_or_default();
+    // No explicit `i`/`c` flag: the comparison follows the operand collation
+    // (`'FOOBAR' COLLATE utf8mb4_0900_ai_ci REGEXP 'foo.*'` matches even when
+    // the session collation is case-sensitive), falling back to the session
+    // collation like TiDB's `regexp_like` default.
+    if !match_type
+        .chars()
+        .any(|ch| matches!(ch.to_ascii_lowercase(), 'i' | 'c'))
+    {
+        let insensitive = func
+            .args
+            .iter()
+            .find_map(explicit_collation_mode)
+            .map(CollateMode::is_ci)
+            .unwrap_or_else(collation_ci);
+        match_type.push(if insensitive { 'i' } else { 'c' });
+    }
     let re = build_mysql_regexp(&pattern, &match_type)?;
     Ok(Datum::I64(i64::from(re.is_match(&text))))
+}
+
+/// Collation of an explicitly annotated operand (`expr COLLATE <name>`, stored
+/// as the `__collate(expr, 'name')` metadata wrapper).
+fn explicit_collation_mode(arg: &ExprNode) -> Option<CollateMode> {
+    let ExprNode::Func(func) = arg else {
+        return None;
+    };
+    if !func.name.eq_ignore_ascii_case("__collate") {
+        return None;
+    }
+    match func.args.get(1) {
+        Some(ExprNode::Value(value)) => match &value.datum {
+            Datum::Bytes(name) => Some(CollateMode::from_name(&String::from_utf8_lossy(name))),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn eval_regexp_substr(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
@@ -5932,10 +6040,28 @@ fn eval_str_to_date(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Re
     }
     let input = String::from_utf8_lossy(&value.as_bytes()).into_owned();
     let format = String::from_utf8_lossy(&format.as_bytes()).into_owned();
-    Ok(parse_str_to_date(&input, &format).unwrap_or(Datum::Null))
+    if let Some(datum) = parse_str_to_date(&input, &format, false) {
+        return Ok(datum);
+    }
+    // A column default (`INSERT … DEFAULT`, ADD COLUMN backfill) escalates an
+    // invalid temporal result to 1292 under `NO_ZERO_DATE`; a plain query
+    // yields NULL, and outside `NO_ZERO_DATE` the default stays NULL too
+    // (`2024-…` zero parts are accepted).
+    if default_expr_eval()
+        && sql_mode_flag("NO_ZERO_DATE")
+        && let Some(Datum::Time(t)) = parse_str_to_date(&input, &format, true)
+    {
+        return Err(Error::new(
+            sealdb_errno::ERR_TRUNCATED_WRONG_VALUE,
+            format!("Incorrect datetime value: '{t}'"),
+        ));
+    }
+    Ok(Datum::Null)
 }
 
-fn parse_str_to_date(input: &str, format: &str) -> Option<Datum> {
+/// `lenient` keeps the date/time parts seen so far when the value is invalid
+/// (or zero under `NO_ZERO_DATE`) so the caller can report TiDB's 1292 message.
+fn parse_str_to_date(input: &str, format: &str, lenient: bool) -> Option<Datum> {
     fn take_digits(bytes: &[u8], i: &mut usize, max: usize) -> Option<u32> {
         let start = *i;
         while *i < bytes.len() && *i - start < max && bytes[*i].is_ascii_digit() {
@@ -5982,6 +6108,46 @@ fn parse_str_to_date(input: &str, format: &str) -> Option<Datum> {
     let mut has_date = false;
     let mut has_time = false;
     let mut pm = false;
+    // Best-effort value for the 1292 message: year 0 is the zero datetime,
+    // a two-digit year is widened (`%Y` accepts 1-4 digits).
+    let partial = |mut year: u16,
+                   mut month: u8,
+                   mut day: u8,
+                   mut hour: u16,
+                   mut minute: u8,
+                   mut second: u8,
+                   micro: u32,
+                   fsp: i8|
+     -> Option<Datum> {
+        if !lenient {
+            return None;
+        }
+        if year > 0 && year < 100 {
+            year = if year < 70 { 2000 + year } else { 1900 + year };
+        }
+        if year == 0 {
+            month = 0;
+            day = 0;
+            hour = 0;
+            minute = 0;
+            second = 0;
+        }
+        let mut t = Time::new(year, month, day, hour, minute, second);
+        t.micro = if year == 0 { 0 } else { micro };
+        t.fsp = if year == 0 { 0 } else { fsp };
+        t.tp = TimeType::Datetime;
+        Some(Datum::Time(t))
+    };
+    macro_rules! digits {
+        ($max:expr) => {
+            match take_digits(bytes, &mut i, $max) {
+                Some(v) => v,
+                None => {
+                    return partial(year, month, day, hour, minute, second, micro, fsp);
+                }
+            }
+        };
+    }
     let mut chars = format.chars();
     while let Some(c) = chars.next() {
         if c != '%' {
@@ -5996,37 +6162,37 @@ fn parse_str_to_date(input: &str, format: &str) -> Option<Datum> {
         }
         match chars.next()? {
             'Y' => {
-                year = take_digits(bytes, &mut i, 4)? as u16;
+                year = digits!(4) as u16;
                 has_date = true;
             }
             'y' => {
-                let v = take_digits(bytes, &mut i, 2)?;
+                let v = digits!(2);
                 year = if v < 70 { 2000 + v } else { 1900 + v } as u16;
                 has_date = true;
             }
             'm' | 'c' => {
-                month = take_digits(bytes, &mut i, 2)? as u8;
+                month = digits!(2) as u8;
                 has_date = true;
             }
             'd' | 'e' => {
-                day = take_digits(bytes, &mut i, 2)? as u8;
+                day = digits!(2) as u8;
                 has_date = true;
             }
             'H' | 'k' | 'h' | 'I' | 'l' => {
-                hour = take_digits(bytes, &mut i, 2)? as u16;
+                hour = digits!(2) as u16;
                 has_time = true;
             }
             'i' => {
-                minute = take_digits(bytes, &mut i, 2)? as u8;
+                minute = digits!(2) as u8;
                 has_time = true;
             }
             's' | 'S' => {
-                second = take_digits(bytes, &mut i, 2)? as u8;
+                second = digits!(2) as u8;
                 has_time = true;
             }
             'f' => {
                 let start = i;
-                let v = take_digits(bytes, &mut i, 6)?;
+                let v = digits!(6);
                 let len = (i - start) as u32;
                 micro = v * 10u32.pow(6 - len);
                 fsp = len as i8;
@@ -6055,7 +6221,7 @@ fn parse_str_to_date(input: &str, format: &str) -> Option<Datum> {
                 take_word(bytes, &mut i);
             }
             'j' => {
-                take_digits(bytes, &mut i, 3)?;
+                digits!(3);
                 has_date = true;
             }
             'T' => {
@@ -6107,10 +6273,10 @@ fn parse_str_to_date(input: &str, format: &str) -> Option<Datum> {
         hour += 12;
     }
     if month > 12 || day > 31 || hour > 23 || minute > 59 || second > 59 {
-        return None;
+        return partial(year, month, day, hour, minute, second, micro, fsp);
     }
     if has_date && sql_mode_flag("NO_ZERO_DATE") && (month == 0 || day == 0) {
-        return None;
+        return partial(year, month, day, hour, minute, second, micro, fsp);
     }
     let tp = match (has_date, has_time) {
         (true, true) => TimeType::Datetime,
@@ -6122,6 +6288,148 @@ fn parse_str_to_date(input: &str, format: &str) -> Option<Datum> {
     t.fsp = fsp;
     t.tp = tp;
     Some(Datum::Time(t))
+}
+
+/// MySQL `DATE_FORMAT(date, format)`: format a date/time with the MySQL
+/// specifiers (`%Y`, `%m`, `%d`, `%H`, `%i`, `%s`, names, week numbers, …).
+fn eval_date_format(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    if func.args.len() != 2 {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            "Incorrect parameter count in the call to native function 'date_format'",
+        ));
+    }
+    let value = eval_expr_with_row(&func.args[0], schema, row)?;
+    let format = eval_expr_with_row(&func.args[1], schema, row)?;
+    if value.is_null() || format.is_null() {
+        return Ok(Datum::Null);
+    }
+    let Ok(t) = datum_as_time(&value) else {
+        return Ok(Datum::Null);
+    };
+    // A TIMESTAMP holds a UTC instant; DATE_FORMAT prints its session-local
+    // wall clock (`date_format(now(), '%Y-%m')` is the session month).
+    let t = if t.tp == TimeType::Timestamp {
+        utc_to_session_local(t)?
+    } else {
+        t
+    };
+    let format = String::from_utf8_lossy(&format.as_bytes()).into_owned();
+    Ok(Datum::Bytes(format_date_time(&t, &format).into_bytes()))
+}
+
+const WEEKDAY_ABBR: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const WEEKDAY_FULL: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+const MONTH_ABBR: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const MONTH_FULL: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+fn format_date_time(t: &Time, format: &str) -> String {
+    let mut out = String::new();
+    // Sunday-based day of week (MySQL `%w`).
+    let sunday_wday = (weekday_of(t) + 1).rem_euclid(7);
+    let yday = days_from_civil(t.year, t.month, t.day) - days_from_civil(t.year, 1, 1);
+    let hour12 = {
+        let h = t.hour % 12;
+        if h == 0 { 12 } else { h }
+    };
+    let mut chars = format.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        let Some(spec) = chars.next() else {
+            out.push('%');
+            break;
+        };
+        match spec {
+            'a' => out.push_str(WEEKDAY_ABBR[sunday_wday as usize]),
+            'b' => out.push_str(MONTH_ABBR[(t.month.max(1) as usize - 1).min(11)]),
+            'c' => out.push_str(&t.month.to_string()),
+            'D' => {
+                let d = t.day;
+                let suffix = match d % 10 {
+                    1 if d % 100 != 11 => "st",
+                    2 if d % 100 != 12 => "nd",
+                    3 if d % 100 != 13 => "rd",
+                    _ => "th",
+                };
+                out.push_str(&format!("{d}{suffix}"));
+            }
+            'd' => out.push_str(&format!("{:02}", t.day)),
+            'e' => out.push_str(&t.day.to_string()),
+            'f' => out.push_str(&format!("{:06}", t.micro)),
+            'H' => out.push_str(&format!("{:02}", t.hour)),
+            'h' | 'I' => out.push_str(&format!("{hour12:02}")),
+            'i' => out.push_str(&format!("{:02}", t.minute)),
+            'j' => out.push_str(&format!("{:03}", yday + 1)),
+            'k' => out.push_str(&t.hour.to_string()),
+            'l' => out.push_str(&hour12.to_string()),
+            'M' => out.push_str(MONTH_FULL[(t.month.max(1) as usize - 1).min(11)]),
+            'm' => out.push_str(&format!("{:02}", t.month)),
+            'p' => out.push_str(if t.hour < 12 { "AM" } else { "PM" }),
+            'r' => out.push_str(&format!(
+                "{hour12:02}:{:02}:{:02} {}",
+                t.minute,
+                t.second,
+                if t.hour < 12 { "AM" } else { "PM" }
+            )),
+            'S' | 's' => out.push_str(&format!("{:02}", t.second)),
+            'T' => out.push_str(&format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second)),
+            'U' => out.push_str(&format!("{:02}", (yday + 7 - sunday_wday) / 7)),
+            'u' => out.push_str(&format!("{:02}", (yday + 7 - weekday_of(t)) / 7)),
+            'V' => out.push_str(&format!("{:02}", (yday + 7 - sunday_wday) / 7 + 1)),
+            'v' => out.push_str(&format!("{:02}", (yday + 7 - weekday_of(t)) / 7 + 1)),
+            'W' => out.push_str(WEEKDAY_FULL[sunday_wday as usize]),
+            'w' => out.push_str(&sunday_wday.to_string()),
+            'X' => {
+                let week = (yday + 7 - sunday_wday) / 7;
+                let year = if week == 0 {
+                    t.year as i64 - 1
+                } else {
+                    t.year as i64
+                };
+                out.push_str(&format!("{year:04}"));
+            }
+            'x' => {
+                let week = (yday + 7 - weekday_of(t)) / 7;
+                let year = if week == 0 {
+                    t.year as i64 - 1
+                } else {
+                    t.year as i64
+                };
+                out.push_str(&format!("{year:04}"));
+            }
+            'Y' => out.push_str(&format!("{:04}", t.year)),
+            'y' => out.push_str(&format!("{:02}", t.year % 100)),
+            '%' => out.push('%'),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn eval_date_part(

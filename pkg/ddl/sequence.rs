@@ -80,10 +80,8 @@ pub fn drop_sequence(
         ) {
             (Some(db), Some(tbl)) => {
                 if !tbl.is_sequence() {
-                    let err = Error::new(
-                        ERR_WRONG_OBJECT,
-                        format!("'{qualified}' is not SEQUENCE"),
-                    );
+                    let err =
+                        Error::new(ERR_WRONG_OBJECT, format!("'{qualified}' is not SEQUENCE"));
                     if stmt.if_exists {
                         sealdb_expression::note_message(ERR_WRONG_OBJECT, err.message.clone());
                         continue;

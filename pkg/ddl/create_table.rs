@@ -5,26 +5,28 @@ use sealdb_errno::{
     ERR_CHECK_CONSTRAINT_IN_FK_REFER_ACTION, ERR_CHECK_CONSTRAINT_IS_NOT_BOOL,
     ERR_CHECK_CONSTRAINT_REFERS_AUTO_INCREMENT_COLUMN,
     ERR_CHECK_CONSTRAINT_REFERS_NON_EXISTING_COLUMN,
-    ERR_COLUMN_CHECK_CONSTRAINT_REFERS_OTHER_COLUMN, ERR_DUPLICATE_CHECK_CONSTRAINT_NAME, ERR_DUP_FIELDNAME, ERR_DUP_KEYNAME, ERR_DUPLICATED_VALUE_IN_TYPE,
+    ERR_COLUMN_CHECK_CONSTRAINT_REFERS_OTHER_COLUMN, ERR_DUP_FIELDNAME, ERR_DUP_KEYNAME,
+    ERR_DUPLICATE_CHECK_CONSTRAINT_NAME, ERR_DUPLICATED_VALUE_IN_TYPE,
     ERR_FK_CANNOT_USE_VIRTUAL_COLUMN, ERR_FK_DUP_NAME, ERR_GENERATED_COLUMN_FUNCTION_NOT_ALLOWED,
     ERR_GENERATED_COLUMN_REF_AUTO_INC, ERR_IDENTIFIER_TOO_LONG, ERR_INVALID_AUTO_RANDOM,
-    ERR_INVALID_DEFAULT,
-    ERR_INVALID_ON_UPDATE, ERR_KEY_COLUMN_DOES_NOT_EXIST, ERR_M_BIGGER_THAN_D,
+    ERR_INVALID_DEFAULT, ERR_INVALID_ON_UPDATE, ERR_KEY_COLUMN_DOES_NOT_EXIST, ERR_M_BIGGER_THAN_D,
     ERR_MULTIPLE_PRI_KEY, ERR_NO_SUCH_TABLE, ERR_OPT_ON_TEMPORARY_TABLE, ERR_PARSE_ERROR,
     ERR_PRIMARY_CANT_HAVE_NULL, ERR_TABLE_MUST_HAVE_COLUMNS, ERR_TOO_BIG_DISPLAYWIDTH,
     ERR_TOO_BIG_FIELDLENGTH, ERR_TOO_BIG_PRECISION, ERR_TOO_LONG_FIELD_COMMENT,
     ERR_TOO_LONG_INDEX_COMMENT, ERR_TOO_LONG_TABLE_COMMENT, ERR_TOO_MANY_FIELDS, ERR_TOO_MANY_KEYS,
     ERR_TTL_INVALID_COLUMN, ERR_TTL_UNSUPPORTED_PK_TYPE, ERR_UNKNOWN_ERROR,
     ERR_UNSUPPORTED_DDL_OPERATION, ERR_UNSUPPORTED_SEQUENCE_DEFAULT_VALUE, ERR_VIEW_WRONG_LIST,
-    ERR_WARN_TABLE_TYPE_NOT_SUPPORT_FULLTEXT,
-    ERR_WRONG_AUTO_KEY, ERR_WRONG_COLUMN_NAME, ERR_WRONG_DB_NAME, ERR_WRONG_FK_DEF,
-    ERR_WRONG_FK_OPTION_FOR_GENERATED_COLUMN, ERR_WRONG_NAME_FOR_INDEX,
-    ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT, ERR_WRONG_TABLE_NAME, Error, Result,
+    ERR_WARN_TABLE_TYPE_NOT_SUPPORT_FULLTEXT, ERR_WRONG_AUTO_KEY, ERR_WRONG_COLUMN_NAME,
+    ERR_WRONG_DB_NAME, ERR_WRONG_FK_DEF, ERR_WRONG_FK_OPTION_FOR_GENERATED_COLUMN,
+    ERR_WRONG_NAME_FOR_INDEX, ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT, ERR_WRONG_TABLE_NAME, Error,
+    Result,
 };
 use sealdb_infoschema::InfoSchema;
 use sealdb_meta::{ColumnInfo, IndexColumn, IndexInfo, Mutator, TableInfo};
 use sealdb_parser::ast::expressions::{ColumnNameExpr, ExprNode, ValueExpr};
-use sealdb_parser::ast::{CheckDef, ColumnDef, CreateTableStmt, ForeignKeyDef, IndexPart, SelectStmt};
+use sealdb_parser::ast::{
+    CheckDef, ColumnDef, CreateTableStmt, ForeignKeyDef, IndexPart, SelectStmt,
+};
 use sealdb_parser::format::RestoreCtx;
 use sealdb_parser::model::CIStr;
 use sealdb_types::Datum;
@@ -219,12 +221,30 @@ fn calls_function(expr: &str, name: &str) -> bool {
     false
 }
 
+/// Does `expr` (already lowercased) mention `name` as a standalone identifier?
+/// Temporal keywords like `CURRENT_DATE` appear without parentheses.
+fn mentions_identifier(expr: &str, name: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = expr[start..].find(name) {
+        let i = start + offset;
+        let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+        let end = i + name.len();
+        let next_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = i + name.len();
+    }
+    false
+}
+
 /// TiDB rejects non-deterministic / environment functions in generated columns
 /// (`GENERATED ALWAYS AS (rand())` → 3102).
 pub(crate) fn validate_generated_expr(col_name: &str, expr: &str) -> Result<()> {
     let lower = expr.to_ascii_lowercase();
     for func in DISALLOWED_GENERATED_FUNCS {
-        if calls_function(&lower, func) {
+        if calls_function(&lower, func) || mentions_identifier(&lower, func) {
             return Err(Error::new(
                 ERR_GENERATED_COLUMN_FUNCTION_NOT_ALLOWED,
                 format!(
@@ -850,6 +870,13 @@ fn empty_default_allowed(field_type: &FieldType) -> bool {
 /// evaluates it for every inserted row instead of pinning a literal.
 pub(crate) fn is_sequence_default_expr(default: &str) -> bool {
     let mut text = default.trim();
+    // A bare function call default carries the expression-default marker
+    // (`__sealdb_default_expr__nextval(`seq`)`).
+    if let Some(rest) =
+        text.strip_prefix(sealdb_parser::sqlparser_bridge::lower::DEFAULT_EXPR_MARKER)
+    {
+        text = rest.trim_start();
+    }
     while let Some(rest) = text.strip_prefix('(') {
         text = rest.trim_start();
     }
@@ -1412,7 +1439,6 @@ pub(crate) fn canonical_temporal_default(field_type: &FieldType, trimmed: &str) 
     Some(format!("{}({})", canonical.1, inner))
 }
 
-
 /// TiDB `OriginDefaultValue` for a literal TIMESTAMP default: the wall clock is
 /// read in the session zone at DDL time and pinned as a UTC spelling, so later
 /// inserts (in another session zone) use the same instant.
@@ -1888,22 +1914,46 @@ pub fn build_table_info_with_defaults(
         // raw bytes in the column charset; rewrite them to UTF-8.
         decode_enum_set_binary_literals(&mut info.field_type);
         validate_enum_set_members(&info.name.o().to_string(), &info.field_type)?;
-        let sequence_default = col
-            .default
-            .as_deref()
-            .is_some_and(is_sequence_default_expr);
+        // A function-call default (`DEFAULT (date_format(now(), …))`) keeps its
+        // body: TiDB marks the column `DefaultIsExpr` and prints it back.
+        let expr_default = col.default.as_deref().and_then(|default| {
+            default
+                .trim()
+                .strip_prefix(sealdb_parser::sqlparser_bridge::lower::DEFAULT_EXPR_MARKER)
+                .map(str::to_string)
+        });
+        let sequence_default = col.default.as_deref().is_some_and(is_sequence_default_expr);
         if sequence_default {
             validate_sequence_default_type(info.name.o(), &info.field_type)?;
         }
-        let default = col.default.as_deref().map(|default| {
-            normalize_expression_default(&normalize_default(&info.field_type, default))
-        });
-        info.default_expr = normalize_lob_default(info.name.o(), &info.field_type, default)?;
+        let default = match (&expr_default, col.default.as_deref()) {
+            (Some(text), _) => Some(text.clone()),
+            (None, Some(default)) => Some(normalize_expression_default(&normalize_default(
+                &info.field_type,
+                default,
+            ))),
+            (None, None) => None,
+        };
+        // An expression default is always allowed on BLOB/TEXT/JSON, even in
+        // strict mode, so it bypasses the literal-default LOB checks.
+        info.default_is_expr = expr_default.is_some();
+        info.default_expr = if info.default_is_expr {
+            default
+        } else {
+            normalize_lob_default(info.name.o(), &info.field_type, default)?
+        };
         info.origin_default_expr = info
             .default_expr
             .as_deref()
             .and_then(|default| origin_default_for(&info.field_type, default));
         info.auto_increment = col.auto_increment;
+        // TiDB `columnDefToCol`: `AUTO_INCREMENT` cannot carry a default (1067).
+        if info.auto_increment && info.default_expr.is_some() {
+            return Err(Error::new(
+                ERR_INVALID_DEFAULT,
+                format!("Invalid default value for '{}'", info.name.o()),
+            ));
+        }
         if col.auto_random.is_some() {
             validate_auto_random_bits(col.auto_random, col.auto_random_range, &info.field_type)?;
         }
@@ -1946,7 +1996,7 @@ pub fn build_table_info_with_defaults(
                     .to_string(),
             );
         }
-        if !sequence_default {
+        if !sequence_default && !info.default_is_expr {
             validate_default_literal(
                 info.name.o(),
                 &info.field_type,
@@ -2164,9 +2214,17 @@ pub fn build_table_info_with_defaults(
                         && c.field_type.tp != TYPE_BIT
                 });
             let mode = sealdb_meta::clustered_index_mode();
-            if single_int && (index.clustered || mode.clusters_int_primary()) {
+            // TiDB: a temporary table never uses a common handle (a composite
+            // PRIMARY KEY stays a secondary index). An integer PRIMARY KEY is
+            // still the row handle unless the session itself set
+            // `tidb_enable_clustered_index = OFF`.
+            let temp_nonclustered = stmt.temporary
+                && sealdb_meta::clustered_index_explicit()
+                && mode == sealdb_meta::ClusteredIndexMode::Off;
+            if !temp_nonclustered && single_int && (index.clustered || mode.clusters_int_primary())
+            {
                 info.pk_is_handle = true;
-            } else if index.clustered || mode.clusters_common_primary() {
+            } else if !stmt.temporary && (index.clustered || mode.clusters_common_primary()) {
                 info.common_handle = true;
             }
         }
@@ -2296,13 +2354,13 @@ pub(crate) fn check_constraint_identifier(name: &str) -> Result<()> {
 /// TiDB `ErrDuplicateCheckConstraintName` (3822): names compare
 /// case-insensitively and the message repeats the existing name lowercased.
 pub(crate) fn check_constraint_name_free(existing: &[String], name: &str) -> Result<()> {
-    if let Some(taken) = existing
-        .iter()
-        .find(|n| n.eq_ignore_ascii_case(name))
-    {
+    if let Some(taken) = existing.iter().find(|n| n.eq_ignore_ascii_case(name)) {
         return Err(Error::new(
             ERR_DUPLICATE_CHECK_CONSTRAINT_NAME,
-            format!("Duplicate check constraint name '{}'.", taken.to_lowercase()),
+            format!(
+                "Duplicate check constraint name '{}'.",
+                taken.to_lowercase()
+            ),
         ));
     }
     Ok(())
@@ -2406,18 +2464,13 @@ fn first_disallowed_check_func(expr: &ExprNode) -> Option<String> {
             }
             None
         }
-        ExprNode::Binary(bin) => {
-            first_disallowed_check_func(&bin.left).or_else(|| first_disallowed_check_func(&bin.right))
-        }
+        ExprNode::Binary(bin) => first_disallowed_check_func(&bin.left)
+            .or_else(|| first_disallowed_check_func(&bin.right)),
         ExprNode::Unary(unary) => first_disallowed_check_func(&unary.expr),
         ExprNode::Cast(cast) => first_disallowed_check_func(&cast.expr),
         ExprNode::IsNull(is_null) => first_disallowed_check_func(&is_null.expr),
-        ExprNode::InList(in_list) => first_disallowed_check_func(&in_list.expr).or_else(|| {
-            in_list
-                .list
-                .iter()
-                .find_map(first_disallowed_check_func)
-        }),
+        ExprNode::InList(in_list) => first_disallowed_check_func(&in_list.expr)
+            .or_else(|| in_list.list.iter().find_map(first_disallowed_check_func)),
         ExprNode::Between(between) => first_disallowed_check_func(&between.expr)
             .or_else(|| first_disallowed_check_func(&between.low))
             .or_else(|| first_disallowed_check_func(&between.high)),
@@ -2645,7 +2698,9 @@ pub(crate) fn make_check_constraint(
         Err(_) => {
             return Err(Error::new(
                 ERR_CHECK_CONSTRAINT_IS_NOT_BOOL,
-                format!("An expression of non-boolean type specified to a check constraint '{name}'."),
+                format!(
+                    "An expression of non-boolean type specified to a check constraint '{name}'."
+                ),
             ));
         }
     };

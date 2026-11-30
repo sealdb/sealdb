@@ -220,6 +220,7 @@ pub fn sqlstate_of(code: i32) -> &'static str {
         errcode::ERR_FIELD_SPECIFIED_TWICE => "42000",
         errcode::ERR_PRIMARY_CANT_HAVE_NULL => "42000",
         errcode::ERR_BLOB_USED_AS_KEY => "42000",
+        errcode::ERR_JSON_USED_AS_KEY => "42000",
         errcode::ERR_WRONG_SUB_KEY => "HY000",
         errcode::ERR_WRONG_STORAGE_ENGINE_KEY => "42000",
         errcode::ERR_WRONG_COLUMN_NAME => "42000",

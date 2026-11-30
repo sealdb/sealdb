@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-11-30（green 169 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-01（green 170 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -27,7 +27,7 @@
 | R1 | select, show, types/* | `green` | 四套件 Mem+TiKV 全绿；进入 R2 |
 | R2 | join / subquery / agg / window / cte | `in_progress` | `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` green |
 | R3 | point_get / index / partition / explain* | `in_progress` | partition 五套件 + `explain-non-select-stmt` / `globalindex/point_get` / `explain_stats` / `planner/core/point_get_plan`（含 `casetest/point_get_plan`）/ `access_path_selection` / `clustered_index` / `explain` / `executor/point_get` / `executor/batch_point_get` / `explain_shard_index` / `explain_easy_stats` green；9 套件 `in_progress` |
-| R4–R7 | plan_cache / session / ddl / CBO | `pending` | R6 `ddl/affinity` / `ddl/column` / `ddl/column_change` / `ddl/index_modify` / `ddl/fail_db` / `infoschema/v2` / `statistics/overflow_calc` green；R7 `planner/cardinality/trace` / `util/admin` / globalindex 若干 green；其余依赖前波 |
+| R4–R7 | plan_cache / session / ddl / CBO | `pending` | **R6 已收口（35/35）**：`ddl/affinity` / `ddl/column` / `ddl/column_change` / `ddl/default_as_expression` / `ddl/index_modify` / `ddl/fail_db` / `infoschema/v2` / `statistics/overflow_calc` 等全绿；R7 `planner/cardinality/trace` / `util/admin` / globalindex 若干 green；其余依赖前波 |
 | D | *tiflash* / *mpp* | `deferred` | 不丢弃，延后 |
 
 实现纪律：[parity-discipline.md](./parity-discipline.md) — 失败用例 → TiDB 同名包/文件 → SealDB 同路径一比一；生产级清单勾满才升 `green`；禁止改权威 `r/*.result`。
@@ -5888,3 +5888,16 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 计划形状：内存表标量聚合输出根 `HashAgg`（`count(1)->Column#n+1`），无中间算子时 SELECT 列表投影透传扫描列号（`Column#5, Column#24`），并按 TiDB 逻辑计划计数回放 `Projection_4 / Selection_5 / MemTableScan_6` 等物理算子编号（等值扫描省掉平凡投影、带 pattern 下推时保留投影）。
 - 证据：`run-tests.sh -s memory -t infoschema/infoschema --status pending` PASS；`-s tikv -t infoschema/infoschema --status pending` PASS；全量 memory 回归 `PASS: memory=177 tikv=0 skipped=78`；全量 TiKV 回归 `PASS: memory=0 tikv=175 skipped=80`。
 - 状态：manifest `infoschema/infoschema` → `green`，green 169 / in_progress 9 / pending 66（255 套），R6 34/35。
+
+### 2026-12-01 — `ddl/default_as_expression` 转绿（green 170，R6 收口）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目。
+- 表达式默认值链路：`INSERT` / `REPLACE … DEFAULT` 按列默认表达式逐行求值（`date_format(now(), …)` / `str_to_date` / `json_object` / `json_array` / `json_quote`），`NO_ZERO_DATE` 下默认值里的非法日期升级 1292，表达式引用未绑定列报 `Unknown column '…' in 'expression'`，时间值写入 JSON 列按 JSON 字符串落库（`"1980-01-01"`）；`ALTER … SET DEFAULT` 复用同一判定。
+- `SERIAL` 别名：解析桥展开为 `bigint unsigned NOT NULL AUTO_INCREMENT UNIQUE` 并生成同名 `UNIQUE KEY`；内联 `… PRIMARY KEY NONCLUSTERED` 的隐式索引在表级键之后分配（`SHOW CREATE TABLE` 里 `KEY val` 先于 `PRIMARY KEY`），聚簇内联主键仍占首个索引 id。
+- 临时表 handle：临时表不产生 common handle（组合主键保持 `NONCLUSTERED` 二级索引），整型主键仍是行柄，除非会话显式 `SET tidb_enable_clustered_index = OFF`（新增 `clustered_index_explicit` 会话标志）。
+- 动态点查：计划期常量折叠出的索引 PointGet 在执行期按当前会话变量求值构造索引键（`WHERE c1 = date_format(@x, '%Y-%m-%d')`）。
+- `SHOW CREATE TABLE`：LOB 列的索引前缀恒保留（`PRIMARY KEY (c1(32))`），表达式索引键按 TiDB 小写关键字回显（`KEY idx ((cast(`c2` as signed array)))`）；生成列里的 `CURRENT_DATE` 等无括号关键字按 3102 拒绝（`mentions_identifier`）。
+- 错误码与文案：JSON 列作键报 3152（SQLSTATE `42000`）、SET 列截断对齐 `Data truncated for column '%s' at row %d`；序列默认值识别兼容表达式默认值标记（`__sealdb_default_expr__nextval(…)`，`CREATE` 与 `ALTER … SET DEFAULT` 同口径 8228，非整型列 `ALTER` 报 8228）。
+- 回归修复：TIMESTAMP 字面量默认值经 `utc_to_session_local` 后不再二次时区偏移（`ddl/column` 复验 PASS）；`REGEXP` 无显式 match_type 时按操作数 `COLLATE` 决定大小写敏感（`expression/charset_and_collation` 复验 PASS）。
+- 证据：`run-tests.sh -s memory -t ddl/default_as_expression --status pending` PASS；`-s tikv -t ddl/default_as_expression` PASS；全量 memory 回归按波次全绿 `PASS: memory=71`（R1–R5）/ `35`（R6）/ `64`（R7）/ `9`（local），合计 179 套零失败；`ddl/column` / `ddl/db_partition` / `ddl/sequence` / `executor/ddl` / `expression/charset_and_collation` 单套复验 PASS。
+- 状态：manifest `ddl/default_as_expression` → `green`，green 170 / in_progress 9 / pending 65（255 套），**R6 35/35 收口**。

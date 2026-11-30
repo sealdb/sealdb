@@ -22,6 +22,14 @@ pub struct ColumnInfo {
     /// `DEFAULT <expr>` body, restored as SQL text.
     #[serde(rename = "default", default, skip_serializing_if = "Option::is_none")]
     pub default_expr: Option<String>,
+    /// TiDB `ColumnInfo.DefaultIsExpr`: `default_expr` is a function-call
+    /// expression (`DEFAULT (date_format(now(), …))`), printed parenthesized.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_is_expr: bool,
+    /// TiDB `NoDefaultValueFlag`: `ALTER COLUMN … DROP DEFAULT` removed the
+    /// default entirely (nullable columns then print without `DEFAULT NULL`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_default: bool,
     /// TiDB `OriginDefaultValue`: a literal TIMESTAMP default pinned to UTC at
     /// DDL time (the time zone of the session that created/modified the
     /// column), so later inserts do not reinterpret it in the current zone.
@@ -67,6 +75,8 @@ impl ColumnInfo {
             generated_expr: None,
             generated_stored: false,
             default_expr: None,
+            default_is_expr: false,
+            no_default: false,
             origin_default_expr: None,
             auto_increment: false,
             auto_random: None,

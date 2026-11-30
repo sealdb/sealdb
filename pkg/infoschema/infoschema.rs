@@ -111,8 +111,7 @@ pub fn apply_thread_temp_tables(is: &mut InfoSchema) {
     THREAD_GLOBAL_TEMP_TABLES.with(|slot| {
         let slot = slot.borrow();
         for (key, info) in slot.iter() {
-            is.global_temp_tables
-                .insert(key.clone(), info.clone());
+            is.global_temp_tables.insert(key.clone(), info.clone());
         }
     });
 }
@@ -164,9 +163,7 @@ impl InfoSchema {
         const INFO_SCHEMA_DB_ID: i64 = 1 << 62 | 1;
         is.dbs
             .entry("information_schema".to_string())
-            .or_insert_with(|| {
-                sealdb_meta::DBInfo::new(INFO_SCHEMA_DB_ID, "INFORMATION_SCHEMA")
-            });
+            .or_insert_with(|| sealdb_meta::DBInfo::new(INFO_SCHEMA_DB_ID, "INFORMATION_SCHEMA"));
         Ok(is)
     }
 
@@ -228,23 +225,20 @@ impl InfoSchema {
             .map(|((db, _), table)| (self.display_schema_name(db), table))
             .collect();
         for ((db, _), table) in &self.global_temp_tables {
-            if !self.tables.contains_key(&(db.clone(), table.name.l().to_string())) {
+            if !self
+                .tables
+                .contains_key(&(db.clone(), table.name.l().to_string()))
+            {
                 out.push((self.display_schema_name(db), table));
             }
         }
-        out.sort_by(|a, b| {
-            a.0.cmp(b.0)
-                .then_with(|| a.1.name.l().cmp(&b.1.name.l()))
-        });
+        out.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.name.l().cmp(&b.1.name.l())));
         out
     }
 
     /// TiDB reports schema names as written (`db.Name.O`), not folded.
     fn display_schema_name<'a>(&'a self, db: &'a str) -> &'a str {
-        self.dbs
-            .get(db)
-            .map(|info| info.name.o())
-            .unwrap_or(db)
+        self.dbs.get(db).map(|info| info.name.o()).unwrap_or(db)
     }
 
     pub fn all_schemas(&self) -> Vec<&DBInfo> {

@@ -126,6 +126,23 @@ pub fn attach_partitions(
     spec: &PartitionOption,
 ) -> Result<()> {
     validate_partition_names(&spec.defs)?;
+    // A partition expression that is not a plain column reference (a JSON
+    // operator `j->'$.p'`, a subquery, an arithmetic expression, …) is not
+    // allowed (1564).
+    let plain_column = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+    };
+    if (!spec.column.is_empty() && !plain_column(&spec.column))
+        || spec.columns.iter().any(|c| !plain_column(c))
+    {
+        return Err(Error::new(
+            sealdb_errno::ERR_PARTITION_FUNCTION_IS_NOT_ALLOWED,
+            "This partition function is not allowed",
+        ));
+    }
     let key_cols = if !spec.columns.is_empty() {
         spec.columns.clone()
     } else if !spec.column.is_empty() {
@@ -1007,7 +1024,9 @@ pub fn exchange_partition(
     let other_old_id = other.id;
     // TiDB `onExchangeTablePartition`: both tables continue from the maximum
     // auto-increment / AUTO_RANDOM base so exchanged rows are never reissued.
-    let max_auto_id = meta.peek_auto_id(info.id).max(meta.peek_auto_id(other_old_id));
+    let max_auto_id = meta
+        .peek_auto_id(info.id)
+        .max(meta.peek_auto_id(other_old_id));
     let max_auto_random = meta
         .peek_auto_random(info.id)
         .max(meta.peek_auto_random(other_old_id));
@@ -2648,14 +2667,10 @@ pub fn repartition(
         } else {
             Vec::new()
         };
-        let part_cols = partition_key_column_names(
-            &info,
-            &spec_cols,
-            spec.expr.as_deref().unwrap_or_default(),
-        );
+        let part_cols =
+            partition_key_column_names(&info, &spec_cols, spec.expr.as_deref().unwrap_or_default());
         // `PARTITION BY KEY ()` partitions by the primary key columns.
-        let part_cols = if part_cols.is_empty()
-            && spec.tp == sealdb_parser::ast::PartitionType::Key
+        let part_cols = if part_cols.is_empty() && spec.tp == sealdb_parser::ast::PartitionType::Key
         {
             primary_key_columns(&info)
         } else {

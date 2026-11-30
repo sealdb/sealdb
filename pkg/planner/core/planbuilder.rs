@@ -2352,12 +2352,7 @@ impl PlanBuilder {
             {
                 return rows;
             }
-            super::explain::est_rows(&predicate_push_down(
-                plan.clone(),
-                &filter,
-                is,
-                current_db,
-            ))
+            super::explain::est_rows(&predicate_push_down(plan.clone(), &filter, is, current_db))
         };
         let left_est = side_est(&left, &left_where, &first.left);
         let right_est = side_est(&right, &right_where, &first.right);
@@ -9839,8 +9834,7 @@ fn wrap_output_projection(
     // reproduce the table schema, so TiDB keeps the restore Projection under
     // the pruning SELECT-list projection (`Projection name` over
     // `Projection name, city_no`).
-    let child = lookup_virtual_restore_projection(&plan, select, is, current_db)
-        .unwrap_or(plan);
+    let child = lookup_virtual_restore_projection(&plan, select, is, current_db).unwrap_or(plan);
     PhysicalPlan::Projection {
         exprs,
         child: Box::new(child),
@@ -10018,7 +10012,8 @@ fn virtual_key_read_keeps_projection(
     select: &SelectStmt,
     is: Option<&InfoSchema>,
     current_db: &str,
-) -> bool {    if !select.joins.is_empty() || is_star_select(select) {
+) -> bool {
+    if !select.joins.is_empty() || is_star_select(select) {
         return false;
     }
     let (table, index) = match plan {
@@ -18848,7 +18843,7 @@ fn strip_predicate_qualifiers(expr: &ExprNode) -> ExprNode {
             distinct: func.distinct,
             order_by: Vec::new(),
             separator: None,
-}),
+        }),
         other => other.clone(),
     }
 }
@@ -18933,7 +18928,7 @@ fn rewrite_window_result_refs(
             distinct: func.distinct,
             order_by: Vec::new(),
             separator: None,
-}),
+        }),
         other => other.clone(),
     }
 }
@@ -20270,12 +20265,7 @@ fn no_scalar_agg_hint(select: &SelectStmt) -> bool {
         && !select_hint(&select.text, "agg_to_cop")
 }
 
-fn col_type_of(
-    is: Option<&InfoSchema>,
-    db: &str,
-    table: &str,
-    column: &str,
-) -> Option<u8> {
+fn col_type_of(is: Option<&InfoSchema>, db: &str, table: &str, column: &str) -> Option<u8> {
     is.and_then(|is| is.table_by_name(db, table))
         .and_then(|info| {
             info.columns
@@ -20414,9 +20404,9 @@ fn virtual_generated_agg_plan(
     };
     let info = is.and_then(|is| is.table_by_name(agg_db, table))?;
     let generated = |name: &str| {
-        info.columns.iter().any(|col| {
-            col.name.o().eq_ignore_ascii_case(name) && col.generated_expr.is_some()
-        })
+        info.columns
+            .iter()
+            .any(|col| col.name.o().eq_ignore_ascii_case(name) && col.generated_expr.is_some())
     };
     let is_virtual = |name: &str| {
         info.columns.iter().any(|col| {
@@ -20461,9 +20451,9 @@ fn virtual_generated_agg_plan(
         }
     }
     let schema_of = |col: &sealdb_parser::ast::expressions::ColumnNameExpr| {
-        col.schema.clone().unwrap_or_else(|| {
-            explain_table_schema(table).unwrap_or_else(|| "select".to_string())
-        })
+        col.schema
+            .clone()
+            .unwrap_or_else(|| explain_table_schema(table).unwrap_or_else(|| "select".to_string()))
     };
     let arg_id = base;
     let key_id = base + 1;
@@ -20521,7 +20511,9 @@ fn build_agg_plan(
     // cop-capable), prints the raw function argument, and names the output
     // right after the table's column ids (`count(*)` over `tables` →
     // `funcs:count(1)->Column#28`).
-    if let PhysicalPlan::InfoSchema { table: mem_table, .. } = &plan
+    if let PhysicalPlan::InfoSchema {
+        table: mem_table, ..
+    } = &plan
         && select.group_by.is_empty()
         && select.having.is_none()
         && select.order_by.is_empty()
@@ -20846,10 +20838,7 @@ fn build_agg_plan(
             && !is_agg_expr(&field.expr)
             && outer.args.len() == 1
             && let ExprNode::Func(inner_agg) = &outer.args[0]
-            && matches!(
-                inner_agg.name.to_ascii_lowercase().as_str(),
-                "min" | "max"
-            )
+            && matches!(inner_agg.name.to_ascii_lowercase().as_str(), "min" | "max")
             && inner_agg.args.len() == 1
             && let Some((topn, inner_arg)) = max_min_elimination(
                 &plan,
@@ -21034,8 +21023,7 @@ fn build_agg_plan(
     // A grouped aggregate that reads a `VIRTUAL` generated column cannot run in
     // the coprocessor: TiDB computes the column in a root `Projection` and folds
     // the projected ids in a root `HashAgg`.
-    if let Some(root) =
-        virtual_generated_agg_plan(select, &plan, table, &db_qual, &agg_db, is, est)
+    if let Some(root) = virtual_generated_agg_plan(select, &plan, table, &db_qual, &agg_db, is, est)
     {
         return (root, false);
     }
@@ -23750,7 +23738,7 @@ fn relabel_columns(expr: &ExprNode, table: &str) -> ExprNode {
             distinct: f.distinct,
             order_by: Vec::new(),
             separator: None,
-}),
+        }),
         ExprNode::Cast(c) => ExprNode::Cast(sealdb_parser::ast::expressions::FuncCastExpr {
             expr: Box::new(relabel_columns(&c.expr, table)),
             target: c.target.clone(),
@@ -29414,12 +29402,14 @@ fn inl_join_hint_plan(
         .into_iter()
         // TiDB rewrites a homogeneous `BETWEEN` before planning, so the
         // probe-side `Selection` prints `ge(…), le(…)` conjuncts.
-        .flat_map(|pred| match super::rule_predicate_push_down::fold_homogeneous_between(
-            &pred,
-            Some(&inner_info),
-        ) {
-            Some(folded) => folded.split_cnf_all(),
-            None => vec![pred],
+        .flat_map(|pred| {
+            match super::rule_predicate_push_down::fold_homogeneous_between(
+                &pred,
+                Some(&inner_info),
+            ) {
+                Some(folded) => folded.split_cnf_all(),
+                None => vec![pred],
+            }
         })
         .map(|pred| rebind_table_qualifier(&pred, &inner.name, &inner_tbl).unwrap_or(pred))
         .collect();
@@ -31198,7 +31188,7 @@ fn rewrite_inl_residual_keys(
             distinct: f.distinct,
             order_by: Vec::new(),
             separator: None,
-}),
+        }),
         _ => expr.clone(),
     }
 }
@@ -35535,8 +35525,7 @@ fn access_plan_inner(
                     // The range builder already had its chance: every filter
                     // column is a non-leading key, so no bound can be derived.
                     let non_leading = filter_columns.iter().any(|name| {
-                        !idx
-                            .columns
+                        !idx.columns
                             .first()
                             .is_some_and(|part| part.name.o().eq_ignore_ascii_case(name))
                     });

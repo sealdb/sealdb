@@ -275,7 +275,7 @@ fn shard_index_shapes(info: &TableInfo) -> Vec<ShardIndex> {
             distinct: func.distinct,
             order_by: Vec::new(),
             separator: None,
-});
+        });
         let keys: Vec<String> = index
             .columns
             .iter()
@@ -604,7 +604,7 @@ fn substitute_expr_impl(
             distinct: func.distinct,
             order_by: Vec::new(),
             separator: None,
-}),
+        }),
         ExprNode::Cast(cast) => ExprNode::Cast(FuncCastExpr {
             expr: Box::new(substitute(&cast.expr, changed)),
             target: cast.target.clone(),

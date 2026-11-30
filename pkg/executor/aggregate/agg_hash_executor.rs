@@ -714,7 +714,7 @@ fn rewrite_having(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
             distinct: func.distinct,
             order_by: Vec::new(),
             separator: None,
-}),
+        }),
         ExprNode::QuantifiedCmp(cmp) => {
             ExprNode::QuantifiedCmp(sealdb_parser::ast::expressions::QuantifiedCmpExpr {
                 expr: Box::new(rewrite_having(&cmp.expr, select)),

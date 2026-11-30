@@ -21,10 +21,9 @@ use crate::ast::expressions::{
 use crate::ast::misc::{
     AddQueryWatchStmt, AddStatsExtendedStmt, AdminReloadStatsExtendedStmt, AlterInstanceStmt,
     AlterPlacementPolicyStmt, AlterResourceGroupStmt, AlterUserStmt, AnalyzeTableStmt, BRIEStmt,
-    BeginStmt, BinlogStmt,
-    CalibrateResourceStmt, ChangeStmt, CleanupTableLockStmt, CommitStmt, CompactTableStmt,
-    CreateBindingStmt, CreatePlacementPolicyStmt, CreateResourceGroupStmt, CreateRoleStmt,
-    CreateUserStmt, DeallocateStmt, DistributeTableStmt, DoStmt, DropBindingStmt,
+    BeginStmt, BinlogStmt, CalibrateResourceStmt, ChangeStmt, CleanupTableLockStmt, CommitStmt,
+    CompactTableStmt, CreateBindingStmt, CreatePlacementPolicyStmt, CreateResourceGroupStmt,
+    CreateRoleStmt, CreateUserStmt, DeallocateStmt, DistributeTableStmt, DoStmt, DropBindingStmt,
     DropPlacementPolicyStmt, DropQueryWatchStmt, DropResourceGroupStmt, DropRoleStmt,
     DropStatsExtendedStmt, DropStatsStmt, DropUserStmt, ExecuteStmt, FlashBackDatabaseStmt,
     FlashBackTableStmt, FlashBackToTimestampStmt, FlushStmt, FlushStmtType, GrantLevel,
@@ -670,10 +669,9 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
                         .push(AlterTableSpec::AddPartition { defs, count });
                 }
                 AlterPartOp::PlacementPolicy { partition, policy } => match partition {
-                    Some(partition) => alter.specs.push(AlterTableSpec::PartitionPlacementPolicy {
-                        partition,
-                        policy,
-                    }),
+                    Some(partition) => alter
+                        .specs
+                        .push(AlterTableSpec::PartitionPlacementPolicy { partition, policy }),
                     None => alter.specs.push(AlterTableSpec::TableOption {
                         name: "PLACEMENT_POLICY".to_string(),
                         value: policy.unwrap_or_else(|| "default".to_string()),
@@ -2141,11 +2139,14 @@ fn rewrite_national_types(sql: &str) -> String {
 /// TiDB `int1`…`int4` column type aliases → the canonical MySQL names
 /// sqlparser understands (a `DataType::Custom` cannot take `UNSIGNED`).
 fn rewrite_integer_type_aliases(sql: &str) -> String {
-    const ALIASES: [(&str, &str); 4] = [
+    const ALIASES: [(&str, &str); 5] = [
         ("int1", "tinyint"),
         ("int2", "smallint"),
         ("int3", "mediumint"),
         ("int4", "int"),
+        // `SERIAL` is MySQL's shorthand for this column definition; expanding it
+        // here also creates the implicit `UNIQUE KEY <col> (<col>)`.
+        ("serial", "bigint unsigned not null auto_increment unique"),
     ];
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len());
@@ -2910,7 +2911,8 @@ fn split_top_level_ranges_quoted(body: &str) -> Vec<(usize, usize)> {
 }
 
 /// Reads a possibly backtick-quoted `[db.]table` token off the front of `s`.
-fn split_table_token(s: &str) -> Option<(&str, &str)> {    let b = s.as_bytes();
+fn split_table_token(s: &str) -> Option<(&str, &str)> {
+    let b = s.as_bytes();
     let mut i = 0;
     loop {
         if i >= b.len() {
@@ -4219,8 +4221,15 @@ fn rewrite_alter_add_columns_paren(sql: &str) -> String {
                         // definitions; only column definitions get `ADD COLUMN`.
                         let bytes = trimmed.as_bytes();
                         let index_def = [
-                            "INDEX", "KEY", "UNIQUE", "PRIMARY", "FULLTEXT", "SPATIAL", "CONSTRAINT",
-                            "FOREIGN", "CHECK",
+                            "INDEX",
+                            "KEY",
+                            "UNIQUE",
+                            "PRIMARY",
+                            "FULLTEXT",
+                            "SPATIAL",
+                            "CONSTRAINT",
+                            "FOREIGN",
+                            "CHECK",
                         ]
                         .iter()
                         .any(|keyword| keyword_at(bytes, 0, keyword));
@@ -8585,9 +8594,7 @@ fn extract_user_ddl(sql: &str) -> Result<(String, Vec<Option<Statement>>)> {
                 continue;
             }
             b'-' if bytes.get(i + 1) == Some(&b'-')
-                && bytes
-                    .get(i + 2)
-                    .is_none_or(|b| b.is_ascii_whitespace()) =>
+                && bytes.get(i + 2).is_none_or(|b| b.is_ascii_whitespace()) =>
             {
                 let mut j = i;
                 while j < bytes.len() && bytes[j] != b'\n' {
@@ -10170,7 +10177,9 @@ fn parse_alter_database(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)
         if keyword_at(bytes, i, "PLACEMENT") {
             let after_pl = skip_ws(bytes, i + "PLACEMENT".len());
             if !keyword_at(bytes, after_pl, "POLICY") {
-                return Err(Error::unsupported("ALTER DATABASE PLACEMENT without POLICY"));
+                return Err(Error::unsupported(
+                    "ALTER DATABASE PLACEMENT without POLICY",
+                ));
             }
             let mut j = skip_ws(bytes, after_pl + "POLICY".len());
             if j < end && bytes[j] == b'=' {
@@ -12253,14 +12262,13 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                             if j < bytes.len() && bytes[j] == b'=' {
                                 j = skip_ws(bytes, j + 1);
                             }
-                            let (name, next) = if j < bytes.len()
-                                && matches!(bytes[j], b'\'' | b'"')
-                            {
-                                let (v, n) = read_sql_string(bytes, j)?;
-                                (v, n)
-                            } else {
-                                read_ident(bytes, j)
-                            };
+                            let (name, next) =
+                                if j < bytes.len() && matches!(bytes[j], b'\'' | b'"') {
+                                    let (v, n) = read_sql_string(bytes, j)?;
+                                    (v, n)
+                                } else {
+                                    read_ident(bytes, j)
+                                };
                             if !name.is_empty() {
                                 let end = stmt_end(bytes, next);
                                 let policy = if name.eq_ignore_ascii_case("default") {
@@ -12270,10 +12278,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                                 };
                                 out.push_str(&sql[i..after_name]);
                                 out.push_str("ALGORITHM=INPLACE");
-                                ops.push(Some(AlterPartOp::PlacementPolicy {
-                                    partition,
-                                    policy,
-                                }));
+                                ops.push(Some(AlterPartOp::PlacementPolicy { partition, policy }));
                                 i = skip_ws(bytes, end);
                                 continue;
                             }
@@ -18153,9 +18158,7 @@ fn parse_sequence_option_tail(
         }
         break;
     }
-    if allow_table_options
-        && let Some(end) = skip_sequence_table_option_tail(bytes, i)
-    {
+    if allow_table_options && let Some(end) = skip_sequence_table_option_tail(bytes, i) {
         // TiDB's `CREATE SEQUENCE` grammar ends with
         // `CreateTableOptionListOpt` and the DDL layer ignores those options
         // (e.g. `ENGINE=InnoDB`).
@@ -18275,7 +18278,8 @@ fn read_sequence_string(bytes: &[u8], start: usize) -> Result<(String, usize)> {
     read_sql_string(bytes, i)
 }
 
-fn read_signed_number(bytes: &[u8], start: usize) -> Result<(i64, usize)> {    let mut i = skip_ws(bytes, start);
+fn read_signed_number(bytes: &[u8], start: usize) -> Result<(i64, usize)> {
+    let mut i = skip_ws(bytes, start);
     let neg = if i < bytes.len() && bytes[i] == b'-' {
         i += 1;
         true
@@ -18389,22 +18393,249 @@ fn lower_create_view(create: &CreateView) -> Result<Statement> {
     }))
 }
 
-fn lower_column_default(options: &[sqlparser::ast::ColumnOptionDef]) -> Option<String> {
+/// Marker prefix for `DEFAULT <function call>` expression defaults: TiDB
+/// keeps the function body (`DefaultIsExpr`) instead of a literal value and
+/// prints it parenthesized. The DDL layer strips the marker and validates the
+/// call against TiDB's whitelist (`getFuncCallDefaultValue`).
+pub const DEFAULT_EXPR_MARKER: &str = "__sealdb_default_expr__";
+
+/// Temporal function defaults stay literal (`DEFAULT now(2)` →
+/// `DEFAULT CURRENT_TIMESTAMP(2)`), so they never carry the expression marker.
+fn is_temporal_default_fn(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "now"
+            | "current_timestamp"
+            | "localtime"
+            | "localtimestamp"
+            | "curdate"
+            | "current_date"
+            | "curtime"
+            | "current_time"
+            | "utc_date"
+            | "utc_time"
+            | "utc_timestamp"
+            | "sysdate"
+    )
+}
+
+/// Formats TiDB accepts for a `DEFAULT (date_format(now(), …))` expression.
+const DEFAULT_DATE_FORMATS: [&str; 4] = [
+    "%Y-%m",
+    "%Y-%m-%d",
+    "%Y-%m-%d %H.%i.%s",
+    "%Y-%m-%d %H:%i:%s",
+];
+
+fn disallowed_default_func(column: &str, shown: &str) -> Error {
+    Error::new(
+        3770,
+        format!(
+            "Default value expression of column '{column}' contains a disallowed function: `{shown}`."
+        ),
+    )
+}
+
+fn default_literal_text(arg: &ExprNode) -> Option<String> {
+    match arg {
+        ExprNode::Value(ValueExpr {
+            datum: Datum::Bytes(bytes),
+        }) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        _ => None,
+    }
+}
+
+/// `true` when `node` cannot fold to a constant: a non-deterministic function
+/// (`uuid`, `rand`, …) appears somewhere in its argument tree. TiDB only keeps
+/// a `REPLACE(...)` expression default while the value stays row-dependent.
+fn default_expr_is_nonconstant(node: &ExprNode) -> bool {
+    match node {
+        ExprNode::Func(f) => {
+            let name = f.name.to_ascii_lowercase();
+            matches!(name.as_str(), "uuid" | "uuid_short" | "rand")
+                || f.args.iter().any(default_expr_is_nonconstant)
+        }
+        ExprNode::Cast(c) => default_expr_is_nonconstant(&c.expr),
+        ExprNode::Unary(u) => default_expr_is_nonconstant(&u.expr),
+        ExprNode::Binary(b) => {
+            default_expr_is_nonconstant(&b.left) || default_expr_is_nonconstant(&b.right)
+        }
+        _ => false,
+    }
+}
+
+/// TiDB `getFuncCallDefaultValue`: only a short list of function shapes may
+/// back a `DEFAULT (expr)` default (3770 otherwise).
+pub fn validate_default_func_expr(column: &str, node: &ExprNode) -> Result<()> {
+    let ExprNode::Func(func) = node else {
+        return Ok(());
+    };
+    let name = func.name.to_ascii_lowercase();
+    let args = &func.args;
+    match name.as_str() {
+        // Temporal spellings are literal defaults (`CURRENT_TIMESTAMP`).
+        "current_timestamp" | "current_date" | "curdate" | "curtime" | "current_time"
+        | "localtime" | "localtimestamp" | "utc_date" | "utc_time" | "utc_timestamp"
+        | "sysdate" | "now" => Ok(()),
+        "nextval" => Ok(()),
+        "rand" | "uuid" | "uuid_to_bin" => Ok(()),
+        "date_format" => {
+            let now_first = matches!(
+                args.first(),
+                Some(ExprNode::Func(inner)) if inner.name.eq_ignore_ascii_case("now")
+            );
+            if now_first && args.len() == 2 {
+                if let Some(text) = default_literal_text(&args[1])
+                    && DEFAULT_DATE_FORMATS.contains(&text.as_str())
+                {
+                    return Ok(());
+                }
+                if let Some(text) = default_literal_text(&args[1]) {
+                    return Err(disallowed_default_func(
+                        column,
+                        &format!("KindString {text}"),
+                    ));
+                }
+            }
+            Err(disallowed_default_func(
+                column,
+                &format!("{} with disallowed args", func.name),
+            ))
+        }
+        "replace" => {
+            // TiDB keeps a `REPLACE(...)` default only while its value stays
+            // non-constant: the first argument must call a non-deterministic
+            // function (directly or under `UPPER`/`CONVERT(... USING ...)`),
+            // so a fully constant spelling is rejected (3770).
+            if args.len() == 3 && default_expr_is_nonconstant(&args[0]) {
+                return Ok(());
+            }
+            Err(disallowed_default_func(
+                column,
+                &format!("{} with disallowed args", func.name),
+            ))
+        }
+        "upper" => {
+            if args.len() == 1
+                && let ExprNode::Func(substring) = &args[0]
+                && substring.name.eq_ignore_ascii_case("substring_index")
+                && substring.args.len() == 3
+                && matches!(
+                    substring.args.first(),
+                    Some(ExprNode::Func(u)) if u.name.eq_ignore_ascii_case("user")
+                )
+                && let Some(text) = default_literal_text(&substring.args[1])
+            {
+                if text == "@" {
+                    return Ok(());
+                }
+                return Err(disallowed_default_func(
+                    column,
+                    &format!("KindString {text}"),
+                ));
+            }
+            Err(disallowed_default_func(
+                column,
+                &format!("{} with disallowed args", func.name),
+            ))
+        }
+        "str_to_date" => {
+            if args.len() == 2 && args.iter().all(|arg| default_literal_text(arg).is_some()) {
+                Ok(())
+            } else {
+                Err(disallowed_default_func(
+                    column,
+                    &format!("{} with disallowed args", func.name),
+                ))
+            }
+        }
+        "json_object" | "json_array" | "json_quote" | "vec_from_text" => Ok(()),
+        _ => Err(disallowed_default_func(column, &func.name)),
+    }
+}
+
+/// `DEFAULT` value text. A bare function call becomes an expression default
+/// (marker + TiDB-restored spelling); everything else keeps its literal text.
+fn default_value_text(column: &str, expr: &Expr, validate: bool) -> Result<String> {
+    default_value_text_inner(column, expr, validate, false)
+}
+
+/// `paren` records that the value came from `DEFAULT (…)`: a parenthesized
+/// temporal call is an expression default (`DEFAULT (current_date())` keeps
+/// `DefaultIsExpr`), while the bare spelling stays a literal
+/// `CURRENT_TIMESTAMP` default.
+fn default_value_text_inner(
+    column: &str,
+    expr: &Expr,
+    validate: bool,
+    paren: bool,
+) -> Result<String> {
+    if let Expr::Nested(inner) = expr {
+        return default_value_text_inner(column, inner, validate, true);
+    }
+    let Ok(node) = lower_expr(expr) else {
+        return Ok(expr.to_string());
+    };
+    if let ExprNode::Func(func) = &node
+        && (paren || !is_temporal_default_fn(&func.name))
+    {
+        // `ALTER TABLE … ADD COLUMN` defers the shape check: TiDB reports the
+        // binlog-safety error (1674) before anything validates the function
+        // whitelist, so the DDL layer validates after unpacking the marker.
+        if validate {
+            validate_default_func_expr(column, &node)?;
+        }
+        return Ok(format!(
+            "{DEFAULT_EXPR_MARKER}{}",
+            node.restore_string_generated()
+        ));
+    }
+    Ok(expr.to_string())
+}
+
+fn lower_column_default(
+    column: &str,
+    options: &[sqlparser::ast::ColumnOptionDef],
+) -> Result<Option<String>> {
     // MySQL keeps the last `DEFAULT` when a column repeats it
     // (`a double DEFAULT 1.0 DEFAULT 2.0` → default 2.0).
-    options.iter().rev().find_map(|opt| match &opt.option {
-        sqlparser::ast::ColumnOption::Default(expr) => Some(expr.to_string()),
+    match options.iter().rev().find_map(|opt| match &opt.option {
+        sqlparser::ast::ColumnOption::Default(expr) => Some(expr),
         _ => None,
-    })
+    }) {
+        Some(expr) => Ok(Some(default_value_text(column, expr, true)?)),
+        None => Ok(None),
+    }
+}
+
+/// `ALTER TABLE … ADD COLUMN` default: an expression default is stored without
+/// running the shape whitelist (the DDL layer reports 1674 first).
+pub(crate) fn lower_add_column_default(
+    column: &str,
+    options: &[sqlparser::ast::ColumnOptionDef],
+) -> Result<Option<String>> {
+    match options.iter().rev().find_map(|opt| match &opt.option {
+        sqlparser::ast::ColumnOption::Default(expr) => Some(expr),
+        _ => None,
+    }) {
+        Some(expr) => Ok(Some(default_value_text(column, expr, false)?)),
+        None => Ok(None),
+    }
 }
 
 /// `DEFAULT <expr>` from an `ALTER TABLE … CHANGE/MODIFY COLUMN` option list
 /// (sqlparser stores those as bare `ColumnOption`s).
-fn lower_column_option_default(options: &[sqlparser::ast::ColumnOption]) -> Option<String> {
-    options.iter().rev().find_map(|opt| match opt {
-        sqlparser::ast::ColumnOption::Default(expr) => Some(expr.to_string()),
+fn lower_column_option_default(
+    column: &str,
+    options: &[sqlparser::ast::ColumnOption],
+) -> Result<Option<String>> {
+    match options.iter().rev().find_map(|opt| match opt {
+        sqlparser::ast::ColumnOption::Default(expr) => Some(expr),
         _ => None,
-    })
+    }) {
+        Some(expr) => Ok(Some(default_value_text(column, expr, true)?)),
+        None => Ok(None),
+    }
 }
 
 /// `COMMENT '<text>'` of a column definition (marker comments are options
@@ -18598,7 +18829,7 @@ fn lower_create_table(create: &CreateTable) -> Result<Statement> {
         cols.push(ColumnDef {
             name: col.name.value.clone(),
             type_name: col.data_type.to_string(),
-            default: lower_column_default(&col.options),
+            default: lower_column_default(&col.name.value, &col.options)?,
             generated: lower_generated_column(&col.options)?,
             auto_increment: lower_auto_increment(&col.options),
             auto_random: lower_auto_random(&col.options),
@@ -18694,23 +18925,29 @@ fn lower_create_table(create: &CreateTable) -> Result<Statement> {
     if let Some(name) = col_primary
         && !indices.iter().any(|i| i.primary)
     {
-        indices.insert(
-            0,
-            IndexDef {
-                comment: None,
-                name: "PRIMARY".into(),
-                columns: vec![IndexPart::column(name)],
-                unique: true,
-                primary: true,
-                global: col_pk_global,
-                nonclustered: col_pk_nonclustered,
-                clustered: col_pk_clustered && !col_pk_nonclustered,
-                invisible: false,
-                where_clause: None,
-                fulltext: false,
-                anonymous: false,
-            },
-        );
+        // TiDB allocates the implicit index of an inline `c … PRIMARY KEY`
+        // after the table-level constraints when the key is explicitly
+        // NONCLUSTERED (`(id date primary key nonclustered, …, key (val))`
+        // prints `KEY val` first). A clustered inline key keeps index id 1.
+        let index = IndexDef {
+            comment: None,
+            name: "PRIMARY".into(),
+            columns: vec![IndexPart::column(name)],
+            unique: true,
+            primary: true,
+            global: col_pk_global,
+            nonclustered: col_pk_nonclustered,
+            clustered: col_pk_clustered && !col_pk_nonclustered,
+            invisible: false,
+            where_clause: None,
+            fulltext: false,
+            anonymous: false,
+        };
+        if col_pk_nonclustered {
+            indices.push(index);
+        } else {
+            indices.insert(0, index);
+        }
     }
     validate_create_table_options(&create.table_options)?;
     let (charset, collate) = lower_table_charset_collate(&create.table_options)?;
@@ -20557,12 +20794,13 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                 name = stripped.to_string();
                 if_not_exists = true;
             }
+            let default = lower_add_column_default(&name, &column_def.options)?;
             Ok(AlterTableSpec::AddColumn {
                 if_not_exists,
                 column: ColumnDef {
                     name,
                     type_name: column_def.data_type.to_string(),
-                    default: lower_column_default(&column_def.options),
+                    default,
                     generated: lower_generated_column(&column_def.options)?,
                     auto_increment: lower_auto_increment(&column_def.options),
                     auto_random: lower_auto_random(&column_def.options),
@@ -20661,7 +20899,7 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                 old_name: old_name.value.clone(),
                 new_name: new_name.value.clone(),
                 type_name: data_type.to_string(),
-                default: lower_column_option_default(options),
+                default: lower_column_option_default(&new_name.value, options)?,
                 generated: lower_column_option_generated(options)?,
                 auto_random: lower_column_option_auto_random(options),
                 auto_random_range: lower_column_option_auto_random_range(options),
@@ -20708,12 +20946,22 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                 ));
             }
             if has_other_options {
+                // TiDB rejects an inline key change on MODIFY (8200).
+                if options
+                    .iter()
+                    .any(|opt| matches!(opt, sqlparser::ast::ColumnOption::PrimaryKey(_)))
+                {
+                    return Err(Error::new(
+                        ERR_UNSUPPORTED_DDL_OPERATION,
+                        "can't change column constraint (PRIMARY KEY)",
+                    ));
+                }
                 return Err(Error::unsupported("MODIFY COLUMN option"));
             }
             Ok(AlterTableSpec::ModifyColumn {
                 name: col_name.value.clone(),
                 type_name: data_type.to_string(),
-                default: lower_column_option_default(options),
+                default: lower_column_option_default(&col_name.value, options)?,
                 generated: lower_column_option_generated(options)?,
                 auto_random: lower_column_option_auto_random(options),
                 auto_random_range: lower_column_option_auto_random_range(options),
@@ -20727,7 +20975,7 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
         AlterTableOperation::AlterColumn { column_name, op } => match op {
             AlterColumnOperation::SetDefault { value } => Ok(AlterTableSpec::AlterColumnDefault {
                 name: column_name.value.clone(),
-                default: Some(value.to_string()),
+                default: Some(default_value_text(&column_name.value, &value, true)?),
             }),
             AlterColumnOperation::DropDefault => Ok(AlterTableSpec::AlterColumnDefault {
                 name: column_name.value.clone(),
@@ -20742,10 +20990,7 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
             if old_column_name.value == RENAME_INDEX_MARKER {
                 let (old_name, new_name) = split_rename_index_marker(&new_column_name.value)?;
                 Ok(AlterTableSpec::RenameIndex { old_name, new_name })
-            } else if let Some(name) = old_column_name
-                .value
-                .strip_prefix(ALTER_CHECK_MARKER)
-            {
+            } else if let Some(name) = old_column_name.value.strip_prefix(ALTER_CHECK_MARKER) {
                 Ok(AlterTableSpec::AlterCheck {
                     name: name.to_string(),
                     enforced: !new_column_name.value.eq_ignore_ascii_case("NOT ENFORCED"),
@@ -20804,7 +21049,10 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                 // Marker emitted by `rewrite_alter_table_mixed_options`: a table
                 // option (COMMENT / CHARSET / COLLATE / AUTO_INCREMENT / …)
                 // written inside a multi-spec ALTER TABLE.
-                if let Some(name) = key.value.to_ascii_lowercase().strip_prefix("sealdb_alter_option_")
+                if let Some(name) = key
+                    .value
+                    .to_ascii_lowercase()
+                    .strip_prefix("sealdb_alter_option_")
                 {
                     let text = match value {
                         sqlparser::ast::Expr::Value(v) => match &v.value {

@@ -67,6 +67,9 @@ thread_local! {
     /// `BuildTableInfo` need not thread session state through the DDL layer.
     static CLUSTERED_INDEX_MODE: Cell<ClusteredIndexMode> =
         const { Cell::new(ClusteredIndexMode::On) };
+    /// TiDB `sessionVars.IsExplicitlyNonClustered`: the session itself set
+    /// `tidb_enable_clustered_index`.
+    static CLUSTERED_INDEX_EXPLICIT: Cell<bool> = const { Cell::new(false) };
     /// TiDB `tidb_enable_check_constraint` (default ON): EXCHANGE PARTITION
     /// validates ENFORCED CHECK expressions when this is true.
     static ENABLE_CHECK_CONSTRAINT: Cell<bool> = const { Cell::new(true) };
@@ -83,6 +86,20 @@ pub fn with_clustered_index_mode<T>(mode: ClusteredIndexMode, f: impl FnOnce() -
     let out = f();
     CLUSTERED_INDEX_MODE.with(|cell| cell.set(previous));
     out
+}
+
+/// Runs `f` with the "session explicitly set the clustered-index mode" flag
+/// overridden, restoring the previous value afterwards.
+pub fn with_clustered_index_explicit<T>(explicit: bool, f: impl FnOnce() -> T) -> T {
+    let previous = CLUSTERED_INDEX_EXPLICIT.with(|cell| cell.replace(explicit));
+    let out = f();
+    CLUSTERED_INDEX_EXPLICIT.with(|cell| cell.set(previous));
+    out
+}
+
+/// Whether the session explicitly set `tidb_enable_clustered_index`.
+pub fn clustered_index_explicit() -> bool {
+    CLUSTERED_INDEX_EXPLICIT.with(Cell::get)
 }
 
 pub fn enable_check_constraint() -> bool {

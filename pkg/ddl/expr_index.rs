@@ -188,6 +188,17 @@ pub(crate) fn resolve_index_parts(
 /// a BLOB/TEXT column always needs a prefix (1170).
 fn check_index_part_length(col: &ColumnInfo, length: i32) -> Result<()> {
     let ft = &col.field_type;
+    // A JSON column is not directly indexable (3152); multi-valued indexes go
+    // through a hidden generated array column instead.
+    if ft.tp == sealdb_types::field_type::TYPE_JSON && !col.hidden {
+        return Err(Error::new(
+            3152,
+            format!(
+                "JSON column '{}' cannot be used in key specification.",
+                col.name.o()
+            ),
+        ));
+    }
     // TiDB `checkIndexColumn`: a zero-width CHAR/VARCHAR/BINARY column cannot
     // be indexed (1167).
     if ft.flen == 0

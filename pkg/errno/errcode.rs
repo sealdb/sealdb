@@ -121,6 +121,9 @@ pub const ERR_VAR_CANT_BE_READ: i32 = 1238;
 /// session scope (`SET @@session.x = …`).
 pub const ERR_GLOBAL_VARIABLE: i32 = 1229;
 pub const ERR_UNSUPPORTED: i32 = 1235;
+/// TiDB `ErrPartitionFunctionIsNotAllowed`: a partition expression uses a
+/// function/operator that is not permitted (1564).
+pub const ERR_PARTITION_FUNCTION_IS_NOT_ALLOWED: i32 = 1564;
 pub const ERR_DIVISION_BY_ZERO: i32 = 1365;
 pub const ERR_INVALID_KEY: i32 = 6100;
 pub const ERR_INVALID_RECORD_KEY: i32 = 6101;
@@ -373,6 +376,9 @@ pub const ERR_PRIMARY_CANT_HAVE_NULL: i32 = 1171;
 /// MySQL `ER_BLOB_USED_AS_KEY`: a BLOB/TEXT column cannot be a full index key
 /// (1170).
 pub const ERR_BLOB_USED_AS_KEY: i32 = 1170;
+/// MySQL `ER_JSON_USED_AS_KEY`: a JSON column cannot be used in a key
+/// specification (3152).
+pub const ERR_JSON_USED_AS_KEY: i32 = 3152;
 /// MySQL `ER_NO_DEFAULT_FOR_FIELD`: a strict insert supplies no value and the
 /// column has no default (1364).
 pub const ERR_FIELD_NOT_DEFAULT: i32 = 1364;

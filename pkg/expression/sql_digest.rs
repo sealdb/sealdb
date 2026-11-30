@@ -82,7 +82,8 @@ pub fn normalize(sql: &str) -> String {
     // SHOW commands have no identifiers where MySQL's grammar expects command
     // words; TiDB restores them as plain keywords (`show tables`, not
     // ``show `tables` ``).
-    let show_stmt = matches!(tokens.first(), Some(Token::Word(word)) if word.eq_ignore_ascii_case("show"));
+    let show_stmt =
+        matches!(tokens.first(), Some(Token::Word(word)) if word.eq_ignore_ascii_case("show"));
     let mut parts: Vec<String> = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         match token {

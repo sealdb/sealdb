@@ -287,7 +287,7 @@ impl Executor for InsertExec {
                 };
                 let rowid = rowid_override(&self.stmt.columns, base)?;
                 let previous = INSERT_SELECT_SOURCE.with(|flag| flag.replace(true));
-                let mapped = map_insert_row(info, &self.stmt.columns, base, &[], i + 1);
+                let mapped = map_insert_row(info, &self.stmt.columns, base, &[], &[], i + 1);
                 INSERT_SELECT_SOURCE.with(|flag| flag.set(previous));
                 pending.push(PendingRow {
                     values: mapped?,
@@ -536,11 +536,7 @@ impl Executor for InsertExec {
                         self.stmt.ignore,
                         self.stmt.rows.len() > 1 || self.select.is_some(),
                     )?;
-                    if crate::update::enforce_check_constraints(
-                        info,
-                        &merged,
-                        self.stmt.ignore,
-                    )? {
+                    if crate::update::enforce_check_constraints(info, &merged, self.stmt.ignore)? {
                         continue;
                     }
                     // Foreign keys see the new row exactly like an UPDATE;
@@ -981,17 +977,21 @@ fn eval_insert_row(
     // `0x…`), which TiDB converts to a column charset by truncating instead of
     // substituting `?`.
     let mut binary_values = Vec::with_capacity(row.len());
+    // Parallel to `values`: the value came from `DEFAULT` and is cast with the
+    // assignment (`ConvertTo`) rules instead of a literal insert cast.
+    let mut from_default = Vec::with_capacity(row.len());
     let mut deferred_warnings = Vec::new();
     for (i, expr) in row.iter().enumerate() {
         // `DEFAULT` in VALUES: use the column default (NULL when none). A
         // generated column recomputes its value below.
         if is_default_keyword(expr) {
             let value = match column_at(info, columns, i) {
-                Some(col) => column_default_value(col)?,
+                Some(col) => column_default_raw_value(col)?,
                 None => Datum::Null,
             };
             values.push(value);
             binary_values.push(false);
+            from_default.push(true);
             continue;
         }
         // Writing a generated column is only legal via bare `DEFAULT` or
@@ -1025,8 +1025,9 @@ fn eval_insert_row(
                         format!("Unknown column '{name}' in 'field list'"),
                     )
                 })?;
-            values.push(column_default_value(col)?);
+            values.push(column_default_raw_value(col)?);
             binary_values.push(false);
+            from_default.push(true);
             continue;
         }
         // TiDB reports the column-assignment out-of-range warning before a
@@ -1056,9 +1057,17 @@ fn eval_insert_row(
         }
         values.push(value);
         binary_values.push(binary_value);
+        from_default.push(false);
     }
     let rowid = rowid_override(columns, &values)?;
-    let mapped = map_insert_row(info, columns, &values, &binary_values, row_no)?;
+    let mapped = map_insert_row(
+        info,
+        columns,
+        &values,
+        &binary_values,
+        &from_default,
+        row_no,
+    )?;
     for (code, message) in deferred_warnings {
         sealdb_expression::note_warning(code, message);
     }
@@ -1224,6 +1233,19 @@ pub(crate) fn implicit_zero(ft: &FieldType) -> Datum {
 
 /// Use the column's `DEFAULT <expr>` body for an inserted row.
 pub(crate) fn column_default_value(col: &sealdb_meta::ColumnInfo) -> Result<Datum> {
+    let value = column_default_raw_value(col)?;
+    // TiDB converts a default expression's datum with `ConvertTo` semantics,
+    // which report 1292 `Truncated incorrect DOUBLE value` for a non-numeric
+    // string instead of the generic 1366 insert error.
+    let previous = set_update_assignment(true);
+    let out = cast_for_column(&value, col);
+    set_update_assignment(previous);
+    out
+}
+
+/// The uncast default datum; a `DEFAULT` keyword in a VALUES list feeds it
+/// through the same row cast as any other inserted value.
+fn column_default_raw_value(col: &sealdb_meta::ColumnInfo) -> Result<Datum> {
     // A TIMESTAMP literal default was pinned to UTC at DDL time
     // (`OriginDefaultValue`); use it as-is instead of re-reading the printed
     // default in the current session zone.
@@ -1231,13 +1253,21 @@ pub(crate) fn column_default_value(col: &sealdb_meta::ColumnInfo) -> Result<Datu
         && col.field_type.tp == TYPE_TIMESTAMP
         && let Ok(mut t) = sealdb_types::parse_datetime_literal(text)
     {
+        // `origin_default_expr` is UTC. The row cast below converts a session
+        // wall clock back to UTC, so hand it the local spelling of the same
+        // instant (`2020-10-13 12:23:23` in +08:00) instead of the raw UTC
+        // (`04:23:23`), which would otherwise be treated as local and shifted
+        // twice.
+        t = sealdb_expression::utc_to_session_local(t).unwrap_or(t);
         t.tp = sealdb_types::TimeType::Timestamp;
         return Ok(Datum::Time(t));
     }
     let Some(text) = col.default_expr.as_deref() else {
         // A strict insert that leaves a NOT NULL column without a default
         // fails (1364); generated and auto-increment columns are filled later.
-        let not_null = col.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0;
+        // `ALTER COLUMN … DROP DEFAULT` also makes an omitted value an error.
+        let not_null =
+            col.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0 || col.no_default;
         if not_null
             && strict_sql_mode()
             && !col.auto_increment
@@ -1264,8 +1294,7 @@ pub(crate) fn column_default_value(col: &sealdb_meta::ColumnInfo) -> Result<Datu
         return Ok(Datum::Year(0));
     }
     let expr = sealdb_parser::sqlparser_bridge::lower::parse_expr(text)?;
-    let value = eval_expr_with_row(&expr, &[], &[])?;
-    cast_for_column(&value, col)
+    sealdb_expression::with_default_expr_eval(|| eval_expr_with_row(&expr, &[], &[]))
 }
 
 fn is_default_keyword(expr: &sealdb_parser::ast::ExprNode) -> bool {
@@ -1292,11 +1321,30 @@ fn default_column_arg(expr: &sealdb_parser::ast::ExprNode) -> Option<&str> {
     }
 }
 
+/// Cast one value from an `INSERT` row; a value produced by `DEFAULT` uses the
+/// assignment (`ConvertTo`) error formatting.
+fn cast_inserted_value(
+    v: &Datum,
+    col: &sealdb_meta::ColumnInfo,
+    binary: bool,
+    from_default: bool,
+) -> Result<Datum> {
+    if from_default {
+        let previous = set_update_assignment(true);
+        let out = cast_for_column_impl(v, col, binary);
+        set_update_assignment(previous);
+        out
+    } else {
+        cast_for_column_impl(v, col, binary)
+    }
+}
+
 fn map_insert_row(
     info: &sealdb_meta::TableInfo,
     columns: &[String],
     row: &[Datum],
     binary: &[bool],
+    from_default: &[bool],
     row_no: usize,
 ) -> Result<Vec<Datum>> {
     CAST_ROW_NO.with(|cell| cell.set(row_no));
@@ -1324,8 +1372,12 @@ fn map_insert_row(
         // Cast literals to column FieldType (UNSIGNED BIGINT / DECIMAL scale).
         let mut values = vec![Datum::Null; info.columns.len()];
         for (idx, (col, v)) in visible.iter().zip(row.iter()).enumerate() {
-            values[col.offset as usize] =
-                cast_for_column_impl(v, col, binary.get(idx).copied().unwrap_or(false))?;
+            values[col.offset as usize] = cast_inserted_value(
+                v,
+                col,
+                binary.get(idx).copied().unwrap_or(false),
+                from_default.get(idx).copied().unwrap_or(false),
+            )?;
         }
         fill_generated_columns(info, &mut values)?;
         return Ok(values);
@@ -1339,10 +1391,11 @@ fn map_insert_row(
             .iter()
             .position(|c| c.eq_ignore_ascii_case(col.name.o()))
         {
-            values.push(cast_for_column_impl(
+            values.push(cast_inserted_value(
                 &row[idx],
                 col,
                 binary.get(idx).copied().unwrap_or(false),
+                from_default.get(idx).copied().unwrap_or(false),
             )?);
         } else {
             values.push(column_default_value(col)?);
@@ -1639,6 +1692,30 @@ pub(crate) fn cast_for_column(v: &Datum, col: &sealdb_meta::ColumnInfo) -> Resul
 fn cast_for_column_impl(v: &Datum, col: &sealdb_meta::ColumnInfo, binary: bool) -> Result<Datum> {
     if matches!(col.field_type.tp, TYPE_ENUM | TYPE_SET) {
         return cast_enum_set(v, &col.field_type, col.name.o());
+    }
+    // A text value written to a JSON column must parse as a JSON document
+    // (TiDB `ParseBinaryJSONFromString`, 3140).
+    if col.field_type.tp == sealdb_types::field_type::TYPE_JSON {
+        let text = match v {
+            Datum::Bytes(bytes) | Datum::Bit(bytes) => Some(String::from_utf8_lossy(bytes)),
+            Datum::Enum(e) => Some(String::from_utf8_lossy(&e.label)),
+            _ => None,
+        };
+        if let Some(text) = text {
+            let reason = if text.trim().is_empty() {
+                Some("The document is empty")
+            } else if serde_json::from_str::<serde_json::Value>(&text).is_err() {
+                Some("The document root must not be followed by other values.")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Err(Error::new(
+                    sealdb_errno::ERR_INVALID_JSON_TEXT,
+                    format!("Invalid JSON text: {reason}"),
+                ));
+            }
+        }
     }
     // A temporal string may carry an explicit zone (`…T16:31:15-10`, `…Z`).
     // DATETIME keeps the session-local wall clock of that instant; TIMESTAMP
@@ -2664,7 +2741,7 @@ fn cast_enum_set(v: &Datum, ft: &FieldType, col: &str) -> Result<Datum> {
                 _ => {
                     // MySQL drops unknown members with a truncation warning.
                     if strict_sql_mode() {
-                        return Err(truncated_error(v, col));
+                        return Err(truncated_error_placeholders());
                     }
                     sealdb_expression::note_warning(
                         ERR_WARN_DATA_TRUNCATED,
@@ -2681,7 +2758,7 @@ fn cast_enum_set(v: &Datum, ft: &FieldType, col: &str) -> Result<Datum> {
     };
     if bits & !valid_bits != 0 {
         if strict_sql_mode() {
-            return Err(truncated_error(v, col));
+            return Err(truncated_error_placeholders());
         }
         sealdb_expression::note_warning(
             ERR_WARN_DATA_TRUNCATED,
@@ -2849,6 +2926,16 @@ fn truncated_error(_v: &Datum, col: &str) -> Error {
     Error::new(
         ERR_WARN_DATA_TRUNCATED,
         format!("Data truncated for column '{col}' at row 1"),
+    )
+}
+
+/// `SET` coercion goes through TiDB's `types.HandleWrongValue`, which builds
+/// `ErrTruncated` without format arguments, so clients see the placeholders
+/// verbatim (`Data truncated for column '%s' at row %d`).
+fn truncated_error_placeholders() -> Error {
+    Error::new(
+        ERR_WARN_DATA_TRUNCATED,
+        "Data truncated for column '%s' at row %d".to_string(),
     )
 }
 

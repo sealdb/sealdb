@@ -14,8 +14,7 @@ pub fn build_agg_func(func: &FuncCallExpr, collations: &[CollateMode]) -> Result
         "COUNT" if func.distinct => Box::new(Count::distinct()),
         "COUNT" => Box::new(Count::new(func.args.is_empty())),
         "GROUP_CONCAT" => Box::new(
-            GroupConcat::new(func.distinct)
-                .with_shape(func.separator.clone(), func.args.len()),
+            GroupConcat::new(func.distinct).with_shape(func.separator.clone(), func.args.len()),
         ),
         "SUM" if func.distinct => Box::new(Sum::distinct()),
         "SUM" => Box::new(Sum::default()),

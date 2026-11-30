@@ -802,10 +802,11 @@ fn columns(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
             }
             // TiDB `DEFAULT_GENERATED` marks an expression default (parenthesized
             // in the DDL) and every `ON UPDATE` clause.
-            let expression_default = col
-                .default_expr
-                .as_deref()
-                .is_some_and(|expr| expr.trim_start().starts_with('('));
+            let expression_default = col.default_is_expr
+                || col
+                    .default_expr
+                    .as_deref()
+                    .is_some_and(|expr| expr.trim_start().starts_with('('));
             if expression_default || col.on_update_expr.is_some() {
                 extra.push_str("DEFAULT_GENERATED");
             }
@@ -1115,11 +1116,7 @@ fn tidb_index_usage(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
             if idx.primary && table.pk_is_handle {
                 continue;
             }
-            let mut row = vec![
-                bytes(db),
-                bytes(table.name.o()),
-                bytes(idx.name.o()),
-            ];
+            let mut row = vec![bytes(db), bytes(table.name.o()), bytes(idx.name.o())];
             // QUERY_TOTAL, KV_REQ_TOTAL, ROWS_ACCESS_TOTAL and the seven
             // access-percentage buckets)
             row.extend((0..10).map(|_| Datum::I64(0)));
@@ -1348,19 +1345,18 @@ fn referential_constraints(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
     for_each_table(is, |db, table| {
         for fk in &table.foreign_keys {
             let ref_db = fk.ref_schema.as_deref().unwrap_or(db);
-            let ref_cols: Vec<String> = if fk.ref_cols.is_empty() {
-                is.table_by_name(ref_db, &fk.ref_table)
-                    .and_then(|parent| {
-                        parent
-                            .indices
-                            .iter()
-                            .find(|idx| idx.primary)
-                            .map(|idx| idx.columns.iter().map(|c| c.name.o().to_string()).collect())
-                    })
-                    .unwrap_or_default()
-            } else {
-                fk.ref_cols.clone()
-            };
+            let ref_cols: Vec<String> =
+                if fk.ref_cols.is_empty() {
+                    is.table_by_name(ref_db, &fk.ref_table)
+                        .and_then(|parent| {
+                            parent.indices.iter().find(|idx| idx.primary).map(|idx| {
+                                idx.columns.iter().map(|c| c.name.o().to_string()).collect()
+                            })
+                        })
+                        .unwrap_or_default()
+                } else {
+                    fk.ref_cols.clone()
+                };
             let unique_name = is
                 .table_by_name(ref_db, &fk.ref_table)
                 .and_then(|parent| {
@@ -1370,9 +1366,11 @@ fn referential_constraints(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
                         .find(|idx| {
                             idx.unique
                                 && idx.columns.len() == ref_cols.len()
-                                && idx.columns.iter().zip(&ref_cols).all(|(c, name)| {
-                                    c.name.o().eq_ignore_ascii_case(name)
-                                })
+                                && idx
+                                    .columns
+                                    .iter()
+                                    .zip(&ref_cols)
+                                    .all(|(c, name)| c.name.o().eq_ignore_ascii_case(name))
                         })
                         .map(|idx| {
                             if idx.primary {
@@ -1719,12 +1717,26 @@ fn estimate_partition_row_lengths(
 
 /// `INFORMATION_SCHEMA.VARIABLES_INFO` rows. `current` resolves the live
 /// GLOBAL value (a `SET GLOBAL` override), falling back to the default.
-pub fn variables_info(
-    current: &dyn Fn(&str) -> Option<String>,
-) -> (Vec<String>, Vec<Vec<Datum>>) {
+pub fn variables_info(current: &dyn Fn(&str) -> Option<String>) -> (Vec<String>, Vec<Vec<Datum>>) {
     // name, scope, default, min, max, possible values, is_noop
-    const VARIABLES: &[(&str, &str, &str, Option<&str>, Option<&str>, Option<&str>, &str)] = &[
-        ("innodb_compression_level", "GLOBAL", "6", None, None, None, "YES"),
+    const VARIABLES: &[(
+        &str,
+        &str,
+        &str,
+        Option<&str>,
+        Option<&str>,
+        Option<&str>,
+        &str,
+    )] = &[
+        (
+            "innodb_compression_level",
+            "GLOBAL",
+            "6",
+            None,
+            None,
+            None,
+            "YES",
+        ),
         (
             "tidb_txn_mode",
             "SESSION,GLOBAL",

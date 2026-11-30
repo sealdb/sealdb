@@ -68,7 +68,11 @@ impl GroupConcat {
                     let ord = compare_bytes(mode, a, b);
                     // TiDB's sort falls back to the raw bytes when the collation
                     // weights tie (`'Abc'` sorts before `'abc'`).
-                    if ord == Ordering::Equal { a.cmp(b) } else { ord }
+                    if ord == Ordering::Equal {
+                        a.cmp(b)
+                    } else {
+                        ord
+                    }
                 }
                 (Datum::Enum(a), Datum::Enum(b)) => {
                     let ord = compare_bytes(mode, &a.label, &b.label);

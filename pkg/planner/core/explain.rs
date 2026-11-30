@@ -4311,11 +4311,7 @@ fn emit_cop_children(
                             access: String::new(),
                             info: sel_info,
                         },
-                        if under_bushy {
-                            &deep_spine
-                        } else {
-                            &[]
-                        },
+                        if under_bushy { &deep_spine } else { &[] },
                     );
                     scan_depth += 1;
                 }
@@ -9093,7 +9089,10 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
                 Some(table) => rewrite_memtable_projection(
                     table,
                     exprs,
-                    matches!(child.as_ref(), PhysicalPlan::Sort { .. } | PhysicalPlan::TopN { .. }),
+                    matches!(
+                        child.as_ref(),
+                        PhysicalPlan::Sort { .. } | PhysicalPlan::TopN { .. }
+                    ),
                 ),
                 None => exprs.join(", "),
             };
@@ -11174,7 +11173,8 @@ fn swap_eq_key_build_first(key: &str, probe: &str, build: &str) -> String {
     let Some((left, right)) = rest.split_once(", ") else {
         return key.to_string();
     };
-    let (Some(left_tbl), Some(right_tbl)) = (eq_operand_table(left), eq_operand_table(right)) else {
+    let (Some(left_tbl), Some(right_tbl)) = (eq_operand_table(left), eq_operand_table(right))
+    else {
         return key.to_string();
     };
     if left_tbl.eq_ignore_ascii_case(probe) && right_tbl.eq_ignore_ascii_case(build) {
@@ -11404,8 +11404,10 @@ fn hash_join_explain_info(
         && bare_read(_left)
         && bare_read(_right)
         && est_rows(_right) + f64::EPSILON < est_rows(_left)
-        && let (Some(probe_tbl), Some(build_tbl)) =
-            (single_table_orig_name(_left), single_table_orig_name(_right))
+        && let (Some(probe_tbl), Some(build_tbl)) = (
+            single_table_orig_name(_left),
+            single_table_orig_name(_right),
+        )
     {
         equal_keys = equal_keys
             .into_iter()

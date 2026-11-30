@@ -163,13 +163,7 @@ impl ExecutorBuilder {
                 // plans keep the nested Projection (TiDB's EXPLAIN shape too), so
                 // fold them here when the body calls a sequence function.
                 if let Some(exec) = fold_derived_sequence_projection(
-                    child,
-                    &exprs,
-                    &names,
-                    stmt,
-                    &domain,
-                    current_db,
-                    &txn,
+                    child, &exprs, &names, stmt, &domain, current_db, &txn,
                 )? {
                     return Ok(exec);
                 }
@@ -372,9 +366,7 @@ impl ExecutorBuilder {
                 ) {
                     privilege_information_rows(&domain, &table)
                 } else if table.eq_ignore_ascii_case("variables_info") {
-                    sealdb_infoschema::tables::variables_info(&|name| {
-                        domain.global_override(name)
-                    })
+                    sealdb_infoschema::tables::variables_info(&|name| domain.global_override(name))
                 } else if table.eq_ignore_ascii_case("statements_summary")
                     || table.eq_ignore_ascii_case("statements_summary_history")
                 {
@@ -1942,11 +1934,53 @@ fn index_lookup_values(
                 .and_then(|expr| expr.in_const_on(&key))
                 .and_then(|values| values.into_iter().next()),
         };
+        // A non-literal equality (`c1 = date_format(@x, '%Y-%m-%d')`) was
+        // constant-folded while planning, so the plan is a point get but this
+        // statement still carries the dynamic expression. Evaluate it with the
+        // current session state (user variables, NOW(), …) to build the key.
+        let single = single.or_else(|| dynamic_eq_value(selection, &key));
         if let Some(value) = single {
             known.push((key, value));
         }
     }
     index_key_values(info, index, &known)
+}
+
+/// Value of `key = expr` when `expr` is not a literal but can be evaluated now
+/// (a function call over user variables, `NOW()`, and so on).
+fn dynamic_eq_value(
+    selection: Option<&sealdb_parser::ast::expressions::ExprNode>,
+    key: &str,
+) -> Option<sealdb_types::Datum> {
+    let selection = selection?;
+    for conjunct in selection.split_cnf() {
+        let sealdb_parser::ast::expressions::ExprNode::Binary(bin) = conjunct else {
+            continue;
+        };
+        if !matches!(
+            bin.op,
+            sealdb_parser::opcode::Op::Eq | sealdb_parser::opcode::Op::NullSafeEq
+        ) {
+            continue;
+        }
+        let other = if bin.left.expr_key().eq_ignore_ascii_case(key) {
+            &bin.right
+        } else if bin.right.expr_key().eq_ignore_ascii_case(key) {
+            &bin.left
+        } else {
+            continue;
+        };
+        if matches!(
+            other.as_ref(),
+            sealdb_parser::ast::expressions::ExprNode::Column(_)
+        ) {
+            continue;
+        }
+        if let Ok(value) = sealdb_expression::eval_expr(other) {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// Decode raw charset bytes to a UTF-8 string (TiDB `Charset.Decode`).
@@ -3189,10 +3223,7 @@ fn collation_modes_for(
 /// `GROUP_CONCAT … ORDER BY` keys, so `count(distinct v)` dedups `'abc'`/`'Abc'`
 /// under the column's `utf8mb4_general_ci` while a `utf8mb4_bin` argument keeps
 /// them apart.
-fn agg_input_collations(
-    spec: &FuncCallExpr,
-    scope: &CollationScope,
-) -> Result<Vec<CollateMode>> {
+fn agg_input_collations(spec: &FuncCallExpr, scope: &CollationScope) -> Result<Vec<CollateMode>> {
     let mut exprs: Vec<&ExprNode> = spec.args.iter().collect();
     exprs.extend(spec.order_by.iter().map(|(expr, _)| expr));
     exprs
@@ -3236,7 +3267,7 @@ fn wrap_join_keys(expr: ExprNode, scope: &CollationScope) -> Result<ExprNode> {
                             distinct: false,
                             order_by: Vec::new(),
                             separator: None,
-})
+                        })
                     };
                     binary.left = Box::new(wrap(*binary.left));
                     binary.right = Box::new(wrap(*binary.right));
@@ -3438,7 +3469,7 @@ fn fold_collation(expr: ExprNode, scope: &CollationScope) -> Result<ExprNode> {
                         distinct: false,
                         order_by: Vec::new(),
                         separator: None,
-});
+                    });
                     return Ok(if between.not {
                         ExprNode::Unary(sealdb_parser::ast::expressions::UnaryOpExpr {
                             op: sealdb_parser::opcode::Op::Not,
@@ -3477,7 +3508,7 @@ fn fold_collation(expr: ExprNode, scope: &CollationScope) -> Result<ExprNode> {
                         distinct: false,
                         order_by: Vec::new(),
                         separator: None,
-},
+                    },
                 ));
             }
             Ok(ExprNode::Like(PatternLikeExpr {
@@ -4248,7 +4279,7 @@ fn wrap_collation_comparison(
             distinct: false,
             order_by: Vec::new(),
             separator: None,
-}));
+        }));
     }
     Ok(ExprNode::Binary(BinaryOpExpr {
         op,
@@ -4589,7 +4620,8 @@ fn fold_derived_sequence_projection(
         current_db,
     );
     let inner_exprs = resolve_collation_exprs(domain, &seed_select, current_db, inner_exprs)?;
-    let inner_exprs = resolve_binary_case_convert_exprs(domain, &seed_select, current_db, inner_exprs);
+    let inner_exprs =
+        resolve_binary_case_convert_exprs(domain, &seed_select, current_db, inner_exprs);
     let inner_exprs = expr_index_read_exprs(domain, inner_child, current_db, inner_exprs);
     let Some(merged) = fold_derived_exprs(outer, columns, &inner_exprs) else {
         return Ok(None);
@@ -4724,9 +4756,7 @@ fn expr_calls_sequence(expr: &ExprNode) -> bool {
             sealdb_expression::sequence::is_sequence_func(&func.name)
                 || func.args.iter().any(expr_calls_sequence)
         }
-        ExprNode::Binary(bin) => {
-            expr_calls_sequence(&bin.left) || expr_calls_sequence(&bin.right)
-        }
+        ExprNode::Binary(bin) => expr_calls_sequence(&bin.left) || expr_calls_sequence(&bin.right),
         ExprNode::Unary(unary) => expr_calls_sequence(&unary.expr),
         ExprNode::Cast(cast) => expr_calls_sequence(&cast.expr),
         ExprNode::IsNull(is_null) => expr_calls_sequence(&is_null.expr),
@@ -5490,17 +5520,32 @@ fn statement_summary_rows(columns: &[String]) -> Vec<Vec<sealdb_types::Datum>> {
                     "SUM_WARNINGS" => Datum::I64(row.sum_warnings as i64),
                     "PLAN_CACHE_HITS" => Datum::I64(row.plan_cache_hits as i64),
                     "PLAN_IN_CACHE" => Datum::I64(i64::from(row.plan_in_cache)),
-                    "PLAN_IN_BINDING" | "SUM_COP_TASK_NUM" | "MEMORY_USAGE"
-                    | "DISK_USAGE" | "SUM_LATENCY" | "MAX_LATENCY" | "MIN_LATENCY"
+                    "PLAN_IN_BINDING"
+                    | "SUM_COP_TASK_NUM"
+                    | "MEMORY_USAGE"
+                    | "DISK_USAGE"
+                    | "SUM_LATENCY"
+                    | "MAX_LATENCY"
+                    | "MIN_LATENCY"
                     | "AVG_LATENCY"
-                    | "AVG_PARSE_LATENCY" | "MAX_PARSE_LATENCY" | "AVG_COMPILE_LATENCY"
-                    | "MAX_COMPILE_LATENCY" | "AVG_COP_PROCESS_TIME" | "MAX_COP_PROCESS_TIME"
-                    | "AVG_PROCESS_TIME" | "MAX_PROCESS_TIME" | "AVG_WAIT_TIME"
-                    | "MAX_WAIT_TIME" | "AVG_BACKOFF_TIME" | "MAX_BACKOFF_TIME"
-                    | "AVG_TOTAL_KEYS" | "MAX_TOTAL_KEYS" | "AVG_PROCESSED_KEYS"
-                    | "MAX_PROCESSED_KEYS" | "AVG_PREV_STMT_TIME" | "MAX_PREV_STMT_TIME" => {
-                        Datum::I64(0)
-                    }
+                    | "AVG_PARSE_LATENCY"
+                    | "MAX_PARSE_LATENCY"
+                    | "AVG_COMPILE_LATENCY"
+                    | "MAX_COMPILE_LATENCY"
+                    | "AVG_COP_PROCESS_TIME"
+                    | "MAX_COP_PROCESS_TIME"
+                    | "AVG_PROCESS_TIME"
+                    | "MAX_PROCESS_TIME"
+                    | "AVG_WAIT_TIME"
+                    | "MAX_WAIT_TIME"
+                    | "AVG_BACKOFF_TIME"
+                    | "MAX_BACKOFF_TIME"
+                    | "AVG_TOTAL_KEYS"
+                    | "MAX_TOTAL_KEYS"
+                    | "AVG_PROCESSED_KEYS"
+                    | "MAX_PROCESSED_KEYS"
+                    | "AVG_PREV_STMT_TIME"
+                    | "MAX_PREV_STMT_TIME" => Datum::I64(0),
                     _ => Datum::Null,
                 })
                 .collect()

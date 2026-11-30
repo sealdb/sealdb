@@ -949,12 +949,7 @@ impl Domain {
     /// shard-bit allocator: the base advances honouring `@@auto_increment_increment`
     /// / `@@auto_increment_offset`, while the global high-water mark advances in
     /// cache-sized batches.
-    pub fn next_auto_random_id(
-        &self,
-        table_id: i64,
-        increment: i64,
-        offset: i64,
-    ) -> Result<i64> {
+    pub fn next_auto_random_id(&self, table_id: i64, increment: i64, offset: i64) -> Result<i64> {
         let increment = increment.max(1);
         let offset = offset.max(1);
         let mut inner = self.inner.lock().expect("domain handle lock");
@@ -978,9 +973,7 @@ impl Domain {
                 persist_meta(self.storage.as_ref(), &mut inner.meta)?;
             }
         }
-        inner
-            .auto_random_chunks
-            .insert(table_id, (first, end));
+        inner.auto_random_chunks.insert(table_id, (first, end));
         Ok(first)
     }
 
@@ -1194,11 +1187,7 @@ impl Domain {
     }
 
     /// Look up a SEQUENCE by name, with TiDB's error codes.
-    fn sequence_table(
-        inner: &Inner,
-        schema: &str,
-        name: &str,
-    ) -> Result<(i64, TableInfo)> {
+    fn sequence_table(inner: &Inner, schema: &str, name: &str) -> Result<(i64, TableInfo)> {
         let qualified = format!("{schema}.{name}");
         let db = inner.infoschema.schema_by_name(schema).ok_or_else(|| {
             sealdb_errno::Error::new(
@@ -1236,10 +1225,9 @@ impl Domain {
         if let Some((next, remaining, step)) = inner.sequence_blocks.get(&table_id).copied()
             && remaining > 0
         {
-            inner.sequence_blocks.insert(
-                table_id,
-                (next.saturating_add(step), remaining - 1, step),
-            );
+            inner
+                .sequence_blocks
+                .insert(table_id, (next.saturating_add(step), remaining - 1, step));
             return Ok(next);
         }
         let qualified = format!("{schema}.{name}");
@@ -1259,7 +1247,11 @@ impl Domain {
                     format!("Sequence '{qualified}' has run out"),
                 ));
             }
-            base = i128::from(if step > 0 { seq.min_value } else { seq.max_value });
+            base = i128::from(if step > 0 {
+                seq.min_value
+            } else {
+                seq.max_value
+            });
         }
         // The cached block never leaves `[min_value, max_value]`.
         let cache = i128::from(if seq.cache { seq.cache_value.max(1) } else { 1 });
@@ -1273,11 +1265,7 @@ impl Domain {
         seq.next_value = clamp_i128(base + i128::from(step) * i128::from(block));
         inner.sequence_blocks.insert(
             table_id,
-            (
-                clamp_i128(base + i128::from(step)),
-                block - 1,
-                step,
-            ),
+            (clamp_i128(base + i128::from(step)), block - 1, step),
         );
         inner.meta.update_table(db_id, &info)?;
         inner.infoschema = InfoSchema::from_meta(&inner.meta)?;

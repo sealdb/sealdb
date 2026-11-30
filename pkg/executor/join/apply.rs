@@ -328,7 +328,7 @@ fn materialize(
             distinct: func.distinct,
             order_by: Vec::new(),
             separator: None,
-})),
+        })),
         ExprNode::Cast(cast) => Ok(ExprNode::Cast(FuncCastExpr {
             expr: Box::new(materialize(&cast.expr, ctx, cache)?),
             target: cast.target.clone(),
@@ -829,7 +829,7 @@ fn bind_expr(
             distinct: func.distinct,
             order_by: Vec::new(),
             separator: None,
-}),
+        }),
         ExprNode::Cast(cast) => ExprNode::Cast(FuncCastExpr {
             expr: Box::new(bind_expr(&cast.expr, ctx, inner_tables, inner_cols)),
             target: cast.target.clone(),

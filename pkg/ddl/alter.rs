@@ -4,11 +4,10 @@
 // multi-schema-state jobs.
 use crate::create_table::{
     affinity_setting, field_type_from_name, is_temporal_type, make_check_constraint,
-    next_check_constraint_name, normalize_default,
-    referenced_by_foreign_key, references_identifier, requote_default,
-    resolve_qualified_column_name, ttl_column_name, validate_column_name, validate_default_fsp,
-    validate_default_literal, validate_display_width, validate_generated_auto_increment,
-    validate_generated_column_refs, validate_generated_expr,
+    next_check_constraint_name, normalize_default, referenced_by_foreign_key,
+    references_identifier, requote_default, resolve_qualified_column_name, ttl_column_name,
+    validate_column_name, validate_default_fsp, validate_default_literal, validate_display_width,
+    validate_generated_auto_increment, validate_generated_column_refs, validate_generated_expr,
 };
 use crate::index::{add_index, backfill_index, drop_index_keys, remove_index};
 use crate::partition::{
@@ -18,25 +17,22 @@ use crate::partition::{
 use crate::table::resolve_name;
 use sealdb_errno::{
     ERR_BAD_DB, ERR_BAD_FIELD, ERR_BLOB_USED_AS_KEY, ERR_CANT_DROP_FIELD_OR_KEY,
-    ERR_CANT_REMOVE_ALL_FIELDS, ERR_COLUMN_HAS_EXPRESSION_INDEX_DEPENDENT,
-    ERR_COLUMN_REFERENCED_BY_PARTIAL_INDEX,
-    ERR_COLUMN_WITH_GENERATED_DEPENDENCIES, ERR_DEPENDENT_BY_FOREIGN_KEY,
-    ERR_DEPENDENT_BY_GENERATED_COLUMN, ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL,
-    ERR_DEPENDENT_BY_REFERENCED_TABLE, ERR_CHECK_CONSTRAINT_VIOLATED, ERR_CONSTRAINT_DOES_NOT_EXIST,
+    ERR_CANT_REMOVE_ALL_FIELDS, ERR_CHECK_CONSTRAINT_VIOLATED,
+    ERR_COLUMN_HAS_EXPRESSION_INDEX_DEPENDENT, ERR_COLUMN_REFERENCED_BY_PARTIAL_INDEX,
+    ERR_COLUMN_WITH_GENERATED_DEPENDENCIES, ERR_CONSTRAINT_DOES_NOT_EXIST,
+    ERR_DEPENDENT_BY_FOREIGN_KEY, ERR_DEPENDENT_BY_GENERATED_COLUMN,
+    ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL, ERR_DEPENDENT_BY_REFERENCED_TABLE,
     ERR_DROP_COLUMN_WITH_CHECK_CONSTRAINT, ERR_DROP_INDEX_NEEDED_IN_FK, ERR_DUP_FIELDNAME,
     ERR_DUP_KEYNAME, ERR_FK_COLUMN_CANNOT_CHANGE, ERR_FK_COLUMN_CANNOT_CHANGE_CHILD,
     ERR_FK_INCOMPATIBLE_COLUMNS, ERR_FORBID_SCHEMA_CHANGE, ERR_INVALID_AUTO_RANDOM,
-    ERR_KEY_DOES_NOT_EXIST, ERR_NO_SUCH_TABLE, ERR_OPT_ON_TEMPORARY_TABLE,
-    ERR_PARSE_ERROR,
+    ERR_KEY_DOES_NOT_EXIST, ERR_NO_SUCH_TABLE, ERR_OPT_ON_TEMPORARY_TABLE, ERR_PARSE_ERROR,
     ERR_PK_INDEX_CANT_BE_INVISIBLE, ERR_PRIMARY_CANT_HAVE_NULL, ERR_TABLE_EXISTS,
     ERR_TABLE_MUST_HAVE_COLUMNS, ERR_TOO_LONG_FIELD_COMMENT, ERR_TOO_LONG_TABLE_COMMENT,
     ERR_TOO_MANY_FIELDS, ERR_TTL_DROP_COLUMN, ERR_TTL_FK_REFERENCED, ERR_TTL_INVALID_COLUMN,
     ERR_TTL_NO_CONFIG, ERR_UNKNOWN_ERROR, ERR_UNKNOWN_PARTITION, ERR_UNSUPPORTED_DDL_OPERATION,
     ERR_UNSUPPORTED_MODIFY_CHARSET, ERR_UNSUPPORTED_ON_CACHE_TABLE,
-    ERR_UNSUPPORTED_ON_GENERATED_COLUMN,
-    ERR_UNSUPPORTED_USING_SEQUENCE_AS_DEFAULT_VALUE,
-    ERR_WARN_TABLE_TYPE_NOT_SUPPORT_FULLTEXT,
-    ERR_WRONG_OBJECT, Error, Result,
+    ERR_UNSUPPORTED_ON_GENERATED_COLUMN, ERR_UNSUPPORTED_USING_SEQUENCE_AS_DEFAULT_VALUE,
+    ERR_WARN_TABLE_TYPE_NOT_SUPPORT_FULLTEXT, ERR_WRONG_OBJECT, Error, Result,
 };
 use sealdb_infoschema::InfoSchema;
 use sealdb_kv::Storage;
@@ -113,9 +109,7 @@ pub fn alter_table(
         if stmt
             .specs
             .iter()
-            .filter(|spec| {
-                !matches!(spec, AlterTableSpec::Algorithm(_) | AlterTableSpec::Lock(_))
-            })
+            .filter(|spec| !matches!(spec, AlterTableSpec::Algorithm(_) | AlterTableSpec::Lock(_)))
             .count()
             > 1
             && stmt.specs.iter().any(|spec| {
@@ -254,7 +248,9 @@ pub fn alter_table(
                 _ => &ColumnPosition::None,
             };
             if let ColumnPosition::After(after) = position
-                && drop_names.iter().any(|name| name.eq_ignore_ascii_case(after))
+                && drop_names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(after))
             {
                 return Err(same_column(&after.to_lowercase()));
             }
@@ -276,10 +272,7 @@ pub fn alter_table(
                             IndexPart::Expression(text) => refs.extend(expr_columns(text)),
                         }
                     }
-                    if let Some(col) = refs
-                        .into_iter()
-                        .find(|col| changed_cols.contains(col))
-                    {
+                    if let Some(col) = refs.into_iter().find(|col| changed_cols.contains(col)) {
                         return Err(same_column(&col));
                     }
                 }
@@ -313,9 +306,9 @@ pub fn alter_table(
                 AlterTableSpec::ChangeColumn {
                     new_name, position, ..
                 } => (Some(new_name.as_str()), position),
-                AlterTableSpec::ModifyColumn {
-                    name, position, ..
-                } => (Some(name.as_str()), position),
+                AlterTableSpec::ModifyColumn { name, position, .. } => {
+                    (Some(name.as_str()), position)
+                }
                 _ => (None, &ColumnPosition::None),
             };
             let ColumnPosition::After(after) = position else {
@@ -631,9 +624,9 @@ pub fn alter_table(
             }
             AlterTableSpec::AutoRandomBase(base) => {
                 let (schema, table) = resolve_name(&stmt.table, current_db)?;
-                let db = snapshot
-                    .schema_by_name(&schema)
-                    .ok_or_else(|| Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'")))?;
+                let db = snapshot.schema_by_name(&schema).ok_or_else(|| {
+                    Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'"))
+                })?;
                 let mut info = snapshot
                     .table_by_name(&schema, &table)
                     .cloned()
@@ -649,9 +642,9 @@ pub fn alter_table(
             }
             AlterTableSpec::PartitionPlacementPolicy { partition, policy } => {
                 let (schema, table) = resolve_name(&stmt.table, current_db)?;
-                let db = snapshot
-                    .schema_by_name(&schema)
-                    .ok_or_else(|| Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'")))?;
+                let db = snapshot.schema_by_name(&schema).ok_or_else(|| {
+                    Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'"))
+                })?;
                 let mut info = snapshot
                     .table_by_name(&schema, &table)
                     .cloned()
@@ -1068,13 +1061,7 @@ pub fn alter_table(
                     );
                 } else {
                     alter_check_enforced(
-                        meta,
-                        &snapshot,
-                        stmt,
-                        name,
-                        *enforced,
-                        current_db,
-                        storage,
+                        meta, &snapshot, stmt, name, *enforced, current_db, storage,
                     )?;
                 }
             }
@@ -1405,18 +1392,41 @@ fn alter_column_default(
     };
     if let Some(default) = default {
         let field_type = info.columns[pos].field_type.clone();
+        // A sequence default is integer-only (8228) even though the parser
+        // stores it behind the expression-default marker like `nextval(seq)`.
         let sequence_default = crate::create_table::is_sequence_default_expr(default);
         if sequence_default {
             crate::create_table::validate_sequence_default_type(name, &field_type)?;
         }
-        let default = normalize_default(&field_type, default);
-        if !sequence_default {
-            validate_default_literal(name, &field_type, Some(&default))?;
-            validate_default_fsp(name, &field_type, Some(&default))?;
-        }
-        info.columns[pos].default_expr = Some(default);
+        // A parenthesized function default keeps its body and is evaluated per
+        // row (`DefaultIsExpr`).
+        let expr_default = default
+            .trim()
+            .strip_prefix(sealdb_parser::sqlparser_bridge::lower::DEFAULT_EXPR_MARKER)
+            .map(str::to_string);
+        let stored = match &expr_default {
+            Some(text) => Some(text.clone()),
+            None => {
+                let default = normalize_default(&field_type, default);
+                if !sequence_default {
+                    validate_default_literal(name, &field_type, Some(&default))?;
+                    validate_default_fsp(name, &field_type, Some(&default))?;
+                }
+                // A literal default on BLOB/TEXT/JSON is 1101 in strict mode
+                // (outside it the default is dropped).
+                crate::create_table::normalize_lob_default(name, &field_type, Some(default))?
+            }
+        };
+        info.columns[pos].default_expr = stored;
+        info.columns[pos].default_is_expr = expr_default.is_some();
+        info.columns[pos].no_default = false;
     } else {
+        // TiDB `ALTER COLUMN … DROP DEFAULT` leaves the column without any
+        // default at all: `INSERT` omitting it is 1364 even when nullable.
         info.columns[pos].default_expr = None;
+        info.columns[pos].origin_default_expr = None;
+        info.columns[pos].default_is_expr = false;
+        info.columns[pos].no_default = true;
     }
     meta.update_table(db.id, &info)?;
     meta.gen_schema_version()?;
@@ -1586,21 +1596,52 @@ fn add_column(
     // A parenthesized expression default must be replica-safe (TiDB 1674);
     // `ALTER TABLE … ADD COLUMN … DEFAULT (uuid())` is rejected before any row
     // is rewritten.
-    if let Some(default) = column.default.as_deref() {
+    // A function-call default keeps its body: TiDB marks the column
+    // `DefaultIsExpr` and prints it back inside parentheses.
+    let expr_default = column.default.as_deref().and_then(|default| {
+        default
+            .trim()
+            .strip_prefix(sealdb_parser::sqlparser_bridge::lower::DEFAULT_EXPR_MARKER)
+            .map(str::to_string)
+    });
+    if let Some(text) = &expr_default {
+        // TiDB's ADD COLUMN path only accepts the two replica-safe shapes it
+        // can evaluate on the TiKV side (`date_format`/`str_to_date`);
+        // every other function is rejected as binlog-unsafe (1674).
+        let top = text
+            .split('(')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(top.as_str(), "date_format" | "str_to_date") {
+            return Err(Error::new(
+                1674,
+                "Statement is unsafe because it uses a system function that may \
+                 return a different value on the slave",
+            ));
+        }
+        // Safe shapes still go through the function whitelist (3770 for a
+        // disallowed argument, e.g. an unsupported DATE_FORMAT pattern).
+        let expr = sealdb_parser::sqlparser_bridge::lower::parse_expr(text)?;
+        sealdb_parser::sqlparser_bridge::lower::validate_default_func_expr(&column.name, &expr)?;
+    } else if let Some(default) = column.default.as_deref() {
         crate::create_table::validate_default_expr_any(default)?;
     }
     // Normalize a literal default to the column type (TiDB rounds temporal
     // defaults to the column's fractional precision at DDL time).
-    new_col.default_expr = crate::create_table::normalize_lob_default(
-        &column.name,
-        &new_col.field_type,
-        column.default.as_deref().map(|default| {
-            crate::create_table::normalize_expression_default(&normalize_default(
-                &new_col.field_type,
-                default,
-            ))
-        }),
-    )?;
+    new_col.default_expr = match (&expr_default, column.default.as_deref()) {
+        (Some(text), _) => Some(text.clone()),
+        (None, Some(default)) => crate::create_table::normalize_lob_default(
+            &column.name,
+            &new_col.field_type,
+            Some(crate::create_table::normalize_expression_default(
+                &normalize_default(&new_col.field_type, default),
+            )),
+        )?,
+        (None, None) => None,
+    };
+    new_col.default_is_expr = expr_default.is_some();
     new_col.auto_random = column.auto_random;
     // TiDB `validateCommentLength` for the new column's comment (1629).
     new_col.comment = crate::create_table::validate_comment_length(
@@ -1626,25 +1667,26 @@ fn add_column(
     // TiDB `decodeEnumSetBinaryLiteralToUTF8` for `ADD COLUMN`.
     crate::create_table::decode_enum_set_binary_literals(&mut new_col.field_type);
     validate_display_width(new_col.name.o(), &new_col.field_type)?;
-    validate_default_literal(
-        new_col.name.o(),
-        &new_col.field_type,
-        new_col.default_expr.as_deref(),
-    )?;
-    validate_default_fsp(
-        new_col.name.o(),
-        &new_col.field_type,
-        new_col.default_expr.as_deref(),
-    )?;
+    if !new_col.default_is_expr {
+        validate_default_literal(
+            new_col.name.o(),
+            &new_col.field_type,
+            new_col.default_expr.as_deref(),
+        )?;
+        validate_default_fsp(
+            new_col.name.o(),
+            &new_col.field_type,
+            new_col.default_expr.as_deref(),
+        )?;
+    }
     crate::create_table::validate_on_update(
         new_col.name.o(),
         &new_col.field_type,
         column.on_update.as_deref(),
     )?;
-    new_col.on_update_expr = column
-        .on_update
-        .as_deref()
-        .and_then(|expr| crate::create_table::canonical_temporal_default(&new_col.field_type, expr));
+    new_col.on_update_expr = column.on_update.as_deref().and_then(|expr| {
+        crate::create_table::canonical_temporal_default(&new_col.field_type, expr)
+    });
     crate::create_table::check_column_attributes(new_col.name.o(), &new_col.field_type)?;
     if info.columns.len() >= 1017 {
         return Err(Error::new(ERR_TOO_MANY_FIELDS, "Too many columns"));
@@ -1679,8 +1721,27 @@ fn column_default_datum(col: &ColumnInfo) -> Result<Option<sealdb_types::Datum>>
         return Ok(None);
     };
     let expr = sealdb_parser::sqlparser_bridge::lower::parse_expr(text)?;
-    let value = sealdb_expression::eval_expr_with_row(&expr, &[], &[])?;
-    Ok(Some(value.cast(&col.field_type)?))
+    let value = sealdb_expression::with_default_expr_eval(|| {
+        sealdb_expression::eval_expr_with_row(&expr, &[], &[])
+    })?;
+    let value = value.cast(&col.field_type)?;
+    // An ENUM/SET default must name a declared member (or a `,`-separated
+    // SET combination); anything else truncates to the empty value and is an
+    // error in strict mode, exactly like an INSERT of that label.
+    if matches!(col.field_type.tp, TYPE_ENUM | TYPE_SET)
+        && let sealdb_types::Datum::Bytes(bytes) = &value
+        && !bytes.is_empty()
+        && col.field_type.enum_set_number(bytes) == 0
+    {
+        if strict_sql_mode() {
+            return Err(Error::new(
+                sealdb_errno::ERR_WARN_DATA_TRUNCATED,
+                "Data truncated for column '%s' at row %d",
+            ));
+        }
+        return Ok(Some(sealdb_types::Datum::Bytes(Vec::new())));
+    }
+    Ok(Some(value))
 }
 
 /// `ALTER TABLE … ADD COLUMN … DEFAULT x` fills existing rows with `x`
@@ -2151,16 +2212,22 @@ fn validate_existing_rows(
             let values: Vec<sealdb_types::Datum> = info
                 .columns
                 .iter()
-                .map(|column| by_id.remove(&column.id).unwrap_or(sealdb_types::Datum::Null))
+                .map(|column| {
+                    by_id
+                        .remove(&column.id)
+                        .unwrap_or(sealdb_types::Datum::Null)
+                })
                 .collect();
             for check in checks {
                 if !check.enforced {
                     continue;
                 }
-                let Ok(expr) = sealdb_parser::sqlparser_bridge::lower::parse_expr(&check.expr) else {
+                let Ok(expr) = sealdb_parser::sqlparser_bridge::lower::parse_expr(&check.expr)
+                else {
                     continue;
                 };
-                let Ok(datum) = sealdb_expression::eval_expr_with_row(&expr, &names, &values) else {
+                let Ok(datum) = sealdb_expression::eval_expr_with_row(&expr, &names, &values)
+                else {
                     continue;
                 };
                 if sealdb_expression::truthy(&datum) == Some(false) {
@@ -2429,12 +2496,23 @@ fn drop_column(
             .iter()
             .any(|c| c.name.o().eq_ignore_ascii_case(name))
     }) {
-        // TiDB refuses `DROP COLUMN` of an indexed column for a single-spec
-        // ALTER (1235), but a multi-schema change lets the statement through:
-        // the indexes covering the column are dropped together with it. A later
-        // spec that still addresses such an index sees it gone (1176).
-        if !multi_spec {
-            return Err(Error::unsupported("DROP COLUMN used by INDEX"));
+        // TiDB refuses to drop a column covered by a composite index or a
+        // primary key (8200 message below); the indexes of a plain column are
+        // dropped together with it.
+        let covered_by_composite = info.indices.iter().any(|idx| {
+            (idx.primary || idx.columns.len() > 1)
+                && idx
+                    .columns
+                    .iter()
+                    .any(|c| c.name.o().eq_ignore_ascii_case(name))
+        });
+        if covered_by_composite && !multi_spec {
+            return Err(Error::new(
+                8200,
+                format!(
+                    "can't drop column {name} with composite index covered or Primary Key covered now"
+                ),
+            ));
         }
         let mut covered: Vec<i64> = info
             .indices
@@ -2471,8 +2549,7 @@ fn drop_column(
         ));
     }
     info.columns.remove(pos);
-    info.checks
-        .retain(|check| !check_is_on_column(check, name));
+    info.checks.retain(|check| !check_is_on_column(check, name));
     recompute_column_offsets(&mut info);
     meta.update_table(db.id, &info)?;
     meta.gen_schema_version()?;
@@ -2832,7 +2909,11 @@ fn change_column(
             }
         }
         if auto_random.is_some() {
-            crate::create_table::validate_auto_random_bits(auto_random, auto_random_range, &new_ft)?;
+            crate::create_table::validate_auto_random_bits(
+                auto_random,
+                auto_random_range,
+                &new_ft,
+            )?;
         }
     }
     if converted_from_auto_inc {
@@ -2991,18 +3072,28 @@ fn change_column(
     if sequence_default {
         crate::create_table::validate_sequence_default_type(new_name, &new_ft)?;
     }
-    let effective_default = crate::create_table::normalize_lob_default(
-        new_name,
-        &new_ft,
+    // A function-call default keeps its body (see `add_column`).
+    let expr_default = default.and_then(|default| {
         default
-            .map(|default| default.to_string())
-            .map(|default| normalize_default(&new_ft, &default)),
-    )?;
+            .trim()
+            .strip_prefix(sealdb_parser::sqlparser_bridge::lower::DEFAULT_EXPR_MARKER)
+            .map(str::to_string)
+    });
+    let effective_default = match (&expr_default, default) {
+        (Some(text), _) => Some(text.clone()),
+        (None, Some(default)) => crate::create_table::normalize_lob_default(
+            new_name,
+            &new_ft,
+            Some(normalize_default(&new_ft, default)),
+        )?,
+        (None, None) => None,
+    };
     validate_display_width(new_name, &new_ft)?;
-    if !sequence_default {
+    if !sequence_default && expr_default.is_none() {
         validate_default_literal(new_name, &new_ft, effective_default.as_deref())?;
         validate_default_fsp(new_name, &new_ft, effective_default.as_deref())?;
     }
+    info.columns[pos].default_is_expr = expr_default.is_some();
     match effective_default {
         Some(default) => {
             info.columns[pos].origin_default_expr =
@@ -3048,7 +3139,11 @@ fn change_column(
         // truncation error keeps the original name.
         let multi_spec = stmt.specs.len() > 1;
         let old_name = info.columns[pos].name.o().to_string();
-        let convert_name = if multi_spec { old_name.as_str() } else { new_name };
+        let convert_name = if multi_spec {
+            old_name.as_str()
+        } else {
+            new_name
+        };
         rewrite_column_rows(
             storage,
             &info,
@@ -3186,7 +3281,9 @@ fn rewrite_column_rows(
                     {
                         return Err(Error::new(
                             sealdb_errno::ERR_WARN_DATA_TRUNCATED,
-                            format!("Data truncated for column '{null_error_name}' at row {row_no}"),
+                            format!(
+                                "Data truncated for column '{null_error_name}' at row {row_no}"
+                            ),
                         ));
                     }
                     value = convert_column_value(
@@ -3472,10 +3569,7 @@ fn convert_column_value(
     if ft.tp == sealdb_types::field_type::TYPE_STRING
         && ft.charset != "binary"
         && ft.flen > 0
-        && String::from_utf8_lossy(&value.as_bytes())
-            .chars()
-            .count()
-            > ft.flen as usize
+        && String::from_utf8_lossy(&value.as_bytes()).chars().count() > ft.flen as usize
     {
         let msg = format!(
             "Data truncated for column '{col_name}', value is '{}'",
@@ -4293,15 +4387,16 @@ fn datum_text(value: &sealdb_types::Datum) -> String {
 /// truncation warnings. `None` for values that do not carry a decimal spelling.
 fn decimal_source_scale(value: &sealdb_types::Datum) -> Option<(String, usize)> {
     match value {
-        sealdb_types::Datum::Decimal(d) => {
-            Some((d.to_string(), d.frac_digits().max(0) as usize))
-        }
+        sealdb_types::Datum::Decimal(d) => Some((d.to_string(), d.frac_digits().max(0) as usize)),
         sealdb_types::Datum::Bytes(bytes) | sealdb_types::Datum::Bit(bytes) => {
             let text = String::from_utf8_lossy(bytes).trim().to_string();
             if sealdb_types::mydecimal::MyDecimal::parse(&text).is_err() {
                 return None;
             }
-            let scale = text.split_once('.').map(|(_, frac)| frac.len()).unwrap_or(0);
+            let scale = text
+                .split_once('.')
+                .map(|(_, frac)| frac.len())
+                .unwrap_or(0);
             Some((text, scale))
         }
         _ => None,
@@ -4655,10 +4750,7 @@ fn rename_table_pairs(
         let new_db = is
             .schema_by_name(&new_schema)
             .ok_or_else(|| Error::new(ERR_BAD_DB, format!("Unknown database '{new_schema}'")))?;
-        sources.push((
-            schema.to_ascii_lowercase(),
-            table.to_ascii_lowercase(),
-        ));
+        sources.push((schema.to_ascii_lowercase(), table.to_ascii_lowercase()));
         planned.push(Planned {
             old_db_id: db.id,
             old_schema: schema,
@@ -4673,13 +4765,11 @@ fn rename_table_pairs(
         let Some(existing) = is.table_by_name(&new_schema, &new_table) else {
             continue;
         };
-        let unchanged = plan
-            .old_schema
-            .eq_ignore_ascii_case(&new_schema)
+        let unchanged = plan.old_schema.eq_ignore_ascii_case(&new_schema)
             && plan.info.name.o().eq_ignore_ascii_case(&new_table);
-        let moved_away = sources
-            .iter()
-            .any(|(s, t)| s.eq_ignore_ascii_case(&new_schema) && t.eq_ignore_ascii_case(&new_table));
+        let moved_away = sources.iter().any(|(s, t)| {
+            s.eq_ignore_ascii_case(&new_schema) && t.eq_ignore_ascii_case(&new_table)
+        });
         if !unchanged && !moved_away && existing.id != plan.info.id {
             return Err(Error::new(
                 ERR_TABLE_EXISTS,

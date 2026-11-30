@@ -256,7 +256,7 @@ fn fill_window_agg(
         distinct: false,
         order_by: Vec::new(),
         separator: None,
-};
+    };
     if window.spec.frame.is_none() && window.spec.order_by.is_empty() {
         let mut agg = build_agg_func(&spec, &[])?;
         for idx in ordered {

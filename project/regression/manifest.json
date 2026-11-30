@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 169,
+      "green": 170,
       "in_progress": 9,
       "local": 9,
-      "pending": 66
+      "pending": 65
     },
     "by_wave": {
       "D": 2,
@@ -360,7 +360,7 @@
     {
       "name": "ddl/default_as_expression",
       "wave": "R6",
-      "status": "pending",
+      "status": "green",
       "test": "t/ddl/default_as_expression.test",
       "result": "r/ddl/default_as_expression.result",
       "has_result": true,

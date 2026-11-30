@@ -519,20 +519,30 @@ impl Executor for ShowExec {
                                 Datum::I64(0),
                                 Datum::Null,
                                 Datum::Null,
-                                Datum::Bytes(if not_null { Vec::new() } else { b"YES".to_vec() }),
+                                Datum::Bytes(if not_null {
+                                    Vec::new()
+                                } else {
+                                    b"YES".to_vec()
+                                }),
                                 Datum::Bytes(b"BTREE".to_vec()),
                                 Datum::Bytes(Vec::new()),
                                 Datum::Bytes(Vec::new()),
-                                Datum::Bytes(if idx.invisible { b"NO".to_vec() } else { b"YES".to_vec() }),
+                                Datum::Bytes(if idx.invisible {
+                                    b"NO".to_vec()
+                                } else {
+                                    b"YES".to_vec()
+                                }),
                                 Datum::Null,
-                                Datum::Bytes(
-                                    if idx.primary && clustered_pk {
-                                        b"YES".to_vec()
-                                    } else {
-                                        b"NO".to_vec()
-                                    },
-                                ),
-                                Datum::Bytes(if idx.global { b"YES".to_vec() } else { b"NO".to_vec() }),
+                                Datum::Bytes(if idx.primary && clustered_pk {
+                                    b"YES".to_vec()
+                                } else {
+                                    b"NO".to_vec()
+                                }),
+                                Datum::Bytes(if idx.global {
+                                    b"YES".to_vec()
+                                } else {
+                                    b"NO".to_vec()
+                                }),
                             ]
                         })
                     })
@@ -968,7 +978,15 @@ fn column_row(info: &TableInfo, col: &ColumnInfo, full: bool) -> Vec<Datum> {
     // of a unique / non-unique secondary index (MySQL `Field::Key`).
     let in_index =
         |idx: &sealdb_meta::IndexInfo| idx.columns.first().is_some_and(|c| c.offset == col.offset);
-    let key = if info.indices.iter().any(|idx| idx.primary && in_index(idx)) {
+    // MySQL flags every member of a PRIMARY KEY with `PRI`, but only the
+    // first column of a secondary key with `UNI` / `MUL`.
+    let in_primary =
+        |idx: &sealdb_meta::IndexInfo| idx.columns.iter().any(|c| c.offset == col.offset);
+    let key = if info
+        .indices
+        .iter()
+        .any(|idx| idx.primary && in_primary(idx))
+    {
         "PRI"
     } else if info.indices.iter().any(|idx| idx.unique && in_index(idx)) {
         "UNI"
@@ -982,10 +1000,19 @@ fn column_row(info: &TableInfo, col: &ColumnInfo, full: bool) -> Vec<Datum> {
     } else {
         "YES"
     };
-    // MySQL `Field::Extra`: generated columns are flagged and may not be written.
+    // MySQL `Field::Extra`: generated columns are flagged and may not be
+    // written; a parenthesized `DEFAULT (expr)` reports `DEFAULT_GENERATED`.
     let extra = match col.generated_expr {
         Some(_) if col.generated_stored => "STORED GENERATED",
         Some(_) => "VIRTUAL GENERATED",
+        None if col.default_is_expr
+            || col
+                .default_expr
+                .as_deref()
+                .is_some_and(|expr| expr.trim_start().starts_with('(')) =>
+        {
+            "DEFAULT_GENERATED"
+        }
         None => "",
     };
     row.extend([
@@ -1049,7 +1076,11 @@ fn render_create_system_view(table: &str) -> Option<String> {
         .map(|(column, (sql_type, nullable))| {
             format!(
                 "  `{column}` {sql_type}{}",
-                if *nullable { " DEFAULT NULL" } else { " NOT NULL" }
+                if *nullable {
+                    " DEFAULT NULL"
+                } else {
+                    " NOT NULL"
+                }
             )
         })
         .collect();
@@ -1110,9 +1141,15 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i64>) -> String {
                 if !(default.eq_ignore_ascii_case("null")
                     && col.field_type.flag & NOT_NULL_FLAG != 0)
                 {
-                    line.push_str(&format!(" DEFAULT {default}"));
+                    // A function-call default prints parenthesized: TiDB stores
+                    // the bare body and wraps it in `DEFAULT (…)`.
+                    if col.default_is_expr && !default.trim_start().starts_with('(') {
+                        line.push_str(&format!(" DEFAULT ({default})"));
+                    } else {
+                        line.push_str(&format!(" DEFAULT {default}"));
+                    }
                 }
-            } else if col.field_type.flag & NOT_NULL_FLAG == 0 {
+            } else if col.field_type.flag & NOT_NULL_FLAG == 0 && !col.no_default {
                 // TiDB spells the implicit NULL of a timestamp column out only
                 // when it also has no default (`timestamp NULL DEFAULT NULL`).
                 if col.field_type.tp == sealdb_types::field_type::TYPE_TIMESTAMP {
@@ -1129,11 +1166,10 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i64>) -> String {
             line
         })
         .collect();
-    // TiDB emits the PRIMARY KEY at its storage position: a clustered primary
-    // key is index 0 and comes first, a NONCLUSTERED one is a secondary index
-    // created after the declared keys and therefore prints last.
+    // TiDB `SHOW CREATE TABLE` walks `TableInfo.Indices` in stored order: a
+    // NONCLUSTERED PRIMARY KEY prints wherever it was created (in the CREATE
+    // TABLE declaration, or last after a later `ALTER … ADD PRIMARY KEY`).
     let mut key_lines: Vec<String> = Vec::new();
-    let mut primary_line: Option<String> = None;
     for idx in &info.indices {
         let key = if idx.primary {
             "PRIMARY KEY"
@@ -1152,8 +1188,14 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i64>) -> String {
                     .find(|col| col.hidden && col.name.o().eq_ignore_ascii_case(c.name.o()))
                 {
                     // Expression key part: TiDB prints the generating expression
-                    // wrapped in an extra paren pair.
-                    return format!("({})", col.generated_expr.clone().unwrap_or_default());
+                    // wrapped in an extra paren pair, with SQL keywords in
+                    // lowercase (`cast(`c` as signed array)`).
+                    return format!(
+                        "({})",
+                        lower_index_expr_keywords(
+                            col.generated_expr.as_deref().unwrap_or_default()
+                        )
+                    );
                 }
                 // A prefix index prints its length right after the name
                 // (`` `a`(10) ``), with no space before the paren. TiDB only
@@ -1169,8 +1211,15 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i64>) -> String {
                             sealdb_types::field_type::TYPE_STRING
                                 | sealdb_types::field_type::TYPE_VARCHAR
                                 | sealdb_types::field_type::TYPE_VAR_STRING
+                                | sealdb_types::field_type::TYPE_BLOB
+                                | sealdb_types::field_type::TYPE_TINY_BLOB
+                                | sealdb_types::field_type::TYPE_MEDIUM_BLOB
+                                | sealdb_types::field_type::TYPE_LONG_BLOB
                         ) && c.length > 0
-                            && col.field_type.flen > c.length
+                            // A LOB column (or any column without a declared
+                            // length) always keeps its index prefix: the full
+                            // value cannot be a key part.
+                            && (col.field_type.flen > c.length || col.field_type.flen <= 0)
                     });
                 match prefix {
                     Some(_) => format!("`{}`({})", c.name.o(), c.length),
@@ -1192,7 +1241,7 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i64>) -> String {
             } else {
                 ""
             };
-            primary_line = Some(format!(
+            key_lines.push(format!(
                 "  PRIMARY KEY ({parts}) /*T![clustered_index] {stored} */{primary_global}"
             ));
             continue;
@@ -1220,17 +1269,7 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i64>) -> String {
             idx.name.o()
         ));
     }
-    if info.pk_is_clustered() {
-        if let Some(line) = primary_line.take() {
-            cols.push(line);
-        }
-        cols.extend(key_lines);
-    } else {
-        cols.extend(key_lines);
-        if let Some(line) = primary_line.take() {
-            cols.push(line);
-        }
-    }
+    cols.extend(key_lines);
     // FOREIGN KEY constraints follow the keys (`CONSTRAINT `fk` FOREIGN KEY …`).
     for fk in &info.foreign_keys {
         let local = fk
@@ -1245,8 +1284,18 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i64>) -> String {
             .map(|c| format!("`{c}`"))
             .collect::<Vec<_>>()
             .join(",");
+        let on_update = if fk.on_update_cascade {
+            " ON UPDATE CASCADE"
+        } else {
+            ""
+        };
+        let on_delete = if fk.on_delete_cascade {
+            " ON DELETE CASCADE"
+        } else {
+            ""
+        };
         cols.push(format!(
-            "  CONSTRAINT `{}` FOREIGN KEY ({local}) REFERENCES `{}` ({referenced})",
+            "  CONSTRAINT `{}` FOREIGN KEY ({local}) REFERENCES `{}` ({referenced}){on_update}{on_delete}",
             fk.name, fk.ref_table
         ));
     }
@@ -1757,4 +1806,58 @@ fn show_like_at(text: &[u8], ti: usize, pattern: &[u8], pi: usize) -> bool {
                 && show_like_at(text, ti + 1, pattern, pi + 1)
         }
     }
+}
+
+/// TiDB prints an expression-index key part with lowercase SQL keywords
+/// (`cast(`c2` as signed array)`), while SealDB's parser restore emits the
+/// CAST target in uppercase. Only bare words change: quoted literals and
+/// backticked identifiers are copied verbatim.
+fn lower_index_expr_keywords(expr: &str) -> String {
+    const KEYWORDS: [&str; 7] = [
+        "cast", "as", "signed", "unsigned", "array", "binary", "char",
+    ];
+    let bytes = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            let ch = expr[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            if b == b'\\' && q != b'`' {
+                if let Some(escaped) = expr[i..].chars().next() {
+                    out.push(escaped);
+                    i += escaped.len_utf8();
+                }
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &expr[start..i];
+            if KEYWORDS.iter().any(|k| word.eq_ignore_ascii_case(k)) {
+                out.push_str(&word.to_ascii_lowercase());
+            } else {
+                out.push_str(word);
+            }
+            continue;
+        }
+        let ch = expr[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }

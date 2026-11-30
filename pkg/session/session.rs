@@ -232,6 +232,10 @@ pub struct Session {
     /// TiDB `tidb_enable_clustered_index` (default ON). Read by CREATE TABLE to
     /// pick the row handle for an unannotated PRIMARY KEY.
     clustered_index: Mutex<ClusteredIndexMode>,
+    /// TiDB `sessionVars.IsExplicitlyNonClustered`: true once the session sets
+    /// `tidb_enable_clustered_index` itself. Temporary tables keep an integer
+    /// PRIMARY KEY as a secondary index when this is set and the mode is OFF.
+    clustered_index_explicit: Mutex<bool>,
     /// TiDB `tidb_enable_check_constraint` (default ON): EXCHANGE PARTITION
     /// validates ENFORCED CHECK expressions when enabled.
     enable_check_constraint: Mutex<bool>,
@@ -388,6 +392,7 @@ impl Session {
                     .unwrap_or(PartitionPruneMode::Dynamic),
             ),
             clustered_index: Mutex::new(ClusteredIndexMode::On),
+            clustered_index_explicit: Mutex::new(false),
             enable_check_constraint: Mutex::new(true),
             foreign_key_checks: Mutex::new(true),
             active_roles: Mutex::new(Vec::new()),
@@ -3287,6 +3292,10 @@ impl Session {
             .clustered_index
             .lock()
             .expect("session clustered index lock");
+        let clustered_index_explicit = *self
+            .clustered_index_explicit
+            .lock()
+            .expect("session clustered index explicit lock");
         let allow_auto_random = *self
             .allow_auto_random_explicit_insert
             .lock()
@@ -3331,14 +3340,15 @@ impl Session {
                 auto_increment_increment,
                 auto_increment_offset,
                 || {
-            with_clustered_index_mode(clustered_index, || {
-                with_enable_check_constraint(enable_check, || {
-                    sealdb_expression::with_strict_dml(strict_dml, || {
-                        sealdb_expression::with_div_by_zero_mode(div_mode, || {
-                            sealdb_expression::with_allow_auto_random_explicit_insert(
-                                allow_auto_random,
-                                || {
-                                    sealdb_expression::with_allow_auto_increment_in_generated(
+                    with_clustered_index_mode(clustered_index, || {
+                        sealdb_meta::with_clustered_index_explicit(clustered_index_explicit, || {
+                            with_enable_check_constraint(enable_check, || {
+                                sealdb_expression::with_strict_dml(strict_dml, || {
+                                    sealdb_expression::with_div_by_zero_mode(div_mode, || {
+                                        sealdb_expression::with_allow_auto_random_explicit_insert(
+                                            allow_auto_random,
+                                            || {
+                                                sealdb_expression::with_allow_auto_increment_in_generated(
                                         allow_auto_inc_in_generated,
                                         || {
                                             sealdb_expression::with_sql_mode(sql_mode, || {
@@ -3381,13 +3391,15 @@ impl Session {
                                             })
                                         },
                                     )
-                                },
-                            )
+                                            },
+                                        )
+                                    })
+                                })
+                            })
                         })
                     })
-                })
-            })
-            })
+                },
+            )
         };
         let mut result =
             sealdb_expression::with_charset_checks(skip_utf8, skip_ascii, check_mb4, run_exec);
@@ -4121,7 +4133,9 @@ impl Session {
                     }
                 }
             }
-            Statement::Show(show) if show.kind == sealdb_parser::ast::ShowStmtKind::CreateSequence => {
+            Statement::Show(show)
+                if show.kind == sealdb_parser::ast::ShowStmtKind::CreateSequence =>
+            {
                 if let Some(table) = &show.table {
                     let (schema, name) = table.qualified(&current_db);
                     // TiDB `buildShow` asks for `AllPrivMask` on the sequence and
@@ -4773,7 +4787,14 @@ impl Session {
             }
             Statement::DropSequence(drop) => {
                 for sequence in &drop.sequences {
-                    require(&mgr, &user, &roles, sequence, &current_db, PrivilegeType::DROP)?;
+                    require(
+                        &mgr,
+                        &user,
+                        &roles,
+                        sequence,
+                        &current_db,
+                        PrivilegeType::DROP,
+                    )?;
                 }
             }
             Statement::TruncateTable(truncate) => {
@@ -6602,7 +6623,11 @@ fn stmt_summary_enabled(session: &Session) -> bool {
 
 fn parse_sysvar_bool(value: &str) -> bool {
     matches!(
-        value.trim().trim_matches('\'').to_ascii_lowercase().as_str(),
+        value
+            .trim()
+            .trim_matches('\'')
+            .to_ascii_lowercase()
+            .as_str(),
         "1" | "on" | "true"
     )
 }
@@ -9177,6 +9202,10 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                     .clustered_index
                     .lock()
                     .expect("session clustered index lock") = mode;
+                *session
+                    .clustered_index_explicit
+                    .lock()
+                    .expect("session clustered index explicit lock") = true;
             }
             "tidb_enable_check_constraint" => {
                 let on = parse_sysvar_flag("tidb_enable_check_constraint", &value)?;

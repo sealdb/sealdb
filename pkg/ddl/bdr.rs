@@ -13,7 +13,7 @@
 //! The rules mirror TiDB's `deniedByBDR` (`pkg/ddl/bdr.go`); a rejected DDL
 //! raises [`ERR_BDR_RESTRICTED_DDL`] (8263).
 
-use sealdb_errno::{Error, ERR_BDR_RESTRICTED_DDL};
+use sealdb_errno::{ERR_BDR_RESTRICTED_DDL, Error};
 use sealdb_infoschema::InfoSchema;
 use sealdb_parser::ast::{AlterDatabaseStmt, AlterTableSpec, ColumnDef, Statement};
 
@@ -39,7 +39,9 @@ pub fn check_bdr_restricted(
     if denied {
         return Err(Error::new(
             ERR_BDR_RESTRICTED_DDL,
-            format!("The operation is not allowed while the bdr role of this cluster is set to {role}."),
+            format!(
+                "The operation is not allowed while the bdr role of this cluster is set to {role}."
+            ),
         ));
     }
     Ok(())

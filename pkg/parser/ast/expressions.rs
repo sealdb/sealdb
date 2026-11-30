@@ -1117,6 +1117,21 @@ impl FuncCallExpr {
         {
             return arg.restore(ctx);
         }
+        // `CONVERT(expr USING <charset>)` is stored as a metadata wrapper;
+        // `SHOW CREATE TABLE` prints the original spelling
+        // (`convert(upper(uuid()) using 'utf8mb4')`).
+        if self.name.eq_ignore_ascii_case("__convert_using")
+            && self.args.len() == 2
+            && let ExprNode::Value(v) = &self.args[1]
+            && let Datum::Bytes(charset) = &v.datum
+        {
+            ctx.write_str("convert(");
+            self.args[0].restore(ctx)?;
+            ctx.write_str(" using '");
+            ctx.write_str(&String::from_utf8_lossy(charset).to_ascii_lowercase());
+            ctx.write_str("')");
+            return Ok(());
+        }
         // Hidden collation-derived comparison markers restore as the original
         // `left <op> right` / `expr BETWEEN …` / `expr LIKE …` text.
         if self.name.eq_ignore_ascii_case("__STR_CMP") && self.args.len() == 4 {
@@ -1177,6 +1192,21 @@ impl FuncCallExpr {
             }
             ctx.write_str(")");
             return Ok(());
+        }
+        // TiDB prints a bare temporal keyword default without parentheses
+        // (`DEFAULT (CURRENT_DATE)`), so generated-column/default text keeps
+        // the MySQL keyword spelling.
+        if ctx.in_generated() && self.args.is_empty() {
+            let keyword = match self.name.to_ascii_lowercase().as_str() {
+                "current_date" | "curdate" => Some("CURRENT_DATE"),
+                "current_time" | "curtime" => Some("CURRENT_TIME"),
+                "current_timestamp" | "localtime" | "localtimestamp" => Some("CURRENT_TIMESTAMP"),
+                _ => None,
+            };
+            if let Some(keyword) = keyword {
+                ctx.write_str(keyword);
+                return Ok(());
+            }
         }
         // `IS [NOT] TRUE|FALSE|UNKNOWN` round-trips as a predicate.
         if let Some(suffix) = is_truth_suffix(&self.name)

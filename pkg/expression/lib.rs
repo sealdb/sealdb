@@ -31,9 +31,8 @@ pub use evaluator::{
     collation_mode, column_base_is_binary, compare_under, current_db_name, current_last_insert_id,
     current_user_identity, datum_sql_cmp, datum_sql_eq, eval_expr, eval_expr_with_row, eval_filter,
     eval_where_text, format_timestamp_display, locate_partition_for_row, mem_table_like,
-    mem_table_regexp, note_binary_column,
-    note_binary_columns_from_table, note_binary_value, note_message, note_warning,
-    session_collation, session_local_time_exists, session_local_to_utc,
+    mem_table_regexp, note_binary_column, note_binary_columns_from_table, note_binary_value,
+    note_message, note_warning, session_collation, session_local_time_exists, session_local_to_utc,
     session_local_to_utc_gap_shift, set_current_dml_table, set_current_user_identity,
     set_default_week_format, set_last_insert_id, set_row_count, set_session_collation,
     set_session_timestamp, set_window_concurrency, shift_time_minutes, skip_ascii_check,
@@ -42,9 +41,10 @@ pub use evaluator::{
     utc_to_session_local, validate_string_cmp_literals, validate_string_cmp_literals_on,
     warnings_len, window_concurrency, with_allow_auto_increment_in_generated,
     with_allow_auto_random_explicit_insert, with_allow_write_row_id, with_block_encryption_mode,
-    with_charset_checks, with_collation, with_collation_ci, with_current_db, with_div_by_zero_mode,
-    with_index_dst_double, with_insert_value_eval, with_sql_mode, with_strict_dml,
-    with_strict_double_type_check, with_strict_not_null_check, with_time_zone, with_user_vars,
+    with_charset_checks, with_collation, with_collation_ci, with_current_db,
+    with_default_expr_eval, with_div_by_zero_mode, with_index_dst_double, with_insert_value_eval,
+    with_sql_mode, with_strict_dml, with_strict_double_type_check, with_strict_not_null_check,
+    with_time_zone, with_user_vars,
 };
 pub use funcs::{FuncCategory, FuncMeta, builtin_list, check_arg_count, implemented_names, lookup};
 pub use sealdb_util::collate::CollateMode;

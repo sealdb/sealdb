@@ -1598,9 +1598,8 @@ fn coerce_temporal_bounds(
             E::Value(ValueExpr {
                 datum: sealdb_types::Datum::Time(_),
             }) => Some(expr.clone()),
-            _ => crate::core::planbuilder::temporal_datum(tp, expr).map(|datum| {
-                E::Value(ValueExpr { datum })
-            }),
+            _ => crate::core::planbuilder::temporal_datum(tp, expr)
+                .map(|datum| E::Value(ValueExpr { datum })),
         }
     };
     Some((coerce(low)?, coerce(high)?))
@@ -1770,10 +1769,7 @@ fn split_mem_table_patterns(
 }
 
 /// Recognize a constant `LIKE` / `RLIKE` pattern on an infoschema column.
-fn mem_table_pattern(
-    expr: &ExprNode,
-    columns: &[String],
-) -> Option<(String, String, bool)> {
+fn mem_table_pattern(expr: &ExprNode, columns: &[String]) -> Option<(String, String, bool)> {
     let (column, pattern, is_regexp) = match expr {
         ExprNode::Like(like) if !like.not => {
             let ExprNode::Column(col) = like.expr.as_ref() else {
