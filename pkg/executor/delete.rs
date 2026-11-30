@@ -577,7 +577,7 @@ fn qualifier_matches(qualifier: &str, table: &str) -> bool {
 
 /// Bind correlated outer-column references to a scanned row so a per-row
 /// `EXISTS` / `IN` subquery can be evaluated as an uncorrelated one.
-fn substitute_outer_columns(
+pub(crate) fn substitute_outer_columns(
     expr: &ExprNode,
     tables: &[String],
     names: &[String],

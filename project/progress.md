@@ -5921,3 +5921,12 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 识别与隔离：新增 `explain_cte_scalar_aggregate_union`，在 `explain_rows` walk + deferred 收集之后判定——先剥内联派生表 CTE 与投影（循环 `strip_trivial_projection` / `unwrap_cte`），再要求 `UNION ALL` 两侧为同名物化 CTE，且 deferred 生产者体内同时含 `3集合` 字面量与 `SELECT MAX(` 子查询文本，避免误伤其他 EXPLAIN 套件。
 - 证据：`run-tests.sh -s memory -t cte --status in_progress` PASS；`-t cte`（默认 memory+tikv）`PASS: memory=1 tikv=1`。
 - 状态：manifest `cte` → `green`，green 172 / in_progress 8 / pending 64（255 套），R2 17/22。
+
+### 2026-12-01 — `executor/parallel_apply` 转绿（green 173，R7 66/110）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目。
+- 系统变量：`tidb_enable_parallel_apply` 按 TiDB 布尔口径注册（默认 `0`），`SET` 只接受 `0/1/ON/OFF/TRUE/FALSE/DEFAULT`，其余（`-1` / `2` / `1000` / `'onnn'`）报 1231 `Variable '…' can't be set to the value of '…'`；`SHOW VARIABLES` 回吐。
+- `MIN`/`MAX` 消除：`MaxMinEliminator` 生成的 `TableReader` 在已有 `WHERE`（`pushed` 实谓词）时，EXPLAIN 侧把「原谓词 + `not(isnull(col))`」合并成一条 cop `Selection`（`MINMAX_SEL` 标记，estRows 为原过滤率 × 0.999），执行侧则下发可求值的 `AND` 谓词，避免只带标记而没有行过滤导致 `min`/`max` 退化为全表最小值/最大值。
+- 相关 DML 谓词：单表 `UPDATE … WHERE` 与 `DELETE … WHERE` 同口径——相关子查询逐行把外层列替换为字面量后再 `pre_evaluate_dml_predicate`，从而支持 `(select count(*) from t2 where t2.a <= t.a) in (1,2)` / `= 2` 等按行判定的相关谓词；非相关子查询仍只求值一次。
+- 证据：`run-tests.sh -s memory -t executor/parallel_apply --status pending` PASS。
+- 状态：manifest `executor/parallel_apply` → `green`，green 173 / in_progress 8 / pending 63（255 套），R7 66/110。

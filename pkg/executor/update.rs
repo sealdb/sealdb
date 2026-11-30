@@ -246,14 +246,22 @@ impl UpdateExec {
             values
         };
         let lock = dml_row_lock(&self.txn)?;
+        // A correlated `WHERE` subquery (`(SELECT count(*) … WHERE inner.a <= t.a)`)
+        // has to be bound to each scanned row and run there; the uncorrelated
+        // form is pre-evaluated once. Same split as `DeleteExec`.
+        let correlated = self
+            .stmt
+            .selection
+            .as_ref()
+            .is_some_and(ExprNode::has_subquery);
         let filter = match &self.stmt.selection {
-            Some(expr) => Some(pre_evaluate_dml_predicate(
+            Some(expr) if !correlated => Some(pre_evaluate_dml_predicate(
                 expr,
                 &self.domain,
                 &self.current_db,
                 &self.txn,
             )?),
-            None => None,
+            _ => None,
         };
         // Prune on the pre-evaluated predicate: a raw scalar subquery cannot be
         // reasoned about and would prune every partition away.
@@ -264,12 +272,41 @@ impl UpdateExec {
         }
         let snapshot = scan_table(&self.txn, &info, lock, LockWait::Block, &physical)?;
         enforce_truncating_comparisons(&info, filter.as_ref(), self.stmt.ignore)?;
+        let outer_tables = [
+            self.stmt.table.name.clone(),
+            self.stmt.table.resolve_name().to_string(),
+        ];
         let mut matched = Vec::new();
         for scanned in &snapshot {
-            if let Some(filter) = &filter
-                && !eval_filter(filter, &eval_names, &eval_row(scanned))?
-            {
-                continue;
+            let row_filter = if correlated {
+                let values = eval_row(scanned);
+                self.stmt.selection.as_ref().map(|expr| {
+                    crate::delete::substitute_outer_columns(
+                        expr,
+                        &outer_tables,
+                        &eval_names,
+                        &values,
+                    )
+                })
+            } else {
+                filter.clone()
+            };
+            let row_filter = match row_filter {
+                Some(expr) => Some(pre_evaluate_dml_predicate(
+                    &expr,
+                    &self.domain,
+                    &self.current_db,
+                    &self.txn,
+                )?),
+                None => None,
+            };
+            if let Some(filter) = &row_filter {
+                if correlated {
+                    enforce_truncating_comparisons(&info, Some(filter), self.stmt.ignore)?;
+                }
+                if !eval_filter(filter, &eval_names, &eval_row(scanned))? {
+                    continue;
+                }
             }
             matched.push(scanned.clone());
         }

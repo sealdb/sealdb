@@ -20279,6 +20279,32 @@ fn col_type_of(is: Option<&InfoSchema>, db: &str, table: &str, column: &str) -> 
 /// table scan: `TopN(1)` over the scan, with the null-reject `Selection` pushed
 /// into the cop task, so the aggregate folds a single row. `ENUM` / `SET`
 /// compare by name rather than value, so the rule skips them.
+/// Peel a scan's EXPLAIN-only `pushed` marker:
+/// * `None` when the scan carries no pushed predicate,
+/// * `Some(Some(text))` when `text` is a real selection the cop task evaluates,
+/// * `Some(None)`-less (`None`) when the value is a planning marker
+///   (`MINMAX_SEL\|…`, `RANGE_SEL\|…`, `KEEP_ORDER`, …) whose text is not a
+///   predicate — such a scan is not a candidate for elimination.
+fn plain_pushed_selection(pushed: Option<&ExprNode>) -> Option<Option<String>> {
+    let Some(pushed) = pushed else {
+        return Some(None);
+    };
+    match pushed {
+        // A live predicate the scan evaluates.
+        ExprNode::Value(value) => {
+            let sealdb_types::Datum::Bytes(bytes) = &value.datum else {
+                return None;
+            };
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            let marker = text.contains('|')
+                || text.eq_ignore_ascii_case("KEEP_ORDER")
+                || text.eq_ignore_ascii_case("KEEP_ORDER_PSEUDO");
+            (!marker).then_some(Some(text))
+        }
+        other => Some(Some(other.restore_string())),
+    }
+}
+
 fn max_min_elimination(
     plan: &PhysicalPlan,
     fn_name: &str,
@@ -20307,11 +20333,17 @@ fn max_min_elimination(
         filter_est,
         range_scan,
         keep_order,
+        pushed,
         ..
     } = plan
     else {
         return None;
     };
+    // TiDB's `MaxMinEliminator` runs before predicate push-down, so a `WHERE`
+    // still sits in a `Selection` above the data source: elimination keeps it
+    // and only adds the null-reject, and the two merge into one cop Selection.
+    // The scan here has already fused the filter, so its text must survive.
+    let existing_sel = plain_pushed_selection(pushed.as_ref())?;
     let arg = if agg_db.is_empty() {
         format!("{table}.{}", col.name)
     } else {
@@ -20333,7 +20365,55 @@ fn max_min_elimination(
     } else {
         *row_count
     };
-    let sel_est = scan_rows * factor;
+    // With a WHERE the reader's rows are already filtered: estimate the added
+    // null-reject on top of that filter and keep both predicates in the cop
+    // Selection (TiDB merges `Selection` = WHERE + not(isnull)).
+    let (pushed_sel, sel_est, filter_est) = match &existing_sel {
+        Some(where_sel) => {
+            let base = filter_est.unwrap_or(scan_rows);
+            (
+                format!("{where_sel}, {sel}"),
+                base * factor,
+                Some(base * factor),
+            )
+        }
+        None => (sel.clone(), scan_rows * factor, Some(scan_rows * factor)),
+    };
+    // The merged cop `Selection` is EXPLAIN-only bookkeeping; a real execution
+    // plan must hand the reader an evaluable predicate (the marker text is not
+    // a filter, the scan would otherwise fold every row).
+    let pushed = if in_explain_build() {
+        Some(bytes_info(&format!("MINMAX_SEL|{sel_est}|{pushed_sel}")))
+    } else {
+        let null_reject = if col_type == sealdb_types::field_type::TYPE_JSON {
+            sealdb_parser::sqlparser_bridge::parse_expr(&sel).unwrap_or_else(|_| {
+                ExprNode::Unary(UnaryOpExpr {
+                    op: Op::Not,
+                    expr: Box::new(ExprNode::IsNull(IsNullExpr {
+                        expr: Box::new(arg_expr.clone()),
+                        not: false,
+                    })),
+                })
+            })
+        } else {
+            ExprNode::Unary(UnaryOpExpr {
+                op: Op::Not,
+                expr: Box::new(ExprNode::IsNull(IsNullExpr {
+                    expr: Box::new(arg_expr.clone()),
+                    not: false,
+                })),
+            })
+        };
+        Some(match pushed {
+            Some(existing) => ExprNode::Binary(BinaryOpExpr {
+                op: Op::LogicAnd,
+                left: Box::new(existing.clone()),
+                right: Box::new(null_reject),
+                single_cnf_item: false,
+            }),
+            None => null_reject,
+        })
+    };
     let reader = PhysicalPlan::TableReader {
         table: scan_table.clone(),
         partitions: partitions.clone(),
@@ -20341,11 +20421,11 @@ fn max_min_elimination(
         partition_access: partition_access.clone(),
         row_count: *row_count,
         stats_pseudo: *stats_pseudo,
-        filter_est: *filter_est,
+        filter_est,
         range_scan: range_scan.clone(),
         keep_order: *keep_order,
         data_limit: None,
-        pushed: Some(bytes_info(&format!("MINMAX_SEL|{sel_est}|{sel}"))),
+        pushed,
     };
     let desc = if fn_name == "max" { ":desc" } else { "" };
     Some((

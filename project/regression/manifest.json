@@ -870,7 +870,7 @@
     {
       "name": "executor/parallel_apply",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/executor/parallel_apply.test",
       "result": "r/executor/parallel_apply.result",
       "has_result": true,

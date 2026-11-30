@@ -10925,6 +10925,14 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                     record_value = if on { "ON" } else { "OFF" }.to_string();
                 }
             }
+            // `tidb_enable_parallel_apply` is a boolean sysvar spelled with the
+            // numeric 0/1 values (`SET …=2` is error 1231, not a clamp).
+            "tidb_enable_parallel_apply" => {
+                if !value.eq_ignore_ascii_case("DEFAULT") {
+                    let on = parse_sysvar_flag(&name, &value)?;
+                    record_value = if on { "1" } else { "0" }.to_string();
+                }
+            }
             // `SET SESSION default_storage_engine = DEFAULT` copies the global
             // value (it does not follow later GLOBAL changes).
             "default_storage_engine" => {
@@ -12599,6 +12607,7 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
         VarKind::Flag,
     ),
     ("tidb_enable_reuse_chunk", "ON", VarKind::Flag),
+    ("tidb_enable_parallel_apply", "0", VarKind::Text),
     ("tidb_gc_max_wait_time", "86400", VarKind::Text),
     ("tidb_gc_life_time", "10m0s", VarKind::Text),
     (
