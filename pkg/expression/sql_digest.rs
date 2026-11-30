@@ -79,11 +79,15 @@ fn digest_normalized(normalized: &str) -> String {
 /// ``select * from `t` where `a` = ?``.
 pub fn normalize(sql: &str) -> String {
     let tokens = tokenize(&strip_comments(sql));
+    // SHOW commands have no identifiers where MySQL's grammar expects command
+    // words; TiDB restores them as plain keywords (`show tables`, not
+    // ``show `tables` ``).
+    let show_stmt = matches!(tokens.first(), Some(Token::Word(word)) if word.eq_ignore_ascii_case("show"));
     let mut parts: Vec<String> = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         match token {
             Token::Word(word) => {
-                if is_keyword(word) {
+                if is_keyword(word) || show_stmt {
                     parts.push(word.to_ascii_lowercase());
                 } else if matches!(tokens.get(index + 1), Some(Token::Punct(p)) if p == "(") {
                     // Function name: TiDB restores it unquoted.

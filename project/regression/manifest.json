@@ -12,13 +12,13 @@
     "dev_in_progress": "SEALDB_ITEST_RUN_IN_PROGRESS=1 or --status in_progress"
   },
   "counts": {
-    "total": 254,
+    "total": 255,
     "by_status": {
-      "green": 162,
-      "in_progress": 9,
-      "pending": 73,
       "deferred": 2,
-      "local": 8
+      "green": 168,
+      "in_progress": 9,
+      "local": 9,
+      "pending": 67
     },
     "by_wave": {
       "D": 2,
@@ -29,7 +29,7 @@
       "R5": 12,
       "R6": 35,
       "R7": 110,
-      "local": 8
+      "local": 9
     }
   },
   "suites": [
@@ -1606,7 +1606,7 @@
     {
       "name": "infoschema/tables",
       "wave": "R6",
-      "status": "pending",
+      "status": "green",
       "test": "t/infoschema/tables.test",
       "result": "r/infoschema/tables.result",
       "has_result": true,

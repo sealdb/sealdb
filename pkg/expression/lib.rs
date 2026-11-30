@@ -15,6 +15,7 @@ pub mod plancodec;
 pub mod sequence;
 pub mod shard;
 pub mod sql_digest;
+pub mod stmt_summary;
 pub mod vectorized;
 
 pub use memquota::{

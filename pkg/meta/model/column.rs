@@ -49,6 +49,10 @@ pub struct ColumnInfo {
     /// `COMMENT '<text>'` column option (TiDB `ColumnInfo.Comment`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// `ON UPDATE CURRENT_TIMESTAMP[(fsp)]` column option, in the canonical
+    /// uppercase spelling TiDB prints (`SHOW CREATE TABLE`, `EXTRA`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_update_expr: Option<String>,
 }
 
 impl ColumnInfo {
@@ -69,6 +73,7 @@ impl ColumnInfo {
             auto_random_range: None,
             hidden: false,
             comment: None,
+            on_update_expr: None,
         }
     }
 }

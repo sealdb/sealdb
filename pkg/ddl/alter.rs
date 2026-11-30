@@ -1641,6 +1641,10 @@ fn add_column(
         &new_col.field_type,
         column.on_update.as_deref(),
     )?;
+    new_col.on_update_expr = column
+        .on_update
+        .as_deref()
+        .and_then(|expr| crate::create_table::canonical_temporal_default(&new_col.field_type, expr));
     crate::create_table::check_column_attributes(new_col.name.o(), &new_col.field_type)?;
     if info.columns.len() >= 1017 {
         return Err(Error::new(ERR_TOO_MANY_FIELDS, "Too many columns"));

@@ -73,12 +73,11 @@ impl Executor for ShowExec {
                     .into_iter()
                     .map(|db| db.name.o().to_string())
                     .collect();
-                if !names
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case("information_schema"))
-                {
-                    names.insert(0, "INFORMATION_SCHEMA".to_string());
-                }
+                // `all_schemas` sorts case-insensitively, so the real catalog
+                // entry for `information_schema` would trail user schemas;
+                // TiDB always lists it first.
+                names.retain(|name| !name.eq_ignore_ascii_case("information_schema"));
+                names.insert(0, "INFORMATION_SCHEMA".to_string());
                 self.rows = names
                     .into_iter()
                     .filter(|name| show_like_ok(name, self.stmt.pattern.as_deref()))
@@ -1074,6 +1073,9 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i64>) -> String {
                     line.push_str(" NULL");
                 }
                 line.push_str(" DEFAULT NULL");
+            }
+            if let Some(on_update) = &col.on_update_expr {
+                line.push_str(&format!(" ON UPDATE {on_update}"));
             }
             if let Some(comment) = &col.comment {
                 line.push_str(&format!(" COMMENT '{}'", comment.replace('\'', "''")));

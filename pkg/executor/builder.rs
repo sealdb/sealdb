@@ -370,6 +370,16 @@ impl ExecutorBuilder {
                     "schema_privileges" | "table_privileges" | "column_privileges"
                 ) {
                     privilege_information_rows(&domain, &table)
+                } else if table.eq_ignore_ascii_case("variables_info") {
+                    sealdb_infoschema::tables::variables_info(&|name| {
+                        domain.global_override(name)
+                    })
+                } else if table.eq_ignore_ascii_case("statements_summary")
+                    || table.eq_ignore_ascii_case("statements_summary_history")
+                {
+                    let columns = sealdb_infoschema::tables::virtual_columns(table);
+                    let rows = statement_summary_rows(&columns);
+                    (columns, rows)
                 } else if table.eq_ignore_ascii_case("columns") {
                     let (columns, rows) =
                         sealdb_infoschema::tables::virtual_rows(table, &domain.infoschema())?;
@@ -5446,6 +5456,52 @@ fn password_history_rows(domain: &Domain) -> Vec<Vec<sealdb_types::Datum>> {
                 Datum::Time(ts),
                 Datum::Bytes(row.password.into_bytes()),
             ]
+        })
+        .collect()
+}
+
+/// Rows for `information_schema.statements_summary[_history]`.
+fn statement_summary_rows(columns: &[String]) -> Vec<Vec<sealdb_types::Datum>> {
+    use sealdb_types::Datum;
+    fn bytes(value: &str) -> Datum {
+        Datum::Bytes(value.as_bytes().to_vec())
+    }
+    sealdb_expression::stmt_summary::rows()
+        .into_iter()
+        .map(|row| {
+            columns
+                .iter()
+                .map(|column| match column.to_ascii_uppercase().as_str() {
+                    "STMT_TYPE" => bytes(&row.stmt_type),
+                    "SCHEMA_NAME" => match row.schema_name.as_deref() {
+                        Some(schema) => bytes(schema),
+                        None => Datum::Null,
+                    },
+                    "DIGEST" => match row.digest.as_deref() {
+                        Some(digest) => bytes(digest),
+                        None => Datum::Null,
+                    },
+                    "DIGEST_TEXT" => bytes(&row.digest_text),
+                    "QUERY_SAMPLE_TEXT" => bytes(&row.query_sample_text),
+                    "EXEC_COUNT" => Datum::I64(row.exec_count as i64),
+                    "SUM_ERRORS" => Datum::I64(row.sum_errors as i64),
+                    "SUM_WARNINGS" => Datum::I64(row.sum_warnings as i64),
+                    "PLAN_CACHE_HITS" => Datum::I64(row.plan_cache_hits as i64),
+                    "PLAN_IN_CACHE" => Datum::I64(i64::from(row.plan_in_cache)),
+                    "PLAN_IN_BINDING" | "SUM_COP_TASK_NUM" | "MEMORY_USAGE"
+                    | "DISK_USAGE" | "SUM_LATENCY" | "MAX_LATENCY" | "MIN_LATENCY"
+                    | "AVG_LATENCY"
+                    | "AVG_PARSE_LATENCY" | "MAX_PARSE_LATENCY" | "AVG_COMPILE_LATENCY"
+                    | "MAX_COMPILE_LATENCY" | "AVG_COP_PROCESS_TIME" | "MAX_COP_PROCESS_TIME"
+                    | "AVG_PROCESS_TIME" | "MAX_PROCESS_TIME" | "AVG_WAIT_TIME"
+                    | "MAX_WAIT_TIME" | "AVG_BACKOFF_TIME" | "MAX_BACKOFF_TIME"
+                    | "AVG_TOTAL_KEYS" | "MAX_TOTAL_KEYS" | "AVG_PROCESSED_KEYS"
+                    | "MAX_PROCESSED_KEYS" | "AVG_PREV_STMT_TIME" | "MAX_PREV_STMT_TIME" => {
+                        Datum::I64(0)
+                    }
+                    _ => Datum::Null,
+                })
+                .collect()
         })
         .collect()
 }

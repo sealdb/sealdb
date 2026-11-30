@@ -592,6 +592,12 @@ impl Session {
             if let Some(text) = single_stmt_text.as_deref() {
                 sealdb_expression::record_sql_digest(text);
             }
+            // Statement-summary entry: starts empty (the row is visible while
+            // the statement runs) and is filled in once it finishes.
+            let summary_id = single_stmt_text
+                .as_deref()
+                .filter(|_| stmt_summary_enabled(self))
+                .and_then(sealdb_expression::stmt_summary::begin);
             // `/*+ SET_VAR(var=value) */` applies to this statement only.
             let (set_var_state, set_var_warnings) = self.begin_set_var_hint(sql);
             *self
@@ -622,7 +628,7 @@ impl Session {
                 .as_deref()
                 .map(sealdb_parser::sqlparser_bridge::hint_warnings)
                 .unwrap_or_default();
-            let mut result = {
+            let executed = {
                 // Install the session user variables for eval-time `@v` reads /
                 // `@v := …` writes, then merge whatever the statement assigned
                 // back into the session store.
@@ -657,9 +663,18 @@ impl Session {
                         stored.insert(key, value);
                     }
                 }
-                result?
+                result
             };
             self.end_set_var_hint(set_var_state);
+            let mut result = match executed {
+                Ok(result) => result,
+                Err(error) => {
+                    if let Some(text) = single_stmt_text.as_deref() {
+                        record_stmt_summary(self, summary_id, text, false, 0, false);
+                    }
+                    return Err(error);
+                }
+            };
             {
                 let mut warnings = set_var_warnings;
                 warnings.append(&mut hint_warnings);
@@ -668,6 +683,9 @@ impl Session {
             }
             if let Some(warning) = noop_warning {
                 result.warnings.push(warning);
+            }
+            if let Some(text) = single_stmt_text.as_deref() {
+                record_stmt_summary(self, summary_id, text, true, result.warnings.len(), false);
             }
             // TiDB resets the warning buffer at the start of every statement, so
             // a statement that produced warnings replaces the previous list.
@@ -1705,21 +1723,32 @@ impl Session {
         match stmt {
             Statement::Use(use_stmt) => {
                 let is = self.domain.infoschema();
-                let Some(schema) = is.schema_by_name(&use_stmt.db_name) else {
+                // TiDB's `information_schema` / `metrics_schema` are virtual
+                // catalogs: they have no `DBInfo` but `USE` still accepts them.
+                let virtual_schema = use_stmt.db_name.eq_ignore_ascii_case("information_schema")
+                    || use_stmt.db_name.eq_ignore_ascii_case("metrics_schema");
+                let schema = is.schema_by_name(&use_stmt.db_name);
+                if schema.is_none() && !virtual_schema {
                     return Err(sealdb_errno::Error::new(
                         sealdb_errno::ERR_BAD_DB,
                         format!("Unknown database '{}'", use_stmt.db_name),
                     ));
-                };
+                }
                 // TiDB `useDB`: `character_set_database` / `collation_database`
                 // follow the schema, substituting a collation the new-collation
                 // framework does not support with the charset default.
                 use sealdb_parser::charset::Collation;
-                let db_charset = schema.charset.clone();
-                let db_collate = if schema.collate.is_empty() {
-                    Collation::default_for_charset(&db_charset).name
-                } else {
-                    schema.collate.clone()
+                let (db_charset, db_collate) = match schema {
+                    Some(schema) => {
+                        let db_charset = schema.charset.clone();
+                        let db_collate = if schema.collate.is_empty() {
+                            Collation::default_for_charset(&db_charset).name
+                        } else {
+                            schema.collate.clone()
+                        };
+                        (db_charset, db_collate)
+                    }
+                    None => ("utf8mb4".to_string(), "utf8mb4_bin".to_string()),
                 };
                 let collate = if sealdb_parser::charset::is_supported_collation(&db_collate) {
                     db_collate
@@ -2348,6 +2377,9 @@ impl Session {
                 // TiDB keeps the prepared AST (with `?` markers) for naming, so
                 // EXECUTE output columns read `SUM(COL1+?)`, not the bound value.
                 let inner = self.parser.parse_one_stmt_named(&bound, &prepared.sql)?;
+                // TiDB summarizes the prepared template's statement at EXECUTE
+                // time (`select ?`), not the `EXECUTE … USING …` command text.
+                let summary_id = single_stmt_summary_for(self, &prepared.sql);
                 // A `SET_VAR` hint inside the prepared text applies to this
                 // execution only, exactly like an inline statement.
                 let (set_var_state, set_var_warnings) = self.begin_set_var_hint(&bound);
@@ -2403,6 +2435,24 @@ impl Session {
                     query_result.warnings = warnings;
                     query_result
                 });
+                if let Some(id) = summary_id {
+                    let (success, warnings) = match &result {
+                        Ok(query_result) => (true, query_result.warnings.len()),
+                        Err(_) => (false, 0),
+                    };
+                    let plan_hit = *self
+                        .last_plan_from_cache
+                        .lock()
+                        .expect("session last plan from cache lock");
+                    sealdb_expression::stmt_summary::finish(
+                        id,
+                        &prepared.sql,
+                        Some(&prepared.db),
+                        success,
+                        warnings,
+                        plan_hit,
+                    );
+                }
                 *self
                     .current_stmt_sql
                     .lock()
@@ -4206,6 +4256,12 @@ impl Session {
                             Some((PrivilegeType::CONFIG, "CONFIG"))
                         }
                         "cluster_info" | "cluster_load" | "cluster_systeminfo" | "cluster_log" => {
+                            Some((PrivilegeType::PROCESS, "PROCESS"))
+                        }
+                        // `DEADLOCKS` / `CLUSTER_DEADLOCKS` expose other
+                        // sessions' transactions, so TiDB gates them on the
+                        // global PROCESS privilege.
+                        "deadlocks" | "cluster_deadlocks" => {
                             Some((PrivilegeType::PROCESS, "PROCESS"))
                         }
                         _ => None,
@@ -6521,6 +6577,56 @@ fn sql_mode_has(mode: &str, flag: &str) -> bool {
     mode.split(',')
         .map(|p| p.trim())
         .any(|p| p.eq_ignore_ascii_case(flag))
+}
+
+/// `tidb_enable_stmt_summary` (`ON` by default), honouring a session-level
+/// `SET [SESSION] tidb_enable_stmt_summary = …` override.
+fn stmt_summary_enabled(session: &Session) -> bool {
+    if let Some(value) = session
+        .sysvar_overrides
+        .lock()
+        .expect("session sysvar overrides lock")
+        .get("tidb_enable_stmt_summary")
+    {
+        return parse_sysvar_bool(value);
+    }
+    true
+}
+
+fn parse_sysvar_bool(value: &str) -> bool {
+    matches!(
+        value.trim().trim_matches('\'').to_ascii_lowercase().as_str(),
+        "1" | "on" | "true"
+    )
+}
+
+/// Start a statement-summary entry for an internal statement (the EXECUTE
+/// template) when collection is enabled.
+fn single_stmt_summary_for(session: &Session, sql: &str) -> Option<u64> {
+    if stmt_summary_enabled(session) {
+        sealdb_expression::stmt_summary::begin(sql)
+    } else {
+        None
+    }
+}
+
+/// Finish a statement-summary entry started by
+/// `sealdb_expression::stmt_summary::begin`, recording the executing schema.
+fn record_stmt_summary(
+    session: &Session,
+    id: Option<u64>,
+    sql: &str,
+    success: bool,
+    warnings: usize,
+    plan_hit: bool,
+) {
+    let Some(id) = id else { return };
+    let schema = session
+        .current_db
+        .lock()
+        .expect("session current_db lock")
+        .clone();
+    sealdb_expression::stmt_summary::finish(id, sql, Some(&schema), success, warnings, plan_hit);
 }
 
 /// TiDB IGNORE_SPACE / bare function-name CREATE TABLE: `COUNT(a)` is a
@@ -9843,6 +9949,8 @@ fn sysvar_scope(name: &str) -> SysVarScope {
         | "last_sql_use_alloc"
         | "tidb_current_ts"
         | "tidb_snapshot"
+        | "tidb_checksum_table_concurrency"
+        | "tidb_metric_query_step"
         | "tidb_txn_read_ts" => SysVarScope::Session,
         "max_connections"
         | "password_history"
@@ -9859,7 +9967,8 @@ fn sysvar_scope(name: &str) -> SysVarScope {
         | "tidb_enable_tso_follower_proxy"
         | "pd_enable_follower_handle_region"
         | "tidb_memory_usage_alarm_ratio"
-        | "tidb_memory_usage_alarm_keep_record_num" => SysVarScope::Global,
+        | "tidb_memory_usage_alarm_keep_record_num"
+        | "innodb_compression_level" => SysVarScope::Global,
         "tidb_general_log" | "tidb_enable_ddl" => SysVarScope::Instance,
         _ => SysVarScope::Both,
     }
@@ -10012,6 +10121,39 @@ fn clamp_tmp_table_max_size(value: &str) -> Result<(u64, bool)> {
 fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i32, String)>> {
     let mut warnings = Vec::new();
     match name {
+        // Statement-summary collection: toggling drops the collected rows.
+        "tidb_enable_stmt_summary" => {
+            if value.eq_ignore_ascii_case("DEFAULT") {
+                session.domain.set_global_override(name, None);
+                sealdb_expression::stmt_summary::set_enabled(true);
+            } else {
+                let on = parse_sysvar_flag(name, value)?;
+                session
+                    .domain
+                    .set_global_override(name, Some(if on { "ON" } else { "OFF" }.to_string()));
+                sealdb_expression::stmt_summary::set_enabled(on);
+            }
+            return Ok(warnings);
+        }
+        "tidb_stmt_summary_max_stmt_count" => {
+            let max = if value.eq_ignore_ascii_case("DEFAULT") {
+                session.domain.set_global_override(name, None);
+                3000
+            } else {
+                let parsed: usize = value.trim().parse().map_err(|_| {
+                    sealdb_errno::Error::new(
+                        sealdb_errno::ERR_WRONG_ARGUMENTS,
+                        format!("Variable '{name}' can't be set to the value of '{value}'"),
+                    )
+                })?;
+                session
+                    .domain
+                    .set_global_override(name, Some(parsed.to_string()));
+                parsed
+            };
+            sealdb_expression::stmt_summary::set_max_count(max);
+            return Ok(warnings);
+        }
         // Memory-usage alarm knobs: validate/clamp like TiDB's sysvar types and
         // persist the corrected value (the generic tail below would record the
         // raw out-of-range operand).
@@ -10635,6 +10777,14 @@ fn system_var_result(session: &Session, stmt: &Statement) -> Result<Option<Query
                     .clone()
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| {
+                        // Prepared-template placeholder: TiDB names the column
+                        // from the template text (`SELECT ?` → `?`), not the
+                        // bound literal.
+                        if let Some(text) = field.orig_text.as_deref().map(str::trim)
+                            && text == "?"
+                        {
+                            return text.to_string();
+                        }
                         // TIMESTAMP/DATE/TIME literals: TiDB uses field.Text().
                         if matches!(v.datum, sealdb_types::Datum::Time(_))
                             && let Some(text) = field
@@ -11558,6 +11708,13 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
     ("tidb_opt_use_invisible_indexes", "OFF", VarKind::Flag),
     ("tidb_opt_write_row_id", "OFF", VarKind::Flag),
     ("tidb_enable_stmt_summary", "ON", VarKind::Flag),
+    ("tidb_stmt_summary_refresh_interval", "1800", VarKind::Text),
+    ("tidb_stmt_summary_max_stmt_count", "3000", VarKind::Text),
+    ("tidb_stmt_summary_history_size", "24", VarKind::Text),
+    ("tidb_stmt_summary_max_sql_length", "4096", VarKind::Text),
+    ("tidb_stmt_summary_internal_query", "OFF", VarKind::Flag),
+    // TiDB keeps InnoDB's variable for compatibility but ignores it (noop).
+    ("innodb_compression_level", "6", VarKind::Text),
     ("tidb_optimizer_selectivity_level", "0", VarKind::Text),
     ("tidb_plan_cache_max_plan_size", "2097152", VarKind::Text),
     (

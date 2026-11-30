@@ -456,6 +456,8 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     // TiDB `int1`…`int4` type aliases: sqlparser only knows the canonical names,
     // and a Custom type cannot take `UNSIGNED`.
     let rewritten = rewrite_integer_type_aliases(&rewritten);
+    // MySQL `NATIONAL CHAR` / `NATIONAL VARCHAR`: no such type in sqlparser.
+    let rewritten = rewrite_national_types(&rewritten);
     // MySQL `ZEROFILL` is not in sqlparser; rewrite to UNSIGNED + marker comment
     // so DDL can set the zerofill flag (EXCHANGE 1736).
     let rewritten = rewrite_zerofill(&rewritten);
@@ -2071,6 +2073,71 @@ const RENAME_INDEX_SEP: char = '\u{1f}';
 /// sqlparser has no `ADMIN SHOW DDL JOBS`; rewrite to SHOW TABLES FROM a marker schema.
 /// sqlparser MySQL dialect has no `ALTER TABLE t RENAME INDEX`. Rewrite to a
 /// marked `RENAME COLUMN` that `lower_alter_spec` turns back into RenameIndex.
+/// MySQL `NATIONAL CHAR` / `NATIONAL VARCHAR` (and their `CHARACTER VARYING`
+/// spellings) are utf8 national character types; sqlparser's type grammar only
+/// knows the plain forms, so rewrite the qualifier away (an explicit column
+/// charset still wins).
+fn rewrite_national_types(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            let ch = sql[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            if b == b'\\' && q != b'`' {
+                if let Some(ch) = sql[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if keyword_at(bytes, i, "national") {
+            let j = skip_ws(bytes, i + "national".len());
+            let matched: Option<(usize, &'static str)> = if keyword_at(bytes, j, "character") {
+                let after = skip_ws(bytes, j + "character".len());
+                if keyword_at(bytes, after, "varying") {
+                    Some((skip_ws(bytes, after + "varying".len()), "varchar"))
+                } else {
+                    Some((j + "character".len(), "char"))
+                }
+            } else if keyword_at(bytes, j, "char") {
+                let after = skip_ws(bytes, j + "char".len());
+                if keyword_at(bytes, after, "varying") {
+                    Some((skip_ws(bytes, after + "varying".len()), "varchar"))
+                } else {
+                    Some((j + "char".len(), "char"))
+                }
+            } else if keyword_at(bytes, j, "varchar") {
+                Some((j + "varchar".len(), "varchar"))
+            } else {
+                None
+            };
+            if let Some((end, canonical)) = matched {
+                out.push_str(canonical);
+                i = end;
+                continue;
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// TiDB `int1`…`int4` column type aliases → the canonical MySQL names
 /// sqlparser understands (a `DataType::Custom` cannot take `UNSIGNED`).
 fn rewrite_integer_type_aliases(sql: &str) -> String {
@@ -8482,6 +8549,66 @@ fn extract_user_ddl(sql: &str) -> Result<(String, Vec<Option<Statement>>)> {
     let mut ops = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
+        // Skip quoted spans and comments: keywords inside a string literal or
+        // comment are data, not DDL (`… where query_sample_text like 'create
+        // user%'` must not be rewritten).
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let quote = bytes[i];
+                let mut j = i + 1;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'\\' if quote != b'`' => j += 2,
+                        b if b == quote => {
+                            if quote != b'`' && bytes.get(j + 1) == Some(&quote) {
+                                j += 2;
+                                continue;
+                            }
+                            j += 1;
+                            break;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                let end = j.min(bytes.len());
+                out.push_str(&sql[i..end]);
+                i = end;
+                continue;
+            }
+            b'#' => {
+                let mut j = i;
+                while j < bytes.len() && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                out.push_str(&sql[i..j]);
+                i = j;
+                continue;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-')
+                && bytes
+                    .get(i + 2)
+                    .is_none_or(|b| b.is_ascii_whitespace()) =>
+            {
+                let mut j = i;
+                while j < bytes.len() && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                out.push_str(&sql[i..j]);
+                i = j;
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let mut j = i + 2;
+                while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                    j += 1;
+                }
+                let end = (j + 2).min(bytes.len());
+                out.push_str(&sql[i..end]);
+                i = end;
+                continue;
+            }
+            _ => {}
+        }
         if keyword_at(bytes, i, "SHOW") {
             let after_show = skip_ws(bytes, i + "SHOW".len());
             if keyword_at(bytes, after_show, "CREATE") {

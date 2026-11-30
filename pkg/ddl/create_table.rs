@@ -1295,6 +1295,24 @@ fn quoted_numeric_default(field_type: &FieldType, value: &str) -> Option<String>
 
 pub(crate) fn normalize_default(field_type: &FieldType, default: &str) -> String {
     let trimmed = default.trim();
+    // MySQL (without `ANSI_QUOTES`) accepts a double-quoted string literal for
+    // `DEFAULT "…"`; store it in the canonical single-quoted spelling.
+    let converted;
+    let trimmed = if let Some(inner) = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        converted = format!("'{}'", inner.replace('\'', "''"));
+        converted.as_str()
+    } else {
+        trimmed
+    };
+    // A bare temporal function default on a temporal column is stored in its
+    // canonical uppercase spelling and printed back by `SHOW CREATE TABLE`
+    // (`datetime DEFAULT now(2)` → `DEFAULT CURRENT_TIMESTAMP(2)`).
+    if let Some(canonical) = canonical_temporal_default(field_type, trimmed) {
+        return canonical;
+    }
     let Some(inner) = trimmed
         .strip_prefix('\'')
         .and_then(|rest| rest.strip_suffix('\''))
@@ -1302,7 +1320,7 @@ pub(crate) fn normalize_default(field_type: &FieldType, default: &str) -> String
         // Unquoted literal (number, bit/hex literal): TiDB evaluates it into
         // the column type and quotes the value unless the literal already is a
         // number of the column's own family (`int DEFAULT 1`, `double DEFAULT 1.0`).
-        return unquoted_default(field_type, trimmed).unwrap_or_else(|| default.to_string());
+        return unquoted_default(field_type, trimmed).unwrap_or_else(|| trimmed.to_string());
     };
     let value = inner.replace("''", "'");
     // A quoted literal on a numeric column is converted at DDL time and stored
@@ -1326,24 +1344,74 @@ pub(crate) fn normalize_default(field_type: &FieldType, default: &str) -> String
         }
         TYPE_DURATION => normalize_duration_default(&value, fsp)
             .map(|text| format!("'{text}'"))
-            .unwrap_or_else(|| default.to_string()),
+            .unwrap_or_else(|| trimmed.to_string()),
         TYPE_DATETIME | TYPE_TIMESTAMP => match sealdb_types::parse_datetime_literal(&value)
             .or_else(|_| sealdb_types::parse_datetime_literal(&format!("{value} 00:00:00")))
         {
             Ok(time) => format!("'{}'", round_time(time, fsp)),
-            Err(_) => default.to_string(),
+            Err(_) => trimmed.to_string(),
         },
         TYPE_DATE => match sealdb_types::parse_date_literal(&value) {
             Ok(time) => format!("'{time}'"),
             // A `DATE` default may carry a time part, which is truncated.
             Err(_) => match sealdb_types::parse_datetime_literal(&value) {
                 Ok(time) => format!("'{:04}-{:02}-{:02}'", time.year, time.month, time.day),
-                Err(_) => default.to_string(),
+                Err(_) => trimmed.to_string(),
             },
         },
-        _ => default.to_string(),
+        _ => trimmed.to_string(),
     }
 }
+
+/// TiDB prints a bare temporal-function default in canonical uppercase form,
+/// keeping the fractional-seconds argument when the DDL spelled one (a
+/// `DATETIME(0) DEFAULT CURRENT_TIMESTAMP` stays parenthesized only if the
+/// statement wrote `current_timestamp()`).
+pub(crate) fn canonical_temporal_default(field_type: &FieldType, trimmed: &str) -> Option<String> {
+    if !matches!(
+        field_type.tp,
+        TYPE_DATE | TYPE_DATETIME | TYPE_TIMESTAMP | TYPE_DURATION
+    ) || trimmed.starts_with(['\'', '"', '('])
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Longest first: `localtime` is a prefix of `localtimestamp`.
+    let canonical = [
+        ("current_timestamp", "CURRENT_TIMESTAMP"),
+        ("localtimestamp", "LOCALTIMESTAMP"),
+        ("current_date", "CURRENT_DATE"),
+        ("utc_timestamp", "UTC_TIMESTAMP"),
+        ("current_time", "CURRENT_TIME"),
+        ("localtime", "LOCALTIME"),
+        ("sysdate", "SYSDATE"),
+        ("curdate", "CURRENT_DATE"),
+        ("curtime", "CURRENT_TIME"),
+        ("utc_date", "UTC_DATE"),
+        ("utc_time", "UTC_TIME"),
+        ("now", "CURRENT_TIMESTAMP"),
+    ]
+    .into_iter()
+    .find(|(name, _)| {
+        lower.starts_with(name)
+            && lower[name.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || c == '(')
+    })?;
+    let rest = lower[canonical.0.len()..].trim();
+    if rest.is_empty() {
+        return Some(canonical.1.to_string());
+    }
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return Some(canonical.1.to_string());
+    }
+    inner.parse::<u32>().ok()?;
+    Some(format!("{}({})", canonical.1, inner))
+}
+
 
 /// TiDB `OriginDefaultValue` for a literal TIMESTAMP default: the wall clock is
 /// read in the session zone at DDL time and pinned as a UTC spelling, so later
@@ -1891,6 +1959,10 @@ pub fn build_table_info_with_defaults(
             )?;
         }
         validate_on_update(info.name.o(), &info.field_type, col.on_update.as_deref())?;
+        info.on_update_expr = col
+            .on_update
+            .as_deref()
+            .and_then(|expr| canonical_temporal_default(&info.field_type, expr));
         // TiDB `checkPriKeyConstraint` / `checkDefaultValue`: `DEFAULT NULL` is
         // only legal on a nullable column. On a primary key column the error
         // depends on how the key was declared (1067 inline, 1171 table-level);

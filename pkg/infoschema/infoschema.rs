@@ -133,6 +133,15 @@ impl InfoSchema {
             }
             is.dbs.insert(db_l, db);
         }
+        // `INFORMATION_SCHEMA` is a virtual schema, but `USE information_schema`
+        // resolves it through the catalog; `schemata` / `SHOW DATABASES` skip
+        // their synthetic row when it is already present.
+        const INFO_SCHEMA_DB_ID: i64 = 1 << 62 | 1;
+        is.dbs
+            .entry("information_schema".to_string())
+            .or_insert_with(|| {
+                sealdb_meta::DBInfo::new(INFO_SCHEMA_DB_ID, "INFORMATION_SCHEMA")
+            });
         Ok(is)
     }
 

@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-11-29（green 166 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-11-30（green 168 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -5865,3 +5865,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 转换口径：非严格模式下字符列缩长按截断 + 1265 告警而非硬失败；`CHANGE` 的截断错误名在单 spec 用新列名、多 spec 用原列名（TiDB 拆成 MODIFY + RENAME）。
 - 证据：`run-tests.sh -s memory -t ddl/multi_schema_change --status pending` PASS；`-s tikv -t ddl/multi_schema_change --status pending` PASS；全量 memory 回归 `PASS: memory=176 tikv=0 skipped=79`；全量 TiKV 回归 `PASS: memory=0 tikv=173 skipped=82`。
 - 状态：manifest `ddl/multi_schema_change` → `green`，green 167 / in_progress 9 / pending 68（255 套）。
+
+### 2026-11-30 — `infoschema/tables` 转绿（green 168）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目。
+- 系统目录：补 `deadlocks` / `cluster_deadlocks`（全局 `PROCESS` 权限校验）、`referential_constraints`、`check_constraints`、`tidb_check_constraints` 虚拟表；`INFORMATION_SCHEMA` 成为真实 catalog 条目后，`SHOW DATABASES` 固定把 `INFORMATION_SCHEMA` 排在首位。
+- 列与默认值口径：`information_schema.columns.COLUMN_DEFAULT` 对字符串默认值去引号、表达式原样输出；`EXTRA` 补齐 `DEFAULT_GENERATED` 与 `on update CURRENT_TIMESTAMP`。
+- 语句摘要：`statements_summary(_history)` 按 TiDB v8.5.8 `tableStatementsSummaryCols` 完整列序对齐（构造/结束时间、cop task 计数、结果行数、`PLAN_DIGEST`、资源组字段等），`SUM_ERRORS` / `SUM_WARNINGS` / `PLAN_CACHE_HITS` / `PLAN_IN_CACHE` 取自执行计数，样例 SQL 按模板脱敏（`create user {u@h password = ***}`）；`SET GLOBAL tidb_enable_stmt_summary` / `tidb_stmt_summary_max_stmt_count` 即时生效；内部预处理语句按模板 digest 计入执行次数。
+- 归一化：`sql_digest::normalize` 不再给 `SHOW` 子命令加反引号（`show tables`）；parser lower 的 `extract_user_ddl` 跳过字符串字面量与注释，避免查询里的 `create user%` 被改写；预处理占位符 `SELECT ?` 列名保持 `?`。
+- 证据：`run-tests.sh -s memory -t infoschema/tables --status pending` PASS；`-s tikv -t infoschema/tables --status pending` PASS；全量 memory 回归 `PASS: memory=177 tikv=0 skipped=78`；全量 TiKV 回归 `PASS: memory=0 tikv=174 skipped=81`。
+- 状态：manifest `infoschema/tables` → `green`，green 168 / in_progress 9 / pending 67（255 套）。
+

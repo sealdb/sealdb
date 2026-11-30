@@ -11,6 +11,14 @@ pub fn virtual_rows(table: &str, is: &InfoSchema) -> Result<(Vec<String>, Vec<Ve
         "tables" => Ok(tables(is)),
         "columns" => Ok(columns(is)),
         "statistics" => Ok(statistics(is)),
+        // TiDB `column_statistics` (histogram JSON per indexed column); the
+        // engine keeps no histogram store, so expose the layout with no rows.
+        "column_statistics" => Ok(empty(&[
+            "SCHEMA_NAME",
+            "TABLE_NAME",
+            "COLUMN_NAME",
+            "HISTOGRAM",
+        ])),
         "tidb_indexes" => Ok(tidb_indexes(is)),
         "key_column_usage" => Ok(key_column_usage(is)),
         "table_constraints" => Ok(table_constraints(is)),
@@ -74,25 +82,166 @@ pub fn virtual_rows(table: &str, is: &InfoSchema) -> Result<(Vec<String>, Vec<Ve
             "PRIVILEGE_TYPE",
             "IS_GRANTABLE",
         ])),
+        // Deadlock history tables. The engine keeps no deadlock-detection
+        // history, so expose TiDB's column layout with no rows; the PROCESS
+        // privilege gate lives in the session planner (see `SELECT` handling).
+        "deadlocks" => Ok(empty(&[
+            "DEADLOCK_ID",
+            "OCCUR_TIME",
+            "RETRYABLE",
+            "TRY_LOCK_TRX_ID",
+            "CURRENT_SQL_DIGEST",
+            "CURRENT_SQL_DIGEST_TEXT",
+            "KEY",
+            "KEY_INFO",
+            "TRX_HOLDING_LOCK",
+        ])),
+        "cluster_deadlocks" => Ok(empty(&[
+            "INSTANCE",
+            "DEADLOCK_ID",
+            "OCCUR_TIME",
+            "RETRYABLE",
+            "TRY_LOCK_TRX_ID",
+            "CURRENT_SQL_DIGEST",
+            "CURRENT_SQL_DIGEST_TEXT",
+            "KEY",
+            "KEY_INFO",
+            "TRX_HOLDING_LOCK",
+        ])),
+        // Statement-summary tables: the executor fills the rows from the
+        // collector; this is TiDB v8.5.8 `tableStatementsSummaryCols` order.
+        "statements_summary" | "statements_summary_history" => Ok(empty(&[
+            "SUMMARY_BEGIN_TIME",
+            "SUMMARY_END_TIME",
+            "STMT_TYPE",
+            "SCHEMA_NAME",
+            "DIGEST",
+            "DIGEST_TEXT",
+            "TABLE_NAMES",
+            "INDEX_NAMES",
+            "SAMPLE_USER",
+            "EXEC_COUNT",
+            "SUM_ERRORS",
+            "SUM_WARNINGS",
+            "SUM_LATENCY",
+            "MAX_LATENCY",
+            "MIN_LATENCY",
+            "AVG_LATENCY",
+            "AVG_PARSE_LATENCY",
+            "MAX_PARSE_LATENCY",
+            "AVG_COMPILE_LATENCY",
+            "MAX_COMPILE_LATENCY",
+            "SUM_COP_TASK_NUM",
+            "MAX_COP_PROCESS_TIME",
+            "MAX_COP_PROCESS_ADDRESS",
+            "MAX_COP_WAIT_TIME",
+            "MAX_COP_WAIT_ADDRESS",
+            "AVG_PROCESS_TIME",
+            "MAX_PROCESS_TIME",
+            "AVG_WAIT_TIME",
+            "MAX_WAIT_TIME",
+            "AVG_BACKOFF_TIME",
+            "MAX_BACKOFF_TIME",
+            "AVG_TOTAL_KEYS",
+            "MAX_TOTAL_KEYS",
+            "AVG_PROCESSED_KEYS",
+            "MAX_PROCESSED_KEYS",
+            "AVG_ROCKSDB_DELETE_SKIPPED_COUNT",
+            "MAX_ROCKSDB_DELETE_SKIPPED_COUNT",
+            "AVG_ROCKSDB_KEY_SKIPPED_COUNT",
+            "MAX_ROCKSDB_KEY_SKIPPED_COUNT",
+            "AVG_ROCKSDB_BLOCK_CACHE_HIT_COUNT",
+            "MAX_ROCKSDB_BLOCK_CACHE_HIT_COUNT",
+            "AVG_ROCKSDB_BLOCK_READ_COUNT",
+            "MAX_ROCKSDB_BLOCK_READ_COUNT",
+            "AVG_ROCKSDB_BLOCK_READ_BYTE",
+            "MAX_ROCKSDB_BLOCK_READ_BYTE",
+            "AVG_PREWRITE_TIME",
+            "MAX_PREWRITE_TIME",
+            "AVG_COMMIT_TIME",
+            "MAX_COMMIT_TIME",
+            "AVG_GET_COMMIT_TS_TIME",
+            "MAX_GET_COMMIT_TS_TIME",
+            "AVG_COMMIT_BACKOFF_TIME",
+            "MAX_COMMIT_BACKOFF_TIME",
+            "AVG_RESOLVE_LOCK_TIME",
+            "MAX_RESOLVE_LOCK_TIME",
+            "AVG_LOCAL_LATCH_WAIT_TIME",
+            "MAX_LOCAL_LATCH_WAIT_TIME",
+            "AVG_WRITE_KEYS",
+            "MAX_WRITE_KEYS",
+            "AVG_WRITE_SIZE",
+            "MAX_WRITE_SIZE",
+            "AVG_PREWRITE_REGIONS",
+            "MAX_PREWRITE_REGIONS",
+            "AVG_TXN_RETRY",
+            "MAX_TXN_RETRY",
+            "SUM_EXEC_RETRY",
+            "SUM_EXEC_RETRY_TIME",
+            "SUM_BACKOFF_TIMES",
+            "BACKOFF_TYPES",
+            "AVG_MEM",
+            "MAX_MEM",
+            "AVG_DISK",
+            "MAX_DISK",
+            "AVG_KV_TIME",
+            "AVG_PD_TIME",
+            "AVG_BACKOFF_TOTAL_TIME",
+            "AVG_WRITE_SQL_RESP_TIME",
+            "AVG_TIDB_CPU_TIME",
+            "AVG_TIKV_CPU_TIME",
+            "MAX_RESULT_ROWS",
+            "MIN_RESULT_ROWS",
+            "AVG_RESULT_ROWS",
+            "PREPARED",
+            "AVG_AFFECTED_ROWS",
+            "FIRST_SEEN",
+            "LAST_SEEN",
+            "PLAN_IN_CACHE",
+            "PLAN_CACHE_HITS",
+            "PLAN_IN_BINDING",
+            "QUERY_SAMPLE_TEXT",
+            "PREV_SAMPLE_TEXT",
+            "PLAN_DIGEST",
+            "PLAN",
+            "BINARY_PLAN",
+            "CHARSET",
+            "COLLATION",
+            "PLAN_HINT",
+            "MAX_REQUEST_UNIT_READ",
+            "AVG_REQUEST_UNIT_READ",
+            "MAX_REQUEST_UNIT_WRITE",
+            "AVG_REQUEST_UNIT_WRITE",
+            "MAX_QUEUED_RC_TIME",
+            "AVG_QUEUED_RC_TIME",
+            "RESOURCE_GROUP",
+            "PLAN_CACHE_UNQUALIFIED",
+            "PLAN_CACHE_UNQUALIFIED_LAST_REASON",
+            "STORAGE_KV",
+            "STORAGE_MPP",
+        ])),
         "inspection_rules" => Ok(inspection_rules()),
+        // `VARIABLES_INFO` needs the live GLOBAL overrides, which only the
+        // executor's domain knows about; the executor fills it.
+        "variables_info" => Ok(empty(&[
+            "VARIABLE_NAME",
+            "VARIABLE_SCOPE",
+            "DEFAULT_VALUE",
+            "CURRENT_VALUE",
+            "MIN_VALUE",
+            "MAX_VALUE",
+            "POSSIBLE_VALUES",
+            "IS_NOOP",
+        ])),
         "character_sets" => Ok(character_sets()),
         "collations" => Ok(collations()),
         "collation_character_set_applicability" => Ok(collation_applicability()),
         "engines" => Ok(engines()),
         "views" => Ok(views(is)),
-        "referential_constraints" => Ok(empty(&[
-            "CONSTRAINT_SCHEMA",
-            "CONSTRAINT_NAME",
-            "TABLE_NAME",
-            "REFERENCED_TABLE_NAME",
-        ])),
+        "referential_constraints" => Ok(referential_constraints(is)),
         "sequences" => Ok(sequences(is)),
-        "check_constraints" => Ok(empty(&[
-            "CONSTRAINT_CATALOG",
-            "CONSTRAINT_SCHEMA",
-            "CONSTRAINT_NAME",
-            "CHECK_CLAUSE",
-        ])),
+        "check_constraints" => Ok(check_constraints(is)),
+        "tidb_check_constraints" => Ok(tidb_check_constraints(is)),
         "triggers" => Ok(empty(&[
             "TRIGGER_SCHEMA",
             "TRIGGER_NAME",
@@ -279,6 +428,9 @@ fn schemata(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
     ];
     let mut rows = vec![schema_row("information_schema")];
     for db in is.all_schemas() {
+        if db.name.l() == "information_schema" {
+            continue;
+        }
         rows.push(schema_row(db.name.o()));
     }
     (schema, rows)
@@ -637,12 +789,28 @@ fn columns(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
                 "NO"
             };
             let default = match &col.default_expr {
-                Some(expr) => bytes(expr),
+                Some(expr) => Datum::Bytes(default_display(expr).into_bytes()),
                 None => Datum::Null,
             };
             let mut extra = String::new();
             if col.auto_increment {
                 extra.push_str("auto_increment");
+            }
+            // TiDB `DEFAULT_GENERATED` marks an expression default (parenthesized
+            // in the DDL) and every `ON UPDATE` clause.
+            let expression_default = col
+                .default_expr
+                .as_deref()
+                .is_some_and(|expr| expr.trim_start().starts_with('('));
+            if expression_default || col.on_update_expr.is_some() {
+                extra.push_str("DEFAULT_GENERATED");
+            }
+            if let Some(on_update) = &col.on_update_expr {
+                if !extra.is_empty() {
+                    extra.push(' ');
+                }
+                extra.push_str("on update ");
+                extra.push_str(on_update);
             }
             if col.generated_expr.is_some() {
                 if !extra.is_empty() {
@@ -682,6 +850,20 @@ fn columns(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
         }
     });
     (schema, rows)
+}
+
+/// `COLUMN_DEFAULT` spelling: a quoted literal is shown by its value (TiDB
+/// stores literal defaults as values, expression defaults bare).
+fn default_display(text: &str) -> String {
+    let t = text.trim();
+    let unquote = |q: char| t.len() >= 2 && t.starts_with(q) && t.ends_with(q);
+    if unquote('\'') {
+        return t[1..t.len() - 1].replace("''", "'");
+    }
+    if unquote('"') {
+        return t[1..t.len() - 1].replace("\"\"", "\"");
+    }
+    t.to_string()
 }
 
 /// TiDB `TypeToStr`: the base type name `information_schema.columns.DATA_TYPE`
@@ -1047,6 +1229,143 @@ fn table_constraints(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
                 bytes(if idx.primary { "PRIMARY KEY" } else { "UNIQUE" }),
             ]);
         }
+        // Foreign keys are listed under their constraint name, after the
+        // unique/primary keys (TiDB `tableConstraints`).
+        for fk in &table.foreign_keys {
+            rows.push(vec![
+                bytes("def"),
+                bytes(db),
+                bytes(&fk.name),
+                bytes(db),
+                bytes(table.name.o()),
+                bytes("FOREIGN KEY"),
+            ]);
+        }
+    });
+    (schema, rows)
+}
+
+/// TiDB `REFERENTIAL_CONSTRAINTS`: one row per foreign key, with the
+/// referenced unique key resolved through the parent table's indexes.
+fn referential_constraints(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
+    let schema = vec![
+        "CONSTRAINT_CATALOG".to_string(),
+        "CONSTRAINT_SCHEMA".to_string(),
+        "CONSTRAINT_NAME".to_string(),
+        "UNIQUE_CONSTRAINT_CATALOG".to_string(),
+        "UNIQUE_CONSTRAINT_SCHEMA".to_string(),
+        "UNIQUE_CONSTRAINT_NAME".to_string(),
+        "MATCH_OPTION".to_string(),
+        "UPDATE_RULE".to_string(),
+        "DELETE_RULE".to_string(),
+        "TABLE_NAME".to_string(),
+        "REFERENCED_TABLE_NAME".to_string(),
+    ];
+    let mut rows = Vec::new();
+    for_each_table(is, |db, table| {
+        for fk in &table.foreign_keys {
+            let ref_db = fk.ref_schema.as_deref().unwrap_or(db);
+            let ref_cols: Vec<String> = if fk.ref_cols.is_empty() {
+                is.table_by_name(ref_db, &fk.ref_table)
+                    .and_then(|parent| {
+                        parent
+                            .indices
+                            .iter()
+                            .find(|idx| idx.primary)
+                            .map(|idx| idx.columns.iter().map(|c| c.name.o().to_string()).collect())
+                    })
+                    .unwrap_or_default()
+            } else {
+                fk.ref_cols.clone()
+            };
+            let unique_name = is
+                .table_by_name(ref_db, &fk.ref_table)
+                .and_then(|parent| {
+                    parent
+                        .indices
+                        .iter()
+                        .find(|idx| {
+                            idx.unique
+                                && idx.columns.len() == ref_cols.len()
+                                && idx.columns.iter().zip(&ref_cols).all(|(c, name)| {
+                                    c.name.o().eq_ignore_ascii_case(name)
+                                })
+                        })
+                        .map(|idx| {
+                            if idx.primary {
+                                "PRIMARY".to_string()
+                            } else {
+                                idx.name.o().to_string()
+                            }
+                        })
+                })
+                .unwrap_or_else(|| "PRIMARY".to_string());
+            let rule = |cascade: bool| {
+                if cascade {
+                    "CASCADE".to_string()
+                } else {
+                    "NO ACTION".to_string()
+                }
+            };
+            rows.push(vec![
+                bytes("def"),
+                bytes(db),
+                bytes(&fk.name),
+                bytes("def"),
+                bytes(ref_db),
+                bytes(&unique_name),
+                bytes("NONE"),
+                bytes(&rule(fk.on_update_cascade)),
+                bytes(&rule(fk.on_delete_cascade)),
+                bytes(table.name.o()),
+                bytes(&fk.ref_table),
+            ]);
+        }
+    });
+    (schema, rows)
+}
+
+/// TiDB `CHECK_CONSTRAINTS`: the stored expression is rendered inside the
+/// extra parentheses TiDB keeps around a CHECK body.
+fn check_constraints(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
+    let schema = vec![
+        "CONSTRAINT_CATALOG".to_string(),
+        "CONSTRAINT_SCHEMA".to_string(),
+        "CONSTRAINT_NAME".to_string(),
+        "CHECK_CLAUSE".to_string(),
+    ];
+    let mut rows = Vec::new();
+    for_each_table(is, |db, table| {
+        for check in &table.checks {
+            rows.push(vec![
+                bytes("def"),
+                bytes(db),
+                bytes(&check.name),
+                bytes(&format!("({})", check.expr)),
+            ]);
+        }
+    });
+    (schema, rows)
+}
+
+/// TiDB `TIDB_CHECK_CONSTRAINTS`: `CHECK_CONSTRAINTS` plus the owning table.
+fn tidb_check_constraints(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
+    let schema = vec![
+        "CONSTRAINT_SCHEMA".to_string(),
+        "CONSTRAINT_NAME".to_string(),
+        "CHECK_CLAUSE".to_string(),
+        "TABLE_NAME".to_string(),
+    ];
+    let mut rows = Vec::new();
+    for_each_table(is, |db, table| {
+        for check in &table.checks {
+            rows.push(vec![
+                bytes(db),
+                bytes(&check.name),
+                bytes(&format!("({})", check.expr)),
+                bytes(table.name.o()),
+            ]);
+        }
     });
     (schema, rows)
 }
@@ -1313,6 +1632,89 @@ fn estimate_partition_row_lengths(
     let (data_length, index_length) = data_and_index_length(info, stats, physical_id, row_count);
     let avg_row_length = data_length.checked_div(row_count).unwrap_or(0);
     (row_count, avg_row_length, data_length, index_length)
+}
+
+/// `INFORMATION_SCHEMA.VARIABLES_INFO` rows. `current` resolves the live
+/// GLOBAL value (a `SET GLOBAL` override), falling back to the default.
+pub fn variables_info(
+    current: &dyn Fn(&str) -> Option<String>,
+) -> (Vec<String>, Vec<Vec<Datum>>) {
+    // name, scope, default, min, max, possible values, is_noop
+    const VARIABLES: &[(&str, &str, &str, Option<&str>, Option<&str>, Option<&str>, &str)] = &[
+        ("innodb_compression_level", "GLOBAL", "6", None, None, None, "YES"),
+        (
+            "tidb_txn_mode",
+            "SESSION,GLOBAL",
+            "pessimistic",
+            None,
+            None,
+            Some("pessimistic,optimistic"),
+            "NO",
+        ),
+        (
+            "max_connections",
+            "INSTANCE",
+            "0",
+            Some("0"),
+            Some("100000"),
+            None,
+            "NO",
+        ),
+        (
+            "tidb_checksum_table_concurrency",
+            "SESSION",
+            "4",
+            Some("1"),
+            Some("256"),
+            None,
+            "NO",
+        ),
+        (
+            "tidb_prepared_plan_cache_memory_guard_ratio",
+            "GLOBAL",
+            "0.1",
+            Some("0"),
+            Some("1"),
+            None,
+            "NO",
+        ),
+        (
+            "tidb_metric_query_step",
+            "SESSION",
+            "60",
+            Some("10"),
+            Some("216000"),
+            None,
+            "NO",
+        ),
+    ];
+    let schema = vec![
+        "VARIABLE_NAME".to_string(),
+        "VARIABLE_SCOPE".to_string(),
+        "DEFAULT_VALUE".to_string(),
+        "CURRENT_VALUE".to_string(),
+        "MIN_VALUE".to_string(),
+        "MAX_VALUE".to_string(),
+        "POSSIBLE_VALUES".to_string(),
+        "IS_NOOP".to_string(),
+    ];
+    let rows = VARIABLES
+        .iter()
+        .map(|(name, scope, default, min, max, possible, noop)| {
+            let value = current(name).unwrap_or_else(|| (*default).to_string());
+            vec![
+                bytes(name),
+                bytes(scope),
+                bytes(default),
+                bytes(&value),
+                min.map(bytes).unwrap_or(Datum::Null),
+                max.map(bytes).unwrap_or(Datum::Null),
+                possible.map(bytes).unwrap_or(Datum::Null),
+                bytes(noop),
+            ]
+        })
+        .collect();
+    (schema, rows)
 }
 
 fn character_sets() -> (Vec<String>, Vec<Vec<Datum>>) {
