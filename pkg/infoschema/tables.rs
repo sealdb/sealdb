@@ -20,6 +20,10 @@ pub fn virtual_rows(table: &str, is: &InfoSchema) -> Result<(Vec<String>, Vec<Ve
             "HISTOGRAM",
         ])),
         "tidb_indexes" => Ok(tidb_indexes(is)),
+        // TiDB `information_schema.TIDB_INDEX_USAGE`: per-index runtime usage
+        // counters. The engine keeps no usage store, so every index (except an
+        // integer primary-key handle, which is not an index) reports zeros.
+        "tidb_index_usage" => Ok(tidb_index_usage(is)),
         "key_column_usage" => Ok(key_column_usage(is)),
         "table_constraints" => Ok(table_constraints(is)),
         "partitions" => Ok(partitions(is)),
@@ -1066,17 +1070,61 @@ fn statistics(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
                     Datum::I64((seq + 1) as i64),
                     column_name,
                     bytes("A"),
-                    Datum::Null,
+                    // TiDB reports the index histogram's row count (0 when the
+                    // table has never been analyzed) rather than NULL.
+                    Datum::I64(0),
                     Datum::Null,
                     Datum::Null,
                     bytes("YES"),
                     bytes("BTREE"),
                     bytes(""),
-                    bytes(""),
+                    bytes(&idx.comment),
                     bytes(if idx.invisible { "NO" } else { "YES" }),
                     expression,
                 ]);
             }
+        }
+    });
+    (schema, rows)
+}
+
+/// TiDB `information_schema.TIDB_INDEX_USAGE`: one row per index with its
+/// runtime usage counters. Usage stats are not collected, so an index reports
+/// zero queries/requests/rows and no access-time buckets.
+fn tidb_index_usage(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
+    let schema = vec![
+        "TABLE_SCHEMA".to_string(),
+        "TABLE_NAME".to_string(),
+        "INDEX_NAME".to_string(),
+        "QUERY_TOTAL".to_string(),
+        "KV_REQ_TOTAL".to_string(),
+        "ROWS_ACCESS_TOTAL".to_string(),
+        "PERCENTAGE_ACCESS_0".to_string(),
+        "PERCENTAGE_ACCESS_0_1".to_string(),
+        "PERCENTAGE_ACCESS_1_10".to_string(),
+        "PERCENTAGE_ACCESS_10_20".to_string(),
+        "PERCENTAGE_ACCESS_20_50".to_string(),
+        "PERCENTAGE_ACCESS_50_100".to_string(),
+        "PERCENTAGE_ACCESS_100".to_string(),
+        "LAST_ACCESS_TIME".to_string(),
+    ];
+    let mut rows = Vec::new();
+    for_each_table(is, |db, table| {
+        for idx in &table.indices {
+            // An integer primary key is the row handle, not an index.
+            if idx.primary && table.pk_is_handle {
+                continue;
+            }
+            let mut row = vec![
+                bytes(db),
+                bytes(table.name.o()),
+                bytes(idx.name.o()),
+            ];
+            // QUERY_TOTAL, KV_REQ_TOTAL, ROWS_ACCESS_TOTAL and the seven
+            // access-percentage buckets)
+            row.extend((0..10).map(|_| Datum::I64(0)));
+            row.push(Datum::Null);
+            rows.push(row);
         }
     });
     (schema, rows)
@@ -1197,10 +1245,45 @@ fn key_column_usage(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
                     bytes(table.name.o()),
                     bytes(col.name.o()),
                     Datum::I64((seq + 1) as i64),
+                    // TiDB fills the position inside the referenced unique key
+                    // for every key column, the primary key included.
+                    Datum::I64((seq + 1) as i64),
                     Datum::Null,
                     Datum::Null,
                     Datum::Null,
-                    Datum::Null,
+                ]);
+            }
+        }
+        // Foreign keys are `KEY_COLUMN_USAGE` rows of their own: the local
+        // column maps to the referenced column at the same ordinal.
+        for fk in &table.foreign_keys {
+            let ref_schema = fk.ref_schema.as_deref().unwrap_or(db);
+            // `REFERENCES t` with no column list pairs with the referenced
+            // table's PRIMARY KEY.
+            let pk_cols: Vec<String> = if fk.ref_cols.is_empty() {
+                is.table_by_name(ref_schema, &fk.ref_table)
+                    .and_then(|parent| parent.indices.iter().find(|idx| idx.primary))
+                    .map(|idx| idx.columns.iter().map(|c| c.name.o().to_string()).collect())
+                    .unwrap_or_default()
+            } else {
+                fk.ref_cols.clone()
+            };
+            for (seq, col) in fk.cols.iter().enumerate() {
+                let ref_col = pk_cols.get(seq).map(|c| c.as_str()).unwrap_or_default();
+                let position = Datum::I64((seq + 1) as i64);
+                rows.push(vec![
+                    bytes("def"),
+                    bytes(db),
+                    bytes(&fk.name),
+                    bytes("def"),
+                    bytes(db),
+                    bytes(table.name.o()),
+                    bytes(col),
+                    position.clone(),
+                    position,
+                    bytes(ref_schema),
+                    bytes(&fk.ref_table),
+                    bytes(ref_col),
                 ]);
             }
         }
@@ -1953,10 +2036,10 @@ fn attributes_json(attributes: &[(String, String)]) -> String {
 }
 
 fn for_each_table(is: &InfoSchema, mut f: impl FnMut(&str, &TableInfo)) {
-    for db in is.all_schemas() {
-        for table in is.schema_tables(db.name.o()) {
-            f(db.name.o(), table);
-        }
+    // Global temporary tables are part of the catalog (TiDB `GlobalTemporary`),
+    // so every `information_schema` listing includes them.
+    for (db, table) in is.listing_tables() {
+        f(db, table);
     }
 }
 

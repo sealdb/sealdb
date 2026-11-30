@@ -175,6 +175,11 @@ pub enum PhysicalPlan {
         /// to its rows (TiDB `MemTableScan` ranges), so no `Selection` prints.
         #[serde(skip)]
         ranges: Vec<(String, String)>,
+        /// Pushed `LIKE` / `RLIKE` patterns (`(column, pattern, is_regexp)`):
+        /// TiDB folds them into the scan as `<col>_pattern:[…]` and filters the
+        /// rows inside the memory table.
+        #[serde(skip)]
+        patterns: Vec<(String, String, bool)>,
     },
     /// `UPDATE`: `child` reads the rows to update.
     Update {

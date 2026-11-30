@@ -240,6 +240,27 @@ impl Executor for ShowExec {
                     .as_ref()
                     .ok_or_else(|| Error::new(ERR_NO_SUCH_TABLE, "missing table name"))?;
                 let (schema, name) = resolve_table(table, &self.current_db)?;
+                // `information_schema` tables are virtual: TiDB renders their
+                // DDL from the catalog column layout instead of a stored meta.
+                if schema.eq_ignore_ascii_case("information_schema")
+                    && is.table_by_name(&schema, &name).is_none()
+                {
+                    let Some(ddl) = render_create_system_view(&name) else {
+                        return Err(Error::new(
+                            ERR_NO_SUCH_TABLE,
+                            format!("Table '{schema}.{name}' doesn't exist"),
+                        ));
+                    };
+                    self.schema = vec!["Table".to_string(), "Create Table".to_string()];
+                    // TiDB materializes system views under their canonical
+                    // upper-case name, and reports that name in the first
+                    // column (`SHOW CREATE TABLE ...ddl_jobs` -> `DDL_JOBS`).
+                    self.rows = vec![vec![
+                        Datum::Bytes(name.to_ascii_uppercase().into_bytes()),
+                        Datum::Bytes(ddl.into_bytes()),
+                    ]];
+                    return Ok(());
+                }
                 let info = is.table_by_name(&schema, &name).ok_or_else(|| {
                     Error::new(
                         ERR_NO_SUCH_TABLE,
@@ -1012,6 +1033,31 @@ fn render_create_sequence(info: &TableInfo) -> String {
     out
 }
 
+/// `SHOW CREATE TABLE information_schema.<view>`: TiDB builds system views as
+/// real meta from `pkg/infoschema/tables.go` column info, so the DDL lists the
+/// catalog layout with `DEFAULT NULL` on nullable columns.
+fn render_create_system_view(table: &str) -> Option<String> {
+    let columns = sealdb_infoschema::tables::virtual_columns(table);
+    let types = sealdb_infoschema::system_view::system_view_columns(table)?;
+    if columns.len() != types.len() {
+        return None;
+    }
+    let mut out = format!("CREATE TABLE `{}` (\n", table.to_ascii_uppercase());
+    let lines: Vec<String> = columns
+        .iter()
+        .zip(types)
+        .map(|(column, (sql_type, nullable))| {
+            format!(
+                "  `{column}` {sql_type}{}",
+                if *nullable { " DEFAULT NULL" } else { " NOT NULL" }
+            )
+        })
+        .collect();
+    out.push_str(&lines.join(",\n"));
+    out.push_str("\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin");
+    Some(out)
+}
+
 fn render_create_table(info: &TableInfo, next_auto_id: Option<i64>) -> String {
     // MySQL NotNullFlag — omit DEFAULT NULL when set.
     const NOT_NULL_FLAG: u32 = 1;
@@ -1163,8 +1209,14 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i64>) -> String {
         } else {
             ""
         };
+        // `COMMENT '<text>'` prints after the key options (TiDB `IndexInfo`).
+        let comment = if idx.comment.is_empty() {
+            String::new()
+        } else {
+            format!(" COMMENT '{}'", idx.comment.replace('\'', "''"))
+        };
         key_lines.push(format!(
-            "  {key} `{}` ({parts}){global}{predicate}",
+            "  {key} `{}` ({parts}){global}{predicate}{comment}",
             idx.name.o()
         ));
     }

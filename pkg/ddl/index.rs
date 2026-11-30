@@ -247,7 +247,8 @@ pub fn add_index(
         .with_flags(index.unique, index.primary)
         .with_global(index.global)
         .with_invisible(index.invisible)
-        .with_where_clause(index.where_clause.clone());
+        .with_where_clause(index.where_clause.clone())
+        .with_comment(index.comment.clone());
     // Push then validate so 8264 sees the new UNIQUE on a partitioned table.
     if built.unique || built.primary {
         info.indices.push(built.clone());

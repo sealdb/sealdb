@@ -49,7 +49,7 @@ pub fn extract_memtable_predicates(table: &str, conjuncts: Vec<ExprNode>) -> Ext
 /// extractors can push `table_schema = DATABASE()` as `table_schema:["db"]`.
 pub fn fold_database_consts(expr: ExprNode, current_db: &str) -> ExprNode {
     match expr {
-        ExprNode::Func(mut f)
+        ExprNode::Func(f)
             if f.name.eq_ignore_ascii_case("database") || f.name.eq_ignore_ascii_case("schema") =>
         {
             ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
@@ -663,13 +663,31 @@ fn or_eq_any_column(expr: &ExprNode) -> Option<(String, Vec<String>)> {
     if !matches!(bin.op, Op::LogicOr) {
         return None;
     }
-    let (left_col, mut left_vals) = cluster_info_filter(&bin.left)?;
-    let (right_col, right_vals) = cluster_info_filter(&bin.right)?;
+    // TiDB only folds an OR whose arms are plain `col = const` / `col IN (...)`
+    // on one column; an arm wrapped in `upper()` / `lower()` stays a residual
+    // `Selection` even though the same shape is foldable on its own.
+    let (left_col, mut left_vals) = plain_or_eq(&bin.left)?;
+    let (right_col, right_vals) = plain_or_eq(&bin.right)?;
     if !left_col.eq_ignore_ascii_case(&right_col) {
         return None;
     }
     left_vals.extend(right_vals);
     Some((left_col, left_vals))
+}
+
+fn plain_or_eq(expr: &ExprNode) -> Option<(String, Vec<String>)> {
+    if let ExprNode::Binary(bin) = expr
+        && matches!(bin.op, Op::LogicOr)
+    {
+        let (left_col, mut left_vals) = plain_or_eq(&bin.left)?;
+        let (right_col, right_vals) = plain_or_eq(&bin.right)?;
+        if !left_col.eq_ignore_ascii_case(&right_col) {
+            return None;
+        }
+        left_vals.extend(right_vals);
+        return Some((left_col, left_vals));
+    }
+    in_or_eq_strings(expr)
 }
 
 fn extract_tiflash(conjuncts: Vec<ExprNode>) -> Extracted {

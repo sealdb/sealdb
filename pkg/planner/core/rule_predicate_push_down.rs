@@ -1177,7 +1177,13 @@ fn push_into(
             table,
             pushed,
             ranges: already,
+            patterns: already_patterns,
         } => {
+            // TiDB folds `LIKE` / `RLIKE` predicates over infoschema columns
+            // into the memory table as `<col>_pattern:[…]`: no `Selection`
+            // remains and the 10000-row scan estimate stays.
+            let (conjuncts, mut patterns) = split_mem_table_patterns(&table, conjuncts);
+            patterns.extend(already_patterns);
             // Cluster / metrics / inspection extractors fold time-range and
             // equality filters into MemTableScan operator info (TiDB).
             let extracted = if super::memtable_extractor::is_metrics_pushed(pushed.as_deref())
@@ -1223,11 +1229,26 @@ fn push_into(
                 ranges.extend(extracted.ranges);
                 ranges.sort();
                 ranges.dedup();
+                if !patterns.is_empty() {
+                    let mut parts = mem_table_pattern_parts(&patterns);
+                    // Extractor equality ranges print before the patterns.
+                    if !text.is_empty() {
+                        let mut merged = text;
+                        merged.push_str(", ");
+                        merged.push_str(&parts.join(", "));
+                        text = merged;
+                    } else {
+                        text = std::mem::take(&mut parts).join(", ");
+                    }
+                }
+                patterns.sort();
+                patterns.dedup_by(|a, b| a == b);
                 return wrap_residual(
                     PhysicalPlan::InfoSchema {
                         table,
                         pushed: (!text.is_empty()).then_some(text),
                         ranges,
+                        patterns,
                     },
                     extracted.residual,
                 );
@@ -1276,11 +1297,21 @@ fn push_into(
                 }
                 text.push_str(&attached.join(", "));
             }
+            if !patterns.is_empty() {
+                let parts = mem_table_pattern_parts(&patterns);
+                if !text.is_empty() {
+                    text.push_str(", ");
+                }
+                text.push_str(&parts.join(", "));
+            }
+            patterns.sort();
+            patterns.dedup_by(|a, b| a == b);
             wrap_residual(
                 PhysicalPlan::InfoSchema {
                     table,
                     pushed: (!text.is_empty()).then_some(text),
                     ranges,
+                    patterns,
                 },
                 residual,
             )
@@ -1699,6 +1730,91 @@ fn reduce_pinned_dnf(expr: &ExprNode, key_columns: &[String]) -> Option<Option<E
 /// Infoschema memory tables answer an equality on a string column
 /// (`table_name = 'T1'` → `table_name:["t1"]`); values compare under the
 /// case-insensitive column collation, so they render lower-cased.
+/// Infoschema tables whose `LIKE` / `RLIKE` predicates TiDB folds into the
+/// memory table as `<col>_pattern:[…]` scan ranges.
+const MEM_TABLE_PATTERN_TABLES: &[&str] = &[
+    "tables",
+    "columns",
+    "statistics",
+    "partitions",
+    "schemata",
+    "sequences",
+    "key_column_usage",
+    "referential_constraints",
+    "tidb_index_usage",
+];
+
+/// Peel `col LIKE 'pat'` / `col RLIKE 'pat'` conjuncts off the pushed filter.
+/// Returns the remaining conjuncts and the `(column, pattern, is_regexp)` list
+/// in TiDB's alphabetical order.
+fn split_mem_table_patterns(
+    table: &str,
+    conjuncts: Vec<ExprNode>,
+) -> (Vec<ExprNode>, Vec<(String, String, bool)>) {
+    let lower = table.to_ascii_lowercase();
+    if !MEM_TABLE_PATTERN_TABLES.contains(&lower.as_str()) {
+        return (conjuncts, Vec::new());
+    }
+    let columns = sealdb_infoschema::tables::virtual_columns(table);
+    let mut residual = Vec::new();
+    let mut patterns: Vec<(String, String, bool)> = Vec::new();
+    for conjunct in conjuncts {
+        match mem_table_pattern(&conjunct, &columns) {
+            Some(pattern) => patterns.push(pattern),
+            None => residual.push(conjunct),
+        }
+    }
+    patterns.sort();
+    patterns.dedup_by(|a, b| a == b);
+    (residual, patterns)
+}
+
+/// Recognize a constant `LIKE` / `RLIKE` pattern on an infoschema column.
+fn mem_table_pattern(
+    expr: &ExprNode,
+    columns: &[String],
+) -> Option<(String, String, bool)> {
+    let (column, pattern, is_regexp) = match expr {
+        ExprNode::Like(like) if !like.not => {
+            let ExprNode::Column(col) = like.expr.as_ref() else {
+                return None;
+            };
+            let datum = like.pattern.const_datum()?;
+            (col.name.clone(), datum, false)
+        }
+        ExprNode::Func(func)
+            if func.name.eq_ignore_ascii_case("regexp_like")
+                || func.name.eq_ignore_ascii_case("rlike") =>
+        {
+            if func.args.len() < 2 {
+                return None;
+            }
+            let ExprNode::Column(col) = &func.args[0] else {
+                return None;
+            };
+            (col.name.clone(), func.args[1].const_datum()?, true)
+        }
+        _ => return None,
+    };
+    if !columns.iter().any(|c| c.eq_ignore_ascii_case(&column)) {
+        return None;
+    }
+    let pattern = match pattern {
+        Datum::Bytes(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        _ => return None,
+    };
+    Some((column.to_ascii_lowercase(), pattern, is_regexp))
+}
+
+fn mem_table_pattern_parts(patterns: &[(String, String, bool)]) -> Vec<String> {
+    let mut sorted: Vec<&(String, String, bool)> = patterns.iter().collect();
+    sorted.sort();
+    sorted
+        .into_iter()
+        .map(|(column, pattern, _)| format!("{column}_pattern:[{pattern}]"))
+        .collect()
+}
+
 fn mem_table_range(expr: &ExprNode) -> Option<(String, Vec<String>)> {
     // An IN list is a union of point ranges on one column
     // (`digest IN ('a','b')` → `digests: ["a","b"]`).

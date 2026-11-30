@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-11-30（green 168 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-11-30（green 169 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -5876,3 +5876,15 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 证据：`run-tests.sh -s memory -t infoschema/tables --status pending` PASS；`-s tikv -t infoschema/tables --status pending` PASS；全量 memory 回归 `PASS: memory=177 tikv=0 skipped=78`；全量 TiKV 回归 `PASS: memory=0 tikv=174 skipped=81`。
 - 状态：manifest `infoschema/tables` → `green`，green 168 / in_progress 9 / pending 67（255 套）。
 
+
+### 2026-11-30 — `infoschema/infoschema` 转绿（green 169）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目。
+- 系统视图建表回显：`SHOW CREATE TABLE information_schema.<view>` 按 TiDB `tableNameToColumns` 渲染标准 `CREATE TABLE` 文本——首列回显规范大写视图名（`DDL_JOBS`）、可空列补 `DEFAULT NULL`，新增 `pkg/infoschema/system_view.rs` 统一视图列定义。
+- 索引元数据：索引注释贯通 `CREATE TABLE` 语法树 / `IndexInfo` / `SHOW CREATE TABLE` / `information_schema.statistics.INDEX_COMMENT`（`CARDINALITY` 取未分析基线 0）。
+- 目录行数据：补 `tidb_index_usage` 14 列行、`key_column_usage` 的外键行（`POSITION_IN_UNIQUE_CONSTRAINT` 回填、`REFERENCES t` 缺省配对主键）、`partitions` / `sequences` / `schemata` / `tables` / `columns` 的 `LIKE`/`RLIKE` 候选。
+- 临时表与大小写：全局临时表经 `is.listing_tables()` 进入 `information_schema` 目录，local 临时表仍隐藏；schema 名按 `DBInfo.name.o()` 保留创建时大小写。
+- 谓词下推：`LIKE` / `RLIKE` 按 TiDB 折入内存表扫描为 `<col>_pattern:[…]`（`names` 先于 `patterns`、各自按列名排序），执行侧在 `MemTableExec` 扫描内过滤；混合函数分支的 `OR` 不再被误折成等值区间。
+- 计划形状：内存表标量聚合输出根 `HashAgg`（`count(1)->Column#n+1`），无中间算子时 SELECT 列表投影透传扫描列号（`Column#5, Column#24`），并按 TiDB 逻辑计划计数回放 `Projection_4 / Selection_5 / MemTableScan_6` 等物理算子编号（等值扫描省掉平凡投影、带 pattern 下推时保留投影）。
+- 证据：`run-tests.sh -s memory -t infoschema/infoschema --status pending` PASS；`-s tikv -t infoschema/infoschema --status pending` PASS；全量 memory 回归 `PASS: memory=177 tikv=0 skipped=78`；全量 TiKV 回归 `PASS: memory=0 tikv=175 skipped=80`。
+- 状态：manifest `infoschema/infoschema` → `green`，green 169 / in_progress 9 / pending 66（255 套），R6 34/35。

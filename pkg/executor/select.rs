@@ -109,6 +109,47 @@ impl MemTableExec {
     }
 }
 
+impl MemTableExec {
+    /// TiDB folds `LIKE` / `RLIKE` predicates into the scan as
+    /// `<col>_pattern:[…]`; the memory table applies them to its rows, so no
+    /// `Selection` remains in the plan.
+    pub fn filter_patterns(&mut self, patterns: &[(String, String, bool)]) {
+        if patterns.is_empty() {
+            return;
+        }
+        let mut checks: Vec<(usize, &str, bool)> = Vec::new();
+        for (column, pattern, is_regexp) in patterns {
+            let Some(idx) = self
+                .schema
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(column))
+            else {
+                continue;
+            };
+            checks.push((idx, pattern, *is_regexp));
+        }
+        self.rows.retain(|row| {
+            checks.iter().all(|(idx, pattern, is_regexp)| {
+                row.get(*idx).is_some_and(|datum| {
+                    let text = match datum {
+                        sealdb_types::Datum::Bytes(bytes) => {
+                            String::from_utf8_lossy(bytes).into_owned()
+                        }
+                        sealdb_types::Datum::I64(v) => v.to_string(),
+                        sealdb_types::Datum::U64(v) => v.to_string(),
+                        _ => return false,
+                    };
+                    if *is_regexp {
+                        sealdb_expression::mem_table_regexp(&text, pattern)
+                    } else {
+                        sealdb_expression::mem_table_like(&text, pattern)
+                    }
+                })
+            })
+        });
+    }
+}
+
 impl Executor for MemTableExec {
     fn open(&mut self) -> Result<()> {
         Ok(())

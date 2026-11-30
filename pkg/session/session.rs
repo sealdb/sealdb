@@ -1363,14 +1363,21 @@ impl Session {
     fn publish_temp_tables(&self, _current_db: &str) -> TempTablesGuard {
         let temps = self.temp_tables.lock().expect("session temp tables lock");
         let mut map = HashMap::new();
+        let mut global = HashMap::new();
         // Temporary tables shadow same-named permanent tables inside their own
         // database, so they are published under the reserved schema. Tables
         // created in another database are published too: qualified references
         // (`db2.tmp`) are rewritten to the reserved schema.
-        for ((_, name), info) in temps.iter() {
+        for ((db, name), info) in temps.iter() {
             map.insert((TEMP_TABLE_SCHEMA.to_string(), name.clone()), info.clone());
+            if info.on_commit_delete_rows {
+                // A global temporary table also sits in its real schema: TiDB
+                // lists it in `information_schema` (rows stay session-private).
+                global.insert((db.clone(), name.clone()), info.clone());
+            }
         }
         sealdb_infoschema::infoschema::set_thread_temp_tables(map);
+        sealdb_infoschema::infoschema::set_thread_global_temp_tables(global);
         TempTablesGuard
     }
 

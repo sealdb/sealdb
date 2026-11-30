@@ -52,6 +52,10 @@ pub struct IndexInfo {
     /// TiDB partial index predicate: only rows satisfying it take a key entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub where_clause: Option<String>,
+    /// TiDB `INDEX … COMMENT '<text>'` (surfaced by
+    /// `information_schema.statistics.INDEX_COMMENT` and `SHOW CREATE TABLE`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
 }
 
 impl IndexInfo {
@@ -72,6 +76,7 @@ impl IndexInfo {
             global: false,
             invisible: false,
             where_clause: None,
+            comment: String::new(),
         }
     }
 
@@ -96,6 +101,12 @@ impl IndexInfo {
     /// TiDB partial index predicate (`UNIQUE KEY idx (c) WHERE <expr>`).
     pub fn with_where_clause(mut self, where_clause: Option<String>) -> Self {
         self.where_clause = where_clause;
+        self
+    }
+
+    /// TiDB `INDEX … COMMENT '<text>'` option.
+    pub fn with_comment(mut self, comment: Option<String>) -> Self {
+        self.comment = comment.unwrap_or_default();
         self
     }
 }

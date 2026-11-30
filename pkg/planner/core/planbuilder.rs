@@ -5817,8 +5817,8 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
             probe_selection_info,
             probe_est,
             range_scan,
-            push_down,
-            handle_offsets,
+            push_down: _,
+            handle_offsets: _,
             pushed,
         } => {
             let range_scan = range_scan.map(|mut range| {
@@ -20516,6 +20516,48 @@ fn build_agg_plan(
         other => other,
     };
     let est = agg_est_rows(select);
+    // Scalar aggregate over an `information_schema` memory table: TiDB reads
+    // the scan with a root `HashAgg` (the memtable is unordered and not
+    // cop-capable), prints the raw function argument, and names the output
+    // right after the table's column ids (`count(*)` over `tables` →
+    // `funcs:count(1)->Column#28`).
+    if let PhysicalPlan::InfoSchema { table: mem_table, .. } = &plan
+        && select.group_by.is_empty()
+        && select.having.is_none()
+        && select.order_by.is_empty()
+        && select.from_item.is_none()
+        && !select_hint(&select.text, "stream_agg")
+        && !select.fields.is_empty()
+        && select.fields.iter().all(|f| is_agg_expr(&f.expr))
+    {
+        let out_col = sealdb_infoschema::tables::virtual_columns(mem_table).len() + 1;
+        let funcs = select
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(idx, field)| {
+                let rendered = match &field.expr {
+                    ExprNode::Func(func) if func.name.eq_ignore_ascii_case("count") => {
+                        let star = func.args.is_empty()
+                            || matches!(
+                                func.args.first(),
+                                Some(ExprNode::Value(value))
+                                    if matches!(&value.datum, Datum::Bytes(bytes) if bytes == b"*")
+                            );
+                        if star {
+                            "count(1)".to_string()
+                        } else {
+                            field.expr.restore_string().to_ascii_lowercase()
+                        }
+                    }
+                    other => other.restore_string().to_ascii_lowercase(),
+                };
+                format!("funcs:{rendered}->Column#{}", out_col + idx)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return (PhysicalPlan::hash_agg(plan.clone(), funcs, est), false);
+    }
     // A table-less aggregate (`SELECT DISTINCT 'a', max('b')`) aggregates the
     // single dual row. The projection built for dual must not evaluate the
     // aggregate functions itself, so the aggregate reads TableDual directly.
@@ -34703,6 +34745,7 @@ fn access_plan_inner(
             table,
             pushed,
             ranges: Vec::new(),
+            patterns: Vec::new(),
         };
     }
     if let Some(info) = is.and_then(|schema| {

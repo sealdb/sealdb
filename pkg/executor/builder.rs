@@ -351,6 +351,7 @@ impl ExecutorBuilder {
                 table,
                 ranges: pushed_ranges,
                 pushed,
+                patterns: pushed_patterns,
                 ..
             } => {
                 let (columns, rows) = if table.eq_ignore_ascii_case("bind_info") {
@@ -400,6 +401,7 @@ impl ExecutorBuilder {
                 };
                 let mut exec = MemTableExec::new(columns, rows);
                 exec.filter_ranges(pushed_ranges);
+                exec.filter_patterns(pushed_patterns);
                 Ok(Box::new(exec))
             }
             PhysicalPlan::Update { .. } => {

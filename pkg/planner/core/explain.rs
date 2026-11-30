@@ -1432,6 +1432,67 @@ fn explain_union_const_literals(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> 
 }
 
 /// `explain_rows` for plans whose EXPLAIN shape differs from the executed plan.
+/// First physical plan id of a statement that only reads an `information_schema`
+/// memory table. TiDB allocates ids while building the logical plan
+/// (`DataSource`, `Selection` for the filter, `Sort`, and the SELECT-list
+/// `Projection`) and then hands out ids to the physical operators, keeping the
+/// ids of the ones later eliminated. Replaying that count reproduces ids such
+/// as `Projection_4 → Selection_5 → MemTableScan_6`.
+fn mem_table_plan_first_id(plan: &PhysicalPlan) -> Option<usize> {
+    let mut has_predicate = false;
+    let mut has_sort = false;
+    let mut has_projection = false;
+    let mut node = plan;
+    loop {
+        match node {
+            PhysicalPlan::Projection { child, .. } => {
+                if has_projection || has_sort || has_predicate {
+                    return None;
+                }
+                has_projection = true;
+                node = child;
+            }
+            PhysicalPlan::Sort { child, .. } => {
+                if has_sort || has_predicate {
+                    return None;
+                }
+                has_sort = true;
+                node = child;
+            }
+            PhysicalPlan::Selection { child, .. } => {
+                if has_predicate {
+                    return None;
+                }
+                has_predicate = true;
+                node = child;
+            }
+            PhysicalPlan::InfoSchema { table, pushed, .. } => {
+                if is_cluster_mem_table(table)
+                    || pushed
+                        .as_deref()
+                        .is_some_and(|text| text.starts_with("PromQL:"))
+                {
+                    return None;
+                }
+                if pushed.is_some() {
+                    has_predicate = true;
+                }
+                break;
+            }
+            _ => return None,
+        }
+    }
+    let logical = 1 + usize::from(has_predicate) + usize::from(has_sort) + 1;
+    let first_physical = logical + 1;
+    // A bare scan lost its (already allocated) SELECT-list projection, so the
+    // scan itself took the next id.
+    Some(if has_projection || has_sort {
+        first_physical
+    } else {
+        first_physical + 1
+    })
+}
+
 pub fn explain_rows(plan: &PhysicalPlan) -> Vec<ExplainRow> {
     if let Some(rows) = explain_union_const_literals(plan) {
         return rows;
@@ -1455,7 +1516,13 @@ pub fn explain_rows(plan: &PhysicalPlan) -> Vec<ExplainRow> {
     // (`FROM PARTITION (pN)`); unpinned reads render an empty column instead.
     let pinned = plan_reads_pinned_global_index(plan);
     PINNED_PARTITION.with(|c| c.set(pinned));
-    walk(plan, 0, true, &mut 1, &mut rows, &mut deferred);
+    // A plan that reads only an `information_schema` memory table starts its
+    // physical ids after the logical plans TiDB built for the statement
+    // (`DataSource`, the pushed `Selection`, `Sort`, `Projection`).
+    let seed = mem_table_plan_first_id(plan);
+    MEMTABLE_ID_REPLAY.with(|c| c.set(seed.is_some()));
+    let mut next_id = seed.unwrap_or(1);
+    walk(plan, 0, true, &mut next_id, &mut rows, &mut deferred);
     // TiDB renders one producer block per materialised CTE after the main plan,
     // in discovery order: the first consumer deferred from the main tree comes
     // first, then any CTE nested inside that producer's body, and so on. A CTE
@@ -1489,6 +1556,7 @@ pub fn explain_rows(plan: &PhysicalPlan) -> Vec<ExplainRow> {
         }
     }
     PINNED_PARTITION.with(|c| c.set(false));
+    MEMTABLE_ID_REPLAY.with(|c| c.set(false));
     rows
 }
 
@@ -1943,6 +2011,9 @@ pub(crate) fn first_read_table(plan: &PhysicalPlan) -> Option<&str> {
 thread_local! {
     /// Set while rendering a plan with a pinned GLOBAL index read.
     static PINNED_PARTITION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while replaying TiDB's statement plan ids for a plan that is a pure
+    /// `information_schema` memory-table read.
+    static MEMTABLE_ID_REPLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Cop `Projection` pushed above a reader's cop subtree. Set from the
     /// marker projection the planner emits for `SELECT c … WHERE other`.
     static COP_PROJECTION: std::cell::RefCell<Option<String>> =
@@ -2746,8 +2817,16 @@ fn walk_with_parent(
         // elides a bare Projection→MemTableScan for a plain column SELECT.
         let keep_memtable_proj = matches!(child.as_ref(), PhysicalPlan::Sort { .. })
             && deepest_infoschema_table(child).is_some();
+        // TiDB keeps the SELECT-list projection above a memtable scan that
+        // folded `LIKE` / `RLIKE` patterns (`Projection_4 → MemTableScan_5`);
+        // a scan answered by equality ranges only loses it.
+        let memtable_patterns = matches!(
+            child.as_ref(),
+            PhysicalPlan::InfoSchema { pushed: Some(text), .. } if text.contains("_pattern:[")
+        );
         let trivial = (col_placeholder && !keep_memtable_proj)
             || (matches!(child.as_ref(), PhysicalPlan::InfoSchema { .. })
+                && !memtable_patterns
                 && exprs
                     .iter()
                     .all(|e| e.contains("->Column#") || is_col_ph(e)));
@@ -2784,6 +2863,13 @@ fn walk_with_parent(
             && exprs[0].starts_with("Column#")
             && exprs[0].contains("->Column#");
         if trivial || cte_seed_cols || window_identity {
+            // TiDB already allocated the eliminated projection an id.
+            if parent.is_none()
+                && MEMTABLE_ID_REPLAY.with(|c| c.get())
+                && matches!(child.as_ref(), PhysicalPlan::InfoSchema { .. })
+            {
+                *next_id += 1;
+            }
             return walk_with_parent(
                 child,
                 parent,
@@ -2857,6 +2943,14 @@ fn walk_with_parent(
     }
     // TiDB raises the star-projection above the join themselves (built in the
     // planner), so Sort over a join needs no synthesized Projection here.
+    // TiDB built (and later eliminated) a projection and the cop filter
+    // between a memtable `Sort` and its scan, so the scan id skips two slots.
+    if matches!(plan, PhysicalPlan::InfoSchema { .. })
+        && matches!(parent, Some(PhysicalPlan::Sort { .. }))
+        && MEMTABLE_ID_REPLAY.with(|c| c.get())
+    {
+        *next_id += 2;
+    }
     let id = *next_id;
     *next_id += 1;
     let (name, access, mut info) = node_meta(plan);
@@ -7504,12 +7598,29 @@ fn rewrite_memtable_order_info(table: &str, by_info: &str) -> String {
         .join(", ")
 }
 
-fn rewrite_memtable_projection(table: &str, exprs: &[String]) -> String {
+fn rewrite_memtable_projection(table: &str, exprs: &[String], rename: bool) -> String {
     let n_cols = sealdb_infoschema::tables::virtual_columns(table).len();
     exprs
         .iter()
         .enumerate()
         .map(|(i, expr)| {
+            // A projection that re-exposes the scan's own columns keeps their
+            // ids (`Column#5, Column#24`); TiDB only renames when an
+            // intermediate operator (e.g. `Sort`) already owns the schema.
+            if !rename {
+                if let Some((source, _)) = expr.split_once("->Column#")
+                    && source.starts_with("Column#")
+                {
+                    return source.to_string();
+                }
+                if !expr.contains("->")
+                    && !expr.contains('(')
+                    && let Some(src) = mem_table_column_index(table, memtable_col_token(expr))
+                {
+                    return format!("Column#{src}");
+                }
+                return expr.clone();
+            }
             if expr.contains("->") || expr.contains('(') {
                 return expr.clone();
             }
@@ -8979,7 +9090,11 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         }
         PhysicalPlan::Projection { exprs, child, .. } => {
             let info = match deepest_infoschema_table(child) {
-                Some(table) => rewrite_memtable_projection(table, exprs),
+                Some(table) => rewrite_memtable_projection(
+                    table,
+                    exprs,
+                    matches!(child.as_ref(), PhysicalPlan::Sort { .. } | PhysicalPlan::TopN { .. }),
+                ),
                 None => exprs.join(", "),
             };
             ("Projection".to_string(), String::new(), info)
@@ -11341,8 +11456,6 @@ fn split_outer_join_conditions(
     left: &PhysicalPlan,
     right: &PhysicalPlan,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
-    use sealdb_parser::ast::expressions::ExprNode;
-    use sealdb_parser::opcode::Op;
     let mut left_tables = std::collections::HashSet::new();
     let mut right_tables = std::collections::HashSet::new();
     collect_plan_tables(left, &mut left_tables);

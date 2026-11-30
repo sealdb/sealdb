@@ -8035,6 +8035,19 @@ fn eval_is_null(expr: &IsNullExpr, schema: &[String], row: &[Datum]) -> Result<D
     }))
 }
 
+/// MemTableScan pattern push-down (`<col>_pattern:[…]`): infoschema columns
+/// carry a case-insensitive collation, so the scan matches case-insensitively.
+pub fn mem_table_like(text: &str, pattern: &str) -> bool {
+    like_match(text.as_bytes(), pattern.as_bytes(), true)
+}
+
+/// `RLIKE` / `REGEXP` push-down counterpart, matched like `REGEXP_LIKE`.
+pub fn mem_table_regexp(text: &str, pattern: &str) -> bool {
+    build_mysql_regexp(pattern, "")
+        .map(|re| re.is_match(text))
+        .unwrap_or(false)
+}
+
 fn like_match(text: &[u8], pattern: &[u8], ci: bool) -> bool {
     like_at(text, 0, pattern, 0, ci)
 }

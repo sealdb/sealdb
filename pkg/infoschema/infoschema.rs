@@ -10,6 +10,12 @@ thread_local! {
     /// still resolve references rewritten to the reserved schema.
     static THREAD_TEMP_TABLES: RefCell<HashMap<(String, String), TableInfo>> =
         RefCell::new(HashMap::new());
+    /// Global temporary tables of the executing statement, keyed by their real
+    /// schema and name. Unlike local temporary tables they show up in
+    /// `information_schema` (TiDB `TemporaryTableType == GlobalTemporary`),
+    /// while their rows stay session-private.
+    static THREAD_GLOBAL_TEMP_TABLES: RefCell<HashMap<(String, String), TableInfo>> =
+        RefCell::new(HashMap::new());
 }
 
 /// Publish the executing session's temporary tables for `Domain::infoschema`.
@@ -17,8 +23,15 @@ pub fn set_thread_temp_tables(tables: HashMap<(String, String), TableInfo>) {
     THREAD_TEMP_TABLES.with(|slot| *slot.borrow_mut() = tables);
 }
 
+/// Publish the executing session's global temporary tables under their real
+/// schema so catalog listings show them.
+pub fn set_thread_global_temp_tables(tables: HashMap<(String, String), TableInfo>) {
+    THREAD_GLOBAL_TEMP_TABLES.with(|slot| *slot.borrow_mut() = tables);
+}
+
 pub fn clear_thread_temp_tables() {
     THREAD_TEMP_TABLES.with(|slot| slot.borrow_mut().clear());
+    THREAD_GLOBAL_TEMP_TABLES.with(|slot| slot.borrow_mut().clear());
 }
 
 /// One row of `information_schema.processlist`: the session currently running a
@@ -95,6 +108,13 @@ pub fn apply_thread_temp_tables(is: &mut InfoSchema) {
             is.temp_tables.insert(key.clone(), info.clone());
         }
     });
+    THREAD_GLOBAL_TEMP_TABLES.with(|slot| {
+        let slot = slot.borrow();
+        for (key, info) in slot.iter() {
+            is.global_temp_tables
+                .insert(key.clone(), info.clone());
+        }
+    });
 }
 
 #[derive(Clone, Debug, Default)]
@@ -105,6 +125,10 @@ pub struct InfoSchema {
     /// table name. They never appear in `dbs` / `tables`, so catalog listings
     /// (`SHOW DATABASES` / `information_schema.schemata`) stay unchanged.
     temp_tables: HashMap<(String, String), TableInfo>,
+    /// Global temporary tables keyed by their real schema and name. TiDB keeps
+    /// them in the catalog (they are visible to every session through
+    /// `information_schema`), but their rows belong to the creating session.
+    global_temp_tables: HashMap<(String, String), TableInfo>,
     /// `mysql.stats_meta` / `mysql.stats_histograms` equivalent, attached by
     /// `Domain::infoschema()` so `information_schema.tables` / `PARTITIONS` can
     /// report `TABLE_ROWS` / `DATA_LENGTH` / `INDEX_LENGTH`.
@@ -122,6 +146,7 @@ impl InfoSchema {
             dbs: HashMap::new(),
             tables: HashMap::new(),
             temp_tables: HashMap::new(),
+            global_temp_tables: HashMap::new(),
             stats: None,
             schema_version: meta.get_schema_version()?,
         };
@@ -190,6 +215,36 @@ impl InfoSchema {
             (schema.to_ascii_lowercase(), info.name.l().to_string()),
             info,
         );
+    }
+
+    /// Every `(schema, table)` the catalog lists for `information_schema`,
+    /// including global temporary tables (TiDB keeps those in the schema).
+    pub fn listing_tables(&self) -> Vec<(&str, &TableInfo)> {
+        // TiDB reports schema names as written (`db.Name.O`), not folded, so
+        // resolve the query key back to the catalog entry before listing.
+        let mut out: Vec<(&str, &TableInfo)> = self
+            .tables
+            .iter()
+            .map(|((db, _), table)| (self.display_schema_name(db), table))
+            .collect();
+        for ((db, _), table) in &self.global_temp_tables {
+            if !self.tables.contains_key(&(db.clone(), table.name.l().to_string())) {
+                out.push((self.display_schema_name(db), table));
+            }
+        }
+        out.sort_by(|a, b| {
+            a.0.cmp(b.0)
+                .then_with(|| a.1.name.l().cmp(&b.1.name.l()))
+        });
+        out
+    }
+
+    /// TiDB reports schema names as written (`db.Name.O`), not folded.
+    fn display_schema_name<'a>(&'a self, db: &'a str) -> &'a str {
+        self.dbs
+            .get(db)
+            .map(|info| info.name.o())
+            .unwrap_or(db)
     }
 
     pub fn all_schemas(&self) -> Vec<&DBInfo> {

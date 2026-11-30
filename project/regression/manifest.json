@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 168,
+      "green": 169,
       "in_progress": 9,
       "local": 9,
-      "pending": 67
+      "pending": 66
     },
     "by_wave": {
       "D": 2,
@@ -1596,7 +1596,7 @@
     {
       "name": "infoschema/infoschema",
       "wave": "R6",
-      "status": "pending",
+      "status": "green",
       "test": "t/infoschema/infoschema.test",
       "result": "r/infoschema/infoschema.result",
       "has_result": true,
