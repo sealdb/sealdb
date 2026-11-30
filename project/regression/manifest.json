@@ -1020,12 +1020,12 @@
     {
       "name": "executor/split_table",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/executor/split_table.test",
       "result": "r/executor/split_table.result",
       "has_result": true,
       "skip_tikv": false,
-      "owner_hint": "planner,statistics"
+      "owner_hint": "session,executor,tablecodec"
     },
     {
       "name": "executor/stale_txn",

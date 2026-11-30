@@ -1155,6 +1155,80 @@ impl Session {
         Ok(result)
     }
 
+    /// `SPLIT TABLE` / `SPLIT REGION FOR PARTITION TABLE` (TiDB
+    /// `buildSplitRegion` in the plan builder plus `splitTableRegion` /
+    /// `splitIndexRegion` in the executor). SealDB keeps one region per table,
+    /// so the statement reports how many of the generated split keys introduce
+    /// a new region boundary.
+    fn split_region(&self, raw_sql: &str) -> Result<QueryResult> {
+        let request = parse_split_region(raw_sql)?;
+        let current_db = self
+            .current_db
+            .lock()
+            .expect("session current_db lock")
+            .clone();
+        let schema = request.schema.clone().unwrap_or(current_db);
+        if schema.is_empty() {
+            return Err(Error::new(ERR_NO_DB, "No database selected"));
+        }
+        // TiDB `ErrOptOnTemporaryTable`: split statements never target
+        // temporary tables.
+        let table_name = TableName::new(Some(schema.clone()), request.table.clone());
+        if self.admin_temp_table(&table_name).is_some() {
+            return Err(Error::new(
+                sealdb_errno::ERR_OPT_ON_TEMPORARY_TABLE,
+                "'split table' is not allowed on temporary tables",
+            ));
+        }
+        let info = self
+            .domain
+            .infoschema()
+            .table_by_name(&schema, &request.table)
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    ERR_NO_SUCH_TABLE,
+                    format!("Table '{schema}.{}' doesn't exist", request.table),
+                )
+            })?;
+        if !request.partition_names.is_empty() && info.partition.is_none() {
+            return Err(Error::new(
+                1747,
+                "PARTITION () clause on non partitioned table",
+            ));
+        }
+        let physical_ids = split_physical_ids(&info, &request.partition_names)?;
+        let keys = match request.index.as_deref() {
+            Some(name) => {
+                let index = split_find_index(&info, name)?;
+                split_index_keys(&info, index, &request.opts, &physical_ids)?
+            }
+            None => split_table_keys(&info, &request.opts, &physical_ids)?,
+        };
+        let mut boundaries = self.domain.split_boundaries();
+        let mut new_regions = 0i64;
+        for key in keys {
+            // TiKV skips a split key that already starts a region.
+            if boundaries.insert(key) {
+                new_regions += 1;
+            }
+        }
+        drop(boundaries);
+        Ok(QueryResult {
+            columns: vec![
+                "TOTAL_SPLIT_REGION".to_string(),
+                "SCATTER_FINISH_RATIO".to_string(),
+            ],
+            rows: vec![vec![
+                Datum::I64(new_regions),
+                Datum::F64(if new_regions > 0 { 1.0 } else { 0.0 }),
+            ]],
+            warnings: Vec::new(),
+            affected_rows: 0,
+            info: String::new(),
+        })
+    }
+
     /// `DROP [GLOBAL] TEMPORARY TABLE`: only the matching kind of session
     /// temporary table is affected; the definition is removed and its rows are
     /// deleted from storage. Like TiDB, the statement is all-or-nothing: a name
@@ -2172,7 +2246,7 @@ impl Session {
                 return crate::brie::execute_brie(self, &brie.raw_sql);
             }
             Statement::SplitRegion(split) => {
-                return Ok(split_region_result(&split.raw_sql));
+                return self.split_region(&split.raw_sql);
             }
             Statement::SetRole(set) => {
                 let user = self.current_user();
@@ -5364,57 +5438,992 @@ fn empty_result() -> QueryResult {
     }
 }
 
-/// `SPLIT TABLE … BY (…)` result: TiDB reports how many new region boundaries
-/// the split values produced. SealDB keeps each table in one region, so the
-/// count is derived from the split values themselves.
-fn split_region_result(raw_sql: &str) -> QueryResult {
-    let mut split_count = 0usize;
-    if let Some(pos) = raw_sql.to_ascii_lowercase().find(" by ") {
-        let mut depth = 0usize;
-        let mut in_str: Option<char> = None;
-        let mut seen_value = false;
-        for ch in raw_sql[pos + 4..].chars() {
-            if let Some(quote) = in_str {
-                if ch == quote {
-                    in_str = None;
-                }
-                continue;
+/// One constant in a `SPLIT TABLE`/`SPLIT REGION` value list, kept as written
+/// so conversion errors echo the literal (`Incorrect value: 'abcd' for column
+/// 'b'`).
+#[derive(Clone, Debug)]
+enum SplitLiteral {
+    Null,
+    Int(i128),
+    /// Non-integral number text (`0.0`, `1e3`).
+    Num(String),
+    Str(String),
+}
+
+impl SplitLiteral {
+    fn text(&self) -> String {
+        match self {
+            SplitLiteral::Null => "NULL".to_string(),
+            SplitLiteral::Int(value) => value.to_string(),
+            SplitLiteral::Num(text) | SplitLiteral::Str(text) => text.clone(),
+        }
+    }
+}
+
+/// Parsed `SPLIT TABLE` / `SPLIT REGION FOR PARTITION TABLE` statement.
+///
+/// The statement has its own grammar (TiDB `ast.SplitRegionStmt`); the session
+/// captures the raw SQL, so it is tokenized here instead of going through the
+/// regular parser.
+struct SplitRegionRequest {
+    schema: Option<String>,
+    table: String,
+    partition_names: Vec<String>,
+    index: Option<String>,
+    opts: SplitRegionOpts,
+}
+
+enum SplitRegionOpts {
+    By(Vec<Vec<SplitLiteral>>),
+    Between {
+        lower: Vec<SplitLiteral>,
+        upper: Vec<SplitLiteral>,
+        num: i64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SplitToken {
+    Word(String),
+    Number(String),
+    Str(String),
+    LParen,
+    RParen,
+    Comma,
+    Dot,
+}
+
+fn split_syntax_error() -> Error {
+    Error::new(
+        sealdb_errno::ERR_PARSE_ERROR,
+        "You have an error in your SQL syntax",
+    )
+}
+
+fn split_tokenize(raw_sql: &str) -> Vec<SplitToken> {
+    let chars: Vec<char> = raw_sql.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        match ch {
+            '(' => {
+                tokens.push(SplitToken::LParen);
+                i += 1;
             }
-            match ch {
-                '\'' | '"' => in_str = Some(ch),
-                '(' => {
-                    depth += 1;
-                    seen_value = false;
-                }
-                ')' => {
-                    if depth > 0 && seen_value {
-                        split_count += 1;
+            ')' => {
+                tokens.push(SplitToken::RParen);
+                i += 1;
+            }
+            ',' => {
+                tokens.push(SplitToken::Comma);
+                i += 1;
+            }
+            '.' => {
+                tokens.push(SplitToken::Dot);
+                i += 1;
+            }
+            '`' => {
+                let mut text = String::new();
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '`' {
+                        if chars.get(i + 1) == Some(&'`') {
+                            text.push('`');
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
                     }
-                    depth = depth.saturating_sub(1);
+                    text.push(chars[i]);
+                    i += 1;
                 }
-                ',' if depth > 0 => seen_value = false,
-                ';' if depth == 0 => break,
-                c if depth > 0 && !c.is_whitespace() => seen_value = true,
-                _ => {}
+                tokens.push(SplitToken::Word(text));
+            }
+            '\'' | '"' => {
+                let quote = ch;
+                let mut text = String::new();
+                i += 1;
+                while i < chars.len() {
+                    let ch = chars[i];
+                    if ch == '\\' && i + 1 < chars.len() {
+                        match chars[i + 1] {
+                            'n' => text.push('\n'),
+                            't' => text.push('\t'),
+                            'r' => text.push('\r'),
+                            '0' => text.push('\0'),
+                            other => text.push(other),
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if ch == quote {
+                        if chars.get(i + 1) == Some(&quote) {
+                            text.push(quote);
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    text.push(ch);
+                    i += 1;
+                }
+                tokens.push(SplitToken::Str(text));
+            }
+            '-' | '+' if chars.get(i + 1).is_some_and(|next| next.is_ascii_digit()) => {
+                let (token, next) = split_scan_number(&chars, i);
+                tokens.push(token);
+                i = next;
+            }
+            ch if ch.is_ascii_digit() => {
+                let (token, next) = split_scan_number(&chars, i);
+                tokens.push(token);
+                i = next;
+            }
+            ch if ch.is_alphanumeric() || matches!(ch, '_' | '$') => {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '$'))
+                {
+                    i += 1;
+                }
+                tokens.push(SplitToken::Word(chars[start..i].iter().collect()));
+            }
+            _ => i += 1,
+        }
+    }
+    tokens
+}
+
+fn split_scan_number(chars: &[char], start: usize) -> (SplitToken, usize) {
+    let mut i = start;
+    if matches!(chars.get(i), Some('-' | '+')) {
+        i += 1;
+    }
+    while chars.get(i).is_some_and(|ch| ch.is_ascii_digit()) {
+        i += 1;
+    }
+    if chars.get(i) == Some(&'.') {
+        i += 1;
+        while chars.get(i).is_some_and(|ch| ch.is_ascii_digit()) {
+            i += 1;
+        }
+    }
+    if matches!(chars.get(i), Some('e' | 'E')) {
+        let mut exponent = i + 1;
+        if matches!(chars.get(exponent), Some('-' | '+')) {
+            exponent += 1;
+        }
+        if chars.get(exponent).is_some_and(|ch| ch.is_ascii_digit()) {
+            i = exponent;
+            while chars.get(i).is_some_and(|ch| ch.is_ascii_digit()) {
+                i += 1;
             }
         }
     }
-    if split_count == 0 {
-        return empty_result();
+    (SplitToken::Number(chars[start..i].iter().collect()), i)
+}
+
+struct SplitCursor {
+    tokens: Vec<SplitToken>,
+    pos: usize,
+}
+
+impl SplitCursor {
+    fn peek(&self) -> Option<&SplitToken> {
+        self.tokens.get(self.pos)
     }
-    QueryResult {
-        columns: vec![
-            "TOTAL_SPLIT_REGION".to_string(),
-            "SCATTER_FINISH_RATIO".to_string(),
-        ],
-        rows: vec![vec![
-            sealdb_types::Datum::I64(split_count as i64),
-            sealdb_types::Datum::F64(1.0),
-        ]],
-        warnings: Vec::new(),
-        affected_rows: 0,
-        info: String::new(),
+
+    fn peek_word(&self) -> Option<&str> {
+        match self.peek() {
+            Some(SplitToken::Word(word)) => Some(word),
+            _ => None,
+        }
     }
+
+    fn eat_word(&mut self, keyword: &str) -> bool {
+        if self
+            .peek_word()
+            .is_some_and(|word| word.eq_ignore_ascii_case(keyword))
+        {
+            self.pos += 1;
+            return true;
+        }
+        false
+    }
+
+    fn expect_word(&mut self, keyword: &str) -> Result<()> {
+        if self.eat_word(keyword) {
+            return Ok(());
+        }
+        Err(split_syntax_error())
+    }
+
+    fn eat(&mut self, token: SplitToken) -> bool {
+        if self.peek() == Some(&token) {
+            self.pos += 1;
+            return true;
+        }
+        false
+    }
+
+    fn expect(&mut self, token: SplitToken) -> Result<()> {
+        if self.eat(token) {
+            return Ok(());
+        }
+        Err(split_syntax_error())
+    }
+
+    /// Identifier: a bare word or a backquoted name.
+    fn ident(&mut self) -> Result<String> {
+        match self.peek() {
+            Some(SplitToken::Word(word)) => {
+                let word = word.clone();
+                self.pos += 1;
+                Ok(word)
+            }
+            _ => Err(split_syntax_error()),
+        }
+    }
+
+    fn value_list(&mut self) -> Result<Vec<SplitLiteral>> {
+        self.expect(SplitToken::LParen)?;
+        let mut values = Vec::new();
+        if self.eat(SplitToken::RParen) {
+            return Ok(values);
+        }
+        loop {
+            values.push(self.literal()?);
+            if self.eat(SplitToken::Comma) {
+                continue;
+            }
+            self.expect(SplitToken::RParen)?;
+            return Ok(values);
+        }
+    }
+
+    fn literal(&mut self) -> Result<SplitLiteral> {
+        let literal = match self.peek().cloned() {
+            Some(SplitToken::Str(text)) => SplitLiteral::Str(text),
+            Some(SplitToken::Number(text)) => {
+                if !text.contains(['.', 'e', 'E'])
+                    && let Ok(value) = text.parse::<i128>()
+                {
+                    SplitLiteral::Int(value)
+                } else {
+                    SplitLiteral::Num(text)
+                }
+            }
+            Some(SplitToken::Word(word)) if word.eq_ignore_ascii_case("null") => SplitLiteral::Null,
+            _ => return Err(split_syntax_error()),
+        };
+        self.pos += 1;
+        Ok(literal)
+    }
+}
+
+fn parse_split_region(raw_sql: &str) -> Result<SplitRegionRequest> {
+    let mut cursor = SplitCursor {
+        tokens: split_tokenize(raw_sql),
+        pos: 0,
+    };
+    cursor.expect_word("split")?;
+    if !cursor.eat_word("table") {
+        // `SPLIT REGION FOR PARTITION TABLE …`.
+        cursor.expect_word("region")?;
+        cursor.expect_word("for")?;
+        cursor.expect_word("partition")?;
+        cursor.expect_word("table")?;
+    }
+    let first = cursor.ident()?;
+    let (schema, table) = if cursor.eat(SplitToken::Dot) {
+        (Some(first), cursor.ident()?)
+    } else {
+        (None, first)
+    };
+    let mut partition_names = Vec::new();
+    if cursor.eat_word("partition") {
+        cursor.expect(SplitToken::LParen)?;
+        loop {
+            partition_names.push(cursor.ident()?);
+            if cursor.eat(SplitToken::Comma) {
+                continue;
+            }
+            cursor.expect(SplitToken::RParen)?;
+            break;
+        }
+    }
+    let index = if cursor.eat_word("index") {
+        Some(cursor.ident()?)
+    } else {
+        None
+    };
+    let opts = if cursor.eat_word("by") {
+        let mut lists = vec![cursor.value_list()?];
+        while cursor.eat(SplitToken::Comma) {
+            lists.push(cursor.value_list()?);
+        }
+        SplitRegionOpts::By(lists)
+    } else {
+        cursor.expect_word("between")?;
+        let lower = cursor.value_list()?;
+        cursor.expect_word("and")?;
+        let upper = cursor.value_list()?;
+        cursor.expect_word("regions")?;
+        let num = match cursor.peek().cloned() {
+            Some(SplitToken::Number(text)) => {
+                cursor.pos += 1;
+                text.parse::<i64>().unwrap_or(i64::MAX)
+            }
+            _ => return Err(split_syntax_error()),
+        };
+        SplitRegionOpts::Between { lower, upper, num }
+    };
+    Ok(SplitRegionRequest {
+        schema,
+        table,
+        partition_names,
+        index,
+        opts,
+    })
+}
+
+/// Physical table ids the split applies to: the table itself, or every (or the
+/// listed) partition of a partitioned table.
+fn split_physical_ids(
+    info: &sealdb_meta::TableInfo,
+    partition_names: &[String],
+) -> Result<Vec<i64>> {
+    let Some(partition) = info.partition.as_ref() else {
+        return Ok(vec![info.id]);
+    };
+    if partition_names.is_empty() {
+        return Ok(partition
+            .definitions
+            .iter()
+            .map(|definition| definition.id)
+            .collect());
+    }
+    let mut ids = Vec::with_capacity(partition_names.len());
+    for name in partition_names {
+        let definition = partition
+            .definitions
+            .iter()
+            .find(|definition| definition.name.o().eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                Error::new(
+                    sealdb_errno::ERR_UNKNOWN_PARTITION,
+                    format!("Unknown partition '{name}' in table '{}'", info.name.o()),
+                )
+            })?;
+        ids.push(definition.id);
+    }
+    Ok(ids)
+}
+
+/// Columns the table split iterates over: TiDB `buildHandleColumnInfos`.
+struct SplitHandle {
+    columns: Vec<sealdb_meta::ColumnInfo>,
+    /// A single integer handle: an integer PRIMARY KEY or `_tidb_rowid`.
+    is_int: bool,
+    unsigned: bool,
+}
+
+/// Table column an index part points at (TiDB `IndexColumn.Offset`).
+fn split_index_column<'a>(
+    info: &'a sealdb_meta::TableInfo,
+    index_column: &sealdb_meta::IndexColumn,
+) -> Option<&'a sealdb_meta::ColumnInfo> {
+    if let Some(column) = info.columns.get(index_column.offset as usize) {
+        return Some(column);
+    }
+    info.columns
+        .iter()
+        .find(|column| column.name.o() == index_column.name.o())
+}
+
+fn split_handle_columns(info: &sealdb_meta::TableInfo) -> SplitHandle {
+    if info.pk_is_handle {
+        if let Some(pk) = info.handle_column() {
+            return SplitHandle {
+                unsigned: pk.field_type.is_unsigned(),
+                columns: vec![pk.clone()],
+                is_int: true,
+            };
+        }
+    }
+    if info.common_handle {
+        if let Some(pk) = info.indices.iter().find(|index| index.primary) {
+            let columns: Vec<sealdb_meta::ColumnInfo> = pk
+                .columns
+                .iter()
+                .filter_map(|index_column| split_index_column(info, index_column).cloned())
+                .collect();
+            if !columns.is_empty() {
+                return SplitHandle {
+                    columns,
+                    is_int: false,
+                    unsigned: false,
+                };
+            }
+        }
+    }
+    // A heap table splits by `_tidb_rowid` (TiDB `NewExtraHandleColInfo`).
+    let row_id = sealdb_meta::ColumnInfo::new(
+        -1,
+        0,
+        "_tidb_rowid",
+        sealdb_types::FieldType::new_longlong(),
+    );
+    SplitHandle {
+        columns: vec![row_id],
+        is_int: true,
+        unsigned: false,
+    }
+}
+
+fn split_index_columns<'a>(
+    info: &'a sealdb_meta::TableInfo,
+    index: &'a sealdb_meta::IndexInfo,
+) -> Vec<&'a sealdb_meta::ColumnInfo> {
+    index
+        .columns
+        .iter()
+        .filter_map(|index_column| split_index_column(info, index_column))
+        .collect()
+}
+
+/// Indices as TiDB sees them: an integer PRIMARY KEY is the row handle, so it
+/// is not a real index (SealDB keeps a synthetic `id 0` entry for
+/// `information_schema`).
+fn split_real_indices(info: &sealdb_meta::TableInfo) -> Vec<&sealdb_meta::IndexInfo> {
+    info.indices
+        .iter()
+        .filter(|index| !(info.pk_is_handle && index.primary && index.id == 0))
+        .collect()
+}
+
+fn split_find_index<'a>(
+    info: &'a sealdb_meta::TableInfo,
+    name: &str,
+) -> Result<&'a sealdb_meta::IndexInfo> {
+    if name.eq_ignore_ascii_case("primary") && info.pk_is_clustered() {
+        return Err(Error::new(
+            sealdb_errno::ERR_KEY_DOES_NOT_EXIST,
+            "unable to split clustered index, please split table instead.",
+        ));
+    }
+    info.indices
+        .iter()
+        .find(|index| index.name.o().eq_ignore_ascii_case(name))
+        .ok_or_else(|| {
+            Error::new(
+                sealdb_errno::ERR_KEY_DOES_NOT_EXIST,
+                format!("Key '{name}' doesn't exist in table '{}'", info.name.o()),
+            )
+        })
+}
+
+fn split_table_keys(
+    info: &sealdb_meta::TableInfo,
+    opts: &SplitRegionOpts,
+    physical_ids: &[i64],
+) -> Result<Vec<Vec<u8>>> {
+    let handle = split_handle_columns(info);
+    match opts {
+        SplitRegionOpts::By(lists) => {
+            let mut rows = Vec::with_capacity(lists.len());
+            for (row, list) in lists.iter().enumerate() {
+                if list.len() != handle.columns.len() {
+                    return Err(Error::new(
+                        sealdb_errno::ERR_WRONG_VALUE_COUNT,
+                        format!("Column count doesn't match value count at row {}", row + 1),
+                    ));
+                }
+                rows.push(split_table_row(&handle, list)?);
+            }
+            let mut keys = Vec::with_capacity(physical_ids.len() * rows.len());
+            for &physical_id in physical_ids {
+                for row in &rows {
+                    keys.push(split_table_key_for_row(physical_id, &handle, row));
+                }
+            }
+            Ok(keys)
+        }
+        SplitRegionOpts::Between { lower, upper, num } => {
+            let lower_row = split_table_bound(&handle, lower, "lower")?;
+            let upper_row = split_table_bound(&handle, upper, "upper")?;
+            split_check_region_num(*num, "table")?;
+            let mut keys = Vec::new();
+            for &physical_id in physical_ids {
+                keys.extend(split_table_bound_keys(
+                    info,
+                    physical_id,
+                    &handle,
+                    &lower_row,
+                    &upper_row,
+                    *num,
+                )?);
+            }
+            Ok(keys)
+        }
+    }
+}
+
+fn split_table_row(handle: &SplitHandle, list: &[SplitLiteral]) -> Result<Vec<Datum>> {
+    let mut row = Vec::with_capacity(list.len());
+    for (literal, column) in list.iter().zip(&handle.columns) {
+        let datum = split_convert_value(literal, column)?;
+        if datum.is_null() {
+            return Err(Error::new(
+                sealdb_errno::ERR_BAD_NULL,
+                format!("Column '{}' cannot be null", column.name.o()),
+            ));
+        }
+        row.push(datum);
+    }
+    Ok(row)
+}
+
+fn split_table_bound(
+    handle: &SplitHandle,
+    list: &[SplitLiteral],
+    bound: &str,
+) -> Result<Vec<Datum>> {
+    if list.len() != handle.columns.len() {
+        return Err(Error::new(
+            sealdb_errno::ERR_UNKNOWN_ERROR,
+            format!(
+                "Split table region {bound} value count should be {}",
+                handle.columns.len()
+            ),
+        ));
+    }
+    split_table_row(handle, list)
+}
+
+fn split_table_key_for_row(physical_id: i64, handle: &SplitHandle, row: &[Datum]) -> Vec<u8> {
+    let encoded = split_encode_handle(handle, row);
+    sealdb_tablecodec::encode_row_key(physical_id, &encoded).into_bytes()
+}
+
+fn split_encode_handle(handle: &SplitHandle, row: &[Datum]) -> Vec<u8> {
+    if handle.is_int {
+        let value = match &row[0] {
+            Datum::U64(value) => *value as i64,
+            other => other.as_i64().unwrap_or(0),
+        };
+        return sealdb_tablecodec::encode_int_handle(value);
+    }
+    sealdb_tablecodec::encode_index_values(row)
+}
+
+fn split_table_bound_keys(
+    info: &sealdb_meta::TableInfo,
+    physical_id: i64,
+    handle: &SplitHandle,
+    lower: &[Datum],
+    upper: &[Datum],
+    num: i64,
+) -> Result<Vec<Vec<u8>>> {
+    let mut keys = Vec::new();
+    // TiDB splits the index prefix off into its own region unless the common
+    // handle is the table's only index (the record range then ends where the
+    // index range does).
+    let real_indices = split_real_indices(info);
+    let contains_index =
+        !real_indices.is_empty() && !(info.common_handle && real_indices.len() == 1);
+    if contains_index {
+        keys.push(sealdb_tablecodec::gen_table_record_prefix(physical_id).into_bytes());
+    }
+    if handle.is_int {
+        if handle.unsigned {
+            let lower_value = split_datum_u64(&lower[0]);
+            let upper_value = split_datum_u64(&upper[0]);
+            if upper_value <= lower_value {
+                return Err(split_bound_order_error(format!(
+                    "lower value {} should less than the upper value {}",
+                    lower[0].display(),
+                    upper[0].display()
+                )));
+            }
+            let step = (upper_value - lower_value) / num as u64;
+            if step < 1000 {
+                return Err(split_bound_order_error(format!(
+                    "the region size is too small, expected at least 1000, but got {step}"
+                )));
+            }
+            let mut record_id = lower_value;
+            for _ in 1..num {
+                record_id = record_id.wrapping_add(step);
+                keys.push(
+                    sealdb_tablecodec::encode_row_key(
+                        physical_id,
+                        &sealdb_tablecodec::encode_int_handle(record_id as i64),
+                    )
+                    .into_bytes(),
+                );
+            }
+        } else {
+            let lower_value = lower[0].as_i64()?;
+            let upper_value = upper[0].as_i64()?;
+            if upper_value <= lower_value {
+                return Err(split_bound_order_error(format!(
+                    "lower value {} should less than the upper value {}",
+                    lower[0].display(),
+                    upper[0].display()
+                )));
+            }
+            let step = ((upper_value as i128 - lower_value as i128) / num as i128) as i64;
+            if step < 1000 {
+                return Err(split_bound_order_error(format!(
+                    "the region size is too small, expected at least 1000, but got {step}"
+                )));
+            }
+            let mut record_id = lower_value;
+            for _ in 1..num {
+                record_id += step;
+                keys.push(
+                    sealdb_tablecodec::encode_row_key(
+                        physical_id,
+                        &sealdb_tablecodec::encode_int_handle(record_id),
+                    )
+                    .into_bytes(),
+                );
+            }
+        }
+        return Ok(keys);
+    }
+    let lower_key = split_table_key_for_row(physical_id, handle, lower);
+    let upper_key = split_table_key_for_row(physical_id, handle, upper);
+    if lower_key >= upper_key {
+        return Err(split_bound_order_error(format!(
+            "Split table `{}` region lower value {} should less than the upper value {}",
+            info.name.o(),
+            split_datums_text(lower),
+            split_datums_text(upper)
+        )));
+    }
+    keys.extend(split_interior_keys(&lower_key, &upper_key, num));
+    Ok(keys)
+}
+
+fn split_index_keys(
+    info: &sealdb_meta::TableInfo,
+    index: &sealdb_meta::IndexInfo,
+    opts: &SplitRegionOpts,
+    physical_ids: &[i64],
+) -> Result<Vec<Vec<u8>>> {
+    match opts {
+        SplitRegionOpts::By(lists) => {
+            let columns = split_index_columns(info, index);
+            let mut rows = Vec::with_capacity(lists.len());
+            for (row, list) in lists.iter().enumerate() {
+                if list.len() > index.columns.len() {
+                    return Err(Error::new(
+                        sealdb_errno::ERR_WRONG_VALUE_COUNT,
+                        format!("Column count doesn't match value count at row {}", row + 1),
+                    ));
+                }
+                let mut values = Vec::with_capacity(list.len());
+                for (literal, column) in list.iter().zip(&columns) {
+                    values.push(split_convert_value(literal, column)?);
+                }
+                rows.push(values);
+            }
+            let mut keys = Vec::new();
+            for &physical_id in physical_ids {
+                split_index_prefix_keys(info, physical_id, index, &mut keys);
+                for row in &rows {
+                    keys.push(split_index_key(physical_id, index, row));
+                }
+            }
+            Ok(keys)
+        }
+        SplitRegionOpts::Between { lower, upper, num } => {
+            let lower_row = split_index_bound(info, index, lower, "lower")?;
+            let upper_row = split_index_bound(info, index, upper, "upper")?;
+            split_check_region_num(*num, "index")?;
+            let mut keys = Vec::new();
+            for &physical_id in physical_ids {
+                split_index_prefix_keys(info, physical_id, index, &mut keys);
+                let lower_key = split_index_key(physical_id, index, &lower_row);
+                let upper_key = split_index_key(physical_id, index, &upper_row);
+                if lower_key >= upper_key {
+                    return Err(split_bound_order_error(format!(
+                        "Split index `{}` region lower value {} should less than the upper value {}",
+                        index.name.o(),
+                        split_datums_text(&lower_row),
+                        split_datums_text(&upper_row)
+                    )));
+                }
+                keys.extend(split_interior_keys(&lower_key, &upper_key, *num));
+            }
+            Ok(keys)
+        }
+    }
+}
+
+fn split_index_bound(
+    info: &sealdb_meta::TableInfo,
+    index: &sealdb_meta::IndexInfo,
+    list: &[SplitLiteral],
+    bound: &str,
+) -> Result<Vec<Datum>> {
+    if list.is_empty() {
+        return Err(Error::new(
+            sealdb_errno::ERR_UNKNOWN_ERROR,
+            format!(
+                "Split index `{}` region {bound} value count should more than 0",
+                index.name.o()
+            ),
+        ));
+    }
+    if list.len() > index.columns.len() {
+        return Err(Error::new(
+            sealdb_errno::ERR_UNKNOWN_ERROR,
+            format!(
+                "Split index `{}` region column count doesn't match value count at {bound}",
+                index.name.o()
+            ),
+        ));
+    }
+    let columns = split_index_columns(info, index);
+    let mut values = Vec::with_capacity(list.len());
+    for (literal, column) in list.iter().zip(&columns) {
+        values.push(split_convert_value(literal, column)?);
+    }
+    Ok(values)
+}
+
+fn split_index_prefix_keys(
+    info: &sealdb_meta::TableInfo,
+    physical_id: i64,
+    index: &sealdb_meta::IndexInfo,
+    keys: &mut Vec<Vec<u8>>,
+) {
+    // Splitting the first index's start key would only create the useless
+    // region `[tid, tid_i_1)`.
+    if split_real_indices(info)
+        .first()
+        .is_some_and(|first| first.id != index.id)
+    {
+        keys.push(
+            sealdb_tablecodec::encode_index_seek_key(physical_id, index.id, &[]).into_bytes(),
+        );
+    }
+    keys.push(
+        sealdb_tablecodec::encode_index_seek_key(physical_id, index.id + 1, &[]).into_bytes(),
+    );
+}
+
+fn split_index_key(physical_id: i64, index: &sealdb_meta::IndexInfo, values: &[Datum]) -> Vec<u8> {
+    sealdb_tablecodec::encode_index_seek_key(
+        physical_id,
+        index.id,
+        &sealdb_tablecodec::encode_index_values(values),
+    )
+    .into_bytes()
+}
+
+fn split_check_region_num(num: i64, kind: &str) -> Result<()> {
+    /// TiDB `split-region-max-num` default.
+    const SPLIT_REGION_MAX_NUM: i64 = 1000;
+    if num > SPLIT_REGION_MAX_NUM {
+        return Err(Error::new(
+            sealdb_errno::ERR_UNKNOWN_ERROR,
+            format!("Split {kind} region num exceeded the limit {SPLIT_REGION_MAX_NUM}"),
+        ));
+    }
+    if num < 1 {
+        return Err(Error::new(
+            sealdb_errno::ERR_UNKNOWN_ERROR,
+            format!("Split {kind} region num should more than 0"),
+        ));
+    }
+    Ok(())
+}
+
+/// TiDB `getValuesList`: the `num - 1` split keys between `lower` and `upper`.
+/// The step is computed on the bytes that follow the keys' longest common
+/// prefix, so the numeric part of an encoded key advances evenly.
+fn split_interior_keys(lower: &[u8], upper: &[u8], num: i64) -> Vec<Vec<u8>> {
+    let prefix = lower
+        .iter()
+        .zip(upper)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let step = split_step_value(&lower[prefix..], &upper[prefix..], num);
+    let mut start = split_u64_from_bytes(&lower[prefix..], 0);
+    let mut keys = Vec::with_capacity(num.max(1) as usize - 1);
+    for _ in 0..num.saturating_sub(1) {
+        let mut key = Vec::with_capacity(prefix + 8);
+        key.extend_from_slice(&lower[..prefix]);
+        start = start.wrapping_add(step);
+        key.extend_from_slice(&start.to_be_bytes());
+        keys.push(key);
+    }
+    keys
+}
+
+fn split_step_value(lower: &[u8], upper: &[u8], num: i64) -> u64 {
+    let lower_value = split_u64_from_bytes(lower, 0);
+    let upper_value = split_u64_from_bytes(upper, 0xff);
+    upper_value.wrapping_sub(lower_value) / num as u64
+}
+
+fn split_u64_from_bytes(bytes: &[u8], pad: u8) -> u64 {
+    let mut buf = [pad; 8];
+    let len = bytes.len().min(8);
+    buf[..len].copy_from_slice(&bytes[..len]);
+    u64::from_be_bytes(buf)
+}
+
+fn split_datums_text(datums: &[Datum]) -> String {
+    let values: Vec<String> = datums.iter().map(Datum::display).collect();
+    format!("({})", values.join(","))
+}
+
+fn split_bound_order_error(detail: String) -> Error {
+    Error::new(
+        sealdb_errno::ERR_INVALID_SPLIT_REGION_RANGES,
+        format!("Failed to split region ranges: {detail}"),
+    )
+}
+
+fn split_datum_u64(datum: &Datum) -> u64 {
+    match datum {
+        Datum::U64(value) => *value,
+        other => other.as_i64().unwrap_or(0) as u64,
+    }
+}
+
+/// TiDB `convertValue`: coerce a split value literal to a column's type,
+/// reporting the plan-builder's conversion errors (1690 overflow, 1265
+/// `Incorrect value`).
+fn split_convert_value(literal: &SplitLiteral, column: &sealdb_meta::ColumnInfo) -> Result<Datum> {
+    use sealdb_types::field_type::*;
+    let field_type = &column.field_type;
+    let column_name = column.name.o();
+    if matches!(literal, SplitLiteral::Null) {
+        return Ok(Datum::Null);
+    }
+    match field_type.tp {
+        TYPE_TINY | TYPE_SHORT | TYPE_INT24 | TYPE_LONG | TYPE_LONG_LONG => {
+            let value = match literal {
+                SplitLiteral::Null => return Ok(Datum::Null),
+                SplitLiteral::Int(value) => *value,
+                SplitLiteral::Num(text) | SplitLiteral::Str(text) => split_text_to_i128(text)
+                    .ok_or_else(|| split_incorrect_value(text, column_name))?,
+            };
+            let (min, max) = split_int_bounds(field_type);
+            if value < min || value > max {
+                return Err(Error::new(
+                    sealdb_errno::ERR_DATA_OUT_OF_RANGE,
+                    format!(
+                        "constant {} overflows {}",
+                        literal.text(),
+                        split_numeric_type_name(field_type.tp)
+                    ),
+                ));
+            }
+            Ok(if field_type.is_unsigned() {
+                Datum::U64(value as u64)
+            } else {
+                Datum::I64(value as i64)
+            })
+        }
+        TYPE_FLOAT | TYPE_DOUBLE => {
+            let value = match literal {
+                SplitLiteral::Null => return Ok(Datum::Null),
+                SplitLiteral::Int(value) => *value as f64,
+                SplitLiteral::Num(text) | SplitLiteral::Str(text) => text
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| split_incorrect_value(text, column_name))?,
+            };
+            let value = if field_type.tp == TYPE_FLOAT {
+                f64::from(value as f32)
+            } else {
+                value
+            };
+            Ok(Datum::F64(value))
+        }
+        TYPE_DECIMAL | TYPE_NEW_DECIMAL => {
+            let text = match literal {
+                SplitLiteral::Null => return Ok(Datum::Null),
+                SplitLiteral::Int(value) => value.to_string(),
+                SplitLiteral::Num(text) | SplitLiteral::Str(text) => text.trim().to_string(),
+            };
+            match sealdb_types::MyDecimal::parse(&text) {
+                Ok(decimal) => Ok(Datum::Decimal(decimal)),
+                Err(_) => Err(split_incorrect_value(&literal.text(), column_name)),
+            }
+        }
+        _ => Ok(Datum::Bytes(literal.text().into_bytes())),
+    }
+}
+
+fn split_int_bounds(field_type: &sealdb_types::FieldType) -> (i128, i128) {
+    use sealdb_types::field_type::*;
+    let bits: u32 = match field_type.tp {
+        TYPE_TINY => 8,
+        TYPE_SHORT => 16,
+        TYPE_INT24 => 24,
+        TYPE_LONG => 32,
+        _ => 64,
+    };
+    if field_type.is_unsigned() {
+        (0, (1i128 << bits) - 1)
+    } else {
+        (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+    }
+}
+
+fn split_text_to_i128(text: &str) -> Option<i128> {
+    let trimmed = text.trim();
+    if let Ok(value) = trimmed.parse::<i128>() {
+        return Some(value);
+    }
+    let value = trimmed.parse::<f64>().ok()?.round();
+    if !value.is_finite() || value.abs() > i128::MAX as f64 {
+        return None;
+    }
+    Some(value as i128)
+}
+
+fn split_numeric_type_name(tp: u8) -> &'static str {
+    use sealdb_types::field_type::*;
+    match tp {
+        TYPE_TINY => "tinyint",
+        TYPE_SHORT => "smallint",
+        TYPE_INT24 => "mediumint",
+        TYPE_LONG => "int",
+        TYPE_LONG_LONG => "bigint",
+        TYPE_FLOAT => "float",
+        TYPE_DOUBLE => "double",
+        TYPE_DECIMAL | TYPE_NEW_DECIMAL => "decimal",
+        _ => "value",
+    }
+}
+
+fn split_incorrect_value(text: &str, column: &str) -> Error {
+    Error::new(
+        sealdb_errno::ERR_WARN_DATA_TRUNCATED,
+        format!(
+            "Incorrect value: '{}' for column '{}'",
+            sealdb_errno::error_value(text),
+            sealdb_errno::truncate_error_arg(column, 192)
+        ),
+    )
 }
 
 /// How a `BATCH … DRY RUN` statement reports its plan instead of executing.

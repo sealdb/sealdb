@@ -132,6 +132,7 @@ pub fn name_of(code: i32) -> &'static str {
         errcode::ERR_UNSUPPORTED_USING_SEQUENCE_AS_DEFAULT_VALUE => {
             "ErrUnsupportedUsingSequenceAsDefaultValue"
         }
+        errcode::ERR_INVALID_SPLIT_REGION_RANGES => "ErrInvalidSplitRegionRanges",
         errcode::ERR_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION => "ErrCantExecuteInReadOnlyTransaction",
         errcode::ERR_CTE_MAX_RECURSION_DEPTH => "ErrCTEMaxRecursionDepth",
         errcode::ERR_FUNCTIONAL_INDEX_ON_JSON_OR_GEOMETRY_FUNCTION => {

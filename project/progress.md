@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-01（green 170 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-01（green 171 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -5901,3 +5901,13 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 回归修复：TIMESTAMP 字面量默认值经 `utc_to_session_local` 后不再二次时区偏移（`ddl/column` 复验 PASS）；`REGEXP` 无显式 match_type 时按操作数 `COLLATE` 决定大小写敏感（`expression/charset_and_collation` 复验 PASS）。
 - 证据：`run-tests.sh -s memory -t ddl/default_as_expression --status pending` PASS；`-s tikv -t ddl/default_as_expression` PASS；全量 memory 回归按波次全绿 `PASS: memory=71`（R1–R5）/ `35`（R6）/ `64`（R7）/ `9`（local），合计 179 套零失败；`ddl/column` / `ddl/db_partition` / `ddl/sequence` / `executor/ddl` / `expression/charset_and_collation` 单套复验 PASS。
 - 状态：manifest `ddl/default_as_expression` → `green`，green 170 / in_progress 9 / pending 65（255 套），**R6 35/35 收口**。
+
+### 2026-12-01 — `executor/split_table` 转绿（green 171，R7 65/110）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目。
+- 语法：`SPLIT TABLE` / `SPLIT REGION FOR PARTITION TABLE` 的独立词法/语法解析（`PARTITION (p…)`、`INDEX idx`、`BETWEEN … AND … REGIONS n`、`BY (…), (…)`），表名与分区名支持限定库名/反引号，值支持 `NULL`、整型、小数/科学计数与字符串字面量。
+- 校验（按 TiDB `buildSplitRegion` 顺序）：行柄列数不符 1058、`PARTITION` 于非分区表、聚簇索引 `index primary` 报 1176 `unable to split clustered index, please split table instead.`、未知索引 1176；值转换为列类型（整型溢出 1690 `constant … overflows int`、非法字符串 1265 `Incorrect value: '…' for column '…'`、行柄 NULL 1048）；随后才是 region 数量校验（1105：`Split table/index region num exceeded the limit 1000` / `… should more than 0`）。
+- 执行（按 TiDB `splitTableRegion` / `splitIndexRegion`）：整型行柄按 `(upper−lower)/num` 步长（<1000 报 8212 `the region size is too small, expected at least 1000, but got N`，上下界倒置报 `lower value … should less than the upper value …`）、common handle 按编码键共同前缀生成中间键（倒置报 `Split table t region lower value (…) should less than the upper value (…)`），有二级索引的表额外切出 `t_r` 前缀；索引切分在首索引之外补 `t_i{n}` 起始键与 `t_i{n+1}` 结束键。
+- 计数语义：`TOTAL_SPLIT_REGION` 只统计新产生的 region 边界——domain 记录已存在的切分键，重复键按 TiKV 跳过 region 起始键的行为不再计数（`split table` 后重复 `split index` 的 10 键只报 9），分区表按物理表逐个累计。
+- 证据：`run-tests.sh -s memory -t executor/split_table --status pending` PASS；`-s tikv -t executor/split_table --status pending` PASS。
+- 状态：manifest `executor/split_table` → `green`，green 171 / in_progress 9 / pending 64（255 套），R7 65/110。

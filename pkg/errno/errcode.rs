@@ -251,6 +251,9 @@ pub const ERR_UNSUPPORTED_SEQUENCE_DEFAULT_VALUE: i32 = 8228;
 /// TiDB `ErrUnsupportedUsingSequenceAsDefaultValue`: a sequence default added
 /// together with the column by ALTER TABLE (8230).
 pub const ERR_UNSUPPORTED_USING_SEQUENCE_AS_DEFAULT_VALUE: i32 = 8230;
+/// TiDB `ErrInvalidSplitRegionRanges`: `SPLIT TABLE`/`SPLIT REGION` bounds are
+/// empty or inverted, or the computed region step is too small (8212).
+pub const ERR_INVALID_SPLIT_REGION_RANGES: i32 = 8212;
 /// TiDB `ErrFunctionalIndexOnJSONOrGeometryFunction`.
 pub const ERR_FUNCTIONAL_INDEX_ON_JSON_OR_GEOMETRY_FUNCTION: i32 = 3753;
 /// TiDB `ErrPrimaryKeyOnExprColumn`: `PRIMARY KEY ((a + b))`.

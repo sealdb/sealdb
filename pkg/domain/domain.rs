@@ -104,6 +104,10 @@ pub struct Domain {
     /// `mysql.opt_rule_blacklist` / `mysql.expr_pushdown_blacklist` snapshot.
     /// `None` until the first load (lazy) or `ADMIN RELOAD`.
     planner_blacklist: Mutex<Option<sealdb_planner::PlannerBlacklist>>,
+    /// Region start keys created by `SPLIT TABLE` / `SPLIT REGION`. TiKV skips
+    /// a split key that already starts a region, so a repeated split of the
+    /// same value reports no new region for it.
+    split_boundaries: Mutex<HashSet<Vec<u8>>>,
     /// `ADMIN SET|UNSET BDR ROLE`: cluster-wide BDR role (empty when unset).
     bdr_role: Mutex<String>,
 }
@@ -299,6 +303,7 @@ impl Domain {
             analyze_version: AtomicU64::new(2),
             analyze_stats_versions: Mutex::new(HashMap::new()),
             planner_blacklist: Mutex::new(None),
+            split_boundaries: Mutex::new(HashSet::new()),
             bdr_role: Mutex::new(String::new()),
         })
     }
@@ -800,6 +805,13 @@ impl Domain {
 
     pub fn stats(&self) -> Arc<Handle> {
         Arc::clone(&self.stats)
+    }
+
+    /// Region start keys created by `SPLIT TABLE` / `SPLIT REGION`.
+    pub fn split_boundaries(&self) -> std::sync::MutexGuard<'_, HashSet<Vec<u8>>> {
+        self.split_boundaries
+            .lock()
+            .expect("domain split boundaries lock")
     }
 
     /// Replace the `tidb_analyze_skip_column_types` list (lowercase names).
