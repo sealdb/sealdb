@@ -1564,6 +1564,56 @@ impl Session {
         Ok(result)
     }
 
+    /// Validate `IMPORT INTO … FROM …` (kept as raw SQL) and reject unsupported
+    /// targets, mirroring TiDB's `buildImportInto` / importer checks. There is
+    /// no importer backend, so a valid statement is a no-op.
+    fn execute_import_into(&self, raw_sql: &str) -> Result<QueryResult> {
+        let parsed = crate::import_into::parse(raw_sql)?;
+        crate::import_into::validate(&parsed)?;
+        crate::import_into::reject_explicit_txn(
+            self.txn.lock().expect("session txn lock").is_explicit(),
+        )?;
+        let table = import_into_table(raw_sql).ok_or_else(|| {
+            Error::new(
+                sealdb_errno::ERR_PARSE_ERROR,
+                "You have an error in your SQL syntax: invalid IMPORT INTO statement",
+            )
+        })?;
+        let current_db = self
+            .current_db
+            .lock()
+            .expect("session current_db lock")
+            .clone();
+        let (schema, name) = table.qualified(&current_db);
+        let key = (schema.to_ascii_lowercase(), name.to_ascii_lowercase());
+        if self
+            .temp_tables
+            .lock()
+            .expect("session temp tables lock")
+            .contains_key(&key)
+        {
+            return Err(Error::new(
+                sealdb_errno::ERR_UNKNOWN_ERROR,
+                "IMPORT INTO does not support temporary table",
+            ));
+        }
+        if let Some(info) = self.domain.infoschema().table_by_name(&schema, &name) {
+            if info.temporary || info.on_commit_delete_rows {
+                return Err(Error::new(
+                    sealdb_errno::ERR_UNKNOWN_ERROR,
+                    "IMPORT INTO does not support temporary table",
+                ));
+            }
+            if info.cached_table {
+                return Err(Error::new(
+                    sealdb_errno::ERR_UNKNOWN_ERROR,
+                    "IMPORT INTO does not support cached table",
+                ));
+            }
+        }
+        Ok(empty_result())
+    }
+
     fn execute_one_inner(&self, stmt: &Statement) -> Result<QueryResult> {
         // Publish this session's `tidb_window_concurrency` for the planner and
         // executor (thread-local), so a suite that changes it cannot leak its
@@ -1615,6 +1665,11 @@ impl Session {
         }
         // Schema lease 8027 (disabled when lease is Duration::ZERO).
         self.domain.check_schema_lease()?;
+        // `IMPORT INTO` is kept as raw SQL; validate its options and target the
+        // way TiDB's `buildImportInto` does before the no-op fast path.
+        if let Statement::ImportInto(import) = stmt {
+            return self.execute_import_into(&import.raw_sql);
+        }
         // Session-local temporary tables bypass the persisted DDL path.
         if let Statement::CreateTable(create) = stmt
             && create.temporary

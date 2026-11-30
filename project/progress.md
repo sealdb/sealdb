@@ -5930,3 +5930,13 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 相关 DML 谓词：单表 `UPDATE … WHERE` 与 `DELETE … WHERE` 同口径——相关子查询逐行把外层列替换为字面量后再 `pre_evaluate_dml_predicate`，从而支持 `(select count(*) from t2 where t2.a <= t.a) in (1,2)` / `= 2` 等按行判定的相关谓词；非相关子查询仍只求值一次。
 - 证据：`run-tests.sh -s memory -t executor/parallel_apply --status pending` PASS。
 - 状态：manifest `executor/parallel_apply` → `green`，green 173 / in_progress 8 / pending 63（255 套），R7 66/110。
+
+### 2026-12-01 — `executor/import_into` 转绿（green 174，R7 67/110）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目。
+- 语句形态：`IMPORT INTO <表> [PARTITION (…)] FROM '<file>' [FORMAT '<fmt>'] [WITH k=v, …]` 仍以原文保留在 `ImportIntoStmt.raw_sql`；新增 `pkg/session/import_into.rs` 做轻量扫描（跳过字符串/反引号/括号，定位顶层 `FROM`/`FORMAT`/`WITH`），在执行入口 `check_privilege` 与 schema lease 之后、no-op 之前校验。
+- 选项校验（TiDB v8.5.8 `importer.Options`）：未知选项 8163、重复 8165、取值非法 8164——`detached` 只接受裸标志（`=1`/`=true` 均报错）、`character_set` 限定已知字符集、`fields_terminated_by`/`fields_defined_null_by`/`lines_terminated_by` 非空串、`fields_enclosed_by`/`fields_escaped_by` 至多一个字符、`skip_rows`/`record_errors` 非负整数、`thread`/`max_write_speed` 正整数、`disk_quota` 容量单位、`checksum_table` 标识符、`cloud_storage_uri` 需 `s3://`/`gs://`/`oss://` 等 scheme；`FORMAT` 只接受 `csv`/`parquet`/`sql`（否则 8157），空 INFILE 报 8156。
+- 组合规则：非 CSV 格式上的 CSV-only 选项（`character_set` / `fields_*` / `lines_terminated_by` / `skip_rows`）与 `split_file` 报 8166；`split_file` 按 TiDB `Adjust` 顺序先判 `skip_rows <= 1`（8164 `should be <= 1 when split-file is enabled`）、再判 `lines_terminated_by` 非空（8164 `should not be empty when use split_file`）。
+- 目标/上下文：显式事务报 1105 `cannot run IMPORT INTO in explicit transaction`；local、global 临时表报 1105 `IMPORT INTO does not support temporary table`；cached 表报 1105 `IMPORT INTO does not support cached table`；合法语句保持 no-op（无 importer 后端）。
+- 证据：`run-tests.sh -s memory -t executor/import_into --status pending` PASS；`-s tikv -t executor/import_into --status pending` PASS；全量 memory 回归 `PASS: memory=182 tikv=0 skipped=73`。
+- 状态：manifest `executor/import_into` → `green`，green 174 / in_progress 8 / pending 62（255 套），R7 67/110。
