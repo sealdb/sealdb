@@ -1424,9 +1424,23 @@ fn run_backend(
                 eprintln!("[itest] {} {} start", backend.as_str(), suite.name);
             }
             if keep_going {
-                if let Err(err) = compare_suite(suite, Arc::clone(&storage)) {
-                    eprintln!("{err}");
-                    failures.push(format!("{}: {}", suite.name, err.message));
+                // A panic inside one suite must not abort the sweep: triage
+                // wants the failure list for every suite, and the crashing
+                // suite's name is only known here.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    compare_suite(suite, Arc::clone(&storage))
+                }));
+                match outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        eprintln!("{err}");
+                        failures.push(format!("{}: {}", suite.name, err.message));
+                    }
+                    Err(payload) => {
+                        let message = panic_message(&payload);
+                        eprintln!("[1105] suite {} panicked: {message}", suite.name);
+                        failures.push(format!("{}: panicked: {message}", suite.name));
+                    }
                 }
                 ran += 1;
                 continue;
@@ -1450,6 +1464,17 @@ fn run_backend(
         ));
     }
     Ok((ran, skipped, false))
+}
+
+/// Best-effort text of a caught panic payload.
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        return (*message).to_string();
+    }
+    if let Some(message) = payload.downcast_ref::<String>() {
+        return message.clone();
+    }
+    "<non-string panic payload>".to_string()
 }
 
 pub fn run_all(root: &Path, opts: &RunOptions) -> Result<RunReport> {
