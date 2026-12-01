@@ -2286,7 +2286,7 @@
     {
       "name": "session/clustered_index",
       "wave": "R3",
-      "status": "pending",
+      "status": "green",
       "test": "t/session/clustered_index.test",
       "result": "r/session/clustered_index.result",
       "has_result": true,

@@ -5962,3 +5962,13 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - 内联 `PRIMARY KEY` 与 MySQL 同义的列级 `KEY` 继续放行（`create table t(a int auto_increment key clustered)`）。
 - 证据：新增 4 条单测（`clustered_suffix_tests`）；`run-tests.sh -s memory -t ddl/db_integration` PASS；全量 memory gate `PASS: memory=185 tikv=0 skipped=70`（无回归）。
 - 状态：非转绿提交；`session/clustered_index` 仍差「前缀索引 + common handle 的覆盖读」与 `range:` 前缀截断。
+
+### 2026-12-01 — `session/clustered_index` 转绿（green 177，R3 33/48）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目。
+- 聚簇前缀主键 + `USE INDEX(primary)`：`CREATE TABLE t(name varchar(255), b int, c int, primary key(name(2)), index idx(b))` 上 `explain select * from t use index(primary) where name = 'aaaaa'` 此前走 `IndexLookUp`（`IndexRangeScan(PRIMARY)` + `TableRowIDScan`），TiDB 直接读行柄。`access_plan_inner` 现在在「提示全为 `primary` + common handle + 主键单列带前缀」时改走 `TableReader`：新增 `prefix_handle_point_range` 把等值常量按前缀长度截断（按字符边界，`'aaaaa'` → `'aa'`）生成 `TableRangeScan range:["aa","aa"]`，EXPLAIN 用 `SCAN:`/`SEL:` 标记把范围基数取 `RowCount / 0.8`（`12.50`）、完整等值条件留在 cop `Selection`（`10.00`）。
+- 前缀索引残余谓词：`access_range.rs` 里前缀列部件（`column.length >= 0`）上的点等值无法证明整值相等，不再把该合取式标记为 `consumed`，必须留在 cop `Selection` 重判（`u_m_col(COL1(10), …)`、`index(t(3))` 等）。
+- 标量 `StreamAgg`：`explain.rs` 的 `limit_scale` 只对带 `group by:` 的分组流聚合生效；`SELECT count(1) …` 这类标量聚合的估行恒为 1，但子节点并不会被 LIMIT 缩放，`IndexFullScan` 仍保留伪统计 `10000.00`、`Selection` 保留 `10.00`。
+- 脏读投影：`wrap_output_projection` 在 `UnionScan` 携带过滤器且 SELECT 列表未包含过滤列（`select pk, c from t where a = 2`）时保留 `Projection`，与 TiDB `UnionScan eq(a, 2)` 之上的裁剪投影一致。
+- 证据：`run-tests.sh -s memory -t session/clustered_index --status pending` PASS；`-s tikv -t session/clustered_index --status pending` PASS；全量回归 `PASS: memory=186 tikv=0 skipped=70`、`PASS: memory=0 tikv=182 skipped=74`。
+- 状态：manifest `session/clustered_index` → `green`，green 177 / in_progress 8 / pending 59（255 套），R3 33/48。

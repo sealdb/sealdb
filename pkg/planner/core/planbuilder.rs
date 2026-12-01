@@ -9562,8 +9562,9 @@ fn wrap_output_projection(
     // keeps the SELECT-list Projection even for `SELECT *`; it also pins a
     // `FROM PARTITION (pN)` read with `in(_tidb_tid, tidN)`.
     let global_dirty_scan = select.joins.is_empty()
-        && from_table_info(select, is, current_db)
-            .is_some_and(|info| plan_has_union_scan(&plan) && partition_global_index_read(&plan, info));
+        && from_table_info(select, is, current_db).is_some_and(|info| {
+            plan_has_union_scan(&plan) && partition_global_index_read(&plan, info)
+        });
     // Dynamic dirty-read: TiDB keeps `Projection → TopN → UnionScan → …`
     // even for `SELECT *` (static PartitionUnion arms omit the Projection).
     // Use qualified column names so EXPLAIN does not elide a `colN` remap.
@@ -9821,6 +9822,29 @@ fn wrap_output_projection(
     // `SELECT c … WHERE c=2 AND d=3` over `INDEX IDX(c, d)`).
     let virtual_key_keeps_projection =
         virtual_key_read_keeps_projection(&plan, select, is, current_db);
+    // A dirty-read `UnionScan` keeps the DataSource columns its filters need, so
+    // TiDB prunes them with the SELECT-list Projection (`Projection pk, c` over
+    // `UnionScan eq(a, 2)`); the filter column `a` is not projected.
+    let union_filter_prune = match &plan {
+        PhysicalPlan::UnionScan { info, .. } if !info.is_empty() => {
+            let projected: Vec<&str> = select
+                .fields
+                .iter()
+                .filter_map(|f| match &f.expr {
+                    ExprNode::Column(col) => Some(col.name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            projected.len() == select.fields.len()
+                && select.selection.as_ref().is_some_and(|selection| {
+                    selection
+                        .referenced_columns()
+                        .iter()
+                        .any(|(_, name)| !projected.iter().any(|p| p.eq_ignore_ascii_case(name)))
+                })
+        }
+        _ => false,
+    };
     // A derived window table emits its window result as an extra column, so the
     // outer SELECT-list projection is not a passthrough and TiDB prints its
     // qualified column names instead of eliding it as `colN`.
@@ -9868,6 +9892,7 @@ fn wrap_output_projection(
                     || root_selection_named
                     || lookup_keeps_projection
                     || virtual_key_keeps_projection
+                    || union_filter_prune
                     || global_dirty_scan
                 {
                     match select.from.as_ref() {
@@ -34889,7 +34914,14 @@ fn pin_global_partition_read(
             est_rows,
         } => PhysicalPlan::Selection {
             filter,
-            child: Box::new(pin_global_partition_read(*child, info, partition_names, qualified_table, tid_list, pin_access)),
+            child: Box::new(pin_global_partition_read(
+                *child,
+                info,
+                partition_names,
+                qualified_table,
+                tid_list,
+                pin_access,
+            )),
             est_rows,
         },
         PhysicalPlan::Projection {
@@ -34898,12 +34930,26 @@ fn pin_global_partition_read(
             est_rows,
         } => PhysicalPlan::Projection {
             exprs,
-            child: Box::new(pin_global_partition_read(*child, info, partition_names, qualified_table, tid_list, pin_access)),
+            child: Box::new(pin_global_partition_read(
+                *child,
+                info,
+                partition_names,
+                qualified_table,
+                tid_list,
+                pin_access,
+            )),
             est_rows,
         },
         PhysicalPlan::Sort { by_info, child } => PhysicalPlan::Sort {
             by_info,
-            child: Box::new(pin_global_partition_read(*child, info, partition_names, qualified_table, tid_list, pin_access)),
+            child: Box::new(pin_global_partition_read(
+                *child,
+                info,
+                partition_names,
+                qualified_table,
+                tid_list,
+                pin_access,
+            )),
         },
         // A dirty read wraps the pinned reader; keep the UnionScan wrapper.
         PhysicalPlan::UnionScan {
@@ -34913,7 +34959,14 @@ fn pin_global_partition_read(
         } => PhysicalPlan::UnionScan {
             info: scan_info,
             est_rows,
-            child: Box::new(pin_global_partition_read(*child, info, partition_names, qualified_table, tid_list, pin_access)),
+            child: Box::new(pin_global_partition_read(
+                *child,
+                info,
+                partition_names,
+                qualified_table,
+                tid_list,
+                pin_access,
+            )),
         },
         other => other,
     }
@@ -35049,8 +35102,7 @@ fn access_plan_inner(
             // the handle columns (`USE INDEX(idx)` + prefix index over a
             // common handle is an `IndexReader`), while `index_ignored` keeps
             // it out of the candidate paths.
-            let keep_handle =
-                |idx: &sealdb_meta::IndexInfo| idx.primary && info.pk_is_clustered();
+            let keep_handle = |idx: &sealdb_meta::IndexInfo| idx.primary && info.pk_is_clustered();
             visible_info = sealdb_meta::TableInfo {
                 indices: info
                     .indices
@@ -35098,6 +35150,54 @@ fn access_plan_inner(
         };
         // USE/FORCE INDEX: prefer the hinted index (TiDB access path selection).
         let eqs = eq_key_consts(select.selection.as_ref());
+        // `PRIMARY KEY (name(2))` stores only the truncated value in the row
+        // handle, so `USE INDEX(primary) … name = 'aaaaa'` reads a
+        // `TableRangeScan range:["aa","aa"]` and re-checks the full equality in
+        // a cop `Selection` instead of double-reading the PRIMARY index.
+        if info.common_handle
+            && !from.use_indexes.is_empty()
+            && from
+                .use_indexes
+                .iter()
+                .all(|hint| hint.trim_matches('`').eq_ignore_ascii_case("primary"))
+            && let Some(pk) = info.indices.iter().find(|idx| idx.primary)
+            && let [part] = pk.columns.as_slice()
+            && part.length >= 0
+            && let Some(column) = info
+                .columns
+                .iter()
+                .find(|col| col.name.o().eq_ignore_ascii_case(part.name.o()))
+            && let Some(selection) = select.selection.as_ref()
+            && let Some(range) = prefix_handle_point_range(selection, column, part.length as usize)
+        {
+            let total = table_row_count(stats, from, current_db);
+            let filtered = sealdb_statistics::pseudo::filter_rows(&selection.split_cnf(), total);
+            let mut plan = partitioned_table_reader(
+                from,
+                info,
+                select.selection.as_ref(),
+                prune_mode,
+                stats,
+                current_db,
+            );
+            if let PhysicalPlan::TableReader {
+                range_scan,
+                filter_est,
+                row_count,
+                ..
+            } = &mut plan
+            {
+                // TiDB `CountAfterAccess` for the prefix seek sits below the
+                // DataSource's filtered count, so it keeps
+                // `RowCount / selectionFactor` (`12.50`) for the range.
+                let scan_rows = (filtered / 0.8).min(total);
+                let sel = super::explain::explain_pushed_filter(&from.name, selection);
+                *row_count = scan_rows;
+                *filter_est = Some(filtered);
+                *range_scan = Some(format!("{range}\u{1}SCAN:{scan_rows:.2}\u{1}SEL:{sel}"));
+            }
+            return plan;
+        }
         if !from.use_indexes.is_empty() {
             for hint in &from.use_indexes {
                 if let Some(index) = info
@@ -36209,6 +36309,57 @@ fn handle_scan_range(selection: &ExprNode, column: &sealdb_meta::ColumnInfo) -> 
         return None;
     }
     Some(sealdb_statistics::pseudo::ranges_text(&ranges))
+}
+
+/// Point-equality range over a clustered primary key stored with a column
+/// prefix (`PRIMARY KEY(name(2))`): the row handle only keeps the leading
+/// `length` characters of the value, so `name = 'aaaaa'` seeks the truncated
+/// handle `["aa","aa"]` and the full equality stays a cop filter.
+fn prefix_handle_point_range(
+    selection: &ExprNode,
+    column: &sealdb_meta::ColumnInfo,
+    length: usize,
+) -> Option<String> {
+    use sealdb_types::Datum;
+    let handle = column.name.o();
+    let mut ranges: Vec<sealdb_statistics::pseudo::Bounds> = Vec::new();
+    for item in selection.split_cnf() {
+        let (name, sets) = sealdb_statistics::pseudo::conjunct_bound_sets(&item)?;
+        if !name.eq_ignore_ascii_case(handle) {
+            continue;
+        }
+        if ranges.is_empty() {
+            ranges = sets;
+        } else {
+            sealdb_statistics::pseudo::intersect_sets(&mut ranges, &sets);
+        }
+        if ranges.is_empty() {
+            return None;
+        }
+    }
+    let [(Some((low, true)), Some((high, true)))] = ranges.as_slice() else {
+        return None;
+    };
+    let truncate = |value: &Datum| -> Option<Datum> {
+        let Datum::Bytes(bytes) = value else {
+            return None;
+        };
+        let text = std::str::from_utf8(bytes).ok()?;
+        let cut = text
+            .char_indices()
+            .nth(length)
+            .map_or(text.len(), |(offset, _)| offset);
+        Some(Datum::Bytes(text.as_bytes()[..cut].to_vec()))
+    };
+    let low = truncate(low)?;
+    let high = truncate(high)?;
+    if low != high {
+        return None;
+    }
+    Some(sealdb_statistics::pseudo::ranges_text(&[(
+        Some((low, true)),
+        Some((high, true)),
+    )]))
 }
 
 /// True when `range` covers every value of the integer handle's type domain.

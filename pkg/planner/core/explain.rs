@@ -5717,8 +5717,15 @@ fn emit_cop_children(
             }
             // TiDB labels every DistSQL index scan `cop[tikv]`.
             let scan_task = "cop[tikv]";
-            // Limit pushdown: scale Selection/scan est by limit/group_est.
+            // Limit pushdown into a group-by cop task: `LIMIT n` caps the
+            // aggregate output, so the scan reads only `n * rows_per_group`.
+            // A scalar aggregate (`count(*)`) always returns one row, so its
+            // estimate must not scale the scan (`IndexFullScan 10000.00`).
+            let group_stream = stream_parent.is_some_and(|(name, info, _, _)| {
+                name == "StreamAgg" && info.contains("group by:")
+            });
             let limit_scale = stream_est
+                .filter(|_| group_stream)
                 .filter(|e| *e > 0.0 && *e < 8000.0)
                 .map(|e| {
                     // When StreamAgg est is already 1.0 (LIMIT 1), scale from
@@ -5813,7 +5820,7 @@ fn emit_cop_children(
                 return true;
             }
             if let Some(filter) = pushed.as_ref() {
-                let sel_est = if under_stream_agg {
+                let sel_est = if group_stream {
                     (10_000.0 / 3.0) * limit_scale
                 } else {
                     est_rows(plan)
@@ -5821,8 +5828,8 @@ fn emit_cop_children(
                 let filter_info = explain_pushed_filter(table, filter);
                 // No decided range reaches this point, so the reader scans the
                 // whole index: `IndexFullScan` at the index row count (also the
-                // full scan under a StreamAgg cop task).
-                if under_stream_agg {
+                // full scan under a grouping StreamAgg cop task).
+                if group_stream {
                     scan_est = 10_000.0 * limit_scale;
                 } else {
                     scan_est = *row_count;

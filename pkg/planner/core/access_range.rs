@@ -194,10 +194,7 @@ fn explain_key_ranges_text(
             .enumerate()
             .map(|(pos, (datum, inclusive))| {
                 let datum = truncate(pos, datum).unwrap_or_else(|| datum.clone());
-                (
-                    encode(pos, &datum).unwrap_or(datum),
-                    *inclusive,
-                )
+                (encode(pos, &datum).unwrap_or(datum), *inclusive)
             })
             .collect()
     };
@@ -296,7 +293,15 @@ fn conjunction_key_ranges(
     let mut pinned: Vec<sealdb_types::Datum> = Vec::new();
     let mut consumed: Vec<ExprNode> = Vec::new();
     let mut ranges: Vec<pseudo::KeyRange> = Vec::new();
-    for part in &parts {
+    for (pos, part) in parts.iter().enumerate() {
+        // A prefix key part (`c2(1)`) stores only its leading characters, so a
+        // seek on it cannot prove the whole equality: TiDB keeps the conjunct
+        // as a cop `Selection` (`IndexRangeScan range:["c","c"]` under a
+        // `Selection eq(c2, "cd")`).
+        let prefix_part = index
+            .columns
+            .get(pos)
+            .is_some_and(|index_column| index_column.length >= 0);
         // Bounds every conjunct imposes on this key part, intersected.
         let mut bounds_set: Vec<pseudo::Bounds> = Vec::new();
         let mut part_conjuncts: Vec<ExprNode> = Vec::new();
@@ -367,7 +372,9 @@ fn conjunction_key_ranges(
             );
         if point {
             pinned.push(bounds_set[0].0.clone()?.0);
-            consumed.extend(part_conjuncts);
+            if !prefix_part {
+                consumed.extend(part_conjuncts);
+            }
             continue;
         }
         // A comparison on an `ENUM` column selects whole members
@@ -416,7 +423,9 @@ fn conjunction_key_ranges(
                 high_open,
             });
         }
-        consumed.extend(part_conjuncts);
+        if !prefix_part {
+            consumed.extend(part_conjuncts);
+        }
         break;
     }
     if ranges.is_empty() {
@@ -460,6 +469,9 @@ pub fn index_access_range(
     table_stats: Option<&TableStats>,
 ) -> Option<IndexAccessRange> {
     let leading = index.columns.first()?;
+    // A prefix leading part (`c2(1)`) only seeks on the leading characters, so
+    // its equality conjunct stays a cop `Selection` to re-check the value.
+    let leading_prefix = leading.length >= 0;
     // An expression key part is seeked through its generating expression
     // (`tidb_shard(a) = 8` → `range:[8,8]`), not through the hidden column.
     let column = super::expr_index::part_key(info, leading);
@@ -530,6 +542,7 @@ pub fn index_access_range(
         }
         bound_conjuncts.push(conjunct.clone());
         if encoded
+            && !leading_prefix
             && !binary_collation_conjunct(conjunct)
             && !consumed
                 .iter()
