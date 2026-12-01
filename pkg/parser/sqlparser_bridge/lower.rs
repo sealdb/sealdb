@@ -523,6 +523,8 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     // sqlparser rejects `INTERVAL '2:30' MINUTE_SECOND`; rewrite for parse and
     // recover TiDB ExplainInfo in frame lowering.
     let rewritten = rewrite_mysql_interval_minute_second(&rewritten);
+    // sqlparser's `EXTRACT` only knows single-field units.
+    let rewritten = rewrite_extract_composite_units(&rewritten);
     // MySQL `WEIGHT_STRING(expr AS CHAR(n)|BINARY(n))`: sqlparser has no `AS`
     // clause inside a function call, so encode the padding as extra arguments.
     let rewritten = rewrite_weight_string_padding(&rewritten);
@@ -7125,6 +7127,118 @@ const COMPOSITE_INTERVAL_UNITS: [&str; 11] = [
     "year_month",
     "day_hour",
 ];
+
+/// `EXTRACT(<composite unit> FROM <expr>)` → `extract('<unit>', <expr>)`.
+///
+/// sqlparser's `DateTimeField` only knows the single-field units, so the
+/// composite ones (`DAY_HOUR`, `DAY_MICROSECOND`, …) must be spelled as a
+/// function call before parsing. The `extract` builtin keeps the unit as a
+/// literal and restores as `extract(<unit> from <expr>)`.
+fn rewrite_extract_composite_units(sql: &str) -> String {
+    let lower = sql.to_ascii_lowercase();
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            let b = bytes[i];
+            let ch = sql[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            if b == b'\\' && i < bytes.len() {
+                let ch = sql[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(bytes[i], b'\'' | b'"' | b'`') {
+            quote = Some(bytes[i]);
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        let at_word_start = i == 0 || !is_word_byte(bytes[i - 1]);
+        if at_word_start && lower[i..].starts_with("extract") && word_boundary_at(bytes, i + 7) {
+            let open = skip_ws_and_comments(bytes, i + 7);
+            if open < bytes.len() && bytes[open] == b'(' {
+                if let Some((unit, inner_start, close)) = composite_extract_unit(&lower, bytes, open + 1)
+                {
+                    out.push_str(&sql[i..open + 1]);
+                    out.push('\'');
+                    out.push_str(unit);
+                    out.push_str("', ");
+                    out.push_str(&sql[inner_start..close]);
+                    out.push(')');
+                    i = close + 1;
+                    continue;
+                }
+                // Leave a single-field `EXTRACT(...)` for sqlparser.
+                out.push_str(&sql[i..open + 1]);
+                i = open + 1;
+                continue;
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Recognise `<composite unit> FROM <expr>)` starting just inside an
+/// `EXTRACT(`. Returns the unit, the offset of the value expression and the
+/// offset of the closing paren.
+fn composite_extract_unit(lower: &str, bytes: &[u8], start: usize) -> Option<(&'static str, usize, usize)> {
+    let unit_start = skip_ws_and_comments(bytes, start);
+    if unit_start >= bytes.len() || !(bytes[unit_start].is_ascii_alphabetic() || bytes[unit_start] == b'_') {
+        return None;
+    }
+    let mut unit_end = unit_start;
+    while unit_end < bytes.len() && is_word_byte(bytes[unit_end]) {
+        unit_end += 1;
+    }
+    let unit = COMPOSITE_INTERVAL_UNITS
+        .iter()
+        .find(|candidate| lower[unit_start..unit_end].eq_ignore_ascii_case(candidate))?;
+    let from_start = skip_ws_and_comments(bytes, unit_end);
+    if from_start + 4 > bytes.len() || !lower[from_start..].starts_with("from") {
+        return None;
+    }
+    if !word_boundary_at(bytes, from_start + 4) {
+        return None;
+    }
+    let value_start = skip_ws_and_comments(bytes, from_start + 4);
+    let mut i = value_start;
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' if depth == 0 => return Some((unit, value_start, i)),
+            b')' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
 
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
@@ -19961,6 +20075,22 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             }))
         }
         Expr::Function(func) => lower_function(func),
+        // `EXTRACT(<field> FROM <expr>)`: TiDB `builtinExtractSig`, kept as a
+        // two-argument builtin so the unit survives into the evaluator.
+        Expr::Extract {
+            field, expr: inner, ..
+        } => Ok(ExprNode::Func(FuncCallExpr {
+            name: "extract".to_string(),
+            args: vec![
+                ExprNode::Value(ValueExpr {
+                    datum: Datum::Bytes(field.to_string().to_ascii_lowercase().into_bytes()),
+                }),
+                lower_expr(inner)?,
+            ],
+            distinct: false,
+            order_by: Vec::new(),
+            separator: None,
+        })),
         // sqlparser lowers `FLOOR(x)` / `CEIL(x)` to dedicated variants.
         Expr::Floor { expr: inner, field } | Expr::Ceil { expr: inner, field } => {
             let name = if matches!(expr, Expr::Floor { .. }) {

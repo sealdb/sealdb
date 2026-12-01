@@ -2165,6 +2165,15 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 return Ok(Datum::Null);
             }
             match value {
+                // `abs(-9223372036854775808)` overflows a signed BIGINT, which
+                // MySQL answers with 1690 instead of saturating.
+                Datum::I64(v) if v == i64::MIN => Err(Error::new(
+                    ERR_DATA_OUT_OF_RANGE,
+                    format!(
+                        "BIGINT value is out of range in 'abs({})'",
+                        func.args[0].restore_string()
+                    ),
+                )),
                 Datum::I64(v) => Ok(Datum::I64(v.saturating_abs())),
                 Datum::U64(v) => Ok(Datum::U64(v)),
                 Datum::F64(v) => Ok(Datum::F64(v.abs())),
@@ -3152,6 +3161,8 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             Ok(Datum::Bytes(out.into_bytes()))
         }
         "YEAR" => eval_date_part(func, schema, row, |t| i64::from(t.year)),
+        // `EXTRACT(<unit> FROM <expr>)`: TiDB `builtinExtractSig`.
+        "EXTRACT" => eval_extract(func, schema, row),
         "MONTH" => eval_date_part(func, schema, row, |t| i64::from(t.month)),
         "DAY" | "DAYOFMONTH" => eval_date_part(func, schema, row, |t| i64::from(t.day)),
         "HOUR" => eval_date_part(func, schema, row, |t| i64::from(t.hour)),
@@ -6432,6 +6443,111 @@ fn format_date_time(t: &Time, format: &str) -> String {
     out
 }
 
+/// MySQL `EXTRACT(<unit> FROM <expr>)`.
+///
+/// The unit is the first argument, carried as a literal by the parser rewrite.
+/// A datetime argument wins over a duration one (`'-512:37:22'` is a `TIME`,
+/// `'2001-01-01 02:03:04'` a `DATETIME`); composite units concatenate their
+/// fields with fixed widths (`DAY_MICROSECOND` is `DDHHMMSSffffff`).
+fn eval_extract(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    if func.args.len() != 2 {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            "EXTRACT requires 2 arguments",
+        ));
+    }
+    let unit = unit_name(&eval_expr_with_row(&func.args[0], schema, row)?)?;
+    let value = eval_expr_with_row(&func.args[1], schema, row)?;
+    if value.is_null() {
+        return Ok(Datum::Null);
+    }
+    // A value that is neither a valid datetime nor a valid duration yields
+    // NULL (TiDB reports 1292 as a warning only).
+    let Some(t) = extract_temporal(&value) else {
+        return Ok(Datum::Null);
+    };
+    let num = |v: i64| if t.neg { -v } else { v };
+    let year = i64::from(t.year);
+    let month = i64::from(t.month);
+    let day = i64::from(t.day);
+    let hour = i64::from(t.hour);
+    let minute = i64::from(t.minute);
+    let second = i64::from(t.second);
+    let micro = i64::from(t.micro);
+    let composite = match unit.as_str() {
+        "YEAR_MONTH" => year * 100 + month,
+        "DAY_HOUR" => day * 100 + hour,
+        "DAY_MINUTE" => day * 10_000 + hour * 100 + minute,
+        "DAY_SECOND" => day * 1_000_000 + hour * 10_000 + minute * 100 + second,
+        "DAY_MICROSECOND" => day * 1_000_000_000_000
+            + hour * 10_000_000_000
+            + minute * 100_000_000
+            + second * 1_000_000
+            + micro,
+        "HOUR_MINUTE" => hour * 100 + minute,
+        "HOUR_SECOND" => hour * 10_000 + minute * 100 + second,
+        "HOUR_MICROSECOND" => {
+            hour * 10_000_000_000 + minute * 100_000_000 + second * 1_000_000 + micro
+        }
+        "MINUTE_SECOND" => minute * 100 + second,
+        "MINUTE_MICROSECOND" => minute * 100_000_000 + second * 1_000_000 + micro,
+        "SECOND_MICROSECOND" => second * 1_000_000 + micro,
+        _ => {
+            let part = match unit.as_str() {
+                "YEAR" => year,
+                "QUARTER" => (month + 2) / 3,
+                "MONTH" => month,
+                "WEEK" => week_number(&t, default_week_format().rem_euclid(8)),
+                "DAY" => day,
+                "HOUR" => hour,
+                "MINUTE" => minute,
+                "SECOND" => second,
+                "MICROSECOND" => micro,
+                _ => return Ok(Datum::Null),
+            };
+            return Ok(Datum::I64(num(part)));
+        }
+    };
+    Ok(Datum::I64(num(composite)))
+}
+
+/// Datetime-first, duration-second coercion for `EXTRACT`.
+fn extract_temporal(value: &Datum) -> Option<Time> {
+    // A `TIME` value (`tp = Time`) keeps duration semantics: casting it to
+    // `DATETIME` would fold `'-512:37:22'` into an out-of-range clock.
+    if matches!(value, Datum::Time(t) if t.tp == TimeType::Time) {
+        return match value {
+            Datum::Time(t) => Some(*t),
+            _ => None,
+        };
+    }
+    let datetime = FieldType {
+        tp: sealdb_types::field_type::TYPE_DATETIME,
+        decimal: 6,
+        ..FieldType::default()
+    };
+    if let Ok(Datum::Time(mut t)) = value.cast(&datetime) {
+        if matches!(t.tp, TimeType::Timestamp) {
+            if let Ok(local) = utc_to_session_local(t) {
+                t = local;
+            }
+        }
+        return Some(t);
+    }
+    let duration = FieldType {
+        tp: sealdb_types::field_type::TYPE_DURATION,
+        decimal: 6,
+        ..FieldType::default()
+    };
+    match value.cast(&duration) {
+        Ok(Datum::Time(mut t)) => {
+            t.tp = TimeType::Time;
+            Some(t)
+        }
+        _ => None,
+    }
+}
+
 fn eval_date_part(
     func: &FuncCallExpr,
     schema: &[String],
@@ -6541,6 +6657,11 @@ fn eval_week(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
     if matches!(t.tp, TimeType::Timestamp) {
         t = utc_to_session_local(t)?;
     }
+    Ok(Datum::I64(week_number(&t, mode)))
+}
+
+/// MySQL `WEEK(date, mode)`: the week number under the eight numbering modes.
+fn week_number(t: &Time, mode: i64) -> i64 {
     let jan1 = days_from_civil(t.year, 1, 1);
     let day_of_year = days_from_civil(t.year, t.month, t.day) - jan1; // 0-based
     let jan1_weekday = (jan1 + 3).rem_euclid(7); // 0 = Monday
@@ -6562,7 +6683,7 @@ fn eval_week(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
     };
     let mut week = (day_of_year - first_week_start).div_euclid(7) + 1;
     if mode >= 4 {
-        return Ok(Datum::I64(week));
+        return week;
     }
     if week < 0 {
         week = 0;
@@ -6572,7 +6693,7 @@ fn eval_week(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
     if week == 0 && mode >= 2 {
         week = 53;
     }
-    Ok(Datum::I64(week))
+    week
 }
 
 /// MySQL `DATE()` / `TIME()` / `TIMESTAMP()`: take the matching temporal part
@@ -8296,7 +8417,7 @@ fn coercibility_of(expr: &ExprNode, schema: &[String], row: &[Datum]) -> Result<
                 | "UTC_TIME" | "SYSDATE" | "UNIX_TIMESTAMP" | "FROM_UNIXTIME" | "DATE_ADD"
                 | "DATE_SUB" | "ADDDATE" | "SUBDATE" | "TIMESTAMPDIFF" | "TIMESTAMP"
                 | "TO_DAYS" | "TIME_TO_SEC" | "YEAR" | "MONTH" | "DAY" | "DAYOFMONTH" | "HOUR"
-                | "MINUTE" | "SECOND" | "BIT_COUNT" => Ok(NUMERIC),
+                | "MINUTE" | "SECOND" | "BIT_COUNT" | "EXTRACT" => Ok(NUMERIC),
                 _ => string_func(&f.args, schema, row),
             }
         }

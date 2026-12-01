@@ -1110,6 +1110,20 @@ impl FuncCallExpr {
     }
 
     pub fn restore(&self, ctx: &mut RestoreCtx) -> Result<()> {
+        // `EXTRACT(<unit> FROM <expr>)` is stored as `extract('<unit>', expr)`;
+        // TiDB prints the original `FROM` spelling.
+        if self.name.eq_ignore_ascii_case("extract")
+            && self.args.len() == 2
+            && let ExprNode::Value(v) = &self.args[0]
+            && let Datum::Bytes(unit) = &v.datum
+        {
+            ctx.write_str("extract(");
+            ctx.write_str(&String::from_utf8_lossy(unit).to_ascii_lowercase());
+            ctx.write_str(" from ");
+            self.args[1].restore(ctx)?;
+            ctx.write_str(")");
+            return Ok(());
+        }
         // `expr COLLATE name` is collation metadata: TiDB renders the operand
         // itself (`eq(t.a, "aa")`), not the internal wrapper.
         if self.name.eq_ignore_ascii_case("__collate")

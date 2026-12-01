@@ -661,7 +661,10 @@ impl Datum {
                         crate::time::parse_duration_string(&s).ok_or_else(|| {
                             Error::new(
                                 ERR_TRUNCATED_WRONG_VALUE,
-                                format!("Incorrect time value: '{s}'"),
+                                // `CAST(<string> AS TIME)`: TiDB goes through
+                                // `ParseDuration`, whose failure is the
+                                // *truncated* 1292 flavour.
+                                format!("Truncated incorrect time value: '{s}'"),
                             )
                         })?
                     } else {
