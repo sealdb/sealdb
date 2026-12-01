@@ -163,6 +163,22 @@ fn explain_key_ranges_text(
     ranges: &[pseudo::KeyRange],
 ) -> String {
     let parts = index_key_parts(info, index);
+    // TiDB's ranger truncates a literal to the key part's prefix length
+    // (`c2 = 'cd'` on `KEY idx1 (c2(1))` prints `range:["c","c"]`), while the
+    // stored keys keep the whole value here, so only the printed text is
+    // shortened.
+    let truncate = |pos: usize, datum: &Datum| -> Option<Datum> {
+        let part = index.columns.get(pos)?;
+        if part.length < 0 {
+            return None;
+        }
+        let Datum::Bytes(bytes) = datum else {
+            return None;
+        };
+        let text = String::from_utf8_lossy(bytes);
+        let prefix: String = text.chars().take(part.length as usize).collect();
+        Some(Datum::Bytes(prefix.into_bytes()))
+    };
     let encode = |pos: usize, datum: &Datum| -> Option<Datum> {
         let part = parts.as_ref()?.get(pos)?;
         let Datum::Bytes(bytes) = datum else {
@@ -177,8 +193,9 @@ fn explain_key_ranges_text(
             .iter()
             .enumerate()
             .map(|(pos, (datum, inclusive))| {
+                let datum = truncate(pos, datum).unwrap_or_else(|| datum.clone());
                 (
-                    encode(pos, datum).unwrap_or_else(|| datum.clone()),
+                    encode(pos, &datum).unwrap_or(datum),
                     *inclusive,
                 )
             })

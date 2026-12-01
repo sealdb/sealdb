@@ -530,9 +530,13 @@ impl TableInfo {
     }
 
     pub fn covering_column_names(&self, index: &IndexInfo) -> Vec<String> {
+        // A prefix key part (`name(2)`) stores only its leading characters, so
+        // it cannot answer a read of the whole column; TiDB keeps a table
+        // lookup for those (`IndexLookUp`).
         let mut names: Vec<String> = index
             .columns
             .iter()
+            .filter(|col| col.length < 0)
             .map(|col| col.name.o().to_string())
             .collect();
         // Only an integer PRIMARY KEY handle is free with the index key.

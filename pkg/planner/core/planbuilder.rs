@@ -19185,17 +19185,9 @@ fn select_covers_index_for(
         }
     }
     // A prefix key part (`name(2)`) stores only its leading characters, so an
-    // index-only scan cannot serve a query that reads the whole column: TiDB
-    // keeps the table lookup (`IndexLookUp`) and re-evaluates the predicate on
-    // the full value.
-    if index.columns.iter().any(|part| {
-        part.length != -1
-            && needed
-                .iter()
-                .any(|col| col.eq_ignore_ascii_case(part.name.o()))
-    }) {
-        return false;
-    }
+    // index-only scan cannot serve a query that reads the whole column; the
+    // common handle still can when the PRIMARY KEY carries that column
+    // (`covering_column_names` decides).
     info.index_covers(index, &needed)
 }
 
@@ -35052,7 +35044,13 @@ fn access_plan_inner(
             // index path, so `FORCE INDEX` never hides it: `TableRangeScan`
             // and the handle column stay available (`isnull(pk)` still names
             // the row handle).
-            let keep_handle = |idx: &sealdb_meta::IndexInfo| idx.primary && info.pk_is_handle;
+            // A clustered PRIMARY KEY is the row handle, not an access path:
+            // keep it in the narrowed catalog so the covering check still sees
+            // the handle columns (`USE INDEX(idx)` + prefix index over a
+            // common handle is an `IndexReader`), while `index_ignored` keeps
+            // it out of the candidate paths.
+            let keep_handle =
+                |idx: &sealdb_meta::IndexInfo| idx.primary && info.pk_is_clustered();
             visible_info = sealdb_meta::TableInfo {
                 indices: info
                     .indices
