@@ -331,6 +331,7 @@ impl Executor for InsertExec {
                 info,
                 values,
                 !self.stmt.on_duplicate.is_empty(),
+                self.stmt.replace,
             )?;
             fill_auto_random(&self.domain, info, values)?;
             enforce_not_null_columns(
@@ -1488,6 +1489,7 @@ fn fill_auto_increment(
     info: &sealdb_meta::TableInfo,
     values: &mut [Datum],
     has_odku: bool,
+    replace: bool,
 ) -> Result<Option<i64>> {
     let mut generated = None;
     for col in &info.columns {
@@ -1510,7 +1512,12 @@ fn fill_auto_increment(
         if needs_alloc {
             // TiDB `AUTO_ID_CACHE`: ids are handed out in cache-sized batches
             // (30,000 by default; global temporary tables are not cached).
-            let next = domain.next_auto_id_with_cache(info.id, auto_id_cache_step(info))?;
+            let next = domain.next_auto_id_with_cache(
+                info.id,
+                auto_id_cache_step(info),
+                auto_increment_increment(),
+                auto_increment_offset(),
+            )?;
             if let Some(max) = auto_increment_ceiling(&col.field_type)
                 && next > i128::from(max)
             {
@@ -1537,11 +1544,21 @@ fn fill_auto_increment(
                     values[idx] = cast_for_column(&auto_id_datum(fallback)?, col)?;
                     continue;
                 }
+                // `AUTO_ID_CACHE=1` allocates each id straight from the
+                // persisted counter, so exhausting a signed `BIGINT` surfaces
+                // as the storage engine's generic failure instead of 1467.
+                if next > i128::from(i64::MAX) && info.auto_id_cache == Some(1) {
+                    return Err(Error::new(
+                        sealdb_errno::ERR_UNKNOWN_ERROR,
+                        "auto increment action failed",
+                    ));
+                }
                 // The allocator itself is a signed 64-bit counter: a value
                 // beyond `i64::MAX` (a signed `BIGINT` past its max) cannot be
-                // handed out at all. Smaller columns still get a valid id and
-                // fail converting it, reported as a constant cast overflow.
-                if next > i128::from(i64::MAX) {
+                // handed out at all. `REPLACE` reports that allocator failure
+                // too; smaller columns still get a valid id and fail
+                // converting it, reported as a constant cast overflow.
+                if replace || next > i128::from(i64::MAX) {
                     return Err(Error::new(
                         ERR_AUTOINC_READ_FAILED,
                         "Failed to read auto-increment value from storage engine",
@@ -3078,7 +3095,15 @@ fn next_row_handle(domain: &Domain, info: &sealdb_meta::TableInfo) -> Result<i64
         // changes every `tidb_shard_allocate_step` rows of a batch.
         domain.next_sharded_handle(info.id, info.shard_row_id_bits)
     } else if info.columns.iter().any(|c| c.auto_increment) {
-        i64::try_from(domain.next_auto_id_with_cache(info.id, step)?).map_err(|_| {
+        // `AUTO_ID_CACHE=1` gives every column its own allocator, so the
+        // hidden rowid advances sequentially instead of sharing the
+        // `AUTO_INCREMENT` column's strided counter.
+        let next = if info.auto_id_cache == Some(1) {
+            domain.next_row_id_point(info.id)?
+        } else {
+            domain.next_auto_id_with_cache(info.id, step, 1, 1)?
+        };
+        i64::try_from(next).map_err(|_| {
             Error::new(
                 ERR_AUTOINC_READ_FAILED,
                 "Failed to read auto-increment value from storage engine",
@@ -3124,7 +3149,11 @@ fn write_row(
             // An `AUTO_INCREMENT` table shares one allocator between the column
             // and `_tidb_rowid`, so the explicit handle raises that counter.
             if info.columns.iter().any(|c| c.auto_increment) {
-                domain.bump_auto_id(info.id, i128::from(bump))?;
+                if info.auto_id_cache == Some(1) {
+                    domain.bump_row_id_point(info.id, i128::from(bump))?;
+                } else {
+                    domain.bump_auto_id(info.id, i128::from(bump))?;
+                }
             } else {
                 domain.bump_handle(info.id, bump)?;
             }

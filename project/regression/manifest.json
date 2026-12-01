@@ -550,7 +550,7 @@
     {
       "name": "executor/autoid",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/executor/autoid.test",
       "result": "r/executor/autoid.result",
       "has_result": true,

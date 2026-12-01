@@ -178,7 +178,9 @@ const DEFAULT_AUTO_ID_STEP: i64 = 30_000;
 
 /// First id strictly after `cursor` that honours `@@auto_increment_increment` /
 /// `@@auto_increment_offset` (TiDB `SeekToFirstAutoIDSigned`).
-fn seek_first_auto_id(cursor: i64, increment: i64, offset: i64) -> i64 {
+fn seek_first_auto_id(cursor: i128, increment: i64, offset: i64) -> i128 {
+    let offset = i128::from(offset);
+    let increment = i128::from(increment.max(1));
     let min = cursor.saturating_add(1).max(offset);
     if increment <= 1 {
         return min;
@@ -933,13 +935,38 @@ impl Domain {
 
     /// Allocate the next value for a table's `AUTO_INCREMENT` column.
     pub fn next_auto_id(&self, table_id: i64) -> Result<i128> {
-        self.next_auto_id_with_cache(table_id, DEFAULT_AUTO_ID_STEP)
+        self.next_auto_id_with_cache(table_id, DEFAULT_AUTO_ID_STEP, 1, 1)
     }
 
-    /// `AUTO_INCREMENT` allocation with a TiDB `AUTO_ID_CACHE` batch size.
-    pub fn next_auto_id_with_cache(&self, table_id: i64, step: i64) -> Result<i128> {
+    /// `AUTO_INCREMENT` allocation with a TiDB `AUTO_ID_CACHE` batch size,
+    /// honouring `@@auto_increment_increment` / `@@auto_increment_offset`.
+    /// TiDB ignores an offset larger than the increment (MySQL does the same),
+    /// so `increment=5, offset=10` hands out `1, 6, 11, …`.
+    pub fn next_auto_id_with_cache(
+        &self,
+        table_id: i64,
+        step: i64,
+        increment: i64,
+        offset: i64,
+    ) -> Result<i128> {
         let step = step.max(1);
+        let increment = increment.max(1);
+        let offset = if offset < 1 || offset > increment {
+            1
+        } else {
+            offset
+        };
         let mut inner = self.inner.lock().expect("domain handle lock");
+        if increment > 1 {
+            // A strided sequence cannot share the contiguous chunk cache, so
+            // advance the persisted counter one step at a time.
+            let id = seek_first_auto_id(inner.meta.peek_auto_id(table_id), increment, offset);
+            inner.meta.bump_auto_id(table_id, id)?;
+            if !inner.defer_persist {
+                persist_meta(self.storage.as_ref(), &mut inner.meta)?;
+            }
+            return Ok(id);
+        }
         if step > 1
             && let Some((next, end, chunk_step)) = inner.auto_id_chunks.get_mut(&table_id)
             && *chunk_step == step
@@ -959,6 +986,31 @@ impl Domain {
         Ok(first)
     }
 
+    /// Allocate the next hidden `_tidb_rowid` from its own allocator. Only
+    /// `AUTO_ID_CACHE=1` tables need this: TiDB keeps a separate
+    /// `SinglePointAlloc` per column (the hidden rowid is column `-1`) instead
+    /// of the table-wide chunk allocator, so the ids are sequential and ignore
+    /// `@@auto_increment_increment` / `@@auto_increment_offset`.
+    pub fn next_row_id_point(&self, table_id: i64) -> Result<i128> {
+        let mut inner = self.inner.lock().expect("domain handle lock");
+        let (first, _) = inner.meta.alloc_auto_id_batch_of(table_id, -1, 1)?;
+        if !inner.defer_persist {
+            persist_meta(self.storage.as_ref(), &mut inner.meta)?;
+        }
+        Ok(first)
+    }
+
+    /// Raise the hidden `_tidb_rowid` allocator after an explicit value was
+    /// written (see [`Self::next_row_id_point`]).
+    pub fn bump_row_id_point(&self, table_id: i64, value: i128) -> Result<()> {
+        let mut inner = self.inner.lock().expect("domain handle lock");
+        inner.meta.bump_auto_id_of(table_id, -1, value)?;
+        if !inner.defer_persist {
+            persist_meta(self.storage.as_ref(), &mut inner.meta)?;
+        }
+        Ok(())
+    }
+
     /// Allocate the next `AUTO_RANDOM` base value. TiDB keeps a dedicated
     /// shard-bit allocator: the base advances honouring `@@auto_increment_increment`
     /// / `@@auto_increment_offset`, while the global high-water mark advances in
@@ -975,14 +1027,16 @@ impl Domain {
                 let base = inner.meta.peek_auto_random(table_id);
                 (base, base)
             });
-        let mut first = seek_first_auto_id(cursor, increment, offset);
+        let mut first = seek_first_auto_id(i128::from(cursor), increment, offset);
+        let mut first = i64::try_from(first).unwrap_or(i64::MAX);
         if first > end {
             let base = end.max(inner.meta.peek_auto_random(table_id));
             let new_end = base.saturating_add(DEFAULT_AUTO_ID_STEP).max(first);
             inner.meta.set_auto_random(table_id, new_end);
             cursor = base;
             end = new_end;
-            first = seek_first_auto_id(cursor, increment, offset);
+            first = i64::try_from(seek_first_auto_id(i128::from(cursor), increment, offset))
+                .unwrap_or(i64::MAX);
             if !inner.defer_persist {
                 persist_meta(self.storage.as_ref(), &mut inner.meta)?;
             }

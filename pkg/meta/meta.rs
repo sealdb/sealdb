@@ -84,6 +84,19 @@ pub struct Mutator {
     auto_random_resets: HashSet<i64>,
 }
 
+/// Storage key of an auto-id allocator. `column_id == 0` is the table-level
+/// allocator TiDB creates for every table; named allocators (a column id, or
+/// `-1` for the hidden `_tidb_rowid`) are only materialized by
+/// `AUTO_ID_CACHE=1`.
+fn auto_id_key(table_id: i64, column_id: i64) -> Vec<u8> {
+    let name = if column_id == 0 {
+        format!("NextAutoID:{table_id}")
+    } else {
+        format!("NextAutoID:{table_id}:{column_id}")
+    };
+    encode_string_data_key(name.as_bytes()).into_bytes()
+}
+
 impl Mutator {
     pub fn new() -> Self {
         Self::default()
@@ -151,7 +164,19 @@ impl Mutator {
     /// ids past `i64::MAX` (`9223372036854775808` after an explicit max insert),
     /// and the persisted high-water mark must not overflow while doing so.
     pub fn alloc_auto_id_batch(&mut self, table_id: i64, count: i64) -> Result<(i128, i128)> {
-        let key = encode_string_data_key(format!("NextAutoID:{table_id}").as_bytes()).into_bytes();
+        self.alloc_auto_id_batch_of(table_id, 0, count)
+    }
+
+    /// Reserve ids from a *named* allocator. TiDB keys an allocator by
+    /// `(table, column)`: with `AUTO_ID_CACHE=1` every auto-increment column and
+    /// the hidden `_tidb_rowid` (`-1`) keep their own counter.
+    pub fn alloc_auto_id_batch_of(
+        &mut self,
+        table_id: i64,
+        column_id: i64,
+        count: i64,
+    ) -> Result<(i128, i128)> {
+        let key = auto_id_key(table_id, column_id);
         let current = self
             .get(&key)
             .and_then(|v| String::from_utf8(v.to_vec()).ok())
@@ -165,7 +190,12 @@ impl Mutator {
     /// Last handed-out `AUTO_INCREMENT` value (0 when the table never
     /// allocated one). `SHOW CREATE TABLE` prints `AUTO_INCREMENT=<value + 1>`.
     pub fn peek_auto_id(&self, table_id: i64) -> i128 {
-        let key = encode_string_data_key(format!("NextAutoID:{table_id}").as_bytes()).into_bytes();
+        self.peek_auto_id_of(table_id, 0)
+    }
+
+    /// Last handed-out value of a named allocator (`0` when never allocated).
+    pub fn peek_auto_id_of(&self, table_id: i64, column_id: i64) -> i128 {
+        let key = auto_id_key(table_id, column_id);
         self.get(&key)
             .and_then(|v| String::from_utf8(v.to_vec()).ok())
             .and_then(|s| s.parse::<i128>().ok())
@@ -175,7 +205,12 @@ impl Mutator {
     /// Raise the `AUTO_INCREMENT` counter to at least `value` so a later
     /// implicit insert does not reuse an explicitly written id.
     pub fn bump_auto_id(&mut self, table_id: i64, value: i128) -> Result<()> {
-        let key = encode_string_data_key(format!("NextAutoID:{table_id}").as_bytes()).into_bytes();
+        self.bump_auto_id_of(table_id, 0, value)
+    }
+
+    /// Raise a named allocator's counter (see [`Self::alloc_auto_id_batch_of`]).
+    pub fn bump_auto_id_of(&mut self, table_id: i64, column_id: i64, value: i128) -> Result<()> {
+        let key = auto_id_key(table_id, column_id);
         let current = self
             .get(&key)
             .and_then(|v| String::from_utf8(v.to_vec()).ok())

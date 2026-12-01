@@ -740,7 +740,18 @@ pub fn alter_table(
                         info.placement_policy = Some(raw.to_string());
                     }
                 } else if name.eq_ignore_ascii_case("AUTO_ID_CACHE") {
-                    info.auto_id_cache = Some(crate::create_table::parse_auto_id_cache(value)?);
+                    let cache = crate::create_table::parse_auto_id_cache(value)?;
+                    // TiDB `alterAutoIDCache`: the `AUTO_ID_CACHE=1` allocator is
+                    // a different implementation from the batching one, so a
+                    // table cannot switch between the two (`SET @@…` is fine).
+                    let old = info.auto_id_cache.unwrap_or(30_000);
+                    if (old == 1) != (cache == 1) {
+                        return Err(Error::new(
+                            ERR_UNKNOWN_ERROR,
+                            "Can't Alter AUTO_ID_CACHE between 1 and non-1, the underlying implementation is different",
+                        ));
+                    }
+                    info.auto_id_cache = Some(cache);
                 } else if name.eq_ignore_ascii_case("AUTO_INCREMENT") {
                     // TiDB `ALTER TABLE … AUTO_INCREMENT = n`: without FORCE the
                     // counter can only move forward; a lower value is kept as-is
@@ -1545,6 +1556,17 @@ fn add_column(
         ));
     }
     validate_column_name(&column.name)?;
+    // TiDB `checkAddColumn`: an existing table cannot gain an AUTO_INCREMENT
+    // column through ALTER TABLE (8200).
+    if column.auto_increment {
+        return Err(Error::new(
+            ERR_UNSUPPORTED_DDL_OPERATION,
+            format!(
+                "unsupported add column '{}' constraint AUTO_INCREMENT when altering '{schema}.{table}'",
+                column.name
+            ),
+        ));
+    }
     info.max_col_id += 1;
     let insert_at = column_insert_index(&info, position)?;
     let mut new_col = ColumnInfo::new(

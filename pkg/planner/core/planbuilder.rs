@@ -5632,7 +5632,14 @@ fn order_by_handle(select: &SelectStmt, is: Option<&InfoSchema>, current_db: &st
     let (db, table) = from.qualified(current_db);
     let info = is.and_then(|schema| schema.table_by_name(&db, &table))?;
     let handle = if info.pk_is_handle {
-        info.handle_column()?.name.o().to_string()
+        let column = info.handle_column()?;
+        // A clustered handle is stored as a signed key, so a `BIGINT UNSIGNED`
+        // primary key past `i64::MAX` does not scan in value order — keep the
+        // explicit Sort for it.
+        if column.field_type.is_unsigned() {
+            return None;
+        }
+        column.name.o().to_string()
     } else {
         "_tidb_rowid".to_string()
     };

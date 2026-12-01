@@ -10547,12 +10547,17 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                         )
                     })?
                 };
-                if n < 1 {
-                    return Err(sealdb_errno::Error::new(
-                        sealdb_errno::ERR_WRONG_ARGUMENTS,
-                        format!("Variable '{name}' can't be set to the value of '{value}'"),
-                    ));
-                }
+                // TiDB clamps to `[1, 65535]` with a truncation warning
+                // instead of rejecting the assignment.
+                let n = if n < 1 {
+                    warnings.push((1292, format!("Truncated incorrect {name} value: '{value}'")));
+                    1
+                } else if n > 65_535 {
+                    warnings.push((1292, format!("Truncated incorrect {name} value: '{value}'")));
+                    65_535
+                } else {
+                    n
+                };
                 if name == "auto_increment_increment" {
                     *session
                         .auto_increment_increment

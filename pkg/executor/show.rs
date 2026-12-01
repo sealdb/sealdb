@@ -900,31 +900,33 @@ impl Executor for ShowExec {
                 } else {
                     schema.as_str()
                 };
-                let row = |column: &str, id_type: &str| {
+                let row = |column: &str, value: Datum, id_type: &str| {
                     vec![
                         Datum::Bytes(display_db.as_bytes().to_vec()),
                         Datum::Bytes(name.as_bytes().to_vec()),
                         Datum::Bytes(column.as_bytes().to_vec()),
-                        next.clone(),
+                        value,
                         Datum::Bytes(id_type.as_bytes().to_vec()),
                     ]
                 };
                 if let Some(col) = info.columns.iter().find(|c| c.auto_random.is_some()) {
                     // AUTO_RANDOM owns the clustered handle allocator.
-                    self.rows = vec![row(col.name.o(), "AUTO_RANDOM")];
+                    self.rows = vec![row(col.name.o(), next.clone(), "AUTO_RANDOM")];
                 } else if let Some(col) = info.columns.iter().find(|c| c.auto_increment) {
-                    // TiDB reports both allocators unless the auto_increment
-                    // column is the clustered handle itself.
-                    self.rows = if info.pk_is_clustered() {
-                        vec![row(col.name.o(), "_TIDB_ROWID")]
+                    // TiDB owns the `_tidb_rowid` allocator for regular tables
+                    // and reports the column's own `AUTO_INCREMENT` allocator
+                    // separately; a temporary table has a single session-local
+                    // allocator, so only `_TIDB_ROWID` shows up.
+                    if schema.eq_ignore_ascii_case("__sealdb_temporary") {
+                        self.rows = vec![row(col.name.o(), next.clone(), "_TIDB_ROWID")];
                     } else {
-                        vec![
-                            row(col.name.o(), "_TIDB_ROWID"),
-                            row(col.name.o(), "AUTO_INCREMENT"),
-                        ]
-                    };
+                        self.rows = vec![
+                            row(col.name.o(), next.clone(), "_TIDB_ROWID"),
+                            row(col.name.o(), Datum::I64(1), "AUTO_INCREMENT"),
+                        ];
+                    }
                 } else {
-                    self.rows = vec![row("_tidb_rowid", "_TIDB_ROWID")];
+                    self.rows = vec![row("_tidb_rowid", next.clone(), "_TIDB_ROWID")];
                 }
             }
             // Variable values live in the session; `Session::execute_one`
