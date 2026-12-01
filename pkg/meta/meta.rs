@@ -139,34 +139,47 @@ impl Mutator {
 
     /// TiDB `AutoIDAllocator` for a table's `AUTO_INCREMENT` column. Explicit
     /// user values above the counter bump it via [`Mutator::bump_auto_id`].
-    pub fn alloc_auto_id(&mut self, table_id: i64) -> Result<i64> {
-        self.inc_int(format!("NextAutoID:{table_id}").as_bytes(), 1)
+    pub fn alloc_auto_id(&mut self, table_id: i64) -> Result<i128> {
+        self.alloc_auto_id_batch(table_id, 1)
+            .map(|(first, _)| first)
     }
 
     /// Reserve `count` consecutive `AUTO_INCREMENT` values (TiDB
     /// `AUTO_ID_CACHE` batch): returns `(first, last)`.
-    pub fn alloc_auto_id_batch(&mut self, table_id: i64, count: i64) -> Result<(i64, i64)> {
-        let key = format!("NextAutoID:{table_id}");
-        let current = self.get_int(key.as_bytes())?;
-        let last = self.inc_int(key.as_bytes(), count)?;
+    ///
+    /// The counter is signed 128-bit wide: a `BIGINT UNSIGNED` column hands out
+    /// ids past `i64::MAX` (`9223372036854775808` after an explicit max insert),
+    /// and the persisted high-water mark must not overflow while doing so.
+    pub fn alloc_auto_id_batch(&mut self, table_id: i64, count: i64) -> Result<(i128, i128)> {
+        let key = encode_string_data_key(format!("NextAutoID:{table_id}").as_bytes()).into_bytes();
+        let current = self
+            .get(&key)
+            .and_then(|v| String::from_utf8(v.to_vec()).ok())
+            .and_then(|s| s.parse::<i128>().ok())
+            .unwrap_or(0);
+        let last = current + i128::from(count);
+        self.put(key, last.to_string().into_bytes());
         Ok((current + 1, last))
     }
 
     /// Last handed-out `AUTO_INCREMENT` value (0 when the table never
     /// allocated one). `SHOW CREATE TABLE` prints `AUTO_INCREMENT=<value + 1>`.
-    pub fn peek_auto_id(&self, table_id: i64) -> i64 {
-        self.get_int(format!("NextAutoID:{table_id}").as_bytes())
+    pub fn peek_auto_id(&self, table_id: i64) -> i128 {
+        let key = encode_string_data_key(format!("NextAutoID:{table_id}").as_bytes()).into_bytes();
+        self.get(&key)
+            .and_then(|v| String::from_utf8(v.to_vec()).ok())
+            .and_then(|s| s.parse::<i128>().ok())
             .unwrap_or(0)
     }
 
     /// Raise the `AUTO_INCREMENT` counter to at least `value` so a later
     /// implicit insert does not reuse an explicitly written id.
-    pub fn bump_auto_id(&mut self, table_id: i64, value: i64) -> Result<()> {
+    pub fn bump_auto_id(&mut self, table_id: i64, value: i128) -> Result<()> {
         let key = encode_string_data_key(format!("NextAutoID:{table_id}").as_bytes()).into_bytes();
         let current = self
             .get(&key)
             .and_then(|v| String::from_utf8(v.to_vec()).ok())
-            .and_then(|s| s.parse::<i64>().ok())
+            .and_then(|s| s.parse::<i128>().ok())
             .unwrap_or(0);
         if value > current {
             self.put(key, value.to_string().into_bytes());
@@ -177,7 +190,7 @@ impl Mutator {
     /// Set the last handed-out `AUTO_INCREMENT` value outright
     /// (`ALTER TABLE … AUTO_INCREMENT = n` stores `n - 1`, so the next
     /// implicit insert hands out `n`).
-    pub fn set_auto_id(&mut self, table_id: i64, value: i64) -> Result<()> {
+    pub fn set_auto_id(&mut self, table_id: i64, value: i128) -> Result<()> {
         let key = encode_string_data_key(format!("NextAutoID:{table_id}").as_bytes()).into_bytes();
         self.put(key, value.to_string().into_bytes());
         Ok(())

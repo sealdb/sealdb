@@ -126,7 +126,7 @@ pub fn create_table(
         && seed > 1
         && info.columns.iter().any(|col| col.auto_increment)
     {
-        meta.bump_auto_id(info.id, seed - 1)?;
+        meta.bump_auto_id(info.id, i128::from(seed) - 1)?;
     }
     meta.gen_schema_version()?;
     Ok(info)

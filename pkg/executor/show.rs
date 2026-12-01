@@ -884,9 +884,14 @@ impl Executor for ShowExec {
                 ];
                 // Allocators hand out from the last persisted high-water mark.
                 let next = if info.columns.iter().any(|c| c.auto_random.is_some()) {
-                    self.domain.peek_auto_random(info.id) + 1
+                    i128::from(self.domain.peek_auto_random(info.id)) + 1
                 } else {
                     self.domain.peek_auto_id(info.id) + 1
+                };
+                // A `BIGINT UNSIGNED` allocator can sit past `i64::MAX`.
+                let next = match i64::try_from(next) {
+                    Ok(v) => Datum::I64(v),
+                    Err(_) => Datum::U64(u64::try_from(next).unwrap_or(u64::MAX)),
                 };
                 // Session temporary tables live under the reserved schema but
                 // belong to the database they shadow.
@@ -900,7 +905,7 @@ impl Executor for ShowExec {
                         Datum::Bytes(display_db.as_bytes().to_vec()),
                         Datum::Bytes(name.as_bytes().to_vec()),
                         Datum::Bytes(column.as_bytes().to_vec()),
-                        Datum::I64(next),
+                        next.clone(),
                         Datum::Bytes(id_type.as_bytes().to_vec()),
                     ]
                 };
@@ -1089,7 +1094,7 @@ fn render_create_system_view(table: &str) -> Option<String> {
     Some(out)
 }
 
-fn render_create_table(info: &TableInfo, next_auto_id: Option<i64>) -> String {
+fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>) -> String {
     // MySQL NotNullFlag — omit DEFAULT NULL when set.
     const NOT_NULL_FLAG: u32 = 1;
     let mut cols: Vec<String> = info

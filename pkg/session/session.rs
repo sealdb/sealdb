@@ -1079,7 +1079,7 @@ impl Session {
         if let Some(seed) = info.auto_increment
             && seed > 1
         {
-            self.domain.bump_auto_id(info.id, seed - 1)?;
+            self.domain.bump_auto_id(info.id, i128::from(seed) - 1)?;
         }
         self.temp_tables
             .lock()
@@ -1540,7 +1540,7 @@ impl Session {
                     if let Some(seed) = info.auto_increment
                         && seed > 1
                     {
-                        self.domain.bump_auto_id(info.id, seed - 1)?;
+                        self.domain.bump_auto_id(info.id, i128::from(seed) - 1)?;
                     }
                 }
             }
@@ -11819,13 +11819,11 @@ fn select_touches_overlong(
         .iter()
         .any(|field| field.expr.is_star_marker())
     {
-        return tables.iter().any(|(_, info)| table_has_overlong_column(info));
+        return tables
+            .iter()
+            .any(|(_, info)| table_has_overlong_column(info));
     }
-    let mut exprs: Vec<&ExprNode> = select
-        .fields
-        .iter()
-        .map(|field| &field.expr)
-        .collect();
+    let mut exprs: Vec<&ExprNode> = select.fields.iter().map(|field| &field.expr).collect();
     exprs.extend(select.selection.iter());
     exprs.extend(select.joins.iter().map(|join| &join.on));
     exprs.extend(select.group_by.iter());
@@ -11909,11 +11907,9 @@ fn stmt_touches_overlong_type(
         Statement::Select(select) => select_touches_overlong(select, is, current_db),
         // Each set-operation branch keeps its own root-side readers, so every
         // arm can independently reference an overlong column.
-        Statement::SetOpr(set) => {
-            std::iter::once(&set.first)
-                .chain(set.rest.iter().map(|(_, select)| select))
-                .any(|select| select_touches_overlong(select, is, current_db))
-        }
+        Statement::SetOpr(set) => std::iter::once(&set.first)
+            .chain(set.rest.iter().map(|(_, select)| select))
+            .any(|select| select_touches_overlong(select, is, current_db)),
         Statement::Explain(explain) => stmt_touches_overlong_type(&explain.stmt, is, current_db),
         Statement::AnalyzeTable(analyze) => {
             let mut tables = vec![&analyze.table];

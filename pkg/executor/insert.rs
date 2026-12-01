@@ -1512,7 +1512,7 @@ fn fill_auto_increment(
             // (30,000 by default; global temporary tables are not cached).
             let next = domain.next_auto_id_with_cache(info.id, auto_id_cache_step(info))?;
             if let Some(max) = auto_increment_ceiling(&col.field_type)
-                && next > max
+                && next > i128::from(max)
             {
                 // Under `INSERT IGNORE` TiDB reports the exhausted allocator
                 // as warnings (`constant <max+1> overflows <type>` from the
@@ -1533,19 +1533,34 @@ fn fill_auto_increment(
                     // `ON DUPLICATE KEY UPDATE` can still resolve the row, so
                     // the allocator saturates at the column maximum and lets
                     // the conflict path update it; otherwise the row keeps 0.
-                    let fallback = if has_odku { max } else { 0 };
-                    values[idx] = cast_for_column(&Datum::I64(fallback), col)?;
+                    let fallback: i128 = if has_odku { i128::from(max) } else { 0 };
+                    values[idx] = cast_for_column(&auto_id_datum(fallback)?, col)?;
                     continue;
                 }
+                // The allocator itself is a signed 64-bit counter: a value
+                // beyond `i64::MAX` (a signed `BIGINT` past its max) cannot be
+                // handed out at all. Smaller columns still get a valid id and
+                // fail converting it, reported as a constant cast overflow.
+                if next > i128::from(i64::MAX) {
+                    return Err(Error::new(
+                        ERR_AUTOINC_READ_FAILED,
+                        "Failed to read auto-increment value from storage engine",
+                    ));
+                }
                 return Err(Error::new(
-                    ERR_AUTOINC_READ_FAILED,
-                    "Failed to read auto-increment value from storage engine",
+                    sealdb_errno::ERR_DATA_OUT_OF_RANGE,
+                    format!(
+                        "constant {next} overflows {}",
+                        numeric_type_name(col.field_type.tp)
+                    ),
                 ));
             }
-            values[idx] = cast_for_column(&Datum::I64(next), col)?;
-            generated.get_or_insert(next);
-        } else if let Some(v) = numeric_form(&current) {
-            domain.bump_auto_id(info.id, v as i64)?;
+            values[idx] = cast_for_column(&auto_id_datum(next)?, col)?;
+            // `LAST_INSERT_ID()` is a signed 64-bit session value; ids past
+            // `i64::MAX` (BIGINT UNSIGNED) saturate here only.
+            generated.get_or_insert(i64::try_from(next).unwrap_or(i64::MAX));
+        } else if let Some(v) = integer_i128(&current) {
+            domain.bump_auto_id(info.id, v)?;
         }
     }
     Ok(generated)
@@ -1615,10 +1630,10 @@ pub(crate) fn bump_auto_increment(
             continue;
         }
         if let Some(current) = values.get(col.offset as usize)
-            && let Some(v) = numeric_form(current)
-            && v > 0.0
+            && let Some(v) = integer_i128(current)
+            && v > 0
         {
-            domain.bump_auto_id(info.id, v as i64)?;
+            domain.bump_auto_id(info.id, v)?;
         }
     }
     Ok(())
@@ -2343,7 +2358,7 @@ fn lob_byte_limit(ft: &FieldType) -> Option<usize> {
 
 /// Largest value an AUTO_INCREMENT integer column can hand out; `None` for a
 /// non-integer type.
-fn auto_increment_ceiling(ft: &FieldType) -> Option<i64> {
+fn auto_increment_ceiling(ft: &FieldType) -> Option<i128> {
     let bits = match ft.tp {
         TYPE_TINY => 8,
         TYPE_SHORT => 16,
@@ -2353,15 +2368,9 @@ fn auto_increment_ceiling(ft: &FieldType) -> Option<i64> {
         _ => return None,
     };
     Some(if ft.is_unsigned() {
-        if bits == 64 {
-            i64::MAX
-        } else {
-            (1i64 << bits) - 1
-        }
-    } else if bits == 64 {
-        i64::MAX
+        (1i128 << bits) - 1
     } else {
-        (1i64 << (bits - 1)) - 1
+        (1i128 << (bits - 1)) - 1
     })
 }
 
@@ -2653,6 +2662,33 @@ fn relaxed_temporal(s: &str, tp: u8) -> Option<sealdb_types::Time> {
             _ => sealdb_types::TimeType::Datetime,
         },
     })
+}
+
+/// Exact integer view of a datum for allocator high-water marks: casting via
+/// `f64` would lose precision near `i64::MAX`.
+fn integer_i128(v: &Datum) -> Option<i128> {
+    match v {
+        Datum::I64(i) => Some(i128::from(*i)),
+        Datum::U64(u) => Some(i128::from(*u)),
+        Datum::Year(y) => Some(i128::from(*y)),
+        other => numeric_form(other).map(|f| f as i128),
+    }
+}
+
+/// An allocated `AUTO_INCREMENT` value as a datum: a `BIGINT UNSIGNED` column
+/// hands out ids above `i64::MAX` (`9223372036854775808` follows an explicit
+/// max insert), so widen to `u64` instead of overflowing.
+fn auto_id_datum(next: i128) -> Result<Datum> {
+    if let Ok(v) = i64::try_from(next) {
+        return Ok(Datum::I64(v));
+    }
+    if let Ok(v) = u64::try_from(next) {
+        return Ok(Datum::U64(v));
+    }
+    Err(Error::new(
+        ERR_AUTOINC_READ_FAILED,
+        "Failed to read auto-increment value from storage engine",
+    ))
 }
 
 /// MySQL treats numbers (and numeric strings) as ENUM/SET indexes.
@@ -3042,7 +3078,12 @@ fn next_row_handle(domain: &Domain, info: &sealdb_meta::TableInfo) -> Result<i64
         // changes every `tidb_shard_allocate_step` rows of a batch.
         domain.next_sharded_handle(info.id, info.shard_row_id_bits)
     } else if info.columns.iter().any(|c| c.auto_increment) {
-        domain.next_auto_id_with_cache(info.id, step)
+        i64::try_from(domain.next_auto_id_with_cache(info.id, step)?).map_err(|_| {
+            Error::new(
+                ERR_AUTOINC_READ_FAILED,
+                "Failed to read auto-increment value from storage engine",
+            )
+        })
     } else {
         domain.next_handle_with_cache(info.id, step)
     }
@@ -3083,7 +3124,7 @@ fn write_row(
             // An `AUTO_INCREMENT` table shares one allocator between the column
             // and `_tidb_rowid`, so the explicit handle raises that counter.
             if info.columns.iter().any(|c| c.auto_increment) {
-                domain.bump_auto_id(info.id, bump)?;
+                domain.bump_auto_id(info.id, i128::from(bump))?;
             } else {
                 domain.bump_handle(info.id, bump)?;
             }

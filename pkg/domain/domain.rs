@@ -150,7 +150,9 @@ struct Inner {
     jobs: Vec<Job>,
     /// TiDB `AUTO_ID_CACHE` session cache: `table_id → (next, end, step)` for
     /// `AUTO_INCREMENT` allocation.
-    auto_id_chunks: HashMap<i64, (i64, i64, i64)>,
+    /// `(next, end, batch step)` per table; ids are 128-bit so a
+    /// `BIGINT UNSIGNED` column can allocate past `i64::MAX`.
+    auto_id_chunks: HashMap<i64, (i128, i128, i64)>,
     auto_random_chunks: HashMap<i64, (i64, i64)>,
     /// The same cache for `_tidb_rowid` on heap tables.
     handle_chunks: HashMap<i64, (i64, i64, i64)>,
@@ -930,12 +932,12 @@ impl Domain {
     }
 
     /// Allocate the next value for a table's `AUTO_INCREMENT` column.
-    pub fn next_auto_id(&self, table_id: i64) -> Result<i64> {
+    pub fn next_auto_id(&self, table_id: i64) -> Result<i128> {
         self.next_auto_id_with_cache(table_id, DEFAULT_AUTO_ID_STEP)
     }
 
     /// `AUTO_INCREMENT` allocation with a TiDB `AUTO_ID_CACHE` batch size.
-    pub fn next_auto_id_with_cache(&self, table_id: i64, step: i64) -> Result<i64> {
+    pub fn next_auto_id_with_cache(&self, table_id: i64, step: i64) -> Result<i128> {
         let step = step.max(1);
         let mut inner = self.inner.lock().expect("domain handle lock");
         if step > 1
@@ -1008,7 +1010,7 @@ impl Domain {
 
     /// Last handed-out `AUTO_INCREMENT` value (0 when never allocated), used by
     /// `SHOW CREATE TABLE` to print `AUTO_INCREMENT=<value + 1>`.
-    pub fn peek_auto_id(&self, table_id: i64) -> i64 {
+    pub fn peek_auto_id(&self, table_id: i64) -> i128 {
         let inner = self.inner.lock().expect("domain handle lock");
         inner.meta.peek_auto_id(table_id)
     }
@@ -1016,11 +1018,11 @@ impl Domain {
     /// Persisted global high-water mark for `SHOW TABLE … NEXT_ROW_ID`.
     pub fn next_global_auto_id(&self, table_id: i64) -> i64 {
         let inner = self.inner.lock().expect("domain handle lock");
-        inner.meta.peek_auto_id(table_id).saturating_add(1)
+        i64::try_from(inner.meta.peek_auto_id(table_id) + 1).unwrap_or(i64::MAX)
     }
 
     /// Raise the `AUTO_INCREMENT` counter after an explicit user value.
-    pub fn bump_auto_id(&self, table_id: i64, value: i64) -> Result<()> {
+    pub fn bump_auto_id(&self, table_id: i64, value: i128) -> Result<()> {
         let mut inner = self.inner.lock().expect("domain handle lock");
         // An explicit id within a reserved chunk only moves the local cursor;
         // beyond it the persisted allocator itself is rebased.

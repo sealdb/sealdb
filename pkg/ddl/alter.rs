@@ -752,7 +752,7 @@ pub fn alter_table(
                         )
                     })?;
                     let next = meta.peek_auto_id(info.id) + 1;
-                    if target < next {
+                    if i128::from(target) < next {
                         sealdb_expression::note_message(
                             ERR_UNKNOWN_ERROR,
                             format!(
@@ -762,7 +762,7 @@ pub fn alter_table(
                         );
                         return Ok(());
                     }
-                    meta.set_auto_id(info.id, target.saturating_sub(1))?;
+                    meta.set_auto_id(info.id, i128::from(target).saturating_sub(1))?;
                     info.auto_increment = Some(target);
                 } else if name.eq_ignore_ascii_case("COMMENT") {
                     crate::create_table::validate_comment_length(
@@ -2893,7 +2893,8 @@ fn change_column(
         if converted_from_auto_inc {
             // TiDB `checkNewAutoRandomBits`: the next incremental value must
             // still fit in the bits left after the shard (and sign) bits.
-            let next = meta.peek_auto_id(info.id).saturating_add(1).max(1) as u64;
+            let next = u64::try_from(meta.peek_auto_id(info.id).saturating_add(1).max(1))
+                .unwrap_or(u64::MAX);
             let used_bits = 64 - next.leading_zeros() as u64;
             let inc_bits = ((new_range as u32).saturating_sub(new_shard) as u64)
                 .saturating_sub(if new_ft.unsigned { 0 } else { 1 });
@@ -2922,7 +2923,7 @@ fn change_column(
         // the AUTO_RANDOM allocator behind it.
         let next = meta.peek_auto_id(info.id).saturating_add(1).max(1);
         meta.bump_auto_id(info.id, next)?;
-        meta.set_auto_random(info.id, next);
+        meta.set_auto_random(info.id, i64::try_from(next).unwrap_or(i64::MAX));
     }
     // TiDB `checkModifyCharsetAndCollation` (8200): only utf8/latin1 moving to
     // utf8mb4 (or the same charset) is supported; every other charset change
