@@ -5972,3 +5972,16 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 脏读投影：`wrap_output_projection` 在 `UnionScan` 携带过滤器且 SELECT 列表未包含过滤列（`select pk, c from t where a = 2`）时保留 `Projection`，与 TiDB `UnionScan eq(a, 2)` 之上的裁剪投影一致。
 - 证据：`run-tests.sh -s memory -t session/clustered_index --status pending` PASS；`-s tikv -t session/clustered_index --status pending` PASS；全量回归 `PASS: memory=186 tikv=0 skipped=70`、`PASS: memory=0 tikv=182 skipped=74`。
 - 状态：manifest `session/clustered_index` → `green`，green 177 / in_progress 8 / pending 59（255 套），R3 33/48。
+
+### 2026-12-01 — 保真修正：虚拟生成列谓词、EXTRACT 复合单位、ABS 溢出、绑定提示回显
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目。
+- 虚拟生成列谓词：任何引用 `VIRTUAL` 生成列的谓词都不能下推到 cop（TiDB `SplitSelCondsWithVirtualColumn`，pingcap/tidb#30965），新增 `references_virtual_column` 接入 `TableReader`/`IndexReader`/`IndexLookupReader`/`IndexMerge` 四个下推分支的分区闭包，谓词作为残余根 `Selection` 保留；其上的标量聚合因此留在 root，`funcs:count(1)` 不再渲染成 cop 部分聚合的 `Column#10`。
+- `EXTRACT(<复合单位> FROM …)`：sqlparser 只认单字段单位，解析前改写为 `extract('<unit>', expr)` 内建调用；AST 保留单位字面量、回显原始 `FROM` 写法，求值时按日期时间优先（`DAY_MICROSECOND` 即 `DDHHMMSSffffff`）。
+- `ABS(-9223372036854775808)`：有符号 BIGINT 溢出，按 MySQL 口径抛 1690（`BIGINT value is out of range ...`）。
+- 字符串转 TIME：告警文案改为 TiDB 的 `Truncated incorrect time value: '<s>'`（1292）。
+- 绑定回显：`CREATE BINDING … USING SELECT /*+ hash_join_build(t1) */ …` 的 `BindInfo.BindSQL` 现在把原始提示注释规范化后插回前导关键字之后（标识符加反引号、`*/` 前不留空格）。
+- 证据：全量 memory gate `run-tests.sh -s memory --status green` → `PASS: memory=177 tikv=0 skipped=78`（无回归）；`planner/core/physical_plan` 的 issue-30965 EXPLAIN 与 TiDB v8.5.8 golden 一致。
+- 状态：非转绿提交（3 个 commit）；manifest 未变，green 177 / in_progress 8 / pending 59（255 套）。
+- 阻塞/风险：本地 TiKV 侧 `clustered_index` 在 domain meta load 阶段报 `1213 / TxnNotFound`（`start_ts` 为陈旧 TSO，`meta/DDL` 键已被 GC），属本地集群状态问题；`-s tikv -t local/basic` 仍 PASS，需重置本地 PD/TiKV 后才能跑 TiKV 全量 gate。
+- 已尝试未落地：join 侧单表 `ON` 常量提前进入 access path（`side_access_select`）与「已下推 cop 过滤时仍由 ranger 取范围」（`rule_predicate_push_down`）会与执行期「按语句 WHERE 重新推导 access path」冲突，产生漏过滤（`t1.id2='1' and t2.id2='2'` 返回笛卡尔积），已回退；后续需让执行期直接使用计划里的访问范围（而不是重新推导）再推进。
