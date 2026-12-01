@@ -2449,7 +2449,7 @@ impl Session {
                 let bind_parsed = sealdb_parser::with_preserve_in_list(|| {
                     self.parser.parse_one_stmt(&create.bind_sql)
                 })?;
-                let display_bind_sql = binding_display_sql(&bind_parsed, &db);
+                let display_bind_sql = binding_display_sql(&bind_parsed, &db, &create.bind_sql);
                 self.domain.bind_handle().create_binding(
                     sealdb_bindinfo::Binding::manual(
                         exact_original,
@@ -13598,9 +13598,134 @@ fn restore_qualified(stmt: &Statement, db: &str) -> String {
     ctx.into_string()
 }
 
-/// TiDB `BindInfo.BindSQL`: the `USING` statement restored with `db` qualified.
-fn binding_display_sql(stmt: &Statement, db: &str) -> String {
-    restore_qualified(stmt, db)
+/// TiDB `BindInfo.BindSQL`: the `USING` statement restored with `db` qualified,
+/// keeping the optimizer hints of the original text.
+fn binding_display_sql(stmt: &Statement, db: &str, raw: &str) -> String {
+    let restored = restore_qualified(stmt, db);
+    match normalized_hint_comment(raw) {
+        Some(hints) => insert_after_leading_keyword(&restored, &hints),
+        None => restored,
+    }
+}
+
+/// `/*+ hash_join_build(t1) */` → `/*+ hash_join_build(`t1`)*/`: TiDB restores
+/// hints from its parsed `Hints` set, so identifiers gain backticks and the
+/// trailing space before `*/` is dropped.
+fn normalized_hint_comment(raw: &str) -> Option<String> {
+    let (start, body, _) = hint_comment_span(raw)?;
+    let body = &raw[start..body];
+    let mut items: Vec<String> = Vec::new();
+    for item in split_top_level(body, ',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        items.push(normalize_hint_item(item));
+    }
+    if items.is_empty() {
+        return None;
+    }
+    Some(format!("/*+ {}*/", items.join(", ")))
+}
+
+/// Byte range of the comment body of the first top-level `/*+ … */` comment.
+fn hint_comment_span(sql: &str) -> Option<(usize, usize, usize)> {
+    let bytes = sql.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"/*+") {
+            let body_start = i + 3;
+            let end = sql[body_start..].find("*/").map(|off| body_start + off)?;
+            return Some((body_start, end, end + 2));
+        }
+        if bytes[i..].starts_with(b"/*") {
+            if let Some(off) = sql[i + 2..].find("*/") {
+                i = i + 2 + off + 2;
+                continue;
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level(text: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (i, ch) in text.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            c if c == sep && depth == 0 => {
+                parts.push(&text[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// `hash_join_build(t1, t2)` → `hash_join_build(`t1`, `t2`)`: simple
+/// identifiers inside the hint argument list are table names.
+fn normalize_hint_item(item: &str) -> String {
+    let Some(open) = item.find('(') else {
+        return item.to_string();
+    };
+    if !item.ends_with(')') {
+        return item.to_string();
+    }
+    let name = item[..open].trim();
+    let args = &item[open + 1..item.len() - 1];
+    let args: Vec<String> = split_top_level(args, ',')
+        .into_iter()
+        .map(|arg| {
+            let arg = arg.trim();
+            let simple = !arg.is_empty()
+                && arg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                && !arg.chars().next().is_some_and(|c| c.is_ascii_digit());
+            if simple {
+                format!("`{arg}`")
+            } else {
+                arg.to_string()
+            }
+        })
+        .collect();
+    format!("{name}({})", args.join(", "))
+}
+
+/// Insert `hints` right after the leading statement keyword (`SELECT`).
+fn insert_after_leading_keyword(sql: &str, hints: &str) -> String {
+    for keyword in ["SELECT", "UPDATE", "DELETE", "INSERT", "REPLACE"] {
+        if sql.len() >= keyword.len() && sql[..keyword.len()].eq_ignore_ascii_case(keyword) {
+            let rest = sql[keyword.len()..].trim_start();
+            return format!("{keyword} {hints} {rest}");
+        }
+    }
+    sql.to_string()
 }
 
 /// `YYYY-MM-DD HH:MM:SS` for binding `create_time` / `update_time`.
