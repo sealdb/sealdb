@@ -5951,3 +5951,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 证据：`-s memory -t globalindex/mem_index_reader` PASS；`-s tikv -t globalindex/mem_index_reader` PASS；两个 suite 在 TiKV 上同样全绿；全量 memory 回归 `PASS: memory=183 tikv=0 skipped=72`。
 - 状态：manifest 两套 → `green`，green 176 / in_progress 8 / pending 60（255 套），R7 69/110。
 - 阻塞/风险：TiKV 上 `sealdb-itest` 被 SIGKILL 后会残留 `sealdb-meta.lock`（占用进程已死但锁文件尚在），表现为 `Error 1105: timed out locking meta persist`；清 `$TMPDIR/sealdb-meta.lock` 并确认无残留进程后可复跑。
+
+### 2026-12-01 — 解析层：`CLUSTERED`/`NONCLUSTERED` 后缀按 TiDB 语法位置校验（`session/clustered_index` 预备）
+
+- 细节：`CREATE TABLE` 的 `CLUSTERED`/`NONCLUSTERED` 只允许紧跟 PRIMARY KEY 定义（列级或表级）。此前 `strip_tidb_create_table_options` 无差别删掉这两个词，导致 `create table t (a varchar(255) unique key clustered)` 被当成普通建表通过。
+- 新增 `validate_create_table_clustered_suffix`：按原始 SQL（不是重写后文本）扫描 `CREATE TABLE … ( … )` 表体，逐项判类（PRIMARY KEY / 二级索引 / 外键 / 列定义）后分流：
+  - 列定义上的 `CLUSTERED`（非内联主键）：1064 语法错误，`near` 与列号按 TiDB 口径（如 `line 1 column 51 near "clustered)" `）；
+  - 二级索引（`KEY`/`INDEX`/`UNIQUE`/`FULLTEXT`）上的后缀：8200 `CLUSTERED/NONCLUSTERED keyword is only supported for primary key`；
+  - 外键项里的后缀 / 拼作 `REFERENCE` 的引用子句：1064 语法错误（位置落在该 token）；
+  - 内联 `PRIMARY KEY` 与 MySQL 同义的列级 `KEY` 继续放行（`create table t(a int auto_increment key clustered)`）。
+- 证据：新增 4 条单测（`clustered_suffix_tests`）；`run-tests.sh -s memory -t ddl/db_integration` PASS；全量 memory gate `PASS: memory=185 tikv=0 skipped=70`（无回归）。
+- 状态：非转绿提交；`session/clustered_index` 仍差「前缀索引 + common handle 的覆盖读」与 `range:` 前缀截断。

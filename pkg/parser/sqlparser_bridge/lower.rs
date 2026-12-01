@@ -440,6 +440,10 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     // `DESCRIBE tbl <literal|garbage>` must be rejected on the original text:
     // the `SHOW COLUMNS` rewrite below would otherwise consume the token.
     reject_describe_column_syntax(sql)?;
+    // TiDB only accepts `CLUSTERED`/`NONCLUSTERED` on a PRIMARY KEY; on an
+    // inline column suffix it is a syntax error while a secondary index gets
+    // 8200. Validate on the original text so the reported position matches.
+    validate_create_table_clustered_suffix(sql)?;
     let (rewritten, pessimistic_flags) = rewrite_begin_pessimistic(sql);
     // MySQL `SET @v := expr`: sqlparser's SET grammar only knows `=` / `TO`.
     let rewritten = rewrite_set_assign_operator(&rewritten);
@@ -6139,11 +6143,258 @@ fn index_def_comment(options: &[sqlparser::ast::IndexOption]) -> Option<String> 
     })
 }
 
+/// TiDB grammar: `CLUSTERED` / `NONCLUSTERED` is only valid directly after a
+/// PRIMARY KEY definition (inline or table level). On a column definition it is
+/// a syntax error at that token; on a secondary index TiDB parses it and later
+/// rejects it with 8200 in `BuildTableInfo`.
+fn validate_create_table_clustered_suffix(sql: &str) -> Result<()> {
+    let lower = sql.to_ascii_lowercase();
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == q {
+                        if bytes.get(i + 1) == Some(&q) {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if &lower[start..i] != "create" {
+                    continue;
+                }
+                let mut j = skip_ws(bytes, i);
+                if keyword_at(bytes, j, "temporary") {
+                    j = skip_ws(bytes, j + "TEMPORARY".len());
+                } else if keyword_at(bytes, j, "global") {
+                    let after_global = skip_ws(bytes, j + "GLOBAL".len());
+                    if keyword_at(bytes, after_global, "temporary") {
+                        j = skip_ws(bytes, after_global + "TEMPORARY".len());
+                    }
+                }
+                if !keyword_at(bytes, j, "table") {
+                    continue;
+                }
+                // Skip the (optionally qualified) table name to the body.
+                let mut open = j + "TABLE".len();
+                while open < bytes.len() && bytes[open] != b'(' && bytes[open] != b';' {
+                    open += 1;
+                }
+                if bytes.get(open) != Some(&b'(') {
+                    continue;
+                }
+                let Some(close) = matching_paren(bytes, open) else {
+                    continue;
+                };
+                validate_clustered_in_table_body(sql, &lower, bytes, open, close)?;
+                i = close + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+/// `kind` of a `CREATE TABLE` body item for the CLUSTERED suffix rules.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClusteredItemKind {
+    PrimaryKey,
+    SecondaryIndex,
+    ForeignKey,
+    Column,
+}
+
+fn clustered_item_kind(item: &str) -> ClusteredItemKind {
+    let mut rest = item.trim_start();
+    // `CONSTRAINT <name> PRIMARY KEY …` keeps the primary-key classification.
+    if let Some(after) = strip_word_prefix(rest, "constraint") {
+        let after = after.trim_start();
+        let after = match after.chars().next() {
+            Some('`') | Some('"') => {
+                let close = after[1..]
+                    .find(|c| c == '`' || c == '"')
+                    .map(|p| p + 2)
+                    .unwrap_or(after.len());
+                &after[close..]
+            }
+            _ => {
+                let end = after
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                    .unwrap_or(after.len());
+                &after[end..]
+            }
+        };
+        rest = after.trim_start();
+    }
+    let word = rest
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match word.as_str() {
+        "primary" => ClusteredItemKind::PrimaryKey,
+        "foreign" => ClusteredItemKind::ForeignKey,
+        "unique" | "key" | "index" | "fulltext" | "spatial" => ClusteredItemKind::SecondaryIndex,
+        _ => ClusteredItemKind::Column,
+    }
+}
+
+fn strip_word_prefix<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let trimmed = text.trim_start();
+    let head = trimmed.get(..word.len())?;
+    if !head.eq_ignore_ascii_case(word) {
+        return None;
+    }
+    let rest = &trimmed[word.len()..];
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(rest)
+}
+
+fn contains_word(text: &str, word: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|part| part.eq_ignore_ascii_case(word))
+}
+
+fn validate_clustered_in_table_body(
+    sql: &str,
+    lower: &str,
+    bytes: &[u8],
+    open: usize,
+    close: usize,
+) -> Result<()> {
+    let clustered_keyword = |word: &str| word == "clustered" || word == "nonclustered";
+    let mut i = open + 1;
+    let mut depth = 0i32;
+    let mut item_start = i;
+    while i < close {
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let q = bytes[i];
+                i += 1;
+                while i < close {
+                    if bytes[i] == q {
+                        if bytes.get(i + 1) == Some(&q) {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < close && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(close);
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                while i < close && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                i += 1;
+                item_start = i;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < close && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if depth != 0 {
+                    continue;
+                }
+                let word = &lower[start..i];
+                let item = &lower[item_start..start];
+                if clustered_keyword(word) {
+                    match clustered_item_kind(item) {
+                        ClusteredItemKind::PrimaryKey => {}
+                        ClusteredItemKind::SecondaryIndex => {
+                            return Err(Error::new(
+                                ERR_UNSUPPORTED_DDL_OPERATION,
+                                "CLUSTERED/NONCLUSTERED keyword is only supported for primary key",
+                            ));
+                        }
+                        ClusteredItemKind::ForeignKey => {
+                            return Err(tidb_syntax_error_at(sql, start));
+                        }
+                        ClusteredItemKind::Column => {
+                            // Inline `PRIMARY KEY`, or MySQL's `KEY` synonym
+                            // for it; `UNIQUE [KEY]` is a secondary index and
+                            // never takes the suffix.
+                            let inline_primary = contains_word(item, "primary")
+                                || (contains_word(item, "key")
+                                    && !contains_word(item, "unique"));
+                            if !inline_primary {
+                                return Err(tidb_syntax_error_at(sql, start));
+                            }
+                        }
+                    }
+                } else if word == "reference"
+                    && clustered_item_kind(item) == ClusteredItemKind::ForeignKey
+                {
+                    // TiDB's grammar requires `REFERENCES`; the singular form
+                    // fails at this token before the trailing options.
+                    return Err(tidb_syntax_error_at(sql, start));
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
 /// Drops TiDB `CREATE TABLE` extension clauses sqlparser rejects:
 /// `PRIMARY KEY (c) CLUSTERED|NONCLUSTERED`, `INDEX (c) GLOBAL` index
 /// options, and `pre_split_regions=N` / `shard_row_id_bits=N` table options.
-fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
-    let lower = sql.to_ascii_lowercase();
+fn strip_tidb_create_table_options(sql: &str) -> Result<String> {    let lower = sql.to_ascii_lowercase();
     let start = [
         "create table",
         "create temporary table",
@@ -21879,5 +22130,46 @@ mod grantee_tests {
             grant_users("GRANT SELECT ON d.* TO datuser"),
             vec![UserIdentity::new("datuser", "%")]
         );
+    }
+}
+
+#[cfg(test)]
+mod clustered_suffix_tests {
+    use super::*;
+
+    fn err_code_and_msg(sql: &str) -> (i32, String) {
+        match parse_sql(sql) {
+            Ok(stmts) => panic!("expected error for {sql}, got {} stmts", stmts.len()),
+            Err(e) => (e.code, e.message),
+        }
+    }
+
+    #[test]
+    fn inline_unique_key_clustered_is_syntax_error() {
+        let (code, msg) = err_code_and_msg("create table t (a varchar(255) unique key clustered)");
+        assert_eq!(code, ERR_PARSE_ERROR);
+        assert!(msg.contains("line 1 column 51 near \"clustered)\" "), "{msg}");
+    }
+
+    #[test]
+    fn column_clustered_is_syntax_error() {
+        let (code, _) = err_code_and_msg("create table t (a varchar(255) clustered)");
+        assert_eq!(code, ERR_PARSE_ERROR);
+    }
+
+    #[test]
+    fn secondary_index_clustered_is_8200() {
+        let (code, msg) = err_code_and_msg("create table t (a varchar(255), key(a) clustered)");
+        assert_eq!(code, ERR_UNSUPPORTED_DDL_OPERATION);
+        assert!(
+            msg.contains("CLUSTERED/NONCLUSTERED keyword is only supported for primary key"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn primary_key_clustered_is_accepted() {
+        parse_sql("create table t (a int, primary key(a) clustered)").unwrap();
+        parse_sql("create table t (a int primary key nonclustered)").unwrap();
     }
 }
