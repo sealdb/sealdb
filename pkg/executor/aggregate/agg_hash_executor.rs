@@ -45,6 +45,11 @@ pub struct HashAggExec {
     /// Correlated SELECT-list / HAVING subqueries (`Apply` is flattened here).
     subquery: Option<SubqueryEvalCtx>,
     filter_schema: Vec<String>,
+    /// Entries of `filter_schema` that trail the select-list output names:
+    /// nested and HAVING-only aggregate results. Tracked separately because
+    /// [`Self::with_order_columns`] appends output names to `schema` after
+    /// construction, so `schema.len()` no longer marks that boundary.
+    filter_tail_len: usize,
     schema: Vec<String>,
     rows: Vec<Vec<Datum>>,
     mem_limit: usize,
@@ -190,6 +195,7 @@ impl HashAggExec {
             extra_aggs,
             having,
             subquery: None,
+            filter_tail_len: filter_schema.len() - schema.len(),
             filter_schema,
             schema,
             rows: Vec::new(),
@@ -283,7 +289,8 @@ impl HashAggExec {
             return;
         }
         let star_cols = expand_star_fields(self.child.schema());
-        let mut tail = self.filter_schema.split_off(self.schema.len());
+        let split = self.filter_schema.len() - self.filter_tail_len;
+        let mut tail = self.filter_schema.split_off(split);
         let mut schema = Vec::with_capacity(self.schema.len());
         let mut outputs = Vec::with_capacity(self.outputs.len());
         let mut names = std::mem::take(&mut self.schema).into_iter();
@@ -783,6 +790,28 @@ mod tests {
             .parse_one_stmt("SELECT name, COUNT(*) FROM t GROUP BY name")
             .unwrap();
         stmt.as_select().cloned().unwrap()
+    }
+
+    /// `ORDER BY` columns are appended to the output schema after
+    /// construction (`with_order_columns`), so expanding a `*` field must not
+    /// assume `schema.len()` still marks where the select-list names end.
+    #[test]
+    fn test_hash_agg_star_with_order_columns_open() {
+        let stmt = Parser::new()
+            .parse_one_stmt("SELECT *, COUNT(*) FROM t GROUP BY name ORDER BY id")
+            .unwrap();
+        let select = stmt.as_select().cloned().unwrap();
+        let schema = vec!["id".to_string(), "name".to_string()];
+        let rows = vec![
+            vec![Datum::I64(1), Datum::Bytes(b"a".to_vec())],
+            vec![Datum::I64(2), Datum::Bytes(b"a".to_vec())],
+        ];
+        let mut agg = HashAggExec::new(&select, Box::new(VecExec::new(schema, rows)))
+            .unwrap()
+            .with_order_columns(&["id".to_string()]);
+        agg.open().unwrap();
+        let chunk = agg.next().unwrap().unwrap();
+        assert_eq!(chunk.num_rows(), 1, "one group for name = 'a'");
     }
 
     #[test]
