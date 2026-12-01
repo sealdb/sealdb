@@ -35,7 +35,12 @@ pub fn explain_result(
                         } else {
                             r.id
                         };
-                        vec![id, r.est_rows, r.task, r.access, r.info]
+                        let info = if brief {
+                            brief_operator_info(r.info)
+                        } else {
+                            r.info
+                        };
+                        vec![id, r.est_rows, r.task, r.access, info]
                     })
                     .collect(),
             )
@@ -524,6 +529,26 @@ fn row_id_parts(id: &str) -> Option<(usize, usize)> {
     Some((name_start, id[..name_start].chars().count() / 2))
 }
 
+/// TiDB brief ExplainInfo: the hidden `_tidb_tid` of a pinned GLOBAL index
+/// read loses its table qualifier (`in(_tidb_tid, tid0)`), while the other
+/// Selection items keep theirs (`not(isnull(db.t.id))`).
+fn brief_operator_info(mut info: String) -> String {
+    while let Some(pos) = info.find("._tidb_tid") {
+        let bytes = info.as_bytes();
+        let mut start = pos;
+        while start > 0 {
+            let c = bytes[start - 1];
+            if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        info.replace_range(start..pos + "._tidb_tid".len(), "_tidb_tid");
+    }
+    info
+}
+
 /// TiDB `FORMAT=brief`: drop `_N` suffixes from operator ids (`TopN_3` → `TopN`).
 fn brief_operator_id(id: &str) -> String {
     // Preserve tree prefix (`└─`, `│ └─`, spaces) then strip trailing `_digits`.
@@ -616,6 +641,11 @@ pub fn explain_analyze_result(
                         } else {
                             r.id
                         };
+                        let info = if brief {
+                            brief_operator_info(r.info)
+                        } else {
+                            r.info
+                        };
                         vec![
                             id,
                             r.est_rows,
@@ -627,7 +657,7 @@ pub fn explain_analyze_result(
                             } else {
                                 String::new()
                             },
-                            r.info,
+                            info,
                             // Runtime memory/disk accounting is not collected.
                             "N/A".to_string(),
                             "N/A".to_string(),
@@ -5975,7 +6005,10 @@ fn emit_cop_children(
                             est: build_row_est,
                             task,
                             access: String::new(),
-                            info: sel.clone(),
+                            // TiDB `SortedExplainExpressionList`: cop Selection
+                            // CNF items print in sorted order (`in(…)` before
+                            // `le(…)`).
+                            info: sort_explain_cnf(sel),
                         },
                         &build_spine,
                     );
@@ -6507,7 +6540,7 @@ fn emit_cop_children(
                         est: sel_est,
                         task: "cop[tikv]",
                         access: String::new(),
-                        info: sel.clone(),
+                        info: sort_explain_cnf(sel),
                     },
                     &build_spine,
                 );
@@ -7455,7 +7488,7 @@ fn push_index_lookup_pushdown_cop(
                 est: sel_est,
                 task,
                 access: String::new(),
-                info: sel.clone(),
+                info: sort_explain_cnf(sel),
             },
             &idx_spine,
         );
@@ -8293,7 +8326,11 @@ fn explain_selection_info_on(table: &str, filter: &sealdb_parser::ast::ExprNode)
         datum: Datum::Bytes(b),
     }) = filter
     {
-        return String::from_utf8_lossy(b).into_owned();
+        let text = String::from_utf8_lossy(b);
+        return match text.strip_prefix("TID_SEL_INFO|") {
+            Some(info) => info.to_string(),
+            None => text.into_owned(),
+        };
     }
     // TiDB `SortedExplainExpressionList`: CNF items print in sorted order.
     let mut parts: Vec<String> = filter
@@ -9258,6 +9295,32 @@ fn fold_cop_between(
     }
 }
 
+/// TiDB `SortedExplainExpressionList`: sort a rendered cop-Selection CNF list
+/// (top-level `, ` separators only) so `in(…)` prints before `le(…)`.
+fn sort_explain_cnf(info: &str) -> String {
+    let bytes = info.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(info[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(info[start..].trim().to_string());
+    if parts.len() < 2 {
+        return info.to_string();
+    }
+    parts.sort();
+    parts.join(", ")
+}
+
 pub(crate) fn explain_pushed_filter(table: &str, filter: &sealdb_parser::ast::ExprNode) -> String {
     use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
     use sealdb_parser::opcode::Op;
@@ -9266,7 +9329,11 @@ pub(crate) fn explain_pushed_filter(table: &str, filter: &sealdb_parser::ast::Ex
         datum: Datum::Bytes(b),
     }) = filter
     {
-        return String::from_utf8_lossy(b).into_owned();
+        let text = String::from_utf8_lossy(b);
+        return match text.strip_prefix("TID_SEL_INFO|") {
+            Some(info) => info.to_string(),
+            None => text.into_owned(),
+        };
     }
     if is_not_isnull(filter) {
         return explain_selection_info(filter);
@@ -11823,6 +11890,18 @@ fn hash_join_explain_info(
     };
     // Pure CARTESIAN Cross with stub ON — no left-cond decoration.
     if matches!(tp, JoinType::Cross) && matches!(on, ExprNode::Value(_)) {
+        return "CARTESIAN inner join".to_string();
+    }
+    // A comma join lowered to `JOIN … ON TRUE` has no residual cond: TiDB
+    // renders the pair as a bare `CARTESIAN inner join`.
+    if matches!(tp, JoinType::Inner | JoinType::Cross)
+        && matches!(
+            on,
+            ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
+                datum: sealdb_types::Datum::I64(n)
+            }) if *n != 0
+        )
+    {
         return "CARTESIAN inner join".to_string();
     }
     // `ON TRUE` / empty residual after outer-join pushdown: bare CARTESIAN

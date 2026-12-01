@@ -8097,6 +8097,10 @@ fn rewrite_one_update_comma_join(sql: &str, start: usize) -> Result<Option<(Stri
             }
             None => match simple_update_table_side(arm) {
                 Some(right) => (right, None),
+                // A derived arm the flattener cannot follow (DISTINCT,
+                // aggregation, …) stays a subquery: the JOIN keeps its own
+                // scope, and lowering turns it into an inline CTE.
+                None if is_derived_update_side(arm) => (arm.trim().to_string(), None),
                 None => return Ok(None),
             },
         };
@@ -8147,6 +8151,26 @@ fn derived_update_alias(item: &str) -> Option<String> {
     }
     let alias = rest.trim_matches('`');
     (!alias.is_empty()).then(|| alias.to_string())
+}
+
+/// Whether a comma-UPDATE arm is a parenthesized derived table with an alias
+/// the flattener refused to rewrite (`(SELECT DISTINCT …) t2`). Such an arm
+/// stays a subquery in the JOIN: unlike a plain projection, folding it into
+/// the base table would change the rows it contributes.
+fn is_derived_update_side(item: &str) -> bool {
+    let text = item.trim();
+    let Some(close) = text.rfind(')') else {
+        return false;
+    };
+    if !text.starts_with('(') || close == 0 {
+        return false;
+    }
+    let mut alias = text[close + 1..].trim();
+    if alias.len() >= 2 && alias[..2].eq_ignore_ascii_case("as") {
+        alias = alias[2..].trim_start();
+    }
+    let alias = alias.trim_matches('`');
+    !alias.is_empty() && alias.split_whitespace().count() == 1
 }
 
 /// `(SELECT a, b FROM t) t2` → `t t2` when the subquery only projects base

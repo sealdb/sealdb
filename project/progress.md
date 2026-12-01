@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-01（green 172 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-01（green 176 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -5940,3 +5940,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 目标/上下文：显式事务报 1105 `cannot run IMPORT INTO in explicit transaction`；local、global 临时表报 1105 `IMPORT INTO does not support temporary table`；cached 表报 1105 `IMPORT INTO does not support cached table`；合法语句保持 no-op（无 importer 后端）。
 - 证据：`run-tests.sh -s memory -t executor/import_into --status pending` PASS；`-s tikv -t executor/import_into --status pending` PASS；全量 memory 回归 `PASS: memory=182 tikv=0 skipped=73`。
 - 状态：manifest `executor/import_into` → `green`，green 174 / in_progress 8 / pending 62（255 套），R7 67/110。
+
+### 2026-12-01 — `globalindex/mem_index_reader` + `globalindex/mem_index_lookup` 转绿（green 176，R7 69/110）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目。
+- 索引提示前缀：`USE INDEX(idx)` / `FORCE INDEX(idx)` 在没有同名索引时按 TiDB `getPathByIndexName` 做唯一前缀匹配（`idx` → `idx1`），匹配到多个前缀仍报 `Key 'idx' doesn't exist in table 't'`；新增 `resolve_index_hint_prefixes`，在 access path 选择前改写提示名。
+- 分区钉定：`FROM PARTITION (p0[, p1])` 读取全局索引时，`_tidb_tid` 谓词按 `in(db.t._tidb_tid, tid0, …)` 渲染（完整 EXPLAIN 带库表限定，brief 模式去掉限定），并以 `TID_SEL_INFO|` 标记让 cop `Selection` 与根 `Selection` 分别回放。
+- EXPLAIN 稳定性：cop `Selection(Build)` 的 CNF 项按 TiDB `SortedExplainExpressionList` 字母序输出（`in(...)` 在 `le(...)` 前），新增 `sort_explain_cnf`；`brief_operator_info` 只对 `._tidb_tid` 去除限定，普通列谓词（`not(isnull(db.t.id))`）保持原样。
+- 唯一键伪选择率：谓词钉死单列唯一索引/聚簇主键时，估算按 TiDB `pseudoSelectivity` 乘 `1.0 / 10000.0`（`3323.33 → 0.33`），新增 `pins_unique_key` 并接入 build/probe 两侧估行。
+- 证据：`-s memory -t globalindex/mem_index_reader` PASS；`-s tikv -t globalindex/mem_index_reader` PASS；两个 suite 在 TiKV 上同样全绿；全量 memory 回归 `PASS: memory=183 tikv=0 skipped=72`。
+- 状态：manifest 两套 → `green`，green 176 / in_progress 8 / pending 60（255 套），R7 69/110。
+- 阻塞/风险：TiKV 上 `sealdb-itest` 被 SIGKILL 后会残留 `sealdb-meta.lock`（占用进程已死但锁文件尚在），表现为 `Error 1105: timed out locking meta persist`；清 `$TMPDIR/sealdb-meta.lock` 并确认无残留进程后可复跑。

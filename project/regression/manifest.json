@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 174,
+      "green": 176,
       "in_progress": 8,
       "local": 9,
-      "pending": 62
+      "pending": 60
     },
     "by_wave": {
       "D": 2,
@@ -1466,7 +1466,7 @@
     {
       "name": "globalindex/mem_index_lookup",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/globalindex/mem_index_lookup.test",
       "result": "r/globalindex/mem_index_lookup.result",
       "has_result": true,
@@ -1506,7 +1506,7 @@
     {
       "name": "globalindex/mem_index_reader",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/globalindex/mem_index_reader.test",
       "result": "r/globalindex/mem_index_reader.result",
       "has_result": true,

@@ -172,6 +172,17 @@ impl PlanBuilder {
                     }
                     None => select,
                 };
+                // TiDB resolves `USE/FORCE/IGNORE INDEX` names by exact match,
+                // else by a unique prefix (`use index(idx)` → `idx1`), before
+                // any access path is chosen.
+                let hinted_select;
+                let select = match resolve_index_hint_prefixes(select, is, current_db) {
+                    Some(resolved) => {
+                        hinted_select = resolved;
+                        &hinted_select
+                    }
+                    None => select,
+                };
                 // TiDB's shard rewrite: `a = 100` also constrains the
                 // `tidb_shard(a)` key part of `uk_expr((tidb_shard(a)), a)`,
                 // which is what turns the equality into an index point get.
@@ -528,7 +539,41 @@ impl PlanBuilder {
                         schema.table_by_name(&db, &table)
                     })
                 {
-                    plan = pin_global_partition_read(plan, info, &from.partition_names);
+                    // Prune with the whole WHERE (TiDB evaluates partition
+                    // expressions against the pushed predicate); a named
+                    // partition whose rows the predicate rules out becomes
+                    // the `dual` access.
+                    let planned = resolve_partitions(
+                        info,
+                        select.selection.as_ref(),
+                        &from.partition_names,
+                        prune_mode,
+                    );
+                    let pin_access = if planned.names.is_empty() {
+                        "dual".to_string()
+                    } else {
+                        planned.names.join(",")
+                    };
+                    let tid_list = if planned.names.is_empty() {
+                        "dual".to_string()
+                    } else {
+                        planned
+                            .names
+                            .iter()
+                            .filter_map(|name| tid_ordinal(info, name))
+                            .map(|ordinal| format!("tid{ordinal}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    let qualified = format!("{}.{}", schema_prefix(current_db), from.name);
+                    plan = pin_global_partition_read(
+                        plan,
+                        info,
+                        &from.partition_names,
+                        &qualified,
+                        &tid_list,
+                        &pin_access,
+                    );
                 }
                 plan = cast_json_join_keys(plan, select, is, current_db);
                 plan = self_join_star_projection(plan, select, is, current_db);
@@ -1763,6 +1808,9 @@ impl PlanBuilder {
         );
         // Flattened `t1, t2, t3` / join chain: the child scan sees every side.
         select.joins.extend(update.additional_joins.iter().cloned());
+        // Derived arms the parser kept as subqueries (`(SELECT DISTINCT …) t2`)
+        // travel as inline CTEs on the UPDATE.
+        select.with = update.with.clone();
         let plan = with_derived_flat_aliases(&update.derived_tables, || {
             self.build_with_schema(
                 &Statement::Select(select),
@@ -9509,6 +9557,13 @@ fn wrap_output_projection(
         && hidden_table_info(select, is, current_db).is_some_and(|info| {
             plan_reads_expr_index(&plan, info) || super::expr_index::has_shard_index(info)
         });
+    // Dynamic dirty read over a GLOBAL partitioned index: the DataSource
+    // carries the row's partition (`_tidb_tid`) to restore the row, so TiDB
+    // keeps the SELECT-list Projection even for `SELECT *`; it also pins a
+    // `FROM PARTITION (pN)` read with `in(_tidb_tid, tidN)`.
+    let global_dirty_scan = select.joins.is_empty()
+        && from_table_info(select, is, current_db)
+            .is_some_and(|info| plan_has_union_scan(&plan) && partition_global_index_read(&plan, info));
     // Dynamic dirty-read: TiDB keeps `Projection → TopN → UnionScan → …`
     // even for `SELECT *` (static PartitionUnion arms omit the Projection).
     // Use qualified column names so EXPLAIN does not elide a `colN` remap.
@@ -9567,7 +9622,7 @@ fn wrap_output_projection(
     if !is_star_select(select) && index_read_answers_select_expr(&plan, select, is, current_db) {
         return plan;
     }
-    if (is_star_select(select) && !star_hidden)
+    if is_star_select(select) && !star_hidden && !global_dirty_scan
         || needs_hash_agg(select)
         || needs_window(select)
         || matches!(plan, PhysicalPlan::Projection { .. })
@@ -9684,6 +9739,21 @@ fn wrap_output_projection(
             }
         }
     }
+    if is_star_select(select) && global_dirty_scan {
+        let prefix = schema_prefix(current_db);
+        let items: Vec<String> = star_columns_for_table(select, None, is, current_db)
+            .into_iter()
+            .map(|(table, col)| format!("{prefix}.{table}.{col}"))
+            .collect();
+        if !items.is_empty() {
+            let est = super::explain::est_rows(&plan);
+            return PhysicalPlan::Projection {
+                exprs: items,
+                child: Box::new(plan),
+                est_rows: Some(est),
+            };
+        }
+    }
     if star_hidden {
         // TiDB pushes the projection into the cop task when the reader is a
         // bare scan and keeps it at the root above any Selection/IndexLookUp.
@@ -9798,6 +9868,7 @@ fn wrap_output_projection(
                     || root_selection_named
                     || lookup_keeps_projection
                     || virtual_key_keeps_projection
+                    || global_dirty_scan
                 {
                     match select.from.as_ref() {
                         Some(from) => {
@@ -12562,6 +12633,81 @@ fn index_is_multi_valued(info: &sealdb_meta::TableInfo, index: &sealdb_meta::Ind
     })
 }
 
+/// TiDB resolves an index hint name by exact match, else by a **unique prefix**
+/// match (`getPathByIndexName` in `planner/core`): `USE INDEX(idx)` binds
+/// `idx1` when no index is literally named `idx`.
+fn resolve_index_hint_prefixes(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Option<SelectStmt> {
+    let is = is?;
+    let mut out = None;
+    let resolve = |table: &mut TableName| -> bool {
+        if table.use_indexes.is_empty() && table.ignore_indexes.is_empty() {
+            return false;
+        }
+        let (db, name) = table.qualified(current_db);
+        let Some(info) = is.table_by_name(&db, &name) else {
+            return false;
+        };
+        let resolve_name = |hint: &str| -> Option<String> {
+            if info
+                .indices
+                .iter()
+                .any(|idx| idx.name.o().eq_ignore_ascii_case(hint))
+            {
+                return None;
+            }
+            let lower = hint.to_ascii_lowercase();
+            let mut matches = info.indices.iter().filter(|idx| {
+                idx.name
+                    .o()
+                    .to_ascii_lowercase()
+                    .starts_with(lower.as_str())
+            });
+            let first = matches.next()?;
+            matches.next().is_none().then(|| first.name.o().to_string())
+        };
+        let mut changed = false;
+        for hint in table
+            .use_indexes
+            .iter_mut()
+            .chain(table.ignore_indexes.iter_mut())
+        {
+            if let Some(resolved) = resolve_name(hint) {
+                *hint = resolved;
+                changed = true;
+            }
+        }
+        changed
+    };
+    if let Some(from) = select.from.as_ref() {
+        let mut table = from.clone();
+        if resolve(&mut table) {
+            let mut resolved = select.clone();
+            resolved.from = Some(table);
+            out = Some(resolved);
+        }
+    }
+    for (i, join) in select.joins.iter().enumerate() {
+        let mut left = join.left.clone();
+        let mut right = join.right.clone();
+        let changed_left = resolve(&mut left);
+        let changed_right = resolve(&mut right);
+        if changed_left || changed_right {
+            let resolved = out.get_or_insert_with(|| select.clone());
+            if changed_left {
+                resolved.joins[i].left = left;
+            }
+            if changed_right {
+                resolved.joins[i].right = right;
+            }
+        }
+    }
+    out
+}
+
 /// TiDB `USE INDEX` / `FORCE INDEX`: a named key that is missing or
 /// `INVISIBLE` (with default invisible-index policy) is `Error 1176`.
 fn validate_use_index_hints(
@@ -14453,6 +14599,34 @@ pub(crate) fn unique_eq_rows(info: &sealdb_meta::TableInfo, selection: &ExprNode
             idx.unique && !(idx.primary && info.pk_is_clustered()) && covers(&eqs, &idx.columns)
         })
         .then_some(1.0)
+}
+
+/// Whether a predicate pins a UNIQUE key tightly enough for TiDB's pseudo
+/// `Selectivity` to answer `1 / rowCount`: a full equality conjunction over a
+/// unique index, or a point equality on the leading column of a single-column
+/// unique key (including a clustered `PRIMARY KEY` column, which carries the
+/// unique-key flag in the statistics).
+pub(crate) fn pins_unique_key(info: &sealdb_meta::TableInfo, selection: &ExprNode) -> bool {
+    if unique_eq_rows(info, selection).is_some() {
+        return true;
+    }
+    // TiDB's `pseudoSelectivity` returns `1/rowCount` as soon as any equality
+    // constrains a column that carries the unique-key flag (the sole column of
+    // a single-column UNIQUE key, including a clustered PRIMARY KEY) — the
+    // other conjuncts no longer matter.
+    selection.split_cnf().iter().any(|conjunct| {
+        let Some((column, _)) = conjunct.eq_column_const() else {
+            return false;
+        };
+        info.indices.iter().any(|idx| {
+            idx.unique
+                && idx.columns.len() == 1
+                && idx
+                    .columns
+                    .first()
+                    .is_some_and(|c| c.name.o().eq_ignore_ascii_case(&column))
+        })
+    })
 }
 
 /// Cardinality of a null-rejecting cop filter over analyzed stats.
@@ -34568,6 +34742,9 @@ fn partition_global_index_read(plan: &PhysicalPlan, info: &sealdb_meta::TableInf
             global(index)
         }
         PhysicalPlan::IndexMerge { indexes, .. } => indexes.iter().any(|index| global(index)),
+        // A dirty read wraps the access path; the pin still targets the inner
+        // GLOBAL index reader.
+        PhysicalPlan::UnionScan { child, .. } => partition_global_index_read(child, info),
         _ => false,
     }
 }
@@ -34580,18 +34757,24 @@ fn pin_global_partition_read(
     plan: PhysicalPlan,
     info: &sealdb_meta::TableInfo,
     partition_names: &[String],
+    qualified_table: &str,
+    tid_list: &str,
+    pin_access: &str,
 ) -> PhysicalPlan {
     if partition_names.is_empty() {
         return plan;
     }
     let access = partition_names.join(",");
-    let tid_name = || match tid_ordinal(info, &partition_names[0]) {
-        Some(ordinal) => Some(format!("tid{ordinal}")),
-        None => None,
-    };
-    let tid = || match tid_name() {
-        Some(name) => format!("in(_tidb_tid, {name})"),
-        None => String::new(),
+    // TiDB formats the pinned cop Selection with the resolved table name
+    // (`in(db.t._tidb_tid, tid0, tid1)`).
+    let tid_qualified = || format!("in({qualified_table}._tidb_tid, {tid_list})");
+    let has_tid = !tid_list.is_empty();
+    let tid_name = || {
+        if has_tid {
+            Some(tid_list.to_string())
+        } else {
+            None
+        }
     };
     match plan {
         PhysicalPlan::IndexLookUpReader {
@@ -34619,18 +34802,19 @@ fn pin_global_partition_read(
                 && !selection_info
                     .as_deref()
                     .is_some_and(|sel| sel.contains("_tidb_tid"));
-            let selection_info = if pinned {
-                let tid = tid();
-                if tid.is_empty() {
-                    selection_info
-                } else {
-                    Some(match selection_info {
-                        Some(sel) => format!("{sel}, {tid}"),
-                        None => tid,
-                    })
-                }
+            let selection_info = if pinned && has_tid {
+                let tid = tid_qualified();
+                Some(match selection_info {
+                    Some(sel) => format!("{sel}, {tid}"),
+                    None => tid,
+                })
             } else {
                 selection_info
+            };
+            let partition_access = if pinned {
+                pin_access.to_string()
+            } else {
+                partition_access
             };
             PhysicalPlan::IndexLookUpReader {
                 table,
@@ -34672,18 +34856,28 @@ fn pin_global_partition_read(
                 marker.is_some_and(|m| m.contains("_tidb_tid") || m.starts_with("TID_SEL|"));
             let pinned =
                 global && reader_partition_access.eq_ignore_ascii_case(&access) && !already_pinned;
-            let pushed = if pinned {
+            let pushed = if pinned && has_tid {
                 match marker {
                     // Ordered read: the cop Selection on `_tidb_tid` rides in
                     // the keep-order marker so EXPLAIN keeps `keep order:true`.
                     Some(m) if m.starts_with("KEEP_ORDER") => {
-                        Some(bytes_info(&format!("KEEP_ORDER_SEL|{}", tid())))
+                        Some(bytes_info(&format!("KEEP_ORDER_SEL|{}", tid_qualified())))
                     }
                     Some(_) => pushed,
+                    // A decided range keeps the scan estimate and only gains
+                    // the cop Selection (`index:Selection_<n>`).
+                    None if range_scan.is_some() => {
+                        Some(bytes_info(&format!("TID_SEL_INFO|{}", tid_qualified())))
+                    }
                     None => tid_name().map(|name| bytes_info(&format!("TID_SEL|{name}"))),
                 }
             } else {
                 pushed
+            };
+            let reader_partition_access = if pinned {
+                pin_access.to_string()
+            } else {
+                reader_partition_access
             };
             PhysicalPlan::IndexReader {
                 table,
@@ -34703,7 +34897,7 @@ fn pin_global_partition_read(
             est_rows,
         } => PhysicalPlan::Selection {
             filter,
-            child: Box::new(pin_global_partition_read(*child, info, partition_names)),
+            child: Box::new(pin_global_partition_read(*child, info, partition_names, qualified_table, tid_list, pin_access)),
             est_rows,
         },
         PhysicalPlan::Projection {
@@ -34712,12 +34906,22 @@ fn pin_global_partition_read(
             est_rows,
         } => PhysicalPlan::Projection {
             exprs,
-            child: Box::new(pin_global_partition_read(*child, info, partition_names)),
+            child: Box::new(pin_global_partition_read(*child, info, partition_names, qualified_table, tid_list, pin_access)),
             est_rows,
         },
         PhysicalPlan::Sort { by_info, child } => PhysicalPlan::Sort {
             by_info,
-            child: Box::new(pin_global_partition_read(*child, info, partition_names)),
+            child: Box::new(pin_global_partition_read(*child, info, partition_names, qualified_table, tid_list, pin_access)),
+        },
+        // A dirty read wraps the pinned reader; keep the UnionScan wrapper.
+        PhysicalPlan::UnionScan {
+            info: scan_info,
+            est_rows,
+            child,
+        } => PhysicalPlan::UnionScan {
+            info: scan_info,
+            est_rows,
+            child: Box::new(pin_global_partition_read(*child, info, partition_names, qualified_table, tid_list, pin_access)),
         },
         other => other,
     }

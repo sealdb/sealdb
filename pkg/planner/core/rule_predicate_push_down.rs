@@ -4,7 +4,7 @@
 /// outer-join inner-side filters stay residual. Completeness wave: TiKV
 /// Coprocessor DAG / CopClient.
 use super::physical_plans::{JoinType, PhysicalPlan};
-use crate::core::planbuilder::unique_eq_rows;
+use crate::core::planbuilder::pins_unique_key;
 use sealdb_infoschema::InfoSchema;
 use sealdb_parser::ast::ExprNode;
 use sealdb_parser::ast::expressions::BinaryOpExpr;
@@ -521,10 +521,20 @@ fn push_into(
             if (access_range.is_some() || pushed.is_none())
                 && let Some(filter) = ExprNode::compose_cnf(index_side.clone())
             {
-                if access_range.is_some()
-                    && let Some(sel) = crate::core::explain::filter_selectivity(&filter)
-                {
-                    row_count *= sel;
+                if access_range.is_some() {
+                    // TiDB's pseudo `Selectivity` returns `1 / rowCount` once an
+                    // equality pins a UNIQUE key (nullable unique column or a
+                    // single-column PRIMARY KEY), so `b <= 2 AND a = 2010` over
+                    // an `idx1(b)` range keeps `3323.33 × 1e-4` rows.
+                    let unique_pin = table_info
+                        .as_ref()
+                        .is_some_and(|info| pins_unique_key(info, &filter));
+                    let sel = unique_pin
+                        .then_some(1.0 / 10_000.0)
+                        .or_else(|| crate::core::explain::filter_selectivity(&filter));
+                    if let Some(sel) = sel {
+                        row_count *= sel;
+                    }
                 }
                 selection_info = Some(crate::core::explain::explain_pushed_filter(&table, &filter));
             }
@@ -570,7 +580,15 @@ fn push_into(
                 };
                 table_info
                     .as_ref()
-                    .and_then(|info| unique_eq_rows(info, &probe_sel_filter))
+                    // TiDB's pseudo `Selectivity` returns `1 / rowCount` when
+                    // an equality fully pins a UNIQUE key (a nullable unique
+                    // column or a single-column PRIMARY KEY): the probe
+                    // estimate is the scan's rows times that selectivity
+                    // (`3323.33 * 1e-4` = `0.33`), not one row.
+                    .and_then(|info| {
+                        pins_unique_key(info, &probe_sel_filter).then_some(1.0 / 10_000.0)
+                    })
+                    .map(|sel| probe_base * sel)
                     .unwrap_or_else(|| {
                         // TiDB sizes the `TableRowIDScan`'s filter from the
                         // table's column statistics (`cardinality.Selectivity`),
