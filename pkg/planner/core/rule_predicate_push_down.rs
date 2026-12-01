@@ -119,9 +119,11 @@ fn push_into(
                     None => vec![c],
                 })
                 .collect();
-            let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts
-                .into_iter()
-                .partition(|expr| !expr.has_subquery() && cop_pushable(expr, &table));
+            let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts.into_iter().partition(|expr| {
+                !expr.has_subquery()
+                    && cop_pushable(expr, &table)
+                    && !references_virtual_column(expr, table_info)
+            });
             // `c BETWEEN T::MIN AND T::MAX` covers the whole domain of a NOT
             // NULL column: it filters nothing, so TiDB folds it away and the
             // scan stays a bare TableFullScan.
@@ -401,9 +403,11 @@ fn push_into(
                     None => vec![c],
                 })
                 .collect();
-            let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts
-                .into_iter()
-                .partition(|expr| !expr.has_subquery() && cop_pushable(expr, &table));
+            let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts.into_iter().partition(|expr| {
+                !expr.has_subquery()
+                    && cop_pushable(expr, &table)
+                    && !references_virtual_column(expr, table_info)
+            });
             // Every secondary index stores the row handle, so predicates on the
             // handle (or on a common-handle key column) are evaluated in the
             // index cop task and do not need the table probe.
@@ -646,13 +650,15 @@ fn push_into(
             pushed,
             range_scan,
         } => {
-            let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts
-                .into_iter()
-                .partition(|expr| !expr.has_subquery() && cop_pushable(expr, &table));
+            let table_info = statement_table_info(is, current_db, &table);
+            let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts.into_iter().partition(|expr| {
+                !expr.has_subquery()
+                    && cop_pushable(expr, &table)
+                    && !references_virtual_column(expr, table_info)
+            });
             // `c BETWEEN T::MIN AND T::MAX` covers the whole domain of a NOT
             // NULL column: it filters nothing, so TiDB folds it away and the
             // scan stays a bare TableFullScan.
-            let table_info = statement_table_info(is, current_db, &table);
             let pushable: Vec<_> = pushable
                 .into_iter()
                 .filter(|expr| {
@@ -739,13 +745,15 @@ fn push_into(
             order_desc,
             partition_access,
         } => {
-            let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts
-                .into_iter()
-                .partition(|expr| !expr.has_subquery() && cop_pushable(expr, &table));
+            let table_info = statement_table_info(is, current_db, &table);
+            let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts.into_iter().partition(|expr| {
+                !expr.has_subquery()
+                    && cop_pushable(expr, &table)
+                    && !references_virtual_column(expr, table_info)
+            });
             // `c BETWEEN T::MIN AND T::MAX` covers the whole domain of a NOT
             // NULL column: it filters nothing, so TiDB folds it away and the
             // scan stays a bare TableFullScan.
-            let table_info = statement_table_info(is, current_db, &table);
             let pushable: Vec<_> = pushable
                 .into_iter()
                 .filter(|expr| {
@@ -1510,6 +1518,25 @@ pub(crate) fn cop_pushable(expr: &ExprNode, table: &str) -> bool {
         ExprNode::Case(_) => false,
         _ => true,
     }
+}
+
+/// TiDB `LogicalSelection.CanPushDown` rejects a conjunct that mentions a
+/// `VIRTUAL` generated column, so `SplitSelCondsWithVirtualColumn` keeps such a
+/// condition on the tidb side as a root-task filter (`issue 30965`).
+fn references_virtual_column(
+    expr: &ExprNode,
+    info: Option<&sealdb_meta::model::table::TableInfo>,
+) -> bool {
+    let Some(info) = info else {
+        return false;
+    };
+    expr.referenced_columns().iter().any(|(_, name)| {
+        info.columns.iter().any(|col| {
+            col.name.o().eq_ignore_ascii_case(name)
+                && col.generated_expr.is_some()
+                && !col.generated_stored
+        })
+    })
 }
 
 /// TiDB rewrites `BETWEEN` into `>=` / `<=` when the value and both bounds

@@ -21238,6 +21238,22 @@ fn build_agg_plan(
                 false,
             );
         }
+        // TiDB `attach2Task`: the partial aggregate is only built when the
+        // child task is a cop task. A root `Selection` (a condition the cop
+        // cannot evaluate, e.g. one over a `VIRTUAL` generated column) leaves a
+        // root task, so the whole aggregate runs at root and prints its real
+        // argument (`count(*)` → `funcs:count(1)`) with no cop partial.
+        if matches!(plan, PhysicalPlan::Selection { .. }) {
+            let info = format!("funcs:{fn_name}({arg})->Column#{out_col}");
+            return (
+                if use_hash {
+                    PhysicalPlan::hash_agg(plan, info, est)
+                } else {
+                    PhysicalPlan::stream_agg(plan, info, String::new(), est)
+                },
+                false,
+            );
+        }
         // A scalar aggregate that reads a column of a covering index allocates
         // the argument column right after the aggregate output, so the partial
         // state lands one id later: `max(a)` over `idx(b, a)` prints
