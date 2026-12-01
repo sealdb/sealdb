@@ -11760,16 +11760,25 @@ fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i
     Ok(warnings)
 }
 
-/// TiDB treats blob/text columns as "overlong" types that skip chunk reuse
-/// under the default memory limit, so `@@last_sql_use_alloc` reports 0.
-fn is_overlong_field_tp(tp: u8) -> bool {
-    matches!(
-        tp,
-        sealdb_types::TYPE_BLOB
-            | sealdb_types::TYPE_TINY_BLOB
-            | sealdb_types::TYPE_MEDIUM_BLOB
-            | sealdb_types::TYPE_LONG_BLOB
-    )
+/// TiDB `shouldSkipReuseChunkForPhysicalPlan`: a BLOB/TEXT/JSON column is
+/// unbounded, and a `VARCHAR`/`TINYBLOB`/`MEDIUMBLOB` whose declared length
+/// exceeds 1000 counts as "overlong" too. Overlong columns can only keep chunk
+/// reuse on servers above `MaxMemoryLimitForOverlongType` (120GB); below that
+/// gate the statement skips the reusable chunk, so `@@last_sql_use_alloc`
+/// reports 0.
+fn is_overlong_field_type(ft: &sealdb_types::FieldType) -> bool {
+    match ft.tp {
+        sealdb_types::TYPE_BLOB | sealdb_types::TYPE_LONG_BLOB | sealdb_types::TYPE_JSON => true,
+        // `TEXT` is stored as a length-less `VAR_STRING` (see
+        // `ddl::create_table::is_lob_type`), so `flen < 0` marks an unbounded
+        // character LOB just like a BLOB.
+        sealdb_types::TYPE_TINY_BLOB
+        | sealdb_types::TYPE_MEDIUM_BLOB
+        | sealdb_types::TYPE_VARCHAR
+        | sealdb_types::TYPE_VAR_STRING
+        | sealdb_types::TYPE_STRING => ft.flen < 0 || ft.flen > 1000,
+        _ => false,
+    }
 }
 
 fn is_overlong_type_name(type_name: &str) -> bool {
@@ -11780,7 +11789,84 @@ fn is_overlong_type_name(type_name: &str) -> bool {
 fn table_has_overlong_column(info: &sealdb_meta::TableInfo) -> bool {
     info.columns
         .iter()
-        .any(|c| is_overlong_field_tp(c.field_type.tp))
+        .any(|c| is_overlong_field_type(&c.field_type))
+}
+
+/// The physical plan only prunes columns, so the root-side readers carry the
+/// columns the statement actually names: `SELECT id1 FROM t1, t2` reads
+/// nothing of `t1`'s `TEXT` column, while `SELECT id3` does. TiDB walks the
+/// root-side plan tree down to the first reader and checks *that* schema, so
+/// only referenced columns can disable chunk reuse.
+fn select_touches_overlong(
+    select: &SelectStmt,
+    is: &sealdb_infoschema::InfoSchema,
+    current_db: &str,
+) -> bool {
+    let mut tables: Vec<(&TableName, sealdb_meta::TableInfo)> = Vec::new();
+    for table in select.join_tables() {
+        let (schema, name) = table.qualified(current_db);
+        if let Some(info) = is.table_by_name(&schema, &name) {
+            tables.push((table, info.clone()));
+        }
+    }
+    if tables.is_empty() {
+        return false;
+    }
+    // `SELECT *` reads every column of every table in scope, so it is the only
+    // case where an unreferenced column still counts.
+    if select
+        .fields
+        .iter()
+        .any(|field| field.expr.is_star_marker())
+    {
+        return tables.iter().any(|(_, info)| table_has_overlong_column(info));
+    }
+    let mut exprs: Vec<&ExprNode> = select
+        .fields
+        .iter()
+        .map(|field| &field.expr)
+        .collect();
+    exprs.extend(select.selection.iter());
+    exprs.extend(select.joins.iter().map(|join| &join.on));
+    exprs.extend(select.group_by.iter());
+    exprs.extend(select.having.iter());
+    exprs.extend(select.order_by.iter().map(|item| &item.expr));
+    let mut referenced: Vec<(Option<String>, String)> = Vec::new();
+    for expr in exprs {
+        for (qualifier, column) in expr.referenced_columns() {
+            referenced.push((qualifier, column));
+        }
+    }
+    for (table, info) in &tables {
+        for (qualifier, column) in &referenced {
+            let owner = match qualifier.as_deref() {
+                Some(qualifier) if !qualifier.is_empty() => {
+                    table.name.eq_ignore_ascii_case(qualifier)
+                        || table.resolve_name().eq_ignore_ascii_case(qualifier)
+                        || table
+                            .physical
+                            .as_deref()
+                            .is_some_and(|physical| physical.eq_ignore_ascii_case(qualifier))
+                }
+                _ => info
+                    .columns
+                    .iter()
+                    .any(|col| col.name.o().eq_ignore_ascii_case(column)),
+            };
+            if !owner {
+                continue;
+            }
+            if let Some(col) = info
+                .columns
+                .iter()
+                .find(|col| col.name.o().eq_ignore_ascii_case(column))
+                && is_overlong_field_type(&col.field_type)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn stmt_touches_overlong_type(
@@ -11821,6 +11907,13 @@ fn stmt_touches_overlong_type(
                 .is_some_and(table_has_overlong_column)
         }
         Statement::Select(select) => select_touches_overlong(select, is, current_db),
+        // Each set-operation branch keeps its own root-side readers, so every
+        // arm can independently reference an overlong column.
+        Statement::SetOpr(set) => {
+            std::iter::once(&set.first)
+                .chain(set.rest.iter().map(|(_, select)| select))
+                .any(|select| select_touches_overlong(select, is, current_db))
+        }
         Statement::Explain(explain) => stmt_touches_overlong_type(&explain.stmt, is, current_db),
         Statement::AnalyzeTable(analyze) => {
             let mut tables = vec![&analyze.table];
@@ -11833,23 +11926,6 @@ fn stmt_touches_overlong_type(
         }
         _ => false,
     }
-}
-
-fn select_touches_overlong(
-    select: &SelectStmt,
-    is: &sealdb_infoschema::InfoSchema,
-    current_db: &str,
-) -> bool {
-    for table in select.join_tables() {
-        let (schema, name) = table.qualified(current_db);
-        if is
-            .table_by_name(&schema, &name)
-            .is_some_and(table_has_overlong_column)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn system_var_result(session: &Session, stmt: &Statement) -> Result<Option<QueryResult>> {
