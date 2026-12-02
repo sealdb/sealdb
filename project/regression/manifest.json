@@ -106,7 +106,7 @@
     {
       "name": "collation_agg_func",
       "wave": "R2",
-      "status": "in_progress",
+      "status": "green",
       "test": "t/collation_agg_func.test",
       "result": "r/collation_agg_func_enabled.result",
       "has_result": true,

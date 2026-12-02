@@ -3737,7 +3737,25 @@ fn walk_with_parent(
             ..
         } if topn_build_marker(sel).is_some()
     );
-    let row_est = if let Some((_, _, count)) = topn_parent {
+    // A `MIN`/`MAX` elimination whose sort key materialises in a projection
+    // still pushes `TopN(1)` into the reader, so the reader's cardinality is
+    // the limit even though the root `TopN` is not its direct parent.
+    let pushed_topn = match plan {
+        PhysicalPlan::TableReader { pushed, .. } => minmax_topn_pushed(pushed.as_ref()),
+        _ => None,
+    };
+    let sort_key_projection = match plan {
+        PhysicalPlan::Projection { child, .. } => match child.as_ref() {
+            PhysicalPlan::TableReader { pushed, .. } => {
+                minmax_topn_pushed(pushed.as_ref()).is_some()
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    let row_est = if pushed_topn.is_some() {
+        1.0
+    } else if let Some((_, _, count)) = topn_parent {
         if correlated_lookup {
             est_rows(plan)
         } else if matches!(
@@ -3746,6 +3764,10 @@ fn walk_with_parent(
                 | PhysicalPlan::TableReader { .. }
                 | PhysicalPlan::IndexLookUpReader { .. }
         ) {
+            count as f64
+        } else if sort_key_projection {
+            // The projection materialising a pushed `TopN`'s sort key is sized
+            // by that limit (`TopN(1) → Projection(col, cast)`).
             count as f64
         } else {
             est_rows(plan)
@@ -4774,7 +4796,15 @@ fn emit_cop_children(
             }
             // Clustered handle range: TiDB scans the PK as a table range
             // (`TableRangeScan`), eliding the pushed Selection row.
-            if let Some((by_info, offset, count)) = topn_parent {
+            // A collated `MIN`/`MAX` materialises its sort key in a root
+            // projection, so the pushed cop `TopN` is recorded on the reader
+            // marker instead of coming from the direct parent.
+            let topn_shape: Option<(String, u64, u64)> = topn_parent
+                .map(|(by_info, offset, count)| (by_info.to_string(), offset, count))
+                .or_else(|| {
+                    minmax_topn_pushed(pushed.as_ref()).map(|(by_info, _, _)| (by_info, 0, 1))
+                });
+            if let Some((by_info, offset, count)) = topn_shape {
                 let cop_owned = bushy_cop_spine(spine, scan_depth, under_bushy, _parent_last);
                 let cop_spine = cop_owned.as_slice();
                 let mut scan_spine = cop_spine.to_vec();
@@ -4804,7 +4834,9 @@ fn emit_cop_children(
                 // elimination keeps the null-reject `Selection` inside the cop
                 // task, below the pushed TopN.
                 let mut scan_depth = scan_depth;
-                if let Some((sel_est, sel_info)) = minmax_sel_pushed(pushed.as_ref()) {
+                if let Some((sel_est, sel_info)) = minmax_sel_pushed(pushed.as_ref())
+                    .or_else(|| minmax_topn_pushed(pushed.as_ref()).map(|(_, est, sel)| (est, sel)))
+                {
                     let mut deep_spine = scan_spine.clone();
                     if under_bushy {
                         deep_spine.push(false);
@@ -8674,6 +8706,19 @@ fn minmax_sel_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<(f
     Some((est.parse().ok()?, sel.to_string()))
 }
 
+/// `MINMAX_TOPN|<by info>|<est>|<sel info>`: reader under a `MIN`/`MAX`
+/// elimination whose sort expression materialises in a root `Projection`, so
+/// the pushed cop `TopN` is not the reader's direct parent
+/// (`TopN → Projection(col, cast) → TableReader`).
+fn minmax_topn_pushed(
+    pushed: Option<&sealdb_parser::ast::ExprNode>,
+) -> Option<(String, f64, String)> {
+    let rest = bytes_marker(pushed)?.strip_prefix("MINMAX_TOPN|")?;
+    let (by_info, rest) = rest.split_once('|')?;
+    let (est, sel) = rest.split_once('|')?;
+    Some((by_info.to_string(), est.parse().ok()?, sel.to_string()))
+}
+
 /// TiDB keeps `not(isnull(..))` selectivity on real stats; pseudo stats scale
 /// each rejected-null predicate by 0.999.
 pub(crate) fn keep_order_est(row_count: f64, sel_info: &str) -> f64 {
@@ -9758,6 +9803,8 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
                 "data:TableRangeScan".to_string()
             } else if cop_proj_sel_pushed(pushed.as_ref()).is_some() {
                 "data:Projection".to_string()
+            } else if minmax_topn_pushed(pushed.as_ref()).is_some() {
+                "data:TopN".to_string()
             } else if pushed.is_some() {
                 "data:Selection".to_string()
             } else {

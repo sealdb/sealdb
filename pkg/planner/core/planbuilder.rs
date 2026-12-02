@@ -20895,25 +20895,25 @@ fn max_min_elimination(
     let pushed = if in_explain_build() {
         Some(bytes_info(&format!("MINMAX_SEL|{sel_est}|{pushed_sel}")))
     } else {
-        let null_reject = if col_type == sealdb_types::field_type::TYPE_JSON {
-            sealdb_parser::sqlparser_bridge::parse_expr(&sel).unwrap_or_else(|_| {
-                ExprNode::Unary(UnaryOpExpr {
-                    op: Op::Not,
-                    expr: Box::new(ExprNode::IsNull(IsNullExpr {
-                        expr: Box::new(arg_expr.clone()),
-                        not: false,
-                    })),
-                })
+        // `JSON` rejects nulls through its string form, so the aggregate folds
+        // `not(isnull(cast(d, var_string)))`; build the AST directly because
+        // the EXPLAIN text `cast(x, type)` is not SQL cast syntax.
+        let rejected = if col_type == sealdb_types::field_type::TYPE_JSON {
+            ExprNode::Cast(sealdb_parser::ast::expressions::FuncCastExpr {
+                expr: Box::new(arg_expr.clone()),
+                target: "var_string(4294967295)".to_string(),
+                json: false,
             })
         } else {
-            ExprNode::Unary(UnaryOpExpr {
-                op: Op::Not,
-                expr: Box::new(ExprNode::IsNull(IsNullExpr {
-                    expr: Box::new(arg_expr.clone()),
-                    not: false,
-                })),
-            })
+            arg_expr.clone()
         };
+        let null_reject = ExprNode::Unary(UnaryOpExpr {
+            op: Op::Not,
+            expr: Box::new(ExprNode::IsNull(IsNullExpr {
+                expr: Box::new(rejected),
+                not: false,
+            })),
+        });
         Some(match pushed {
             Some(existing) => ExprNode::Binary(BinaryOpExpr {
                 op: Op::LogicAnd,
@@ -20946,6 +20946,148 @@ fn max_min_elimination(
             count: 1,
         },
         arg,
+    ))
+}
+
+/// TiDB `MaxMinEliminator` on an explicitly collated argument
+/// (`MIN(a COLLATE utf8mb4_bin)`). The aggregate cannot fold the bare column —
+/// its collation differs from the key TiDB has to sort by — so the argument is
+/// wrapped in a cast and the elimination sorts on that cast:
+///
+/// ```text
+/// StreamAgg funcs:min(Column#8)->Column#6
+/// └─Projection cast(db.tt.a, char(10) …)->Column#8
+///   └─Projection db.tt.a
+///     └─TopN Column#7
+///       └─Projection db.tt.a, cast(db.tt.a, …)->Column#7
+///         └─TableReader data:TopN (TopN → Selection → TableFullScan)
+/// ```
+///
+/// `JSON` is cast to `longtext` (its comparison form) and `CHAR(n)` /
+/// `VARCHAR(n)` keep their declared length. `ENUM` / `SET` never get here: the
+/// collate clause on them is rejected upstream (1235). EXPLAIN-only; execution
+/// keeps the ordinary aggregate, which evaluates the collated expression.
+#[allow(clippy::too_many_arguments)]
+fn max_min_collate_elimination(
+    plan: &PhysicalPlan,
+    fn_name: &str,
+    arg_expr: Option<&ExprNode>,
+    table: &str,
+    agg_db: &str,
+    out_col: usize,
+    is: Option<&InfoSchema>,
+) -> Option<PhysicalPlan> {
+    let Some(ExprNode::Func(collate)) = arg_expr else {
+        return None;
+    };
+    if !collate.name.eq_ignore_ascii_case("__collate") || collate.args.len() != 2 {
+        return None;
+    }
+    let ExprNode::Column(col) = &collate.args[0] else {
+        return None;
+    };
+    let ExprNode::Value(coll) = &collate.args[1] else {
+        return None;
+    };
+    let Datum::Bytes(coll) = &coll.datum else {
+        return None;
+    };
+    let collation = String::from_utf8_lossy(coll).to_ascii_lowercase();
+    let charset = collation.split('_').next().unwrap_or("utf8mb4");
+    let info = is.and_then(|is| is.table_by_name(agg_db, table))?;
+    let field_type = info
+        .columns
+        .iter()
+        .find(|c| c.name.o.eq_ignore_ascii_case(&col.name))?
+        .field_type
+        .clone();
+    let base = if field_type.tp == sealdb_types::field_type::TYPE_JSON {
+        "longtext".to_string()
+    } else {
+        field_type.type_name()
+    };
+    let target = format!("{base} CHARACTER SET {charset} COLLATE {collation}");
+    let arg = if agg_db.is_empty() {
+        format!("{table}.{}", col.name)
+    } else {
+        format!("{agg_db}.{table}.{}", col.name)
+    };
+    let PhysicalPlan::TableReader {
+        table: scan_table,
+        partitions,
+        partition_names,
+        partition_access,
+        row_count,
+        stats_pseudo,
+        range_scan,
+        keep_order,
+        pushed,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    // A `WHERE` would move the Selection above the elimination; leave those
+    // shapes to the plain aggregate path.
+    if plain_pushed_selection(pushed.as_ref()) != Some(None) {
+        return None;
+    }
+    let scan_rows = if *row_count < 0.0 {
+        -*row_count
+    } else {
+        *row_count
+    };
+    let cast_expr = format!("cast({arg}, {target})");
+    let sel = format!("not(isnull({cast_expr}))");
+    let sel_est = scan_rows * 0.8;
+    let desc = if fn_name == "max" { ":desc" } else { "" };
+    let reader = PhysicalPlan::TableReader {
+        table: scan_table.clone(),
+        partitions: partitions.clone(),
+        partition_names: partition_names.clone(),
+        partition_access: partition_access.clone(),
+        row_count: *row_count,
+        stats_pseudo: *stats_pseudo,
+        filter_est: None,
+        range_scan: range_scan.clone(),
+        keep_order: *keep_order,
+        data_limit: None,
+        // The pushed cop `TopN` sorts by the cast, while the root `TopN`
+        // references the sort-key column the projection materialises.
+        pushed: Some(bytes_info(&format!(
+            "MINMAX_TOPN|{cast_expr}{desc}|{sel_est}|{sel}"
+        ))),
+    };
+    let key_id = out_col + 1;
+    let cast_id = out_col + 2;
+    let sort_projection = PhysicalPlan::Projection {
+        exprs: vec![arg.clone(), format!("{cast_expr}->Column#{key_id}")],
+        child: Box::new(reader),
+        // The projection materialises the TopN's sort key; the explanation
+        // sizes it by the pushed limit, not the scan cardinality.
+        est_rows: None,
+    };
+    let topn = PhysicalPlan::TopN {
+        child: Box::new(sort_projection),
+        by_info: format!("Column#{key_id}{desc}"),
+        offset: 0,
+        count: 1,
+    };
+    let column_projection = PhysicalPlan::Projection {
+        exprs: vec![arg],
+        child: Box::new(topn),
+        est_rows: None,
+    };
+    let cast_projection = PhysicalPlan::Projection {
+        exprs: vec![format!("{cast_expr}->Column#{cast_id}")],
+        child: Box::new(column_projection),
+        est_rows: None,
+    };
+    Some(PhysicalPlan::stream_agg(
+        cast_projection,
+        format!("funcs:{fn_name}(Column#{cast_id})->Column#{out_col}"),
+        String::new(),
+        1.0,
     ))
 }
 
@@ -21456,6 +21598,17 @@ fn build_agg_plan(
                 },
                 false,
             );
+        }
+        // `MIN(a COLLATE utf8mb4_bin)`: the elimination sorts on the collated
+        // cast instead of the bare column.
+        if in_explain_build()
+            && matches!(fn_name.as_str(), "min" | "max")
+            && no_scalar_agg_hint(select)
+            && select.fields.len() == 1
+            && let Some(eliminated) =
+                max_min_collate_elimination(&plan, &fn_name, arg_expr, table, &agg_db, out_col, is)
+        {
+            return (eliminated, false);
         }
         if matches!(fn_name.as_str(), "min" | "max")
             && no_scalar_agg_hint(select)

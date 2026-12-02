@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-01（green 176 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-02（green 181 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -6019,3 +6019,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 证据：`run-tests.sh -s memory -t executor/simple --status green` → `PASS: memory=1 tikv=0 skipped=254`；全量 memory gate `PASS: memory=180 tikv=0 skipped=75`（无回归）。
 - 状态：manifest `executor/simple` → `green`，green 180 / in_progress 8 / pending 56（255 套），R7 72/110；清单同时补记先前已转绿的 `executor/autoid`（此前报告漏记 1 套）。
 - 阻塞/风险：本地 TiKV 在 domain meta load 阶段报 `1213 / TxnNotFound`（陈旧 TSO，本地集群状态问题），本轮未复跑 TiKV 全量 gate。
+
+### 2026-12-02 — `collation_agg_func` 转绿（green 181，R2 18/22）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目。
+- `MIN`/`MAX` + 显式 `COLLATE`：`MaxMinEliminator` 不再按 cop 部分聚合处理，改由 `build_agg_plan` 走新增的 `max_min_collate_elimination`，产出与 TiDB 一致的 `StreamAgg → Projection(cast) → Projection(col) → TopN → Projection(col, cast) → TableReader(data:TopN)`；排序键在根投影物化、cop `TopN` 按 cast 表达式排序，null 拒绝 `Selection` 落在 cop 扫描之上（新增 `MINMAX_TOPN` 标记：`MINMAX_TOPN|by|est|sel`，`explain.rs` 解析并据 limit 定行数）。
+- JSON 列的 null 拒绝：不再按 EXPLAIN 文本回解析（`parse_expr` 会造出运行期 `FUNCTION cast does not exist`），直接构造 `FuncCastExpr(var_string(4294967295))` + `IsNullExpr` 的 AST。
+- `ENUM`/`SET` 的 `MIN`/`MAX`：按参数排序规则比较成员标签（`utf8mb4_general_ci` 下 `'a' < 'B'`，`utf8mb4_bin` 保持字节序），修掉按标签字节序 / 按序号两种偏差（`expression/misc` 与 `collation_agg_func` 同时满足）。
+- `Projection` 估行：物化 pushed `TopN` 排序键的投影按 limit 计行（`TopN(1)` 下渲染 `1.00`），不再沿用扫描基数 10000.00。
+- 证据：`run-tests.sh -s memory -t collation_agg_func --status in_progress` PASS；`-s tikv -t collation_agg_func --status in_progress -k` PASS；`-t expression/misc` Mem PASS（回归修复）；全量 memory gate `PASS: memory=189 tikv=0 skipped=66`。
+- 状态：manifest `collation_agg_func` → `green`，green 181 / in_progress 7 / pending 56（255 套），R2 18/22。
+- 阻塞/风险：无（TiKV 本地集群已重置后复验通过）。
