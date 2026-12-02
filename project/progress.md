@@ -5997,3 +5997,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 证据：`run-tests.sh -s memory -t executor/chunk_reuse --status pending` PASS；全量 memory gate `PASS: memory=187 tikv=0 skipped=68`（含 `cte`、`executor/index_merge_reader`、`executor/jointest/join` 无回归）。
 - 状态：manifest `executor/chunk_reuse` → `green`，green 178 / in_progress 8 / pending 58（255 套），R7 70/110。
 - 阻塞/风险：本地 TiKV 在 domain meta load 阶段报 `1213 / TxnNotFound`（陈旧 TSO，本地集群状态问题），本轮 TiKV 全量 gate 无法复跑。
+
+### 2026-12-02 — `executor/simple` 推进：账号/角色、属性与语句边界（未转绿）
+
+- 细节：本轮按 TiDB v8.5.8 的账号与语句口径补齐 `executor/simple` 的多段差异，代码按解析 / 权限 / 执行 / 会话分 4 个 commit 落地。
+- 账号属性：`CREATE/ALTER USER … ATTRIBUTE '<json>'` 进入 `UserSpec.attribute`，`UserAttributes` 支持合并、替换与 `null` 删键；`information_schema.user_attributes` 物化 `USER/HOST/ATTRIBUTE`（无全局权限只看自己），`mysql.user.User_attributes` 持久化保留扩展键。
+- 角色表：`mysql.role_edges` / `mysql.default_roles` 由权限管理器物化；直接 `INSERT INTO mysql.role_edges` 与 `UPDATE mysql.user SET <X>_priv` 在 `FLUSH PRIVILEGES` 后生效（TiDB 的授权表是实表，缓存只在 flush 时重载）；`SHOW GRANTS FOR` 缺失账号报 1141，`GRANT/REVOKE ROLE` 与替他人 `SET DEFAULT ROLE` 需 `ROLE_ADMIN`（SUPER 放行）。
+- 密码策略：`validate_password.{enable,length}` 组件变量可 `SET GLOBAL`，`CREATE/ALTER USER` 按最小长度报 1819；密码历史跳过 `auth_socket` / LDAP / token 等非密码插件。
+- 语句边界：`FLUSH TABLES … WITH READ LOCK` 报 1105；`USE ''` 报 1046；`DO <聚合>` 不再走标量求值；`SET RESOURCE GROUP` 校验存在（8249，空名回落 `default`）；`ALTER USER USER() … IDENTIFIED BY PASSWORD` 按 TiDB 报 1064。
+- 证据：`cargo build -p sealdb-session` 通过；`cargo test -p sealdb-session --lib` 与 HEAD 同为 116 passed / 17 failed（无新增失败）；`run-tests.sh -s memory --status pending -t executor/simple` 仍有差异（`exp=454, act=450`）。
+- 状态：非转绿提交（4 个 commit）；manifest 未变，green 178 / in_progress 8 / pending 58（255 套）。
+- 剩余/风险：`ALTER USER CURRENT_USER()`/`USER()` 的空身份仍未解析（1396）；`DO @a := (SELECT …)` 相关性求值报 1235；`@@current_role` 未注册（1193）；部分越权断言（1227）待对齐。
