@@ -2875,7 +2875,13 @@ impl Session {
         // MySQL/TiDB metadata statements implicitly commit the open transaction
         // (a `DROP TABLE` after a `BEGIN` commits the pending DML); temporary
         // tables are session-local and do not.
-        if ddl_implicitly_commits(stmt) && self.txn.lock().expect("session txn lock").is_explicit()
+        if ddl_implicitly_commits(stmt)
+            && self
+                .txn
+                .lock()
+                .expect("session txn lock")
+                .handle()
+                .is_some()
         {
             self.apply_pending_schema(true)?;
             self.txn.lock().expect("session txn lock").commit()?;
@@ -3642,12 +3648,19 @@ impl Session {
                 .set_schema_ver(self.domain.infoschema().schema_meta_version());
         }
         let was_explicit = self.txn.lock().expect("session txn lock").is_explicit();
-        self.txn
-            .lock()
-            .expect("session txn lock")
-            .finish_autocommit(result.is_ok())?;
-        if result.is_ok() && !was_explicit {
-            self.wipe_temp_tables_on_commit()?;
+        let autocommit = *self.autocommit.lock().expect("session autocommit lock");
+        if autocommit || was_explicit {
+            self.txn
+                .lock()
+                .expect("session txn lock")
+                .finish_autocommit(result.is_ok())?;
+            if result.is_ok() && !was_explicit {
+                self.wipe_temp_tables_on_commit()?;
+            }
+        } else if result.is_err() {
+            // Autocommit=0 keeps the implicit transaction open across
+            // statements; a failed statement must not leave partial writes.
+            self.txn.lock().expect("session txn lock").rollback()?;
         }
         // Explicit success path keeps MDL; autocommit Drop releases.
         if result.is_ok()
@@ -10761,7 +10774,15 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                 } else {
                     matches!(value.to_ascii_lowercase().as_str(), "1" | "on" | "true")
                 };
-                *session.autocommit.lock().expect("session autocommit lock") = on;
+                let mut slot = session.autocommit.lock().expect("session autocommit lock");
+                let was_on = *slot;
+                *slot = on;
+                drop(slot);
+                // Turning autocommit back on commits the implicit transaction.
+                if on && !was_on {
+                    session.txn.lock().expect("session txn lock").commit()?;
+                    session.wipe_temp_tables_on_commit()?;
+                }
             }
             "unique_checks" => {}
             "allow_auto_random_explicit_insert" => {
@@ -15545,6 +15566,17 @@ fn ddl_implicitly_commits(stmt: &Statement) -> bool {
             | Statement::CreateIndex(_)
             | Statement::DropIndex(_)
             | Statement::AlterTable(_)
+            // Account management writes the grant tables and commits the
+            // caller's transaction exactly like schema DDL.
+            | Statement::Grant(_)
+            | Statement::Revoke(_)
+            | Statement::CreateUser(_)
+            | Statement::AlterUser(_)
+            | Statement::DropUser(_)
+            | Statement::RenameUser(_)
+            | Statement::CreateRole(_)
+            | Statement::DropRole(_)
+            | Statement::SetDefaultRole(_)
     )
 }
 
