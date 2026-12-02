@@ -226,7 +226,7 @@ impl UserAttributes {
                 serde_json::Value::String(comment.clone()),
             );
         }
-        serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".to_string())
+        spaced_json(&serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".to_string()))
     }
 
     /// TiDB's JSON text (`{"metadata": {"comment": "…"}, "resource_group": "…"}`).
@@ -260,7 +260,7 @@ impl UserAttributes {
                 serde_json::Value::String(group.clone()),
             );
         }
-        serde_json::to_string(&flat).ok()
+        serde_json::to_string(&flat).ok().map(|text| spaced_json(&text))
     }
 }
 
@@ -572,14 +572,18 @@ impl Manager {
     pub fn create_user(&self, stmt: &CreateUserStmt, global: PasswordPolicy) -> Result<()> {
         let mut inner = self.inner.lock().expect("privilege lock");
         let decl = PasswordDeclaration::from_specs(&stmt.users);
-        // Validate every spec up front: TiDB runs the whole statement in one txn.
+        // Validate every spec up front: TiDB runs the whole statement in one txn,
+        // so a bad ATTRIBUTE or duplicate later in the list leaves no account.
+        let mut parsed_attrs = Vec::with_capacity(stmt.users.len());
         for spec in &stmt.users {
             validate_account_name(&spec.user)?;
             validate_auth_plugin(spec)?;
             let key = user_key(&spec.user);
-            if inner.users.contains_key(&key) && !stmt.if_not_exists {
+            // Users and roles share the `mysql.user` namespace.
+            if (inner.users.contains_key(&key) || inner.roles.contains(&key)) && !stmt.if_not_exists
+            {
                 return Err(Error::new(
-                    sealdb_errno::ERR_TABLE_EXISTS,
+                    sealdb_errno::ERR_CANNOT_USER,
                     format!(
                         "Operation CREATE USER failed for '{}'@'{}'",
                         spec.user.username, spec.user.hostname
@@ -591,10 +595,19 @@ impl Manager {
             }
             decl.validate()?;
             validate_password_policy(spec, global)?;
+            let mut attrs = UserAttributes {
+                comment: spec.comment.clone(),
+                resource_group: spec.resource_group.clone(),
+                ..Default::default()
+            };
+            if let Some(text) = &spec.attribute {
+                attrs.apply_json(text, false)?;
+            }
+            parsed_attrs.push(attrs);
         }
-        for spec in &stmt.users {
+        for (spec, attrs) in stmt.users.iter().zip(parsed_attrs) {
             let key = user_key(&spec.user);
-            if inner.users.contains_key(&key) {
+            if inner.users.contains_key(&key) || inner.roles.contains(&key) {
                 continue;
             }
             let plugin = spec
@@ -612,15 +625,6 @@ impl Manager {
                 } else {
                     inner.require.insert(key.clone(), require.clone());
                 }
-            }
-            let attrs = UserAttributes {
-                comment: spec.comment.clone(),
-                resource_group: spec.resource_group.clone(),
-                ..Default::default()
-            };
-            let mut attrs = attrs;
-            if let Some(text) = &spec.attribute {
-                attrs.apply_json(text, false)?;
             }
             if !attrs.is_empty() {
                 inner.attributes.insert(key.clone(), attrs);
@@ -1072,7 +1076,8 @@ impl Manager {
         // so a duplicate later in the list leaves no role behind.
         if !stmt.if_not_exists {
             for role in &stmt.roles {
-                if inner.roles.contains(&user_key(role)) {
+                let key = user_key(role);
+                if inner.roles.contains(&key) || inner.users.contains_key(&key) {
                     return Err(Error::new(
                         sealdb_errno::ERR_CANNOT_USER,
                         format!(
@@ -1085,7 +1090,7 @@ impl Manager {
         }
         for role in &stmt.roles {
             let key = user_key(role);
-            if inner.roles.contains(&key) {
+            if inner.roles.contains(&key) || inner.users.contains_key(&key) {
                 if stmt.if_not_exists {
                     continue;
                 }
@@ -1112,10 +1117,12 @@ impl Manager {
     pub fn drop_role(&self, stmt: &DropRoleStmt) -> Result<()> {
         let mut inner = self.inner.lock().expect("privilege lock");
         // TiDB drops roles atomically: the whole list fails (and nothing is
-        // removed) when any named role is missing.
+        // removed) when any named account is missing. Roles and users share
+        // `mysql.user`, so DROP ROLE removes either kind of row.
         if !stmt.if_exists {
             for role in &stmt.roles {
-                if !inner.roles.contains(&user_key(role)) {
+                let key = user_key(role);
+                if !inner.roles.contains(&key) && !inner.users.contains_key(&key) {
                     return Err(Error::new(
                         sealdb_errno::ERR_CANNOT_USER,
                         format!(
@@ -1128,7 +1135,9 @@ impl Manager {
         }
         for role in &stmt.roles {
             let key = user_key(role);
-            if !inner.roles.remove(&key) {
+            let had_role = inner.roles.remove(&key);
+            let had_user = inner.users.remove(&key).is_some();
+            if !had_role && !had_user {
                 if stmt.if_exists {
                     continue;
                 }
@@ -1141,10 +1150,14 @@ impl Manager {
                 ));
             }
             inner.grants.remove(&key);
+            inner.dynamic.remove(&key);
+            inner.attributes.remove(&key);
+            inner.require.remove(&key);
             inner.password_options.remove(&key);
             inner
                 .password_history
                 .retain(|row| !(row.user == key.0 && row.host == key.1));
+            inner.role_graph.remove(&key);
             for members in inner.role_graph.values_mut() {
                 members.remove(&key);
             }
@@ -3117,6 +3130,33 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
 }
 
 /// JSON string literal for `User_attributes` text.
+/// TiDB renders account attributes with a space after every `:` and `,`
+/// (`{"metadata": {"age": 19}}`) while serde_json emits the compact form.
+fn spaced_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        out.push(ch);
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            ':' | ',' => out.push(' '),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn json_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
