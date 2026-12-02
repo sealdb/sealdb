@@ -6030,3 +6030,15 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 证据：`run-tests.sh -s memory -t collation_agg_func --status in_progress` PASS；`-s tikv -t collation_agg_func --status in_progress -k` PASS；`-t expression/misc` Mem PASS（回归修复）；全量 memory gate `PASS: memory=189 tikv=0 skipped=66`。
 - 状态：manifest `collation_agg_func` → `green`，green 181 / in_progress 7 / pending 56（255 套），R2 18/22。
 - 阻塞/风险：无（TiKV 本地集群已重置后复验通过）。
+
+### 2026-12-03 — `rule_derive_topn_from_window` 转绿（green 182，R2 19/22）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目（窗口下推 TopN/Limit、聚簇前缀分区 TopN、派生窗口的 `*` 展开、覆盖索引聚合、CTE 内联列号）。
+- 派生窗口 `TopN`/`Limit`：`WHERE rownumber <= N` 的边界由 `window_row_bound` 识别后交给 `build_window_plan`——无 `PARTITION BY` 时降到 `Window` 之下（`Limit`/`TopN`），聚簇前缀分区则把 cop `TopN` 推进 `TableReader`（`data:TopN`）并在根侧省略重复的 `TopN`；`row_number` 之外的窗口函数保持不可下推的既有形状。
+- `WindowExec` 的 `*` 展开：`select *` 的行字段展开从构造期推迟到 `open()`，等 `TableReader`/`IndexReader` 填好动态子 schema 后再展开，避免只输出窗口列。
+- 覆盖索引聚合：`GROUP BY` 列不是索引前缀但覆盖查询时，EXPLAIN 选 `IndexReader` + cop `HashAgg`（`index:HashAgg`）；只有索引键以分组列开头才保留 `StreamAgg keep order:true`（新增 `index_reader_orders_group`），并跳过连接侧的单表覆盖回退（避免把连接探针改成错误索引）。
+- CTE 内联列号：新增 `replay_cte_window_column_id`（复用 `PlanColumnIds` 的 CTE body/output 记账）与 `scoped_derived_window_query`，让窗口结果列、其上的 `Projection`/`Selection` 以及窗口下聚合的 out/partial 列按 TiDB 的 CTE 内联分配回放（`Column#14` / `#16` / `#18`）。
+- 回归修复：`access_plan_inner` 的聚簇主键 `TableRangeScan` 分支不再抢先接管「唯一键被等值钉死」的点查（`a='111'` 保持 `Point_Get`），修掉 `executor/point_get` 回归。
+- 证据：`run-tests.sh -s memory -t planner/core/casetest/rule/rule_derive_topn_from_window --status in_progress` PASS；`-s tikv` PASS；`executor/point_get` 双引擎 PASS；波次回归 `R1 4/4`、`R2 18/18`、`R3 33/33`、`R4 7/7`、`R5 12/12`、`R6 35/35`、`R7 72/72`（memory）均无 mismatch。
+- 状态：manifest `planner/core/casetest/rule/rule_derive_topn_from_window` → `green`，green 182 / in_progress 6 / pending 56（255 套），R2 19/22。
+- 阻塞/风险：本地 TiKV 数据目录曾残留陈旧事务锁（`1213 / TxnNotFound`），已停集群、清空 `/tmp/sealdb-pd-tikv` 后重启并复验通过；`explain_cte` 仍为既有红（本轮未触碰，基线同样失败）。

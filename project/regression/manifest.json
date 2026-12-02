@@ -1926,7 +1926,7 @@
     {
       "name": "planner/core/casetest/rule/rule_derive_topn_from_window",
       "wave": "R2",
-      "status": "in_progress",
+      "status": "green",
       "test": "t/planner/core/casetest/rule/rule_derive_topn_from_window.test",
       "result": "r/planner/core/casetest/rule/rule_derive_topn_from_window.result",
       "has_result": true,
