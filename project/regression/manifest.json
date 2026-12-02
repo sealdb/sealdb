@@ -1010,7 +1010,7 @@
     {
       "name": "executor/simple",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/executor/simple.test",
       "result": "r/executor/simple.result",
       "has_result": true,

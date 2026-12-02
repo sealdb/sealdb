@@ -6008,3 +6008,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 证据：`cargo build -p sealdb-session` 通过；`cargo test -p sealdb-session --lib` 与 HEAD 同为 116 passed / 17 failed（无新增失败）；`run-tests.sh -s memory --status pending -t executor/simple` 仍有差异（`exp=454, act=450`）。
 - 状态：非转绿提交（4 个 commit）；manifest 未变，green 178 / in_progress 8 / pending 58（255 套）。
 - 剩余/风险：`ALTER USER CURRENT_USER()`/`USER()` 的空身份仍未解析（1396）；`DO @a := (SELECT …)` 相关性求值报 1235；`@@current_role` 未注册（1193）；部分越权断言（1227）待对齐。
+
+### 2026-12-02 — `executor/simple` 转绿（green 179，R7 71/110）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目。
+- `DO @a := (SELECT …)`：DO 表达式里的标量子查询改走 `SELECT` 投影的 `Apply` 路径（`ExprNode::has_subquery()`，结果行丢弃），不再报 `subquery evaluation outside Apply`（1235）。
+- 角色与资源组：新增 `CURRENT_ROLE()`（活动角色，空为 `NONE`，`SELECT current_role` 不带括号同样按函数求值）与 `CURRENT_RESOURCE_GROUP()`（语句级资源组，缺省 `default`）两个内置函数，用线程局部量在语句执行前置好，并登记为不可常量折叠；`ALTER USER … RESOURCE GROUP` 在新会话登录时落到会话资源组；`RESOURCE_GROUP(...)` 提示只从 `/*+ … */` 块解析，select 列表里的同名函数不再误命中。
+- 语句边界与事务：账号 DDL（`GRANT/REVOKE`、`CREATE/ALTER/DROP USER|ROLE`、`RENAME USER`、`SET DEFAULT ROLE`）纳入隐式提交集合，且只要有事务句柄就提交（不再只限显式事务）；`autocommit=0` 下成功语句保留隐式事务、失败语句回滚已写入的部分，`SET autocommit=1` 提交挂起事务。
+- 账号属性与命名空间：`mysql.user.User_attributes` / `information_schema.user_attributes` 的 JSON 按 TiDB 空格格式输出（`{"metadata": {"age": 19}}`）；用户与角色共享 `mysql.user` 命名空间（重复建号 1396，`DROP ROLE` 可删用户），`CREATE USER` 先校验全部 spec 再落库，`DROP ROLE` 同时清理授权、动态权限、属性、密码历史与角色边。
+- 证据：`run-tests.sh -s memory -t executor/simple --status green` → `PASS: memory=1 tikv=0 skipped=254`；全量 memory gate `PASS: memory=180 tikv=0 skipped=75`（无回归）。
+- 状态：manifest `executor/simple` → `green`，green 180 / in_progress 8 / pending 56（255 套），R7 72/110；清单同时补记先前已转绿的 `executor/autoid`（此前报告漏记 1 套）。
+- 阻塞/风险：本地 TiKV 在 domain meta load 阶段报 `1213 / TxnNotFound`（陈旧 TSO，本地集群状态问题），本轮未复跑 TiKV 全量 gate。
