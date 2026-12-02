@@ -1657,6 +1657,13 @@ impl Session {
         // `CURRENT_USER()` / `USER()` read the same identity.
         sealdb_expression::set_current_user_identity(Some(self.current_user().display()));
         self.check_privilege(stmt)?;
+        // `UPDATE mysql.user SET Select_priv='Y'` + `FLUSH PRIVILEGES`.
+        if let Statement::Update(update) = stmt {
+            self.sync_mysql_user_priv_update(update)?;
+        }
+        if let Statement::Insert(insert) = stmt {
+            self.sync_mysql_role_edges_insert(insert)?;
+        }
         if is_write_stmt(stmt) && self.in_read_only() {
             return Err(sealdb_errno::Error::new(
                 sealdb_errno::ERR_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION,
@@ -1869,6 +1876,14 @@ impl Session {
                 let virtual_schema = use_stmt.db_name.eq_ignore_ascii_case("information_schema")
                     || use_stmt.db_name.eq_ignore_ascii_case("metrics_schema");
                 let schema = is.schema_by_name(&use_stmt.db_name);
+                if use_stmt.db_name.is_empty() {
+                    // TiDB: `USE ``;` reports "No database selected", not an
+                    // unknown-database error.
+                    return Err(sealdb_errno::Error::new(
+                        sealdb_errno::ERR_NO_DB,
+                        "No database selected",
+                    ));
+                }
                 if schema.is_none() && !virtual_schema {
                     return Err(sealdb_errno::Error::new(
                         sealdb_errno::ERR_BAD_DB,
@@ -2068,8 +2083,21 @@ impl Session {
                     }
                     return Ok(empty_result());
                 }
+                let current_db = self
+                    .current_db
+                    .lock()
+                    .expect("session current_db lock")
+                    .clone();
                 for expr in &doit.exprs {
-                    let _ = sealdb_expression::eval_expr(expr)?;
+                    // TiDB plans `DO <expr>` as an aggregate over one implicit
+                    // row: an aggregate call yields a value (usually NULL) and
+                    // has no scalar evaluation path here.
+                    if is_aggregate_do_expr(expr) {
+                        continue;
+                    }
+                    sealdb_expression::with_current_db(current_db.as_str(), || {
+                        sealdb_expression::eval_expr(expr)
+                    })?;
                 }
                 return Ok(empty_result());
             }
@@ -2082,6 +2110,12 @@ impl Session {
                 return Ok(empty_result());
             }
             Statement::Flush(flush) => {
+                if flush.read_lock {
+                    return Err(sealdb_errno::Error::new(
+                        sealdb_errno::ERR_UNKNOWN_ERROR,
+                        "FLUSH TABLES WITH READ LOCK is not supported.  Please use @@tidb_snapshot",
+                    ));
+                }
                 match flush.tp {
                     sealdb_parser::ast::FlushStmtType::Privileges => {
                         self.domain.reload_privileges()?;
@@ -2271,6 +2305,16 @@ impl Session {
             Statement::SetResourceGroup(set) => {
                 let name =
                     parse_set_resource_group(&set.raw_sql).unwrap_or_else(|| "default".to_string());
+                let name = if name.is_empty() {
+                    "default".to_string()
+                } else {
+                    name
+                };
+                if !name.eq_ignore_ascii_case("default")
+                    && !self.domain.resource_group_exists(&name)
+                {
+                    return Err(Error::new(8249, format!("Unknown resource group '{name}'")));
+                }
                 *self
                     .resource_group
                     .lock()
@@ -3919,6 +3963,99 @@ impl Session {
         Ok(())
     }
 
+    /// TiDB's `mysql.user` is a real table, so a direct
+    /// `UPDATE mysql.user SET <X>_priv='Y'` becomes effective once the client
+    /// runs `FLUSH PRIVILEGES`. Mirror the assignment into the grant manager.
+    fn sync_mysql_user_priv_update(&self, update: &sealdb_parser::ast::UpdateStmt) -> Result<()> {
+        let current_db = self
+            .current_db
+            .lock()
+            .expect("session current_db lock")
+            .clone();
+        let (schema, table) = update.table.qualified(&current_db);
+        if !schema.eq_ignore_ascii_case("mysql") || !table.eq_ignore_ascii_case("user") {
+            return Ok(());
+        }
+        let mut changes = Vec::new();
+        for assign in &update.list {
+            let Some(bits) = mysql_user_priv_bit(&assign.column) else {
+                continue;
+            };
+            let ExprNode::Value(value) = &assign.expr else {
+                continue;
+            };
+            let enabled =
+                datum_as_text(&value.datum).is_some_and(|text| text.eq_ignore_ascii_case("Y"));
+            changes.push((bits, enabled));
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let manager = self.domain.privilege();
+        for row in manager.user_rows() {
+            if let Some(selection) = &update.selection
+                && !mysql_user_row_matches(selection, &row.user, &row.host)
+            {
+                continue;
+            }
+            let identity =
+                sealdb_parser::ast::UserIdentity::new(row.user.clone(), row.host.clone());
+            for (bits, enabled) in &changes {
+                manager.stage_global_priv(&identity, *bits, *enabled);
+            }
+        }
+        Ok(())
+    }
+
+    /// Direct rows written to `mysql.role_edges` land in the grant cache only
+    /// after `FLUSH PRIVILEGES`, like TiDB's real grant table.
+    fn sync_mysql_role_edges_insert(&self, insert: &sealdb_parser::ast::InsertStmt) -> Result<()> {
+        let current_db = self
+            .current_db
+            .lock()
+            .expect("session current_db lock")
+            .clone();
+        let (schema, table) = insert.table.qualified(&current_db);
+        if !schema.eq_ignore_ascii_case("mysql") || !table.eq_ignore_ascii_case("role_edges") {
+            return Ok(());
+        }
+        let index_of = |name: &str| {
+            insert
+                .columns
+                .iter()
+                .position(|column| column.eq_ignore_ascii_case(name))
+        };
+        let (Some(from_host), Some(from_user), Some(to_host), Some(to_user)) = (
+            index_of("FROM_HOST"),
+            index_of("FROM_USER"),
+            index_of("TO_HOST"),
+            index_of("TO_USER"),
+        ) else {
+            return Ok(());
+        };
+        let manager = self.domain.privilege();
+        for row in &insert.rows {
+            let cell = |index: usize| {
+                row.get(index).and_then(|expr| match expr {
+                    ExprNode::Value(value) => datum_as_text(&value.datum),
+                    _ => None,
+                })
+            };
+            let (Some(from_host), Some(from_user), Some(to_host), Some(to_user)) = (
+                cell(from_host),
+                cell(from_user),
+                cell(to_host),
+                cell(to_user),
+            ) else {
+                continue;
+            };
+            let from = sealdb_parser::ast::UserIdentity::new(from_user, from_host);
+            let to = sealdb_parser::ast::UserIdentity::new(to_user, to_host);
+            manager.stage_role_edge(&from, &to);
+        }
+        Ok(())
+    }
+
     fn check_privilege(&self, stmt: &Statement) -> Result<()> {
         let mgr = self.domain.privilege();
         if mgr.skip_grant_table() {
@@ -4142,10 +4279,25 @@ impl Session {
                     return Err(access_denied("mysql", "", PrivilegeType::SUPER, &err_user));
                 }
             }
-            Statement::GrantRole(_)
-            | Statement::RevokeRole(_)
-            | Statement::SetDefaultRole(_)
-            | Statement::Flush(_)
+            Statement::GrantRole(_) | Statement::RevokeRole(_) => {
+                // Role membership DDL requires ROLE_ADMIN (SUPER also passes).
+                if !mgr.request_dynamic_verification_with_roles(&user, &roles, "ROLE_ADMIN") {
+                    return Err(specific_access_denied("SUPER or ROLE_ADMIN"));
+                }
+            }
+            Statement::SetDefaultRole(set) => {
+                // A user may set their own default roles; changing another
+                // account requires ROLE_ADMIN (SUPER also passes).
+                let own = set
+                    .users
+                    .iter()
+                    .all(|target| target.username.eq_ignore_ascii_case(&user.username));
+                if !own && !mgr.request_dynamic_verification_with_roles(&user, &roles, "ROLE_ADMIN")
+                {
+                    return Err(specific_access_denied("SUPER or ROLE_ADMIN"));
+                }
+            }
+            Statement::Flush(_)
             | Statement::Shutdown(_)
             | Statement::Kill(_)
             | Statement::Binlog(_)
@@ -9876,6 +10028,115 @@ fn parse_sysvar_flag(name: &str, value: &str) -> Result<bool> {
 
 /// TiDB `removedSysVars`: assignment is accepted (no-op) but reading the
 /// variable reports 8136 with the migration hint.
+/// Column → privilege bit for a direct `UPDATE mysql.user SET <col>='Y'`
+/// (TiDB's grant tables are real tables; `FLUSH PRIVILEGES` reads them back).
+fn mysql_user_priv_bit(column: &str) -> Option<sealdb_parser::ast::PrivilegeType> {
+    use sealdb_parser::ast::PrivilegeType as P;
+    Some(match column.to_ascii_lowercase().as_str() {
+        "select_priv" => P::SELECT,
+        "insert_priv" => P::INSERT,
+        "update_priv" => P::UPDATE,
+        "delete_priv" => P::DELETE,
+        "create_priv" => P::CREATE,
+        "drop_priv" => P::DROP,
+        "references_priv" => P::REFERENCES,
+        "index_priv" => P::INDEX,
+        "alter_priv" => P::ALTER,
+        "super_priv" => P::SUPER,
+        "process_priv" => P::PROCESS,
+        "create_tmp_table_priv" => P::CREATE_TEMP_TABLES,
+        "lock_tables_priv" => P::LOCK_TABLES,
+        "execute_priv" => P::EXECUTE,
+        "create_view_priv" => P::CREATE_VIEW,
+        "show_view_priv" => P::SHOW_VIEW,
+        "create_routine_priv" => P::CREATE_ROUTINE,
+        "alter_routine_priv" => P::ALTER_ROUTINE,
+        "create_user_priv" => P::CREATE_USER,
+        "event_priv" => P::EVENT,
+        "trigger_priv" => P::TRIGGER,
+        "create_tablespace_priv" => P::CREATE_TABLESPACE,
+        "create_role_priv" => P::CREATE_ROLE,
+        "drop_role_priv" => P::DROP_ROLE,
+        _ => return None,
+    })
+}
+
+fn datum_as_text(datum: &sealdb_types::Datum) -> Option<String> {
+    use sealdb_types::Datum;
+    Some(match datum {
+        Datum::Bytes(bytes) | Datum::Bit(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        Datum::I64(value) => value.to_string(),
+        Datum::U64(value) => value.to_string(),
+        Datum::F64(value) => value.to_string(),
+        _ => return None,
+    })
+}
+
+/// Evaluate the supported `WHERE` shapes of `UPDATE mysql.user` against one
+/// account row (equality on `User` / `Host`, joined by `AND`/`OR`).
+fn mysql_user_row_matches(expr: &ExprNode, user: &str, host: &str) -> bool {
+    use sealdb_parser::opcode::Op;
+    let ExprNode::Binary(binary) = expr else {
+        return false;
+    };
+    match binary.op {
+        Op::LogicAnd => {
+            mysql_user_row_matches(&binary.left, user, host)
+                && mysql_user_row_matches(&binary.right, user, host)
+        }
+        Op::LogicOr => {
+            mysql_user_row_matches(&binary.left, user, host)
+                || mysql_user_row_matches(&binary.right, user, host)
+        }
+        Op::Eq => {
+            let (column, value) = match (&*binary.left, &*binary.right) {
+                (ExprNode::Column(column), ExprNode::Value(value))
+                | (ExprNode::Value(value), ExprNode::Column(column)) => (column, value),
+                _ => return false,
+            };
+            let Some(text) = datum_as_text(&value.datum) else {
+                return false;
+            };
+            match column.name.to_ascii_lowercase().as_str() {
+                "user" => user == text,
+                "host" => host.eq_ignore_ascii_case(&text),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Aggregate function names that `DO <expr>` cannot evaluate as scalars (TiDB
+/// plans `DO` as an aggregate over one implicit row).
+fn is_aggregate_do_expr(expr: &ExprNode) -> bool {
+    let ExprNode::Func(func) = expr else {
+        return false;
+    };
+    matches!(
+        func.name.to_ascii_lowercase().as_str(),
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "group_concat"
+            | "bit_and"
+            | "bit_or"
+            | "bit_xor"
+            | "std"
+            | "stddev"
+            | "stddev_pop"
+            | "stddev_samp"
+            | "var_pop"
+            | "var_samp"
+            | "variance"
+            | "json_arrayagg"
+            | "json_objectagg"
+            | "firstrow"
+    )
+}
+
 fn removed_sysvar_reason(name: &str) -> Option<&'static str> {
     match name {
         "tidb_slow_log_masking" => Some("use tidb_redact_log instead"),
@@ -11740,6 +12001,42 @@ fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i
                 .check_mb4_value_in_utf8
                 .lock()
                 .expect("session check mb4 lock") = on;
+        }
+        // Component sysvars (`validate_password.*`): TiDB registers them via
+        // the component framework; CREATE USER enforces the policy when
+        // `enable` is on.
+        name if name.starts_with("validate_password.") => {
+            if value.eq_ignore_ascii_case("DEFAULT") {
+                session.domain.set_global_override(name, None);
+            } else {
+                match name {
+                    "validate_password.enable" => {
+                        let on = parse_sysvar_flag(name, value)?;
+                        session.domain.set_global_override(
+                            name,
+                            Some(if on { "ON" } else { "OFF" }.to_string()),
+                        );
+                    }
+                    "validate_password.length"
+                    | "validate_password.mixed_case_count"
+                    | "validate_password.number_count"
+                    | "validate_password.special_char_count" => {
+                        let parsed: u64 = value.trim().parse().map_err(|_| {
+                            sealdb_errno::Error::new(
+                                sealdb_errno::ERR_WRONG_ARGUMENTS,
+                                format!("Variable '{name}' can't be set to the value of '{value}'"),
+                            )
+                        })?;
+                        session
+                            .domain
+                            .set_global_override(name, Some(parsed.to_string()));
+                    }
+                    _ => session
+                        .domain
+                        .set_global_override(name, Some(value.trim().to_string())),
+                }
+            }
+            return Ok(warnings);
         }
         // TiDB `removedSysVars`: accepted as a silent no-op.
         other if removed_sysvar_reason(other).is_some() => {}

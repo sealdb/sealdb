@@ -153,6 +153,22 @@ const SYSTEM_TABLES: &[&str] = &[
         PRIMARY KEY (Host, DB, User, Table_name, Column_name),\n\
         KEY i_user (User)\n\
     )",
+    // TiDB `mysql.role_edges`: role-to-account grant edges.
+    "CREATE TABLE role_edges (\n\
+        FROM_HOST CHAR(255) NOT NULL DEFAULT '',\n\
+        FROM_USER CHAR(32) NOT NULL DEFAULT '',\n\
+        TO_HOST CHAR(255) NOT NULL DEFAULT '',\n\
+        TO_USER CHAR(32) NOT NULL DEFAULT '',\n\
+        PRIMARY KEY (FROM_HOST, FROM_USER, TO_HOST, TO_USER)\n\
+    )",
+    // TiDB `mysql.default_roles`: roles active by default at login.
+    "CREATE TABLE default_roles (\n\
+        HOST CHAR(255) NOT NULL DEFAULT '',\n\
+        USER CHAR(32) NOT NULL DEFAULT '',\n\
+        DEFAULT_ROLE_HOST CHAR(255) NOT NULL DEFAULT '%',\n\
+        DEFAULT_ROLE_USER CHAR(32) NOT NULL DEFAULT '',\n\
+        PRIMARY KEY (HOST, USER, DEFAULT_ROLE_HOST, DEFAULT_ROLE_USER)\n\
+    )",
     // TiDB `mysql.tidb`: cluster-level key/value settings (GC safe point, …).
     "CREATE TABLE tidb (\n\
         VARIABLE_NAME VARCHAR(64) NOT NULL PRIMARY KEY,\n\
