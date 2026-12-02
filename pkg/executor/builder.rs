@@ -350,6 +350,8 @@ impl ExecutorBuilder {
             } => {
                 let (columns, rows) = if table.eq_ignore_ascii_case("bind_info") {
                     domain.bind_info_rows()
+                } else if table.eq_ignore_ascii_case("user_attributes") {
+                    user_attributes_rows(&domain)
                 } else if table.eq_ignore_ascii_case("tables_priv") {
                     tables_priv_rows(&domain)
                 } else if table.eq_ignore_ascii_case("columns_priv") {
@@ -5442,6 +5444,8 @@ fn mysql_priv_mem_exec(
             | "columns_priv"
             | "global_grants"
             | "password_history"
+            | "role_edges"
+            | "default_roles"
     ) {
         return None;
     }
@@ -5459,6 +5463,8 @@ fn mysql_priv_mem_exec(
         "tables_priv" => tables_priv_rows(domain).1,
         "columns_priv" => columns_priv_rows(domain).1,
         "password_history" => password_history_rows(domain),
+        "role_edges" => role_edge_rows(domain, &columns),
+        "default_roles" => default_role_rows(domain, &columns),
         _ => global_grants_rows(domain).1,
     };
     let mut exec: Box<dyn Executor> = Box::new(MemTableExec::new(columns, rows));
@@ -5488,6 +5494,54 @@ fn password_history_rows(domain: &Domain) -> Vec<Vec<sealdb_types::Datum>> {
                 Datum::Time(ts),
                 Datum::Bytes(row.password.into_bytes()),
             ]
+        })
+        .collect()
+}
+
+/// `mysql.role_edges` rows from the privilege manager.
+fn role_edge_rows(domain: &Domain, columns: &[String]) -> Vec<Vec<sealdb_types::Datum>> {
+    use sealdb_types::Datum;
+    domain
+        .privilege()
+        .role_edge_rows()
+        .into_iter()
+        .map(|(from_host, from_user, to_host, to_user)| {
+            columns
+                .iter()
+                .map(|column| {
+                    let value = match column.to_ascii_lowercase().as_str() {
+                        "from_host" => &from_host,
+                        "from_user" => &from_user,
+                        "to_host" => &to_host,
+                        _ => &to_user,
+                    };
+                    Datum::Bytes(value.as_bytes().to_vec())
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// `mysql.default_roles` rows from the privilege manager.
+fn default_role_rows(domain: &Domain, columns: &[String]) -> Vec<Vec<sealdb_types::Datum>> {
+    use sealdb_types::Datum;
+    domain
+        .privilege()
+        .default_role_rows()
+        .into_iter()
+        .map(|(host, user, role_host, role_user)| {
+            columns
+                .iter()
+                .map(|column| {
+                    let value = match column.to_ascii_lowercase().as_str() {
+                        "host" => &host,
+                        "user" => &user,
+                        "default_role_host" => &role_host,
+                        _ => &role_user,
+                    };
+                    Datum::Bytes(value.as_bytes().to_vec())
+                })
+                .collect()
         })
         .collect()
 }
@@ -5732,6 +5786,43 @@ fn global_priv_rows(domain: &Domain) -> (Vec<String>, Vec<Vec<sealdb_types::Datu
                 Datum::Bytes(row.host.into_bytes()),
                 Datum::Bytes(row.user.into_bytes()),
                 Datum::Bytes(row.priv_json.into_bytes()),
+            ]
+        })
+        .collect();
+    (columns, rows)
+}
+
+/// `information_schema.user_attributes` rows: one row per account, with the
+/// flattened `ATTRIBUTE` JSON (`NULL` when the account has no attributes).
+/// Accounts without a global grant only see their own row (TiDB restricts the
+/// table to the `mysql.user` SELECT privilege).
+fn user_attributes_rows(domain: &Domain) -> (Vec<String>, Vec<Vec<sealdb_types::Datum>>) {
+    use sealdb_types::Datum;
+    let columns: Vec<String> = ["USER", "HOST", "ATTRIBUTE"]
+        .iter()
+        .map(|column| column.to_string())
+        .collect();
+    let mgr = domain.privilege();
+    let caller = sealdb_privilege::thread_user();
+    let show_all = caller
+        .as_ref()
+        .is_none_or(|user| mgr.has_global_grant(user));
+    let rows = mgr
+        .user_rows()
+        .into_iter()
+        .filter(|row| show_all || caller.as_ref().is_some_and(|u| u.username == row.user))
+        .map(|row| {
+            let identity =
+                sealdb_parser::ast::UserIdentity::new(row.user.clone(), row.host.clone());
+            let attribute = mgr
+                .user_attributes(&identity)
+                .attribute_json()
+                .map(|text| Datum::Bytes(text.into_bytes()))
+                .unwrap_or(Datum::Null);
+            vec![
+                Datum::Bytes(row.user.into_bytes()),
+                Datum::Bytes(row.host.into_bytes()),
+                attribute,
             ]
         })
         .collect();

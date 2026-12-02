@@ -149,6 +149,24 @@ impl Executor for ShowExec {
                         sealdb_privilege::thread_active_roles(),
                     ),
                 };
+                // `SHOW GRANTS FOR` a missing account reports ER_NONEXISTING_GRANT
+                // instead of an empty grant list.
+                if self
+                    .stmt
+                    .user
+                    .as_ref()
+                    .is_some_and(|u| !u.username.is_empty())
+                    && !self.domain.privilege().user_exists(&user)
+                    && !self.domain.privilege().role_exists(&user)
+                {
+                    return Err(Error::new(
+                        sealdb_errno::ERR_NONEXISTING_GRANT,
+                        format!(
+                            "There is no such grant defined for user '{}' on host '{}'",
+                            user.username, user.hostname
+                        ),
+                    ));
+                }
                 // `USING role_list` overrides the active roles, but each role
                 // must be granted to the displayed account (error 3530).
                 let roles = if self.stmt.using_roles.is_empty() {
