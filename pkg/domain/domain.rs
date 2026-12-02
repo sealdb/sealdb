@@ -541,7 +541,12 @@ impl Domain {
         if self.privilege.skip_grant_table() {
             return Ok(());
         }
-        load_privileges(self.storage.as_ref(), self.privilege.as_ref())
+        load_privileges(self.storage.as_ref(), self.privilege.as_ref())?;
+        // Direct `UPDATE mysql.user SET <X>_priv=…` edits reach the cache here.
+        if self.privilege.apply_pending_global_privs() {
+            self.persist_privileges()?;
+        }
+        Ok(())
     }
 
     /// Allocate a Domain-local session id for MDL tracking.
@@ -674,6 +679,18 @@ impl Domain {
         sealdb_privilege::PasswordPolicy {
             history: read("password_history"),
             reuse_days: read("password_reuse_interval"),
+            validate_password_enable: self
+                .global_override("validate_password.enable")
+                .is_some_and(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "1" | "on" | "true"
+                    )
+                }),
+            validate_password_length: self
+                .global_override("validate_password.length")
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .unwrap_or(8),
         }
     }
 

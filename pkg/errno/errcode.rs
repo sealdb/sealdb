@@ -471,6 +471,11 @@ pub const ERR_CANT_AGGREGATE_2COLLATIONS: i32 = 1267;
 /// MySQL `ER_CANNOT_USER` (1396): `ALTER USER …` / account DDL failed for a
 /// missing account.
 pub const ERR_CANNOT_USER: i32 = 1396;
+/// MySQL `ER_UNKNOWN_AUTHID` (3523): `GRANT` names a role/user that does not
+/// exist (`Unknown authorization ID`).
+pub const ERR_UNKNOWN_AUTHID: i32 = 3523;
+/// MySQL `ER_NONEXISTING_GRANT` (1141): `SHOW GRANTS FOR` a missing account.
+pub const ERR_NONEXISTING_GRANT: i32 = 1141;
 /// TiDB `ErrRoleNotGranted` (3530): `SHOW GRANTS … USING r` where `r` is not
 /// granted to the displayed account.
 pub const ERR_ROLE_NOT_GRANTED: i32 = 3530;

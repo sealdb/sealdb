@@ -73,6 +73,11 @@ pub struct TablePrivRow {
 pub struct PasswordPolicy {
     pub history: i64,
     pub reuse_days: i64,
+    /// `validate_password.enable`: TiDB enforces a minimum length on
+    /// password-based accounts created without a password.
+    pub validate_password_enable: bool,
+    /// `validate_password.length` (TiDB default 8).
+    pub validate_password_length: u64,
 }
 
 /// One `mysql.password_history` row.
@@ -133,6 +138,12 @@ struct Store {
     password_options: HashMap<(String, String), AccountPasswordOptions>,
     /// `mysql.password_history` rows.
     password_history: Vec<PasswordHistoryRow>,
+    /// Direct `UPDATE mysql.user SET <X>_priv=…` edits, visible to the grant
+    /// manager only after `FLUSH PRIVILEGES` (TiDB's grant tables are real
+    /// tables but the cache is only reloaded by that statement).
+    pending_user_privs: Vec<((String, String), PrivilegeType, bool)>,
+    /// Direct `INSERT INTO mysql.role_edges` rows, applied on `FLUSH PRIVILEGES`.
+    pending_role_edges: Vec<((String, String), (String, String))>,
 }
 
 /// TiDB user attributes kept in `mysql.user.User_attributes` JSON.
@@ -140,26 +151,116 @@ struct Store {
 pub struct UserAttributes {
     pub comment: Option<String>,
     pub resource_group: Option<String>,
+    /// `ATTRIBUTE '<json>'` keys other than `comment` / `resource_group`.
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl UserAttributes {
     fn is_empty(&self) -> bool {
-        self.comment.is_none() && self.resource_group.is_none()
+        self.comment.is_none() && self.resource_group.is_none() && self.extra.is_empty()
+    }
+
+    /// Merge (or replace) an `ATTRIBUTE '<json>'` object; `null` values delete
+    /// the key (TiDB `SetUserAttributes`).
+    pub fn apply_json(&mut self, text: &str, merge: bool) -> Result<()> {
+        let value: serde_json::Value = serde_json::from_str(text).map_err(|_| {
+            Error::new(
+                3140,
+                "Invalid JSON text: The document root must not be followed by other values.",
+            )
+        })?;
+        let Some(object) = value.as_object() else {
+            return Err(Error::new(
+                3140,
+                "Invalid JSON text: The document must be a JSON object.",
+            ));
+        };
+        if !merge {
+            self.comment = None;
+            self.resource_group = None;
+            self.extra.clear();
+        }
+        for (key, value) in object {
+            match key.as_str() {
+                "comment" => {
+                    self.comment = match value {
+                        serde_json::Value::Null => None,
+                        serde_json::Value::String(text) => Some(text.clone()),
+                        _ => {
+                            return Err(Error::new(
+                                3140,
+                                "Invalid JSON text: The value of 'comment' must be a string.",
+                            ));
+                        }
+                    };
+                }
+                "resource_group" => {
+                    self.resource_group = match value {
+                        serde_json::Value::Null => None,
+                        serde_json::Value::String(text) => Some(text.clone()),
+                        _ => {
+                            return Err(Error::new(
+                                3140,
+                                "Invalid JSON text: The value of 'resource_group' must be a string.",
+                            ));
+                        }
+                    };
+                }
+                _ => {
+                    if value.is_null() {
+                        self.extra.remove(key);
+                    } else {
+                        self.extra.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn metadata_json(&self) -> String {
+        let mut metadata = self.extra.clone();
+        if let Some(comment) = &self.comment {
+            metadata.insert(
+                "comment".to_string(),
+                serde_json::Value::String(comment.clone()),
+            );
+        }
+        serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".to_string())
     }
 
     /// TiDB's JSON text (`{"metadata": {"comment": "…"}, "resource_group": "…"}`).
     pub fn to_json(&self) -> String {
         let mut parts = Vec::new();
-        if let Some(comment) = &self.comment {
-            parts.push(format!(
-                "\"metadata\": {{\"comment\": {}}}",
-                json_string(comment)
-            ));
+        if !self.extra.is_empty() || self.comment.is_some() {
+            parts.push(format!("\"metadata\": {}", self.metadata_json()));
         }
         if let Some(group) = &self.resource_group {
             parts.push(format!("\"resource_group\": {}", json_string(group)));
         }
         format!("{{{}}}", parts.join(", "))
+    }
+
+    /// `information_schema.user_attributes.attribute`: the metadata object
+    /// flattened, plus the resource group when set. `None` when empty.
+    pub fn attribute_json(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut flat = self.extra.clone();
+        if let Some(comment) = &self.comment {
+            flat.insert(
+                "comment".to_string(),
+                serde_json::Value::String(comment.clone()),
+            );
+        }
+        if let Some(group) = &self.resource_group {
+            flat.insert(
+                "resource_group".to_string(),
+                serde_json::Value::String(group.clone()),
+            );
+        }
+        serde_json::to_string(&flat).ok()
     }
 }
 
@@ -228,6 +329,8 @@ impl Manager {
                 require: HashMap::new(),
                 password_options: HashMap::new(),
                 password_history: Vec::new(),
+                pending_user_privs: Vec::new(),
+                pending_role_edges: Vec::new(),
             }),
         }
     }
@@ -246,6 +349,8 @@ impl Manager {
                 require: HashMap::new(),
                 password_options: HashMap::new(),
                 password_history: Vec::new(),
+                pending_user_privs: Vec::new(),
+                pending_role_edges: Vec::new(),
             }),
         };
         {
@@ -485,6 +590,7 @@ impl Manager {
                 return Err(anonymous_expire_error());
             }
             decl.validate()?;
+            validate_password_policy(spec, global)?;
         }
         for spec in &stmt.users {
             let key = user_key(&spec.user);
@@ -510,7 +616,12 @@ impl Manager {
             let attrs = UserAttributes {
                 comment: spec.comment.clone(),
                 resource_group: spec.resource_group.clone(),
+                ..Default::default()
             };
+            let mut attrs = attrs;
+            if let Some(text) = &spec.attribute {
+                attrs.apply_json(text, false)?;
+            }
             if !attrs.is_empty() {
                 inner.attributes.insert(key.clone(), attrs);
             }
@@ -546,6 +657,12 @@ impl Manager {
             validate_account_name(&spec.user)?;
             validate_auth_plugin(spec)?;
             let key = user_key(&spec.user);
+            if spec.resource_group.is_some()
+                && inner.roles.contains(&key)
+                && !inner.users.contains_key(&key)
+            {
+                return Err(Error::new(8257, "Cannot set resource group for a role"));
+            }
             if !inner.users.contains_key(&key)
                 && !inner.roles.contains(&key)
                 && !self.skip_grant_table
@@ -639,13 +756,16 @@ impl Manager {
                     inner.require.insert(key.clone(), require.clone());
                 }
             }
-            if spec.comment.is_some() || spec.resource_group.is_some() {
+            if spec.comment.is_some() || spec.resource_group.is_some() || spec.attribute.is_some() {
                 let attrs = inner.attributes.entry(key).or_default();
                 if let Some(comment) = &spec.comment {
                     attrs.comment = Some(comment.clone());
                 }
                 if let Some(group) = &spec.resource_group {
                     attrs.resource_group = Some(group.clone());
+                }
+                if let Some(text) = &spec.attribute {
+                    attrs.apply_json(text, true)?;
                 }
             }
         }
@@ -654,14 +774,32 @@ impl Manager {
 
     pub fn drop_user(&self, stmt: &DropUserStmt) -> Result<()> {
         let mut inner = self.inner.lock().expect("privilege lock");
+        // Users and roles share one namespace, and the statement is atomic:
+        // validate every name before removing anything.
+        if !stmt.if_exists {
+            for user in &stmt.users {
+                let key = user_key(user);
+                if !inner.users.contains_key(&key) && !inner.roles.contains(&key) {
+                    return Err(Error::new(
+                        sealdb_errno::ERR_CANNOT_USER,
+                        format!(
+                            "Operation DROP USER failed for '{}'@'{}'",
+                            user.username, user.hostname
+                        ),
+                    ));
+                }
+            }
+        }
         for user in &stmt.users {
             let key = user_key(user);
-            if inner.users.remove(&key).is_none() {
+            let had_user = inner.users.remove(&key).is_some();
+            let had_role = inner.roles.remove(&key);
+            if !had_user && !had_role {
                 if stmt.if_exists {
                     continue;
                 }
                 return Err(Error::new(
-                    sealdb_errno::ERR_NO_SUCH_TABLE,
+                    sealdb_errno::ERR_CANNOT_USER,
                     format!(
                         "Operation DROP USER failed for '{}'@'{}'",
                         user.username, user.hostname
@@ -671,6 +809,9 @@ impl Manager {
             inner.grants.remove(&key);
             inner.dynamic.remove(&key);
             inner.role_graph.remove(&key);
+            for members in inner.role_graph.values_mut() {
+                members.remove(&key);
+            }
             inner.attributes.remove(&key);
             inner.require.remove(&key);
             inner.password_options.remove(&key);
@@ -791,7 +932,7 @@ impl Manager {
         let mut inner = self.inner.lock().expect("privilege lock");
         for user in &stmt.users {
             let key = user_key(user);
-            if !inner.users.contains_key(&key) {
+            if !inner.users.contains_key(&key) && !inner.roles.contains(&key) {
                 return Err(Error::new(
                     sealdb_errno::ERR_CANNOT_USER,
                     format!(
@@ -854,7 +995,11 @@ impl Manager {
         current: &UserIdentity,
         global: PasswordPolicy,
     ) -> Result<()> {
-        let target = stmt.user.clone().unwrap_or_else(|| current.clone());
+        let target = stmt
+            .user
+            .clone()
+            .filter(|user| !user.username.is_empty())
+            .unwrap_or_else(|| current.clone());
         let key = user_key(&target);
         let mut inner = self.inner.lock().expect("privilege lock");
         if !inner.users.contains_key(&key) {
@@ -911,8 +1056,33 @@ impl Manager {
             .contains_key(&user_key(user))
     }
 
+    /// Whether `role` exists (roles live in their own namespace but are
+    /// displayed by `SHOW GRANTS` like accounts).
+    pub fn role_exists(&self, role: &UserIdentity) -> bool {
+        self.inner
+            .lock()
+            .expect("privilege lock")
+            .roles
+            .contains(&user_key(role))
+    }
+
     pub fn create_role(&self, stmt: &CreateRoleStmt) -> Result<()> {
         let mut inner = self.inner.lock().expect("privilege lock");
+        // TiDB creates roles atomically: validate every name before inserting
+        // so a duplicate later in the list leaves no role behind.
+        if !stmt.if_not_exists {
+            for role in &stmt.roles {
+                if inner.roles.contains(&user_key(role)) {
+                    return Err(Error::new(
+                        sealdb_errno::ERR_CANNOT_USER,
+                        format!(
+                            "Operation CREATE ROLE failed for '{}'@'{}'",
+                            role.username, role.hostname
+                        ),
+                    ));
+                }
+            }
+        }
         for role in &stmt.roles {
             let key = user_key(role);
             if inner.roles.contains(&key) {
@@ -920,7 +1090,7 @@ impl Manager {
                     continue;
                 }
                 return Err(Error::new(
-                    sealdb_errno::ERR_TABLE_EXISTS,
+                    sealdb_errno::ERR_CANNOT_USER,
                     format!(
                         "Operation CREATE ROLE failed for '{}'@'{}'",
                         role.username, role.hostname
@@ -941,6 +1111,21 @@ impl Manager {
 
     pub fn drop_role(&self, stmt: &DropRoleStmt) -> Result<()> {
         let mut inner = self.inner.lock().expect("privilege lock");
+        // TiDB drops roles atomically: the whole list fails (and nothing is
+        // removed) when any named role is missing.
+        if !stmt.if_exists {
+            for role in &stmt.roles {
+                if !inner.roles.contains(&user_key(role)) {
+                    return Err(Error::new(
+                        sealdb_errno::ERR_CANNOT_USER,
+                        format!(
+                            "Operation DROP ROLE failed for {}@{}",
+                            role.username, role.hostname
+                        ),
+                    ));
+                }
+            }
+        }
         for role in &stmt.roles {
             let key = user_key(role);
             if !inner.roles.remove(&key) {
@@ -948,9 +1133,9 @@ impl Manager {
                     continue;
                 }
                 return Err(Error::new(
-                    sealdb_errno::ERR_NO_SUCH_TABLE,
+                    sealdb_errno::ERR_CANNOT_USER,
                     format!(
-                        "Operation DROP ROLE failed for '{}'@'{}'",
+                        "Operation DROP ROLE failed for {}@{}",
                         role.username, role.hostname
                     ),
                 ));
@@ -975,9 +1160,9 @@ impl Manager {
             // a user can be granted to another account like a role.
             if !inner.roles.contains(&rkey) && !inner.users.contains_key(&rkey) {
                 return Err(Error::new(
-                    sealdb_errno::ERR_UNKNOWN_TABLE,
+                    sealdb_errno::ERR_UNKNOWN_AUTHID,
                     format!(
-                        "Operation GRANT failed for '{}'@'{}'",
+                        "Unknown authorization ID `{}`@`{}`",
                         role.username, role.hostname
                     ),
                 ));
@@ -1555,37 +1740,50 @@ impl Manager {
         rows
     }
 
-    /// Materialize `mysql.columns_priv` rows: one row per column grant.
+    /// Materialize `mysql.columns_priv` rows: one row per column grant, with
+    /// the column's privileges merged (TiDB stores a single row per column).
     pub fn column_priv_rows(&self) -> Vec<ColumnPrivRow> {
         let inner = self.inner.lock().expect("privilege lock");
-        let mut rows = Vec::new();
+        let mut merged: HashMap<(String, String, String, String, String), PrivilegeType> =
+            HashMap::new();
         for ((user, host), entries) in &inner.grants {
             for entry in entries {
                 if entry.db.is_empty() || entry.table.is_empty() {
                     continue;
                 }
                 for (bits, column) in &entry.columns {
-                    let name = bits
-                        .table_priv_set_names()
-                        .into_iter()
-                        .filter(|name| {
-                            matches!(*name, "Select" | "Insert" | "Update" | "References")
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    if name.is_empty() {
-                        continue;
-                    }
-                    rows.push(ColumnPrivRow {
-                        host: host.clone(),
-                        db: entry.db.clone(),
-                        user: user.clone(),
-                        table: entry.table.clone(),
-                        column: column.clone(),
-                        column_priv: name,
-                    });
+                    merged
+                        .entry((
+                            host.clone(),
+                            entry.db.clone(),
+                            user.clone(),
+                            entry.table.clone(),
+                            column.clone(),
+                        ))
+                        .and_modify(|acc| *acc = acc.union(*bits))
+                        .or_insert(*bits);
                 }
             }
+        }
+        let mut rows = Vec::new();
+        for ((host, db, user, table, column), bits) in merged {
+            let name = bits
+                .table_priv_set_names()
+                .into_iter()
+                .filter(|name| matches!(*name, "Select" | "Insert" | "Update" | "References"))
+                .collect::<Vec<_>>()
+                .join(",");
+            if name.is_empty() {
+                continue;
+            }
+            rows.push(ColumnPrivRow {
+                host,
+                db,
+                user,
+                table,
+                column,
+                column_priv: name,
+            });
         }
         rows.sort_by(|a, b| {
             (&a.host, &a.db, &a.user, &a.table, &a.column)
@@ -1749,6 +1947,7 @@ impl Manager {
                     host: h.clone(),
                     comment: attrs.comment.clone(),
                     resource_group: attrs.resource_group.clone(),
+                    extra: attrs.extra.clone(),
                 })
                 .collect(),
             require: inner
@@ -1884,6 +2083,7 @@ impl Manager {
                 UserAttributes {
                     comment: a.comment,
                     resource_group: a.resource_group,
+                    extra: a.extra,
                 },
             );
         }
@@ -1964,6 +2164,112 @@ impl Manager {
             .get(&user_key(user))
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Stage a direct `UPDATE mysql.user SET <X>_priv=…` edit. TiDB keeps the
+    /// edited grant table on disk; the in-memory cache only picks it up on
+    /// `FLUSH PRIVILEGES`.
+    pub fn stage_global_priv(&self, user: &UserIdentity, bits: PrivilegeType, enabled: bool) {
+        self.inner
+            .lock()
+            .expect("privilege lock")
+            .pending_user_privs
+            .push((user_key(user), bits, enabled));
+    }
+
+    /// Apply staged `mysql.user` edits (called by `FLUSH PRIVILEGES` after the
+    /// cache reload). Returns whether anything changed.
+    pub fn apply_pending_global_privs(&self) -> bool {
+        let mut inner = self.inner.lock().expect("privilege lock");
+        let pending = std::mem::take(&mut inner.pending_user_privs);
+        let edges = std::mem::take(&mut inner.pending_role_edges);
+        let changed = !pending.is_empty() || !edges.is_empty();
+        for ((from_user, from_host), (to_user, to_host)) in edges {
+            inner
+                .role_graph
+                .entry((to_user, to_host))
+                .or_default()
+                .insert((from_user, from_host));
+        }
+        for ((user, host), bits, enabled) in &pending {
+            let level = GrantLevel {
+                level: GrantLevelType::Global,
+                db_name: String::new(),
+                table_name: String::new(),
+            };
+            if *enabled {
+                let entries = inner
+                    .grants
+                    .entry((user.clone(), host.clone()))
+                    .or_default();
+                if let Some(entry) = entries.iter_mut().find(|e| same_level(e, &level)) {
+                    entry.privs = entry.privs.union(*bits);
+                    entry.table_privs = entry.table_privs.union(*bits);
+                } else {
+                    entries.push(GrantEntry {
+                        db: String::new(),
+                        table: String::new(),
+                        privs: *bits,
+                        table_privs: *bits,
+                        with_grant: false,
+                        columns: Vec::new(),
+                    });
+                }
+            } else if let Some(entries) = inner.grants.get_mut(&(user.clone(), host.clone()))
+                && let Some(entry) = entries
+                    .iter_mut()
+                    .find(|entry| entry.db.is_empty() && entry.table.is_empty())
+            {
+                entry.privs = entry.privs.difference(*bits);
+                entry.table_privs = entry.table_privs.difference(*bits);
+            }
+        }
+        changed
+    }
+
+    /// Stage one `INSERT INTO mysql.role_edges` row (visible after FLUSH).
+    pub fn stage_role_edge(&self, from: &UserIdentity, to: &UserIdentity) {
+        self.inner
+            .lock()
+            .expect("privilege lock")
+            .pending_role_edges
+            .push((user_key(from), user_key(to)));
+    }
+
+    /// Rows for the virtual `mysql.role_edges` table.
+    pub fn role_edge_rows(&self) -> Vec<(String, String, String, String)> {
+        let inner = self.inner.lock().expect("privilege lock");
+        let mut rows = Vec::new();
+        for ((to_user, to_host), roles) in &inner.role_graph {
+            for (from_user, from_host) in roles {
+                rows.push((
+                    from_host.clone(),
+                    from_user.clone(),
+                    to_host.clone(),
+                    to_user.clone(),
+                ));
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    /// Rows for the virtual `mysql.default_roles` table.
+    pub fn default_role_rows(&self) -> Vec<(String, String, String, String)> {
+        let inner = self.inner.lock().expect("privilege lock");
+        let mut rows = Vec::new();
+        for ((user, host), roles) in &inner.default_roles {
+            for (role_user, role_host) in roles {
+                rows.push((
+                    host.clone(),
+                    user.clone(),
+                    role_host.clone(),
+                    role_user.clone(),
+                ));
+            }
+        }
+        rows.sort();
+        rows
     }
 
     /// Rows for the virtual `mysql.user` table: one per created account, with
@@ -2230,6 +2536,8 @@ struct PersistAttributes {
     comment: Option<String>,
     #[serde(default)]
     resource_group: Option<String>,
+    #[serde(default)]
+    extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2427,6 +2735,40 @@ fn anonymous_expire_error() -> Error {
     Error::new(3016, "The password for anonymous user cannot be expired.")
 }
 
+/// `validate_password.enable` (TiDB's `validate_password` component): password
+/// plugins reject an account created without a password shorter than the
+/// configured minimum (default 8).
+fn validate_password_policy(
+    spec: &sealdb_parser::ast::UserSpec,
+    global: PasswordPolicy,
+) -> Result<()> {
+    if !global.validate_password_enable {
+        return Ok(());
+    }
+    let plugin = spec
+        .auth_plugin
+        .as_deref()
+        .unwrap_or("mysql_native_password")
+        .to_ascii_lowercase();
+    if !matches!(
+        plugin.as_str(),
+        "mysql_native_password" | "caching_sha2_password" | "tidb_sm3_password"
+    ) {
+        return Ok(());
+    }
+    let password = spec.auth.as_deref().unwrap_or("");
+    if (password.chars().count() as u64) < global.validate_password_length {
+        return Err(Error::new(
+            1819,
+            format!(
+                "Your password does not satisfy the current policy requirements (Require Password Length: {})",
+                global.validate_password_length
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn now_micros() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2539,6 +2881,8 @@ fn reuse_info(
         reuse_days: opts
             .and_then(|opts| opts.reuse_time)
             .unwrap_or(global.reuse_days),
+        validate_password_enable: global.validate_password_enable,
+        validate_password_length: global.validate_password_length,
     };
     if let Some(history) = decl.history {
         policy.history = history
@@ -2567,6 +2911,22 @@ fn push_history(inner: &mut Store, key: &(String, String), pwd: &str) {
     });
 }
 
+/// TiDB skips the password-history policy for auth plugins whose `AS` payload
+/// is not a password (LDAP DN, socket, token, …).
+fn auth_plugin_uses_password(plugin: &str) -> bool {
+    let lower = plugin.to_ascii_lowercase();
+    !(lower.is_empty()
+        || lower.starts_with("authentication_ldap_")
+        || matches!(
+            lower.as_str(),
+            "auth_socket"
+                | "tidb_auth_token"
+                | "tidb_session_token"
+                | "mysql_clear_password"
+                | "authentication_kerberos_client"
+        ))
+}
+
 /// `CREATE USER` records the initial password when the policy is enabled (no
 /// reuse check: the account has no history yet).
 fn insert_history_if_enabled(
@@ -2576,7 +2936,7 @@ fn insert_history_if_enabled(
     plugin: &str,
     policy: PasswordPolicy,
 ) {
-    if pwd.is_empty() || plugin.eq_ignore_ascii_case("tidb_auth_token") {
+    if pwd.is_empty() || !auth_plugin_uses_password(plugin) {
         return;
     }
     if !history_enabled(policy) {
@@ -2595,7 +2955,7 @@ fn verify_and_record_password(
     plugin: &str,
     policy: PasswordPolicy,
 ) -> Result<()> {
-    if pwd.is_empty() || plugin.eq_ignore_ascii_case("tidb_auth_token") {
+    if pwd.is_empty() || !auth_plugin_uses_password(plugin) {
         return Ok(());
     }
     let rows: Vec<PasswordHistoryRow> = inner
