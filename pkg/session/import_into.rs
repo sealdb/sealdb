@@ -132,7 +132,10 @@ pub fn validate(parsed: &ParsedImport) -> Result<()> {
     if !matches!(format.as_str(), "csv" | "parquet" | "sql") {
         return Err(Error::new(
             ERR_UNSUPPORTED_FORMAT,
-            format!("The FORMAT '{}' is not supported", parsed.format.as_deref().unwrap_or("")),
+            format!(
+                "The FORMAT '{}' is not supported",
+                parsed.format.as_deref().unwrap_or("")
+            ),
         ));
     }
     let mut seen: Vec<&str> = Vec::new();
@@ -171,17 +174,15 @@ pub fn validate(parsed: &ParsedImport) -> Result<()> {
     // (it is what "lines" are split on) and limits the header skip to one row.
     let option = |name: &str| parsed.options.iter().find(|o| o.name == name);
     if format == "csv" && option("split_file").is_some() {
-        if option("skip_rows")
-            .is_some_and(|o| matches!(&o.value, Some(Value::Int(n, _)) if *n > 1))
+        if option("skip_rows").is_some_and(|o| matches!(&o.value, Some(Value::Int(n, _)) if *n > 1))
         {
             return Err(Error::new(
                 ERR_INVALID_OPTION_VALUE,
                 "Invalid option value for skip_rows, should be <= 1 when split-file is enabled",
             ));
         }
-        let line_terminator_empty = option("lines_terminated_by").is_none_or(|o| {
-            !matches!(&o.value, Some(Value::Str(s)) if !s.is_empty())
-        });
+        let line_terminator_empty = option("lines_terminated_by")
+            .is_none_or(|o| !matches!(&o.value, Some(Value::Str(s)) if !s.is_empty()));
         if line_terminator_empty {
             return Err(Error::new(
                 ERR_INVALID_OPTION_VALUE,
@@ -472,7 +473,12 @@ mod tests {
 
     #[test]
     fn unknown_and_duplicate_options() {
-        assert_eq!(check("import into t from '/f.csv' with xx=1").unwrap_err().code, 8163);
+        assert_eq!(
+            check("import into t from '/f.csv' with xx=1")
+                .unwrap_err()
+                .code,
+            8163
+        );
         assert_eq!(
             check("import into t from '/f.csv' with detached, detached")
                 .unwrap_err()

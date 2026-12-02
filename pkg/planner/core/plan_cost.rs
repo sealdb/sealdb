@@ -6,6 +6,8 @@ pub const NET_FACTOR: f64 = 1.5;
 pub const CPU_FACTOR: f64 = 0.5;
 pub const HASH_FACTOR: f64 = 1.0;
 pub const SORT_FACTOR: f64 = 2.0;
+/// An index row is a narrow key, so TiDB charges a quarter of a table row.
+pub const INDEX_SCAN_FACTOR: f64 = 0.25;
 
 /// TiDB `stats.Table.Pseudo`: statistics only replace pseudo cardinality when
 /// the table has been analyzed (`version > 0`) *and* holds rows. An analyzed
@@ -93,6 +95,15 @@ pub fn index_lookup_cost(rows: f64) -> f64 {
     } else {
         rows * 100.0
     }
+}
+
+/// TiDB `PhysicalIndexMergeReader` price: every index arm scans narrow keys
+/// (`INDEX_SCAN_FACTOR` of a table row), and the surviving rows are fetched
+/// once through a `TableRowIDScan` that costs a sequential table row each. An
+/// arm over the clustered handle already reads the table, so its rows are
+/// charged the full table-scan price.
+pub fn index_merge_union_cost(index_rows: f64, table_range_rows: f64, rowid_rows: f64) -> f64 {
+    index_rows * INDEX_SCAN_FACTOR + (table_range_rows + rowid_rows) * SCAN_FACTOR
 }
 
 pub fn point_get_cost() -> f64 {

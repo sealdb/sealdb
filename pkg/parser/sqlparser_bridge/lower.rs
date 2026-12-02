@@ -6372,8 +6372,7 @@ fn validate_clustered_in_table_body(
                             // for it; `UNIQUE [KEY]` is a secondary index and
                             // never takes the suffix.
                             let inline_primary = contains_word(item, "primary")
-                                || (contains_word(item, "key")
-                                    && !contains_word(item, "unique"));
+                                || (contains_word(item, "key") && !contains_word(item, "unique"));
                             if !inline_primary {
                                 return Err(tidb_syntax_error_at(sql, start));
                             }
@@ -6396,7 +6395,8 @@ fn validate_clustered_in_table_body(
 /// Drops TiDB `CREATE TABLE` extension clauses sqlparser rejects:
 /// `PRIMARY KEY (c) CLUSTERED|NONCLUSTERED`, `INDEX (c) GLOBAL` index
 /// options, and `pre_split_regions=N` / `shard_row_id_bits=N` table options.
-fn strip_tidb_create_table_options(sql: &str) -> Result<String> {    let lower = sql.to_ascii_lowercase();
+fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
+    let lower = sql.to_ascii_lowercase();
     let start = [
         "create table",
         "create temporary table",
@@ -7165,7 +7165,8 @@ fn rewrite_extract_composite_units(sql: &str) -> String {
         if at_word_start && lower[i..].starts_with("extract") && word_boundary_at(bytes, i + 7) {
             let open = skip_ws_and_comments(bytes, i + 7);
             if open < bytes.len() && bytes[open] == b'(' {
-                if let Some((unit, inner_start, close)) = composite_extract_unit(&lower, bytes, open + 1)
+                if let Some((unit, inner_start, close)) =
+                    composite_extract_unit(&lower, bytes, open + 1)
                 {
                     out.push_str(&sql[i..open + 1]);
                     out.push('\'');
@@ -7192,9 +7193,15 @@ fn rewrite_extract_composite_units(sql: &str) -> String {
 /// Recognise `<composite unit> FROM <expr>)` starting just inside an
 /// `EXTRACT(`. Returns the unit, the offset of the value expression and the
 /// offset of the closing paren.
-fn composite_extract_unit(lower: &str, bytes: &[u8], start: usize) -> Option<(&'static str, usize, usize)> {
+fn composite_extract_unit(
+    lower: &str,
+    bytes: &[u8],
+    start: usize,
+) -> Option<(&'static str, usize, usize)> {
     let unit_start = skip_ws_and_comments(bytes, start);
-    if unit_start >= bytes.len() || !(bytes[unit_start].is_ascii_alphabetic() || bytes[unit_start] == b'_') {
+    if unit_start >= bytes.len()
+        || !(bytes[unit_start].is_ascii_alphabetic() || bytes[unit_start] == b'_')
+    {
         return None;
     }
     let mut unit_end = unit_start;
@@ -22278,7 +22285,10 @@ mod clustered_suffix_tests {
     fn inline_unique_key_clustered_is_syntax_error() {
         let (code, msg) = err_code_and_msg("create table t (a varchar(255) unique key clustered)");
         assert_eq!(code, ERR_PARSE_ERROR);
-        assert!(msg.contains("line 1 column 51 near \"clustered)\" "), "{msg}");
+        assert!(
+            msg.contains("line 1 column 51 near \"clustered)\" "),
+            "{msg}"
+        );
     }
 
     #[test]

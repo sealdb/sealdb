@@ -6479,11 +6479,13 @@ fn eval_extract(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result
         "DAY_HOUR" => day * 100 + hour,
         "DAY_MINUTE" => day * 10_000 + hour * 100 + minute,
         "DAY_SECOND" => day * 1_000_000 + hour * 10_000 + minute * 100 + second,
-        "DAY_MICROSECOND" => day * 1_000_000_000_000
-            + hour * 10_000_000_000
-            + minute * 100_000_000
-            + second * 1_000_000
-            + micro,
+        "DAY_MICROSECOND" => {
+            day * 1_000_000_000_000
+                + hour * 10_000_000_000
+                + minute * 100_000_000
+                + second * 1_000_000
+                + micro
+        }
         "HOUR_MINUTE" => hour * 100 + minute,
         "HOUR_SECOND" => hour * 10_000 + minute * 100 + second,
         "HOUR_MICROSECOND" => {

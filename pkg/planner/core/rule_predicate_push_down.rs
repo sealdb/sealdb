@@ -454,6 +454,10 @@ fn push_into(
             // A second pushdown must not drop the range the ranger already
             // picked (`not(isnull(key))` added by the join null rejection).
             let mut access_range = range_scan;
+            // The ranger detaches the predicates it folded into the access
+            // range; the range is EXPLAIN-only for execution, which re-reads
+            // the scanned rows, so they stay a real filter there.
+            let mut range_filter: Vec<ExprNode> = Vec::new();
             if access_range.is_none()
                 && pushed.is_none()
                 && selection_info.is_none()
@@ -476,8 +480,22 @@ fn push_into(
                         .iter()
                         .any(|c| c.restore_string() == expr.restore_string())
                 };
-                pushable.retain(|expr| !consumed(expr));
-                residual.retain(|expr| !consumed(expr));
+                pushable.retain(|expr| {
+                    if consumed(expr) {
+                        range_filter.push(expr.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                residual.retain(|expr| {
+                    if consumed(expr) {
+                        range_filter.push(expr.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
                 selection_info = None;
                 row_count = access.range.rows;
                 access_range = Some(access.range);
@@ -633,7 +651,13 @@ fn push_into(
                     handle_offsets,
                     pushed: and_opt(
                         pushed,
-                        ExprNode::compose_cnf(index_side.into_iter().chain(probe_side).collect()),
+                        ExprNode::compose_cnf(
+                            index_side
+                                .into_iter()
+                                .chain(probe_side)
+                                .chain(range_filter)
+                                .collect(),
+                        ),
                     ),
                 },
                 residual,

@@ -2131,6 +2131,11 @@ impl PlanBuilder {
         if select.joins.iter().any(|j| j.straight) || select_has_merge_join_hint(select) {
             return self.build_straight_merge_join(select, is, current_db, stats, prune_mode);
         }
+        if let Some(plan) =
+            self.build_natural_handle_merge_join(select, is, current_db, stats, prune_mode)?
+        {
+            return Ok(plan);
+        }
         if let Some(plan) = self.build_join_plan_dp(select, is, current_db, stats, prune_mode)? {
             return Ok(plan);
         }
@@ -2160,8 +2165,9 @@ impl PlanBuilder {
         // before access path selection so each can use the point get.
         // A comma join is an inner join: TiDB propagates its equality keys the
         // same way (`t1.b = t2.a` + `t1.b = 2333` finds `t2.a = 2333`).
-        let (left_derived, right_derived) =
-            if matches!(map_join_type(first.tp), JoinType::Inner | JoinType::Cross) {
+        let first_tp = map_join_type(first.tp);
+        let (mut left_derived, mut right_derived) =
+            if matches!(first_tp, JoinType::Inner | JoinType::Cross) {
                 derive_join_key_constants(
                     select,
                     &first.left,
@@ -2173,6 +2179,49 @@ impl PlanBuilder {
             } else {
                 (Vec::new(), Vec::new())
             };
+        // TiDB `predicate_push_down` moves single-side `ON` conjuncts into the
+        // inputs *before* access-path selection, so `ON t1.c = 'x'` can still
+        // seek an index on `t1`. The join-side block below repeats the push for
+        // the plan shape; these copies only inform the access path. Derived
+        // (CTE / view) sides are skipped: their plan is rebuilt from the CTE
+        // body, and folding the predicate into the side selection there makes
+        // it a root `Selection` instead of a cop filter.
+        let (early_left_on, early_right_on) = if matches!(first_tp, JoinType::Inner) {
+            let (_, left_side, right_side) =
+                split_single_side_on(&first.on, &first.left, &first.right, is, current_db);
+            let tables = [&first.left, &first.right];
+            let derived_side = |table: &TableName| {
+                named_cte(select.with.as_ref(), table.resolve_name())
+                    || is
+                        .and_then(|schema| {
+                            let (db, name) = table.qualified(current_db);
+                            schema.table_by_name(&db, &name)
+                        })
+                        .is_some_and(|info| info.is_view())
+            };
+            (
+                if derived_side(&first.left) {
+                    Vec::new()
+                } else {
+                    left_side
+                        .iter()
+                        .map(|conjunct| rewrite_col_tables(conjunct, &tables))
+                        .collect::<Vec<_>>()
+                },
+                if derived_side(&first.right) {
+                    Vec::new()
+                } else {
+                    right_side
+                        .iter()
+                        .map(|conjunct| rewrite_col_tables(conjunct, &tables))
+                        .collect::<Vec<_>>()
+                },
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        left_derived.extend(early_left_on.iter().cloned());
+        right_derived.extend(early_right_on.iter().cloned());
         let left_select = with_derived_selection(select, left_derived.clone());
         let right_select = with_derived_selection(select, right_derived.clone());
         let mut left = self.join_side(
@@ -2191,7 +2240,6 @@ impl PlanBuilder {
             stats,
             prune_mode,
         )?;
-        let first_tp = map_join_type(first.tp);
         // Tie the propagated constants to the side plans: `fold_pinned_join_on`
         // below may drop the equijoin key, so the mirrored `t2.b = 1` has to be
         // a real filter on `t2` or the CARTESIAN product keeps every row.
@@ -2309,12 +2357,23 @@ impl PlanBuilder {
             for conjunct in left_side {
                 let conjunct = rewrite_col_tables(&conjunct, &tables);
                 side_on_pins.push(conjunct.clone());
-                left = predicate_push_down(left, &conjunct, is, current_db);
+                // Already folded into the input's access path above.
+                if !early_left_on
+                    .iter()
+                    .any(|early| early.restore_string() == conjunct.restore_string())
+                {
+                    left = predicate_push_down(left, &conjunct, is, current_db);
+                }
             }
             for conjunct in right_side {
                 let conjunct = rewrite_col_tables(&conjunct, &tables);
                 side_on_pins.push(conjunct.clone());
-                right = predicate_push_down(right, &conjunct, is, current_db);
+                if !early_right_on
+                    .iter()
+                    .any(|early| early.restore_string() == conjunct.restore_string())
+                {
+                    right = predicate_push_down(right, &conjunct, is, current_db);
+                }
             }
             first_on = remaining;
         }
@@ -2588,6 +2647,180 @@ impl PlanBuilder {
             };
         }
         Ok(plan)
+    }
+
+    /// TiDB `PhysicalMergeJoin` over two ordered handle scans.
+    ///
+    /// An inner equijoin whose keys are both sides' integer clustered handles
+    /// gets its probe/build streams already sorted: the table reads run in
+    /// handle order (`keep order:true`) for free, so TiDB's cost model keeps
+    /// the MergeJoin instead of building a hash table. This also keeps the
+    /// scans on the table path — a covering secondary index would lose the
+    /// handle order and need a Sort.
+    fn build_natural_handle_merge_join(
+        &self,
+        select: &SelectStmt,
+        is: Option<&InfoSchema>,
+        current_db: &str,
+        stats: Option<&Handle>,
+        prune_mode: PartitionPruneMode,
+    ) -> Result<Option<PhysicalPlan>> {
+        if select.joins.len() != 1 || select.from_item.is_some() {
+            return Ok(None);
+        }
+        let join = &select.joins[0];
+        let (on, tp) = comma_join_effective_on(select, join);
+        if !matches!(tp, JoinType::Inner | JoinType::Cross) {
+            return Ok(None);
+        }
+        // An explicit index hint pins the access paths; leave those alone.
+        for table in [&join.left, &join.right] {
+            if table.use_index_hint || table.ignore_index_hint {
+                return Ok(None);
+            }
+        }
+        let Some(is) = is else {
+            return Ok(None);
+        };
+        let (left_db, left_name) = join.left.qualified(current_db);
+        let (right_db, right_name) = join.right.qualified(current_db);
+        let (Some(left_info), Some(right_info)) = (
+            is.table_by_name(&left_db, &left_name),
+            is.table_by_name(&right_db, &right_name),
+        ) else {
+            return Ok(None);
+        };
+        // Multi-partition reads do not return one globally ordered stream.
+        if left_info.is_view()
+            || right_info.is_view()
+            || left_info.partition.is_some()
+            || right_info.partition.is_some()
+        {
+            return Ok(None);
+        }
+        let (Some(left_key), Some(right_key)) = (
+            single_clustered_key(left_info),
+            single_clustered_key(right_info),
+        ) else {
+            return Ok(None);
+        };
+        let Some((left_col, right_col)) = join_key_columns(left_info, right_info, &on) else {
+            return Ok(None);
+        };
+        if !left_col.eq_ignore_ascii_case(&left_key) || !right_col.eq_ignore_ascii_case(&right_key)
+        {
+            return Ok(None);
+        }
+        // A secondary index led by the key is an alternative access path TiDB
+        // would price first; leave the choice to the generic planner.
+        for (info, table, column) in [
+            (left_info, &join.left, &left_key),
+            (right_info, &join.right, &right_key),
+        ] {
+            if info.find_index_covering(column).is_some_and(|index| {
+                !index.primary
+                    && index_allowed(table, index.name.o(), None)
+                    && !index_is_multi_valued(info, index)
+            }) {
+                return Ok(None);
+            }
+        }
+        for (info, column) in [(left_info, &left_key), (right_info, &right_key)] {
+            let Some(key) = info
+                .columns
+                .iter()
+                .find(|col| col.name.o().eq_ignore_ascii_case(column))
+            else {
+                return Ok(None);
+            };
+            if key.field_type.is_unsigned()
+                || key.field_type.eval_type() != sealdb_types::field_type::EvalType::Int
+            {
+                return Ok(None);
+            }
+        }
+        // A handle predicate in WHERE would seek a range/point instead of
+        // scanning in order; only a plain ordered scan feeds the join. The
+        // comma-join equality itself is part of the effective ON, so ignore it.
+        if let Some(filter) = select.selection.as_ref() {
+            let on_text = on.restore_string();
+            let mut columns = Vec::new();
+            for conjunct in filter.split_cnf_all() {
+                if conjunct.restore_string() == on_text {
+                    continue;
+                }
+                conjunct.collect_columns(&mut columns);
+            }
+            let hits_handle = |table: &TableName, handle: &str| {
+                columns.iter().any(|(qualifier, column)| {
+                    column.eq_ignore_ascii_case(handle)
+                        && qualifier.as_deref().is_some_and(|qualifier| {
+                            qualifier.eq_ignore_ascii_case(&table.name)
+                                || qualifier.eq_ignore_ascii_case(table.resolve_name())
+                        })
+                })
+            };
+            if hits_handle(&join.left, &left_key) || hits_handle(&join.right, &right_key) {
+                return Ok(None);
+            }
+        }
+        // Force the table path on both sides: the covering index the access
+        // path would otherwise pick cannot keep the handle order.
+        let mut left_table = join.left.clone();
+        left_table.use_indexes.clear();
+        left_table.ignore_indexes.clear();
+        left_table.use_index_hint = false;
+        left_table.ignore_index_hint = true;
+        let mut right_table = join.right.clone();
+        right_table.use_indexes.clear();
+        right_table.ignore_indexes.clear();
+        right_table.use_index_hint = false;
+        right_table.ignore_index_hint = true;
+        let left_plan =
+            self.join_side(select, &left_table, Some(is), current_db, stats, prune_mode)?;
+        let right_plan = self.join_side(
+            select,
+            &right_table,
+            Some(is),
+            current_db,
+            stats,
+            prune_mode,
+        )?;
+        let (Some(left), Some(right)) = (
+            ordered_table_scan(left_plan),
+            ordered_table_scan(right_plan),
+        ) else {
+            return Ok(None);
+        };
+        let (left_key, right_key) = merge_join_key_labels_for(
+            select,
+            current_db,
+            &join.left,
+            &join.right,
+            &on,
+            &join.using_cols,
+            Some(is),
+        );
+        let info = merge_join_info(
+            join.tp,
+            &join.left.name,
+            &join.right.name,
+            &left_key,
+            &right_key,
+            &on,
+        );
+        Ok(Some(PhysicalPlan::MergeJoin {
+            est_rows: None,
+            left: Box::new(left),
+            right: Box::new(right),
+            left_table: join.left.name.clone(),
+            right_table: join.right.name.clone(),
+            left_key,
+            right_key,
+            tp,
+            info,
+            on,
+        }))
     }
 
     /// TiDB outer-join reorder (`tidb_enable_outer_join_reorder`): a left-deep
@@ -4728,6 +4961,38 @@ fn join_key_columns(
         found = Some(pair);
     }
     found
+}
+
+fn ordered_table_scan(plan: PhysicalPlan) -> Option<PhysicalPlan> {
+    let PhysicalPlan::TableReader {
+        table,
+        partitions,
+        partition_names,
+        partition_access,
+        row_count,
+        stats_pseudo,
+        filter_est,
+        range_scan: None,
+        data_limit,
+        pushed,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    Some(PhysicalPlan::TableReader {
+        table,
+        partitions,
+        partition_names,
+        partition_access,
+        row_count,
+        stats_pseudo,
+        filter_est,
+        range_scan: None,
+        keep_order: true,
+        data_limit,
+        pushed,
+    })
 }
 
 /// First cross-side column equality among the ON conjuncts, as
@@ -7419,11 +7684,42 @@ fn cast_union_arms(
         };
         unified.push(ty);
     }
-    // Every arm already agrees: TiDB drops all the identity projections.
+    // Every arm already agrees: TiDB drops all the identity projections. A
+    // projection that survives above a partial (IndexMerge) arm is the set
+    // op's schema unification, so it still shows the output column remap.
     if fields
         .iter()
         .all(|arm| arm.iter().zip(&unified).all(|(a, b)| union_type_eq(a, b)))
     {
+        for (_, plan) in arms.iter_mut() {
+            let PhysicalPlan::Projection {
+                exprs,
+                child,
+                est_rows,
+            } = plan
+            else {
+                continue;
+            };
+            if !matches!(child.as_ref(), PhysicalPlan::IndexMerge { .. }) || exprs.len() != width {
+                continue;
+            }
+            if exprs
+                .iter()
+                .any(|expr| expr.contains("->") || expr.contains('('))
+            {
+                continue;
+            }
+            let remapped = exprs
+                .iter()
+                .enumerate()
+                .map(|(column, expr)| format!("{expr}->Column#{}", column_ids[column]))
+                .collect();
+            *plan = PhysicalPlan::Projection {
+                exprs: remapped,
+                child: child.clone(),
+                est_rows: *est_rows,
+            };
+        }
         return;
     }
     for (i, (_, plan)) in arms.iter_mut().enumerate() {
@@ -18719,16 +19015,32 @@ fn index_merge_plan(
             table_stats.is_some(),
         )
     };
-    if hinted.is_none()
-        && super::plan_cost::index_lookup_cost(rowid_est)
-            >= super::plan_cost::table_scan_cost(table_rows)
-    {
+    // TiDB prices an IndexMerge as the sum of its arm scans plus one rowid
+    // probe per surviving row, not as an `IndexLookUp` (which charges the
+    // double-read request batching per probed row). An index arm reads narrow
+    // keys, so it costs a fraction of a table row.
+    let merge_cost = if intersection {
+        super::plan_cost::index_lookup_cost(rowid_est)
+    } else {
+        let (index_rows, table_range_rows) =
+            paths
+                .iter()
+                .fold((0.0, 0.0), |(index_rows, table_rows), path| {
+                    let rows = path.range.as_ref().map_or(0.0, |range| range.rows);
+                    if path.table_range {
+                        (index_rows, table_rows + rows)
+                    } else {
+                        (index_rows + rows, table_rows)
+                    }
+                });
+        super::plan_cost::index_merge_union_cost(index_rows, table_range_rows, rowid_est)
+    };
+    if hinted.is_none() && merge_cost >= super::plan_cost::table_scan_cost(table_rows) {
         // Union (index ranges + row lookups) costs more than scanning the
         // table once: TiDB keeps the TableFullScan + Selection.
         if std::env::var("SEALDB_DEBUG_IM").is_ok() {
             eprintln!(
-                "IM reject cost rowid_est={rowid_est} lookup={} scan={}",
-                super::plan_cost::index_lookup_cost(rowid_est),
+                "IM reject cost rowid_est={rowid_est} merge={merge_cost} scan={}",
                 super::plan_cost::table_scan_cost(table_rows)
             );
         }
@@ -26226,6 +26538,44 @@ fn fill_join_est_rows(
                 right: Box::new(right),
                 left_table,
                 right_table,
+                on,
+            }
+        }
+        PhysicalPlan::MergeJoin {
+            est_rows,
+            tp,
+            left,
+            right,
+            left_table,
+            right_table,
+            left_key,
+            right_key,
+            info,
+            on,
+        } => {
+            let left = fill_join_est_rows(*left, is, current_db, stats, aliases);
+            let right = fill_join_est_rows(*right, is, current_db, stats, aliases);
+            let outer = matches!(tp, JoinType::LeftOuter | JoinType::RightOuter);
+            // An outer join cannot shrink below the preserved side, so the
+            // ON-side residual must not scale its cardinality; leave it unset
+            // and let `explain::est_rows` take the larger side.
+            let est_rows = if outer {
+                est_rows
+            } else {
+                est_rows.or_else(|| {
+                    join_est_by_ndv(&left, &right, tp, &on, is, current_db, stats, aliases)
+                })
+            };
+            PhysicalPlan::MergeJoin {
+                est_rows,
+                tp,
+                left: Box::new(left),
+                right: Box::new(right),
+                left_table,
+                right_table,
+                left_key,
+                right_key,
+                info,
                 on,
             }
         }

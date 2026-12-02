@@ -5985,3 +5985,15 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 状态：非转绿提交（3 个 commit）；manifest 未变，green 177 / in_progress 8 / pending 59（255 套）。
 - 阻塞/风险：本地 TiKV 侧 `clustered_index` 在 domain meta load 阶段报 `1213 / TxnNotFound`（`start_ts` 为陈旧 TSO，`meta/DDL` 键已被 GC），属本地集群状态问题；`-s tikv -t local/basic` 仍 PASS，需重置本地 PD/TiKV 后才能跑 TiKV 全量 gate。
 - 已尝试未落地：join 侧单表 `ON` 常量提前进入 access path（`side_access_select`）与「已下推 cop 过滤时仍由 ranger 取范围」（`rule_predicate_push_down`）会与执行期「按语句 WHERE 重新推导 access path」冲突，产生漏过滤（`t1.id2='1' and t2.id2='2'` 返回笛卡尔积），已回退；后续需让执行期直接使用计划里的访问范围（而不是重新推导）再推进。
+
+### 2026-12-02 — `executor/chunk_reuse` 转绿（green 178，R7 70/110）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目。
+- 聚簇整型主键等值连接：两侧连接键都是单列整型聚簇行柄、且 `WHERE` 没有行柄范围过滤时，TiDB 走 `MergeJoin` + 两侧 `TableReader keep order:true`，不再建哈希表。新增 `build_natural_handle_merge_join`（只接受单 join、无显式索引提示、非分区/视图、连接键即行柄，且选择率不被覆盖索引抢走），`fill_join_est_rows` 支持 `MergeJoin`：内连接按 `join_est_by_ndv` 估行；外连接不按 ON 残余谓词缩放（保留侧行数），与 `explain::est_rows` 的 `l.max(r)` 口径一致。
+- 单侧 `ON` 常量提前进访问路径：`ON t1.id2='1' and t2.id2='2'` 这类单侧合取式先折进该侧的 derived selection，使 access path 直接选 `IndexRangeScan(id2)`；CTE / 视图侧跳过这一提前折入（否则谓词会落成根 `Selection` 而不是 cop 过滤），仍由 join 侧 pushdown 处理。
+- ranger 消费谓词后的执行期过滤：`rule_predicate_push_down` 里 `IndexLookUp` 的索引范围谓词曾被 ranger 从 `Selection(Build)` 摘掉，执行期看不到过滤条件（`t1.id2='1' and t2.id2='2'` 退化成笛卡尔积 9 行）。现在被范围消费的合取式同时记入 `pushed`，EXPLAIN 形状不变、执行期按 `filter_rows` 生效。
+- EXPLAIN 缩进：`IndexMerge` 的 cop 子行统一用「祖先 spine + merge 根是否还有后续兄弟」计算前缀（`base_spine`），并让 `push_explain_row_spine` 把短 spine 补齐到节点深度；修复 `IndexMerge` 嵌在 `Union` 下缺失的 `│ ` 连续条，同时保持 `Selection(Probe)` 之下 `TableRowIDScan` 无多余竖线。
+- `UNION` 分支投影重映射：各分支类型一致时，保留 `Projection` 的 `IndexMerge` 分支把列表达式改写成 `->Column#{id}` 输出句柄（`t3.id1->Column#17`）。
+- 证据：`run-tests.sh -s memory -t executor/chunk_reuse --status pending` PASS；全量 memory gate `PASS: memory=187 tikv=0 skipped=68`（含 `cte`、`executor/index_merge_reader`、`executor/jointest/join` 无回归）。
+- 状态：manifest `executor/chunk_reuse` → `green`，green 178 / in_progress 8 / pending 58（255 套），R7 70/110。
+- 阻塞/风险：本地 TiKV 在 domain meta load 阶段报 `1213 / TxnNotFound`（陈旧 TSO，本地集群状态问题），本轮 TiKV 全量 gate 无法复跑。

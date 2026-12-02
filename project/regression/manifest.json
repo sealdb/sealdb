@@ -580,7 +580,7 @@
     {
       "name": "executor/chunk_reuse",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/executor/chunk_reuse.test",
       "result": "r/executor/chunk_reuse.result",
       "has_result": true,

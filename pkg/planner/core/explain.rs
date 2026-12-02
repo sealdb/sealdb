@@ -6680,6 +6680,24 @@ fn emit_cop_children(
             ..
         } => {
             let task = "cop[tikv]";
+            // Continuation bars for rows under the merge root: the ancestors
+            // above the merge plus the merge root's own later sibling. `cont`
+            // adds the gutter for a row nested below one of those children
+            // (`Some(true)` when that child still has a later sibling).
+            let base_spine = |cont: Option<bool>| {
+                let mut flags = spine.to_vec();
+                if depth >= 2 {
+                    // Gutter above the merge root: the ancestors' flags plus
+                    // whether the merge root itself has a later sibling.
+                    flags.resize(depth - 2, false);
+                    flags.push(!_parent_last);
+                } else {
+                    flags.clear();
+                }
+                // A nested row adds the gutter of the child it hangs below.
+                flags.extend(cont);
+                flags
+            };
             if paths.is_empty() {
                 // Legacy union shape: arms are derived from the selection at
                 // execution time, so EXPLAIN can only list the named indexes.
@@ -6690,7 +6708,7 @@ fn emit_cop_children(
                 let n = indexes.len();
                 for (i, index) in indexes.iter().enumerate() {
                     let last_idx = i + 1 == n;
-                    push_explain_row(
+                    push_explain_row_spine(
                         rows,
                         depth,
                         false,
@@ -6706,9 +6724,10 @@ fn emit_cop_children(
                                 "keep order:false".to_string()
                             },
                         },
+                        &base_spine(None),
                     );
                 }
-                push_explain_row(
+                push_explain_row_spine(
                     rows,
                     depth,
                     true,
@@ -6720,6 +6739,7 @@ fn emit_cop_children(
                         access: table_access(table, &[]),
                         info: "keep order:false".to_string(),
                     },
+                    &base_spine(Some(false)),
                 );
                 return true;
             }
@@ -6809,7 +6829,7 @@ fn emit_cop_children(
                     (residual, tid) => residual.or(tid),
                 };
                 if let Some(tid_selection) = selection_info {
-                    push_explain_row(
+                    push_explain_row_spine(
                         rows,
                         depth,
                         false,
@@ -6836,16 +6856,13 @@ fn emit_cop_children(
                             },
                             info: tid_selection,
                         },
+                        &base_spine(None),
                     );
                     if let Some(last) = rows.last_mut() {
                         last.id.push_str("(Build)");
                     }
                     // The probe row follows every arm, so the arm's child keeps
                     // the continuation bar.
-                    let mut spine = vec![false; depth];
-                    if depth > 0 {
-                        spine[depth - 1] = true;
-                    }
                     push_explain_row_spine(
                         rows,
                         depth + 1,
@@ -6858,14 +6875,14 @@ fn emit_cop_children(
                             access,
                             info,
                         },
-                        &spine,
+                        &base_spine(Some(true)),
                     );
                     continue;
                 }
                 let topn = path.topn.map(|(offset, count)| ("TopN", offset, count));
                 let limit = topn.or(path.limit.map(|(offset, count)| ("Limit", offset, count)));
                 let Some((wrapper, offset, count)) = limit else {
-                    push_explain_row(
+                    push_explain_row_spine(
                         rows,
                         depth,
                         false,
@@ -6877,6 +6894,7 @@ fn emit_cop_children(
                             access,
                             info,
                         },
+                        &base_spine(None),
                     );
                     if let Some(last) = rows.last_mut() {
                         last.id.push_str("(Build)");
@@ -6908,7 +6926,7 @@ fn emit_cop_children(
                 } else {
                     format!("offset:{offset}, count:{count}")
                 };
-                push_explain_row(
+                push_explain_row_spine(
                     rows,
                     depth,
                     false,
@@ -6924,16 +6942,13 @@ fn emit_cop_children(
                         access: String::new(),
                         info: wrapper_info,
                     },
+                    &base_spine(None),
                 );
                 if let Some(last) = rows.last_mut() {
                     last.id.push_str("(Build)");
                 }
                 // The arm has a later sibling (the probe row), so its child
                 // keeps the continuation bar.
-                let mut spine = vec![false; depth];
-                if depth > 0 {
-                    spine[depth - 1] = true;
-                }
                 push_explain_row_spine(
                     rows,
                     depth + 1,
@@ -6946,7 +6961,7 @@ fn emit_cop_children(
                         access,
                         info,
                     },
-                    &spine,
+                    &base_spine(Some(true)),
                 );
             }
             let rowid_info = if paths
@@ -6975,10 +6990,12 @@ fn emit_cop_children(
                 let probe_count = offset + count;
                 (format!("{by}, offset:0, count:{probe_count}"), probe_count)
             });
+            // The probe block is the merge root's last child, so its own
+            // continuation column is blank for the rows below it.
             if let Some(selection) = probe_selection {
                 let selection_est = root_est.as_ref().copied().unwrap_or(*probe_est);
                 if let Some((info, probe_count)) = &probe_topn_info {
-                    push_explain_row(
+                    push_explain_row_spine(
                         rows,
                         depth,
                         true,
@@ -6990,6 +7007,7 @@ fn emit_cop_children(
                             access: String::new(),
                             info: info.clone(),
                         },
+                        &base_spine(None),
                     );
                     if let Some(last) = rows.last_mut() {
                         last.id.push_str("(Probe)");
@@ -6998,7 +7016,7 @@ fn emit_cop_children(
                 // The probe Selection is the merge root's last child; the
                 // TableRowIDScan it filters hangs below it, so it must not keep
                 // a sibling continuation bar.
-                push_explain_row(
+                push_explain_row_spine(
                     rows,
                     if probe_topn_info.is_some() {
                         depth + 1
@@ -7014,13 +7032,18 @@ fn emit_cop_children(
                         access: String::new(),
                         info: explain_pushed_filter(table, selection),
                     },
+                    &base_spine(if probe_topn_info.is_some() {
+                        Some(false)
+                    } else {
+                        None
+                    }),
                 );
                 if let Some(last) = rows.last_mut()
                     && probe_topn_info.is_none()
                 {
                     last.id.push_str("(Probe)");
                 }
-                push_explain_row(
+                push_explain_row_spine(
                     rows,
                     if probe_topn_info.is_some() {
                         depth + 2
@@ -7036,10 +7059,15 @@ fn emit_cop_children(
                         access: table_access(table, &[]),
                         info: rowid_info,
                     },
+                    &base_spine(if probe_topn_info.is_some() {
+                        Some(false)
+                    } else {
+                        None
+                    }),
                 );
             } else {
                 if let Some((info, probe_count)) = &probe_topn_info {
-                    push_explain_row(
+                    push_explain_row_spine(
                         rows,
                         depth,
                         true,
@@ -7051,12 +7079,13 @@ fn emit_cop_children(
                             access: String::new(),
                             info: info.clone(),
                         },
+                        &base_spine(None),
                     );
                     if let Some(last) = rows.last_mut() {
                         last.id.push_str("(Probe)");
                     }
                 }
-                push_explain_row(
+                push_explain_row_spine(
                     rows,
                     if probe_topn_info.is_some() {
                         depth + 1
@@ -7072,6 +7101,7 @@ fn emit_cop_children(
                         access: table_access(table, &[]),
                         info: rowid_info,
                     },
+                    &base_spine(None),
                 );
                 if probe_topn_info.is_none()
                     && let Some(last) = rows.last_mut()
@@ -7801,7 +7831,10 @@ fn push_explain_row_spine(
     let prefix = if spine.is_empty() {
         tree_prefix(depth, last)
     } else {
-        tree_prefix_with_spine(spine, depth, last)
+        // Pad the ancestor flags to this node's depth: a short spine still has
+        // to indent every level instead of collapsing the prefix.
+        let spine = ancestors_spine(spine, depth);
+        tree_prefix_with_spine(&spine, depth, last)
     };
     // Pinned GLOBAL index reads render empty access objects as `NULL`.
     let access = render_access(row.access);
