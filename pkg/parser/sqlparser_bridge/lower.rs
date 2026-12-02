@@ -1934,6 +1934,7 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
         SqlStatement::Flush {
             object_type,
             location,
+            read_lock,
             ..
         } => Ok(Statement::Flush(FlushStmt {
             tp: match object_type {
@@ -1942,6 +1943,7 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
                 _ => FlushStmtType::Other,
             },
             no_write_to_binlog: location.is_some(),
+            read_lock: *read_lock,
         })),
         SqlStatement::Commit {
             chain, modifier, ..
@@ -10694,6 +10696,7 @@ struct ParsedUserOptions {
     auth_is_hash: bool,
     resource_group: Option<String>,
     comment: Option<String>,
+    attribute: Option<String>,
     require: Option<RequireClause>,
     password_expire: Option<PasswordExpireOption>,
     password_history: Option<Option<u64>>,
@@ -10709,6 +10712,7 @@ impl ParsedUserOptions {
             auth_is_hash: self.auth_is_hash,
             resource_group: self.resource_group,
             comment: self.comment,
+            attribute: self.attribute,
             require: self.require,
             password_expire: self.password_expire,
             password_history: self.password_history,
@@ -10786,6 +10790,13 @@ fn parse_user_options(bytes: &[u8], mut i: usize) -> Result<(ParsedUserOptions, 
             let start = skip_ws(bytes, i + "COMMENT".len());
             let (text, end) = read_quoted_or_ident(bytes, start);
             opts.comment = Some(text);
+            i = skip_ws(bytes, end);
+            continue;
+        }
+        if keyword_at(bytes, i, "ATTRIBUTE") {
+            let start = skip_ws(bytes, i + "ATTRIBUTE".len());
+            let (text, end) = read_quoted_or_ident(bytes, start);
+            opts.attribute = Some(text);
             i = skip_ws(bytes, end);
             continue;
         }
@@ -11049,6 +11060,20 @@ fn parse_alter_user(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)> {
     loop {
         i = skip_ws(bytes, i);
         let (user, after_user) = read_user_identity(bytes, i)?;
+        // TiDB's grammar allows `IDENTIFIED BY '…'` after `USER()` /
+        // `CURRENT_USER()`, but not the legacy `IDENTIFIED BY PASSWORD '…'`.
+        if user.username.is_empty() && user.hostname.is_empty() {
+            let mut j = skip_ws(bytes, after_user);
+            if keyword_at(bytes, j, "IDENTIFIED") {
+                j = skip_ws(bytes, j + "IDENTIFIED".len());
+                if keyword_at(bytes, j, "BY") {
+                    let pwd = skip_ws(bytes, j + "BY".len());
+                    if keyword_at(bytes, pwd, "PASSWORD") {
+                        return Err(syntax_error_at(bytes, pwd, pwd + "PASSWORD".len() - 1));
+                    }
+                }
+            }
+        }
         let (opts, after_opts) = parse_user_options(bytes, skip_ws(bytes, after_user))?;
         users.push(opts.into_spec(user));
         i = after_opts;
@@ -11860,6 +11885,16 @@ fn read_user_identity(bytes: &[u8], mut i: usize) -> Result<(UserIdentity, usize
             }
         }
         return Ok((UserIdentity::new("", ""), j));
+    }
+    // `USER()` is the same session account as `CURRENT_USER()`.
+    if keyword_at(bytes, i, "USER") {
+        let j = skip_ws(bytes, i + "USER".len());
+        if bytes.get(j) == Some(&b'(') {
+            let close = skip_ws(bytes, j + 1);
+            if bytes.get(close) == Some(&b')') {
+                return Ok((UserIdentity::new("", ""), close + 1));
+            }
+        }
     }
     let quoted = matches!(bytes.get(i), Some(b'\'') | Some(b'"') | Some(b'`'));
     let (user, after_user) = read_quoted_or_ident(bytes, i);
@@ -19712,10 +19747,10 @@ fn set_var_name_and_scope(
         }
     }
     // Keep leading `@` for user vars (`SET @a = 1`); `apply_set` strips
-    // `@`/`@@` when matching system variable names.
-    let raw = parts
-        .pop()
-        .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "empty SET variable name"))?;
+    // `@`/`@@` when matching system variable names. Component sysvars keep
+    // their dotted prefix (`validate_password.enable`), so join every part
+    // instead of keeping only the last one.
+    let raw = parts.join(".");
     Ok((raw, scope))
 }
 

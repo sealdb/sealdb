@@ -493,6 +493,8 @@ pub struct UserSpec {
     pub resource_group: Option<String>,
     /// `COMMENT '…'` user attribute.
     pub comment: Option<String>,
+    /// `ATTRIBUTE '<json>'` user attribute object.
+    pub attribute: Option<String>,
     /// `REQUIRE …` SSL/TLS requirement.
     pub require: Option<RequireClause>,
     /// `PASSWORD EXPIRE …` (the last occurrence wins).
@@ -529,6 +531,10 @@ impl UserSpec {
             ctx.write_str(" COMMENT ");
             ctx.write_str(&format!("'{comment}'"));
         }
+        if let Some(attribute) = &self.attribute {
+            ctx.write_str(" ATTRIBUTE ");
+            ctx.write_str(&format!("'{attribute}'"));
+        }
         match &self.password_expire {
             Some(PasswordExpireOption::Expire) => ctx.write_str(" PASSWORD EXPIRE"),
             Some(PasswordExpireOption::Default) => ctx.write_str(" PASSWORD EXPIRE DEFAULT"),
@@ -561,6 +567,7 @@ impl UserSpec {
             auth_is_hash: false,
             resource_group: None,
             comment: None,
+            attribute: None,
             require: None,
             password_expire: None,
             password_history: None,
@@ -1386,6 +1393,8 @@ pub enum FlushStmtType {
 pub struct FlushStmt {
     pub tp: FlushStmtType,
     pub no_write_to_binlog: bool,
+    /// `FLUSH TABLES ... WITH READ LOCK` (TiDB rejects it at execution).
+    pub read_lock: bool,
 }
 
 impl FlushStmt {
@@ -1398,6 +1407,9 @@ impl FlushStmt {
             FlushStmtType::Privileges => ctx.write_str("PRIVILEGES"),
             FlushStmtType::Tables => ctx.write_str("TABLES"),
             FlushStmtType::Other => ctx.write_str("STATUS"),
+        }
+        if self.read_lock {
+            ctx.write_str(" WITH READ LOCK");
         }
         Ok(())
     }
