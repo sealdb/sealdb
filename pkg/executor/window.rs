@@ -8,8 +8,8 @@ use sealdb_errno::{Error, Result};
 use sealdb_expression::eval_expr_with_row;
 use sealdb_parser::ast::SelectStmt;
 use sealdb_parser::ast::expressions::{
-    ExprNode, FuncCallExpr, WindowFrameBound, WindowFrameSpec, WindowFrameUnits, WindowFuncExpr,
-    WindowSpec,
+    ColumnNameExpr, ExprNode, FuncCallExpr, WindowFrameBound, WindowFrameSpec, WindowFrameUnits,
+    WindowFuncExpr, WindowSpec,
 };
 use sealdb_parser::format::RestoreCtx;
 use sealdb_types::Datum;
@@ -25,6 +25,10 @@ pub struct WindowExec {
 
 impl WindowExec {
     pub fn new(select: SelectStmt, child: Box<dyn Executor>) -> Self {
+        // `*` / `t.*` lowers to a literal marker; the window executor evaluates
+        // the select list itself, so it expands the star against the child's
+        // schema. The child's schema (e.g. a `TableReader`) is only finalised
+        // once it is opened, so expansion is deferred to `open()`.
         let schema = select.fields.iter().map(field_schema_name).collect();
         Self {
             child,
@@ -38,6 +42,23 @@ impl WindowExec {
 impl Executor for WindowExec {
     fn open(&mut self) -> Result<()> {
         self.child.open()?;
+        if self
+            .select
+            .fields
+            .iter()
+            .any(|field| is_star_field(&field.expr))
+        {
+            let mut fields = Vec::with_capacity(self.select.fields.len());
+            for field in self.select.fields.drain(..) {
+                if is_star_field(&field.expr) {
+                    fields.extend(expand_star_fields(self.child.schema()));
+                } else {
+                    fields.push(field);
+                }
+            }
+            self.select.fields = fields;
+            self.schema = self.select.fields.iter().map(field_schema_name).collect();
+        }
         let input_schema = self.child.schema().to_vec();
         let mut input = Vec::new();
         while let Some(chunk) = self.child.next()? {
@@ -677,6 +698,43 @@ fn compare_order(
         }
     }
     std::cmp::Ordering::Equal
+}
+
+/// `*` in a select list lowers to a `"*"` literal marker.
+fn is_star_field(expr: &ExprNode) -> bool {
+    matches!(expr, ExprNode::Value(v) if matches!(&v.datum, Datum::Bytes(b) if b == b"*"))
+}
+
+/// Expand a star select against the child's output columns. A qualified schema
+/// name (`db.t.a`) becomes the bare column when it is unambiguous so the
+/// header matches TiDB (`a`) while the row still binds by suffix match.
+fn expand_star_fields(schema: &[String]) -> Vec<sealdb_parser::ast::SelectField> {
+    let visible: Vec<&String> = schema
+        .iter()
+        .filter(|name| !name.starts_with('\u{1}'))
+        .collect();
+    let bare = |name: &str| name.rsplit('.').next().unwrap_or(name).to_string();
+    visible
+        .iter()
+        .map(|name| {
+            let base = bare(name);
+            let unique = visible
+                .iter()
+                .filter(|other| bare(other).eq_ignore_ascii_case(&base))
+                .count()
+                == 1;
+            let name = if unique { base } else { (*name).clone() };
+            sealdb_parser::ast::SelectField {
+                expr: ExprNode::Column(ColumnNameExpr {
+                    schema: None,
+                    table: None,
+                    name,
+                }),
+                as_name: None,
+                orig_text: None,
+            }
+        })
+        .collect()
 }
 
 fn field_schema_name(field: &sealdb_parser::ast::SelectField) -> String {

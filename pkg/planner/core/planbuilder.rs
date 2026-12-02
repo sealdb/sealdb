@@ -734,7 +734,7 @@ impl PlanBuilder {
                         // Sort by select-list ordinals: project the output first so
                         // `SortExec` resolves `ORDER BY n` against select fields.
                         // EXPLAIN shape stays `Sort → Projection → HashJoin`.
-                        let by_info = topn_by_info(select, current_db);
+                        let by_info = topn_by_info(select, is, current_db);
                         let exprs: Vec<String> = by_info
                             .split(", ")
                             .map(|label| label.trim_end_matches(":desc").to_string())
@@ -759,7 +759,7 @@ impl PlanBuilder {
                             select.limit,
                             select.offset,
                             est_rows,
-                            topn_by_info(select, current_db),
+                            topn_by_info(select, is, current_db),
                         );
                         // TiDB sizes a `LIMIT`ed single-table scan from the
                         // limit (`AdjustRowCountFor{Table,Index}ScanByLimit`).
@@ -1933,7 +1933,10 @@ impl PlanBuilder {
         // so `cte2 as c1 … WHERE c2.col_2` resolves (TiDB CTE output names).
         let columns = {
             let listed = cte.map(|cte| cte.col_name_list.clone()).unwrap_or_default();
-            if listed.is_empty() && !is_star_select(&seed_select) {
+            if listed.is_empty()
+                && !is_star_select(&seed_select)
+                && !seed_select.fields.iter().any(|f| is_star_field(&f.expr))
+            {
                 // Non-star seeds: AS aliases / column names become CTE output names.
                 // `SELECT *` keeps empty here so CTEExec inherits expanded seed schema.
                 cte_seed_output_names(&seed_select)
@@ -1941,13 +1944,70 @@ impl PlanBuilder {
                 listed
             }
         };
-        let mut seed = self.build_with_schema(
-            &Statement::Select(seed_select.clone()),
-            is,
-            current_db,
-            stats,
-            prune_mode,
-        )?;
+        // TiDB `DeriveTopNFromWindow` for a derived table: the row-number
+        // bound lives in the outer query's filter, so hand it to the window
+        // builder for the duration of the seed build.
+        let derive_hint = if derive_topn()
+            && cte.is_some_and(|cte| cte.derived)
+            && needs_window(&seed_select)
+        {
+            let win_col =
+                super::window::first_window_result_column_id(&seed_select, is, current_db);
+            let alias = seed_select.fields.iter().find_map(|field| {
+                matches!(field.expr, ExprNode::Window(_))
+                    .then_some(field.as_name.as_deref())
+                    .flatten()
+            });
+            let bound = select.selection.as_ref().and_then(|selection| {
+                super::window::window_row_bound_for_alias(selection, win_col, alias)
+            });
+            bound.map(|bound| (win_col, bound))
+        } else {
+            None
+        };
+        let derived_seed = cte.is_some_and(|cte| cte.derived);
+        let mut seed = {
+            // TiDB column pruning: when the consumer reads no output column of
+            // this CTE, a grouped seed keeps only its aggregates (the grouping
+            // keys still shape the result but are not projected).
+            let unused_output = select_uses_no_columns(select);
+            if unused_output
+                && needs_hash_agg(&seed_select)
+                && !seed_select.group_by.is_empty()
+            {
+                seed_select
+                    .fields
+                    .retain(|field| !matches!(field.expr, ExprNode::Column(_)));
+            }
+            with_cte_output_unused(unused_output, || {
+                with_derived_seed(derived_seed, || {
+                    with_derive_window_hint(derive_hint, || {
+                        // A window over a grouped CTE rebuilds the inlined seed
+                        // after the CTE result ids: TiDB numbers the aggregate
+                        // output two ids above the window's result column and
+                        // the cop partial two more above that.
+                        let window_seed_ids = if needs_window(select)
+                            && select.joins.is_empty()
+                            && !seed_select.group_by.is_empty()
+                        {
+                            replay_cte_window_column_id(select, is, current_db)
+                                .map(|win| (win, win + 2, win + 4))
+                        } else {
+                            None
+                        };
+                        with_cte_window_seed_ids(window_seed_ids, || {
+                            self.build_with_schema(
+                                &Statement::Select(seed_select.clone()),
+                                is,
+                                current_db,
+                                stats,
+                                prune_mode,
+                            )
+                        })
+                    })
+                })
+            })
+        }?;
         if !is_star_select(&seed_select)
             && !needs_hash_agg(&seed_select)
             && !needs_window(&seed_select)
@@ -6416,7 +6476,7 @@ fn apply_order_limit(
 /// Limit(cop) → scan`, with the scan's expected count clamped to the limit.
 /// The `data_limit` marker is EXPLAIN-only; execution keeps its own limit
 /// handling above the reader.
-fn push_limit_into_cop(plan: PhysicalPlan) -> PhysicalPlan {
+pub(crate) fn push_limit_into_cop(plan: PhysicalPlan) -> PhysicalPlan {
     match plan {
         PhysicalPlan::Limit {
             offset,
@@ -6789,18 +6849,36 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
             partition_access,
             row_count,
             range_scan,
-            pushed: None,
-        } => Ok(PhysicalPlan::IndexReader {
-            table,
-            index,
-            index_columns,
-            partitions,
-            partition_names,
-            partition_access,
-            row_count,
-            range_scan,
-            pushed: Some(bytes_info(&format!("COP_LIMIT|0|{count}"))),
-        }),
+            pushed,
+        } if pushed.is_none()
+            || pushed
+                .as_ref()
+                .and_then(plan_marker_text)
+                .is_some_and(|marker| marker.starts_with("KEEP_ORDER")) =>
+        {
+            // A window-ordered scan keeps its `KEEP_ORDER` marker so the pushed
+            // cop `Limit` still prints `IndexFullScan keep order:true`.
+            let keeps_order = pushed
+                .as_ref()
+                .and_then(plan_marker_text)
+                .is_some_and(|marker| marker.starts_with("KEEP_ORDER"));
+            let marker = if keeps_order {
+                format!("COP_LIMIT|0|{count}|KEEP_ORDER")
+            } else {
+                format!("COP_LIMIT|0|{count}")
+            };
+            Ok(PhysicalPlan::IndexReader {
+                table,
+                index,
+                index_columns,
+                partitions,
+                partition_names,
+                partition_access,
+                row_count,
+                range_scan,
+                pushed: Some(bytes_info(&marker)),
+            })
+        }
         PhysicalPlan::CTE {
             name,
             alias,
@@ -8585,6 +8663,45 @@ impl<'a> PlanColumnIds<'a> {
     }
 }
 
+/// Plan column id of a window function that reads an inlined CTE.
+///
+/// TiDB builds the `WITH` definitions first, then the CTE reference (which
+/// rebuilds the inlined body and its output columns), and only then allocates
+/// the window's result column. So the window id follows both the CTE body's
+/// cost and its output width instead of the base-table schema.
+pub(crate) fn replay_cte_window_column_id(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Option<usize> {
+    let with = select.with.as_ref()?;
+    let from = select.from.as_ref()?;
+    let cte = with.find(&from.name)?;
+    let mut ids = PlanColumnIds::new(is, current_db);
+    ids.consume_with(with);
+    let inline = ids
+        .lookup_cte(from.resolve_name())
+        .or_else(|| ids.lookup_cte(&from.name))?;
+    // An inlined CTE reference rebuilds the body and its output columns, and
+    // materialises the computed result columns in a projection of their own
+    // (`select count(*) cnt …` adds the `cnt` column on top of the aggregate's
+    // result). A materialized CTE only exposes its `CTETableReader` schema.
+    if inline.materialized {
+        ids.next += inline.width;
+    } else {
+        let computed = cte
+            .query
+            .fields
+            .iter()
+            .filter(|field| {
+                !matches!(field.expr, ExprNode::Column(_)) && !is_star_field(&field.expr)
+            })
+            .count();
+        ids.next += inline.body_cost + inline.width + computed;
+    }
+    Some(ids.alloc())
+}
+
 thread_local! {
     /// Table name → schema of the statement being built, used by EXPLAIN to
     /// qualify columns with their *own* schema (TiDB `Column.ExplainInfo`).
@@ -8642,6 +8759,20 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
     /// Whether the plan build in progress belongs to an `EXPLAIN` statement.
     static EXPLAIN_BUILD_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Depth of derived-table (`FROM (SELECT …) d`) seed builds in progress.
+    /// TiDB inlines such a table before the window plan is shaped, so the seed
+    /// has no query-level output projection of its own.
+    static DERIVED_SEED_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether the CTE whose seed is being built has its output columns left
+    /// unused by the consuming query block. TiDB prunes those columns, so an
+    /// output-shaping `Projection` above an inlined window is eliminated too.
+    static CTE_OUTPUT_UNUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Plan column ids of a CTE seed aggregate that is inlined under a window:
+    /// `(window result, aggregate output, cop partial)`. TiDB allocates them
+    /// when the window rebuilds the inlined CTE body, after the CTE's own
+    /// result schema ids.
+    static CTE_WINDOW_SEED_IDS: std::cell::Cell<Option<(usize, usize, usize)>> =
+        const { std::cell::Cell::new(None) };
     /// Whether the current statement runs inside an explicit transaction, where
     /// `SELECT … FOR UPDATE` point gets report `lock` in EXPLAIN.
     static EXPLICIT_TXN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -8674,6 +8805,13 @@ thread_local! {
     /// may split a decomposable aggregation into a partial one below an inner
     /// join plus a final aggregation above it.
     static AGG_PUSH_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// TiDB `tidb_opt_derive_topn` (default OFF): `DeriveTopNFromWindow`
+    /// pushes a `TopN` / `Limit` below a `row_number` window when the filter
+    /// above it bounds the row number.
+    static DERIVE_TOPN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Row bound for the derived table whose seed is being planned:
+    /// `(window plan column, rows)`.
+    static DERIVE_WINDOW_HINT: std::cell::Cell<Option<(usize, u64)>> = const { std::cell::Cell::new(None) };
     /// TiDB `tidb_opt_insubq_to_join_and_agg` (default ON): a non-correlated
     /// `x IN (SELECT …)` becomes an inner join with a de-duplicating aggregate
     /// on the subquery side instead of a semi join.
@@ -8742,6 +8880,106 @@ pub fn with_agg_push_down<T>(on: bool, f: impl FnOnce() -> T) -> T {
 /// Session `tidb_opt_agg_push_down` (TiDB default OFF).
 pub fn agg_push_down() -> bool {
     AGG_PUSH_DOWN.with(|c| c.get())
+}
+
+/// Run `f` with the session's `tidb_opt_derive_topn` visible to the builder.
+pub fn with_derive_topn<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let prev = DERIVE_TOPN.with(|c| c.replace(on));
+    let out = f();
+    DERIVE_TOPN.with(|c| c.set(prev));
+    out
+}
+
+/// Session `tidb_opt_derive_topn` (TiDB default OFF).
+pub fn derive_topn() -> bool {
+    DERIVE_TOPN.with(|c| c.get())
+}
+
+/// Set the `DeriveTopNFromWindow` bound (`(window plan column, rows)`) while a
+/// derived table's seed plan is built: the filter that bounds the row number
+/// stays on the outer query, so the window builder cannot see it directly.
+pub(crate) fn with_derive_window_hint<T>(hint: Option<(usize, u64)>, f: impl FnOnce() -> T) -> T {
+    let prev = DERIVE_WINDOW_HINT.with(|c| c.replace(hint));
+    let out = f();
+    DERIVE_WINDOW_HINT.with(|c| c.set(prev));
+    out
+}
+
+/// The active `DeriveTopNFromWindow` bound, if any.
+pub fn derive_window_hint() -> Option<(usize, u64)> {
+    DERIVE_WINDOW_HINT.with(|c| c.get())
+}
+
+/// Run `f` inside a derived-table seed build (TiDB inlines the derived table
+/// before shaping the plan, so the seed itself carries no output projection).
+pub(crate) fn with_derived_seed<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let depth = DERIVED_SEED_DEPTH.with(|c| c.get());
+    if on {
+        DERIVED_SEED_DEPTH.with(|c| c.set(depth + 1));
+    }
+    let out = f();
+    if on {
+        DERIVED_SEED_DEPTH.with(|c| c.set(depth));
+    }
+    out
+}
+
+/// True while a derived table's seed plan is being built.
+pub fn in_derived_seed() -> bool {
+    DERIVED_SEED_DEPTH.with(|c| c.get()) > 0
+}
+
+/// Run `f` while building a CTE seed whose output columns the consumer does
+/// not reference (TiDB prunes them).
+pub(crate) fn with_cte_output_unused<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let prev = CTE_OUTPUT_UNUSED.with(|c| c.get());
+    if on {
+        CTE_OUTPUT_UNUSED.with(|c| c.set(prev + 1));
+    }
+    let out = f();
+    CTE_OUTPUT_UNUSED.with(|c| c.set(prev));
+    out
+}
+
+/// True while building a CTE seed whose output is unused by its consumer.
+pub fn cte_output_unused() -> bool {
+    CTE_OUTPUT_UNUSED.with(|c| c.get()) > 0
+}
+
+/// Run `f` while building the aggregate seed of a CTE that a window reads,
+/// exposing the seed's TiDB plan column ids (`(window, agg output, partial)`).
+pub(crate) fn with_cte_window_seed_ids<T>(
+    ids: Option<(usize, usize, usize)>,
+    f: impl FnOnce() -> T,
+) -> T {
+    let prev = CTE_WINDOW_SEED_IDS.with(|c| c.get());
+    CTE_WINDOW_SEED_IDS.with(|c| c.set(ids));
+    let out = f();
+    CTE_WINDOW_SEED_IDS.with(|c| c.set(prev));
+    out
+}
+
+fn cte_window_seed_ids() -> Option<(usize, usize, usize)> {
+    CTE_WINDOW_SEED_IDS.with(|c| c.get())
+}
+
+/// A consuming query block that names no column of the CTE it reads: no star,
+/// no column reference (e.g. `SELECT count(*) FROM cte`, or a window over the
+/// CTE that reads none of its columns).
+fn select_uses_no_columns(select: &SelectStmt) -> bool {
+    if is_star_select(select)
+        || select.fields.iter().any(|f| is_star_field(&f.expr))
+        || !select.joins.is_empty()
+        || select.from_item.is_some()
+    {
+        return false;
+    }
+    let referenced = |expr: &ExprNode| !expr.referenced_columns().is_empty();
+    !select.fields.iter().any(|f| referenced(&f.expr))
+        && !select.selection.as_ref().is_some_and(referenced)
+        && !select.having.as_ref().is_some_and(referenced)
+        && !select.group_by.iter().any(referenced)
+        && !select.order_by.iter().any(|item| referenced(&item.expr))
 }
 
 /// Run `f` with the session's `tidb_enable_inl_join_inner_multi_pattern`
@@ -9499,7 +9737,11 @@ fn using_output_table(select: &SelectStmt, name: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn topn_by_info(select: &SelectStmt, current_db: &str) -> String {
+pub(crate) fn topn_by_info(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> String {
     let table = select.from.as_ref().map(|t| t.name.as_str());
     // `FROM information_schema.cluster_slow_query` keeps its own schema in the
     // ORDER BY label (`information_schema.cluster_slow_query.time`), not the
@@ -9513,6 +9755,38 @@ pub(crate) fn topn_by_info(select: &SelectStmt, current_db: &str) -> String {
     let from_derived_union = select.with.as_ref().is_some_and(|w| {
         table.is_some_and(|t| w.find(t).is_some_and(|cte| !cte.set_rest.is_empty()))
     });
+    let derived_window = select
+        .with
+        .as_ref()
+        .and_then(|w| table.and_then(|t| w.find(t)))
+        .filter(|cte| cte.derived && needs_window(&cte.query));
+    // TiDB inlines a derived window table before shaping the plan, so an
+    // `ORDER BY col` over it names the base table's column, not the alias
+    // (`…customer.secondary_key`, not `…nested.secondary_key`).
+    let derived_window_base = derived_window
+        .and_then(|cte| cte.query.from.as_ref())
+        .map(|from| from.resolve_name().to_string());
+    // TiDB also inlines the window itself: `ORDER BY rownumber` over the
+    // derived table sorts by the window's plan column (`Column#5`).
+    let derived_window_key = derived_window.and_then(|cte| {
+        cte.query
+            .fields
+            .iter()
+            .find_map(|field| {
+                matches!(field.expr, ExprNode::Window(_))
+                    .then(|| field.as_name.clone())
+                    .flatten()
+            })
+            .map(|alias| {
+                let scoped = table
+                    .map(|name| scoped_derived_window_query(select, name, &cte.query))
+                    .unwrap_or_else(|| (*cte.query).clone());
+                (
+                    alias,
+                    super::window::first_window_result_column_id(&scoped, is, current_db),
+                )
+            })
+    });
     let join_labels = join_star_output_labels(select, current_db);
     select
         .order_by
@@ -9521,13 +9795,33 @@ pub(crate) fn topn_by_info(select: &SelectStmt, current_db: &str) -> String {
             let base = match (&table, &item.expr) {
                 (_, ExprNode::Column(_)) if from_derived_union => "Column#3".to_string(),
                 (_, ExprNode::Column(col)) => {
+                    if let Some((alias, id)) = &derived_window_key
+                        && col.name.eq_ignore_ascii_case(alias)
+                        && col
+                            .table
+                            .as_deref()
+                            .is_none_or(|t| table.is_some_and(|tt| tt.eq_ignore_ascii_case(t)))
+                    {
+                        let key = format!("Column#{id}");
+                        return if item.desc {
+                            format!("{key}:desc")
+                        } else {
+                            key
+                        };
+                    }
                     // USING/NATURAL column: the output column follows the
                     // preserved side (`t2.a` for RIGHT JOIN, `t1.a` otherwise),
                     // then the qualifier the user wrote (`ORDER BY te.c`), and
                     // only then the statement's first table.
                     let owner = using_output_table(select, &col.name)
                         .or_else(|| col.table.clone())
-                        .or_else(|| table.map(|t| t.to_string()));
+                        .or_else(|| table.map(|t| t.to_string()))
+                        .map(|owner| match &derived_window_base {
+                            Some(base) if table.is_some_and(|t| t.eq_ignore_ascii_case(&owner)) => {
+                                base.clone()
+                            }
+                            _ => owner,
+                        });
                     match owner {
                         Some(t) => format!("{}.{t}.{}", schema_prefix(from_schema), col.name),
                         None => item.expr.restore_string(),
@@ -9894,6 +10188,41 @@ fn wrap_output_projection(
             };
         }
     }
+    // A derived table with a window function is inlined by TiDB before the
+    // window plan is shaped: its Window emits every column the scan needed
+    // (including the window's PARTITION BY / ORDER BY keys), so the outer
+    // `SELECT *` keeps a pruning Projection whenever the derived table drops
+    // one of them (`Projection ti.a, Column#6`). The executor already emits
+    // the derived schema, so the node is EXPLAIN-only.
+    if in_explain_build()
+        && !cte_output_unused()
+        && let Some(items) = derived_window_star_projection(select, is, current_db)
+    {
+        let win_col = items
+            .iter()
+            .find(|item| item.starts_with("Column#"))
+            .cloned();
+        let window_alias = select
+            .with
+            .as_ref()
+            .zip(select.from.as_ref())
+            .and_then(|(with, from)| with.find(&from.name))
+            .and_then(|cte| {
+                cte.query.fields.iter().find_map(|field| {
+                    matches!(field.expr, ExprNode::Window(_))
+                        .then(|| field.as_name.clone())
+                        .flatten()
+                })
+            });
+        let alias = select.from.as_ref().map(|from| from.name.clone());
+        return insert_derived_window_projection(
+            plan,
+            items,
+            win_col.as_deref(),
+            window_alias.as_deref(),
+            alias.as_deref(),
+        );
+    }
     // A bare `SELECT *` over a heap table keeps no SELECT-list Projection, but a
     // filter on `_tidb_rowid` makes the scan emit the hidden handle column as a
     // trailing output column. Project the user columns back out so consumers see
@@ -10239,6 +10568,291 @@ fn wrap_output_projection(
         child: Box::new(child),
         est_rows: None,
     }
+}
+
+/// Insert the derived-window output projection directly above the inlined
+/// derived plan. TiDB's query-level `ORDER BY` / `LIMIT` sit above the
+/// projection, so when our outer plan already carries one of those nodes the
+/// projection goes beneath it and the order key is renamed to the window's plan
+/// column (`ORDER BY rownumber` → `Column#5`).
+fn insert_derived_window_projection(
+    plan: PhysicalPlan,
+    items: Vec<String>,
+    win_col: Option<&str>,
+    window_alias: Option<&str>,
+    derived_alias: Option<&str>,
+) -> PhysicalPlan {
+    let wrap = |child: PhysicalPlan| PhysicalPlan::Projection {
+        exprs: items.clone(),
+        child: Box::new(child),
+        est_rows: None,
+    };
+    match plan {
+        PhysicalPlan::Sort { child, by_info } => {
+            let by_info = rename_window_order_key(&by_info, win_col, window_alias, derived_alias);
+            PhysicalPlan::Sort {
+                child: Box::new(wrap(*child)),
+                by_info,
+            }
+        }
+        PhysicalPlan::TopN {
+            child,
+            by_info,
+            offset,
+            count,
+        } => {
+            let by_info = rename_window_order_key(&by_info, win_col, window_alias, derived_alias);
+            PhysicalPlan::TopN {
+                child: Box::new(wrap(*child)),
+                by_info,
+                offset,
+                count,
+            }
+        }
+        PhysicalPlan::Limit {
+            child,
+            offset,
+            count,
+        } => PhysicalPlan::Limit {
+            child: Box::new(wrap(*child)),
+            offset,
+            count,
+        },
+        other => wrap(other),
+    }
+}
+
+/// Rename an `ORDER BY` key that names the derived table's window result to the
+/// window's plan column (`…DT.rownumber` → `Column#5`).
+fn rename_window_order_key(
+    by_info: &str,
+    win_col: Option<&str>,
+    window_alias: Option<&str>,
+    derived_alias: Option<&str>,
+) -> String {
+    let (Some(win_col), Some(window_alias)) = (win_col, window_alias) else {
+        return by_info.to_string();
+    };
+    by_info
+        .split(',')
+        .map(|part| {
+            let trimmed = part.trim();
+            let (key, suffix) = match trimmed.strip_suffix(":desc") {
+                Some(key) => (key, ":desc"),
+                None => (trimmed, ""),
+            };
+            let last = key.rsplit('.').next().unwrap_or(key);
+            let through_derived = derived_alias.is_none_or(|alias| {
+                key.split('.')
+                    .any(|segment| segment.eq_ignore_ascii_case(alias))
+            });
+            if last.eq_ignore_ascii_case(window_alias) && through_derived {
+                format!("{win_col}{suffix}")
+            } else {
+                format!("{key}{suffix}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The query of a derived table / CTE read by `select`, with the enclosing
+/// statement's `WITH` scope restored (minus the derived table itself).
+fn scoped_derived_window_query(
+    select: &SelectStmt,
+    derived_name: &str,
+    query: &SelectStmt,
+) -> SelectStmt {
+    let mut scoped = query.clone();
+    if let Some(with) = select.with.as_ref() {
+        let mut scope = scoped.with.clone().unwrap_or(WithClause {
+            is_recursive: false,
+            ctes: Vec::new(),
+        });
+        for cte in &with.ctes {
+            if cte.name.eq_ignore_ascii_case(derived_name)
+                || scope
+                    .ctes
+                    .iter()
+                    .any(|have| have.name.eq_ignore_ascii_case(&cte.name))
+            {
+                continue;
+            }
+            scope.ctes.push(cte.clone());
+        }
+        scoped.with = Some(scope);
+    }
+    scoped
+}
+
+/// Projection items TiDB keeps above an inlined derived table with a window
+/// function, or `None` when the derived table already exposes exactly the
+/// window's input columns (identity projection, eliminated).
+fn derived_window_star_projection(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Option<Vec<String>> {
+    if !is_star_select(select) || select.from_item.is_some() || !select.joins.is_empty() {
+        return None;
+    }
+    let from = select.from.as_ref()?;
+    let cte = select.with.as_ref()?.find(&from.name)?;
+    if !cte.derived || !needs_window(&cte.query) {
+        return None;
+    }
+    let seed = &cte.query;
+    let info = from_table_info(seed, is, current_db);
+    let table = seed
+        .from
+        .as_ref()
+        .map(|from| from.resolve_name().to_string())
+        .unwrap_or_default();
+    // Columns the derived table exposes as plain references (a star expands to
+    // every visible table column).
+    let mut plain: Vec<String> = Vec::new();
+    for field in &seed.fields {
+        if is_star_field(&field.expr) {
+            let info = info.as_ref()?;
+            plain.extend(
+                info.columns
+                    .iter()
+                    .filter(|col| !col.hidden)
+                    .map(|col| col.name.o().to_string()),
+            );
+        } else if let ExprNode::Column(col) = &field.expr {
+            plain.push(col.name.to_string());
+        }
+    }
+    // Columns the window's scan has to keep: the exposed ones plus whatever
+    // the seed's own filter and the window's PARTITION BY / ORDER BY read.
+    let mut needed: Vec<String> = plain.iter().map(|name| name.to_ascii_lowercase()).collect();
+    if let Some(selection) = &seed.selection {
+        needed.extend(
+            selection
+                .referenced_columns()
+                .iter()
+                .map(|(_, name)| name.to_ascii_lowercase()),
+        );
+    }
+    for field in &seed.fields {
+        let ExprNode::Window(window) = &field.expr else {
+            continue;
+        };
+        for expr in window
+            .spec
+            .partition_by
+            .iter()
+            .chain(window.spec.order_by.iter().map(|item| &item.expr))
+        {
+            needed.extend(
+                expr.referenced_columns()
+                    .iter()
+                    .map(|(_, name)| name.to_ascii_lowercase()),
+            );
+        }
+    }
+    needed.sort();
+    needed.dedup();
+    let mut exposed: Vec<String> = plain.iter().map(|name| name.to_ascii_lowercase()).collect();
+    exposed.sort();
+    exposed.dedup();
+    // The Window emits the SELECT list in its written order, so the derived
+    // table's own output already is the projection whenever it keeps exactly
+    // the columns the scan had to read (window's PARTITION BY / ORDER BY and
+    // the seed's filter included). Otherwise TiDB keeps a pruning Projection
+    // above the inlined window (e.g. `rownumber` only → `Projection Column#5`).
+    let mut windows_last = true;
+    let mut seen_window = false;
+    let mut last_ord = -1isize;
+    for field in &seed.fields {
+        if matches!(&field.expr, ExprNode::Window(_)) {
+            seen_window = true;
+            continue;
+        }
+        if seen_window {
+            windows_last = false;
+        }
+        let ExprNode::Column(col) = &field.expr else {
+            continue;
+        };
+        let Some(info) = info.as_ref() else {
+            continue;
+        };
+        let Some(ord) = info
+            .columns
+            .iter()
+            .position(|c| c.name.o().eq_ignore_ascii_case(&col.name))
+        else {
+            continue;
+        };
+        if ord as isize <= last_ord {
+            windows_last = false;
+        }
+        last_ord = ord as isize;
+    }
+    if !plain.is_empty() && exposed == needed && windows_last {
+        return None;
+    }
+    // The window select inherits the outer statement's CTE scope; restore it
+    // so the window's plan column id accounts for the inlined CTE
+    // (`Column#14`).
+    let scoped_seed = scoped_derived_window_query(select, &from.name, seed);
+    let seed = &scoped_seed;
+    let base = super::window::window_result_column_id(seed, is, current_db)
+        + seed
+            .fields
+            .iter()
+            .filter_map(|field| match &field.expr {
+                ExprNode::Window(window) => Some(
+                    window
+                        .spec
+                        .partition_by
+                        .iter()
+                        .filter(|expr| !matches!(expr, ExprNode::Column(_)))
+                        .count(),
+                ),
+                _ => None,
+            })
+            .sum::<usize>();
+    let windows = seed
+        .fields
+        .iter()
+        .filter(|field| matches!(&field.expr, ExprNode::Window(_)))
+        .count();
+    let prefix = schema_prefix(current_db);
+    let mut nth = 0usize;
+    let mut items = Vec::new();
+    for field in &seed.fields {
+        if is_star_field(&field.expr) {
+            let info = info.as_ref()?;
+            items.extend(
+                info.columns
+                    .iter()
+                    .filter(|col| !col.hidden)
+                    .map(|col| format!("{prefix}.{table}.{}", col.name.o())),
+            );
+        } else {
+            match &field.expr {
+                ExprNode::Column(col) => {
+                    items.push(format!("{prefix}.{table}.{}", col.name));
+                }
+                ExprNode::Window(_) => {
+                    // TiDB plans the innermost window first: the first field in
+                    // the SELECT list gets the highest plan column id.
+                    let id = if windows > 1 {
+                        base + windows - nth
+                    } else {
+                        base
+                    };
+                    items.push(format!("Column#{id}"));
+                    nth += 1;
+                }
+                _ => return None,
+            }
+        }
+    }
+    (!items.is_empty()).then_some(items)
 }
 
 /// True when the SELECT list's plain columns are not in table definition order
@@ -11814,7 +12428,6 @@ fn projection_column_base(
         // columns included) plus `_tidb_rowid` when the handle is not a
         // clustered index; the first derived expression column follows.
         PhysicalPlan::TableReader { .. }
-        | PhysicalPlan::Selection { .. }
         | PhysicalPlan::PointGet { .. }
         | PhysicalPlan::BatchPointGet { .. } => table.map(table_column_base).unwrap_or(6),
         _ => 1,
@@ -19274,7 +19887,9 @@ fn rewrite_derived_window_predicates(
             _ => None,
         })
         .collect();
-    let win_col = super::window::window_result_column_id(&cte.query, is, current_db);
+    let scoped_query = scoped_derived_window_query(select, &from.name, &cte.query);
+    let win_col =
+        super::window::first_window_result_column_id(&scoped_query, is, current_db);
     // `avg(int)` / `sum(int)` are DECIMAL in TiDB; their comparisons coerce
     // the other side with `cast(…, decimal(10,0))`. Ranking functions and
     // `count`/`min`/`max` keep integer types, so no cast is printed.
@@ -19405,14 +20020,27 @@ fn rewrite_window_result_refs(
             let left = rewrite_window_result_refs(&bin.left, alias, win_col, decimal);
             let right = rewrite_window_result_refs(&bin.right, alias, win_col, decimal);
             let compare = matches!(bin.op, Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge);
-            let (left, right) =
-                if compare && decimal && is_plan_column(&left) && !is_plan_column(&right) {
+            let (left, right) = if compare && decimal {
+                if is_plan_column(&left) && !is_plan_column(&right) {
                     (left, cast_operand(right))
-                } else if compare && decimal && is_plan_column(&right) && !is_plan_column(&left) {
+                } else if is_plan_column(&right) && !is_plan_column(&left) {
                     (cast_operand(left), right)
                 } else {
                     (left, right)
-                };
+                }
+            } else if compare && is_plan_column(&left) {
+                // TiDB `RefineComparedConstant`: an integer window result
+                // compared with `3.5` prints the folded row bound.
+                let right = refine_compared_constant(bin.op, &right).unwrap_or(right);
+                (left, right)
+            } else if compare && is_plan_column(&right) {
+                let left = flip_cmp_op(bin.op)
+                    .and_then(|op| refine_compared_constant(op, &left))
+                    .unwrap_or(left);
+                (left, right)
+            } else {
+                (left, right)
+            };
             ExprNode::Binary(BinaryOpExpr {
                 op: bin.op,
                 left: Box::new(left),
@@ -19449,6 +20077,30 @@ fn rewrite_window_result_refs(
         }),
         other => other.clone(),
     }
+}
+
+/// TiDB `RefineComparedConstant`: an integer column compared with a
+/// non-integer constant folds the constant to an integer by the comparison's
+/// rounding rule (`col < 3.5` → `col < 4`, `col <= 3.5` → `col <= 3`).
+fn refine_compared_constant(op: Op, constant: &ExprNode) -> Option<ExprNode> {
+    let datum = constant.const_datum()?;
+    if matches!(datum, Datum::I64(_) | Datum::U64(_)) {
+        return None;
+    }
+    let value = datum.as_f64().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    let refined = if value.fract() == 0.0 {
+        value as i64
+    } else {
+        match op {
+            Op::Lt | Op::Ge => value.ceil() as i64,
+            Op::Le | Op::Gt => value.floor() as i64,
+            _ => return None,
+        }
+    };
+    Some(value_expr(Datum::I64(refined)))
 }
 
 fn is_plain_projection(select: &SelectStmt) -> bool {
@@ -19877,7 +20529,25 @@ fn group_by_index_plan(
             return Some(index_plan(select, from, info, index, prune_mode, join_keys));
         }
     }
-    None
+    // No index orders the group keys, but a covering index still answers the
+    // aggregate from its narrower read: TiDB prices
+    // `SELECT count(*), a FROM t GROUP BY a` over `PRIMARY(b, a)` as an
+    // `IndexReader` + cop `HashAgg` (`index:HashAgg`), not a table scan.
+    // Joins pick each side's access path separately, so this single-table
+    // fallback does not apply there.
+    if !in_explain_build() || !select.joins.is_empty() {
+        return None;
+    }
+    info.indices
+        .iter()
+        .filter(|index| {
+            !index_ignored(from, index.name.o())
+                && !index_is_multi_valued(info, index)
+                && !super::expr_index::has_expression_part(info, index)
+        })
+        .filter(|index| select_covers_index_for(select, Some(&from.name), info, index))
+        .min_by_key(|index| index.columns.len())
+        .map(|index| index_plan(select, from, info, index, prune_mode, join_keys))
 }
 
 /// Scalar aggregate (`SELECT max(a) …`, no `GROUP BY`) over a covering index:
@@ -20171,6 +20841,33 @@ fn count_star_unique_join_plan(
         format!("funcs:count(1)->Column#{partial_col}"),
         1.0,
     ))
+}
+
+/// Does `plan` read an index whose key parts start with the GROUP BY columns,
+/// so a streaming aggregate sees each group contiguously?
+fn index_reader_orders_group(
+    plan: &PhysicalPlan,
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> bool {
+    let PhysicalPlan::IndexReader { index, .. } = plan else {
+        return false;
+    };
+    let Some(from) = &select.from else {
+        return false;
+    };
+    let Some(group_cols) = group_by_column_names(select).filter(|cols| !cols.is_empty()) else {
+        return false;
+    };
+    let (db, table) = from.qualified(current_db);
+    let Some(info) = is.and_then(|is| is.table_by_name(&db, &table)) else {
+        return false;
+    };
+    info.indices
+        .iter()
+        .find(|idx| idx.name.o().eq_ignore_ascii_case(index))
+        .is_some_and(|idx| index_has_group_prefix(info, idx, &group_cols))
 }
 
 fn group_by_column_names(select: &SelectStmt) -> Option<Vec<String>> {
@@ -20469,6 +21166,36 @@ fn scalar_agg_out_column(table: &str, current_db: &str, is: Option<&InfoSchema>)
     let info = is?.table_by_name(current_db, table)?;
     let clustered = info.pk_is_handle || info.common_handle;
     Some(info.columns.len() + 1 + usize::from(!clustered))
+}
+
+/// Output column of a scalar aggregate over an inlined derived window table:
+/// TiDB allocates it one id past the window's plan column
+/// (`row_number()->Column#5` → `funcs:count(1)->Column#6`).
+fn cte_window_agg_out_column(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Option<usize> {
+    let mut from = select.from.as_ref()?;
+    let mut with = select.with.as_ref()?;
+    for _ in 0..8 {
+        let cte = with.find(&from.name)?;
+        if !cte.derived {
+            return None;
+        }
+        if needs_window(&cte.query) {
+            let mut scoped = cte.query.clone();
+            scoped.with = Some(with.clone());
+            return Some(
+                super::window::first_window_result_column_id(&scoped, is, current_db) + 1,
+            );
+        }
+        from = cte.query.from.as_ref()?;
+        if let Some(inner) = cte.query.with.as_ref() {
+            with = inner;
+        }
+    }
+    None
 }
 
 /// TiDB `AllocPlanColumnID` over a join tree: the DataSources take the ids
@@ -21324,8 +22051,10 @@ fn build_agg_plan(
             false,
         );
     }
-    let keep_order =
-        matches!(plan, PhysicalPlan::IndexReader { .. }) && !select.group_by.is_empty();
+    // An index scan only streams the groups when its key parts start with the
+    // GROUP BY columns; a covering index on other keys leaves the groups
+    // unordered, so TiDB still runs a cop `HashAgg` (`index:HashAgg`).
+    let keep_order = index_reader_orders_group(&plan, select, is, current_db);
     let stream = select.group_by.is_empty() || keep_order;
     let partial_col = partial_agg_column_id(select);
 
@@ -21479,7 +22208,9 @@ fn build_agg_plan(
             );
         }
         // Scalar aggregation (empty-table StreamAgg push into TableReader).
-        let out_col = scalar_agg_out_column(table, &agg_db, is).unwrap_or(5);
+        let out_col = cte_window_agg_out_column(select, is, current_db)
+            .or_else(|| scalar_agg_out_column(table, &agg_db, is))
+            .unwrap_or(5);
         let field = select.fields.first();
         let fn_name = field
             .and_then(|f| match &f.expr {
@@ -21714,8 +22445,20 @@ fn build_agg_plan(
         // child task is a cop task. A root `Selection` (a condition the cop
         // cannot evaluate, e.g. one over a `VIRTUAL` generated column) leaves a
         // root task, so the whole aggregate runs at root and prints its real
-        // argument (`count(*)` → `funcs:count(1)`) with no cop partial.
-        if matches!(plan, PhysicalPlan::Selection { .. }) {
+        // argument (`count(*)` → `funcs:count(1)`) with no cop partial. An
+        // inlined derived table is transparent: its root Selection (or Window)
+        // is still a root task.
+        let root_task = match &plan {
+            PhysicalPlan::Selection { .. } => true,
+            PhysicalPlan::CTE {
+                inline: true, seed, ..
+            } => matches!(
+                seed.as_ref(),
+                PhysicalPlan::Selection { .. } | PhysicalPlan::Window { .. }
+            ),
+            _ => false,
+        };
+        if root_task {
             let info = format!("funcs:{fn_name}({arg})->Column#{out_col}");
             return (
                 if use_hash {
@@ -21902,12 +22645,19 @@ fn build_agg_plan(
     // partial state, so it keeps the grouped-aggregate id the enclosing block
     // reserved (`count(b) … GROUP BY a` → `Column#10`, `ORDER BY`/
     // `LIMIT` shapes → `Column#15`/`Column#16`).
-    let partial_col =
+    let mut partial_col =
         if cop_capable && (agg_arg == "1" || matches!(plan, PhysicalPlan::TableReader { .. })) {
             out_col + 1
         } else {
             partial_col
         };
+    let mut out_col = out_col;
+    // A CTE seed aggregate rebuilt under a window takes the ids TiDB hands out
+    // while the window inlines it, after the CTE result schema.
+    if let Some((_, cte_out, cte_partial)) = cte_window_seed_ids() {
+        out_col = cte_out;
+        partial_col = cte_partial;
+    }
     let mut root_funcs = vec![format!(
         "funcs:{agg_fn}(Column#{partial_col})->Column#{out_col}"
     )];
@@ -36062,6 +36812,86 @@ fn access_plan_inner(
                 })
                 .or(covering);
             if let Some(index) = preferred {
+                // A clustered PRIMARY KEY is the table's row store. TiDB seeks
+                // it as a `TableRangeScan` over the whole clustered key (so a
+                // non-covering `SELECT *` still works) instead of reading the
+                // same key through an `IndexReader`. A fully pinned unique key
+                // stays a `Point_Get` and is left to the point-get path below
+                // (`a = '111'` on `PRIMARY(a)`).
+                let pinned_point = index.unique
+                    && index.columns.iter().all(|part| {
+                        eqs.iter()
+                            .find(|(column, _)| column.eq_ignore_ascii_case(part.name.o()))
+                            .is_some_and(|(_, value)| {
+                                point_value_fits_column(info, part.name.o(), value)
+                            })
+                    });
+                if index.primary
+                    && info.pk_is_clustered()
+                    && !pinned_point
+                    && let Some(selection) = select.selection.as_ref()
+                {
+                    let total = table_row_count(stats, from, current_db);
+                    let conjuncts = selection.split_cnf();
+                    if let Some(access) = super::access_range::index_access_range(
+                        info,
+                        index,
+                        &conjuncts,
+                        total,
+                        None,
+                    ) {
+                        let residual: Vec<ExprNode> = conjuncts
+                            .iter()
+                            .filter(|conjunct| {
+                                !access
+                                    .consumed
+                                    .iter()
+                                    .any(|used| used.restore_string() == conjunct.restore_string())
+                            })
+                            .cloned()
+                            .collect();
+                        let mut plan = partitioned_table_reader(
+                            from,
+                            info,
+                            select.selection.as_ref(),
+                            prune_mode,
+                            stats,
+                            current_db,
+                        );
+                        if let PhysicalPlan::TableReader {
+                            range_scan,
+                            filter_est,
+                            row_count,
+                            pushed,
+                            ..
+                        } = &mut plan
+                        {
+                            *row_count = access.range.rows;
+                            *filter_est = clustered_range_rows(
+                                from, info, stats, current_db, selection,
+                            )
+                            .or_else(|| {
+                                Some(sealdb_statistics::pseudo::filter_rows(
+                                    &conjuncts, total,
+                                ))
+                            });
+                            *pushed = ExprNode::compose_cnf(residual.clone());
+                            let sel_text = ExprNode::compose_cnf(residual)
+                                .map(|filter| {
+                                    super::explain::explain_pushed_filter(&from.name, &filter)
+                                })
+                                .unwrap_or_default();
+                            let mut text = access.range.text.clone();
+                            if !sel_text.is_empty() {
+                                text.push_str(&format!("\u{1}SEL:{sel_text}"));
+                            }
+                            text.push_str(&format!("\u{1}SCAN:{:.2}", access.range.rows));
+                            *range_scan =
+                                Some(consumed_range_scan(&text, &access.consumed, from));
+                        }
+                        return plan;
+                    }
+                }
                 // PointGet needs every column of a unique key constrained; a
                 // composite-key prefix is an index range, not a single row.
                 if index.unique && index.columns.len() == 1 {

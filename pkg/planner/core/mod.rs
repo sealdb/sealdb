@@ -42,11 +42,12 @@ pub use plan_cache_lru::LRUPlanCache;
 pub use plan_cache_param::normalize_prep_cache_key;
 pub use planbuilder::{
     ILP_POLICY_AFFINITY_FORCE, ILP_POLICY_FORCE, ILP_POLICY_HINT_ONLY, PlanBuilder, agg_push_down,
-    cost_model_version, hashagg_cpu_amortized, inl_join_inapplicable_warnings,
+    cost_model_version, derive_topn, hashagg_cpu_amortized, inl_join_inapplicable_warnings,
     insubq_to_join_and_agg, mark_json_temporal_cast_fields, merged_star_columns,
     merged_star_visible_columns, normalize_bit_constants, normalize_comparison_literals,
     normalize_enum_constants, set_opt_fix_control_52869, take_index_lookup_pushdown_warnings,
-    using_dropped_columns, with_agg_push_down, with_cost_model_version, with_dirty_tables,
+    using_dropped_columns, with_agg_push_down, with_cost_model_version, with_derive_topn,
+    with_dirty_tables,
     with_explicit_txn, with_hashagg_concurrency, with_index_lookup_pushdown_policy,
     with_inl_join_inner_multi_pattern, with_insubq_to_join_and_agg, with_stable_result_mode,
 };

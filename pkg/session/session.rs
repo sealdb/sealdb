@@ -3305,6 +3305,16 @@ impl Session {
             .opt_agg_push_down
             .lock()
             .expect("session agg push down lock");
+        // TiDB `tidb_opt_derive_topn` (default OFF). Read through the generic
+        // sysvar path so `SET_VAR(tidb_opt_derive_topn=1)` also counts.
+        let opt_derive_topn = read_session_sysvar(self, "tidb_opt_derive_topn")
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "on" | "true"
+                )
+            })
+            .unwrap_or(false);
         let opt_insubq_to_join_and_agg = *self
             .opt_insubq_to_join_and_agg
             .lock()
@@ -3374,6 +3384,9 @@ impl Session {
                                                                 sealdb_planner::with_stable_result_mode(
                                                 ordered_result_mode,
                                                 || {
+                                                    sealdb_planner::with_derive_topn(
+                                                        opt_derive_topn,
+                                                        || {
                                                     if use_cache {
                                                         let cache = self.domain.plan_cache();
                                                         // Re-optimize every EXECUTE: the cached plan was built from the
@@ -3419,6 +3432,8 @@ impl Session {
                                                             prune_mode,
                                                         )
                                                     }
+                                                        },
+                                                    )
                                                 },
                                             )
                                                             },

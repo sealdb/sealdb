@@ -3214,6 +3214,26 @@ fn walk_with_parent(
             apply_factor,
         );
     }
+    // A per-partition `TopN` derived from a window is pushed into the table
+    // reader's cop task: TiDB renders `TableReader data:TopN` with the cop
+    // `TopN` below it and keeps no separate root `TopN`.
+    if let PhysicalPlan::TopN { child, by_info, .. } = plan
+        && by_info.starts_with("partition by ")
+        && matches!(child.as_ref(), PhysicalPlan::TableReader { .. })
+    {
+        return walk_with_parent(
+            child,
+            Some(plan),
+            depth,
+            last,
+            next_id,
+            rows,
+            under_order_projection,
+            spine,
+            deferred,
+            apply_factor,
+        );
+    }
     if let PhysicalPlan::CTE {
         seed, inline: true, ..
     } = plan
@@ -3680,7 +3700,11 @@ fn walk_with_parent(
         }
     }
     // RANGE: marker → TableRangeScan / IndexRangeScan access (overrides Selection).
-    if let Some(range) = range_marker(plan) {
+    // A pushed `TopN` wins: TiDB labels the reader `data:TopN` even when the
+    // input is a handle range.
+    if let Some(range) = range_marker(plan)
+        && topn_parent.is_none()
+    {
         match plan {
             PhysicalPlan::TableReader { .. } => {
                 info = "data:TableRangeScan".to_string();
@@ -3692,7 +3716,17 @@ fn walk_with_parent(
             _ => {}
         }
     }
-    if under_window && matches!(plan, PhysicalPlan::IndexReader { .. }) {
+    let window_forces_full_scan = under_window
+        && matches!(plan, PhysicalPlan::IndexReader { .. })
+        && range_marker(plan).is_none()
+        && !matches!(
+            plan,
+            PhysicalPlan::IndexReader {
+                pushed: Some(filter),
+                ..
+            } if !pushed_is_bytes_info(filter)
+        );
+    if window_forces_full_scan {
         info = "index:IndexFullScan".to_string();
     }
     let bushy = matches!(
@@ -3755,8 +3789,19 @@ fn walk_with_parent(
     };
     let row_est = if pushed_topn.is_some() {
         1.0
-    } else if let Some((_, _, count)) = topn_parent {
+    } else if let Some((by_info, _, count)) = topn_parent {
         if correlated_lookup {
+            est_rows(plan)
+        } else if by_info.starts_with("partition by ")
+            && matches!(
+                plan,
+                PhysicalPlan::IndexReader { .. }
+                    | PhysicalPlan::TableReader { .. }
+                    | PhysicalPlan::IndexLookUpReader { .. }
+            )
+        {
+            // A per-partition `TopN` cannot bound the whole input: the reader
+            // still emits every surviving row (`width * N` in the worst case).
             est_rows(plan)
         } else if matches!(
             plan,
@@ -4816,6 +4861,14 @@ fn emit_cop_children(
                 } else {
                     "keep order:false".to_string()
                 };
+                // A per-partition `TopN` cannot bound the whole input: its
+                // output is still every surviving row (`min(child, N×parts)`).
+                // An unpartitioned `TopN` keeps exactly `N` rows.
+                let topn_est = if by_info.starts_with("partition by ") {
+                    est_rows(plan)
+                } else {
+                    count as f64
+                };
                 push_explain_row_spine(
                     rows,
                     scan_depth,
@@ -4823,7 +4876,7 @@ fn emit_cop_children(
                     next_id,
                     CopRow {
                         name: "TopN",
-                        est: count as f64,
+                        est: topn_est,
                         task: scan_task,
                         access: String::new(),
                         info: format!("{by_info}, offset:{offset}, count:{count}"),
@@ -4833,7 +4886,6 @@ fn emit_cop_children(
                 // `StreamAgg → TopN → TableReader` from a `MIN`/`MAX`
                 // elimination keeps the null-reject `Selection` inside the cop
                 // task, below the pushed TopN.
-                let mut scan_depth = scan_depth;
                 if let Some((sel_est, sel_info)) = minmax_sel_pushed(pushed.as_ref())
                     .or_else(|| minmax_topn_pushed(pushed.as_ref()).map(|(_, est, sel)| (est, sel)))
                 {
@@ -4857,29 +4909,36 @@ fn emit_cop_children(
                     );
                     scan_depth += 1;
                 }
-                push_explain_row_spine(
-                    rows,
-                    scan_depth + 1,
-                    true,
-                    next_id,
-                    CopRow {
-                        name: "TableFullScan",
-                        est: scan_est,
-                        task: scan_task,
-                        access: scan_access,
-                        info: keep,
-                    },
-                    if under_bushy {
-                        if scan_spine.is_empty() {
-                            cop_spine
+                // A pushed `TopN` above a clustered-handle range keeps the
+                // range's residual cop `Selection` and `TableRangeScan`; let
+                // the range arm below render that subtree one level deeper.
+                if range_scan.is_some() {
+                    scan_depth += 1;
+                } else {
+                    push_explain_row_spine(
+                        rows,
+                        scan_depth + 1,
+                        true,
+                        next_id,
+                        CopRow {
+                            name: "TableFullScan",
+                            est: scan_est,
+                            task: scan_task,
+                            access: scan_access,
+                            info: keep,
+                        },
+                        if under_bushy {
+                            if scan_spine.is_empty() {
+                                cop_spine
+                            } else {
+                                &scan_spine
+                            }
                         } else {
-                            &scan_spine
-                        }
-                    } else {
-                        &[]
-                    },
-                );
-                return true;
+                            &[]
+                        },
+                    );
+                    return true;
+                }
             }
             if let Some((limit_offset, limit_count)) = *data_limit {
                 let cop_owned = bushy_cop_spine(spine, scan_depth, under_bushy, _parent_last);
@@ -5774,6 +5833,13 @@ fn emit_cop_children(
             if let Some((limit_offset, limit_count)) = cop_limit_pushed(pushed.as_ref()) {
                 // TiDB `PushLimitToCop` over a full index read:
                 // `Limit → IndexFullScan`.
+                if cop_limit_keeps_order(pushed.as_ref()) {
+                    scan_info = if *row_count >= 9_000.0 {
+                        "keep order:true, stats:pseudo".to_string()
+                    } else {
+                        "keep order:true".to_string()
+                    };
+                }
                 let limit_est = limit_count as f64;
                 push_explain_row_spine(
                     rows,
@@ -8607,8 +8673,17 @@ fn cop_proj_sel_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<
 /// executor drops the marker instead of filtering with it.
 pub fn cop_limit_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<(u64, u64)> {
     let rest = bytes_marker(pushed)?.strip_prefix("COP_LIMIT|")?;
-    let (offset, count) = rest.split_once('|')?;
+    let (offset, remainder) = rest.split_once('|')?;
+    let count = remainder.split('|').next()?;
     Some((offset.parse().ok()?, count.parse().ok()?))
+}
+
+/// `COP_LIMIT|…|KEEP_ORDER`: the cop `Limit` was pushed into a scan that still
+/// delivers the Window's index order (`IndexFullScan keep order:true`).
+fn cop_limit_keeps_order(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
+    bytes_marker(pushed).is_some_and(|marker| {
+        marker.starts_with("COP_LIMIT|") && marker.ends_with("|KEEP_ORDER")
+    })
 }
 
 /// `KEEP_ORDER` marker: IndexFullScan keeps order for MergeJoin/IndexHashJoin.
@@ -11096,6 +11171,15 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
                 let base = est_rows(child);
                 return str_match_filter_est(filter, base).unwrap_or(base * 0.8);
             }
+            // A `Window`'s output carries no column statistics, so TiDB sizes a
+            // Selection above it with the single 0.8 `selectionFactor`
+            // (regardless of the conjunct count). An inlined derived table is
+            // the same node after TiDB inlines the derived query, so unwrap the
+            // CTE wrapper first. This must precede the plan-build estimate,
+            // which comes from the column's pseudo range.
+            if matches!(unwrap_cte(child.as_ref()), PhysicalPlan::Window { .. }) {
+                return est_rows(child) * 0.8;
+            }
             if let Some(est) = built_est {
                 return *est;
             }
@@ -11138,11 +11222,6 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
                 // `ifnull(col, const) OR col IS NULL` over the null-supplying
                 // side of an outer join: TiDB sizes the root Selection with
                 // the plain 0.8 factor instead of the DNF product (0.8002).
-                est_rows(child) * 0.8
-            } else if matches!(child.as_ref(), PhysicalPlan::Window { .. }) {
-                // A `Window`'s output carries no column statistics, so TiDB
-                // sizes a Selection above it with the single 0.8
-                // `selectionFactor` (regardless of the conjunct count).
                 est_rows(child) * 0.8
             } else if table_scan_is_correlatable(child) && column_eq_is_cross_table(filter) {
                 // A correlated equality over a single table's scan (`t2.c2 =

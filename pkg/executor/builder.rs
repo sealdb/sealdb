@@ -216,9 +216,18 @@ impl ExecutorBuilder {
                 let topn = TopNExec::with_collations(by, collations, limit, offset, built);
                 Ok(trim_order_columns(Box::new(topn)))
             }
-            PhysicalPlan::Limit { child, .. } => {
-                let (limit, offset) =
-                    stmt_limit(stmt).ok_or_else(|| Error::unsupported("limit without select"))?;
+            PhysicalPlan::Limit {
+                child,
+                offset: plan_offset,
+                count,
+            } => {
+                // A derived window pushes its row bound into the seed as a
+                // `Limit` whose count lives only on the plan node; the seed
+                // statement itself carries no `LIMIT` clause.
+                let (limit, offset) = stmt_limit(stmt).unwrap_or((Some(*count), *plan_offset));
+                if limit.is_none() {
+                    return Err(Error::unsupported("limit without select"));
+                }
                 Ok(Box::new(LimitExec::new(
                     limit,
                     offset,
