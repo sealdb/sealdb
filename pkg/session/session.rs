@@ -2119,6 +2119,34 @@ impl Session {
                     if is_aggregate_do_expr(expr) {
                         continue;
                     }
+                    // A scalar subquery needs the planner's Apply path; run the
+                    // expression as a constant projection and discard the row.
+                    if expr.has_subquery() {
+                        let select = sealdb_parser::ast::SelectStmt {
+                            fields: vec![sealdb_parser::ast::SelectField {
+                                expr: expr.clone(),
+                                as_name: None,
+                                orig_text: None,
+                            }],
+                            from: None,
+                            joins: Vec::new(),
+                            from_item: None,
+                            selection: None,
+                            group_by: Vec::new(),
+                            having: None,
+                            order_by: Vec::new(),
+                            limit: None,
+                            offset: None,
+                            distinct: false,
+                            lock: Default::default(),
+                            lock_wait: Default::default(),
+                            with: None,
+                            text: String::new(),
+                            synthesized: false,
+                        };
+                        self.execute_one_inner(&Statement::Select(select))?;
+                        continue;
+                    }
                     sealdb_expression::with_current_db(current_db.as_str(), || {
                         sealdb_expression::eval_expr(expr)
                     })?;
