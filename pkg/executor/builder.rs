@@ -4036,6 +4036,7 @@ fn is_system_const_func(name: &str) -> bool {
             | "schema"
             | "current_role"
             | "current_role_json"
+            | "current_resource_group"
     )
 }
 

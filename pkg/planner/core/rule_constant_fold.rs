@@ -47,6 +47,8 @@ fn is_volatile_func(name: &str) -> bool {
             | "current_user"
             | "session_user"
             | "system_user"
+            | "current_role"
+            | "current_resource_group"
             | "version"
             | "found_rows"
             | "row_count"

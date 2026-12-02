@@ -422,6 +422,10 @@ thread_local! {
     static CURRENT_DB: RefCell<String> = const { RefCell::new(String::new()) };
     /// Authenticated session identity (`user@host`), for `CURRENT_USER()`.
     static CURRENT_USER: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Active roles for `CURRENT_ROLE()` (`NONE` when the session has none).
+    static CURRENT_ROLE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Statement resource group for `CURRENT_RESOURCE_GROUP()`.
+    static CURRENT_RESOURCE_GROUP: RefCell<Option<String>> = const { RefCell::new(None) };
     /// TiDB `tidb_window_concurrency` (default 5; suite sets 1 / 4).
     static WINDOW_CONCURRENCY: Cell<u64> = const { Cell::new(DEFAULT_WINDOW_CONCURRENCY) };
 }
@@ -459,6 +463,24 @@ pub fn set_current_user_identity(user: Option<String>) -> Option<String> {
 
 pub fn current_user_identity() -> Option<String> {
     CURRENT_USER.with(|cell| cell.borrow().clone())
+}
+
+/// Set the active-role text (`NONE` when empty) that `CURRENT_ROLE()` reads.
+pub fn set_current_role(role: Option<String>) -> Option<String> {
+    CURRENT_ROLE.with(|cell| cell.replace(role))
+}
+
+pub fn current_role_identity() -> Option<String> {
+    CURRENT_ROLE.with(|cell| cell.borrow().clone())
+}
+
+/// Set the statement resource group that `CURRENT_RESOURCE_GROUP()` reads.
+pub fn set_current_resource_group(group: Option<String>) -> Option<String> {
+    CURRENT_RESOURCE_GROUP.with(|cell| cell.replace(group))
+}
+
+pub fn current_resource_group() -> Option<String> {
+    CURRENT_RESOURCE_GROUP.with(|cell| cell.borrow().clone())
 }
 
 thread_local! {
@@ -1892,6 +1914,18 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 None => Datum::Null,
             })
         }
+        // `CURRENT_ROLE()`: active roles, or `NONE` when the session has none.
+        "CURRENT_ROLE" => Ok(Datum::Bytes(
+            current_role_identity()
+                .unwrap_or_else(|| "NONE".to_string())
+                .into_bytes(),
+        )),
+        // `CURRENT_RESOURCE_GROUP()`: the group this statement runs in.
+        "CURRENT_RESOURCE_GROUP" => Ok(Datum::Bytes(
+            current_resource_group()
+                .unwrap_or_else(|| "default".to_string())
+                .into_bytes(),
+        )),
         // `DATABASE()` / `SCHEMA()`: the session's current database.
         "DATABASE" | "SCHEMA" => {
             let db = current_db_name();

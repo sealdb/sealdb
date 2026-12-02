@@ -452,6 +452,19 @@ impl Session {
 
     pub fn set_current_user(&self, user: UserIdentity) {
         let defaults = self.domain.privilege().default_roles(&user);
+        // A user-level `ALTER USER … RESOURCE GROUP` applies to new sessions
+        // (TiDB `sessionctx/sessionstates` restores it at login).
+        if let Some(group) = self
+            .domain
+            .privilege()
+            .user_attributes(&user)
+            .resource_group
+        {
+            *self
+                .resource_group
+                .lock()
+                .expect("session resource group lock") = group;
+        }
         *self.current_user.lock().expect("session current_user lock") = user;
         *self.active_roles.lock().expect("session active roles lock") = defaults;
     }
@@ -1648,14 +1661,25 @@ impl Session {
             &self.sql_mode.lock().expect("session sql_mode lock"),
             "NO_AUTO_CREATE_USER",
         ));
-        sealdb_privilege::set_thread_active_roles(
-            self.active_roles
-                .lock()
-                .expect("session active roles lock")
-                .clone(),
-        );
+        let active_roles = self
+            .active_roles
+            .lock()
+            .expect("session active roles lock")
+            .clone();
+        sealdb_privilege::set_thread_active_roles(active_roles.clone());
         // `CURRENT_USER()` / `USER()` read the same identity.
         sealdb_expression::set_current_user_identity(Some(self.current_user().display()));
+        // `CURRENT_ROLE()` reports the active roles (`NONE` when empty).
+        let role_text = if active_roles.is_empty() {
+            "NONE".to_string()
+        } else {
+            active_roles
+                .iter()
+                .map(|role| role.display())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        sealdb_expression::set_current_role(Some(role_text));
         self.check_privilege(stmt)?;
         // `UPDATE mysql.user SET Select_priv='Y'` + `FLUSH PRIVILEGES`.
         if let Statement::Update(update) = stmt {
@@ -3162,6 +3186,7 @@ impl Session {
         // publish the processlist row executors see. Both must happen before the
         // executor is built — `information_schema` scans materialize eagerly.
         let (statement_rg, rg_warnings) = self.resolve_resource_group(stmt);
+        sealdb_expression::set_current_resource_group(Some(statement_rg.clone()));
         self.publish_process_info(&current_db, stmt, &statement_rg);
         let _process_guard = ProcessInfoGuard;
         self.publish_ddl_jobs();
@@ -9882,14 +9907,29 @@ fn resource_group_hints(text: &str) -> Vec<String> {
     let lower = text.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut from = 0;
-    while let Some(idx) = lower[from..].find("resource_group") {
-        let after = from + idx + "resource_group".len();
-        if let Some(args) = text[after..].trim_start().strip_prefix('(')
-            && let Some(end) = args.find(')')
-        {
-            out.push(args[..end].trim().to_string());
+    // Only optimizer hint comments carry `RESOURCE_GROUP(...)`; the builtin
+    // `CURRENT_RESOURCE_GROUP()` in the select list must not match.
+    while let Some(open) = lower[from..].find("/*+") {
+        let start = from + open + 3;
+        let Some(close) = lower[start..].find("*/") else {
+            break;
+        };
+        let block = &text[start..start + close];
+        let block_lower = &lower[start..start + close];
+        let mut block_from = 0;
+        while let Some(idx) = block_lower[block_from..].find("resource_group") {
+            let after = block_from + idx + "resource_group".len();
+            if let Some(args) = block[after..].trim_start().strip_prefix('(')
+                && let Some(end) = args.find(')')
+            {
+                let name = args[..end].trim().to_string();
+                if !name.is_empty() {
+                    out.push(name);
+                }
+            }
+            block_from = after;
         }
-        from = after;
+        from = start + close + 2;
     }
     out
 }
@@ -12330,6 +12370,19 @@ fn system_var_result(session: &Session, stmt: &Statement) -> Result<Option<Query
                         .cloned()
                         .unwrap_or(sealdb_types::Datum::Null);
                     row.push(datum);
+                    continue;
+                }
+                // `CURRENT_ROLE` without parentheses is TiDB's role function, not
+                // a system variable (`SELECT CURRENT_ROLE` → `NONE`).
+                if col.table.is_none()
+                    && !col.name.starts_with('@')
+                    && col.name.eq_ignore_ascii_case("current_role")
+                {
+                    row.push(sealdb_types::Datum::Bytes(
+                        sealdb_expression::current_role_identity()
+                            .unwrap_or_else(|| "NONE".to_string())
+                            .into_bytes(),
+                    ));
                     continue;
                 }
                 let global = col
