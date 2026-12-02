@@ -4177,8 +4177,11 @@ impl Session {
                         );
                 let mut system_target = false;
                 for spec in &alter.users {
-                    let is_self = spec.user.username == user.username
-                        && spec.user.hostname.eq_ignore_ascii_case(&user.hostname);
+                    // An empty identity is `CURRENT_USER()` / `USER()`.
+                    let is_self = (spec.user.username.is_empty()
+                        && spec.user.hostname.is_empty())
+                        || (spec.user.username == user.username
+                            && spec.user.hostname.eq_ignore_ascii_case(&user.hostname));
                     if is_self {
                         continue;
                     }

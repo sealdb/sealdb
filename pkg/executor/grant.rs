@@ -220,10 +220,20 @@ impl Executor for GrantExec {
                 persist_priv = true;
             }
             Statement::AlterUser(alter) => {
+                // `CURRENT_USER()` / `USER()` lower to an empty identity; the
+                // session resolves it to the account on this connection.
+                let mut alter = alter.clone();
+                let caller =
+                    sealdb_privilege::thread_user().unwrap_or_else(|| self.current_user.clone());
+                for spec in &mut alter.users {
+                    if spec.user.username.is_empty() && spec.user.hostname.is_empty() {
+                        spec.user = caller.clone();
+                    }
+                }
                 let warnings = self
                     .domain
                     .privilege()
-                    .alter_user(alter, self.domain.password_policy())?;
+                    .alter_user(&alter, self.domain.password_policy())?;
                 for (code, message) in warnings {
                     // `ALTER USER IF EXISTS` reports missing accounts as notes.
                     sealdb_expression::note_message(i32::from(code), message);
