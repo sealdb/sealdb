@@ -1358,6 +1358,24 @@ fn reset_tikv_schemas(storage: Arc<dyn sealdb_kv::Storage>) -> Result<()> {
         txn.commit()?;
     }
     let session = new_session(storage);
+    // Direct DML against the grant tables (`INSERT INTO mysql.role_edges`,
+    // `UPDATE mysql.user SET …`) also writes physical rows. Reads are served by
+    // the privilege manager, but the physical PRIMARY KEYs survive DROP
+    // DATABASE, so a second run on the same cluster would hit `1062 Duplicate
+    // entry '%-r_1-%-u_1'` where a fresh TiDB instance starts empty.
+    for table in [
+        "user",
+        "db",
+        "tables_priv",
+        "columns_priv",
+        "global_priv",
+        "global_grants",
+        "password_history",
+        "role_edges",
+        "default_roles",
+    ] {
+        let _ = session.execute_stmt(&format!("DELETE FROM mysql.`{table}`"));
+    }
     let listed = session
         .execute_stmt("SELECT SCHEMA_NAME FROM information_schema.schemata ORDER BY SCHEMA_NAME")?;
     for row in listed.rows {
