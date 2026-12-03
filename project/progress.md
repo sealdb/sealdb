@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-02（green 181 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-03（green 183 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -26,7 +26,7 @@
 | infra | import + record + runner + fail-lock | `done` | `import_tidb_itest.sh` / `record_tidb_itest.sh` / manifest |
 | R1 | select, show, types/* | `green` | 四套件 Mem+TiKV 全绿；进入 R2 |
 | R2 | join / subquery / agg / window / cte | `in_progress` | `cte` / `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` green |
-| R3 | point_get / index / partition / explain* | `in_progress` | partition 五套件 + `explain-non-select-stmt` / `globalindex/point_get` / `explain_stats` / `planner/core/point_get_plan`（含 `casetest/point_get_plan`）/ `access_path_selection` / `clustered_index` / `explain` / `executor/point_get` / `executor/batch_point_get` / `explain_shard_index` / `explain_easy_stats` green；9 套件 `in_progress` |
+| R3 | point_get / index / partition / explain* | `in_progress` | partition 五套件 + `explain-non-select-stmt` / `globalindex/point_get` / `explain_stats` / `planner/core/point_get_plan`（含 `casetest/point_get_plan`）/ `access_path_selection` / `clustered_index` / `explain` / `executor/point_get` / `executor/batch_point_get` / `explain_shard_index` / `explain_easy_stats` / `planner/core/physical_plan` green；3 套件 `in_progress` |
 | R4–R7 | plan_cache / session / ddl / CBO | `pending` | **R6 已收口（35/35）**：`ddl/affinity` / `ddl/column` / `ddl/column_change` / `ddl/default_as_expression` / `ddl/index_modify` / `ddl/fail_db` / `infoschema/v2` / `statistics/overflow_calc` 等全绿；R7 `planner/cardinality/trace` / `util/admin` / globalindex 若干 green；其余依赖前波 |
 | D | *tiflash* / *mpp* | `deferred` | 不丢弃，延后 |
 
@@ -6030,6 +6030,18 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 证据：`run-tests.sh -s memory -t collation_agg_func --status in_progress` PASS；`-s tikv -t collation_agg_func --status in_progress -k` PASS；`-t expression/misc` Mem PASS（回归修复）；全量 memory gate `PASS: memory=189 tikv=0 skipped=66`。
 - 状态：manifest `collation_agg_func` → `green`，green 181 / in_progress 7 / pending 56（255 套），R2 18/22。
 - 阻塞/风险：无（TiKV 本地集群已重置后复验通过）。
+
+### 2026-12-03 — `planner/core/physical_plan` 转绿（green 183，R3 34/48）
+
+- 细节：见 [status-report.md](./status-report.md) §1 本轮条目（`EXPLAIN FORMAT='hint'` 还原、废弃 `INL_MERGE_JOIN` 的索引嵌套循环形状、外表访问路径）。
+- `FORMAT='hint'`：`explain_hint` 由「单向收集 `use_index`」改为 TiDB 口径——先按物理计划 pre-order 回放提示（`IndexJoin` → `inl_join`/`inl_hash_join` 并钉内表、表扫描 `use_index(... )`、索引读 `use_index` + `no_order_index`），再把语句自带的 `/*+ … */` 逐条规范化后追加（标识符逐段反引号、`@sel_N` 作用域还原），以 `, ` 连接；新增 `original_hints` / `render_hint_arg` / `split_hint_args`（按括号深度与反引号/字符串状态切分）。
+- 提示贯通：`ExplainExec` 增加 `hint_text`，`executor/builder.rs` 从 `EXPLAIN` 的内层语句取原文（`INSERT`/`UPDATE`/`DELETE` 按各自 `text`，`EXPLAIN ANALYZE` 同径），`explain_result` 透传给渲染器。
+- 废弃提示：`inl_merge_join(<单表>)` 在 `inl_join_hint` 里按 `InlJoinHintKind::Hash` 解析（`INL_HASH_JOIN` 的 EXPLAIN 形状），但不参与 `inl_join_inapplicable_warnings`（只保留解析期的 1815 弃用告警）；多表写法仍走既有代价形状，避免影响 `executor/index_lookup_merge_join` 等金样。
+- 外表访问路径：`inl_join_hint_plan` 的 outer 侧改用通用 `access_plan`（把 `ON`/`WHERE` 的单表谓词折进 selection 后选路），提示只钉 inner；仅当结果仍是 `TableReader` 时保留原先预置基数的 reader，非 reader 路径跳过 overlay。
+- 回归修复：`executor/index_lookup_join`（多表 `INL_MERGE_JOIN` 误报 inapplicable）、`executor/index_lookup_merge_join`（分区表多表提示被改成 IndexHashJoin）。
+- 证据：`run-tests.sh -s memory -t planner/core/physical_plan` PASS；`-s tikv -t planner/core/physical_plan` PASS；全量 gate `PASS: memory=192 tikv=0 skipped=63`、`PASS: memory=0 tikv=189 skipped=66`（0 mismatch）。
+- 状态：manifest `planner/core/physical_plan` → `green`，green 183 / in_progress 6 / pending 55（255 套），R3 34/48。
+- 阻塞/风险：`inl_merge_join` 的多表写法只按单表提示映射到 IndexJoin，若后续需要更细的 TiDB 逐条提示语义需扩展 `inl_join_hint`。
 
 ### 2026-12-03 — `rule_derive_topn_from_window` 转绿（green 182，R2 19/22）
 

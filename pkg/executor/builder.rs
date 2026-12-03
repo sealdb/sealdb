@@ -1175,11 +1175,12 @@ impl ExecutorBuilder {
                 analyze,
                 child,
             } => {
+                let inner = match stmt {
+                    Statement::Explain(explain) => explain.stmt.as_ref(),
+                    other => other,
+                };
+                let hint_text = explain_hint_text(inner);
                 if *analyze {
-                    let inner = match stmt {
-                        Statement::Explain(explain) => explain.stmt.as_ref(),
-                        other => other,
-                    };
                     let child_exec = Self::build(
                         child,
                         inner,
@@ -1191,9 +1192,14 @@ impl ExecutorBuilder {
                         *format,
                         child.as_ref().clone(),
                         child_exec,
+                        hint_text,
                     )))
                 } else {
-                    Ok(Box::new(ExplainExec::new(*format, child.as_ref().clone())))
+                    Ok(Box::new(ExplainExec::new(
+                        *format,
+                        child.as_ref().clone(),
+                        hint_text,
+                    )))
                 }
             }
         }
@@ -6079,4 +6085,24 @@ fn columns_for_session(
         out.push(row);
     }
     out
+}
+
+/// Statement text whose `/*+ … */` block `EXPLAIN FORMAT='hint'` restores.
+///
+/// `EXPLAIN` carries the inner statement (including `EXPLAIN ANALYZE`), and a
+/// DML hint block belongs to the DML statement, not the nested query, so only
+/// hints written inside the `SELECT` body affect the plan for those.
+fn explain_hint_text(stmt: &Statement) -> String {
+    match stmt {
+        Statement::Select(select) => select.text.clone(),
+        Statement::Insert(insert) => match (&insert.select, &insert.select_set) {
+            (Some(select), _) => select.text.clone(),
+            (None, Some(set)) => set.first.text.clone(),
+            _ => String::new(),
+        },
+        Statement::Update(update) => update.text.clone(),
+        Statement::Delete(delete) => delete.text.clone(),
+        Statement::Explain(explain) => explain_hint_text(&explain.stmt),
+        _ => String::new(),
+    }
 }

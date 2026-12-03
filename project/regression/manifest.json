@@ -2116,7 +2116,7 @@
     {
       "name": "planner/core/physical_plan",
       "wave": "R3",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/physical_plan.test",
       "result": "r/planner/core/physical_plan.result",
       "has_result": true,

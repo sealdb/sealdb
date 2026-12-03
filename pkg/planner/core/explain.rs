@@ -15,6 +15,7 @@ pub struct ExplainRow {
 pub fn explain_result(
     plan: &PhysicalPlan,
     format: ExplainFormat,
+    hint_text: &str,
 ) -> (Vec<String>, Vec<Vec<String>>) {
     match format {
         ExplainFormat::Row | ExplainFormat::Brief | ExplainFormat::PlanCache => {
@@ -50,7 +51,10 @@ pub fn explain_result(
             vec!["dot contents".to_string()],
             vec![vec![explain_dot(plan)]],
         ),
-        ExplainFormat::Hint => (vec!["hint".to_string()], vec![vec![explain_hint(plan)]]),
+        ExplainFormat::Hint => (
+            vec!["hint".to_string()],
+            vec![vec![explain_hint(plan, hint_text)]],
+        ),
         ExplainFormat::TidbJson => (
             vec!["TiDB_JSON".to_string()],
             vec![vec![explain_tidb_json(plan)]],
@@ -64,8 +68,9 @@ pub fn explain_result(
     }
 }
 
-/// TiDB `FORMAT='hint'`: the optimizer hints that reproduce the chosen plan.
-fn explain_hint(plan: &PhysicalPlan) -> String {
+/// TiDB `FORMAT='hint'`: the optimizer hints that reproduce the chosen plan,
+/// followed by the hints the statement was written with.
+fn explain_hint(plan: &PhysicalPlan, stmt_text: &str) -> String {
     let db = sealdb_expression::current_db_name();
     let db = if db.is_empty() {
         "select".to_string()
@@ -74,22 +79,146 @@ fn explain_hint(plan: &PhysicalPlan) -> String {
     };
     let mut hints = Vec::new();
     collect_plan_hints(plan, &db, &mut hints);
-    hints.join("\n")
+    hints.extend(original_hints(stmt_text));
+    hints.join(", ")
 }
 
 fn collect_plan_hints(plan: &PhysicalPlan, db: &str, out: &mut Vec<String>) {
     let mut named = |table: &str, index: Option<&str>| match index {
-        Some(idx) => out.push(format!("use_index(@`sel_1` `{db}`.`{table}` `{idx}`)")),
+        Some(idx) => {
+            out.push(format!("use_index(@`sel_1` `{db}`.`{table}` `{idx}`)"));
+            // A plan-derived index read is not used to keep order, so TiDB pins
+            // that choice with `NO_ORDER_INDEX` as well.
+            out.push(format!("no_order_index(@`sel_1` `{db}`.`{table}` `{idx}`)"));
+        }
         None => out.push(format!("use_index(@`sel_1` `{db}`.`{table}` )")),
     };
     match plan {
         PhysicalPlan::TableReader { table, .. } => named(table, None),
-        PhysicalPlan::IndexReader { table, index, .. } => named(table, Some(index.as_str())),
+        PhysicalPlan::IndexReader { table, index, .. }
+        | PhysicalPlan::IndexLookUpReader { table, index, .. } => {
+            named(table, Some(index.as_str()))
+        }
+        PhysicalPlan::IndexJoin { info, inner, .. } => {
+            if let Some(table) = plan_leaf_table(inner) {
+                let hint = if info.starts_with("IndexHashJoin|") {
+                    "inl_hash_join"
+                } else {
+                    "inl_join"
+                };
+                out.push(format!("{hint}(`{db}`.`{table}`)"));
+            }
+        }
         _ => {}
     }
     for child in children_of(plan) {
         collect_plan_hints(child, db, out);
     }
+}
+
+/// Table label a reader-most plan node prints in `table:…`.
+fn plan_leaf_table(plan: &PhysicalPlan) -> Option<&str> {
+    match plan {
+        PhysicalPlan::TableReader { table, .. }
+        | PhysicalPlan::IndexReader { table, .. }
+        | PhysicalPlan::IndexLookUpReader { table, .. } => Some(table),
+        PhysicalPlan::Selection { child, .. }
+        | PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::UnionScan { child, .. }
+        | PhysicalPlan::Sort { child, .. }
+        | PhysicalPlan::Limit { child, .. } => plan_leaf_table(child),
+        _ => None,
+    }
+}
+
+/// The `/*+ … */` block(s) of the statement, restored the way TiDB prints
+/// them: identifiers backticked, scope names as `@`sel_N``.
+fn original_hints(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("/*+") {
+        let after = &rest[start + 3..];
+        let Some(end) = after.find("*/") else {
+            break;
+        };
+        for item in split_hint_args(after[..end].trim(), ',') {
+            if let Some(rendered) = render_original_hint(item.trim()) {
+                out.push(rendered);
+            }
+        }
+        rest = &after[end + 2..];
+    }
+    out
+}
+
+fn render_original_hint(item: &str) -> Option<String> {
+    let open = item.find('(')?;
+    let close = item.rfind(')')?;
+    if close < open {
+        return None;
+    }
+    let name = item[..open].trim().to_ascii_lowercase();
+    let args = split_hint_args(&item[open + 1..close], ',')
+        .into_iter()
+        .map(|arg| render_hint_arg(arg.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!("{name}({args})"))
+}
+
+fn render_hint_arg(arg: &str) -> String {
+    if let Some(scope) = arg.strip_prefix('@') {
+        return format!("@`{}`", scope.trim_matches('`'));
+    }
+    if is_identifier_path(arg) {
+        return arg
+            .split('.')
+            .map(|part| format!("`{}`", part.trim_matches('`')))
+            .collect::<Vec<_>>()
+            .join(".");
+    }
+    arg.to_string()
+}
+
+fn is_identifier_path(arg: &str) -> bool {
+    !arg.is_empty()
+        && arg.split('.').all(|part| {
+            let part = part.trim_matches('`');
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
+        })
+}
+
+/// Split on `sep` at paren depth 0, ignoring separators inside backticks or
+/// string literals.
+fn split_hint_args(text: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut start = 0usize;
+    for (i, ch) in text.char_indices() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '`' | '\'' | '"' => quote = Some(ch),
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                c if c == sep && depth == 0 => {
+                    parts.push(&text[start..i]);
+                    start = i + ch.len_utf8();
+                }
+                _ => {}
+            },
+        }
+    }
+    parts.push(&text[start..]);
+    parts
 }
 
 /// TiDB `FORMAT='tidb_json'`: `json.MarshalIndent` of the operator tree.

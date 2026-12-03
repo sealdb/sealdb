@@ -17,10 +17,13 @@ pub struct ExplainExec {
     schema: Vec<String>,
     rows: Vec<Vec<Datum>>,
     emitted: bool,
+    /// Statement text for `FORMAT='hint'`: the plan hints are followed by the
+    /// hints the query was written with.
+    hint_text: String,
 }
 
 impl ExplainExec {
-    pub fn new(format: ExplainFormat, plan: PhysicalPlan) -> Self {
+    pub fn new(format: ExplainFormat, plan: PhysicalPlan, hint_text: String) -> Self {
         Self {
             format,
             plan,
@@ -29,6 +32,7 @@ impl ExplainExec {
             schema: Vec::new(),
             rows: Vec::new(),
             emitted: false,
+            hint_text,
         }
     }
 
@@ -36,6 +40,7 @@ impl ExplainExec {
         format: ExplainFormat,
         plan: PhysicalPlan,
         child: Box<dyn Executor>,
+        hint_text: String,
     ) -> Self {
         Self {
             format,
@@ -45,6 +50,7 @@ impl ExplainExec {
             schema: Vec::new(),
             rows: Vec::new(),
             emitted: false,
+            hint_text,
         }
     }
 }
@@ -68,7 +74,7 @@ impl Executor for ExplainExec {
             let elapsed = start.elapsed();
             explain_analyze_result(&self.plan, self.format, act_rows, &scan_stats, elapsed)
         } else {
-            explain_result(&self.plan, self.format)
+            explain_result(&self.plan, self.format, &self.hint_text)
         };
         self.schema = columns;
         self.rows = rows

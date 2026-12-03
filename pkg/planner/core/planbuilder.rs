@@ -30990,6 +30990,8 @@ fn inl_join_hint_plan(
     };
     let outer_rows = table_row_count(stats, outer, current_db);
     // TiDB keeps the outer side a plain scan: its own predicates push down.
+    // Single-side outer conjuncts the access path may seek with.
+    let outer_access_preds = outer_preds.clone();
     let mut outer_filter = outer_preds;
     // TiDB mirrors a single-side conjunct across an equi-join key, so a filter
     // on the probe side (`src.txn_dt >= c`) also narrows the build side
@@ -31260,24 +31262,46 @@ fn inl_join_hint_plan(
             range_scan: None,
         }
     } else {
-        PhysicalPlan::TableReader {
-            // TiDB prints the FROM-item name in `table:…` (the alias when present);
-            // column qualifiers keep the real table name.
-            table: scan_table_label(outer),
-            partitions: Vec::new(),
-            partition_names: Vec::new(),
-            partition_access: String::new(),
-            row_count: outer_rows,
-            stats_pseudo: !outer_table_stats.as_ref().is_some_and(has_real_stats),
-            data_limit: None,
-            filter_est: None,
-            range_scan: None,
-            pushed: None,
-            keep_order: false,
+        // The outer side is planned like any single-table query: TiDB runs the
+        // normal access-path selection, so `ON`/`WHERE` predicates can seek an
+        // index (and the index-join hint only pins the *inner* side). Predicate
+        // push-down moved single-side `ON` conjuncts onto the table already.
+        let mut outer_select = select.clone();
+        outer_select.selection = ExprNode::compose_cnf(outer_access_preds.clone());
+        let plan = access_plan(
+            &outer_select,
+            outer,
+            Some(is),
+            current_db,
+            stats,
+            prune_mode,
+        );
+        match plan {
+            PhysicalPlan::TableReader { .. } => PhysicalPlan::TableReader {
+                // TiDB prints the FROM-item name in `table:…` (the alias when present);
+                // column qualifiers keep the real table name.
+                table: scan_table_label(outer),
+                partitions: Vec::new(),
+                partition_names: Vec::new(),
+                partition_access: String::new(),
+                row_count: outer_rows,
+                stats_pseudo: !outer_table_stats.as_ref().is_some_and(has_real_stats),
+                data_limit: None,
+                filter_est: None,
+                range_scan: None,
+                pushed: None,
+                keep_order: false,
+            },
+            other => other,
         }
     };
-    // Covering IndexReader already applied its access path; skip TableReader overlay.
-    let skip_outer_overlay = outer_covering_index.is_some();
+    // Any reader but a bare TableReader already applied its access path; skip
+    // the TableReader filter/range overlay for those.
+    let skip_outer_overlay = outer_covering_index.is_some()
+        || !matches!(
+            outer_plan,
+            PhysicalPlan::TableReader { .. } | PhysicalPlan::PartitionUnion { .. }
+        );
     // Overlay the outer filters / handle range onto every leaf reader.
     fn apply_outer_access(
         plan: &mut PhysicalPlan,
@@ -32215,7 +32239,12 @@ pub fn inl_join_inapplicable_warnings(
         return Vec::new();
     };
     // `INL_MERGE_JOIN` is handled at parse time (deprecated); this path only
-    // covers IndexJoin / IndexHashJoin force hints.
+    // covers IndexJoin / IndexHashJoin force hints. The index-join planner
+    // still honours it as an `INL_HASH_JOIN` request, but TiDB never adds the
+    // inapplicable warning for the deprecated spelling.
+    if select.text.to_ascii_lowercase().contains("inl_merge_join") {
+        return Vec::new();
+    }
     let has_eq = select_has_join_eq_keys(select);
     let applicable = has_eq && inl_hint_has_viable_inner(select, &hint, is, current_db);
     if applicable {
@@ -32587,10 +32616,15 @@ fn table_has_any_index(is: &InfoSchema, current_db: &str, table: &TableName) -> 
 /// `INL_JOIN(t)` / `INL_HASH_JOIN(t1,t2)` / `TIDB_INLJ(t)` hint targets.
 fn inl_join_hint(text: &str) -> Option<InlJoinHint> {
     let lower = text.to_ascii_lowercase();
-    for (name, kind) in [
-        ("inl_hash_join(", InlJoinHintKind::Hash),
-        ("inl_join(", InlJoinHintKind::Join),
-        ("tidb_inlj(", InlJoinHintKind::Join),
+    for (name, kind, single_only) in [
+        ("inl_hash_join(", InlJoinHintKind::Hash, false),
+        // `INL_MERGE_JOIN` is deprecated (1815) but TiDB still plans the index
+        // nested-loop it asks for, with the hash variant's EXPLAIN shapes. The
+        // multi-table spelling keeps the legacy cost-based shape, so only a
+        // single inner target opts into the IndexJoin plan.
+        ("inl_merge_join(", InlJoinHintKind::Hash, true),
+        ("inl_join(", InlJoinHintKind::Join, false),
+        ("tidb_inlj(", InlJoinHintKind::Join, false),
     ] {
         let mut rest = lower.as_str();
         let mut base = 0usize;
@@ -32617,7 +32651,7 @@ fn inl_join_hint(text: &str) -> Option<InlJoinHint> {
                     .map(|part| part.trim().trim_matches('`').to_string())
                     .filter(|part| !part.is_empty() && !part.contains(' ') && !part.contains('@'))
                     .collect();
-                if !tables.is_empty() {
+                if !tables.is_empty() && (!single_only || tables.len() == 1) {
                     return Some(InlJoinHint { kind, tables });
                 }
             }
