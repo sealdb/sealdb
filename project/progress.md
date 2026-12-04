@@ -6075,3 +6075,11 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 证据：全量 memory gate 192 套逐套比对 `FAIL=0`（含 `topn_push_down`、`local/*`）；`-t planner/core/casetest/predicate_simplification --status pending` 仅剩 6 处 diff（此前 9 处）。
 - 状态：manifest 仍为 `pending`（R7）。剩余 diff：`dt`/`it` 派生表未选 IndexJoin/IndexHashJoin（`LIMIT 240` 两条）、`LENGTH(code)=5 OR code<'a00'` 的连接形状（我们折成笛卡尔 + 丢 `other cond`）、`BETWEEN … OR …` 估行（1104.45 vs 1159.93）、`col1 < const` 对 `IN` 列表的区间裁剪（金样折成 `eq`）、`AVG(DISTINCT col_40)` 的 cast/去重形状。
 - 阻塞/风险：剩余项属 join 选路、DNF 估行、`IN` 列表区间裁剪与 DISTINCT 聚合四块，与谓词折叠无直接关系；`IN` 裁剪可在一个 CNF 块内用标量比较剪 `IN` 成员（单成员降级为 `eq`），是唯一还留在折叠规则里的机会。
+
+### 2026-12-05（续）— `IN` 列表按标量界限裁剪
+
+- 细节：`col1 < "1976-09-09 20:21:11" AND col1 IN ("2021-…","1982-…","1970-12-18 …")` 期望 `eq(col1, 1970-12-18 10:53:28), lt(col1, 1976-09-09 20:21:11)`；此前 IN 列表原样保留。现按 `PredicateSimplification` 裁掉不满足界限的成员，只剩一个成员时降级成 `eq`（等价于 TiDB `foldConstant` 对单元素 IN 的折叠）。
+- `rule_constant_fold.rs`：新增 `prune_in_list_by_scalars`（`<`/`<=`/`>`/`>=` 与同列 IN 列表求交，全部被裁时保持原列表，交给界限估 0 行）。
+- 折叠次序：被裁剪派生出的 `eq` 不能反过来喂给 `PropagateConstant`，否则下一轮折叠会把做裁剪的 `lt` 折成 `1` 并从 Selection 里消失。`simplify_predicates` 的传播常量改为在简化前一次性收集，新增 `fold_constant_select_opts(..., propagate)`，`planbuilder` 的二次折叠（只为 `not(0)` / `or(…,0)` 形状）关闭传播。
+- 证据：`local/scratch` 中 `datetime` 与 `int` 两种列都得到 `eq + lt`（与金样一致）；全量 memory gate 192 套逐套比对 `FAIL=0`。
+- 状态：manifest 仍 `pending`；`IDT_MC21780` 第一条查询谓词已与金样逐字一致，剩余 diff 是算子编号（金样 `TableReader_7/Selection_6/TableFullScan_5`，我们是 1/2/3 —— TiDB 的 plan-node id 计数跨语句累加，我们每语句从 1 开始）以及第二条查询缺少「join 等值把 `t1.col1 < c` 推到 `t2.col1` 再裁剪」。
