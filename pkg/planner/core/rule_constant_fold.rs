@@ -812,6 +812,90 @@ fn merge_in_and_not_equal(preds: &mut Vec<ExprNode>) -> bool {
     changed
 }
 
+/// Prune IN-list members that contradict a scalar inequality on the same
+/// column: `col < v` keeps only members `< v`. A list left with one member is
+/// rewritten to `eq` (TiDB's `foldConstant` folds a one-element IN list the
+/// same way), so `col1 < '...' AND col1 IN (a, b, c)` collapses to
+/// `eq(col1, a)` plus the bound.
+fn prune_in_list_by_scalars(preds: &mut [ExprNode]) -> bool {
+    use sealdb_parser::opcode::Op;
+    // Bounds can appear on either side of their IN list, so collect them first.
+    let bounds = preds
+        .iter()
+        .filter_map(|pred| {
+            let (column, op, value) = comparison_parts(pred)?;
+            match op {
+                Op::Lt | Op::Le | Op::Gt | Op::Ge if !value.is_null() => {
+                    Some((column.clone(), op, value))
+                }
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    if bounds.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for pred in preds.iter_mut() {
+        let ExprNode::InList(list) = pred else {
+            continue;
+        };
+        if list.not {
+            continue;
+        }
+        let ExprNode::Column(in_col) = list.expr.as_ref() else {
+            continue;
+        };
+        let mut kept: Vec<ExprNode> = Vec::with_capacity(list.list.len());
+        for item in &list.list {
+            let Some(value) = item.const_datum() else {
+                kept.clear();
+                break;
+            };
+            let survives = bounds
+                .iter()
+                .filter(|(column, _, _)| same_column(in_col, column))
+                .all(|(_, op, bound)| {
+                    let probe = ExprNode::Binary(sealdb_parser::ast::expressions::BinaryOpExpr {
+                        op: *op,
+                        left: Box::new(ExprNode::Value(ValueExpr {
+                            datum: value.clone(),
+                        })),
+                        right: Box::new(ExprNode::Value(ValueExpr {
+                            datum: bound.clone(),
+                        })),
+                        single_cnf_item: false,
+                    });
+                    try_eval(&probe).is_some_and(|folded| constant_is(&folded, true))
+                });
+            if survives {
+                kept.push(item.clone());
+            }
+        }
+        // TiDB never empties the list: an all-pruned list keeps its members and
+        // lets the bound estimate the 0 rows.
+        if kept.is_empty() || kept.len() == list.list.len() {
+            continue;
+        }
+        changed = true;
+        if kept.len() == 1 {
+            let only = kept.pop().expect("one surviving IN member");
+            let eq = sealdb_parser::ast::expressions::BinaryOpExpr {
+                op: Op::Eq,
+                left: Box::new(ExprNode::Column(in_col.clone())),
+                right: Box::new(only),
+                single_cnf_item: false,
+            };
+            *pred = ExprNode::Binary(eq);
+        } else {
+            let mut rebuilt = list.clone();
+            rebuilt.list = kept;
+            *pred = ExprNode::InList(rebuilt);
+        }
+    }
+    changed
+}
+
 /// TiDB `updateOrPredicate`: drop OR branches that contradict `scalar_pred`.
 fn update_or_predicate(or_pred: &ExprNode, scalar_pred: &ExprNode) -> (ExprNode, bool) {
     let ExprNode::Binary(bin) = or_pred else {
@@ -1071,12 +1155,30 @@ fn simplify_predicates(
     select: &SelectStmt,
     is: Option<&InfoSchema>,
     current_db: &str,
+    propagate: bool,
     mut preds: Vec<ExprNode>,
 ) -> Option<Vec<ExprNode>> {
     let mut changed = false;
+    // Constants available for TiDB `PropagateConstant`. They are collected from
+    // the statement's own predicates, before simplification: an equality that
+    // IN-list pruning derives (`in(col, a, b) + col < c` -> `eq(col, a)`) is
+    // not propagated again, so the bound predicate that pruned the list stays
+    // in the plan exactly as TiDB renders it.
+    let columns: Vec<(Option<String>, String, Datum, Option<String>)> = preds
+        .iter()
+        .filter_map(qualified_column_const)
+        .filter(|(_, _, value)| !value.is_null())
+        .map(|(table, name, value)| {
+            // `column_collation` only reports collations that affect
+            // comparison (`utf8mb4_general_ci`, …), not binary ones.
+            let collation = column_collation(Some(select), table.as_deref(), &name, is, current_db);
+            (table, name, value, collation)
+        })
+        .collect();
     loop {
         let before = preds.len();
         changed |= merge_in_and_not_equal(&mut preds);
+        changed |= prune_in_list_by_scalars(&mut preds);
         changed |= prune_empty_or_branches(&mut preds);
         // A branch/condition may have collapsed to a literal `false`.
         if preds.iter().any(|pred| constant_is(pred, false)) {
@@ -1090,18 +1192,7 @@ fn simplify_predicates(
     }
     // TiDB `PropagateConstant`: `col = const` elsewhere in the same block
     // substitutes the column, letting IN-lists and contradicting ranges fold.
-    let columns: Vec<(Option<String>, String, Datum, Option<String>)> = preds
-        .iter()
-        .filter_map(qualified_column_const)
-        .filter(|(_, _, value)| !value.is_null())
-        .map(|(table, name, value)| {
-            // `column_collation` only reports collations that affect
-            // comparison (`utf8mb4_general_ci`, …), not binary ones.
-            let collation = column_collation(Some(select), table.as_deref(), &name, is, current_db);
-            (table, name, value, collation)
-        })
-        .collect();
-    if !columns.is_empty() {
+    if propagate && !columns.is_empty() {
         let mut out = Vec::with_capacity(preds.len());
         for pred in preds {
             // The equality that introduced the constant stays as written.
@@ -1144,6 +1235,19 @@ pub fn fold_constant_select(
     select: &SelectStmt,
     is: Option<&InfoSchema>,
     current_db: &str,
+) -> Option<SelectStmt> {
+    fold_constant_select_opts(select, is, current_db, true)
+}
+
+/// `propagate` runs TiDB `PropagateConstant` over the CNF block. A re-fold pass
+/// disables it: an equality that IN-list pruning derived is not fed back into
+/// the bound that did the pruning, so `col < v AND col IN (a, b)` keeps the
+/// `eq(col, a)` next to `lt(col, v)` exactly as TiDB plans it.
+pub fn fold_constant_select_opts(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    propagate: bool,
 ) -> Option<SelectStmt> {
     let mut changed = false;
 
@@ -1245,7 +1349,8 @@ pub fn fold_constant_select(
             // branch pruning) and `PropagateConstant` (an equality elsewhere in
             // the same block substitutes its column) both feed the same plan
             // shape, so run them as one pass.
-            let simplified = simplify_predicates(select, is, current_db, uniq.clone());
+            let simplified =
+                simplify_predicates(select, is, current_db, propagate, uniq.clone());
             let (conjuncts, simplified) = match simplified {
                 Some(conjuncts) => (conjuncts, true),
                 None => (uniq, false),

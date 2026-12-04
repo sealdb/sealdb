@@ -234,8 +234,12 @@ impl PlanBuilder {
                 // `or(…, 0)` shapes that need a second FoldConstant pass
                 // (`WHERE a IS NOT NULL` on a NOT NULL column → bare scan).
                 let refolded_select;
-                let select =
-                    match super::rule_constant_fold::fold_constant_select(select, is, current_db) {
+                let select = match super::rule_constant_fold::fold_constant_select_opts(
+                    select,
+                    is,
+                    current_db,
+                    false,
+                ) {
                         Some(folded) => {
                             refolded_select = folded;
                             &refolded_select
