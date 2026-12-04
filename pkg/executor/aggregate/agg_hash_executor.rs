@@ -511,8 +511,30 @@ impl HashAggExec {
     ) -> Result<()> {
         let full = self.finish_row(keys, any_vals, aggs)?;
         if let Some(having) = self.having.clone() {
-            let schema = self.filter_schema.clone();
-            if !self.eval_bool(&having, &schema, &full)? {
+            // HAVING may reference a group-by column (or an equivalent grouped
+            // expression) that the select list does not project, e.g.
+            // `SELECT a FROM t GROUP BY a, b HAVING b = 1`: the group key still
+            // holds the value, so resolve it against the key rather than failing
+            // with "Unknown column 'b' in 'where clause'".
+            let mut schema = self.filter_schema.clone();
+            let mut row = full[..schema.len().min(full.len())].to_vec();
+            for (idx, group) in self.group_by.iter().enumerate() {
+                let name = schema_expr_name(group);
+                if schema.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
+                    continue;
+                }
+                schema.push(name);
+                row.push(keys.get(idx).cloned().unwrap_or(Datum::Null));
+            }
+            for (idx, expr) in self.any_exprs.iter().enumerate() {
+                let name = schema_expr_name(expr);
+                if schema.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
+                    continue;
+                }
+                schema.push(name);
+                row.push(any_vals.get(idx).cloned().unwrap_or(Datum::Null));
+            }
+            if !self.eval_bool(&having, &schema, &row)? {
                 return Ok(());
             }
         }
@@ -754,6 +776,16 @@ fn restore_expr(expr: &ExprNode) -> String {
     let mut ctx = RestoreCtx::new();
     let _ = expr.restore(&mut ctx);
     ctx.into_string()
+}
+
+/// Name an expression is exposed under in the HAVING filter schema. A bare
+/// column keeps its unquoted name: `restore_expr` backticks identifiers, which
+/// would not bind against the executor's plain column schema.
+fn schema_expr_name(expr: &ExprNode) -> String {
+    match expr {
+        ExprNode::Column(col) => col.name.clone(),
+        other => restore_expr(other),
+    }
 }
 
 fn encode_group_key(keys: &[Datum], collations: &[CollateMode]) -> String {

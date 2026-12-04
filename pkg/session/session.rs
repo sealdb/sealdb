@@ -7633,6 +7633,41 @@ fn check_select_group_by_ambiguity(select: &SelectStmt) -> Result<()> {
                 format!("Column '{}' in group statement is ambiguous", col.name),
             ));
         }
+        // TiDB `resolveFromSelectFields`: a top-level bare GROUP BY name is
+        // resolved against the SELECT output names as well. The first match
+        // whose expression is not a plain column resolves the name outright;
+        // two matching columns with different names (e.g.
+        // `select d as d, c as d from t group by d`) are ambiguous, while
+        // repeated aliases of the same column are not.
+        let mut matched_column: Option<&str> = None;
+        for field in &select.fields {
+            let alias = field
+                .as_name
+                .as_deref()
+                .filter(|alias| !alias.is_empty());
+            let matches = match alias {
+                Some(alias) => alias.eq_ignore_ascii_case(&col.name),
+                None => matches!(&field.expr, ExprNode::Column(f)
+                    if f.name.eq_ignore_ascii_case(&col.name)),
+            };
+            if !matches {
+                continue;
+            }
+            let ExprNode::Column(f) = &field.expr else {
+                // An expression match (`select 1-d as d … group by d`) wins.
+                break;
+            };
+            match matched_column {
+                None => matched_column = Some(&f.name),
+                Some(prev) if !prev.eq_ignore_ascii_case(&f.name) => {
+                    return Err(sealdb_errno::Error::new(
+                        sealdb_errno::ERR_AMBIGUOUS_COLUMN,
+                        format!("Column '{}' in group statement is ambiguous", col.name),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
     }
     if let Some(with) = &select.with {
         for cte in &with.ctes {
@@ -7782,6 +7817,14 @@ fn check_select_only_full_group_by(
             if unique_key_group {
                 continue;
             }
+            // `SELECT *` is still the star marker here: expand it conceptually
+            // and require every base column to be a grouping column.
+            if is_star_select_expr(&field.expr) && !star_group_by_ok(select, current_db, is) {
+                return Err(sealdb_errno::Error::new(
+                    sealdb_errno::ERR_WRONG_FIELD_WITH_GROUP,
+                    nonaggregated_column_message(i + 1, &field.expr, select, current_db),
+                ));
+            }
             if select_field_ok_for_group_by(&field.expr, &select.group_by, select) {
                 continue;
             }
@@ -7791,6 +7834,24 @@ fn check_select_only_full_group_by(
             return Err(sealdb_errno::Error::new(
                 sealdb_errno::ERR_WRONG_FIELD_WITH_GROUP,
                 nonaggregated_column_message(i + 1, &field.expr, select, current_db),
+            ));
+        }
+    } else if select
+        .fields
+        .iter()
+        .any(|field| expr_has_aggregate_func(&field.expr))
+    {
+        // Aggregated query without GROUP BY (MySQL/ TiDB 8123): every SELECT
+        // item must be constant or contain its columns only under an aggregate.
+        for (i, field) in select.fields.iter().enumerate() {
+            let mut columns = Vec::new();
+            collect_group_by_check_columns(&field.expr, &mut columns);
+            if columns.is_empty() {
+                continue;
+            }
+            return Err(sealdb_errno::Error::new(
+                sealdb_errno::ERR_MIX_OF_GROUP_FUNC_AND_FIELDS,
+                mix_group_func_message(i + 1, &field.expr, select),
             ));
         }
     }
@@ -7809,6 +7870,28 @@ fn check_select_only_full_group_by(
         }
     }
     Ok(())
+}
+
+/// `SELECT *` under ONLY_FULL_GROUP_BY on a single base table: every column
+/// the star expands to must itself be a grouping column. (The unique-key
+/// shortcut is handled by the caller before this runs.)
+fn star_group_by_ok(select: &SelectStmt, current_db: &str, is: &InfoSchema) -> bool {
+    if !select.joins.is_empty() || select.from_item.is_some() {
+        return true;
+    }
+    let Some(from) = &select.from else {
+        return true;
+    };
+    let (db, table) = from.qualified(current_db);
+    let Some(info) = is.table_by_name(&db, &table) else {
+        return true;
+    };
+    info.columns.iter().all(|column| {
+        select.group_by.iter().any(|group| {
+            matches!(group, ExprNode::Column(col)
+                if col.name.eq_ignore_ascii_case(&column.name.l()))
+        })
+    })
 }
 
 /// A GROUP BY list that contains every column of a UNIQUE index determines a
@@ -7839,10 +7922,16 @@ fn group_by_covers_unique_key(select: &SelectStmt, current_db: &str, is: &InfoSc
     info.indices.iter().any(|index| {
         index.unique
             && !index.columns.is_empty()
-            && index
-                .columns
-                .iter()
-                .all(|col| grouped.iter().any(|g| g.as_str() == col.name.l()))
+            && index.columns.iter().all(|col| {
+                // A unique index over a NULLable column is only a *lax*
+                // functional dependency (several NULL rows may repeat), and
+                // ONLY_FULL_GROUP_BY's check uses the strict closure.
+                let not_null = info.columns.iter().any(|column| {
+                    column.name.l() == col.name.l()
+                        && column.field_type.flag & sealdb_types::NOT_NULL_FLAG != 0
+                });
+                not_null && grouped.iter().any(|g| g.as_str() == col.name.l())
+            })
     })
 }
 
@@ -7876,6 +7965,92 @@ fn nonaggregated_column_message(
     format!(
         "Expression #{position} of SELECT list is not in GROUP BY clause and contains nonaggregated {column} which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by"
     )
+}
+
+/// MySQL/TiDB 8123 message for an aggregated query without `GROUP BY`.
+fn mix_group_func_message(position: usize, expr: &ExprNode, select: &SelectStmt) -> String {
+    let mut columns = Vec::new();
+    collect_group_by_check_columns(expr, &mut columns);
+    let column = columns
+        .first()
+        .map(|col| {
+            match col
+                .table
+                .clone()
+                .or_else(|| select.from.as_ref().map(|t| t.name.clone()))
+            {
+                Some(owner) => format!("column '{owner}.{}'", col.name),
+                None => format!("column '{}'", col.name),
+            }
+        })
+        .unwrap_or_else(|| "column".to_string());
+    format!(
+        "In aggregated query without GROUP BY, expression #{position} of SELECT list contains nonaggregated {column}; this is incompatible with sql_mode=only_full_group_by"
+    )
+}
+
+/// Does `expr` call an aggregate function anywhere in the tree?
+fn expr_has_aggregate_func(expr: &ExprNode) -> bool {
+    expr_calls_func(expr, &|name| is_aggregate_func_name(name))
+}
+
+/// Does `expr` call a function whose value is not stable within a statement?
+fn contains_non_deterministic_func(expr: &ExprNode) -> bool {
+    expr_calls_func(expr, &is_non_deterministic_func)
+}
+
+/// TiDB `expression.CheckNonDeterministic`: functions whose value may change
+/// between two evaluations of the same row.
+fn is_non_deterministic_func(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "rand"
+            | "random"
+            | "uuid"
+            | "uuid_short"
+            | "sleep"
+            | "sysdate"
+            | "connection_id"
+            | "last_insert_id"
+            | "found_rows"
+            | "row_count"
+    )
+}
+
+fn expr_calls_func(expr: &ExprNode, pred: &impl Fn(&str) -> bool) -> bool {
+    match expr {
+        ExprNode::Func(f) => pred(&f.name) || f.args.iter().any(|arg| expr_calls_func(arg, pred)),
+        ExprNode::Binary(b) => {
+            expr_calls_func(&b.left, pred) || expr_calls_func(&b.right, pred)
+        }
+        ExprNode::Unary(u) => expr_calls_func(&u.expr, pred),
+        ExprNode::Cast(c) => expr_calls_func(&c.expr, pred),
+        ExprNode::InList(i) => {
+            expr_calls_func(&i.expr, pred) || i.list.iter().any(|item| expr_calls_func(item, pred))
+        }
+        ExprNode::Between(b) => {
+            expr_calls_func(&b.expr, pred)
+                || expr_calls_func(&b.low, pred)
+                || expr_calls_func(&b.high, pred)
+        }
+        ExprNode::Like(l) => expr_calls_func(&l.expr, pred) || expr_calls_func(&l.pattern, pred),
+        ExprNode::IsNull(i) => expr_calls_func(&i.expr, pred),
+        ExprNode::Case(c) => {
+            c.operand.as_deref().is_some_and(|op| expr_calls_func(op, pred))
+                || c.when_then.iter().any(|(when, then)| {
+                    expr_calls_func(when, pred) || expr_calls_func(then, pred)
+                })
+                || c.else_expr.as_deref().is_some_and(|e| expr_calls_func(e, pred))
+        }
+        ExprNode::Row(r) => r.exprs.iter().any(|item| expr_calls_func(item, pred)),
+        ExprNode::Window(w) => w.args.iter().any(|arg| expr_calls_func(arg, pred)),
+        ExprNode::InSubquery(i) => expr_calls_func(&i.expr, pred),
+        ExprNode::QuantifiedCmp(q) => expr_calls_func(&q.expr, pred),
+        ExprNode::Value(_)
+        | ExprNode::Column(_)
+        | ExprNode::Exists(_)
+        | ExprNode::ScalarSubquery(_) => false,
+    }
 }
 
 /// TiDB: `WITH qn AS (SELECT a,b …) SELECT b FROM qn GROUP BY a` is accepted
@@ -8156,6 +8331,12 @@ fn select_field_ok_for_group_by(
     {
         return true;
     }
+    // TiDB's FD builder skips non-deterministic functions, so they never
+    // become functionally dependent on the grouping columns: `SELECT b*rand()
+    // … GROUP BY b` is 1055 even though `b` is grouped.
+    if contains_non_deterministic_func(expr) {
+        return false;
+    }
     // TiDB `checkOnlyFullGroupByWithGroupClause`: a select expression that is
     // not itself a grouping item is legal as long as every column it reads is
     // a bare grouped column (`a+1` / `if(a>2,1,0)` with `GROUP BY a`).
@@ -8364,6 +8545,8 @@ fn is_aggregate_func_name(name: &str) -> bool {
             | "JSON_ARRAYAGG"
             | "JSON_OBJECTAGG"
             | "APPROX_COUNT_DISTINCT"
+            // TiDB builds `any_value` as an aggregate for grouping checks.
+            | "ANY_VALUE"
     )
 }
 
@@ -15021,6 +15204,16 @@ fn validate_expr_column_refs(expr: &ExprNode, visible: &[String], clause: &str) 
                     validate_expr_column_refs(value, visible, clause)?;
                 }
                 return Ok(());
+            }
+            // TiDB's grammar only allows a multi-argument aggregate list after
+            // `DISTINCT` (`count(distinct a, b)`); plain `count(a, b)` is a
+            // syntax error (1064), not an execution-time arity error.
+            if f.name.eq_ignore_ascii_case("count") && !f.distinct && f.args.len() > 1 {
+                return Err(sealdb_errno::Error::new(
+                    sealdb_errno::ERR_PARSE_ERROR,
+                    "You have an error in your SQL syntax; check the manual that \
+                     corresponds to your TiDB version for the right syntax to use",
+                ));
             }
             for arg in &f.args {
                 validate_expr_column_refs(arg, visible, clause)?;

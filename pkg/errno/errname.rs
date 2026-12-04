@@ -189,6 +189,7 @@ pub fn name_of(code: i32) -> &'static str {
         errcode::ERR_DDL_SETTING => "ErrDDLSetting",
         errcode::ERR_SYNTAX => "ErrSyntax",
         errcode::ERR_INVALID_GROUP_FUNC_USE => "ErrInvalidGroupFuncUse",
+        errcode::ERR_MIX_OF_GROUP_FUNC_AND_FIELDS => "ErrMixOfGroupFuncAndFields",
         errcode::ERR_AFFINITY => "ErrAffinity",
         errcode::ERR_MEMORY_EXCEEDED => "ErrMemoryExceedForQuery",
         errcode::ERR_ILLEGAL_PRIVILEGE_LEVEL => "ErrIllegalPrivilegeLevel",
@@ -251,6 +252,7 @@ pub fn sqlstate_of(code: i32) -> &'static str {
         errcode::ERR_NO_SUCH_TABLE | errcode::ERR_UNKNOWN_TABLE => "42S02",
         errcode::ERR_BAD_FIELD => "42S22",
         errcode::ERR_WRONG_FIELD_WITH_GROUP => "42000",
+        errcode::ERR_MIX_OF_GROUP_FUNC_AND_FIELDS => "HY000",
         errcode::ERR_INVALID_DEFAULT => "42000",
         errcode::ERR_UNSUPPORTED_ON_GENERATED_COLUMN
         | errcode::ERR_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN

@@ -453,6 +453,9 @@ pub const ERR_SYNTAX: i32 = 1149;
 /// TiDB `ErrInvalidGroupFuncUse` (1111): an aggregate/grouping function inside
 /// a generated column or expression index.
 pub const ERR_INVALID_GROUP_FUNC_USE: i32 = 1111;
+/// MySQL `ER_MIX_OF_GROUP_FUNC_AND_FIELDS` (8123): an aggregated query without
+/// `GROUP BY` whose SELECT list also names a nonaggregated column.
+pub const ERR_MIX_OF_GROUP_FUNC_AND_FIELDS: i32 = 8123;
 /// TiDB `ErrDDLSetting` (8246): a failure while switching the DDL owner on or
 /// off, e.g. disabling DDL while this is the only TiDB instance.
 pub const ERR_DDL_SETTING: i32 = 8246;

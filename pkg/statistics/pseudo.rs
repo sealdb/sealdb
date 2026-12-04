@@ -322,6 +322,11 @@ pub fn conjunct_bound_sets(expr: &ExprNode) -> Option<(String, Vec<Bounds>)> {
         {
             return Some((column, vec![(Some((Datum::I64(0), true)), None)]));
         }
+        // `a <> NULL` is UNKNOWN for every row: TiDB keeps the predicate but
+        // estimates it as an empty range set (`… and f in (…)` → 0 rows).
+        if value.is_null() {
+            return Some((column, Vec::new()));
+        }
         // TiDB ranger: `a <> v` → `(-inf,v), (v,+inf)`.
         let below = (None, Some((value.clone(), false)));
         let above = (Some((value, false)), None);
@@ -332,6 +337,9 @@ pub fn conjunct_bound_sets(expr: &ExprNode) -> Option<(String, Vec<Bounds>)> {
     }
     if let Some((column, op, value)) = expr.column_cmp_const() {
         if op == Op::Ne {
+            if value.is_null() {
+                return Some((column, Vec::new()));
+            }
             let below = (None, Some((value.clone(), false)));
             let above = (Some((value, false)), None);
             return Some((column, vec![below, above]));
@@ -852,6 +860,11 @@ pub fn filter_rows(conjuncts: &[ExprNode], table_rows: f64) -> f64 {
     let mut per_column: Vec<(String, Vec<Bounds>)> = Vec::new();
     let mut total = 1.0f64;
     for conjunct in conjuncts {
+        if isnull_column(conjunct).is_some() {
+            // TiDB `IS NULL` is the NULL point range: `tableRows / 1000` rows.
+            total *= 1.0 / PSEUDO_EQUAL_RATE;
+            continue;
+        }
         let Some((column, ranges)) = stats_bound_sets(conjunct) else {
             total *= SELECTION_FACTOR;
             continue;
@@ -890,6 +903,11 @@ pub fn selectivity(conjuncts: &[ExprNode], table_rows: f64, handle: Option<&str>
     let mut dnf: Vec<ExprNode> = Vec::new();
     let mut total = 1.0f64;
     for conjunct in conjuncts {
+        if isnull_column(conjunct).is_some() {
+            // TiDB `IS NULL` is the NULL point range: `tableRows / 1000` rows.
+            total *= 1.0 / PSEUDO_EQUAL_RATE;
+            continue;
+        }
         let (column, bounds) = if let Some(column) = not_isnull_column(conjunct) {
             // `not(isnull(col))` seeks `(MinNotNull, MaxValue)` on the column.
             (column, vec![(None, None)])
@@ -964,6 +982,22 @@ pub fn selectivity(conjuncts: &[ExprNode], table_rows: f64, handle: Option<&str>
         total *= dnf_selectivity;
     }
     Some(total)
+}
+
+/// Column of a `col IS NULL` conjunct. Kept out of [`conjunct_bound_sets`] so
+/// access-path range building does not offer an index range for the NULL
+/// point; only the cardinality estimate sees the `tableRows / 1000` row count.
+fn isnull_column(expr: &ExprNode) -> Option<String> {
+    let ExprNode::IsNull(is_null) = expr else {
+        return None;
+    };
+    if is_null.not {
+        return None;
+    }
+    let ExprNode::Column(column) = is_null.expr.as_ref() else {
+        return None;
+    };
+    Some(column.name.clone())
 }
 
 /// Column of a `not(isnull(col))` conjunct (either `UnaryNot(IsNull)` form).

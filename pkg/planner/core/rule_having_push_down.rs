@@ -18,6 +18,9 @@ pub fn apply_having_push_down(
     is: Option<&InfoSchema>,
     current_db: &str,
 ) -> PhysicalPlan {
+    // Resolve SELECT aliases before splitting: `having cnt > 100` names the
+    // aggregate output, so it is a residual predicate, not a group-by filter.
+    let having = &resolve_having_aliases(having, select);
     let (mut pushable, residual) = split_having(having, select);
     // TiDB EXPLAIN lists simple comparisons before OR conjuncts.
     pushable.sort_by_key(|e| match e {
@@ -30,24 +33,37 @@ pub fn apply_having_push_down(
     }
 
     // Keep unrounded cardinalities; EXPLAIN formats with `{:.2}` (TiDB: Selection
-    // is `below*0.8*0.8` → 2126.93, not rounded-HashAgg*0.8 → 2126.94).
-    let below_est = pushable_est_raw(&pushable);
+    // is `below*0.8*0.8` → 2126.93, not rounded-HashAgg*0.8 → 2126.94). The rows
+    // the aggregate consumes are the already-filtered child estimate (predicate
+    // simplification may have changed it since the aggregate was built), scaled
+    // by the pushed HAVING predicates.
+    let below_est = agg_input_est(&plan) * pushable_sel(&pushable);
     let agg_est = below_est * 0.8;
 
     // The injected cast/Projection below the aggregate only exists when an
     // aggregate function is actually computed above it. A plain
     // `GROUP BY … HAVING <group col> …` shape keeps the group-by/firstrow plan.
+    // TiDB `WrapCastForAggArgs`: `sum`/`avg` over an integer argument aggregate
+    // `cast(arg, decimal(p, 0))`, which the injected projection materialises.
+    // A `count(*)` aggregate needs no cast, so the two-phase cop aggregate the
+    // builder already produced stays in place.
     let has_agg = expr_has_agg(having) || select.fields.iter().any(|f| expr_has_agg(&f.expr));
-    let mut plan = if has_agg {
+    let mut plan = if has_agg && agg_needs_arg_cast(select) {
         inject_avg_group_projection(plan, select, current_db, agg_est)
     } else {
         plan
     };
+    let cop_agg_est = matches!(&plan, PhysicalPlan::HashAgg { cop_info, .. } if !cop_info.is_empty())
+        .then_some(agg_est);
     if let Some(filter) = ExprNode::compose_cnf(pushable) {
         let filter = normalize_or_right(filter);
         plan = push_through_agg(plan, &filter, is, current_db);
-        plan = set_reader_filtered_est(plan, below_est);
-    } else {
+    }
+    // A two-phase aggregate keeps the reader's own filtered estimate (TiDB
+    // prints it on the cop Selection) and shows the aggregate est on both the
+    // root and the cop node. A root aggregate has no cop task, so its reader is
+    // marked directly with the HAVING-filtered cardinality.
+    if cop_agg_est.is_none() {
         plan = set_reader_filtered_est(plan, below_est);
     }
     plan = set_agg_est(plan, agg_est);
@@ -60,29 +76,155 @@ pub fn apply_having_push_down(
     let has_residual = !residual.is_empty();
     if residual_supported && let Some(filter) = compose_cnf_right(residual) {
         plan = PhysicalPlan::Selection {
-            filter: rewrite_having_agg_refs(normalize_or_right(filter), select),
+            filter: rewrite_having_agg_refs(normalize_or_right(filter), select, &plan),
             child: Box::new(plan),
             est_rows: None,
         };
     }
-    if residual_supported && has_residual {
+    // A single aggregate in the select list already is the plan's output, so
+    // TiDB has no projection to add (`select count(*) cnt … having cnt > 100`).
+    let bare_single_agg = select.fields.len() == 1
+        && matches!(&select.fields[0].expr, ExprNode::Func(f) if is_agg_name(&f.name));
+    if residual_supported && has_residual && !bare_single_agg {
         wrap_having_output_projection(plan, select, current_db)
     } else {
         plan
     }
 }
 
-/// TiDB pseudo selectivity for pushed HAVING filters (cost_model_version=1 goldens).
-/// Mirrors `pkg/planner/cardinality/pseudo.go`: `pseudoLessRate=3`,
-/// `pseudoEqualRate=1000` null count, LT/LE subtracts nulls.
-fn pushable_est_raw(pushable: &[ExprNode]) -> f64 {
-    if pushable.is_empty() {
-        return 10_000.0;
+/// Resolve SELECT aliases in a HAVING predicate: TiDB resolves the name against
+/// the select list before the base table, so `having cnt > 100` filters on
+/// `count(*)`, not on a (possibly nonexistent) `t.cnt` column.
+fn resolve_having_aliases(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
+    let recurse = |e: &ExprNode| resolve_having_aliases(e, select);
+    match expr {
+        ExprNode::Column(col) if col.table.is_none() => select
+            .fields
+            .iter()
+            .find(|field| {
+                field
+                    .as_name
+                    .as_deref()
+                    .is_some_and(|alias| alias.eq_ignore_ascii_case(&col.name))
+            })
+            .map(|field| field.expr.clone())
+            .unwrap_or_else(|| expr.clone()),
+        ExprNode::Binary(b) => ExprNode::Binary(BinaryOpExpr {
+            op: b.op,
+            left: Box::new(recurse(&b.left)),
+            right: Box::new(recurse(&b.right)),
+            single_cnf_item: b.single_cnf_item,
+        }),
+        ExprNode::Unary(u) => ExprNode::Unary(sealdb_parser::ast::expressions::UnaryOpExpr {
+            op: u.op,
+            expr: Box::new(recurse(&u.expr)),
+        }),
+        ExprNode::Func(f) => {
+            let mut out = f.clone();
+            out.args = f.args.iter().map(recurse).collect();
+            ExprNode::Func(out)
+        }
+        ExprNode::Cast(c) => {
+            let mut out = c.clone();
+            out.expr = Box::new(recurse(&c.expr));
+            ExprNode::Cast(out)
+        }
+        ExprNode::InList(l) => {
+            let mut out = l.clone();
+            out.expr = Box::new(recurse(&l.expr));
+            out.list = l.list.iter().map(recurse).collect();
+            ExprNode::InList(out)
+        }
+        ExprNode::Between(b) => {
+            let mut out = b.clone();
+            out.expr = Box::new(recurse(&b.expr));
+            out.low = Box::new(recurse(&b.low));
+            out.high = Box::new(recurse(&b.high));
+            ExprNode::Between(out)
+        }
+        ExprNode::IsNull(i) => {
+            let mut out = i.clone();
+            out.expr = Box::new(recurse(&i.expr));
+            ExprNode::IsNull(out)
+        }
+        ExprNode::Like(l) => {
+            let mut out = l.clone();
+            out.expr = Box::new(recurse(&l.expr));
+            out.pattern = Box::new(recurse(&l.pattern));
+            ExprNode::Like(out)
+        }
+        other => other.clone(),
     }
+}
+
+/// Rows the aggregate consumes: the filtered scan cardinality below the
+/// aggregate. A two-phase aggregate's reader reports the aggregate's own output
+/// (`data:HashAgg`), so the pushed filter is re-estimated from the scan instead.
+fn agg_input_est(plan: &PhysicalPlan) -> f64 {
+    match plan {
+        PhysicalPlan::HashAgg { child, .. } | PhysicalPlan::StreamAgg { child, .. } => {
+            reader_input_est(child)
+        }
+        other => reader_input_est(other),
+    }
+}
+
+fn reader_input_est(plan: &PhysicalPlan) -> f64 {
+    match plan {
+        PhysicalPlan::TableReader {
+            row_count,
+            filter_est,
+            stats_pseudo,
+            pushed,
+            ..
+        } => {
+            if let Some(est) = filter_est {
+                return *est;
+            }
+            if let Some(filter) = pushed.as_ref()
+                && !is_reader_marker(filter)
+            {
+                let scan = if *stats_pseudo {
+                    10_000.0
+                } else {
+                    row_count.abs()
+                };
+                return sealdb_statistics::pseudo::filter_rows(&filter.split_cnf(), scan);
+            }
+            row_count.abs()
+        }
+        PhysicalPlan::Projection { child, .. } => reader_input_est(child),
+        other => super::explain::est_rows(other),
+    }
+}
+
+/// EXPLAIN markers are smuggled through `pushed` as a byte literal.
+fn is_reader_marker(expr: &ExprNode) -> bool {
+    matches!(expr, ExprNode::Value(v) if matches!(&v.datum, sealdb_types::Datum::Bytes(_)))
+}
+
+/// Pseudo selectivity of the pushed HAVING conjuncts (1.0 when none).
+fn pushable_sel(pushable: &[ExprNode]) -> f64 {
     let Some(filter) = ExprNode::compose_cnf(pushable.to_vec()) else {
-        return 10_000.0;
+        return 1.0;
     };
-    10_000.0 * filter_selectivity(&filter)
+    filter_selectivity(&filter)
+}
+
+/// True when TiDB wraps an aggregate argument in a decimal cast
+/// (`sum`/`avg` over an integer column), so the argument cannot be partially
+/// aggregated in cop and the whole aggregate stays at the root.
+fn agg_needs_arg_cast(select: &SelectStmt) -> bool {
+    select.fields.iter().any(|field| {
+        let ExprNode::Func(func) = &field.expr else {
+            return false;
+        };
+        if !is_agg_name(&func.name) {
+            return false;
+        }
+        matches!(func.name.to_ascii_lowercase().as_str(), "sum" | "avg")
+            && matches!(func.args.first(), Some(ExprNode::Column(_)))
+    })
 }
 
 fn cmp_selectivity(op: Op) -> f64 {
@@ -670,8 +812,10 @@ fn set_agg_est(plan: PhysicalPlan, est: f64) -> PhysicalPlan {
     }
 }
 
-/// Encode filtered cardinality into `row_count` so `est_rows` can return it
-/// without the generic `* 0.8` path; TableFullScan stays 10000 via `stats_pseudo`.
+/// Encode the cardinality the reader reports into `row_count` so `est_rows`
+/// returns it without the generic `* 0.8` path; TableFullScan stays 10000 via
+/// `stats_pseudo`. For a two-phase aggregate the reader carries the partial
+/// aggregate's output, which equals the aggregate estimate.
 fn set_reader_filtered_est(plan: PhysicalPlan, below_est: f64) -> PhysicalPlan {
     match plan {
         PhysicalPlan::HashAgg {
@@ -778,32 +922,74 @@ fn collect_agg_texts(expr: &ExprNode, out: &mut Vec<String>) {
     }
 }
 
-fn rewrite_having_agg_refs(expr: ExprNode, select: &SelectStmt) -> ExprNode {
-    rewrite_expr(expr, select)
+/// Rewrite the aggregates of a residual HAVING predicate to the aggregate
+/// executor's output columns (`gt(count(*), 100)` → `gt(Column#4, 100)`),
+/// resolving each aggregate to the output id the plan's `funcs:` list declares.
+fn rewrite_having_agg_refs(
+    expr: ExprNode,
+    select: &SelectStmt,
+    plan: &PhysicalPlan,
+) -> ExprNode {
+    let outputs = aggregate_output_columns(plan, select);
+    let mut cursor = vec![0usize; outputs.len()];
+    rewrite_expr(expr, &outputs, &mut cursor)
 }
 
-#[allow(clippy::only_used_in_recursion)]
-fn rewrite_expr(expr: ExprNode, select: &SelectStmt) -> ExprNode {
+/// `(aggregate name, output column id)` for the plan's top aggregate, in select
+/// list order. Parses `funcs:count(Column#5)->Column#4` segments.
+fn aggregate_output_columns(plan: &PhysicalPlan, _select: &SelectStmt) -> Vec<(String, u32)> {
+    let info = match plan {
+        PhysicalPlan::HashAgg { info, .. } | PhysicalPlan::StreamAgg { info, .. } => info,
+        _ => return Vec::new(),
+    };
+    let entries: Vec<(String, u32)> = info
+        .split("funcs:")
+        .skip(1)
+        .filter_map(|part| {
+            let part = part.trim_end_matches(", ").trim_end_matches(',');
+            let name = part.split('(').next()?.trim().to_ascii_lowercase();
+            let (_, out) = part.rsplit_once("->Column#")?;
+            let out = out.trim().parse().ok()?;
+            Some((name, out))
+        })
+        .filter(|(name, _)| is_agg_name(name))
+        .collect();
+    entries
+}
+
+fn rewrite_expr(expr: ExprNode, outputs: &[(String, u32)], cursor: &mut [usize]) -> ExprNode {
     match expr {
-        ExprNode::Func(f) if is_agg_name(&f.name) => ExprNode::Column(ColumnNameExpr {
-            schema: None,
-            table: None,
-            name: "Column#5".into(),
-        }),
+        ExprNode::Func(f) if is_agg_name(&f.name) => {
+            let name = f.name.to_ascii_lowercase();
+            // The aggregate appears among the select list's aggregates; the
+            // first still-unconsumed match wins (HAVING may repeat one).
+            let idx = outputs.iter().enumerate().position(|(i, (n, _))| {
+                *n == name && cursor.get(i).is_some_and(|used| *used == 0)
+            });
+            let idx = idx.or_else(|| (!outputs.is_empty()).then_some(0));
+            match idx {
+                Some(i) => ExprNode::Column(ColumnNameExpr {
+                    schema: None,
+                    table: None,
+                    name: format!("Column#{}", outputs[i].1),
+                }),
+                None => ExprNode::Func(f),
+            }
+        }
         ExprNode::Binary(mut b) => {
-            b.left = Box::new(rewrite_expr(*b.left, select));
-            b.right = Box::new(rewrite_expr(*b.right, select));
+            b.left = Box::new(rewrite_expr(*b.left, outputs, cursor));
+            b.right = Box::new(rewrite_expr(*b.right, outputs, cursor));
             ExprNode::Binary(b)
         }
         ExprNode::Unary(mut u) => {
-            u.expr = Box::new(rewrite_expr(*u.expr, select));
+            u.expr = Box::new(rewrite_expr(*u.expr, outputs, cursor));
             ExprNode::Unary(u)
         }
         ExprNode::Func(mut f) => {
             f.args = f
                 .args
                 .into_iter()
-                .map(|a| rewrite_expr(a, select))
+                .map(|a| rewrite_expr(a, outputs, cursor))
                 .collect();
             ExprNode::Func(f)
         }

@@ -293,23 +293,29 @@ fn fold_children(
                 }
             }
             if b.op == sealdb_parser::opcode::Op::LogicOr {
-                for side in [&left, &right] {
-                    if let ExprNode::Value(v) = side {
-                        if !v.datum.is_null() && truthy(&v.datum) == Some(true) {
-                            *changed = true;
-                            return ExprNode::Value(ValueExpr {
-                                datum: Datum::I64(1),
-                            });
-                        }
+                // `1 or col` is a tautology TiDB folds away, but a comparison
+                // arm stays: `where 1 or t.a = 1` keeps
+                // `or(1, or(eq(t.a, 1), …))`, and PropagateConstant leaves
+                // `or(eq(b1, 1), 1)` in place.
+                for (side, other) in [(&left, &right), (&right, &left)] {
+                    if let ExprNode::Value(v) = side
+                        && !v.datum.is_null()
+                        && truthy(&v.datum) == Some(true)
+                        && matches!(other, ExprNode::Column(_))
+                    {
+                        *changed = true;
+                        return ExprNode::Value(ValueExpr { datum: Datum::I64(1) });
                     }
                 }
             }
-            // `col = NULL` / `col <=> NULL` with a non-null-safe `=`: SQL
+            // `col = NULL` / `col < NULL` with a non-null-safe comparison: SQL
             // UNKNOWN, which TiDB folds to a zero-row plan under WHERE.
+            // `<>` is the exception: TiDB keeps `ne(col, NULL)` as a residual
+            // cop filter (`… and f in (1,2,3)` still prints both predicates),
+            // so folding it would turn the scan into a `TableDual`.
             if matches!(
                 b.op,
                 sealdb_parser::opcode::Op::Eq
-                    | sealdb_parser::opcode::Op::Ne
                     | sealdb_parser::opcode::Op::Lt
                     | sealdb_parser::opcode::Op::Le
                     | sealdb_parser::opcode::Op::Gt

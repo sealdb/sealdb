@@ -9302,16 +9302,26 @@ pub(crate) fn explain_table_schema(table: &str) -> Option<String> {
 /// TiDB EXPLAIN qualifies column references with this name.
 pub(crate) fn explain_physical_table(table: &str) -> Option<String> {
     let key = table.to_ascii_lowercase();
-    if let Some(found) = TABLE_PHYS_MAP.with(|stack| {
-        stack
-            .borrow()
-            .iter()
-            .rev()
-            .find_map(|map| map.get(&key).cloned())
-    }) {
-        return Some(found);
+    // While a statement is being planned its own scope is authoritative: a
+    // table that is not named by *this* statement (e.g. one that only appears
+    // inside a subquery) must not inherit the alias → physical mapping of the
+    // statement planned before it. `FROM t t1` in the previous statement would
+    // otherwise rename `t1` columns to `t` (and vice versa), breaking later
+    // plans. The flattened snapshot is only for EXPLAIN rendering, which runs
+    // after every scope has been popped.
+    let scoped = TABLE_PHYS_MAP.with(|stack| {
+        let stack = stack.borrow();
+        if stack.is_empty() {
+            // No statement scope: EXPLAIN is rendering a finished plan.
+            None
+        } else {
+            Some(stack.iter().rev().find_map(|map| map.get(&key).cloned()))
+        }
+    });
+    match scoped {
+        Some(found) => found,
+        None => LAST_TABLE_PHYS.with(|last| last.borrow().get(&key).cloned()),
     }
-    LAST_TABLE_PHYS.with(|last| last.borrow().get(&key).cloned())
 }
 
 /// Schema of `table` (as named in the plan) for the statement being planned.
