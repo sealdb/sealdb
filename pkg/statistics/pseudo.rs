@@ -267,6 +267,27 @@ pub fn column_bound_sets(expr: &ExprNode) -> Vec<(String, Vec<Bounds>)> {
     out
 }
 
+/// Ranges a conjunct imposes on one column, including the `NOT IN` inversion.
+///
+/// Only selectivity estimation may use these: an index prefix (`col(5)`) cannot
+/// seek with the inverted point set (TiDB cuts the prefix inside
+/// `buildFromNot`), so access-path building keeps the plain predicate and calls
+/// [`conjunct_bound_sets`] instead.
+fn stats_bound_sets(expr: &ExprNode) -> Option<(String, Vec<Bounds>)> {
+    match expr {
+        ExprNode::InList(in_list) if in_list.not => not_in_bound_sets(in_list),
+        ExprNode::Unary(unary) if unary.op == Op::Not => {
+            if let ExprNode::InList(in_list) = unary.expr.as_ref()
+                && !in_list.not
+            {
+                return not_in_bound_sets(in_list);
+            }
+            conjunct_bound_sets(expr)
+        }
+        _ => conjunct_bound_sets(expr),
+    }
+}
+
 /// Ranges one conjunct imposes on one column.
 pub fn conjunct_bound_sets(expr: &ExprNode) -> Option<(String, Vec<Bounds>)> {
     // `NOT (a >= 1)` is `a < 1`; TiDB's ranger flips the comparison before it
@@ -504,6 +525,69 @@ fn in_list_bound_sets(expr: &ExprNode) -> Option<(String, Vec<Bounds>)> {
     Some((column, ranges))
 }
 
+/// `a NOT IN (1, 2, …)` over one bare column with literal values: TiDB's
+/// ranger inverts the IN point set into `(-inf,v1), (v1,v2), …, (vn,+inf)`.
+/// `buildFromNot` starts the first range at a `NULL` low bound, which the
+/// pseudo estimator counts like any other two-sided range.
+fn not_in_bound_sets(in_list: &sealdb_parser::ast::expressions::InListExpr) -> Option<(String, Vec<Bounds>)> {
+    if in_list.list.is_empty() {
+        return None;
+    }
+    // A bare column keeps its declared spelling; a generated-column body or a
+    // functional index key (`a+1 NOT IN (1, 2)`) matches the index part through
+    // the canonical expression text.
+    let column = match in_list.expr.as_ref() {
+        ExprNode::Column(column) => column.name.clone(),
+        other => other.expr_key(),
+    };
+    let mut values: Vec<Datum> = Vec::with_capacity(in_list.list.len());
+    for item in &in_list.list {
+        let value = item.const_datum()?;
+        // TiDB `buildFromNot` gives up on a list containing NULL and keeps the
+        // full range; the NOT IN itself is still applied as a filter.
+        if value.is_null() {
+            return Some((column, vec![(None, None)]));
+        }
+        if !values.iter().any(|known| known.compare(&value).is_eq()) {
+            values.push(value);
+        }
+    }
+    values.sort_by(|a, b| a.compare(b));
+    let mut ranges = Vec::with_capacity(values.len() + 1);
+    // `buildFromNot` starts the first range at a `NULL` low bound, not at
+    // `MinNotNull`: the pseudo estimator then counts the NULL rows inside it.
+    let below = (Some((Datum::Null, false)), Some((values[0].clone(), false)));
+    ranges.push(below);
+    for pair in values.windows(2) {
+        ranges.push((
+            Some((pair[0].clone(), false)),
+            Some((pair[1].clone(), false)),
+        ));
+    }
+    ranges.push((Some((values[values.len() - 1].clone(), false)), None));
+    drop_empty_intervals(&mut ranges);
+    Some((column, ranges))
+}
+
+/// TiDB `validInterval`: an exclusive low `v` and exclusive high `v + 1` encode
+/// to the same key for integer columns, so the range holds no value at all and
+/// the ranger drops it — `a > 1 AND a < 2` is empty on an INT column, and
+/// `a NOT IN (1, 2, 3)` keeps only `(-inf,1)` and `(3,+inf)`.
+fn empty_integer_interval(low: &Option<(Datum, bool)>, high: &Option<(Datum, bool)>) -> bool {
+    let (Some((low, false)), Some((high, false))) = (low, high) else {
+        return false;
+    };
+    match (low, high) {
+        (Datum::I64(low), Datum::I64(high)) => low.checked_add(1) == Some(*high),
+        (Datum::U64(low), Datum::U64(high)) => low.checked_add(1) == Some(*high),
+        _ => false,
+    }
+}
+
+fn drop_empty_intervals(ranges: &mut Vec<Bounds>) {
+    ranges.retain(|(low, high)| !empty_integer_interval(low, high));
+}
+
 /// Intersect two range sets over the same column (empty ranges drop out).
 pub fn intersect_sets(target: &mut Vec<Bounds>, other: &[Bounds]) {
     let mut merged = Vec::new();
@@ -514,6 +598,9 @@ pub fn intersect_sets(target: &mut Vec<Bounds>, other: &[Bounds]) {
             }
         }
     }
+    // TiDB validates the merged point list interval by interval, so an
+    // exclusive integer gap (`a > 1 AND a < 2`) disappears here too.
+    drop_empty_intervals(&mut merged);
     *target = merged;
 }
 
@@ -711,10 +798,23 @@ pub fn merge_bounds(target: &mut Bounds, other: &Bounds) {
     target.1 = tighter_high(target.1.take(), other.1.clone());
 }
 
+/// A bound pinned to `NULL` (`KindNull` in TiDB's ranger), which sits below
+/// the `MinNotNull` sentinel represented by `None`.
+fn is_null_bound(bound: &Option<(Datum, bool)>) -> bool {
+    matches!(bound, Some((Datum::Null, _)))
+}
+
 fn tighter_low(
     current: Option<(Datum, bool)>,
     other: Option<(Datum, bool)>,
 ) -> Option<(Datum, bool)> {
+    // TiDB encodes `NULL` below `MinNotNull`, so a range that starts at NULL is
+    // the loosest lower bound and `None` (MinNotNull) narrows it.
+    match (is_null_bound(&current), is_null_bound(&other)) {
+        (true, false) => return other,
+        (false, true) => return current,
+        _ => {}
+    }
     match (current, other) {
         (None, other) => other,
         (current, None) => current,
@@ -752,7 +852,7 @@ pub fn filter_rows(conjuncts: &[ExprNode], table_rows: f64) -> f64 {
     let mut per_column: Vec<(String, Vec<Bounds>)> = Vec::new();
     let mut total = 1.0f64;
     for conjunct in conjuncts {
-        let Some((column, ranges)) = conjunct_bound_sets(conjunct) else {
+        let Some((column, ranges)) = stats_bound_sets(conjunct) else {
             total *= SELECTION_FACTOR;
             continue;
         };
@@ -793,7 +893,7 @@ pub fn selectivity(conjuncts: &[ExprNode], table_rows: f64, handle: Option<&str>
         let (column, bounds) = if let Some(column) = not_isnull_column(conjunct) {
             // `not(isnull(col))` seeks `(MinNotNull, MaxValue)` on the column.
             (column, vec![(None, None)])
-        } else if let Some((column, ranges)) = conjunct_bound_sets(conjunct) {
+        } else if let Some((column, ranges)) = stats_bound_sets(conjunct) {
             // A key that is not a real column of the predicate — a cast around
             // the column (`cast(c, double) = 0`) reports its expression text —
             // has no pseudo range: TiDB keeps the default selection factor.
@@ -969,6 +1069,62 @@ mod tests {
     fn test_point_range_uses_equal_rate() {
         let rows = column_range_rows(10_000.0, Some(&(int(1), true)), Some(&(int(1), true)));
         assert_eq!(rows, 10.0);
+    }
+
+    #[test]
+    fn test_not_in_list_drops_empty_integer_gaps() {
+        // TiDB `f not in (1,2,3)`: ranges `(NULL,1), (3,+inf]`, so the
+        // pseudo estimate is the between rate plus the one-sided rate.
+        let conds = [parse_expr("f not in (1,2,3)").expect("parsed")];
+        let rows = filter_rows(&conds, 10_000.0);
+        assert!(
+            (rows - 3_583.333_333_333_333).abs() < 1e-6,
+            "{rows}"
+        );
+    }
+
+    #[test]
+    fn test_two_not_in_lists_intersect_to_outer_ranges() {
+        // TiDB: `f not in (1,2,3) and f not in (3,4,5)` → `(NULL,1), (5,+inf]`.
+        let conds = [
+            parse_expr("f not in (1,2,3)").expect("parsed"),
+            parse_expr("f not in (3,4,5)").expect("parsed"),
+        ];
+        let rows = filter_rows(&conds, 10_000.0);
+        assert!(
+            (rows - 3_583.333_333_333_333).abs() < 1e-6,
+            "{rows}"
+        );
+    }
+
+    #[test]
+    fn test_in_and_not_in_intersect_to_nothing() {
+        // TiDB: `f not in (1,2,3) and f in (1,2,3)` → empty range set.
+        let conds = [
+            parse_expr("f not in (1,2,3)").expect("parsed"),
+            parse_expr("f in (1,2,3)").expect("parsed"),
+        ];
+        let rows = filter_rows(&conds, 10_000.0);
+        assert_eq!(rows, 0.0);
+    }
+
+    #[test]
+    fn test_not_in_list_string_keeps_intermediate_gaps() {
+        // Strings have values strictly between `a` and `b`, so the middle
+        // range survives: `(NULL,'a'), ('a','b'), ('b',+inf]`.
+        let conds = [parse_expr("f not in ('a','b')").expect("parsed")];
+        let (_, ranges) = stats_bound_sets(&conds[0]).expect("ranges");
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|(low, high)| range_text(low.as_ref(), high.as_ref()))
+                .collect::<Vec<_>>(),
+            vec![
+                "(NULL,\"a\")".to_string(),
+                "(\"a\",\"b\")".to_string(),
+                "(\"b\",+inf]".to_string()
+            ]
+        );
     }
 
     #[test]

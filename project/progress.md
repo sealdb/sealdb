@@ -6054,3 +6054,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 证据：`run-tests.sh -s memory -t planner/core/casetest/rule/rule_derive_topn_from_window --status in_progress` PASS；`-s tikv` PASS；`executor/point_get` 双引擎 PASS；波次回归 `R1 4/4`、`R2 18/18`、`R3 33/33`、`R4 7/7`、`R5 12/12`、`R6 35/35`、`R7 72/72`（memory）均无 mismatch。
 - 状态：manifest `planner/core/casetest/rule/rule_derive_topn_from_window` → `green`，green 182 / in_progress 6 / pending 56（255 套），R2 19/22。
 - 阻塞/风险：本地 TiKV 数据目录曾残留陈旧事务锁（`1213 / TxnNotFound`），已停集群、清空 `/tmp/sealdb-pd-tikv` 后重启并复验通过；`explain_cte` 仍为既有红（本轮未触碰，基线同样失败）。
+
+### 2026-12-04 — 伪统计补齐 `NOT IN` / 整数空区间（`predicate_simplification` 仍 pending）
+
+- 细节：`WHERE f NOT IN (1,2,3) AND f NOT IN (3,4,5)` 期望 3583.33 行，此前估成 6400.00 / 7156.67；`NOT IN` 的单列范围交集估行差异已消除。
+- `pkg/statistics/pseudo.rs`：新增 `not_in_bound_sets`，把 `NOT IN (v1…vn)` 还原成 TiDB `buildFromNot` 的范围序列 `(NULL,v1), (v1,v2), …, (vn,+inf]`（首段下界是 `NULL` 而非 `MinNotNull`；含 `NULL` 成员时按 TiDB 退回全区间）。
+- 估行与访问路径分开：新增 `stats_bound_sets`，只有 `filter_rows` / `selectivity` 使用 `NOT IN` 反转范围；`conjunct_bound_sets`（`access_range` / 选路 / EXPLAIN 区间文本）保持原行为。原因：TiDB `buildFromNot` 对前缀索引（`col(5)`）必须切前缀，反转后的点集不能直接 seek；否则 `expression/charset_and_collation` 的 `not in (0x1B,0x20)` 会改走前缀主键区间并把 `binary(1)` 值按文本路径解码成 U+FFFD。
+- `empty_integer_interval` / `drop_empty_intervals`（TiDB `ranger.validInterval` 的整数域语义）：整数列上 `(v, v+1)` 无取值，`intersect_sets` 合并后丢弃，于是 `f NOT IN (1,2,3)` 只剩 `(NULL,1), (3,+inf]`（600/3 + 10000/3 = 3583.33），两条 `NOT IN` 相交成 `(NULL,1), (5,+inf]` 仍为 3583.33；字符串列保留中间段。`tighter_low` / `is_null_bound` 同时让 `NULL` 下界按 TiDB 编码顺序参与取紧。
+- `rule_constant_fold` 常量传播的排序规则保护：被替换列若是大小写不敏感排序规则（`utf8mb4_general_ci` 等），且比较另一侧是函数/CAST 结果，则不做替换——列的可压缩性（coercibility 2）高于函数结果（4），替换后会把 `lower(concat(t1.a,'')) = t2.b` 变成二进制比较而丢行（`charset_and_collation` 的 `t2.b='A'` 用例）。
+- 证据：`cargo test -p sealdb-statistics pseudo::` 18 passed；`run-tests.sh -s memory -t expression/charset_and_collation` PASS；`-t planner/core/casetest/predicate_simplification --status pending` 仅剩 9 处 diff；全量 memory gate `PASS: memory=192 tikv=0 skipped=63`（无回归）。
+- 状态：manifest 仍为 `pending`。剩余 diff 属其他算子能力：`HAVING cnt > 100` 未解析到聚合输出列（`t.cnt`）且聚合未下推 cop、`f <> NULL` 被折成 `TableDual`（金样保留 `Selection … ne(f, NULL)`）、派生表未选 IndexJoin/IndexHashJoin、`isnull(a) AND (b=1 OR a>5)` 的 OR 选择率、`LENGTH(code)=5 OR code<'a00'` 连接形状、`BETWEEN … OR …` 估行、`col1 < const` 对 `IN` 列表的区间裁剪（金样折成 `eq`）。
+- 阻塞/风险：剩余项跨 aggregate pushdown（含 HAVING 别名解析）/ join 选路 / OR 选择率三块，单靠谓词折叠规则无法收敛。

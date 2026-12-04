@@ -574,6 +574,564 @@ fn qualified_column_const(expr: &ExprNode) -> Option<(Option<String>, String, Da
     })
 }
 
+/// TiDB `PredicateSimplification`: the predicate kinds it can reason about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PredKind {
+    InList,
+    NotEqual,
+    Equal,
+    LessThan,
+    GreaterThan,
+    LessThanOrEqual,
+    GreaterThanOrEqual,
+    Or,
+    Other,
+}
+
+impl PredKind {
+    /// TiDB `comparisonPred`: comparisons collapse to one "scalar" bucket.
+    fn comparison(self) -> PredKind {
+        match self {
+            PredKind::Equal
+            | PredKind::LessThan
+            | PredKind::GreaterThan
+            | PredKind::LessThanOrEqual
+            | PredKind::GreaterThanOrEqual => PredKind::Other,
+            other => other,
+        }
+    }
+}
+
+/// Same-column identity TiDB gets from its `Column` pointers.
+fn same_column(left: &sealdb_parser::ast::expressions::ColumnNameExpr, right: &sealdb_parser::ast::expressions::ColumnNameExpr) -> bool {
+    let norm = |table: &Option<String>| table.as_deref().map(|t| t.to_ascii_lowercase());
+    norm(&left.table) == norm(&right.table) && left.name.eq_ignore_ascii_case(&right.name)
+}
+
+/// `col <op> const`; the column may be on either side (`1 < f`).
+fn comparison_parts(
+    expr: &ExprNode,
+) -> Option<(
+    &sealdb_parser::ast::expressions::ColumnNameExpr,
+    sealdb_parser::opcode::Op,
+    Datum,
+)> {
+    use sealdb_parser::opcode::Op;
+    let ExprNode::Binary(bin) = expr else {
+        return None;
+    };
+    let op = match bin.op {
+        Op::Eq => Op::Eq,
+        Op::Ne => Op::Ne,
+        Op::Lt => Op::Lt,
+        Op::Gt => Op::Gt,
+        Op::Le => Op::Le,
+        Op::Ge => Op::Ge,
+        _ => return None,
+    };
+    if let ExprNode::Column(col) = bin.left.as_ref() {
+        if let Some(value) = bin.right.const_datum() {
+            return Some((col, op, value));
+        }
+    }
+    if let ExprNode::Column(col) = bin.right.as_ref() {
+        if let Some(value) = bin.left.const_datum() {
+            // Flip the operator so the column stays on the left.
+            let flipped = match op {
+                Op::Lt => Op::Gt,
+                Op::Gt => Op::Lt,
+                Op::Le => Op::Ge,
+                Op::Ge => Op::Le,
+                other => other,
+            };
+            return Some((col, flipped, value));
+        }
+    }
+    None
+}
+
+fn pred_kind(expr: &ExprNode) -> PredKind {
+    if let ExprNode::Binary(bin) = expr {
+        if bin.op == sealdb_parser::opcode::Op::LogicOr {
+            return PredKind::Or;
+        }
+    }
+    if let ExprNode::InList(list) = expr {
+        if !list.not {
+            if matches!(list.expr.as_ref(), ExprNode::Column(_))
+                && list.list.iter().all(|item| item.const_datum().is_some())
+            {
+                return PredKind::InList;
+            }
+        }
+        return PredKind::Other;
+    }
+    match comparison_parts(expr).map(|(_, op, _)| op) {
+        Some(sealdb_parser::opcode::Op::Eq) => PredKind::Equal,
+        Some(sealdb_parser::opcode::Op::Ne) => PredKind::NotEqual,
+        Some(sealdb_parser::opcode::Op::Lt) => PredKind::LessThan,
+        Some(sealdb_parser::opcode::Op::Gt) => PredKind::GreaterThan,
+        Some(sealdb_parser::opcode::Op::Le) => PredKind::LessThanOrEqual,
+        Some(sealdb_parser::opcode::Op::Ge) => PredKind::GreaterThanOrEqual,
+        _ => PredKind::Other,
+    }
+}
+
+/// IN-list and its (column, values) view.
+fn in_list_parts(
+    expr: &ExprNode,
+) -> Option<(
+    &sealdb_parser::ast::expressions::ColumnNameExpr,
+    Vec<Datum>,
+)> {
+    let ExprNode::InList(list) = expr else {
+        return None;
+    };
+    if list.not {
+        return None;
+    }
+    let ExprNode::Column(col) = list.expr.as_ref() else {
+        return None;
+    };
+    let values = list
+        .list
+        .iter()
+        .map(|item| item.const_datum())
+        .collect::<Option<Vec<_>>>()?;
+    Some((col, values))
+}
+
+fn constant_is(expr: &ExprNode, expected: bool) -> bool {
+    match expr {
+        ExprNode::Value(value) => !value.datum.is_null() && truthy(&value.datum) == Some(expected),
+        _ => false,
+    }
+}
+
+/// TiDB `unsatisfiable`: `eq(col, v) AND (col <op> w)` is empty when
+/// `v <op> w` evaluates to false.
+fn unsatisfiable(left: &ExprNode, right: &ExprNode) -> bool {
+    let (equal, other) = match (pred_kind(left), pred_kind(right)) {
+        (PredKind::Equal, _) => (left, right),
+        (_, PredKind::Equal) => (right, left),
+        _ => return false,
+    };
+    let Some((equal_col, _, equal_value)) = comparison_parts(equal) else {
+        return false;
+    };
+    let Some((other_col, op, other_value)) = comparison_parts(other) else {
+        return false;
+    };
+    if !same_column(equal_col, other_col) || equal_value.is_null() {
+        return false;
+    }
+    let probe = ExprNode::Binary(sealdb_parser::ast::expressions::BinaryOpExpr {
+        op,
+        left: Box::new(ExprNode::Value(ValueExpr {
+            datum: equal_value,
+        })),
+        right: Box::new(ExprNode::Value(ValueExpr {
+            datum: other_value,
+        })),
+        single_cnf_item: false,
+    });
+    constant_is(&probe, false) || try_eval(&probe).is_some_and(|done| constant_is(&done, false))
+}
+
+/// TiDB `updateInPredicate`: prune IN values equal to a `<>` constant.
+///
+/// Returns the new IN predicate and whether the `<>` predicate must stay:
+/// TiDB never leaves the list empty, so when every value is pruned it re-adds
+/// the last value and keeps the conflicting `<>` (estimated 0 rows).
+fn update_in_predicate(in_pred: &ExprNode, not_eq_pred: &ExprNode) -> Option<(ExprNode, bool)> {
+    let (in_col, values) = in_list_parts(in_pred)?;
+    let (not_eq_col, op, not_eq_value) = comparison_parts(not_eq_pred)?;
+    if op != sealdb_parser::opcode::Op::Ne || !same_column(in_col, not_eq_col) || not_eq_value.is_null() {
+        return None;
+    }
+    let mut kept = Vec::new();
+    let mut last = None;
+    for value in &values {
+        if value.compare(&not_eq_value).is_ne() {
+            kept.push(value.clone());
+        }
+        last = Some(value.clone());
+    }
+    let special_case = kept.is_empty();
+    if special_case {
+        kept.push(last?);
+    }
+    let ExprNode::InList(list) = in_pred else {
+        return None;
+    };
+    let mut out = list.clone();
+    out.list = kept
+        .into_iter()
+        .map(|datum| ExprNode::Value(ValueExpr { datum }))
+        .collect();
+    Some((ExprNode::InList(out), special_case))
+}
+
+/// TiDB `mergeInAndNotEQLists`.
+fn merge_in_and_not_equal(preds: &mut Vec<ExprNode>) -> bool {
+    let mut changed = false;
+    let mut removed = vec![false; preds.len()];
+    for i in 0..preds.len() {
+        for j in (i + 1)..preds.len() {
+            if removed[i] || removed[j] {
+                continue;
+            }
+            let (i_kind, j_kind) = (pred_kind(&preds[i]), pred_kind(&preds[j]));
+            let (in_index, ne_index) = match (i_kind, j_kind) {
+                (PredKind::NotEqual, PredKind::InList) => (j, i),
+                (PredKind::InList, PredKind::NotEqual) => (i, j),
+                _ => continue,
+            };
+            if let Some((updated, special_case)) =
+                update_in_predicate(&preds[in_index], &preds[ne_index])
+            {
+                changed = true;
+                preds[in_index] = updated;
+                if !special_case {
+                    removed[ne_index] = true;
+                }
+            }
+        }
+    }
+    for index in (0..removed.len()).rev() {
+        if removed[index] {
+            preds.remove(index);
+        }
+    }
+    changed
+}
+
+/// TiDB `updateOrPredicate`: drop OR branches that contradict `scalar_pred`.
+fn update_or_predicate(or_pred: &ExprNode, scalar_pred: &ExprNode) -> (ExprNode, bool) {
+    let ExprNode::Binary(bin) = or_pred else {
+        return (or_pred.clone(), false);
+    };
+    if bin.op != sealdb_parser::opcode::Op::LogicOr {
+        return (or_pred.clone(), false);
+    }
+    let mut changed = false;
+    let mut simplify = |branch: &ExprNode| -> (ExprNode, bool) {
+        if pred_kind(branch).comparison() == PredKind::Other
+            && !matches!(branch, ExprNode::Value(_))
+        {
+            if unsatisfiable(branch, scalar_pred) {
+                return (ExprNode::Value(ValueExpr { datum: Datum::I64(0) }), true);
+            }
+            return (branch.clone(), false);
+        }
+        if pred_kind(branch) == PredKind::Or {
+            return update_or_predicate(branch, scalar_pred);
+        }
+        (branch.clone(), false)
+    };
+    let (left, left_changed) = simplify(&bin.left);
+    let (right, right_changed) = simplify(&bin.right);
+    changed |= left_changed || right_changed;
+    let left_empty = constant_is(&left, false);
+    let right_empty = constant_is(&right, false);
+    if left_empty && right_empty {
+        return (ExprNode::Value(ValueExpr { datum: Datum::I64(0) }), true);
+    }
+    if left_empty {
+        return (right, true);
+    }
+    if right_empty {
+        return (left, true);
+    }
+    let rebuilt = ExprNode::Binary(sealdb_parser::ast::expressions::BinaryOpExpr {
+        op: sealdb_parser::opcode::Op::LogicOr,
+        left: Box::new(left),
+        right: Box::new(right),
+        single_cnf_item: bin.single_cnf_item,
+    });
+    (rebuilt, changed)
+}
+
+/// TiDB `pruneEmptyORBranches`.
+fn prune_empty_or_branches(preds: &mut [ExprNode]) -> bool {
+    let mut changed = false;
+    if preds.len() <= 1 {
+        return false;
+    }
+    for i in 0..preds.len() {
+        for j in (i + 1)..preds.len() {
+            let (i_kind, j_kind) = (
+                pred_kind(&preds[i]).comparison(),
+                pred_kind(&preds[j]).comparison(),
+            );
+            let (scalar_index, or_index) = match (i_kind, j_kind) {
+                (PredKind::Other, PredKind::Or) => (i, j),
+                (PredKind::Or, PredKind::Other) => (j, i),
+                _ => continue,
+            };
+            if matches!(preds[scalar_index], ExprNode::Value(_)) {
+                continue;
+            }
+            let (updated, did_change) = update_or_predicate(&preds[or_index], &preds[scalar_index]);
+            if did_change {
+                preds[or_index] = updated;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Comparison operators whose result depends on the operands' collation.
+fn is_comparison_op(op: sealdb_parser::opcode::Op) -> bool {
+    use sealdb_parser::opcode::Op;
+    matches!(
+        op,
+        Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::NullSafeEq
+    )
+}
+
+/// Replace a column with a constant value (TiDB `PropagateConstant`).
+fn replace_column_with_const(
+    expr: &ExprNode,
+    columns: &[(Option<String>, String, Datum, Option<String>)],
+) -> Option<ExprNode> {
+    use sealdb_parser::ast::expressions::BinaryOpExpr;
+    let find = |col: &sealdb_parser::ast::expressions::ColumnNameExpr| {
+        columns.iter().find(|(table, name, _, _)| {
+            let norm = |table: &Option<String>| table.as_deref().map(|t| t.to_ascii_lowercase());
+            norm(table) == norm(&col.table) && name.eq_ignore_ascii_case(&col.name)
+        })
+    };
+    let lookup = |col: &sealdb_parser::ast::expressions::ColumnNameExpr| {
+        find(col).map(|(_, _, value, _)| value.clone())
+    };
+    match expr {
+        ExprNode::Column(col) => lookup(col).map(|datum| ExprNode::Value(ValueExpr { datum })),
+        ExprNode::Binary(bin) => {
+            // A column with a case-insensitive collation outranks a function
+            // result (MySQL coercibility 2 vs 4), so substituting it into a
+            // comparison would compare the constant under the function's
+            // binary collation: `t2.b = 'A' AND lower(concat(t1.a,'')) =
+            // t2.b` must keep matching the row `b='a'`. TiDB keeps the column
+            // and lets the executor derive the collation.
+            if is_comparison_op(bin.op) {
+                for (side, other) in [(&bin.left, &bin.right), (&bin.right, &bin.left)] {
+                    let Some(ExprNode::Column(col)) = Some(side.as_ref()) else {
+                        continue;
+                    };
+                    let non_binary = find(col).is_some_and(|(_, _, _, collation)| collation.is_some());
+                    if non_binary && matches!(other.as_ref(), ExprNode::Func(_) | ExprNode::Cast(_)) {
+                        return None;
+                    }
+                }
+            }
+            let left = replace_column_with_const(&bin.left, columns);
+            let right = replace_column_with_const(&bin.right, columns);
+            if left.is_none() && right.is_none() {
+                return None;
+            }
+            let rebuilt = ExprNode::Binary(BinaryOpExpr {
+                op: bin.op,
+                left: Box::new(left.unwrap_or_else(|| (*bin.left).clone())),
+                right: Box::new(right.unwrap_or_else(|| (*bin.right).clone())),
+                single_cnf_item: bin.single_cnf_item,
+            });
+            // Only fully-constant expressions fold here; TiDB does not
+            // short-circuit `or(x, 1)`, and the golden plan keeps it.
+            Some(try_eval(&rebuilt).unwrap_or(rebuilt))
+        }
+        ExprNode::Unary(unary) => replace_column_with_const(&unary.expr, columns).map(|inner| {
+            let rebuilt = ExprNode::Unary(sealdb_parser::ast::expressions::UnaryOpExpr {
+                op: unary.op,
+                expr: Box::new(inner),
+            });
+            try_eval(&rebuilt).unwrap_or(rebuilt)
+        }),
+        ExprNode::Func(func) => {
+            let mut changed = false;
+            let args = func
+                .args
+                .iter()
+                .map(|arg| match replace_column_with_const(arg, columns) {
+                    Some(replaced) => {
+                        changed = true;
+                        replaced
+                    }
+                    None => arg.clone(),
+                })
+                .collect::<Vec<_>>();
+            if !changed {
+                return None;
+            }
+            let mut rebuilt = func.clone();
+            rebuilt.args = args;
+            Some(ExprNode::Func(rebuilt))
+        }
+        ExprNode::Cast(cast) => replace_column_with_const(&cast.expr, columns).map(|inner| {
+            let mut rebuilt = cast.clone();
+            rebuilt.expr = Box::new(inner);
+            ExprNode::Cast(rebuilt)
+        }),
+        ExprNode::InList(list) => {
+            let inner = replace_column_with_const(&list.expr, columns);
+            if inner.is_none() {
+                return None;
+            }
+            let mut rebuilt = list.clone();
+            rebuilt.expr = Box::new(inner.unwrap());
+            let out = ExprNode::InList(rebuilt);
+            Some(try_eval(&out).unwrap_or(out))
+        }
+        ExprNode::IsNull(is_null) => replace_column_with_const(&is_null.expr, columns).map(|inner| {
+            let mut rebuilt = is_null.clone();
+            rebuilt.expr = Box::new(inner);
+            let out = ExprNode::IsNull(rebuilt);
+            Some(try_eval(&out).unwrap_or(out))
+        })
+        .flatten(),
+        ExprNode::Between(between) => {
+            let inner = replace_column_with_const(&between.expr, columns);
+            let low = replace_column_with_const(&between.low, columns);
+            let high = replace_column_with_const(&between.high, columns);
+            if inner.is_none() && low.is_none() && high.is_none() {
+                return None;
+            }
+            let mut rebuilt = between.clone();
+            if let Some(inner) = inner {
+                rebuilt.expr = Box::new(inner);
+            }
+            if let Some(low) = low {
+                rebuilt.low = Box::new(low);
+            }
+            if let Some(high) = high {
+                rebuilt.high = Box::new(high);
+            }
+            Some(ExprNode::Between(rebuilt))
+        }
+        ExprNode::Like(like) => replace_column_with_const(&like.expr, columns).map(|inner| {
+            let mut rebuilt = like.clone();
+            rebuilt.expr = Box::new(inner);
+            ExprNode::Like(rebuilt)
+        }),
+        ExprNode::Case(case) => {
+            let mut changed = false;
+            let operand = case
+                .operand
+                .as_ref()
+                .and_then(|operand| replace_column_with_const(operand, columns));
+            changed |= operand.is_some();
+            let mut when_then = Vec::with_capacity(case.when_then.len());
+            for (when, then) in &case.when_then {
+                let new_when = replace_column_with_const(when, columns);
+                let new_then = replace_column_with_const(then, columns);
+                changed |= new_when.is_some() || new_then.is_some();
+                when_then.push((
+                    new_when.unwrap_or_else(|| when.clone()),
+                    new_then.unwrap_or_else(|| then.clone()),
+                ));
+            }
+            let else_expr = case
+                .else_expr
+                .as_ref()
+                .and_then(|else_expr| replace_column_with_const(else_expr, columns));
+            changed |= else_expr.is_some();
+            if !changed {
+                return None;
+            }
+            let mut rebuilt = case.clone();
+            if let Some(operand) = operand {
+                rebuilt.operand = Some(Box::new(operand));
+            }
+            rebuilt.when_then = when_then;
+            if let Some(else_expr) = else_expr {
+                rebuilt.else_expr = Some(Box::new(else_expr));
+            }
+            Some(ExprNode::Case(rebuilt))
+        }
+        ExprNode::Value(_)
+        | ExprNode::Exists(_)
+        | ExprNode::InSubquery(_)
+        | ExprNode::ScalarSubquery(_)
+        | ExprNode::QuantifiedCmp(_)
+        | ExprNode::Window(_)
+        | ExprNode::Row(_) => None,
+    }
+}
+
+/// Apply TiDB `PredicateSimplification` to a CNF conjunct list. Returns
+/// `Some(conjuncts)` when anything changed.
+fn simplify_predicates(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    mut preds: Vec<ExprNode>,
+) -> Option<Vec<ExprNode>> {
+    let mut changed = false;
+    loop {
+        let before = preds.len();
+        changed |= merge_in_and_not_equal(&mut preds);
+        changed |= prune_empty_or_branches(&mut preds);
+        // A branch/condition may have collapsed to a literal `false`.
+        if preds.iter().any(|pred| constant_is(pred, false)) {
+            return Some(vec![ExprNode::Value(ValueExpr {
+                datum: Datum::I64(0),
+            })]);
+        }
+        if preds.len() == before {
+            break;
+        }
+    }
+    // TiDB `PropagateConstant`: `col = const` elsewhere in the same block
+    // substitutes the column, letting IN-lists and contradicting ranges fold.
+    let columns: Vec<(Option<String>, String, Datum, Option<String>)> = preds
+        .iter()
+        .filter_map(qualified_column_const)
+        .filter(|(_, _, value)| !value.is_null())
+        .map(|(table, name, value)| {
+            // `column_collation` only reports collations that affect
+            // comparison (`utf8mb4_general_ci`, …), not binary ones.
+            let collation = column_collation(Some(select), table.as_deref(), &name, is, current_db);
+            (table, name, value, collation)
+        })
+        .collect();
+    if !columns.is_empty() {
+        let mut out = Vec::with_capacity(preds.len());
+        for pred in preds {
+            // The equality that introduced the constant stays as written.
+            if qualified_column_const(&pred).is_some() {
+                out.push(pred);
+                continue;
+            }
+            if pred.has_subquery() {
+                out.push(pred);
+                continue;
+            }
+            match replace_column_with_const(&pred, &columns) {
+                Some(replaced) => {
+                    changed = true;
+                    if constant_is(&replaced, true) {
+                        continue;
+                    }
+                    if constant_is(&replaced, false) {
+                        return Some(vec![ExprNode::Value(ValueExpr {
+                            datum: Datum::I64(0),
+                        })]);
+                    }
+                    out.push(replaced);
+                }
+                None => out.push(pred),
+            }
+        }
+        preds = out;
+    }
+    if changed {
+        Some(preds)
+    } else {
+        None
+    }
+}
+
 /// Fold a select statement's select list and filters. Returns `None` when the
 /// statement is unchanged.
 pub fn fold_constant_select(
@@ -667,17 +1225,28 @@ pub fn fold_constant_select(
             // Deduplicate identical CNF conjuncts (`a = 1 AND a = 1` → `a = 1`).
             let mut seen = Vec::new();
             let mut uniq = Vec::new();
+            let mut deduped = false;
             for conjunct in expr.split_cnf_all() {
                 let key = format!("{conjunct:?}");
                 if seen.iter().any(|s: &String| s == &key) {
-                    changed = true;
+                    deduped = true;
                     continue;
                 }
                 seen.push(key);
                 uniq.push(conjunct);
             }
-            if uniq.len() != expr.split_cnf_all().len() {
-                ExprNode::compose_cnf(uniq)
+            // TiDB `PredicateSimplification` (IN/`<>` intersection, empty OR
+            // branch pruning) and `PropagateConstant` (an equality elsewhere in
+            // the same block substitutes its column) both feed the same plan
+            // shape, so run them as one pass.
+            let simplified = simplify_predicates(select, is, current_db, uniq.clone());
+            let (conjuncts, simplified) = match simplified {
+                Some(conjuncts) => (conjuncts, true),
+                None => (uniq, false),
+            };
+            if deduped || simplified {
+                changed = true;
+                ExprNode::compose_cnf(conjuncts)
             } else {
                 Some(expr)
             }
