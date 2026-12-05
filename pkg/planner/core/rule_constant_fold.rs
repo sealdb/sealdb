@@ -304,7 +304,9 @@ fn fold_children(
                         && matches!(other, ExprNode::Column(_))
                     {
                         *changed = true;
-                        return ExprNode::Value(ValueExpr { datum: Datum::I64(1) });
+                        return ExprNode::Value(ValueExpr {
+                            datum: Datum::I64(1),
+                        });
                     }
                 }
             }
@@ -543,6 +545,128 @@ fn column_collation(
     resolve(from.resolve_name())
 }
 
+/// `true` when the column is a string type stored under the `binary`
+/// collation (`VARBINARY`, `BLOB`, `CHAR … BINARY`).
+///
+/// TiDB `unsatisfiable` only folds a contradicting OR branch when the literal
+/// compares under a collation compatible with the column's. A string literal
+/// carries the connection collation, which is never compatible with `binary`,
+/// so `a = 'a' AND (a > 'a' OR …)` keeps its OR for a `VARBINARY` column while
+/// an `INT` column collapses.
+fn binary_string_column(
+    select: &SelectStmt,
+    column: &sealdb_parser::ast::expressions::ColumnNameExpr,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> bool {
+    binary_string_column_parts(
+        select,
+        column.table.as_deref(),
+        &column.name,
+        is,
+        current_db,
+    )
+}
+
+/// TiDB `ColumnSubstitute` PAD SPACE guard (issue #53730): a constant is not
+/// propagated into `length(col)` when `col` uses a PAD SPACE collation
+/// (`utf8_bin` / `utf8mb4_bin`). `ColumnSubstitute` fails the whole CNF item
+/// when one argument cannot be rewritten, so the item (typically an `or`)
+/// keeps its arms exactly as written even when another arm is contradicted by
+/// a pin (`code = 'a12' AND (length(code) = 5 OR code < 'a00')`).
+pub(crate) fn length_pad_space_guard(
+    info: Option<&sealdb_meta::model::table::TableInfo>,
+    pins: &[String],
+    expr: &ExprNode,
+) -> bool {
+    use sealdb_parser::ast::expressions::ExprNode;
+    fn pad_space(info: Option<&sealdb_meta::model::table::TableInfo>, name: &str) -> bool {
+        let Some(info) = info else {
+            return false;
+        };
+        info.columns
+            .iter()
+            .find(|c| c.name.o().eq_ignore_ascii_case(name))
+            .is_some_and(|c| {
+                let ft = &c.field_type;
+                ft.collate.eq_ignore_ascii_case("utf8_bin")
+                    || ft.collate.eq_ignore_ascii_case("utf8mb4_bin")
+            })
+    }
+    fn walk(
+        info: Option<&sealdb_meta::model::table::TableInfo>,
+        pins: &[String],
+        expr: &ExprNode,
+    ) -> bool {
+        match expr {
+            ExprNode::Func(f) if f.name.eq_ignore_ascii_case("length") => {
+                if let [ExprNode::Column(c)] = f.args.as_slice()
+                    && pins.iter().any(|p| p.eq_ignore_ascii_case(&c.name))
+                    && pad_space(info, &c.name)
+                {
+                    return true;
+                }
+                f.args.iter().any(|arg| walk(info, pins, arg))
+            }
+            ExprNode::Binary(b) => walk(info, pins, &b.left) || walk(info, pins, &b.right),
+            ExprNode::Unary(u) => walk(info, pins, &u.expr),
+            ExprNode::Cast(c) => walk(info, pins, &c.expr),
+            ExprNode::IsNull(n) => walk(info, pins, &n.expr),
+            ExprNode::Func(f) => f.args.iter().any(|arg| walk(info, pins, arg)),
+            ExprNode::InList(i) => {
+                walk(info, pins, &i.expr) || i.list.iter().any(|arg| walk(info, pins, arg))
+            }
+            ExprNode::Between(b) => {
+                walk(info, pins, &b.expr) || walk(info, pins, &b.low) || walk(info, pins, &b.high)
+            }
+            ExprNode::Like(l) => walk(info, pins, &l.expr) || walk(info, pins, &l.pattern),
+            _ => false,
+        }
+    }
+    walk(info, pins, expr)
+}
+
+/// [`binary_string_column`] for a written table qualifier and column name.
+pub(crate) fn binary_string_column_parts(
+    select: &SelectStmt,
+    table: Option<&str>,
+    name: &str,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> bool {
+    let Some(is) = is else {
+        return false;
+    };
+    let resolve = |table: &str| -> bool {
+        let Some(info) = is.table_by_name(current_db, table) else {
+            return false;
+        };
+        let Some(col) = info
+            .columns
+            .iter()
+            .find(|c| c.name.o().eq_ignore_ascii_case(name))
+        else {
+            return false;
+        };
+        let ft = &col.field_type;
+        ft.eval_type() == sealdb_types::field_type::EvalType::String
+            && (ft.charset.eq_ignore_ascii_case("binary")
+                || ft.collate.eq_ignore_ascii_case("binary"))
+    };
+    match table {
+        Some(table) => resolve(table),
+        None => select
+            .from
+            .as_ref()
+            .is_some_and(|from| resolve(from.resolve_name())),
+    }
+}
+
+/// A constant that participates in string collation.
+fn is_string_datum(value: &Datum) -> bool {
+    matches!(value, Datum::Bytes(_) | Datum::Bit(_) | Datum::Enum(_))
+}
+
 /// Datum equality using `collation` (MySQL string comparison) instead of raw
 /// bytes: `'a'` and `'A'` are equal under `utf8mb4_general_ci`.
 fn eq_under_collation(collation: &str, left: &Datum, right: &Datum) -> bool {
@@ -609,7 +733,10 @@ impl PredKind {
 }
 
 /// Same-column identity TiDB gets from its `Column` pointers.
-fn same_column(left: &sealdb_parser::ast::expressions::ColumnNameExpr, right: &sealdb_parser::ast::expressions::ColumnNameExpr) -> bool {
+fn same_column(
+    left: &sealdb_parser::ast::expressions::ColumnNameExpr,
+    right: &sealdb_parser::ast::expressions::ColumnNameExpr,
+) -> bool {
     let norm = |table: &Option<String>| table.as_deref().map(|t| t.to_ascii_lowercase());
     norm(&left.table) == norm(&right.table) && left.name.eq_ignore_ascii_case(&right.name)
 }
@@ -686,10 +813,7 @@ fn pred_kind(expr: &ExprNode) -> PredKind {
 /// IN-list and its (column, values) view.
 fn in_list_parts(
     expr: &ExprNode,
-) -> Option<(
-    &sealdb_parser::ast::expressions::ColumnNameExpr,
-    Vec<Datum>,
-)> {
+) -> Option<(&sealdb_parser::ast::expressions::ColumnNameExpr, Vec<Datum>)> {
     let ExprNode::InList(list) = expr else {
         return None;
     };
@@ -716,7 +840,11 @@ fn constant_is(expr: &ExprNode, expected: bool) -> bool {
 
 /// TiDB `unsatisfiable`: `eq(col, v) AND (col <op> w)` is empty when
 /// `v <op> w` evaluates to false.
-fn unsatisfiable(left: &ExprNode, right: &ExprNode) -> bool {
+fn unsatisfiable(
+    left: &ExprNode,
+    right: &ExprNode,
+    binary_col: &dyn Fn(&sealdb_parser::ast::expressions::ColumnNameExpr) -> bool,
+) -> bool {
     let (equal, other) = match (pred_kind(left), pred_kind(right)) {
         (PredKind::Equal, _) => (left, right),
         (_, PredKind::Equal) => (right, left),
@@ -731,14 +859,16 @@ fn unsatisfiable(left: &ExprNode, right: &ExprNode) -> bool {
     if !same_column(equal_col, other_col) || equal_value.is_null() {
         return false;
     }
+    // TiDB compares the literals under the column's collation and bails out
+    // when the literal carries an incompatible one (a string literal against a
+    // `binary`-collated column).
+    if binary_col(equal_col) && (is_string_datum(&equal_value) || is_string_datum(&other_value)) {
+        return false;
+    }
     let probe = ExprNode::Binary(sealdb_parser::ast::expressions::BinaryOpExpr {
         op,
-        left: Box::new(ExprNode::Value(ValueExpr {
-            datum: equal_value,
-        })),
-        right: Box::new(ExprNode::Value(ValueExpr {
-            datum: other_value,
-        })),
+        left: Box::new(ExprNode::Value(ValueExpr { datum: equal_value })),
+        right: Box::new(ExprNode::Value(ValueExpr { datum: other_value })),
         single_cnf_item: false,
     });
     constant_is(&probe, false) || try_eval(&probe).is_some_and(|done| constant_is(&done, false))
@@ -752,7 +882,10 @@ fn unsatisfiable(left: &ExprNode, right: &ExprNode) -> bool {
 fn update_in_predicate(in_pred: &ExprNode, not_eq_pred: &ExprNode) -> Option<(ExprNode, bool)> {
     let (in_col, values) = in_list_parts(in_pred)?;
     let (not_eq_col, op, not_eq_value) = comparison_parts(not_eq_pred)?;
-    if op != sealdb_parser::opcode::Op::Ne || !same_column(in_col, not_eq_col) || not_eq_value.is_null() {
+    if op != sealdb_parser::opcode::Op::Ne
+        || !same_column(in_col, not_eq_col)
+        || not_eq_value.is_null()
+    {
         return None;
     }
     let mut kept = Vec::new();
@@ -817,7 +950,10 @@ fn merge_in_and_not_equal(preds: &mut Vec<ExprNode>) -> bool {
 /// rewritten to `eq` (TiDB's `foldConstant` folds a one-element IN list the
 /// same way), so `col1 < '...' AND col1 IN (a, b, c)` collapses to
 /// `eq(col1, a)` plus the bound.
-fn prune_in_list_by_scalars(preds: &mut [ExprNode]) -> bool {
+pub(crate) fn prune_in_list_by_scalars(
+    preds: &mut [ExprNode],
+    table_info: Option<&sealdb_meta::model::table::TableInfo>,
+) -> bool {
     use sealdb_parser::opcode::Op;
     // Bounds can appear on either side of their IN list, so collect them first.
     let bounds = preds
@@ -879,7 +1015,21 @@ fn prune_in_list_by_scalars(preds: &mut [ExprNode]) -> bool {
         }
         changed = true;
         if kept.len() == 1 {
-            let only = kept.pop().expect("one surviving IN member");
+            let mut only = kept.pop().expect("one surviving IN member");
+            // A join-side IN list reaches the table reader before the plan
+            // builder's temporal coercion, so the surviving literal is still a
+            // string: convert it to the column's `Time` datum (TiDB's `eq`
+            // carries `1970-12-18 10:53:28.000000`, not a quoted string).
+            if let Some(info) = table_info
+                && let Some(column) = info
+                    .columns
+                    .iter()
+                    .find(|column| column.name.o().eq_ignore_ascii_case(&in_col.name))
+                && let Some(datum) =
+                    crate::core::planbuilder::temporal_literal(&only, &column.field_type)
+            {
+                only = ExprNode::Value(ValueExpr { datum });
+            }
             let eq = sealdb_parser::ast::expressions::BinaryOpExpr {
                 op: Op::Eq,
                 left: Box::new(ExprNode::Column(in_col.clone())),
@@ -897,7 +1047,11 @@ fn prune_in_list_by_scalars(preds: &mut [ExprNode]) -> bool {
 }
 
 /// TiDB `updateOrPredicate`: drop OR branches that contradict `scalar_pred`.
-fn update_or_predicate(or_pred: &ExprNode, scalar_pred: &ExprNode) -> (ExprNode, bool) {
+fn update_or_predicate(
+    or_pred: &ExprNode,
+    scalar_pred: &ExprNode,
+    binary_col: &dyn Fn(&sealdb_parser::ast::expressions::ColumnNameExpr) -> bool,
+) -> (ExprNode, bool) {
     let ExprNode::Binary(bin) = or_pred else {
         return (or_pred.clone(), false);
     };
@@ -909,13 +1063,18 @@ fn update_or_predicate(or_pred: &ExprNode, scalar_pred: &ExprNode) -> (ExprNode,
         if pred_kind(branch).comparison() == PredKind::Other
             && !matches!(branch, ExprNode::Value(_))
         {
-            if unsatisfiable(branch, scalar_pred) {
-                return (ExprNode::Value(ValueExpr { datum: Datum::I64(0) }), true);
+            if unsatisfiable(branch, scalar_pred, binary_col) {
+                return (
+                    ExprNode::Value(ValueExpr {
+                        datum: Datum::I64(0),
+                    }),
+                    true,
+                );
             }
             return (branch.clone(), false);
         }
         if pred_kind(branch) == PredKind::Or {
-            return update_or_predicate(branch, scalar_pred);
+            return update_or_predicate(branch, scalar_pred, binary_col);
         }
         (branch.clone(), false)
     };
@@ -925,7 +1084,12 @@ fn update_or_predicate(or_pred: &ExprNode, scalar_pred: &ExprNode) -> (ExprNode,
     let left_empty = constant_is(&left, false);
     let right_empty = constant_is(&right, false);
     if left_empty && right_empty {
-        return (ExprNode::Value(ValueExpr { datum: Datum::I64(0) }), true);
+        return (
+            ExprNode::Value(ValueExpr {
+                datum: Datum::I64(0),
+            }),
+            true,
+        );
     }
     if left_empty {
         return (right, true);
@@ -943,7 +1107,10 @@ fn update_or_predicate(or_pred: &ExprNode, scalar_pred: &ExprNode) -> (ExprNode,
 }
 
 /// TiDB `pruneEmptyORBranches`.
-fn prune_empty_or_branches(preds: &mut [ExprNode]) -> bool {
+fn prune_empty_or_branches(
+    preds: &mut [ExprNode],
+    binary_col: &dyn Fn(&sealdb_parser::ast::expressions::ColumnNameExpr) -> bool,
+) -> bool {
     let mut changed = false;
     if preds.len() <= 1 {
         return false;
@@ -962,7 +1129,8 @@ fn prune_empty_or_branches(preds: &mut [ExprNode]) -> bool {
             if matches!(preds[scalar_index], ExprNode::Value(_)) {
                 continue;
             }
-            let (updated, did_change) = update_or_predicate(&preds[or_index], &preds[scalar_index]);
+            let (updated, did_change) =
+                update_or_predicate(&preds[or_index], &preds[scalar_index], binary_col);
             if did_change {
                 preds[or_index] = updated;
                 changed = true;
@@ -1010,8 +1178,10 @@ fn replace_column_with_const(
                     let Some(ExprNode::Column(col)) = Some(side.as_ref()) else {
                         continue;
                     };
-                    let non_binary = find(col).is_some_and(|(_, _, _, collation)| collation.is_some());
-                    if non_binary && matches!(other.as_ref(), ExprNode::Func(_) | ExprNode::Cast(_)) {
+                    let non_binary =
+                        find(col).is_some_and(|(_, _, _, collation)| collation.is_some());
+                    if non_binary && matches!(other.as_ref(), ExprNode::Func(_) | ExprNode::Cast(_))
+                    {
                         return None;
                     }
                 }
@@ -1073,13 +1243,14 @@ fn replace_column_with_const(
             let out = ExprNode::InList(rebuilt);
             Some(try_eval(&out).unwrap_or(out))
         }
-        ExprNode::IsNull(is_null) => replace_column_with_const(&is_null.expr, columns).map(|inner| {
-            let mut rebuilt = is_null.clone();
-            rebuilt.expr = Box::new(inner);
-            let out = ExprNode::IsNull(rebuilt);
-            Some(try_eval(&out).unwrap_or(out))
-        })
-        .flatten(),
+        ExprNode::IsNull(is_null) => replace_column_with_const(&is_null.expr, columns)
+            .map(|inner| {
+                let mut rebuilt = is_null.clone();
+                rebuilt.expr = Box::new(inner);
+                let out = ExprNode::IsNull(rebuilt);
+                Some(try_eval(&out).unwrap_or(out))
+            })
+            .flatten(),
         ExprNode::Between(between) => {
             let inner = replace_column_with_const(&between.expr, columns);
             let low = replace_column_with_const(&between.low, columns);
@@ -1168,6 +1339,14 @@ fn simplify_predicates(
         .iter()
         .filter_map(qualified_column_const)
         .filter(|(_, _, value)| !value.is_null())
+        // TiDB `validEqualCond` only propagates `col = const` when the literal
+        // uses the column's collation. A string literal carries the connection
+        // collation, never the `binary` one of a `VARBINARY` column, so
+        // `a = 'a' AND (a > 'a' OR …)` keeps its OR in TiDB.
+        .filter(|(table, name, value)| {
+            !(is_string_datum(value)
+                && binary_string_column_parts(select, table.as_deref(), name, is, current_db))
+        })
         .map(|(table, name, value)| {
             // `column_collation` only reports collations that affect
             // comparison (`utf8mb4_general_ci`, …), not binary ones.
@@ -1175,11 +1354,14 @@ fn simplify_predicates(
             (table, name, value, collation)
         })
         .collect();
+    let binary_col = |column: &sealdb_parser::ast::expressions::ColumnNameExpr| {
+        binary_string_column(select, column, is, current_db)
+    };
     loop {
         let before = preds.len();
         changed |= merge_in_and_not_equal(&mut preds);
-        changed |= prune_in_list_by_scalars(&mut preds);
-        changed |= prune_empty_or_branches(&mut preds);
+        changed |= prune_in_list_by_scalars(&mut preds, None);
+        changed |= prune_empty_or_branches(&mut preds, &binary_col);
         // A branch/condition may have collapsed to a literal `false`.
         if preds.iter().any(|pred| constant_is(pred, false)) {
             return Some(vec![ExprNode::Value(ValueExpr {
@@ -1222,11 +1404,7 @@ fn simplify_predicates(
         }
         preds = out;
     }
-    if changed {
-        Some(preds)
-    } else {
-        None
-    }
+    if changed { Some(preds) } else { None }
 }
 
 /// Fold a select statement's select list and filters. Returns `None` when the
@@ -1349,8 +1527,7 @@ pub fn fold_constant_select_opts(
             // branch pruning) and `PropagateConstant` (an equality elsewhere in
             // the same block substitutes its column) both feed the same plan
             // shape, so run them as one pass.
-            let simplified =
-                simplify_predicates(select, is, current_db, propagate, uniq.clone());
+            let simplified = simplify_predicates(select, is, current_db, propagate, uniq.clone());
             let (conjuncts, simplified) = match simplified {
                 Some(conjuncts) => (conjuncts, true),
                 None => (uniq, false),

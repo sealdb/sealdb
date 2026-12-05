@@ -106,6 +106,17 @@ fn push_into(
             ..
         } => {
             let table_info = statement_table_info(is, current_db, &table);
+            // A predicate derived across a join key (`t1.col < '…'` mirrored
+            // into `t2.col < '…'`) reaches the reader as a raw string literal;
+            // TiDB compares temporal columns with a `Time` datum, and EXPLAIN
+            // renders that as `1976-09-09 20:21:11.000000`.
+            let conjuncts: Vec<ExprNode> = match table_info {
+                Some(info) => conjuncts
+                    .into_iter()
+                    .map(|conjunct| coerce_temporal_comparison(&conjunct, info).unwrap_or(conjunct))
+                    .collect(),
+                None => conjuncts,
+            };
             // TiDB rewrites a homogeneous `BETWEEN` into `>=` / `<=` before
             // planning (EXPLAIN prints `ge(…), le(…)`, and partition pruning
             // sees the two ranges). Mixed operand kinds keep the single node.
@@ -127,7 +138,7 @@ fn push_into(
             // `c BETWEEN T::MIN AND T::MAX` covers the whole domain of a NOT
             // NULL column: it filters nothing, so TiDB folds it away and the
             // scan stays a bare TableFullScan.
-            let pushable: Vec<_> = pushable
+            let mut pushable: Vec<_> = pushable
                 .into_iter()
                 .filter(|expr| {
                     !table_info
@@ -136,6 +147,10 @@ fn push_into(
                 })
                 .map(|expr| expr.rewrite_row_in_dnf())
                 .collect();
+            // TiDB `PredicateSimplification` runs after the join pushdown, so a
+            // derived bound (`col < c` mirrored across `t1.col = t2.col`) still
+            // prunes the IN list that arrived with the table's own filter.
+            crate::core::rule_constant_fold::prune_in_list_by_scalars(&mut pushable, table_info);
             // `pk = const` → PointGet (TiDB cte HASH_JOIN on PK CTE).
             if residual.is_empty()
                 && pushed.is_none()
@@ -193,7 +208,8 @@ fn push_into(
                     .or(filter_est)
                     .unwrap_or(row_count);
                 let filters = and_opt(
-                    ExprNode::compose_cnf(pushable.clone()).map(simplify_or_arms),
+                    ExprNode::compose_cnf(pushable.clone())
+                        .map(|f| simplify_or_arms(f, table_info)),
                     pushed.clone(),
                 );
                 if let Some(filters) = filters.as_ref() {
@@ -260,7 +276,7 @@ fn push_into(
                 }
             }
             let pushed = and_opt(
-                ExprNode::compose_cnf(pushable).map(simplify_or_arms),
+                ExprNode::compose_cnf(pushable).map(|f| simplify_or_arms(f, table_info)),
                 pushed,
             );
             // Fresh push onto a full scan: derive filter_est from the combined
@@ -1047,6 +1063,13 @@ fn push_into(
                 collect_join_tables(&right, &mut right_tables);
                 let left_map = column_owners(&left_tables, is, current_db);
                 let right_map = column_owners(&right_tables, is, current_db);
+                // `ON code = id` (no qualifier): bind each column to the input
+                // that owns it so the equality is recognized as the hash key.
+                if let Some(qualified) =
+                    qualify_join_on_columns(&on, &left_map, &right_map, &left_tables, &right_tables)
+                {
+                    on = qualified;
+                }
                 let mut keep = Vec::new();
                 // TiDB `pushDownPredicatesForJoin` promotes *every* cross-table
                 // equality into the join keys (`HashJoin equal:[eq(…)
@@ -1108,7 +1131,7 @@ fn push_into(
                         }
                     }
                 }
-                on = ExprNode::compose_cnf(on_keys).unwrap_or(on);
+                on = ExprNode::compose_cnf(on_keys.clone()).unwrap_or(on);
                 // TiDB `pushDownPredicatesForJoin`: an inner-join equality key
                 // makes single-side predicates derivable on the other side
                 // (`t1.c1 > k` ⇒ `t2.c1 > k` when `t1.c1 = t2.c1`).
@@ -1160,6 +1183,133 @@ fn push_into(
                     left_preds.extend(dl);
                     right_preds.extend(dr);
                 }
+                // TiDB `PropagateConstant` (`propagateColumnEQ`): every
+                // single-side predicate is mirrored across an equality key with
+                // the key column substituted. A mirror that reads both inputs
+                // cannot descend into either child, so it becomes part of the
+                // join's `other cond`.
+                let mut mirrors: Vec<ExprNode> = Vec::new();
+                let mut extra_left: Vec<ExprNode> = Vec::new();
+                let mut extra_right: Vec<ExprNode> = Vec::new();
+                for key in &on_keys {
+                    let ExprNode::Binary(bin) = key else { continue };
+                    if bin.op != Op::Eq {
+                        continue;
+                    }
+                    let (ExprNode::Column(a), ExprNode::Column(b)) =
+                        (bin.left.as_ref(), bin.right.as_ref())
+                    else {
+                        continue;
+                    };
+                    let a_left = owner_of(a.table.as_deref(), &a.name, &left_map, &left_tables);
+                    let b_right = owner_of(b.table.as_deref(), &b.name, &right_map, &right_tables);
+                    let b_left = owner_of(b.table.as_deref(), &b.name, &left_map, &left_tables);
+                    let a_right = owner_of(a.table.as_deref(), &a.name, &right_map, &right_tables);
+                    // (source column, target column, source alias, target
+                    // alias, predicates on the source side, source is left).
+                    let mut sides: Vec<(&str, &str, String, String, &Vec<ExprNode>, bool)> =
+                        Vec::new();
+                    // Self-join (`t1.col = t2.col`): the key columns carry the
+                    // same name (and the same base-table qualifier), so their
+                    // side is resolved by each input's alias instead.
+                    if a.name.eq_ignore_ascii_case(&b.name) {
+                        if let (Some(l_alias), Some(r_alias)) = (
+                            owner_of(None, &a.name, &left_map, &left_tables),
+                            owner_of(None, &b.name, &right_map, &right_tables),
+                        ) {
+                            sides.push((
+                                &a.name,
+                                &b.name,
+                                l_alias.clone(),
+                                r_alias.clone(),
+                                &left_preds,
+                                true,
+                            ));
+                            sides.push((&b.name, &a.name, r_alias, l_alias, &right_preds, false));
+                        }
+                    }
+                    match (a_left, b_right) {
+                        (Some(from_alias), Some(to_alias)) => {
+                            sides.push((&a.name, &b.name, from_alias, to_alias, &left_preds, true))
+                        }
+                        _ => {}
+                    }
+                    match (a_right, b_left) {
+                        (Some(from_alias), Some(to_alias)) => sides.push((
+                            &a.name,
+                            &b.name,
+                            from_alias,
+                            to_alias,
+                            &right_preds,
+                            false,
+                        )),
+                        _ => {}
+                    }
+                    for (from, to, from_alias, to_alias, preds, source_left) in sides {
+                        for pred in preds {
+                            let Some(mirrored) =
+                                mirror_predicate_across_key(pred, from, to, &from_alias, &to_alias)
+                            else {
+                                continue;
+                            };
+                            let text = mirrored.restore_string();
+                            if !references_both_join_sides(
+                                &mirrored,
+                                &left_map,
+                                &right_map,
+                                &left_tables,
+                                &right_tables,
+                            ) {
+                                // TiDB `propagateColumnEQ` appends the copy to
+                                // the *other* side's conditions, so it descends
+                                // into that child (e.g. an IN list mirrored
+                                // across `t1.col = t2.col`).
+                                let target_left = !source_left;
+                                if !mirrored_contains_in_list(&mirrored) {
+                                    continue;
+                                }
+                                match resolve_conjunct_side(
+                                    &mirrored,
+                                    &left_map,
+                                    &right_map,
+                                    &left_tables,
+                                    &right_tables,
+                                ) {
+                                    Some(Side::Left) if target_left => {
+                                        if !left_preds.iter().any(|p| p.restore_string() == text)
+                                            && !extra_left
+                                                .iter()
+                                                .any(|p| p.restore_string() == text)
+                                        {
+                                            extra_left.push(mirrored);
+                                        }
+                                    }
+                                    Some(Side::Right) if !target_left => {
+                                        if !right_preds.iter().any(|p| p.restore_string() == text)
+                                            && !extra_right
+                                                .iter()
+                                                .any(|p| p.restore_string() == text)
+                                        {
+                                            extra_right.push(mirrored);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                continue;
+                            }
+                            if mirrors.iter().any(|m| m.restore_string() == text)
+                                || on_keys.iter().any(|k| k.restore_string() == text)
+                            {
+                                continue;
+                            }
+                            mirrors.push(mirrored);
+                        }
+                    }
+                }
+                left_preds.extend(extra_left);
+                right_preds.extend(extra_right);
+                on_keys.extend(mirrors);
+                on = ExprNode::compose_cnf(on_keys).unwrap_or(on);
                 residual = keep;
             }
             wrap_residual(
@@ -2081,17 +2231,28 @@ fn substitute_pinned_columns(
 /// (`a = 100 AND b = 100`), so `(a = 100 AND b = 100) OR a = 200` collapses to
 /// `a = 200`. A single surviving arm spreads into the CNF list the way TiDB
 /// prints the cop Selection.
-fn simplify_or_arms(filter: ExprNode) -> ExprNode {
+fn simplify_or_arms(
+    filter: ExprNode,
+    table_info: Option<&sealdb_meta::model::table::TableInfo>,
+) -> ExprNode {
     let conjuncts = filter.split_cnf_all();
     let top_pins: Vec<(String, Datum)> = conjuncts
         .iter()
         .filter_map(|cond| cond.eq_key_const())
         .map(|(col, value)| (col.to_ascii_lowercase(), value))
         .collect();
+    let pin_names: Vec<String> = top_pins.iter().map(|(name, _)| name.clone()).collect();
     let mut out: Vec<ExprNode> = Vec::new();
     let mut changed = false;
     for cond in conjuncts {
         if !matches!(&cond, ExprNode::Binary(bin) if bin.op == Op::LogicOr) {
+            out.push(cond);
+            continue;
+        }
+        // TiDB `ColumnSubstitute` abandons the whole CNF item when a constant
+        // cannot be propagated into `length(col)` (PAD SPACE collation), so
+        // `a = 'x' AND (length(a) = 5 OR a < 'y')` keeps its OR arms.
+        if super::rule_constant_fold::length_pad_space_guard(table_info, &pin_names, &cond) {
             out.push(cond);
             continue;
         }
@@ -2720,6 +2881,353 @@ fn resolve_conjunct_side(
     match (left, right) {
         (true, false) => Some(Side::Left),
         (false, true) => Some(Side::Right),
+        _ => None,
+    }
+}
+
+/// Bind unqualified columns of a join's `ON` to the input that owns them
+/// (`ON code = id` → `t1.code = t2.id`). TiDB resolves identifiers during
+/// planning; SealDB keeps the written AST, and `equal:[…]` / `other cond:` only
+/// classify qualified `Column = Column` keys.
+fn qualify_join_on_columns(
+    expr: &ExprNode,
+    left_map: &std::collections::HashMap<String, Vec<String>>,
+    right_map: &std::collections::HashMap<String, Vec<String>>,
+    left_tables: &std::collections::HashSet<String>,
+    right_tables: &std::collections::HashSet<String>,
+) -> Option<ExprNode> {
+    use sealdb_parser::ast::expressions::{
+        BinaryOpExpr, ColumnNameExpr, ExprNode, FuncCastExpr, UnaryOpExpr,
+    };
+    match expr {
+        ExprNode::Column(c) => {
+            if c.table.is_some() {
+                return None;
+            }
+            let left = owner_of(None, &c.name, left_map, left_tables);
+            let right = owner_of(None, &c.name, right_map, right_tables);
+            let owner = match (left, right) {
+                (Some(owner), None) | (None, Some(owner)) => owner,
+                _ => return None,
+            };
+            let mut c = c.clone();
+            c.table = Some(owner);
+            Some(ExprNode::Column(c))
+        }
+        ExprNode::Binary(b) => {
+            let left =
+                qualify_join_on_columns(&b.left, left_map, right_map, left_tables, right_tables);
+            let right =
+                qualify_join_on_columns(&b.right, left_map, right_map, left_tables, right_tables);
+            if left.is_none() && right.is_none() {
+                return None;
+            }
+            Some(ExprNode::Binary(BinaryOpExpr {
+                op: b.op,
+                left: Box::new(left.unwrap_or_else(|| b.left.as_ref().clone())),
+                right: Box::new(right.unwrap_or_else(|| b.right.as_ref().clone())),
+                single_cnf_item: b.single_cnf_item,
+            }))
+        }
+        ExprNode::Unary(u) => {
+            qualify_join_on_columns(&u.expr, left_map, right_map, left_tables, right_tables).map(
+                |inner| {
+                    ExprNode::Unary(UnaryOpExpr {
+                        op: u.op,
+                        expr: Box::new(inner),
+                    })
+                },
+            )
+        }
+        ExprNode::Cast(c) => {
+            qualify_join_on_columns(&c.expr, left_map, right_map, left_tables, right_tables).map(
+                |inner| {
+                    ExprNode::Cast(FuncCastExpr {
+                        expr: Box::new(inner),
+                        target: c.target.clone(),
+                        json: c.json,
+                    })
+                },
+            )
+        }
+        ExprNode::IsNull(n) => {
+            qualify_join_on_columns(&n.expr, left_map, right_map, left_tables, right_tables).map(
+                |inner| {
+                    let mut n = n.clone();
+                    n.expr = Box::new(inner);
+                    ExprNode::IsNull(n)
+                },
+            )
+        }
+        ExprNode::Func(f) => {
+            let mut changed = false;
+            let args: Vec<ExprNode> = f
+                .args
+                .iter()
+                .map(|arg| {
+                    match qualify_join_on_columns(
+                        arg,
+                        left_map,
+                        right_map,
+                        left_tables,
+                        right_tables,
+                    ) {
+                        Some(new) => {
+                            changed = true;
+                            new
+                        }
+                        None => arg.clone(),
+                    }
+                })
+                .collect();
+            if !changed {
+                return None;
+            }
+            let mut f = f.clone();
+            f.args = args;
+            Some(ExprNode::Func(f))
+        }
+        _ => None,
+    }
+}
+
+/// True when the expression carries an `IN` list: those mirrors are the ones
+/// `derive_equal_cond_preds` does not create, so the join pushdown appends the
+/// copy to the other side itself (TiDB `propagateColumnEQ`).
+fn mirrored_contains_in_list(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::InList(_) => true,
+        ExprNode::Binary(bin) => {
+            mirrored_contains_in_list(&bin.left) || mirrored_contains_in_list(&bin.right)
+        }
+        ExprNode::Unary(u) => mirrored_contains_in_list(&u.expr),
+        ExprNode::Cast(c) => mirrored_contains_in_list(&c.expr),
+        ExprNode::IsNull(n) => mirrored_contains_in_list(&n.expr),
+        ExprNode::Func(f) => f.args.iter().any(mirrored_contains_in_list),
+        _ => false,
+    }
+}
+
+/// TiDB `RefineComparedConstant` for temporal columns: `col < '1976-09-09 …'`
+/// compares a `Time` datum, so the literal is folded to the column type before
+/// the cop filter renders. Only the constant operand is rewritten.
+fn coerce_temporal_comparison(
+    pred: &ExprNode,
+    info: &sealdb_meta::model::table::TableInfo,
+) -> Option<ExprNode> {
+    use sealdb_parser::ast::expressions::ValueExpr;
+    let ExprNode::Binary(bin) = pred else {
+        return None;
+    };
+    if !matches!(
+        bin.op,
+        Op::Eq | Op::NullSafeEq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge
+    ) {
+        return None;
+    }
+    let coerce = |column: &ExprNode, value: &ExprNode| -> Option<ExprNode> {
+        let ExprNode::Column(column) = column else {
+            return None;
+        };
+        let field = info
+            .columns
+            .iter()
+            .find(|field| field.name.o().eq_ignore_ascii_case(&column.name))?;
+        let datum = crate::core::planbuilder::temporal_literal(value, &field.field_type)?;
+        Some(ExprNode::Value(ValueExpr { datum }))
+    };
+    let (left, right) = match coerce(&bin.left, &bin.right) {
+        Some(right) => (bin.left.as_ref().clone(), right),
+        None => match coerce(&bin.right, &bin.left) {
+            Some(left) => (left, bin.right.as_ref().clone()),
+            None => return None,
+        },
+    };
+    Some(ExprNode::Binary(BinaryOpExpr {
+        op: bin.op,
+        left: Box::new(left),
+        right: Box::new(right),
+        single_cnf_item: bin.single_cnf_item,
+    }))
+}
+
+/// Mirror a single-side predicate across an inner-join equality
+/// (`PropagateConstant` `propagateColumnEQ`): substitute `from` with `to`
+/// (bound to `to_alias`). `length(col)` is left untouched, matching TiDB's
+/// PAD SPACE guard (issue #53730), which is what keeps
+/// `or(eq(length(a), 5), lt(a, 'x'))` partly substituted.
+fn mirror_predicate_across_key(
+    pred: &ExprNode,
+    from: &str,
+    to: &str,
+    from_alias: &str,
+    to_alias: &str,
+) -> Option<ExprNode> {
+    use sealdb_parser::ast::expressions::{
+        BinaryOpExpr, ColumnNameExpr, ExprNode, FuncCastExpr, UnaryOpExpr,
+    };
+    /// Bind the source-side columns of a kept subtree (`length(code)`) to the
+    /// source input alias so EXPLAIN renders `t1.code`, not the default `t`.
+    fn qualify(expr: &ExprNode, alias: &str) -> Option<ExprNode> {
+        match expr {
+            ExprNode::Column(c) => {
+                if c.table.is_some() {
+                    return None;
+                }
+                let mut c = c.clone();
+                c.table = Some(alias.to_string());
+                Some(ExprNode::Column(c))
+            }
+            ExprNode::Binary(b) => {
+                let left = qualify(&b.left, alias);
+                let right = qualify(&b.right, alias);
+                if left.is_none() && right.is_none() {
+                    return None;
+                }
+                Some(ExprNode::Binary(BinaryOpExpr {
+                    op: b.op,
+                    left: Box::new(left.unwrap_or_else(|| b.left.as_ref().clone())),
+                    right: Box::new(right.unwrap_or_else(|| b.right.as_ref().clone())),
+                    single_cnf_item: b.single_cnf_item,
+                }))
+            }
+            ExprNode::Unary(u) => qualify(&u.expr, alias).map(|inner| {
+                ExprNode::Unary(UnaryOpExpr {
+                    op: u.op,
+                    expr: Box::new(inner),
+                })
+            }),
+            ExprNode::Cast(c) => qualify(&c.expr, alias).map(|inner| {
+                ExprNode::Cast(FuncCastExpr {
+                    expr: Box::new(inner),
+                    target: c.target.clone(),
+                    json: c.json,
+                })
+            }),
+            ExprNode::IsNull(n) => qualify(&n.expr, alias).map(|inner| {
+                let mut n = n.clone();
+                n.expr = Box::new(inner);
+                ExprNode::IsNull(n)
+            }),
+            ExprNode::Func(f) => {
+                let mut changed = false;
+                let args: Vec<ExprNode> = f
+                    .args
+                    .iter()
+                    .map(|arg| match qualify(arg, alias) {
+                        Some(new) => {
+                            changed = true;
+                            new
+                        }
+                        None => arg.clone(),
+                    })
+                    .collect();
+                if !changed {
+                    return None;
+                }
+                let mut f = f.clone();
+                f.args = args;
+                Some(ExprNode::Func(f))
+            }
+            _ => None,
+        }
+    }
+    match pred {
+        ExprNode::Column(c) => {
+            if c.name.eq_ignore_ascii_case(from) {
+                return Some(ExprNode::Column(ColumnNameExpr {
+                    schema: c.schema.clone(),
+                    table: Some(to_alias.to_string()),
+                    name: to.to_string(),
+                }));
+            }
+            qualify(pred, from_alias)
+        }
+        // PAD SPACE / collation guard: never rewrite the argument of `length`,
+        // but still bind its columns to the source input.
+        ExprNode::Func(f) if f.name.eq_ignore_ascii_case("length") => {
+            qualify(&ExprNode::Func(f.clone()), from_alias)
+        }
+        ExprNode::InList(list) => {
+            let expr = mirror_predicate_across_key(&list.expr, from, to, from_alias, to_alias);
+            let mut changed = expr.is_some();
+            let items: Vec<ExprNode> = list
+                .list
+                .iter()
+                .map(|item| {
+                    match mirror_predicate_across_key(item, from, to, from_alias, to_alias) {
+                        Some(new) => {
+                            changed = true;
+                            new
+                        }
+                        None => item.clone(),
+                    }
+                })
+                .collect();
+            if !changed {
+                return None;
+            }
+            let mut list = list.clone();
+            list.expr = Box::new(expr.unwrap_or_else(|| (*list.expr).clone()));
+            list.list = items;
+            Some(ExprNode::InList(list))
+        }
+        ExprNode::Binary(b) => {
+            let left = mirror_predicate_across_key(&b.left, from, to, from_alias, to_alias);
+            let right = mirror_predicate_across_key(&b.right, from, to, from_alias, to_alias);
+            if left.is_none() && right.is_none() {
+                return None;
+            }
+            Some(ExprNode::Binary(BinaryOpExpr {
+                op: b.op,
+                left: Box::new(left.unwrap_or_else(|| b.left.as_ref().clone())),
+                right: Box::new(right.unwrap_or_else(|| b.right.as_ref().clone())),
+                single_cnf_item: b.single_cnf_item,
+            }))
+        }
+        ExprNode::Unary(u) => mirror_predicate_across_key(&u.expr, from, to, from_alias, to_alias)
+            .map(|inner| {
+                ExprNode::Unary(UnaryOpExpr {
+                    op: u.op,
+                    expr: Box::new(inner),
+                })
+            }),
+        ExprNode::Cast(c) => mirror_predicate_across_key(&c.expr, from, to, from_alias, to_alias)
+            .map(|inner| {
+                ExprNode::Cast(FuncCastExpr {
+                    expr: Box::new(inner),
+                    target: c.target.clone(),
+                    json: c.json,
+                })
+            }),
+        ExprNode::IsNull(n) => mirror_predicate_across_key(&n.expr, from, to, from_alias, to_alias)
+            .map(|inner| {
+                let mut n = n.clone();
+                n.expr = Box::new(inner);
+                ExprNode::IsNull(n)
+            }),
+        ExprNode::Func(f) => {
+            let mut changed = false;
+            let args: Vec<ExprNode> = f
+                .args
+                .iter()
+                .map(
+                    |arg| match mirror_predicate_across_key(arg, from, to, from_alias, to_alias) {
+                        Some(new) => {
+                            changed = true;
+                            new
+                        }
+                        None => arg.clone(),
+                    },
+                )
+                .collect();
+            if !changed {
+                return None;
+            }
+            let mut f = f.clone();
+            f.args = args;
+            Some(ExprNode::Func(f))
+        }
         _ => None,
     }
 }

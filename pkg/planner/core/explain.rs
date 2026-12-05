@@ -5801,7 +5801,58 @@ fn emit_cop_children(
                 if under_bushy && !cop_spine.is_empty() {
                     scan_spine.push(false);
                 }
-                if let Some((limit_offset, limit_count)) = cop_limit_pushed(pushed.as_ref()) {
+                if let Some((sel_est, _limit_est, limit_offset, limit_count, sel)) =
+                    cop_limit_sel_pushed(pushed.as_ref())
+                {
+                    // Ordered index read under a pushed build-side `LIMIT`: the
+                    // residual filter stays a cop `Selection` between the cop
+                    // `Limit` and the range scan (`keep order:true`). The cop
+                    // `Limit` keeps the Selection's cardinality; only the
+                    // build-side node above the reader is capped lower.
+                    push_explain_row_spine(
+                        rows,
+                        scan_depth,
+                        true,
+                        next_id,
+                        CopRow {
+                            name: "Limit",
+                            est: sel_est,
+                            task: "cop[tikv]",
+                            access: String::new(),
+                            info: format!("offset:{limit_offset}, count:{limit_count}"),
+                        },
+                        if under_bushy { cop_spine } else { &[] },
+                    );
+                    push_explain_row_spine(
+                        rows,
+                        scan_depth + 1,
+                        true,
+                        next_id,
+                        CopRow {
+                            name: "Selection",
+                            est: sel_est,
+                            task: "cop[tikv]",
+                            access: String::new(),
+                            info: sel,
+                        },
+                        if under_bushy { cop_spine } else { &[] },
+                    );
+                    push_explain_row_spine(
+                        rows,
+                        scan_depth + 2,
+                        true,
+                        next_id,
+                        CopRow {
+                            name: "IndexRangeScan",
+                            est: range.rows,
+                            task: "cop[tikv]",
+                            access,
+                            info: keep,
+                        },
+                        if under_bushy { &scan_spine } else { &[] },
+                    );
+                } else if let Some((limit_offset, limit_count)) = cop_limit_pushed(pushed.as_ref())
+                {
                     // TiDB `PushLimitToCop` over a single index read: the scan
                     // only reads what the limit needs (`Limit → IndexRangeScan`).
                     let limit_est = limit_count as f64;
@@ -5900,7 +5951,7 @@ fn emit_cop_children(
                 } else {
                     "cop"
                 };
-                let keep = if *row_count >= 9_000.0 {
+                let keep = if *row_count >= 9_000.0 || range_pseudo_pushed(pushed.as_ref()) {
                     format!("range: {range_info}, keep order:false, stats:pseudo")
                 } else {
                     format!("range: {range_info}, keep order:false")
@@ -8771,10 +8822,19 @@ fn range_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<String>
             datum: Datum::Bytes(b),
         }) => {
             let s = String::from_utf8_lossy(b);
-            s.strip_prefix("RANGE:").map(|rest| rest.to_string())
+            s.strip_prefix("RANGE:")
+                .or_else(|| s.strip_prefix("RANGE_PSEUDO:"))
+                .map(|rest| rest.to_string())
         }
         _ => None,
     }
+}
+
+/// `RANGE_PSEUDO:<decided by …>`: decided range whose reader rows are scaled
+/// below the 9000-row threshold (the join build side caps the probe) while the
+/// scan is still unanalyzed (`stats:pseudo`).
+fn range_pseudo_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
+    bytes_marker(pushed).is_some_and(|marker| marker.starts_with("RANGE_PSEUDO:"))
 }
 
 /// Bytes marker text on an EXPLAIN-only `pushed` field.
@@ -8807,12 +8867,44 @@ pub fn cop_limit_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option
     Some((offset.parse().ok()?, count.parse().ok()?))
 }
 
+/// `COP_LIMIT_SEL|<sel est>|<limit est>|<offset>|<count>|<sel info>`: a `Limit`
+/// pushed into an ordered index read whose residual filter stays a cop
+/// `Selection` below it (`IndexReader(index:Limit) → Limit(cop) → Selection →
+/// IndexRangeScan keep order:true`). Both estimates are carried because the
+/// build-side `Limit` and the cop `Selection` size differently in TiDB.
+fn cop_limit_sel_pushed(
+    pushed: Option<&sealdb_parser::ast::ExprNode>,
+) -> Option<(f64, f64, u64, u64, String)> {
+    let rest = bytes_marker(pushed)?.strip_prefix("COP_LIMIT_SEL|")?;
+    let (sel_est, rest) = rest.split_once('|')?;
+    let (limit_est, rest) = rest.split_once('|')?;
+    let (offset, rest) = rest.split_once('|')?;
+    let (count, sel) = rest.split_once('|')?;
+    Some((
+        sel_est.parse().ok()?,
+        limit_est.parse().ok()?,
+        offset.parse().ok()?,
+        count.parse().ok()?,
+        sel.to_string(),
+    ))
+}
+
+/// Build-side `Limit` over an ordered index read: the pushed-limit estimate
+/// carried by the `COP_LIMIT_SEL` marker.
+fn build_limit_marker_est(child: &PhysicalPlan) -> Option<f64> {
+    match child {
+        PhysicalPlan::IndexReader { pushed, .. } => {
+            cop_limit_sel_pushed(pushed.as_ref()).map(|(_, limit_est, _, _, _)| limit_est)
+        }
+        _ => None,
+    }
+}
+
 /// `COP_LIMIT|…|KEEP_ORDER`: the cop `Limit` was pushed into a scan that still
 /// delivers the Window's index order (`IndexFullScan keep order:true`).
 fn cop_limit_keeps_order(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
-    bytes_marker(pushed).is_some_and(|marker| {
-        marker.starts_with("COP_LIMIT|") && marker.ends_with("|KEEP_ORDER")
-    })
+    bytes_marker(pushed)
+        .is_some_and(|marker| marker.starts_with("COP_LIMIT|") && marker.ends_with("|KEEP_ORDER"))
 }
 
 /// `KEEP_ORDER` marker: IndexFullScan keeps order for MergeJoin/IndexHashJoin.
@@ -10135,7 +10227,9 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             } else {
                 format!("partition:{partition_access}")
             },
-            if cop_limit_pushed(pushed.as_ref()).is_some() {
+            if cop_limit_pushed(pushed.as_ref()).is_some()
+                || cop_limit_sel_pushed(pushed.as_ref()).is_some()
+            {
                 "index:Limit".to_string()
             } else if cop_projection_pending().is_some() {
                 "index:Projection".to_string()
@@ -11676,6 +11770,12 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             est_rows: Some(est),
             ..
         } => *est,
+        // Ordered index join: the build `Limit` carries the estimate TiDB
+        // derived for the pushed-down limit (the cop `Selection` below keeps
+        // the scan's own, slightly larger, cardinality).
+        PhysicalPlan::Limit { child, .. } if build_limit_marker_est(child.as_ref()).is_some() => {
+            build_limit_marker_est(child.as_ref()).unwrap_or_default()
+        }
         PhysicalPlan::Limit { child, count, .. } => {
             let child_est = est_rows(child);
             let lim = *count as f64;

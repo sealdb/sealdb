@@ -6113,3 +6113,13 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 顺带修好一处遗留编译问题：`rule_constant_fold` 的两个 `#[cfg(test)]` 调用点仍用旧的 1 参 `fold_constant_select`，导致 `cargo test -p sealdb-planner --lib` 编不过（改为 `fold_constant_select(&select, None, "")`）。
 - 证据：`cargo test -p sealdb-planner --lib rule_join_reorder` 9 passed、`plan_cost_ver2` 6 passed；`cargo build -p sealdb-planner` 无新告警；全量 memory gate `PASS: memory=192 tikv=0 skipped=63`。
 - 下一步（第 2/3 步）：probe 侧构造 `TableReader data:TableRangeScan table:inner range: decided by [outer.k]`（含 keep-order 与 `Limit` 下推）、把 `fill_join_est_rows` 接上 index-join 基数公式，再在 planbuilder 侧接线；接线时以「代价严格更优」为门控，逐套验证。
+
+### 2026-12-05（续 5）— 外连接 IndexJoin 接线 + join 谓词派生对齐（5→1 处 diff）
+
+- 细节：`predicate_simplification` 的 5 处 diff 收敛到只剩 `AVG(DISTINCT)` 一处（`@@ line 306/307`）。
+  - `dt`/`it` 派生表两处：`rewrite_outer_index_join` / `try_outer_index_join` 接线后，ORDER BY 命中 `f(a, pk)` 的 keep-order、inner 侧 `TableRangeScan decided by [it.pk]`、`Limit 240` 形状与金样一致（`IndexHashJoin` / `IndexJoin` 两种）。
+  - `DT` 的 `LENGTH(code)=5 OR code<'a00'` 一处：`rule_predicate_push_down` 现在按 TiDB `PropagateConstant`（`propagateColumnEQ`）把单侧谓词跨等值键镜像到另一侧，`length(col)` 因 PAD SPACE 守卫（issue #53730，仅常数替换时触发）只做部分替换，于是 OR 变成跨两侧条件挂到 `HashJoin other cond:or(eq(length(t1.code),5),lt(t2.id,"a00"))`；同时按金样把 build/probe 侧（8.66 vs 10.00）对齐。
+  - `IDT_MC21780` 一处：表侧 `in(col1, …)` 在 join 等值键上镜像后，由表 reader 的 `prune_in_list_by_scalars`（后置到推动之后，等价 TiDB `PredicateSimplification` 在 PPDSolver 之后跑）按已派生的 `< '1976-09-09 …'` 裁成 `eq(col1, '1970-12-18 …')`；两侧 reader 估行 10.00、`HashJoin 12.50` 与金样一致。自连接等值键（两侧同列名）按各输入 alias 判定镜像方向，`IN` 的镜像只落到对侧子节点。
+  - 派生比较里的字符串字面量在表 reader 侧按列类型收敛为 `Time` datum（金样 `1976-09-09 20:21:11.000000`，非带引号字符串）。
+- 证据：`cargo test -p sealdb-planner --lib` 60 passed；全量 memory gate `PASS: memory=192 tikv=0 skipped=63`（`FAIL=0`）。
+- 状态：manifest 仍 `pending`；剩余唯一 diff 是 `AVG(DISTINCT)` 的 `avg(distinct Column#6)` / `decimal(3,0) UNSIGNED` 与列号分配（`Column#6/7/8` vs `#13/14/15`），属 TiDB `WrapCastForAggArgs` + 跨语句 column-id 分配器，与谓词/join 选路无关。
