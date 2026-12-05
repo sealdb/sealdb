@@ -6093,3 +6093,9 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 状态：manifest 仍 `pending`；`predicate_simplification` diff 从 9 处降到 **5 处**。
 - 剩余 5 处及其性质：① `dt`/`it` 派生表未选 IndexJoin/IndexHashJoin（两条，`LIMIT 240`）；② `LENGTH(code)=5 OR code<'a00'` 连接形状（我们折成笛卡尔 + 丢 `other cond`）；③ `IDT_MC21780` 谓词已逐字一致，只剩算子编号（TiDB 的 `TableReader_7/Selection_6/TableFullScan_5` 是跨语句累加的 plan-node 编号）；④ `AVG(DISTINCT)` 的 `Column#6/7/8` 与 `decimal(3,0) UNSIGNED`（TiDB `WrapCastForAggArgs` 按参数列类型定精度 + 自己的列号分配器）。
 - 阻塞/风险：③④ 需要复刻 TiDB 的 plan-node / column-id 分配器（跨语句单调、每语句按表达式节点递增），与谓词折叠无关；①② 属 join 选路。`predicate_simplification` 想转绿，下一步应做 join 选路（IndexJoin/other cond 下推），而不是继续在估行上找补。
+
+### 2026-12-05（续 3）— join 选路调查结论（未改动代码）
+
+- 现状：`rule_join_reorder::reorder_hash_join` 对非 inner 连接**无条件**返回 `HashJoin`（`if !matches!(tp, Inner | Cross) { return HashJoin }`），因此 LEFT JOIN 永远不会被代价器考虑成 IndexJoin/IndexHashJoin；现有的 outer-join IndexJoin 形状只来自 `inl_join_hint_plan`（要求 `in_explain_build()` + 语句里真有 `INL_JOIN`/`INL_HASH_JOIN` 提示，且 LEFT JOIN 还要求外层有 `INNER IS NULL` 反连接过滤）。
+- `predicate_simplification` 期望的两条计划因此需要三块新能力：① ORDER BY `it.pk` 命中索引 `f(a, pk)` 的 keep-order（金样是 `IndexRangeScan keep order:true` + `Limit`，我们是 `IndexLookUp` + 根 `TopN`）；② outer join 的 IndexHashJoin/IndexJoin 选路（inner 是主键，probe 是 `TableRangeScan decided by [it.pk]`）；③ 跨两侧的 OR 谓词保留成 `other cond`（我们把它拆开并把 `gt(dt.pk, 1)` 压进 inner 侧）。
+- 结论：这是新能力（不是补丁），规模远大于本轮谓词/估行改动；建议单独一轮实现，先做 ②（选路骨架）再补 ①③，并用 192 套门禁逐步验证。
