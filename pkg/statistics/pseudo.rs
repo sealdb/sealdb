@@ -284,6 +284,11 @@ fn stats_bound_sets(expr: &ExprNode) -> Option<(String, Vec<Bounds>)> {
             }
             conjunct_bound_sets(expr)
         }
+        // A same-column DNF (`a BETWEEN 0 AND 2 OR a < 2`) unions its arms into
+        // one range set; other OR shapes keep the plain predicate.
+        ExprNode::Binary(bin) if bin.op == Op::LogicOr => {
+            dnf_range_bound_sets(expr).or_else(|| conjunct_bound_sets(expr))
+        }
         _ => conjunct_bound_sets(expr),
     }
 }
@@ -492,6 +497,94 @@ fn dnf_eq_bound_sets(expr: &ExprNode) -> Option<(String, Vec<Bounds>)> {
         return None;
     }
     Some((column?, ranges))
+}
+
+/// A DNF whose every arm is a conjunction of comparisons on one column
+/// (`a BETWEEN 0 AND 2 OR a < 2`). TiDB builds a single range set over that
+/// column, so the arms union: the estimate is the merged range's row count,
+/// not the independence combination `1 - Π(1 - sᵢ)`, which counts the overlap
+/// between the arms twice.
+fn dnf_range_bound_sets(expr: &ExprNode) -> Option<(String, Vec<Bounds>)> {
+    // Equalities keep their arm order (`or(a = 2, a = 1)`); the estimator does
+    // not care, but `dnf_eq_bound_sets` already owns that shape.
+    if let Some(sets) = dnf_eq_bound_sets(expr) {
+        return Some(sets);
+    }
+    let arms = expr.split_dnf();
+    if arms.len() < 2 {
+        return None;
+    }
+    let mut column: Option<String> = None;
+    let mut union: Vec<Bounds> = Vec::new();
+    for arm in &arms {
+        let conjuncts = arm.split_cnf();
+        if conjuncts.is_empty() {
+            return None;
+        }
+        let mut arm_sets: Option<Vec<Bounds>> = None;
+        for conjunct in &conjuncts {
+            let (name, ranges) = stats_bound_sets(conjunct)?;
+            match &column {
+                Some(have) if !have.eq_ignore_ascii_case(&name) => return None,
+                _ => column = Some(name),
+            }
+            match &mut arm_sets {
+                None => arm_sets = Some(ranges),
+                Some(current) => intersect_sets(current, &ranges),
+            }
+        }
+        union_sets(&mut union, &arm_sets?);
+    }
+    Some((column?, union))
+}
+
+/// Union of two range sets over one column: overlapping ranges merge.
+fn union_sets(target: &mut Vec<Bounds>, other: &[Bounds]) {
+    target.extend(other.iter().cloned());
+    target.sort_by(|a, b| match (a.0.as_ref(), b.0.as_ref()) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some((left, _)), Some((right, _))) => left.compare(right),
+    });
+    let mut merged: Vec<Bounds> = Vec::with_capacity(target.len());
+    for (low, high) in target.drain(..) {
+        match merged.last_mut() {
+            Some((_, last_high)) if ranges_touch(last_high, &low) => {
+                *last_high = looser_high(last_high.clone(), high);
+            }
+            _ => merged.push((low, high)),
+        }
+    }
+    *target = merged;
+}
+
+/// Whether the range starting at `low` continues the one ending at `high`.
+/// Two ranges that meet only in an excluded endpoint stay apart: `(-inf,2)`
+/// and `(2,3]` do not become `(-inf,3]`, which would include the value 2.
+fn ranges_touch(high: &Option<(Datum, bool)>, low: &Option<(Datum, bool)>) -> bool {
+    match (high, low) {
+        (None, _) | (_, None) => true,
+        (Some((high, high_inc)), Some((low, low_inc))) => match high.compare(low) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => *high_inc || *low_inc,
+        },
+    }
+}
+
+fn looser_high(
+    current: Option<(Datum, bool)>,
+    other: Option<(Datum, bool)>,
+) -> Option<(Datum, bool)> {
+    match (current, other) {
+        (None, _) | (_, None) => None,
+        (Some((a, a_inc)), Some((b, b_inc))) => Some(match a.compare(&b) {
+            Ordering::Greater => (a, a_inc),
+            Ordering::Less => (b, b_inc),
+            Ordering::Equal => (a, a_inc || b_inc),
+        }),
+    }
 }
 
 /// `a IN (1, 2, …)` over one bare column with literal values: TiDB's ranger

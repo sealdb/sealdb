@@ -37,7 +37,8 @@ pub fn apply_having_push_down(
     // the aggregate consumes are the already-filtered child estimate (predicate
     // simplification may have changed it since the aggregate was built), scaled
     // by the pushed HAVING predicates.
-    let below_est = agg_input_est(&plan) * pushable_sel(&pushable);
+    let below_est = merged_reader_est(&plan, &pushable)
+        .unwrap_or_else(|| agg_input_est(&plan) * pushable_sel(&pushable));
     let agg_est = below_est * 0.8;
 
     // The injected cast/Projection below the aggregate only exists when an
@@ -201,6 +202,54 @@ fn reader_input_est(plan: &PhysicalPlan) -> f64 {
 /// EXPLAIN markers are smuggled through `pushed` as a byte literal.
 fn is_reader_marker(expr: &ExprNode) -> bool {
     matches!(expr, ExprNode::Value(v) if matches!(&v.datum, sealdb_types::Datum::Bytes(_)))
+}
+
+/// Reader rows after the pushed HAVING conjuncts join the reader's own filter.
+///
+/// TiDB intersects range sets per column, so a pushed predicate on a column the
+/// reader already filters cannot be multiplied in independently: with
+/// `col_41 = 'cwx…'` new and `col_41 >= 'D1…' OR …` already present the merged
+/// filter is the single point (10 rows), not `3333.33 * 1/3`. Only that
+/// same-column shape — and only with pseudo stats — takes this path; every
+/// other push keeps the independent scaling the aggregate shapes expect.
+fn merged_reader_est(plan: &PhysicalPlan, pushable: &[ExprNode]) -> Option<f64> {
+    match plan {
+        PhysicalPlan::HashAgg { child, .. }
+        | PhysicalPlan::StreamAgg { child, .. }
+        | PhysicalPlan::Projection { child, .. } => merged_reader_est(child, pushable),
+        PhysicalPlan::TableReader {
+            stats_pseudo,
+            pushed,
+            ..
+        } => {
+            if !*stats_pseudo {
+                return None;
+            }
+            let existing: Vec<ExprNode> = pushed
+                .as_ref()
+                .filter(|filter| !is_reader_marker(filter))
+                .map(|filter| filter.split_cnf())
+                .unwrap_or_default();
+            let same_column = pushable.iter().any(|pred| {
+                let columns = pred.referenced_columns();
+                existing.iter().any(|have| {
+                    let have_columns = have.referenced_columns();
+                    columns.iter().any(|(_, name)| {
+                        have_columns
+                            .iter()
+                            .any(|(_, other)| other.eq_ignore_ascii_case(name))
+                    })
+                })
+            });
+            if !same_column {
+                return None;
+            }
+            let mut conjuncts = existing;
+            conjuncts.extend(pushable.iter().cloned());
+            Some(sealdb_statistics::pseudo::filter_rows(&conjuncts, 10_000.0))
+        }
+        _ => None,
+    }
 }
 
 /// Pseudo selectivity of the pushed HAVING conjuncts (1.0 when none).

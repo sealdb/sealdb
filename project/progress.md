@@ -6083,3 +6083,13 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 折叠次序：被裁剪派生出的 `eq` 不能反过来喂给 `PropagateConstant`，否则下一轮折叠会把做裁剪的 `lt` 折成 `1` 并从 Selection 里消失。`simplify_predicates` 的传播常量改为在简化前一次性收集，新增 `fold_constant_select_opts(..., propagate)`，`planbuilder` 的二次折叠（只为 `not(0)` / `or(…,0)` 形状）关闭传播。
 - 证据：`local/scratch` 中 `datetime` 与 `int` 两种列都得到 `eq + lt`（与金样一致）；全量 memory gate 192 套逐套比对 `FAIL=0`。
 - 状态：manifest 仍 `pending`；`IDT_MC21780` 第一条查询谓词已与金样逐字一致，剩余 diff 是算子编号（金样 `TableReader_7/Selection_6/TableFullScan_5`，我们是 1/2/3 —— TiDB 的 plan-node id 计数跨语句累加，我们每语句从 1 开始）以及第二条查询缺少「join 等值把 `t1.col1 < c` 推到 `t2.col1` 再裁剪」。
+
+### 2026-12-05（续 2）— 同列 DNF 取并集、HAVING 下推后按合并过滤估行（9→5 处 diff）
+
+- 细节：`(a between 0 and 2 or a < 2) and b < 1` 期望 1104.45，此前 1159.93；`AVG(DISTINCT col_40) … HAVING col_41='cwx…'` 期望 Selection 10.00 / HashAgg 8.00，此前 1111.11 / 888.89。
+- `pkg/statistics/pseudo.rs`：新增 `dnf_range_bound_sets`——当 DNF 的每个分支都是同一列的区间比较时（`a BETWEEN 0 AND 2 OR a < 2`），把各分支的区间集合并（`union_sets` + `ranges_touch` / `looser_high`）成一个区间集再估行，而不是按独立性 `1-Π(1-sᵢ)` 把重叠部分算两遍。`[0,2] ∪ (-inf,2) = (-inf,2)` → 3323.33 行，与 TiDB 的 1104.45 一致；只在 `stats_bound_sets`（估行）里挂，`conjunct_bound_sets`（访问路径/EXPLAIN 区间文本）保持不变。等值 DNF 仍先走 `dnf_eq_bound_sets`，行为逐字不变。只在共享端点被两侧都排除时不合并（`(-inf,2)` 与 `(2,3]` 不并成 `(-inf,3]`）。
+- `pkg/planner/core/rule_having_push_down.rs`：新增 `merged_reader_est`——下推的 HAVING 谓词若与 reader 已有过滤**落在同一列**，用合并后的过滤重新估行（TiDB 按列取区间交集），而不是 `旧估行 × 新谓词选择率`。这正是 `col_41='cwx…'` ∩ `col_41 >= 'D1$…' OR …` = 单点 10 行；仅限伪统计 + 同列这一形状，其余下推保持原有独立相乘（`agg_predicate_pushdown` 的 2126.93 等金样不受影响）。
+- 证据：`local/scratch` 中 `between 0 and 2 or a < 2` → 1104.45、`between 2 and 1 or a < 1` → 1104.45（与金样同值）、`AVG(DISTINCT)` 用例 estRows 8.00/10.00/10.00；`cargo test -p sealdb-statistics pseudo` 18 passed；全量 memory gate 192 套逐套比对 `FAIL=0`。
+- 状态：manifest 仍 `pending`；`predicate_simplification` diff 从 9 处降到 **5 处**。
+- 剩余 5 处及其性质：① `dt`/`it` 派生表未选 IndexJoin/IndexHashJoin（两条，`LIMIT 240`）；② `LENGTH(code)=5 OR code<'a00'` 连接形状（我们折成笛卡尔 + 丢 `other cond`）；③ `IDT_MC21780` 谓词已逐字一致，只剩算子编号（TiDB 的 `TableReader_7/Selection_6/TableFullScan_5` 是跨语句累加的 plan-node 编号）；④ `AVG(DISTINCT)` 的 `Column#6/7/8` 与 `decimal(3,0) UNSIGNED`（TiDB `WrapCastForAggArgs` 按参数列类型定精度 + 自己的列号分配器）。
+- 阻塞/风险：③④ 需要复刻 TiDB 的 plan-node / column-id 分配器（跨语句单调、每语句按表达式节点递增），与谓词折叠无关；①② 属 join 选路。`predicate_simplification` 想转绿，下一步应做 join 选路（IndexJoin/other cond 下推），而不是继续在估行上找补。
