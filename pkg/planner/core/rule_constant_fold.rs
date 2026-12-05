@@ -1405,7 +1405,7 @@ mod tests {
         let sealdb_parser::ast::Statement::Select(select) = stmt else {
             panic!("expected select");
         };
-        fold_constant_select(&select).expect("changed")
+        fold_constant_select(&select, None, "").expect("changed")
     }
 
     fn first_expr(select: &SelectStmt) -> &ExprNode {
@@ -1439,7 +1439,7 @@ mod tests {
         let sealdb_parser::ast::Statement::Select(select) = stmt else {
             panic!();
         };
-        assert!(fold_constant_select(&select).is_none());
+        assert!(fold_constant_select(&select, None, "").is_none());
     }
 
     #[test]

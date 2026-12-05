@@ -6099,3 +6099,17 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 现状：`rule_join_reorder::reorder_hash_join` 对非 inner 连接**无条件**返回 `HashJoin`（`if !matches!(tp, Inner | Cross) { return HashJoin }`），因此 LEFT JOIN 永远不会被代价器考虑成 IndexJoin/IndexHashJoin；现有的 outer-join IndexJoin 形状只来自 `inl_join_hint_plan`（要求 `in_explain_build()` + 语句里真有 `INL_JOIN`/`INL_HASH_JOIN` 提示，且 LEFT JOIN 还要求外层有 `INNER IS NULL` 反连接过滤）。
 - `predicate_simplification` 期望的两条计划因此需要三块新能力：① ORDER BY `it.pk` 命中索引 `f(a, pk)` 的 keep-order（金样是 `IndexRangeScan keep order:true` + `Limit`，我们是 `IndexLookUp` + 根 `TopN`）；② outer join 的 IndexHashJoin/IndexJoin 选路（inner 是主键，probe 是 `TableRangeScan decided by [it.pk]`）；③ 跨两侧的 OR 谓词保留成 `other cond`（我们把它拆开并把 `gt(dt.pk, 1)` 压进 inner 侧）。
 - 结论：这是新能力（不是补丁），规模远大于本轮谓词/估行改动；建议单独一轮实现，先做 ②（选路骨架）再补 ①③，并用 192 套门禁逐步验证。
+
+### 2026-12-05（续 4）— outer join 的 IndexJoin 选路骨架（第 1 步，未接线）
+
+- 范围：只做「候选生成 + 严格门控 + 代价模型」，**不接线**，默认计划形状与 estRows 完全不变（memory gate 192/192、`FAIL=0` 已验证）。
+- `pkg/planner/core/plan_cost_ver2.rs`：新增 `index_join_cost_ver2` / `index_join_cost`——`start + build_child + hash_build(build) + index_lookup × build_rows`。probe 侧不计一次性 child 成本，因为它只经逐行 key lookup 触达（对齐 TiDB `indexJoinCostVer2`）。新增 2 个单测（小 build / 大 probe 时低于 HashJoin；随 build 行数单调上升）。
+- `pkg/planner/core/rule_join_reorder.rs`：新增
+  - `OuterIndexJoinKey`：`ClusteredHandle` / `UniqueIndex`；
+  - `outer_index_join_candidate(tp, build, probe, key, build_rows, probe_rows) -> Option<OuterIndexJoinCandidate>`：仅 `LeftOuter`（`RightOuter` 需先做 `SwapJoinSides` 的操作数镜像）且 build 是单表 reader、probe 仍是 `TableReader`（已是 index reader / point get 的归 `INL_JOIN` 提示路径），行数有限且 ≥1，最后必须 `index_cost < hash_cost` 严格更优才返回 `Some`；
+  - `outer_index_join_probe_range(...)`：聚簇 handle 打印 `decided by [schema.outer.k]`，唯一二级索引打印 `decided by [eq(schema.inner.k, schema.outer.k)]`；
+  - `outer_index_join_info(...)`：`left outer join, inner:TableReader, outer key:…, inner key:…, equal cond:…`（`equal cond` 按 TiDB 排序），可选 `other cond`，`IndexHashJoin` 以 `IndexHashJoin|` 前缀表示（与既有 explain 约定一致）。
+  - `reorder_hash_join` 的非 inner 分支加了注释指向该候选生成器，行为不变。
+- 顺带修好一处遗留编译问题：`rule_constant_fold` 的两个 `#[cfg(test)]` 调用点仍用旧的 1 参 `fold_constant_select`，导致 `cargo test -p sealdb-planner --lib` 编不过（改为 `fold_constant_select(&select, None, "")`）。
+- 证据：`cargo test -p sealdb-planner --lib rule_join_reorder` 9 passed、`plan_cost_ver2` 6 passed；`cargo build -p sealdb-planner` 无新告警；全量 memory gate `PASS: memory=192 tikv=0 skipped=63`。
+- 下一步（第 2/3 步）：probe 侧构造 `TableReader data:TableRangeScan table:inner range: decided by [outer.k]`（含 keep-order 与 `Limit` 下推）、把 `fill_join_est_rows` 接上 index-join 基数公式，再在 planbuilder 侧接线；接线时以「代价严格更优」为门控，逐套验证。

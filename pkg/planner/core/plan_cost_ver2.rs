@@ -155,6 +155,20 @@ pub fn hash_join_cost_ver2(
     CostVer2::sum(&[start, probe_cost, build_cost, build_hash, probe_hash])
 }
 
+/// TiDB-style IndexJoin v2: `build` is read once and hashed, then every build
+/// row runs one index lookup into the `probe` side.
+///
+/// `plan-cost = start + build_child + hash_build + lookup × build_rows`
+///
+/// The probe side gets no one-shot child cost: it is only ever touched through
+/// the per-row lookups, so it is not summed in (TiDB `indexJoinCostVer2`).
+pub fn index_join_cost_ver2(build_rows: f64, build_cost: CostVer2, factors: &CostFactors) -> CostVer2 {
+    let start = CostVer2::new(10.0 * 3.0 * factors.tidb_cpu.value);
+    let build_hash = hash_build_cost_ver2(build_rows.max(1.0), factors);
+    let lookup = index_lookup_cost_ver2(build_rows.max(1.0), factors);
+    CostVer2::sum(&[start, build_cost, build_hash, lookup])
+}
+
 /// Scalar helpers for JoinReorder / DP (default factors).
 pub fn table_scan_cost(rows: f64) -> f64 {
     table_scan_cost_ver2(rows, &CostFactors::DEFAULT).get_cost()
@@ -165,6 +179,17 @@ pub fn hash_join_cost(probe_rows: f64, build_rows: f64, probe_cost: f64, build_c
         probe_rows,
         build_rows,
         CostVer2::new(probe_cost),
+        CostVer2::new(build_cost),
+        &CostFactors::DEFAULT,
+    )
+    .get_cost()
+}
+
+/// Estimated IndexJoin cost: `build` is scanned once, `probe` is only reached
+/// through one key lookup per build row.
+pub fn index_join_cost(build_rows: f64, build_cost: f64) -> f64 {
+    index_join_cost_ver2(
+        build_rows,
         CostVer2::new(build_cost),
         &CostFactors::DEFAULT,
     )
@@ -226,6 +251,26 @@ mod tests {
             gap(&high),
             gap(&low)
         );
+    }
+
+    #[test]
+    fn test_index_join_beats_hash_join_for_small_build() {
+        // Small preserved side, big indexed table on the other side: lookups
+        // per build row are cheaper than hashing and probing the whole table.
+        let build_rows = 10.0;
+        let probe_rows = 10_000.0;
+        let build_cost = table_scan_cost(build_rows);
+        let probe_cost = table_scan_cost(probe_rows);
+        let index = index_join_cost(build_rows, build_cost);
+        let hash = hash_join_cost(probe_rows, build_rows, probe_cost, build_cost);
+        assert!(index < hash, "index={index} hash={hash}");
+    }
+
+    #[test]
+    fn test_index_join_cost_grows_with_build_rows() {
+        let one = index_join_cost(1.0, table_scan_cost(1.0));
+        let many = index_join_cost(1_000.0, table_scan_cost(1_000.0));
+        assert!(many > one, "one={one} many={many}");
     }
 
     #[test]
