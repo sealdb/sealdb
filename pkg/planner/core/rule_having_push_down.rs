@@ -50,7 +50,7 @@ pub fn apply_having_push_down(
     // builder already produced stays in place.
     let has_agg = expr_has_agg(having) || select.fields.iter().any(|f| expr_has_agg(&f.expr));
     let mut plan = if has_agg && agg_needs_arg_cast(select) {
-        inject_avg_group_projection(plan, select, current_db, agg_est)
+        inject_avg_group_projection(plan, select, is, current_db, agg_est)
     } else {
         plan
     };
@@ -547,6 +547,7 @@ fn cols_in_group_by(expr: &ExprNode, select: &SelectStmt) -> bool {
 fn inject_avg_group_projection(
     plan: PhysicalPlan,
     select: &SelectStmt,
+    is: Option<&InfoSchema>,
     current_db: &str,
     agg_est: f64,
 ) -> PhysicalPlan {
@@ -576,28 +577,47 @@ fn inject_avg_group_projection(
         "count"
     };
 
-    let avg_arg = select
-        .fields
-        .iter()
-        .find_map(|f| match &f.expr {
-            ExprNode::Func(func) if is_agg_name(&func.name) => func.args.first().and_then(|a| {
-                if let ExprNode::Column(c) = a {
-                    Some(c.name.clone())
-                } else {
-                    None
-                }
-            }),
-            _ => None,
-        })
-        .unwrap_or_else(|| "c".into());
+    // The aggregate's output column already exists in the builder's hash-agg
+    // info (`funcs:avg(Column#N)->Column#M`); TiDB allocates it in
+    // `buildAggregation` before it ever injects the cast projection, so reuse
+    // `M` instead of assuming a fixed id.
+    let agg_field = select.fields.iter().find_map(|f| match &f.expr {
+        ExprNode::Func(func) if is_agg_name(&func.name) => Some(func),
+        _ => None,
+    });
+    let agg_distinct = agg_field.is_some_and(|func| func.distinct);
+    let arg_expr = agg_field.and_then(|func| func.args.first());
+    let avg_arg = match arg_expr {
+        Some(ExprNode::Column(c)) => c.name.clone(),
+        _ => "c".into(),
+    };
 
     let mut exprs = Vec::new();
-    let cast_id = 13usize;
+    let out_id = old_info
+        .rsplit_once("->Column#")
+        .map(|(_, id)| id.trim())
+        .and_then(|id| id.parse::<usize>().ok())
+        .unwrap_or(5);
+    // TiDB `InjectProjBelowAgg` runs after the logical phase, so the cast column
+    // id depends on how many columns the logical aggregation rewrite consumed.
+    // A plain `sum`/`avg` takes `AggregationPushDown`'s split path (partial
+    // `count`/`sum` outputs + group-by columns), whose ids are pinned at 13+ for
+    // the `agg_predicate_pushdown` shape. `avg(distinct …)` is never split, so
+    // only the HAVING auxiliary column is consumed: `out + 1` (+1 with GROUP BY).
+    let cast_id = if agg_distinct {
+        out_id + 1 + usize::from(!select.group_by.is_empty())
+    } else {
+        13
+    };
+    let (cast_ty, cast_unsigned) =
+        super::planbuilder::agg_int_decimal_cast(&agg_fn, arg_expr, select, current_db, is)
+            .unwrap_or(("decimal(10,0)".to_string(), false));
+    let unsigned = if cast_unsigned { " UNSIGNED" } else { "" };
     exprs.push(format!(
-        "cast({}, decimal(10,0) BINARY)->Column#{cast_id}",
+        "cast({}, {cast_ty}{unsigned} BINARY)->Column#{cast_id}",
         qual(&avg_arg)
     ));
-    let mut gid = 14usize;
+    let mut gid = cast_id + 1;
     let mut group_ids = Vec::new();
     for g in &select.group_by {
         if let ExprNode::Column(c) = g {
@@ -613,7 +633,10 @@ fn inject_avg_group_projection(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let mut funcs = vec![format!("funcs:{agg_fn}(Column#{cast_id})->Column#5")];
+    let distinct = if agg_distinct { "distinct " } else { "" };
+    let mut funcs = vec![format!(
+        "funcs:{agg_fn}({distinct}Column#{cast_id})->Column#{out_id}"
+    )];
     for field in &select.fields {
         if matches!(&field.expr, ExprNode::Func(f) if is_agg_name(&f.name)) {
             continue;

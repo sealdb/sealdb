@@ -21523,7 +21523,7 @@ fn find_column_info<'a>(
 
 /// TiDB `WrapCastForAggArgs` for `sum` / `avg` over an integer column: the
 /// aggregate consumes `cast(<col>, decimal(p,0))`.
-fn agg_int_decimal_cast(
+pub(crate) fn agg_int_decimal_cast(
     fn_name: &str,
     arg_expr: Option<&sealdb_parser::ast::expressions::ExprNode>,
     select: &SelectStmt,
@@ -21579,7 +21579,7 @@ fn agg_int_decimal_cast(
         sealdb_types::TYPE_YEAR => 4,
         _ => return None,
     };
-    Some((format!("decimal({flen},0)"), column.field_type.unsigned))
+    Some((format!("decimal({flen},0)"), column.field_type.is_unsigned()))
 }
 
 /// TiDB cost model v2 picks the physical aggregate for a scalar aggregation by
