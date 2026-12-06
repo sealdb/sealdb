@@ -89,12 +89,39 @@ pub fn resolve_partitions(
     match mode {
         PartitionPruneMode::Static => PlannedPartitions { ids, names, all },
         // Dynamic: the executor prunes with the pushed predicate, but an
-        // explicit `PARTITION (pN)` narrows the scan regardless of the mode.
-        PartitionPruneMode::Dynamic => PlannedPartitions {
-            ids: if named.is_empty() { Vec::new() } else { ids },
-            names,
-            all,
-        },
+        // explicit `PARTITION (pN)` is also evaluated at plan time: a named
+        // partition the predicate rules out becomes the `dual` access.
+        PartitionPruneMode::Dynamic => {
+            if named.is_empty() {
+                return PlannedPartitions {
+                    ids: Vec::new(),
+                    names,
+                    all,
+                };
+            }
+            if !ids.is_empty() {
+                return PlannedPartitions {
+                    ids,
+                    names,
+                    all: false,
+                };
+            }
+            // The static prune ruled out every named partition, so TiDB renders
+            // the reader as `partition:dual`. Keep the physical scan pinned to
+            // the named partitions and let the pushed filter decide: a coarse
+            // static prune must not hide rows inside the named set.
+            let mut named_ids = Vec::new();
+            for def in &part.definitions {
+                if named.iter().any(|n| def.name.o().eq_ignore_ascii_case(n)) {
+                    named_ids.push(def.id);
+                }
+            }
+            PlannedPartitions {
+                ids: named_ids,
+                names: Vec::new(),
+                all: false,
+            }
+        }
     }
 }
 

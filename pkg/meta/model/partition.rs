@@ -138,6 +138,11 @@ pub struct PartitionInfo {
     /// compare strings through the collation sort key, not raw bytes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collation_ci: bool,
+    /// Collation name of each `PARTITION BY KEY(...)` column. TiDB feeds the
+    /// collation sort key (`collator.Key`, trailing spaces trimmed, GBK sort
+    /// keys) into the CRC-32 that picks the partition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_collations: Vec<Option<String>>,
     /// TiDB RANGE INTERVAL step text (empty when not an INTERVAL table).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub interval_expr: String,
@@ -165,6 +170,7 @@ impl PartitionInfo {
             uniform: false,
             range_columns: false,
             collation_ci: false,
+            key_collations: Vec::new(),
             interval_expr: String::new(),
             interval_maxvalue: false,
             state: STATE_PUBLIC,
@@ -252,7 +258,14 @@ impl PartitionInfo {
             Datum::I64(v) => *v,
             Datum::Year(v) => *v,
             Datum::U64(v) => *v as i64,
-            _ => return Err(no_partition()),
+            Datum::Bit(bytes) => bit_bytes_to_u64(bytes) as i64,
+            // TiDB converts any other key kind to LONG first
+            // (`ConvertTo(TypeLong)`), so a DECIMAL or FLOAT key hashes as
+            // its integer part instead of being rejected.
+            other => match other.as_i64() {
+                Ok(v) => v,
+                Err(_) => return Err(no_partition()),
+            },
         };
         let n = self.definitions.len() as i64;
         let idx = (v % n).unsigned_abs();
@@ -267,9 +280,13 @@ impl PartitionInfo {
         if self.definitions.is_empty() {
             return Err(no_partition());
         }
-        let idx =
-            super::key_hash::key_partition_index(value, self.definitions.len(), self.collation_ci)
-                .ok_or_else(no_partition)?;
+        let mode = self
+            .key_collations
+            .first()
+            .and_then(|c| c.as_deref())
+            .map(sealdb_util::collate::CollateMode::from_name);
+        let idx = super::key_hash::key_partition_index(value, self.definitions.len(), mode)
+            .ok_or_else(no_partition)?;
         Ok(self.definitions[idx].id)
     }
 
@@ -279,12 +296,17 @@ impl PartitionInfo {
         if self.definitions.is_empty() {
             return Err(no_partition());
         }
-        let idx = super::key_hash::key_partition_index_multi(
-            values,
-            self.definitions.len(),
-            self.collation_ci,
-        )
-        .ok_or_else(no_partition)?;
+        let modes: Vec<Option<sealdb_util::collate::CollateMode>> = self
+            .key_collations
+            .iter()
+            .map(|c| {
+                c.as_deref()
+                    .map(sealdb_util::collate::CollateMode::from_name)
+            })
+            .collect();
+        let idx =
+            super::key_hash::key_partition_index_multi(values, self.definitions.len(), &modes)
+                .ok_or_else(no_partition)?;
         Ok(self.definitions[idx].id)
     }
 
@@ -292,11 +314,12 @@ impl PartitionInfo {
     /// less than (MAXVALUE is +inf) is the partition.
     pub fn locate_tuple(&self, values: &[Datum]) -> Result<i64> {
         if self.columns.len() <= 1 {
-            // Plain RANGE reports the offending value; LIST keeps TiDB's
-            // column-list wording for a single key column.
+            // TiDB wording: a single key column reports the offending value,
+            // except for the COLUMNS forms (`RANGE COLUMNS(a)` /
+            // `LIST COLUMNS(a)`), which say `from column_list`.
             return match self.locate(values.first().unwrap_or(&Datum::Null)) {
                 Ok(id) => Ok(id),
-                Err(e) if self.tp == PartitionType::Range => Err(e),
+                Err(e) if self.tp == PartitionType::Range || !self.range_columns => Err(e),
                 Err(_) => Err(no_partition()),
             };
         }
@@ -359,7 +382,92 @@ impl PartitionInfo {
             Some(expr) => self.prune_expr(expr).unwrap_or_else(|| self.physical_ids()),
         }
     }
+    /// Multi-column `PARTITION BY KEY (a, b)`: pin the partition only when the
+    /// predicate is a point over every key column, mirroring TiDB's
+    /// `getUsedKeyPartitions` (ranger keeps only full-length point ranges and
+    /// falls back to `FullRange` otherwise).
+    fn prune_key_multi_column(&self, expr: &ExprNode) -> Option<Vec<i64>> {
+        if self.definitions.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut values: Vec<Option<Datum>> = vec![None; self.columns.len()];
+        let mut conflict = false;
+        self.collect_key_points(expr, &mut values, &mut conflict);
+        if conflict {
+            return Some(Vec::new());
+        }
+        if values.iter().any(Option::is_none) {
+            return Some(self.physical_ids());
+        }
+        let vals: Vec<Datum> = values.into_iter().flatten().collect();
+        self.locate_key_columns(&vals).ok().map(|id| vec![id])
+    }
+
+    /// Gather `col = const` / `col IS NULL` facts for the multi-column KEY
+    /// pruning above. Conjuncts that do not pin a key column (ranges, `OR`,
+    /// unrelated columns) leave it unset, which widens pruning to all
+    /// partitions — never narrows it.
+    fn collect_key_points(
+        &self,
+        expr: &ExprNode,
+        values: &mut [Option<Datum>],
+        conflict: &mut bool,
+    ) {
+        match expr {
+            ExprNode::Binary(bin) if bin.op == Op::LogicAnd => {
+                self.collect_key_points(&bin.left, values, conflict);
+                self.collect_key_points(&bin.right, values, conflict);
+            }
+            ExprNode::IsNull(isnull) if !isnull.not => {
+                if let Some(idx) = self.key_column_index(&isnull.expr) {
+                    if values[idx]
+                        .as_ref()
+                        .is_some_and(|v| !matches!(v, Datum::Null))
+                    {
+                        *conflict = true;
+                    }
+                    values[idx] = Some(Datum::Null);
+                }
+            }
+            ExprNode::Binary(bin) if bin.op == Op::Eq => {
+                let (col, value) = match (as_column(&bin.left), const_datum(&bin.right)) {
+                    (Some(col), Some(value)) => (col, value),
+                    _ => match (const_datum(&bin.left), as_column(&bin.right)) {
+                        (Some(value), Some(col)) => (col, value),
+                        _ => return,
+                    },
+                };
+                if let Some(idx) = self.key_column_index_by_name(col) {
+                    if values[idx].as_ref().is_some_and(|v| *v != value) {
+                        *conflict = true;
+                    }
+                    values[idx] = Some(value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Index of `expr`'s column among this partition's KEY columns.
+    fn key_column_index(&self, expr: &ExprNode) -> Option<usize> {
+        self.key_column_index_by_name(as_column(expr)?)
+    }
+
+    fn key_column_index_by_name(&self, name: &str) -> Option<usize> {
+        self.columns
+            .iter()
+            .position(|c| c.o().eq_ignore_ascii_case(name))
+    }
+
     fn prune_expr(&self, expr: &ExprNode) -> Option<Vec<i64>> {
+        // Multi-column `PARTITION BY KEY (a, b)`: the hash covers the whole
+        // tuple, so TiDB pins a partition only when the predicate is a point
+        // over *every* key column (`col2 = 2 AND col3 IS NULL`); any prefix
+        // alone is the full range (`partition:all`). Pruning on the first
+        // column would read the wrong partition.
+        if self.tp == PartitionType::Key && self.columns.len() > 1 {
+            return self.prune_key_multi_column(expr);
+        }
         // Folded boolean constants from predicate simplification.
         if let ExprNode::Value(_) = expr {
             return match const_datum(expr)? {
@@ -507,10 +615,10 @@ impl PartitionInfo {
         // `*_ci` literal cannot be binary-searched over binary bounds.
         let (left, left_ci) = unwrap_explicit_collate(left);
         let (right, right_ci) = unwrap_explicit_collate(right);
-        if let Some(explicit_ci) = left_ci.or(right_ci) {
-            if op != Op::Eq || (explicit_ci && !self.collation_ci) {
-                return None;
-            }
+        if let Some(explicit_ci) = left_ci.or(right_ci)
+            && (op != Op::Eq || (explicit_ci && !self.collation_ci))
+        {
+            return None;
         }
         let (col, value, flipped) = match (as_column(left), const_datum(right)) {
             (Some(col), Some(datum)) => (col, datum, false),
@@ -688,9 +796,45 @@ impl TableInfo {
 
     pub fn prune_partitions(&self, selection: Option<&ExprNode>) -> Vec<i64> {
         match &self.partition {
-            Some(part) if part.enable && !part.definitions.is_empty() => part.prune(selection),
+            Some(part) if part.enable && !part.definitions.is_empty() => {
+                // `PARTITION BY HASH(bit_col)`: the key only has `2^M` values,
+                // so the tail partitions (and any bound outside the BIT
+                // domain) can never match — TiDB issue #22619.
+                let bit = self.bit_hash_key(part);
+                let rewritten;
+                let selection = match (&bit, selection) {
+                    (Some((column, digits)), Some(selection)) => {
+                        rewritten = fold_bit_hash_conjuncts(selection, column, *digits);
+                        Some(&rewritten)
+                    }
+                    _ => selection,
+                };
+                let ids = part.prune(selection);
+                match bit {
+                    Some((_, digits)) => prune_bit_hash_domain(part, digits, ids),
+                    None => ids,
+                }
+            }
             _ => vec![self.id],
         }
+    }
+
+    /// `(column, display width)` when HASH-partitioned on a single `BIT(M)`
+    /// column with `M < 13` (the widths where `2^M` is below the partition
+    /// count limit).
+    fn bit_hash_key<'a>(&'a self, part: &PartitionInfo) -> Option<(&'a str, u32)> {
+        if !matches!(part.tp, PartitionType::Hash) || part.columns.len() != 1 {
+            return None;
+        }
+        let column = self
+            .columns
+            .iter()
+            .find(|c| c.name.o().eq_ignore_ascii_case(part.column()))?;
+        if column.field_type.tp != sealdb_types::field_type::TYPE_BIT {
+            return None;
+        }
+        let digits = column.field_type.flen.clamp(1, 64) as u32;
+        (digits < 13).then_some((column.name.o(), digits))
     }
 
     pub fn partition_value<'a>(&self, values: &'a [Datum]) -> Option<&'a Datum> {
@@ -718,6 +862,144 @@ fn tuple_less(row: &[Datum], bound: &[String], ci: bool) -> bool {
         }
     }
     false
+}
+
+/// Big-endian BIT value as an unsigned integer (the numeric form TiDB's
+/// `ConvertTo(TypeLong)` produces for a `BIT(M)` key).
+fn bit_bytes_to_u64(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .take(8)
+        .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte))
+}
+
+/// Numeric form of a constant compared against a `BIT(M)` hash key.
+fn bit_domain_value(value: &Datum) -> Option<i128> {
+    match value {
+        Datum::Bit(bytes) => Some(i128::from(bit_bytes_to_u64(bytes))),
+        Datum::I64(v) => Some(i128::from(*v)),
+        Datum::Year(v) => Some(i128::from(*v)),
+        Datum::U64(v) => Some(i128::from(*v)),
+        Datum::F64(v) if v.fract() == 0.0 => Some(*v as i128),
+        Datum::Decimal(d) => d.to_i64().ok().map(i128::from),
+        _ => None,
+    }
+}
+
+fn bit_domain_negative(value: &Datum) -> bool {
+    match value {
+        Datum::I64(v) => *v < 0,
+        Datum::Year(v) => *v < 0,
+        Datum::F64(v) => *v < 0.0,
+        Datum::Decimal(d) => d.is_negative(),
+        _ => false,
+    }
+}
+
+/// Fold the parts of a predicate on a `BIT(M)` hash key that no stored value
+/// can satisfy into the constant `FALSE`. Mirrors TiDB's `handleUnsignedCol`
+/// (a BIT column is unsigned, so a negative constant only narrows
+/// `>`/`>=`/`<>`): `a = -1`, `a = 3`, `a < -1` become empty ranger intervals,
+/// while `a > 3` stays a real range and `getUsedHashPartitions` keeps the
+/// partitions reachable from `2^M` hash values instead.
+///
+/// The fold only drives partition pruning; the plan keeps the original
+/// Selection text, so `a = 0 or a = 4` prunes to `p0` while still printing
+/// `or(eq(a, 0), eq(a, 4))`.
+fn fold_bit_hash_conjuncts(expr: &ExprNode, column: &str, digits: u32) -> ExprNode {
+    let max = (1i128 << digits) - 1;
+    // `a IN (v1, v2, …)` unions the per-value partitions, so drop the values
+    // outside the BIT domain the same way `a = v` folds to FALSE.
+    if let ExprNode::InList(list) = expr
+        && !list.not
+        && as_column(&list.expr).is_some_and(|col| col.eq_ignore_ascii_case(column))
+    {
+        let kept: Vec<ExprNode> = list
+            .list
+            .iter()
+            .filter(|item| {
+                !const_datum(item).is_some_and(|value| {
+                    bit_domain_negative(&value) || bit_domain_value(&value).is_some_and(|v| v > max)
+                })
+            })
+            .cloned()
+            .collect();
+        if kept.is_empty() {
+            return ExprNode::Value(ValueExpr {
+                datum: Datum::I64(0),
+            });
+        }
+        if kept.len() == list.list.len() {
+            return expr.clone();
+        }
+        let mut out = list.clone();
+        out.list = kept;
+        return ExprNode::InList(out);
+    }
+    let ExprNode::Binary(bin) = expr else {
+        return expr.clone();
+    };
+    if matches!(bin.op, Op::LogicAnd | Op::LogicOr) {
+        let mut out = bin.clone();
+        out.left = Box::new(fold_bit_hash_conjuncts(&bin.left, column, digits));
+        out.right = Box::new(fold_bit_hash_conjuncts(&bin.right, column, digits));
+        return ExprNode::Binary(out);
+    }
+    if !matches!(
+        bin.op,
+        Op::Eq | Op::NullSafeEq | Op::Lt | Op::Le | Op::Gt | Op::Ge
+    ) {
+        return expr.clone();
+    }
+    let (op, value) = match (as_column(&bin.left), const_datum(&bin.right)) {
+        (Some(col), Some(value)) if col.eq_ignore_ascii_case(column) => (bin.op, value),
+        _ => match (const_datum(&bin.left), as_column(&bin.right)) {
+            (Some(value), Some(col)) if col.eq_ignore_ascii_case(column) => {
+                match flip_cmp(bin.op) {
+                    Some(op) => (op, value),
+                    None => return expr.clone(),
+                }
+            }
+            _ => return expr.clone(),
+        },
+    };
+    let unreachable = match op {
+        // A negative equality can never hold (`handleUnsignedCol` rejects the
+        // range), and a value above `2^M - 1` is clamped to the BIT width and
+        // leaves an empty point (`(max, max]`).
+        Op::Eq | Op::NullSafeEq => {
+            bit_domain_negative(&value) || bit_domain_value(&value).is_some_and(|v| v > max)
+        }
+        // `a < -1` / `a <= -1` are impossible; a bound above `2^M - 1` covers
+        // every value and stays a real range.
+        Op::Lt | Op::Le => bit_domain_negative(&value),
+        // `a > -1` / `a >= -1` clamp to `[0, +inf)`; `a > 3` keeps `(1, +inf)`.
+        _ => false,
+    };
+    if unreachable {
+        ExprNode::Value(ValueExpr {
+            datum: Datum::I64(0),
+        })
+    } else {
+        expr.clone()
+    }
+}
+
+/// TiDB `getUsedHashPartitions` for a `BIT(M)` key: only `2^M` distinct hash
+/// values exist, so the partitions past that point can never be filled
+/// (`PARTITION BY HASH(a) PARTITIONS 3` over `bit(1)` keeps `p0,p1`).
+fn prune_bit_hash_domain(part: &PartitionInfo, digits: u32, ids: Vec<i64>) -> Vec<i64> {
+    let reachable = 1usize << digits;
+    if reachable >= part.definitions.len() {
+        return ids;
+    }
+    let allowed: Vec<i64> = part
+        .definitions
+        .iter()
+        .take(reachable)
+        .map(|d| d.id)
+        .collect();
+    ids.into_iter().filter(|id| allowed.contains(id)).collect()
 }
 
 /// Compare a partition-key value against a `LESS THAN` bound. Bounds keep their
@@ -762,10 +1044,23 @@ fn compare_bound(value: &Datum, bound: &str, ci: bool) -> Option<Ordering> {
     let unescaped = unescape_mysql_string(raw);
     let bound = unescaped.as_str();
     match value {
-        Datum::I64(_) | Datum::Year(_) | Datum::U64(_) => {
+        Datum::U64(v) => {
+            // Unsigned columns partition above `i64::MAX` too: compare as
+            // `u64` so `18446744073709551613 < 18446744073709551614` holds.
+            if let Ok(b) = bound.parse::<u64>() {
+                return Some(v.cmp(&b));
+            }
+            let b = bound.parse::<f64>().ok()?;
+            (*v as f64).partial_cmp(&b)
+        }
+        Datum::I64(_) | Datum::Year(_) => {
             let v = datum_i64(value)?;
             if let Ok(b) = bound.parse::<i64>() {
                 return Some(v.cmp(&b));
+            }
+            // A bound above `i64::MAX` (unsigned spelling) is still greater.
+            if bound.parse::<u64>().is_ok() {
+                return Some(Ordering::Less);
             }
             let b = bound.parse::<f64>().ok()?;
             (v as f64).partial_cmp(&b)
@@ -797,6 +1092,11 @@ fn parse_bound_time(bound: &str) -> Option<sealdb_types::time::Time> {
     sealdb_types::time::parse_timestamp_literal(bound)
         .ok()
         .or_else(|| sealdb_types::time::parse_date_literal(bound).ok())
+        // A bound validated under `ALLOW_INVALID_DATES` (`2020-02-31`) is
+        // compared at locate time even after the mode is reset.
+        .or_else(|| {
+            sealdb_types::time::relaxed_temporal(bound, sealdb_types::time::TimeType::Datetime)
+        })
 }
 
 /// Partition interval is `[low, high)`; true when a value of the predicate's

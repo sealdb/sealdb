@@ -246,7 +246,7 @@ pub fn time_from_number(n: i64, tp: TimeType) -> Option<Time> {
         n * 1_000_000
     } else if n < 101_000_000 {
         return None;
-    } else if n <= 69_123_123_5959 {
+    } else if n <= 691_231_235_959 {
         n + 20_000_000_000_000
     } else if n < 70_101_000_000 {
         return None;
@@ -509,7 +509,7 @@ fn match_hhmmss_delimited(s: &str, require_colon: bool) -> Option<(i64, i64, i64
     let hour: i64 = digits.parse().ok()?;
     let mut rest = &s[digits.len()..];
     let mut hms = [hour, 0, 0];
-    for i in 1..3 {
+    for (i, slot) in hms.iter_mut().enumerate().skip(1) {
         match rest.trim_start().strip_prefix(':') {
             Some(after) => {
                 let after = after.trim_start();
@@ -517,7 +517,7 @@ fn match_hhmmss_delimited(s: &str, require_colon: bool) -> Option<(i64, i64, i64
                 if digits.is_empty() {
                     return None;
                 }
-                hms[i] = digits.parse().ok()?;
+                *slot = digits.parse().ok()?;
                 rest = &after[digits.len()..];
             }
             None => {
@@ -1194,6 +1194,63 @@ pub fn parse_datetime_with_zone(s: &str) -> Result<Option<(Time, i32)>> {
     let offset = (hh * 60 + mm) * if bytes[i] == b'-' { -1 } else { 1 };
     let time = parse_datetime_lenient(prefix).or_else(|_| parse_datetime_string(prefix))?;
     Ok(Some((time, offset)))
+}
+
+/// `ALLOW_INVALID_DATES`: accept `YYYY-MM-DD[ HH:MM:SS[.ffffff]]` while only
+/// range-checking month (1-12) and day (1-31), the two fields MySQL keeps
+/// strict under that mode (so `2020-02-31` is kept as written).
+pub fn relaxed_temporal(s: &str, tp: TimeType) -> Option<Time> {
+    let s = s.trim();
+    let (date, clock) = match s.split_once([' ', 'T']) {
+        Some((date, clock)) => (date, Some(clock.trim())),
+        None => (s, None),
+    };
+    let mut date_parts = date.split('-');
+    let year: u16 = date_parts.next()?.parse().ok()?;
+    let month: u8 = date_parts.next()?.parse().ok()?;
+    let day: u8 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || month > 12 || day > 31 {
+        return None;
+    }
+    let (hour, minute, second, micro) = match clock {
+        Some(clock) => {
+            let mut clock_parts = clock.split(':');
+            let hour: u8 = clock_parts.next()?.parse().ok()?;
+            let minute: u8 = clock_parts.next()?.parse().ok()?;
+            let sec_part = clock_parts.next()?;
+            let (sec, frac) = match sec_part.split_once('.') {
+                Some((sec, frac)) => (sec, Some(frac)),
+                None => (sec_part, None),
+            };
+            let second: u8 = sec.parse().ok()?;
+            if clock_parts.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+                return None;
+            }
+            let micro = match frac {
+                Some(frac) if !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) => {
+                    let digits: String = frac.chars().take(6).collect();
+                    let padded = format!("{digits:0<6}");
+                    padded.parse::<u32>().ok()?
+                }
+                Some(_) => return None,
+                None => 0,
+            };
+            (hour, minute, second, micro)
+        }
+        None => (0, 0, 0, 0),
+    };
+    Some(Time {
+        year,
+        month,
+        day,
+        hour: u16::from(hour),
+        minute,
+        second,
+        micro,
+        fsp: if micro == 0 { 0 } else { 6 },
+        neg: false,
+        tp,
+    })
 }
 
 /// Parse `DATE '...'` / `{d '...'}` literal.

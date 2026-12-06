@@ -525,11 +525,18 @@ fn frame_span(
         schema,
         &spec.order_by,
     )?;
-    if start > end {
-        Ok(None)
-    } else {
-        Ok(Some((start, end)))
+    // `ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING` on the first row ends before
+    // the partition, so the frame is empty rather than clamped onto the
+    // current row. `n PRECEDING` on the start side clamps to the partition
+    // start, and `n FOLLOWING` on the end side clamps to its last row.
+    let last_position = len as i64 - 1;
+    if start > last_position || end < 0 || start > end {
+        return Ok(None);
     }
+    Ok(Some((
+        start.max(0) as usize,
+        end.min(last_position) as usize,
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -542,37 +549,38 @@ fn bound_index(
     rows: &[Vec<Datum>],
     schema: &[String],
     order_by: &[sealdb_parser::ast::ByItem],
-) -> Result<usize> {
+) -> Result<i64> {
     let last = ordered.len().saturating_sub(1);
+    // Row offsets can name a position outside the partition; the caller turns
+    // that into an empty frame.
+    let shift = |n: u64, forward: bool| -> i64 {
+        let n = i64::try_from(n).unwrap_or(i64::MAX);
+        let position = i as i64;
+        if forward {
+            position.saturating_add(n)
+        } else {
+            position.saturating_sub(n)
+        }
+    };
     match (units, bound) {
         (_, WindowFrameBound::UnboundedPreceding) => Ok(0),
-        (_, WindowFrameBound::UnboundedFollowing) => Ok(last),
-        (WindowFrameUnits::Rows, WindowFrameBound::CurrentRow) => Ok(i),
-        (WindowFrameUnits::Rows, WindowFrameBound::Preceding(n)) => {
-            Ok(i.saturating_sub(*n as usize))
-        }
-        (WindowFrameUnits::Rows, WindowFrameBound::Following(n)) => {
-            Ok(i.saturating_add(*n as usize).min(last))
-        }
+        (_, WindowFrameBound::UnboundedFollowing) => Ok(last as i64),
+        (WindowFrameUnits::Rows, WindowFrameBound::CurrentRow) => Ok(i as i64),
+        (WindowFrameUnits::Rows, WindowFrameBound::Preceding(n)) => Ok(shift(*n, false)),
+        (WindowFrameUnits::Rows, WindowFrameBound::Following(n)) => Ok(shift(*n, true)),
         (WindowFrameUnits::Range | WindowFrameUnits::Groups, WindowFrameBound::CurrentRow) => {
             Ok(if is_start {
                 peer_start(ordered, rows, schema, order_by, i)
             } else {
                 peer_end(ordered, rows, schema, order_by, i)
-            })
+            } as i64)
         }
-        (WindowFrameUnits::Groups, WindowFrameBound::Preceding(n)) => Ok(group_shift(
-            ordered,
-            rows,
-            schema,
-            order_by,
-            i,
-            -(*n as i64),
-            is_start,
-        )),
-        (WindowFrameUnits::Groups, WindowFrameBound::Following(n)) => Ok(group_shift(
-            ordered, rows, schema, order_by, i, *n as i64, is_start,
-        )),
+        (WindowFrameUnits::Groups, WindowFrameBound::Preceding(n)) => {
+            Ok(group_shift(ordered, rows, schema, order_by, i, -(*n as i64), is_start) as i64)
+        }
+        (WindowFrameUnits::Groups, WindowFrameBound::Following(n)) => {
+            Ok(group_shift(ordered, rows, schema, order_by, i, *n as i64, is_start) as i64)
+        }
         // Numeric / INTERVAL RANGE offsets: approximate with peer group bounds
         // until value-based RANGE is fully ported (EXPLAIN + empty-table Gate B).
         (
@@ -585,7 +593,7 @@ fn bound_index(
             peer_start(ordered, rows, schema, order_by, i)
         } else {
             peer_end(ordered, rows, schema, order_by, i)
-        }),
+        } as i64),
         (
             WindowFrameUnits::Groups,
             WindowFrameBound::IntervalPreceding { .. } | WindowFrameBound::IntervalFollowing { .. },

@@ -1539,7 +1539,15 @@ fn partitions(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
         // TiDB reports the partitioning expression of a COLUMNS partition as a
         // backticked column list (`` `a`,`b` ``) and a plain column key as a
         // backticked identifier too; expression partitions keep the stored text.
-        let expression = if part.range_columns {
+        let expression = if part.columns.len() > 1 {
+            // Multi-column KEY (`PARTITION BY KEY (a, b)`) prints the
+            // backticked column list.
+            part.columns
+                .iter()
+                .map(|c| format!("`{}`", c.o()))
+                .collect::<Vec<_>>()
+                .join(",")
+        } else if part.range_columns {
             part.columns
                 .iter()
                 .map(|c| format!("`{}`", c.o()))

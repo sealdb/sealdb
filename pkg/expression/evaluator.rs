@@ -537,7 +537,22 @@ fn string_like_bytes(datum: &Datum) -> Option<&[u8]> {
     }
 }
 
+/// Big-endian bytes of a BIT value as its numeric value (TiDB reads a binary
+/// literal as the unsigned integer it spells).
+fn bit_value(bytes: &[u8]) -> u128 {
+    bytes
+        .iter()
+        .fold(0u128, |acc, b| (acc << 8) | u128::from(*b))
+}
+
 fn compare_datums(left: &Datum, right: &Datum) -> Result<std::cmp::Ordering> {
+    // Two BIT values compare by their numeric value (TiDB
+    // `compareBinaryLiteral`), not as strings: a parameter folded to the
+    // column's `bit(N)` can hold non-utf8mb4 bytes (`-5360` → `0xEB10`)
+    // without being a conversion error.
+    if let (Datum::Bit(lb), Datum::Bit(rb)) = (left, right) {
+        return Ok(bit_value(lb).cmp(&bit_value(rb)));
+    }
     if let (Some(lb), Some(rb)) = (string_like_bytes(left), string_like_bytes(right)) {
         let l_ok = std::str::from_utf8(lb).is_ok();
         let r_ok = std::str::from_utf8(rb).is_ok();
@@ -2019,7 +2034,9 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 format_uuid(swap_uuid_groups(bytes, swap)).into_bytes(),
             ))
         }
-        "NOW" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" => {
+        // `SYSDATE()` is the wall clock at statement execution (TiDB
+        // `builtinSysDateWithoutFspSig`), typed as `DATETIME` like `NOW()`.
+        "NOW" | "SYSDATE" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" => {
             let (secs, micro) = unix_now_parts();
             let mut now = Time::from_unix_secs(secs, TimeType::Timestamp);
             now.fsp = now_fsp(&func.args);

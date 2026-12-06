@@ -275,6 +275,28 @@ mod tests {
     }
 
     #[test]
+    fn test_alter_table_analyze_partition_noop() {
+        let parser = Parser::new();
+        match parser
+            .parse_one_stmt("ALTER TABLE tkey14 ANALYZE PARTITION p3")
+            .unwrap()
+        {
+            crate::ast::Statement::AlterTable(stmt) => {
+                assert!(
+                    stmt.specs.iter().any(|spec| matches!(
+                        spec,
+                        crate::ast::AlterTableSpec::AnalyzePartition { names }
+                            if names == &vec!["p3".to_string()]
+                    )),
+                    "unexpected specs: {:?}",
+                    stmt.specs
+                );
+            }
+            other => panic!("expected AlterTableStmt, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn test_parse_truncate_table() {
         let parser = Parser::new();
         match parser.parse_one_stmt("TRUNCATE TABLE db1.t").unwrap() {
@@ -925,6 +947,30 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_admin_flush_plan_cache_scopes() {
+        let parser = Parser::new();
+        assert!(
+            parser
+                .parse_one_stmt("admin flush session plan_cache")
+                .is_ok()
+        );
+        assert_eq!(
+            crate::sqlparser_bridge::take_admin_op(),
+            Some(crate::sqlparser_bridge::AdminOp::FlushSessionPlanCache)
+        );
+        // `DO 0` still lowers, so the session raises the global-scope error.
+        assert!(
+            parser
+                .parse_one_stmt("admin flush global plan_cache")
+                .is_ok()
+        );
+        assert_eq!(
+            crate::sqlparser_bridge::take_admin_op(),
+            Some(crate::sqlparser_bridge::AdminOp::FlushGlobalPlanCache)
+        );
+    }
+
+    #[test]
     fn test_parse_insert_and_select_star() {
         let parser = Parser::new();
         assert_eq!(
@@ -1393,8 +1439,9 @@ mod tests {
             .unwrap()
         {
             crate::ast::Statement::AlterTable(alter) => match &alter.specs[0] {
-                crate::ast::AlterTableSpec::RenameTable { new_name } => {
-                    assert_eq!(new_name.name, "t2");
+                crate::ast::AlterTableSpec::RenameTables(pairs) => {
+                    assert_eq!(pairs.len(), 1);
+                    assert_eq!(pairs[0].1.name, "t2");
                 }
                 other => panic!("expected RENAME TABLE, got {other:?}"),
             },

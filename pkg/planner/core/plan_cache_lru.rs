@@ -1,18 +1,22 @@
 //! Thin LRU wrapper for the plan cache (TiDB `pkg/planner/core/plan_cache_lru.go`, MVB).
 //!
 //! Capacity eviction only; Domain-shared storage lives in `plan_cache_instance`.
+//! One key is a *bucket* (TiDB `planCacheBucket`): it keeps one entry per
+//! compatible parameter signature, because the same prepared template can cache
+//! different plans for `@p = 1` and `@p = '1'`.
 
 use crate::core::plan_cache::PlanCacheValue;
+use crate::core::plan_cache_param::ParamTypeSig;
 use std::collections::{HashMap, VecDeque};
 
 /// Default capacity when callers pass 0 (matches TiDB fallback behaviour).
 pub const DEFAULT_CAPACITY: usize = 100;
 
-/// Least-recently-used map of restored SQL → [`PlanCacheValue`].
+/// Least-recently-used map of restored SQL → bucket of [`PlanCacheValue`].
 #[derive(Debug)]
 pub struct LRUPlanCache {
     capacity: usize,
-    map: HashMap<String, PlanCacheValue>,
+    map: HashMap<String, Vec<PlanCacheValue>>,
     order: VecDeque<String>,
 }
 
@@ -35,12 +39,32 @@ impl LRUPlanCache {
             return None;
         }
         self.touch(key);
-        self.map.get(key)
+        self.map.get(key).and_then(|bucket| bucket.first())
+    }
+
+    /// The entry of bucket `key` that accepts `param_types` (TiDB
+    /// `pickFromBucket`).
+    pub fn pick(&mut self, key: &str, param_types: &[ParamTypeSig]) -> Option<&PlanCacheValue> {
+        if !self.map.contains_key(key) {
+            return None;
+        }
+        self.touch(key);
+        self.map
+            .get(key)?
+            .iter()
+            .find(|value| value.accepts(param_types))
     }
 
     pub fn put(&mut self, key: String, value: PlanCacheValue) {
-        if self.map.contains_key(&key) {
-            self.map.insert(key.clone(), value);
+        if let Some(bucket) = self.map.get_mut(&key) {
+            // TiDB `Put` replaces the compatible entry of the bucket.
+            match bucket
+                .iter_mut()
+                .find(|cached| cached.accepts(&value.param_types))
+            {
+                Some(cached) => *cached = value,
+                None => bucket.push(value),
+            }
             self.touch(&key);
             return;
         }
@@ -52,12 +76,29 @@ impl LRUPlanCache {
             }
         }
         self.order.push_back(key.clone());
-        self.map.insert(key, value);
+        self.map.insert(key, vec![value]);
     }
 
     pub fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
+    }
+
+    /// Drop every entry whose key starts with `prefix` (a prepared template
+    /// keys its plan with the template plus a cost-model suffix).
+    pub fn remove_prefix(&mut self, prefix: &str) {
+        let removed: Vec<String> = self
+            .map
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect();
+        for key in removed {
+            self.map.remove(&key);
+            if let Some(pos) = self.order.iter().position(|k| *k == key) {
+                self.order.remove(pos);
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -69,7 +110,7 @@ impl LRUPlanCache {
     }
 
     fn touch(&mut self, key: &str) {
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
+        if let Some(pos) = self.order.iter().position(|k| *k == key) {
             self.order.remove(pos);
         }
         self.order.push_back(key.to_string());

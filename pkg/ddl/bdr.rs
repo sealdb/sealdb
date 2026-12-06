@@ -122,7 +122,8 @@ fn alter_spec_denied(
         AlterTableSpec::Algorithm(_)
         | AlterTableSpec::Lock(_)
         | AlterTableSpec::Validation { .. }
-        | AlterTableSpec::OrderBy => false,
+        | AlterTableSpec::OrderBy
+        | AlterTableSpec::AnalyzePartition { .. } => false,
         AlterTableSpec::Cache { .. } => true,
         // Table options rewrite cluster-local metadata (auto ids, sharding,
         // placement, attributes, charset, …); none of them replicate safely.

@@ -124,6 +124,9 @@ pub const ERR_UNSUPPORTED: i32 = 1235;
 /// TiDB `ErrPartitionFunctionIsNotAllowed`: a partition expression uses a
 /// function/operator that is not permitted (1564).
 pub const ERR_PARTITION_FUNCTION_IS_NOT_ALLOWED: i32 = 1564;
+/// TiDB `ErrPartitionConstDomain`: a RANGE bound is outside an unsigned
+/// partitioning function's domain (1563).
+pub const ERR_PARTITION_CONST_DOMAIN: i32 = 1563;
 pub const ERR_DIVISION_BY_ZERO: i32 = 1365;
 pub const ERR_INVALID_KEY: i32 = 6100;
 pub const ERR_INVALID_RECORD_KEY: i32 = 6101;

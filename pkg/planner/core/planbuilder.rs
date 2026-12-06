@@ -13438,7 +13438,7 @@ fn coerce_comparison_literals(
     let mut out = select.clone();
     let mut changed = false;
     if let Some(selection) = select.selection.as_ref() {
-        let coerced = expand_casted_in_lists(&coerce_numeric_literals(selection, info));
+        let coerced = expand_casted_in_lists(&coerce_numeric_literals(selection, info, true));
         if std::env::var("SEALDB_DEBUG_COERCE").is_ok() {
             eprintln!(
                 "COERCE in={} out={}",
@@ -13459,7 +13459,7 @@ fn coerce_comparison_literals(
     // (`select a = '123455' from t` prints the numeric constant), so the
     // projection must carry the coerced datum too.
     for (i, field) in select.fields.iter().enumerate() {
-        let coerced = coerce_numeric_literals(&field.expr, info);
+        let coerced = coerce_numeric_literals(&field.expr, info, false);
         if coerced.restore_string() != field.expr.restore_string()
             || format!("{coerced:?}") != format!("{field:?}")
         {
@@ -13610,6 +13610,14 @@ fn point_value_hits_float(info: &sealdb_meta::TableInfo, column: &str, value: &D
     else {
         return true;
     };
+    if col.field_type.eval_type() == sealdb_types::field_type::EvalType::Int
+        && !point_value_integral(value)
+    {
+        // `pk = 1.1` on an integer key can never match: the comparison is
+        // evaluated exactly, so the point get's range is empty and TiDB builds
+        // a `TableDual` instead (`TestParamMarker4FastPlan`).
+        return false;
+    }
     if col.field_type.tp != sealdb_types::TYPE_FLOAT {
         return true;
     }
@@ -13617,6 +13625,22 @@ fn point_value_hits_float(info: &sealdb_meta::TableInfo, column: &str, value: &D
         return true;
     };
     (v as f32) as f64 == v
+}
+
+/// Constant is an exact integer (so it can pin an integer key).
+fn point_value_integral(value: &Datum) -> bool {
+    match value {
+        Datum::F64(v) => v.fract() == 0.0,
+        Datum::Decimal(d) => {
+            let Ok(int) = d.to_i64() else {
+                return true;
+            };
+            Datum::Decimal(sealdb_types::MyDecimal::from_i64(int))
+                .compare(&Datum::Decimal(d.clone()))
+                == std::cmp::Ordering::Equal
+        }
+        _ => true,
+    }
 }
 
 /// A hex/bit literal wider than a `BIT` column fails the ranger conversion
@@ -14517,7 +14541,7 @@ fn fold_partition_selection(
         &rebalance_disjunctions(&fold_const_predicates(&push_down_not(selection, false))),
         info,
     );
-    let folded = coerce_numeric_literals(&folded, info);
+    let folded = coerce_numeric_literals(&folded, info, true);
     let folded = simplify_partition_cnf(&folded);
     if folded.restore_string() == selection.restore_string() {
         return None;
@@ -14900,11 +14924,18 @@ fn cmp_holds(value: &Datum, op: Op, constant: &Datum) -> Option<bool> {
 /// with a number is cast to `double BINARY` (`gt(cast(a, double BINARY), 0)`),
 /// and a numeric column compared with a string literal takes the literal's
 /// MySQL numeric prefix (`a > '10ab'` → `gt(a, 10)`).
-fn coerce_numeric_literals(expr: &ExprNode, info: &sealdb_meta::TableInfo) -> ExprNode {
+///
+/// `filter` marks a WHERE predicate (as opposed to a SELECT-list expression):
+/// only a filter folds away when the comparison cannot match any row.
+fn coerce_numeric_literals(
+    expr: &ExprNode,
+    info: &sealdb_meta::TableInfo,
+    filter: bool,
+) -> ExprNode {
     match expr {
         ExprNode::Binary(bin) => {
-            let mut left = coerce_numeric_literals(&bin.left, info);
-            let mut right = coerce_numeric_literals(&bin.right, info);
+            let mut left = coerce_numeric_literals(&bin.left, info, filter);
+            let mut right = coerce_numeric_literals(&bin.right, info, filter);
             if matches!(
                 bin.op,
                 Op::Eq | Op::NullSafeEq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge
@@ -14950,13 +14981,34 @@ fn coerce_numeric_literals(expr: &ExprNode, info: &sealdb_meta::TableInfo) -> Ex
                 // the column type, so the range/Selection carry a `Time` datum.
                 // A DATE column compares as DATETIME, a TIME column folds a
                 // numeric constant into a duration (`a = 1` → `00:00:01`).
-                if let Some(ft) = column_field_type(&left, info)
-                    && let Some(datum) = comparison_temporal_literal(&right, ft)
-                {
+                let temporal_left = column_field_type(&left, info).and_then(|ft| {
+                    comparison_temporal_literal(&right, ft).map(|datum| (ft, datum))
+                });
+                let temporal_right = column_field_type(&right, info)
+                    .and_then(|ft| comparison_temporal_literal(&left, ft).map(|datum| (ft, datum)));
+                if let Some((ft, datum)) = temporal_left {
+                    // A temporal constant the column cannot store (a clock
+                    // part on `DATE`, sub-fractions beyond the column's fsp)
+                    // equals no stored value, so TiDB's ranger builds an empty
+                    // seek range and the table access folds to `TableDual`
+                    // (`time_col = '11:11:11.123456'` on `time`). Without an
+                    // index led by the column the filter stays a cop Selection
+                    // over a zero-row scan, so only then does the predicate
+                    // disappear here.
+                    if filter
+                        && temporal_eq_misses_column(bin.op, ft, &datum)
+                        && column_name(&left).is_some_and(|column| leads_index(info, column))
+                    {
+                        return value_expr(Datum::I64(0));
+                    }
                     right = value_expr(datum);
-                } else if let Some(ft) = column_field_type(&right, info)
-                    && let Some(datum) = comparison_temporal_literal(&left, ft)
-                {
+                } else if let Some((ft, datum)) = temporal_right {
+                    if filter
+                        && temporal_eq_misses_column(bin.op, ft, &datum)
+                        && column_name(&right).is_some_and(|column| leads_index(info, column))
+                    {
+                        return value_expr(Datum::I64(0));
+                    }
                     left = value_expr(datum);
                 }
                 // Integer column vs out-of-domain constant: TiDB folds the
@@ -14993,7 +15045,7 @@ fn coerce_numeric_literals(expr: &ExprNode, info: &sealdb_meta::TableInfo) -> Ex
         }
         ExprNode::InList(list) => {
             let mut coerced = list.clone();
-            coerced.expr = Box::new(coerce_numeric_literals(&list.expr, info));
+            coerced.expr = Box::new(coerce_numeric_literals(&list.expr, info, filter));
             match column_class(&coerced.expr, info) {
                 Some(ColumnClass::String) if list.list.iter().all(numeric_literal) => {
                     coerced.expr = Box::new(cast_double((*coerced.expr).clone()));
@@ -15065,12 +15117,12 @@ fn coerce_numeric_literals(expr: &ExprNode, info: &sealdb_meta::TableInfo) -> Ex
         }
         ExprNode::Unary(unary) => {
             let mut coerced = unary.clone();
-            coerced.expr = Box::new(coerce_numeric_literals(&unary.expr, info));
+            coerced.expr = Box::new(coerce_numeric_literals(&unary.expr, info, filter));
             ExprNode::Unary(coerced)
         }
         ExprNode::IsNull(isnull) => {
             let mut coerced = isnull.clone();
-            coerced.expr = Box::new(coerce_numeric_literals(&isnull.expr, info));
+            coerced.expr = Box::new(coerce_numeric_literals(&isnull.expr, info, filter));
             ExprNode::IsNull(coerced)
         }
         other => other.clone(),
@@ -15135,6 +15187,27 @@ fn column_field_type<'a>(
         .iter()
         .find(|col| col.name.o().eq_ignore_ascii_case(&column.name))
         .map(|col| &col.field_type)
+}
+
+/// Column name of a bare column reference.
+fn column_name(expr: &ExprNode) -> Option<&str> {
+    match expr {
+        ExprNode::Column(column) => Some(column.name.as_str()),
+        _ => None,
+    }
+}
+
+/// Does a visible index seek `column` as its leading key part? Only such an
+/// index builds a range from a lone `column = const` predicate, which is what
+/// turns an unmatchable constant into TiDB's `TableDual`.
+fn leads_index(info: &sealdb_meta::TableInfo, column: &str) -> bool {
+    info.indices.iter().any(|index| {
+        !index.invisible
+            && !index_is_multi_valued(info, index)
+            && index.columns.first().is_some_and(|part| {
+                super::expr_index::part_key(info, part).eq_ignore_ascii_case(column)
+            })
+    })
 }
 
 /// Temporal literal carrying an explicit zone (`…Z`, `…+08:00`): convert the
@@ -15230,6 +15303,17 @@ fn bytes_number(expr: &ExprNode) -> Option<Datum> {
         return None;
     };
     let text = String::from_utf8_lossy(bytes);
+    // Integral text converts exactly (`'9941971237863475'` must not round
+    // through `f64` to `9941971237863476`); fractional text keeps the double
+    // so `int_col = '0.1'` stays an empty range rather than folding to 0.
+    if let Some(prefix) = sealdb_types::datum::mysql_integral_prefix(&text) {
+        if let Ok(value) = prefix.parse::<i64>() {
+            return Some(Datum::I64(value));
+        }
+        if let Ok(value) = prefix.parse::<u64>() {
+            return Some(Datum::U64(value));
+        }
+    }
     let value = sealdb_types::datum::mysql_numeric_prefix(&text);
     if value.fract() == 0.0 && value.abs() < 9.2e18 {
         Some(Datum::I64(value as i64))
@@ -15305,7 +15389,32 @@ fn comparison_temporal_literal(expr: &ExprNode, ft: &sealdb_types::FieldType) ->
     }
 }
 
-/// Hex/bit literal (`0xFF…`) as an unsigned integer for numeric comparisons.
+/// Does an equality between a temporal column and this constant miss every
+/// stored value because the column's precision cannot represent it?
+///
+/// TiDB's ranger builds the seek key from a value cast to the column type: a
+/// `DATE` key only holds a date (a clock part can never match, and
+/// `2001-06-17 00:00:01` compares as a `DATETIME`), and a `TIME` /
+/// `DATETIME` / `TIMESTAMP` key holds at most `fsp` fractional digits (a
+/// stored `.000000` never equals `11:11:11.123456` on `TIME(0)`). Ranger then
+/// returns no key range, the table scans zero rows, and the equality folds to
+/// false — TiDB prints `TableDual` for the index case. Inequality operators
+/// keep the residual `Selection` instead (TiDB scans and filters), so only
+/// `=` / `<=>` fold.
+fn temporal_eq_misses_column(op: Op, ft: &sealdb_types::FieldType, datum: &Datum) -> bool {
+    if !matches!(op, Op::Eq | Op::NullSafeEq) {
+        return false;
+    }
+    let Datum::Time(time) = datum else {
+        return false;
+    };
+    if ft.tp == sealdb_types::TYPE_DATE {
+        return time.hour != 0 || time.minute != 0 || time.second != 0 || time.micro != 0;
+    }
+    let fsp = u32::from(ft.decimal.clamp(0, 6) as u8);
+    let unit = 10u32.pow(6 - fsp);
+    time.micro % unit != 0
+}
 fn bit_as_u64(expr: &ExprNode) -> Option<Datum> {
     let ExprNode::Value(ValueExpr {
         datum: Datum::Bit(bytes),
@@ -15350,6 +15459,35 @@ fn int_cmp_domain_fold(
     info: &sealdb_meta::TableInfo,
 ) -> Option<ExprNode> {
     let ft = column_field_type(column, info)?;
+    // An unsigned DECIMAL column cannot hold a negative value either, so the
+    // same out-of-domain fold applies (`a = -1` → false, `a < -1` → false).
+    // FLOAT/DOUBLE stay unfolded: TiDB compares those through the float range
+    // rather than the integer domain.
+    if ft.is_unsigned()
+        && matches!(
+            ft.tp,
+            sealdb_types::TYPE_DECIMAL | sealdb_types::TYPE_NEW_DECIMAL
+        )
+    {
+        let datum = value.const_datum()?;
+        let negative = match &datum {
+            Datum::Decimal(d) => d.to_f64().is_ok_and(|v| v < 0.0),
+            Datum::I64(v) => *v < 0,
+            Datum::U64(_) => false,
+            Datum::F64(v) => *v < 0.0,
+            _ => return None,
+        };
+        if !negative {
+            return None;
+        }
+        let not_null = ft.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0;
+        let truth = match op {
+            Op::Eq | Op::NullSafeEq | Op::Lt | Op::Le => false,
+            Op::Ne | Op::Gt | Op::Ge if not_null => true,
+            _ => return None,
+        };
+        return Some(value_expr(Datum::I64(if truth { 1 } else { 0 })));
+    }
     let (min, max) = int_type_bounds(ft)?;
     let datum = value.const_datum()?;
     let parsed = match &datum {
@@ -16208,6 +16346,22 @@ fn partitioned_table_reader(
     current_db: &str,
 ) -> PhysicalPlan {
     let planned = resolve_partitions(info, selection, &from.partition_names, prune_mode);
+    // Static prune that leaves no partition at all: TiDB's
+    // `makeUnionAllChildren` builds a `LogicalTableDual` (`a = -1` on a
+    // `bit(1)` HASH key has an empty ranger interval). Dynamic keeps the
+    // full scan because the executor prunes per row.
+    if matches!(prune_mode, PartitionPruneMode::Static)
+        && !planned.all
+        && planned.ids.is_empty()
+        && info
+            .partition
+            .as_ref()
+            .is_some_and(|p| p.enable && !p.definitions.is_empty())
+    {
+        // `FROM t PARTITION (p1)` whose predicate rules out every named
+        // partition reads nothing (`dual`), like the no-name case.
+        return PhysicalPlan::TableDual { row_count: 0 };
+    }
     let row_count = table_row_count(stats, from, current_db);
     let (db, table) = from.qualified(current_db);
     let table_stats = stats
@@ -16620,6 +16774,9 @@ fn index_plan(
     let partition_access = if index.global {
         if from.partition_names.is_empty() {
             "all".to_string()
+        } else if planned.names.is_empty() {
+            // The static prune ruled out every pinned partition (TiDB `dual`).
+            "dual".to_string()
         } else {
             from.partition_names.join(",")
         }
@@ -16795,32 +16952,14 @@ fn dnf_same_index_plan(
 ) -> Option<PhysicalPlan> {
     let selection = select.selection.as_ref()?;
     let cnf = selection.split_cnf();
-    if cnf.len() != 1 {
+    // One CNF conjunct has to be a DNF with several arms (the rest of the
+    // conjuncts — `c = 10` on an unindexed column — stay residual filters and
+    // do not take part in the seek).
+    if !cnf.iter().any(|item| item.split_dnf().len() >= 2) {
         return None;
     }
-    let arms = cnf[0].split_dnf();
-    if arms.len() < 2 {
-        return None;
-    }
-    // Every arm pins the same set of columns (`c1=0 and c2=1`); a composite
-    // index whose whole key is pinned becomes one point range per arm.
-    let mut pinned: Option<Vec<String>> = None;
-    for arm in &arms {
-        let mut columns = Vec::new();
-        for conjunct in arm.split_cnf() {
-            let (name, _) = conjunct.eq_column_const()?;
-            columns.push(name);
-        }
-        if columns.is_empty() {
-            return None;
-        }
-        match &pinned {
-            Some(have) if !same_column_set(have, &columns) => return None,
-            Some(_) => {}
-            None => pinned = Some(columns),
-        }
-    }
-    let pinned = pinned?;
+    // Every arm pins the leading key column; the arms may pin different
+    // prefix widths (`a = 'xx' or (a = 'kk' and b = 1)`).
     let index = info
         .indices
         .iter()
@@ -16828,11 +16967,11 @@ fn dnf_same_index_plan(
             !(idx.primary && info.pk_is_clustered())
                 && !index_ignored(from, idx.name.o())
                 && !index_is_multi_valued(info, idx)
-                && idx.columns.iter().all(|column| {
-                    pinned
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(column.name.o()))
-                })
+        })
+        .filter(|idx| {
+            super::access_range::index_key_ranges(info, idx, &cnf).is_some_and(|access| {
+                access.ranges.len() >= 2 && access.ranges.iter().all(|range| range.is_point())
+            })
         })
         .min_by(|a, b| {
             a.columns
@@ -16841,13 +16980,6 @@ fn dnf_same_index_plan(
                 .then(a.primary.cmp(&b.primary))
         })?;
     Some(index_plan(select, from, info, index, prune_mode, join_keys))
-}
-
-/// Same column names regardless of order (`c1, c2` ≡ `c2, c1`).
-fn same_column_set(a: &[String], b: &[String]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .all(|left| b.iter().any(|right| left.eq_ignore_ascii_case(right)))
 }
 
 /// `USE_INDEX_MERGE(t, idx…)` hint targeting one table factor. An empty index
@@ -17564,24 +17696,6 @@ fn mv_outer_overlaps(
 }
 
 /// Multi-valued key columns of the indexes a merge has already ranged over.
-fn mv_columns_for_indexes(info: &sealdb_meta::TableInfo, indexes: &[String]) -> Vec<String> {
-    info.indices
-        .iter()
-        .filter(|index| {
-            index_is_multi_valued(info, index)
-                && indexes
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(index.name.o()))
-        })
-        .flat_map(|index| {
-            index
-                .columns
-                .iter()
-                .map(|column| super::expr_index::part_key(info, column))
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
 
 /// A JSON predicate on a column the merge already ranged over is enforcing the
 /// same index condition, so it does not shrink the probe row IDs again.
@@ -17592,7 +17706,6 @@ fn mv_probe_residual_rows(
     rows: f64,
     shrink_equalities: bool,
 ) -> f64 {
-    let mv_columns = mv_columns_for_indexes(info, indexes);
     let mv_bases: Vec<ExprNode> = info
         .indices
         .iter()
@@ -17654,36 +17767,6 @@ fn mv_probe_residual_rows(
     } else {
         index_merge_residual_rows(&filtered, rows, info, None)
     }
-}
-
-/// True when a probe filter only touches MVIndex key columns (or a JSON MV
-/// predicate): TiDB keeps the MVIndex merge at the merged row count then.
-fn mv_probe_uses_mv_columns(info: &sealdb_meta::TableInfo, residual: &[ExprNode]) -> bool {
-    let mv_columns: Vec<String> = info
-        .indices
-        .iter()
-        .filter(|index| index_is_multi_valued(info, index))
-        .flat_map(|index| {
-            index
-                .columns
-                .iter()
-                .map(|column| super::expr_index::part_key(info, column))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    residual.iter().any(|cond| {
-        if let ExprNode::Func(func) = cond
-            && matches!(
-                func.name.to_ascii_lowercase().as_str(),
-                "json_memberof" | "json_contains" | "json_overlaps"
-            )
-        {
-            return true;
-        }
-        cond.referenced_columns()
-            .iter()
-            .any(|(_, column)| mv_columns.iter().any(|mv| mv.eq_ignore_ascii_case(column)))
-    })
 }
 
 /// TiDB only falls back to a full-table-scan partial path for a DNF item that
@@ -17807,15 +17890,18 @@ fn mv_partition_access(
     if !info.partition.as_ref().is_some_and(|part| part.enable) {
         return String::new();
     }
-    if !from.partition_names.is_empty() {
-        return from.partition_names.join(",");
-    }
     let planned = resolve_partitions(
         info,
         select.selection.as_ref(),
-        &[],
+        &from.partition_names,
         PartitionPruneMode::Static,
     );
+    if !from.partition_names.is_empty() {
+        if planned.names.is_empty() {
+            return "dual".to_string();
+        }
+        return from.partition_names.join(",");
+    }
     if planned.all {
         "all".to_string()
     } else if planned.names.is_empty() {
@@ -19912,7 +19998,12 @@ fn index_merge_plan(
     // pins them) — TiDB prints the label as the access object.
     let partition_access = if info.partition.as_ref().is_some_and(|part| part.enable) {
         if !from.partition_names.is_empty() {
-            from.partition_names.join(",")
+            if planned.names.is_empty() {
+                // The static prune ruled out every pinned partition.
+                "dual".to_string()
+            } else {
+                from.partition_names.join(",")
+            }
         } else if planned.all {
             "all".to_string()
         } else if planned.names.is_empty() {
@@ -21579,7 +21670,10 @@ pub(crate) fn agg_int_decimal_cast(
         sealdb_types::TYPE_YEAR => 4,
         _ => return None,
     };
-    Some((format!("decimal({flen},0)"), column.field_type.is_unsigned()))
+    Some((
+        format!("decimal({flen},0)"),
+        column.field_type.is_unsigned(),
+    ))
 }
 
 /// TiDB cost model v2 picks the physical aggregate for a scalar aggregation by
@@ -36956,7 +37050,8 @@ fn pin_global_partition_read(
                 .iter()
                 .any(|idx| idx.name.o().eq_ignore_ascii_case(&index) && idx.global);
             let pinned = global
-                && partition_access.eq_ignore_ascii_case(&access)
+                && (partition_access.eq_ignore_ascii_case(&access)
+                    || partition_access.eq_ignore_ascii_case(pin_access))
                 && !selection_info
                     .as_deref()
                     .is_some_and(|sel| sel.contains("_tidb_tid"));
@@ -37012,8 +37107,10 @@ fn pin_global_partition_read(
             };
             let already_pinned =
                 marker.is_some_and(|m| m.contains("_tidb_tid") || m.starts_with("TID_SEL|"));
-            let pinned =
-                global && reader_partition_access.eq_ignore_ascii_case(&access) && !already_pinned;
+            let pinned = global
+                && (reader_partition_access.eq_ignore_ascii_case(&access)
+                    || reader_partition_access.eq_ignore_ascii_case(pin_access))
+                && !already_pinned;
             let pushed = if pinned && has_tid {
                 match marker {
                     // Ordered read: the cop Selection on `_tidb_tid` rides in
@@ -38211,6 +38308,21 @@ fn range_filter_columns(selection: Option<&ExprNode>) -> Vec<String> {
         if !columns
             .iter()
             .any(|have| have.eq_ignore_ascii_case(&column))
+        {
+            columns.push(column);
+        }
+    }
+    // TiDB ranger turns `col IS NULL` into the NULL point range, so a range
+    // over that column can be served by its index (`IndexRangeScan
+    // range:[NULL,NULL]`). `column_bound_sets` deliberately leaves IS NULL out
+    // (it also backs outer-join filters), so add those columns here.
+    for conjunct in selection.split_cnf() {
+        let column = sealdb_statistics::pseudo::is_null_column(&conjunct)
+            .or_else(|| is_null_column(&conjunct).map(str::to_string));
+        if let Some(column) = column
+            && !columns
+                .iter()
+                .any(|have| have.eq_ignore_ascii_case(&column))
         {
             columns.push(column);
         }

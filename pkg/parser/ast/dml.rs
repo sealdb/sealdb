@@ -698,14 +698,6 @@ impl SelectStmt {
 
 /// Render one `FROM` / `JOIN` source: a derived table inlined from its
 /// synthetic CTE, a plain CTE reference (unqualified), or a physical table.
-fn restore_view_table(
-    table: &TableName,
-    ctx: &mut RestoreCtx,
-    ctes: &[&CommonTableExpression],
-) -> Result<()> {
-    restore_view_table_scoped(table, ctx, ctes, &[])
-}
-
 fn restore_view_table_scoped(
     table: &TableName,
     ctx: &mut RestoreCtx,

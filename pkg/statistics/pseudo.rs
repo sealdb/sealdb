@@ -161,11 +161,24 @@ pub fn index_key_ranges_rows(
         }
         // The estimate comes from the first part the range does not pin, or
         // from the last part when the range only consists of pinned parts.
+        // An open lower bound drops its tail from `low`, so a `-inf` position
+        // is estimated from the high side with a `MinNotNull` low bound
+        // (`["A" 39 -inf,"A" 39 ts)` keeps estimating `COL3`).
+        let mut low_missing = false;
         if i >= range.low.len() as isize {
-            i = range.low.len() as isize - 1;
+            if range.low_open && (i as usize) < range.high.len() {
+                low_missing = true;
+            } else {
+                i = range.low.len() as isize - 1;
+            }
         }
         let index = i.max(0) as usize;
-        let mut count = column_range_rows(table_rows, range.low.get(index), range.high.get(index));
+        let low = if low_missing {
+            None
+        } else {
+            range.low.get(index)
+        };
+        let mut count = column_range_rows(table_rows, low, range.high.get(index));
         if count > table_rows {
             count = table_rows;
         }
@@ -291,6 +304,19 @@ fn stats_bound_sets(expr: &ExprNode) -> Option<(String, Vec<Bounds>)> {
         }
         _ => conjunct_bound_sets(expr),
     }
+}
+
+/// Column of a `col IS NULL` conjunct. TiDB's ranger turns it into a point
+/// range with a `NULL` bound, so a composite index can seek
+/// `[2 NULL,2 NULL]` instead of only the `col = 2` prefix.
+pub fn is_null_column(expr: &ExprNode) -> Option<String> {
+    let ExprNode::IsNull(isnull) = expr else {
+        return None;
+    };
+    if isnull.not || !matches!(isnull.expr.as_ref(), ExprNode::Column(_)) {
+        return None;
+    }
+    Some(isnull.expr.expr_key())
 }
 
 /// Ranges one conjunct imposes on one column.
@@ -630,7 +656,9 @@ fn in_list_bound_sets(expr: &ExprNode) -> Option<(String, Vec<Bounds>)> {
 /// ranger inverts the IN point set into `(-inf,v1), (v1,v2), …, (vn,+inf)`.
 /// `buildFromNot` starts the first range at a `NULL` low bound, which the
 /// pseudo estimator counts like any other two-sided range.
-fn not_in_bound_sets(in_list: &sealdb_parser::ast::expressions::InListExpr) -> Option<(String, Vec<Bounds>)> {
+fn not_in_bound_sets(
+    in_list: &sealdb_parser::ast::expressions::InListExpr,
+) -> Option<(String, Vec<Bounds>)> {
     if in_list.list.is_empty() {
         return None;
     }
@@ -1204,10 +1232,7 @@ mod tests {
         // pseudo estimate is the between rate plus the one-sided rate.
         let conds = [parse_expr("f not in (1,2,3)").expect("parsed")];
         let rows = filter_rows(&conds, 10_000.0);
-        assert!(
-            (rows - 3_583.333_333_333_333).abs() < 1e-6,
-            "{rows}"
-        );
+        assert!((rows - 3_583.333_333_333_333).abs() < 1e-6, "{rows}");
     }
 
     #[test]
@@ -1218,10 +1243,7 @@ mod tests {
             parse_expr("f not in (3,4,5)").expect("parsed"),
         ];
         let rows = filter_rows(&conds, 10_000.0);
-        assert!(
-            (rows - 3_583.333_333_333_333).abs() < 1e-6,
-            "{rows}"
-        );
+        assert!((rows - 3_583.333_333_333_333).abs() < 1e-6, "{rows}");
     }
 
     #[test]

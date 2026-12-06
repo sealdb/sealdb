@@ -54,8 +54,9 @@ pub fn apply_having_push_down(
     } else {
         plan
     };
-    let cop_agg_est = matches!(&plan, PhysicalPlan::HashAgg { cop_info, .. } if !cop_info.is_empty())
-        .then_some(agg_est);
+    let cop_agg_est =
+        matches!(&plan, PhysicalPlan::HashAgg { cop_info, .. } if !cop_info.is_empty())
+            .then_some(agg_est);
     if let Some(filter) = ExprNode::compose_cnf(pushable) {
         let filter = normalize_or_right(filter);
         plan = push_through_agg(plan, &filter, is, current_db);
@@ -997,11 +998,7 @@ fn collect_agg_texts(expr: &ExprNode, out: &mut Vec<String>) {
 /// Rewrite the aggregates of a residual HAVING predicate to the aggregate
 /// executor's output columns (`gt(count(*), 100)` → `gt(Column#4, 100)`),
 /// resolving each aggregate to the output id the plan's `funcs:` list declares.
-fn rewrite_having_agg_refs(
-    expr: ExprNode,
-    select: &SelectStmt,
-    plan: &PhysicalPlan,
-) -> ExprNode {
+fn rewrite_having_agg_refs(expr: ExprNode, select: &SelectStmt, plan: &PhysicalPlan) -> ExprNode {
     let outputs = aggregate_output_columns(plan, select);
     let mut cursor = vec![0usize; outputs.len()];
     rewrite_expr(expr, &outputs, &mut cursor)
@@ -1035,9 +1032,10 @@ fn rewrite_expr(expr: ExprNode, outputs: &[(String, u32)], cursor: &mut [usize])
             let name = f.name.to_ascii_lowercase();
             // The aggregate appears among the select list's aggregates; the
             // first still-unconsumed match wins (HAVING may repeat one).
-            let idx = outputs.iter().enumerate().position(|(i, (n, _))| {
-                *n == name && cursor.get(i).is_some_and(|used| *used == 0)
-            });
+            let idx = outputs
+                .iter()
+                .enumerate()
+                .position(|(i, (n, _))| *n == name && cursor.get(i).is_some_and(|used| *used == 0));
             let idx = idx.or_else(|| (!outputs.is_empty()).then_some(0));
             match idx {
                 Some(i) => ExprNode::Column(ColumnNameExpr {

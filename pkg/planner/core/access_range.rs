@@ -228,15 +228,18 @@ pub fn index_key_ranges(
     }
     // `(c1=1 and c2=2) or (c1=3 and c2=4)` over one index: every arm pins a
     // common key prefix, so TiDB's ranger seeks the index once with one point
-    // range per arm (`range:[0 1,0 1], [1 3,1 3]`).
-    let [single] = conjuncts else {
-        return None;
-    };
-    let ranges = dnf_point_ranges(info, index, single)?;
-    Some(KeyRangeAccess {
-        ranges,
-        consumed: vec![single.clone()],
-    })
+    // range per arm (`range:[0 1,0 1], [1 3,1 3]`). The DNF may sit next to
+    // conjuncts the index does not use (`c = 10 or …`): those stay residual.
+    for conjunct in conjuncts {
+        let Some(ranges) = dnf_point_ranges(info, index, conjunct) else {
+            continue;
+        };
+        return Some(KeyRangeAccess {
+            ranges,
+            consumed: vec![conjunct.clone()],
+        });
+    }
+    None
 }
 
 /// One point range per DNF arm when every arm pins the same key prefix.
@@ -250,7 +253,6 @@ fn dnf_point_ranges(
         return None;
     }
     let mut ranges: Vec<pseudo::KeyRange> = Vec::with_capacity(arms.len());
-    let mut width: Option<usize> = None;
     for arm in &arms {
         // Each arm is a conjunction: split it so every equality can pin a key
         // part (`c1=0 and c2=1` → `[0 1,0 1]`).
@@ -259,7 +261,8 @@ fn dnf_point_ranges(
             return None;
         };
         // The arm has to pin a fully-inclusive prefix of the key, so the range
-        // is a single key (`[0 1,0 1]`) rather than an open interval.
+        // is a single key (`[0 1,0 1]`). Arms may pin different prefix widths:
+        // `a = 'xx' or (a = 'kk' and b = 1)` seeks `["kk" 1,"kk" 1], ["xx","xx"]`.
         if range.low_open || range.high_open || range.low.len() != range.high.len() {
             return None;
         }
@@ -269,12 +272,11 @@ fn dnf_point_ranges(
         if !is_point {
             return None;
         }
-        match width {
-            Some(prev) if prev != range.low.len() => return None,
-            _ => width = Some(range.low.len()),
-        }
         ranges.push(range.clone());
     }
+    // TiDB sorts the DNF ranges by their key (`Range.StartValue`), so the
+    // EXPLAIN text lists them in key order regardless of the arm order.
+    ranges.sort_by(compare_key_ranges);
     Some(ranges)
 }
 
@@ -290,7 +292,10 @@ fn conjunction_key_ranges(
     if leading.field_type.tp == sealdb_types::TYPE_TIMESTAMP {
         return None;
     }
-    let mut pinned: Vec<sealdb_types::Datum> = Vec::new();
+    // Pinned key prefixes, one per distinct combination of the equality parts
+    // seen so far: `a IN (1, 2)` on `(a, b, c)` keeps two prefixes until a
+    // later part turns them into ranges.
+    let mut prefixes: Vec<Vec<sealdb_types::Datum>> = vec![Vec::new()];
     let mut consumed: Vec<ExprNode> = Vec::new();
     let mut ranges: Vec<pseudo::KeyRange> = Vec::new();
     for (pos, part) in parts.iter().enumerate() {
@@ -316,28 +321,37 @@ fn conjunction_key_ranges(
             // filter the rows the range returns, so it is never consumed.
             // Check LIKE before `conjunct_bound_sets` — that helper also
             // models prefix LIKE for selectivity, which would mark it encoded.
-            let (name, bounds, encoded) =
-                if let Some((name, low, high)) = pseudo::like_prefix_bound(conjunct) {
-                    (name, vec![(Some((low, true)), Some((high, false)))], false)
-                } else if let Some((name, bounds)) = pseudo::conjunct_bound_sets(conjunct) {
-                    (name, bounds, true)
-                } else {
+            let (name, bounds, encoded) = if let Some(name) = pseudo::is_null_column(conjunct) {
+                // Ranger builds no point for `IS NULL` on a NOT NULL column
+                // (`isnull(a)` is always false), so the conjunct cannot bound
+                // the key and stays a cop filter.
+                if part.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0 {
                     continue;
-                };
+                }
+                // `col IS NULL` pins the key part to the NULL point, which
+                // TiDB prints as `NULL` inside the range tuple.
+                (
+                    name,
+                    vec![(
+                        Some((sealdb_types::Datum::Null, true)),
+                        Some((sealdb_types::Datum::Null, true)),
+                    )],
+                    true,
+                )
+            } else if let Some((name, low, high)) = pseudo::like_prefix_bound(conjunct) {
+                (name, vec![(Some((low, true)), Some((high, false)))], false)
+            } else if let Some((name, bounds)) = pseudo::conjunct_bound_sets(conjunct) {
+                (name, bounds, true)
+            } else {
+                continue;
+            };
             if !name.eq_ignore_ascii_case(&part.column) {
                 continue;
             }
             // Ranger converts each bound to the key column's type before
-            // building the key (`a < 5429` on a DECIMAL column).
-            let bounds: Vec<pseudo::Bounds> = bounds
-                .into_iter()
-                .map(|(low, high)| {
-                    (
-                        coerce_bound(&part.field_type, low),
-                        coerce_bound(&part.field_type, high),
-                    )
-                })
-                .collect();
+            // building the key (`a < 5429` on a DECIMAL column), and drops
+            // the points an unsigned part cannot hold.
+            let bounds = ranger_bounds(&part.field_type, bounds);
             // Ranger converts each bound to the column charset; a binary
             // literal that is not valid UTF-8 must surface the conversion
             // error from the cop Selection instead of being seeked as bytes.
@@ -362,16 +376,31 @@ fn conjunction_key_ranges(
         if bounds_set.is_empty() {
             break;
         }
-        // `PrefixEqualLen`: a part pinned by `col = const` (or an `IN` list
-        // folded to a single value) extends the key prefix.
-        let point = bounds_set.len() == 1
-            && matches!(
-                (&bounds_set[0].0, &bounds_set[0].1),
+        // `PrefixEqualLen`: a part pinned by `col = const` or an `IN` list
+        // (`a IN (1, 2) AND b = 3` → `[1 3,1 3], [2 3,2 3]`) extends the key
+        // prefix with every point value.
+        let all_points = bounds_set.iter().all(|(low, high)| {
+            matches!(
+                (low, high),
                 (Some((low, true)), Some((high, true)))
                     if low.compare(high) == std::cmp::Ordering::Equal
-            );
-        if point {
-            pinned.push(bounds_set[0].0.clone()?.0);
+            )
+        });
+        if all_points {
+            let values: Vec<sealdb_types::Datum> = bounds_set
+                .iter()
+                .filter_map(|(low, _)| low.clone().map(|(value, _)| value))
+                .collect();
+            let mut expanded: Vec<Vec<sealdb_types::Datum>> =
+                Vec::with_capacity(prefixes.len() * values.len());
+            for prefix in &prefixes {
+                for value in &values {
+                    let mut next = prefix.clone();
+                    next.push(value.clone());
+                    expanded.push(next);
+                }
+            }
+            prefixes = expanded;
             if !prefix_part {
                 consumed.extend(part_conjuncts);
             }
@@ -382,46 +411,50 @@ fn conjunction_key_ranges(
         // first), so the ranger seeks one point range per surviving member
         // instead of an open interval over the stored labels.
         if let Some(members) = enum_member_points(&part.field_type, &bounds_set) {
-            for member in members {
-                let mut values: Vec<(sealdb_types::Datum, bool)> =
-                    pinned.iter().cloned().map(|value| (value, true)).collect();
-                values.push((member, true));
-                ranges.push(pseudo::KeyRange {
-                    low: values.clone(),
-                    high: values,
-                    low_open: false,
-                    high_open: false,
-                });
+            for prefix in &prefixes {
+                for member in &members {
+                    let mut values: Vec<(sealdb_types::Datum, bool)> =
+                        prefix.iter().cloned().map(|value| (value, true)).collect();
+                    values.push((member.clone(), true));
+                    ranges.push(pseudo::KeyRange {
+                        low: values.clone(),
+                        high: values,
+                        low_open: false,
+                        high_open: false,
+                    });
+                }
             }
             consumed.extend(part_conjuncts);
             break;
         }
         // The range stops at this part: every remaining bound becomes a range
         // on the pinned prefix (`(1 1,1 +inf]` for `c2 = 1 and c1 > 1`).
-        for (low, high) in &bounds_set {
-            let mut low_vals: Vec<(sealdb_types::Datum, bool)> =
-                pinned.iter().cloned().map(|value| (value, true)).collect();
-            let mut high_vals = low_vals.clone();
-            let low_open = match low {
-                Some((value, inclusive)) => {
-                    low_vals.push((value.clone(), *inclusive));
-                    false
-                }
-                None => true,
-            };
-            let high_open = match high {
-                Some((value, inclusive)) => {
-                    high_vals.push((value.clone(), *inclusive));
-                    false
-                }
-                None => true,
-            };
-            ranges.push(pseudo::KeyRange {
-                low: low_vals,
-                high: high_vals,
-                low_open,
-                high_open,
-            });
+        for prefix in &prefixes {
+            for (low, high) in &bounds_set {
+                let mut low_vals: Vec<(sealdb_types::Datum, bool)> =
+                    prefix.iter().cloned().map(|value| (value, true)).collect();
+                let mut high_vals = low_vals.clone();
+                let low_open = match low {
+                    Some((value, inclusive)) => {
+                        low_vals.push((value.clone(), *inclusive));
+                        false
+                    }
+                    None => true,
+                };
+                let high_open = match high {
+                    Some((value, inclusive)) => {
+                        high_vals.push((value.clone(), *inclusive));
+                        false
+                    }
+                    None => true,
+                };
+                ranges.push(pseudo::KeyRange {
+                    low: low_vals,
+                    high: high_vals,
+                    low_open,
+                    high_open,
+                });
+            }
         }
         if !prefix_part {
             consumed.extend(part_conjuncts);
@@ -431,20 +464,27 @@ fn conjunction_key_ranges(
     if ranges.is_empty() {
         // Every predicate pinned an equality prefix and no part past it is
         // constrained: the range covers the whole pinned prefix (`[1,1]`).
-        if pinned.is_empty() {
+        for prefix in &prefixes {
+            if prefix.is_empty() {
+                continue;
+            }
+            let values: Vec<(sealdb_types::Datum, bool)> =
+                prefix.iter().cloned().map(|value| (value, true)).collect();
+            ranges.push(pseudo::KeyRange {
+                low: values.clone(),
+                high: values,
+                low_open: false,
+                high_open: false,
+            });
+        }
+        if ranges.is_empty() {
             return None;
         }
-        let values: Vec<(sealdb_types::Datum, bool)> =
-            pinned.iter().cloned().map(|value| (value, true)).collect();
-        ranges.push(pseudo::KeyRange {
-            low: values.clone(),
-            high: values,
-            low_open: false,
-            high_open: false,
-        });
     }
     // `col IN (2, 2)` repeats a range; a seek over it must not emit the same
-    // row twice (TiDB merges equal point ranges).
+    // row twice (TiDB merges equal point ranges). Ranger also returns the
+    // ranges in key order.
+    ranges.sort_by(compare_key_ranges);
     let mut unique: Vec<pseudo::KeyRange> = Vec::with_capacity(ranges.len());
     for range in ranges {
         if !unique.contains(&range) {
@@ -455,6 +495,17 @@ fn conjunction_key_ranges(
         ranges: unique,
         consumed,
     })
+}
+
+/// Key order TiDB sorts ranger ranges in (`Range.StartValue`).
+fn compare_key_ranges(a: &pseudo::KeyRange, b: &pseudo::KeyRange) -> std::cmp::Ordering {
+    for ((left, _), (right, _)) in a.low.iter().zip(b.low.iter()) {
+        match left.compare(right) {
+            std::cmp::Ordering::Equal => continue,
+            other => return other,
+        }
+    }
+    a.low.len().cmp(&b.low.len())
 }
 
 /// Statistics snapshot of a table, as TIckDB's DataSource carries it.
@@ -499,28 +550,34 @@ pub fn index_access_range(
     let mut bound_conjuncts: Vec<ExprNode> = Vec::new();
     for conjunct in conjuncts {
         // Prefer LIKE so prefix patterns stay residual (see index_key_ranges).
-        let (name, bounds, encoded) =
-            if let Some((name, low, high)) = pseudo::like_prefix_bound(conjunct) {
-                (name, vec![(Some((low, true)), Some((high, false)))], false)
-            } else if let Some((name, bounds)) = pseudo::conjunct_bound_sets(conjunct) {
-                (name, bounds, true)
-            } else {
+        let (name, bounds, encoded) = if let Some(name) = pseudo::is_null_column(conjunct) {
+            // A NOT NULL column never holds NULL, so `IS NULL` bounds nothing
+            // (see `index_key_ranges`).
+            if column_info.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0 {
                 continue;
-            };
+            }
+            (
+                name,
+                vec![(
+                    Some((sealdb_types::Datum::Null, true)),
+                    Some((sealdb_types::Datum::Null, true)),
+                )],
+                true,
+            )
+        } else if let Some((name, low, high)) = pseudo::like_prefix_bound(conjunct) {
+            (name, vec![(Some((low, true)), Some((high, false)))], false)
+        } else if let Some((name, bounds)) = pseudo::conjunct_bound_sets(conjunct) {
+            (name, bounds, true)
+        } else {
+            continue;
+        };
         if !name.eq_ignore_ascii_case(&column) {
             continue;
         }
         // Ranger converts each bound to the index column's type before building
-        // the key (`a < 5429` on a DECIMAL column seeks with a decimal key).
-        let bounds: Vec<pseudo::Bounds> = bounds
-            .into_iter()
-            .map(|(low, high)| {
-                (
-                    coerce_bound(&column_info.field_type, low),
-                    coerce_bound(&column_info.field_type, high),
-                )
-            })
-            .collect();
+        // the key (`a < 5429` on a DECIMAL column seeks with a decimal key),
+        // then drops the points an unsigned part cannot hold.
+        let bounds = ranger_bounds(&column_info.field_type, bounds);
         // Ranger converts each bound to the column charset; a binary literal
         // that is not valid UTF-8 must surface the conversion error from the
         // cop Selection instead of being seeked as raw bytes.
@@ -747,6 +804,24 @@ fn coerce_bound(
 ) -> Option<(sealdb_types::Datum, bool)> {
     let (value, inclusive) = bound?;
     let value = match field_type.tp {
+        // A `DATE` key part is written as its date text (`2001-06-17`), while
+        // a string constant compared with a DATE column is folded to a
+        // `DATETIME` (`2001-06-17 00:00:00.000000`) so the comparison keeps
+        // the time part. The seek has to use the stored shape: a midnight
+        // datetime is the same instant as that date, so drop the zero clock
+        // (`range:[2001-06-17,2001-06-17]`). A non-zero time part keeps the
+        // datetime bound, which matches no DATE key (TiDB returns no row).
+        sealdb_types::field_type::TYPE_DATE => match &value {
+            sealdb_types::Datum::Time(t)
+                if t.hour == 0 && t.minute == 0 && t.second == 0 && t.micro == 0 =>
+            {
+                let mut t = *t;
+                t.tp = sealdb_types::TimeType::Date;
+                t.fsp = 0;
+                sealdb_types::Datum::Time(t)
+            }
+            _ => value,
+        },
         // An `ENUM` key part stores the member label, so a numeric bound is
         // the member's ordinal (`a > 1` seeks past the first member).
         sealdb_types::field_type::TYPE_ENUM => match &value {
@@ -798,6 +873,60 @@ fn coerce_bound(
         _ => value,
     };
     Some((value, inclusive))
+}
+
+/// Is this datum a negative number?
+fn negative_datum(value: &sealdb_types::Datum) -> bool {
+    match value {
+        sealdb_types::Datum::I64(v) => *v < 0,
+        sealdb_types::Datum::F64(v) => *v < 0.0,
+        sealdb_types::Datum::Year(v) => *v < 0,
+        sealdb_types::Datum::Decimal(d) => d.to_f64().is_ok_and(|v| v < 0.0),
+        _ => false,
+    }
+}
+
+/// Coerce one conjunct's bounds to the key part and apply TiDB's
+/// `handleUnsignedCol` clamp: an unsigned numeric column stores no negative
+/// value, so a bound whose upper side is negative matches nothing (the point
+/// disappears from `a IN (-1, 0)`) while a negative lower bound clamps to `0`
+/// (`a > -1` seeks `[0,+inf]`).
+fn ranger_bounds(
+    field_type: &sealdb_types::FieldType,
+    bounds: Vec<pseudo::Bounds>,
+) -> Vec<pseudo::Bounds> {
+    let unsigned_numeric = field_type.is_unsigned()
+        && matches!(
+            field_type.eval_type(),
+            sealdb_types::field_type::EvalType::Int
+                | sealdb_types::field_type::EvalType::Real
+                | sealdb_types::field_type::EvalType::Decimal
+        );
+    bounds
+        .into_iter()
+        .filter_map(|(low, high)| {
+            // Ranger converts each bound to the key column's type before
+            // building the key (`a < 5429` on a DECIMAL column).
+            let low = coerce_bound(field_type, low);
+            let high = coerce_bound(field_type, high);
+            if !unsigned_numeric {
+                return Some((low, high));
+            }
+            if high
+                .as_ref()
+                .is_some_and(|(value, _)| negative_datum(value))
+            {
+                return None;
+            }
+            let low = match low {
+                Some((value, _)) if negative_datum(&value) => {
+                    coerce_bound(field_type, Some((sealdb_types::Datum::I64(0), true)))
+                }
+                other => other,
+            };
+            Some((low, high))
+        })
+        .collect()
 }
 
 /// Can both bounds be converted to `field_type` like TiDB `ranger` does?

@@ -582,6 +582,9 @@ pub struct PartitionOption {
     /// TiDB accepts `SUBPARTITION BY` under RANGE/LIST then strips it; true when
     /// that clause was present so DDL can ignore it (HASH/KEY reject instead).
     pub subpartition_ignored: bool,
+    /// `PARTITION BY LINEAR KEY/HASH`: TiDB warns 8200 and builds the ordinary
+    /// (non-linear) partitioning.
+    pub linear: bool,
     /// TiDB RANGE INTERVAL metadata (syntactic sugar expanded into `defs`).
     pub interval_expr: Option<String>,
     pub interval_first: Option<String>,
@@ -1254,6 +1257,11 @@ pub enum AlterTableSpec {
     /// `ORDER BY <cols>`: TiDB ignores the clause, warning 1105 when the
     /// table has a user-defined clustered index.
     OrderBy,
+    /// `ANALYZE PARTITION p0 [, p1 …]`: TiDB accepts the statement and does
+    /// nothing (partition stats are collected by `ANALYZE TABLE` instead).
+    AnalyzePartition {
+        names: Vec<String>,
+    },
     /// `FIRST PARTITION LESS THAN (bound)` (INTERVAL tables).
     FirstPartition {
         bound: String,
@@ -1757,6 +1765,11 @@ impl AlterTableSpec {
             }
             AlterTableSpec::OrderBy => {
                 ctx.write_str("ORDER BY 1");
+                Ok(())
+            }
+            AlterTableSpec::AnalyzePartition { names } => {
+                ctx.write_str("ANALYZE PARTITION ");
+                ctx.write_str(&names.join(", "));
                 Ok(())
             }
             AlterTableSpec::FirstPartition { bound } => {

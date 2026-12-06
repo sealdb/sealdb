@@ -659,13 +659,10 @@ fn special_global_index_blocking_partitions<'a>(
             })
             .collect()
     };
-    for index in public {
-        if !is_special_global_index(info, index) {
-            return None;
-        }
-        return Some(index);
+    match public.first() {
+        Some(index) if is_special_global_index(info, index) => Some(*index),
+        _ => None,
     }
-    None
 }
 
 /// A GLOBAL index whose key part is an expression (virtual hidden column) or a

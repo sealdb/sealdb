@@ -20,7 +20,7 @@ use sealdb_util::chunk::Chunk;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum IndexAccess {
     /// Point range over the pinned key prefix (`idx = 1`).
     Equal(Vec<Datum>),
@@ -164,6 +164,17 @@ impl Executor for IndexLookUpExecutor {
         if expression_index || lossy_index_key {
             self.covering = false;
         }
+        // TiDB's coprocessor merges overlapping ranges before scanning, so a
+        // DNF that yields the same point twice (`(a >= 2 and a <= 2) or a = 2`)
+        // still returns each row once. EXPLAIN keeps the duplicate range text;
+        // only the executed access list is deduplicated.
+        let mut unique: Vec<IndexAccess> = Vec::with_capacity(self.access.len());
+        for access in &self.access {
+            if !unique.contains(access) {
+                unique.push(access.clone());
+            }
+        }
+        self.access = unique;
         self.schema = info
             .columns
             .iter()

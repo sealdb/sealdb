@@ -33,13 +33,14 @@ pub use blacklist::{
     PlannerBlacklist, expr_contains_blacklisted_pushdown, expr_node_pushdown_disabled,
     expr_pushdown_disabled, normalize_expr_name, opt_rule_disabled, with_planner_blacklist,
 };
+pub use explain::plan_cache_shape;
 pub use foreign_key::{foreign_key_checks, with_foreign_key_checks};
 pub use natural_join::{expand_natural_joins, stmt_has_natural_join};
 pub use physical_plans::{DdlKind, JoinType, PhysicalPlan};
 pub use plan_cache::PlanCacheValue;
 pub use plan_cache_instance::InstancePlanCache;
 pub use plan_cache_lru::LRUPlanCache;
-pub use plan_cache_param::normalize_prep_cache_key;
+pub use plan_cache_param::{ParamTypeSig, normalize_prep_cache_key};
 pub use planbuilder::{
     ILP_POLICY_AFFINITY_FORCE, ILP_POLICY_FORCE, ILP_POLICY_HINT_ONLY, PlanBuilder, agg_push_down,
     cost_model_version, derive_topn, hashagg_cpu_amortized, inl_join_inapplicable_warnings,
@@ -47,8 +48,8 @@ pub use planbuilder::{
     merged_star_visible_columns, normalize_bit_constants, normalize_comparison_literals,
     normalize_enum_constants, set_opt_fix_control_52869, take_index_lookup_pushdown_warnings,
     using_dropped_columns, with_agg_push_down, with_cost_model_version, with_derive_topn,
-    with_dirty_tables,
-    with_explicit_txn, with_hashagg_concurrency, with_index_lookup_pushdown_policy,
-    with_inl_join_inner_multi_pattern, with_insubq_to_join_and_agg, with_stable_result_mode,
+    with_dirty_tables, with_explicit_txn, with_hashagg_concurrency,
+    with_index_lookup_pushdown_policy, with_inl_join_inner_multi_pattern,
+    with_insubq_to_join_and_agg, with_stable_result_mode,
 };
 pub use rule_partition_processor::{PartitionPruneMode, prune_partitions};

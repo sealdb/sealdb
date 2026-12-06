@@ -992,6 +992,11 @@ pub fn alter_table(
                     );
                 }
             }
+            AlterTableSpec::AnalyzePartition { .. } => {
+                // TiDB accepts `ALTER TABLE … ANALYZE PARTITION …` and collects
+                // no partition statistics here (`ANALYZE TABLE` does), so the
+                // statement is a no-op.
+            }
             AlterTableSpec::FirstPartition { bound } => {
                 crate::partition::first_partition(
                     meta,
@@ -4738,7 +4743,6 @@ fn rename_table_pairs(
         old_db_id: i64,
         old_schema: String,
         new_db_id: i64,
-        new_schema: String,
         new_name: String,
         info: sealdb_meta::TableInfo,
     }
@@ -4778,7 +4782,6 @@ fn rename_table_pairs(
             old_db_id: db.id,
             old_schema: schema,
             new_db_id: new_db.id,
-            new_schema,
             new_name: new_table,
             info,
         });

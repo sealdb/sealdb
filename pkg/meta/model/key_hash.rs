@@ -82,42 +82,48 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
 
 /// Hash key bytes TiDB feeds to the CRC-32 checksum for one `KEY` column:
 /// the collation sort key of the value's text form, or `0x00` for `NULL`.
-fn key_bytes(value: &sealdb_types::Datum, ci: bool) -> Option<Vec<u8>> {
-    let text = match value {
-        sealdb_types::Datum::Null => return Some(vec![0]),
-        sealdb_types::Datum::I64(v) => v.to_string().into_bytes(),
-        sealdb_types::Datum::U64(v) => v.to_string().into_bytes(),
-        sealdb_types::Datum::Year(v) => v.to_string().into_bytes(),
-        sealdb_types::Datum::F64(v) => sealdb_types::shortest_f64(*v).into_bytes(),
-        sealdb_types::Datum::Bytes(v) => v.clone(),
-        sealdb_types::Datum::Bit(v) => v.clone(),
-        sealdb_types::Datum::Decimal(d) => d.to_string().into_bytes(),
-        sealdb_types::Datum::Time(t) => t.to_string().into_bytes(),
-        sealdb_types::Datum::Enum(e) => e.label.clone(),
-    };
-    // TiDB runs every value through `collator.Key`; `utf8mb4_bin` (and the
-    // other `_bin` collations) return the input bytes unchanged.
-    if ci {
-        Some(
-            super::partition::ci_sort_key(&String::from_utf8_lossy(&text))
-                .into_iter()
-                .collect::<String>()
-                .into_bytes(),
-        )
-    } else {
-        Some(text)
+fn key_bytes(
+    value: &sealdb_types::Datum,
+    mode: Option<sealdb_util::collate::CollateMode>,
+) -> Option<Vec<u8>> {
+    match value {
+        sealdb_types::Datum::Null => Some(vec![0]),
+        sealdb_types::Datum::Bytes(v) => string_key(v, mode),
+        sealdb_types::Datum::Enum(e) => string_key(&e.label, mode),
+        sealdb_types::Datum::I64(v) => Some(v.to_string().into_bytes()),
+        sealdb_types::Datum::U64(v) => Some(v.to_string().into_bytes()),
+        sealdb_types::Datum::Year(v) => Some(v.to_string().into_bytes()),
+        sealdb_types::Datum::F64(v) => Some(sealdb_types::shortest_f64(*v).into_bytes()),
+        sealdb_types::Datum::Bit(v) => Some(v.clone()),
+        sealdb_types::Datum::Decimal(d) => Some(d.to_string().into_bytes()),
+        sealdb_types::Datum::Time(t) => Some(t.to_string().into_bytes()),
     }
+}
+
+/// TiDB runs string values through `collator.Key`: trailing spaces trimmed
+/// (`_bin` / PAD SPACE collations), sort keys for CI collations.
+fn string_key(bytes: &[u8], mode: Option<sealdb_util::collate::CollateMode>) -> Option<Vec<u8>> {
+    if let Some(mode) = mode
+        && let Some(key) = sealdb_util::collate::key_bytes(mode, bytes)
+    {
+        return Some(key);
+    }
+    Some(bytes.to_vec())
 }
 
 /// `KEY` partition index for `value` among `num` partitions.
 ///
 /// Returns `None` for datum kinds TiDB hashes differently; callers fall back to
 /// scanning every partition.
-pub fn key_partition_index(value: &sealdb_types::Datum, num: usize, ci: bool) -> Option<usize> {
+pub fn key_partition_index(
+    value: &sealdb_types::Datum,
+    num: usize,
+    mode: Option<sealdb_util::collate::CollateMode>,
+) -> Option<usize> {
     if num == 0 {
         return None;
     }
-    let bytes = key_bytes(value, ci)?;
+    let bytes = key_bytes(value, mode)?;
     Some((crc32_ieee(&bytes) as usize) % num)
 }
 
@@ -125,14 +131,14 @@ pub fn key_partition_index(value: &sealdb_types::Datum, num: usize, ci: bool) ->
 pub fn key_partition_index_multi(
     values: &[sealdb_types::Datum],
     num: usize,
-    ci: bool,
+    modes: &[Option<sealdb_util::collate::CollateMode>],
 ) -> Option<usize> {
     if num == 0 {
         return None;
     }
     let mut bytes = Vec::new();
-    for v in values {
-        bytes.extend(key_bytes(v, ci)?);
+    for (i, v) in values.iter().enumerate() {
+        bytes.extend(key_bytes(v, modes.get(i).copied().flatten())?);
     }
     Some((crc32_ieee(&bytes) as usize) % num)
 }
@@ -166,19 +172,19 @@ mod tests {
     fn unsigned_boundary_keys_share_a_partition() {
         let lo = sealdb_types::Datum::U64(u64::MAX >> 1);
         let hi = sealdb_types::Datum::U64((u64::MAX >> 1) + 1);
-        assert_eq!(key_partition_index(&lo, 5, false), Some(2));
-        assert_eq!(key_partition_index(&hi, 5, false), Some(2));
+        assert_eq!(key_partition_index(&lo, 5, None), Some(2));
+        assert_eq!(key_partition_index(&hi, 5, None), Some(2));
     }
 
     #[test]
     fn string_keys_hash_through_text_form() {
         // TiDB `KEY(col2) PARTITIONS 4` with `col2 IN ('a', 'c')` prunes to p3.
         assert_eq!(
-            key_partition_index(&sealdb_types::Datum::Bytes(b"a".to_vec()), 4, false),
+            key_partition_index(&sealdb_types::Datum::Bytes(b"a".to_vec()), 4, None),
             Some(3)
         );
         assert_eq!(
-            key_partition_index(&sealdb_types::Datum::Bytes(b"c".to_vec()), 4, false),
+            key_partition_index(&sealdb_types::Datum::Bytes(b"c".to_vec()), 4, None),
             Some(3)
         );
     }
@@ -207,7 +213,7 @@ mod tests {
                             sealdb_types::Datum::Bytes(b"Joe".to_vec()),
                         ],
                         8,
-                        false,
+                        &[],
                     ) == Some(i)
                 })
                 .count();

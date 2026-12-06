@@ -162,7 +162,11 @@ pub fn hash_join_cost_ver2(
 ///
 /// The probe side gets no one-shot child cost: it is only ever touched through
 /// the per-row lookups, so it is not summed in (TiDB `indexJoinCostVer2`).
-pub fn index_join_cost_ver2(build_rows: f64, build_cost: CostVer2, factors: &CostFactors) -> CostVer2 {
+pub fn index_join_cost_ver2(
+    build_rows: f64,
+    build_cost: CostVer2,
+    factors: &CostFactors,
+) -> CostVer2 {
     let start = CostVer2::new(10.0 * 3.0 * factors.tidb_cpu.value);
     let build_hash = hash_build_cost_ver2(build_rows.max(1.0), factors);
     let lookup = index_lookup_cost_ver2(build_rows.max(1.0), factors);
@@ -188,12 +192,7 @@ pub fn hash_join_cost(probe_rows: f64, build_rows: f64, probe_cost: f64, build_c
 /// Estimated IndexJoin cost: `build` is scanned once, `probe` is only reached
 /// through one key lookup per build row.
 pub fn index_join_cost(build_rows: f64, build_cost: f64) -> f64 {
-    index_join_cost_ver2(
-        build_rows,
-        CostVer2::new(build_cost),
-        &CostFactors::DEFAULT,
-    )
-    .get_cost()
+    index_join_cost_ver2(build_rows, CostVer2::new(build_cost), &CostFactors::DEFAULT).get_cost()
 }
 
 /// Estimated HashJoin cost for EXPLAIN `estCost` (default factors, scan children).

@@ -95,15 +95,24 @@ pub fn compare_bytes(mode: CollateMode, left: &[u8], right: &[u8]) -> Ordering {
             unicode_0900::compare(ls, rs)
         }
         CollateMode::GbkBin => {
-            let ls = std::str::from_utf8(left).unwrap_or("");
-            let rs = std::str::from_utf8(right).unwrap_or("");
-            gbk_bin::compare(ls, rs)
+            let ls = gbk_text(left);
+            let rs = gbk_text(right);
+            gbk_bin::compare(&ls, &rs)
         }
         CollateMode::GbkChineseCi => {
-            let ls = std::str::from_utf8(left).unwrap_or("");
-            let rs = std::str::from_utf8(right).unwrap_or("");
-            gbk_chinese_ci::compare(ls, rs)
+            let ls = gbk_text(left);
+            let rs = gbk_text(right);
+            gbk_chinese_ci::compare(&ls, &rs)
         }
+    }
+}
+
+/// Text of a `gbk` value: stored columns keep GBK bytes, SQL literals are
+/// UTF-8, so accept either and hand the collators UTF-8.
+fn gbk_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => std::borrow::Cow::Owned(sealdb_parser::charset::encoding_gbk::decode(bytes)),
     }
 }
 
@@ -113,7 +122,14 @@ pub fn compare_bytes(mode: CollateMode, left: &[u8], right: &[u8]) -> Ordering {
 /// dedups index entries (e.g. `'a'` and `'a   '` in `utf8mb4_general_ci`).
 /// `None` means "no transformation" (raw bytes are the key).
 pub fn key_bytes(mode: CollateMode, bytes: &[u8]) -> Option<Vec<u8>> {
-    let s = std::str::from_utf8(bytes).ok()?;
+    let gbk;
+    let s = match mode {
+        CollateMode::GbkBin | CollateMode::GbkChineseCi => {
+            gbk = gbk_text(bytes);
+            gbk.as_ref()
+        }
+        _ => std::str::from_utf8(bytes).ok()?,
+    };
     match mode {
         CollateMode::Bin => None,
         CollateMode::BinPadded => {
@@ -132,7 +148,14 @@ pub fn key_bytes(mode: CollateMode, bytes: &[u8]) -> Option<Vec<u8>> {
 /// `Collator.KeyWithoutTrimRightSpace`), used by `LOCATE`.
 /// `None` means "no transformation" (raw bytes are the key).
 pub fn key_bytes_no_trim(mode: CollateMode, bytes: &[u8]) -> Option<Vec<u8>> {
-    let s = std::str::from_utf8(bytes).ok()?;
+    let gbk;
+    let s = match mode {
+        CollateMode::GbkBin | CollateMode::GbkChineseCi => {
+            gbk = gbk_text(bytes);
+            gbk.as_ref()
+        }
+        _ => std::str::from_utf8(bytes).ok()?,
+    };
     match mode {
         CollateMode::Bin | CollateMode::BinPadded => None,
         CollateMode::GeneralCi => general_ci::key_no_trim(s),

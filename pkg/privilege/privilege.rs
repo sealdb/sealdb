@@ -260,7 +260,9 @@ impl UserAttributes {
                 serde_json::Value::String(group.clone()),
             );
         }
-        serde_json::to_string(&flat).ok().map(|text| spaced_json(&text))
+        serde_json::to_string(&flat)
+            .ok()
+            .map(|text| spaced_json(&text))
     }
 }
 

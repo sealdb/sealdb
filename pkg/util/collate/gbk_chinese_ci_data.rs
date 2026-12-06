@@ -104,4 +104,16 @@ pub static SORT_KEY_SUBSET: &[(char, u16)] = &[
     ('大', 0x8ded),
     ('文', 0xc1ad),
     ('阿', 0x8453),
+    // `table/partition` gbk KEY-partition fixtures.
+    ('刘', 0xa889),
+    ('德', 0x8eea),
+    ('华', 0x9a36),
+    ('张', 0xd0f4),
+    ('学', 0xc75e),
+    ('友', 0xcd26),
+    ('艾', 0x847b),
+    ('伦', 0xaa4e),
+    ('宁', 0xaf2b),
+    ('采', 0x889a),
+    ('臣', 0x8a64),
 ];

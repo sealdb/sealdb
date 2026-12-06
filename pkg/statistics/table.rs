@@ -520,6 +520,13 @@ pub fn datum_key(value: &Datum) -> String {
         Datum::I64(v) => v.to_string(),
         Datum::U64(v) => v.to_string(),
         Datum::F64(v) => v.to_string(),
+        // BIT compares (and therefore estimates) numerically: TiDB keeps the
+        // histogram bound as a BIT datum whose `ToInt` is the big-endian
+        // value, so `a > 0` on `bit(1)` counts the same rows as `a = 1`.
+        Datum::Bit(bytes) => bytes
+            .iter()
+            .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte))
+            .to_string(),
         Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
         Datum::Time(t) => match t.tp {
             TimeType::Date => format!("{:04}-{:02}-{:02}", t.year, t.month, t.day),

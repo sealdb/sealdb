@@ -18,11 +18,12 @@ use sealdb_meta::{
     ListInEntry, Mutator, PartitionDefinition, PartitionInfo, PartitionType, TableInfo,
 };
 use sealdb_parser::ast::{
-    IndexUpdate, PartitionDef, PartitionOption, PartitionType as AstPartitionType, TableName,
+    ExprNode, IndexUpdate, PartitionDef, PartitionOption, PartitionType as AstPartitionType,
+    TableName,
 };
 use sealdb_tablecodec::{
-    decode_handle_from_row_key, decode_row, encode_row_key_with_handle, encode_table_prefix,
-    gen_table_record_prefix, next_prefix,
+    PREFIX_LEN, decode_handle_from_row_key, decode_index_datum, decode_row, encode_index_seek_key,
+    encode_row_key_with_handle, encode_table_prefix, gen_table_record_prefix, next_prefix,
 };
 use sealdb_types::Datum;
 
@@ -61,6 +62,33 @@ fn evaluate_constant_bounds(defs: &mut [PartitionDef]) {
         if let Ok(value) = datum.as_i64() {
             *bound = value.to_string();
         }
+    }
+}
+
+/// `true` when the expression contains a row constructor (`row(1, 2)`), which
+/// TiDB rejects in a partitioning function (1564).
+fn expr_has_row(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::Row(_) => true,
+        ExprNode::Binary(bin) => expr_has_row(&bin.left) || expr_has_row(&bin.right),
+        ExprNode::Unary(unary) => expr_has_row(&unary.expr),
+        ExprNode::Func(func) => func.args.iter().any(expr_has_row),
+        ExprNode::Cast(cast) => expr_has_row(&cast.expr),
+        ExprNode::InList(list) => expr_has_row(&list.expr) || list.list.iter().any(expr_has_row),
+        ExprNode::Between(between) => {
+            expr_has_row(&between.expr) || expr_has_row(&between.low) || expr_has_row(&between.high)
+        }
+        ExprNode::Like(like) => expr_has_row(&like.expr) || expr_has_row(&like.pattern),
+        ExprNode::IsNull(is_null) => expr_has_row(&is_null.expr),
+        ExprNode::Case(case) => {
+            case.operand.as_deref().is_some_and(expr_has_row)
+                || case
+                    .when_then
+                    .iter()
+                    .any(|(when, then)| expr_has_row(when) || expr_has_row(then))
+                || case.else_expr.as_deref().is_some_and(expr_has_row)
+        }
+        _ => false,
     }
 }
 
@@ -143,10 +171,27 @@ pub fn attach_partitions(
             "This partition function is not allowed",
         ));
     }
+    // TiDB accepts a reference qualified with the table's own name
+    // (`PARTITION BY HASH(test.t.id1)`) and stores the bare column name; any
+    // other qualifier stays part of the name and fails the column check below.
+    let strip_own_qualifier = |name: &str| -> String {
+        if let Some((qualifier, column)) = name.rsplit_once('.')
+            && qualifier
+                .rsplit('.')
+                .next()
+                .is_some_and(|table| table.eq_ignore_ascii_case(info.name.o()))
+        {
+            return column.to_string();
+        }
+        name.to_string()
+    };
     let key_cols = if !spec.columns.is_empty() {
-        spec.columns.clone()
+        spec.columns
+            .iter()
+            .map(|c| strip_own_qualifier(c))
+            .collect()
     } else if !spec.column.is_empty() {
-        vec![spec.column.clone()]
+        vec![strip_own_qualifier(&spec.column)]
     } else {
         Vec::new()
     };
@@ -159,6 +204,23 @@ pub fn attach_partitions(
             return Err(Error::new(
                 ERR_BAD_FIELD,
                 format!("Unknown column '{name}' in 'partition function'"),
+            ));
+        }
+    }
+    // TiDB 1564: a partition function may not carry a subquery or a row
+    // constructor (`mod((select * from t), 5)`, `a + row(1, 2, 3)`). The text
+    // check covers shapes sqlparser cannot lower (`row` inside arithmetic).
+    if let Some(expr) = &spec.expr {
+        let lower = expr.to_ascii_lowercase();
+        let text_hit =
+            lower.contains("select") || lower.contains("row(") || lower.contains("row (");
+        let parsed_hit = sealdb_parser::sqlparser_bridge::lower::parse_expr(expr)
+            .map(|parsed| parsed.has_subquery() || expr_has_row(&parsed))
+            .unwrap_or(false);
+        if text_hit || parsed_hit {
+            return Err(Error::new(
+                sealdb_errno::ERR_PARTITION_FUNCTION_IS_NOT_ALLOWED,
+                "This partition function is not allowed",
             ));
         }
     }
@@ -186,6 +248,41 @@ pub fn attach_partitions(
         AstPartitionType::List => PartitionType::List,
         AstPartitionType::Key => PartitionType::Key,
     };
+    // TiDB `getPartitionColSlices`: `PARTITION BY KEY ()` takes its columns
+    // from the explicit or implicit primary key. When neither exists, only a
+    // table with no index at all escapes `checkPartitioningKeysConstraints`
+    // entirely; any index makes the missing metadata a 1105.
+    if matches!(tp, PartitionType::Key)
+        && key_cols.is_empty()
+        && spec.expr.is_none()
+        && !info.indices.is_empty()
+        && primary_key_columns(info).is_empty()
+    {
+        return Err(Error::new(
+            sealdb_errno::ERR_UNKNOWN_ERROR,
+            "Table partition metadata not correct, neither partition expression or list of partition columns",
+        ));
+    }
+    // TiDB `isValidKeyPartitionColType`: KEY columns may be any type except
+    // BLOB/TEXT/JSON (and GEOMETRY), which report 1659.
+    if matches!(tp, PartitionType::Key) {
+        for name in &key_cols {
+            if let Some(col) = info
+                .columns
+                .iter()
+                .find(|c| c.name.o().eq_ignore_ascii_case(name))
+                && crate::create_table::is_lob_type(&col.field_type)
+            {
+                return Err(Error::new(
+                    1659,
+                    format!(
+                        "Field '{}' is of a not allowed type for this type of partitioning",
+                        col.name.o()
+                    ),
+                ));
+            }
+        }
+    }
     // TiDB `validateCommentLength` for partition comments (1793): CREATE and
     // ALTER ADD PARTITION share this builder.
     for def in &spec.defs {
@@ -252,16 +349,18 @@ pub fn attach_partitions(
             };
             let mut defs = Vec::with_capacity(n as usize);
             for i in 0..n {
-                let name = spec
-                    .defs
-                    .get(i as usize)
+                let src = spec.defs.get(i as usize);
+                let name = src
                     .map(|d| d.name.clone())
                     .unwrap_or_else(|| format!("p{i}"));
-                defs.push(PartitionDefinition::new(
-                    meta.gen_global_id()?,
-                    name,
-                    Vec::new(),
-                ));
+                let mut def = PartitionDefinition::new(meta.gen_global_id()?, name, Vec::new());
+                if let Some(src) = src {
+                    if let Some(comment) = &src.comment {
+                        def = def.with_comment(comment.clone());
+                    }
+                    def = def.with_placement_policy(src.placement_policy.clone());
+                }
+                defs.push(def);
             }
             defs
         }
@@ -299,6 +398,7 @@ pub fn attach_partitions(
                 ));
             }
             validate_range_create_increasing(&range_defs, key_columns_ci(info, &key_cols))?;
+            reject_negative_unsigned_bounds(&range_defs, info, &key_cols)?;
             let mut defs = Vec::with_capacity(range_defs.len());
             for def in &range_defs {
                 defs.push(PartitionDefinition::new(
@@ -326,14 +426,18 @@ pub fn attach_partitions(
     };
     let label = spec.expr.clone().unwrap_or_else(|| spec.column.clone());
     let mut part = PartitionInfo::new(tp, label, defs);
-    // `PARTITION BY HASH/KEY (…) PARTITIONS n`: SHOW CREATE keeps the shorthand.
-    part.uniform = matches!(tp, PartitionType::Hash | PartitionType::Key) && spec.defs.is_empty();
+    // `PARTITION BY HASH/KEY (…) PARTITIONS n`: SHOW CREATE keeps the shorthand
+    // only when the definitions are the generated ones (`p0..p(n-1)`, no
+    // comment/placement policy) — TiDB's `isNonDefaultPartitionOptionsUsed`.
+    part.uniform = matches!(tp, PartitionType::Hash | PartitionType::Key)
+        && (spec.defs.is_empty() || hash_key_is_uniform(&part.definitions));
     part.range_columns =
         spec.range_columns && matches!(tp, PartitionType::Range | PartitionType::List);
     // Range/LIST bounds and LIST literal matching follow the key column's
     // collation: a `*_ci` collation compares case-insensitively (`A` < `aa` <
     // `AAA` under utf8mb4_general_ci, but not under utf8mb4_bin).
     part.collation_ci = key_columns_ci(info, &key_cols);
+    part.key_collations = key_columns_collations(info, &key_cols);
     if let Some(ie) = &spec.interval_expr {
         part.interval_expr = ie.clone();
         part.interval_maxvalue = spec.interval_maxvalue;
@@ -458,17 +562,55 @@ fn validate_partition_expr(info: &TableInfo, spec: &PartitionOption) -> Result<(
 }
 
 /// Primary-key columns of a table, in index order.
+///
+/// Mirrors TiDB `TableInfo.GetPrimaryKey`: the explicit primary index when the
+/// table has one, otherwise the first UNIQUE index whose key parts are all
+/// NOT NULL (the MySQL "implicit primary key").  `PARTITION BY KEY ()` uses
+/// these columns, and their absence is what TiDB reports as 1105.
 fn primary_key_columns(info: &TableInfo) -> Vec<String> {
-    info.indices
-        .iter()
-        .find(|idx| idx.primary)
-        .map(|pk| {
-            pk.columns
+    let columns_of = |idx: &sealdb_meta::IndexInfo| {
+        idx.columns
+            .iter()
+            .map(|c| c.name.o().to_ascii_lowercase())
+            .collect::<Vec<_>>()
+    };
+    if let Some(pk) = info.indices.iter().find(|idx| idx.primary) {
+        return columns_of(pk);
+    }
+    for idx in info.indices.iter().filter(|idx| idx.unique) {
+        if idx.columns.is_empty() {
+            continue;
+        }
+        let mut skip = false;
+        let mut all_not_null = true;
+        for part in &idx.columns {
+            match info
+                .columns
                 .iter()
-                .map(|c| c.name.o().to_ascii_lowercase())
-                .collect()
-        })
-        .unwrap_or_default()
+                .find(|col| col.name.o().eq_ignore_ascii_case(part.name.o()))
+            {
+                // Expression-index key parts live on hidden columns and can
+                // never be an implicit primary key.
+                None => skip = true,
+                Some(col) if col.hidden => skip = true,
+                Some(col) => {
+                    if col.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG == 0 {
+                        all_not_null = false;
+                    }
+                }
+            }
+            if skip || !all_not_null {
+                break;
+            }
+        }
+        if skip {
+            continue;
+        }
+        if all_not_null {
+            return columns_of(idx);
+        }
+    }
+    Vec::new()
 }
 
 /// Partitioning columns a table has, from the stored partition info.
@@ -705,7 +847,12 @@ pub fn add_partitions(
                     s.to_string()
                 }
             };
-            let mut prev_num = last.bound();
+            // u64 bounds up to 18446744073709551615 must compare numerically
+            // (i64 wraps them negative and misreads the order).
+            let mut prev_num: Option<i128> = last
+                .less_than
+                .first()
+                .and_then(|s| strip(s).parse::<i128>().ok());
             let mut prev_str = last.less_than.first().map(|s| strip(s));
             for def in defs {
                 if def
@@ -722,7 +869,7 @@ pub fn add_partitions(
                     continue;
                 };
                 let cur_s = strip(cur_raw);
-                if let Ok(cur) = cur_s.parse::<i64>() {
+                if let Ok(cur) = cur_s.parse::<i128>() {
                     if prev_num.is_some_and(|p| cur <= p) {
                         return Err(Error::new(
                             1493,
@@ -1000,6 +1147,18 @@ pub fn exchange_partition(
             format!("Table to exchange with partition is temporary: '{other_name}'"),
         ));
     }
+    // TiDB `checkExchangePartition`: a table carrying foreign key references
+    // cannot be exchanged (1740), and this check runs before the table
+    // definition compatibility pass (1736).
+    if !other.foreign_keys.is_empty() {
+        return Err(Error::new(
+            1740,
+            format!(
+                "Table to exchange with partition has foreign key references: '{}'",
+                other_name
+            ),
+        ));
+    }
     // Virtual generated ↔ non-generated mismatch → 3106 (before 1736).
     if let Some(msg) = exchange_generated_mismatch(&info, &other) {
         return Err(Error::new(3106, msg));
@@ -1016,6 +1175,18 @@ pub fn exchange_partition(
     }
     if !exchange_schemas_compatible(&info, &other) {
         return Err(Error::new(1736, "Tables have different definitions"));
+    }
+    // TiDB builds a row check for HASH and RANGE/LIST definitions; the
+    // `buildCheckSQLConditionForPartition` default branch rejects KEY tables
+    // with 8200, after the table-definition compatibility pass above.
+    if matches!(part_ref.tp, PartitionType::Key) {
+        return Err(Error::new(
+            ERR_UNSUPPORTED_DDL_OPERATION,
+            format!(
+                "Unsupported partition type of table {} when exchanging partition",
+                info.name.o()
+            ),
+        ));
     }
 
     validate_exchange_rows(storage, &info, &other, target_id)?;
@@ -1200,6 +1371,11 @@ fn exchange_schemas_compatible(a: &TableInfo, b: &TableInfo) -> bool {
         return false;
     }
     if a.pk_is_handle != b.pk_is_handle {
+        return false;
+    }
+    // TiDB also compares `IsCommonHandle`: a clustered common handle and a
+    // nonclustered primary key have different row layouts (1736).
+    if a.pk_is_clustered() != b.pk_is_clustered() {
         return false;
     }
     true
@@ -2106,6 +2282,151 @@ fn redistribute_reorganized_rows(
     Ok(())
 }
 
+/// Rewrite every row of `old_info` into the (fresh) physical tables of
+/// `new_info`'s partition layout, remapping row handles and secondary-index
+/// entries. The caller guarantees that no new partition reuses an old
+/// physical id.
+fn repartition_rows(
+    meta: &mut Mutator,
+    storage: &dyn Storage,
+    old_info: &TableInfo,
+    new_info: &TableInfo,
+    old_ids: &[i64],
+) -> Result<()> {
+    use std::collections::{HashMap, HashSet};
+    let Some(new_part) = new_info.partition.as_ref() else {
+        return Ok(());
+    };
+    let new_ids: Vec<i64> = new_part.definitions.iter().map(|d| d.id).collect();
+    if new_ids.is_empty() {
+        return Ok(());
+    }
+    let types = old_info.col_field_types();
+    let mut txn = storage.begin()?;
+    // `_tidb_rowid` is per physical table, so rows coming from different older
+    // partitions may collide once they land in the same one.
+    let mut occupied: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for id in &new_ids {
+        let start = gen_table_record_prefix(*id);
+        let end = next_prefix(start.as_bytes());
+        for (key, _) in txn.scan(start.as_bytes(), &end)? {
+            if let Ok(handle) = decode_handle_from_row_key(&key) {
+                occupied.entry(*id).or_default().insert(handle);
+            }
+        }
+    }
+    let mut next_handle = 30001i64;
+    let mut max_new = 0i64;
+    let mut rows: Vec<(Vec<u8>, Vec<u8>, i64, i64)> = Vec::new();
+    // (old physical id, old handle) -> (new physical id, new handle).
+    let mut handles: HashMap<(i64, i64), (i64, i64)> = HashMap::new();
+    for old_id in old_ids {
+        let start = gen_table_record_prefix(*old_id);
+        let end = next_prefix(start.as_bytes());
+        let pairs = txn.scan(start.as_bytes(), &end)?;
+        for (key, raw) in pairs {
+            let handle = decode_handle_from_row_key(&key)?;
+            let decoded = decode_row(&raw, &types);
+            let values: Vec<Datum> = old_info
+                .columns
+                .iter()
+                .map(|col| {
+                    decoded
+                        .iter()
+                        .find(|(id, _)| *id == col.id)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or(Datum::Null)
+                })
+                .collect();
+            let dest_id = sealdb_expression::locate_partition_for_row(new_info, &values)?;
+            let taken = occupied.entry(dest_id).or_default();
+            let final_handle = if taken.insert(handle) {
+                handle
+            } else {
+                while taken.contains(&next_handle) {
+                    next_handle += 1;
+                }
+                let h = next_handle;
+                next_handle += 1;
+                taken.insert(h);
+                max_new = max_new.max(h);
+                h
+            };
+            handles.insert((*old_id, handle), (dest_id, final_handle));
+            rows.push((key, raw, dest_id, final_handle));
+        }
+    }
+    for (old_key, raw, dest_id, handle) in rows {
+        let dest_key = encode_row_key_with_handle(dest_id, handle);
+        txn.set(dest_key.as_bytes(), &raw)?;
+        txn.delete(&old_key)?;
+    }
+    // Secondary-index entries travel with their row: keep the encoded index
+    // columns, but swap the physical-table prefix and the trailing handle.
+    let mut index_moves: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+    for old_id in old_ids {
+        for index in &old_info.indices {
+            // A clustered integer PRIMARY KEY is the row handle: no separate
+            // index entry exists for it.
+            if index.primary && old_info.pk_is_handle {
+                continue;
+            }
+            let start = encode_index_seek_key(*old_id, index.id, &[]);
+            let end = next_prefix(start.as_bytes());
+            for (key, value) in txn.scan(start.as_bytes(), &end)? {
+                let old_handle = decode_handle_from_row_key(&value)?;
+                let Some(&(dest_id, new_handle)) = handles.get(&(*old_id, old_handle)) else {
+                    continue;
+                };
+                // Unique keys on non-NULL values omit the handle suffix; decode
+                // the index columns and inspect what is left of the key.
+                let column_bytes = &key[PREFIX_LEN + 8..];
+                let mut rest = column_bytes;
+                for _ in 0..index.columns.len() {
+                    let (next, _) = decode_index_datum(rest)?;
+                    rest = next;
+                }
+                let mut body = Vec::with_capacity(column_bytes.len());
+                body.extend_from_slice(&column_bytes[..column_bytes.len() - rest.len()]);
+                if rest.len() == 8 {
+                    let row_key = encode_row_key_with_handle(dest_id, new_handle);
+                    body.extend_from_slice(&row_key.as_bytes()[PREFIX_LEN..]);
+                } else {
+                    body.extend_from_slice(rest);
+                }
+                let new_key = encode_index_seek_key(dest_id, index.id, &body);
+                let new_value = encode_row_key_with_handle(dest_id, new_handle);
+                index_moves.push((
+                    key,
+                    new_key.as_bytes().to_vec(),
+                    new_value.as_bytes().to_vec(),
+                ));
+            }
+        }
+    }
+    for (old_key, new_key, new_value) in index_moves {
+        txn.set(&new_key, &new_value)?;
+        txn.delete(&old_key)?;
+    }
+    // The old physical tables are no longer referenced; drop any leftovers.
+    for old_id in old_ids {
+        if new_ids.contains(old_id) {
+            continue;
+        }
+        let start = encode_table_prefix(*old_id);
+        let end = next_prefix(start.as_bytes());
+        let pairs = txn.scan(start.as_bytes(), &end)?;
+        for (key, _) in pairs {
+            txn.delete(&key)?;
+        }
+    }
+    txn.commit()?;
+    if max_new > 0 {
+        meta.bump_handle(old_info.id, max_new)?;
+    }
+    Ok(())
+}
+
 fn range_bounds(
     def: &PartitionDef,
     info: &TableInfo,
@@ -2206,6 +2527,46 @@ fn rewrite_interval_null_bound(
     null_def.less_than = Some(bound);
 }
 
+/// TiDB 1563: a RANGE function over an unsigned key has no negative domain, so
+/// `PARTITION BY RANGE(c1 - 10) (… VALUES LESS THAN (-5) …)` is rejected even
+/// with `NO_UNSIGNED_SUBTRACTION` (`checkPartitionValuesIsInt`).
+fn reject_negative_unsigned_bounds(
+    defs: &[PartitionDef],
+    info: &TableInfo,
+    key_cols: &[String],
+) -> Result<()> {
+    let unsigned = key_cols.iter().any(|name| {
+        info.columns.iter().any(|c| {
+            c.name.o().eq_ignore_ascii_case(name)
+                && c.field_type.is_unsigned()
+                && matches!(
+                    c.field_type.tp,
+                    sealdb_types::field_type::TYPE_TINY
+                        | sealdb_types::field_type::TYPE_SHORT
+                        | sealdb_types::field_type::TYPE_INT24
+                        | sealdb_types::field_type::TYPE_LONG
+                        | sealdb_types::field_type::TYPE_LONG_LONG
+                        | sealdb_types::field_type::TYPE_YEAR
+                )
+        })
+    });
+    if !unsigned {
+        return Ok(());
+    }
+    for def in defs {
+        let Some(bound) = def.less_than.as_deref() else {
+            continue;
+        };
+        if bound.trim().parse::<i128>().is_ok_and(|value| value < 0) {
+            return Err(Error::new(
+                sealdb_errno::ERR_PARTITION_CONST_DOMAIN,
+                "Partition constant is out of partition function domain",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// CREATE RANGE: consecutive LESS THAN bounds must strictly increase (1493).
 fn validate_range_create_increasing(defs: &[PartitionDef], ci: bool) -> Result<()> {
     let mut prev: Option<&str> = None;
@@ -2228,7 +2589,7 @@ fn validate_range_create_increasing(defs: &[PartitionDef], ci: bool) -> Result<(
             }
             let prev_plain = strip_bound_literal(p);
             let bound_plain = strip_bound_literal(bound);
-            let increasing = match (prev_plain.parse::<i64>(), bound_plain.parse::<i64>()) {
+            let increasing = match (prev_plain.parse::<i128>(), bound_plain.parse::<i128>()) {
                 (Ok(a), Ok(b)) => b > a,
                 _ => {
                     let cmp = sealdb_meta::model::compare_partition_strings(
@@ -2276,6 +2637,22 @@ fn key_columns_ci(info: &TableInfo, key_cols: &[String]) -> bool {
                 collate.ends_with("_ci") && !collate.starts_with("binary")
             })
     })
+}
+
+/// Collation names of the `PARTITION BY KEY` columns, consumed by the hash
+/// (TiDB `collator.Key` trims trailing spaces / produces CI sort keys).
+fn key_columns_collations(info: &TableInfo, key_cols: &[String]) -> Vec<Option<String>> {
+    key_cols
+        .iter()
+        .map(|name| {
+            let col = info
+                .columns
+                .iter()
+                .find(|c| c.name.o().eq_ignore_ascii_case(name))?;
+            let collate = col.field_type.collate.to_ascii_lowercase();
+            (!collate.is_empty() && collate != "binary").then_some(collate)
+        })
+        .collect()
 }
 
 /// Plain `RANGE (int_col)` rejects non-integer LESS THAN bounds (TiDB 1697).
@@ -2362,6 +2739,20 @@ fn validate_range_columns_bounds(
     let is_temporal = matches!(tp, TYPE_DATE | TYPE_DATETIME | TYPE_TIMESTAMP);
     let is_string = matches!(tp, TYPE_STRING | TYPE_VAR_STRING | TYPE_VARCHAR);
     for def in defs {
+        // TiDB `buildRangePartitionDefinitions` evaluates every RANGE COLUMNS
+        // bound against the key column type and rejects a NULL datum with 1566
+        // before the bound is rendered.
+        for bound in std::iter::once(def.less_than.as_ref())
+            .chain(def.extra_bounds.iter().map(|b| b.as_ref()))
+            .flatten()
+        {
+            if !is_quoted_literal(bound) && bound.trim().eq_ignore_ascii_case("NULL") {
+                return Err(Error::new(
+                    1566,
+                    "Not allowed to use NULL value in VALUES LESS THAN",
+                ));
+            }
+        }
         // TiDB only type-checks the leading key column of each bound tuple;
         // trailing bounds are coerced to the column type (`(MAXVALUE, 1)` on
         // `RANGE COLUMNS(a,b)` with string `b` becomes `(MAXVALUE,'1')`).
@@ -2400,7 +2791,13 @@ fn validate_range_columns_bounds(
                     let inner = &bound[1..bound.len() - 1];
                     let ok = sealdb_types::time::parse_timestamp_literal(inner).is_ok()
                         || sealdb_types::time::parse_date_literal(inner).is_ok()
-                        || (inner.len() == 8 && inner.bytes().all(|b| b.is_ascii_digit()));
+                        || (inner.len() == 8 && inner.bytes().all(|b| b.is_ascii_digit()))
+                        || (sealdb_expression::sql_mode_flag("ALLOW_INVALID_DATES")
+                            && sealdb_types::time::relaxed_temporal(
+                                inner,
+                                sealdb_types::TimeType::Datetime,
+                            )
+                            .is_some());
                     if !ok {
                         return Err(Error::new(
                             1654,
@@ -2448,10 +2845,10 @@ pub fn reorganize_partitions(
         .as_ref()
         .ok_or_else(|| Error::unsupported("REORGANIZE PARTITION on non-partitioned table"))?;
     if !matches!(part_ref.tp, PartitionType::List | PartitionType::Range) {
-        return Err(Error::unsupported(format!(
-            "REORGANIZE PARTITION for {:?}",
-            part_ref.tp
-        )));
+        return Err(Error::new(
+            ERR_UNSUPPORTED_DDL_OPERATION,
+            "Unsupported reorganize partition",
+        ));
     }
     let mut remove_idxs = Vec::new();
     for n in names {
@@ -2646,16 +3043,43 @@ pub fn repartition(
         ));
     }
     let mut txn = storage.begin()?;
-    for id in physical_ids {
-        let start = encode_table_prefix(id);
+    let mut has_rows = false;
+    for id in &physical_ids {
+        let start = encode_table_prefix(*id);
         let end = next_prefix(start.as_bytes());
         if !txn.scan(start.as_bytes(), &end)?.is_empty() {
-            return Err(Error::unsupported(
-                "ALTER TABLE PARTITION BY on a table that contains data",
-            ));
+            has_rows = true;
+            break;
         }
     }
     drop(txn);
+    // TiDB redistributes existing rows into the new partitions. When the new
+    // partitioning is identical to the current one the rebuild is a metadata
+    // no-op and the rows keep their physical tables; otherwise every row (and
+    // its index entries) moves to a freshly allocated partition.
+    let mut equivalent: Option<TableInfo> = None;
+    let mut reorganize: Option<TableInfo> = None;
+    if has_rows {
+        let mut candidate = info.clone();
+        attach_partitions(meta, &mut candidate, spec)?;
+        let same = match (&info.partition, &candidate.partition) {
+            (Some(old), Some(new)) => same_partitioning(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            // Keep the physical ids the rows are stored under.
+            if let (Some(old), Some(new)) = (info.partition.as_ref(), candidate.partition.as_mut())
+            {
+                for (def, old_def) in new.definitions.iter_mut().zip(old.definitions.iter()) {
+                    def.id = old_def.id;
+                }
+            }
+            equivalent = Some(candidate);
+        } else {
+            reorganize = Some(candidate);
+        }
+    }
     // TiDB checks the clustered-PK constraint against the new partitioning
     // function before it validates the `UPDATE INDEXES` list
     // (`… UPDATE INDEXES (\`primary\` global, missing local)` is 1503, not 1280).
@@ -2716,11 +3140,61 @@ pub fn repartition(
     // TiDB re-creates every index that is (or becomes) GLOBAL with a fresh
     // index id, which appends it to the end of the index list while applying
     // the new locality.
-    move_recreated_indexes_to_end(&mut info, new_global);
-    attach_partitions(meta, &mut info, spec)?;
+    match (equivalent, reorganize) {
+        // Identical partitioning over a populated table: keep the rebuilt
+        // metadata (already carrying the old physical ids), skip the re-attach.
+        (Some(mut candidate), _) => {
+            move_recreated_indexes_to_end(&mut candidate, new_global);
+            info = candidate;
+        }
+        // Different partitioning over a populated table: move every row into
+        // the freshly allocated partitions before publishing the metadata.
+        (None, Some(mut candidate)) => {
+            move_recreated_indexes_to_end(&mut candidate, new_global);
+            repartition_rows(meta, storage, &info, &candidate, &physical_ids)?;
+            info = candidate;
+        }
+        (None, None) => {
+            move_recreated_indexes_to_end(&mut info, new_global);
+            attach_partitions(meta, &mut info, spec)?;
+        }
+    }
     meta.update_table(db.id, &info)?;
     meta.gen_schema_version()?;
     Ok(())
+}
+
+/// Do two partition layouts describe the same physical partitioning? Physical
+/// table ids are ignored: only the function, the value sets and the partition
+/// names decide whether a rebuild would move any row.
+fn same_partitioning(old: &PartitionInfo, new: &PartitionInfo) -> bool {
+    let same = old.tp == new.tp
+        && old.expr.eq_ignore_ascii_case(&new.expr)
+        && old.columns.len() == new.columns.len()
+        && !old
+            .columns
+            .iter()
+            .zip(new.columns.iter())
+            .any(|(a, b)| !a.o().eq_ignore_ascii_case(b.o()))
+        && old.uniform == new.uniform
+        && old.range_columns == new.range_columns
+        && old.interval_expr == new.interval_expr
+        && old.interval_maxvalue == new.interval_maxvalue
+        && old.definitions.len() == new.definitions.len()
+        && old
+            .definitions
+            .iter()
+            .zip(new.definitions.iter())
+            .all(|(a, b)| {
+                a.name.o().eq_ignore_ascii_case(b.name.o())
+                    && a.less_than == b.less_than
+                    && a.in_values == b.in_values
+                    && a.list_default == b.list_default
+            });
+    if !same && std::env::var("SEALDB_DEBUG_REPART").is_ok() {
+        eprintln!("REPART old={old:?}\nREPART new={new:?}");
+    }
+    same
 }
 /// TiDB `onReorgPartition`: while (re)partitioning, each index that is GLOBAL
 /// before or after the statement is rebuilt with a new id, so it moves to the

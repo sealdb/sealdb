@@ -537,6 +537,15 @@ impl Executor for InsertExec {
                         self.stmt.ignore,
                         self.stmt.rows.len() > 1 || self.select.is_some(),
                     )?;
+                    // `INSERT ... PARTITION (p0) ... ON DUPLICATE KEY UPDATE`
+                    // that moves the partition key outside p0 is 1748 (warning
+                    // and drop under `INSERT IGNORE`), like a plain insert.
+                    if !self.stmt.partitions.is_empty() && info.partition.is_some() {
+                        let targets = target_partition_ids(info, &self.stmt.partitions)?;
+                        if !row_matches_targets(info, &targets, &merged, self.stmt.ignore)? {
+                            continue;
+                        }
+                    }
                     if crate::update::enforce_check_constraints(info, &merged, self.stmt.ignore)? {
                         continue;
                     }
@@ -1406,19 +1415,10 @@ fn map_insert_row(
     Ok(values)
 }
 
-/// Restrict `INSERT ... PARTITION (p...)` to the named partitions.
-///
-/// TiDB walks each row through the table's partitioning rule; rows whose
-/// physical partition is not in the target list are dropped. `INSERT IGNORE`
-/// turns the skip into `Warning 1748`, plain inserts fail.
-fn filter_target_partitions(
-    info: &sealdb_meta::TableInfo,
-    names: &[String],
-    pending: Vec<PendingRow>,
-    ignore: bool,
-) -> Result<Vec<PendingRow>> {
+/// Resolve `INSERT ... PARTITION (p...)` names to physical partition ids.
+fn target_partition_ids(info: &sealdb_meta::TableInfo, names: &[String]) -> Result<Vec<i64>> {
     let Some(part) = info.partition.as_ref() else {
-        return Ok(pending);
+        return Ok(Vec::new());
     };
     let mut targets = Vec::with_capacity(names.len());
     for name in names {
@@ -1436,28 +1436,60 @@ fn filter_target_partitions(
         }
         targets.extend(matches);
     }
+    Ok(targets)
+}
+
+/// Check a row against a resolved partition target list. `INSERT IGNORE`
+/// warns (1748) and reports the row as dropped instead of failing.
+fn row_matches_targets(
+    info: &sealdb_meta::TableInfo,
+    targets: &[i64],
+    values: &[Datum],
+    ignore: bool,
+) -> Result<bool> {
+    let target = match locate_partition_for_row(info, values) {
+        Ok(target) => target,
+        Err(e) if ignore && e.code == ERR_NO_PARTITION_FOR_GIVEN_VALUE => {
+            sealdb_expression::note_warning(e.code, e.message);
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    if targets.contains(&target) {
+        return Ok(true);
+    }
+    if ignore {
+        sealdb_expression::note_warning(
+            ERR_ROW_DOES_NOT_MATCH_GIVEN_PARTITION_SET,
+            "Found a row not matching the given partition set".to_string(),
+        );
+        return Ok(false);
+    }
+    Err(Error::new(
+        ERR_ROW_DOES_NOT_MATCH_GIVEN_PARTITION_SET,
+        "Found a row not matching the given partition set",
+    ))
+}
+
+/// Restrict `INSERT ... PARTITION (p...)` to the named partitions.
+///
+/// TiDB walks each row through the table's partitioning rule; rows whose
+/// physical partition is not in the target list are dropped. `INSERT IGNORE`
+/// turns the skip into `Warning 1748`, plain inserts fail.
+fn filter_target_partitions(
+    info: &sealdb_meta::TableInfo,
+    names: &[String],
+    pending: Vec<PendingRow>,
+    ignore: bool,
+) -> Result<Vec<PendingRow>> {
+    if info.partition.is_none() {
+        return Ok(pending);
+    }
+    let targets = target_partition_ids(info, names)?;
     let mut kept = Vec::with_capacity(pending.len());
     for row in pending {
-        let target = match locate_partition_for_row(info, &row.values) {
-            Ok(target) => target,
-            Err(e) if ignore && e.code == ERR_NO_PARTITION_FOR_GIVEN_VALUE => {
-                sealdb_expression::note_warning(e.code, e.message);
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        if targets.contains(&target) {
+        if row_matches_targets(info, &targets, &row.values, ignore)? {
             kept.push(row);
-        } else if ignore {
-            sealdb_expression::note_warning(
-                ERR_ROW_DOES_NOT_MATCH_GIVEN_PARTITION_SET,
-                "Found a row not matching the given partition set".to_string(),
-            );
-        } else {
-            return Err(Error::new(
-                ERR_ROW_DOES_NOT_MATCH_GIVEN_PARTITION_SET,
-                "Found a row not matching the given partition set",
-            ));
         }
     }
     Ok(kept)
@@ -2624,61 +2656,15 @@ fn temporal_column_error(v: &Datum, col: &sealdb_meta::ColumnInfo, err: Error) -
 /// range-checking month (1-12) and day (1-31), the two fields MySQL keeps
 /// strict under that mode.
 fn relaxed_temporal(s: &str, tp: u8) -> Option<sealdb_types::Time> {
-    let s = s.trim();
-    let (date, clock) = match s.split_once([' ', 'T']) {
-        Some((date, clock)) => (date, Some(clock.trim())),
-        None => (s, None),
-    };
-    let mut date_parts = date.split('-');
-    let year: u16 = date_parts.next()?.parse().ok()?;
-    let month: u8 = date_parts.next()?.parse().ok()?;
-    let day: u8 = date_parts.next()?.parse().ok()?;
-    if date_parts.next().is_some() || month > 12 || day > 31 {
-        return None;
+    sealdb_types::time::relaxed_temporal(s, time_type_for_field_type(tp))
+}
+
+fn time_type_for_field_type(tp: u8) -> sealdb_types::TimeType {
+    match tp {
+        TYPE_DATE => sealdb_types::TimeType::Date,
+        TYPE_TIMESTAMP => sealdb_types::TimeType::Timestamp,
+        _ => sealdb_types::TimeType::Datetime,
     }
-    let (hour, minute, second, micro) = match clock {
-        Some(clock) => {
-            let mut clock_parts = clock.split(':');
-            let hour: u8 = clock_parts.next()?.parse().ok()?;
-            let minute: u8 = clock_parts.next()?.parse().ok()?;
-            let sec_part = clock_parts.next()?;
-            let (sec, frac) = match sec_part.split_once('.') {
-                Some((sec, frac)) => (sec, Some(frac)),
-                None => (sec_part, None),
-            };
-            let second: u8 = sec.parse().ok()?;
-            if clock_parts.next().is_some() || hour > 23 || minute > 59 || second > 59 {
-                return None;
-            }
-            let micro = match frac {
-                Some(frac) if !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) => {
-                    let digits: String = frac.chars().take(6).collect();
-                    let padded = format!("{digits:0<6}");
-                    padded.parse::<u32>().ok()?
-                }
-                Some(_) => return None,
-                None => 0,
-            };
-            (hour, minute, second, micro)
-        }
-        None => (0, 0, 0, 0),
-    };
-    Some(sealdb_types::Time {
-        year,
-        month,
-        day,
-        hour: hour as u16,
-        minute,
-        second,
-        micro,
-        fsp: if micro == 0 { 0 } else { 6 },
-        neg: false,
-        tp: match tp {
-            TYPE_DATE => sealdb_types::TimeType::Date,
-            TYPE_TIMESTAMP => sealdb_types::TimeType::Timestamp,
-            _ => sealdb_types::TimeType::Datetime,
-        },
-    })
 }
 
 /// Exact integer view of a datum for allocator high-water marks: casting via
@@ -2970,16 +2956,29 @@ fn invalid_charset_error(offending: &[u8], col: &str) -> Error {
 /// values keep their display form.
 pub(crate) fn duplicate_part_text(v: &Datum) -> String {
     match v {
-        Datum::Bytes(b) | Datum::Bit(b) => escape_charset_bytes(b),
+        Datum::Bytes(b) | Datum::Bit(b) => render_duplicate_bytes(b),
         other => other.display(),
     }
 }
 
-fn truncated_error(_v: &Datum, col: &str) -> Error {
-    Error::new(
-        ERR_WARN_DATA_TRUNCATED,
-        format!("Data truncated for column '{col}' at row 1"),
-    )
+/// Duplicate-key value text: printable text as-is (TiDB reports the string in
+/// the connection charset, so a `gbk` column decodes its GBK bytes), and
+/// genuinely binary values escape their non-printable bytes as `\xHH`.
+fn render_duplicate_bytes(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes)
+        && !text.chars().any(char::is_control)
+    {
+        return text.to_string();
+    }
+    // `gbk` columns store GBK bytes; a round-trip decode identifies them.
+    let decoded = sealdb_parser::charset::encoding_gbk::decode(bytes);
+    if sealdb_parser::charset::encoding_gbk::encode(&decoded) == bytes
+        && !decoded.contains('?')
+        && !decoded.chars().any(char::is_control)
+    {
+        return decoded;
+    }
+    escape_charset_bytes(bytes)
 }
 
 /// `SET` coercion goes through TiDB's `types.HandleWrongValue`, which builds

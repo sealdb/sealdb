@@ -2896,9 +2896,7 @@ fn qualify_join_on_columns(
     left_tables: &std::collections::HashSet<String>,
     right_tables: &std::collections::HashSet<String>,
 ) -> Option<ExprNode> {
-    use sealdb_parser::ast::expressions::{
-        BinaryOpExpr, ColumnNameExpr, ExprNode, FuncCastExpr, UnaryOpExpr,
-    };
+    use sealdb_parser::ast::expressions::{BinaryOpExpr, ExprNode, FuncCastExpr, UnaryOpExpr};
     match expr {
         ExprNode::Column(c) => {
             if c.table.is_some() {

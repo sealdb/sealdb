@@ -1059,7 +1059,7 @@ fn update_or_predicate(
         return (or_pred.clone(), false);
     }
     let mut changed = false;
-    let mut simplify = |branch: &ExprNode| -> (ExprNode, bool) {
+    let simplify = |branch: &ExprNode| -> (ExprNode, bool) {
         if pred_kind(branch).comparison() == PredKind::Other
             && !matches!(branch, ExprNode::Value(_))
         {

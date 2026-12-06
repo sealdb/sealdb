@@ -25,6 +25,9 @@ pub struct StatementSummary {
     pub sum_warnings: u64,
     pub plan_cache_hits: u64,
     pub plan_in_cache: bool,
+    /// `db.table` labels of the tables the statement touched, in statement
+    /// order (TiDB `TABLE_NAMES`, comma separated).
+    pub table_names: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +121,7 @@ pub fn finish(
     success: bool,
     warnings: usize,
     plan_hit: bool,
+    table_names: &[String],
 ) {
     let normalized = normalize(sql);
     let digest = sql_digest(sql);
@@ -135,11 +139,17 @@ pub fn finish(
         row.sum_warnings = warnings as u64;
         row.plan_cache_hits = u64::from(plan_hit);
         row.plan_in_cache = plan_hit;
+        row.table_names = table_names.to_vec();
     }
-    let existing = collector
-        .entries
-        .iter()
-        .position(|entry| entry.id != id && entry.row.digest.as_deref() == Some(digest.as_str()));
+    // TiDB keys a summary entry by digest *and* schema: the same statement in
+    // two databases stays two rows (`stmtsummary.stmtSummaryKey` carries the
+    // schema name), so a cross-suite `select * from t` must not merge into a
+    // run whose `TABLE_NAMES` no longer matches either schema.
+    let existing = collector.entries.iter().position(|entry| {
+        entry.id != id
+            && entry.row.digest.as_deref() == Some(digest.as_str())
+            && entry.row.schema_name.as_deref() == schema_name
+    });
     if let Some(existing) = existing {
         let current = collector.entries.remove(position);
         let existing = if position < existing {
@@ -317,5 +327,37 @@ mod tests {
         assert_eq!(stmt_type("show tables"), "Show");
         assert_eq!(stmt_type("UPDATE t SET a = 1"), "Update");
         assert_eq!(stmt_type("/*+ hint */ select 1"), "Select");
+    }
+
+    #[test]
+    fn merges_by_digest_and_schema() {
+        set_enabled(true);
+        let sql = "select * from stmt_summary_schema_probe";
+        let record = |schema: &str, tables: &[&str]| {
+            let table_names: Vec<String> = tables.iter().map(|t| (*t).to_string()).collect();
+            let id = begin(sql).expect("begin");
+            finish(id, sql, Some(schema), true, 0, true, &table_names);
+        };
+        record("schema_probe_a", &["schema_probe_a.probe"]);
+        record("schema_probe_b", &["schema_probe_b.probe"]);
+        record("schema_probe_a", &["schema_probe_a.probe"]);
+
+        let matched: Vec<StatementSummary> = rows()
+            .into_iter()
+            .filter(|row| row.digest_text == normalize(sql))
+            .collect();
+        assert_eq!(matched.len(), 2);
+        let a = matched
+            .iter()
+            .find(|row| row.schema_name.as_deref() == Some("schema_probe_a"))
+            .expect("schema a row");
+        assert_eq!(a.exec_count, 2);
+        assert_eq!(a.plan_cache_hits, 2);
+        assert_eq!(a.table_names, vec!["schema_probe_a.probe".to_string()]);
+        let b = matched
+            .iter()
+            .find(|row| row.schema_name.as_deref() == Some("schema_probe_b"))
+            .expect("schema b row");
+        assert_eq!(b.exec_count, 1);
     }
 }

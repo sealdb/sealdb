@@ -154,6 +154,12 @@ pub enum AdminOp {
     ChecksumTable { tables: Vec<TableName> },
     /// `ADMIN RELOAD STATS_EXTENDED`: gated by `tidb_enable_extended_stats`.
     ReloadStatsExtended,
+    /// `ADMIN FLUSH SESSION PLAN_CACHE`: clear this session's plan cache (a
+    /// warning when `tidb_enable_prepared_plan_cache` is off).
+    FlushSessionPlanCache,
+    /// `ADMIN FLUSH GLOBAL PLAN_CACHE`: TiDB only reports the unsupported
+    /// global scope (Error 1105).
+    FlushGlobalPlanCache,
     /// Any other `ADMIN` command (SUPER-gated no-op until implemented).
     Other,
 }
@@ -290,18 +296,15 @@ fn parser_error_offset(sql: &str, text: &str) -> Option<usize> {
     if current_line != line {
         return None;
     }
-    let mut count = 1usize;
-    for (i, _) in sql[line_start..].char_indices() {
-        if count == column {
-            return Some(line_start + i);
-        }
-        count += 1;
-    }
-    None
+    let offset = column.checked_sub(1)?;
+    sql[line_start..]
+        .char_indices()
+        .nth(offset)
+        .map(|(i, _)| line_start + i)
 }
 
 /// The identifier word starting at `start`.
-fn keyword_word<'a>(sql: &'a str, start: usize) -> Option<&'a str> {
+fn keyword_word(sql: &str, start: usize) -> Option<&str> {
     let len = sql[start..]
         .bytes()
         .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
@@ -694,6 +697,9 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
                 AlterPartOp::OrderBy => {
                     alter.specs.push(AlterTableSpec::OrderBy);
                 }
+                AlterPartOp::AnalyzePartition(names) => {
+                    alter.specs.push(AlterTableSpec::AnalyzePartition { names });
+                }
                 AlterPartOp::FirstPartition(bound) => {
                     alter.specs.push(AlterTableSpec::FirstPartition { bound });
                 }
@@ -701,11 +707,9 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
                     alter.specs.push(AlterTableSpec::LastPartition { bound });
                 }
                 AlterPartOp::MergeFirstPartition(bound) => {
-                    alter
-                        .specs
-                        .push(AlterTableSpec::UnsupportedPartitionOp(format!(
-                            "MERGE FIRST PARTITION"
-                        )));
+                    alter.specs.push(AlterTableSpec::UnsupportedPartitionOp(
+                        "MERGE FIRST PARTITION".to_string(),
+                    ));
                     let _ = bound;
                 }
                 AlterPartOp::SplitMaxvaluePartition(bound) => {
@@ -2511,7 +2515,7 @@ fn bit_string_hex(bits: &str) -> Option<String> {
     let mut hex = String::with_capacity((bits.len() + pad) / 4);
     let mut nibble = 0u8;
     let mut count = 0;
-    for bit in std::iter::repeat('0').take(pad).chain(bits.chars()) {
+    for bit in std::iter::repeat_n('0', pad).chain(bits.chars()) {
         nibble = (nibble << 1) | u8::from(bit == '1');
         count += 1;
         if count == 4 {
@@ -3196,16 +3200,16 @@ fn rewrite_qualified_column_names(sql: &str) -> String {
             i = end;
             continue;
         }
-        if keyword_at(bytes, i, "CREATE") {
-            if let Some(end) = scan_create_table_column_names(bytes, i, &mut edits) {
-                i = end;
-                continue;
-            }
-        } else if keyword_at(bytes, i, "ALTER") {
-            if let Some(end) = scan_alter_table_column_names(bytes, i, &mut edits) {
-                i = end;
-                continue;
-            }
+        if keyword_at(bytes, i, "CREATE")
+            && let Some(end) = scan_create_table_column_names(bytes, i, &mut edits)
+        {
+            i = end;
+            continue;
+        } else if keyword_at(bytes, i, "ALTER")
+            && let Some(end) = scan_alter_table_column_names(bytes, i, &mut edits)
+        {
+            i = end;
+            continue;
         }
         i += 1;
     }
@@ -3874,12 +3878,11 @@ fn rewrite_admin_show_ddl(sql: &str) -> String {
                 let after_op = skip_ws(bytes, after_admin + "SET".len());
                 if keyword_at(bytes, after_op, "BDR") {
                     let after_bdr = skip_ws(bytes, after_op + "BDR".len());
-                    if keyword_at(bytes, after_bdr, "ROLE") {
-                        if let Ok((role, end)) =
+                    if keyword_at(bytes, after_bdr, "ROLE")
+                        && let Ok((role, end)) =
                             parse_quoted_or_ident(bytes, skip_ws(bytes, after_bdr + "ROLE".len()))
-                        {
-                            bdr = Some((AdminOp::SetBdr(role), end));
-                        }
+                    {
+                        bdr = Some((AdminOp::SetBdr(role), end));
                     }
                 }
             } else if keyword_at(bytes, after_admin, "UNSET") {
@@ -3899,6 +3902,33 @@ fn rewrite_admin_show_ddl(sql: &str) -> String {
                 out.push_str("DO 0");
                 i = j;
                 continue;
+            }
+            // `ADMIN FLUSH SESSION|GLOBAL PLAN_CACHE`: record the scope and
+            // emit `DO 0`; the session flushes (or errors for GLOBAL).
+            if keyword_at(bytes, after_admin, "FLUSH") {
+                let after_flush = skip_ws(bytes, after_admin + "FLUSH".len());
+                let (op, mut j) = if keyword_at(bytes, after_flush, "SESSION") {
+                    (
+                        Some(AdminOp::FlushSessionPlanCache),
+                        after_flush + "SESSION".len(),
+                    )
+                } else if keyword_at(bytes, after_flush, "GLOBAL") {
+                    (
+                        Some(AdminOp::FlushGlobalPlanCache),
+                        after_flush + "GLOBAL".len(),
+                    )
+                } else {
+                    (None, after_flush)
+                };
+                if let Some(op) = op {
+                    while j < bytes.len() && bytes[j] != b';' {
+                        j += 1;
+                    }
+                    PENDING_ADMIN_OP.with(|cell| *cell.borrow_mut() = Some(op));
+                    out.push_str("DO 0");
+                    i = j;
+                    continue;
+                }
             }
             if keyword_at(bytes, after_admin, "CHECK") {
                 let after_check = skip_ws(bytes, after_admin + "CHECK".len());
@@ -6246,7 +6276,7 @@ fn clustered_item_kind(item: &str) -> ClusteredItemKind {
         let after = match after.chars().next() {
             Some('`') | Some('"') => {
                 let close = after[1..]
-                    .find(|c| c == '`' || c == '"')
+                    .find(['`', '"'])
                     .map(|p| p + 2)
                     .unwrap_or(after.len());
                 &after[close..]
@@ -7044,10 +7074,9 @@ fn weight_string_padding_args(inner: &str) -> Option<String> {
         let low = tail.to_ascii_lowercase();
         if let Some(rest) = low.strip_prefix("char") {
             ("CHAR", &tail[tail.len() - rest.len()..])
-        } else if let Some(rest) = low.strip_prefix("binary") {
-            ("BINARY", &tail[tail.len() - rest.len()..])
         } else {
-            return None;
+            let rest = low.strip_prefix("binary")?;
+            ("BINARY", &tail[tail.len() - rest.len()..])
         }
     };
     let rest = rest.trim();
@@ -9076,47 +9105,45 @@ fn extract_user_ddl(sql: &str) -> Result<(String, Vec<Option<Statement>>)> {
     Ok((out, ops))
 }
 
+/// One `GRANT` statement's `(IDENTIFIED BY, REQUIRE, WITH GRANT OPTION)`
+/// suffix; `None` when the statement carries no suffix.
+type GrantAuthSuffix = Option<(Option<String>, Option<RequireClause>, bool)>;
+
 /// `GRANT … IDENTIFIED BY 'pwd' | REQUIRE … | WITH GRANT OPTION` suffix that
 /// sqlparser's GRANT grammar does not take. Rewrites each privilege grant to
 /// its plain form and returns one entry per grant statement, aligned with the
 /// lowered `Statement::Grant`s (`None` when the statement has no suffix).
-fn extract_grant_auth_suffix(
-    sql: &str,
-) -> Result<(
-    String,
-    Vec<Option<(Option<String>, Option<RequireClause>, bool)>>,
-)> {
+fn extract_grant_auth_suffix(sql: &str) -> Result<(String, Vec<GrantAuthSuffix>)> {
     let bytes = sql.as_bytes();
     let mut out = String::new();
-    let mut ops: Vec<Option<(Option<String>, Option<RequireClause>, bool)>> = Vec::new();
+    let mut ops: Vec<GrantAuthSuffix> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if keyword_at(bytes, i, "GRANT") && !preceded_by_keyword(bytes, i, "SHOW") {
-            if let Some(end) = statement_end(bytes, i)
-                && let Some((suffix, has_on)) = scan_grant_suffix(bytes, i, end)
-            {
-                if !has_on {
-                    i = push_sql_char(&mut out, sql, i);
-                    continue;
-                }
-                match suffix {
-                    Some(start) => {
-                        let (auth, require, with_grant) =
-                            parse_grant_auth_suffix(bytes, start, end)?;
-                        out.push_str(sql[i..start].trim_end());
-                        if with_grant {
-                            out.push_str(" WITH GRANT OPTION");
-                        }
-                        ops.push(Some((auth, require, with_grant)));
-                    }
-                    None => {
-                        out.push_str(&sql[i..end]);
-                        ops.push(None);
-                    }
-                }
-                i = end;
+        if keyword_at(bytes, i, "GRANT")
+            && !preceded_by_keyword(bytes, i, "SHOW")
+            && let Some(end) = statement_end(bytes, i)
+            && let Some((suffix, has_on)) = scan_grant_suffix(bytes, i, end)
+        {
+            if !has_on {
+                i = push_sql_char(&mut out, sql, i);
                 continue;
             }
+            match suffix {
+                Some(start) => {
+                    let (auth, require, with_grant) = parse_grant_auth_suffix(bytes, start, end)?;
+                    out.push_str(sql[i..start].trim_end());
+                    if with_grant {
+                        out.push_str(" WITH GRANT OPTION");
+                    }
+                    ops.push(Some((auth, require, with_grant)));
+                }
+                None => {
+                    out.push_str(&sql[i..end]);
+                    ops.push(None);
+                }
+            }
+            i = end;
+            continue;
         }
         if let Some(end) = skip_comment_or_literal(bytes, i) {
             out.push_str(&sql[i..end]);
@@ -9257,20 +9284,20 @@ fn skip_comment_or_literal(bytes: &[u8], i: usize) -> Option<usize> {
         j
     };
     match bytes[i] {
-        b'#' => return Some(end_of_line(i + 1)),
+        b'#' => Some(end_of_line(i + 1)),
         b'-' if bytes.get(i + 1) == Some(&b'-')
             && bytes
                 .get(i + 2)
                 .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_control()) =>
         {
-            return Some(end_of_line(i + 2));
+            Some(end_of_line(i + 2))
         }
         b'/' if bytes.get(i + 1) == Some(&b'*') => {
             let mut j = i + 2;
             while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
                 j += 1;
             }
-            return Some((j + 2).min(bytes.len()));
+            Some((j + 2).min(bytes.len()))
         }
         b'\'' | b'"' | b'`' => {
             let quote = bytes[i];
@@ -9289,7 +9316,7 @@ fn skip_comment_or_literal(bytes: &[u8], i: usize) -> Option<usize> {
                     _ => j += 1,
                 }
             }
-            return Some(bytes.len());
+            Some(bytes.len())
         }
         _ => None,
     }
@@ -9556,15 +9583,14 @@ fn extract_misc_allowlist(sql: &str) -> Result<(String, Vec<Option<Statement>>)>
         // dedicated node.
         if keyword_at(bytes, i, "ALTER") {
             let after_alter = skip_ws(bytes, i + "ALTER".len());
-            if keyword_at(bytes, after_alter, "TABLE") {
-                if let Some((stmt, end)) =
+            if keyword_at(bytes, after_alter, "TABLE")
+                && let Some((stmt, end)) =
                     try_parse_alter_stats_extended(bytes, after_alter + "TABLE".len())?
-                {
-                    out.push_str("SET NAMES '__sealdb_misc__'");
-                    ops.push(Some(stmt));
-                    i = end;
-                    continue;
-                }
+            {
+                out.push_str("SET NAMES '__sealdb_misc__'");
+                ops.push(Some(stmt));
+                i = end;
+                continue;
             }
         }
         if keyword_at(bytes, i, "SET") {
@@ -10501,7 +10527,7 @@ fn parse_table_name_list(bytes: &[u8], mut i: usize) -> Result<(Vec<TableName>, 
 
 /// Parse the `[(lo, hi), …]` handle ranges of `ADMIN CHECK INDEX <t> <idx>`.
 /// TiDB treats each range as half-open `[lo, hi)` over the row handle.
-fn parse_handle_ranges(bytes: &[u8], mut i: usize) -> (Vec<(i64, i64)>, usize) {
+fn parse_handle_ranges(bytes: &[u8], i: usize) -> (Vec<(i64, i64)>, usize) {
     fn number(bytes: &[u8], mut i: usize) -> Option<(i64, usize)> {
         i = skip_ws(bytes, i);
         let start = i;
@@ -11436,10 +11462,10 @@ fn try_parse_table_priv_revoke(bytes: &[u8], start: usize) -> Result<Option<(Sta
     )))
 }
 
-fn parse_table_priv_list(
-    bytes: &[u8],
-    mut i: usize,
-) -> Result<Option<(Vec<PrivElem>, Vec<String>, usize)>> {
+/// `(privileges, dynamic privileges, next offset)` of a GRANT/REVOKE list.
+type TablePrivList = Option<(Vec<PrivElem>, Vec<String>, usize)>;
+
+fn parse_table_priv_list(bytes: &[u8], mut i: usize) -> Result<TablePrivList> {
     let mut privs = Vec::new();
     let mut dynamic_privs = Vec::new();
     loop {
@@ -12352,6 +12378,8 @@ enum AlterPartOp {
     /// `ORDER BY <cols>` — a no-op in TiDB (with a warning when the table has
     /// a clustered index); sqlparser has no grammar for it.
     OrderBy,
+    /// `ANALYZE PARTITION p0, p1` — accepted by TiDB as a no-op.
+    AnalyzePartition(Vec<String>),
 }
 
 /// `ALTER TABLE` table options TiDB accepts in the spec list
@@ -12851,7 +12879,12 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                         break;
                     }
                     if !keyword_at(bytes, j, "INTO") {
-                        return Err(Error::unsupported("REORGANIZE PARTITION without INTO"));
+                        // TiDB parses the spec and the DDL reports 8200 for
+                        // tables whose partition type cannot be reorganized.
+                        return Err(Error::new(
+                            sealdb_errno::ERR_UNSUPPORTED_DDL_OPERATION,
+                            "Unsupported reorganize partition",
+                        ));
                     }
                     j = skip_ws(bytes, j + "INTO".len());
                     if j >= bytes.len() || bytes[j] != b'(' {
@@ -12942,6 +12975,34 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                     ops.push(Some(AlterPartOp::CoalescePartition(num)));
                     i = skip_ws(bytes, end);
                     continue;
+                }
+                // `ALTER TABLE t ANALYZE PARTITION p0[, p1]`: TiDB accepts the
+                // statement and treats it as a no-op.
+                if keyword_at(bytes, after_name, "ANALYZE") {
+                    let after_analyze = skip_ws(bytes, after_name + "ANALYZE".len());
+                    if keyword_at(bytes, after_analyze, "PARTITION") {
+                        let mut j = skip_ws(bytes, after_analyze + "PARTITION".len());
+                        let mut names = Vec::new();
+                        loop {
+                            let (name, next) = read_ident(bytes, j);
+                            if name.is_empty() {
+                                break;
+                            }
+                            names.push(name);
+                            j = skip_ws(bytes, next);
+                            if j < bytes.len() && bytes[j] == b',' {
+                                j = skip_ws(bytes, j + 1);
+                                continue;
+                            }
+                            break;
+                        }
+                        let end = stmt_end(bytes, j);
+                        out.push_str(&sql[i..after_name]);
+                        out.push_str("ALGORITHM=INPLACE");
+                        ops.push(Some(AlterPartOp::AnalyzePartition(names)));
+                        i = skip_ws(bytes, end);
+                        continue;
+                    }
                 }
                 // Unsupported partition maintenance → DDL 8200.
                 for (kw, msg) in [
@@ -13422,12 +13483,21 @@ fn strip_placement_from_create(stmt: &str) -> (String, Option<String>) {
                 if j < bytes.len() && bytes[j] == b'=' {
                     j = skip_ws(bytes, j + 1);
                 }
-                if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"') {
-                    if let Ok((value, next)) = read_sql_string(bytes, j) {
-                        policy = Some(value);
-                        i = next;
-                        continue;
-                    }
+                if j < bytes.len()
+                    && (bytes[j] == b'\'' || bytes[j] == b'"')
+                    && let Ok((value, next)) = read_sql_string(bytes, j)
+                {
+                    policy = Some(value);
+                    i = next;
+                    continue;
+                }
+                // Unquoted identifier (`placement policy fivereplicas`) — the
+                // form TiDB's own tests use.
+                let (value, next) = read_ident(bytes, j);
+                if !value.is_empty() {
+                    policy = Some(value);
+                    i = next;
+                    continue;
                 }
             }
         }
@@ -13510,9 +13580,7 @@ fn trailing_constraint(prefix: &str) -> Option<(usize, Option<String>)> {
             while start > 0 && bytes[start - 1] != b'`' {
                 start -= 1;
             }
-            if start > 0 {
-                start -= 1;
-            }
+            start = start.saturating_sub(1);
         } else {
             while start > 0 && is_ident_byte(bytes[start - 1]) {
                 start -= 1;
@@ -13699,13 +13767,14 @@ fn strip_checks_from_create(stmt: &str) -> (String, Vec<CheckDef>) {
 /// sqlparser-rs MySQL dialect does not accept TiDB/MySQL `PARTITION BY`.
 /// Strip the clause and re-attach it after lowering, same pattern as
 /// `BEGIN PESSIMISTIC`.
+/// `(TTL, AFFINITY)` options extracted from each CREATE TABLE.
+type CreateTableOptions = (String, Vec<Option<TtlInfo>>, Vec<Option<String>>);
+
 /// Strip `TTL = expr` / `TTL_ENABLE = …` / `TTL_JOB_INTERVAL = …` and
 /// `AFFINITY [=] '…'` table options so sqlparser / PARTITION extract see a
 /// clean CREATE TABLE (...). One slot per CREATE TABLE. Repeated options keep
 /// the last value (TiDB semantics).
-fn extract_create_table_ttl(
-    sql: &str,
-) -> Result<(String, Vec<Option<TtlInfo>>, Vec<Option<String>>)> {
+fn extract_create_table_ttl(sql: &str) -> Result<CreateTableOptions> {
     let bytes = sql.as_bytes();
     let mut out = String::new();
     let mut ttls = Vec::new();
@@ -14589,6 +14658,12 @@ fn split_ident_words(item: &str) -> Vec<String> {
 fn parse_partition_by(bytes: &[u8], mut i: usize) -> Result<(PartitionOption, usize)> {
     // SUBPARTITION BY is accepted under RANGE/LIST (TiDB strips it) and
     // rejected under HASH/KEY with ErrSubpartition.
+    // `LINEAR KEY/HASH` parses but builds the ordinary (non-linear) form; DDL
+    // reports TiDB's 8200 warning after the table is built.
+    let linear = keyword_at(bytes, i, "LINEAR");
+    if linear {
+        i = skip_ws(bytes, i + "LINEAR".len());
+    }
     let tp = if keyword_at(bytes, i, "RANGE") {
         i = skip_ws(bytes, i + "RANGE".len());
         PartitionType::Range
@@ -14609,6 +14684,23 @@ fn parse_partition_by(bytes: &[u8], mut i: usize) -> Result<(PartitionOption, us
     if range_columns {
         i = skip_ws(bytes, i + "COLUMNS".len());
     }
+    // `KEY ALGORITHM = 1|2` is accepted (the value only steers the legacy
+    // key-hash function); any other value is a syntax error like TiDB's
+    // `PartitionKeyAlgorithmOpt`.
+    if matches!(tp, PartitionType::Key) && keyword_at(bytes, i, "ALGORITHM") {
+        i = skip_ws(bytes, i + "ALGORITHM".len());
+        if i < bytes.len() && bytes[i] == b'=' {
+            i = skip_ws(bytes, i + 1);
+        }
+        let (algorithm, end) = parse_u64_at(bytes, i)?;
+        if algorithm != 1 && algorithm != 2 {
+            return Err(Error::new(
+                sealdb_errno::ERR_SYNTAX,
+                "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use",
+            ));
+        }
+        i = skip_ws(bytes, end);
+    }
     if i >= bytes.len() || bytes[i] != b'(' {
         return Err(Error::unsupported("PARTITION BY expression"));
     }
@@ -14627,23 +14719,45 @@ fn parse_partition_by(bytes: &[u8], mut i: usize) -> Result<(PartitionOption, us
                 if num == 0 {
                     return Err(Error::unsupported("HASH/KEY PARTITIONS 0"));
                 }
-                (num, end)
+                (Some(num), end)
             } else {
-                (1u64, i)
+                (None, i)
             };
             let (has_sub, end) = parse_optional_subpartition(bytes, skip_ws(bytes, end))?;
             if has_sub {
                 return Err(subpartition_mix_error());
             }
+            // `PARTITION BY KEY (...)(PARTITION p0, PARTITION p1, …)` names the
+            // partitions; with no list TiDB generates `p0..p(n-1)`.
+            let (defs, end) = if end < bytes.len() && bytes[end] == b'(' {
+                let close = matching_paren(bytes, end)
+                    .ok_or_else(|| Error::unsupported("HASH/KEY partition list"))?;
+                let body = std::str::from_utf8(&bytes[end + 1..close])
+                    .map_err(|_| Error::new(ERR_PARSE_ERROR, "invalid HASH/KEY partitions"))?;
+                (parse_hash_key_defs(body)?, close + 1)
+            } else {
+                (Vec::new(), end)
+            };
+            let num = if defs.is_empty() {
+                num.unwrap_or(1)
+            } else {
+                if let Some(num) = num
+                    && num != defs.len() as u64
+                {
+                    return Err(Error::new(1484, "Wrong number of partitions defined"));
+                }
+                defs.len() as u64
+            };
             Ok((
                 PartitionOption {
                     tp,
                     column,
                     columns,
                     expr,
-                    defs: Vec::new(),
+                    defs,
                     num,
                     subpartition_ignored: false,
+                    linear,
                     range_columns,
                     interval_expr: None,
                     interval_first: None,
@@ -14681,6 +14795,7 @@ fn parse_partition_by(bytes: &[u8], mut i: usize) -> Result<(PartitionOption, us
                     num: defs.len() as u64,
                     defs,
                     subpartition_ignored: has_sub,
+                    linear: false,
                     range_columns,
                     interval_expr: None,
                     interval_first: None,
@@ -14712,6 +14827,7 @@ fn parse_partition_by(bytes: &[u8], mut i: usize) -> Result<(PartitionOption, us
                     num: defs.len() as u64,
                     defs,
                     subpartition_ignored: has_sub,
+                    linear: false,
                     range_columns,
                     interval_expr: None,
                     interval_first: None,
@@ -14892,6 +15008,7 @@ fn parse_range_interval(
             num: defs.len() as u64,
             defs,
             subpartition_ignored: false,
+            linear: false,
             range_columns,
             interval_expr: Some(interval_expr),
             interval_first: Some(first),
@@ -15007,6 +15124,14 @@ pub fn expand_interval_defs(
     }
     if defs.is_empty() {
         return Err(Error::unsupported("INTERVAL produced no partitions"));
+    }
+    // TiDB `mysql.PartitionCountLimit` (8192): an INTERVAL range that would
+    // produce more partitions is rejected before any DDL work (1499).
+    if defs.len() > 8192 {
+        return Err(Error::new(
+            1499,
+            "Too many partitions (including subpartitions) were defined",
+        ));
     }
     Ok(defs)
 }
@@ -15567,7 +15692,7 @@ fn escape_mysql_literal(value: &str) -> String {
 
 fn decode_partition_hex(body: &str) -> Option<Vec<u8>> {
     let body = body.trim();
-    if body.len() % 2 != 0 {
+    if !body.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(body.len() / 2);
@@ -15781,34 +15906,51 @@ fn parse_list_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<Vec<Partit
     Ok(defs)
 }
 
+/// `PARTITION BY KEY (...)(PARTITION p0 [COMMENT '…'], …)` definition list.
+/// HASH/KEY partitions have no VALUES clause, only a name plus the optional
+/// COMMENT / PLACEMENT POLICY options.
+fn parse_hash_key_defs(body: &str) -> Result<Vec<PartitionDef>> {
+    let mut defs = Vec::new();
+    for (raw_start, raw_end) in split_top_level_ranges(body) {
+        let raw = &body[raw_start..raw_end];
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let bytes = item.as_bytes();
+        let mut i = skip_ws(bytes, 0);
+        if !keyword_at(bytes, i, "PARTITION") {
+            return Err(Error::unsupported("HASH/KEY partition item"));
+        }
+        i = skip_ws(bytes, i + "PARTITION".len());
+        let name_end = skip_ident_or_quoted(bytes, i);
+        let name = item[i..name_end].trim().trim_matches('`').to_string();
+        if name.is_empty() {
+            return Err(Error::unsupported("HASH/KEY partition name"));
+        }
+        i = skip_ws(bytes, name_end);
+        let mut def = PartitionDef::named(name);
+        parse_partition_def_options(bytes, i, &mut def)?;
+        defs.push(def);
+    }
+    if defs.is_empty() {
+        return Err(Error::unsupported("HASH/KEY without partitions"));
+    }
+    Ok(defs)
+}
+
 fn split_defs(body: &str) -> Vec<String> {
-    split_top_level_ranges(body)
+    split_top_level_ranges_quoted(body)
         .into_iter()
         .map(|(s, e)| body[s..e].to_string())
         .collect()
 }
 
-/// Byte ranges of `body` split on depth-0 commas (quotes are not special:
-/// partition definitions have none at this level).
+/// Byte ranges of `body` split on depth-0 commas. Quoted literals are skipped
+/// so a `)` inside a bound (`VALUES LESS THAN ('6)nvX^uj0UGxqX')`) does not
+/// close the definition list early and swallow the following partitions.
 fn split_top_level_ranges(body: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0usize;
-    for (i, ch) in body.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' if depth == 0 => {
-                out.push((start, i));
-                start = i + ch.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    if !body[start..].trim().is_empty() {
-        out.push((start, body.len()));
-    }
-    out
+    split_top_level_ranges_quoted(body)
 }
 
 fn parse_u64_at(bytes: &[u8], i: usize) -> Result<(u64, usize)> {
@@ -17377,19 +17519,21 @@ fn lower_update(update: &Update) -> Result<Statement> {
     }))
 }
 
-/// Lower the UPDATE target list, accepting `t1, t2, t3` / `t1 JOIN t2 JOIN t3`
-/// chains. Returns the first table, its join (if any), the remaining joins and
-/// the join conditions that do not fit on the first join.
-fn lower_update_tables(
-    table: &TableWithJoins,
-) -> Result<(
+/// First table, its join, remaining joins, join conditions and CTE list of an
+/// UPDATE target.
+type UpdateTables = (
     TableName,
     Option<Join>,
     Vec<Join>,
     Vec<ExprNode>,
     Vec<String>,
     Vec<CommonTableExpression>,
-)> {
+);
+
+/// Lower the UPDATE target list, accepting `t1, t2, t3` / `t1 JOIN t2 JOIN t3`
+/// chains. Returns the first table, its join (if any), the remaining joins and
+/// the join conditions that do not fit on the first join.
+fn lower_update_tables(table: &TableWithJoins) -> Result<UpdateTables> {
     fn collect(
         item: &crate::ast::FromItem,
         names: &mut Vec<TableName>,
@@ -17996,12 +18140,10 @@ fn replace_assign_operator(text: &str) -> String {
                 while i < bytes.len() {
                     let ch = bytes[i];
                     out.push(ch as char);
-                    if ch == b'\\' && quote != b'`' {
-                        if i + 1 < bytes.len() {
-                            out.push(bytes[i + 1] as char);
-                            i += 2;
-                            continue;
-                        }
+                    if ch == b'\\' && quote != b'`' && i + 1 < bytes.len() {
+                        out.push(bytes[i + 1] as char);
+                        i += 2;
+                        continue;
                     }
                     i += 1;
                     if ch == quote {
@@ -20391,7 +20533,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 sqlparser::ast::TrimWhereField::Trailing => "trailing",
             });
             let what = match trim_what {
-                Some(what) => Some(lower_expr(&what)?),
+                Some(what) => Some(lower_expr(what)?),
                 None => None,
             };
             match (direction, what) {
@@ -21023,7 +21165,7 @@ fn bit_literal_bytes(bits: &str) -> Result<Vec<u8>> {
 /// with a leading zero (`0x2` is `0x02`), so `concat_ws(0x2, …)` works.
 fn decode_hex_literal(hex: &str) -> Result<Vec<u8>> {
     let padded;
-    let h = if hex.len() % 2 == 0 {
+    let h = if hex.len().is_multiple_of(2) {
         hex.as_bytes()
     } else {
         padded = format!("0{hex}");
@@ -21422,7 +21564,7 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
         AlterTableOperation::AlterColumn { column_name, op } => match op {
             AlterColumnOperation::SetDefault { value } => Ok(AlterTableSpec::AlterColumnDefault {
                 name: column_name.value.clone(),
-                default: Some(default_value_text(&column_name.value, &value, true)?),
+                default: Some(default_value_text(&column_name.value, value, true)?),
             }),
             AlterColumnOperation::DropDefault => Ok(AlterTableSpec::AlterColumnDefault {
                 name: column_name.value.clone(),

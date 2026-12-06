@@ -347,9 +347,11 @@ mod tests {
         // the hint path's inner-plan handling.
         let filtered_probe = PhysicalPlan::Selection {
             child: Box::new(PhysicalPlan::table_reader("dt", Vec::new())),
-            filter: sealdb_parser::ast::ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
-                datum: sealdb_types::Datum::I64(1),
-            }),
+            filter: sealdb_parser::ast::ExprNode::Value(
+                sealdb_parser::ast::expressions::ValueExpr {
+                    datum: sealdb_types::Datum::I64(1),
+                },
+            ),
             est_rows: None,
         };
         assert!(

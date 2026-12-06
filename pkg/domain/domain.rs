@@ -1044,7 +1044,7 @@ impl Domain {
                 let base = inner.meta.peek_auto_random(table_id);
                 (base, base)
             });
-        let mut first = seek_first_auto_id(i128::from(cursor), increment, offset);
+        let first = seek_first_auto_id(i128::from(cursor), increment, offset);
         let mut first = i64::try_from(first).unwrap_or(i64::MAX);
         if first > end {
             let base = end.max(inner.meta.peek_auto_random(table_id));

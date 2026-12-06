@@ -2083,6 +2083,21 @@ fn index_key_values(
         {
             values[pos] = cast;
         }
+        // TiDB's ranger converts an integer/real key bound only when the
+        // conversion is exact: `a = 1.0` on an `INT` key seeks `1`, while
+        // `a = 1.1` keeps the decimal, which matches no stored integer key
+        // (SQL compares `1 = 1.1` as false).
+        if matches!(
+            column.field_type.eval_type(),
+            sealdb_types::field_type::EvalType::Int | sealdb_types::field_type::EvalType::Real
+        ) && matches!(
+            values[pos],
+            sealdb_types::Datum::Decimal(_) | sealdb_types::Datum::F64(_)
+        ) && let Ok(cast) = values[pos].cast(&column.field_type)
+            && cast.compare(&values[pos]) == std::cmp::Ordering::Equal
+        {
+            values[pos] = cast;
+        }
     }
     Some(values)
 }
@@ -5590,6 +5605,13 @@ fn statement_summary_rows(columns: &[String]) -> Vec<Vec<sealdb_types::Datum>> {
                     "SUM_WARNINGS" => Datum::I64(row.sum_warnings as i64),
                     "PLAN_CACHE_HITS" => Datum::I64(row.plan_cache_hits as i64),
                     "PLAN_IN_CACHE" => Datum::I64(i64::from(row.plan_in_cache)),
+                    "TABLE_NAMES" => {
+                        if row.table_names.is_empty() {
+                            Datum::Null
+                        } else {
+                            bytes(&row.table_names.join(","))
+                        }
+                    }
                     "PLAN_IN_BINDING"
                     | "SUM_COP_TASK_NUM"
                     | "MEMORY_USAGE"

@@ -575,7 +575,12 @@ fn window_order_covers(
     true
 }
 
-fn format_over(part: &[String], order: &[String], order_desc: &[bool], win: &WindowFuncExpr) -> String {
+fn format_over(
+    part: &[String],
+    order: &[String],
+    order_desc: &[bool],
+    win: &WindowFuncExpr,
+) -> String {
     let mut s = String::from("over(");
     let mut first = true;
     if !part.is_empty() {
@@ -736,8 +741,9 @@ fn maybe_index_for_window(
         .collect();
     needed.sort();
     needed.dedup();
-    let covering =
-        |index: &sealdb_meta::model::IndexInfo| -> bool { !needs_all && info.index_covers(index, &needed) };
+    let covering = |index: &sealdb_meta::model::IndexInfo| -> bool {
+        !needs_all && info.index_covers(index, &needed)
+    };
     // PRIMARY first: it leads both the covering and the ordered choice on the
     // clustered-index suites. An ordered index only wins when it also covers
     // every column the window (and its parent) reads, otherwise the read
@@ -837,7 +843,11 @@ pub(crate) fn window_result_column_id(
             .filter(|s| !s.is_empty())
             .unwrap_or(current_db);
         if let Some(info) = is.and_then(|is| is.table_by_name(schema, from.resolve_name())) {
-            let extra = if info.pk_is_handle || info.common_handle { 2 } else { 3 };
+            let extra = if info.pk_is_handle || info.common_handle {
+                2
+            } else {
+                3
+            };
             return info.columns.len() + extra;
         }
     }
@@ -878,7 +888,6 @@ pub(crate) fn first_window_result_column_id(
     let base = window_result_column_id(select, is, current_db) + expr_parts;
     if windows > 1 { base + windows } else { base }
 }
-
 
 /// TiDB `partitionByIsPrefixOfClusteredIndex`: every `PARTITION BY` key is a
 /// plain column and names, in order, the leading columns of the clustered
@@ -1048,7 +1057,9 @@ fn derived_window_limit(
 /// filter is a single conjunct on the window's result column.
 pub(crate) fn window_row_bound(selection: &ExprNode, win_col: usize) -> Option<u64> {
     window_row_bound_filtered(selection, |column| {
-        column.schema.is_none() && column.table.is_none() && column.name == format!("Column#{win_col}")
+        column.schema.is_none()
+            && column.table.is_none()
+            && column.name == format!("Column#{win_col}")
     })
 }
 
@@ -1065,9 +1076,8 @@ pub(crate) fn window_row_bound_for_alias(
         (column.schema.is_none()
             && column.table.is_none()
             && column.name == format!("Column#{win_col}"))
-            || alias.is_some_and(|alias| {
-                !alias.is_empty() && column.name.eq_ignore_ascii_case(alias)
-            })
+            || alias
+                .is_some_and(|alias| !alias.is_empty() && column.name.eq_ignore_ascii_case(alias))
     })
 }
 

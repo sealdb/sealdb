@@ -4,6 +4,66 @@
 //! prepared SQL template (with `?`) as the Domain plan-cache key so EXECUTE
 //! with different USING literals shares one entry.
 
+/// TiDB `FieldType` of a bound parameter (`parseParamTypes`). A cached plan is
+/// only reused when the incoming parameter types are compatible
+/// (`checkTypesCompatibility4PC`), so `@p = '1'` and `@p = 1`, or a 20-digit
+/// and a 55-digit decimal, do not share a `Batch_Point_Get`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamTypeSig {
+    Null,
+    /// `BIGINT` / `BIGINT UNSIGNED` (`Int` carries the unsigned flag: TiDB
+    /// treats them as different parameter types).
+    Int {
+        unsigned: bool,
+    },
+    /// `DECIMAL(flen, frac)`; compatibility needs the cached `flen`/`frac` to
+    /// be at least the incoming ones.
+    Decimal {
+        flen: i32,
+        frac: i32,
+    },
+    /// `FLOAT` / `DOUBLE`.
+    Real,
+    /// `VARCHAR` / `VARSTRING` / `BLOB`: the length and the exact type do not
+    /// matter, only that both parameters are strings.
+    Str,
+    /// `DATE` / `DATETIME` / `TIMESTAMP`.
+    Time,
+    /// `TIME`.
+    Duration,
+    Json,
+    Other,
+}
+
+impl ParamTypeSig {
+    /// TiDB `checkTypesCompatibility4PC`: `self` is the cached entry's
+    /// parameter type, `other` the incoming one.
+    pub fn compatible_with(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Int { unsigned: cached }, Self::Int { unsigned: incoming }) => {
+                cached == incoming
+            }
+            (
+                Self::Decimal { flen, frac },
+                Self::Decimal {
+                    flen: new_flen,
+                    frac: new_frac,
+                },
+            ) => flen >= new_flen && frac >= new_frac,
+            _ => self == other,
+        }
+    }
+
+    /// Whether every cached type accepts the incoming parameter list.
+    pub fn all_compatible(cached: &[Self], incoming: &[Self]) -> bool {
+        cached.len() == incoming.len()
+            && cached
+                .iter()
+                .zip(incoming)
+                .all(|(cached, incoming)| cached.compatible_with(incoming))
+    }
+}
+
 /// Normalize prepared SQL for use as a plan-cache key.
 ///
 /// Collapses runs of whitespace and trims; leaves `?` markers intact so

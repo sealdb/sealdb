@@ -10,11 +10,13 @@ use sealdb_parser::ast::ddl::TableName;
 use sealdb_parser::ast::expressions::{ColumnNameExpr, ExprNode, ValueExpr};
 use sealdb_parser::ast::{
     CommonTableExpression, CteMaterialize, ExplainFormat, InsertStmt,
-    IsolationLevel as AstIsolation, PrivilegeType, SelectStmt, SetVarScope, Statement,
-    UserIdentity, WithClause,
+    IsolationLevel as AstIsolation, PrivilegeType, ResultSetNode, SelectStmt, SetOprStmt,
+    SetVarScope, Statement, UserIdentity, WithClause,
 };
 use sealdb_parser::charset::Collation;
 use sealdb_parser::format::RestoreCtx;
+use sealdb_parser::opcode::Op;
+use sealdb_planner::ParamTypeSig;
 use sealdb_planner::{PartitionPruneMode, PhysicalPlan, PlanBuilder, normalize_prep_cache_key};
 use sealdb_sessiontxn::TxnManager;
 use sealdb_types::Datum;
@@ -209,6 +211,17 @@ pub struct Session {
     /// When set, Domain plan-cache lookup/insert uses this key instead of
     /// restored bound SQL (prepared `?` template).
     plan_cache_key: Mutex<Option<String>>,
+    /// The prepared template carries `?` markers (TiDB `paramNum > 0`), which
+    /// makes some over-optimized plans uncacheable.
+    plan_cache_has_params: Mutex<bool>,
+    /// The `EXECUTE … USING` values bound into the statement being planned.
+    /// `bind_sql` splices them in as plain literals, so TiDB's `ParamMarker`
+    /// checks (`MaybeOverOptimized4PlanCache`) have to match the datums back.
+    plan_cache_params: Mutex<Vec<sealdb_types::Datum>>,
+    /// TiDB `parseParamTypes` for the `EXECUTE … USING` values: a cached plan
+    /// is reused only when its parameter types are compatible
+    /// (`checkTypesCompatibility4PC`).
+    plan_cache_param_types: Mutex<Vec<ParamTypeSig>>,
     collation: Mutex<Collation>,
     sql_mode: Mutex<String>,
     /// TiDB `time_zone` (default `SYSTEM`).
@@ -377,6 +390,9 @@ impl Session {
             prepared: Mutex::new(HashMap::new()),
             cache_plans: Mutex::new(false),
             plan_cache_key: Mutex::new(None),
+            plan_cache_has_params: Mutex::new(false),
+            plan_cache_params: Mutex::new(Vec::new()),
+            plan_cache_param_types: Mutex::new(Vec::new()),
             collation: Mutex::new(Collation::default_for_charset(
                 &globals.character_set_connection,
             )),
@@ -616,6 +632,19 @@ impl Session {
                 .as_deref()
                 .filter(|_| stmt_summary_enabled(self))
                 .and_then(sealdb_expression::stmt_summary::begin);
+            // `information_schema.statements_summary.TABLE_NAMES`: the
+            // `db.table` labels of every table the statement touches.
+            let summary_tables = single_stmt_text
+                .as_deref()
+                .map(|_| {
+                    let db = self
+                        .current_db
+                        .lock()
+                        .expect("session current_db lock")
+                        .clone();
+                    stmt_summary_table_names(&stmt, &db)
+                })
+                .unwrap_or_default();
             // `/*+ SET_VAR(var=value) */` applies to this statement only.
             let (set_var_state, set_var_warnings) = self.begin_set_var_hint(sql);
             *self
@@ -688,7 +717,15 @@ impl Session {
                 Ok(result) => result,
                 Err(error) => {
                     if let Some(text) = single_stmt_text.as_deref() {
-                        record_stmt_summary(self, summary_id, text, false, 0, false);
+                        record_stmt_summary(
+                            self,
+                            summary_id,
+                            text,
+                            false,
+                            0,
+                            false,
+                            &summary_tables,
+                        );
                     }
                     return Err(error);
                 }
@@ -702,8 +739,19 @@ impl Session {
             if let Some(warning) = noop_warning {
                 result.warnings.push(warning);
             }
+            // HASH/KEY partition metadata warnings (LINEAR fallback, stripped
+            // SUBPARTITION BY) are reported by the DDL that built the table.
+            result.warnings.extend(partition_create_warnings(&stmt));
             if let Some(text) = single_stmt_text.as_deref() {
-                record_stmt_summary(self, summary_id, text, true, result.warnings.len(), false);
+                record_stmt_summary(
+                    self,
+                    summary_id,
+                    text,
+                    true,
+                    result.warnings.len(),
+                    false,
+                    &summary_tables,
+                );
             }
             // TiDB resets the warning buffer at the start of every statement, so
             // a statement that produced warnings replaces the previous list.
@@ -1628,6 +1676,16 @@ impl Session {
     }
 
     fn execute_one_inner(&self, stmt: &Statement) -> Result<QueryResult> {
+        // `GROUP BY <n>` names the n-th SELECT-list item. Resolve the ordinal
+        // before any check or plan build sees the literal constant.
+        let expanded_group_by;
+        let stmt = match expand_group_by_ordinals(stmt)? {
+            Some(expanded) => {
+                expanded_group_by = expanded;
+                &expanded_group_by
+            }
+            None => stmt,
+        };
         // Publish this session's `tidb_window_concurrency` for the planner and
         // executor (thread-local), so a suite that changes it cannot leak its
         // value into a later session on the same thread.
@@ -2103,6 +2161,36 @@ impl Session {
                         AdminOp::ReloadStatsExtended => {
                             self.require_extended_stats_enabled()?;
                         }
+                        AdminOp::FlushSessionPlanCache => {
+                            // TiDB `FlushSessionPlanCache`: with the prepared
+                            // plan cache disabled the flush is a no-op warning.
+                            if !prepared_plan_cache_enabled(self) {
+                                let warning = (
+                                    1105,
+                                    "The plan cache is disable. So there no need to flush the plan cache"
+                                        .to_string(),
+                                );
+                                *self
+                                    .last_warnings
+                                    .lock()
+                                    .expect("session last_warnings lock") = vec![warning.clone()];
+                                return Ok(QueryResult {
+                                    columns: Vec::new(),
+                                    rows: Vec::new(),
+                                    warnings: vec![warning],
+                                    affected_rows: 0,
+                                    info: String::new(),
+                                });
+                            }
+                            self.domain.plan_cache().clear();
+                        }
+                        AdminOp::FlushGlobalPlanCache => {
+                            // TiDB only implements the session scope.
+                            return Err(sealdb_errno::Error::new(
+                                1105,
+                                "Do not support the 'admin flush global scope.'".to_string(),
+                            ));
+                        }
                         AdminOp::Other => {}
                     }
                     return Ok(empty_result());
@@ -2487,10 +2575,21 @@ impl Session {
                 return Ok(empty_result());
             }
             Statement::Deallocate(dealloc) => {
-                self.prepared
+                let removed = self
+                    .prepared
                     .lock()
                     .expect("session prepared lock")
                     .remove(&dealloc.name.to_ascii_lowercase());
+                // TiDB `tidb_ignore_prepared_cache_close_stmt` (default OFF):
+                // closing a prepared statement evicts its cached plan, unless
+                // the flag keeps the entry so a re-PREPARE hits it.
+                if !ignore_prepared_cache_close_stmt(self)
+                    && let Some(prepared) = removed
+                {
+                    self.domain
+                        .plan_cache()
+                        .remove_prefix(&normalize_prep_cache_key(&prepared.sql));
+                }
                 return Ok(empty_result());
             }
             Statement::CreateBinding(create) => {
@@ -2637,16 +2736,39 @@ impl Session {
                         .expect("session partition prune mode lock"),
                     PartitionPruneMode::Static
                 );
-                let cacheable = !prepared.sql.to_ascii_lowercase().contains("(select")
+                let cacheable = prepared_plan_cache_enabled(self)
+                    && !prepared.sql.to_ascii_lowercase().contains("(select")
                     && !static_prune
                     && prepared_plan_cache_skip_warnings_sql(&prepared.sql, &prepared.db)
                         .is_empty();
                 *self.cache_plans.lock().expect("session cache flag lock") = cacheable;
+                // TiDB keys the prepared plan cache on the *parameter types*
+                // as well as the template (`lookupPlanCache(key, paramTypes)`),
+                // so `@p = 1` (signed) and `@p = 18446744073709551615`
+                // (unsigned) do not share an entry.
+                let param_sig = param_type_signature(&using);
                 *self
                     .plan_cache_key
                     .lock()
-                    .expect("session plan cache key lock") =
-                    Some(normalize_prep_cache_key(&prepared.sql));
+                    .expect("session plan cache key lock") = Some(format!(
+                    "{}/*params={param_sig}*/",
+                    normalize_prep_cache_key(&prepared.sql)
+                ));
+                *self
+                    .plan_cache_param_types
+                    .lock()
+                    .expect("session plan cache param types lock") = param_type_sigs(&using);
+                *self
+                    .plan_cache_has_params
+                    .lock()
+                    .expect("session plan cache has params lock") = prepared.sql.contains('?');
+                *self
+                    .plan_cache_params
+                    .lock()
+                    .expect("session plan cache params lock") = using
+                    .iter()
+                    .filter_map(|param| param.const_datum())
+                    .collect();
                 // Resolve unqualified names against the PREPARE-time database.
                 let prev_db = self
                     .current_db
@@ -2681,6 +2803,7 @@ impl Session {
                         .last_plan_from_cache
                         .lock()
                         .expect("session last plan from cache lock");
+                    let tables = stmt_summary_table_names(&inner, &prepared.db);
                     sealdb_expression::stmt_summary::finish(
                         id,
                         &prepared.sql,
@@ -2688,6 +2811,7 @@ impl Session {
                         success,
                         warnings,
                         plan_hit,
+                        &tables,
                     );
                 }
                 *self
@@ -2700,6 +2824,14 @@ impl Session {
                     .plan_cache_key
                     .lock()
                     .expect("session plan cache key lock") = None;
+                *self
+                    .plan_cache_has_params
+                    .lock()
+                    .expect("session plan cache has params lock") = false;
+                self.plan_cache_params
+                    .lock()
+                    .expect("session plan cache params lock")
+                    .clear();
                 return result;
             }
             Statement::Begin(begin) => {
@@ -3146,6 +3278,15 @@ impl Session {
         // Refuse unknown table qualifiers (`xxxxx.a`, or bare `t.a` when the
         // FROM item is aliased as `tmp`) with TiDB's 1054 clause wording.
         validate_statement_column_refs(&expanded)?;
+        // `FROM t PARTITION (p5)` naming a partition `t` does not have is 1735,
+        // raised before planning like TiDB's executor builder.
+        validate_statement_partition_names(&expanded, &is, &current_db)?;
+        // The plan-cache value analysis reproduces TiDB's `ParamMarker` type
+        // checks (`allowCmpArgsRefining4PlanCache`), which read the parameter's
+        // own type. The normalizations below fold a bound literal into the
+        // column type (`audit_id = 'x'` → `audit_id = 0`), which erases the
+        // parameter's type, so keep the pre-normalized statement for it.
+        let mut plan_cache_stmt = expanded.clone();
         // `ENUM`/`SET` numeric constants become member labels before planning so
         // index point gets encode the stored label (`a = 1` → `a = 'a'`).
         sealdb_planner::normalize_enum_constants(&mut expanded, Some(&is), &current_db);
@@ -3174,6 +3315,7 @@ impl Session {
         }
         if needs_user_var_subst(&expanded) {
             expanded = subst_user_vars_in_stmt(self, &expanded);
+            plan_cache_stmt = subst_user_vars_in_stmt(self, &plan_cache_stmt);
         } // TiDB `init exec`: an uncorrelated scalar subquery is evaluated once
         // during optimization, so `EXPLAIN` shows its value instead of an
         // `Apply`.
@@ -3200,6 +3342,7 @@ impl Session {
             return Ok(show_variables_result(self, show));
         }
         check_group_by_ambiguity(stmt)?;
+        check_window_func_arguments(stmt)?;
         check_only_full_group_by(self, stmt, &is)?;
         check_collate_on_enum_set(stmt, &current_db, &is)?;
         if let Some(result) = system_var_result(self, stmt)? {
@@ -3338,10 +3481,20 @@ impl Session {
         };
         // Cost model version changes the chosen access path; keep it in the
         // Domain-shared plan-cache key so sessions cannot cross-read plans.
+        // The connection collation decides how string comparisons seek, so a
+        // charset/collation change misses the cache (TiDB invalidates too).
+        let collation = self
+            .collation
+            .lock()
+            .expect("session collation lock")
+            .name
+            .clone();
         let cache_key = if cost_model_version == 2 {
-            cache_key
+            format!("{cache_key}/*collation={collation}*/")
         } else {
-            format!("{cache_key}/*cost_model_version={cost_model_version}*/")
+            format!(
+                "{cache_key}/*cost_model_version={cost_model_version}*//*collation={collation}*/"
+            )
         };
         // `mysql.opt_rule_blacklist` / `mysql.expr_pushdown_blacklist`: load the
         // Domain snapshot lazily (or after `ADMIN RELOAD`) and publish it for
@@ -3394,15 +3547,32 @@ impl Session {
                                                         // cop filters, or pruned partitions would answer a later USING
                                                         // list incorrectly. The cache still accounts a hit so shared
                                                         // plan-cache statistics match TiDB.
-                                                        let cached = cache
-                                                            .get(&cache_key, schema_ver)
-                                                            .is_some();
-                                                        // TiDB reports the prepared
-                                                        // statement's plan-cache probe
-                                                        // through `@@last_plan_from_cache`.
-                                                        *self.last_plan_from_cache.lock().expect(
-                                                            "session last plan from cache lock",
-                                                        ) = cached;
+                                                        //
+                                                        // TiDB only reuses a cached plan when its access paths can
+                                                        // be rebuilt for the new values (`RebuildPlan4CachedPlan`).
+                                                        // A plan whose operator layout changed cannot be rebuilt
+                                                        // (`pk = 1` caches a `Point_Get`, `pk = 1.1` needs a
+                                                        // `TableDual`), so it counts as a miss and the cached entry
+                                                        // stays: a failed rebuild poisons `SkipPlanCache`, so TiDB
+                                                        // does not store the fallback plan either.
+                                                        let param_types = self
+                                                            .plan_cache_param_types
+                                                            .lock()
+                                                            .expect("session plan cache param types lock")
+                                                            .clone();
+                                                        let cached_shape = cache.peek_shape(
+                                                            &cache_key,
+                                                            schema_ver,
+                                                            &param_types,
+                                                        );
+                                                        if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
+                                                            eprintln!(
+                                                                "DBGKEY key={cache_key} shape={cached_shape:?} params={:?}",
+                                                                self.plan_cache_params
+                                                                    .lock()
+                                                                    .expect("session plan cache params lock")
+                                                            );
+                                                        }
                                                         let plan = self.planner.build_with_schema(
                                                             stmt,
                                                             Some(&is),
@@ -3410,20 +3580,82 @@ impl Session {
                                                             Some(stats.as_ref()),
                                                             prune_mode,
                                                         )?;
-                                                        if !cached {
+                                                        let shape =
+                                                            sealdb_planner::plan_cache_shape(&plan);
+                                                        let mut cached =
+                                                            cached_shape.as_deref() == Some(shape.as_str());
+                                                        let skip_cache = exec_plan_skips_cache(
+                                                            *self
+                                                                .plan_cache_has_params
+                                                                .lock()
+                                                                .expect("session plan cache has params lock"),
+                                                            &plan_cache_stmt,
+                                                            &plan,
+                                                            &self
+                                                                .plan_cache_params
+                                                                .lock()
+                                                                .expect("session plan cache params lock"),
+                                                            &current_db,
+                                                            &is,
+                                                        );
+                                                        // `RebuildPlan4CachedPlan` aborts the hit when
+                                                        // rebuilding the ranges with the new values trips
+                                                        // a skip reason, so a matching entry still
+                                                        // reports a miss (it stays cached for later
+                                                        // executions).
+                                                        if cached && skip_cache.rebuild {
+                                                            cached = false;
+                                                        }
+                                                        if cached {
+                                                            let _ =
+                                                                cache.get(&cache_key, schema_ver, &param_types);
+                                                        } else if degraded_index_merge_hit(
+                                                            cached_shape.as_deref(),
+                                                            &shape,
+                                                            stmt,
+                                                            &current_db,
+                                                            &is,
+                                                        ) {
+                                                            // TiDB rebuilds the cached index-merge arm
+                                                            // over the handle into a full scan in place
+                                                            // and counts the hit; the mutated entry then
+                                                            // stops matching, so the next execution misses
+                                                            // and this rebuilt plan is what the following
+                                                            // degenerate execution hits again.
+                                                            cached = true;
+                                                            cache.put(
+                                                                cache_key.clone(),
+                                                                schema_ver,
+                                                                plan.clone(),
+                                                                param_types.clone(),
+                                                            );
+                                                        }
+                                                        // TiDB reports the prepared
+                                                        // statement's plan-cache probe
+                                                        // through `@@last_plan_from_cache`.
+                                                        *self.last_plan_from_cache.lock().expect(
+                                                            "session last plan from cache lock",
+                                                        ) = cached;
+                                                        if !cached
+                                                            && cached_shape.is_none()
+                                                            && !skip_cache.any()
+                                                        {
                                                             cache.put(
                                                                 cache_key,
                                                                 schema_ver,
                                                                 plan.clone(),
+                                                                param_types,
                                                             );
                                                         }
                                                         Ok(plan)
                                                     } else {
-                                                        if ignore_plan_cache {
-                                                            *self.last_plan_from_cache.lock().expect(
-                                                                "session last plan from cache lock",
-                                                            ) = false;
-                                                        }
+                                                        // A bypassed plan cache
+                                                        // (disabled, or an
+                                                        // `IGNORE_PLAN_CACHE`
+                                                        // hint) reports 0.
+                                                        *self.last_plan_from_cache.lock().expect(
+                                                            "session last plan from cache lock",
+                                                        ) = false;
                                                         self.planner.build_with_schema(
                                                             stmt,
                                                             Some(&is),
@@ -4259,8 +4491,7 @@ impl Session {
                 let mut system_target = false;
                 for spec in &alter.users {
                     // An empty identity is `CURRENT_USER()` / `USER()`.
-                    let is_self = (spec.user.username.is_empty()
-                        && spec.user.hostname.is_empty())
+                    let is_self = (spec.user.username.is_empty() && spec.user.hostname.is_empty())
                         || (spec.user.username == user.username
                             && spec.user.hostname.eq_ignore_ascii_case(&user.hostname));
                     if is_self {
@@ -7582,6 +7813,1526 @@ fn table_status_result(op: &str, tables: &[TableName], current_db: &str) -> Quer
     }
 }
 
+/// MySQL/TiDB `GROUP BY n`: an integer literal is the 1-based ordinal of a
+/// SELECT-list item, not a constant (`group by 1` groups by the first field).
+/// An out-of-range ordinal is Error 1105 "Unknown column 'n' in 'group
+/// statement'". A wildcard field list keeps the literal: the ordinal would
+/// name an expanded column the statement does not spell out.
+/// Type signature of the `EXECUTE … USING` values. TiDB keys the prepared plan
+/// cache on the parameter types as well as the SQL template
+/// (`lookupPlanCache(cacheKey, paramTypes)`), so `@p = 1` and
+/// `@p = 18446744073709551615` do not share an entry.
+fn param_type_signature(params: &[ExprNode]) -> String {
+    param_type_sigs(params)
+        .iter()
+        .map(|sig| match sig {
+            ParamTypeSig::Null => "null",
+            ParamTypeSig::Int { unsigned: false } => "int",
+            ParamTypeSig::Int { unsigned: true } => "uint",
+            ParamTypeSig::Decimal { .. } => "decimal",
+            ParamTypeSig::Real => "double",
+            ParamTypeSig::Str => "varchar",
+            _ => "other",
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// TiDB `parseParamTypes`: the `FieldType` of each `EXECUTE … USING` value,
+/// used by `checkTypesCompatibility4PC` to decide whether a cached plan may be
+/// reused. A narrower `DECIMAL` still fits a cached wider one, but a string
+/// never fits a numeric entry (`@p = 'x'` on a `bigint` column must re-plan).
+fn param_type_sigs(params: &[ExprNode]) -> Vec<ParamTypeSig> {
+    params
+        .iter()
+        .map(|param| match param.const_datum() {
+            Some(Datum::I64(_)) => ParamTypeSig::Int { unsigned: false },
+            Some(Datum::U64(_)) => ParamTypeSig::Int { unsigned: true },
+            Some(Datum::F64(_)) => ParamTypeSig::Real,
+            // TiDB types a whole-number user variable as `BIGINT`
+            // (`set @p = 1` → `BIGINT`), and only overflows it to `DECIMAL`
+            // beyond the int64 range.
+            Some(Datum::Decimal(decimal))
+                if decimal.frac_digits() == 0 && decimal.to_i64().is_ok() =>
+            {
+                ParamTypeSig::Int { unsigned: false }
+            }
+            Some(Datum::Decimal(decimal)) => ParamTypeSig::Decimal {
+                // TiDB `DefaultTypeForValue`: `len(ToString()) + 1` accounts
+                // for the sign, `digitsFrac` keeps the scale.
+                flen: (decimal.to_string().len() + 1) as i32,
+                frac: decimal.frac_digits() as i32,
+            },
+            Some(Datum::Bytes(_)) => ParamTypeSig::Str,
+            Some(Datum::Null) => ParamTypeSig::Null,
+            Some(Datum::Time(_)) => ParamTypeSig::Time,
+            Some(Datum::Year(_)) => ParamTypeSig::Int { unsigned: false },
+            _ => ParamTypeSig::Other,
+        })
+        .collect()
+}
+
+/// `col >= X AND col <= X` (or `BETWEEN X AND X`) pins a column to a single
+/// point while the plan is built. TiDB turns that into a PointGet and refuses
+/// to cache the result ("Batch/PointGet plans may be over-optimized"): the very
+/// same plan would wrongly answer `col >= X AND col <= Y`.
+fn stmt_has_degenerate_point_range(stmt: &Statement) -> bool {
+    let select = match stmt {
+        Statement::Select(select) => select,
+        Statement::Explain(explain) => match explain.stmt.as_ref() {
+            Statement::Select(select) => select,
+            _ => return false,
+        },
+        Statement::Insert(insert) => match insert.select.as_deref() {
+            Some(select) => select,
+            None => return false,
+        },
+        _ => return false,
+    };
+    let Some(selection) = &select.selection else {
+        return false;
+    };
+    has_degenerate_point_range(selection)
+}
+
+/// A column pinned to one point (`>= X AND <= X`) or to nothing
+/// (`>= X AND <= Y` with `X > Y`) by constants. An index-merge arm counts on
+/// its own.
+fn has_degenerate_point_range(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::Binary(bin) if bin.op == Op::LogicAnd || bin.op == Op::LogicOr => {
+            let mut bounds: Vec<(String, Option<Datum>, Option<Datum>)> = Vec::new();
+            collect_range_bounds(expr, &mut bounds);
+            let degenerate = bounds.iter().any(|(_, low, high)| match (low, high) {
+                (Some(low), Some(high)) => low.compare(high) != std::cmp::Ordering::Less,
+                _ => false,
+            });
+            degenerate
+                || has_degenerate_point_range(&bin.left)
+                || has_degenerate_point_range(&bin.right)
+        }
+        ExprNode::Between(between) if !between.not => {
+            let (Some(low), Some(high)) = (between.low.const_datum(), between.high.const_datum())
+            else {
+                return false;
+            };
+            low.compare(&high) != std::cmp::Ordering::Less
+        }
+        _ => false,
+    }
+}
+
+/// Flatten `AND` conjuncts and record the constant bounds each column gets
+/// from `>=` / `<=` / `BETWEEN` (the comparison sides may be swapped).
+fn collect_range_bounds(expr: &ExprNode, bounds: &mut Vec<(String, Option<Datum>, Option<Datum>)>) {
+    let mut push_bound = |column: String, low: Option<Datum>, high: Option<Datum>| {
+        if let Some(entry) = bounds.iter_mut().find(|(c, _, _)| *c == column) {
+            if low.is_some() {
+                entry.1 = low;
+            }
+            if high.is_some() {
+                entry.2 = high;
+            }
+            return;
+        }
+        bounds.push((column, low, high));
+    };
+    match expr {
+        ExprNode::Binary(bin) if bin.op == Op::LogicAnd => {
+            collect_range_bounds(&bin.left, bounds);
+            collect_range_bounds(&bin.right, bounds);
+        }
+        ExprNode::Binary(bin) => {
+            let op = bin.op;
+            if !matches!(op, Op::Ge | Op::Le | Op::Gt | Op::Lt) {
+                return;
+            }
+            match (op, bin.left.as_ref(), bin.right.as_ref()) {
+                (op, ExprNode::Column(column), const_expr) => {
+                    if let Some(value) = const_expr.const_datum() {
+                        push_bound(
+                            column_key(column),
+                            matches!(op, Op::Ge | Op::Gt).then(|| value.clone()),
+                            matches!(op, Op::Le | Op::Lt).then_some(value),
+                        );
+                    }
+                }
+                (op, const_expr, ExprNode::Column(column)) => {
+                    if let Some(value) = const_expr.const_datum() {
+                        push_bound(
+                            column_key(column),
+                            matches!(op, Op::Le | Op::Lt).then(|| value.clone()),
+                            matches!(op, Op::Ge | Op::Gt).then_some(value),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        ExprNode::Between(between) if !between.not => {
+            let ExprNode::Column(column) = between.expr.as_ref() else {
+                return;
+            };
+            let (Some(low), Some(high)) = (between.low.const_datum(), between.high.const_datum())
+            else {
+                return;
+            };
+            push_bound(column_key(column), Some(low), Some(high));
+        }
+        _ => {}
+    }
+}
+
+fn column_key(column: &ColumnNameExpr) -> String {
+    format!(
+        "{}.{}.{}",
+        column.schema.as_deref().unwrap_or(""),
+        column.table.as_deref().unwrap_or(""),
+        column.name.to_ascii_lowercase()
+    )
+}
+
+/// `_tidb_rowid IN (1, ?, ?)`: TiDB turns the predicate into a `Batch_PointGet`
+/// over the implicit handle and then refuses to cache the plan. The access
+/// condition carries `ParamMarker`s, and `isSafePointGetPath4PlanCache` only
+/// whitelists a chain of plain `col = ?` equalities (fix control 44830, which
+/// would also allow an IN list, is off by default). The same predicate on a
+/// real primary key or unique index goes through the fast point-get path, which
+/// never runs the over-optimization check, so it stays cacheable — that is why
+/// only the implicit handle is matched here.
+fn stmt_has_implicit_handle_in_list(stmt: &Statement) -> bool {
+    let select = match stmt {
+        Statement::Select(select) => select,
+        _ => return false,
+    };
+    if select.from_item.is_some() || !select.joins.is_empty() {
+        return false;
+    }
+    select
+        .selection
+        .as_ref()
+        .is_some_and(expr_is_implicit_handle_in_list)
+}
+
+fn expr_is_implicit_handle_in_list(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::InList(in_list) => {
+            !in_list.not
+                && in_list.list.len() > 1
+                && matches!(&*in_list.expr, ExprNode::Column(col) if col.name.eq_ignore_ascii_case("_tidb_rowid"))
+        }
+        ExprNode::Binary(bin) if bin.op == Op::LogicAnd || bin.op == Op::LogicOr => {
+            expr_is_implicit_handle_in_list(&bin.left)
+                || expr_is_implicit_handle_in_list(&bin.right)
+        }
+        _ => false,
+    }
+}
+
+/// A cached index-merge plan whose handle arm the new parameters empty out.
+///
+/// TiDB's `RebuildPlan4CachedPlan` rewrites the arm's range to a full scan *in
+/// place* (`updateRange` mutates the cached plan) and still reports a hit. The
+/// rewritten entry can no longer be rebuilt for the original values, so the
+/// following execution misses and caches a fresh plan — which the next
+/// degenerate execution hits again. A unique secondary index in the same
+/// position fails `isSafeRange` outright instead, so only an integer primary
+/// key (the handle) takes this path.
+fn degraded_index_merge_hit(
+    cached_shape: Option<&str>,
+    shape: &str,
+    stmt: &Statement,
+    current_db: &str,
+    is: &InfoSchema,
+) -> bool {
+    let Some(cached_shape) = cached_shape else {
+        return false;
+    };
+    if !cached_shape.contains("IndexMerge") || shape.contains("IndexMerge") {
+        return false;
+    }
+    stmt_degenerates_handle_range(stmt, current_db, is)
+}
+
+/// The statement's filter empties the range of a single-column integer
+/// primary key (`c1 >= 3 and c1 <= 1`), the shape an index-merge arm loses
+/// when its parameter values change.
+fn stmt_degenerates_handle_range(stmt: &Statement, current_db: &str, is: &InfoSchema) -> bool {
+    let select = match stmt {
+        Statement::Select(select) => select,
+        _ => return false,
+    };
+    if select.from_item.is_some() || !select.joins.is_empty() {
+        return false;
+    }
+    let Some(from) = &select.from else {
+        return false;
+    };
+    let Some(selection) = &select.selection else {
+        return false;
+    };
+    let (db, name) = from.qualified(current_db);
+    let Some(info) = is.table_by_name(&db, &name) else {
+        return false;
+    };
+    // Only a clustered integer PRIMARY KEY is the handle. A table without one
+    // (`unique key(c1)` included) is addressed by `_tidb_rowid`, and TiDB
+    // rejects the degenerate unique-index range instead of rewriting it, so
+    // `handle_column`'s legacy first-INT fallback must not be used here.
+    if !info.pk_is_handle {
+        return false;
+    }
+    let Some(handle) = info.handle_column().map(|column| column.name.l()) else {
+        return false;
+    };
+    expr_degenerates_handle_range(selection, handle)
+}
+
+fn expr_degenerates_handle_range(expr: &ExprNode, handle: &str) -> bool {
+    match expr {
+        ExprNode::Binary(bin) if bin.op == Op::LogicOr => {
+            expr_degenerates_handle_range(&bin.left, handle)
+                || expr_degenerates_handle_range(&bin.right, handle)
+        }
+        ExprNode::Binary(bin) if bin.op == Op::LogicAnd => {
+            let mut bounds = Vec::new();
+            collect_range_bounds(expr, &mut bounds);
+            let emptied = bounds.iter().any(|(column, low, high)| {
+                column.rsplit('.').next() == Some(handle)
+                    && matches!((low, high), (Some(low), Some(high))
+                        if low.compare(high) != std::cmp::Ordering::Less)
+            });
+            emptied
+                || expr_degenerates_handle_range(&bin.left, handle)
+                || expr_degenerates_handle_range(&bin.right, handle)
+        }
+        _ => false,
+    }
+}
+
+/// TiDB records a plan-cache skip reason in two very different phases.
+///
+/// `OptimizeAstNode` (`generateNewPlan`) only keeps the fresh plan out of the
+/// cache. `RebuildPlan4CachedPlan` instead gives up on an already matching
+/// entry as soon as `StmtCtx.UseCache()` turned false — the rebuilt ranges may
+/// be unsafe for the new values — and falls back to a fresh optimization, so
+/// `@@last_plan_from_cache` reports 0 even though the entry is still there.
+#[derive(Clone, Copy, Default)]
+struct PlanCacheSkip {
+    optimize: bool,
+    rebuild: bool,
+}
+
+impl PlanCacheSkip {
+    fn any(self) -> bool {
+        self.optimize || self.rebuild
+    }
+}
+
+/// TiDB `isPlanCacheable` / `MaybeOverOptimized4PlanCache`: with parameters, a
+/// plan that is only correct for the current values must not enter the cache.
+fn exec_plan_skips_cache(
+    has_params: bool,
+    stmt: &Statement,
+    plan: &PhysicalPlan,
+    params: &[Datum],
+    current_db: &str,
+    is: &InfoSchema,
+) -> PlanCacheSkip {
+    if !has_params {
+        return PlanCacheSkip::default();
+    }
+    let mut skip = PlanCacheSkip::default();
+    // `PhysicalTableDual` with `paramNum > 0` is un-cacheable.
+    if matches!(plan, PhysicalPlan::TableDual { .. }) {
+        skip.optimize = true;
+    }
+    // `_tidb_rowid IN (…, ?)` is a batch point get over the implicit handle and
+    // never cacheable; `_tidb_rowid = ?` stays a `Point_Get` and is.
+    if !matches!(plan, PhysicalPlan::PointGet { .. }) && stmt_has_implicit_handle_in_list(stmt) {
+        skip.optimize = true;
+    }
+    // A degenerate range pair only collapses to a point when the chosen access
+    // path is a point/range plan; a full scan filters the rows instead and is
+    // cacheable like TiDB's. The collapse is also what
+    // `ExtractEqAndInCondition` refuses to rebuild for other values
+    // ("some parameters may be overwritten"), which aborts a cache hit.
+    let full_scan = matches!(
+        plan,
+        PhysicalPlan::TableReader {
+            range_scan: None,
+            ..
+        }
+    );
+    if !full_scan && stmt_has_degenerate_point_range(stmt) {
+        skip.optimize = true;
+        skip.rebuild = true;
+    }
+    let value_skip = stmt_param_skips_cache(stmt, plan, params, current_db, is);
+    skip.optimize |= value_skip.optimize;
+    skip.rebuild |= value_skip.rebuild;
+    skip
+}
+
+/// Value-driven skips: with `EXECUTE … USING`, `bind_sql` splices the parameter
+/// values in as ordinary literals, so TiDB's `ParamMarker` checks
+/// (`MaybeOverOptimized4PlanCache`) are reproduced by matching the datums back
+/// against the bound parameters.
+///
+/// Mirrors `allowCmpArgsRefining4PlanCache`, `inFunctionClass.verifyArgs` and
+/// the ENUM rebuild failure for an out-of-range member.
+fn stmt_param_skips_cache(
+    stmt: &Statement,
+    plan: &PhysicalPlan,
+    params: &[Datum],
+    current_db: &str,
+    is: &InfoSchema,
+) -> PlanCacheSkip {
+    let mut skip = PlanCacheSkip::default();
+    if params.is_empty() {
+        return skip;
+    }
+    let Some(select) = statement_select(stmt) else {
+        return skip;
+    };
+    let tables = select.join_tables();
+    let column_ft = |column: &ColumnNameExpr| -> Option<sealdb_types::FieldType> {
+        resolve_column_ft(&tables, column, current_db, is)
+    };
+    let full_scan = matches!(
+        plan,
+        PhysicalPlan::TableReader {
+            range_scan: None,
+            ..
+        }
+    );
+    let mut predicates: Vec<ExprNode> = Vec::new();
+    if let Some(selection) = &select.selection {
+        predicates.extend(selection.split_cnf_all());
+    }
+    for join in &select.joins {
+        predicates.extend(join.on.split_cnf_all());
+    }
+    if let Some(having) = &select.having {
+        predicates.extend(having.split_cnf_all());
+    }
+    let point_get = matches!(
+        plan,
+        PhysicalPlan::PointGet { .. } | PhysicalPlan::BatchPointGet { .. }
+    );
+    let point_get_keys = if point_get {
+        point_get_key_columns(plan, &tables, current_db, is)
+    } else {
+        Vec::new()
+    };
+    for predicate in &predicates {
+        let before = (skip.optimize, skip.rebuild);
+        stmt_predicate_skips_cache(
+            predicate,
+            &params,
+            &mut skip,
+            &column_ft,
+            full_scan,
+            &point_get_keys,
+        );
+        if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
+            eprintln!(
+                "DBGSKIP pred={predicate:?} params={params:?} before={before:?} after=({},{})",
+                skip.optimize, skip.rebuild
+            );
+        }
+    }
+    // `a = 2 or a = ?` becomes a `Batch_PointGet`; TiDB's
+    // `isSafePointGetPath4PlanCache` only white-lists a chain of plain
+    // `col = const` equalities (the IN / OR scenarios need fix control 44830),
+    // and it is checked while the plan is built.
+    if point_get && point_get_has_unsafe_predicate(select, plan, &tables, current_db, is) {
+        skip.optimize = true;
+    }
+    if point_get
+        && point_get_key_constant_fails_rebuild(select, &point_get_keys, &params, &column_ft)
+    {
+        skip.rebuild = true;
+    }
+    if or_equalities_point_get_unsafe(select, plan, &tables, params, current_db, is) {
+        skip.optimize = true;
+    }
+    skip
+}
+
+/// The SELECT a statement plans (its own query block; subqueries are planned
+/// separately and keep their own plan-cache entries).
+fn statement_select(stmt: &Statement) -> Option<&SelectStmt> {
+    match stmt {
+        Statement::Select(select) => Some(select),
+        Statement::Explain(explain) => match explain.stmt.as_ref() {
+            Statement::Select(select) => Some(select),
+            _ => None,
+        },
+        Statement::Insert(insert) => insert.select.as_deref(),
+        _ => None,
+    }
+}
+
+/// TiDB `FieldType` of a column reference (`db.table` / alias / unqualified
+/// single-table queries).
+fn resolve_column_ft(
+    tables: &[&TableName],
+    column: &ColumnNameExpr,
+    current_db: &str,
+    is: &InfoSchema,
+) -> Option<sealdb_types::FieldType> {
+    let candidates: Vec<&TableName> = match &column.table {
+        Some(qualifier) => tables
+            .iter()
+            .copied()
+            .filter(|table| table.name.eq_ignore_ascii_case(qualifier))
+            .collect(),
+        None if tables.len() == 1 => vec![tables[0]],
+        None => Vec::new(),
+    };
+    for table in candidates {
+        let (db, name) = table.qualified(current_db);
+        let Some(info) = is.table_by_name(&db, &name) else {
+            continue;
+        };
+        if let Some(found) = info
+            .columns
+            .iter()
+            .find(|found| found.name.o().eq_ignore_ascii_case(&column.name))
+        {
+            return Some(found.field_type.clone());
+        }
+    }
+    None
+}
+
+/// The `EXECUTE … USING` parameter a planned constant came from
+/// (`MaybeOverOptimized4PlanCache`).
+///
+/// The bound AST carries plain literals, and the parser / planner folds some of
+/// them into the column type (a quoted number becomes an integer, a constant
+/// compared with a BIT column becomes its bit pattern), so the match tolerates
+/// the coercions those rewrites perform.
+fn matched_param<'a>(params: &'a [Datum], datum: &Datum) -> Option<&'a Datum> {
+    params
+        .iter()
+        .find(|param| param_datum_equivalent(param, datum))
+}
+
+fn is_numeric_datum(datum: &Datum) -> bool {
+    matches!(
+        datum,
+        Datum::I64(_) | Datum::U64(_) | Datum::F64(_) | Datum::Decimal(_) | Datum::Year(_)
+    )
+}
+
+fn param_datum_equivalent(param: &Datum, datum: &Datum) -> bool {
+    match (param, datum) {
+        (Datum::Bit(a), Datum::Bit(b))
+        | (Datum::Bytes(a), Datum::Bit(b))
+        | (Datum::Bit(a), Datum::Bytes(b)) => a == b,
+        (Datum::Bit(bits), numeric) if is_numeric_datum(numeric) => {
+            bit_value_matches(bits, numeric)
+        }
+        (numeric, Datum::Bit(bits)) if is_numeric_datum(numeric) => {
+            bit_value_matches(bits, numeric)
+        }
+        // A quoted number plans as the numeric constant it compares as.
+        (Datum::Bytes(text), numeric) if is_numeric_datum(numeric) => {
+            quoted_number_matches(text, numeric)
+        }
+        (numeric, Datum::Bytes(text)) if is_numeric_datum(numeric) => {
+            quoted_number_matches(text, numeric)
+        }
+        (a, b) if is_numeric_datum(a) && is_numeric_datum(b) => {
+            a.compare(b) == std::cmp::Ordering::Equal
+        }
+        (a, b) => a.compare(b) == std::cmp::Ordering::Equal,
+    }
+}
+
+/// `bit(16)` keeps a negative amount as its two's complement pattern, so
+/// compare the low bits of the parameter with the stored bytes.
+fn bit_value_matches(bits: &[u8], numeric: &Datum) -> bool {
+    let Some(number) = datum_as_i128(numeric) else {
+        return false;
+    };
+    let mut value: u64 = 0;
+    for byte in bits {
+        value = (value << 8) | u64::from(*byte);
+    }
+    let width = bits.len() * 8;
+    let mask: u64 = if width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    };
+    ((number as u128) as u64 & mask) == value
+}
+
+/// `'9941971237863475'` compared with a `bigint` column plans as the integer
+/// 9941971237863475 (TiDB `RefineComparedConstant`).
+fn quoted_number_matches(text: &[u8], numeric: &Datum) -> bool {
+    let text = String::from_utf8_lossy(text);
+    let text = text.trim();
+    if matches!(
+        numeric,
+        Datum::I64(_) | Datum::U64(_) | Datum::Year(_) | Datum::Decimal(_)
+    ) {
+        if let (Some(expected), Ok(value)) = (datum_as_i128(numeric), text.parse::<i128>()) {
+            return value == expected;
+        }
+    }
+    match (text.parse::<f64>(), numeric.as_f64()) {
+        (Ok(value), Ok(expected)) => value == expected,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DatumClass {
+    /// `ETInt`: integer parameters, including an integral `DECIMAL` (TiDB types
+    /// a whole-number user variable as `BIGINT`).
+    Int,
+    /// `ETDecimal` / `ETReal`.
+    Numeric,
+    /// `ETString`.
+    String,
+    Other,
+}
+
+fn datum_class(datum: &Datum) -> DatumClass {
+    match datum {
+        Datum::I64(_) | Datum::U64(_) | Datum::Year(_) => DatumClass::Int,
+        Datum::Decimal(decimal) if decimal.frac_digits() == 0 && decimal.to_i64().is_ok() => {
+            DatumClass::Int
+        }
+        Datum::Decimal(_) | Datum::F64(_) => DatumClass::Numeric,
+        Datum::Bytes(_) | Datum::Bit(_) => DatumClass::String,
+        _ => DatumClass::Other,
+    }
+}
+
+/// Checks a WHERE / ON / HAVING conjunct for the plan-cache skips TiDB takes
+/// while building one of its own conjuncts (`allowCmpArgsRefining4PlanCache`,
+/// `inFunctionClass.verifyArgs`, and the ENUM range rebuild).
+fn stmt_predicate_skips_cache(
+    predicate: &ExprNode,
+    params: &[Datum],
+    skip: &mut PlanCacheSkip,
+    column_ft: &impl Fn(&ColumnNameExpr) -> Option<sealdb_types::FieldType>,
+    full_scan: bool,
+    point_get_keys: &[String],
+) {
+    match predicate {
+        ExprNode::Binary(bin) => {
+            let operands = comparison_operands(bin);
+            let Some((column, datum, offset)) = operands else {
+                return;
+            };
+            // `col + 10 <=> ? + 10` compares the offset column with the folded
+            // parameter; the parameter itself is `?`.
+            let Some(param) = matched_param(params, &datum).or_else(|| {
+                let (arith, amount) = offset?;
+                params.iter().find(|param| {
+                    inverted_constant(param, arith, amount)
+                        .is_some_and(|deduced| param_datum_equivalent(&deduced, &datum))
+                })
+            }) else {
+                return;
+            };
+            let Some(ft) = column_ft(column) else {
+                return;
+            };
+            // The range is derived by inverting the offset; a deduced value
+            // outside the column type cannot be rebuilt ("unsafe range").
+            let constant = match offset {
+                Some((arith, amount)) => match inverted_constant(param, arith, amount) {
+                    Some(deduced) => {
+                        if !datum_fits_field_type(&ft, &deduced) {
+                            skip.rebuild = true;
+                        }
+                        deduced
+                    }
+                    None => param.clone(),
+                },
+                None => param.clone(),
+            };
+            let Some(op) = comparison_op(bin.op) else {
+                return;
+            };
+            if enum_rebuild_fails(&ft, &constant) {
+                skip.optimize = true;
+                skip.rebuild = true;
+                return;
+            }
+            // TiDB builds a fast `Point_Get` straight from the AST
+            // (`tryPointGetPlan`), so `compareFunctionClass.refineArgs` never
+            // runs and `pk = 1.0` is not refined — that plan is cacheable.
+            let fast_point_key = matches!(op, Op::Eq | Op::NullSafeEq)
+                && point_get_keys
+                    .iter()
+                    .any(|key| key.eq_ignore_ascii_case(&column.name));
+            if !fast_point_key && comparison_skips_cache(&ft, op, &constant) {
+                skip.optimize = true;
+            }
+            if !full_scan && comparison_empties_range(&ft, op, &constant) {
+                skip.optimize = true;
+            }
+        }
+        ExprNode::InList(in_list) => {
+            for item in &in_list.list {
+                match (&*in_list.expr, item) {
+                    (ExprNode::Column(_), ExprNode::Row(_)) => {}
+                    (ExprNode::Column(column), item) => {
+                        let Some(ft) = column_ft(column) else {
+                            continue;
+                        };
+                        // The literal may be folded (`-21188` parses as a
+                        // unary minus over `21188`).
+                        let Some(datum) = folded_constant(item) else {
+                            continue;
+                        };
+                        // TiDB `inFunctionClass.verifyArgs`: a BIT column in a
+                        // list of negative integers is rebuilt per value and
+                        // refuses the cache ("Bit Column in (-21188)"). `not
+                        // in` is `not(in(...))` in TiDB, so it skips as well.
+                        if ft.tp == sealdb_types::field_type::TYPE_BIT
+                            && let Some(param) = matched_param(params, &datum)
+                            && matches!(param, Datum::I64(value) if *value < 0)
+                        {
+                            skip.optimize = true;
+                        }
+                        // TiDB `inToExpression`: every non-INT constant of an
+                        // INT-column list is refined to INT per value, so the
+                        // plan depends on the parameter values
+                        // ("'x' may be converted to INT").
+                        if ft.eval_type() == sealdb_types::field_type::EvalType::Int
+                            && let Some(param) = matched_param(params, &datum)
+                            && matches!(
+                                datum_class(param),
+                                DatumClass::String | DatumClass::Numeric
+                            )
+                        {
+                            skip.optimize = true;
+                        }
+                    }
+                    (ExprNode::Row(columns), ExprNode::Row(values)) => {
+                        // `(col1, col2) in ((?, ?))`: TiDB drops the range for
+                        // the refined constant, then `ExtractEqAndInCondition`
+                        // cannot rebuild it for other parameter values.
+                        for (column, item) in columns.exprs.iter().zip(&values.exprs) {
+                            let (ExprNode::Column(column), ExprNode::Value(value)) = (column, item)
+                            else {
+                                continue;
+                            };
+                            let Some(param) = matched_param(params, &value.datum) else {
+                                continue;
+                            };
+                            let Some(ft) = column_ft(column) else {
+                                continue;
+                            };
+                            if enum_rebuild_fails(&ft, param) {
+                                skip.optimize = true;
+                                skip.rebuild = true;
+                            } else if comparison_skips_cache(&ft, Op::Eq, param) {
+                                skip.optimize = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The column and constant of `col <cmp> const` (either side, with an integer
+/// offset applied to the column: `col + 10 <=> ? + 10`).
+fn comparison_operands(
+    bin: &sealdb_parser::ast::expressions::BinaryOpExpr,
+) -> Option<(&ColumnNameExpr, Datum, Option<(Op, i128)>)> {
+    match (&*bin.left, &*bin.right) {
+        (ExprNode::Column(column), right) => {
+            folded_constant(right).map(|datum| (column, datum, None))
+        }
+        (left, ExprNode::Column(column)) => {
+            folded_constant(left).map(|datum| (column, datum, None))
+        }
+        _ => {
+            if let Some((column, arith, amount)) = comparison_offset(&bin.left)
+                && let Some(datum) = folded_constant(&bin.right)
+            {
+                return Some((column, datum, Some((arith, amount))));
+            }
+            if let Some((column, arith, amount)) = comparison_offset(&bin.right)
+                && let Some(datum) = folded_constant(&bin.left)
+            {
+                return Some((column, datum, Some((arith, amount))));
+            }
+            None
+        }
+    }
+}
+
+/// Exact fold of a constant expression (`? + 10` keeps its 55 digits, which a
+/// `f64` round trip would collapse).
+fn folded_constant(expr: &ExprNode) -> Option<Datum> {
+    match expr {
+        ExprNode::Value(value) => Some(value.datum.clone()),
+        ExprNode::Unary(unary) if matches!(unary.op, Op::UnaryMinus | Op::Minus | Op::Plus) => {
+            let inner = folded_constant(&unary.expr)?;
+            if matches!(unary.op, Op::Plus) {
+                return Some(inner);
+            }
+            Some(match inner {
+                Datum::I64(value) => Datum::I64(value.checked_neg()?),
+                Datum::U64(value) if value == 1u64 << 63 => Datum::I64(i64::MIN),
+                Datum::U64(value) if value <= i64::MAX as u64 => Datum::I64(-(value as i64)),
+                Datum::F64(value) => Datum::F64(-value),
+                Datum::Decimal(decimal) => Datum::Decimal(decimal.negated()),
+                _ => return None,
+            })
+        }
+        ExprNode::Binary(binary) if matches!(binary.op, Op::Plus | Op::Minus) => {
+            let left = folded_constant(&binary.left)?;
+            let right = folded_constant(&binary.right)?;
+            let subtract = binary.op == Op::Minus;
+            match (left, right) {
+                (Datum::Decimal(a), Datum::Decimal(b)) => {
+                    Some(Datum::Decimal(a.checked_add(&b, subtract)))
+                }
+                (Datum::Decimal(a), other) => {
+                    let b = sealdb_types::MyDecimal::parse(&datum_number_text(&other)?).ok()?;
+                    Some(Datum::Decimal(a.checked_add(&b, subtract)))
+                }
+                (Datum::I64(a), Datum::I64(b)) => Some(Datum::I64(if subtract {
+                    a.checked_sub(b)?
+                } else {
+                    a.checked_add(b)?
+                })),
+                (Datum::U64(a), Datum::U64(b)) => Some(Datum::U64(if subtract {
+                    a.checked_sub(b)?
+                } else {
+                    a.checked_add(b)?
+                })),
+                (Datum::I64(a), Datum::U64(b)) if !subtract => {
+                    Some(Datum::I64(a.checked_add(i64::try_from(b).ok()?)?))
+                }
+                (Datum::U64(a), Datum::I64(b)) if !subtract && b >= 0 => {
+                    Some(Datum::U64(a.checked_add(b as u64)?))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn datum_number_text(datum: &Datum) -> Option<String> {
+    match datum {
+        Datum::I64(value) => Some(value.to_string()),
+        Datum::U64(value) => Some(value.to_string()),
+        Datum::F64(value) => Some(value.to_string()),
+        Datum::Decimal(decimal) => Some(decimal.to_string()),
+        Datum::Year(year) => Some(year.to_string()),
+        _ => None,
+    }
+}
+
+/// `col + <int const>` / `col - <int const>`.
+fn comparison_offset(expr: &ExprNode) -> Option<(&ColumnNameExpr, Op, i128)> {
+    let ExprNode::Binary(offset) = expr else {
+        return None;
+    };
+    if !matches!(offset.op, Op::Plus | Op::Minus) {
+        return None;
+    }
+    let ExprNode::Column(column) = &*offset.left else {
+        return None;
+    };
+    let ExprNode::Value(amount) = &*offset.right else {
+        return None;
+    };
+    Some((column, offset.op, datum_as_i128(&amount.datum)?))
+}
+
+/// Invert the offset: `col + 10 <=> ?` reads `col <=> ? - 10`.
+fn inverted_constant(param: &Datum, op: Op, amount: i128) -> Option<Datum> {
+    let subtract = op == Op::Plus;
+    let offset = i64::try_from(amount).ok()?;
+    match param {
+        Datum::Decimal(decimal) => Some(Datum::Decimal(
+            decimal.checked_add(&sealdb_types::MyDecimal::from_i64(offset), subtract),
+        )),
+        Datum::I64(value) => Some(Datum::I64(if subtract {
+            value.checked_sub(offset)?
+        } else {
+            value.checked_add(offset)?
+        })),
+        Datum::U64(value) => Some(Datum::U64(if subtract {
+            value.checked_sub(offset as u64)?
+        } else {
+            value.checked_add(offset as u64)?
+        })),
+        Datum::Year(value) => Some(Datum::Year(if subtract {
+            value.checked_sub(offset)?
+        } else {
+            value.checked_add(offset)?
+        })),
+        _ => None,
+    }
+}
+
+/// Whether `datum` is representable in `ft` (an out-of-range constant makes the
+/// rebuilt point range unsafe: "rebuild to get an unsafe range").
+fn datum_fits_field_type(ft: &sealdb_types::FieldType, datum: &Datum) -> bool {
+    use sealdb_types::field_type::*;
+    match datum {
+        Datum::Decimal(decimal) if ft.tp == TYPE_NEW_DECIMAL => {
+            decimal.clamped(ft.flen, ft.decimal) == *decimal
+        }
+        Datum::I64(_) | Datum::U64(_) => {
+            if !matches!(
+                ft.tp,
+                TYPE_TINY | TYPE_SHORT | TYPE_INT24 | TYPE_LONG | TYPE_LONG_LONG
+            ) {
+                return true;
+            }
+            let Some(value) = datum_as_i128(datum) else {
+                return false;
+            };
+            let (low, high) = split_int_bounds(ft);
+            (low..=high).contains(&value)
+        }
+        _ => true,
+    }
+}
+
+fn comparison_op(op: Op) -> Option<Op> {
+    use Op::*;
+    match op {
+        Eq | Ne | Lt | Le | Gt | Ge => Some(op),
+        _ => None,
+    }
+}
+
+/// `allowCmpArgsRefining4PlanCache`: refining an integer / year / temporal
+/// comparison against a parameter bakes the value into the ranges.
+fn comparison_skips_cache(ft: &sealdb_types::FieldType, op: Op, datum: &Datum) -> bool {
+    use sealdb_types::field_type::*;
+    // Case 1: `year-expr <cmp> const` (any constant kind: `year < 12` is
+    // refined to `year < 2012`).
+    if ft.tp == TYPE_YEAR {
+        return matches!(
+            op,
+            Op::Eq | Op::NullSafeEq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge
+        );
+    }
+    if ft.eval_type() == sealdb_types::field_type::EvalType::Int {
+        // Case 2: `int-expr <cmp> string/float/double/decimal-const`.
+        return matches!(datum_class(datum), DatumClass::String | DatumClass::Numeric);
+    }
+    if matches!(ft.tp, TYPE_DATETIME | TYPE_TIMESTAMP) {
+        // Case 3: `datetime/timestamp column <cmp> int/float/double/decimal-const`.
+        return matches!(datum_class(datum), DatumClass::Int | DatumClass::Numeric);
+    }
+    false
+}
+
+/// A comparison on an integer key whose range is empty, so TiDB builds
+/// `PhysicalTableDual` instead of a scan ("get a TableDual plan").
+fn comparison_empties_range(ft: &sealdb_types::FieldType, op: Op, datum: &Datum) -> bool {
+    use sealdb_types::field_type::*;
+    if !matches!(
+        ft.tp,
+        TYPE_TINY | TYPE_SHORT | TYPE_INT24 | TYPE_LONG | TYPE_LONG_LONG
+    ) {
+        return false;
+    }
+    let Some(value) = datum_as_i128(datum) else {
+        return false;
+    };
+    let (low, high) = split_int_bounds(ft);
+    match op {
+        Op::Gt => value >= high,
+        Op::Ge => value > high,
+        Op::Lt => value <= low,
+        Op::Le => value < low,
+        _ => false,
+    }
+}
+
+fn datum_as_i128(datum: &Datum) -> Option<i128> {
+    match datum {
+        Datum::I64(value) => Some(i128::from(*value)),
+        Datum::U64(value) => Some(i128::from(*value)),
+        Datum::Decimal(decimal) => {
+            let digits = decimal.to_string();
+            let (negative, digits) = match digits.strip_prefix('-') {
+                Some(rest) => (true, rest.to_string()),
+                None => (false, digits),
+            };
+            let integer = digits.split('.').next().unwrap_or("0");
+            let value: i128 = integer.parse().ok()?;
+            Some(if negative { -value } else { value })
+        }
+        Datum::F64(value) if value.fract() == 0.0 => Some(*value as i128),
+        _ => None,
+    }
+}
+
+/// An `ENUM` comparison whose parameter is not a valid member: TiDB cannot
+/// rebuild the cached range ("plan rebuild failed, rebuild to get an unsafe
+/// range" / "convert to MySQL enum failed") and the fresh plan is a
+/// `TableDual`, so neither execution is cacheable.
+fn enum_rebuild_fails(ft: &sealdb_types::FieldType, datum: &Datum) -> bool {
+    use sealdb_types::field_type::*;
+    if ft.tp != TYPE_ENUM {
+        return false;
+    }
+    let Datum::Bytes(bytes) = datum else {
+        return false;
+    };
+    if ft.enum_set_number(bytes) != 0 {
+        return false;
+    }
+    // `col = '2'` still names the second member.
+    let text = String::from_utf8_lossy(bytes);
+    match text.parse::<i64>() {
+        Ok(number) => {
+            let members = ft.elems.as_deref().map(<[String]>::len).unwrap_or(0);
+            !(0..=members as i64).contains(&number)
+        }
+        Err(_) => true,
+    }
+}
+
+/// `isSafePointGetPath4PlanCache`: a point get is only safe to cache when every
+/// key column is pinned by a plain `col = const` equality, i.e. no predicate
+/// reuses a key column as a range / IN / OR.
+fn point_get_has_unsafe_predicate(
+    select: &SelectStmt,
+    plan: &PhysicalPlan,
+    tables: &[&TableName],
+    current_db: &str,
+    is: &InfoSchema,
+) -> bool {
+    let key_columns = point_get_key_columns(plan, tables, current_db, is);
+    if key_columns.is_empty() {
+        return false;
+    }
+    let Some(selection) = &select.selection else {
+        return false;
+    };
+    let fast_plan = select_fast_plan_candidate(select);
+    selection.split_cnf_all().iter().any(|conjunct| {
+        let touches_key = conjunct
+            .referenced_columns()
+            .iter()
+            .any(|(_, name)| key_columns.iter().any(|key| key.eq_ignore_ascii_case(name)));
+        if !touches_key {
+            return false;
+        }
+        // `pk in (1, ?, ?)` is a fast plan (`tryWhereIn2BatchPointGet`), which
+        // never runs the CBO safety check below.
+        if fast_plan
+            && let ExprNode::InList(in_list) = conjunct
+            && !in_list.not
+            && in_list
+                .list
+                .iter()
+                .all(|item| folded_constant(item).is_some())
+        {
+            return false;
+        }
+        // Only a bare `col = const` equality keeps the point get safe.
+        !matches!(conjunct, ExprNode::Binary(bin) if matches!(bin.op, Op::Eq | Op::NullSafeEq))
+    })
+}
+
+/// A query block TiDB's fast-plan path accepts (`tryPointGetPlan`): a single
+/// table, no grouping and no `HAVING` / `ORDER BY` / `LIMIT`.
+fn select_fast_plan_candidate(select: &SelectStmt) -> bool {
+    select.joins.is_empty()
+        && select.from.is_some()
+        && select.group_by.is_empty()
+        && select.having.is_none()
+        && select.order_by.is_empty()
+        && select.limit.is_none()
+        && select.offset.is_none()
+        && !select.distinct
+}
+
+/// Columns of the key a point get looks up: the unique index columns, or the
+/// table's handle column for an integer primary key (`PRIMARY KEY (a)`), which
+/// the plan only records as a handle value.
+fn point_get_key_columns(
+    plan: &PhysicalPlan,
+    tables: &[&TableName],
+    current_db: &str,
+    is: &InfoSchema,
+) -> Vec<String> {
+    let mut key_columns: Vec<String> = match plan {
+        PhysicalPlan::PointGet { index_columns, .. } => index_columns.clone(),
+        PhysicalPlan::BatchPointGet {
+            column,
+            index_columns,
+            ..
+        } => {
+            if index_columns.is_empty() {
+                vec![column.clone()]
+            } else {
+                index_columns.clone()
+            }
+        }
+        _ => return Vec::new(),
+    };
+    if key_columns.is_empty() {
+        key_columns.extend(handle_column_names(plan, tables, current_db, is));
+    }
+    key_columns
+}
+
+/// `RebuildPlan4CachedPlan` re-derives a point get's key from the bound
+/// parameter (`convertConstant2Datum`), which converts the value to the key
+/// column's type and then requires the converted value to compare equal to the
+/// original: `pk = 1.0` rebuilds to handle `1`, `pk = 1.1` fails ("plan rebuild
+/// failed"), so a cached entry reports a miss for the fractional value.
+fn point_get_key_constant_fails_rebuild(
+    select: &SelectStmt,
+    key_columns: &[String],
+    params: &[Datum],
+    column_ft: &impl Fn(&ColumnNameExpr) -> Option<sealdb_types::FieldType>,
+) -> bool {
+    if key_columns.is_empty() {
+        return false;
+    }
+    let Some(selection) = &select.selection else {
+        return false;
+    };
+    selection.split_cnf_all().iter().any(|conjunct| {
+        // `pk in (1, ?, ?)`: every arm is rebuilt separately
+        // (`BatchPointGetPlan.HandleParams`).
+        if let ExprNode::InList(in_list) = conjunct {
+            let ExprNode::Column(column) = &*in_list.expr else {
+                return false;
+            };
+            return key_constant_fails_rebuild(
+                column,
+                &in_list.list,
+                key_columns,
+                params,
+                column_ft,
+            );
+        }
+        let ExprNode::Binary(bin) = conjunct else {
+            return false;
+        };
+        if !matches!(bin.op, Op::Eq | Op::NullSafeEq) {
+            return false;
+        }
+        let ExprNode::Column(column) = &*bin.left else {
+            return false;
+        };
+        key_constant_fails_rebuild(
+            column,
+            std::slice::from_ref(&*bin.right),
+            key_columns,
+            params,
+            column_ft,
+        )
+    })
+}
+
+fn key_constant_fails_rebuild(
+    column: &ColumnNameExpr,
+    values: &[ExprNode],
+    key_columns: &[String],
+    params: &[Datum],
+    column_ft: &impl Fn(&ColumnNameExpr) -> Option<sealdb_types::FieldType>,
+) -> bool {
+    if !key_columns
+        .iter()
+        .any(|key| key.eq_ignore_ascii_case(&column.name))
+    {
+        return false;
+    }
+    let Some(ft) = column_ft(column) else {
+        return false;
+    };
+    if ft.eval_type() != sealdb_types::field_type::EvalType::Int {
+        return false;
+    }
+    values.iter().any(|value| {
+        let Some(datum) = folded_constant(value) else {
+            return false;
+        };
+        let Some(param) = matched_param(params, &datum) else {
+            return false;
+        };
+        !datum_converts_to_int_exactly(param) || !datum_fits_field_type(&ft, param)
+    })
+}
+
+/// Whether the parameter survives TiDB's `convertConstant2Datum` round trip
+/// into an integer key: the truncated value must compare equal to the original
+/// (`1.0` does, `1.1` / `'abc'` do not).
+fn datum_converts_to_int_exactly(datum: &Datum) -> bool {
+    match datum {
+        Datum::I64(_) | Datum::U64(_) => true,
+        Datum::F64(value) => value.fract() == 0.0,
+        Datum::Decimal(decimal) => {
+            let text = decimal.to_string();
+            match text.split_once('.') {
+                Some((_, frac)) => frac.bytes().all(|byte| byte == b'0'),
+                None => true,
+            }
+        }
+        Datum::Bytes(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.trim().parse::<f64>().ok())
+            .is_some_and(|value| value.fract() == 0.0),
+        _ => true,
+    }
+}
+
+/// `a = 2 or a = ?` over a clustered primary key: TiDB turns the DNF into a
+/// `Batch_Point_Get` (`handle:[2 3]`), and its plan-cache safety check
+/// (`isSafePointGetPath4PlanCache`) only white-lists a chain of plain
+/// `col = const` equalities — an OR needs fix control 44830, off by default,
+/// so the plan is never cached. SealDB keeps the equivalent point range scan
+/// (`range:[2,2], [3,3]`), which carries the same hazard.
+fn or_equalities_point_get_unsafe(
+    select: &SelectStmt,
+    plan: &PhysicalPlan,
+    tables: &[&TableName],
+    params: &[Datum],
+    current_db: &str,
+    is: &InfoSchema,
+) -> bool {
+    // Only the point-range form of the scan is affected; a range predicate
+    // (`a > 2`) stays a plain range scan and caches like TiDB's.
+    let PhysicalPlan::TableReader {
+        table,
+        range_scan: Some(_),
+        ..
+    } = plan
+    else {
+        return false;
+    };
+    if tables.len() != 1 {
+        return false;
+    }
+    let (db, name) = tables[0].qualified(current_db);
+    if !table.eq_ignore_ascii_case(&name) {
+        return false;
+    }
+    let Some(handle) = is
+        .table_by_name(&db, &name)
+        .and_then(|info| info.handle_column())
+    else {
+        return false;
+    };
+    let key = handle.name.l().to_string();
+    let Some(selection) = &select.selection else {
+        return false;
+    };
+    let mut conjuncts = selection.split_cnf_all().into_iter().filter(|conjunct| {
+        conjunct
+            .referenced_columns()
+            .iter()
+            .any(|(_, column)| column.eq_ignore_ascii_case(&key))
+    });
+    let Some(conjunct) = conjuncts.next() else {
+        return false;
+    };
+    // A second conjunct on the key could pin the ranges to something else.
+    if conjuncts.next().is_some() {
+        return false;
+    }
+    let ExprNode::Binary(bin) = &conjunct else {
+        return false;
+    };
+    if bin.op != Op::LogicOr {
+        return false;
+    }
+    let mut branches = Vec::new();
+    collect_dnf_branches(&conjunct, &mut branches);
+    if branches.len() < 2 {
+        return false;
+    }
+    let mut any_param = false;
+    for branch in branches {
+        let mut pinned = false;
+        for item in branch.split_cnf_all() {
+            let ExprNode::Binary(eq) = item else {
+                continue;
+            };
+            if !matches!(eq.op, Op::Eq | Op::NullSafeEq) {
+                continue;
+            }
+            let (ExprNode::Column(column), other) = (&*eq.left, &eq.right) else {
+                continue;
+            };
+            if !column.name.eq_ignore_ascii_case(&key) {
+                continue;
+            }
+            let Some(datum) = folded_constant(other) else {
+                continue;
+            };
+            pinned = true;
+            any_param |= matched_param(params, &datum).is_some();
+        }
+        // TiDB only reaches the point-get branch when every DNF arm pins the
+        // whole key; otherwise the ranges are not all points.
+        if !pinned {
+            return false;
+        }
+    }
+    any_param
+}
+
+/// Flatten the OR tree of `expr` into its DNF arms.
+fn collect_dnf_branches<'a>(expr: &'a ExprNode, out: &mut Vec<&'a ExprNode>) {
+    if let ExprNode::Binary(bin) = expr
+        && bin.op == Op::LogicOr
+    {
+        collect_dnf_branches(&bin.left, out);
+        collect_dnf_branches(&bin.right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// The table's handle column when the plan is a point get over it.
+fn handle_column_names(
+    plan: &PhysicalPlan,
+    tables: &[&TableName],
+    current_db: &str,
+    is: &InfoSchema,
+) -> Vec<String> {
+    let is_handle = match plan {
+        PhysicalPlan::PointGet { handle, index, .. } => handle.is_some() && index.is_none(),
+        PhysicalPlan::BatchPointGet { handles, index, .. } => {
+            !handles.is_empty() && index.is_none()
+        }
+        _ => false,
+    };
+    if !is_handle {
+        return Vec::new();
+    }
+    tables
+        .iter()
+        .filter_map(|table| {
+            let (db, name) = table.qualified(current_db);
+            is.table_by_name(&db, &name).and_then(|info| {
+                info.handle_column()
+                    .map(|column| column.name.l().to_string())
+            })
+        })
+        .collect()
+}
+
+fn expand_group_by_ordinals(stmt: &Statement) -> Result<Option<Statement>> {
+    let mut out = stmt.clone();
+    let select = match &mut out {
+        Statement::Select(s) => s,
+        Statement::Explain(e) => match e.stmt.as_mut() {
+            Statement::Select(s) => s,
+            _ => return Ok(None),
+        },
+        Statement::Insert(insert) => match insert.select.as_mut() {
+            Some(s) => s,
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    if select.group_by.is_empty()
+        || select.fields.iter().any(|field| {
+            matches!(
+                &field.expr,
+                ExprNode::Value(ValueExpr { datum: Datum::Bytes(b) }) if b == b"*"
+            )
+        })
+    {
+        return Ok(None);
+    }
+    let fields = select.fields.clone();
+    let mut changed = false;
+    for expr in &mut select.group_by {
+        let ExprNode::Value(value) = expr else {
+            continue;
+        };
+        let ordinal = match &value.datum {
+            Datum::I64(n) => *n,
+            Datum::U64(n) => *n as i64,
+            _ => continue,
+        };
+        if ordinal < 1 {
+            return Err(sealdb_errno::Error::new(
+                sealdb_errno::ERR_UNKNOWN_ERROR,
+                format!("Unknown column '{ordinal}' in 'group statement'"),
+            ));
+        }
+        let Some(field) = fields.get(ordinal as usize - 1) else {
+            return Err(sealdb_errno::Error::new(
+                sealdb_errno::ERR_UNKNOWN_ERROR,
+                format!("Unknown column '{ordinal}' in 'group statement'"),
+            ));
+        };
+        *expr = field.expr.clone();
+        changed = true;
+    }
+    Ok(changed.then_some(out))
+}
+
+/// TiDB checks window function arguments while building the plan (its
+/// `NewWindowFuncDesc` returns no descriptor for an invalid constant):
+/// `LEAD` / `LAG` need a non-negative constant offset (`NULL` is rejected),
+/// and `NTILE(n)` / `NTH_VALUE(expr, n)` need a constant `n` that is neither
+/// `0` nor NULL-invalid (`NULL` itself is allowed). A failing argument is
+/// Error 1210 "Incorrect arguments to <fn>".
+fn check_window_func_arguments(stmt: &Statement) -> Result<()> {
+    let select = match stmt {
+        Statement::Select(s) => s,
+        Statement::Explain(e) => match e.stmt.as_ref() {
+            Statement::Select(s) => s,
+            _ => return Ok(()),
+        },
+        Statement::Insert(insert) => match insert.select.as_ref() {
+            Some(s) => s,
+            None => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    for field in &select.fields {
+        check_window_expr_args(&field.expr)?;
+    }
+    if let Some(selection) = &select.selection {
+        check_window_expr_args(selection)?;
+    }
+    if let Some(having) = &select.having {
+        check_window_expr_args(having)?;
+    }
+    for item in &select.order_by {
+        check_window_expr_args(&item.expr)?;
+    }
+    Ok(())
+}
+
+fn check_window_expr_args(expr: &ExprNode) -> Result<()> {
+    match expr {
+        ExprNode::Window(window) => check_window_call_args(window),
+        ExprNode::Binary(binary) => {
+            check_window_expr_args(&binary.left)?;
+            check_window_expr_args(&binary.right)
+        }
+        ExprNode::Unary(unary) => check_window_expr_args(&unary.expr),
+        ExprNode::Func(func) => {
+            for arg in &func.args {
+                check_window_expr_args(arg)?;
+            }
+            for (key, _) in &func.order_by {
+                check_window_expr_args(key)?;
+            }
+            Ok(())
+        }
+        ExprNode::Cast(cast) => check_window_expr_args(&cast.expr),
+        ExprNode::InList(list) => {
+            check_window_expr_args(&list.expr)?;
+            for item in &list.list {
+                check_window_expr_args(item)?;
+            }
+            Ok(())
+        }
+        ExprNode::Between(between) => {
+            check_window_expr_args(&between.expr)?;
+            check_window_expr_args(&between.low)?;
+            check_window_expr_args(&between.high)
+        }
+        ExprNode::Like(like) => {
+            check_window_expr_args(&like.expr)?;
+            check_window_expr_args(&like.pattern)
+        }
+        ExprNode::IsNull(is_null) => check_window_expr_args(&is_null.expr),
+        ExprNode::Case(case) => {
+            if let Some(operand) = &case.operand {
+                check_window_expr_args(operand)?;
+            }
+            for (when, then) in &case.when_then {
+                check_window_expr_args(when)?;
+                check_window_expr_args(then)?;
+            }
+            match &case.else_expr {
+                Some(other) => check_window_expr_args(other),
+                None => Ok(()),
+            }
+        }
+        ExprNode::Row(row) => {
+            for item in &row.exprs {
+                check_window_expr_args(item)?;
+            }
+            Ok(())
+        }
+        ExprNode::InSubquery(in_subquery) => check_window_expr_args(&in_subquery.expr),
+        ExprNode::QuantifiedCmp(cmp) => check_window_expr_args(&cmp.expr),
+        ExprNode::Value(_)
+        | ExprNode::Column(_)
+        | ExprNode::Exists(_)
+        | ExprNode::ScalarSubquery(_) => Ok(()),
+    }
+}
+
+fn check_window_call_args(window: &sealdb_parser::ast::expressions::WindowFuncExpr) -> Result<()> {
+    let name = window.name.to_ascii_lowercase();
+    let bad_arguments = || {
+        sealdb_errno::Error::new(
+            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            format!("Incorrect arguments to {name}"),
+        )
+    };
+    match name.as_str() {
+        // `LEAD` / `LAG`: the offset must be a non-negative constant, and a
+        // NULL offset is invalid.
+        "lead" | "lag" => {
+            let Some(offset) = window.args.get(1) else {
+                return Ok(());
+            };
+            match window_constant_arg(offset) {
+                Some(value) if !value.is_null() && value.as_i64().is_ok_and(|n| n >= 0) => Ok(()),
+                _ => Err(bad_arguments()),
+            }
+        }
+        // `NTILE(n)` / `NTH_VALUE(expr, n)`: `n` must be a constant (NULL is
+        // tolerated, the evaluator yields NULL rows) different from 0.
+        "ntile" | "nth_value" => {
+            let index = usize::from(name == "nth_value");
+            let Some(arg) = window.args.get(index) else {
+                return Ok(());
+            };
+            match window_constant_arg(arg) {
+                Some(value) if value.is_null() => Ok(()),
+                Some(value) if value.as_i64().is_ok_and(|n| n != 0) => Ok(()),
+                _ => Err(bad_arguments()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Value of a window function's constant argument. A foldable expression
+/// (`1 + 1`) counts as a constant; a column reference or a failing evaluation
+/// does not, which is what TiDB's `GetUint64FromConstant` rejects.
+fn window_constant_arg(expr: &ExprNode) -> Option<Datum> {
+    if let Some(value) = expr.const_datum() {
+        return Some(value);
+    }
+    sealdb_expression::eval_expr(expr).ok()
+}
+
 /// TiDB resolves a bare GROUP BY name against the SELECT output names. When
 /// the same name is projected from two tables the reference is ambiguous even
 /// for a `USING` join that merged the column:
@@ -7641,10 +9392,7 @@ fn check_select_group_by_ambiguity(select: &SelectStmt) -> Result<()> {
         // repeated aliases of the same column are not.
         let mut matched_column: Option<&str> = None;
         for field in &select.fields {
-            let alias = field
-                .as_name
-                .as_deref()
-                .filter(|alias| !alias.is_empty());
+            let alias = field.as_name.as_deref().filter(|alias| !alias.is_empty());
             let matches = match alias {
                 Some(alias) => alias.eq_ignore_ascii_case(&col.name),
                 None => matches!(&field.expr, ExprNode::Column(f)
@@ -7813,8 +9561,19 @@ fn check_select_only_full_group_by(
     if !select.group_by.is_empty() {
         let cte_loose = cte_group_by_allows_peer_columns(select);
         let unique_key_group = group_by_covers_unique_key(select, current_db, is);
+        // Across joins the shortcut only covers the *joined table* whose unique
+        // key is grouped (`GROUP BY t1.id` allows `t1.partner_id` when `t1.id`
+        // is its PK), not every table in the query.
+        let unique_key_tables = if unique_key_group {
+            Vec::new()
+        } else {
+            group_by_unique_key_tables(select, current_db, is)
+        };
         for (i, field) in select.fields.iter().enumerate() {
             if unique_key_group {
+                continue;
+            }
+            if field_dependent_on_unique_key(&field.expr, &unique_key_tables) {
                 continue;
             }
             // `SELECT *` is still the star marker here: expand it conceptually
@@ -7892,6 +9651,74 @@ fn star_group_by_ok(select: &SelectStmt, current_db: &str, is: &InfoSchema) -> b
                 if col.name.eq_ignore_ascii_case(&column.name.l()))
         })
     })
+}
+
+/// Qualifiers (aliases, else table names) of the joined tables whose unique
+/// key the GROUP BY list pins. Grouping by a table's unique key makes every
+/// column of *that* table functionally dependent, even when other tables are
+/// joined in (`SELECT DISTINCT t1.partner_id … GROUP BY t1.id` with `t1.id`
+/// the primary key: TiDB's functional-dependency closure follows the table's
+/// key, not the whole block).
+fn group_by_unique_key_tables(
+    select: &SelectStmt,
+    current_db: &str,
+    is: &InfoSchema,
+) -> Vec<String> {
+    if select.from_item.is_some() {
+        return Vec::new();
+    }
+    let mut tables: Vec<&TableName> = select.from.iter().collect();
+    tables.extend(select.joins.iter().map(|join| &join.right));
+    let grouped: Vec<(String, String)> = select
+        .group_by
+        .iter()
+        .filter_map(|expr| match expr {
+            // Unqualified grouping columns are left to the single-table
+            // shortcut: resolving them across several tables needs the name
+            // resolver, and guessing would over-accept.
+            ExprNode::Column(col) => col
+                .table
+                .as_ref()
+                .map(|owner| (owner.to_ascii_lowercase(), col.name.to_ascii_lowercase())),
+            _ => None,
+        })
+        .collect();
+    let mut dependent = Vec::new();
+    for table in tables {
+        let (db, name) = table.qualified(current_db);
+        let Some(info) = is.table_by_name(&db, &name) else {
+            continue;
+        };
+        let qualifier = table.name.to_ascii_lowercase();
+        let covered = info.indices.iter().any(|index| {
+            index.unique
+                && !index.columns.is_empty()
+                && index.columns.iter().all(|col| {
+                    let not_null = info.columns.iter().any(|column| {
+                        column.name.l() == col.name.l()
+                            && column.field_type.flag & sealdb_types::NOT_NULL_FLAG != 0
+                    });
+                    not_null
+                        && grouped.iter().any(|(owner, grouped_col)| {
+                            *owner == qualifier && grouped_col.as_str() == col.name.l()
+                        })
+                })
+        });
+        if covered {
+            dependent.push(qualifier);
+        }
+    }
+    dependent
+}
+
+/// SELECT item is a column of a table whose unique key the GROUP BY covers.
+fn field_dependent_on_unique_key(expr: &ExprNode, tables: &[String]) -> bool {
+    let ExprNode::Column(col) = expr else {
+        return false;
+    };
+    col.table
+        .as_ref()
+        .is_some_and(|owner| tables.iter().any(|table| table.eq_ignore_ascii_case(owner)))
 }
 
 /// A GROUP BY list that contains every column of a UNIQUE index determines a
@@ -8020,9 +9847,7 @@ fn is_non_deterministic_func(name: &str) -> bool {
 fn expr_calls_func(expr: &ExprNode, pred: &impl Fn(&str) -> bool) -> bool {
     match expr {
         ExprNode::Func(f) => pred(&f.name) || f.args.iter().any(|arg| expr_calls_func(arg, pred)),
-        ExprNode::Binary(b) => {
-            expr_calls_func(&b.left, pred) || expr_calls_func(&b.right, pred)
-        }
+        ExprNode::Binary(b) => expr_calls_func(&b.left, pred) || expr_calls_func(&b.right, pred),
         ExprNode::Unary(u) => expr_calls_func(&u.expr, pred),
         ExprNode::Cast(c) => expr_calls_func(&c.expr, pred),
         ExprNode::InList(i) => {
@@ -8036,11 +9861,15 @@ fn expr_calls_func(expr: &ExprNode, pred: &impl Fn(&str) -> bool) -> bool {
         ExprNode::Like(l) => expr_calls_func(&l.expr, pred) || expr_calls_func(&l.pattern, pred),
         ExprNode::IsNull(i) => expr_calls_func(&i.expr, pred),
         ExprNode::Case(c) => {
-            c.operand.as_deref().is_some_and(|op| expr_calls_func(op, pred))
-                || c.when_then.iter().any(|(when, then)| {
-                    expr_calls_func(when, pred) || expr_calls_func(then, pred)
-                })
-                || c.else_expr.as_deref().is_some_and(|e| expr_calls_func(e, pred))
+            c.operand
+                .as_deref()
+                .is_some_and(|op| expr_calls_func(op, pred))
+                || c.when_then
+                    .iter()
+                    .any(|(when, then)| expr_calls_func(when, pred) || expr_calls_func(then, pred))
+                || c.else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_calls_func(e, pred))
         }
         ExprNode::Row(r) => r.exprs.iter().any(|item| expr_calls_func(item, pred)),
         ExprNode::Window(w) => w.args.iter().any(|arg| expr_calls_func(arg, pred)),
@@ -8096,6 +9925,34 @@ fn stmt_summary_enabled(session: &Session) -> bool {
     true
 }
 
+/// `tidb_enable_prepared_plan_cache` (`ON` by default), honouring a
+/// session-level `SET [SESSION] tidb_enable_prepared_plan_cache = …` override.
+fn prepared_plan_cache_enabled(session: &Session) -> bool {
+    if let Some(value) = session
+        .sysvar_overrides
+        .lock()
+        .expect("session sysvar overrides lock")
+        .get("tidb_enable_prepared_plan_cache")
+    {
+        return parse_sysvar_bool(value);
+    }
+    true
+}
+
+/// `tidb_ignore_prepared_cache_close_stmt` (`OFF` by default): when ON,
+/// `DEALLOCATE PREPARE` keeps the statement's cached plan.
+fn ignore_prepared_cache_close_stmt(session: &Session) -> bool {
+    if let Some(value) = session
+        .sysvar_overrides
+        .lock()
+        .expect("session sysvar overrides lock")
+        .get("tidb_ignore_prepared_cache_close_stmt")
+    {
+        return parse_sysvar_bool(value);
+    }
+    false
+}
+
 fn parse_sysvar_bool(value: &str) -> bool {
     matches!(
         value
@@ -8126,6 +9983,7 @@ fn record_stmt_summary(
     success: bool,
     warnings: usize,
     plan_hit: bool,
+    tables: &[String],
 ) {
     let Some(id) = id else { return };
     let schema = session
@@ -8133,7 +9991,271 @@ fn record_stmt_summary(
         .lock()
         .expect("session current_db lock")
         .clone();
-    sealdb_expression::stmt_summary::finish(id, sql, Some(&schema), success, warnings, plan_hit);
+    sealdb_expression::stmt_summary::finish(
+        id,
+        sql,
+        Some(&schema),
+        success,
+        warnings,
+        plan_hit,
+        tables,
+    );
+}
+
+/// `information_schema.statements_summary.TABLE_NAMES`: the `db.table` label of
+/// every table a statement touches, comma separated in statement order. TiDB
+/// fills it from the tables the executor opened; the AST names every one of
+/// them for the statement kinds that are planned against real tables.
+fn stmt_summary_table_names(stmt: &Statement, current_db: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    collect_table_names(stmt, current_db, &mut names);
+    let mut seen: Vec<String> = Vec::new();
+    names.retain(|name| {
+        if seen.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+            return false;
+        }
+        seen.push(name.clone());
+        true
+    });
+    names
+}
+
+fn push_table_name(names: &mut Vec<String>, table: &TableName, current_db: &str) {
+    let db = table
+        .schema
+        .as_deref()
+        .filter(|db| !db.is_empty())
+        .unwrap_or(current_db);
+    if db.is_empty() {
+        names.push(table.name.clone());
+    } else {
+        names.push(format!("{db}.{}", table.name));
+    }
+}
+
+fn collect_table_names(stmt: &Statement, current_db: &str, names: &mut Vec<String>) {
+    match stmt {
+        Statement::Select(select) => collect_select_table_names(select, current_db, names),
+        Statement::SetOpr(set) => collect_set_opr_table_names(set, current_db, names),
+        Statement::Explain(explain) => {
+            collect_table_names(&explain.stmt, current_db, names);
+        }
+        Statement::Insert(insert) => {
+            if let Some(with) = &insert.with {
+                collect_with_table_names(with, current_db, names);
+            }
+            push_table_name(names, &insert.table, current_db);
+            if let Some(select) = insert.select.as_deref() {
+                collect_select_table_names(select, current_db, names);
+            }
+            if let Some(set) = insert.select_set.as_deref() {
+                collect_set_opr_table_names(set, current_db, names);
+            }
+        }
+        Statement::Update(update) => {
+            if let Some(with) = &update.with {
+                collect_with_table_names(with, current_db, names);
+            }
+            push_table_name(names, &update.table, current_db);
+            if let Some(join) = &update.join {
+                push_table_name(names, &join.right, current_db);
+                collect_expr_table_names(&join.on, current_db, names);
+            }
+            for join in &update.additional_joins {
+                push_table_name(names, &join.right, current_db);
+                collect_expr_table_names(&join.on, current_db, names);
+            }
+            for assignment in &update.list {
+                collect_expr_table_names(&assignment.expr, current_db, names);
+            }
+            if let Some(selection) = &update.selection {
+                collect_expr_table_names(selection, current_db, names);
+            }
+        }
+        Statement::Delete(delete) => {
+            if let Some(with) = &delete.with {
+                collect_with_table_names(with, current_db, names);
+            }
+            push_table_name(names, &delete.table, current_db);
+            for table in &delete.tables {
+                push_table_name(names, table, current_db);
+            }
+            if let Some(join) = &delete.join {
+                push_table_name(names, &join.right, current_db);
+                collect_expr_table_names(&join.on, current_db, names);
+            }
+            for join in &delete.additional_joins {
+                push_table_name(names, &join.right, current_db);
+                collect_expr_table_names(&join.on, current_db, names);
+            }
+            if let Some(selection) = &delete.selection {
+                collect_expr_table_names(selection, current_db, names);
+            }
+        }
+        Statement::CreateTable(create) => {
+            push_table_name(names, &create.table, current_db);
+            if let Some(select) = &create.select {
+                collect_select_table_names(select, current_db, names);
+            }
+        }
+        Statement::CreateView(view) => {
+            push_table_name(names, &view.view_name, current_db);
+            collect_select_table_names(&view.select, current_db, names);
+            if let Some(set) = view.select_set.as_deref() {
+                collect_set_opr_table_names(set, current_db, names);
+            }
+        }
+        Statement::DropTable(drop) => {
+            for table in &drop.tables {
+                push_table_name(names, table, current_db);
+            }
+        }
+        Statement::TruncateTable(truncate) => {
+            push_table_name(names, &truncate.table, current_db);
+        }
+        Statement::AlterTable(alter) => push_table_name(names, &alter.table, current_db),
+        Statement::CreateIndex(index) => push_table_name(names, &index.table, current_db),
+        Statement::AnalyzeTable(analyze) => {
+            for table in analyze.all_tables() {
+                push_table_name(names, table, current_db);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_select_table_names(select: &SelectStmt, current_db: &str, names: &mut Vec<String>) {
+    if let Some(with) = &select.with {
+        collect_with_table_names(with, current_db, names);
+    }
+    for table in select.join_tables() {
+        push_table_name(names, table, current_db);
+    }
+    for join in &select.joins {
+        collect_expr_table_names(&join.on, current_db, names);
+    }
+    for field in &select.fields {
+        collect_expr_table_names(&field.expr, current_db, names);
+    }
+    if let Some(selection) = &select.selection {
+        collect_expr_table_names(selection, current_db, names);
+    }
+    for expr in &select.group_by {
+        collect_expr_table_names(expr, current_db, names);
+    }
+    if let Some(having) = &select.having {
+        collect_expr_table_names(having, current_db, names);
+    }
+    for item in &select.order_by {
+        collect_expr_table_names(&item.expr, current_db, names);
+    }
+}
+
+fn collect_set_opr_table_names(set: &SetOprStmt, current_db: &str, names: &mut Vec<String>) {
+    if let Some(with) = &set.with {
+        collect_with_table_names(with, current_db, names);
+    }
+    collect_select_table_names(&set.first, current_db, names);
+    for (_, arm) in &set.rest {
+        collect_select_table_names(arm, current_db, names);
+    }
+}
+
+fn collect_with_table_names(with: &WithClause, current_db: &str, names: &mut Vec<String>) {
+    for cte in &with.ctes {
+        collect_select_table_names(&cte.query, current_db, names);
+        for (_, arm) in &cte.set_rest {
+            collect_select_table_names(arm, current_db, names);
+        }
+        if let Some((_, rec)) = &cte.recursive {
+            collect_select_table_names(rec, current_db, names);
+        }
+        for (_, arm) in &cte.recursive_rest {
+            collect_select_table_names(arm, current_db, names);
+        }
+    }
+}
+
+fn collect_result_set_table_names(node: &ResultSetNode, current_db: &str, names: &mut Vec<String>) {
+    match node {
+        ResultSetNode::Select(select) => collect_select_table_names(select, current_db, names),
+        ResultSetNode::SetOpr(set) => collect_set_opr_table_names(set, current_db, names),
+    }
+}
+
+fn collect_expr_table_names(expr: &ExprNode, current_db: &str, names: &mut Vec<String>) {
+    match expr {
+        ExprNode::Value(_) | ExprNode::Column(_) => {}
+        ExprNode::Binary(bin) => {
+            collect_expr_table_names(&bin.left, current_db, names);
+            collect_expr_table_names(&bin.right, current_db, names);
+        }
+        ExprNode::Unary(unary) => collect_expr_table_names(&unary.expr, current_db, names),
+        ExprNode::Func(func) => {
+            for arg in &func.args {
+                collect_expr_table_names(arg, current_db, names);
+            }
+        }
+        ExprNode::Cast(cast) => collect_expr_table_names(&cast.expr, current_db, names),
+        ExprNode::InList(list) => {
+            collect_expr_table_names(&list.expr, current_db, names);
+            for item in &list.list {
+                collect_expr_table_names(item, current_db, names);
+            }
+        }
+        ExprNode::Between(between) => {
+            collect_expr_table_names(&between.expr, current_db, names);
+            collect_expr_table_names(&between.low, current_db, names);
+            collect_expr_table_names(&between.high, current_db, names);
+        }
+        ExprNode::Like(like) => {
+            collect_expr_table_names(&like.expr, current_db, names);
+            collect_expr_table_names(&like.pattern, current_db, names);
+        }
+        ExprNode::IsNull(is_null) => collect_expr_table_names(&is_null.expr, current_db, names),
+        ExprNode::Case(case) => {
+            if let Some(operand) = &case.operand {
+                collect_expr_table_names(operand, current_db, names);
+            }
+            for (when, then) in &case.when_then {
+                collect_expr_table_names(when, current_db, names);
+                collect_expr_table_names(then, current_db, names);
+            }
+            if let Some(else_expr) = &case.else_expr {
+                collect_expr_table_names(else_expr, current_db, names);
+            }
+        }
+        ExprNode::Row(row) => {
+            for item in &row.exprs {
+                collect_expr_table_names(item, current_db, names);
+            }
+        }
+        ExprNode::Window(window) => {
+            for arg in &window.args {
+                collect_expr_table_names(arg, current_db, names);
+            }
+            for part in &window.spec.partition_by {
+                collect_expr_table_names(part, current_db, names);
+            }
+            for item in &window.spec.order_by {
+                collect_expr_table_names(&item.expr, current_db, names);
+            }
+        }
+        ExprNode::Exists(exists) => {
+            collect_result_set_table_names(&exists.query, current_db, names);
+        }
+        ExprNode::InSubquery(sub) => {
+            collect_expr_table_names(&sub.expr, current_db, names);
+            collect_result_set_table_names(&sub.query, current_db, names);
+        }
+        ExprNode::ScalarSubquery(sub) => {
+            collect_result_set_table_names(&sub.query, current_db, names);
+        }
+        ExprNode::QuantifiedCmp(cmp) => {
+            collect_expr_table_names(&cmp.expr, current_db, names);
+            collect_result_set_table_names(&cmp.query, current_db, names);
+        }
+    }
 }
 
 /// TiDB IGNORE_SPACE / bare function-name CREATE TABLE: `COUNT(a)` is a
@@ -12459,6 +14581,41 @@ fn select_touches_overlong(
     false
 }
 
+/// Warnings TiDB appends while building HASH/KEY partition metadata: `LINEAR`
+/// falls back to the non-linear form, and a stripped `SUBPARTITION BY` under
+/// RANGE/LIST is reported once the table is built (TiDB
+/// `ErrUnsupportedCreatePartition`, warning 8200).
+fn partition_create_warnings(stmt: &Statement) -> Vec<(i32, String)> {
+    let part = match stmt {
+        Statement::CreateTable(create) => create.partition.as_ref(),
+        _ => None,
+    };
+    let Some(part) = part else {
+        return Vec::new();
+    };
+    use sealdb_parser::ast::PartitionType;
+    let tp_name = match part.tp {
+        PartitionType::Range => "RANGE",
+        PartitionType::List => "LIST",
+        PartitionType::Hash => "HASH",
+        PartitionType::Key => "KEY",
+    };
+    let mut warnings = Vec::new();
+    if part.linear {
+        warnings.push((
+            sealdb_errno::ERR_UNSUPPORTED_DDL_OPERATION,
+            format!("LINEAR {tp_name} is not supported, using non-linear {tp_name} instead"),
+        ));
+    }
+    if part.subpartition_ignored {
+        warnings.push((
+            sealdb_errno::ERR_UNSUPPORTED_DDL_OPERATION,
+            format!("Unsupported subpartitioning, only using {tp_name} partitioning"),
+        ));
+    }
+    warnings
+}
+
 fn stmt_touches_overlong_type(
     stmt: &Statement,
     is: &sealdb_infoschema::InfoSchema,
@@ -13400,6 +15557,11 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
     ("tidb_enforce_mpp", "OFF", VarKind::Flag),
     ("tidb_executor_concurrency", "5", VarKind::Text),
     ("tidb_hash_join_version", "legacy", VarKind::Text),
+    (
+        "tidb_ignore_prepared_cache_close_stmt",
+        "OFF",
+        VarKind::Flag,
+    ),
     ("tidb_index_join_batch_size", "25000", VarKind::Text),
     (
         "tidb_index_join_double_read_penalty_cost_rate",
@@ -15048,6 +17210,63 @@ fn check_view_body_privileges(
                 // SECURITY DEFINER and SECURITY INVOKER views when the body
                 // cannot be read by the relevant account.
                 return Err(invalid());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// TiDB 1735 for `FROM t PARTITION (p5)` naming a partition the table does not
+/// have (`executor/builder.go` raises it while building the table reader).
+fn validate_statement_partition_names(
+    stmt: &Statement,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Result<()> {
+    match stmt {
+        Statement::Select(select) => validate_select_partition_names(select, is, current_db),
+        Statement::Explain(explain) => {
+            validate_statement_partition_names(&explain.stmt, is, current_db)
+        }
+        Statement::SetOpr(set) => {
+            validate_select_partition_names(&set.first, is, current_db)?;
+            for (_, arm) in &set.rest {
+                validate_select_partition_names(arm, is, current_db)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_select_partition_names(
+    select: &SelectStmt,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Result<()> {
+    for table in select.join_tables() {
+        if table.partition_names.is_empty() {
+            continue;
+        }
+        let (db, name) = table.qualified(current_db);
+        let Some(info) = is.table_by_name(&db, &name) else {
+            continue;
+        };
+        let known = info
+            .partition
+            .as_ref()
+            .filter(|part| part.enable && !part.definitions.is_empty());
+        for partition_name in &table.partition_names {
+            let exists = known.is_some_and(|part| {
+                part.definitions
+                    .iter()
+                    .any(|definition| definition.name.o().eq_ignore_ascii_case(partition_name))
+            });
+            if !exists {
+                return Err(Error::new(
+                    sealdb_errno::ERR_UNKNOWN_PARTITION,
+                    format!("Unknown partition '{partition_name}' in table '{name}'"),
+                ));
             }
         }
     }

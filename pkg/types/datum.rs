@@ -152,6 +152,33 @@ fn expand_scientific_notation(text: &str) -> Option<String> {
     Some(out)
 }
 
+/// The leading integer literal of `text` (`"-12abc"` → `"-12"`), or `None`
+/// when the numeric prefix carries a fraction or an exponent ("1.5", "1e3").
+///
+/// An integer comparison must use this instead of [`mysql_numeric_prefix`]:
+/// the `f64` round trip turns `9941971237863475` into `9941971237863476`, so
+/// `bigint_col = '9941971237863475'` would seek the wrong key.
+pub fn mysql_integral_prefix(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    let bytes = text.as_bytes();
+    let mut end = 0;
+    if end < bytes.len() && (bytes[end] == b'+' || bytes[end] == b'-') {
+        end += 1;
+    }
+    let digits_start = end;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == digits_start {
+        return None;
+    }
+    // A fraction (`1.5`) or an exponent (`1e3`) is not an integer literal.
+    if end < bytes.len() && (bytes[end] == b'.' || bytes[end] == b'e' || bytes[end] == b'E') {
+        return None;
+    }
+    Some(&text[..end])
+}
+
 /// MySQL's string-to-number conversion: the longest leading numeric prefix.
 pub fn mysql_numeric_prefix(text: &str) -> f64 {
     let text = text.trim_start();
@@ -321,11 +348,18 @@ impl Datum {
             // (`0x39 = '9'` is true, `x'4D7953514C' = 'MySQL'` is true).
             (Datum::Bit(a), Datum::Bytes(b)) => a.cmp(b),
             (Datum::Bytes(a), Datum::Bit(b)) => a.cmp(b),
-            (Datum::Bit(a), other) | (other, Datum::Bit(a))
-                if is_numeric_datum(other) || matches!(other, Datum::Bit(_)) =>
-            {
-                bit_as_u128(a).cmp(&numeric_as_u128(other))
-            }
+            // TiDB `compareBinaryLiteral` for a numeric opposite operand
+            // converts the BIT value to an integer and compares as `float64`,
+            // which keeps negatives ordered correctly (`a > -1` holds for
+            // every `bit(1)` value).
+            (Datum::Bit(a), other) if is_numeric_datum(other) => (bit_as_u128(a) as f64)
+                .partial_cmp(&other.as_f64().unwrap_or(0.0))
+                .unwrap_or(Ordering::Equal),
+            (other, Datum::Bit(a)) if is_numeric_datum(other) => other
+                .as_f64()
+                .unwrap_or(0.0)
+                .partial_cmp(&(bit_as_u128(a) as f64))
+                .unwrap_or(Ordering::Equal),
             (Datum::Decimal(a), Datum::Decimal(b)) => a.cmp(b),
             (Datum::Time(a), Datum::Time(b)) => a.cmp(b),
             // TiDB compares temporal values with numbers via their MySQL
@@ -453,6 +487,9 @@ impl Datum {
                         Datum::U64(v) => Ok(Datum::U64(*v)),
                         // MySQL/TiDB: CAST(negative AS UNSIGNED) wraps (e.g. -1 → u64::MAX).
                         Datum::I64(v) => Ok(Datum::U64(*v as u64)),
+                        // A hex literal (`0xffffffffffffffff`) is a BIT value;
+                        // TiDB reads it as the unsigned integer it spells.
+                        Datum::Bit(b) => Ok(Datum::U64(bit_as_u64(b))),
                         // TiDB rounds the fraction away from zero (`1.5` → 2)
                         // and clamps a negative decimal to 0 instead of
                         // failing or wrapping.
@@ -486,6 +523,7 @@ impl Datum {
                                 }
                             })))
                         }
+                        Datum::Bit(b) => Ok(Datum::I64(bit_as_u64(b) as i64)),
                         other => Ok(Datum::I64(other.as_i64()?)),
                     }
                 }
@@ -973,12 +1011,12 @@ pub fn canonical_json_text(bytes: &[u8]) -> Option<Vec<u8>> {
                     break;
                 }
                 let esc = raw[i];
-                if esc == b'u' {
-                    if let Some((ch, used)) = decode_unicode_escape(&raw[i..]) {
-                        push_json_char(ch, &mut out);
-                        i += used;
-                        continue;
-                    }
+                if esc == b'u'
+                    && let Some((ch, used)) = decode_unicode_escape(&raw[i..])
+                {
+                    push_json_char(ch, &mut out);
+                    i += used;
+                    continue;
                 }
                 out.push(b);
                 out.push(esc);
@@ -1155,17 +1193,6 @@ fn bit_as_u128(bytes: &[u8]) -> u128 {
         .fold(0u128, |acc, b| (acc << 8) | u128::from(*b))
 }
 
-fn numeric_as_u128(datum: &Datum) -> u128 {
-    match datum {
-        Datum::U64(v) => u128::from(*v),
-        Datum::I64(v) => *v as i128 as u128,
-        Datum::F64(v) => *v as u128,
-        Datum::Decimal(d) => d.to_f64().unwrap_or(0.0) as u128,
-        Datum::Bit(b) => bit_as_u128(b),
-        _ => 0,
-    }
-}
-
 /// Big-endian bytes of `flen` bits, masked to the declared width.
 fn bit_bytes_for(value: &Datum, flen: i32) -> Vec<u8> {
     let n = flen.max(1) as u32;
@@ -1271,10 +1298,12 @@ mod bit_cast_tests {
     #[test]
     fn bit_to_blob_keeps_bytes() {
         let bit = Datum::Bit(vec![0x7a]); // x'7a'
-        let mut ft = FieldType::default();
-        ft.tp = TYPE_BLOB;
-        ft.charset = "binary".into();
-        ft.collate = "binary".into();
+        let ft = FieldType {
+            tp: TYPE_BLOB,
+            charset: "binary".into(),
+            collate: "binary".into(),
+            ..FieldType::default()
+        };
         let out = bit.cast(&ft).unwrap();
         assert_eq!(out, Datum::Bytes(vec![0x7a]), "got {out:?}");
     }

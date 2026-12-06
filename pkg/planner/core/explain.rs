@@ -3249,7 +3249,38 @@ fn dot_is_scan(plan: &PhysicalPlan) -> bool {
     )
 }
 
-fn dot_op_name(plan: &PhysicalPlan) -> &'static str {
+/// Operator-tree signature of a plan, with every value (handle, range,
+/// filter text, cardinality) left out.
+///
+/// The prepared plan cache uses it to decide whether the plan it just built
+/// for the current `USING` values has the access-path layout of the cached
+/// plan. TiDB reuses a cached plan only when it can rebuild its access paths
+/// for the new values; a different layout means the cached plan no longer
+/// applies (`PlanGetPointAndTableDual`: `pk = 1` caches a `Point_Get`, while
+/// `pk = 1.1` must produce a `TableDual` and miss).
+pub fn plan_cache_shape(plan: &PhysicalPlan) -> String {
+    let mut out = String::new();
+    plan_cache_shape_into(plan, &mut out);
+    out
+}
+
+fn plan_cache_shape_into(plan: &PhysicalPlan, out: &mut String) {
+    out.push_str(dot_op_name(plan));
+    let children = children_of(plan);
+    if children.is_empty() {
+        return;
+    }
+    out.push('(');
+    for (i, child) in children.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        plan_cache_shape_into(child, out);
+    }
+    out.push(')');
+}
+
+pub(crate) fn dot_op_name(plan: &PhysicalPlan) -> &'static str {
     match plan {
         PhysicalPlan::TableDual { .. } => "TableDual",
         PhysicalPlan::Projection { .. } => "Projection",
