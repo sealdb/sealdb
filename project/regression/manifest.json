@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 184,
+      "green": 187,
       "in_progress": 6,
       "local": 9,
-      "pending": 54
+      "pending": 51
     },
     "by_wave": {
       "D": 2,
@@ -2226,7 +2226,7 @@
     {
       "name": "planner/core/tests/prepare/issue",
       "wave": "R4",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/tests/prepare/issue.test",
       "result": "r/planner/core/tests/prepare/issue.result",
       "has_result": true,
@@ -2236,7 +2236,7 @@
     {
       "name": "planner/core/tests/prepare/prepare",
       "wave": "R4",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/tests/prepare/prepare.test",
       "result": "r/planner/core/tests/prepare/prepare.result",
       "has_result": true,
@@ -2476,7 +2476,7 @@
     {
       "name": "table/partition",
       "wave": "R3",
-      "status": "pending",
+      "status": "green",
       "test": "t/table/partition.test",
       "result": "r/table/partition.result",
       "has_result": true,

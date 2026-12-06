@@ -6123,3 +6123,34 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - 派生比较里的字符串字面量在表 reader 侧按列类型收敛为 `Time` datum（金样 `1976-09-09 20:21:11.000000`，非带引号字符串）。
 - 证据：`cargo test -p sealdb-planner --lib` 60 passed；全量 memory gate `PASS: memory=192 tikv=0 skipped=63`（`FAIL=0`）。
 - 状态：manifest 仍 `pending`；剩余唯一 diff 是 `AVG(DISTINCT)` 的 `avg(distinct Column#6)` / `decimal(3,0) UNSIGNED` 与列号分配（`Column#6/7/8` vs `#13/14/15`），属 TiDB `WrapCastForAggArgs` + 跨语句 column-id 分配器，与谓词/join 选路无关。
+
+### 2026-12-06 — TOPN 提示回归收口 + 预编译 plan cache 的 ADMIN 语义（prepare 24→21 处）
+
+- `topn_push_down`（SMJ 用例）：`a int not null` 上的 `t2.a is null` 不再当作索引 range 上界。TiDB ranger 的 `buildFromISNULL` 对 NOT NULL 列返回空区间，只有可空列才生成 `[NULL,NULL]` 点。`pkg/planner/core/access_range.rs` 在两处 `is_null_column` 分支加了 `NOT_NULL_FLAG` 守卫；否则右表会选 IndexRangeScan，`merge_join_ordered_index_side` 只认 TableReader，于是多出 `Sort(Build)`。证据：`-t topn_push_down` PASS，全量 memory gate `memory=194`。
+- `ADMIN FLUSH SESSION PLAN_CACHE` / `ADMIN FLUSH GLOBAL PLAN_CACHE`（`planner/core/tests/prepare/prepare`）：解析器新增 `AdminOp::FlushSessionPlanCache` / `FlushGlobalPlanCache`（两者仍降级为 `DO 0`）。会话侧：SESSION 作用域在 `tidb_enable_prepared_plan_cache=OFF` 时发 1105 警告 “The plan cache is disable. So there no need to flush the plan cache”，否则清空实例 plan cache；GLOBAL 作用域按 TiDB 直接返回 `Error 1105: Do not support the 'admin flush global scope.'`。
+- `DEALLOCATE PREPARE` 的缓存失效：新增 `tidb_ignore_prepared_cache_close_stmt`（默认 OFF）；OFF 时按模板前缀逐出该语句的缓存计划（``InstancePlanCache::remove_prefix``，跨 cost-model 后缀），ON 时保留条目让重新 PREPARE 命中。
+- plan cache key 纳入 `collation_connection`（与 cost_model_version 同样作为后缀）：`SET character_set_connection` / `SET collation_connection` 之后的下一次 EXECUTE 变成 miss（`@@last_plan_from_cache=0`），同排序规则内仍命中。
+- 顺带修掉 Cargo clippy 在 `pkg/executor/analyze.rs` 的 `never_loop` 报错（`special_global_index_blocking_partitions` 里 `for` 只取第一个元素 → `public.first()`）。
+- 证据：`cargo test -p sealdb-parser admin_flush` 1 passed；`cargo clippy -p sealdb-parser -p sealdb-planner -p sealdb-session --all-targets` 无 error；`prepare` 套件归一化差异 24→21 行段（`SEALDB_ITEST_DUMP_ACTUAL` 对拍）；全量 memory gate `PASS: memory=194 tikv=0 skipped=61`；`sealdb-session` 单测的 18 个失败在 `git stash` 后同样失败（`CREATE DATABASE + CREATE TABLE` 多语句路径），与本轮无关。
+- 状态：`prepare` 仍 `pending`；剩余差异是窗口函数参数校验（`lead(id, NULL)` / `ntile(0)` 需 1210）、`GROUP BY ?` 替换后 “Unknown column 'N' in 'group statement'”（1105）、`ONLY_FULL_GROUP_BY` 函数依赖直通（`GROUP BY t1.id` 选 `t1.partner_id`）、无符号主键 max 值与 DNF 计划重建导致的 miss 规则，以及窗口帧 `rows between ? preceding and ? preceding` 的边界行。
+
+### 2026-12-06 — `planner/core/tests/prepare/prepare` 转绿（R4 7→8，green 185→186）
+
+- `ONLY_FULL_GROUP_BY` 跨表函数依赖：`GROUP BY t1.id`（主键 / NOT NULL 唯一键）时 `t1` 其余列可按函数依赖直通，join 其他表不影响；新增 `group_by_unique_key_tables` / `field_dependent_on_unique_key`（`pkg/session/session.rs`）。
+- 隐式行柄 `IN` 跳缓存：`_tidb_rowid in (1, ?, ?)` 折成隐式行柄 `Batch_Point_Get`，访问条件带 `ParamMarker` 且非简单等值链，按 `MaybeOverOptimized4PlanCache` 记 skip（`@@last_plan_from_cache=0`）；新增 `stmt_has_implicit_handle_in_list`。
+- IndexMerge 退化区间重建：`use_index_merge(t4)`（`c1 int primary key`）参数倒置 `c1 >= 3 and c1 <= 1` 时，TiDB 把行柄臂就地改写成全表扫描并记命中（`1`），被改写的缓存项对下一次正常区间失配（`0`）；新增 `degraded_index_merge_hit` / `stmt_degenerates_handle_range` / `expr_degenerates_handle_range`，只在「缓存形状 `IndexMerge`、本次不是、筛选清空聚簇整型主键区间」时补记命中并回填新计划。
+- 唯一键 vs 行柄：同位置的唯一二级索引（`t3.c1`，真实行柄 `_tidb_rowid`）保持 rebuild 失败路径（`0` 后接 `1`）；判定必须 `pk_is_handle`，不能复用 `handle_column()` 的「首个 INT」legacy 回退。
+- 另：`GROUP BY <序号>` 先按选择列表展开；`lead(id, NULL)` / `ntile(0)` 等窗口参数按 TiDB 报 1210（`check_window_func_arguments`）。
+- 证据：`prepare` 套件 `SEALDB_ITEST_DUMP_ACTUAL` 对拍与金样零差异（memory + tikv 双跑 `PASS`）；全量 memory gate `PASS: memory=195 tikv=0 skipped=60`。
+- 状态：manifest `planner/core/tests/prepare/prepare` → `green`；R4 剩 `executor/prepared` / `new_character_set` / `new_character_set_builtin` / `planner/core/plan_cache`。
+
+### 2026-12-06 — `planner/core/tests/prepare/issue` 转绿（R4 8→9，green 186→187）
+
+- 参数签名分桶：`PlanCacheValue` 携带 `Vec<ParamTypeSig>`（`Int { unsigned }` / `Decimal { flen, frac }` / `Str` / `Real` / `Time`），`LRUPlanCache` 的桶按模板键存多份计划，`pick()` 用 `compatible_with` 选第一条与本次实参兼容的计划，`put()` 覆盖兼容项或追加；`InstancePlanCache` 的 `get` / `peek_shape` / `put` 都带参数签名，`Session` 新增 `plan_cache_param_types` 与 `param_type_sigs()`。
+- `InList` 细化跳缓存：`BIT` 列上的 `in (-21188)` 与非整型常量对整型列的 `inToExpression` 细化都会改写访问条件，按 `allowCmpArgsRefining4PlanCache` 记 skip；折叠后的一元负号先经 `folded_constant` 归一成 `Datum::I64` 再判定。
+- 点查重建可行性：`pk = 1.1` 无法精确转回整型 datum（`datum_converts_to_int_exactly`），rebuild 失败记 skip，下一次 `pk = 1.0` 仍能命中；`pk = 1` 保持可缓存。
+- Fast plan 放行：AST 级 `tryPointGetPlan` / `tryWhereIn2BatchPointGet`（`pk in (1, ?, ?)`）不经过 CBO 的比较细化校验，按「键常量可精确重建」单独放行。
+- OR / DNF 点查：`a = 2 or a = ?` 折成点查/范围扫描时 `isSafePointGetPath4PlanCache` 为假（`Fix44830` 默认关闭），按 skip 记 `"Batch/PointGet plans may be over-optimized"`；`collect_dnf_branches` 逐分支判定。
+- 语句摘要按 schema 归并：登记为 green 后全量闸门先暴露一处连带回归——`statements_summary` 只按 digest 归并，跨 suite 的 `select * from t` 被并成一行、`TABLE_NAMES` 变成跨库逗号串，套件里 `WHERE TABLE_NAMES = '<schema>.t'` 查不到行；改为 TiDB `stmtSummaryKey` 的 digest + schema 口径（`pkg/expression/stmt_summary.rs`），同库内继续累加计数，新增 `merges_by_digest_and_schema` 单测。
+- 证据：`-t planner/core/tests/prepare/issue` memory / tikv 双跑 `PASS: memory=1 tikv=0 skipped=276` 与 `memory=0 tikv=1 skipped=276`；`-t` 覆盖 `executor/cluster_table`、`executor/explain`、`infoschema/cluster_tables`、`infoschema/tables` 的 tikv 复跑全 PASS；全量 green 闸门 `PASS: memory=187 tikv=0 skipped=90`。
+- 状态：manifest `planner/core/tests/prepare/issue` → `green`；R4 剩 `executor/prepared` / `new_character_set` / `new_character_set_builtin` / `planner/core/plan_cache`。
