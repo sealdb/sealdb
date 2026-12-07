@@ -2544,17 +2544,29 @@ impl Session {
             }
             Statement::Prepare(prepare) => {
                 // TiDB builds the plan (and checks privileges) at PREPARE time,
-                // so a denied statement is never registered (a later EXECUTE
-                // reports 8111). Parameter markers may not parse as literals;
-                // those are checked at EXECUTE instead.
-                if let Ok(inner) = self.parser.parse_one_stmt(&prepare.sql) {
-                    self.check_privilege(&inner)?;
-                }
+                // so an unsupported command, an unresolvable column, or a
+                // denied statement is never registered (a later EXECUTE reports
+                // 8111). Markers bind to text the parser accepts, so the name
+                // checks see the same statement TiDB plans with ParamMarkers.
                 let db = self
                     .current_db
                     .lock()
                     .expect("session current_db lock")
                     .clone();
+                if let Some(inner) = parse_prepare_template(&self.parser, &prepare.sql) {
+                    let mut is = self.domain.infoschema();
+                    self.overlay_temp_tables(&mut is, &db);
+                    // A session temporary table shadows a permanent one with
+                    // the same name before execution rewrites the references;
+                    // skip the scope-based checks rather than resolve wrongly.
+                    let columns_known = self
+                        .temp_tables
+                        .lock()
+                        .expect("session temp tables lock")
+                        .is_empty();
+                    validate_prepare_semantics(&inner, &is, &db, columns_known)?;
+                    self.check_privilege(&inner)?;
+                }
                 self.prepared.lock().expect("session prepared lock").insert(
                     prepare.name.to_ascii_lowercase(),
                     PreparedStmt {
@@ -2709,6 +2721,7 @@ impl Session {
                         )
                     })?;
                 let using = resolve_exec_params(self, &exec.using)?;
+                validate_limit_params(&prepared.sql, &using)?;
                 let bound = bind_sql(&prepared.sql, &using)?;
                 // TiDB keeps the prepared AST (with `?` markers) for naming, so
                 // EXECUTE output columns read `SUM(COL1+?)`, not the bound value.
@@ -2739,6 +2752,8 @@ impl Session {
                 let cacheable = prepared_plan_cache_enabled(self)
                     && !prepared.sql.to_ascii_lowercase().contains("(select")
                     && !static_prune
+                    // TiDB never caches a plan that reads a temporary table.
+                    && !self.references_temp_table(&inner, &prepared.db)
                     && prepared_plan_cache_skip_warnings_sql(&prepared.sql, &prepared.db)
                         .is_empty();
                 *self.cache_plans.lock().expect("session cache flag lock") = cacheable;
@@ -8143,8 +8158,11 @@ fn exec_plan_skips_cache(
         return PlanCacheSkip::default();
     }
     let mut skip = PlanCacheSkip::default();
-    // `PhysicalTableDual` with `paramNum > 0` is un-cacheable.
-    if matches!(plan, PhysicalPlan::TableDual { .. }) {
+    // TiDB `isPhysicalPlanCacheable` walks the whole plan tree: any
+    // `PhysicalTableDual` with parameters makes it un-cacheable ("get a
+    // TableDual plan"), e.g. `SELECT IF(?,1,0)` folds to `Projection ->
+    // TableDual`.
+    if plan.explain().contains("TableDual") {
         skip.optimize = true;
     }
     // `_tidb_rowid IN (…, ?)` is a batch point get over the implicit handle and
@@ -11649,6 +11667,18 @@ fn eval_set_value(
         return Ok((parse_set_literal(text), None));
     }
     let raw = &select.fields[0].expr;
+    // TiDB `buildSet` rewrites an unqualified column reference into a string
+    // literal of its name, so `SET @a = 1_2` stores the string "1_2" (the
+    // lexer reads it as an identifier) instead of failing with 1054.
+    if let ExprNode::Column(col) = raw
+        && col.table.is_none()
+        && !col.name.starts_with('@')
+    {
+        return Ok((
+            sealdb_types::Datum::Bytes(col.name.clone().into_bytes()),
+            None,
+        ));
+    }
     let collation = sealdb_executor::derive_expr_collation(raw);
     let expr = subst_user_vars_in_expr(session, raw);
     Ok((sealdb_expression::eval_expr(&expr)?, collation))
@@ -12419,6 +12449,14 @@ fn parse_sysvar_u64(name: &str, value: &str) -> Result<u64> {
     })
 }
 
+/// TiDB `TypeBool` literals; anything else is 1231 `can't be set to the value`.
+fn is_sysvar_flag_literal(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "0" | "on" | "off" | "true" | "false"
+    )
+}
+
 fn parse_sysvar_flag(name: &str, value: &str) -> Result<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "on" | "true" | "default" => Ok(true),
@@ -12658,6 +12696,16 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
             None => set_assignment_value(session, &a.value),
         };
         let mut record_value = value.clone();
+        if show_variable_kind(&name) == Some(VarKind::Flag)
+            && !value.eq_ignore_ascii_case("DEFAULT")
+            && !is_sysvar_flag_literal(&value)
+        {
+            return Err(sealdb_errno::Error::new(
+                1231,
+                format!("Variable '{name}' can't be set to the value of '{value}'"),
+            ));
+        }
+
         // A quoted `'DEFAULT'` is a literal string, not the DEFAULT keyword:
         // global `sql_mode` rejects it with 1105 wrapping 1231.
         if name == "sql_mode"
@@ -13692,9 +13740,23 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
             && name != "tidb_index_lookup_pushdown_policy"
         {
             record_sysvar_override(session, &name, &record_value);
+            if let Some(alias) = plan_cache_size_alias(&name) {
+                record_sysvar_override(session, alias, &record_value);
+            }
         }
     }
     Ok(warnings)
+}
+
+/// `tidb_prepared_plan_cache_size` is the pre-8.0 spelling of
+/// `tidb_session_plan_cache_size`: both names read and write one value, at
+/// either scope.
+fn plan_cache_size_alias(name: &str) -> Option<&'static str> {
+    match name {
+        "tidb_prepared_plan_cache_size" => Some("tidb_session_plan_cache_size"),
+        "tidb_session_plan_cache_size" => Some("tidb_prepared_plan_cache_size"),
+        _ => None,
+    }
 }
 
 /// TiDB `SysVar` scope bits. `Instance` variables are global-only unless
@@ -14466,10 +14528,23 @@ fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i
     }
     if value.eq_ignore_ascii_case("DEFAULT") {
         session.domain.set_global_override(name, None);
+        if let Some(alias) = plan_cache_size_alias(name) {
+            session.domain.set_global_override(alias, None);
+        }
     } else if let Some(kind) = show_variable_kind(name) {
+        if kind == VarKind::Flag && !is_sysvar_flag_literal(value) {
+            return Err(sealdb_errno::Error::new(
+                1231,
+                format!("Variable '{name}' can't be set to the value of '{value}'"),
+            ));
+        }
+        let normalized = normalize_show_variable_value(kind, value);
         session
             .domain
-            .set_global_override(name, Some(normalize_show_variable_value(kind, value)));
+            .set_global_override(name, Some(normalized.clone()));
+        if let Some(alias) = plan_cache_size_alias(name) {
+            session.domain.set_global_override(alias, Some(normalized));
+        }
     }
     Ok(warnings)
 }
@@ -15434,6 +15509,17 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
     ("tidb_enable_external_ts_read", "OFF", VarKind::Flag),
     ("tidb_enable_list_partition", "ON", VarKind::Flag),
     ("tidb_enable_non_prepared_plan_cache", "OFF", VarKind::Flag),
+    (
+        "tidb_enable_non_prepared_plan_cache_for_dml",
+        "OFF",
+        VarKind::Flag,
+    ),
+    (
+        "tidb_enable_plan_cache_for_param_limit",
+        "ON",
+        VarKind::Flag,
+    ),
+    ("tidb_enable_plan_cache_for_subquery", "ON", VarKind::Flag),
     ("tidb_enable_noop_functions", "OFF", VarKind::Text),
     ("tidb_enable_ordered_result_mode", "OFF", VarKind::Flag),
     ("tidb_enable_table_partition", "ON", VarKind::Flag),
@@ -15665,6 +15751,15 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
     ("innodb_compression_level", "6", VarKind::Text),
     ("tidb_optimizer_selectivity_level", "0", VarKind::Text),
     ("tidb_plan_cache_max_plan_size", "2097152", VarKind::Text),
+    (
+        "tidb_plan_cache_invalidation_on_fresh_stats",
+        "ON",
+        VarKind::Flag,
+    ),
+    // `tidb_prepared_plan_cache_size` is the pre-8.0 spelling of
+    // `tidb_session_plan_cache_size`; both names read and write one value.
+    ("tidb_prepared_plan_cache_size", "100", VarKind::Text),
+    ("tidb_session_plan_cache_size", "100", VarKind::Text),
     (
         "tidb_prefer_broadcast_join_by_exchange_data_size",
         "OFF",
@@ -16263,7 +16358,16 @@ fn stmt_has_ignore_plan_cache_hint(stmt: &Statement) -> bool {
 /// tables and miss, producing `skip prepared plan-cache: find table …`.
 fn prepared_plan_cache_skip_warnings_sql(sql: &str, db: &str) -> Vec<(i32, String)> {
     let Some(name) = recursive_cte_probe_name(sql) else {
-        return Vec::new();
+        // TiDB's `IsASTCacheable` only accepts SELECT / UPDATE / INSERT /
+        // DELETE / set operations; `PREPARE explain …` (and DDL, `DO`, …)
+        // reports the skip at PREPARE time.
+        if prepare_template_is_cacheable(&sql) {
+            return Vec::new();
+        }
+        return vec![(
+            1105,
+            "skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement".to_string(),
+        )];
     };
     let table = format!("{db}.{name}");
     vec![(
@@ -16272,6 +16376,23 @@ fn prepared_plan_cache_skip_warnings_sql(sql: &str, db: &str) -> Vec<(i32, Strin
             "skip prepared plan-cache: find table {table} failed: [schema:1146]Table '{table}' doesn't exist"
         ),
     )]
+}
+
+/// `IsASTCacheable`'s first check: only DML / set-operation statements have a
+/// prepared plan to cache. An unparsable template is left un-flagged so a
+/// syntax error keeps its own diagnosis.
+fn prepare_template_is_cacheable(sql: &str) -> bool {
+    let Some(stmt) = parse_prepare_template(&Parser::new(), sql) else {
+        return true;
+    };
+    matches!(
+        stmt,
+        Statement::Select(_)
+            | Statement::SetOpr(_)
+            | Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+    )
 }
 
 /// Name TiDB's prepare probe reports for a `WITH RECURSIVE` template: the CTE
@@ -16646,6 +16767,126 @@ fn explain_inner_text(raw: &str) -> Option<String> {
     }
     let inner = rest.trim();
     (!inner.is_empty()).then(|| inner.to_string())
+}
+
+/// TiDB rejects a `LIMIT` / `OFFSET` parameter that is not a non-negative
+/// integer (`EXECUTE … USING @a` with `@a = 1.2`, `'1'`, `-1`, …) with 1210
+/// "Incorrect arguments to LIMIT". The bound text would otherwise be parsed as
+/// a plain limit literal and report a syntax or unsupported error instead.
+fn validate_limit_params(sql: &str, using: &[ExprNode]) -> Result<()> {
+    for index in limit_marker_indexes(sql) {
+        let Some(param) = using.get(index) else {
+            continue;
+        };
+        let valid = matches!(param.const_datum(), Some(Datum::I64(value)) if value >= 0)
+            || matches!(param.const_datum(), Some(Datum::U64(_)));
+        if !valid {
+            return Err(Error::new(
+                sealdb_errno::ERR_WRONG_ARGUMENTS,
+                "Incorrect arguments to LIMIT",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Indexes of the `?` markers that bind a `LIMIT` / `OFFSET` value in `sql`,
+/// in marker order. Quoted text is skipped; a marker belongs to the clause when
+/// it follows `limit` / `offset` directly or in the same comma list.
+fn limit_marker_indexes(sql: &str) -> Vec<usize> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        None,
+        /// Right after `LIMIT` / `OFFSET`: the next value (marker or literal).
+        LimitValue,
+        /// Inside the clause, after a value: a comma may follow.
+        InList,
+    }
+    let bytes = sql.as_bytes();
+    let mut indexes = Vec::new();
+    let mut marker = 0usize;
+    let mut state = State::None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'\'' || byte == b'"' || byte == b'`' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == byte {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            state = State::None;
+            continue;
+        }
+        if byte == b'?' {
+            if state != State::None {
+                indexes.push(marker);
+            }
+            marker += 1;
+            if state == State::LimitValue {
+                state = State::InList;
+            }
+            i += 1;
+            continue;
+        }
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            state = match sql[start..i].to_ascii_lowercase().as_str() {
+                "limit" | "offset" => State::LimitValue,
+                _ => State::None,
+            };
+            continue;
+        }
+        if byte.is_ascii_digit() {
+            // A literal value keeps a following comma list (`limit 1, ?`) in
+            // the clause.
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            if state == State::LimitValue {
+                state = State::InList;
+            }
+            continue;
+        }
+        if matches!(byte, b'(' | b')' | b';') {
+            state = State::None;
+        }
+        i += 1;
+    }
+    indexes
+}
+
+/// Parse a prepared template for `PREPARE`-time checks. The parser has no
+/// bind-marker expression, so when the raw text does not parse (it contains
+/// `?`) every marker is bound to the literal `1`; only name resolution reads
+/// the result, so the bound value never reaches a plan.
+fn parse_prepare_template(parser: &Parser, sql: &str) -> Option<Statement> {
+    if let Ok(stmt) = parser.parse_one_stmt(sql) {
+        return Some(stmt);
+    }
+    let markers = count_bind_markers(sql);
+    if markers == 0 {
+        return None;
+    }
+    let params: Vec<ExprNode> = (0..markers)
+        .map(|_| {
+            ExprNode::Value(ValueExpr {
+                datum: Datum::I64(1),
+            })
+        })
+        .collect();
+    let bound = bind_sql(sql, &params).ok()?;
+    parser.parse_one_stmt(&bound).ok()
 }
 
 fn bind_sql(sql: &str, params: &[ExprNode]) -> Result<String> {
@@ -17271,6 +17512,261 @@ fn validate_select_partition_names(
         }
     }
     Ok(())
+}
+
+/// TiDB resolves the prepared statement's plan at `PREPARE` time, so a
+/// command the MySQL prepared-statement protocol cannot carry (1295) and a
+/// column the schema cannot resolve (1054) fail before `EXECUTE`.
+///
+/// This pass models only what the lazy row-schema resolver cannot: an
+/// unqualified select-list column over plain base tables, and a set-operation
+/// `ORDER BY` against the first arm's output columns. Anything whose scope it
+/// cannot model (CTEs, derived tables lowered into CTEs, views, `USING` /
+/// `NATURAL` joins, subqueries) is left to `EXECUTE`, where the lazy resolver
+/// reports the same 1054 instead of a false positive here.
+fn validate_prepare_semantics(
+    stmt: &Statement,
+    is: &InfoSchema,
+    current_db: &str,
+    columns_known: bool,
+) -> Result<()> {
+    match stmt {
+        Statement::Execute(_)
+        | Statement::Deallocate(_)
+        | Statement::Prepare(_)
+        | Statement::LoadData(_)
+        | Statement::ImportInto(_) => Err(Error::new(
+            sealdb_errno::ERR_UNSUPPORTED_PS,
+            "This command is not supported in the prepared statement protocol yet",
+        )),
+        Statement::Select(select) if columns_known => {
+            validate_prepare_select_columns(select, is, current_db)
+        }
+        Statement::SetOpr(set) if columns_known => {
+            validate_prepare_select_columns(&set.first, is, current_db)?;
+            for (_, arm) in &set.rest {
+                validate_prepare_select_columns(arm, is, current_db)?;
+            }
+            // TiDB resolves a set-level `ORDER BY` against the first arm's
+            // output column names, which are the only names in scope there.
+            let Some(output) = prepare_output_columns(&set.first, is, current_db) else {
+                return Ok(());
+            };
+            for item in &set.order_by {
+                if item.expr.has_subquery() {
+                    return Ok(());
+                }
+                validate_prepare_expr(&item.expr, &output, "order clause")?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Column names an unqualified reference may bind to in `select`'s block, or
+/// `None` when the block's scope is not fully known.
+fn prepare_scope_columns(
+    select: &SelectStmt,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Option<Vec<String>> {
+    if select.with.is_some() || select.from_item.is_some() {
+        return None;
+    }
+    if select
+        .joins
+        .iter()
+        .any(|join| !join.using_cols.is_empty() || join.natural)
+    {
+        return None;
+    }
+    let mut columns = Vec::new();
+    for table in select.join_tables() {
+        let (schema, name) = table.qualified(current_db);
+        if schema.is_empty() {
+            return None;
+        }
+        let info = is.table_by_name(&schema, &name)?;
+        if info.is_view() || info.is_sequence() {
+            return None;
+        }
+        columns.extend(info.columns.iter().map(|col| col.name.o().to_string()));
+    }
+    Some(columns)
+}
+
+/// Output column names of a select arm (aliases, plain columns, `*`), or
+/// `None` when any select item's output name is not derivable statically.
+fn prepare_output_columns(
+    select: &SelectStmt,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Option<Vec<String>> {
+    let scope = prepare_scope_columns(select, is, current_db)?;
+    let mut output = Vec::new();
+    for field in &select.fields {
+        if field.expr.is_star_marker() {
+            output.extend(scope.iter().cloned());
+            continue;
+        }
+        if let Some(alias) = &field.as_name {
+            output.push(alias.clone());
+            continue;
+        }
+        match &field.expr {
+            ExprNode::Column(col) if col.table.is_none() => output.push(col.name.clone()),
+            _ => return None,
+        }
+    }
+    Some(output)
+}
+
+fn validate_prepare_select_columns(
+    select: &SelectStmt,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Result<()> {
+    let Some(columns) = prepare_scope_columns(select, is, current_db) else {
+        return Ok(());
+    };
+    for field in &select.fields {
+        if field.expr.has_subquery() {
+            return Ok(());
+        }
+        validate_prepare_expr(&field.expr, &columns, "field list")?;
+    }
+    Ok(())
+}
+
+/// 1054 / 1052 for an unqualified column that does not bind (or binds twice)
+/// in `columns`. Qualified references stay with `validate_statement_column_refs`
+/// and variable references bind at execution.
+fn validate_prepare_expr(expr: &ExprNode, columns: &[String], clause: &str) -> Result<()> {
+    match expr {
+        ExprNode::Value(_) => Ok(()),
+        ExprNode::Column(col) => {
+            if col.table.is_some()
+                || col.name == "*"
+                || col.name.starts_with('@')
+                || col.name.eq_ignore_ascii_case("_tidb_rowid")
+            {
+                return Ok(());
+            }
+            let hits = columns
+                .iter()
+                .filter(|name| name.eq_ignore_ascii_case(&col.name))
+                .count();
+            if hits == 0 {
+                return Err(Error::new(
+                    ERR_BAD_FIELD,
+                    format!("Unknown column '{}' in '{clause}'", col.name),
+                ));
+            }
+            if hits > 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_AMBIGUOUS_COLUMN,
+                    format!("Column '{}' in '{clause}' is ambiguous", col.name),
+                ));
+            }
+            Ok(())
+        }
+        ExprNode::Binary(binary) => {
+            validate_prepare_expr(&binary.left, columns, clause)?;
+            validate_prepare_expr(&binary.right, columns, clause)
+        }
+        ExprNode::Unary(unary) => validate_prepare_expr(&unary.expr, columns, clause),
+        ExprNode::Func(func) => {
+            for arg in &func.args {
+                validate_prepare_expr(arg, columns, clause)?;
+            }
+            for (arg, _) in &func.order_by {
+                validate_prepare_expr(arg, columns, clause)?;
+            }
+            Ok(())
+        }
+        ExprNode::Cast(cast) => validate_prepare_expr(&cast.expr, columns, clause),
+        ExprNode::InList(list) => {
+            validate_prepare_expr(&list.expr, columns, clause)?;
+            for item in &list.list {
+                validate_prepare_expr(item, columns, clause)?;
+            }
+            Ok(())
+        }
+        ExprNode::Between(between) => {
+            validate_prepare_expr(&between.expr, columns, clause)?;
+            validate_prepare_expr(&between.low, columns, clause)?;
+            validate_prepare_expr(&between.high, columns, clause)
+        }
+        ExprNode::Like(like) => {
+            validate_prepare_expr(&like.expr, columns, clause)?;
+            validate_prepare_expr(&like.pattern, columns, clause)
+        }
+        ExprNode::IsNull(is_null) => validate_prepare_expr(&is_null.expr, columns, clause),
+        ExprNode::Case(case) => {
+            if let Some(operand) = &case.operand {
+                validate_prepare_expr(operand, columns, clause)?;
+            }
+            for (when, then) in &case.when_then {
+                validate_prepare_expr(when, columns, clause)?;
+                validate_prepare_expr(then, columns, clause)?;
+            }
+            if let Some(else_expr) = &case.else_expr {
+                validate_prepare_expr(else_expr, columns, clause)?;
+            }
+            Ok(())
+        }
+        ExprNode::Window(window) => {
+            for arg in &window.args {
+                validate_prepare_expr(arg, columns, clause)?;
+            }
+            for expr in &window.spec.partition_by {
+                validate_prepare_expr(expr, columns, clause)?;
+            }
+            for item in &window.spec.order_by {
+                validate_prepare_expr(&item.expr, columns, clause)?;
+            }
+            Ok(())
+        }
+        ExprNode::Row(row) => {
+            for item in &row.exprs {
+                validate_prepare_expr(item, columns, clause)?;
+            }
+            Ok(())
+        }
+        // Subqueries open a new resolution block; the caller bails out on
+        // `has_subquery` before reaching here.
+        ExprNode::Exists(_)
+        | ExprNode::InSubquery(_)
+        | ExprNode::ScalarSubquery(_)
+        | ExprNode::QuantifiedCmp(_) => Ok(()),
+    }
+}
+
+/// Count the `?` markers `bind_sql` substitutes (quoted text is literal).
+fn count_bind_markers(sql: &str) -> usize {
+    let bytes = sql.as_bytes();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'\'' || byte == b'"' || byte == b'`' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == byte {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if byte == b'?' {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
 }
 
 /// TiDB 1054 for a table-qualified column whose qualifier is not a visible

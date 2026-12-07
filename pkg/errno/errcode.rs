@@ -121,6 +121,9 @@ pub const ERR_VAR_CANT_BE_READ: i32 = 1238;
 /// session scope (`SET @@session.x = …`).
 pub const ERR_GLOBAL_VARIABLE: i32 = 1229;
 pub const ERR_UNSUPPORTED: i32 = 1235;
+/// TiDB `ErrUnsupportedPs`: `PREPARE` of a command the binary protocol cannot
+/// carry (`EXECUTE`, `DEALLOCATE`, a nested `PREPARE`, `LOAD DATA`, …) (1295).
+pub const ERR_UNSUPPORTED_PS: i32 = 1295;
 /// TiDB `ErrPartitionFunctionIsNotAllowed`: a partition expression uses a
 /// function/operator that is not permitted (1564).
 pub const ERR_PARTITION_FUNCTION_IS_NOT_ALLOWED: i32 = 1564;
