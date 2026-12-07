@@ -676,6 +676,11 @@ impl Session {
                 .map(sealdb_parser::sqlparser_bridge::hint_warnings)
                 .unwrap_or_default();
             let executed = {
+                // `@@max_execution_time` / `/*+ MAX_EXECUTION_TIME(ms) */`: a
+                // timer kills the statement (SLEEP observes it as `1`).
+                sealdb_expression::exectime::set_max_execution_time(
+                    statement_execution_time_limit(self, single_stmt_text.as_deref()),
+                );
                 // Install the session user variables for eval-time `@v` reads /
                 // `@v := …` writes, then merge whatever the statement assigned
                 // back into the session store.
@@ -712,6 +717,7 @@ impl Session {
                 }
                 result
             };
+            sealdb_expression::exectime::clear_max_execution_time();
             self.end_set_var_hint(set_var_state);
             let mut result = match executed {
                 Ok(result) => result,
@@ -2732,6 +2738,12 @@ impl Session {
                 // A `SET_VAR` hint inside the prepared text applies to this
                 // execution only, exactly like an inline statement.
                 let (set_var_state, set_var_warnings) = self.begin_set_var_hint(&bound);
+                // `/*+ MAX_EXECUTION_TIME(ms) */` in the prepared template
+                // bounds this execution (the `EXECUTE … USING` text carries no
+                // hint of its own).
+                sealdb_expression::exectime::set_max_execution_time(
+                    statement_execution_time_limit(self, Some(&prepared.sql)),
+                );
                 // MVB: still plan/execute the bound SQL, but cache under the
                 // unbound `?` template so different USING literals share one entry.
                 //
@@ -2802,6 +2814,7 @@ impl Session {
                     .lock()
                     .expect("session current stmt sql lock") = prepared.sql.clone();
                 let result = self.execute_one(&inner);
+                sealdb_expression::exectime::clear_max_execution_time();
                 self.end_set_var_hint(set_var_state);
                 let result = result.map(|mut query_result| {
                     let mut warnings = set_var_warnings;
@@ -8275,7 +8288,143 @@ fn stmt_param_skips_cache(
     if or_equalities_point_get_unsafe(select, plan, &tables, params, current_db, is) {
         skip.optimize = true;
     }
+    // TiDB `pruneEmptyORBranches` / `unsatisfiable` (predicate
+    // simplification): for `P AND (P1 OR … OR Pn)` where `P` compares column
+    // `c` and each `Pi` is `c = const`, the branch constant is propagated into
+    // `P` and every branch folding to false is dropped. With parameters the
+    // simplified predicate then depends on the current values
+    // ("some parameters may be overwritten when constant propagation").
+    if range_in_branches_skips_cache(&predicates) {
+        skip.optimize = true;
+        skip.rebuild = true;
+    }
     skip
+}
+
+/// Identity of a column reference inside one query block (`alias.column`, or
+/// the bare name for a single-table query).
+fn predicate_column_key(column: &ColumnNameExpr) -> String {
+    match &column.table {
+        Some(table) => format!(
+            "{}.{}",
+            table.to_ascii_lowercase(),
+            column.name.to_ascii_lowercase()
+        ),
+        None => column.name.to_ascii_lowercase(),
+    }
+}
+
+/// Groups of columns made equal by `col = col` conjuncts (join conditions).
+fn equal_column_groups(predicates: &[ExprNode]) -> Vec<Vec<String>> {
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    for predicate in predicates {
+        let ExprNode::Binary(bin) = predicate else {
+            continue;
+        };
+        if !matches!(bin.op, Op::Eq | Op::NullSafeEq) {
+            continue;
+        }
+        let (ExprNode::Column(left), ExprNode::Column(right)) = (&*bin.left, &*bin.right) else {
+            continue;
+        };
+        let left = predicate_column_key(left);
+        let right = predicate_column_key(right);
+        if left == right {
+            continue;
+        }
+        let mut group = vec![left.clone(), right.clone()];
+        let mut index = 0;
+        while index < groups.len() {
+            if groups[index].iter().any(|column| group.contains(column)) {
+                for column in groups.remove(index) {
+                    if !group.contains(&column) {
+                        group.push(column);
+                    }
+                }
+            } else {
+                index += 1;
+            }
+        }
+        groups.push(group);
+    }
+    groups
+}
+
+/// The range predicate `P` and the equality branches `Pi` of
+/// `P AND (P1 OR … OR Pn)` that `pruneEmptyORBranches` propagates into each
+/// other: a branch that folds to false for the current values is dropped, so
+/// the simplified predicate is only valid for those values.
+fn range_in_branches_skips_cache(predicates: &[ExprNode]) -> bool {
+    let groups = equal_column_groups(predicates);
+    let same_column = |left: &str, right: &str| {
+        left == right
+            || groups
+                .iter()
+                .any(|group| group.iter().any(|column| column == left) && group.iter().any(|column| column == right))
+    };
+    // `col <cmp> const` for one of `<`, `<=`, `>`, `>=` (the constant may sit
+    // on either side).
+    let mut ranges: Vec<(String, Op, Datum)> = Vec::new();
+    // `col in (const, …)`, the rewritten form of `col = c1 or col = c2 or …`.
+    let mut branches: Vec<(String, Vec<Datum>)> = Vec::new();
+    for predicate in predicates {
+        match predicate {
+            ExprNode::Binary(bin) => {
+                let Some((column, datum, None)) = comparison_operands(bin) else {
+                    continue;
+                };
+                let Some(op) = comparison_op(bin.op) else {
+                    continue;
+                };
+                // `1 < col` reads `col > 1`.
+                let op = if matches!(&*bin.left, ExprNode::Column(_)) {
+                    op
+                } else {
+                    match op {
+                        Op::Lt => Op::Gt,
+                        Op::Le => Op::Ge,
+                        Op::Gt => Op::Lt,
+                        Op::Ge => Op::Le,
+                        other => other,
+                    }
+                };
+                if matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge) {
+                    ranges.push((predicate_column_key(column), op, datum));
+                }
+            }
+            ExprNode::InList(in_list) if !in_list.not => {
+                let ExprNode::Column(column) = &*in_list.expr else {
+                    continue;
+                };
+                let values: Option<Vec<Datum>> = in_list.list.iter().map(folded_constant).collect();
+                if let Some(values) = values {
+                    branches.push((predicate_column_key(column), values));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (range_column, op, bound) in &ranges {
+        for (branch_column, values) in &branches {
+            if !same_column(range_column, branch_column) {
+                continue;
+            }
+            for value in values {
+                let ord = value.compare(bound);
+                let holds = match op {
+                    Op::Lt => ord.is_lt(),
+                    Op::Le => ord.is_le(),
+                    Op::Gt => ord.is_gt(),
+                    Op::Ge => ord.is_ge(),
+                    _ => true,
+                };
+                if !holds {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// The SELECT a statement plans (its own query block; subqueries are planned
@@ -12696,6 +12845,18 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
             None => set_assignment_value(session, &a.value),
         };
         let mut record_value = value.clone();
+        // TiDB registers the plan-cache / alloc probes as read-only variables
+        // (`ScopeNone`), so an assignment reports 1238 before the value is
+        // validated against the variable's flag shape.
+        if matches!(
+            name.as_str(),
+            "last_plan_from_binding" | "last_plan_from_cache" | "last_sql_use_alloc"
+        ) {
+            return Err(sealdb_errno::Error::new(
+                sealdb_errno::ERR_VAR_CANT_BE_READ,
+                format!("Variable '{name}' is a read only variable"),
+            ));
+        }
         if show_variable_kind(&name) == Some(VarKind::Flag)
             && !value.eq_ignore_ascii_case("DEFAULT")
             && !is_sysvar_flag_literal(&value)
@@ -14993,6 +15154,41 @@ fn select_has_subquery(select: &SelectStmt) -> bool {
             .with
             .as_ref()
             .is_some_and(|w| w.ctes.iter().any(|c| select_has_subquery(&c.query)))
+}
+
+/// Execution-time budget for one statement, in milliseconds (`0` = no limit).
+/// The `/*+ MAX_EXECUTION_TIME(ms) */` hint wins over `@@max_execution_time`.
+fn statement_execution_time_limit(session: &Session, sql: Option<&str>) -> u64 {
+    if let Some(ms) = sql.and_then(max_execution_time_hint) {
+        return ms;
+    }
+    read_session_sysvar(session, "max_execution_time")
+        .and_then(|value| value.trim().trim_matches('\'').parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// `/*+ MAX_EXECUTION_TIME(ms) */` argument (hint blocks only, so a column or
+/// alias spelled `max_execution_time` is not mistaken for the hint).
+fn max_execution_time_hint(sql: &str) -> Option<u64> {
+    let lower = sql.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(start) = rest.find("/*+") {
+        let after = &rest[start + 3..];
+        let end = after.find("*/")?;
+        let mut block = &after[..end];
+        while let Some(pos) = block.find("max_execution_time") {
+            let tail = block[pos + "max_execution_time".len()..].trim_start();
+            if let Some(args) = tail.strip_prefix('(') {
+                let digits: String = args.chars().take_while(char::is_ascii_digit).collect();
+                if let Ok(ms) = digits.parse::<u64>() {
+                    return Some(ms);
+                }
+            }
+            block = &block[pos + "max_execution_time".len()..];
+        }
+        rest = &after[end + 2..];
+    }
+    None
 }
 
 fn read_session_sysvar(session: &Session, name: &str) -> Option<String> {

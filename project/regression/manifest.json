@@ -950,7 +950,7 @@
     {
       "name": "executor/prepared",
       "wave": "R4",
-      "status": "pending",
+      "status": "green",
       "test": "t/executor/prepared.test",
       "result": "r/executor/prepared.result",
       "has_result": true,

@@ -22875,6 +22875,57 @@ fn build_agg_plan(
         return build_group_concat_agg_plan(select, plan, concat, table, current_db, is, est);
     }
 
+    // `SELECT <group key>, … GROUP BY <group key>` without an aggregate
+    // function: the select list only contributes `firstrow(<key>)` functions.
+    // `firstrow` cannot be pushed to TiKV (`CheckAggPushDown`), so
+    // `newPartialAggregate` gives up on the cop partial and the whole
+    // aggregation stays at the root over `TableReader(data:Selection)`.
+    if !select.fields.iter().any(|field| is_agg_expr(&field.expr))
+        && select.having.is_none()
+        && select.order_by.is_empty()
+    {
+        let star = is_star_select(select);
+        let mut refs: Vec<String> = Vec::new();
+        let mut all_columns = star;
+        if star {
+            if let Some(info) = is.and_then(|is| is.table_by_name(&agg_db, table)) {
+                refs.extend(
+                    info.columns
+                        .iter()
+                        .filter(|column| !column.hidden)
+                        .map(|column| format!("{db_qual}{table}.{}", column.name.o())),
+                );
+            }
+        } else {
+            all_columns = select
+                .fields
+                .iter()
+                .all(|field| matches!(field.expr, ExprNode::Column(_)));
+            if all_columns {
+                refs.extend(
+                    select
+                        .fields
+                        .iter()
+                        .map(|field| explain_col_ref(table, &field.expr)),
+                );
+            }
+        }
+        if all_columns && !refs.is_empty() {
+            let funcs = refs
+                .iter()
+                .map(|col_ref| format!("funcs:firstrow({col_ref})->{col_ref}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let est = agg_est_rows(select)
+                .min(super::explain::est_rows(&plan))
+                .max(1.0);
+            return (
+                PhysicalPlan::hash_agg(plan, format!("group by:{group_info}, {funcs}"), est),
+                false,
+            );
+        }
+    }
+
     // `count(*)` reads no column: the cop partial aggregates `count(1)`.
     let agg_arg = select
         .fields

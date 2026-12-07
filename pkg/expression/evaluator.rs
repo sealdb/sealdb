@@ -3176,7 +3176,14 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 );
                 return Ok(Datum::I64(0));
             }
-            std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+            // A statement under `max_execution_time` / `MAX_EXECUTION_TIME(ms)`
+            // is killed mid-sleep, and TiDB reports the interrupted sleep as 1.
+            if crate::exectime::execution_time_expired() {
+                return Ok(Datum::I64(1));
+            }
+            if crate::exectime::sleep_with_execution_limit(secs) {
+                return Ok(Datum::I64(1));
+            }
             Ok(Datum::I64(0))
         }
         "FROM_UNIXTIME" => eval_from_unixtime(func, schema, row),

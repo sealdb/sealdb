@@ -9,6 +9,7 @@ pub mod builtin_op;
 pub mod constant;
 pub mod encryption;
 pub mod evaluator;
+pub mod exectime;
 pub mod funcs;
 pub mod memquota;
 pub mod plancodec;
