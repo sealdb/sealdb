@@ -16,10 +16,18 @@ const POWERS10: [u32; 10] = [
     1_000_000_000,
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct MyDecimal {
     negative: bool,
     digits: String,
+    /// TiDB `MyDecimal.resultFrac`: the scale used to *display* the value.
+    /// Arithmetic keeps every digit the operation produced (`digits`), while
+    /// printing rounds back to this scale — `54 / 28` computes
+    /// `1.928571428` but prints `1.9286` because the declared result scale is
+    /// `0 + div_precision_increment`. Comparisons and later arithmetic see the
+    /// unrounded digits, which is why `value = 54 / 28` matches no
+    /// `DECIMAL(7,4)` row in TiDB (issue 43311).
+    result_frac: Option<u8>,
 }
 
 impl MyDecimal {
@@ -27,6 +35,29 @@ impl MyDecimal {
         Self {
             negative: v < 0,
             digits: v.unsigned_abs().to_string(),
+            result_frac: None,
+        }
+    }
+
+    /// TiDB `resultFrac`: the display scale (the literal scale when an
+    /// operation never narrowed it).
+    pub fn result_frac(&self) -> i32 {
+        self.result_frac
+            .map(i32::from)
+            .unwrap_or_else(|| self.frac_digits())
+    }
+
+    fn set_result_frac(mut self, scale: i32) -> Self {
+        self.result_frac = Some(scale.clamp(0, MAX_DECIMAL_SCALE as i32) as u8);
+        self
+    }
+
+    /// Sign and digits without rounding (the comparison text).
+    fn raw_text(&self) -> String {
+        if self.negative {
+            format!("-{}", self.digits)
+        } else {
+            self.digits.clone()
         }
     }
 
@@ -125,6 +156,7 @@ impl MyDecimal {
         Ok(Self {
             negative: negative && !is_zero,
             digits,
+            result_frac: None,
         })
     }
 
@@ -209,6 +241,7 @@ impl MyDecimal {
         Self {
             negative: self.negative,
             digits,
+            result_frac: Some(scale.min(MAX_DECIMAL_SCALE) as u8),
         }
     }
 
@@ -239,7 +272,9 @@ impl MyDecimal {
             text.push('.');
             text.push_str(&"9".repeat(scale as usize));
         }
-        Self::parse(&text).unwrap_or_else(|_| Self::from_i64(0))
+        Self::parse(&text)
+            .unwrap_or_else(|_| Self::from_i64(0))
+            .set_result_frac(scale)
     }
 
     /// Memcomparable integer encoding of the decimal's integer value.
@@ -359,7 +394,8 @@ impl MyDecimal {
                 _ => (true, usub(&a, &b)),
             },
         };
-        Self::from_unscaled(negative, &magnitude, scale)
+        let result = Self::from_unscaled(negative, &magnitude, scale);
+        result.set_result_frac(self.result_frac().max(other.result_frac()))
     }
 
     /// Exact decimal `*` (MySQL `DecimalMul`). The product keeps `s1 + s2`
@@ -371,35 +407,46 @@ impl MyDecimal {
         let b = format!("{int2}{frac2}");
         let product = umul(&a, &b);
         let scale = frac1.len() + frac2.len();
-        Self::from_unscaled(self.negative != other.negative, &product, scale)
-            .with_frac((scale.min(MAX_DECIMAL_SCALE)) as i32)
+        let result = Self::from_unscaled(self.negative != other.negative, &product, scale)
+            .with_frac((scale.min(MAX_DECIMAL_SCALE)) as i32);
+        result.set_result_frac(
+            (self.result_frac() + other.result_frac()).min(MAX_DECIMAL_SCALE as i32),
+        )
     }
 
-    /// Exact decimal `/` (MySQL `DecimalDiv`): `frac_incr` extra fractional
-    /// digits over the dividend's scale, capped at 30 and rounded.
+    /// Decimal `/` (MySQL `DecimalDiv`). TiDB computes the quotient with
+    /// whole 9-digit words of fraction (`doDivMod` rounds `fracIncr` up to
+    /// word boundaries), then rounds the quotient to `resultFrac`
+    /// (`digitsFrac(divisor) + frac_incr`) *for display only*. The extra
+    /// digits are kept: `54 / 28` is `1.928571428` internally and prints
+    /// `1.9286`, so comparing it with a `DECIMAL(7,4)` is never equal.
     pub fn checked_div(&self, other: &Self, frac_incr: usize) -> Option<Self> {
         if other.digits.chars().all(|c| c == '0' || c == '.') {
             return None;
         }
         let (int1, frac1) = self.int_frac();
         let (int2, frac2) = other.int_frac();
-        let scale = (frac1.len() + frac_incr).min(MAX_DECIMAL_SCALE);
+        let words = |n: usize| n.div_ceil(9).max(1) * 9;
+        let frac1_words = words(frac1.len());
+        let frac2_words = words(frac2.len());
+        let incr = frac_incr
+            .saturating_sub(frac1_words - frac1.len())
+            .saturating_sub(frac2_words - frac2.len());
+        // TiDB's word buffer holds at most 81 digits of fraction.
+        let scale = words(frac1_words + frac2_words + incr).min(81);
         // a / b = (A * 10^(s2 + scale)) / (B * 10^s1), with A/B the literal
-        // digit strings.
+        // digit strings. The quotient is truncated, as in `doDivMod`.
         let mut num = format!("{int1}{frac1}");
         num.push_str(&"0".repeat(frac2.len() + scale));
         let mut den = format!("{int2}{frac2}");
         den.push_str(&"0".repeat(frac1.len()));
-        let (mut quotient, remainder) = udivmod(&num, &den);
-        // Round half away from zero on the next digit.
-        if ucmp(&uadd(&remainder, &remainder), &den) != Ordering::Less {
-            quotient = uadd(&quotient, "1");
-        }
-        Some(Self::from_unscaled(
-            self.negative != other.negative,
-            &quotient,
-            scale,
-        ))
+        let (quotient, _) = udivmod(&num, &den);
+        let result = Self::from_unscaled(self.negative != other.negative, &quotient, scale);
+        Some(
+            result.set_result_frac(
+                (self.result_frac() + frac_incr as i32).min(MAX_DECIMAL_SCALE as i32),
+            ),
+        )
     }
 
     fn int_frac(&self) -> (String, String) {
@@ -437,13 +484,29 @@ impl MyDecimal {
 
 impl Display for MyDecimal {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        // TiDB `MyDecimal.String` rounds to `resultFrac`: the stored digits may
+        // carry more precision than the declared result scale.
+        let text = match self.result_frac {
+            Some(scale) if scale as i32 != self.frac_digits() => {
+                self.with_frac(i32::from(scale)).digits
+            }
+            _ => self.digits.clone(),
+        };
         if self.negative {
-            write!(f, "-{}", self.digits)
+            write!(f, "-{text}")
         } else {
-            write!(f, "{}", self.digits)
+            write!(f, "{text}")
         }
     }
 }
+
+impl PartialEq for MyDecimal {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for MyDecimal {}
 
 impl PartialOrd for MyDecimal {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -454,9 +517,10 @@ impl PartialOrd for MyDecimal {
 impl Ord for MyDecimal {
     fn cmp(&self, other: &Self) -> Ordering {
         // Compare digit strings: `DECIMAL(65,2)` values past 2^53 (`±92233…`)
-        // are distinct but equal as `f64`.
-        let (self_neg, a) = split_decimal_sign(&self.to_string());
-        let (other_neg, b) = split_decimal_sign(&other.to_string());
+        // are distinct but equal as `f64`. Comparisons use the unrounded
+        // digits, matching TiDB's decimal word buffer.
+        let (self_neg, a) = split_decimal_sign(&self.raw_text());
+        let (other_neg, b) = split_decimal_sign(&other.raw_text());
         match (self_neg, other_neg) {
             (false, true) => Ordering::Greater,
             (true, false) => Ordering::Less,

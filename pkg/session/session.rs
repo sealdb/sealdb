@@ -321,6 +321,11 @@ pub struct Session {
     last_plan_from_cache: Mutex<bool>,
     /// Statement texts already inserted into the non-prepared plan cache.
     plan_cache_stmts: Mutex<HashSet<String>>,
+    /// Plan-cache skip warnings raised while building the plan. The executor
+    /// entry point clears the statement warning buffer (`StmtCtx` equivalent)
+    /// after planning, so they are parked here and replayed once execution
+    /// starts.
+    plan_cache_warnings: Mutex<Vec<(i32, String)>>,
     /// Last statement warnings for `SHOW WARNINGS`.
     last_warnings: Mutex<Vec<(i32, String)>>,
     /// TiDB `last_plan_from_binding`: whether the last statement's plan came
@@ -448,6 +453,7 @@ impl Session {
             non_prepared_plan_cache: Mutex::new(false),
             last_plan_from_cache: Mutex::new(false),
             plan_cache_stmts: Mutex::new(HashSet::new()),
+            plan_cache_warnings: Mutex::new(Vec::new()),
             last_warnings: Mutex::new(Vec::new()),
             last_plan_from_binding: Mutex::new(false),
             last_sql_use_alloc: Mutex::new(false),
@@ -3634,6 +3640,17 @@ impl Session {
                                                         if cached && skip_cache.rebuild {
                                                             cached = false;
                                                         }
+                                                        if let Some(reason) = skip_cache.warn {
+                                                            self.plan_cache_warnings
+                                                                .lock()
+                                                                .expect("session plan cache warnings lock")
+                                                                .push((
+                                                                    1105,
+                                                                    format!(
+                                                                        "skip prepared plan-cache: {reason}"
+                                                                    ),
+                                                                ));
+                                                        }
                                                         if cached {
                                                             let _ =
                                                                 cache.get(&cache_key, schema_ver, &param_types);
@@ -3842,6 +3859,12 @@ impl Session {
             .lock()
             .expect("session auto increment offset lock");
         let tmp_table_limit = self.tmp_table_max_size();
+        let plan_cache_warnings = std::mem::take(
+            &mut *self
+                .plan_cache_warnings
+                .lock()
+                .expect("session plan cache warnings lock"),
+        );
         let run_exec = || {
             sealdb_executor::insert::with_auto_increment(
                 auto_increment_increment,
@@ -3867,10 +3890,21 @@ impl Session {
                                                                 collate_mode,
                                                                 || {
                                                                     sealdb_expression::clear_warnings();
+                                                                    // Plan-cache skip reasons are collected
+                                                                    // during optimization; keep them across the
+                                                                    // per-query buffer reset.
+                                                                    for (code, message) in &plan_cache_warnings {
+                                                                        sealdb_expression::note_warning(
+                                                                            *code,
+                                                                            message.clone(),
+                                                                        );
+                                                                    }
                                                                     sealdb_expression::clear_binary_columns();
                                                                     // TiDB allocates a fresh memory tracker per query.
                                                                     sealdb_expression::reset_query_mem_usage();
-                                                                    self.probe_plan_cache(stmt);
+                                                                    self.probe_plan_cache(
+                                                                        stmt, &is, &current_db,
+                                                                    );
                                                                     sealdb_expression::with_strict_not_null_check(
                                                                 strict_not_null,
                                                                 || {
@@ -4031,17 +4065,30 @@ impl Session {
     /// non-prepared plan cache: the first execution of a normalized statement
     /// inserts a plan, later ones are cache hits. Both paths record
     /// `@@last_plan_from_cache`.
-    fn probe_plan_cache(&self, stmt: &Statement) {
+    fn probe_plan_cache(&self, stmt: &Statement, is: &InfoSchema, current_db: &str) {
         // A prepared EXECUTE records its hit in the plan-build path; the
-        // non-prepared probe must not overwrite it.
+        // non-prepared probe must not overwrite it (also when the prepared
+        // cache is disabled: a template key is still set for the execution).
         if *self.cache_plans.lock().expect("session cache flag lock") {
+            return;
+        }
+        if self
+            .plan_cache_key
+            .lock()
+            .expect("session plan cache key lock")
+            .is_some()
+        {
             return;
         }
         let hit = match stmt {
             Statement::Explain(explain) if explain.format == ExplainFormat::PlanCache => {
                 self.probe_explain_plan_cache(explain)
             }
-            Statement::Select(_) => self.probe_stmt_plan_cache(stmt),
+            Statement::Select(_)
+            | Statement::SetOpr(_)
+            | Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_) => self.probe_stmt_plan_cache(stmt, is, current_db),
             _ => false,
         };
         *self
@@ -4073,14 +4120,20 @@ impl Session {
         !cached.insert(key)
     }
 
-    /// Cache probe for a plain `SELECT`. A `SET_VAR` hint makes the statement
-    /// uncacheable (the plan depends on the hinted variables), so it is never
-    /// inserted nor matched.
-    fn probe_stmt_plan_cache(&self, stmt: &Statement) -> bool {
+    /// Cache probe for a plain `SELECT` (and, with
+    /// `tidb_enable_non_prepared_plan_cache_for_dml`, INSERT/UPDATE/DELETE).
+    /// A `SET_VAR` hint makes the statement uncacheable (the plan depends on
+    /// the hinted variables), so it is never inserted nor matched.
+    fn probe_stmt_plan_cache(&self, stmt: &Statement, is: &InfoSchema, current_db: &str) -> bool {
         if !*self
             .non_prepared_plan_cache
             .lock()
             .expect("session non prepared plan cache lock")
+        {
+            return false;
+        }
+        if !matches!(stmt, Statement::Select(_) | Statement::SetOpr(_))
+            && !self.non_prepared_dml_cache(stmt)
         {
             return false;
         }
@@ -4103,12 +4156,39 @@ impl Session {
         if sql.trim().is_empty() {
             return false;
         }
-        let key = sealdb_bindinfo::normalize_sql(&sql);
+        // `/*+ IGNORE_PLAN_CACHE() */` keeps the statement out of the cache
+        // (comments are dropped by `restore_sql`, so inspect the raw text).
+        if sql.to_ascii_uppercase().contains("IGNORE_PLAN_CACHE") {
+            return false;
+        }
+        // TiDB `nonPreparedPlanCacheableChecker`: a filter on a JSON / ENUM /
+        // SET / BIT column cannot be parameterized safely.
+        if non_prepared_cache_unsupported(self, stmt, is, current_db) {
+            return false;
+        }
+        // TiDB's plan-cache key carries the number of bound parameters on top
+        // of the SQL shape (`IN (1,2,3)` and `IN (1,2,3,4)` are different
+        // keys even though bind normalization collapses both lists).
+        let key = format!(
+            "{}\u{1}{}\u{1}{}",
+            sealdb_bindinfo::normalize_sql(&sql),
+            stmt_literal_count(stmt),
+            is.schema_meta_version()
+        );
         let mut cached = self
             .plan_cache_stmts
             .lock()
             .expect("session plan cache stmts lock");
         !cached.insert(key)
+    }
+
+    /// `tidb_enable_non_prepared_plan_cache_for_dml` (default OFF).
+    fn non_prepared_dml_cache(&self, stmt: &Statement) -> bool {
+        matches!(
+            stmt,
+            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
+        ) && read_session_sysvar(self, "tidb_enable_non_prepared_plan_cache_for_dml")
+            .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "on" | "true"))
     }
 
     fn acquire_mdl(&self, stmt: &Statement, current_db: &str) -> Result<()> {
@@ -7950,6 +8030,55 @@ fn has_degenerate_point_range(expr: &ExprNode) -> bool {
     }
 }
 
+/// `col IN (v1, v1, …)` / `(a, b) IN ((1, 2), (1, 2))` with a repeated value.
+/// TiDB's `ExtractEqAndInCondition` intersects the points into a deduped
+/// `(Batch)PointGet` (and `allSinglePoints` collapses them); rebuilding that
+/// plan for another parameter tuple cannot be trusted, so the statement skips
+/// the plan cache ("some parameters may be overwritten"). Observed with both
+/// `?` parameters and literal values under the non-prepared cache.
+fn stmt_has_duplicate_in_list(stmt: &Statement) -> bool {
+    let Some(select) = statement_select(stmt) else {
+        return false;
+    };
+    select
+        .selection
+        .as_ref()
+        .is_some_and(in_list_has_duplicate_value)
+}
+
+fn in_list_has_duplicate_value(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::InList(list) if !list.not => {
+            let mut seen: Vec<Vec<Datum>> = Vec::new();
+            for item in &list.list {
+                let values: Option<Vec<Datum>> = match item {
+                    ExprNode::Row(row) => row.exprs.iter().map(folded_constant).collect(),
+                    other => folded_constant(other).map(|datum| vec![datum]),
+                };
+                let Some(values) = values else {
+                    return false;
+                };
+                if seen.iter().any(|have| {
+                    have.len() == values.len()
+                        && have
+                            .iter()
+                            .zip(values.iter())
+                            .all(|(left, right)| left.compare(right).is_eq())
+                }) {
+                    return true;
+                }
+                seen.push(values);
+            }
+            false
+        }
+        ExprNode::Binary(bin) if matches!(bin.op, Op::LogicAnd | Op::LogicOr) => {
+            in_list_has_duplicate_value(&bin.left) || in_list_has_duplicate_value(&bin.right)
+        }
+        ExprNode::Unary(unary) => in_list_has_duplicate_value(&unary.expr),
+        _ => false,
+    }
+}
+
 /// Flatten `AND` conjuncts and record the constant bounds each column gets
 /// from `>=` / `<=` / `BETWEEN` (the comparison sides may be swapped).
 fn collect_range_bounds(expr: &ExprNode, bounds: &mut Vec<(String, Option<Datum>, Option<Datum>)>) {
@@ -8149,11 +8278,20 @@ fn expr_degenerates_handle_range(expr: &ExprNode, handle: &str) -> bool {
 struct PlanCacheSkip {
     optimize: bool,
     rebuild: bool,
+    /// `SetSkipPlanCache` message, when the reason is one this port reports
+    /// (TiDB keeps only the first reason of an execution).
+    warn: Option<&'static str>,
 }
 
 impl PlanCacheSkip {
     fn any(self) -> bool {
         self.optimize || self.rebuild
+    }
+
+    fn note_reason(&mut self, reason: &'static str) {
+        if self.warn.is_none() {
+            self.warn = Some(reason);
+        }
     }
 }
 
@@ -8198,6 +8336,23 @@ fn exec_plan_skips_cache(
     if !full_scan && stmt_has_degenerate_point_range(stmt) {
         skip.optimize = true;
         skip.rebuild = true;
+    }
+    // A repeated IN-list value collapses to a deduped (Batch)PointGet; TiDB
+    // aborts the cache for that execute and re-optimizes next time.
+    if stmt_has_duplicate_in_list(stmt) {
+        skip.optimize = true;
+        skip.rebuild = true;
+    }
+    // `col != … AND col IN (…)` is rewritten by predicate simplification.
+    if let Some(select) = statement_select(stmt)
+        && let Some(selection) = &select.selection
+    {
+        let predicates = selection.split_cnf_all();
+        if ne_in_list_skips_cache(&predicates) {
+            skip.optimize = true;
+            skip.rebuild = true;
+            skip.note_reason("NE/INList simplification is triggered");
+        }
     }
     let value_skip = stmt_param_skips_cache(stmt, plan, params, current_db, is);
     skip.optimize |= value_skip.optimize;
@@ -8358,9 +8513,10 @@ fn range_in_branches_skips_cache(predicates: &[ExprNode]) -> bool {
     let groups = equal_column_groups(predicates);
     let same_column = |left: &str, right: &str| {
         left == right
-            || groups
-                .iter()
-                .any(|group| group.iter().any(|column| column == left) && group.iter().any(|column| column == right))
+            || groups.iter().any(|group| {
+                group.iter().any(|column| column == left)
+                    && group.iter().any(|column| column == right)
+            })
     };
     // `col <cmp> const` for one of `<`, `<=`, `>`, `>=` (the constant may sit
     // on either side).
@@ -8425,6 +8581,47 @@ fn range_in_branches_skips_cache(predicates: &[ExprNode]) -> bool {
         }
     }
     false
+}
+
+/// `predicates` contains both `col != …` and `col IN (…)` for one column:
+/// TiDB's `applyPredicateSimplification` rewrites the IN list (dropping the
+/// excluded value) and marks the statement un-cacheable with
+/// "NE/INList simplification is triggered". The rewrite depends on the
+/// parameter values, so the cached plan cannot be reused.
+fn ne_in_list_skips_cache(predicates: &[ExprNode]) -> bool {
+    let groups = equal_column_groups(predicates);
+    let same_column = |left: &str, right: &str| {
+        left == right
+            || groups.iter().any(|group| {
+                group.iter().any(|column| column == left)
+                    && group.iter().any(|column| column == right)
+            })
+    };
+    let mut compared: Vec<String> = Vec::new();
+    let mut in_lists: Vec<String> = Vec::new();
+    for predicate in predicates {
+        match predicate {
+            ExprNode::Binary(bin) if bin.op == Op::Ne => {
+                if let Some((column, _, None)) = comparison_operands(bin) {
+                    compared.push(predicate_column_key(column));
+                }
+            }
+            ExprNode::InList(in_list) if !in_list.not => {
+                if let ExprNode::Column(column) = &*in_list.expr
+                    && in_list
+                        .list
+                        .iter()
+                        .all(|item| folded_constant(item).is_some())
+                {
+                    in_lists.push(predicate_column_key(column));
+                }
+            }
+            _ => {}
+        }
+    }
+    compared
+        .iter()
+        .any(|left| in_lists.iter().any(|right| same_column(left, right)))
 }
 
 /// The SELECT a statement plans (its own query block; subqueries are planned
@@ -15128,7 +15325,258 @@ fn plan_cache_skip_reason(stmt: &Statement) -> Option<&'static str> {
     if select.with.is_some() || select_has_subquery(select) {
         return Some(SUBQUERY);
     }
+    // `a in (1, 1)` collapses into a deduped (Batch)PointGet that cannot be
+    // reused for another argument tuple (TiDB 44830 / `allSinglePoints`).
+    if select
+        .selection
+        .as_ref()
+        .is_some_and(in_list_has_duplicate_value)
+    {
+        return Some("some parameters may be overwritten");
+    }
     None
+}
+
+/// Number of literals TiDB binds as plan-cache parameters for `stmt`.
+fn stmt_literal_count(stmt: &Statement) -> usize {
+    fn select_count(select: &SelectStmt) -> usize {
+        let mut count: usize = select
+            .fields
+            .iter()
+            .map(|field| count_constant_nodes(&field.expr))
+            .sum();
+        count += select
+            .selection
+            .as_ref()
+            .map(count_constant_nodes)
+            .unwrap_or(0);
+        count += select
+            .group_by
+            .iter()
+            .map(count_constant_nodes)
+            .sum::<usize>();
+        count += select
+            .having
+            .as_ref()
+            .map(count_constant_nodes)
+            .unwrap_or(0);
+        count += select
+            .order_by
+            .iter()
+            .map(|item| count_constant_nodes(&item.expr))
+            .sum::<usize>();
+        count += select
+            .joins
+            .iter()
+            .map(|join| count_constant_nodes(&join.on))
+            .sum::<usize>();
+        count
+    }
+    match stmt {
+        Statement::Select(select) => select_count(select),
+        Statement::Update(update) => {
+            update
+                .list
+                .iter()
+                .map(|assignment| count_constant_nodes(&assignment.expr))
+                .sum::<usize>()
+                + update
+                    .selection
+                    .as_ref()
+                    .map(count_constant_nodes)
+                    .unwrap_or(0)
+        }
+        Statement::Delete(delete) => delete
+            .selection
+            .as_ref()
+            .map(count_constant_nodes)
+            .unwrap_or(0),
+        Statement::Insert(insert) => {
+            insert
+                .rows
+                .iter()
+                .flatten()
+                .map(count_constant_nodes)
+                .sum::<usize>()
+                + insert.select.as_deref().map(select_count).unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+/// TiDB `nonPreparedPlanCacheableChecker`: system-schema tables, filters on
+/// JSON / ENUM / SET / BIT columns, and more than `44823` constants (default
+/// 200) make a statement un-cacheable for the non-prepared plan cache.
+fn non_prepared_cache_unsupported(
+    session: &Session,
+    stmt: &Statement,
+    is: &InfoSchema,
+    current_db: &str,
+) -> bool {
+    let (tables, predicates): (Vec<&TableName>, Vec<&ExprNode>) = match stmt {
+        Statement::Select(select) => (select.join_tables(), select.selection.iter().collect()),
+        Statement::Update(update) => {
+            let mut tables = vec![&update.table];
+            if let Some(join) = &update.join {
+                tables.push(&join.left);
+                tables.push(&join.right);
+            }
+            (tables, update.selection.iter().collect())
+        }
+        Statement::Delete(delete) => {
+            let mut tables = vec![&delete.table];
+            tables.extend(delete.tables.iter());
+            if let Some(join) = &delete.join {
+                tables.push(&join.left);
+                tables.push(&join.right);
+            }
+            (tables, delete.selection.iter().collect())
+        }
+        _ => return false,
+    };
+    if tables.iter().any(|table| {
+        let (schema, _) = table.qualified(current_db);
+        matches!(
+            schema.to_ascii_lowercase().as_str(),
+            "information_schema" | "performance_schema" | "metrics_schema" | "mysql" | "sys"
+        )
+    }) {
+        return true;
+    }
+    // `query has too many constants`: fix control 44823 caps the count
+    // (`0` disables the limit).
+    let limit = read_session_sysvar(session, "tidb_opt_fix_control")
+        .and_then(|value| {
+            value
+                .to_ascii_lowercase()
+                .split(',')
+                .filter_map(|item| item.trim().strip_prefix("44823:").map(str::to_string))
+                .next()
+        })
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|value| if value == 0 { u64::MAX } else { value })
+        .unwrap_or(200);
+    let constants: u64 = predicates
+        .iter()
+        .map(|predicate| count_constant_nodes(predicate) as u64)
+        .sum();
+    if constants > limit {
+        return true;
+    }
+    predicates.into_iter().any(|predicate| {
+        let mut unsupported = false;
+        walk_columns(predicate, &mut |column| {
+            if unsupported {
+                return;
+            }
+            match resolve_column_ft(&tables, column, current_db, is).map(|ft| ft.tp) {
+                Some(sealdb_types::field_type::TYPE_JSON)
+                | Some(sealdb_types::field_type::TYPE_ENUM)
+                | Some(sealdb_types::field_type::TYPE_SET)
+                | Some(sealdb_types::field_type::TYPE_BIT) => unsupported = true,
+                _ => {}
+            }
+        });
+        unsupported
+    })
+}
+
+/// Number of literal nodes (TiDB `driver.ValueExpr`) under `expr`.
+fn count_constant_nodes(expr: &ExprNode) -> usize {
+    match expr {
+        ExprNode::Value(_) => 1,
+        ExprNode::Binary(binary) => {
+            count_constant_nodes(&binary.left) + count_constant_nodes(&binary.right)
+        }
+        ExprNode::Unary(unary) => count_constant_nodes(&unary.expr),
+        ExprNode::InList(list) => {
+            count_constant_nodes(&list.expr)
+                + list.list.iter().map(count_constant_nodes).sum::<usize>()
+        }
+        ExprNode::Between(between) => {
+            count_constant_nodes(&between.expr)
+                + count_constant_nodes(&between.low)
+                + count_constant_nodes(&between.high)
+        }
+        ExprNode::Row(row) => row.exprs.iter().map(count_constant_nodes).sum(),
+        ExprNode::Func(func) => func.args.iter().map(count_constant_nodes).sum(),
+        ExprNode::Cast(cast) => count_constant_nodes(&cast.expr),
+        ExprNode::Like(like) => {
+            count_constant_nodes(&like.expr) + count_constant_nodes(&like.pattern)
+        }
+        ExprNode::IsNull(is_null) => count_constant_nodes(&is_null.expr),
+        ExprNode::Case(case) => {
+            case.operand
+                .as_deref()
+                .map(count_constant_nodes)
+                .unwrap_or(0)
+                + case
+                    .when_then
+                    .iter()
+                    .map(|(when_expr, then_expr)| {
+                        count_constant_nodes(when_expr) + count_constant_nodes(then_expr)
+                    })
+                    .sum::<usize>()
+                + case
+                    .else_expr
+                    .as_deref()
+                    .map(count_constant_nodes)
+                    .unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+/// Visit every column reference under `expr`.
+fn walk_columns(expr: &ExprNode, visit: &mut impl FnMut(&ColumnNameExpr)) {
+    match expr {
+        ExprNode::Column(column) => visit(column),
+        ExprNode::Binary(binary) => {
+            walk_columns(&binary.left, visit);
+            walk_columns(&binary.right, visit);
+        }
+        ExprNode::Unary(unary) => walk_columns(&unary.expr, visit),
+        ExprNode::InList(list) => {
+            walk_columns(&list.expr, visit);
+            for item in &list.list {
+                walk_columns(item, visit);
+            }
+        }
+        ExprNode::Between(between) => {
+            walk_columns(&between.expr, visit);
+            walk_columns(&between.low, visit);
+            walk_columns(&between.high, visit);
+        }
+        ExprNode::Row(row) => {
+            for item in &row.exprs {
+                walk_columns(item, visit);
+            }
+        }
+        ExprNode::Func(func) => {
+            for arg in &func.args {
+                walk_columns(arg, visit);
+            }
+        }
+        ExprNode::Case(case) => {
+            if let Some(operand) = &case.operand {
+                walk_columns(operand, visit);
+            }
+            for (when_expr, then_expr) in &case.when_then {
+                walk_columns(when_expr, visit);
+                walk_columns(then_expr, visit);
+            }
+            if let Some(else_expr) = &case.else_expr {
+                walk_columns(else_expr, visit);
+            }
+        }
+        ExprNode::Cast(cast) => walk_columns(&cast.expr, visit),
+        ExprNode::IsNull(is_null) => walk_columns(&is_null.expr, visit),
+        ExprNode::Like(like) => {
+            walk_columns(&like.expr, visit);
+            walk_columns(&like.pattern, visit);
+        }
+        _ => {}
+    }
 }
 
 fn select_has_subquery(select: &SelectStmt) -> bool {
