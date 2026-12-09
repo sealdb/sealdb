@@ -21135,6 +21135,9 @@ fn lower_value(value: &Value) -> Result<Datum> {
             Ok(Datum::Bit(bit_literal_bytes(bits)?))
         }
         Value::Boolean(b) => Ok(Datum::I64(i64::from(*b))),
+        // MySQL `N'…'` / `n'…'` national string literal: TiDB decodes it as a
+        // plain string literal (`utf8mb3`, converted to the connection charset).
+        Value::NationalStringLiteral(s) => Ok(Datum::Bytes(s.as_bytes().to_vec())),
         Value::Null => Ok(Datum::Null),
         other => Err(Error::unsupported(format!("literal {other}"))),
     }

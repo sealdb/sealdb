@@ -163,4 +163,8 @@ pub static WEIGHT_SUBSET: &[(char, u64)] = &[
     ('\u{00FD}', 0x105E),
     ('\u{00FE}', 0x1094),
     ('\u{00FF}', 0x105E),
+    // U+FFFD REPLACEMENT CHARACTER: TiDB's DUCET 4.0.0 table gives it the
+    // "unknown symbol" weight (not the identity fallback), which surfaces in
+    // index ranges (`utf8mb4_unicode_ci` keys `'\u{FFFD}'` as `0D C6`).
+    ('\u{FFFD}', 0xDC6),
 ];

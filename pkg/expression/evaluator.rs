@@ -30,6 +30,10 @@ thread_local! {
     /// LOWER/UPPER are no-ops on those columns (TiDB / MySQL binary charset).
     static BINARY_COLUMN_NAMES: RefCell<std::collections::HashSet<String>> =
         RefCell::new(std::collections::HashSet::new());
+    /// Base column names whose FieldType is `FLOAT`: the text protocol renders
+    /// them with float32 precision (`-3.33294e38`), not the float64 expansion.
+    static FLOAT_COLUMN_NAMES: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
     static COLLATION_MODE: RefCell<CollateMode> = const { RefCell::new(CollateMode::Bin) };
     /// Session `character_set_connection` / `collation_connection`: string
     /// literals take this collation (TiDB `ctx.GetCharsetInfo()`).
@@ -737,7 +741,116 @@ fn compare_for_op(
     {
         return Ok(compare_bytes(CollateMode::Bin, lb, rb));
     }
+    // TiDB compares two JSON documents with `CompareBinaryJSON` (MySQL's JSON
+    // ordering), not with the bytes of their serialized form: `{"k": 3.0}`
+    // equals `{"k": 3}`, and an object sorts before an array.
+    if expr_is_json(&expr.left)
+        && expr_is_json(&expr.right)
+        && let (Some(lv), Some(rv)) = (json_operand_value(left), json_operand_value(right))
+    {
+        return Ok(compare_json_values(&lv, &rv));
+    }
     compare_datums_for_op(left, right, op)
+}
+
+/// Whether `expr` yields a JSON document: a `cast(… AS JSON)` or a
+/// JSON-returning builtin. Comparisons between two such operands follow MySQL's
+/// JSON ordering.
+fn expr_is_json(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::Cast(cast) => cast.target.eq_ignore_ascii_case("json"),
+        ExprNode::Func(func) => matches!(
+            func.name.to_ascii_uppercase().as_str(),
+            "JSON_OBJECT"
+                | "JSON_ARRAY"
+                | "JSON_EXTRACT"
+                | "JSON_SET"
+                | "JSON_INSERT"
+                | "JSON_REPLACE"
+                | "JSON_REMOVE"
+                | "JSON_MERGE"
+                | "JSON_MERGE_PATCH"
+                | "JSON_MERGE_PRESERVE"
+                | "JSON_SEARCH"
+        ),
+        _ => false,
+    }
+}
+
+/// Parse a JSON document operand; `None` when the datum is not a document.
+fn json_operand_value(datum: &Datum) -> Option<serde_json::Value> {
+    if datum.is_null() {
+        return Some(serde_json::Value::Null);
+    }
+    serde_json::from_slice(&datum.as_bytes()).ok()
+}
+
+/// TiDB `jsonTypePrecedences` (`pkg/types/json_constants.go`).
+fn json_type_precedence(value: &serde_json::Value) -> i32 {
+    match value {
+        serde_json::Value::Null => -12,
+        serde_json::Value::Number(_) => -11,
+        serde_json::Value::String(_) => -10,
+        serde_json::Value::Object(_) => -9,
+        serde_json::Value::Array(_) => -8,
+        serde_json::Value::Bool(_) => -7,
+    }
+}
+
+/// TiDB `CompareBinaryJSON`: types first (MySQL's JSON precedence), then the
+/// value inside one type. `3.0` and `3` share the numeric precedence and
+/// compare numerically; objects compare element count, then keys, then values.
+fn compare_json_values(left: &serde_json::Value, right: &serde_json::Value) -> std::cmp::Ordering {
+    use serde_json::Value as Json;
+    let (left_precedence, right_precedence) =
+        (json_type_precedence(left), json_type_precedence(right));
+    if left_precedence != right_precedence {
+        return left_precedence.cmp(&right_precedence);
+    }
+    match (left, right) {
+        (Json::Null, Json::Null) => std::cmp::Ordering::Equal,
+        (Json::Bool(a), Json::Bool(b)) => a.cmp(b),
+        (Json::Number(a), Json::Number(b)) => compare_json_numbers(a, b),
+        (Json::String(a), Json::String(b)) => a.as_bytes().cmp(b.as_bytes()),
+        (Json::Array(a), Json::Array(b)) => {
+            for (item, other) in a.iter().zip(b.iter()) {
+                let ordering = compare_json_values(item, other);
+                if ordering != std::cmp::Ordering::Equal {
+                    return ordering;
+                }
+            }
+            a.len().cmp(&b.len())
+        }
+        (Json::Object(a), Json::Object(b)) => {
+            if a.len() != b.len() {
+                return a.len().cmp(&b.len());
+            }
+            for ((key, value), (other_key, other_value)) in a.iter().zip(b.iter()) {
+                let ordering = key.as_bytes().cmp(other_key.as_bytes());
+                if ordering != std::cmp::Ordering::Equal {
+                    return ordering;
+                }
+                let ordering = compare_json_values(value, other_value);
+                if ordering != std::cmp::Ordering::Equal {
+                    return ordering;
+                }
+            }
+            std::cmp::Ordering::Equal
+        }
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Numeric members of two JSON documents: exact when both fit, else as `f64`.
+fn compare_json_numbers(a: &serde_json::Number, b: &serde_json::Number) -> std::cmp::Ordering {
+    if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
+        return x.cmp(&y);
+    }
+    if let (Some(x), Some(y)) = (a.as_u64(), b.as_u64()) {
+        return x.cmp(&y);
+    }
+    let (x, y) = (a.as_f64().unwrap_or(0.0), b.as_f64().unwrap_or(0.0));
+    x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
 }
 
 /// Format invalid bytes like TiDB `formatInvalidChars` (`\x80`).
@@ -2368,6 +2481,42 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             let matched = like_at_chars(&text, 0, &pat, 0, mode);
             Ok(bool_datum(if not { !matched } else { matched }))
         }
+        // `expr [NOT] IN (item, …)` over strings with an explicit collation
+        // (`__STR_IN`): every comparison uses the collation aggregated from
+        // the operand and the list items, not `collation_connection`.
+        "__STR_IN" => {
+            if func.args.len() < 3 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "__STR_IN requires at least 3 arguments",
+                ));
+            }
+            let mode = marker_collation(&func.args[0]);
+            let value = eval_expr_with_row(&func.args[1], schema, row)?;
+            let not = matches!(
+                eval_expr_with_row(&func.args[2], schema, row)?,
+                Datum::I64(1) | Datum::U64(1)
+            );
+            if value.is_null() {
+                return Ok(Datum::Null);
+            }
+            let mut saw_null = false;
+            for arg in &func.args[3..] {
+                let item = eval_expr_with_row(arg, schema, row)?;
+                if item.is_null() {
+                    saw_null = true;
+                    continue;
+                }
+                if compare_under(mode, &value, &item)? == std::cmp::Ordering::Equal {
+                    return Ok(bool_datum(!not));
+                }
+            }
+            if saw_null {
+                Ok(Datum::Null)
+            } else {
+                Ok(bool_datum(not))
+            }
+        }
         // `FIELD(str, str1, str2, …)`: 1-based index of the first argument
         // equal to `str`, or 0. `__FIELD_COLL(coll, …)` carries the collation
         // derived from the compared arguments (a column collation or an
@@ -3150,6 +3299,8 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
         "ADDTIME" => eval_add_sub_time(func, schema, row, false),
         "SUBTIME" => eval_add_sub_time(func, schema, row, true),
         "UNIX_TIMESTAMP" => eval_unix_timestamp(func, schema, row),
+        // TiDB `TIDB_PARSE_TSO(tso)`: extract the physical timestamp from a TSO.
+        "TIDB_PARSE_TSO" => eval_tidb_parse_tso(func, schema, row),
         // MySQL `SLEEP(n)`: block `n` seconds and return 0.
         "SLEEP" => {
             if func.args.len() != 1 {
@@ -5044,6 +5195,32 @@ fn format_number(value: f64, decimals: usize) -> String {
 /// Clear binary-charset column names registered for the current statement.
 pub fn clear_binary_columns() {
     BINARY_COLUMN_NAMES.with(|set| set.borrow_mut().clear());
+}
+
+/// Clear FLOAT column names registered for the current statement.
+pub fn clear_float_columns() {
+    FLOAT_COLUMN_NAMES.with(|set| set.borrow_mut().clear());
+}
+
+/// Register every `FLOAT` column from a table's FieldTypes.
+pub fn note_float_columns_from_table(info: &TableInfo) {
+    for col in &info.columns {
+        if col.field_type.tp == sealdb_types::TYPE_FLOAT {
+            let base = col.name.o().to_ascii_lowercase();
+            FLOAT_COLUMN_NAMES.with(|set| set.borrow_mut().insert(base));
+        }
+    }
+}
+
+/// Whether an output column label names a `FLOAT` column.
+pub fn column_base_is_float(name: &str) -> bool {
+    let base = name
+        .rsplit('.')
+        .next()
+        .unwrap_or(name)
+        .trim_start_matches('\u{1}')
+        .to_ascii_lowercase();
+    FLOAT_COLUMN_NAMES.with(|set| set.borrow().contains(&base))
 }
 
 /// Register a column's base name as binary-charset (LOWER/UPPER no-op).
@@ -8135,6 +8312,34 @@ fn eval_unix_timestamp(func: &FuncCallExpr, schema: &[String], row: &[Datum]) ->
     // Fallback: epoch seconds of the (session-local) wall clock.
     let utc = session_local_to_utc(t)?;
     Ok(Datum::I64(wall_secs(&utc)))
+}
+
+/// TiDB `TIDB_PARSE_TSO(tso)`: a TSO packs 18 logical bits over physical
+/// milliseconds, so shifting right by 18 and resolving against the session
+/// time zone yields the wall-clock `DATETIME`.
+fn eval_tidb_parse_tso(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    if func.args.len() != 1 {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            "TIDB_PARSE_TSO requires 1 argument",
+        ));
+    }
+    let v = eval_expr_with_row(&func.args[0], schema, row)?;
+    if v.is_null() {
+        return Ok(Datum::Null);
+    }
+    let tso = v.as_i64()?;
+    if tso <= 0 {
+        return Ok(Datum::Null);
+    }
+    let physical_ms = tso >> 18;
+    let mut t = utc_to_session_local(Time::from_unix_secs(
+        physical_ms / 1000,
+        TimeType::Datetime,
+    ))?;
+    t.micro = ((physical_ms % 1000) * 1000) as u32;
+    t.fsp = if t.micro == 0 { 0 } else { 6 };
+    Ok(Datum::Time(t))
 }
 
 /// Unix epoch milliseconds for a datetime/timestamp `Time` value, using the

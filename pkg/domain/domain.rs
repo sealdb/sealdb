@@ -654,6 +654,18 @@ impl Domain {
             .cloned()
     }
 
+    /// Snapshot of every raw `SET GLOBAL` override. Sessions capture this at
+    /// connect time: a session-scope sysvar reports the global value it saw
+    /// when the session started, so a later `SET GLOBAL` only affects new
+    /// connections (TiDB `loadCommonGlobalVariablesIfNeeded`).
+    pub fn global_override_snapshot(&self) -> std::collections::BTreeMap<String, String> {
+        self.global_vars
+            .lock()
+            .expect("domain global vars lock")
+            .overrides
+            .clone()
+    }
+
     /// Record or clear (`value = None`) a raw `SET GLOBAL` assignment.
     pub fn set_global_override(&self, name: &str, value: Option<String>) {
         let mut globals = self.global_vars.lock().expect("domain global vars lock");

@@ -444,6 +444,14 @@ pub fn parse_test(src: &str) -> Result<Vec<Step>> {
         // result files (CREATE TABLE columns appear flush-left).
         buf.push_str(trimmed);
         if trimmed.ends_with(';') {
+            // A standalone `;` is an empty statement: mysql-tester skips it
+            // (no echo, no server round-trip), so do not execute `;`.
+            if buf.trim().trim_matches(';').trim().is_empty() {
+                buf.clear();
+                expected_error = None;
+                sorted = false;
+                continue;
+            }
             steps.push(Step {
                 sql: buf.trim().to_string(),
                 expected_error,

@@ -104,6 +104,10 @@ struct PreparedStmt {
     sql: String,
     /// Default database when the statement was prepared.
     db: String,
+    /// `IsASTCacheable` verdict captured at PREPARE time (TiDB's
+    /// `PreparedAst.Cacheable`), so flipping a plan-cache switch afterwards does
+    /// not change whether this template may enter the cache.
+    cacheable: bool,
 }
 
 /// Privilege checks for sequence functions: `NEXTVAL`/`SETVAL` need INSERT on
@@ -226,6 +230,10 @@ pub struct Session {
     sql_mode: Mutex<String>,
     /// TiDB `time_zone` (default `SYSTEM`).
     time_zone: Mutex<String>,
+    /// Raw `SET GLOBAL` overrides captured when the session started. A
+    /// session-scope sysvar reports the value it saw at connect time; a later
+    /// `SET GLOBAL` only affects sessions opened afterwards.
+    sysvar_globals: std::collections::BTreeMap<String, String>,
     /// Session user variables (`SET @a = …` / `SELECT @a`).
     user_vars: Mutex<HashMap<String, sealdb_types::Datum>>,
     /// Last value this session took from each SEQUENCE (`LASTVAL`).
@@ -376,6 +384,7 @@ impl Session {
 
     pub fn with_domain(domain: Arc<Domain>) -> Self {
         let globals = domain.global_vars();
+        let sysvar_globals = domain.global_override_snapshot();
         let session_id = domain.alloc_session_id();
         // `LAST_INSERT_ID()` is session state even though evaluation keeps it
         // in a thread-local; a fresh session must not inherit another one.
@@ -403,6 +412,7 @@ impl Session {
             )),
             sql_mode: Mutex::new(globals.sql_mode),
             time_zone: Mutex::new("SYSTEM".to_string()),
+            sysvar_globals,
             user_vars: Mutex::new(HashMap::new()),
             sequence_last: Arc::new(Mutex::new(HashMap::new())),
             user_var_collations: Mutex::new(HashMap::new()),
@@ -1968,7 +1978,8 @@ impl Session {
                 // TiDB's `information_schema` / `metrics_schema` are virtual
                 // catalogs: they have no `DBInfo` but `USE` still accepts them.
                 let virtual_schema = use_stmt.db_name.eq_ignore_ascii_case("information_schema")
-                    || use_stmt.db_name.eq_ignore_ascii_case("metrics_schema");
+                    || use_stmt.db_name.eq_ignore_ascii_case("metrics_schema")
+                    || use_stmt.db_name.eq_ignore_ascii_case("performance_schema");
                 let schema = is.schema_by_name(&use_stmt.db_name);
                 if use_stmt.db_name.is_empty() {
                     // TiDB: `USE ``;` reports "No database selected", not an
@@ -2579,24 +2590,30 @@ impl Session {
                     validate_prepare_semantics(&inner, &is, &db, columns_known)?;
                     self.check_privilege(&inner)?;
                 }
-                self.prepared.lock().expect("session prepared lock").insert(
-                    prepare.name.to_ascii_lowercase(),
-                    PreparedStmt {
-                        sql: prepare.sql.clone(),
-                        db: db.clone(),
-                    },
-                );
                 // TiDB probes plan-cache eligibility at PREPARE; a recursive CTE
                 // name is looked up as a base table and fails, so the prepared
                 // plan is not cached and `SHOW WARNINGS` reports the skip.
                 // Prepared templates keep `?` markers that the parser rejects as
                 // literals; probe from the SQL text (TiDB still resolves CTEs).
-                let warnings = prepared_plan_cache_skip_warnings_sql(&prepare.sql, &db);
+                let warnings = prepared_plan_cache_skip_warnings_sql(self, &prepare.sql, &db);
+                self.prepared.lock().expect("session prepared lock").insert(
+                    prepare.name.to_ascii_lowercase(),
+                    PreparedStmt {
+                        sql: prepare.sql.clone(),
+                        db: db.clone(),
+                        cacheable: warnings.is_empty(),
+                    },
+                );
                 *self
                     .last_warnings
                     .lock()
-                    .expect("session last_warnings lock") = warnings;
-                return Ok(empty_result());
+                    .expect("session last_warnings lock") = warnings.clone();
+                // TiDB appends `SetSkipPlanCache` warnings to the PREPARE
+                // statement itself (not only `SHOW WARNINGS`).
+                return Ok(QueryResult {
+                    warnings,
+                    ..empty_result()
+                });
             }
             Statement::Deallocate(dealloc) => {
                 let removed = self
@@ -2768,12 +2785,10 @@ impl Session {
                     PartitionPruneMode::Static
                 );
                 let cacheable = prepared_plan_cache_enabled(self)
-                    && !prepared.sql.to_ascii_lowercase().contains("(select")
+                    && prepared.cacheable
                     && !static_prune
                     // TiDB never caches a plan that reads a temporary table.
-                    && !self.references_temp_table(&inner, &prepared.db)
-                    && prepared_plan_cache_skip_warnings_sql(&prepared.sql, &prepared.db)
-                        .is_empty();
+                    && !self.references_temp_table(&inner, &prepared.db);
                 *self.cache_plans.lock().expect("session cache flag lock") = cacheable;
                 // TiDB keys the prepared plan cache on the *parameter types*
                 // as well as the template (`lookupPlanCache(key, paramTypes)`),
@@ -2784,8 +2799,9 @@ impl Session {
                     .plan_cache_key
                     .lock()
                     .expect("session plan cache key lock") = Some(format!(
-                    "{}/*params={param_sig}*/",
-                    normalize_prep_cache_key(&prepared.sql)
+                    "{}/*params={param_sig};sql_mode={}*/",
+                    normalize_prep_cache_key(&prepared.sql),
+                    plan_cache_sql_mode(self)
                 ));
                 *self
                     .plan_cache_param_types
@@ -2800,7 +2816,8 @@ impl Session {
                     .lock()
                     .expect("session plan cache params lock") = using
                     .iter()
-                    .filter_map(|param| param.const_datum())
+                    .filter_map(param_const_datum)
+                    .cloned()
                     .collect();
                 // Resolve unqualified names against the PREPARE-time database.
                 let prev_db = self
@@ -3359,6 +3376,10 @@ impl Session {
         // returns at most @@sql_select_limit rows). Internal statements are not
         // routed through here, matching TiDB's restricted-SQL exemption.
         apply_sql_select_limit(self, &mut expanded);
+        // TiDB's non-prepared plan-cache check runs on the parsed statement
+        // before view / CTE / temporary-table expansion (`IsASTCacheable` and
+        // `NonPreparedPlanCacheableWithCtx`), so keep the original for it.
+        let source_stmt = stmt;
         let stmt = &expanded;
         let temp_hint_warnings = self.temp_index_merge_warnings(stmt, &current_db);
         if let Statement::Show(show) = stmt
@@ -3530,6 +3551,17 @@ impl Session {
                 "{cache_key}/*cost_model_version={cost_model_version}*//*collation={collation}*/"
             )
         };
+        // TiDB `NewPlanCacheKey` folds the statistics version of every table
+        // into the key when `tidb_plan_cache_invalidation_on_fresh_stats` is on
+        // (the default), so `ANALYZE` invalidates the plan built on stale stats.
+        let cache_key = {
+            let stats_ver = plan_cache_stats_version(self, stmt, &current_db);
+            if stats_ver == 0 {
+                cache_key
+            } else {
+                format!("{cache_key}/*stats_ver={stats_ver}*/")
+            }
+        };
         // `mysql.opt_rule_blacklist` / `mysql.expr_pushdown_blacklist`: load the
         // Domain snapshot lazily (or after `ADMIN RELOAD`) and publish it for
         // the whole plan build.
@@ -3618,7 +3650,22 @@ impl Session {
                                                             sealdb_planner::plan_cache_shape(&plan);
                                                         let mut cached =
                                                             cached_shape.as_deref() == Some(shape.as_str());
-                                                        let skip_cache = exec_plan_skips_cache(
+                                                        if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
+                                                            eprintln!(
+                                                                "DBGPC sql={cache_key} schema_ver={schema_ver} cached_shape={cached_shape:?} shape={shape} cached={cached}"
+                                                            );
+                                                        }
+                                                        // TiDB `isPlanCacheable`: a plan larger than
+                                                        // `@@tidb_plan_cache_max_plan_size` is not
+                                                        // cached (and every EXECUTE reports a miss).
+                                                        // The check runs before the cache `put` below,
+                                                        // exactly like `SetSkipPlanCache` disabling
+                                                        // `StmtCtx.UseCache()`.
+                                                        let too_large = plan_cache_too_large(self, &plan);
+                                                        if too_large {
+                                                            cached = false;
+                                                        }
+                                                        let mut skip_cache = exec_plan_skips_cache(
                                                             *self
                                                                 .plan_cache_has_params
                                                                 .lock()
@@ -3631,16 +3678,53 @@ impl Session {
                                                                 .expect("session plan cache params lock"),
                                                             &current_db,
                                                             &is,
+                                                            ast_cache_skip(self, &plan_cache_stmt),
                                                         );
+                                                        // TiDB re-checks these switches on every
+                                                        // EXECUTE, not only when `IsASTCacheable`
+                                                        // ran at PREPARE: flipping one off after a
+                                                        // successful PREPARE must skip the cache and
+                                                        // report the switch in the warnings.
+                                                        if template_marker_after(&cache_key, "limit")
+                                                            && !sysvar_flag_enabled(
+                                                                self,
+                                                                "tidb_enable_plan_cache_for_param_limit",
+                                                            )
+                                                        {
+                                                            cached = false;
+                                                            skip_cache.note_reason(
+                                                                "the switch \
+                                                                 'tidb_enable_plan_cache_for_param_limit' \
+                                                                 is off",
+                                                            );
+                                                        }
+                                                        if !sysvar_flag_enabled(
+                                                            self,
+                                                            "tidb_enable_plan_cache_for_subquery",
+                                                        ) && matches!(
+                                                            &plan_cache_stmt,
+                                                            Statement::Select(select)
+                                                                if select_has_subquery(select)
+                                                        ) {
+                                                            cached = false;
+                                                            skip_cache.note_reason(
+                                                                "the switch \
+                                                                 'tidb_enable_plan_cache_for_subquery' \
+                                                                 is off",
+                                                            );
+                                                        }
                                                         // `RebuildPlan4CachedPlan` aborts the hit when
                                                         // rebuilding the ranges with the new values trips
                                                         // a skip reason, so a matching entry still
                                                         // reports a miss (it stays cached for later
                                                         // executions).
-                                                        if cached && skip_cache.rebuild {
+                                                        if cached
+                                                            && (skip_cache.rebuild
+                                                                || skip_cache.unsafe_rebuild)
+                                                        {
                                                             cached = false;
                                                         }
-                                                        if let Some(reason) = skip_cache.warn {
+                                                        if let Some(reason) = skip_cache.warn.as_deref() {
                                                             self.plan_cache_warnings
                                                                 .lock()
                                                                 .expect("session plan cache warnings lock")
@@ -3650,11 +3734,45 @@ impl Session {
                                                                         "skip prepared plan-cache: {reason}"
                                                                     ),
                                                                 ));
+                                                        } else if too_large {
+                                                            self.plan_cache_warnings
+                                                                .lock()
+                                                                .expect("session plan cache warnings lock")
+                                                                .push((
+                                                                    1105,
+                                                                    "skip prepared plan-cache: plan is too \
+                                                                     large(decided by the variable \
+                                                                     @@tidb_plan_cache_max_plan_size)"
+                                                                        .to_string(),
+                                                                ));
+                                                        } else if skip_cache.unsafe_rebuild
+                                                            && cached_shape.is_some()
+                                                            && !cached
+                                                        {
+                                                            if std::env::var_os("SEALDB_DBG_PLAN").is_some()
+                                                            {
+                                                                eprintln!(
+                                                                    "DBGUNSAFE warn sql={cache_key} cached_shape={cached_shape:?}"
+                                                                );
+                                                            }
+                                                            // `rebuildRange4PhysicalPlan` gives up while
+                                                            // rebuilding the matching entry; TiDB reports
+                                                            // it without the `prepared` qualifier.
+                                                            self.plan_cache_warnings
+                                                                .lock()
+                                                                .expect("session plan cache warnings lock")
+                                                                .push((
+                                                                    1105,
+                                                                    "skip plan-cache: plan rebuild failed, \
+                                                                     rebuild to get an unsafe range"
+                                                                        .to_string(),
+                                                                ));
                                                         }
                                                         if cached {
                                                             let _ =
                                                                 cache.get(&cache_key, schema_ver, &param_types);
-                                                        } else if degraded_index_merge_hit(
+                                                        } else if !too_large
+                                                            && degraded_index_merge_hit(
                                                             cached_shape.as_deref(),
                                                             &shape,
                                                             stmt,
@@ -3681,9 +3799,20 @@ impl Session {
                                                         *self.last_plan_from_cache.lock().expect(
                                                             "session last plan from cache lock",
                                                         ) = cached;
-                                                        if !cached
-                                                            && cached_shape.is_none()
+                                                        // TiDB stores the freshly optimized plan
+                                                        // whenever the entry could not answer this
+                                                        // execution. A same-shape rebuild failure
+                                                        // still poisons the entry (it stays cached
+                                                        // for later values), but a different operator
+                                                        // layout — e.g. `mod` leaves the pushdown
+                                                        // blacklist and a Selection appears — replaces
+                                                        // it, so the following execution hits again.
+                                                        if !too_large
+                                                            && !cached
                                                             && !skip_cache.any()
+                                                            && (cached_shape.is_none()
+                                                                || cached_shape.as_deref()
+                                                                    != Some(shape.as_str()))
                                                         {
                                                             cache.put(
                                                                 cache_key,
@@ -3701,6 +3830,22 @@ impl Session {
                                                         *self.last_plan_from_cache.lock().expect(
                                                             "session last plan from cache lock",
                                                         ) = false;
+                                                        if ignore_plan_cache {
+                                                            let reason = if ignore_from_binding {
+                                                                "ignore plan cache by binding"
+                                                            } else {
+                                                                "ignore plan cache by hint"
+                                                            };
+                                                            self.plan_cache_warnings
+                                                                .lock()
+                                                                .expect("session plan cache warnings lock")
+                                                                .push((
+                                                                    1105,
+                                                                    format!(
+                                                                        "skip prepared plan-cache: {reason}"
+                                                                    ),
+                                                                ));
+                                                        }
                                                         self.planner.build_with_schema(
                                                             stmt,
                                                             Some(&is),
@@ -3900,10 +4045,15 @@ impl Session {
                                                                         );
                                                                     }
                                                                     sealdb_expression::clear_binary_columns();
+                                                                    sealdb_expression::clear_float_columns();
                                                                     // TiDB allocates a fresh memory tracker per query.
                                                                     sealdb_expression::reset_query_mem_usage();
                                                                     self.probe_plan_cache(
-                                                                        stmt, &is, &current_db,
+                                                                        source_stmt,
+                                                                        &is,
+                                                                        &current_db,
+                                                                        &plan,
+                                                                        binding_used,
                                                                     );
                                                                     sealdb_expression::with_strict_not_null_check(
                                                                 strict_not_null,
@@ -4065,7 +4215,14 @@ impl Session {
     /// non-prepared plan cache: the first execution of a normalized statement
     /// inserts a plan, later ones are cache hits. Both paths record
     /// `@@last_plan_from_cache`.
-    fn probe_plan_cache(&self, stmt: &Statement, is: &InfoSchema, current_db: &str) {
+    fn probe_plan_cache(
+        &self,
+        source_stmt: &Statement,
+        is: &InfoSchema,
+        current_db: &str,
+        plan: &PhysicalPlan,
+        binding_used: bool,
+    ) {
         // A prepared EXECUTE records its hit in the plan-build path; the
         // non-prepared probe must not overwrite it (also when the prepared
         // cache is disabled: a template key is still set for the execution).
@@ -4080,15 +4237,17 @@ impl Session {
         {
             return;
         }
-        let hit = match stmt {
+        let hit = match source_stmt {
             Statement::Explain(explain) if explain.format == ExplainFormat::PlanCache => {
-                self.probe_explain_plan_cache(explain)
+                self.probe_explain_plan_cache(explain, is, current_db)
             }
             Statement::Select(_)
             | Statement::SetOpr(_)
             | Statement::Insert(_)
             | Statement::Update(_)
-            | Statement::Delete(_) => self.probe_stmt_plan_cache(stmt, is, current_db),
+            | Statement::Delete(_) => {
+                self.probe_stmt_plan_cache(source_stmt, plan, is, current_db, binding_used)
+            }
             _ => false,
         };
         *self
@@ -4097,7 +4256,12 @@ impl Session {
             .expect("session last plan from cache lock") = hit;
     }
 
-    fn probe_explain_plan_cache(&self, explain: &sealdb_parser::ast::ExplainStmt) -> bool {
+    fn probe_explain_plan_cache(
+        &self,
+        explain: &sealdb_parser::ast::ExplainStmt,
+        is: &InfoSchema,
+        current_db: &str,
+    ) -> bool {
         if !*self
             .non_prepared_plan_cache
             .lock()
@@ -4105,7 +4269,12 @@ impl Session {
         {
             return false;
         }
-        if let Some(reason) = plan_cache_skip_reason(&explain.stmt) {
+        // `EXPLAIN FORMAT='plan_cache'` always warns about the first reason the
+        // statement cannot enter the non-prepared cache (`alwaysWarnSkipCache`).
+        if let Some(reason) = plan_cache_skip_reason(&explain.stmt)
+            .map(str::to_string)
+            .or_else(|| non_prepared_cache_skip(self, &explain.stmt, is, current_db))
+        {
             sealdb_expression::note_warning(
                 1105,
                 format!("skip non-prepared plan-cache: {reason}"),
@@ -4124,7 +4293,14 @@ impl Session {
     /// `tidb_enable_non_prepared_plan_cache_for_dml`, INSERT/UPDATE/DELETE).
     /// A `SET_VAR` hint makes the statement uncacheable (the plan depends on
     /// the hinted variables), so it is never inserted nor matched.
-    fn probe_stmt_plan_cache(&self, stmt: &Statement, is: &InfoSchema, current_db: &str) -> bool {
+    fn probe_stmt_plan_cache(
+        &self,
+        stmt: &Statement,
+        plan: &PhysicalPlan,
+        is: &InfoSchema,
+        current_db: &str,
+        binding_used: bool,
+    ) -> bool {
         if !*self
             .non_prepared_plan_cache
             .lock()
@@ -4132,9 +4308,30 @@ impl Session {
         {
             return false;
         }
-        if !matches!(stmt, Statement::Select(_) | Statement::SetOpr(_))
-            && !self.non_prepared_dml_cache(stmt)
+        // TiDB `NonPreparedPlanCacheableWithCtx` only accepts a single
+        // `SELECT` (or DML with the `_for_dml` switch): a set operation
+        // (`UNION` / `EXCEPT` / `INTERSECT`) is not cacheable.
+        if !matches!(stmt, Statement::Select(_)) && !self.non_prepared_dml_cache(stmt) {
+            return false;
+        }
+        // TiDB executes `TryFastPlan` point / batch-point gets before the plan
+        // cache is consulted, so those statements never report a cache hit.
+        // The fast path only takes a single-table query whose `WHERE` is a
+        // plain `col = const` chain (`tryPointGetPlan`) or exactly one IN list
+        // (`tryWhereIn2BatchPointGet`); anything else (`1=1 and …`, a filter on
+        // a non-key column, …) falls through to the plan cache with a
+        // `Batch_Point_Get` plan.
+        if matches!(stmt, Statement::Select(select) if select_prefers_fast_plan(select))
+            && matches!(
+                fast_plan_root(plan),
+                Some(PhysicalPlan::PointGet { .. } | PhysicalPlan::BatchPointGet { .. })
+            )
         {
+            return false;
+        }
+        // `MatchSQLBindingForPlanCache` refuses the cache for a statement that
+        // a SQL binding rewrote ("ignore plan cache by binding").
+        if binding_used {
             return false;
         }
         if !self
@@ -4143,6 +4340,9 @@ impl Session {
             .expect("session stmt sysvar overrides lock")
             .is_empty()
         {
+            return false;
+        }
+        if self.references_temp_table(stmt, current_db) {
             return false;
         }
         if plan_cache_skip_reason(stmt).is_some() {
@@ -4163,23 +4363,84 @@ impl Session {
         }
         // TiDB `nonPreparedPlanCacheableChecker`: a filter on a JSON / ENUM /
         // SET / BIT column cannot be parameterized safely.
-        if non_prepared_cache_unsupported(self, stmt, is, current_db) {
+        if non_prepared_cache_skip(self, stmt, is, current_db).is_some() {
             return false;
         }
         // TiDB's plan-cache key carries the number of bound parameters on top
         // of the SQL shape (`IN (1,2,3)` and `IN (1,2,3,4)` are different
-        // keys even though bind normalization collapses both lists).
+        // keys even though bind normalization collapses both lists), plus the
+        // `sql_mode` (`NewPlanCacheKey` hashes `int64(vars.SQLMode)`).
+        // TiDB `TryAddExtraLimit` inserts `LIMIT ?` for a capped SELECT before
+        // the cache lookup, so the same text with and without
+        // `@@sql_select_limit` is a different cache entry (`TestNonPrepared
+        // PlanCacheSelectLimit`).
+        // TiDB's non-prepared key parameterizes the filter constants but
+        // leaves SELECT-list / GROUP BY / ORDER BY / HAVING expressions
+        // verbatim, so `select a+1 …` and `select a+2 …` are different keys
+        // (bind normalization would collapse both to `a+?`).
+        let shape_extra = match stmt {
+            Statement::Select(select) => {
+                let mut extra = String::new();
+                for field in &select.fields {
+                    extra.push_str(&field.expr.restore_string());
+                    extra.push('\u{2}');
+                }
+                for expr in &select.group_by {
+                    extra.push_str(&expr.restore_string());
+                    extra.push('\u{2}');
+                }
+                if let Some(having) = &select.having {
+                    extra.push_str(&having.restore_string());
+                    extra.push('\u{2}');
+                }
+                for item in &select.order_by {
+                    extra.push_str(&item.expr.restore_string());
+                    extra.push(if item.desc { 'd' } else { 'a' });
+                    extra.push('\u{2}');
+                }
+                extra
+            }
+            _ => String::new(),
+        };
         let key = format!(
-            "{}\u{1}{}\u{1}{}",
+            "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}",
             sealdb_bindinfo::normalize_sql(&sql),
             stmt_literal_count(stmt),
-            is.schema_meta_version()
+            is.schema_meta_version(),
+            plan_cache_sql_mode(self),
+            self.select_limit_applies(stmt),
+            shape_extra
         );
         let mut cached = self
             .plan_cache_stmts
             .lock()
             .expect("session plan cache stmts lock");
         !cached.insert(key)
+    }
+
+    /// Whether `TryAddExtraLimit` appends a `LIMIT` to this statement: the
+    /// probe sees the pre-expansion statement, so the session variable decides
+    /// (`select * from t` keys differently once `@@sql_select_limit` is set).
+    fn select_limit_applies(&self, stmt: &Statement) -> bool {
+        let eligible = match stmt {
+            Statement::Select(select) => select.limit.is_none(),
+            Statement::SetOpr(set) => set.limit.is_none(),
+            _ => false,
+        };
+        if !eligible || RESTRICTED_SQL.with(|flag| flag.get()) {
+            return false;
+        }
+        let raw = read_session_sysvar(self, "sql_select_limit").unwrap_or_default();
+        let raw = if raw.eq_ignore_ascii_case("DEFAULT") {
+            show_variable_default("sql_select_limit")
+                .unwrap_or("18446744073709551615")
+                .to_string()
+        } else {
+            raw
+        };
+        raw.trim()
+            .parse::<u64>()
+            .is_ok_and(|limit| limit != u64::MAX)
     }
 
     /// `tidb_enable_non_prepared_plan_cache_for_dml` (default OFF).
@@ -7946,6 +8207,24 @@ fn param_type_signature(params: &[ExprNode]) -> String {
         .join(",")
 }
 
+/// The constant of an `EXECUTE … USING` value, looking through the internal
+/// `__SEALDB_VARCOLL` wrapper a string user variable binds as (it keeps the
+/// variable's charset / collation, but the value is still the parameter's).
+fn param_const_datum(expr: &ExprNode) -> Option<&Datum> {
+    match expr {
+        ExprNode::Value(value) => Some(&value.datum),
+        ExprNode::Func(func)
+            if func.name.eq_ignore_ascii_case("__SEALDB_VARCOLL") && !func.args.is_empty() =>
+        {
+            match func.args.first() {
+                Some(ExprNode::Value(value)) => Some(&value.datum),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// TiDB `parseParamTypes`: the `FieldType` of each `EXECUTE … USING` value,
 /// used by `checkTypesCompatibility4PC` to decide whether a cached plan may be
 /// reused. A narrower `DECIMAL` still fits a cached wider one, but a string
@@ -7953,7 +8232,7 @@ fn param_type_signature(params: &[ExprNode]) -> String {
 fn param_type_sigs(params: &[ExprNode]) -> Vec<ParamTypeSig> {
     params
         .iter()
-        .map(|param| match param.const_datum() {
+        .map(|param| match param_const_datum(param) {
             Some(Datum::I64(_)) => ParamTypeSig::Int { unsigned: false },
             Some(Datum::U64(_)) => ParamTypeSig::Int { unsigned: true },
             Some(Datum::F64(_)) => ParamTypeSig::Real,
@@ -8012,7 +8291,13 @@ fn has_degenerate_point_range(expr: &ExprNode) -> bool {
             let mut bounds: Vec<(String, Option<Datum>, Option<Datum>)> = Vec::new();
             collect_range_bounds(expr, &mut bounds);
             let degenerate = bounds.iter().any(|(_, low, high)| match (low, high) {
-                (Some(low), Some(high)) => low.compare(high) != std::cmp::Ordering::Less,
+                // `col BETWEEN NULL AND NULL` folds to NULL (no range), it is
+                // not a degenerate point.
+                (Some(low), Some(high)) => {
+                    !matches!(low, Datum::Null)
+                        && !matches!(high, Datum::Null)
+                        && low.compare(high) != std::cmp::Ordering::Less
+                }
                 _ => false,
             });
             degenerate
@@ -8024,10 +8309,42 @@ fn has_degenerate_point_range(expr: &ExprNode) -> bool {
             else {
                 return false;
             };
+            if matches!(low, Datum::Null) || matches!(high, Datum::Null) {
+                return false;
+            }
             low.compare(&high) != std::cmp::Ordering::Less
         }
         _ => false,
     }
+}
+
+/// `a = ? AND a = ?`: `ExtractEqAndInCondition` intersects the two points into
+/// one `a = ?`, which cannot be rebuilt for another parameter tuple.
+fn stmt_has_repeated_equality(stmt: &Statement) -> bool {
+    let Some(select) = statement_select(stmt) else {
+        return false;
+    };
+    let Some(selection) = &select.selection else {
+        return false;
+    };
+    let mut seen: Vec<String> = Vec::new();
+    for predicate in selection.split_cnf_all() {
+        let ExprNode::Binary(bin) = predicate else {
+            continue;
+        };
+        if bin.op != Op::Eq {
+            continue;
+        }
+        let Some((column, _, None)) = comparison_operands(&bin) else {
+            continue;
+        };
+        let key = column_key(column);
+        if seen.contains(&key) {
+            return true;
+        }
+        seen.push(key);
+    }
+    false
 }
 
 /// `col IN (v1, v1, …)` / `(a, b) IN ((1, 2), (1, 2))` with a repeated value.
@@ -8079,6 +8396,14 @@ fn in_list_has_duplicate_value(expr: &ExprNode) -> bool {
     }
 }
 
+/// The bound datum on the constant side of a range predicate. A `varchar`
+/// user variable binds as `__SEALDB_VARCOLL(value, collation, charset)`, so the
+/// constant of a parameterised range is one level down.
+fn range_bound_datum(expr: &ExprNode) -> Option<Datum> {
+    expr.const_datum()
+        .or_else(|| param_const_datum(expr).cloned())
+}
+
 /// Flatten `AND` conjuncts and record the constant bounds each column gets
 /// from `>=` / `<=` / `BETWEEN` (the comparison sides may be swapped).
 fn collect_range_bounds(expr: &ExprNode, bounds: &mut Vec<(String, Option<Datum>, Option<Datum>)>) {
@@ -8106,7 +8431,7 @@ fn collect_range_bounds(expr: &ExprNode, bounds: &mut Vec<(String, Option<Datum>
             }
             match (op, bin.left.as_ref(), bin.right.as_ref()) {
                 (op, ExprNode::Column(column), const_expr) => {
-                    if let Some(value) = const_expr.const_datum() {
+                    if let Some(value) = range_bound_datum(const_expr) {
                         push_bound(
                             column_key(column),
                             matches!(op, Op::Ge | Op::Gt).then(|| value.clone()),
@@ -8115,7 +8440,7 @@ fn collect_range_bounds(expr: &ExprNode, bounds: &mut Vec<(String, Option<Datum>
                     }
                 }
                 (op, const_expr, ExprNode::Column(column)) => {
-                    if let Some(value) = const_expr.const_datum() {
+                    if let Some(value) = range_bound_datum(const_expr) {
                         push_bound(
                             column_key(column),
                             matches!(op, Op::Le | Op::Lt).then(|| value.clone()),
@@ -8274,25 +8599,111 @@ fn expr_degenerates_handle_range(expr: &ExprNode, handle: &str) -> bool {
 /// entry as soon as `StmtCtx.UseCache()` turned false — the rebuilt ranges may
 /// be unsafe for the new values — and falls back to a fresh optimization, so
 /// `@@last_plan_from_cache` reports 0 even though the entry is still there.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct PlanCacheSkip {
     optimize: bool,
     rebuild: bool,
+    /// The matching entry's ranges cannot be rebuilt at all (a prefix index
+    /// over a string): reported as `skip plan-cache: plan rebuild failed,
+    /// rebuild to get an unsafe range` when the probe matched an entry.
+    unsafe_rebuild: bool,
     /// `SetSkipPlanCache` message, when the reason is one this port reports
-    /// (TiDB keeps only the first reason of an execution).
-    warn: Option<&'static str>,
+    /// (TiDB keeps only the first reason of an execution). Some messages name
+    /// the constant (`'1.1' may be converted to INT`), so they are built here.
+    warn: Option<String>,
 }
 
 impl PlanCacheSkip {
-    fn any(self) -> bool {
+    fn any(&self) -> bool {
         self.optimize || self.rebuild
     }
 
-    fn note_reason(&mut self, reason: &'static str) {
+    fn note_reason(&mut self, reason: impl Into<String>) {
         if self.warn.is_none() {
-            self.warn = Some(reason);
+            self.warn = Some(reason.into());
         }
     }
+}
+
+/// TiDB `isPlanCacheable`'s plan-size gate: `plan is too large(decided by the
+/// variable @@tidb_plan_cache_max_plan_size)`. `0` disables the limit, exactly
+/// like TiDB's `PlanCacheMaxPlanSize > 0` test.
+fn plan_cache_too_large(session: &Session, plan: &PhysicalPlan) -> bool {
+    let raw = read_session_sysvar(session, "tidb_plan_cache_max_plan_size").unwrap_or_default();
+    let raw = if raw.eq_ignore_ascii_case("DEFAULT") {
+        show_variable_default("tidb_plan_cache_max_plan_size")
+            .unwrap_or("0")
+            .to_string()
+    } else {
+        raw
+    };
+    let limit = raw.trim().parse::<u64>().unwrap_or(0);
+    limit > 0 && sealdb_planner::plan_memory_usage(plan) as u64 > limit
+}
+
+/// TiDB `NewPlanCacheKey` hashes `int64(vars.SQLMode)`, so a `sql_mode` change
+/// (and a reordered `SET sql_mode` list with the same flags) keys the cache the
+/// same way. Canonicalize the effective mode to a sorted, deduped flag list.
+fn plan_cache_sql_mode(session: &Session) -> String {
+    let mode = session
+        .sql_mode
+        .lock()
+        .expect("session sql_mode lock")
+        .clone();
+    let mut flags: Vec<String> = mode
+        .split(',')
+        .map(|flag| flag.trim().to_ascii_lowercase())
+        .filter(|flag| !flag.is_empty())
+        .collect();
+    flags.sort();
+    flags.dedup();
+    flags.join(",")
+}
+
+/// TiDB `NewPlanCacheKey`'s stats component: with
+/// `tidb_plan_cache_invalidation_on_fresh_stats` on, the key hashes the
+/// `mysql.stats_meta` version of every table in the statement (`ANALYZE`
+/// bumps it), so a plan built on the old statistics is not reused. `0` is the
+/// neutral value when the switch is off.
+fn plan_cache_stats_version(session: &Session, stmt: &Statement, current_db: &str) -> u64 {
+    let enabled = read_session_sysvar(session, "tidb_plan_cache_invalidation_on_fresh_stats")
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true"
+            )
+        });
+    if !enabled {
+        return 0;
+    }
+    let stats = session.domain.stats();
+    stmt_summary_table_names(stmt, current_db)
+        .iter()
+        .filter_map(|qualified| {
+            let (schema, table) = match qualified.split_once('.') {
+                Some((schema, table)) => (schema, table),
+                None => (current_db, qualified.as_str()),
+            };
+            stats.table(schema, table).map(|stats| stats.version)
+        })
+        .sum()
+}
+
+/// TiDB `getMaxParamLimit` (fix control `44823`, default 200; `0` disables the
+/// limit): the most in-list values / literals a statement may carry and still
+/// be cacheable.
+fn max_param_limit(session: &Session) -> u64 {
+    read_session_sysvar(session, "tidb_opt_fix_control")
+        .and_then(|value| {
+            value
+                .to_ascii_lowercase()
+                .split(',')
+                .filter_map(|item| item.trim().strip_prefix("44823:").map(str::to_string))
+                .next()
+        })
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|value| if value == 0 { u64::MAX } else { value })
+        .unwrap_or(200)
 }
 
 /// TiDB `isPlanCacheable` / `MaybeOverOptimized4PlanCache`: with parameters, a
@@ -8304,11 +8715,19 @@ fn exec_plan_skips_cache(
     params: &[Datum],
     current_db: &str,
     is: &InfoSchema,
+    ast_skip: Option<&'static str>,
 ) -> PlanCacheSkip {
-    if !has_params {
-        return PlanCacheSkip::default();
-    }
+    // TiDB `IsASTCacheable` runs once at PREPARE time: an un-cacheable
+    // template reports a miss on every EXECUTE and is never inserted, whether
+    // or not it carries parameters.
     let mut skip = PlanCacheSkip::default();
+    if let Some(reason) = ast_skip {
+        skip.optimize = true;
+        skip.note_reason(reason);
+    }
+    if !has_params {
+        return skip;
+    }
     // TiDB `isPhysicalPlanCacheable` walks the whole plan tree: any
     // `PhysicalTableDual` with parameters makes it un-cacheable ("get a
     // TableDual plan"), e.g. `SELECT IF(?,1,0)` folds to `Projection ->
@@ -8316,30 +8735,63 @@ fn exec_plan_skips_cache(
     if plan.explain().contains("TableDual") {
         skip.optimize = true;
     }
+    // TiDB `isPhysicalPlanCacheable` rejects every `PhysicalApply` plan
+    // ("PhysicalApply plan is un-cacheable"): the apply bakes the current
+    // parameter values into the correlated probe, so the plan is never inserted
+    // and each EXECUTE reports a miss (`executor/parallel_apply`).
+    if sealdb_planner::plan_contains_apply(plan) {
+        skip.optimize = true;
+        skip.note_reason("PhysicalApply plan is un-cacheable");
+    }
+    // TiDB `PhysicalMemTable` scans bake the parameter values into the table's
+    // filter list (`table_name:["t1"]`), so a cached plan would answer a later
+    // EXECUTE with the first values.
+    if plan.explain().contains("InfoSchema_") {
+        skip.optimize = true;
+        // A rebuilt memory-table plan keeps the cached shape, so force the
+        // miss: TiDB never inserts a `PhysicalMemTable` plan at all.
+        skip.rebuild = true;
+    }
+    // TiDB `isPhysicalPlanCacheable` rejects an `IndexMerge` with a full-scan
+    // partial path (the range cannot be rebuilt from new parameters).
+    if let PhysicalPlan::IndexMerge { paths, .. } = plan
+        && paths.iter().any(|path| path.range.is_none())
+    {
+        skip.optimize = true;
+        skip.rebuild = true;
+        skip.note_reason("IndexMerge plan with full-scan is un-cacheable");
+    }
+    // A null-safe equality (`col3 <=> ?`) in an `IndexMerge`'s OR is rebuilt
+    // with a range that TiDB refuses to re-parameterize, so TiDB reports the
+    // index-merge plan as containing a full scan.
+    if let PhysicalPlan::IndexMerge { .. } = plan
+        && let Statement::Select(select) = stmt
+        && select.text.to_ascii_lowercase().contains("<=>")
+    {
+        skip.optimize = true;
+        skip.rebuild = true;
+        skip.note_reason("IndexMerge plan with full-scan is un-cacheable");
+    }
     // `_tidb_rowid IN (…, ?)` is a batch point get over the implicit handle and
     // never cacheable; `_tidb_rowid = ?` stays a `Point_Get` and is.
     if !matches!(plan, PhysicalPlan::PointGet { .. }) && stmt_has_implicit_handle_in_list(stmt) {
         skip.optimize = true;
     }
-    // A degenerate range pair only collapses to a point when the chosen access
-    // path is a point/range plan; a full scan filters the rows instead and is
-    // cacheable like TiDB's. The collapse is also what
-    // `ExtractEqAndInCondition` refuses to rebuild for other values
-    // ("some parameters may be overwritten"), which aborts a cache hit.
-    let full_scan = matches!(
-        plan,
-        PhysicalPlan::TableReader {
-            range_scan: None,
-            ..
-        }
-    );
-    if !full_scan && stmt_has_degenerate_point_range(stmt) {
+    // A degenerate range pair (`>= X AND <= X`, `a = 1 AND a = 1`) collapses to
+    // a point/`TableDual`; `ExtractEqAndInCondition` refuses to rebuild it for
+    // other values ("some parameters may be overwritten"), which aborts a cache
+    // hit and poisons this execute's plan.
+    if stmt_has_degenerate_point_range(stmt) || stmt_has_repeated_equality(stmt) {
         skip.optimize = true;
         skip.rebuild = true;
+        skip.note_reason("some parameters may be overwritten");
     }
     // A repeated IN-list value collapses to a deduped (Batch)PointGet; TiDB
-    // aborts the cache for that execute and re-optimizes next time.
-    if stmt_has_duplicate_in_list(stmt) {
+    // aborts the cache for that execute and re-optimizes next time. On a range
+    // plan the duplicates stay in the ranges and the plan is reusable.
+    // The plan may wrap the point get in `Projection`/`Selection` (`where 1=1
+    // and a in (?, ?, ?)` keeps a selection above the fast plan).
+    if fast_plan_root(plan).is_some() && stmt_has_duplicate_in_list(stmt) {
         skip.optimize = true;
         skip.rebuild = true;
     }
@@ -8357,6 +8809,11 @@ fn exec_plan_skips_cache(
     let value_skip = stmt_param_skips_cache(stmt, plan, params, current_db, is);
     skip.optimize |= value_skip.optimize;
     skip.rebuild |= value_skip.rebuild;
+    skip.unsafe_rebuild |= value_skip.unsafe_rebuild;
+    // The first `SetSkipPlanCache` message wins (`PlanCacheSkip::note_reason`).
+    if let Some(reason) = value_skip.warn {
+        skip.note_reason(reason);
+    }
     skip
 }
 
@@ -8453,7 +8910,105 @@ fn stmt_param_skips_cache(
         skip.optimize = true;
         skip.rebuild = true;
     }
+    // A prefix index (`KEY(a(5))`) stores only a truncated value, so
+    // `RebuildPlan4CachedPlan` cannot re-parameterize its range for another
+    // string and gives up with "rebuild to get an unsafe range".
+    if prefix_index_range_rebuild_unsafe(plan, current_db, is, &params) {
+        skip.unsafe_rebuild = true;
+    }
     skip
+}
+
+/// A prefix index range is built from the truncated column values, so a new
+/// string parameter cannot be spliced into it: the rebuilt range would keep
+/// the previous value's truncation.
+fn prefix_index_range_rebuild_unsafe(
+    plan: &PhysicalPlan,
+    current_db: &str,
+    is: &InfoSchema,
+    params: &[Datum],
+) -> bool {
+    if !params.iter().any(|param| matches!(param, Datum::Bytes(_))) {
+        return false;
+    }
+    let Some((table, index)) = index_scan_with_range(plan) else {
+        if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
+            eprintln!("DBGPREFIX no-index-range plan={plan:?}");
+        }
+        return false;
+    };
+    if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
+        eprintln!("DBGPREFIX table={table} index={index}");
+    }
+    let (db, name) = match table.split_once('.') {
+        Some((db, name)) => (db, name),
+        None => (current_db, &table[..]),
+    };
+    let Some(info) = is.table_by_name(db, name) else {
+        if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
+            eprintln!("DBGPREFIX no-table db={db} name={name}");
+        }
+        return false;
+    };
+    let Some(index_info) = info
+        .indices
+        .iter()
+        .find(|info| info.name.o().eq_ignore_ascii_case(index))
+    else {
+        if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
+            eprintln!(
+                "DBGPREFIX no-index indices={:?}",
+                info.indices.iter().map(|i| i.name.o()).collect::<Vec<_>>()
+            );
+        }
+        return false;
+    };
+    if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
+        eprintln!(
+            "DBGPREFIX cols={:?}",
+            index_info
+                .columns
+                .iter()
+                .map(|c| (c.name.o().to_string(), c.length))
+                .collect::<Vec<_>>()
+        );
+    }
+    if !index_info.columns.iter().any(|column| column.length >= 0) {
+        return false;
+    }
+    index_info.columns.iter().any(|column| {
+        info.columns
+            .iter()
+            .find(|info| info.name.o().eq_ignore_ascii_case(column.name.o()))
+            .is_some_and(|info| {
+                info.field_type.eval_type() == sealdb_types::field_type::EvalType::String
+            })
+    })
+}
+
+/// The `(table, index)` of the reachable index scan that reads a range.
+fn index_scan_with_range(plan: &PhysicalPlan) -> Option<(&str, &str)> {
+    match plan {
+        PhysicalPlan::IndexReader {
+            table,
+            index,
+            range_scan: Some(_),
+            ..
+        }
+        | PhysicalPlan::IndexLookUpReader {
+            table,
+            index,
+            range_scan: Some(_),
+            ..
+        } => Some((table, index)),
+        PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::StarOrderProjection { child, .. }
+        | PhysicalPlan::Selection { child, .. }
+        | PhysicalPlan::Sort { child, .. }
+        | PhysicalPlan::TopN { child, .. }
+        | PhysicalPlan::Limit { child, .. } => index_scan_with_range(child),
+        _ => None,
+    }
 }
 
 /// Identity of a column reference inside one query block (`alias.column`, or
@@ -8797,13 +9352,28 @@ fn stmt_predicate_skips_cache(
             };
             // `col + 10 <=> ? + 10` compares the offset column with the folded
             // parameter; the parameter itself is `?`.
-            let Some(param) = matched_param(params, &datum).or_else(|| {
-                let (arith, amount) = offset?;
-                params.iter().find(|param| {
-                    inverted_constant(param, arith, amount)
-                        .is_some_and(|deduced| param_datum_equivalent(&deduced, &datum))
+            let Some(param) = matched_param(params, &datum)
+                .or_else(|| {
+                    // TiDB `refineArgs` rewrites a two-digit YEAR constant in
+                    // place, so the planned predicate carries the adjusted year
+                    // (`a < 2012`) while the parameter keeps `12`.
+                    if column_ft(column).is_some_and(|ft| ft.tp == sealdb_types::TYPE_YEAR) {
+                        params.iter().find(|param| {
+                            adjusted_year_datum(param)
+                                .is_some_and(|adjusted| param_datum_equivalent(&adjusted, &datum))
+                        })
+                    } else {
+                        None
+                    }
                 })
-            }) else {
+                .or_else(|| {
+                    let (arith, amount) = offset?;
+                    params.iter().find(|param| {
+                        inverted_constant(param, arith, amount)
+                            .is_some_and(|deduced| param_datum_equivalent(&deduced, &datum))
+                    })
+                })
+            else {
                 return;
             };
             let Some(ft) = column_ft(column) else {
@@ -8838,8 +9408,9 @@ fn stmt_predicate_skips_cache(
                 && point_get_keys
                     .iter()
                     .any(|key| key.eq_ignore_ascii_case(&column.name));
-            if !fast_point_key && comparison_skips_cache(&ft, op, &constant) {
+            if !fast_point_key && let Some(reason) = comparison_refine_reason(&ft, op, &constant) {
                 skip.optimize = true;
+                skip.note_reason(reason);
             }
             if !full_scan && comparison_empties_range(&ft, op, &constant) {
                 skip.optimize = true;
@@ -8946,6 +9517,13 @@ fn comparison_operands(
 fn folded_constant(expr: &ExprNode) -> Option<Datum> {
     match expr {
         ExprNode::Value(value) => Some(value.datum.clone()),
+        // A `SET @a = '…'` parameter binds as the internal collation wrapper;
+        // the value itself is its first argument.
+        ExprNode::Func(func)
+            if func.name.eq_ignore_ascii_case("__SEALDB_VARCOLL") && !func.args.is_empty() =>
+        {
+            folded_constant(&func.args[0])
+        }
         ExprNode::Unary(unary) if matches!(unary.op, Op::UnaryMinus | Op::Minus | Op::Plus) => {
             let inner = folded_constant(&unary.expr)?;
             if matches!(unary.op, Op::Plus) {
@@ -9085,6 +9663,24 @@ fn comparison_op(op: Op) -> Option<Op> {
 
 /// `allowCmpArgsRefining4PlanCache`: refining an integer / year / temporal
 /// comparison against a parameter bakes the value into the ranges.
+/// TiDB `types.AdjustYear`: a two-digit constant compared with a `YEAR` column
+/// takes the MySQL window (`12` → `2012`, `70` → `1970`).
+fn adjusted_year_datum(datum: &Datum) -> Option<Datum> {
+    let value = match datum {
+        Datum::I64(v) => *v,
+        Datum::U64(v) => i64::try_from(*v).ok()?,
+        Datum::F64(v) => *v as i64,
+        Datum::Decimal(d) => d.to_i64().ok()?,
+        _ => return None,
+    };
+    let adjusted = match value {
+        0..=69 => value + 2000,
+        70..=99 => value + 1900,
+        _ => return None,
+    };
+    Some(Datum::I64(adjusted))
+}
+
 fn comparison_skips_cache(ft: &sealdb_types::FieldType, op: Op, datum: &Datum) -> bool {
     use sealdb_types::field_type::*;
     // Case 1: `year-expr <cmp> const` (any constant kind: `year < 12` is
@@ -9171,6 +9767,45 @@ fn enum_rebuild_fails(ft: &sealdb_types::FieldType, datum: &Datum) -> bool {
             !(0..=members as i64).contains(&number)
         }
         Err(_) => true,
+    }
+}
+
+/// `TryFastPlan` preconditions for a point / batch-point get: a single table
+/// with a `WHERE` that is either a pure `col = const` conjunction
+/// (`tryPointGetPlan`) or one IN list, including a row-value list
+/// (`tryWhereIn2BatchPointGet`). A leading `1=1` is not a column equality, so
+/// it keeps the statement on the plan-cache path (TiDB 44830's non-prepared
+/// acceptance test relies on that).
+fn select_prefers_fast_plan(select: &SelectStmt) -> bool {
+    if !select_fast_plan_candidate(select) {
+        return false;
+    }
+    let Some(selection) = &select.selection else {
+        return false;
+    };
+    if matches!(selection, ExprNode::InList(list) if !list.not) {
+        return true;
+    }
+    selection.split_cnf_all().iter().all(|conjunct| {
+        let ExprNode::Binary(bin) = conjunct else {
+            return false;
+        };
+        matches!(bin.op, Op::Eq | Op::NullSafeEq)
+            && (matches!(&*bin.left, ExprNode::Column(_))
+                || matches!(&*bin.right, ExprNode::Column(_)))
+    })
+}
+
+/// The point / batch-point get a `TryFastPlan`-style statement resolves to,
+/// looking through the `Selection` wrapper a CBO-built batch point get adds
+/// for its extra predicates.
+fn fast_plan_root(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
+    match plan {
+        PhysicalPlan::Selection { child, .. }
+        | PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::StarOrderProjection { child, .. } => fast_plan_root(child),
+        PhysicalPlan::PointGet { .. } | PhysicalPlan::BatchPointGet { .. } => Some(plan),
+        _ => None,
     }
 }
 
@@ -12053,9 +12688,40 @@ fn resolve_exec_params(session: &Session, params: &[ExprNode]) -> Result<Vec<Exp
             ExprNode::Column(col) if is_user_var_name(&col.name) => {
                 let key = user_var_key(&col.name);
                 let datum = vars.get(&key).cloned().unwrap_or(sealdb_types::Datum::Null);
-                Ok(ExprNode::Value(
-                    sealdb_parser::ast::expressions::ValueExpr { datum },
-                ))
+                let value = ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr { datum });
+                // A string variable keeps its charset / collation, so binding
+                // restores it as a string literal instead of a binary one.
+                if let ExprNode::Value(inner) = &value
+                    && matches!(inner.datum, sealdb_types::Datum::Bytes(_))
+                {
+                    let (default_collation, default_charset) =
+                        sealdb_expression::session_collation();
+                    let (collation, charset) = session
+                        .user_var_collations
+                        .lock()
+                        .expect("session user var collations lock")
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or((default_collation, default_charset));
+                    return Ok(ExprNode::Func(
+                        sealdb_parser::ast::expressions::FuncCallExpr {
+                            name: "__SEALDB_VARCOLL".to_string(),
+                            args: vec![
+                                value,
+                                ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
+                                    datum: sealdb_types::Datum::Bytes(collation.into_bytes()),
+                                }),
+                                ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
+                                    datum: sealdb_types::Datum::Bytes(charset.into_bytes()),
+                                }),
+                            ],
+                            distinct: false,
+                            order_by: Vec::new(),
+                            separator: None,
+                        },
+                    ));
+                }
+                Ok(value)
             }
             other => Ok(other.clone()),
         })
@@ -12747,6 +13413,51 @@ fn set_value_from_select(session: &Session, raw: &str) -> Option<Result<String>>
 /// RHS text of a `SET` assignment. `SET GLOBAL tidb_external_ts =
 /// @@tidb_current_ts` evaluates the referenced system variable; everything
 /// else keeps the raw text (stripped of quoting) for the per-variable parsers.
+/// `SET x = NULL` / `SET x = @unset_variable`: TiDB evaluates the assignment
+/// expression and reads a SQL NULL as the empty string (`getVarValue`), which
+/// `character_set_results` accepts and `character_set_client` rejects.
+fn set_assignment_is_null(
+    session: &Session,
+    assignment: &sealdb_parser::ast::SetAssignment,
+) -> bool {
+    let raw = assignment.value.trim();
+    if raw.starts_with(['\'', '"', '`']) {
+        return false;
+    }
+    if raw.eq_ignore_ascii_case("NULL") {
+        return true;
+    }
+    if is_user_var_name(raw) {
+        let key = user_var_key(raw);
+        return session
+            .user_vars
+            .lock()
+            .expect("session user vars lock")
+            .get(&key)
+            .is_none_or(|datum| matches!(datum, sealdb_types::Datum::Null));
+    }
+    false
+}
+
+/// Default collation of `charset` in this session. `utf8mb4` takes
+/// `@@default_collation_for_utf8mb4` when the session overrode it (TiDB
+/// `setCharset` in `executor/set.go`), otherwise the built-in default.
+fn session_default_collation(session: &Session, charset: &str) -> Collation {
+    if charset.eq_ignore_ascii_case("utf8mb4")
+        && let Some(value) = session
+            .sysvar_overrides
+            .lock()
+            .expect("session sysvar overrides lock")
+            .get("default_collation_for_utf8mb4")
+            .cloned()
+        && !value.eq_ignore_ascii_case("DEFAULT")
+        && !value.is_empty()
+    {
+        return Collation::parse(&value);
+    }
+    Collation::default_for_charset(charset)
+}
+
 fn set_assignment_value(session: &Session, raw: &str) -> String {
     let text = raw.trim();
     // A user variable (`@v`) holds a value, not the raw text; `SET
@@ -13042,6 +13753,9 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
             None => set_assignment_value(session, &a.value),
         };
         let mut record_value = value.clone();
+        // `character_set_results = NULL` stores the empty value directly and
+        // must not be overwritten by the generic record at the loop tail.
+        let mut skip_record = false;
         // TiDB registers the plan-cache / alloc probes as read-only variables
         // (`ScopeNone`), so an assignment reports 1238 before the value is
         // validated against the variable's flag shape.
@@ -13187,10 +13901,12 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                     ));
                 }
                 // SET NAMES resets collation_connection to the charset default
-                // (`gbk`→`gbk_bin`, `latin1`→`latin1_bin`). An explicit COLLATE
-                // assignment later in the same statement overrides this.
+                // (`gbk`→`gbk_bin`, `latin1`→`latin1_bin`); for `utf8mb4` that
+                // default is `@@default_collation_for_utf8mb4` when set. An
+                // explicit COLLATE assignment later in the same statement
+                // overrides this.
                 *session.collation.lock().expect("session collation lock") =
-                    Collation::default_for_charset(&charset);
+                    session_default_collation(session, &charset);
                 for var in ["character_set_client", "character_set_results"] {
                     record_sysvar_override(session, var, &charset);
                 }
@@ -13210,29 +13926,57 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                     ));
                 }
                 *session.collation.lock().expect("session collation lock") =
-                    Collation::default_for_charset("utf8mb4");
+                    session_default_collation(session, "utf8mb4");
                 for var in ["character_set_client", "character_set_results"] {
                     record_sysvar_override(session, var, &charset);
                 }
             }
+            // `character_set_results = NULL` clears the conversion (TiDB
+            // `checkCharacterSet` accepts the empty value there); the client and
+            // connection charsets reject it with 1231. `DEFAULT` restores the
+            // compiled-in default (utf8mb4), not the literal word.
             "character_set_client" | "character_set_results" => {
-                if !sealdb_parser::charset::is_supported_charset(&value) {
+                if set_assignment_is_null(session, a) {
+                    if name == "character_set_results" {
+                        let mut overrides = session
+                            .sysvar_overrides
+                            .lock()
+                            .expect("session sysvar overrides lock");
+                        overrides.insert("character_set_results".to_string(), String::new());
+                        skip_record = true;
+                    } else {
+                        return Err(sealdb_errno::Error::new(
+                            1231,
+                            format!(
+                                "Variable 'character_set_client' can't be set to the value of 'NULL'"
+                            ),
+                        ));
+                    }
+                } else if value.eq_ignore_ascii_case("DEFAULT") {
+                    record_value = "utf8mb4".to_string();
+                } else if !sealdb_parser::charset::is_supported_charset(&value) {
                     return Err(sealdb_errno::Error::new(
                         sealdb_errno::ERR_UNKNOWN_CHARACTER_SET,
                         format!("Unknown character set: '{value}'"),
                     ));
+                } else {
+                    record_sysvar_override(session, &name, &value);
                 }
-                record_sysvar_override(session, &name, &value);
             }
             "character_set_connection" => {
-                if !sealdb_parser::charset::is_supported_charset(&value) {
+                let charset = if value.eq_ignore_ascii_case("DEFAULT") {
+                    "utf8mb4".to_string()
+                } else {
+                    value.clone()
+                };
+                if !sealdb_parser::charset::is_supported_charset(&charset) {
                     return Err(sealdb_errno::Error::new(
                         sealdb_errno::ERR_UNKNOWN_CHARACTER_SET,
                         format!("Unknown character set: '{value}'"),
                     ));
                 }
                 *session.collation.lock().expect("session collation lock") =
-                    Collation::default_for_charset(&value);
+                    session_default_collation(session, &charset);
             }
             "collation_connection" | "collation_database" | "collation_server" => {
                 // `SET … = DEFAULT` restores the built-in default collation
@@ -14092,7 +14836,8 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
         }
         // Partitioning toggles are fixed ON; the session alias is normalized
         // above. Neither should be recorded from the raw operand.
-        if name != "tidb_enable_table_partition"
+        if !skip_record
+            && name != "tidb_enable_table_partition"
             && name != "tidb_enable_list_partition"
             && name != "tidb_session_alias"
             && name != "tidb_index_lookup_pushdown_policy"
@@ -14692,9 +15437,15 @@ fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i
             if !value.eq_ignore_ascii_case("DEFAULT") {
                 let (clamped, mut clamp_warnings) = clamp_sysvar_int(name, value, 1, 1_000_000)?;
                 warnings.append(&mut clamp_warnings);
+                let normalized = clamped.to_string();
                 session
                     .domain
-                    .set_global_override(name, Some(clamped.to_string()));
+                    .set_global_override(name, Some(normalized.clone()));
+                // The two plan-cache size names are aliases: keep the prepared
+                // name in sync so `@@tidb_prepared_plan_cache_size` follows.
+                if let Some(alias) = plan_cache_size_alias(name) {
+                    session.domain.set_global_override(alias, Some(normalized));
+                }
                 return Ok(warnings);
             }
         }
@@ -15325,6 +16076,11 @@ fn plan_cache_skip_reason(stmt: &Statement) -> Option<&'static str> {
     if select.with.is_some() || select_has_subquery(select) {
         return Some(SUBQUERY);
     }
+    // TiDB's non-prepared cache only parameterizes at most a two-table join;
+    // three or more table sources cannot be rebuilt from a cached plan.
+    if select.join_tables().len() > 2 {
+        return Some("queries that access more than two tables are not supported");
+    }
     // `a in (1, 1)` collapses into a deduped (Batch)PointGet that cannot be
     // reused for another argument tuple (TiDB 44830 / `allSinglePoints`).
     if select
@@ -15335,6 +16091,84 @@ fn plan_cache_skip_reason(stmt: &Statement) -> Option<&'static str> {
         return Some("some parameters may be overwritten");
     }
     None
+}
+
+/// Whether the statement text has a string literal with a charset introducer
+/// (`_utf8'a'`, `_latin1 'a'`, `N'a'`). TiDB's non-prepared plan cache cannot
+/// parameterize those literals.
+fn has_literal_charset_introducer(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'\'' {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 && bytes[j - 1] == b' ' {
+            j -= 1;
+        }
+        if j == 0 {
+            continue;
+        }
+        // `N'…'` national literal (the `N` must be a standalone token).
+        if bytes[j - 1] == b'n'
+            && (j < 2
+                || !(bytes[j - 2].is_ascii_alphanumeric()
+                    || bytes[j - 2] == b'_'
+                    || bytes[j - 2] == b'$'))
+        {
+            return true;
+        }
+        // `_<charset>'…'`.
+        let mut k = j;
+        while k > 0 && (bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_') {
+            k -= 1;
+        }
+        if k < j && bytes[k] == b'_' {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when the statement's `GROUP BY` / `ORDER BY` lists a bare ordinal
+/// (`group by 1`). The parser resolves the ordinal against the select list, so
+/// it is recovered from the statement text; TiDB's non-prepared checker sees
+/// the `PositionExpr` and rejects the statement.
+fn has_group_by_ordinal(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let mut idx = 0;
+    while let Some(pos) = lower[idx..].find("by") {
+        let start = idx + pos;
+        idx = start + 2;
+        let before = lower[..start].trim_end();
+        if !before.ends_with("group") && !before.ends_with("order") {
+            continue;
+        }
+        let rest = &lower[idx..];
+        let end = rest
+            .find("having")
+            .into_iter()
+            .chain(rest.find("limit"))
+            .chain(rest.find("window"))
+            .chain(rest.find("union"))
+            .chain(rest.find(';'))
+            .chain(rest.find(')'))
+            .min()
+            .unwrap_or(rest.len());
+        for item in rest[..end].split(',') {
+            let item = item.trim();
+            let item = item
+                .strip_suffix("asc")
+                .or_else(|| item.strip_suffix("desc"))
+                .unwrap_or(item)
+                .trim();
+            if !item.is_empty() && item.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Number of literals TiDB binds as plan-cache parameters for `stmt`.
@@ -15404,15 +16238,325 @@ fn stmt_literal_count(stmt: &Statement) -> usize {
     }
 }
 
+/// Total number of `IN` list values under `expr` (TiDB `cacheableChecker`'s
+/// `sumInListLen`: one statement-wide budget shared by every in-list).
+fn in_list_len(expr: &ExprNode) -> u64 {
+    match expr {
+        ExprNode::InList(list) => {
+            list.list.len() as u64
+                + in_list_len(&list.expr)
+                + list.list.iter().map(in_list_len).sum::<u64>()
+        }
+        ExprNode::Binary(binary) => in_list_len(&binary.left) + in_list_len(&binary.right),
+        ExprNode::Unary(unary) => in_list_len(&unary.expr),
+        ExprNode::Func(func) => {
+            func.args.iter().map(in_list_len).sum::<u64>()
+                + func
+                    .order_by
+                    .iter()
+                    .map(|(expr, _)| in_list_len(expr))
+                    .sum::<u64>()
+        }
+        ExprNode::Cast(cast) => in_list_len(&cast.expr),
+        ExprNode::Between(between) => {
+            in_list_len(&between.expr) + in_list_len(&between.low) + in_list_len(&between.high)
+        }
+        ExprNode::Like(like) => in_list_len(&like.expr) + in_list_len(&like.pattern),
+        ExprNode::IsNull(is_null) => in_list_len(&is_null.expr),
+        ExprNode::Case(case) => {
+            case.operand.as_deref().map_or(0, in_list_len)
+                + case
+                    .when_then
+                    .iter()
+                    .map(|(when_expr, then_expr)| in_list_len(when_expr) + in_list_len(then_expr))
+                    .sum::<u64>()
+                + case.else_expr.as_deref().map_or(0, in_list_len)
+        }
+        ExprNode::Row(row) => row.exprs.iter().map(in_list_len).sum(),
+        ExprNode::Window(window) => {
+            window.args.iter().map(in_list_len).sum::<u64>()
+                + window
+                    .spec
+                    .partition_by
+                    .iter()
+                    .map(in_list_len)
+                    .sum::<u64>()
+                + window
+                    .spec
+                    .order_by
+                    .iter()
+                    .map(|item| in_list_len(&item.expr))
+                    .sum::<u64>()
+        }
+        // Subquery bodies carry their own statement AST; `stmt_in_list_len`
+        // walks them where they are reachable.
+        ExprNode::Exists(_)
+        | ExprNode::InSubquery(_)
+        | ExprNode::ScalarSubquery(_)
+        | ExprNode::QuantifiedCmp(_) => 0,
+        ExprNode::Value(_) | ExprNode::Column(_) => 0,
+    }
+}
+
+fn select_in_list_len(select: &SelectStmt) -> u64 {
+    let mut total: u64 = select
+        .fields
+        .iter()
+        .map(|field| in_list_len(&field.expr))
+        .sum();
+    total += select.selection.as_ref().map_or(0, in_list_len);
+    total += select.group_by.iter().map(in_list_len).sum::<u64>();
+    total += select.having.as_ref().map_or(0, in_list_len);
+    total += select
+        .order_by
+        .iter()
+        .map(|item| in_list_len(&item.expr))
+        .sum::<u64>();
+    total += select
+        .joins
+        .iter()
+        .map(|join| in_list_len(&join.on))
+        .sum::<u64>();
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            total += select_in_list_len(&cte.query);
+            if let Some((_, arm)) = &cte.recursive {
+                total += select_in_list_len(arm);
+            }
+            total += cte
+                .recursive_rest
+                .iter()
+                .map(|(_, arm)| select_in_list_len(arm))
+                .sum::<u64>();
+            total += cte
+                .set_rest
+                .iter()
+                .map(|(_, arm)| select_in_list_len(arm))
+                .sum::<u64>();
+        }
+    }
+    total
+}
+
+/// Statement-wide in-list value count (TiDB `IsASTCacheable`'s
+/// `cacheableChecker.sumInListLen`).
+fn stmt_in_list_len(stmt: &Statement) -> u64 {
+    match stmt {
+        Statement::Select(select) => select_in_list_len(select),
+        Statement::SetOpr(set_opr) => {
+            select_in_list_len(&set_opr.first)
+                + set_opr
+                    .rest
+                    .iter()
+                    .map(|(_, select)| select_in_list_len(select))
+                    .sum::<u64>()
+                + set_opr
+                    .order_by
+                    .iter()
+                    .map(|item| in_list_len(&item.expr))
+                    .sum::<u64>()
+        }
+        Statement::Update(update) => {
+            update
+                .list
+                .iter()
+                .map(|assignment| in_list_len(&assignment.expr))
+                .sum::<u64>()
+                + update.selection.as_ref().map_or(0, in_list_len)
+        }
+        Statement::Delete(delete) => delete.selection.as_ref().map_or(0, in_list_len),
+        Statement::Insert(insert) => {
+            insert.rows.iter().flatten().map(in_list_len).sum::<u64>()
+                + insert.select.as_deref().map_or(0, select_in_list_len)
+        }
+        _ => 0,
+    }
+}
+
+/// TiDB `IsASTCacheable` rules that depend only on the statement shape (they
+/// run once at PREPARE time, so a rejected template reports a miss on every
+/// EXECUTE and nothing is inserted): fix control `44823` caps the total number
+/// of in-list values and `INSERT … VALUES` literals.
+fn ast_cache_skip(session: &Session, stmt: &Statement) -> Option<&'static str> {
+    let limit = max_param_limit(session);
+    if stmt_in_list_len(stmt) > limit {
+        return Some("too many values in in-list");
+    }
+    if let Statement::Insert(insert) = stmt
+        && insert.select.is_none()
+        && insert.select_set.is_none()
+    {
+        let rows = insert.rows.len() as u64;
+        let cols = insert.rows.first().map_or(0, |row| row.len()) as u64;
+        if rows * cols > limit {
+            return Some("too many values in the insert statement");
+        }
+    }
+    None
+}
+
+/// Every comparison (`=`, `<`, …) inside a predicate tree, so the plan-cache
+/// refinement rules can inspect each one.
+fn visit_comparisons(
+    expr: &ExprNode,
+    visit: &mut impl FnMut(&sealdb_parser::ast::expressions::BinaryOpExpr),
+) {
+    match expr {
+        ExprNode::Binary(bin)
+            if matches!(
+                bin.op,
+                Op::Eq | Op::NullSafeEq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge
+            ) =>
+        {
+            visit(bin);
+        }
+        ExprNode::Binary(bin) => {
+            visit_comparisons(&bin.left, visit);
+            visit_comparisons(&bin.right, visit);
+        }
+        ExprNode::Unary(unary) if matches!(unary.op, Op::Not) => {
+            visit_comparisons(&unary.expr, visit)
+        }
+        _ => {}
+    }
+}
+
+/// TiDB `allowCmpArgsRefining4PlanCache` (cases 1–3): the comparison refines a
+/// non-integer constant to the column's type while the plan is built, so the
+/// plan depends on the value and the statement skips the cache with the
+/// constant named in the warning (`'12' may be converted to INT`).
+fn comparison_refine_reason(ft: &sealdb_types::FieldType, op: Op, datum: &Datum) -> Option<String> {
+    use sealdb_types::field_type::*;
+    if !matches!(
+        op,
+        Op::Eq | Op::NullSafeEq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge
+    ) {
+        return None;
+    }
+    let converted = if ft.tp == TYPE_YEAR {
+        "INT"
+    } else if ft.eval_type() == sealdb_types::field_type::EvalType::Int {
+        match datum_class(datum) {
+            DatumClass::String | DatumClass::Numeric => "INT",
+            _ => return None,
+        }
+    } else if matches!(ft.tp, TYPE_DATETIME | TYPE_TIMESTAMP) {
+        match datum_class(datum) {
+            DatumClass::Int | DatumClass::Numeric => "datetime",
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    Some(format!(
+        "'{}' may be converted to {converted}",
+        datum.display()
+    ))
+}
+
+/// The first comparison in `predicate` TiDB's `refineArgs` would make
+/// value-dependent.
+fn comparison_refine_skip(
+    predicate: &ExprNode,
+    tables: &[&TableName],
+    current_db: &str,
+    is: &InfoSchema,
+) -> Option<String> {
+    let mut reason = None;
+    visit_comparisons(predicate, &mut |bin| {
+        if reason.is_some() {
+            return;
+        }
+        let Some((column, datum, _)) = comparison_operands(bin) else {
+            return;
+        };
+        let Some(op) = comparison_op(bin.op) else {
+            return;
+        };
+        let Some(ft) = resolve_column_ft(tables, column, current_db, is) else {
+            return;
+        };
+        reason = comparison_refine_reason(&ft, op, &datum);
+    });
+    reason
+}
+
 /// TiDB `nonPreparedPlanCacheableChecker`: system-schema tables, filters on
 /// JSON / ENUM / SET / BIT columns, and more than `44823` constants (default
 /// 200) make a statement un-cacheable for the non-prepared plan cache.
-fn non_prepared_cache_unsupported(
+fn non_prepared_cache_skip(
     session: &Session,
     stmt: &Statement,
     is: &InfoSchema,
     current_db: &str,
-) -> bool {
+) -> Option<String> {
+    // TiDB `isSelectStmtNonPrepCacheableFastCheck`: hints (except `SET_VAR` /
+    // `RESOURCE_GROUP`), `HAVING` and window functions are rejected before the
+    // AST is inspected any further.
+    if let Statement::Select(select) = stmt {
+        if non_prepared_unsupported_hint(&select.text) || select.having.is_some() {
+            return Some(
+                "queries that have hints, having-clause, window-function are not supported"
+                    .to_string(),
+            );
+        }
+        // TiDB `checkExpr4Uncacheable` (nonPreparedPlanCacheableChecker): a
+        // system / environment dependent or not-yet-parameterizable function.
+        if select_has_uncacheable_function(select) {
+            return Some("query has un-cacheable functions".to_string());
+        }
+        // TiDB `nonPreparedPlanCacheableChecker` also rejects a unary
+        // arithmetic operator (`-a > 10` is folded to `a < -10`, so the plan
+        // depends on the constant sign) and a `LIKE` pattern.
+        if let Some(reason) = select
+            .selection
+            .as_ref()
+            .and_then(non_prepared_uncacheable_expr)
+        {
+            return Some(reason.to_string());
+        }
+        // Locking reads (`FOR UPDATE` / `FOR SHARE`) enter the non-prepared
+        // cache only when the DML switch is on (`tidb_enable_non_prepared_
+        // plan_cache_for_dml`); with it off TiDB's fast check rejects them.
+        let dml_cache = read_session_sysvar(session, "tidb_enable_non_prepared_plan_cache_for_dml")
+            .is_some_and(|value| {
+                matches!(value.to_ascii_lowercase().as_str(), "1" | "on" | "true")
+            });
+        if !matches!(select.lock, sealdb_parser::ast::SelectLock::None) && !dml_cache {
+            return Some("queries that have locking reads are not supported".to_string());
+        }
+        // TiDB only parameterizes plain column references in GROUP BY / ORDER
+        // BY: an expression (`group by a+1`) or an ordinal (`group by 1`) is
+        // not cacheable. The parser resolves an ordinal to the select-list
+        // column, so the original SQL text is checked for a bare integer.
+        if select
+            .group_by
+            .iter()
+            .any(|expr| !matches!(expr, ExprNode::Column(_)))
+            || select
+                .order_by
+                .iter()
+                .any(|item| !matches!(&item.expr, ExprNode::Column(_)))
+            || has_group_by_ordinal(&select.text)
+        {
+            return Some(
+                "queries that have expressions in GROUP BY or ORDER BY are not supported"
+                    .to_string(),
+            );
+        }
+        // TiDB `cacheableChecker`: any `ast.VariableExpr` (`@a` user variable
+        // or `@@sysvar`) makes the statement un-cacheable. The value is folded
+        // into the plan, so a cache hit after a later `SET` would return the
+        // stale literal (`SELECT @@max_execution_time` after `SET GLOBAL`).
+        if select_has_session_var(select) {
+            return Some("query has user-defined variables is un-cacheable".to_string());
+        }
+        // A string literal carrying a charset introducer (`_utf8'a'`,
+        // `N'a'`) is not parameterizable in TiDB's non-prepared cache.
+        if has_literal_charset_introducer(&select.text) {
+            return Some("query has un-cacheable string literals".to_string());
+        }
+    }
     let (tables, predicates): (Vec<&TableName>, Vec<&ExprNode>) = match stmt {
         Statement::Select(select) => (select.join_tables(), select.selection.iter().collect()),
         Statement::Update(update) => {
@@ -15432,7 +16576,7 @@ fn non_prepared_cache_unsupported(
             }
             (tables, delete.selection.iter().collect())
         }
-        _ => return false,
+        _ => return None,
     };
     if tables.iter().any(|table| {
         let (schema, _) = table.qualified(current_db);
@@ -15441,29 +16585,27 @@ fn non_prepared_cache_unsupported(
             "information_schema" | "performance_schema" | "metrics_schema" | "mysql" | "sys"
         )
     }) {
-        return true;
+        return Some("access tables in system schema".to_string());
     }
-    // `query has too many constants`: fix control 44823 caps the count
-    // (`0` disables the limit).
-    let limit = read_session_sysvar(session, "tidb_opt_fix_control")
-        .and_then(|value| {
-            value
-                .to_ascii_lowercase()
-                .split(',')
-                .filter_map(|item| item.trim().strip_prefix("44823:").map(str::to_string))
-                .next()
-        })
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(|value| if value == 0 { u64::MAX } else { value })
-        .unwrap_or(200);
+    // TiDB `checkTableCacheable` is stricter for the non-prepared cache: a view
+    // body would be baked into the plan, so views are not supported.
+    if tables.iter().any(|table| {
+        let (schema, name) = table.qualified(current_db);
+        is.table_by_name(&schema, &name)
+            .is_some_and(|info| info.is_view())
+    }) {
+        return Some("queries that access views are not supported".to_string());
+    }
+    // `query has too many constants`: fix control 44823 caps the count.
+    let limit = max_param_limit(session);
     let constants: u64 = predicates
         .iter()
         .map(|predicate| count_constant_nodes(predicate) as u64)
         .sum();
     if constants > limit {
-        return true;
+        return Some("query has too many constants".to_string());
     }
-    predicates.into_iter().any(|predicate| {
+    let risky_type = predicates.iter().any(|predicate| {
         let mut unsupported = false;
         walk_columns(predicate, &mut |column| {
             if unsupported {
@@ -15478,7 +16620,17 @@ fn non_prepared_cache_unsupported(
             }
         });
         unsupported
-    })
+    });
+    if risky_type {
+        return Some("query has some filters with JSON, Enum, Set or Bit columns".to_string());
+    }
+    // TiDB `compareFunctionClass.refineArgs` rewrites the constant to the
+    // column type while building the plan (`int_col = '1'` → `int_col = 1`),
+    // so the parameterized plan depends on the value: the statement skips the
+    // cache with the constant named in the warning.
+    predicates
+        .iter()
+        .find_map(|predicate| comparison_refine_skip(predicate, &tables, current_db, is))
 }
 
 /// Number of literal nodes (TiDB `driver.ValueExpr`) under `expr`.
@@ -15579,6 +16731,267 @@ fn walk_columns(expr: &ExprNode, visit: &mut impl FnMut(&ColumnNameExpr)) {
     }
 }
 
+/// TiDB `expression.UnCacheableFunctions`: functions whose value depends on
+/// the session / server state (`now()` style is fine, `database()` is not) or
+/// whose parameterization is not implemented yet (`json_object`, `coalesce`…).
+/// A statement calling any of them never enters a plan cache
+/// ("query has un-cacheable functions").
+fn is_uncacheable_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "database"
+            | "current_user"
+            | "current_role"
+            | "current_resource_group"
+            | "user"
+            | "connection_id"
+            | "last_insert_id"
+            | "row_count"
+            | "version"
+            | "like"
+            | "json_object"
+            | "json_array"
+            | "coalesce"
+            | "convert"
+            | "time"
+            | "date"
+            | "timestamp"
+            | "aes_encrypt"
+            | "aes_decrypt"
+    )
+}
+
+/// Every `FuncCallExpr` under `expr`, including window function arguments.
+fn walk_functions(expr: &ExprNode, visit: &mut impl FnMut(&sealdb_parser::ast::FuncCallExpr)) {
+    match expr {
+        ExprNode::Func(func) => {
+            visit(func);
+            for arg in &func.args {
+                walk_functions(arg, visit);
+            }
+            for (item, _) in &func.order_by {
+                walk_functions(item, visit);
+            }
+        }
+        ExprNode::Binary(binary) => {
+            walk_functions(&binary.left, visit);
+            walk_functions(&binary.right, visit);
+        }
+        ExprNode::Unary(unary) => walk_functions(&unary.expr, visit),
+        ExprNode::InList(list) => {
+            walk_functions(&list.expr, visit);
+            for item in &list.list {
+                walk_functions(item, visit);
+            }
+        }
+        ExprNode::Between(between) => {
+            walk_functions(&between.expr, visit);
+            walk_functions(&between.low, visit);
+            walk_functions(&between.high, visit);
+        }
+        ExprNode::Row(row) => {
+            for item in &row.exprs {
+                walk_functions(item, visit);
+            }
+        }
+        ExprNode::Case(case) => {
+            if let Some(operand) = &case.operand {
+                walk_functions(operand, visit);
+            }
+            for (when_expr, then_expr) in &case.when_then {
+                walk_functions(when_expr, visit);
+                walk_functions(then_expr, visit);
+            }
+            if let Some(else_expr) = &case.else_expr {
+                walk_functions(else_expr, visit);
+            }
+        }
+        ExprNode::Cast(cast) => walk_functions(&cast.expr, visit),
+        ExprNode::IsNull(is_null) => walk_functions(&is_null.expr, visit),
+        ExprNode::Like(like) => {
+            walk_functions(&like.expr, visit);
+            walk_functions(&like.pattern, visit);
+        }
+        ExprNode::Window(window) => {
+            for arg in &window.args {
+                walk_functions(arg, visit);
+            }
+            for item in &window.spec.partition_by {
+                walk_functions(item, visit);
+            }
+            for item in &window.spec.order_by {
+                walk_functions(&item.expr, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn select_has_uncacheable_function(select: &SelectStmt) -> bool {
+    fn from_item_has(item: &sealdb_parser::ast::FromItem) -> bool {
+        match item {
+            sealdb_parser::ast::FromItem::Table(_) => false,
+            sealdb_parser::ast::FromItem::Join {
+                left, right, on, ..
+            } => from_item_has(left) || from_item_has(right) || expr_has_uncacheable_function(on),
+        }
+    }
+    select
+        .fields
+        .iter()
+        .any(|f| expr_has_uncacheable_function(&f.expr))
+        || select
+            .selection
+            .as_ref()
+            .is_some_and(expr_has_uncacheable_function)
+        || select.group_by.iter().any(expr_has_uncacheable_function)
+        || select
+            .having
+            .as_ref()
+            .is_some_and(expr_has_uncacheable_function)
+        || select
+            .order_by
+            .iter()
+            .any(|b| expr_has_uncacheable_function(&b.expr))
+        || select
+            .joins
+            .iter()
+            .any(|j| expr_has_uncacheable_function(&j.on))
+        || select.from_item.as_ref().is_some_and(from_item_has)
+}
+
+fn expr_has_uncacheable_function(expr: &ExprNode) -> bool {
+    let mut found = false;
+    walk_functions(expr, &mut |func| {
+        if is_uncacheable_function(&func.name) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// TiDB `nonPreparedPlanCacheableChecker` rejects two more expression shapes:
+/// a `LIKE` with a constant pattern and a unary arithmetic operator (`-a > 10`
+/// is folded to `a < -10`, making the plan depend on the constant's sign).
+fn non_prepared_uncacheable_expr(expr: &ExprNode) -> Option<&'static str> {
+    let mut reason = None;
+    walk_exprs(expr, &mut |node| {
+        if reason.is_some() {
+            return;
+        }
+        match node {
+            ExprNode::Like(like) if matches!(&*like.pattern, ExprNode::Value(_)) => {
+                reason = Some("query has like pattern is un-cacheable");
+            }
+            ExprNode::Unary(unary) if matches!(unary.op, Op::UnaryMinus | Op::Minus | Op::Plus) => {
+                reason = Some("query has un-cacheable expressions");
+            }
+            _ => {}
+        }
+    });
+    reason
+}
+
+/// Visit `expr` and every nested expression node.
+fn walk_exprs(expr: &ExprNode, visit: &mut impl FnMut(&ExprNode)) {
+    visit(expr);
+    match expr {
+        ExprNode::Func(func) => {
+            for arg in &func.args {
+                walk_exprs(arg, visit);
+            }
+            for (item, _) in &func.order_by {
+                walk_exprs(item, visit);
+            }
+        }
+        ExprNode::Binary(binary) => {
+            walk_exprs(&binary.left, visit);
+            walk_exprs(&binary.right, visit);
+        }
+        ExprNode::Unary(unary) => walk_exprs(&unary.expr, visit),
+        ExprNode::InList(list) => {
+            walk_exprs(&list.expr, visit);
+            for item in &list.list {
+                walk_exprs(item, visit);
+            }
+        }
+        ExprNode::Between(between) => {
+            walk_exprs(&between.expr, visit);
+            walk_exprs(&between.low, visit);
+            walk_exprs(&between.high, visit);
+        }
+        ExprNode::Row(row) => {
+            for item in &row.exprs {
+                walk_exprs(item, visit);
+            }
+        }
+        ExprNode::Case(case) => {
+            if let Some(operand) = &case.operand {
+                walk_exprs(operand, visit);
+            }
+            for (when_expr, then_expr) in &case.when_then {
+                walk_exprs(when_expr, visit);
+                walk_exprs(then_expr, visit);
+            }
+            if let Some(else_expr) = &case.else_expr {
+                walk_exprs(else_expr, visit);
+            }
+        }
+        ExprNode::Cast(cast) => walk_exprs(&cast.expr, visit),
+        ExprNode::IsNull(is_null) => walk_exprs(&is_null.expr, visit),
+        ExprNode::Like(like) => {
+            walk_exprs(&like.expr, visit);
+            walk_exprs(&like.pattern, visit);
+        }
+        ExprNode::Window(window) => {
+            for arg in &window.args {
+                walk_exprs(arg, visit);
+            }
+            for item in &window.spec.partition_by {
+                walk_exprs(item, visit);
+            }
+            for item in &window.spec.order_by {
+                walk_exprs(&item.expr, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// TiDB `nonPreparedPlanCacheableTableHints`: only `SET_VAR` and
+/// `RESOURCE_GROUP` keep a statement cacheable for the non-prepared plan
+/// cache. Any other hint (`use_index`, `hash_join`, `ignore_plan_cache`, …)
+/// disables it ("queries that have hints, having-clause, window-function are
+/// not supported").
+fn non_prepared_unsupported_hint(text: &str) -> bool {
+    let Some((start, end, _)) = hint_comment_span(text) else {
+        return false;
+    };
+    let body = text[start..end].to_ascii_lowercase();
+    let bytes = body.as_bytes();
+    let mut from = 0;
+    while let Some(offset) = body[from..].find('(') {
+        let open = from + offset;
+        // The hint name is the identifier right before the `(`.
+        let mut name_end = open;
+        while name_end > 0 && bytes[name_end - 1].is_ascii_whitespace() {
+            name_end -= 1;
+        }
+        let mut name_start = name_end;
+        while name_start > 0
+            && (bytes[name_start - 1].is_ascii_alphanumeric() || bytes[name_start - 1] == b'_')
+        {
+            name_start -= 1;
+        }
+        let name = &body[name_start..name_end];
+        if !name.is_empty() && name != "set_var" && name != "resource_group" {
+            return true;
+        }
+        from = open + 1;
+    }
+    false
+}
+
 fn select_has_subquery(select: &SelectStmt) -> bool {
     fn from_item_has_subquery(item: &sealdb_parser::ast::FromItem) -> bool {
         match item {
@@ -15663,16 +17076,28 @@ fn read_session_sysvar(session: &Session, name: &str) -> Option<String> {
     {
         return Some(value.clone());
     }
-    // Session-scope variables with their own default keep it when `SET GLOBAL`
-    // changes the domain value (the session copies it only at startup).
-    if name.eq_ignore_ascii_case("tidb_session_plan_cache_size")
-        && let Some(default) = show_variable_default(name)
-    {
+    // A global-only variable reports the live global value; a session-scope
+    // variable keeps the global default this session saw when it started
+    // (`SET GLOBAL` only changes the default of later connections, TiDB
+    // `loadCommonGlobalVariablesIfNeeded`). A session never assigns these, so
+    // they stay "unset" here and resolve through the connect-time snapshot.
+    if matches!(
+        sysvar_scope(name),
+        SysVarScope::Global | SysVarScope::Instance
+    ) {
+        if let Some(value) = session.domain.global_override(name) {
+            return Some(value);
+        }
+    } else if let Some(value) = session.sysvar_globals.get(&name.to_ascii_lowercase()) {
+        return Some(value.clone());
+    } else if let Some(default) = show_variable_default(&name.to_ascii_lowercase()) {
+        // A both-scope variable the session never assigned keeps the value it
+        // saw at connect time: TiDB copies every global into the session map
+        // (`loadCommonGlobalVariablesIfNeeded`), so a later `SET GLOBAL` only
+        // affects connections opened afterwards. Without a connect-time
+        // override that value is the variable's default.
         return Some(default.to_string());
-    }
-    // A variable the session never assigned follows `SET GLOBAL` (TiDB keeps
-    // the session value "unset" for these and reports the global one).
-    if let Some(value) = session.domain.global_override(name) {
+    } else if let Some(value) = session.domain.global_override(name) {
         return Some(value);
     }
     // `SELECT @@tidb_unknown` reports the zero value; `SHOW VARIABLES` only
@@ -16623,9 +18048,19 @@ fn resolve_show_variable(session: &Session, name: &str, global: bool) -> Option<
         {
             return Some(value.clone());
         }
-        // Server-scope variables are visible in the session scope too.
-        if let Some(value) = session.domain.global_override(name) {
-            return Some(value);
+        // A session-scope variable shows the global default captured at
+        // connect time; a global/instance-scope one shows the live value.
+        let live_global = matches!(
+            sysvar_scope(name),
+            SysVarScope::Global | SysVarScope::Instance
+        );
+        if live_global {
+            // Server-scope variables are visible in the session scope too.
+            if let Some(value) = session.domain.global_override(name) {
+                return Some(value);
+            }
+        } else if let Some(value) = session.sysvar_globals.get(&name.to_ascii_lowercase()) {
+            return Some(normalize(value.clone()));
         }
         if let Some(value) = read_global_sysvar(session, name) {
             return Some(normalize(value));
@@ -17000,43 +18435,95 @@ fn stmt_has_ignore_plan_cache_hint(stmt: &Statement) -> bool {
 
 /// TiDB PREPARE plan-cache probe: recursive CTE names are resolved as base
 /// tables and miss, producing `skip prepared plan-cache: find table …`.
-fn prepared_plan_cache_skip_warnings_sql(sql: &str, db: &str) -> Vec<(i32, String)> {
-    let Some(name) = recursive_cte_probe_name(sql) else {
-        // TiDB's `IsASTCacheable` only accepts SELECT / UPDATE / INSERT /
-        // DELETE / set operations; `PREPARE explain …` (and DDL, `DO`, …)
-        // reports the skip at PREPARE time.
-        if prepare_template_is_cacheable(&sql) {
-            return Vec::new();
-        }
-        return vec![(
-            1105,
-            "skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement".to_string(),
-        )];
-    };
-    let table = format!("{db}.{name}");
-    vec![(
-        1105,
-        format!(
-            "skip prepared plan-cache: find table {table} failed: [schema:1146]Table '{table}' doesn't exist"
-        ),
-    )]
-}
-
-/// `IsASTCacheable`'s first check: only DML / set-operation statements have a
-/// prepared plan to cache. An unparsable template is left un-flagged so a
-/// syntax error keeps its own diagnosis.
-fn prepare_template_is_cacheable(sql: &str) -> bool {
+fn prepared_plan_cache_skip_warnings_sql(
+    session: &Session,
+    sql: &str,
+    db: &str,
+) -> Vec<(i32, String)> {
+    let skip = |reason: &str| vec![(1105, format!("skip prepared plan-cache: {reason}"))];
     let Some(stmt) = parse_prepare_template(&Parser::new(), sql) else {
-        return true;
+        return Vec::new();
     };
-    matches!(
+    // TiDB's `IsASTCacheable` only accepts SELECT / UPDATE / INSERT / DELETE /
+    // set operations; `PREPARE explain …` (and DDL, `DO`, …) reports the skip
+    // at PREPARE time.
+    if !matches!(
         stmt,
         Statement::Select(_)
             | Statement::SetOpr(_)
             | Statement::Insert(_)
             | Statement::Update(_)
             | Statement::Delete(_)
-    )
+    ) {
+        return skip("not a SELECT/UPDATE/INSERT/DELETE/SET statement");
+    }
+    // The remaining `IsASTCacheable` rules run once at PREPARE time, so a
+    // rejected template is never cached and every EXECUTE reports the miss.
+    if let Some(reason) = prepared_ast_skip_reason(session, sql, &stmt) {
+        return skip(&reason);
+    }
+    let Some(name) = recursive_cte_probe_name(sql) else {
+        return Vec::new();
+    };
+    let table = format!("{db}.{name}");
+    skip(&format!(
+        "find table {table} failed: [schema:1146]Table '{table}' doesn't exist"
+    ))
+}
+
+/// `IsASTCacheable`'s statement-shape rules. The template parser replaces `?`
+/// with literals, so clause-level marker checks read the original SQL text.
+fn prepared_ast_skip_reason(session: &Session, sql: &str, stmt: &Statement) -> Option<String> {
+    if sql.to_ascii_lowercase().contains("ignore_plan_cache") {
+        return Some("ignore plan cache by hint".to_string());
+    }
+    if let Some(reason) = ast_cache_skip(session, stmt) {
+        return Some(reason.to_string());
+    }
+    if template_marker_after(sql, "order by") {
+        return Some("query has 'order by ?' is un-cacheable".to_string());
+    }
+    if template_marker_after(sql, "group by") {
+        return Some("query has 'group by ?' is un-cacheable".to_string());
+    }
+    if template_marker_after(sql, "limit")
+        && !sysvar_flag_enabled(session, "tidb_enable_plan_cache_for_param_limit")
+    {
+        return Some("query has 'limit ?' is un-cacheable".to_string());
+    }
+    if !sysvar_flag_enabled(session, "tidb_enable_plan_cache_for_subquery")
+        && matches!(stmt, Statement::Select(select) if select_has_subquery(select))
+    {
+        return Some("query has sub-queries is un-cacheable".to_string());
+    }
+    None
+}
+
+/// Whether the `?` marker directly follows `keyword` in the template text
+/// (`order by ?`, `limit ?`); the parsed template has already bound them.
+fn template_marker_after(sql: &str, keyword: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(keyword) {
+        let start = from + rel;
+        let end = start + keyword.len();
+        let boundary = start == 0
+            || !lower.as_bytes()[start - 1].is_ascii_alphanumeric()
+                && lower.as_bytes()[start - 1] != b'_';
+        let tail_ok = !lower
+            .as_bytes()
+            .get(end)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if boundary && tail_ok && lower[end..].trim_start().starts_with('?') {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+fn sysvar_flag_enabled(session: &Session, name: &str) -> bool {
+    read_session_sysvar(session, name).is_none_or(|value| parse_sysvar_bool(&value))
 }
 
 /// Name TiDB's prepare probe reports for a `WITH RECURSIVE` template: the CTE
@@ -17569,9 +19056,27 @@ fn bind_sql(sql: &str, params: &[ExprNode]) -> Result<String> {
                 )
             })?;
             next += 1;
-            let mut ctx = sealdb_parser::format::RestoreCtx::new();
-            expr.restore(&mut ctx)?;
-            out.push_str(&ctx.into_string());
+            // A string user variable (`SET @a = 'abc'`) binds as a string
+            // literal, so a comparison keeps the column's index-usable
+            // semantics (`col3 <=> '0051-12-23'`, not `col3 <=> X'…'`).
+            if let Some(literal) = bound_string_param(expr) {
+                out.push_str(&literal);
+            // A binary parameter (`SET @a = 0x01`) must stay binary after
+            // binding: a plain string literal would compare as text and lose
+            // BIT / binary-column semantics, so restore it as `X'…'`.
+            } else if let ExprNode::Value(value) = expr
+                && let Datum::Bytes(bytes) | Datum::Bit(bytes) = &value.datum
+            {
+                out.push_str("X'");
+                for byte in bytes {
+                    out.push_str(&format!("{byte:02X}"));
+                }
+                out.push('\'');
+            } else {
+                let mut ctx = sealdb_parser::format::RestoreCtx::new();
+                expr.restore(&mut ctx)?;
+                out.push_str(&ctx.into_string());
+            }
             i += 1;
             continue;
         }
@@ -17584,6 +19089,43 @@ fn bind_sql(sql: &str, params: &[ExprNode]) -> Result<String> {
         ));
     }
     Ok(out)
+}
+
+/// A bound `EXECUTE … USING` parameter that is a string user variable with a
+/// known (non-binary) charset, restored as a quoted string literal. Returns
+/// `None` for binary values and non-string parameters, which keep their own
+/// binding rules.
+fn bound_string_param(expr: &ExprNode) -> Option<String> {
+    let ExprNode::Func(func) = expr else {
+        return None;
+    };
+    if !func.name.eq_ignore_ascii_case("__SEALDB_VARCOLL") || func.args.len() != 3 {
+        return None;
+    }
+    let (ExprNode::Value(value), ExprNode::Value(charset)) = (&func.args[0], &func.args[2]) else {
+        return None;
+    };
+    let Datum::Bytes(bytes) = &value.datum else {
+        return None;
+    };
+    let Datum::Bytes(charset) = &charset.datum else {
+        return None;
+    };
+    if String::from_utf8_lossy(charset).eq_ignore_ascii_case("binary") {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for ch in text.chars() {
+        match ch {
+            '\'' => out.push_str("''"),
+            '\\' => out.push_str("\\\\"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    Some(out)
 }
 
 /// Releases Domain MDL for autocommit statements on all exit paths.
@@ -26837,7 +28379,8 @@ mod prepared_cte_warn_tests {
     #[test]
     fn exists_recursive_cte_warns() {
         let sql = "SELECT * FROM t1 dt WHERE EXISTS(WITH RECURSIVE qn AS (SELECT a*? AS b UNION ALL SELECT b+? FROM qn WHERE b=?) SELECT * FROM qn WHERE b=a)";
-        let warnings = prepared_plan_cache_skip_warnings_sql(sql, "executor__explainfor");
+        let session = Session::new();
+        let warnings = prepared_plan_cache_skip_warnings_sql(&session, sql, "executor__explainfor");
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].1.contains(".qn"), "{}", warnings[0].1);
     }
@@ -26845,7 +28388,8 @@ mod prepared_cte_warn_tests {
     #[test]
     fn top_level_recursive_cte_warns() {
         let sql = "with recursive c(p) as (select ?), cte(a, b) as (select 1, 1 union select a+?, 1 from cte, c where a < ?)  select * from cte order by 1, 2";
-        let warnings = prepared_plan_cache_skip_warnings_sql(sql, "executor__explainfor");
+        let session = Session::new();
+        let warnings = prepared_plan_cache_skip_warnings_sql(&session, sql, "executor__explainfor");
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].1.contains(".cte"), "{}", warnings[0].1);
     }

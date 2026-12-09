@@ -3987,6 +3987,15 @@ fn is_metrics_schema(from: &TableName, current_db: &str) -> bool {
         .is_some_and(|schema| schema.eq_ignore_ascii_case("metrics_schema"))
 }
 
+/// TiDB `PERFORMANCE_SCHEMA.*` tables (`tikv_profile_cpu`, …) are virtual
+/// memtables backed by profile/session data, not physical TableReaders.
+fn is_performance_schema(from: &TableName, current_db: &str) -> bool {
+    from.schema
+        .as_deref()
+        .or(Some(current_db))
+        .is_some_and(|schema| schema.eq_ignore_ascii_case("performance_schema"))
+}
+
 /// PromQL template TiDB prints on `METRICS_SCHEMA` MemTableScan (before the
 /// time-range / step suffixes appended by predicate push-down).
 fn metrics_promql(table: &str) -> Option<String> {
@@ -15011,6 +15020,25 @@ fn coerce_numeric_literals(
                     }
                     left = value_expr(datum);
                 }
+                // TiDB `refineArgs` case 1: `year_col <cmp> int-constant`
+                // adjusts a two-digit year (`year < 12` → `year < 2012`).
+                if is_year_column(&left, info) {
+                    if let Some(adjusted) = adjusted_year_constant(&right) {
+                        right = adjusted;
+                    }
+                } else if is_year_column(&right, info)
+                    && let Some(adjusted) = adjusted_year_constant(&left)
+                {
+                    left = adjusted;
+                }
+                // TiDB `compareFunctionClass.refineArgs`: an equality with a
+                // fractional constant keeps the constant's type, so the integer
+                // column is cast instead of refined to INT (see the helper).
+                if matches!(bin.op, Op::Eq | Op::NullSafeEq)
+                    && let Some(folded) = int_eq_fractional_const(&mut left, &mut right, info)
+                {
+                    return folded;
+                }
                 // Integer column vs out-of-domain constant: TiDB folds the
                 // comparison to a boolean (`unsigned_col > -1` → true,
                 // `unsigned_col = -1` → false) so EXPLAIN drops the Selection
@@ -15276,6 +15304,29 @@ pub(crate) fn temporal_literal(
     Some(Datum::Time(time))
 }
 
+/// TiDB `types.AdjustYear`: a two-digit integer constant compared with a
+/// `YEAR` column takes the MySQL window (`year < 12` is `year < 2012`).
+fn adjusted_year_constant(expr: &ExprNode) -> Option<ExprNode> {
+    let datum = expr.const_datum()?;
+    let value = match &datum {
+        Datum::I64(v) => *v,
+        Datum::U64(v) => i64::try_from(*v).ok()?,
+        Datum::F64(v) => *v as i64,
+        Datum::Decimal(d) => d.to_i64().ok()?,
+        _ => return None,
+    };
+    let adjusted = match value {
+        0..=69 => value + 2000,
+        70..=99 => value + 1900,
+        _ => return None,
+    };
+    Some(value_expr(Datum::I64(adjusted)))
+}
+
+fn is_year_column(expr: &ExprNode, info: &sealdb_meta::TableInfo) -> bool {
+    column_field_type(expr, info).is_some_and(|ft| ft.tp == sealdb_types::TYPE_YEAR)
+}
+
 fn numeric_literal(expr: &ExprNode) -> bool {
     matches!(
         expr,
@@ -15431,6 +15482,125 @@ fn bit_as_u64(expr: &ExprNode) -> Option<Datum> {
     } else {
         Some(Datum::U64(v as u64))
     }
+}
+
+/// Is this a signed/unsigned integer column type (not `BIT` / `YEAR`)?
+fn is_integer_storage(ft: &sealdb_types::FieldType) -> bool {
+    matches!(
+        ft.tp,
+        sealdb_types::TYPE_TINY
+            | sealdb_types::TYPE_SHORT
+            | sealdb_types::TYPE_INT24
+            | sealdb_types::TYPE_LONG
+            | sealdb_types::TYPE_LONG_LONG
+    )
+}
+
+/// TiDB `WrapWithCastAsDecimal`'s target for an integer column: the number of
+/// decimal digits the type's domain needs (`int(11)` → `decimal(10,0)`).
+fn int_decimal_target(ft: &sealdb_types::FieldType) -> &'static str {
+    match ft.tp {
+        sealdb_types::TYPE_TINY => "decimal(3,0)",
+        sealdb_types::TYPE_SHORT => "decimal(5,0)",
+        sealdb_types::TYPE_INT24 => "decimal(8,0)",
+        sealdb_types::TYPE_LONG => "decimal(10,0)",
+        sealdb_types::TYPE_LONG_LONG => "decimal(20,0)",
+        _ => "decimal(10,0)",
+    }
+}
+
+fn cast_target_of(expr: ExprNode, target: &str) -> ExprNode {
+    ExprNode::Cast(sealdb_parser::ast::expressions::FuncCastExpr {
+        expr: Box::new(expr),
+        target: target.to_string(),
+        json: false,
+    })
+}
+
+/// The constant's value when it cannot be an integer (a fractional decimal,
+/// float or string), i.e. TiDB's `RefineComparedConstant` keeps it unconverted
+/// for `=`. Returns the comparison type the column takes instead.
+enum FractionalConst {
+    Decimal,
+    Double(Option<Datum>),
+}
+
+fn fractional_const(expr: &ExprNode) -> Option<FractionalConst> {
+    let ExprNode::Value(ValueExpr { datum }) = expr else {
+        return None;
+    };
+    match datum {
+        Datum::Decimal(d) => {
+            let text = d.to_string();
+            let frac = text.split_once('.').map(|(_, f)| f).unwrap_or("");
+            frac.chars().any(|c| c != '0').then_some(FractionalConst::Decimal)
+        }
+        Datum::F64(v) => (v.fract() != 0.0)
+            .then(|| FractionalConst::Double(Some(Datum::F64(*v)))),
+        Datum::Bytes(bytes) => {
+            let text = String::from_utf8_lossy(bytes).trim().to_string();
+            let value: f64 = text.parse().ok()?;
+            // `int_col = '1'` refines to an integer comparison (a key range);
+            // only a fractional string keeps the DOUBLE comparison.
+            (value.fract() != 0.0).then(|| FractionalConst::Double(Some(Datum::F64(value))))
+        }
+        _ => None,
+    }
+}
+
+/// TiDB `compareFunctionClass.refineArgs` for `int_col = <const>`:
+///
+/// - a fractional decimal/real/string constant keeps its type, so the column
+///   is cast (`eq(cast(a, decimal(10,0) BINARY), 1.1)`), which also denies the
+///   index a key range;
+/// - on a `NOT NULL` column the equality can never hold, so TiDB folds the
+///   whole comparison to `false` (a `TableDual` plan).
+///
+/// Returns the folded literal when the comparison is always false.
+fn int_eq_fractional_const(
+    left: &mut ExprNode,
+    right: &mut ExprNode,
+    info: &sealdb_meta::TableInfo,
+) -> Option<ExprNode> {
+    let (ft, column_on_left) = match (
+        column_field_type(left, info).filter(|ft| is_integer_storage(ft)),
+        column_field_type(right, info).filter(|ft| is_integer_storage(ft)),
+    ) {
+        (Some(ft), _) if fractional_const(right).is_some() => (ft.clone(), true),
+        (_, Some(ft)) if fractional_const(left).is_some() => (ft.clone(), false),
+        _ => return None,
+    };
+    let constant = if column_on_left { &*right } else { &*left };
+    let Some(kind) = fractional_const(constant) else {
+        return None;
+    };
+    if ft.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0 {
+        return Some(value_expr(Datum::I64(0)));
+    }
+    match kind {
+        FractionalConst::Decimal => {
+            let target = int_decimal_target(&ft);
+            if column_on_left {
+                *left = cast_target_of(left.clone(), target);
+            } else {
+                *right = cast_target_of(right.clone(), target);
+            }
+        }
+        FractionalConst::Double(value) => {
+            if column_on_left {
+                *left = cast_double(left.clone());
+                if let Some(value) = value {
+                    *right = value_expr(value);
+                }
+            } else {
+                *right = cast_double(right.clone());
+                if let Some(value) = value {
+                    *left = value_expr(value);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn int_type_bounds(ft: &sealdb_types::FieldType) -> Option<(f64, f64)> {
@@ -37335,6 +37505,7 @@ fn access_plan_inner(
 
     if is_information_schema(from, current_db)
         || is_metrics_schema(from, current_db)
+        || is_performance_schema(from, current_db)
         || is_mysql_mem_table(from, current_db)
     {
         // TiDB MemTableScan prints the physical infoschema table name even when

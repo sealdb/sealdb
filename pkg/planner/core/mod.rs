@@ -33,11 +33,11 @@ pub use blacklist::{
     PlannerBlacklist, expr_contains_blacklisted_pushdown, expr_node_pushdown_disabled,
     expr_pushdown_disabled, normalize_expr_name, opt_rule_disabled, with_planner_blacklist,
 };
-pub use explain::plan_cache_shape;
+pub use explain::{plan_cache_shape, plan_contains_apply};
 pub use foreign_key::{foreign_key_checks, with_foreign_key_checks};
 pub use natural_join::{expand_natural_joins, stmt_has_natural_join};
 pub use physical_plans::{DdlKind, JoinType, PhysicalPlan};
-pub use plan_cache::PlanCacheValue;
+pub use plan_cache::{PlanCacheValue, plan_memory_usage};
 pub use plan_cache_instance::InstancePlanCache;
 pub use plan_cache_lru::LRUPlanCache;
 pub use plan_cache_param::{ParamTypeSig, normalize_prep_cache_key};

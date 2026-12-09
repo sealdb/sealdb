@@ -558,23 +558,28 @@ fn explain_cost_result(plan: &PhysicalPlan, trace: bool) -> (Vec<String>, Vec<Ve
 fn plan_row_costs(rows: &[ExplainRow]) -> Vec<(f64, String)> {
     // Depth of every row (`None` for rows without an operator name).
     let parts: Vec<Option<(usize, usize)>> = rows.iter().map(|r| row_id_parts(&r.id)).collect();
+    // Rows that sit under an `IndexLookUp` (its index side reads the wider
+    // `index columns + handle + rowid` layout, so TiDB's `getAvgRowSize` is 32
+    // for a one-column secondary index instead of 16).
+    let under_index_lookup = rows_under_index_lookup(rows, &parts);
     // Bottom-up: children appear after their parent, so walk backwards and keep
     // the already-computed subtree costs on a stack.
     let mut costs: Vec<Option<(f64, String)>> = vec![None; rows.len()];
-    let mut stack: Vec<(usize, f64, String)> = Vec::new();
+    // `(depth, cost, formula, estRows)`.
+    let mut stack: Vec<(usize, f64, String, f64)> = Vec::new();
     for idx in (0..rows.len()).rev() {
         let Some((name_start, depth)) = parts[idx] else {
             continue;
         };
-        let mut child: Option<(f64, String)> = None;
-        let mut second_child: Option<(f64, String)> = None;
-        while let Some(&(d, _, _)) = stack.last() {
+        let mut child: Option<(f64, String, f64)> = None;
+        let mut second_child: Option<(f64, String, f64)> = None;
+        while let Some(&(d, _, _, _)) = stack.last() {
             if d > depth {
-                let (_, c, f) = stack.pop().unwrap();
+                let (_, c, f, r) = stack.pop().unwrap();
                 if child.is_none() {
-                    child = Some((c, f));
+                    child = Some((c, f, r));
                 } else if second_child.is_none() {
-                    second_child = Some((c, f));
+                    second_child = Some((c, f, r));
                 }
             } else {
                 break;
@@ -587,7 +592,7 @@ fn plan_row_costs(rows: &[ExplainRow]) -> Vec<(f64, String)> {
         let est: f64 = row.est_rows.parse().unwrap_or(0.0);
         let rows_text = format!("{est:.0}");
         let scan_cost = |row_size: f64| {
-            let scan = format!("(scan({rows_text}*logrowsize({row_size}*tikv_scan_factor(40.7)))");
+            let scan = format!("(scan({rows_text}*logrowsize({row_size})*tikv_scan_factor(40.7)))");
             (est * row_size.log2() * 40.7, format!("{scan}*1.00"))
         };
         let (cost, formula) = match op {
@@ -598,9 +603,14 @@ fn plan_row_costs(rows: &[ExplainRow]) -> Vec<(f64, String)> {
                     format!("({scan} + {scan})*1.00"),
                 )
             }
-            // Index scans cover the index columns plus the handle (`32` for a
-            // one-column secondary index, TiDB `getAvgRowSize`).
-            "IndexRangeScan" | "IndexFullScan" => scan_cost(32.0),
+            // Index scans cover the index columns plus the handle. TiDB's
+            // pseudo `getAvgRowSize` reports 16 for a one-column secondary
+            // index read on its own (the plan_cache suite's `index:a(a)`
+            // cost_trace) and 32 inside an `IndexLookUp`, whose index side also
+            // carries the rowid layout (the bindinfo suite's `use index(a)`).
+            "IndexRangeScan" | "IndexFullScan" => {
+                scan_cost(if under_index_lookup[idx] { 32.0 } else { 16.0 })
+            }
             // A RowID table scan inside IndexLookUp estimates the full table
             // row (columns + handle).
             "TableRowIDScan" => scan_cost(48.0),
@@ -615,8 +625,8 @@ fn plan_row_costs(rows: &[ExplainRow]) -> Vec<(f64, String)> {
             // the dist concurrency, then the double-read (per-row table
             // lookup) cost over the index-lookup concurrency.
             "IndexLookUp" => {
-                let index_child = child.clone().map(|(c, _)| c).unwrap_or(0.0);
-                let table_child = second_child.clone().map(|(c, _)| c).unwrap_or(0.0);
+                let index_child = child.clone().map(|(c, _, _)| c).unwrap_or(0.0);
+                let table_child = second_child.clone().map(|(c, _, _)| c).unwrap_or(0.0);
                 let index_net = est * 9.9 * 3.96;
                 let table_net = est * 48.0 * 3.96;
                 let double_read_cpu = est * 49.9;
@@ -629,7 +639,9 @@ fn plan_row_costs(rows: &[ExplainRow]) -> Vec<(f64, String)> {
                 )
             }
             "TableReader" | "IndexReader" => {
-                let (child_cost, child_formula) = child.clone().unwrap_or((0.0, String::new()));
+                let (child_cost, child_formula, _) = child
+                    .clone()
+                    .unwrap_or((0.0, String::new(), 0.0));
                 let net = est * 16.0 * 3.96;
                 let net_formula =
                     format!("(net({rows_text}*rowsize(16)*tidb_kv_net_factor(3.96)))");
@@ -638,15 +650,104 @@ fn plan_row_costs(rows: &[ExplainRow]) -> Vec<(f64, String)> {
                     format!("((({child_formula}) + {net_formula})/15.00)*1.00"),
                 )
             }
-            _ => child.clone().unwrap_or((0.0, String::new())),
+            // TiDB `PhysicalLimit` adds no cost of its own, but its
+            // `explainCostInfo` wraps the child formula in parentheses.
+            "Limit" => {
+                let (child_cost, child_formula, _) = child
+                    .clone()
+                    .unwrap_or((0.0, String::new(), 0.0));
+                if child_formula.is_empty() {
+                    (child_cost, child_formula)
+                } else {
+                    (child_cost, format!("({child_formula})"))
+                }
+            }
+            // TiDB `PhysicalSelection` pays a per-input-row CPU factor for each
+            // conjunct on top of the child cost.
+            "Selection" => {
+                let (child_cost, child_formula, child_rows) = child
+                    .clone()
+                    .unwrap_or((0.0, String::new(), 0.0));
+                let filters = count_conjuncts(&row.info);
+                let cpu = child_rows * filters as f64 * 49.9;
+                let cpu_formula = format!(
+                    "(cpu({child_rows:.0}*filters({filters})*tikv_cpu_factor(49.9)))"
+                );
+                (
+                    child_cost + cpu,
+                    if child_formula.is_empty() {
+                        cpu_formula
+                    } else {
+                        format!("{cpu_formula} + {child_formula}")
+                    },
+                )
+            }
+            _ => {
+                let (child_cost, child_formula, _) = child
+                    .clone()
+                    .unwrap_or((0.0, String::new(), 0.0));
+                (child_cost, child_formula)
+            }
         };
         costs[idx] = Some((cost, formula.clone()));
-        stack.push((depth, cost, formula));
+        stack.push((depth, cost, formula, est));
     }
     costs
         .into_iter()
         .map(|c| c.unwrap_or((0.0, String::new())))
         .collect()
+}
+
+/// Marks the rows that sit under an `IndexLookUp` operator.
+fn rows_under_index_lookup(
+    rows: &[ExplainRow],
+    parts: &[Option<(usize, usize)>],
+) -> Vec<bool> {
+    let mut out = vec![false; rows.len()];
+    // `(depth, is_index_lookup)` of the enclosing operators.
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        let Some((name_start, depth)) = *part else {
+            continue;
+        };
+        while let Some(&(d, _)) = stack.last() {
+            if d >= depth {
+                stack.pop();
+            } else {
+                break;
+            }
+        }
+        let name = &rows[idx].id[name_start..];
+        let op = name.split('_').next().unwrap_or(name);
+        let op = op.split('(').next().unwrap_or(op);
+        out[idx] = stack.iter().any(|&(_, under)| under);
+        stack.push((depth, op == "IndexLookUp"));
+    }
+    out
+}
+
+/// Number of top-level (comma-separated) conjuncts in an operator-info string.
+fn count_conjuncts(info: &str) -> usize {
+    if info.trim().is_empty() {
+        return 0;
+    }
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut count = 1usize;
+    let mut chars = info.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' | '"' => quoted = !quoted,
+            '\\' if quoted => {
+                chars.next();
+            }
+            '(' | '[' if !quoted => depth += 1,
+            ')' | ']' if !quoted => depth = depth.saturating_sub(1),
+            ',' if !quoted && depth == 0 => count += 1,
+            _ => {}
+        }
+    }
+    count
 }
 
 /// Split an EXPLAIN id into its tree prefix length (`name_start`) and depth.
@@ -2961,6 +3062,9 @@ impl DotIds {
         if let Some(task) = self.dot_join_of_scans(plan) {
             return task;
         }
+        if let Some(task) = self.dot_limit_over_reader(plan) {
+            return task;
+        }
         let base = dot_scan_base(plan);
         match base {
             PhysicalPlan::TableReader { .. } | PhysicalPlan::IndexReader { .. } => {
@@ -2969,6 +3073,45 @@ impl DotIds {
             PhysicalPlan::IndexMerge { .. } => self.dot_index_merge(base),
             _ => self.dot_generic(plan),
         }
+    }
+
+    /// `select * from t limit N`: TiDB pushes the `Limit` into the cop task and
+    /// keeps a root `Limit` above the reader (`Limit_7 -> IndexReader_12`,
+    /// `IndexReader_12 -> Limit_11 -> IndexFullScan_10`).
+    fn dot_limit_over_reader(&mut self, plan: &PhysicalPlan) -> Option<DotTask> {
+        let PhysicalPlan::Limit { child, .. } = plan else {
+            return None;
+        };
+        let reader = dot_scan_base(child.as_ref());
+        let (scan_name, reader_name) = match reader {
+            PhysicalPlan::TableReader { pushed, .. }
+                if cop_limit_pushed(pushed.as_ref()).is_some() =>
+            {
+                ("TableFullScan", "TableReader")
+            }
+            PhysicalPlan::IndexReader { pushed, .. }
+                if cop_limit_pushed(pushed.as_ref()).is_some() =>
+            {
+                ("IndexFullScan", "IndexReader")
+            }
+            _ => return None,
+        };
+        // `DataSource`, logical `Projection`, logical `Limit`/`TopN`/`Limit`,
+        // physical `Projection`/`Limit`, then the root `Limit`.
+        self.skip(6);
+        let limit = self.alloc("Limit");
+        // The rejected table alternative (`Limit`, `TableScan`) precedes the
+        // access path TiDB kept.
+        self.skip(2);
+        let scan = self.alloc(scan_name);
+        let cop_limit = self.alloc("Limit");
+        let reader = self.alloc(reader_name);
+        let mut cop = DotTask::new(cop_limit, false);
+        cop.edges.push((cop_limit, scan));
+        let mut root = DotTask::new(limit, true);
+        root.edges.push((limit, reader));
+        root.push_child(reader, cop);
+        Some(root)
     }
 
     /// Root aggregate over a join (`select sum(… in (…)) from t`): probe side
@@ -3069,6 +3212,12 @@ impl DotIds {
                 } else {
                     "IndexFullScan"
                 };
+                // With no predicate to drive a range, TiDB first builds the
+                // rejected table alternative (`TableScan`, `TableReader`); the
+                // covering index read that wins comes after it.
+                if range_scan.is_none() && !has_filter {
+                    self.skip(2);
+                }
                 self.dot_reader_task(name, "IndexReader", has_filter)
             }
             _ => unreachable!(),
@@ -3258,6 +3407,21 @@ fn dot_is_scan(plan: &PhysicalPlan) -> bool {
 /// for the new values; a different layout means the cached plan no longer
 /// applies (`PlanGetPointAndTableDual`: `pk = 1` caches a `Point_Get`, while
 /// `pk = 1.1` must produce a `TableDual` and miss).
+/// Whether the plan tree contains an `Apply` (`PhysicalApply`).
+///
+/// TiDB's `isPhysicalPlanCacheable` rejects every `Apply` plan
+/// ("PhysicalApply plan is un-cacheable"): the apply bakes the current
+/// parameter values into the correlated probe, so the plan never enters the
+/// prepared plan cache.
+pub fn plan_contains_apply(plan: &PhysicalPlan) -> bool {
+    if matches!(plan, PhysicalPlan::Apply { .. }) {
+        return true;
+    }
+    children_of(plan)
+        .iter()
+        .any(|child| plan_contains_apply(child))
+}
+
 pub fn plan_cache_shape(plan: &PhysicalPlan) -> String {
     let mut out = String::new();
     plan_cache_shape_into(plan, &mut out);
@@ -3514,9 +3678,19 @@ fn walk_with_parent(
             child.as_ref(),
             PhysicalPlan::InfoSchema { pushed: Some(text), .. } if text.contains("_pattern:[")
         );
-        let trivial = (col_placeholder && !keep_memtable_proj)
+        // `PERFORMANCE_SCHEMA` memtables have no OrigName on their schema
+        // columns, so TiDB's projection elimination keeps the bare
+        // `Projection(Column#N) -> MemTableScan` (unlike the elided
+        // INFORMATION_SCHEMA passthrough).
+        let perf_schema_scan = matches!(
+            child.as_ref(),
+            PhysicalPlan::InfoSchema { table, .. }
+                if sealdb_infoschema::tables::is_performance_schema_table(table)
+        );
+        let trivial = (col_placeholder && !keep_memtable_proj && !perf_schema_scan)
             || (matches!(child.as_ref(), PhysicalPlan::InfoSchema { .. })
                 && !memtable_patterns
+                && !perf_schema_scan
                 && exprs
                     .iter()
                     .all(|e| e.contains("->Column#") || is_col_ph(e)));
@@ -9957,7 +10131,7 @@ pub fn plan_outline(plan: &PhysicalPlan) -> String {
     out
 }
 
-fn children_of(plan: &PhysicalPlan) -> Vec<&PhysicalPlan> {
+pub(crate) fn children_of(plan: &PhysicalPlan) -> Vec<&PhysicalPlan> {
     match plan {
         PhysicalPlan::Projection { child, .. }
         | PhysicalPlan::Selection { child, .. }
@@ -10082,7 +10256,9 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         // TiDB `MemTableScan`: infoschema tables use the canonical upper-case
         // name; `METRICS_SCHEMA` keeps the lowercase metric table name.
         PhysicalPlan::InfoSchema { table, pushed, .. } => {
-            let access = if pushed.as_deref().is_some_and(|p| p.starts_with("PromQL:")) {
+            let access = if pushed.as_deref().is_some_and(|p| p.starts_with("PromQL:"))
+                || sealdb_infoschema::tables::is_performance_schema_table(table)
+            {
                 format!("table:{}", table.to_ascii_lowercase())
             } else {
                 format!("table:{}", table.to_uppercase())

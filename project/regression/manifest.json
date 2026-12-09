@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 187,
+      "green": 189,
       "in_progress": 6,
       "local": 9,
-      "pending": 51
+      "pending": 49
     },
     "by_wave": {
       "D": 2,
@@ -2136,7 +2136,7 @@
     {
       "name": "planner/core/plan_cache",
       "wave": "R4",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/plan_cache.test",
       "result": "r/planner/core/plan_cache.result",
       "has_result": true,

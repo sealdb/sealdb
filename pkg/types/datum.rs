@@ -1218,6 +1218,26 @@ fn bit_bytes_for(value: &Datum, flen: i32) -> Vec<u8> {
     be[8 - width..].to_vec()
 }
 
+/// TiDB `AppendFormatFloat(..., bitSize=32)`: a `FLOAT` column's text form.
+/// Below MySQL's e-format window the shortest float32 digits are printed
+/// without an exponent; above it the mantissa keeps `defaultMySQLPrec`
+/// (5) decimals with trailing zeros trimmed (`-3.33294e38`, `1e20`).
+pub fn format_float32(v: f64) -> String {
+    let abs = v.abs();
+    if abs > f64::MAX || abs.is_nan() {
+        return "0".to_string();
+    }
+    let narrowed = abs as f32;
+    let e_format = narrowed >= 1e15 || (narrowed != 0.0 && narrowed < 1e-15);
+    if !e_format {
+        return format!("{}", v as f32);
+    }
+    let rendered = format!("{:.5e}", v as f32);
+    let (mantissa, exponent) = rendered.split_once('e').unwrap_or((&rendered, ""));
+    let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+    format!("{mantissa}e{exponent}")
+}
+
 fn format_float(v: f64) -> String {
     // MySQL has no `inf` literal: an overflowed DOUBLE prints as the largest
     // representable value (`select '1e800' + 1e100` → 1.7976931348623157e308).

@@ -75,7 +75,10 @@ impl ExecutorBuilder {
                 // SELECT-list columns, so re-evaluating the fields would call
                 // window functions outside `WindowExec`.
                 if is_window_plan(child) && is_identity_projection(exprs) {
-                    let names: Vec<String> = select.fields.iter().map(field_output_name).collect();
+                    // `SELECT *, rank() OVER (...)` still needs the star
+                    // expanded into the FROM columns; taking `field_output_name`
+                    // verbatim would label the first column `*`.
+                    let names = expand_projection_fields(select, &from_cols).1;
                     return Ok(Box::new(ProjectionExec::passthrough(names, child_exec)));
                 }
                 // HAVING decorates the aggregate input with a projection whose
@@ -2086,14 +2089,22 @@ fn index_key_values(
         // TiDB's ranger converts an integer/real key bound only when the
         // conversion is exact: `a = 1.0` on an `INT` key seeks `1`, while
         // `a = 1.1` keeps the decimal, which matches no stored integer key
-        // (SQL compares `1 = 1.1` as false).
+        // (SQL compares `1 = 1.1` as false). A string bound (`SET NAMES
+        // binary` keeps the `@a` marker instead of a text literal) follows
+        // MySQL's numeric conversion first: `pk = '1.0'` seeks `1`,
+        // `pk = '1.1'` matches nothing.
+        let numeric_bound = match &values[pos] {
+            sealdb_types::Datum::Decimal(_) | sealdb_types::Datum::F64(_) => {
+                Some(values[pos].clone())
+            }
+            sealdb_types::Datum::Bytes(_) => values[pos].as_f64().ok().map(sealdb_types::Datum::F64),
+            _ => None,
+        };
         if matches!(
             column.field_type.eval_type(),
             sealdb_types::field_type::EvalType::Int | sealdb_types::field_type::EvalType::Real
-        ) && matches!(
-            values[pos],
-            sealdb_types::Datum::Decimal(_) | sealdb_types::Datum::F64(_)
-        ) && let Ok(cast) = values[pos].cast(&column.field_type)
+        ) && let Some(numeric) = numeric_bound
+            && let Ok(cast) = numeric.cast(&column.field_type)
             && cast.compare(&values[pos]) == std::cmp::Ordering::Equal
         {
             values[pos] = cast;
@@ -3550,6 +3561,65 @@ fn fold_collation(expr: ExprNode, scope: &CollationScope) -> Result<ExprNode> {
                 ci: like.ci,
             }))
         }
+        ExprNode::InList(in_list) => {
+            let value = fold_collation(*in_list.expr, scope)?;
+            let list = in_list
+                .list
+                .into_iter()
+                .map(|item| fold_collation(item, scope))
+                .collect::<Result<Vec<_>>>()?;
+            // TiDB builds `IN` as a variadic function over the value and every
+            // list item, so the comparison collation is aggregated from all of
+            // them: a column collation (`IMPLICIT`) beats the literals'
+            // `collation_connection` (`COERCIBLE`). Without this the evaluator
+            // falls back to the session collation, so `col_13 IN ('a', 'b')`
+            // drops `'A'` under `SET NAMES utf8mb4 COLLATE utf8mb4_bin` even
+            // though `col_13` is `utf8mb4_unicode_ci`.
+            //
+            // Only an all-string list needs the collation-aware comparison; a
+            // numeric operand (or a row constructor) makes it numeric.
+            if !matches!(value, ExprNode::Row(_))
+                && !list.iter().any(|item| matches!(item, ExprNode::Row(_)))
+            {
+                let mut all_string =
+                    expr_between_kind(&value, scope)? == Some(BetweenKind::String);
+                for item in &list {
+                    if expr_between_kind(item, scope)? != Some(BetweenKind::String) {
+                        all_string = false;
+                        break;
+                    }
+                }
+                if all_string {
+                    let info = aggregate_collations(
+                        "in",
+                        std::iter::once(&value)
+                            .chain(list.iter())
+                            .map(|arg| expr_collation_aggregated(arg, scope)),
+                    )?;
+                    if !info.is_neutral() {
+                        let mut args = Vec::with_capacity(list.len() + 3);
+                        args.push(collation_literal(&info.collation));
+                        args.push(value);
+                        args.push(ExprNode::Value(ValueExpr {
+                            datum: sealdb_types::Datum::I64(i64::from(in_list.not)),
+                        }));
+                        args.extend(list);
+                        return Ok(ExprNode::Func(FuncCallExpr {
+                            name: "__STR_IN".to_string(),
+                            args,
+                            distinct: false,
+                            order_by: Vec::new(),
+                            separator: None,
+                        }));
+                    }
+                }
+            }
+            Ok(ExprNode::InList(InListExpr {
+                expr: Box::new(value),
+                not: in_list.not,
+                list,
+            }))
+        }
         ExprNode::Unary(mut unary) => {
             unary.expr = Box::new(fold_collation(*unary.expr, scope)?);
             Ok(ExprNode::Unary(unary))
@@ -3885,6 +3955,31 @@ fn expr_collation(expr: &ExprNode, scope: &CollationScope) -> Result<CollationIn
                 }
             }
             Ok(info)
+        }
+        // `DATE_FORMAT` / `TIME_FORMAT` results take the connection
+        // charset/collation, and their coercibility follows the format
+        // argument (a literal is `coercible`). TiDB `deriveCollation`:
+        // `case ast.DateFormat, ast.TimeFormat`.
+        ExprNode::Func(func)
+            if matches!(
+                func.name.to_ascii_lowercase().as_str(),
+                "date_format" | "time_format"
+            ) =>
+        {
+            let (session_charset, session_collation) = sealdb_expression::session_collation();
+            let coercibility = func
+                .args
+                .get(1)
+                .map(|arg| expr_collation(arg, scope))
+                .transpose()?
+                .map(|info| info.coercibility)
+                .unwrap_or(COERCIBILITY_COERCIBLE);
+            Ok(CollationInfo {
+                collation: session_collation,
+                charset: session_charset,
+                coercibility,
+                text: None,
+            })
         }
         ExprNode::Func(func)
             if matches!(

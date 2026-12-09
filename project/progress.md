@@ -6144,6 +6144,19 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 证据：`prepare` 套件 `SEALDB_ITEST_DUMP_ACTUAL` 对拍与金样零差异（memory + tikv 双跑 `PASS`）；全量 memory gate `PASS: memory=195 tikv=0 skipped=60`。
 - 状态：manifest `planner/core/tests/prepare/prepare` → `green`；R4 剩 `executor/prepared` / `new_character_set` / `new_character_set_builtin` / `planner/core/plan_cache`。
 
+### 2026-12-09 — `planner/core/plan_cache` 转绿 + `prepare` 参数边界收口（R4 9→11，green 187→189）
+
+- 非预编译计划缓存口径（`planner/core/plan_cache`）：`@@last_plan_from_cache` 只在模板真正入缓存并命中时记 `1`——fast plan（`pk = 1` / `pk in (…)`）先于缓存执行、SQL binding 改写、`SET_VAR` 提示、集合运算（`UNION` / `EXCEPT` / `INTERSECT`）、三表以上 join、含不可缓存函数（`rand()` / `uuid()` / `sleep()` …）都按 TiDB `NonPreparedPlanCacheableWithCtx` 拒绝；`EXPLAIN FORMAT='plan_cache'` 在拒绝时始终发 1105 警告（`alwaysWarnSkipCache`）。
+- 计划体积门限：新增 `plan_memory_usage`（`pkg/planner/core/plan_cache.rs`），按 TiDB `PhysicalPlan.MemoryUsage()` 的记账口径估算（算子结构体 + EXPLAIN 串 + 区间 + cop `PlanPartInfo` ×2 + 表达式结构体 + 字符串常量两份），超过 `@@tidb_plan_cache_max_plan_size` 记 "plan is too large"。
+- `IsASTCacheable` 在 PREPARE 定档：`PreparedStmt.cacheable` 在 PREPARE 时记录，fix control 44823 的 in-list / INSERT 值个数上限（`ast_cache_skip` + `max_param_limit`）随模板定档；PREPARE 自身也返回 skip 警告。
+- 缓存键补 `sql_mode`：与 `collation_connection`、cost model、stats version 一样作为后缀，`SET sql_mode` 之后的下一次 EXECUTE 变成 miss（`@@last_plan_from_cache=0`）。
+- 参数边界（`prepare` 第 781/796 行）：字符串用户变量绑定为 `__SEALDB_VARCOLL(value, collation, charset)`，退化 / 倒置区间的常量判定先解包（`range_bound_datum`）——`c2 >= '9999' and c2 <= '0000'` 这类空区间按「TableDual plan / some parameters may be overwritten」不入缓存，下一次正常区间（`c2 >= '0000' and c2 <= '9999'`）仍是 miss（`0`）。
+- 唯一索引整型列的字符串参数：`pk = '1.0'` 先 `as_f64()` 精确换算再 cast 回整型，`'1.0'` 命中整型行键、`'1.1'` 不命中（`pkg/executor/builder.rs` 的 `index_key_values`）。
+- sysvar 会话快照：both-scope 变量在会话创建时快照全局（`sysvar_globals`），之后 `SET GLOBAL` 只影响新连接——`SET GLOBAL tidb_session_plan_cache_size=2` 后 `@@session.tidb_session_plan_cache_size` 仍是 100；快照缺省时回落变量默认值而非实时全局值，修复 `executor/set`（第 232 行）回归。
+- 集成测试驱动：独立 `;` 空语句按 mysql-tester 行为跳过（不回显、不执行）。
+- 证据：`-t planner/core/tests/prepare/prepare` → `PASS: memory=1 tikv=0 skipped=255`；`--wave R4 -s memory` → `PASS: memory=11 tikv=0 skipped=245`；全量 memory gate `PASS: memory=199 tikv=0 skipped=57`；全量 TiKV gate（空 store 重启）`PASS: memory=0 tikv=196 skipped=60`。
+- 状态：manifest `planner/core/plan_cache` → `green`（R4 11/13，green 187→189）；R4 剩 `new_character_set` / `new_character_set_builtin`。
+
 ### 2026-12-06 — `planner/core/tests/prepare/issue` 转绿（R4 8→9，green 186→187）
 
 - 参数签名分桶：`PlanCacheValue` 携带 `Vec<ParamTypeSig>`（`Int { unsigned }` / `Decimal { flen, frac }` / `Str` / `Real` / `Time`），`LRUPlanCache` 的桶按模板键存多份计划，`pick()` 用 `compatible_with` 选第一条与本次实参兼容的计划，`put()` 覆盖兼容项或追加；`InstancePlanCache` 的 `get` / `peek_shape` / `put` 都带参数签名，`Session` 新增 `plan_cache_param_types` 与 `param_type_sigs()`。

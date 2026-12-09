@@ -252,7 +252,7 @@ fn rewrite_apply(
                 let mut multi_key = false;
                 if spec.dedup_in
                     && super::insubq_to_join_and_agg()
-                    && let Some(keys) = join_keys_on_table(&spec.on, &spec.right_table)
+                    && let Some(keys) = in_eq_key_columns(&spec.on, true)
                 {
                     multi_key = keys.len() > 1;
                     right = dedup_in_right(right, &keys, &spec.right_table, current_db, stats);
@@ -262,8 +262,9 @@ fn rewrite_apply(
                 // the outer (probe) scan keeps only non-null join keys.
                 if tp == JoinType::Inner
                     && spec.dedup_in
+                    && let Some(keys) = in_eq_key_columns(&spec.on, false)
                     && let Some(filter) = nullable_not_isnull_cols(
-                        std::slice::from_ref(&spec.on),
+                        &qualify_keys(&keys, &left_table),
                         &left_table,
                         is,
                         current_db,
@@ -276,7 +277,7 @@ fn rewrite_apply(
                 // `(count - null_count) / count` of the scan).
                 if tp == JoinType::Inner
                     && spec.dedup_in
-                    && let Some(keys) = join_keys_on_table(&spec.on, &left_table)
+                    && let Some(keys) = in_eq_key_columns(&spec.on, false)
                 {
                     plan = with_null_rejection_est(plan, &keys, &left_table, current_db, stats);
                 }
@@ -1652,7 +1653,12 @@ fn from_in(
     if !matches!(inner_expr, ExprNode::Column(_)) || !matches!(outer_expr, ExprNode::Column(_)) {
         return None;
     }
-    if !is_eq_across_tables(&outer_expr, &inner_expr, &inner.name) {
+    // `select * from t where a in (select b from t)`: both keys belong to the
+    // same table. TiDB decorrelates by column id, so the semi join survives
+    // (the executor separates the sides by operand order); `is_eq_across_tables`
+    // alone would keep the Apply.
+    let self_join = is_same_table_eq(&outer_expr, &inner_expr, &inner.name);
+    if !self_join && !is_eq_across_tables(&outer_expr, &inner_expr, &inner.name) {
         return None;
     }
     let equal = eq_expr(outer_expr.clone(), inner_expr.clone());
@@ -1810,6 +1816,9 @@ pub(super) fn dedup_in_right(
         .and_then(|h| h.table(current_db, right_table))
         .filter(super::plan_cost::has_real_stats);
     let mut right = with_scan_count(right, table_stats.as_ref().map(|t| t.count as f64));
+    // Rows the de-duplicating aggregate reads (TiDB sizes its cost/selectivity
+    // from the filtered child, not from the table count).
+    let input_rows = super::explain::est_rows(&right);
     // TiDB `GroupNDV`: the key column's NDV under real statistics, otherwise the
     // pseudo 0.8 distinct factor over the null-rejected rows.
     let est = match table_stats.as_ref() {
@@ -1844,7 +1853,103 @@ pub(super) fn dedup_in_right(
             .collect::<Vec<_>>()
             .join(", funcs:")
     );
+    // TiDB attaches the `buildDistinct` HashAgg to the cop task when the inner
+    // side is a plain table reader: the coprocessor keeps a partial
+    // `HashAgg(group by)` and the root finishes it with `firstrow(...)`.
+    // Index/apply-shaped inner plans stay root-only; a `TableReader` still has
+    // to beat the root aggregate in the cost model (`dedup_agg_to_cop`).
+    if matches!(right, PhysicalPlan::TableReader { .. })
+        && dedup_agg_to_cop(
+            &right,
+            keys,
+            right_table,
+            est,
+            input_rows,
+            table_stats.is_some(),
+        )
+    {
+        let cop_info = format!("group by:{}, ", qualifiers.join(", "));
+        return PhysicalPlan::hash_agg_cop(right, info, cop_info, est);
+    }
     PhysicalPlan::hash_agg(right, info, est)
+}
+
+/// Whether TiDB puts the `buildDistinct` HashAgg on the cop task.
+///
+/// Under `tidb_cost_model_version=1` the cop half of the aggregate is charged
+/// against the network saving the reader gets: the partial `HashAgg` only wins
+/// when the `TableReader` carries columns the aggregate drops, i.e. the cop
+/// plan's row width shrinks. A single-key `IN` whose inner scan needs nothing
+/// but the key keeps the same width in both shapes (the root shape transfers
+/// the identical rows), so the extra cop aggregate is pure overhead and TiDB
+/// keeps the root aggregate. Multi-key row constructors (`(a, b) IN (SELECT a,
+/// b …)`) are cheaper with the cop half. Measured on TiDB 8.5,
+/// `tidb_cost_model_version=1`, pseudo statistics:
+///
+///   `a IN (SELECT a FROM t)`                 → root `HashAgg`
+///   `a IN (SELECT a FROM t WHERE a > 1)`     → root `HashAgg`
+///   `a IN (SELECT a FROM t WHERE b > 1)`     → cop partial `HashAgg`
+///   `(a, b) IN (SELECT a, b FROM t)`         → cop partial `HashAgg`
+///
+/// Version 2 prices the aggregate's own CPU/memory work higher and divides it
+/// by `tidb_hashagg_final_concurrency`. On pseudo statistics the 0.8 distinct
+/// factor always makes the cop shape look cheaper. Real statistics reverse
+/// that: TiDB keeps every probed `IN` de-dup aggregate at the root once the
+/// tables are analyzed (a 4-row table: `TableReader data:Selection` + root
+/// `HashAgg` for both the scalar and the row-constructor form, whatever the
+/// predicate or key width), so the cop half only wins without real stats.
+fn dedup_agg_to_cop(
+    right: &PhysicalPlan,
+    keys: &[String],
+    table: &str,
+    est: f64,
+    input_rows: f64,
+    real_stats: bool,
+) -> bool {
+    if super::planbuilder::cost_model_version() <= 1 {
+        return keys.len() > 1 || reader_reads_extra_column(right, table, keys);
+    }
+    !real_stats && est < input_rows
+}
+
+/// Whether the inner reader's pushed predicates reference a column the dedup
+/// aggregate throws away (the reader has to transfer it, the aggregate not).
+fn reader_reads_extra_column(plan: &PhysicalPlan, table: &str, keys: &[String]) -> bool {
+    let mut cols = Vec::new();
+    collect_filter_columns(plan, &mut cols);
+    cols.iter().any(|(tbl, name)| {
+        tbl.as_deref()
+            .is_none_or(|t| t.eq_ignore_ascii_case(table))
+            && !keys.iter().any(|key| key.eq_ignore_ascii_case(name))
+    })
+}
+
+/// Column references of every filter the inner plan carries.
+fn collect_filter_columns(plan: &PhysicalPlan, out: &mut Vec<(Option<String>, String)>) {
+    use PhysicalPlan as P;
+    match plan {
+        P::TableReader { pushed, .. } => {
+            if let Some(expr) = pushed {
+                expr.collect_columns(out);
+            }
+        }
+        P::Selection { child, filter, .. } => {
+            filter.collect_columns(out);
+            collect_filter_columns(child, out);
+        }
+        P::Projection { child, .. }
+        | P::RowProjection { child, .. }
+        | P::KeyProjection { child, .. }
+        | P::Sort { child, .. }
+        | P::Limit { child, .. }
+        | P::UnionScan { child, .. } => collect_filter_columns(child, out),
+        P::PartitionUnion { children } => {
+            for child in children {
+                collect_filter_columns(child, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Pin the underlying reader's cardinality (real stats → analyzed estimate,
@@ -2247,6 +2352,18 @@ fn is_join_eq(expr: &ExprNode, inner: &str) -> bool {
     is_eq_across_tables(&bin.left, &bin.right, inner)
 }
 
+/// Both operands are plain columns of the same table (`t.a` / `t.b`), i.e. a
+/// self semi-join whose sides only column ids can tell apart.
+fn is_same_table_eq(left: &ExprNode, right: &ExprNode, table: &str) -> bool {
+    let (ExprNode::Column(left), ExprNode::Column(right)) = (left, right) else {
+        return false;
+    };
+    [&left.table, &right.table].into_iter().all(|name| {
+        name.as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(table))
+    })
+}
+
 fn is_eq_across_tables(left: &ExprNode, right: &ExprNode, inner: &str) -> bool {
     match (col_table(left), col_table(right)) {
         (Some(a), Some(b)) => a.eq_ignore_ascii_case(inner) != b.eq_ignore_ascii_case(inner),
@@ -2526,6 +2643,49 @@ pub fn rewrite_semi_join_agg(
         },
         other => other,
     }
+}
+
+/// Column names of one side of each `IN` join key.
+///
+/// `from_in` / `from_in_row` compose every key as `eq(<outer>, <inner>)`, so
+/// the operand position identifies the side even when the subquery reads the
+/// same table as the outer query (`t … IN (SELECT … FROM t)`): matching by
+/// table name alone picks the outer column on both operands and de-duplicates
+/// the inner side on the wrong key.
+fn in_eq_key_columns(on: &ExprNode, inner: bool) -> Option<Vec<String>> {
+    let mut keys = Vec::new();
+    for part in on.split_cnf() {
+        let ExprNode::Binary(bin) = &part else {
+            return None;
+        };
+        if bin.op != Op::Eq {
+            return None;
+        }
+        let side = if inner { &bin.right } else { &bin.left };
+        let ExprNode::Column(col) = side.as_ref() else {
+            return None;
+        };
+        keys.push(col.name.clone());
+    }
+    if keys.is_empty() {
+        None
+    } else {
+        Some(keys)
+    }
+}
+
+/// `key` column references qualified by `table`, for helpers that take column
+/// expressions instead of names.
+fn qualify_keys(keys: &[String], table: &str) -> Vec<ExprNode> {
+    keys.iter()
+        .map(|key| {
+            ExprNode::Column(ColumnNameExpr {
+                schema: None,
+                table: Some(table.to_string()),
+                name: key.clone(),
+            })
+        })
+        .collect()
 }
 
 fn join_keys_on_table(on: &ExprNode, table: &str) -> Option<Vec<String>> {

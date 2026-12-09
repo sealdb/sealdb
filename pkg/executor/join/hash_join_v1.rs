@@ -411,6 +411,18 @@ fn probe_semi(
     residual: &[&ExprNode],
 ) -> Result<Vec<Vec<Datum>>> {
     let index = build_index(right_rows, right_schema, right_key)?;
+    if std::env::var_os("SEALDB_DBG_JOIN").is_some() {
+        eprintln!("SEMI left_schema={left_schema:?} right_schema={right_schema:?}");
+        eprintln!("SEMI left_key={left_key:?}");
+        eprintln!("SEMI right_key={right_key:?}");
+        for row in right_rows.iter().take(8) {
+            eprintln!(
+                "SEMI build row={row:?} key={:?}",
+                eval_expr_with_row(right_key, right_schema, row)?
+            );
+        }
+        eprintln!("SEMI index keys={:?}", index.keys().collect::<Vec<_>>());
+    }
     let mut pair_schema = left_schema.to_vec();
     pair_schema.extend(right_schema.iter().cloned());
     let mut out = Vec::new();
@@ -752,13 +764,21 @@ fn project_using_rows_right(
 
 fn join_on_is_equijoin(on: &ExprNode, left_schema: &[String], right_schema: &[String]) -> bool {
     match on {
-        ExprNode::Binary(bin) if bin.op == Op::Eq => matches!(
-            (
-                side_in_schema(&bin.left, left_schema, right_schema),
-                side_in_schema(&bin.right, left_schema, right_schema),
-            ),
-            (Some(true), Some(false)) | (Some(false), Some(true))
-        ),
+        ExprNode::Binary(bin) if bin.op == Op::Eq => {
+            matches!(
+                (
+                    side_in_schema(&bin.left, left_schema, right_schema),
+                    side_in_schema(&bin.right, left_schema, right_schema),
+                ),
+                (Some(true), Some(false)) | (Some(false), Some(true))
+            )
+                // Self semi-join: both columns resolve on both sides, so the
+                // equality is still the hash key (sides split by operand order).
+                || matches!(
+                    (bin.left.as_ref(), bin.right.as_ref()),
+                    (ExprNode::Column(_), ExprNode::Column(_))
+                )
+        }
         ExprNode::Binary(bin) if bin.op == Op::LogicAnd => {
             join_on_is_equijoin(&bin.left, left_schema, right_schema)
                 || join_on_is_equijoin(&bin.right, left_schema, right_schema)
@@ -1071,6 +1091,15 @@ fn split_join_eq(
     };
     if bin.op != Op::Eq {
         return Err(Error::unsupported("JOIN ON must be equality"));
+    }
+    // Self semi-join (`select * from t where a in (select b from t)`): both
+    // keys carry the same table qualifier, so the sides are the operand order
+    // (`from_in` emits `eq(outer, inner)` and `left_table` names the outer).
+    if left_table.eq_ignore_ascii_case(right_table)
+        && matches!(bin.left.as_ref(), ExprNode::Column(_))
+        && matches!(bin.right.as_ref(), ExprNode::Column(_))
+    {
+        return Ok((*bin.left.clone(), *bin.right.clone()));
     }
     match (
         side_of(&bin.left, left_table, right_table),

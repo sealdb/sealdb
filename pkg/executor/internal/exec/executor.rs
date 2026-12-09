@@ -83,8 +83,19 @@ impl QueryResult {
             .iter()
             .map(|row| {
                 row.iter()
-                    .map(|d| match d {
+                    .enumerate()
+                    .map(|(i, d)| match d {
                         Datum::Time(t) => sealdb_expression::format_timestamp_display(*t),
+                        // A `FLOAT` column prints with float32 precision; the
+                        // stored value is widened to f64 on read.
+                        Datum::F64(v)
+                            if self
+                                .columns
+                                .get(i)
+                                .is_some_and(|c| sealdb_expression::column_base_is_float(c)) =>
+                        {
+                            sealdb_types::datum::format_float32(*v)
+                        }
                         other => other.display(),
                     })
                     .collect()

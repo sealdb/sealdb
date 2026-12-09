@@ -61,6 +61,18 @@ pub fn virtual_rows(table: &str, is: &InfoSchema) -> Result<(Vec<String>, Vec<Ve
             "VALUE",
         ])),
         "cluster_log" => Ok(empty(&["TIME", "TYPE", "INSTANCE", "LEVEL", "MESSAGE"])),
+        // TiDB `PERFORMANCE_SCHEMA.tikv_profile_cpu` (perfschema DDL): the
+        // profile rows come from TiKV's profiler, which the engine does not
+        // collect, but the column layout still answers EXPLAIN.
+        "tikv_profile_cpu" => Ok(empty(&[
+            "ADDRESS",
+            "FUNCTION",
+            "PERCENT_ABS",
+            "PERCENT_REL",
+            "ROOT_CHILD",
+            "DEPTH",
+            "FILE",
+        ])),
         // Rows are produced by the executor (session-filtered grants).
         "schema_privileges" => Ok(empty(&[
             "GRANTEE",
@@ -346,6 +358,15 @@ pub fn virtual_rows(table: &str, is: &InfoSchema) -> Result<(Vec<String>, Vec<Ve
 }
 
 /// Column names a virtual table exposes, without building its rows.
+/// TiDB `PERFORMANCE_SCHEMA` profile memtables (`pkg/infoschema/perfschema`,
+/// DDL names are lowercase unlike the uppercase `INFORMATION_SCHEMA` views).
+pub fn is_performance_schema_table(table: &str) -> bool {
+    let name = table.to_ascii_lowercase();
+    name == "tikv_profile_cpu"
+        || name.starts_with("tidb_profile_")
+        || name.starts_with("pd_profile_")
+}
+
 pub fn virtual_columns(table: &str) -> Vec<String> {
     let empty = InfoSchema::empty();
     virtual_rows(table, &empty)
