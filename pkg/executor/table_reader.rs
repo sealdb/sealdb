@@ -83,6 +83,7 @@ impl Executor for TableReaderExec {
         })?;
         sealdb_expression::note_binary_columns_from_table(&info);
         sealdb_expression::note_float_columns_from_table(&info);
+        sealdb_expression::note_column_charsets_from_table(&info);
         self.schema = info
             .columns
             .iter()

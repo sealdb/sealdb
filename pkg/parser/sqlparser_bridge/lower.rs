@@ -431,6 +431,18 @@ fn tidb_syntax_error_at(sql: &str, pos: usize) -> Error {
 }
 
 pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
+    // TiDB decodes identifiers and string literals from `character_set_client`
+    // into UTF-8 before lowering (`convert2System` / `convert2Connection`). The
+    // session installs the client charset around parsing; UTF-8 (the default)
+    // leaves the text untouched.
+    let decoded_sql;
+    let sql = match crate::parser::client_charset() {
+        Some(charset) if !crate::charset::is_utf8_charset(&charset) => {
+            decoded_sql = crate::charset::decode_charset(&charset, sql.as_bytes());
+            decoded_sql.as_str()
+        }
+        _ => sql,
+    };
     crate::parser::reset_derived_update_aliases();
     // Capture before rewrite so projection names keep TiDB `field.Text()` spelling
     // (spaces around unary ops, `!` not `__sealdb_bang`, etc.). An outer
@@ -480,6 +492,8 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     // `CHARSET(expr)` is a reserved keyword in sqlparser, so spell the function
     // with an internal marker name.
     let rewritten = rewrite_charset_function(&rewritten);
+    // MySQL `CHAR(expr USING cs)`: move the charset into a marker argument.
+    let rewritten = rewrite_char_using_charset(&rewritten);
     // TiDB `db.table.column` column names in CREATE TABLE / ALTER … MODIFY.
     let rewritten = rewrite_qualified_column_names(&rewritten);
     // `ENUM("a", "b")` / `SET("a", "b")`: double-quoted members are MySQL
@@ -2250,6 +2264,110 @@ fn rewrite_charset_function(sql: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// MySQL `CHAR(expr[, …] USING charset)`: sqlparser's function grammar has no
+/// `USING` clause, so move the charset into a trailing marker argument:
+/// `char(a using gbk)` → `__sealdb_char_using(a, 'gbk')`. Calls without `USING`
+/// (and the `CHAR(n)` column type) are left untouched.
+fn rewrite_char_using_charset(sql: &str) -> String {
+    let lower = sql.to_ascii_lowercase();
+    if !lower.contains("char") || !lower.contains("using") {
+        return sql.to_string();
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            let ch = sql[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            if b == b'\\' && q != b'`' {
+                if let Some(ch) = sql[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if keyword_at(bytes, i, "CHAR") {
+            let open = skip_ws(bytes, i + "CHAR".len());
+            if open < bytes.len() && bytes[open] == b'(' {
+                if let Some(close) = matching_paren(bytes, open) {
+                    let inner = &sql[open + 1..close];
+                    if let Some((expr, charset)) = split_char_using(inner) {
+                        out.push_str(SEALDB_CHAR_USING_FN);
+                        out.push('(');
+                        out.push_str(expr.trim());
+                        out.push_str(", '");
+                        out.push_str(&charset);
+                        out.push_str("')");
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Split the argument list of a `CHAR(...)` call on a top-level `USING`.
+fn split_char_using(inner: &str) -> Option<(&str, String)> {
+    let bytes = inner.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            i += 1;
+            if b == b'\\' && q != b'`' {
+                i += 1;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        match b {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && keyword_at(bytes, i, "USING") {
+            let start = skip_ws(bytes, i + "USING".len());
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if end == start {
+                return None;
+            }
+            let charset = inner[start..end].to_ascii_lowercase();
+            return Some((&inner[..i], charset));
+        }
+        i += 1;
+    }
+    None
 }
 
 fn rewrite_zerofill(sql: &str) -> String {
@@ -5862,6 +5980,9 @@ const SEALDB_BANG_FN: &str = "__sealdb_bang";
 const SEALDB_CHARSET_FN: &str = "__sealdb_charset";
 /// Marker for `CAST(x AS CHAR CHARSET cs)`, which sqlparser cannot parse.
 const SEALDB_CAST_CHARSET_FN: &str = "__sealdb_cast_charset";
+/// Marker for MySQL `CHAR(expr USING cs)`: sqlparser has no `USING` clause
+/// inside a function call.
+const SEALDB_CHAR_USING_FN: &str = "__sealdb_char_using";
 
 /// Rewrite MySQL/TiDB unary `! (` to `__sealdb_bang(` (sqlparser has no bang).
 /// Expand MySQL executable version comments `/*!NNNNN body */` → ` body `.
@@ -20789,6 +20910,31 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
             expr: Box::new(expr),
             target: format!("char charset {charset}"),
             json: false,
+        }));
+    }
+    // `CHAR(expr USING cs)` — `rewrite_char_using_charset` turns it into this
+    // marker call carrying the expression and the charset name.
+    if name.eq_ignore_ascii_case(SEALDB_CHAR_USING_FN) && args.len() == 2 {
+        let mut it = args.into_iter();
+        let expr = it.next().unwrap();
+        let charset = match it.next() {
+            Some(ExprNode::Value(v)) => match v.datum {
+                Datum::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
+                _ => return Err(Error::unsupported("char using argument")),
+            },
+            _ => return Err(Error::unsupported("char using argument")),
+        };
+        return Ok(ExprNode::Func(FuncCallExpr {
+            name: "__char_using".to_string(),
+            args: vec![
+                expr,
+                ExprNode::Value(ValueExpr {
+                    datum: Datum::Bytes(charset.into_bytes()),
+                }),
+            ],
+            distinct: false,
+            order_by: Vec::new(),
+            separator: None,
         }));
     }
     let args = if name.eq_ignore_ascii_case("COUNT")

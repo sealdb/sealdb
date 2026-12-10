@@ -88,6 +88,104 @@ pub fn is_text_encodable(charset: &str, text: &str) -> bool {
     }
 }
 
+/// Encode UTF-8 text into `charset` bytes (TiDB `Encoding.Transform` with an
+/// `OpEncode`-style operand: every unencodable character becomes `?`).
+///
+/// `binary` and the UTF-8 charsets pass the UTF-8 bytes through; latin1 is a
+/// UTF-8 nop in TiDB for backward compatibility.
+pub fn encode_charset(charset: &str, text: &str) -> Vec<u8> {
+    match normalized_name(charset).as_str() {
+        "gbk" => encoding_gbk::encode(text),
+        "ascii" => text
+            .chars()
+            .map(|ch| if ch.is_ascii() { ch as u8 } else { b'?' })
+            .collect(),
+        _ => text.as_bytes().to_vec(),
+    }
+}
+
+/// Decode `charset` bytes into UTF-8 text (TiDB `Encoding.Transform` with
+/// `OpDecodeReplace`: each invalid character unit becomes `?`).
+pub fn decode_charset(charset: &str, bytes: &[u8]) -> String {
+    match normalized_name(charset).as_str() {
+        "gbk" => encoding_gbk::decode(bytes),
+        "ascii" => bytes
+            .iter()
+            .map(|b| if b.is_ascii() { *b as char } else { '?' })
+            .collect(),
+        // utf8mb4 / utf8 / latin1 (UTF-8 nop) / binary.
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// Decode the valid prefix of `charset` bytes (TiDB `Encoding.Transform` with
+/// `OpDecode`: stop at the first character unit that does not decode, keeping
+/// only the UTF-8 text produced before it). `CHAR(… USING cs)` relies on this.
+pub fn decode_charset_prefix(charset: &str, bytes: &[u8]) -> String {
+    match normalized_name(charset).as_str() {
+        "gbk" => encoding_gbk::decode_prefix(bytes),
+        "ascii" => bytes
+            .iter()
+            .take_while(|byte| byte.is_ascii())
+            .map(|byte| *byte as char)
+            .collect(),
+        "latin1" | "binary" => String::from_utf8_lossy(bytes).into_owned(),
+        // UTF-8 keeps the bytes before the first invalid sequence.
+        _ => match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_string(),
+            Err(err) => String::from_utf8_lossy(&bytes[..err.valid_up_to()]).into_owned(),
+        },
+    }
+}
+
+/// Whether every character of `text` is representable in `charset` (TiDB
+/// `Encoding.IsValid` on the UTF-8 side).
+pub fn charset_text_is_valid(charset: &str, text: &str) -> bool {
+    match normalized_name(charset).as_str() {
+        "gbk" => text.chars().all(encoding_gbk::char_is_representable),
+        "ascii" => text.is_ascii(),
+        _ => true,
+    }
+}
+
+/// Replace every character not representable in `charset` with `?` (TiDB
+/// `OpReplaceNoErr` on the UTF-8 side). Used by `CONVERT(expr USING cs)`.
+pub fn replace_unrepresentable(charset: &str, text: &str) -> String {
+    match normalized_name(charset).as_str() {
+        "gbk" => text
+            .chars()
+            .map(|ch| if encoding_gbk::char_is_representable(ch) { ch } else { '?' })
+            .collect(),
+        "ascii" => text
+            .chars()
+            .map(|ch| if ch.is_ascii() { ch } else { '?' })
+            .collect(),
+        _ => text.to_string(),
+    }
+}
+
+/// Strict validity check for `charset` bytes (TiDB `Encoding.Transform` with
+/// `OpDecode`, i.e. *without* replacement). Used by the 3854 "Cannot convert
+/// string" path when a binary value is coerced into a character charset.
+pub fn charset_bytes_are_valid(charset: &str, bytes: &[u8]) -> bool {
+    match normalized_name(charset).as_str() {
+        "gbk" => encoding_gbk::is_valid(bytes),
+        "ascii" => bytes.iter().all(u8::is_ascii),
+        "latin1" | "binary" => true,
+        // utf8mb4 / utf8 / utf8mb3 (and the UTF-8 passthrough default).
+        _ => std::str::from_utf8(bytes).is_ok(),
+    }
+}
+
+/// Whether `charset` is one of the UTF-8 flavours (`utf8` / `utf8mb3` /
+/// `utf8mb4`), including the empty / `NULL` marker.
+pub fn is_utf8_charset(charset: &str) -> bool {
+    matches!(
+        normalized_name(charset).as_str(),
+        "" | "utf8" | "utf8mb3" | "utf8mb4"
+    )
+}
+
 pub fn is_supported_charset(name: &str) -> bool {
     let lower = name
         .trim_matches(|c| c == '\'' || c == '"')

@@ -1716,7 +1716,7 @@
     {
       "name": "new_character_set",
       "wave": "R4",
-      "status": "pending",
+      "status": "green",
       "test": "t/new_character_set.test",
       "result": "r/new_character_set.result",
       "has_result": true,
@@ -1726,7 +1726,7 @@
     {
       "name": "new_character_set_builtin",
       "wave": "R4",
-      "status": "pending",
+      "status": "green",
       "test": "t/new_character_set_builtin.test",
       "result": "r/new_character_set_builtin.result",
       "has_result": true,

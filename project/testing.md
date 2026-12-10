@@ -91,5 +91,40 @@ MemStorage 与 TiKV（PD 可用）必须对同一金样；`skip_tikv` 仅用于�
 | `project/scripts/record_tidb_itest.sh` | TiDB 录制/校验金样 |
 | `project/scripts/triage_itest.sh` | 跑波/套件并落首失败 |
 | `tests/integrationtest/run-tests.sh` | 本地/CI runner |
+| `project/scripts/run_local_pd_tikv.sh` | 单机 PD + TiKV（`start` / `stop` / `status`） |
 
 细节见 [tests/integrationtest/README.md](../tests/integrationtest/README.md)。
+
+### 5.1 本地 TiKV 闸门（`-s tikv`）
+
+`-s tikv` 需要单机 PD + TiKV。`./project/scripts/run_local_pd_tikv.sh status` 确认 `PD: up` 且 `stores: 1 … state=Up`；未起时用 `start` 拉起（默认读 `~/.tiup/components/{pd,tikv}/v8.5.0`，可用 `PD_BIN`/`TIKV_BIN` 覆盖）。
+
+两个已验证的坑：
+
+1. **代理环境变量会让 gRPC 连不上 PD**。`curl --noproxy '*' http://127.0.0.1:2379/pd/api/v1/version` 能通、而 itest 报 `PD cluster failed to respond` 时，就是 `ALL_PROXY`/`HTTP_PROXY`/`SOCKS_PROXY` 串进了 tikv-client。跑测试前清掉并只保留回环直连：
+
+   ```bash
+   env -u ALL_PROXY -u all_proxy -u HTTP_PROXY -u http_proxy \
+       -u HTTPS_PROXY -u https_proxy -u SOCKS_PROXY -u socks_proxy \
+       -u SOCKS5_PROXY -u socks5_proxy \
+       NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 \
+       ./run-tests.sh -s tikv -k -t <suite>
+   ```
+
+   脚本自身会 `unset` 代理，但从已带代理的 shell 手工起进程时不生效，需在调用侧清干净。
+
+2. **后台进程会被会话回收**。macOS 无 `setsid`，`nohup … &` 起的 PD/TiKV 或长跑 itest 在命令返回后可能被一并收掉（表现为日志停在 ready 之后、端口 `Connection refused`）。用 Python 双 fork + `start_new_session=True` 才稳：
+
+   ```bash
+   python3 - <<'PY'
+   import os, sys, subprocess
+   if os.fork() > 0: sys.exit(0)
+   os.setsid()
+   log = open('/tmp/run.log','wb')
+   subprocess.Popen(['./run-tests.sh','-s','tikv'], cwd='tests/integrationtest',
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                    start_new_session=True)
+   PY
+   ```
+
+   runner 的汇总行在结束时才落盘，中途日志为 0 字节属正常，靠进程存活判定进度。

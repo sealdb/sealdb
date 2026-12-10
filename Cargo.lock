@@ -2203,6 +2203,7 @@ dependencies = [
 name = "sealdb-parser"
 version = "0.1.0"
 dependencies = [
+ "encoding_rs",
  "sealdb-errno",
  "sealdb-types",
  "serde",

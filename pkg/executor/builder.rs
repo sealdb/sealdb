@@ -1503,7 +1503,7 @@ impl ExecutorBuilder {
                 .map(|(i, _)| i)
                 .collect();
             let hidden = keep.len() != exec.schema().len();
-            let columns = keep
+            let columns: Vec<String> = keep
                 .iter()
                 .map(|&i| {
                     let c = &exec.schema()[i];
@@ -1551,6 +1551,12 @@ impl ExecutorBuilder {
                 Some(summary) => (summary.affected_rows, summary.info.clone()),
                 None => (0, String::new()),
             };
+            // TiDB `ResultEncoder.EncodeMeta`: the client sees column labels
+            // in `@@character_set_results`.
+            let columns = columns
+                .into_iter()
+                .map(|c| sealdb_expression::encode_result_meta(&c))
+                .collect();
             Ok(QueryResult {
                 columns,
                 rows,
@@ -5300,6 +5306,21 @@ fn collect_odku_source_refs(
 }
 
 /// TiDB projection naming: unwrap unary `+` / parens, then literal rules or `field.Text()`.
+/// TiDB drops a leading control/whitespace run from a literal's column name
+/// (`select 0x01…`), but keeps every other character, including non-ASCII
+/// text (`select '涓?'` → `涓?`).
+fn trim_literal_leading_non_graphic(text: &str) -> String {
+    let is_graphic = |c: char| {
+        (c as u32 > 0x20 && (c as u32) <= 0x7e && !c.is_ascii_whitespace())
+            || ((c as u32) > 0x7f && !c.is_control())
+    };
+    let start = text
+        .char_indices()
+        .find(|(_, c)| is_graphic(*c))
+        .map_or(text.len(), |(i, _)| i);
+    text[start..].to_string()
+}
+
 fn tidb_projection_field_name(expr: &ExprNode, orig_text: Option<&str>) -> String {
     let inner = unwrap_paren_and_unary_plus(expr);
     match inner {
@@ -5307,29 +5328,17 @@ fn tidb_projection_field_name(expr: &ExprNode, orig_text: Option<&str>) -> Strin
             sealdb_types::Datum::Enum(e) => {
                 // ENUM/SET literal: TiDB uses field.Text() (the label).
                 let s = String::from_utf8_lossy(&e.label);
-                s.trim_start_matches(|c: char| {
-                    !(c.is_ascii_alphanumeric()
-                        || (c as u32 > 0x20 && c as u32 <= 0x7e && !c.is_ascii_whitespace()))
-                })
-                .to_string()
+                trim_literal_leading_non_graphic(&s)
             }
             sealdb_types::Datum::Bit(b) => {
                 // BIT literal: raw bytes as text (control chars trimmed).
                 let s = String::from_utf8_lossy(b);
-                s.trim_start_matches(|c: char| {
-                    !(c.is_ascii_alphanumeric()
-                        || (c as u32 > 0x20 && c as u32 <= 0x7e && !c.is_ascii_whitespace()))
-                })
-                .to_string()
+                trim_literal_leading_non_graphic(&s)
             }
             sealdb_types::Datum::Bytes(b) => {
                 // String literal: content with leading non-graph trimmed (TiDB #3686/#3994).
                 let s = String::from_utf8_lossy(b);
-                s.trim_start_matches(|c: char| {
-                    !(c.is_ascii_alphanumeric()
-                        || (c as u32 > 0x20 && c as u32 <= 0x7e && !c.is_ascii_whitespace()))
-                })
-                .to_string()
+                trim_literal_leading_non_graphic(&s)
             }
             sealdb_types::Datum::Null => "NULL".into(),
             sealdb_types::Datum::I64(_)

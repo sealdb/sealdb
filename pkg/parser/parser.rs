@@ -96,6 +96,27 @@ pub fn with_preserve_in_list<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+thread_local! {
+    /// `character_set_client` for the statement text currently being parsed.
+    /// TiDB decodes every SQL token from the client charset into UTF-8 before
+    /// name resolution, so the bridge decodes the whole text once when the
+    /// session installs a non-UTF-8 client charset.
+    static CLIENT_CHARSET: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Current `character_set_client` override, if a session installed one.
+pub fn client_charset() -> Option<String> {
+    CLIENT_CHARSET.with(|cell| cell.borrow().clone())
+}
+
+/// Parse with `charset` as `character_set_client`, restoring the previous value.
+pub fn with_client_charset<T>(charset: &str, f: impl FnOnce() -> T) -> T {
+    let previous = CLIENT_CHARSET.with(|cell| cell.borrow_mut().replace(charset.to_string()));
+    let out = f();
+    CLIENT_CHARSET.with(|cell| *cell.borrow_mut() = previous);
+    out
+}
+
 pub struct Parser;
 
 impl Parser {

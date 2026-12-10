@@ -140,6 +140,7 @@ impl Executor for IndexLookUpExecutor {
         })?;
         sealdb_expression::note_binary_columns_from_table(&info);
         sealdb_expression::note_float_columns_from_table(&info);
+        sealdb_expression::note_column_charsets_from_table(&info);
         let index = info
             .indices
             .iter()

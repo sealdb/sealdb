@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-03（green 183 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-10（green 191 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -6167,3 +6167,17 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 语句摘要按 schema 归并：登记为 green 后全量闸门先暴露一处连带回归——`statements_summary` 只按 digest 归并，跨 suite 的 `select * from t` 被并成一行、`TABLE_NAMES` 变成跨库逗号串，套件里 `WHERE TABLE_NAMES = '<schema>.t'` 查不到行；改为 TiDB `stmtSummaryKey` 的 digest + schema 口径（`pkg/expression/stmt_summary.rs`），同库内继续累加计数，新增 `merges_by_digest_and_schema` 单测。
 - 证据：`-t planner/core/tests/prepare/issue` memory / tikv 双跑 `PASS: memory=1 tikv=0 skipped=276` 与 `memory=0 tikv=1 skipped=276`；`-t` 覆盖 `executor/cluster_table`、`executor/explain`、`infoschema/cluster_tables`、`infoschema/tables` 的 tikv 复跑全 PASS；全量 green 闸门 `PASS: memory=187 tikv=0 skipped=90`。
 - 状态：manifest `planner/core/tests/prepare/issue` → `green`；R4 剩 `executor/prepared` / `new_character_set` / `new_character_set_builtin` / `planner/core/plan_cache`。
+
+### 2026-12-10 — `new_character_set` / `new_character_set_builtin` 转绿（R4 11→13，green 189→191，R4 收口）
+
+- 结果字符集编码（`new_character_set`）：`@@character_set_results` 生效时行值走 `encode_result_data`（TiDB `EncodeData`）、列名/元数据走 `encode_result_meta`（`EncodeMeta`）按结果字符集重编码；`null` / `binary` / UTF-8 系与列字符集 `binary` 原样透传。不可表示字符按 `OpReplaceNoErr` 替换为 `?` 而非截断（Bug#61085：`cast(0x414141E280A9424242 as char charset utf8mb4)` 在 gbk 结果集下为 `AAA?BBB`）。
+- 字符集编解码（`pkg/parser/charset`）：新增 `encode_charset` / `decode_charset`（`OpEncode`、`OpDecodeReplace`）、`decode_charset_prefix`（`CHAR(… USING cs)` 只取可解码前缀）、`charset_text_is_valid` / `charset_bytes_are_valid`（二进制字面量转目标字符集的严格校验 → 3854）、`is_utf8_charset`；GBK 编解码补全单/双字节合法区间与不可表示字符判定。
+- 客户端字符集：语句文本按 `@@character_set_client` 解码后再降级（`with_client_charset`），标识符与字符串字面量以 UTF-8 进入解析器。
+- U+FFFD（issue 64144）：`utf8mb4_general_ci` / `unicode_ci` / `bin` 上 `'A<FFFD>B'` 的 `weight_string` 为 `0041FFFD0042`，U+FFFD 保留自身权重而不被折叠，等值比较与索引探针一致。
+- 字符串比较（`new_character_set_builtin`）：`__STR_CMP` / `__STR_BETWEEN` / `__STR_LIKE` / `__STR_IN` / `INSTR` / `POSITION` 先按 `coercion_charset` 校验二进制操作数（非法字节报 3854），合法时解码为目标字符集文本再按排序规则比较。
+- 定长/变长函数：`LPAD` / `RPAD` 按聚合排序规则区分字符口径（解码后按字符补足）与二进口径（按字节切片）；`INSERT` 的起始位置与长度同样双口径。
+- 压缩：`COMPRESS()` 复刻 Go `compress/zlib`（非终结数据块 + 终结空存储块），收尾块的 `BFINAL` 位按前一块残余位数定位，并用 `flate2::Decompress` 回环校验取唯一正确偏移——`md5(compress(c))` 从 `4c6bcac5…` 修正为 `905068487b…`，与 TiDB 逐字节一致。
+- 加解密：`@@block_encryption_mode` 纳入 `SHOW_VARIABLE_DEFAULTS`，随会话覆盖发布到求值器；`AES_ENCRYPT` / `AES_DECRYPT` 只在显式 3 参时校验 IV，2 参调用按 `aes-128-ecb` 与全零 IV 求值，结果列按 `binary` 字符集渲染。
+- 枚举：`ELT()` 选中 ENUM 时返回 `Datum::Enum`（此前被转成字节串，丢掉序号）——数值比较用 `number`（`elt(1,e) = 3` → `1`）、字符串比较与 `HEX()` 用 `label`（GBK 参数下 `hex(elt(1,a,b))` → `61D2BB`）。
+- 证据：`-t new_character_set` → `PASS: memory=1 tikv=0 skipped=254`；`-t new_character_set_builtin` → `PASS: memory=1 tikv=0 skipped=254`；`--wave R4 -s memory` → `PASS: memory=13 tikv=0 skipped=242`；全量 memory gate `PASS: memory=200 tikv=0 skipped=55`；TiKV 复验 `-s tikv -k -t` 两套均 `PASS: memory=0 tikv=1 skipped=254`，全量 TiKV gate `PASS: memory=0 tikv=197 skipped=58`。
+- 状态：manifest `new_character_set` / `new_character_set_builtin` → `green`（R4 11→13，green 189→191）；**R4 收口（13/13）**。

@@ -609,7 +609,17 @@ impl Session {
             // `IN` / `LIKE`; sqlparser always binds it looser, so the lowering
             // needs the session mode.
             sealdb_parser::set_high_not_precedence(sql_mode_has(&mode, "HIGH_NOT_PRECEDENCE"));
-            let parsed = self.parser.parse_sql(sql);
+            // TiDB decodes the statement text from `character_set_client`
+            // before lowering, so identifiers and string literals arrive as
+            // UTF-8 (`convert2System` / `convert2Connection`).
+            let client_charset = read_session_sysvar(self, "character_set_client")
+                .filter(|charset| {
+                    !charset.is_empty() && !sealdb_parser::charset::is_utf8_charset(charset)
+                })
+                .unwrap_or_else(|| "utf8mb4".to_string());
+            let parsed = sealdb_parser::with_client_charset(&client_charset, || {
+                self.parser.parse_sql(sql)
+            });
             sealdb_parser::set_high_not_precedence(false);
             parsed?
         };
@@ -1723,6 +1733,22 @@ impl Session {
             let coll = self.collation.lock().expect("session collation lock");
             sealdb_expression::set_session_collation(&coll.charset, &coll.name);
         }
+        // String literals were decoded from `character_set_client`; `JSON`
+        // targets parse the client's raw bytes back.
+        sealdb_expression::set_client_charset(
+            read_session_sysvar(self, "character_set_client").unwrap_or_default(),
+        );
+        // TiDB `ResultEncoder`: `@@character_set_results` decides which charset
+        // the text protocol encodes result rows and column labels into. An
+        // empty value is `character_set_results = NULL` (no conversion).
+        sealdb_expression::set_results_charset(
+            read_session_sysvar(self, "character_set_results").unwrap_or_default(),
+        );
+        // `AES_ENCRYPT` / `AES_DECRYPT` read `@@block_encryption_mode`
+        // (`aes-128-ecb` unless the session assigned one).
+        sealdb_expression::set_block_encryption_mode(
+            read_session_sysvar(self, "block_encryption_mode").unwrap_or_default(),
+        );
         // `WEEK()` without an explicit mode reads `@@default_week_format`.
         let week_format = self
             .sysvar_overrides
@@ -4046,6 +4072,7 @@ impl Session {
                                                                     }
                                                                     sealdb_expression::clear_binary_columns();
                                                                     sealdb_expression::clear_float_columns();
+                                                                    sealdb_expression::clear_column_charsets();
                                                                     // TiDB allocates a fresh memory tracker per query.
                                                                     sealdb_expression::reset_query_mem_usage();
                                                                     self.probe_plan_cache(
@@ -13998,6 +14025,38 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                     }
                 }
             }
+            // TiDB `block_encryption_mode` (`TypeEnum` over `aesModes`): the
+            // AES key length and chaining mode. Default `aes-128-ecb`.
+            "block_encryption_mode" => {
+                if value.eq_ignore_ascii_case("DEFAULT") {
+                    record_value = "aes-128-ecb".to_string();
+                } else {
+                    let normalized = value.to_ascii_lowercase();
+                    if !matches!(
+                        normalized.as_str(),
+                        "aes-128-ecb"
+                            | "aes-192-ecb"
+                            | "aes-256-ecb"
+                            | "aes-128-cbc"
+                            | "aes-192-cbc"
+                            | "aes-256-cbc"
+                            | "aes-128-ofb"
+                            | "aes-192-ofb"
+                            | "aes-256-ofb"
+                            | "aes-128-cfb"
+                            | "aes-192-cfb"
+                            | "aes-256-cfb"
+                    ) {
+                        return Err(sealdb_errno::Error::new(
+                            1231,
+                            format!(
+                                "Variable 'block_encryption_mode' can't be set to the value of '{value}'"
+                            ),
+                        ));
+                    }
+                    record_value = normalized;
+                }
+            }
             "sql_mode" => {
                 // `SET sql_mode = DEFAULT` restores the instance default, not
                 // the literal word (TiDB falls back to the global value).
@@ -17508,6 +17567,7 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
     ("auto_increment_increment", "1", VarKind::Text),
     ("auto_increment_offset", "1", VarKind::Text),
     ("autocommit", "ON", VarKind::Flag),
+    ("block_encryption_mode", "aes-128-ecb", VarKind::Text),
     ("character_set_client", "utf8mb4", VarKind::Text),
     ("character_set_connection", "utf8mb4", VarKind::Text),
     ("character_set_database", "utf8mb4", VarKind::Text),

@@ -1754,6 +1754,36 @@ pub(crate) fn cast_for_column(v: &Datum, col: &sealdb_meta::ColumnInfo) -> Resul
 /// converting it to a `utf8` (utf8mb3) column truncates at the first
 /// four-byte character instead of substituting `?`.
 fn cast_for_column_impl(v: &Datum, col: &sealdb_meta::ColumnInfo, binary: bool) -> Result<Datum> {
+    // A TiDB datum carries its bytes in `character_set_connection`, and a
+    // `BLOB`/`BINARY`/`JSON` target keeps them verbatim: re-encode the decoded
+    // text into the connection charset (TiDB `ConvertTo`, no conversion for
+    // binary targets).
+    let raw_client;
+    let is_json_target = col.field_type.tp == sealdb_types::field_type::TYPE_JSON;
+    let v = if col.field_type.charset == "binary" || is_json_target {
+        match v {
+            Datum::Bytes(bytes) => {
+                let text = String::from_utf8_lossy(bytes);
+                // JSON parses the client's raw bytes; a binary column keeps the
+                // connection-charset bytes.
+                let raw = if is_json_target {
+                    sealdb_expression::client_charset_bytes(&text)
+                } else {
+                    sealdb_expression::connection_charset_bytes(&text)
+                };
+                match raw {
+                    Some(raw) => {
+                        raw_client = Datum::Bytes(raw);
+                        &raw_client
+                    }
+                    None => v,
+                }
+            }
+            _ => v,
+        }
+    } else {
+        v
+    };
     if matches!(col.field_type.tp, TYPE_ENUM | TYPE_SET) {
         return cast_enum_set(v, &col.field_type, col.name.o());
     }
@@ -2856,22 +2886,11 @@ fn charset_convert(charset: &str, bytes: &[u8], binary: bool) -> CharsetOutcome 
                     // utf8 is MySQL's utf8mb3: only the BMP is representable
                     // unless `tidb_check_mb4_value_in_utf8` is OFF.
                     "utf8" => allow_mb4 || ch.len_utf8() <= 3,
-                    // The shipped GBK table is a small subset; accept the
-                    // Unicode blocks GBK covers so ordinary CJK text is not
-                    // mistaken for an unconvertible character.
-                    "gbk" => {
-                        ch.is_ascii()
-                            || matches!(
-                                ch as u32,
-                                0x3000..=0x303F
-                                    | 0x3040..=0x30FF
-                                    | 0x4E00..=0x9FA5
-                                    | 0xFF01..=0xFF5E
-                            )
-                            || sealdb_parser::charset::encoding_gbk::UNICODE_GBK_SUBSET
-                                .iter()
-                                .any(|(c, _)| *c == ch)
-                    }
+                    // Ask the encoder itself: a character GBK cannot spell is
+                    // stored as MySQL's `?` (TiDB `EncodingGBKImpl.Encode`).
+                    "gbk" => sealdb_parser::charset::encoding_gbk::encode(
+                        ch.encode_utf8(&mut [0u8; 4]),
+                    ) != b"?",
                     _ => true,
                 };
                 if representable {

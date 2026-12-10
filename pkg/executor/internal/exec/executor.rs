@@ -84,19 +84,23 @@ impl QueryResult {
             .map(|row| {
                 row.iter()
                     .enumerate()
-                    .map(|(i, d)| match d {
-                        Datum::Time(t) => sealdb_expression::format_timestamp_display(*t),
-                        // A `FLOAT` column prints with float32 precision; the
-                        // stored value is widened to f64 on read.
-                        Datum::F64(v)
-                            if self
-                                .columns
-                                .get(i)
-                                .is_some_and(|c| sealdb_expression::column_base_is_float(c)) =>
-                        {
-                            sealdb_types::datum::format_float32(*v)
+                    .map(|(i, d)| {
+                        let label = self.columns.get(i).map(String::as_str).unwrap_or("");
+                        // TiDB `ResultEncoder.EncodeData`: string / ENUM / SET
+                        // values are re-encoded into `@@character_set_results`
+                        // (or the column charset when it is NULL / BINARY).
+                        match d {
+                            Datum::Time(t) => sealdb_expression::format_timestamp_display(*t),
+                            // A `FLOAT` column prints with float32 precision; the
+                            // stored value is widened to f64 on read.
+                            Datum::F64(v) if sealdb_expression::column_base_is_float(label) => {
+                                sealdb_types::datum::format_float32(*v)
+                            }
+                            Datum::Bytes(_) | Datum::Enum(_) => {
+                                sealdb_expression::encode_result_data(label, &d.display())
+                            }
+                            other => other.display(),
                         }
-                        other => other.display(),
                     })
                     .collect()
             })

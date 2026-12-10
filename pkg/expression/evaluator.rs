@@ -25,6 +25,15 @@ const MAX_ALLOWED_PACKET: usize = 67_108_864;
 /// MySQL DECIMAL precision limit (`DECIMAL_MAX_PRECISION`).
 const DECIMAL_MAX_PRECISION: usize = 65;
 
+/// Result metadata of one table column, used by `EncodeData`
+/// (TiDB `ResultEncoder.UpdateDataEncoding`).
+#[derive(Clone, Debug, Default)]
+struct ResultColumn {
+    charset: String,
+    /// `JSON` columns are always treated as utf8 by the text protocol.
+    json: bool,
+}
+
 thread_local! {
     /// Base column names (`col_3`) whose FieldType charset is `binary`.
     /// LOWER/UPPER are no-ops on those columns (TiDB / MySQL binary charset).
@@ -34,6 +43,15 @@ thread_local! {
     /// them with float32 precision (`-3.33294e38`), not the float64 expansion.
     static FLOAT_COLUMN_NAMES: RefCell<std::collections::HashSet<String>> =
         RefCell::new(std::collections::HashSet::new());
+    /// Base column names → column metadata, used to encode result rows into
+    /// `@@character_set_results` (TiDB `ResultEncoder`).
+    static COLUMN_INFO: RefCell<std::collections::HashMap<String, ResultColumn>> =
+        RefCell::new(std::collections::HashMap::new());
+    /// Session `@@character_set_results`; empty means `NULL`.
+    static RESULTS_CHARSET: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Session `@@character_set_client`: the statement text (and every string
+    /// literal in it) was decoded from this charset by the parser.
+    static CLIENT_CHARSET: RefCell<String> = const { RefCell::new(String::new()) };
     static COLLATION_MODE: RefCell<CollateMode> = const { RefCell::new(CollateMode::Bin) };
     /// Session `character_set_connection` / `collation_connection`: string
     /// literals take this collation (TiDB `ctx.GetCharsetInfo()`).
@@ -304,6 +322,11 @@ pub fn with_block_encryption_mode<T>(mode: impl Into<String>, f: impl FnOnce() -
         *cell.borrow_mut() = prev;
         out
     })
+}
+
+/// Publish the session's `@@block_encryption_mode` for later statements.
+pub fn set_block_encryption_mode(mode: impl Into<String>) {
+    BLOCK_ENCRYPTION_MODE.with(|cell| *cell.borrow_mut() = mode.into());
 }
 
 /// How `ERROR_FOR_DIVISION_BY_ZERO` resolves for the current statement
@@ -735,11 +758,54 @@ fn compare_for_op(
     left: &Datum,
     right: &Datum,
     op: Op,
+    _schema: &[String],
+    _row: &[Datum],
 ) -> Result<std::cmp::Ordering> {
     if (is_binary_cast_expr(&expr.left) || is_binary_cast_expr(&expr.right))
         && let (Some(lb), Some(rb)) = (string_like_bytes(left), string_like_bytes(right))
     {
         return Ok(compare_bytes(CollateMode::Bin, lb, rb));
+    }
+    // TiDB `getBaseCmpType` coerces a binary operand into the string operand's
+    // charset (`from_binary`); bytes that do not decode raise error 3854. On a
+    // coercibility tie the binary collation wins (`inferCollation`), so a binary
+    // *column* against a text column compares raw bytes instead of decoding.
+    if let (Some(lb), Some(rb)) = (string_like_bytes(left), string_like_bytes(right)) {
+        let left_charset = expr_charset_of(&expr.left);
+        let right_charset = expr_charset_of(&expr.right);
+        let target = match (left_charset.as_deref(), right_charset.as_deref()) {
+            (Some(charset), Some("binary")) if charset != "binary" => {
+                binary_loses_to(&expr.right, &expr.left).then(|| charset.to_string())
+            }
+            (Some("binary"), Some(charset)) if charset != "binary" => {
+                binary_loses_to(&expr.left, &expr.right).then(|| charset.to_string())
+            }
+            _ => None,
+        };
+        if let Some(target) = target {
+            if right_charset.as_deref() == Some("binary") {
+                check_binary_conversion(&expr.right, right, &target)?;
+            } else {
+                check_binary_conversion(&expr.left, left, &target)?;
+            }
+            // A non-UTF-8 charset compares its own bytes; UTF-8 keeps the
+            // collation weights of the normal path below.
+            if !sealdb_parser::charset::is_utf8_charset(&target) {
+                let encode = |expr: &ExprNode, bytes: &[u8]| -> Vec<u8> {
+                    if expr_charset_of(expr).as_deref() == Some("binary") {
+                        bytes.to_vec()
+                    } else {
+                        sealdb_parser::charset::encode_charset(
+                            &target,
+                            &String::from_utf8_lossy(bytes),
+                        )
+                    }
+                };
+                let lb = encode(&expr.left, lb);
+                let rb = encode(&expr.right, rb);
+                return Ok(compare_bytes(CollateMode::Bin, &lb, &rb));
+            }
+        }
     }
     // TiDB compares two JSON documents with `CompareBinaryJSON` (MySQL's JSON
     // ordering), not with the bytes of their serialized form: `{"k": 3.0}`
@@ -853,7 +919,382 @@ fn compare_json_numbers(a: &serde_json::Number, b: &serde_json::Number) -> std::
     x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
 }
 
-/// Format invalid bytes like TiDB `formatInvalidChars` (`\x80`).
+/// Declared charset of an expression's value (TiDB `FieldType.Charset`).
+///
+/// `None` means "UTF-8 text, no conversion": a number, a temporal, an unknown
+/// function result. A table column reports its own charset, a string literal
+/// `character_set_connection`, and the pass-through string functions the
+/// charset of their text argument (TiDB's "aggregate charset").
+fn expr_charset_of(expr: &ExprNode) -> Option<String> {
+    match expr {
+        ExprNode::Column(col) => base_column_name(&col.name).and_then(|base| {
+            COLUMN_INFO.with(|map| {
+                map.borrow()
+                    .get(&base)
+                    .map(|c| c.charset.to_ascii_lowercase())
+            })
+        }),
+        ExprNode::Value(v) => match &v.datum {
+            Datum::Bit(_) => Some("binary".to_string()),
+            Datum::Bytes(_) | Datum::Enum(_) => {
+                let (charset, _) = session_collation();
+                (!charset.is_empty()).then(|| charset.to_ascii_lowercase())
+            }
+            _ => None,
+        },
+        ExprNode::Cast(c) => {
+            let target = c.target.trim().to_ascii_uppercase();
+            if target.starts_with("BINARY") {
+                Some("binary".to_string())
+            } else {
+                target
+                    .strip_prefix("CHAR CHARSET ")
+                    .map(|charset| charset.trim_end_matches(')').trim().to_ascii_lowercase())
+            }
+        }
+        // `CONVERT(expr USING cs)` / `CHAR(expr USING cs)` are metadata-only
+        // wrappers that keep the operand's value but carry `cs` as their
+        // declared charset.
+        ExprNode::Func(f)
+            if f.name.eq_ignore_ascii_case("__convert_using")
+                || f.name.eq_ignore_ascii_case("__char_using") =>
+        {
+            f.args.get(1).and_then(|arg| match arg {
+                ExprNode::Value(v) => match &v.datum {
+                    Datum::Bytes(bytes) | Datum::Bit(bytes) => {
+                        Some(String::from_utf8_lossy(bytes).to_ascii_lowercase())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+        }
+        ExprNode::Func(f) => {
+            let name = f.name.to_ascii_uppercase();
+            // Builtins that return a binary string (TiDB `TypeBlob` /
+            // `TypeVarString` with the `binary` charset): their bytes are not
+            // interpreted in any text charset.
+            if matches!(
+                name.as_str(),
+                "COMPRESS" | "UNCOMPRESS" | "AES_ENCRYPT" | "AES_DECRYPT" | "ELT"
+            ) {
+                return Some("binary".to_string());
+            }
+            // Builtins whose result carries the aggregate charset of all their
+            // string arguments (`deriveCollation` + `inferCollation`).
+            let aggregated = matches!(
+                name.as_str(),
+                "CONCAT" | "CONCAT_WS" | "LPAD" | "RPAD" | "INSERT"
+            );
+            let start = if name == "CONCAT_WS" { 1 } else { 0 };
+            let args = f.args.get(start..).unwrap_or(&[]);
+            if aggregated {
+                aggregate_charset(args)
+            } else {
+                // Other builtins report the weakest string argument.
+                args.iter().find_map(expr_charset_of)
+            }
+        }
+        ExprNode::Binary(b) => aggregate_charset(&[(*b.left).clone(), (*b.right).clone()]),
+        _ => None,
+    }
+}
+
+/// TiDB `AggregateCharset` with `inferCollation` tie-breaking: a binary operand
+/// wins only when it is not weaker (higher coercibility) than the text operand;
+/// otherwise the binary collation wins and the result stays binary.
+fn aggregate_charset(args: &[ExprNode]) -> Option<String> {
+    let mut best: Option<(i64, Option<String>)> = None;
+    for arg in args {
+        let charset = expr_charset_of(arg);
+        let coer = static_coercibility(arg);
+        best = match best {
+            None => Some((coer, charset)),
+            Some((best_coer, best_charset)) => {
+                if coer < best_coer || (coer == best_coer && charset.as_deref() == Some("binary"))
+                {
+                    Some((coer, charset))
+                } else {
+                    Some((best_coer, best_charset))
+                }
+            }
+        };
+    }
+    match best {
+        Some((_, Some(charset))) => Some(charset),
+        // Numbers / temporals: keep "no conversion" unless the session charset
+        // itself needs one (the caller falls back to the session charset).
+        _ => None,
+    }
+}
+
+/// Bytes a binary-sensitive string function (HEX, LENGTH, MD5, …) inspects:
+/// the value re-encoded into the argument's own charset (TiDB evaluates the
+/// "Str" signature of the builtin on those bytes). UTF-8 / `binary` values
+/// keep their stored bytes.
+fn string_expr_charset_bytes(expr: &ExprNode, bytes: &[u8]) -> Vec<u8> {
+    match expr_charset_of(expr) {
+        Some(charset) if charset_needs_transform(&charset) => {
+            sealdb_parser::charset::encode_charset(&charset, &String::from_utf8_lossy(bytes))
+        }
+        _ => bytes.to_vec(),
+    }
+}
+
+/// TiDB `formatInvalidChars`: ASCII bytes verbatim, the rest as `\xNN`, at
+/// most 6 bytes followed by `...`.
+fn format_invalid_chars(src: &[u8]) -> String {
+    const MAX_BYTES_TO_SHOW: usize = 5;
+    let mut out = String::new();
+    for (i, byte) in src.iter().enumerate() {
+        if i > MAX_BYTES_TO_SHOW {
+            out.push_str("...");
+            break;
+        }
+        if *byte > 0x7f {
+            out.push_str(&format!("\\x{byte:X}"));
+        } else {
+            out.push(*byte as char);
+        }
+    }
+    out
+}
+
+/// TiDB error 3854 when a binary value cannot be read as `charset`. A
+/// predicate pushed into the coprocessor surfaces the same message as 1105
+/// (`dbterror.ClassExpression`), which is what `select.test` records.
+fn cannot_convert_string_error(charset: &str, bytes: &[u8]) -> Error {
+    let shown: String = format_invalid_chars(bytes).chars().take(64).collect();
+    let code = if in_filter_eval() {
+        ERR_UNKNOWN_ERROR
+    } else {
+        sealdb_errno::ERR_CANNOT_CONVERT_STRING
+    };
+    Error::new(
+        code,
+        format!("Cannot convert string '{shown}' from binary to {charset}"),
+    )
+}
+
+/// Character charset a mixed operation coerces binary operands into: the first
+/// non-binary string charset, else the connection charset (TiDB
+/// `AggregateCharset`). `None` when the binary collation wins the aggregate
+/// (`inferCollation`: the lowest coercibility wins, and the binary collation
+/// wins a tie), in which case binary operands stay binary.
+fn coercion_charset(exprs: &[&ExprNode]) -> Option<String> {
+    let mut best: Option<(i64, Option<String>)> = None;
+    for expr in exprs {
+        let charset = expr_charset_of(expr);
+        let coer = static_coercibility(expr);
+        best = match best {
+            None => Some((coer, charset)),
+            Some((best_coer, best_charset)) => {
+                if coer < best_coer || (coer == best_coer && charset.as_deref() == Some("binary"))
+                {
+                    Some((coer, charset))
+                } else {
+                    Some((best_coer, best_charset))
+                }
+            }
+        };
+    }
+    match best {
+        Some((_, Some(charset))) if charset != "binary" => Some(charset),
+        Some((_, Some(_))) => None,
+        _ => {
+            let (charset, _) = session_collation();
+            Some(if charset.is_empty() {
+                "utf8mb4".to_string()
+            } else {
+                charset.to_ascii_lowercase()
+            })
+        }
+    }
+}
+
+/// Whether the binary operand `binary_expr` is weaker than `other_expr` in the
+/// collation aggregate, i.e. TiDB wraps it with `from_binary` instead of letting
+/// the binary collation win.
+fn binary_loses_to(binary_expr: &ExprNode, other_expr: &ExprNode) -> bool {
+    static_coercibility(binary_expr) > static_coercibility(other_expr)
+}
+
+/// Validate a binary operand that is about to be coerced into `charset`.
+fn check_binary_conversion(expr: &ExprNode, value: &Datum, charset: &str) -> Result<()> {
+    if expr_charset_of(expr).as_deref() != Some("binary") {
+        return Ok(());
+    }
+    let bytes = value.as_bytes();
+    if sealdb_parser::charset::charset_bytes_are_valid(charset, &bytes) {
+        Ok(())
+    } else {
+        Err(cannot_convert_string_error(charset, &bytes))
+    }
+}
+
+/// TiDB `from_binary` + charset decode: a binary-charset operand takes the
+/// other operand's charset, so its raw bytes are read as `target` text. The
+/// caller keeps the value in its logical UTF-8 form.
+fn coerced_text(arg: &ExprNode, value: &Datum, target: &str) -> Result<Vec<u8>> {
+    if expr_charset_of(arg).as_deref() != Some("binary") {
+        return Ok(value.as_bytes());
+    }
+    let bytes = value.as_bytes();
+    if !sealdb_parser::charset::charset_bytes_are_valid(target, &bytes) {
+        return Err(cannot_convert_string_error(target, &bytes));
+    }
+    Ok(sealdb_parser::charset::decode_charset(target, &bytes).into_bytes())
+}
+
+/// Coerce one operand of a string comparison into `target`'s charset when it is
+/// a binary-charset value (TiDB `from_binary`); other datums pass through.
+fn coerce_cmp_datum(arg: &ExprNode, value: Datum, target: Option<&str>) -> Result<Datum> {
+    match target {
+        Some(target) if expr_charset_of(arg).as_deref() == Some("binary") => {
+            Ok(Datum::Bytes(coerced_text(arg, &value, target)?))
+        }
+        _ => Ok(value),
+    }
+}
+
+/// 1 if `charset` stores one byte per character (TiDB `EncodingTpBin` /
+/// latin1), so byte-oriented string functions see characters directly.
+fn charset_is_single_byte(charset: &str) -> bool {
+    let charset = charset.to_ascii_lowercase();
+    matches!(charset.as_str(), "binary" | "latin1" | "ascii")
+        || sealdb_parser::charset::is_utf8_charset(&charset)
+}
+
+/// Lowercase hex spelling of a byte string.
+fn hex_upper(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+/// Go `compress/zlib` stream: TiDB's `deflate()` uses it, and it writes the
+/// payload as a non-final block followed by an empty final stored block. Emit
+/// the same shape so `md5(compress(…))` matches TiDB byte-for-byte.
+fn go_zlib_deflate(data: &[u8]) -> Result<Vec<u8>> {
+    use flate2::{Compress, Compression, FlushCompress};
+    let mut c = Compress::new(Compression::default(), true);
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; data.len().max(64) + 1024];
+    let mut input = data;
+    loop {
+        let before = c.total_out();
+        c.compress(input, &mut buf, FlushCompress::Sync)
+            .map_err(|e| Error::new(sealdb_errno::ERR_UNKNOWN_ERROR, e.to_string()))?;
+        let wrote = (c.total_out() - before) as usize;
+        out.extend_from_slice(&buf[..wrote]);
+        let consumed = (c.total_in() as usize).min(data.len());
+        input = &data[consumed..];
+        // Once every byte is in, the sync flush has already emitted its empty
+        // stored block; another empty call would add a second one.
+        if input.is_empty() || wrote == 0 {
+            break;
+        }
+    }
+    // Go marks that empty stored block final (`BFINAL` set) instead of leaving
+    // the zlib sync marker. The block header is written right after the last
+    // bit of the preceding data block, so its position inside the header byte
+    // depends on how many bits that block used (`1000 0000` for 4 leftover
+    // bits). Try every offset and keep the one that inflates back to `data`.
+    let adler = adler32(data).to_be_bytes();
+    if out.len() >= 5 && out[out.len() - 4..] == [0x00, 0x00, 0xFF, 0xFF] {
+        let header = out.len() - 5;
+        for offset in 0..8 {
+            let mut candidate = out.clone();
+            candidate[header] |= 1 << offset;
+            candidate.extend_from_slice(&adler);
+            if zlib_stream_roundtrips(&candidate, data) {
+                return Ok(candidate);
+            }
+        }
+    }
+    out.extend_from_slice(&adler);
+    Ok(out)
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for byte in chunk {
+            a += u32::from(*byte);
+            b += a;
+        }
+        a %= MOD;
+        b %= MOD;
+    }
+    (b << 16) | a
+}
+
+/// Whether `stream` is a complete zlib stream inflating to exactly `data`
+/// (used to pick the right `BFINAL` bit when patching the sync marker).
+fn zlib_stream_roundtrips(stream: &[u8], data: &[u8]) -> bool {
+    use flate2::{Decompress, FlushDecompress, Status};
+    let mut d = Decompress::new(true);
+    let mut out = vec![0u8; data.len() + 1];
+    let Ok(status) = d.decompress(stream, &mut out, FlushDecompress::Finish) else {
+        return false;
+    };
+    d.total_out() as usize == data.len() && status == Status::StreamEnd && out[..data.len()] == *data
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// FIPS 180-1 SHA-1 (`sha1sum`); TiDB uses it for SHA(), SHA1() and PASSWORD().
+fn sha1_digest(data: &[u8]) -> Vec<u8> {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    h.iter().flat_map(|word| word.to_be_bytes()).collect()
+}
+
 /// Longest prefix of `bytes` that is valid UTF-8 (TiDB truncates a binary →
 /// char cast at the first invalid byte outside strict mode).
 fn utf8_valid_prefix(bytes: &[u8]) -> &[u8] {
@@ -870,31 +1311,9 @@ fn utf8_valid_prefix(bytes: &[u8]) -> &[u8] {
     &bytes[..0]
 }
 
-fn format_invalid_chars(src: &[u8]) -> String {
-    let mut out = String::new();
-    for (i, b) in src.iter().enumerate() {
-        if i > 5 {
-            out.push_str("...");
-            break;
-        }
-        if *b > 0x7f {
-            out.push_str(&format!("\\x{b:X}"));
-        } else {
-            out.push(*b as char);
-        }
-    }
-    out
-}
-
 fn ensure_utf8mb4_convertible(bytes: &[u8]) -> Result<()> {
     if std::str::from_utf8(bytes).is_err() {
-        return Err(Error::new(
-            ERR_UNKNOWN_ERROR,
-            format!(
-                "Cannot convert string '{}' from binary to utf8mb4",
-                format_invalid_chars(bytes)
-            ),
-        ));
+        return Err(cannot_convert_string_error("utf8mb4", bytes));
     }
     Ok(())
 }
@@ -1163,7 +1582,16 @@ fn check_col_vs_literal(
         }
         _ => return Ok(()),
     };
-    ensure_utf8mb4_convertible(bytes)
+    // Pushed-down predicates surface the conversion failure as 1105
+    // (`select.test`: `where a > 0x80`), unlike a projection's 3854.
+    if std::str::from_utf8(bytes).is_err() {
+        let shown: String = format_invalid_chars(bytes).chars().take(64).collect();
+        return Err(Error::new(
+            ERR_UNKNOWN_ERROR,
+            format!("Cannot convert string '{shown}' from binary to utf8mb4"),
+        ));
+    }
+    Ok(())
 }
 
 /// Locate the physical partition id for `values`, evaluating expression keys.
@@ -1325,7 +1753,7 @@ fn eval_binary(expr: &BinaryOpExpr, schema: &[String], row: &[Datum]) -> Result<
             return Ok(bool_datum(false));
         }
         return Ok(bool_datum(
-            compare_for_op(expr, &left, &right, Op::NullSafeEq)?.is_eq(),
+            compare_for_op(expr, &left, &right, Op::NullSafeEq, schema, row)?.is_eq(),
         ));
     }
     if left.is_null() || right.is_null() {
@@ -1508,22 +1936,22 @@ fn eval_binary(expr: &BinaryOpExpr, schema: &[String], row: &[Datum]) -> Result<
             Ok(Datum::I64((datum_as_i128(&left)? % ri) as i64))
         }
         Op::Eq => Ok(bool_datum(
-            compare_for_op(expr, &left, &right, Op::Eq)?.is_eq(),
+            compare_for_op(expr, &left, &right, Op::Eq, schema, row)?.is_eq(),
         )),
         Op::Ne => Ok(bool_datum(
-            !compare_for_op(expr, &left, &right, Op::Ne)?.is_eq(),
+            !compare_for_op(expr, &left, &right, Op::Ne, schema, row)?.is_eq(),
         )),
         Op::Lt => Ok(bool_datum(
-            compare_for_op(expr, &left, &right, Op::Lt)?.is_lt(),
+            compare_for_op(expr, &left, &right, Op::Lt, schema, row)?.is_lt(),
         )),
         Op::Le => Ok(bool_datum(
-            compare_for_op(expr, &left, &right, Op::Le)?.is_le(),
+            compare_for_op(expr, &left, &right, Op::Le, schema, row)?.is_le(),
         )),
         Op::Gt => Ok(bool_datum(
-            compare_for_op(expr, &left, &right, Op::Gt)?.is_gt(),
+            compare_for_op(expr, &left, &right, Op::Gt, schema, row)?.is_gt(),
         )),
         Op::Ge => Ok(bool_datum(
-            compare_for_op(expr, &left, &right, Op::Ge)?.is_ge(),
+            compare_for_op(expr, &left, &right, Op::Ge, schema, row)?.is_ge(),
         )),
         Op::LeftShift | Op::RightShift => {
             if matches!(left, Datum::Null) || matches!(right, Datum::Null) {
@@ -1958,9 +2386,8 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 }
             }
         }
-        // `expr COLLATE name` / `CONVERT(expr USING charset)`: metadata-only
-        // wrappers, the value is the operand unchanged.
-        "__COLLATE" | "__CONVERT_USING" => {
+        // `expr COLLATE name`: metadata-only wrapper, the value is unchanged.
+        "__COLLATE" => {
             let arg = func.args.first().ok_or_else(|| {
                 Error::new(
                     sealdb_errno::ERR_WRONG_ARGUMENTS,
@@ -1969,6 +2396,8 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             })?;
             eval_expr_with_row(arg, schema, row)
         }
+        // `CONVERT(expr USING charset)` (TiDB `builtinConvertSig`).
+        "__CONVERT_USING" => eval_convert_using(func, schema, row),
         // Hidden collation-aware key wrapper used by hash joins: string
         // operands become their collation sort key so raw byte equality in the
         // hash table matches SQL equality under the derived collation.
@@ -2395,7 +2824,21 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             if index < 1 || index as usize >= func.args.len() {
                 return Ok(Datum::Null);
             }
-            eval_expr_with_row(&func.args[index as usize], schema, row)
+            let arg = &func.args[index as usize];
+            let value = eval_expr_with_row(arg, schema, row)?;
+            // TiDB `elt` returns the selected argument's own-charset bytes: a
+            // gbk enum / string label becomes its GBK encoding.
+            match &value {
+                Datum::Bytes(bytes) => Ok(Datum::Bytes(string_expr_charset_bytes(arg, bytes))),
+                // Keep ENUM/SET values (their numeric value still compares as
+                // an integer), but spell the label in the argument's charset so
+                // `hex(elt(…))` sees the source encoding.
+                Datum::Enum(e) => Ok(Datum::Enum(sealdb_types::EnumValue {
+                    label: string_expr_charset_bytes(arg, &e.label),
+                    number: e.number,
+                })),
+                _ => Ok(value),
+            }
         }
         // Hidden comparison markers rewritten by the planner with the
         // collation derived from the operands (TiDB `deriveCollation`): a
@@ -2413,11 +2856,14 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 Datum::Bytes(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                 _ => String::new(),
             };
+            let target = coercion_charset(&[&func.args[2], &func.args[3]]);
             let left = eval_expr_with_row(&func.args[2], schema, row)?;
             let right = eval_expr_with_row(&func.args[3], schema, row)?;
             if left.is_null() || right.is_null() {
                 return Ok(Datum::Null);
             }
+            let left = coerce_cmp_datum(&func.args[2], left, target.as_deref())?;
+            let right = coerce_cmp_datum(&func.args[3], right, target.as_deref())?;
             let ord = compare_under(mode, &left, &right)?;
             use std::cmp::Ordering;
             let matched = match op.as_str() {
@@ -2431,13 +2877,14 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             };
             Ok(bool_datum(matched))
         }
-        // `expr COLLATE <name>` / `expr CONVERT USING <cs>`: collation is a
-        // comparison attribute, so evaluating the operand keeps its value. An
-        // aggregate argument depends on this (`min(a collate utf8mb4_bin)`).
-        "__collate" | "__convert_using" => match func.args.first() {
+        // `expr COLLATE <name>`: collation is a comparison attribute, so
+        // evaluating the operand keeps its value. An aggregate argument depends
+        // on this (`min(a collate utf8mb4_bin)`).
+        "__collate" => match func.args.first() {
             Some(arg) => eval_expr_with_row(arg, schema, row),
             None => Ok(Datum::Null),
         },
+        // MySQL `CONVERT(expr USING cs)` is handled above (`__CONVERT_USING`).
         "__STR_BETWEEN" => {
             if func.args.len() != 4 {
                 return Err(Error::new(
@@ -2446,12 +2893,16 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 ));
             }
             let mode = marker_collation(&func.args[0]);
+            let target = coercion_charset(&[&func.args[1], &func.args[2], &func.args[3]]);
             let value = eval_expr_with_row(&func.args[1], schema, row)?;
             let low = eval_expr_with_row(&func.args[2], schema, row)?;
             let high = eval_expr_with_row(&func.args[3], schema, row)?;
             if value.is_null() || low.is_null() || high.is_null() {
                 return Ok(Datum::Null);
             }
+            let value = coerce_cmp_datum(&func.args[1], value, target.as_deref())?;
+            let low = coerce_cmp_datum(&func.args[2], low, target.as_deref())?;
+            let high = coerce_cmp_datum(&func.args[3], high, target.as_deref())?;
             use std::cmp::Ordering;
             let above = compare_under(mode, &value, &low)? != Ordering::Less;
             let below = compare_under(mode, &value, &high)? != Ordering::Greater;
@@ -2465,6 +2916,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 ));
             }
             let mode = marker_collation(&func.args[0]);
+            let target = coercion_charset(&[&func.args[1], &func.args[2]]);
             let value = eval_expr_with_row(&func.args[1], schema, row)?;
             let pattern = eval_expr_with_row(&func.args[2], schema, row)?;
             let not = matches!(
@@ -2474,6 +2926,8 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             if value.is_null() || pattern.is_null() {
                 return Ok(Datum::Null);
             }
+            let value = coerce_cmp_datum(&func.args[1], value, target.as_deref())?;
+            let pattern = coerce_cmp_datum(&func.args[2], pattern, target.as_deref())?;
             let text: Vec<char> = String::from_utf8_lossy(&value.as_bytes()).chars().collect();
             let pat: Vec<char> = String::from_utf8_lossy(&pattern.as_bytes())
                 .chars()
@@ -2492,6 +2946,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 ));
             }
             let mode = marker_collation(&func.args[0]);
+            let target = coercion_charset(&func.args[1..].iter().collect::<Vec<_>>());
             let value = eval_expr_with_row(&func.args[1], schema, row)?;
             let not = matches!(
                 eval_expr_with_row(&func.args[2], schema, row)?,
@@ -2500,6 +2955,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             if value.is_null() {
                 return Ok(Datum::Null);
             }
+            let value = coerce_cmp_datum(&func.args[1], value, target.as_deref())?;
             let mut saw_null = false;
             for arg in &func.args[3..] {
                 let item = eval_expr_with_row(arg, schema, row)?;
@@ -2507,6 +2963,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                     saw_null = true;
                     continue;
                 }
+                let item = coerce_cmp_datum(arg, item, target.as_deref())?;
                 if compare_under(mode, &value, &item)? == std::cmp::Ordering::Equal {
                     return Ok(bool_datum(!not));
                 }
@@ -2693,21 +3150,62 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             if newstr.is_null() {
                 return Ok(Datum::Null);
             }
-            let text = String::from_utf8_lossy(&text.as_bytes()).into_owned();
-            let chars: Vec<char> = text.chars().collect();
-            let n = chars.len() as i64;
             let pos = pos.as_i64()?;
-            if pos < 1 || pos > n {
-                return Ok(Datum::Bytes(text.into_bytes()));
+            let len = len.as_i64()?;
+            let target = coercion_charset(&[&func.args[0], &func.args[3]]);
+            match target {
+                // Text result: operate on characters of the decoded text and
+                // keep the logical UTF-8 form (the declared charset re-encodes
+                // it at the boundary).
+                Some(target) => {
+                    let text = String::from_utf8_lossy(&coerced_text(
+                        &func.args[0],
+                        &text,
+                        &target,
+                    )?)
+                    .into_owned();
+                    let newstr = String::from_utf8_lossy(&coerced_text(
+                        &func.args[3],
+                        &newstr,
+                        &target,
+                    )?)
+                    .into_owned();
+                    let chars: Vec<char> = text.chars().collect();
+                    let n = chars.len() as i64;
+                    if pos < 1 || pos > n {
+                        return Ok(Datum::Bytes(text.into_bytes()));
+                    }
+                    let len = if len < 0 || len > n - pos + 1 {
+                        n - pos + 1
+                    } else {
+                        len
+                    };
+                    let mut out: String = chars[..(pos - 1) as usize].iter().collect();
+                    out.push_str(&newstr);
+                    out.extend(chars[(pos - 1 + len) as usize..].iter());
+                    Ok(Datum::Bytes(out.into_bytes()))
+                }
+                // Binary result: the binary collation wins the aggregate, so
+                // INSERT works byte-wise on the operands' own-charset bytes.
+                None => {
+                    let bytes = string_expr_charset_bytes(&func.args[0], &text.as_bytes());
+                    let newstr = string_expr_charset_bytes(&func.args[3], &newstr.as_bytes());
+                    let n = bytes.len() as i64;
+                    if pos < 1 || pos > n {
+                        return Ok(Datum::Bytes(bytes));
+                    }
+                    let len = if len < 0 || len > n - pos + 1 {
+                        n - pos + 1
+                    } else {
+                        len
+                    };
+                    let mut out = Vec::with_capacity(bytes.len() + newstr.len());
+                    out.extend_from_slice(&bytes[..(pos - 1) as usize]);
+                    out.extend_from_slice(&newstr);
+                    out.extend_from_slice(&bytes[(pos - 1 + len) as usize..]);
+                    Ok(Datum::Bytes(out))
+                }
             }
-            let mut len = len.as_i64()?;
-            if len < 0 || len > n - pos + 1 {
-                len = n - pos + 1;
-            }
-            let mut out: String = chars[..(pos - 1) as usize].iter().collect();
-            out.push_str(&String::from_utf8_lossy(&newstr.as_bytes()));
-            out.extend(chars[(pos - 1 + len) as usize..].iter());
-            Ok(Datum::Bytes(out.into_bytes()))
         }
         // `EXPORT_SET(bits, on, off[, sep[, nbits]])`.
         "EXPORT_SET" => {
@@ -2780,20 +3278,13 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             if value.is_null() {
                 return Ok(Datum::Null);
             }
-            let bytes = value.as_bytes();
+            let bytes = string_expr_charset_bytes(&func.args[0], &value.as_bytes());
+            let bytes = bytes.as_slice();
             // MySQL stores empty strings uncompressed.
             if bytes.is_empty() {
                 return Ok(Datum::Bytes(Vec::new()));
             }
-            use std::io::Write as _;
-            let mut encoder =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-            encoder
-                .write_all(&bytes)
-                .map_err(|e| Error::new(sealdb_errno::ERR_UNKNOWN_ERROR, e.to_string()))?;
-            let mut compressed = encoder
-                .finish()
-                .map_err(|e| Error::new(sealdb_errno::ERR_UNKNOWN_ERROR, e.to_string()))?;
+            let mut compressed = go_zlib_deflate(bytes)?;
             // The tail '.' keeps a trailing space from being lost in a CHAR
             // column (TiDB `builtinCompressSig`).
             if compressed.last() == Some(&b' ') {
@@ -2831,8 +3322,16 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 return Ok(Datum::Null);
             }
             let out = match &v {
-                // String/binary: two uppercase hex digits per byte.
-                Datum::Bytes(b) => b.iter().map(|x| format!("{x:02X}")).collect::<String>(),
+                // String/binary: two uppercase hex digits per byte, in the
+                // argument's own charset (`hex('一')` under gbk connection is
+                // `D2BB`, `hex(gbk_col)` is the column's GBK bytes).
+                Datum::Bytes(b) => {
+                    let bytes = string_expr_charset_bytes(&func.args[0], b);
+                    bytes
+                        .iter()
+                        .map(|x| format!("{x:02X}"))
+                        .collect::<String>()
+                }
                 // BIT is numeric: leading zero bytes never appear in HEX.
                 Datum::Bit(b) => format!(
                     "{:X}",
@@ -2853,12 +3352,12 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                     };
                     text.bytes().map(|x| format!("{x:02X}")).collect::<String>()
                 }
-                // ENUM/SET hex is taken over the label text (MySQL string path).
-                Datum::Enum(e) => e
-                    .label
-                    .iter()
-                    .map(|x| format!("{x:02X}"))
-                    .collect::<String>(),
+                // ENUM/SET hex is taken over the label text in the argument's
+                // charset (a gbk enum label hexes to its GBK bytes).
+                Datum::Enum(e) => {
+                    let bytes = string_expr_charset_bytes(&func.args[0], &e.label);
+                    bytes.iter().map(|x| format!("{x:02X}")).collect::<String>()
+                }
                 Datum::Null => return Ok(Datum::Null),
             };
             Ok(Datum::Bytes(out.into_bytes()))
@@ -2905,13 +3404,30 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                     "CONCAT requires at least 1 argument",
                 ));
             }
+            // `None` when the binary collation wins: the result keeps raw
+            // charset bytes. Otherwise the result is text and a binary argument
+            // is decoded as the result charset (TiDB `from_binary`).
+            let target = coercion_charset(&func.args.iter().collect::<Vec<_>>());
             let mut out = Vec::new();
             for arg in &func.args {
                 let v = eval_expr_with_row(arg, schema, row)?;
                 if v.is_null() {
                     return Ok(Datum::Null);
                 }
-                out.extend_from_slice(v.as_bytes().as_slice());
+                match &target {
+                    None => out.extend_from_slice(&string_expr_charset_bytes(arg, &v.as_bytes())),
+                    Some(target) => {
+                        check_binary_conversion(arg, &v, target)?;
+                        if expr_is_binary_charset(arg) {
+                            out.extend_from_slice(
+                                sealdb_parser::charset::decode_charset(target, &v.as_bytes())
+                                    .as_bytes(),
+                            );
+                        } else {
+                            out.extend_from_slice(&v.as_bytes());
+                        }
+                    }
+                }
             }
             Ok(Datum::Bytes(out))
         }
@@ -2962,14 +3478,28 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 text.chars().rev().collect::<String>().into_bytes(),
             ))
         }
-        // MySQL `AES_ENCRYPT(str, key[, iv])` / `AES_DECRYPT(...)`: AES with a
-        // zero-padded key and PKCS#7 padding; `block_encryption_mode` picks the
-        // key length and ECB/CBC/OFB.
+        // MySQL `AES_ENCRYPT(str, key[, iv])` / `AES_DECRYPT(...)`:
+        // `block_encryption_mode` picks the key length and chaining mode; the
+        // IV is required (and must be a full block) for every non-ECB mode.
         "AES_ENCRYPT" | "AES_DECRYPT" => {
+            let encrypt = func.name.eq_ignore_ascii_case("AES_ENCRYPT");
+            let mode = self::block_encryption_mode();
             if !(2..=3).contains(&func.args.len()) {
                 return Err(Error::new(
                     sealdb_errno::ERR_WRONG_ARGUMENTS,
                     "AES function requires 2 or 3 arguments",
+                ));
+            }
+            if encrypt && mode.iv_required() && func.args.len() != 3 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+                    "Incorrect parameter count in the call to native function 'aes_encrypt'",
+                ));
+            }
+            if !encrypt && mode.iv_required() && func.args.len() != 3 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+                    "Incorrect parameter count in the call to native function 'aes_decrypt'",
                 ));
             }
             let data = eval_expr_with_row(&func.args[0], schema, row)?;
@@ -2978,27 +3508,49 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 Some(expr) => eval_expr_with_row(expr, schema, row)?,
                 None => Datum::Null,
             };
-            if data.is_null() || key.is_null() {
+            if data.is_null() || key.is_null() || (func.args.len() == 3 && iv.is_null()) {
                 return Ok(Datum::Null);
             }
-            let iv_bytes = if iv.is_null() {
-                Vec::new()
-            } else {
-                iv.as_bytes()
-            };
-            let mode = self::block_encryption_mode();
-            if func.name.eq_ignore_ascii_case("AES_ENCRYPT") {
-                return Ok(Datum::Bytes(crate::encryption::aes_encrypt(
-                    &data.as_bytes(),
-                    &key.as_bytes(),
-                    &iv_bytes,
+            let data_bytes = string_expr_charset_bytes(&func.args[0], &data.as_bytes());
+            let key_bytes = string_expr_charset_bytes(&func.args[1], &key.as_bytes());
+            let iv_bytes = func
+                .args
+                .get(2)
+                .map(|expr| string_expr_charset_bytes(expr, &iv.as_bytes()));
+            let out = if encrypt {                crate::encryption::aes_encrypt(
+                    &data_bytes,
+                    &key_bytes,
+                    iv_bytes.as_deref(),
                     mode,
-                )));
-            }
-            match crate::encryption::aes_decrypt(&data.as_bytes(), &key.as_bytes(), &iv_bytes, mode)
-            {
-                Some(out) => Ok(Datum::Bytes(out)),
-                None => Ok(Datum::Null),
+                )
+            } else {
+                crate::encryption::aes_decrypt(
+                    &data_bytes,
+                    &key_bytes,
+                    iv_bytes.as_deref(),
+                    mode,
+                )
+            };
+            match out {
+                Ok(bytes) => Ok(Datum::Bytes(bytes)),
+                // Missing/short IV is an argument error; corrupt data and a bad
+                // padding both yield NULL (TiDB `builtinAesDecryptSig`).
+                Err(crate::encryption::AesError::MissingIv) => Err(Error::new(
+                    sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+                    format!(
+                        "Incorrect parameter count in the call to native function '{}'",
+                        if encrypt { "aes_encrypt" } else { "aes_decrypt" }
+                    ),
+                )),
+                Err(crate::encryption::AesError::ShortIv) => Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    format!(
+                        "The initialization vector supplied to {} is too short. Must be at least {} bytes long",
+                        if encrypt { "aes_encrypt" } else { "aes_decrypt" },
+                        16
+                    ),
+                )),
+                Err(_) => Ok(Datum::Null),
             }
         }
         // MySQL `MD5(str)`: lowercase hex digest; NULL in → NULL.
@@ -3013,7 +3565,8 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             if v.is_null() {
                 return Ok(Datum::Null);
             }
-            let digest = sealdb_meta::model::key_hash::md5(&v.as_bytes());
+            let bytes = string_expr_charset_bytes(&func.args[0], &v.as_bytes());
+            let digest = sealdb_meta::model::key_hash::md5(&bytes);
             let mut out = String::with_capacity(32);
             for b in digest {
                 out.push_str(&format!("{b:02x}"));
@@ -3033,12 +3586,19 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 return Ok(Datum::Null);
             }
             Ok(Datum::U64(u64::from(
-                sealdb_meta::model::key_hash::crc32_ieee(&v.as_bytes()),
+                sealdb_meta::model::key_hash::crc32_ieee(&string_expr_charset_bytes(
+                    &func.args[0],
+                    &v.as_bytes(),
+                )),
             )))
         }
         // MySQL `LOWER(str)` / `UPPER(str)`: case-fold the text argument.
         "LOWER" | "LCASE" => eval_case_convert(func, schema, row, false),
         "UPPER" | "UCASE" => eval_case_convert(func, schema, row, true),
+        // MySQL `LPAD(str, len, padstr)` / `RPAD(…)`: pad to `len` characters
+        // (or bytes when the binary collation wins), truncating otherwise.
+        "LPAD" => eval_pad(func, schema, row, true),
+        "RPAD" => eval_pad(func, schema, row, false),
         "SUBSTRING" | "SUBSTR" | "MID" => eval_substring(func, schema, row),
         "LEFT" => eval_left_right(func, schema, row, true),
         "RIGHT" => eval_left_right(func, schema, row, false),
@@ -3084,7 +3644,8 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             if v.is_null() {
                 return Ok(Datum::Null);
             }
-            Ok(Datum::Bytes(mysql_base64_encode(&v.as_bytes())))
+            let bytes = string_expr_charset_bytes(&func.args[0], &v.as_bytes());
+            Ok(Datum::Bytes(mysql_base64_encode(&bytes)))
         }
         "FROM_BASE64" => {
             if func.args.len() != 1 {
@@ -3246,6 +3807,157 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             let n = v.as_i64()?.max(0) as usize;
             Ok(Datum::Bytes(vec![b' '; n]))
         }
+        // MySQL `ASCII(str)`: the numeric value of the leftmost *byte* of the
+        // value in its own charset (`ascii(gbk_col)` → GBK lead byte).
+        "ASCII" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "ASCII requires 1 argument",
+                ));
+            }
+            let v = eval_expr_with_row(&func.args[0], schema, row)?;
+            if v.is_null() {
+                return Ok(Datum::Null);
+            }
+            let bytes = string_expr_charset_bytes(&func.args[0], &v.as_bytes());
+            Ok(Datum::I64(i64::from(*bytes.first().unwrap_or(&0))))
+        }
+        // MySQL `ORD(str)` (TiDB `calcOrd`): the leftmost *character* of the
+        // value in its charset, as a big-endian integer.
+        "ORD" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "ORD requires 1 argument",
+                ));
+            }
+            let v = eval_expr_with_row(&func.args[0], schema, row)?;
+            if v.is_null() {
+                return Ok(Datum::Null);
+            }
+            // A binary-charset value reports its very first byte (TiDB's
+            // `EncodingBin.Peek` is one byte wide).
+            if expr_charset_of(&func.args[0]).as_deref() == Some("binary") {
+                return Ok(Datum::I64(i64::from(v.as_bytes().first().copied().unwrap_or(0))));
+            }
+            let text = String::from_utf8_lossy(&v.as_bytes()).into_owned();
+            let Some(ch) = text.chars().next() else {
+                return Ok(Datum::I64(0));
+            };
+            let charset = expr_charset_of(&func.args[0]).unwrap_or_else(|| "utf8mb4".into());
+            let mut buf = [0u8; 4];
+            let encoded =
+                sealdb_parser::charset::encode_charset(&charset, ch.encode_utf8(&mut buf));
+            let width = if charset_is_single_byte(&charset) {
+                ch.len_utf8()
+            } else {
+                2.min(encoded.len())
+            };
+            let mut value = 0i64;
+            for byte in &encoded[..width.min(encoded.len())] {
+                value = (value << 8) | i64::from(*byte);
+            }
+            Ok(Datum::I64(value))
+        }
+        // MySQL `SHA1(str)` / `SHA(str)`: lowercase hex SHA-1 digest.
+        "SHA" | "SHA1" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    format!("{} requires 1 argument", func.name),
+                ));
+            }
+            let v = eval_expr_with_row(&func.args[0], schema, row)?;
+            if v.is_null() {
+                return Ok(Datum::Null);
+            }
+            let bytes = string_expr_charset_bytes(&func.args[0], &v.as_bytes());
+            Ok(Datum::Bytes(hex_lower(&sha1_digest(&bytes)).into_bytes()))
+        }
+        // MySQL `SHA2(str, hash_length)`: hex digest; only 0 (=256), 224, 256,
+        // 384 and 512 are accepted, anything else is NULL.
+        "SHA2" => {
+            if func.args.len() != 2 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "SHA2 requires 2 arguments",
+                ));
+            }
+            let v = eval_expr_with_row(&func.args[0], schema, row)?;
+            let n = eval_expr_with_row(&func.args[1], schema, row)?;
+            if v.is_null() || n.is_null() {
+                return Ok(Datum::Null);
+            }
+            let Ok(bits) = n.display().parse::<i64>() else {
+                return Ok(Datum::Null);
+            };
+            let bytes = string_expr_charset_bytes(&func.args[0], &v.as_bytes());
+            let digest = match bits {
+                0 | 256 => {
+                    use sha2::Digest;
+                    sha2::Sha256::digest(&bytes).to_vec()
+                }
+                224 => {
+                    use sha2::Digest;
+                    sha2::Sha224::digest(&bytes).to_vec()
+                }
+                384 => {
+                    use sha2::Digest;
+                    sha2::Sha384::digest(&bytes).to_vec()
+                }
+                512 => {
+                    use sha2::Digest;
+                    sha2::Sha512::digest(&bytes).to_vec()
+                }
+                _ => return Ok(Datum::Null),
+            };
+            Ok(Datum::Bytes(hex_lower(&digest).into_bytes()))
+        }
+        // MySQL `PASSWORD(str)`: `*` + hex SHA-1 of the SHA-1 digest
+        // (`mysql_native_password` storage form).
+        "PASSWORD" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "PASSWORD requires 1 argument",
+                ));
+            }
+            let v = eval_expr_with_row(&func.args[0], schema, row)?;
+            if v.is_null() {
+                return Ok(Datum::Null);
+            }
+            let bytes = string_expr_charset_bytes(&func.args[0], &v.as_bytes());
+            let inner = sha1_digest(&bytes);
+            let outer = sha1_digest(&inner);
+            Ok(Datum::Bytes(format!("*{}", hex_upper(&outer)).into_bytes()))
+        }
+        // MySQL `ENCODE(str, passwd)` / `DECODE(crypt, passwd)`: XOR with the
+        // password bytes (the pair is symmetric), producing a binary string.
+        "ENCODE" | "DECODE" => {
+            if func.args.len() != 2 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    format!("{} requires 2 arguments", func.name),
+                ));
+            }
+            let v = eval_expr_with_row(&func.args[0], schema, row)?;
+            let pass = eval_expr_with_row(&func.args[1], schema, row)?;
+            if v.is_null() || pass.is_null() {
+                return Ok(Datum::Null);
+            }
+            let bytes = v.as_bytes();
+            let key = string_expr_charset_bytes(&func.args[1], &pass.as_bytes());
+            if key.is_empty() {
+                return Ok(Datum::Bytes(bytes));
+            }
+            let out: Vec<u8> = bytes
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ key[i % key.len()])
+                .collect();
+            Ok(Datum::Bytes(out))
+        }
         // MySQL `LENGTH`/`OCTET_LENGTH`: byte length; `CHAR_LENGTH` counts characters.
         "LENGTH" | "OCTET_LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" => {
             if func.args.len() != 1 {
@@ -3258,7 +3970,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             if v.is_null() {
                 return Ok(Datum::Null);
             }
-            let bytes = v.as_bytes();
+            let bytes = string_expr_charset_bytes(&func.args[0], &v.as_bytes());
             let name = func.name.to_ascii_uppercase();
             let n = if name == "LENGTH" || name == "OCTET_LENGTH" {
                 bytes.len() as i64
@@ -3355,20 +4067,9 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             Ok(Datum::Bytes(format!("{y:04}-{m:02}-{d:02}").into_bytes()))
         }
         // MySQL `CHAR(N, …)`: the utf8mb4 string of the given code points.
-        "CHAR" => {
-            let mut out = String::new();
-            for arg in &func.args {
-                let value = eval_expr_with_row(arg, schema, row)?;
-                if value.is_null() {
-                    continue;
-                }
-                let code = (value.as_i64()? as u64 & u64::from(u32::MAX)) as u32;
-                if let Some(ch) = char::from_u32(code) {
-                    out.push(ch);
-                }
-            }
-            Ok(Datum::Bytes(out.into_bytes()))
-        }
+        "CHAR" => eval_char(func, schema, row),
+        // MySQL `CHAR(expr USING cs)` (`rewrite_char_using_charset`).
+        "__CHAR_USING" => eval_char_using(func, schema, row),
         "YEAR" => eval_date_part(func, schema, row, |t| i64::from(t.year)),
         // `EXTRACT(<unit> FROM <expr>)`: TiDB `builtinExtractSig`.
         "EXTRACT" => eval_extract(func, schema, row),
@@ -5197,6 +5898,130 @@ pub fn clear_binary_columns() {
     BINARY_COLUMN_NAMES.with(|set| set.borrow_mut().clear());
 }
 
+/// Base column name (last label segment, hidden-column prefix stripped).
+fn base_column_name(name: &str) -> Option<String> {
+    let base = name
+        .rsplit('.')
+        .next()
+        .unwrap_or(name)
+        .trim_start_matches('\u{1}')
+        .to_ascii_lowercase();
+    (!base.is_empty()).then_some(base)
+}
+
+/// Clear per-column result metadata (charset / JSON flag) for this statement.
+pub fn clear_column_charsets() {
+    COLUMN_INFO.with(|map| map.borrow_mut().clear());
+}
+
+/// Register every column's result metadata from a table's FieldTypes.
+pub fn note_column_charsets_from_table(info: &TableInfo) {
+    COLUMN_INFO.with(|map| {
+        let mut map = map.borrow_mut();
+        for col in &info.columns {
+            if let Some(base) = base_column_name(col.name.o()) {
+                map.insert(
+                    base,
+                    ResultColumn {
+                        charset: col.field_type.charset.to_ascii_lowercase(),
+                        json: col.field_type.tp == sealdb_types::field_type::TYPE_JSON,
+                    },
+                );
+            }
+        }
+    });
+}
+
+/// Publish the session's `character_set_results` for result encoding. An
+/// empty value mirrors TiDB's `character_set_results = NULL`.
+pub fn set_results_charset(charset: impl Into<String>) {
+    RESULTS_CHARSET.with(|cell| *cell.borrow_mut() = Some(charset.into()));
+}
+
+/// Publish the session's `character_set_client`.
+pub fn set_client_charset(charset: impl Into<String>) {
+    CLIENT_CHARSET.with(|cell| *cell.borrow_mut() = charset.into());
+}
+
+/// Re-encode decoded UTF-8 text back into the client charset bytes — the exact
+/// bytes the client sent for a string literal. `JSON` targets parse those raw
+/// bytes (TiDB `castJSONFromString`). `None` when the client charset is
+/// UTF-8-ish.
+pub fn client_charset_bytes(text: &str) -> Option<Vec<u8>> {
+    let charset = CLIENT_CHARSET.with(|cell| cell.borrow().clone());
+    if !charset_needs_transform(&charset) {
+        return None;
+    }
+    Some(sealdb_parser::charset::encode_charset(&charset, text))
+}
+
+/// Re-encode decoded UTF-8 text into `character_set_connection` bytes — the
+/// representation a TiDB datum carries. `BLOB`/`BINARY`/`JSON` targets keep
+/// those bytes verbatim. `None` when the connection charset is UTF-8-ish, in
+/// which case the stored UTF-8 bytes are already the connection bytes.
+pub fn connection_charset_bytes(text: &str) -> Option<Vec<u8>> {
+    let (charset, _) = session_collation();
+    if !charset_needs_transform(&charset) {
+        return None;
+    }
+    Some(sealdb_parser::charset::encode_charset(&charset, text))
+}
+
+/// Whether `charset` needs a real transform (`utf8*`, `latin1`, `binary` and
+/// the empty NULL marker pass UTF-8 bytes through).
+fn charset_needs_transform(charset: &str) -> bool {
+    !(charset.is_empty()
+        || charset.eq_ignore_ascii_case("binary")
+        || charset.eq_ignore_ascii_case("latin1")
+        || sealdb_parser::charset::is_utf8_charset(charset))
+}
+
+/// Charset whose bytes the text protocol expects for one output column
+/// (TiDB `ResultEncoder.EncodeData`). `None` sends the stored UTF-8 as-is.
+fn result_data_charset(label: &str) -> Option<String> {
+    // No `character_set_results` published: the session never asked for a
+    // conversion (TiDB would use the column charset, which is UTF-8 here).
+    let results = RESULTS_CHARSET.with(|cell| cell.borrow().clone())?;
+    let column = base_column_name(label)
+        .and_then(|base| COLUMN_INFO.with(|map| map.borrow().get(&base).cloned()))
+        .unwrap_or_default();
+    // JSON is always treated as utf8 (TiDB `TypeJSON` branch).
+    if column.json {
+        return None;
+    }
+    let results_inactive = results.is_empty() || results.eq_ignore_ascii_case("binary");
+    let target = if results_inactive || column.charset == "binary" {
+        column.charset
+    } else {
+        results
+    };
+    charset_needs_transform(&target).then_some(target)
+}
+
+/// Encode one string cell for the text protocol (TiDB `EncodeData`). The
+/// returned text is the client-visible byte sequence rendered as UTF-8.
+pub fn encode_result_data(label: &str, text: &str) -> String {
+    match result_data_charset(label) {
+        Some(charset) => {
+            String::from_utf8_lossy(&sealdb_parser::charset::encode_charset(&charset, text))
+                .into_owned()
+        }
+        None => text.to_string(),
+    }
+}
+
+/// Encode a column label / metadata string for the text protocol
+/// (TiDB `EncodeMeta`, which always uses `@@character_set_results`).
+pub fn encode_result_meta(text: &str) -> String {
+    let Some(results) = RESULTS_CHARSET.with(|cell| cell.borrow().clone()) else {
+        return text.to_string();
+    };
+    if !charset_needs_transform(&results) {
+        return text.to_string();
+    }
+    String::from_utf8_lossy(&sealdb_parser::charset::encode_charset(&results, text)).into_owned()
+}
+
 /// Clear FLOAT column names registered for the current statement.
 pub fn clear_float_columns() {
     FLOAT_COLUMN_NAMES.with(|set| set.borrow_mut().clear());
@@ -5307,7 +6132,21 @@ fn eval_case_convert(
         return Ok(Datum::Bytes(v.as_bytes()));
     }
     let text = String::from_utf8_lossy(&v.as_bytes()).into_owned();
-    let out = if upper {
+    // TiDB `EncodingGBKImpl.ToUpper` applies `strings.ToUpperSpecial(GBKCase,
+    // gbkBytes)`: the GBK bytes of a CJK / accented character are not valid
+    // UTF-8, so only ASCII letters change case.
+    let charset = expr_charset_of(&func.args[0]).unwrap_or_default();
+    let out = if charset_needs_transform(&charset) {
+        text.chars()
+            .map(|ch| {
+                if upper {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                }
+            })
+            .collect::<String>()
+    } else if upper {
         text.to_uppercase()
     } else {
         text.to_lowercase()
@@ -5457,8 +6296,172 @@ fn eval_trim_string(
 /// MySQL `LOCATE(substr, str[, pos])` (and `INSTR(str, substr)` when `swap`).
 /// Positions and the start offset are 1-based characters; case folding follows
 /// the current collation.
-fn eval_locate(func: &FuncCallExpr, schema: &[String], row: &[Datum], swap: bool) -> Result<Datum> {
-    let (mode, args) = collation_marker_args(func);
+/// Charset name carried by a marker function's literal argument.
+fn marker_charset(arg: &ExprNode) -> Option<String> {
+    match arg {
+        ExprNode::Value(v) => match &v.datum {
+            Datum::Bytes(bytes) | Datum::Bit(bytes) => {
+                Some(String::from_utf8_lossy(bytes).to_ascii_lowercase())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// TiDB `builtinCharSig.convertToBytes`: the big-endian spelling of the low 32
+/// bits of `code`, with leading zero bytes dropped (`0` stays one `0x00`).
+fn char_code_bytes(code: i64) -> Vec<u8> {
+    let mut bytes = ((code as u64) & 0xFFFF_FFFF).to_be_bytes().to_vec();
+    while bytes.len() > 1 && bytes[0] == 0 {
+        bytes.remove(0);
+    }
+    bytes
+}
+
+/// MySQL `CHAR(N, …)`: the big-endian byte spelling of each code point in the
+/// default (binary) charset (TiDB `builtinCharSig`).
+fn eval_char(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    let mut out = Vec::new();
+    for arg in &func.args {
+        let value = eval_expr_with_row(arg, schema, row)?;
+        if value.is_null() {
+            continue;
+        }
+        out.extend_from_slice(&char_code_bytes(value.as_i64()?));
+    }
+    Ok(Datum::Bytes(out))
+}
+
+/// MySQL `CHAR(N, … USING cs)`: decode those bytes as `cs` (TiDB `OpDecode`, so
+/// the result stops at the first invalid character unit).
+fn eval_char_using(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    let (Some(arg), Some(cs_arg)) = (func.args.first(), func.args.get(1)) else {
+        return Ok(Datum::Null);
+    };
+    let Some(charset) = marker_charset(cs_arg) else {
+        return Ok(Datum::Null);
+    };
+    let value = eval_expr_with_row(arg, schema, row)?;
+    if value.is_null() {
+        return Ok(Datum::Null);
+    }
+    let raw = char_code_bytes(value.as_i64()?);
+    let text = sealdb_parser::charset::decode_charset_prefix(&charset, &raw);
+    Ok(Datum::Bytes(text.into_bytes()))
+}
+
+/// MySQL `CONVERT(expr USING cs)` (TiDB `builtinConvertSig`).
+///
+/// A binary operand is decoded as `cs` (invalid units become `?`); a text
+/// operand keeps its UTF-8 text with characters unrepresentable in `cs`
+/// replaced by `?`; `USING binary` yields the source charset's raw bytes.
+fn eval_convert_using(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    let (Some(arg), Some(cs_arg)) = (func.args.first(), func.args.get(1)) else {
+        return Ok(Datum::Null);
+    };
+    let Some(charset) = marker_charset(cs_arg) else {
+        return Ok(Datum::Null);
+    };
+    let value = eval_expr_with_row(arg, schema, row)?;
+    if value.is_null() {
+        return Ok(Datum::Null);
+    }
+    let bytes = value.as_bytes();
+    if expr_is_binary_charset(arg) {
+        // binary → charset: decode with replacement for each invalid unit.
+        let text = sealdb_parser::charset::decode_charset(&charset, &bytes);
+        return Ok(Datum::Bytes(text.into_bytes()));
+    }
+    if charset.eq_ignore_ascii_case("binary") {
+        // charset → binary: the operand's own charset bytes.
+        let raw = string_expr_charset_bytes(arg, &bytes);
+        return Ok(Datum::Bytes(raw));
+    }
+    // text → text: keep the UTF-8 spelling, `?`-replacing unrepresentable
+    // characters (TiDB `OpReplaceNoErr`; representable text is unchanged).
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let normalized = sealdb_parser::charset::replace_unrepresentable(&charset, &text);
+    Ok(Datum::Bytes(normalized.into_bytes()))
+}
+
+/// `LPAD` / `RPAD`: pad `str` to `len` characters with `padstr` (or work on
+/// bytes when the binary collation wins the aggregate, TiDB `deriveCollation`).
+fn eval_pad(
+    func: &FuncCallExpr,
+    schema: &[String],
+    row: &[Datum],
+    left: bool,
+) -> Result<Datum> {
+    if func.args.len() != 3 {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            format!("{} requires 3 arguments", func.name),
+        ));
+    }
+    let text = eval_expr_with_row(&func.args[0], schema, row)?;
+    if text.is_null() {
+        return Ok(Datum::Null);
+    }
+    let len = eval_expr_with_row(&func.args[1], schema, row)?;
+    if len.is_null() {
+        return Ok(Datum::Null);
+    }
+    let padstr = eval_expr_with_row(&func.args[2], schema, row)?;
+    if padstr.is_null() {
+        return Ok(Datum::Null);
+    }
+    let len = len.as_i64()?;
+    if len < 0 {
+        return Ok(Datum::Null);
+    }
+    let len = len as usize;
+    let target = coercion_charset(&[&func.args[0], &func.args[2]]);
+    match target {
+        Some(target) => {
+            let text = coerced_text(&func.args[0], &text, &target)?;
+            let padstr = coerced_text(&func.args[2], &padstr, &target)?;
+            let text = String::from_utf8_lossy(&text).into_owned();
+            let padstr = String::from_utf8_lossy(&padstr).into_owned();
+            let chars: Vec<char> = text.chars().collect();
+            let mut padded = chars.iter().take(len).copied().collect::<String>();
+            if chars.len() < len && !padstr.is_empty() {
+                let pad_chars: Vec<char> = padstr.chars().collect();
+                let need = len - chars.len();
+                let mut pad = String::with_capacity(need);
+                for i in 0..need {
+                    pad.push(pad_chars[i % pad_chars.len()]);
+                }
+                padded = if left {
+                    format!("{pad}{padded}")
+                } else {
+                    format!("{padded}{pad}")
+                };
+            }
+            Ok(Datum::Bytes(padded.into_bytes()))
+        }
+        None => {
+            let text = string_expr_charset_bytes(&func.args[0], &text.as_bytes());
+            let padstr = string_expr_charset_bytes(&func.args[2], &padstr.as_bytes());
+            let mut padded = text[..len.min(text.len())].to_vec();
+            if text.len() < len && !padstr.is_empty() {
+                let need = len - text.len();
+                let mut pad = Vec::with_capacity(need);
+                for i in 0..need {
+                    pad.push(padstr[i % padstr.len()]);
+                }
+                padded = if left {
+                    [pad, padded].concat()
+                } else {
+                    [padded, pad].concat()
+                };
+            }
+            Ok(Datum::Bytes(padded))
+        }
+    }
+}
+
+fn eval_locate(func: &FuncCallExpr, schema: &[String], row: &[Datum], swap: bool) -> Result<Datum> {    let (mode, args) = collation_marker_args(func);
     if !(2..=3).contains(&args.len()) {
         return Err(Error::new(
             sealdb_errno::ERR_WRONG_ARGUMENTS,
@@ -5478,6 +6481,9 @@ fn eval_locate(func: &FuncCallExpr, schema: &[String], row: &[Datum], swap: bool
     if needle.is_null() {
         return Ok(Datum::Null);
     }
+    let target = coercion_charset(&[hay_arg, needle_arg]);
+    let hay = coerce_cmp_datum(hay_arg, hay, target.as_deref())?;
+    let needle = coerce_cmp_datum(needle_arg, needle, target.as_deref())?;
     let start = match args.get(2) {
         Some(expr) if !swap => {
             let value = eval_expr_with_row(expr, schema, row)?;
@@ -5493,7 +6499,8 @@ fn eval_locate(func: &FuncCallExpr, schema: &[String], row: &[Datum], swap: bool
     }
     let hay_raw = String::from_utf8_lossy(&hay.as_bytes()).into_owned();
     let needle_raw = String::from_utf8_lossy(&needle.as_bytes()).into_owned();
-    let binary_charset = expr_is_binary_charset(hay_arg) || expr_is_binary_charset(needle_arg);
+    let binary_charset = target.is_none()
+        && (expr_is_binary_charset(hay_arg) || expr_is_binary_charset(needle_arg));
     let mode = if binary_charset {
         CollateMode::Bin
     } else {
@@ -8625,6 +9632,65 @@ fn eval_greatest_least(
     }
 }
 
+/// `COERCIBILITY` of an expression derived from its syntax alone (TiDB computes
+/// this at plan time in `deriveCollation`), used for collation inference.
+fn static_coercibility(expr: &ExprNode) -> i64 {
+    const IGNORABLE: i64 = 6;
+    const NUMERIC: i64 = 5;
+    const LITERAL: i64 = 4;
+    const SYSTEM: i64 = 3;
+    const IMPLICIT: i64 = 2;
+    fn string_func(args: &[ExprNode]) -> i64 {
+        let mut out = IGNORABLE;
+        for arg in args {
+            let c = static_coercibility(arg);
+            let c = if c == NUMERIC { LITERAL } else { c };
+            out = out.min(c);
+        }
+        out
+    }
+    match expr {
+        ExprNode::Value(v) => match &v.datum {
+            Datum::Null => IGNORABLE,
+            Datum::Bytes(_) | Datum::Bit(_) => LITERAL,
+            _ => NUMERIC,
+        },
+        ExprNode::Column(_) => IMPLICIT,
+        ExprNode::Cast(c) => {
+            let target = c.target.to_ascii_uppercase();
+            if target.starts_with("CHAR")
+                || target.starts_with("VARCHAR")
+                || target.starts_with("TEXT")
+                || target == "BINARY"
+                || target == "CHARSET"
+            {
+                IMPLICIT
+            } else {
+                NUMERIC
+            }
+        }
+        ExprNode::Unary(_) | ExprNode::Binary(_) | ExprNode::Like(_) => NUMERIC,
+        ExprNode::Func(f) => {
+            let name = f.name.to_ascii_uppercase();
+            match name.as_str() {
+                "BINARY" => IMPLICIT,
+                // `CONVERT(expr USING cs)` explicitly sets `CoercibilityImplicit`.
+                "__CONVERT_USING" | "__CHAR_USING" => IMPLICIT,
+                "VERSION" | "USER" | "DATABASE" | "CURRENT_USER" | "CURRENT_ROLE"
+                | "CURRENT_USER()" => SYSTEM,
+                "NOW" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" | "UTC_TIMESTAMP"
+                | "CURDATE" | "CURRENT_DATE" | "UTC_DATE" | "CURTIME" | "CURRENT_TIME"
+                | "UTC_TIME" | "SYSDATE" | "UNIX_TIMESTAMP" | "FROM_UNIXTIME" | "DATE_ADD"
+                | "DATE_SUB" | "ADDDATE" | "SUBDATE" | "TIMESTAMPDIFF" | "TIMESTAMP"
+                | "TO_DAYS" | "TIME_TO_SEC" | "YEAR" | "MONTH" | "DAY" | "DAYOFMONTH" | "HOUR"
+                | "MINUTE" | "SECOND" | "BIT_COUNT" | "EXTRACT" => NUMERIC,
+                _ => string_func(&f.args),
+            }
+        }
+        _ => LITERAL,
+    }
+}
+
 /// MySQL `COERCIBILITY(expr)` (TiDB `GetCoercibility`): derived from the
 /// expression's collation source, not from the runtime value alone.
 fn coercibility_of(expr: &ExprNode, schema: &[String], row: &[Datum]) -> Result<i64> {
@@ -8692,11 +9758,14 @@ fn coercibility_of(expr: &ExprNode, schema: &[String], row: &[Datum]) -> Result<
 }
 
 fn eval_like(expr: &PatternLikeExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    let target = coercion_charset(&[&expr.expr, &expr.pattern]);
     let value = eval_expr_with_row(&expr.expr, schema, row)?;
     let pattern = eval_expr_with_row(&expr.pattern, schema, row)?;
     if value.is_null() || pattern.is_null() {
         return Ok(Datum::Null);
     }
+    let value = coerce_cmp_datum(&expr.expr, value, target.as_deref())?;
+    let pattern = coerce_cmp_datum(&expr.pattern, pattern, target.as_deref())?;
     if in_filter_eval() {
         // `WHERE a NOT LIKE convert(b, char)` over a BIT/BINARY value with
         // bytes that are not valid utf8mb4: TiDB's coprocessor fails instead
@@ -8994,7 +10063,12 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
     // character set gbk) desc` sorts by GBK bytes).
     if ft.charset == "gbk" {
         let text = match &value {
-            Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            // A binary source (`0x…`) is truncated at its first invalid UTF-8
+            // byte before being encoded (issue #61085 compares `0x41414180…`
+            // as `AAA`; only *result* encoding replaces with `?`).
+            Datum::Bytes(bytes) | Datum::Bit(bytes) => {
+                String::from_utf8_lossy(utf8_valid_prefix(bytes)).into_owned()
+            }
             other => other.display(),
         };
         return Ok(Datum::Bytes(sealdb_parser::charset::encoding_gbk::encode(
@@ -9022,7 +10096,10 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
         return Datum::Bytes(inner).cast(&ft);
     }
     // `CAST(bit AS CHAR)`: raw bytes; invalid utf8mb4 becomes NULL (3854).
-    if matches!(target.as_str(), "CHAR" | "CHARSET") || target.starts_with("CHAR(") {
+    if matches!(target.as_str(), "CHAR" | "CHARSET")
+        || target.starts_with("CHAR(")
+        || target.starts_with("CHAR CHARSET ")
+    {
         if let Datum::Bytes(bytes) = &value
             && std::str::from_utf8(bytes).is_err()
         {
@@ -9745,6 +10822,40 @@ mod tests {
     }
 
     #[test]
+    fn test_scratch_convert_debug() {
+        for sql in [
+            "convert(0xe240 using gbk)",
+            "hex(convert(0xe240 using gbk))",
+            "convert(0x1e240 using gbk)",
+            "convert(convert('中文' using gbk) using binary)",
+            "convert('ㅂ' using gbk)",
+            "convert(convert('ㅂ' using gbk) using binary)",
+        ] {
+            let stmt = Parser::new()
+                .parse_one_stmt(&format!("select {sql}"))
+                .unwrap();
+            let select = stmt.as_select().unwrap();
+            let tree = format!("{:?}", select.fields[0].expr);
+            eprintln!("{sql} => {:?}", eval_expr(&select.fields[0].expr));
+            eprintln!("   tree: {:.400}", tree);
+        }
+    }
+
+    #[test]
+    fn test_scratch_zlib_go_match() {
+        for data in [
+            b"\xe4\xb8\x80\xe4\xba\x8c\xe4\xb8\x89".as_slice(),
+            b"\xd2\xbb\xb6\xfe\xc8\xfd".as_slice(),
+            b"".as_slice(),
+        ] {
+            let z = go_zlib_deflate(data).unwrap();
+            let mut out = (data.len() as u32).to_le_bytes().to_vec();
+            out.extend_from_slice(&z);
+            eprintln!("{} {}", hex_lower(&out), out.len());
+        }
+    }
+
+    #[test]
     fn test_column_filter() {
         let stmt = Parser::new()
             .parse_one_stmt("SELECT * FROM t WHERE id = 1 AND name = 'a'")
@@ -9781,7 +10892,7 @@ mod hex_cmp_tests {
             single_cnf_item: false,
         });
         let err = eval_expr_with_row(&expr, &schema, &row).unwrap_err();
-        assert_eq!(err.code, ERR_UNKNOWN_ERROR);
+        assert_eq!(err.code, ERR_CANNOT_CONVERT_STRING);
         assert!(
             err.message.contains("Cannot convert string"),
             "{}",
@@ -9869,5 +10980,32 @@ mod high_not_tests {
         with_sql_mode("HIGH_NOT_PRECEDENCE", || {
             assert_eq!(eval_select("SELECT NOT 1 BETWEEN -5 AND 5"), Datum::I64(1));
         });
+    }
+}
+
+#[cfg(test)]
+mod go_zlib_probe {
+    use super::*;
+    #[test]
+    fn probe() {
+        for data in [
+            b"\xe4\xb8\x80\xe4\xba\x8c\xe4\xb8\x89".to_vec(),
+            b"\xd2\xbb\xb6\xfe\xc8\xfd".to_vec(),
+            {
+                let mut v = b"\xe4\xb8\x80\xe4\xba\x8c\xe4\xb8\x89".to_vec();
+                v.extend(std::iter::repeat_n(0u8, 11));
+                v
+            },
+        ] {
+            let z = go_zlib_deflate(&data).unwrap();
+            let mut full = (data.len() as u32).to_le_bytes().to_vec();
+            full.extend_from_slice(&z);
+            let mut hex = String::new();
+            for b in &full {
+                hex.push_str(&format!("{b:02x}"));
+            }
+            let digest = sealdb_meta::model::key_hash::md5(&full);
+            println!("in={} full={} md5={}", data.len(), hex, hex_upper(&digest).to_ascii_lowercase());
+        }
     }
 }
