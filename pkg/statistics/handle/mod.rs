@@ -174,6 +174,55 @@ impl Handle {
         self.inner.lock().expect("stats lock").insert(key, stats);
     }
 
+    /// `LOAD STATS` writes only the columns and indices the JSON carries
+    /// (TiDB `loadStatsFromJSON` walks the JSON table with
+    /// `ForEachColumnImmutable`/`ForEachIndexImmutable` and saves each entry),
+    /// so statistics recorded by an earlier `ANALYZE` survive a load that does
+    /// not mention them. The meta row, however, is overwritten
+    /// (`SaveMetaToStorage`).
+    pub fn update_merge(&self, db: impl Into<String>, table: impl Into<String>, stats: Table) {
+        let mut loaded = stats;
+        loaded.modify_count = 0;
+        let key = (
+            db.into().to_ascii_lowercase(),
+            table.into().to_ascii_lowercase(),
+        );
+        self.dropped.lock().expect("stats lock").remove(&key);
+        let mut inner = self.inner.lock().expect("stats lock");
+        let entry = inner.entry(key).or_default();
+        entry.count = loaded.count;
+        entry.modify_count = 0;
+        // `SaveMetaToStorage` leaves `stats_meta.version` untouched, so an
+        // ANALYZE version survives; a first load still marks the table analyzed.
+        entry.version = entry.version.max(loaded.version).max(1);
+        for (name, column) in loaded.columns {
+            match entry
+                .columns
+                .iter_mut()
+                .find(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+            {
+                Some(slot) => slot.1 = column,
+                None => entry.columns.push((name, column)),
+            }
+        }
+        for (name, index) in loaded.indices {
+            match entry
+                .indices
+                .iter_mut()
+                .find(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+            {
+                Some(slot) => slot.1 = index,
+                None => entry.indices.push((name, index)),
+            }
+        }
+        if !loaded.part_counts.is_empty() {
+            entry.part_counts = loaded.part_counts;
+        }
+        if !loaded.partitions.is_empty() {
+            entry.partitions = loaded.partitions;
+        }
+    }
+
     pub fn table(&self, db: &str, table: &str) -> Option<Table> {
         self.inner
             .lock()

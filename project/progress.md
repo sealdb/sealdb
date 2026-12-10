@@ -6181,3 +6181,15 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 枚举：`ELT()` 选中 ENUM 时返回 `Datum::Enum`（此前被转成字节串，丢掉序号）——数值比较用 `number`（`elt(1,e) = 3` → `1`）、字符串比较与 `HEX()` 用 `label`（GBK 参数下 `hex(elt(1,a,b))` → `61D2BB`）。
 - 证据：`-t new_character_set` → `PASS: memory=1 tikv=0 skipped=254`；`-t new_character_set_builtin` → `PASS: memory=1 tikv=0 skipped=254`；`--wave R4 -s memory` → `PASS: memory=13 tikv=0 skipped=242`；全量 memory gate `PASS: memory=200 tikv=0 skipped=55`；TiKV 复验 `-s tikv -k -t` 两套均 `PASS: memory=0 tikv=1 skipped=254`，全量 TiKV gate `PASS: memory=0 tikv=197 skipped=58`。
 - 状态：manifest `new_character_set` / `new_character_set_builtin` → `green`（R4 11→13，green 189→191）；**R4 收口（13/13）**。
+
+### 2026-12-10（补）— `LOAD STATS` 合并语义（`explain_complex_stats` 部分对齐，triage）
+
+- 语义修正：TiDB `loadStatsFromJSON` 用 `ForEachColumnImmutable` / `ForEachIndexImmutable` **只写入 JSON 里出现的列与索引**，再 `SaveMetaToStorage` 覆盖 meta 行；此前时不存在的条目保持不动。SealDB 的 `stats().update()` 是整体替换，导致 `analyze table … all columns` 之后再 `load stats` 会把 ANALYZE 建好的列统计丢掉——`explain_complex_stats` 的 `dt.cm` 因此被误标 `stats:partial[cm:missing]`（TiDB 金样无此标记）。
+- 实现：`pkg/statistics/handle` 新增 `update_merge`（按名忽略大小写覆盖 JSON 内的列/索引，保留其余；`count` / `modify_count` 取自 JSON，`version` 取原值与 JSON 的较大者并至少为 1，对应 `SaveMetaToStorage` 不改 `version`）；`LOAD STATS` 改走 `update_merge`，`ANALYZE` 仍用替换语义的 `update`。
+- 剩余差异（`explain_complex_stats` 仍 `in_progress`）：
+  - 索引范围估计：`cm IN (213 个点)` 上 `IndexRangeScan` 估计 12.03，TiDB 为 128.00（`GetRowCountByIndexRanges` 口径）。
+  - HashAgg 输出估计：本例输入 128 行时 TiDB 给 21.47，SealDB 给 2666.67（超过表行数 2000），说明聚合估计未从实际输入行数推导。
+  - `ORDER BY` 与投影次序：TiDB 为 `Projection → Sort(ds2) → HashAgg(firstrow(ds2) 作 Column#34)`，SealDB 把 `Sort` 放在 `Projection` 之上、并把 `ds2` 留在聚合输出里。
+  - 大查询的访问路径：TiDB 走 `st` / `dd` 两侧 `TableFullScan`+cop `Selection`（`st` 1999 行、`dd` 2000 行），SealDB 选了 `IndexFullScan t(t)` 且未传统计（`stats:pseudo`，estRows 10000）。
+- 证据：全量 memory gate 改后复跑 `PASS: memory=200 tikv=0 skipped=55`（无回归）；`-t explain_easy_stats` 仍 `PASS`；`explain_complex_stats` 实际输出中 `stats:partial[cm` 出现次数为 0。
+- 状态：manifest 未变（`explain_complex_stats` 仍 `in_progress`）。

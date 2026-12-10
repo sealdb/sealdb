@@ -5874,7 +5874,7 @@ impl Session {
                 "LOAD STATS: JSON has no database_name/table_name",
             ));
         }
-        self.domain.stats().update(database, table, stats);
+        self.domain.stats().update_merge(database, table, stats);
         self.domain.persist_stats()?;
         Ok(())
     }
