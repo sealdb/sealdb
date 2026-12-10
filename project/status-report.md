@@ -694,7 +694,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 | 18 | `explain` | green | 100% | ✓ | ✓ |
 | 19 | `explain-non-select-stmt` | green | 100% | ✓ | ✓ |
 | 20 | `explain_complex` | in_progress | 37%（首差 110/293） | ✓ | — |
-| 21 | `explain_complex_stats` | in_progress | 49%（首差 124/253） | ✓ | — |
+| 21 | `explain_complex_stats` | in_progress | 72%（首差 143/253） | ✓ | — |
 | 22 | `explain_easy` | green | 100% | ✓ | ✓ |
 | 23 | `explain_easy_stats` | green | 100% | ✓ | ✓ |
 | 24 | `explain_foreign_key` | green | 100% | ✓ | ✓ |
