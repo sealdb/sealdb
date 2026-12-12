@@ -3374,6 +3374,9 @@ impl Session {
         // String-vs-number comparisons get a `double` cast on the column before
         // planning (and execution) so point gets and residuals agree.
         sealdb_planner::normalize_comparison_literals(&mut expanded, Some(&is), &current_db);
+        // TiDB unifies `IFNULL`/`COALESCE` arms to a common type
+        // (`IFNULL(decimal_col, 0)` evaluates and prints `0.00`).
+        sealdb_planner::normalize_control_literals(&mut expanded, Some(&is), &current_db);
         // `NATURAL JOIN` has no schema at parse time: resolve common columns
         // against the catalog before planning (TiDB buildNaturalJoin).
         if sealdb_planner::stmt_has_natural_join(&expanded) {

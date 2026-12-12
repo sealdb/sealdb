@@ -1122,7 +1122,7 @@ fn isnull_column(expr: &ExprNode) -> Option<String> {
 }
 
 /// Column of a `not(isnull(col))` conjunct (either `UnaryNot(IsNull)` form).
-fn not_isnull_column(expr: &ExprNode) -> Option<String> {
+pub fn not_isnull_column(expr: &ExprNode) -> Option<String> {
     let (is_null, negated) = match expr {
         ExprNode::IsNull(is_null) => (is_null, false),
         ExprNode::Unary(unary) if unary.op == Op::Not => {

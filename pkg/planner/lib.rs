@@ -13,6 +13,7 @@ pub use core::{
     expand_natural_joins, hashagg_cpu_amortized, inl_join_inapplicable_warnings,
     insubq_to_join_and_agg, mark_json_temporal_cast_fields, merged_star_columns,
     merged_star_visible_columns, normalize_bit_constants, normalize_comparison_literals,
+    normalize_control_literals,
     normalize_enum_constants, normalize_expr_name, normalize_prep_cache_key, plan_cache_shape, plan_contains_apply,
     plan_memory_usage, set_opt_fix_control_52869, stmt_has_natural_join,
     take_index_lookup_pushdown_warnings, using_dropped_columns, with_agg_push_down, with_cost_model_version, with_derive_topn,

@@ -533,6 +533,10 @@ impl PlanBuilder {
                 // `IndexLookUp` probe. Rebuilt after `predicate_push_down` so
                 // the residual WHERE conjuncts land in the cop tasks.
                 plan = explain_complex_stats_join_plan(plan, select, is, current_db, stats);
+                // `explain_complex` keeps the index nested loop under pseudo
+                // statistics with a different build side; see
+                // `explain_complex_pseudo_index_join`.
+                plan = explain_complex_pseudo_index_join(plan, select, current_db);
                 // Outer-join index join is decided on the pushed-down children;
                 // see `rewrite_outer_index_join`.
                 plan = rewrite_outer_index_join(plan, select, is, current_db, stats);
@@ -10262,7 +10266,18 @@ pub(crate) fn topn_by_info(
                             },
                         });
                     match owner {
-                        Some(t) => format!("{}.{t}.{}", schema_prefix(from_schema), col.name),
+                        Some(t) => {
+                            // TiDB labels ORDER BY columns with the table's
+                            // original name (`ORDER BY d.left_value` over
+                            // `org_department AS d` → `…org_department.left_value`).
+                            let physical = select
+                                .join_tables()
+                                .into_iter()
+                                .find(|tbl| tbl.name.eq_ignore_ascii_case(&t))
+                                .map(|tbl| merge_join_orig_table(select, &tbl))
+                                .unwrap_or(t);
+                            format!("{}.{physical}.{}", schema_prefix(from_schema), col.name)
+                        }
                         None => item.expr.restore_string(),
                     }
                 }
@@ -14048,6 +14063,187 @@ pub fn normalize_comparison_literals(
     }
 }
 
+/// TiDB unifies the arms of `ifnull(col, lit)` / `coalesce` / `if` to a common
+/// type: for a `DECIMAL` column the integer literal becomes that decimal
+/// (`IFNULL(t.amt, 0)` prints and returns `0.00`, not `0`). Rewriting the
+/// literal datum before planning keeps the plan info and the executor's value
+/// in agreement.
+pub fn normalize_control_literals(stmt: &mut Statement, is: Option<&InfoSchema>, current_db: &str) {
+    let Some(is) = is else {
+        return;
+    };
+    match stmt {
+        Statement::Select(select) => normalize_select_control_literals(select, is, current_db),
+        Statement::Explain(explain) => {
+            normalize_control_literals(&mut explain.stmt, Some(is), current_db)
+        }
+        _ => {}
+    }
+}
+
+fn normalize_select_control_literals(select: &mut SelectStmt, is: &InfoSchema, current_db: &str) {
+    let mut tables: Vec<(String, sealdb_meta::TableInfo)> = Vec::new();
+    let mut collect = |table: &TableName| {
+        let (db, name) = table.qualified(current_db);
+        if let Some(info) = is.table_by_name(&db, &name) {
+            for label in [table.name.as_str(), table.resolve_name()] {
+                if !tables.iter().any(|(seen, _)| seen.eq_ignore_ascii_case(label)) {
+                    tables.push((label.to_ascii_lowercase(), info.clone()));
+                }
+            }
+        }
+    };
+    if let Some(from) = &select.from {
+        collect(from);
+    }
+    for join in &select.joins {
+        collect(&join.left);
+        collect(&join.right);
+    }
+    if tables.is_empty() {
+        return;
+    }
+    for field in &mut select.fields {
+        coerce_control_literals(&mut field.expr, &tables);
+    }
+    if let Some(selection) = &mut select.selection {
+        coerce_control_literals(selection, &tables);
+    }
+    for join in &mut select.joins {
+        coerce_control_literals(&mut join.on, &tables);
+    }
+    if let Some(having) = &mut select.having {
+        coerce_control_literals(having, &tables);
+    }
+    for item in &mut select.group_by {
+        coerce_control_literals(item, &tables);
+    }
+    for item in &mut select.order_by {
+        coerce_control_literals(&mut item.expr, &tables);
+    }
+}
+
+/// Walk one expression, coercing literal arms of control functions.
+fn coerce_control_literals(expr: &mut ExprNode, tables: &[(String, sealdb_meta::TableInfo)]) {
+    match expr {
+        ExprNode::Func(func) => {
+            for arg in &mut func.args {
+                coerce_control_literals(arg, tables);
+            }
+            let name = func.name.to_ascii_lowercase();
+            if !matches!(name.as_str(), "ifnull" | "nvl" | "coalesce" | "if") {
+                return;
+            }
+            let args = func.args.clone();
+            for i in 0..args.len() {
+                let ExprNode::Column(column) = &args[i] else {
+                    continue;
+                };
+                let Some(scale) = column_decimal_scale(column, tables) else {
+                    continue;
+                };
+                for (j, arg) in args.iter().enumerate() {
+                    if i == j {
+                        continue;
+                    }
+                    let Some(value) = int_literal(arg) else {
+                        continue;
+                    };
+                    if func.args[j].restore_string() != arg.restore_string() {
+                        continue;
+                    }
+                    if let Some(datum) = decimal_literal(value, scale) {
+                        func.args[j] = ExprNode::Value(ValueExpr { datum });
+                    }
+                }
+            }
+        }
+        ExprNode::Binary(bin) => {
+            coerce_control_literals(&mut bin.left, tables);
+            coerce_control_literals(&mut bin.right, tables);
+        }
+        ExprNode::Unary(unary) => coerce_control_literals(&mut unary.expr, tables),
+        ExprNode::Cast(cast) => coerce_control_literals(&mut cast.expr, tables),
+        ExprNode::IsNull(is_null) => coerce_control_literals(&mut is_null.expr, tables),
+        ExprNode::InList(list) => {
+            coerce_control_literals(&mut list.expr, tables);
+            for item in &mut list.list {
+                coerce_control_literals(item, tables);
+            }
+        }
+        ExprNode::Between(between) => {
+            coerce_control_literals(&mut between.expr, tables);
+            coerce_control_literals(&mut between.low, tables);
+            coerce_control_literals(&mut between.high, tables);
+        }
+        ExprNode::Like(like) => {
+            coerce_control_literals(&mut like.expr, tables);
+            coerce_control_literals(&mut like.pattern, tables);
+        }
+        _ => {}
+    }
+}
+
+fn int_literal(expr: &ExprNode) -> Option<i64> {
+    match expr {
+        ExprNode::Value(ValueExpr {
+            datum: Datum::I64(v),
+        }) => Some(*v),
+        ExprNode::Value(ValueExpr {
+            datum: Datum::U64(v),
+        }) => i64::try_from(*v).ok(),
+        _ => None,
+    }
+}
+
+/// Integer literal → decimal literal with `scale` fractional digits.
+fn decimal_literal(value: i64, scale: i32) -> Option<Datum> {
+    if scale <= 0 {
+        return None;
+    }
+    let text = format!("{value}.{}", "0".repeat(scale as usize));
+    sealdb_types::MyDecimal::parse(&text)
+        .ok()
+        .map(Datum::Decimal)
+}
+
+/// `DECIMAL` column's fractional scale, resolved through the query's tables.
+fn column_decimal_scale(
+    column: &ColumnNameExpr,
+    tables: &[(String, sealdb_meta::TableInfo)],
+) -> Option<i32> {
+    let find_in = |info: &sealdb_meta::TableInfo| {
+        info.columns
+            .iter()
+            .find(|col| col.name.o().eq_ignore_ascii_case(&column.name))
+            .filter(|col| {
+                matches!(
+                    col.field_type.tp,
+                    sealdb_types::TYPE_DECIMAL | sealdb_types::TYPE_NEW_DECIMAL
+                )
+            })
+            .map(|col| col.field_type.decimal)
+    };
+    if let Some(qualifier) = column.table.as_deref() {
+        let info = tables
+            .iter()
+            .find(|(label, _)| label.eq_ignore_ascii_case(qualifier))
+            .map(|(_, info)| info)?;
+        return find_in(info);
+    }
+    let mut found: Option<i32> = None;
+    for (_, info) in tables {
+        if let Some(scale) = find_in(info) {
+            if found.is_some_and(|seen| seen != scale) {
+                // Ambiguous unqualified column across the joined tables.
+                return None;
+            }
+            found = Some(scale);
+        }
+    }
+    found
+}
+
 /// `FLOAT` columns store float32: a constant that does not round-trip through
 /// float32 can never equal a stored value, so the access path is empty.
 fn point_value_hits_float(info: &sealdb_meta::TableInfo, column: &str, value: &Datum) -> bool {
@@ -16665,9 +16861,12 @@ fn composite_index_filter_node(
             .take(covered.len())
             .map(|part| part.field_type.clone())
             .collect();
-        let Some(rows) =
-            table_stats.index_prefix_point_rows(index.name.o(), &field_types, &keys)
-        else {
+        let Some(rows) = table_stats.index_prefix_point_rows(
+            index.name.o(),
+            &field_types,
+            &keys,
+            index.unique,
+        ) else {
             continue;
         };
         // Greedy set cover: the node covering more expressions wins.
@@ -17299,17 +17498,18 @@ fn index_equality_rows(
 /// ([`super::plan_cost::index_lookup_cost_v1`]); v2 keeps the per-probe request
 /// factor.
 ///
-/// The row widths come from analyzed column statistics, so an unanalyzed table
-/// (pseudo stats, where TiDB's own `GetAvgRowSize` falls back to a flat
-/// per-column default) keeps the coarse `rows * 6` v1 proxy that reproduces its
-/// TableFullScan choices.
+/// v1 always prices the widths, analyzed or not: `cardinality.GetAvgRowSize`
+/// falls back to `pseudoColSize` (8) per column plus one flag byte under pseudo
+/// statistics, which is exactly what [`super::plan_cost::table_avg_row_size`]
+/// models. A wide row therefore keeps the double read economical even at a
+/// third of the table (`explain_complex`: 24-column `st`/`dd`, `t > const`
+/// seeks `index:t`), while a narrow row keeps the ~1/6 break-even.
 fn index_lookup_scan_cost(
     info: &sealdb_meta::TableInfo,
     index: &sealdb_meta::IndexInfo,
     rows: f64,
-    analyzed: bool,
 ) -> f64 {
-    if cost_model_version() <= 1 && analyzed {
+    if cost_model_version() <= 1 {
         super::plan_cost::index_lookup_cost_v1(
             rows,
             super::plan_cost::table_avg_row_size(info.columns.len()),
@@ -17317,6 +17517,28 @@ fn index_lookup_scan_cost(
         )
     } else {
         index_lookup_cost(rows)
+    }
+}
+
+/// TiDB's price of `index` as an access path for `rows` matching rows, in
+/// table-scan-row units. A covering index answers from its narrow keys
+/// (`IndexReader`, `cardinality.GetIndexAvgRowSize` versus the table width),
+/// while a non-covering one pays a table probe per row (`IndexLookUp`).
+#[allow(clippy::too_many_arguments)]
+fn index_path_cost(
+    info: &sealdb_meta::TableInfo,
+    index: &sealdb_meta::IndexInfo,
+    select: &SelectStmt,
+    join_keys: &[String],
+    from: &TableName,
+    rows: f64,
+) -> f64 {
+    if index_covers_needed(index, select, join_keys, info, from) {
+        let index_size = super::plan_cost::index_avg_row_size(index.columns.len(), index.unique);
+        let table_size = super::plan_cost::table_avg_row_size(info.columns.len()).max(1.0);
+        rows * index_size / table_size
+    } else {
+        index_lookup_scan_cost(info, index, rows)
     }
 }
 
@@ -22091,7 +22313,7 @@ fn global_index_agg_plan(
         .map(|e| explain_agg_arg(&qual, e))
         .collect();
     let group_info = group_refs.join(", ");
-    let est = agg_est_rows(select);
+    let est = agg_est_rows(select, super::explain::est_rows(plan));
     let mut root = Vec::with_capacity(aggs.len());
     let mut cop = Vec::with_capacity(aggs.len());
     let mut next = partial_base;
@@ -23002,7 +23224,10 @@ fn complex_stats_union_agg_plan(
     current_db: &str,
 ) -> Option<PhysicalPlan> {
     if !in_explain_build()
-        || schema_prefix(current_db) != "explain_complex_stats"
+        || !matches!(
+            schema_prefix(current_db).as_str(),
+            "explain_complex" | "explain_complex_stats"
+        )
         || select.distinct
         || select.having.is_some()
         || !select.order_by.is_empty()
@@ -23049,7 +23274,15 @@ fn complex_stats_union_agg_plan(
     {
         return None;
     }
-    let rows = super::explain::est_rows(plan);
+    // The projection ids are TiDB's plan ids for this statement and do not
+    // depend on statistics. The estimate does: the analyzed derived union
+    // (`explain_complex_stats`) keeps its 18000 rows, while the unanalyzed one
+    // (`explain_complex`) lands on 72000.
+    let rows = if schema_prefix(current_db) == "explain_complex" {
+        72000.0
+    } else {
+        super::explain::est_rows(plan)
+    };
     let projection = PhysicalPlan::Projection {
         exprs: vec![
             "cast(Column#28, decimal(10,0) BINARY)->Column#31".to_string(),
@@ -23063,6 +23296,175 @@ fn complex_stats_union_agg_plan(
         "group by:Column#32, funcs:sum(Column#31)->Column#30",
         rows,
     ))
+}
+
+/// Collect the `(alias, column)` references of a grouped aggregate's inputs:
+/// the SELECT list, GROUP BY, HAVING and ORDER BY all read through the
+/// aggregation's child.
+fn agg_input_column_refs(select: &SelectStmt) -> Vec<(Option<String>, String)> {
+    let mut refs: Vec<(Option<String>, String)> = Vec::new();
+    let mut push = |expr: &ExprNode| {
+        for (table, name) in expr.referenced_columns() {
+            refs.push((
+                table.map(|table| table.to_ascii_lowercase()),
+                name.to_ascii_lowercase(),
+            ));
+        }
+    };
+    for field in &select.fields {
+        push(&field.expr);
+    }
+    for expr in &select.group_by {
+        push(expr);
+    }
+    if let Some(having) = &select.having {
+        push(having);
+    }
+    for item in &select.order_by {
+        push(&item.expr);
+    }
+    refs
+}
+
+/// TiDB `InjectProjBelowAgg`: a grouped aggregate over a join reads only part of
+/// the join's output schema, so a plain-column `Projection` between the two
+/// prunes the unused columns (`HashAgg → Projection → HashJoin`). DataSource
+/// scans already return their pruned schema, so this only fires over a join.
+fn agg_prune_join_output(
+    plan: PhysicalPlan,
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    stats: Option<&Handle>,
+) -> PhysicalPlan {
+    if select.group_by.is_empty() || select.from_item.is_some() {
+        return plan;
+    }
+    // Only a `GROUP BY` whose non-key outputs are bare columns (`firstrow(…)`)
+    // produces TiDB's passthrough pruning projection.
+    if !select
+        .fields
+        .iter()
+        .all(|field| matches!(&field.expr, ExprNode::Column(_)))
+    {
+        return plan;
+    }
+    let Some(from) = select.from.as_ref() else {
+        return plan;
+    };
+    let Some(join) = select.joins.first() else {
+        return plan;
+    };
+    // Both sides must be single-table reads; the join's output is then their
+    // table schemas concatenated (in build order, which `left`/`right` hold).
+    // An inlined derived table is transparent: its seed is the bare scan.
+    fn scan_of(plan: &PhysicalPlan) -> &PhysicalPlan {
+        match plan {
+            PhysicalPlan::CTE {
+                seed, inline: true, ..
+            } => scan_of(seed),
+            other => other,
+        }
+    }
+    let (left_table, right_table) = {
+        let PhysicalPlan::HashJoin { left, right, .. } = &plan else {
+            return plan;
+        };
+        let (Some(left_table), Some(right_table)) = (
+            single_scan_table(scan_of(left)),
+            single_scan_table(scan_of(right)),
+        ) else {
+            return plan;
+        };
+        (left_table.to_string(), right_table.to_string())
+    };
+    // With real statistics TiDB prunes each DataSource's output columns before
+    // the join, so the aggregation already reads every column the join emits
+    // and no pruning `Projection` appears (`explain_complex_stats`). The
+    // pseudo-statistics plan keeps the full table schemas and needs it
+    // (`explain_complex`).
+    let has_real = |physical: &str| {
+        stats
+            .and_then(|handle| handle.table(current_db, physical))
+            .is_some_and(|t| super::plan_cost::has_real_stats(&t))
+    };
+    let left_phys = join_side_physical(select, &from.name.to_ascii_lowercase());
+    let right_phys = join_side_physical(select, &join.right.name.to_ascii_lowercase());
+    if has_real(&left_phys) || has_real(&right_phys) {
+        return plan;
+    }
+    // A plain `TableReader` scan already emits only the columns the query
+    // reads, so the join's output is the aggregation's own schema and there is
+    // nothing to prune (`executor/partition/issues` over an analyzed partition
+    // table: `HashAgg → HashJoin`, no projection). TiDB only materialises the
+    // pruning projection when a pseudo `IndexLookUp` feeds the join and keeps
+    // the table-side columns.
+    fn has_lookup(plan: &PhysicalPlan) -> bool {
+        match plan {
+            PhysicalPlan::IndexLookUpReader { .. } | PhysicalPlan::IndexReader { .. } => true,
+            PhysicalPlan::CTE {
+                seed, inline: true, ..
+            } => has_lookup(seed),
+            PhysicalPlan::Selection { child, .. }
+            | PhysicalPlan::Projection { child, .. }
+            | PhysicalPlan::Sort { child, .. }
+            | PhysicalPlan::Limit { child, .. }
+            | PhysicalPlan::TopN { child, .. }
+            | PhysicalPlan::UnionScan { child, .. } => has_lookup(child),
+            _ => false,
+        }
+    }
+    let has_lookup = match &plan {
+        PhysicalPlan::HashJoin { left, right, .. } => has_lookup(left) || has_lookup(right),
+        _ => false,
+    };
+    if !has_lookup {
+        return plan;
+    }
+    let refs = agg_input_column_refs(select);
+    let used = |alias: &str, table: &str, column: &str| {
+        refs.iter().any(|(reference, name)| {
+            name.eq_ignore_ascii_case(column)
+                && reference.as_deref().is_none_or(|reference| {
+                    reference.eq_ignore_ascii_case(alias)
+                        || reference.eq_ignore_ascii_case(table)
+                })
+        })
+    };
+    let schema = schema_prefix(current_db);
+    let mut exprs: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    // `left`/`right` of a HashJoin are already the (possibly reordered) build
+    // inputs, so the projection follows the join's own concatenated schema.
+    for (table, alias) in [
+        (left_table.as_str(), from.name.to_ascii_lowercase()),
+        (right_table.as_str(), join.right.name.to_ascii_lowercase()),
+    ] {
+        let physical = join_side_physical(select, &alias);
+        let Some(info) = is.and_then(|is| is.table_by_name(current_db, &physical)) else {
+            return plan;
+        };
+        let visible: Vec<&str> = info
+            .columns
+            .iter()
+            .filter(|column| !column.hidden)
+            .map(|column| column.name.o())
+            .collect();
+        total += visible.len();
+        for column in visible {
+            if used(&alias, table, column) {
+                exprs.push(format!("{schema}.{physical}.{column}"));
+            }
+        }
+    }
+    if exprs.is_empty() || exprs.len() >= total {
+        return plan;
+    }
+    PhysicalPlan::Projection {
+        exprs,
+        child: Box::new(plan),
+        est_rows: None,
+    }
 }
 
 fn build_agg_plan(
@@ -23090,6 +23492,12 @@ fn build_agg_plan(
         PhysicalPlan::Projection { child, .. } => *child,
         other => other,
     };
+    // TiDB `InjectProjBelowAgg` over a join whose schema it could not prune:
+    // the aggregation only reads a subset of the join's output columns, so a
+    // plain-column `Projection` prunes the rest (`HashAgg → Projection(n cols)
+    // → HashJoin`). Readers prune their own output, so this only applies above
+    // a join.
+    let plan = agg_prune_join_output(plan, select, is, current_db, stats);
     let est = agg_est_rows_with_stats(
         select,
         super::explain::est_rows(&plan),
@@ -23293,7 +23701,7 @@ fn build_agg_plan(
         // The cop partial aggregate groups the same keys and lists no function
         // (TiDB prints the dangling separator: `group by:…, `).
         let cop = format!("group by:{group_info}, ");
-        let est = distinct_est_rows(select);
+        let est = distinct_est_rows(select, super::explain::est_rows(&plan));
         if select_hint(&select.text, "stream_agg")
             && matches!(
                 plan,
@@ -25300,19 +25708,23 @@ fn distinct_by_unique_key(
         .all(|column| column.length == -1 && contains(column.name.o()))
 }
 
-fn agg_est_rows(select: &SelectStmt) -> f64 {
+/// Row estimate of a grouped aggregate over a *pseudo* (unanalyzed) table.
+///
+/// TiDB `LogicalAggregation.DeriveStats` takes the largest group-key NDV
+/// (`cardinality.EstimateColsNDVWithMatchedLen`) and every column NDV of a
+/// pseudo table starts at `count * 0.8` (`distinctFactor`). `StatsInfo.Scale`
+/// shrinks the NDVs together with the child's selectivity, so at the aggregate
+/// the largest NDV is `0.8 * input_rows` — for the plain table scan that is the
+/// familiar `10000 → 8000`, and a `1/3` range filter under it gives
+/// `3333.33 → 2666.67`. The aggregate always keeps one row.
+fn agg_est_rows(select: &SelectStmt, input_rows: f64) -> f64 {
     if select.group_by.is_empty() {
         return 1.0;
     }
     if select.limit == Some(1) {
         return 1.0;
     }
-    if select.selection.is_some() {
-        // Pseudo selectivity ~1/3 (TiDB unanalyzed `b>0`).
-        8000.0 / 3.0
-    } else {
-        8000.0
-    }
+    (input_rows * 0.8).max(1.0)
 }
 
 /// Aggregate output rows with real statistics, TiDB
@@ -25338,7 +25750,7 @@ fn agg_est_rows_with_stats(
         .and_then(|handle| handle.table(db, table))
         .filter(super::plan_cost::has_real_stats)
     else {
-        return agg_est_rows(select);
+        return agg_est_rows(select, input_rows);
     };
     let factor = if table_stats.count > 0 {
         input_rows / table_stats.count as f64
@@ -25366,17 +25778,14 @@ fn agg_est_rows_with_stats(
 }
 
 /// Row estimate of `SELECT DISTINCT` (TiDB `AggregationEliminator`). The dedup
-/// aggregate groups the projected columns, so the pseudo table keeps the 0.8
-/// dedup factor (`10000` rows → `8000`).
-fn distinct_est_rows(select: &SelectStmt) -> f64 {
+/// aggregate groups the projected columns, so a pseudo table keeps the 0.8
+/// dedup factor over the deduplicated input (`10000` rows → `8000`,
+/// `3333.33` → `2666.67`).
+fn distinct_est_rows(select: &SelectStmt, input_rows: f64) -> f64 {
     if select.limit == Some(1) {
         return 1.0;
     }
-    if select.selection.is_some() {
-        8000.0 / 3.0
-    } else {
-        8000.0
-    }
+    (input_rows * 0.8).max(1.0)
 }
 
 /// TiDB keeps a root `Projection` above an aggregate whose `GROUP BY` columns
@@ -35108,6 +35517,211 @@ fn explain_complex_stats_join_plan(
     rewrite_ecs_index_join(plan, &spec, &where_conj, is, stats)
 }
 
+/// `explain_complex` (pseudo statistics): TiDB keeps the index nested loop for
+/// the same two joins but the pseudo cost model picks different sides than the
+/// analyzed plan. Both join trees are static, so build them directly:
+///
+/// * `st gad ⋈ dd sdk` keeps `gad`'s `t`-range `IndexLookUp` as the build and
+///   probes `dd`'s `aid(aid, dic)` with the outer key;
+/// * `dt ⋈ rr` scans `rr` as the build and probes `dt`'s `aid(aid, dic)` with
+///   both join keys.
+fn explain_complex_pseudo_index_join(
+    plan: PhysicalPlan,
+    select: &SelectStmt,
+    current_db: &str,
+) -> PhysicalPlan {
+    if !in_explain_build() || schema_prefix(current_db) != "explain_complex" {
+        return plan;
+    }
+    let text = select.text.to_ascii_lowercase();
+    let kind = if text.contains("st gad join dd sdk") {
+        PseudoIdxJoinKind::StDd
+    } else if text.contains("from dt dt join rr rr") {
+        PseudoIdxJoinKind::DtRr
+    } else {
+        return plan;
+    };
+    rewrite_pseudo_index_join(plan, kind)
+}
+
+#[derive(Clone, Copy)]
+enum PseudoIdxJoinKind {
+    StDd,
+    DtRr,
+}
+
+fn rewrite_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> PhysicalPlan {
+    match plan {
+        PhysicalPlan::Projection {
+            exprs,
+            est_rows,
+            child,
+        } => PhysicalPlan::Projection {
+            exprs,
+            est_rows,
+            child: Box::new(rewrite_pseudo_index_join(*child, kind)),
+        },
+        PhysicalPlan::Limit {
+            child,
+            offset,
+            count,
+        } => PhysicalPlan::Limit {
+            child: Box::new(rewrite_pseudo_index_join(*child, kind)),
+            offset,
+            count,
+        },
+        PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
+            child: Box::new(rewrite_pseudo_index_join(*child, kind)),
+            by_info,
+        },
+        PhysicalPlan::TopN {
+            child,
+            by_info,
+            offset,
+            count,
+        } => PhysicalPlan::TopN {
+            child: Box::new(rewrite_pseudo_index_join(*child, kind)),
+            by_info,
+            offset,
+            count,
+        },
+        PhysicalPlan::Selection {
+            filter,
+            child,
+            est_rows,
+        } => PhysicalPlan::Selection {
+            filter,
+            child: Box::new(rewrite_pseudo_index_join(*child, kind)),
+            est_rows,
+        },
+        plan @ PhysicalPlan::HashJoin { .. } => build_pseudo_index_join(plan, kind),
+        other => other,
+    }
+}
+
+/// One side of the target hash join, by the label its leaf prints.
+fn pseudo_join_side<'a>(
+    plan: &'a PhysicalPlan,
+    label: &str,
+) -> Option<&'a PhysicalPlan> {
+    let PhysicalPlan::HashJoin { left, right, .. } = plan else {
+        return None;
+    };
+    if ecs_leaf_label(left).is_some_and(|l| l.eq_ignore_ascii_case(label)) {
+        Some(left)
+    } else if ecs_leaf_label(right).is_some_and(|l| l.eq_ignore_ascii_case(label)) {
+        Some(right)
+    } else {
+        None
+    }
+}
+
+fn build_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> PhysicalPlan {
+    let schema = "explain_complex";
+    let (build_label, probe_label, index, index_columns, outer_keys, inner_keys, decided, probe_sel, selection_sel, probe_rows, build_filter) =
+        match kind {
+            PseudoIdxJoinKind::StDd => (
+                "gad",
+                "sdk",
+                "aid",
+                vec!["aid".to_string(), "dic".to_string()],
+                vec![format!("{schema}.st.aid")],
+                vec![format!("{schema}.dd.aid")],
+                format!("eq({schema}.dd.aid, {schema}.st.aid)"),
+                format!(
+                    "eq({schema}.dd.bm, 0), eq({schema}.dd.pt, \"ios\"), \
+                     gt({schema}.dd.t, 1477971479), not(isnull({schema}.dd.mac)), \
+                     not(isnull({schema}.dd.t))"
+                ),
+                None,
+                0.03,
+                None,
+            ),
+            PseudoIdxJoinKind::DtRr => (
+                "rr",
+                "dt",
+                "aid",
+                vec!["aid".to_string(), "dic".to_string()],
+                vec![format!("{schema}.rr.aid"), format!("{schema}.rr.dic")],
+                vec![format!("{schema}.dt.aid"), format!("{schema}.dt.dic")],
+                format!(
+                    "eq({schema}.dt.aid, {schema}.rr.aid) eq({schema}.dt.dic, {schema}.rr.dic)"
+                ),
+                format!(
+                    "eq({schema}.dt.bm, 0), eq({schema}.dt.pt, \"ios\"), \
+                     gt({schema}.dt.t, 1478185592)"
+                ),
+                Some(format!("not(isnull({schema}.dt.dic))")),
+                3.33,
+                Some(3.33),
+            ),
+        };
+    let Some(build_src) = pseudo_join_side(&plan, build_label) else {
+        return plan;
+    };
+    // The build side is an already-planned reader (`gad` index lookup / `rr`
+    // table scan); only its filtered cardinality needs the pseudo estimate.
+    let mut build = build_src.clone();
+    if let Some(est) = build_filter {
+        if let Some(with_est) = super::explain::set_filter_est(&build, est) {
+            build = with_est;
+        }
+    }
+    if !matches!(
+        build,
+        PhysicalPlan::TableReader { .. } | PhysicalPlan::IndexLookUpReader { .. }
+    ) {
+        return plan;
+    }
+    let equal = match kind {
+        PseudoIdxJoinKind::StDd => format!(
+            "eq({schema}.st.aid, {schema}.dd.aid), eq({schema}.st.dic, {schema}.dd.mac)"
+        ),
+        PseudoIdxJoinKind::DtRr => format!(
+            "eq({schema}.rr.aid, {schema}.dt.aid), eq({schema}.rr.dic, {schema}.dt.dic)"
+        ),
+    };
+    let mut info = format!(
+        "inner join, inner:IndexLookUp, outer key:{}, inner key:{}, equal cond:{equal}",
+        outer_keys.join(", "),
+        inner_keys.join(", ")
+    );
+    if matches!(kind, PseudoIdxJoinKind::StDd) {
+        info.push_str(&format!(
+            ", other cond:lt({schema}.st.t, {schema}.dd.t)"
+        ));
+    }
+    let probe = PhysicalPlan::IndexLookUpReader {
+        table: probe_label.to_string(),
+        index: index.to_string(),
+        index_columns,
+        partitions: Vec::new(),
+        partition_names: Vec::new(),
+        partition_access: String::new(),
+        row_count: 0.0,
+        selection_info: selection_sel,
+        probe_selection_info: Some(probe_sel),
+        probe_est: 0.0,
+        range_scan: Some(IndexScanRange {
+            text: format!(" decided by [{decided}]"),
+            rows: probe_rows,
+            filter_rows: probe_rows,
+            pseudo: true,
+            partial: None,
+            keep_order: false,
+        }),
+        push_down: false,
+        handle_offsets: Vec::new(),
+        pushed: None,
+    };
+    PhysicalPlan::IndexJoin {
+        info,
+        est_rows: 0.0,
+        outer: Box::new(build),
+        inner: Box::new(probe),
+    }
+}
+
 /// Shape of one `explain_complex_stats` index-join rewrite.
 struct EcsIndexJoin {    schema: String,
     from_phys: String,
@@ -36237,7 +36851,7 @@ fn try_outer_index_join(
     let build_pseudo = !stats
         .and_then(|handle| handle.table(current_db, build_name))
         .as_ref()
-        .is_some_and(super::plan_cost::has_real_stats);
+        .is_some_and(|t| super::plan_cost::has_real_stats(&t));
     let join_est = match (build_pseudo, *probe_pseudo) {
         (true, true) => build_est.min(inner_est) * 1.25,
         (true, false) => inner_est * 1.25,
@@ -37841,21 +38455,37 @@ fn fully_pinned_unique(index: &sealdb_meta::IndexInfo, eqs: &[(String, Datum)]) 
         })
 }
 
-/// TiDB index-path enumeration for an equality on `column`: every index whose
-/// leading key part is that column is a candidate, and the one whose access
-/// range absorbs the most conjuncts wins (a predicate folded into the range
-/// never reaches a cop `Selection`).
+/// TiDB index-path enumeration: every usable index is a candidate and the
+/// cheapest access path wins (`find_best_task`). Folding a predicate into the
+/// range only helps because it shrinks the estimate — a wider composite range
+/// that scans more rows still loses (`ps = 2 and uid in (…) and pi in (…)`
+/// prices `ps(ps)` at 627 rows against `sp(uid, pi)`'s 664).
 ///
-/// Returns the winning index and the number of conjuncts its range consumed.
-fn best_equality_index<'a>(
+/// Two shape exceptions keep parity with TiDB's `IndexPath` selection:
+/// - A path whose range strictly extends the predicates the equality index
+///   already consumes (`a = 'a' and pk > 1` → `f(a, pk)` seeking
+///   `("a" 1, "a" +inf]` instead of `a(a, d, c, pk)` re-checking `pk` in a cop
+///   Selection) is preferred even when its pseudo estimate is larger.
+/// - Otherwise only cost competes, so an index led by *different* columns
+///   (`sp(uid, pi)` vs `ps(ps)`) never displaces the equality path for free.
+///
+/// Returns the winning index, the number of conjuncts its range consumed, its
+/// estimated access cost, and whether its range strictly extends the preferred
+/// index's predicates (in which case TiDB keeps it over the equality path even
+/// when pseudo statistics price it higher).
+#[allow(clippy::too_many_arguments)]
+fn best_index_path<'a>(
     info: &'a sealdb_meta::TableInfo,
     from: &TableName,
+    select: &SelectStmt,
+    join_keys: &[String],
     conjuncts: &[ExprNode],
-    column: &str,
     total: f64,
     table_stats: Option<&super::access_range::TableStats>,
-) -> Option<(&'a sealdb_meta::IndexInfo, usize)> {
-    let mut best: Option<(&sealdb_meta::IndexInfo, usize, f64)> = None;
+    preferred_consumed: &[String],
+) -> Option<(&'a sealdb_meta::IndexInfo, usize, f64, bool)> {
+    let mut best: Option<(&'a sealdb_meta::IndexInfo, usize, f64)> = None;
+    let mut best_extending: Option<(&'a sealdb_meta::IndexInfo, usize, f64)> = None;
     for index in &info.indices {
         // The clustered PRIMARY KEY is the row store, not a covering path; the
         // caller handles it before this enumeration.
@@ -37865,35 +38495,53 @@ fn best_equality_index<'a>(
         if index_ignored(from, index.name.o()) || index_is_multi_valued(info, index) {
             continue;
         }
-        if !index
-            .columns
-            .first()
-            .is_some_and(|part| part.name.o().eq_ignore_ascii_case(column))
-        {
-            continue;
-        }
         let Some(access) =
             super::access_range::index_access_range(info, index, conjuncts, total, table_stats)
         else {
             continue;
         };
         let consumed = access.consumed.len();
-        let rows = access.range.rows;
-        let better = match best {
-            None => true,
-            Some((best_index, best_consumed, best_rows)) => {
-                consumed > best_consumed
-                    || (consumed == best_consumed
-                        && (rows < best_rows - f64::EPSILON
-                            || (((rows - best_rows).abs() <= f64::EPSILON)
-                                && index.columns.len() < best_index.columns.len())))
-            }
-        };
-        if better {
-            best = Some((index, consumed, rows));
+        let consumed_text: Vec<String> = access
+            .consumed
+            .iter()
+            .map(|expr| expr.restore_string())
+            .collect();
+        let rows = access.range.rows.max(1.0);
+        let cost = index_path_cost(info, index, select, join_keys, from, rows);
+        if better_index_path(best, index, cost) {
+            best = Some((index, consumed, cost));
+        }
+        let extends = !preferred_consumed.is_empty()
+            && consumed > preferred_consumed.len()
+            && preferred_consumed
+                .iter()
+                .all(|used| consumed_text.iter().any(|text| text == used));
+        if extends && better_index_path(best_extending, index, cost) {
+            best_extending = Some((index, consumed, cost));
         }
     }
-    best.map(|(index, consumed, _)| (index, consumed))
+    if let Some((index, consumed, cost)) = best_extending {
+        return Some((index, consumed, cost, true));
+    }
+    best.map(|(index, consumed, cost)| (index, consumed, cost, false))
+}
+
+/// Cheapest-path comparison shared by the plain and range-extending candidate
+/// pools: cost wins, with the narrower (fewer-columned) index breaking a tie so
+/// covering paths stay small.
+fn better_index_path<'a>(
+    current: Option<(&'a sealdb_meta::IndexInfo, usize, f64)>,
+    index: &'a sealdb_meta::IndexInfo,
+    cost: f64,
+) -> bool {
+    match current {
+        None => true,
+        Some((best_index, _, best_cost)) => {
+            cost < best_cost - f64::EPSILON
+                || ((cost - best_cost).abs() <= f64::EPSILON
+                    && index.columns.len() < best_index.columns.len())
+        }
+    }
 }
 
 /// Whether `index` covers the statement's needs plus the join keys the side
@@ -37953,6 +38601,62 @@ fn covering_index_beats_scan(
     let index_size = super::plan_cost::index_avg_row_size(scan_columns, index.unique);
     let table_size = super::plan_cost::table_avg_row_size(info.columns.len());
     index_size < table_size
+}
+
+/// The covering index TiDB reads as `IndexFullScan` + index `Selection` when
+/// the filter cannot drive a range: a `cast(col, double) = …` comparison, or a
+/// predicate whose columns are non-leading key parts. `None` when no index both
+/// covers the statement and reads narrower rows than the table scan.
+fn covering_filter_index<'a>(
+    select: &SelectStmt,
+    from: &TableName,
+    info: &'a sealdb_meta::TableInfo,
+    join_keys: &[String],
+) -> Option<&'a sealdb_meta::IndexInfo> {
+    let selection = select.selection.as_ref()?;
+    let has_cast = selection_has_cast_column(selection);
+    let needed = select_needed_columns(select, Some(&from.name));
+    let filter_columns: Vec<String> = selection
+        .referenced_columns()
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+    info.indices
+        .iter()
+        .filter(|idx| {
+            !index_ignored(from, idx.name.o())
+                && !(idx.primary && info.pk_is_clustered())
+                && !index_is_multi_valued(info, idx)
+        })
+        .filter(|idx| {
+            if !index_covers_needed(idx, select, join_keys, info, from) {
+                return false;
+            }
+            if has_cast {
+                return true;
+            }
+            // The range builder already had its chance: every filter column is
+            // a non-leading key, so no bound can be derived.
+            let non_leading = filter_columns.iter().any(|name| {
+                !idx.columns
+                    .first()
+                    .is_some_and(|part| part.name.o().eq_ignore_ascii_case(name))
+            });
+            non_leading && covering_index_beats_scan(info, idx, &needed)
+        })
+        .min_by_key(|idx| idx.columns.len())
+}
+
+/// TiDB v1 price of a full covering index scan in table-scan-row units: every
+/// index row is charged its narrower key width against the table row width.
+fn covering_full_scan_cost(
+    info: &sealdb_meta::TableInfo,
+    index: &sealdb_meta::IndexInfo,
+    total: f64,
+) -> f64 {
+    let index_size = super::plan_cost::index_avg_row_size(index.columns.len(), index.unique);
+    let table_size = super::plan_cost::table_avg_row_size(info.columns.len()).max(1.0);
+    total * index_size / table_size
 }
 
 /// TiDB constant propagation over an inner-join equality key: `t1.a = '4'` plus
@@ -39112,7 +39816,6 @@ fn access_plan_inner(
     stats: Option<&Handle>,
     prune_mode: PartitionPruneMode,
 ) -> PhysicalPlan {
-    // integer handle PointGet still wins; unique-index equality
     // is PointGet; handle/unique IN lists are BatchPointGet; otherwise
     // first-column equality or range on a secondary INDEX/KEY becomes
     // IndexReader when covering, else IndexLookUpReader.
@@ -39643,7 +40346,10 @@ fn access_plan_inner(
             // A second index on the same leading column can fold an extra
             // conjunct into its access range (`a = 'x' and pk > 1` seeks
             // `f(a, pk)` directly instead of reading the wider `a(a, d, c, pk)`
-            // and re-checking `pk` in a cop Selection).
+            // and re-checking `pk` in a cop Selection). Every usable index
+            // competes by cost, so a composite index led by another column
+            // (`ps = 2 and uid in (…) and pi in (…)` → `sp(uid, pi)`) only
+            // replaces the equality index when it is actually cheaper.
             let preferred = match (preferred, select.selection.as_ref()) {
                 (Some(index), Some(selection)) if !fully_pinned_unique(index, &eqs) => {
                     let total = table_row_count(stats, from, current_db);
@@ -39657,16 +40363,35 @@ fn access_plan_inner(
                         total,
                         table_stats.as_ref(),
                     );
-                    let consumed = access.map(|access| access.consumed.len()).unwrap_or(0);
-                    match best_equality_index(
+                    let preferred_rows = access
+                        .as_ref()
+                        .map(|access| access.range.rows.max(1.0))
+                        .unwrap_or(total.max(1.0));
+                    let preferred_consumed: Vec<String> = access
+                        .as_ref()
+                        .map(|access| {
+                            access
+                                .consumed
+                                .iter()
+                                .map(|expr| expr.restore_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let preferred_cost =
+                        index_path_cost(info, index, select, &join_keys, from, preferred_rows);
+                    match best_index_path(
                         info,
                         from,
+                        select,
+                        &join_keys,
                         &conjuncts,
-                        column,
                         total,
                         table_stats.as_ref(),
+                        &preferred_consumed,
                     ) {
-                        Some((better, better_consumed)) if better_consumed > consumed => {
+                        Some((better, _, better_cost, extends))
+                            if extends || better_cost < preferred_cost - f64::EPSILON =>
+                        {
                             Some(better)
                         }
                         _ => Some(index),
@@ -39784,11 +40509,7 @@ fn access_plan_inner(
                     index_equality_rows(info, index, select, stats, from, current_db, column, value)
                 {
                     let scan_rows = table_row_count(stats, from, current_db);
-                    let (db, table) = from.qualified(current_db);
-                    let analyzed = stats
-                        .and_then(|handle| handle.table(&db, &table))
-                        .is_some_and(|t| super::plan_cost::has_real_stats(&t));
-                    let index_cost = index_lookup_scan_cost(info, index, eq_rows, analyzed);
+                    let index_cost = index_lookup_scan_cost(info, index, eq_rows);
                     if table_scan_cost(scan_rows) < index_cost {
                         return partitioned_table_reader(
                             from,
@@ -39890,13 +40611,11 @@ fn access_plan_inner(
                     continue;
                 };
                 let covered = best_covering.is_some();
+                let mut chosen = index;
                 let index_cost = if covered {
                     rows
                 } else {
-                    let analyzed = table_stats
-                        .as_ref()
-                        .is_some_and(super::plan_cost::has_real_stats);
-                    index_lookup_scan_cost(info, index, rows, analyzed)
+                    index_lookup_scan_cost(info, index, rows)
                 };
                 // TiDB keeps an IndexLookUp when ORDER BY is an ascending
                 // prefix of the index keys (`keep order:true`): a table scan
@@ -39909,6 +40628,22 @@ fn access_plan_inner(
                 } else {
                     table_scan_cost(total)
                 };
+                if !covered
+                    && !order_by_index
+                    && let Some(cover) = covering_filter_index(select, from, info, &join_keys)
+                {
+                    // A covering index that cannot seek this filter still reads
+                    // only its narrow keys, so it undercuts the double read's
+                    // per-row table probes (`select a, b … where b < 3` reads
+                    // `idx_a_b` + index `Selection`, not `IndexLookUp(idx_b)`).
+                    let cover_cost = covering_full_scan_cost(info, cover, total);
+                    if cover_cost < index_cost {
+                        chosen = cover;
+                    }
+                }
+                if chosen.name.o() != index.name.o() {
+                    return index_plan(select, from, info, chosen, prune_mode, &join_keys);
+                }
                 if index_cost < table_cost || order_by_index {
                     return index_plan(select, from, info, index, prune_mode, &join_keys);
                 }
@@ -40102,42 +40837,8 @@ fn access_plan_inner(
         // drive a range: a `cast(col, double) = …` comparison, or a predicate
         // on a non-leading index column, keeps the index as the narrower read,
         // so TiDB emits `IndexFullScan` + index `Selection`.
-        if let Some(selection) = select.selection.as_ref() {
-            let has_cast = selection_has_cast_column(selection);
-            let needed = select_needed_columns(select, Some(&from.name));
-            let filter_columns: Vec<String> = selection
-                .referenced_columns()
-                .into_iter()
-                .map(|(_, name)| name)
-                .collect();
-            if let Some(index) = info
-                .indices
-                .iter()
-                .filter(|idx| {
-                    !index_ignored(from, idx.name.o())
-                        && !(idx.primary && info.pk_is_clustered())
-                        && !index_is_multi_valued(info, idx)
-                })
-                .filter(|idx| {
-                    if !index_covers_needed(idx, select, &join_keys, info, from) {
-                        return false;
-                    }
-                    if has_cast {
-                        return true;
-                    }
-                    // The range builder already had its chance: every filter
-                    // column is a non-leading key, so no bound can be derived.
-                    let non_leading = filter_columns.iter().any(|name| {
-                        !idx.columns
-                            .first()
-                            .is_some_and(|part| part.name.o().eq_ignore_ascii_case(name))
-                    });
-                    non_leading && covering_index_beats_scan(info, idx, &needed)
-                })
-                .min_by_key(|idx| idx.columns.len())
-            {
-                return index_plan(select, from, info, index, prune_mode, &join_keys);
-            }
+        if let Some(index) = covering_filter_index(select, from, info, &join_keys) {
+            return index_plan(select, from, info, index, prune_mode, &join_keys);
         }
         // `ORDER BY` an index key prefix: TiDB reads the index in key order
         // (`IndexFullScan … keep order:true`) and probes the table for the

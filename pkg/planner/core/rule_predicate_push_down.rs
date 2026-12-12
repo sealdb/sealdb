@@ -457,16 +457,17 @@ fn push_into(
             // A predicate TiDB cannot push into cop (`tidb_shard(a) = 8`) can
             // still become the index access range: the ranger detaches it from
             // the filter and the scan seeks.
-            let mut residual = residual;
-            let range_candidates: Vec<ExprNode> =
-                pushable.iter().chain(residual.iter()).cloned().collect();
             // TiDB ranger: predicates on the index prefix become the access
             // range of the Build side, so `IndexLookUp` seeks instead of
             // scanning the whole index. The range keeps its own estRows while
             // leftover index predicates stay a `Selection(Build)`.
             let mut selection_info = selection_info;
             let mut row_count = row_count;
-            let mut pushable = pushable;
+            // Joins push the same conjuncts into their children more than once
+            // (a derived table's `WHERE` is pushed when it is built and again
+            // from the join side), and TiDB collapses duplicates by expression.
+            // Anything this reader already holds is already a cop filter or the
+            // seek itself, so a repeated push changes nothing.
             // A second pushdown must not drop the range the ranger already
             // picked (`not(isnull(key))` added by the join null rejection).
             let mut access_range = range_scan;
@@ -474,9 +475,87 @@ fn push_into(
             // range; the range is EXPLAIN-only for execution, which re-reads
             // the scanned rows, so they stay a real filter there.
             let mut range_filter: Vec<ExprNode> = Vec::new();
+            // Filters an earlier pass already pushed into this reader. The join
+            // null rejection (`not(isnull(key))`) runs before the WHERE push,
+            // but TiDB derives both in one `PredicatePushDown` pass, so the
+            // ranger must still see the whole set and can seek on it.
+            let pushed_filters: Vec<ExprNode> = pushed
+                .as_ref()
+                .map(|filter| filter.split_cnf_all())
+                .unwrap_or_default();
+            let mut pushable: Vec<ExprNode> = pushable;
+            let mut residual: Vec<ExprNode> = residual;
+            // A ranger-built seek already encodes the predicates it consumed,
+            // and this reader can see them again (a derived table's `WHERE` is
+            // pushed when it is built and again from the join side). Deriving
+            // the seek from the whole set names the redundant ones.
+            let encoded: Vec<String> = match access_range.as_ref() {
+                Some(range)
+                    if !range.text.contains("decided by")
+                        && let Some(info) = table_info.as_ref()
+                        && let Some(index_info) = info
+                            .indices
+                            .iter()
+                            .find(|idx| idx.name.o().eq_ignore_ascii_case(&index)) =>
+                {
+                    let mut candidates: Vec<ExprNode> = pushable
+                        .iter()
+                        .chain(residual.iter())
+                        .chain(pushed_filters.iter())
+                        .cloned()
+                        .collect();
+                    candidates.dedup_by(|a, b| a.restore_string() == b.restore_string());
+                    match super::access_range::index_access_range(
+                        info,
+                        index_info,
+                        &candidates,
+                        row_count,
+                        super::planbuilder::statement_stats(&table).as_ref(),
+                    ) {
+                        Some(access) if access.range.text == range.text => access
+                            .consumed
+                            .iter()
+                            .map(|consumed| consumed.restore_string())
+                            .collect(),
+                        _ => Vec::new(),
+                    }
+                }
+                _ => Vec::new(),
+            };
+            if !encoded.is_empty() {
+                let redundant =
+                    |expr: &ExprNode| encoded.iter().any(|used| used == &expr.restore_string());
+                pushable.retain(|expr| !redundant(expr));
+                residual.retain(|expr| !redundant(expr));
+            }
+            // Earlier filters the seek cannot account for. When the reader
+            // already carries a range but its table metadata is unavailable
+            // (an inner derived table pushed again from the join side), the
+            // range is authoritative: those filters built the seek and must not
+            // be re-added as cop filters.
+            let carried: Vec<ExprNode> = if access_range.is_some() && encoded.is_empty() {
+                Vec::new()
+            } else {
+                pushed_filters
+                    .into_iter()
+                    .filter(|carried_expr| {
+                        !pushable
+                            .iter()
+                            .any(|new| new.restore_string() == carried_expr.restore_string())
+                            && !encoded
+                                .iter()
+                                .any(|used| used == &carried_expr.restore_string())
+                    })
+                    .collect()
+            };
+            // The range the reader entered this pass with: a new seek below
+            // rebuilds the estimate from scratch, so the build-side filters must
+            // not be counted twice.
+            let mut reset_rows_to_range = false;
+            // Set when earlier filters plus the new ones form one cop filter
+            // set: the rendered `Selection`s then have to cover all of them.
+            let mut combined_filters: Option<Vec<ExprNode>> = None;
             if access_range.is_none()
-                && pushed.is_none()
-                && selection_info.is_none()
                 && let Some(info) = table_info.as_ref()
                 && let Some(index_info) = info
                     .indices
@@ -485,7 +564,15 @@ fn push_into(
                 && let Some(access) = super::access_range::index_access_range(
                     info,
                     index_info,
-                    &range_candidates,
+                    &{
+                        let mut candidates: Vec<ExprNode> = pushable
+                            .iter()
+                            .chain(residual.iter())
+                            .cloned()
+                            .collect();
+                        candidates.extend(carried.iter().cloned());
+                        candidates
+                    },
                     row_count,
                     super::planbuilder::statement_stats(&table).as_ref(),
                 )
@@ -512,9 +599,29 @@ fn push_into(
                         true
                     }
                 });
+                if !carried.is_empty() {
+                    let mut filters: Vec<ExprNode> = carried
+                        .iter()
+                        .filter(|expr| !consumed(expr))
+                        .cloned()
+                        .collect();
+                    filters.extend(pushable.iter().cloned());
+                    combined_filters = Some(filters);
+                }
                 selection_info = None;
                 row_count = access.range.rows;
                 access_range = Some(access.range);
+            } else if !carried.is_empty() && access_range.is_some() {
+                // The seek already exists, so this pass only adds cop filters;
+                // rebuild the estimate from the range before counting them.
+                reset_rows_to_range = true;
+            }
+            if combined_filters.is_none() && !carried.is_empty() {
+                // Re-partition the whole cop filter set so no earlier predicate
+                // is lost from the rendered `Selection`s (or its estimate).
+                let mut filters: Vec<ExprNode> = carried.clone();
+                filters.extend(pushable.iter().cloned());
+                combined_filters = Some(filters);
             }
             // A full index scan can only push predicates whose columns live in
             // the index (plus the row handle it stores); the rest filter the
@@ -546,8 +653,11 @@ fn push_into(
                             || handle_cols.iter().any(|c| c.eq_ignore_ascii_case(col))
                     })
             };
+            let combined_range = combined_filters.is_some();
             let (index_side, probe_side): (Vec<_>, Vec<_>) =
-                if pushed.is_some() && access_range.is_none() {
+                if let Some(filters) = combined_filters.take() {
+                    filters.into_iter().partition(|expr| !on_probe(expr))
+                } else if pushed.is_some() && access_range.is_none() {
                     (pushable, Vec::new())
                 } else {
                     pushable.into_iter().partition(|expr| !on_probe(expr))
@@ -556,10 +666,15 @@ fn push_into(
             // encoded by the range) stay a cop `Selection(Build)`. A full index
             // scan keeps its table cardinality on `IndexFullScan` and only the
             // Selection shrinks.
-            if (access_range.is_some() || pushed.is_none())
+            if (combined_range || access_range.is_some() || pushed.is_none())
                 && let Some(filter) = ExprNode::compose_cnf(index_side.clone())
             {
                 if access_range.is_some() {
+                    if reset_rows_to_range
+                        && let Some(range) = access_range.as_ref()
+                    {
+                        row_count = range.rows;
+                    }
                     // TiDB's pseudo `Selectivity` returns `1 / rowCount` once an
                     // equality pins a UNIQUE key (nullable unique column or a
                     // single-column PRIMARY KEY), so `b <= 2 AND a = 2010` over
@@ -669,9 +784,16 @@ fn push_into(
                         pushed,
                         ExprNode::compose_cnf(
                             index_side
-                                .into_iter()
-                                .chain(probe_side)
-                                .chain(range_filter)
+                                .iter()
+                                .chain(probe_side.iter())
+                                .chain(range_filter.iter())
+                                // Carried filters are already part of `pushed`.
+                                .filter(|expr| {
+                                    !carried.iter().any(|old| {
+                                        old.restore_string() == expr.restore_string()
+                                    })
+                                })
+                                .cloned()
                                 .collect(),
                         ),
                     ),
@@ -1001,18 +1123,28 @@ fn push_into(
             right_table,
             on,
         } => {
-            let left_cols = table_columns(is, current_db, &left_table);
-            let right_cols = table_columns(is, current_db, &right_table);
+            // A chained join (`a LJ b LJ c`) carries only the *last* join's
+            // sides in `left_table` / `right_table`; a preserved-side filter
+            // (`a.x = 1`) therefore has to be matched against every table in
+            // the subtree, or it would stay (unpushed) above the join.
+            let mut left_tables = std::collections::HashSet::new();
+            left_tables.insert(left_table.to_ascii_lowercase());
+            collect_join_tables(&left, &mut left_tables);
+            let mut right_tables = std::collections::HashSet::new();
+            right_tables.insert(right_table.to_ascii_lowercase());
+            collect_join_tables(&right, &mut right_tables);
+            let left_cols = table_columns_of(is, current_db, &left_tables);
+            let right_cols = table_columns_of(is, current_db, &right_tables);
             let left_nulls = matches!(tp, JoinType::RightOuter);
             let mut left_preds = Vec::new();
             let mut right_preds = Vec::new();
             let mut residual = Vec::new();
             let mut null_supplying = Vec::new();
             for expr in conjuncts {
-                match classify(
+                match classify_subtree(
                     &expr,
-                    &left_table,
-                    &right_table,
+                    &left_tables,
+                    &right_tables,
                     &left_cols,
                     &right_cols,
                     tp,
@@ -1021,6 +1153,23 @@ fn push_into(
                     Side::Right => right_preds.push(expr),
                     Side::NullSupplying => null_supplying.push(expr),
                     Side::Residual => residual.push(expr),
+                }
+            }
+            if std::env::var_os("SEALDB_PPD_DEBUG").is_some() {
+                eprintln!(
+                    "PPD tp={tp:?} left={left_table:?} right={right_table:?} lcols={} rcols={} left={} right={} nullsup={} resid={}",
+                    left_cols.len(),
+                    right_cols.len(),
+                    left_preds.len(),
+                    right_preds.len(),
+                    null_supplying.len(),
+                    residual.len()
+                );
+                for expr in &residual {
+                    eprintln!("PPD   residual: {}", expr.restore_string());
+                }
+                for expr in &null_supplying {
+                    eprintln!("PPD   nullsup: {}", expr.restore_string());
                 }
             }
             // TiDB `PredicatePushDown`: a null-rejecting predicate on the
@@ -1055,12 +1204,6 @@ fn push_into(
             let mut tp = tp;
             let mut on = on;
             if matches!(tp, JoinType::Inner | JoinType::Cross) {
-                let mut left_tables = std::collections::HashSet::new();
-                left_tables.insert(left_table.to_ascii_lowercase());
-                collect_join_tables(&left, &mut left_tables);
-                let mut right_tables = std::collections::HashSet::new();
-                right_tables.insert(right_table.to_ascii_lowercase());
-                collect_join_tables(&right, &mut right_tables);
                 let left_map = column_owners(&left_tables, is, current_db);
                 let right_map = column_owners(&right_tables, is, current_db);
                 // `ON code = id` (no qualifier): bind each column to the input
@@ -2749,6 +2892,64 @@ fn column_on(table: Option<&str>, name: &str, owner: &str, cols: &[String]) -> b
     cols.iter().any(|col| col.eq_ignore_ascii_case(name))
 }
 
+/// [`classify`] over a whole join subtree: the side owns `expr` when every
+/// column qualifier names one of the subtree's tables. A chained join labels
+/// only its outermost sides, so a filter on the preserved base table has to be
+/// matched against the base table nested inside.
+fn classify_subtree(
+    expr: &ExprNode,
+    left_tables: &std::collections::HashSet<String>,
+    right_tables: &std::collections::HashSet<String>,
+    left_cols: &[String],
+    right_cols: &[String],
+    tp: JoinType,
+) -> Side {
+    if expr.has_subquery() {
+        return Side::Residual;
+    }
+    let cols = expr.referenced_columns();
+    if cols.is_empty() {
+        return Side::Residual;
+    }
+    let owns = |table: Option<&str>, name: &str, tables: &std::collections::HashSet<String>, names: &[String]| {
+        if let Some(table) = table {
+            return tables.contains(&table.to_ascii_lowercase());
+        }
+        names.iter().any(|col| col.eq_ignore_ascii_case(name))
+    };
+    let mut left = true;
+    let mut right = true;
+    for (table, name) in cols {
+        // An unqualified name that both sides own is ambiguous: keep it above
+        // the join rather than guessing.
+        let on_left = owns(table.as_deref(), &name, left_tables, left_cols);
+        let on_right = owns(table.as_deref(), &name, right_tables, right_cols);
+        if on_left && on_right {
+            return Side::Residual;
+        }
+        if !on_left {
+            left = false;
+        }
+        if !on_right {
+            right = false;
+        }
+        if !on_left && !on_right {
+            return Side::Residual;
+        }
+    }
+    match (left, right, tp) {
+        (true, false, JoinType::RightOuter) => Side::NullSupplying,
+        (true, false, _) => Side::Left,
+        (false, true, JoinType::Inner | JoinType::Cross | JoinType::Semi | JoinType::Anti) => {
+            Side::Right
+        }
+        (false, true, JoinType::RightOuter) => Side::Right,
+        (false, true, JoinType::LeftOuter) => Side::NullSupplying,
+        (true, true, _) => Side::Residual,
+        (false, false, _) => Side::Residual,
+    }
+}
+
 fn table_columns(is: Option<&InfoSchema>, current_db: &str, table: &str) -> Vec<String> {
     let Some(is) = is else {
         return Vec::new();
@@ -2766,6 +2967,23 @@ fn table_columns(is: Option<&InfoSchema>, current_db: &str, table: &str) -> Vec<
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Column names of every table in a subtree (unqualified-column matching).
+fn table_columns_of(
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    tables: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for table in tables {
+        for column in table_columns(is, current_db, table) {
+            if !out.iter().any(|known: &String| known.eq_ignore_ascii_case(&column)) {
+                out.push(column);
+            }
+        }
+    }
+    out
 }
 
 /// Lower-cased table names owned by a join subtree (HashJoin/MergeJoin carry

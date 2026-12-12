@@ -538,8 +538,38 @@ pub fn index_access_range(
     // generated column for an expression part.
     let stats_column = column_info.name.o().to_ascii_lowercase();
     let key_access = index_key_ranges(info, index, conjuncts)?;
-    let key_len = index_key_parts(info, index).map(|parts| parts.len())?;
+    let parts = index_key_parts(info, index)?;
+    let key_len = parts.len();
     let key_ranges = key_access.ranges;
+    // A multi-column point seek (`(a, b) IN ((1, 2), …)`) is an exact lookup of
+    // the whole index key, so TiDB sizes it from the composite-key statistics
+    // (`GetRowCountByIndexRanges` over the ranger's ranges). The leading-column
+    // `ranges` below only carry `a`, which would read an empty CM-sketch cell for
+    // a composite index (`sp(uid, pi)` estimates 664 rows, not 0).
+    let index_column_count = index.columns.len();
+    let composite_points: Option<Vec<Vec<Datum>>> = (index_column_count > 1
+        && !key_ranges.is_empty()
+        && key_ranges.iter().all(|range| {
+            !range.low_open
+                && !range.high_open
+                && range.low.len() == index_column_count
+                && range.high.len() == index_column_count
+                && range.low.iter().zip(range.high.iter()).all(|(low, high)| {
+                    low.1 && high.1 && low.0.compare(&high.0) == std::cmp::Ordering::Equal
+                })
+        }))
+    .then(|| {
+        key_ranges
+            .iter()
+            .map(|range| {
+                range
+                    .low
+                    .iter()
+                    .map(|(value, _)| value.clone())
+                    .collect()
+            })
+            .collect()
+    });
     // The leading-column bounds drive the histogram lookup and the index-merge
     // arms; the composite ranges drive the seek itself.
     let mut ranges: Vec<pseudo::Bounds> = Vec::new();
@@ -608,6 +638,22 @@ pub fn index_access_range(
             consumed.push(conjunct.clone());
         }
     }
+    // TiDB's ranger turns `not(isnull(key))` into the `(NULL, +inf]` access
+    // range on the key. Intersected with the other bounds it changes nothing
+    // (a seek on a non-null key already excludes NULL), but the conjunct is
+    // *consumed*: it never stays a cop `Selection` above the index scan.
+    if !key_ranges.is_empty() {
+        for conjunct in conjuncts {
+            if pseudo::not_isnull_column(conjunct)
+                .is_some_and(|name| name.eq_ignore_ascii_case(&column))
+                && !consumed
+                    .iter()
+                    .any(|used| used.restore_string() == conjunct.restore_string())
+            {
+                consumed.push(conjunct.clone());
+            }
+        }
+    }
     // A DNF of point arms pins the leading column once per arm; the histogram
     // lookup sums those points.
     if ranges.is_empty() && key_ranges.len() > 1 {
@@ -621,6 +667,20 @@ pub fn index_access_range(
             .collect();
     }
     let rows = pseudo::index_key_ranges_rows(table_rows, &key_ranges, key_len, index.unique);
+    // TiDB sizes an exact composite point from the index statistics' full key
+    // (`(uid, pi) IN (…)` reads the composite CM-sketch cells); the leading
+    // column alone would land in an empty cell and estimate zero rows.
+    let composite_rows = match (table_stats, &composite_points) {
+        (Some(stats), Some(keys)) if key_len >= index_column_count => {
+            let field_types: Vec<_> = parts
+                .iter()
+                .take(index_column_count)
+                .map(|part| part.field_type.clone())
+                .collect();
+            stats.index_prefix_point_rows(index.name.o(), &field_types, keys, index.unique)
+        }
+        _ => None,
+    };
     // TiDB sizes the scan from the index statistics (`IndexStats.lessRowCount`
     // on the encoded keys); `stats:pseudo` disappears once the histogram exists.
     let stat_ranges: Vec<sealdb_statistics::range_est::StatsRange> = ranges
@@ -637,24 +697,27 @@ pub fn index_access_range(
         Some(stats) if stats.index(index.name.o()).is_none() && stats.count > 0 => {
             (table_rows, false)
         }
-        _ => match table_stats.and_then(|stats| {
-            stats
-                .index_range_estimate(index.name.o(), &column_info.field_type, &stat_ranges)
-                .map(|rows| rows.max(0.0))
-        }) {
-            Some(rows) => (rows, false),
-            // ANALYZE fills column histograms only, so a plain index range falls
-            // back to its key column's histogram (TiDB's index stats mirror it).
+        _ => match composite_rows {
+            Some(rows) => (rows.max(0.0), false),
             None => match table_stats.and_then(|stats| {
-                stats.column_range_estimate_typed(
-                    &stats_column,
-                    sealdb_statistics::kind_of(&column_info.field_type),
-                    &stat_ranges,
-                    Some(&column_info.field_type),
-                )
+                stats
+                    .index_range_estimate(index.name.o(), &column_info.field_type, &stat_ranges)
+                    .map(|rows| rows.max(0.0))
             }) {
                 Some(rows) => (rows, false),
-                None => (rows, true),
+                // ANALYZE fills column histograms only, so a plain index range falls
+                // back to its key column's histogram (TiDB's index stats mirror it).
+                None => match table_stats.and_then(|stats| {
+                    stats.column_range_estimate_typed(
+                        &stats_column,
+                        sealdb_statistics::kind_of(&column_info.field_type),
+                        &stat_ranges,
+                        Some(&column_info.field_type),
+                    )
+                }) {
+                    Some(rows) => (rows, false),
+                    None => (rows, true),
+                },
             },
         },
     };

@@ -9,6 +9,17 @@ pub const SORT_FACTOR: f64 = 2.0;
 /// An index row is a narrow key, so TiDB charges a quarter of a table row.
 pub const INDEX_SCAN_FACTOR: f64 = 0.25;
 
+/// TiDB v1 session factors (`tidb_opt_scan_factor` 1.5,
+/// `tidb_opt_network_factor` 1.0, `tidb_opt_cpu_factor` 3.0) and the executor
+/// shape `PhysicalIndexLookUpReader.GetCost` prices (15 scan workers, one
+/// lookup batch of 20000 handles, 5 lookup workers).
+const V1_SCAN_FACTOR: f64 = 1.5;
+const V1_NET_FACTOR: f64 = 1.0;
+const V1_CPU_FACTOR: f64 = 3.0;
+const V1_DISTSQ_SCAN_CONCURRENCY: f64 = 15.0;
+const V1_INDEX_LOOKUP_SIZE: f64 = 20000.0;
+const V1_INDEX_LOOKUP_WORKERS: f64 = 5.0;
+
 /// TiDB `stats.Table.Pseudo`: statistics only replace pseudo cardinality when
 /// the table has been analyzed (`version > 0`) *and* holds rows. An analyzed
 /// empty table stays pseudo, so EXPLAIN keeps `10000.00 … stats:pseudo`.
@@ -100,19 +111,32 @@ pub fn index_lookup_cost(rows: f64) -> f64 {
 /// TiDB cost model v1 `PhysicalIndexLookUpReader` price against a plain
 /// `TableReader`, in table-scan-row units.
 ///
-/// v1 has no per-probe request factor: it charges the index side
-/// `indexRows * indexRowSize` and the table side `indexRows * tableRowSize`
-/// (`cardinality.GetAvgRowSize`), while a table scan charges
-/// `tableRows * tableRowSize`. The scan and net factors are the same on both
-/// sides and cancel, so after dividing by `tableRowSize` a double read costs
-/// `indexRows * (1 + indexRowSize / tableRowSize)` table rows. A wide row makes
-/// the index lookup relatively cheaper even at a third of the table, and a
-/// narrow row keeps the ~1/6 selectivity break-even of the old proxy.
+/// The cop-task part has no per-probe request factor in v1: the index side is
+/// charged `indexRows * indexRowSize`, the table side `indexRows * tableRowSize`
+/// (`cardinality.GetAvgRowSize`), and both pay the same `scan` + `net` factors a
+/// full scan pays, so after dividing by the table row width a double read costs
+/// `indexRows * (1 + indexRowSize / tableRowSize)` table rows.
+///
+/// `PhysicalIndexLookUpReader.GetCost` then adds CPU the cop-task division by
+/// `tidb_distsql_scan_concurrency` does *not* shrink: every index row pays
+/// `cpuFactor`, and the handles of each `tidb_index_lookup_size` batch are
+/// sorted across the lookup workers (`indexRows * log2(batch) * cpuFactor /
+/// workers`). Scaled back into table-row units that is a per-row surcharge of
+/// `cpuFactor * concurrency / (tableRowSize * (scan + net))`, which is what
+/// keeps a double read out of narrow tables at a third of the rows while still
+/// letting it win on a wide table.
 pub fn index_lookup_cost_v1(rows: f64, table_row_size: f64, index_row_size: f64) -> f64 {
     if table_row_size <= 0.0 {
         return index_lookup_cost(rows);
     }
-    rows * (1.0 + index_row_size / table_row_size)
+    let io = rows * (1.0 + index_row_size / table_row_size);
+    let batch = rows.min(V1_INDEX_LOOKUP_SIZE);
+    let mut cpu_per_row = V1_CPU_FACTOR;
+    if batch > 2.0 {
+        cpu_per_row += batch.log2() * V1_CPU_FACTOR / V1_INDEX_LOOKUP_WORKERS;
+    }
+    let cpu = rows * cpu_per_row;
+    io + cpu * V1_DISTSQ_SCAN_CONCURRENCY / (table_row_size * (V1_SCAN_FACTOR + V1_NET_FACTOR))
 }
 
 /// TiDB `PhysicalIndexMergeReader` price: every index arm scans narrow keys

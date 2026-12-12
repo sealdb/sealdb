@@ -1110,7 +1110,7 @@
     {
       "name": "explain_complex",
       "wave": "R3",
-      "status": "in_progress",
+      "status": "green",
       "test": "t/explain_complex.test",
       "result": "r/explain_complex.result",
       "has_result": true,

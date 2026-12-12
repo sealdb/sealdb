@@ -847,6 +847,7 @@ impl Table {
         index: &str,
         parts: &[FieldType],
         keys: &[Vec<Datum>],
+        unique: bool,
     ) -> Option<f64> {
         let idx = self.index(index)?;
         idx.histogram.as_ref()?;
@@ -863,16 +864,22 @@ impl Table {
             }
             encoded_keys.push(encoded);
         }
+        // A unique index holds at most one row per full key
+        // (`getEqualCondSelectivity`: `1.0 / idx.TotalRowCount()` per range).
         let mut sum = 0.0;
-        for key in &encoded_keys {
-            let counted = match idx.topn_lookup(key) {
-                Some(count) => count,
-                None => match &idx.cm_sketch {
-                    Some(sketch) if idx.stats_ver < 2 => sketch.query_bytes(key) as f64,
-                    _ => idx.point_row_count(key),
-                },
-            };
-            sum += counted;
+        if unique {
+            sum = keys.len() as f64;
+        } else {
+            for key in &encoded_keys {
+                let counted = match idx.topn_lookup(key) {
+                    Some(count) => count,
+                    None => match &idx.cm_sketch {
+                        Some(sketch) if idx.stats_ver < 2 => sketch.query_bytes(key) as f64,
+                        _ => idx.point_row_count(key),
+                    },
+                };
+                sum += counted;
+            }
         }
         // TiDB `getIndexRowCountForStatsV1` caps the sum at the index row count;
         // version 2 reads `GetRowCountByIndexRanges`' realtime cap instead.
@@ -1065,7 +1072,54 @@ pub fn encode_index_key(ft: &FieldType, value: &Datum) -> Option<Vec<u8>> {
             out.push(scale as u8);
             out.extend_from_slice(&payload);
         }
-        Datum::Bytes(b) | Datum::Bit(b) => {
+        Datum::Bytes(b) => {
+            // TiDB `ranger` converts a constant to the key column's type before
+            // building the range key (`uid IN ('18089709')` on a BIGINT column
+            // seeks the integer `18089709`, not the 8-byte string). The CM
+            // sketch hashes the converted key, so an unconverted literal reads
+            // an empty cell and estimates zero rows.
+            let text = String::from_utf8_lossy(b);
+            let text = text.trim();
+            let numeric = match ft.tp {
+                TYPE_TINY | TYPE_SHORT | TYPE_INT24 | TYPE_LONG | TYPE_LONG_LONG | TYPE_YEAR => {
+                    if ft.is_unsigned() {
+                        text.parse::<u64>().ok().map(|v| {
+                            let mut key = vec![0x04];
+                            key.extend_from_slice(&v.to_be_bytes());
+                            key
+                        })
+                    } else {
+                        text.parse::<i64>().ok().map(|v| {
+                            let mut key = vec![0x03];
+                            key.extend_from_slice(
+                                &((v as u64) ^ 0x8000_0000_0000_0000).to_be_bytes(),
+                            );
+                            key
+                        })
+                    }
+                }
+                TYPE_FLOAT | TYPE_DOUBLE => text.parse::<f64>().ok().map(|v| {
+                    let mut key = vec![0x05];
+                    let bits = v.to_bits();
+                    let flipped = if v.is_sign_negative() {
+                        !bits
+                    } else {
+                        bits ^ 0x8000_0000_0000_0000
+                    };
+                    key.extend_from_slice(&flipped.to_be_bytes());
+                    key
+                }),
+                _ => None,
+            };
+            match numeric {
+                Some(key) => return Some(key),
+                None => {
+                    out.push(0x01);
+                    out.extend_from_slice(b);
+                }
+            }
+        }
+        Datum::Bit(b) => {
             out.push(0x01);
             out.extend_from_slice(b);
         }
