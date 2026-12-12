@@ -53,9 +53,9 @@ pub struct IndexAccessRange {
 }
 
 /// One key part of an index key: the column the seek encodes plus its type.
-struct KeyPart {
-    column: String,
-    field_type: sealdb_types::FieldType,
+pub struct KeyPart {
+    pub column: String,
+    pub field_type: sealdb_types::FieldType,
 }
 
 /// Key parts of `index`, in seek order.
@@ -65,7 +65,7 @@ struct KeyPart {
 /// common handle — so a range on a handle column (`index c2(c2)` with
 /// `c1 > 1 and c2 = 1`) still seeks `(c2, c1)`. A unique index stores the
 /// handle in the row value instead, so its key stops at the index columns.
-fn index_key_parts(info: &TableInfo, index: &IndexInfo) -> Option<Vec<KeyPart>> {
+pub fn index_key_parts(info: &TableInfo, index: &IndexInfo) -> Option<Vec<KeyPart>> {
     let mut parts: Vec<KeyPart> = Vec::new();
     for part in &index.columns {
         let column = super::expr_index::part_key(info, part);
@@ -646,10 +646,11 @@ pub fn index_access_range(
             // ANALYZE fills column histograms only, so a plain index range falls
             // back to its key column's histogram (TiDB's index stats mirror it).
             None => match table_stats.and_then(|stats| {
-                stats.column_range_estimate(
+                stats.column_range_estimate_typed(
                     &stats_column,
                     sealdb_statistics::kind_of(&column_info.field_type),
                     &stat_ranges,
+                    Some(&column_info.field_type),
                 )
             }) {
                 Some(rows) => (rows, false),

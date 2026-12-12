@@ -841,6 +841,7 @@ fn collect_column_stats(
                 part_tot_col_size,
                 ci,
                 correlation,
+                cm_sketch: None,
             },
         ));
     }

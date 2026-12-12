@@ -547,12 +547,18 @@ impl IndexStats {
 }
 
 impl ColumnStats {
-    /// TiDB `GetColumnRowCount` for one range (stats version 2).
+    /// TiDB `GetColumnRowCount` for one range.
+    ///
+    /// `field_type` carries the column's declared type when the caller knows
+    /// it: the version-1 CM sketch hashes the *encoded* key, so an unsigned
+    /// column must use the plain `Uint` marker instead of the sign-flipped
+    /// signed one.
     pub fn range_row_count(
         &self,
         kind: HistValueKind,
         range: &StatsRange,
         realtime: f64,
+        field_type: Option<&FieldType>,
     ) -> Option<f64> {
         let hist = self.histogram.as_ref()?;
         if hist.buckets.is_empty() {
@@ -569,6 +575,15 @@ impl ColumnStats {
         let notnull = hist.not_null_count();
         let equal = |value: &Datum| -> f64 {
             if let Some(count) = self.eq_from_topn(value) {
+                return count;
+            }
+            // TiDB `equalRowCountOnColumn`: stats version 1 sizes an equality
+            // from the CM sketch (`QueryValue`) before it ever looks at a
+            // bucket, so `bm = 0` reports the sketch's 994 rows instead of the
+            // histogram's 489-value prefix count.
+            if let Some(sketch) = &self.cm_sketch
+                && let Some(count) = sketch_point_count(sketch, field_type, value)
+            {
                 return count;
             }
             hist.equal_row_count(kind, value).unwrap_or(0.0)
@@ -679,6 +694,18 @@ impl Table {
         kind: HistValueKind,
         ranges: &[StatsRange],
     ) -> Option<f64> {
+        self.column_range_estimate_typed(column, kind, ranges, None)
+    }
+
+    /// [`Self::column_range_estimate`] with the column's declared type, which
+    /// the version-1 CM sketch needs to encode an unsigned key correctly.
+    pub fn column_range_estimate_typed(
+        &self,
+        column: &str,
+        kind: HistValueKind,
+        ranges: &[StatsRange],
+        field_type: Option<&FieldType>,
+    ) -> Option<f64> {
         let col = self.column(column)?;
         col.histogram.as_ref()?;
         let realtime = self.count as f64;
@@ -688,7 +715,7 @@ impl Table {
         }
         let mut total = 0.0;
         for range in ranges {
-            total += col.range_row_count(kind, range, realtime)?;
+            total += col.range_row_count(kind, range, realtime, field_type)?;
         }
         Some(total.clamp(1.0, realtime))
     }
@@ -725,8 +752,13 @@ impl Table {
         let total = idx.total_row_count();
         let increase = if total > 0.0 { realtime / total } else { 1.0 };
         let notnull = hist.not_null_count();
+        // TiDB's stats-version-1 path (`getIndexRowCountForStatsV1`) sums the
+        // raw CM-sketch counts and never applies the increase factor; only the
+        // histogram ranges that delegate to the version-2 estimator are scaled.
         let mut count = 0.0;
+        let mut sketch_count = 0.0;
         for range in ranges {
+            let mut from_sketch = false;
             let counted = match (&range.low, &range.high) {
                 // A full scan reads the histogram plus every TopN row.
                 (None, None) => notnull + idx.topn_between(None, None),
@@ -741,7 +773,10 @@ impl Table {
                         // the CM sketch before the histogram: a value the sketch
                         // puts at zero estimates no rows even inside a bucket.
                         None => match &idx.cm_sketch {
-                            Some(sketch) if idx.stats_ver < 2 => sketch.query_bytes(&key) as f64,
+                            Some(sketch) if idx.stats_ver < 2 => {
+                                from_sketch = true;
+                                sketch.query_bytes(&key) as f64
+                            }
                             _ => idx.point_row_count(&key),
                         },
                     }
@@ -779,17 +814,72 @@ impl Table {
                         + idx.topn_between(start_key.as_deref(), end_key.as_deref())
                 }
             };
-            count += counted;
+            if from_sketch {
+                sketch_count += counted;
+            } else {
+                count += counted;
+            }
         }
         // TiDB `GetRowCountByIndexRanges` caps the estimate at the realtime row
-        // count. Stats version 2 also lifts the result to at least one row
+        // count. Stats version 1 caps it at the index's own row count instead
+        // (`getIndexRowCountForStatsV1`: `if totalCount > idx.TotalRowCount()`),
+        // and version 2 also lifts the result to at least one row
         // (`mathutil.Clamp(totalCount, 1, realtimeRowCount)`), so an equality
         // that falls between TopN keys still costs one row.
-        let scaled = count * increase;
+        let scaled = count * increase + sketch_count;
         if idx.stats_ver >= 2 && realtime >= 1.0 {
             Some(scaled.clamp(1.0_f64.min(realtime), realtime))
         } else {
-            Some(scaled.min(realtime))
+            Some(scaled.min(total.max(0.0)).min(realtime))
+        }
+    }
+
+    /// Rows matched by point seeks on the leading key parts of a composite
+    /// index (TiDB `getIndexRowCountForStatsV1` over point ranges: the sum of
+    /// `getEqualCondSelectivity` times `idx.TotalRowCount()`).
+    ///
+    /// `parts` are the key parts the ranges pin (in key order) and `keys` the
+    /// pinned values of every point range. The CM sketch was built over the
+    /// encoded composite key, so `(a, b) IN ((1, 2), (3, 4))` reads two cells
+    /// of the `(a, b)` sketch instead of multiplying two column estimates.
+    pub fn index_prefix_point_rows(
+        &self,
+        index: &str,
+        parts: &[FieldType],
+        keys: &[Vec<Datum>],
+    ) -> Option<f64> {
+        let idx = self.index(index)?;
+        idx.histogram.as_ref()?;
+        let total = idx.total_row_count();
+        let realtime = self.count as f64;
+        let mut encoded_keys = Vec::with_capacity(keys.len());
+        for key in keys {
+            if key.len() != parts.len() {
+                return None;
+            }
+            let mut encoded = Vec::new();
+            for (field_type, value) in parts.iter().zip(key.iter()) {
+                encoded.extend_from_slice(&encode_index_key(field_type, value)?);
+            }
+            encoded_keys.push(encoded);
+        }
+        let mut sum = 0.0;
+        for key in &encoded_keys {
+            let counted = match idx.topn_lookup(key) {
+                Some(count) => count,
+                None => match &idx.cm_sketch {
+                    Some(sketch) if idx.stats_ver < 2 => sketch.query_bytes(key) as f64,
+                    _ => idx.point_row_count(key),
+                },
+            };
+            sum += counted;
+        }
+        // TiDB `getIndexRowCountForStatsV1` caps the sum at the index row count;
+        // version 2 reads `GetRowCountByIndexRanges`' realtime cap instead.
+        if idx.stats_ver >= 2 {
+            Some(sum.min(realtime))
+        } else {
+            Some(sum.min(total).min(realtime))
         }
     }
 
@@ -804,13 +894,135 @@ impl Table {
 /// Minimal `codec.EncodeKey` subset used to compare against index histogram
 /// bounds. Returns `None` for values SealDB cannot encode yet, so callers fall
 /// back to the column histogram.
+/// TiDB `CMSketch.QueryValue` on one column value.
+///
+/// `tablecodec.EncodeValue` (record-value encoding, `comparable1 = false`) is
+/// *not* the index-key encoding: a signed integer is a `varintFlag` byte plus
+/// Go's zigzag varint, and a string is `compactBytesFlag` plus a varint length.
+/// The sketch was built with this layout, so a key read with
+/// [`encode_index_key`] lands in an empty cell.
+fn sketch_point_count(
+    sketch: &crate::cmsketch::CmSketch,
+    field_type: Option<&FieldType>,
+    value: &Datum,
+) -> Option<f64> {
+    let key = encode_value_key(field_type, value)?;
+    Some(sketch.query_bytes(&key) as f64)
+}
+
+/// TiDB `codec.EncodeValue` (`comparable1 = false`) of one datum.
+pub fn encode_value_key(field_type: Option<&FieldType>, value: &Datum) -> Option<Vec<u8>> {
+    const NIL_FLAG: u8 = 0x00;
+    const COMPACT_BYTES_FLAG: u8 = 0x02;
+    const VARINT_FLAG: u8 = 0x08;
+    const UVARINT_FLAG: u8 = 0x09;
+    let mut out = Vec::new();
+    match value {
+        Datum::Null => out.push(NIL_FLAG),
+        Datum::I64(v) => {
+            let unsigned = field_type.is_some_and(FieldType::is_unsigned);
+            if unsigned {
+                out.push(UVARINT_FLAG);
+                out.extend_from_slice(&encode_uvarint(*v as u64));
+            } else {
+                out.push(VARINT_FLAG);
+                out.extend_from_slice(&encode_varint(*v));
+            }
+        }
+        Datum::U64(v) => {
+            out.push(UVARINT_FLAG);
+            out.extend_from_slice(&encode_uvarint(*v));
+        }
+        Datum::Bytes(b) => {
+            out.push(COMPACT_BYTES_FLAG);
+            out.extend_from_slice(&encode_varint(b.len() as i64));
+            out.extend_from_slice(b);
+        }
+        // `tablecodec.EncodeValue` first *flattens* a temporal / enum / bit
+        // datum to `Uint64` (`flatten`), so the record-value encoding is the
+        // `uvarintFlag` plus a Go uvarint — not the index-key `uintFlag` plus
+        // eight big-endian bytes. A DATE column's sketch is therefore keyed by
+        // `09 <uvarint of the packed time>`, and reading it with the index-key
+        // layout lands in an empty cell (`ds = '2016-11-03'` would estimate 0).
+        Datum::Time(t) => {
+            out.push(UVARINT_FLAG);
+            out.extend_from_slice(&encode_uvarint(t.to_packed_u64()));
+        }
+        // TiDB decodes a `YEAR` column into an `Int64` datum (`DatumWithBuffer`),
+        // which `flatten` leaves untouched: plain zigzag varint.
+        Datum::Year(v) => {
+            out.push(VARINT_FLAG);
+            out.extend_from_slice(&encode_varint(*v));
+        }
+        Datum::Enum(e) => {
+            out.push(UVARINT_FLAG);
+            out.extend_from_slice(&encode_uvarint(e.number));
+        }
+        // `KindMysqlBit` flattens to the big-endian integer value.
+        Datum::Bit(b) => {
+            let mut value: u64 = 0;
+            for byte in b {
+                value = (value << 8) | u64::from(*byte);
+            }
+            out.push(UVARINT_FLAG);
+            out.extend_from_slice(&encode_uvarint(value));
+        }
+        Datum::F64(v) => {
+            out.push(0x05);
+            let bits = v.to_bits();
+            let flipped = if v.is_sign_negative() {
+                !bits
+            } else {
+                bits ^ 0x8000_0000_0000_0000
+            };
+            out.extend_from_slice(&flipped.to_be_bytes());
+        }
+        // A decimal is not flattened; the record-value encoding shares the
+        // index-key layout (`decimalFlag`, precision, scale, digits).
+        other => {
+            let fallback = field_type.cloned().unwrap_or_default();
+            return encode_index_key(&fallback, other);
+        }
+    }
+    Some(out)
+}
+
+/// Go `binary.PutVarint` (zigzag then uvarint).
+fn encode_varint(v: i64) -> Vec<u8> {
+    let ux = ((v as u64) << 1) ^ ((v >> 63) as u64);
+    encode_uvarint(ux)
+}
+
+fn encode_uvarint(v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut v = v;
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+    out
+}
+
+/// `codec.EncodeKey` of one datum.
 pub fn encode_index_key(ft: &FieldType, value: &Datum) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     match value {
         Datum::Null => out.push(0x00),
         Datum::I64(v) => {
-            out.push(0x03);
-            out.extend_from_slice(&((*v as u64) ^ 0x8000_0000_0000_0000).to_be_bytes());
+            // `codec.EncodeKey` writes the marker of the value's *kind*: a
+            // literal compared against an UNSIGNED index column is converted
+            // to `Uint` first, so it uses the plain `0x04` marker instead of
+            // the sign-flipped signed encoding. The CM sketch hashes the
+            // encoded key, so the wrong marker sends every lookup to a cell
+            // that holds no rows.
+            if ft.is_unsigned() {
+                out.push(0x04);
+                out.extend_from_slice(&(*v as u64).to_be_bytes());
+            } else {
+                out.push(0x03);
+                out.extend_from_slice(&((*v as u64) ^ 0x8000_0000_0000_0000).to_be_bytes());
+            }
         }
         Datum::Year(v) => {
             out.push(0x04);

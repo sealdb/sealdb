@@ -92,7 +92,37 @@ fn column_from_json(col: &Value) -> Result<ColumnStats> {
         part_tot_col_size: Vec::new(),
         ci: false,
         correlation: 0.0,
+        // Stats version 1 keeps the column's CM sketch: a point equality is
+        // sized by `CMSketch.QueryValue` on the encoded key, so the grid has to
+        // survive the load (`st where bm = 0` → 994, not the bucket repeats).
+        cm_sketch: cm_sketch_from_json(col),
     })
+}
+
+/// TiDB `DecodeCMSketch` over a stats-JSON entry's `cm_sketch` (row counters
+/// plus the sample's default value); `None` when the entry carries no sketch.
+fn cm_sketch_from_json(entry: &Value) -> Option<crate::cmsketch::CmSketch> {
+    let sketch = entry.get("cm_sketch")?;
+    let rows = sketch.get("rows").and_then(Value::as_array)?;
+    let rows: Vec<Vec<u32>> = rows
+        .iter()
+        .map(|row| {
+            row.get("counters")
+                .and_then(Value::as_array)
+                .map(|counters| {
+                    counters
+                        .iter()
+                        .map(|c| c.as_u64().unwrap_or(0) as u32)
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let default_value = sketch
+        .get("default_value")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    crate::cmsketch::CmSketch::from_rows(rows, default_value)
 }
 
 fn index_from_json(idx: &Value) -> Result<IndexStats> {

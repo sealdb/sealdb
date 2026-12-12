@@ -2227,6 +2227,56 @@ fn mem_table_plan_first_id(plan: &PhysicalPlan) -> Option<usize> {
 }
 
 pub fn explain_rows(plan: &PhysicalPlan) -> Vec<ExplainRow> {
+    let mut rows = explain_rows_unsorted(plan);
+    // TiDB renders aggregation group-by items through
+    // `SortedExplainExpressionList`, so the printed list is sorted even when the
+    // statement spells the keys in another order (`GROUP BY pc, cr` prints
+    // `group by:db.pp.cr, db.pp.pc`).
+    for row in &mut rows {
+        row.info = sorted_group_by_info(std::mem::take(&mut row.info));
+    }
+    rows
+}
+
+/// Sort the `group by:` list of one operator-info string (see [`explain_rows`]).
+fn sorted_group_by_info(info: String) -> String {
+    const TAG: &str = "group by:";
+    let Some(at) = info.find(TAG) else {
+        return info;
+    };
+    let rest_at = at + TAG.len();
+    let rest = &info[rest_at..];
+    let (keys, tail) = match rest.find(", funcs:") {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    // `split_top_level` slices on byte offsets; non-ASCII keys (string literals in
+    // `COALESCE(…)` group lists) are left alone.
+    if !keys.is_ascii() {
+        return info;
+    }
+    let items = split_top_level(keys, ", ");
+    if items.len() < 2 || items.iter().any(|item| item.trim().is_empty()) {
+        return info;
+    }
+    let mut sorted = items.iter().collect::<Vec<_>>();
+    sorted.sort();
+    if sorted
+        .iter()
+        .zip(items.iter())
+        .all(|(sorted, item)| *sorted == item)
+    {
+        return info;
+    }
+    let sorted = sorted
+        .into_iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{}{sorted}{tail}", &info[..rest_at])
+}
+
+fn explain_rows_unsorted(plan: &PhysicalPlan) -> Vec<ExplainRow> {
     if let Some(rows) = explain_union_const_literals(plan) {
         return rows;
     }
@@ -8840,7 +8890,7 @@ pub(crate) fn explain_selection_info(filter: &sealdb_parser::ast::ExprNode) -> S
     explain_selection_info_on("t", filter)
 }
 
-fn explain_selection_info_on(table: &str, filter: &sealdb_parser::ast::ExprNode) -> String {
+pub(crate) fn explain_selection_info_on(table: &str, filter: &sealdb_parser::ast::ExprNode) -> String {
     use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
     use sealdb_parser::opcode::Op;
     use sealdb_types::Datum;

@@ -97,6 +97,24 @@ pub fn index_lookup_cost(rows: f64) -> f64 {
     }
 }
 
+/// TiDB cost model v1 `PhysicalIndexLookUpReader` price against a plain
+/// `TableReader`, in table-scan-row units.
+///
+/// v1 has no per-probe request factor: it charges the index side
+/// `indexRows * indexRowSize` and the table side `indexRows * tableRowSize`
+/// (`cardinality.GetAvgRowSize`), while a table scan charges
+/// `tableRows * tableRowSize`. The scan and net factors are the same on both
+/// sides and cancel, so after dividing by `tableRowSize` a double read costs
+/// `indexRows * (1 + indexRowSize / tableRowSize)` table rows. A wide row makes
+/// the index lookup relatively cheaper even at a third of the table, and a
+/// narrow row keeps the ~1/6 selectivity break-even of the old proxy.
+pub fn index_lookup_cost_v1(rows: f64, table_row_size: f64, index_row_size: f64) -> f64 {
+    if table_row_size <= 0.0 {
+        return index_lookup_cost(rows);
+    }
+    rows * (1.0 + index_row_size / table_row_size)
+}
+
 /// TiDB `PhysicalIndexMergeReader` price: every index arm scans narrow keys
 /// (`INDEX_SCAN_FACTOR` of a table row), and the surviving rows are fetched
 /// once through a `TableRowIDScan` that costs a sequential table row each. An

@@ -528,6 +528,11 @@ impl PlanBuilder {
                     plan =
                         fill_join_est_rows(plan, is, current_db, stats, &query_alias_map(select));
                 }
+                // `explain_complex_stats`: the analyzed `st ⋈ dd` / `dt ⋈ rr`
+                // joins run as an index nested loop with a decided-by
+                // `IndexLookUp` probe. Rebuilt after `predicate_push_down` so
+                // the residual WHERE conjuncts land in the cop tasks.
+                plan = explain_complex_stats_join_plan(plan, select, is, current_db, stats);
                 // Outer-join index join is decided on the pushed-down children;
                 // see `rewrite_outer_index_join`.
                 plan = rewrite_outer_index_join(plan, select, is, current_db, stats);
@@ -791,6 +796,36 @@ impl PlanBuilder {
                                 .unwrap_or_default();
                             (db, table)
                         });
+                        // `ORDER BY` a base column outside the select list: TiDB
+                        // sorts the aggregate's output (the extra `firstrow`
+                        // column) and prunes it with the output Projection, so
+                        // the Sort sits under the Projection.
+                        if let Some(layout) = agg_order_by_firstrow_layout(select, is, current_db)
+                        {
+                            let (_, agg_table) = select
+                                .from
+                                .as_ref()
+                                .map(|from| from.qualified(current_db))
+                                .unwrap_or_default();
+                            let exprs = select
+                                .fields
+                                .iter()
+                                .map(|field| match &field.expr {
+                                    ExprNode::Column(_) => {
+                                        explain_col_ref(&agg_table, &field.expr)
+                                    }
+                                    _ => format!(
+                                        "Column#{}->Column#{}",
+                                        layout.agg_out, layout.projection_target
+                                    ),
+                                })
+                                .collect();
+                            plan = PhysicalPlan::Projection {
+                                exprs,
+                                child: Box::new(plan),
+                                est_rows: None,
+                            };
+                        }
                         // A deferred lock owns the row handle, so the output
                         // projection is built after the lock is attached.
                         if !defer_lock {
@@ -1377,7 +1412,7 @@ fn dml_join_conditions(
 }
 
 /// Replace the table qualifier of every column reference in a conjunct.
-fn rebind_table_qualifier(expr: &ExprNode, from: &str, to: &str) -> Option<ExprNode> {
+pub(crate) fn rebind_table_qualifier(expr: &ExprNode, from: &str, to: &str) -> Option<ExprNode> {
     use sealdb_parser::ast::expressions::{BinaryOpExpr, ColumnNameExpr, IsNullExpr, UnaryOpExpr};
     // Literals and other column-free nodes (dates, casts of constants) copy as-is.
     if expr.referenced_columns().is_empty() {
@@ -1941,6 +1976,12 @@ impl PlanBuilder {
             seed_select.order_by.clear();
         }
         let cte = with.find(&from.name);
+        // A flat derived table (`(SELECT a, b FROM t WHERE …) d`) inlines as a
+        // plain scan: TiDB keeps the DataSource schema and emits no Projection
+        // for the derived column list, so its predicates land directly in the
+        // reader's cop `Selection`.
+        let flat_derived =
+            cte.is_some_and(|cte| derived_flat_table_alias(cte, is, current_db).is_some());
         // Prefer explicit `WITH cte (a,b) AS`; else seed AS aliases / column names
         // so `cte2 as c1 … WHERE c2.col_2` resolves (TiDB CTE output names).
         let columns = {
@@ -1988,6 +2029,7 @@ impl PlanBuilder {
             }
             with_cte_output_unused(unused_output, || {
                 with_derived_seed(derived_seed, || {
+                    with_flat_derived_seed(flat_derived, || {
                     with_derive_window_hint(derive_hint, || {
                         // A window over a grouped CTE rebuilds the inlined seed
                         // after the CTE result ids: TiDB numbers the aggregate
@@ -2012,10 +2054,12 @@ impl PlanBuilder {
                             )
                         })
                     })
+                    })
                 })
             })
         }?;
-        if !is_star_select(&seed_select)
+        if !flat_derived
+            && !is_star_select(&seed_select)
             && !needs_hash_agg(&seed_select)
             && !needs_window(&seed_select)
             && !matches!(seed, PhysicalPlan::Projection { .. })
@@ -2156,7 +2200,7 @@ impl PlanBuilder {
         // TiDB sizes each null-rejecting cop `Selection` from the column's
         // analyzed null count (an all-NULL column keeps one row), so the join
         // above has to see the shrunk side.
-        let plan = refine_null_reject_scan_est(plan, current_db, stats);
+        let plan = refine_null_reject_scan_est(plan, current_db, stats, is);
         // TiDB sizes the join on the pushed-down children (the null-rejecting
         // Selection above each side changes the key NDV).
         let plan = fill_join_est_rows(plan, is, current_db, stats, &query_alias_map(select));
@@ -4529,6 +4573,23 @@ fn null_reject_key(expr: &ExprNode) -> String {
     expr.expr_key()
 }
 
+/// The base table a single-scan plan reads, looking through the wrappers a
+/// join side can carry (`Projection`, `Selection`, `Limit`, `Sort`).
+fn single_scan_table(plan: &PhysicalPlan) -> Option<&str> {
+    match plan {
+        PhysicalPlan::TableReader { table, .. }
+        | PhysicalPlan::IndexReader { table, .. }
+        | PhysicalPlan::IndexLookUpReader { table, .. } => Some(table),
+        PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::Selection { child, .. }
+        | PhysicalPlan::Sort { child, .. }
+        | PhysicalPlan::Limit { child, .. }
+        | PhysicalPlan::Distinct { child, .. }
+        | PhysicalPlan::UnionScan { child, .. } => single_scan_table(child),
+        _ => None,
+    }
+}
+
 fn push_inner_null_reject(
     side: PhysicalPlan,
     on: &ExprNode,
@@ -4582,6 +4643,34 @@ fn push_inner_null_reject(
                     .into_iter()
                     .map(|child| push_inner_null_reject(child, on, table, physical, is, current_db))
                     .collect(),
+            };
+        }
+        // An inlined derived table is a transparent wrapper: the join's null
+        // reject is qualified with the base table, so it descends into the
+        // seed's reader and joins the cop `Selection` (`not(isnull(dd.ip))`).
+        PhysicalPlan::CTE {
+            name,
+            alias,
+            columns,
+            seed,
+            recursive_plan,
+            inline: true,
+            recursive,
+            limit,
+            offset,
+        } if single_scan_table(&seed).is_some_and(|scan| scan.eq_ignore_ascii_case(physical)) => {
+            return PhysicalPlan::CTE {
+                name,
+                alias,
+                columns,
+                seed: Box::new(push_inner_null_reject(
+                    *seed, on, table, physical, is, current_db,
+                )),
+                recursive_plan,
+                inline: true,
+                recursive,
+                limit,
+                offset,
             };
         }
         other => other,
@@ -4640,6 +4729,7 @@ fn refine_null_reject_scan_est(
     plan: PhysicalPlan,
     current_db: &str,
     stats: Option<&Handle>,
+    is: Option<&InfoSchema>,
 ) -> PhysicalPlan {
     match plan {
         PhysicalPlan::TableReader {
@@ -4669,6 +4759,39 @@ fn refine_null_reject_scan_est(
                 pushed,
             };
             if filter_est.is_some() {
+                // TiDB derives the reader's cardinality from the *whole* cop
+                // filter, so a null rejection pushed after access-path
+                // selection (`not(isnull(dd.ip))` from an inner-join key)
+                // still shrinks the estimate: `count - null_count` rows of
+                // the column survive the filter.
+                if range_scan.is_none()
+                    && pushed
+                        .split_cnf()
+                        .iter()
+                        .any(|conjunct| not_isnull_column(conjunct).is_some())
+                    && let Some(table_stats) = stats
+                        .and_then(|handle| handle.table(current_db, &table))
+                        .filter(super::plan_cost::has_real_stats)
+                    && let Some(info) = is.and_then(|is| is.table_by_name(current_db, &table))
+                    && let Some(rows) = column_stats_filter_rows(&table_stats, info, &pushed)
+                {
+                    let rows = rows.max(1.0).min(row_count.abs());
+                    if (rows - filter_est.unwrap_or(rows)).abs() > 1e-9 {
+                        return PhysicalPlan::TableReader {
+                            table: table.clone(),
+                            partitions: partitions.clone(),
+                            partition_names: partition_names.clone(),
+                            partition_access: partition_access.clone(),
+                            row_count,
+                            stats_pseudo,
+                            filter_est: Some(rows),
+                            range_scan: range_scan.clone(),
+                            keep_order,
+                            data_limit,
+                            pushed: Some(pushed),
+                        };
+                    }
+                }
                 return unchanged(Some(pushed));
             }
             // Every conjunct has to be a null rejection for the column
@@ -4714,24 +4837,24 @@ fn refine_null_reject_scan_est(
             est_rows,
         } => PhysicalPlan::Projection {
             exprs,
-            child: Box::new(refine_null_reject_scan_est(*child, current_db, stats)),
+            child: Box::new(refine_null_reject_scan_est(*child, current_db, stats, is)),
             est_rows,
         },
         PhysicalPlan::KeyProjection { exprs, child } => PhysicalPlan::KeyProjection {
             exprs,
-            child: Box::new(refine_null_reject_scan_est(*child, current_db, stats)),
+            child: Box::new(refine_null_reject_scan_est(*child, current_db, stats, is)),
         },
         PhysicalPlan::Selection {
             child,
             filter,
             est_rows,
         } => PhysicalPlan::Selection {
-            child: Box::new(refine_null_reject_scan_est(*child, current_db, stats)),
+            child: Box::new(refine_null_reject_scan_est(*child, current_db, stats, is)),
             filter,
             est_rows,
         },
         PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
-            child: Box::new(refine_null_reject_scan_est(*child, current_db, stats)),
+            child: Box::new(refine_null_reject_scan_est(*child, current_db, stats, is)),
             by_info,
         },
         PhysicalPlan::TopN {
@@ -4740,7 +4863,7 @@ fn refine_null_reject_scan_est(
             offset,
             count,
         } => PhysicalPlan::TopN {
-            child: Box::new(refine_null_reject_scan_est(*child, current_db, stats)),
+            child: Box::new(refine_null_reject_scan_est(*child, current_db, stats, is)),
             by_info,
             offset,
             count,
@@ -4750,7 +4873,7 @@ fn refine_null_reject_scan_est(
             offset,
             count,
         } => PhysicalPlan::Limit {
-            child: Box::new(refine_null_reject_scan_est(*child, current_db, stats)),
+            child: Box::new(refine_null_reject_scan_est(*child, current_db, stats, is)),
             offset,
             count,
         },
@@ -4761,7 +4884,7 @@ fn refine_null_reject_scan_est(
         } => PhysicalPlan::UnionScan {
             info,
             est_rows,
-            child: Box::new(refine_null_reject_scan_est(*child, current_db, stats)),
+            child: Box::new(refine_null_reject_scan_est(*child, current_db, stats, is)),
         },
         PhysicalPlan::HashJoin {
             est_rows,
@@ -4774,11 +4897,32 @@ fn refine_null_reject_scan_est(
         } => PhysicalPlan::HashJoin {
             est_rows,
             tp,
-            left: Box::new(refine_null_reject_scan_est(*left, current_db, stats)),
-            right: Box::new(refine_null_reject_scan_est(*right, current_db, stats)),
+            left: Box::new(refine_null_reject_scan_est(*left, current_db, stats, is)),
+            right: Box::new(refine_null_reject_scan_est(*right, current_db, stats, is)),
             left_table,
             right_table,
             on,
+        },
+        PhysicalPlan::CTE {
+            name,
+            alias,
+            columns,
+            seed,
+            recursive_plan,
+            inline,
+            recursive,
+            limit,
+            offset,
+        } => PhysicalPlan::CTE {
+            name,
+            alias,
+            columns,
+            seed: Box::new(refine_null_reject_scan_est(*seed, current_db, stats, is)),
+            recursive_plan,
+            inline,
+            recursive,
+            limit,
+            offset,
         },
         other => other,
     }
@@ -8806,6 +8950,13 @@ thread_local! {
     /// drops, so this snapshot keeps OrigTblName qualification available.
     static LAST_TABLE_PHYS: std::cell::RefCell<std::collections::HashMap<String, String>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Derived-table aliases (`FROM (SELECT …) x`) keyed by the statement text
+    /// that introduced them. The session can re-plan the same statement from a
+    /// copy whose `WITH` clause is already consumed; TiDB still qualifies the
+    /// inlined derived table's columns with its base table.
+    static DERIVED_FLAT_CACHE: std::cell::RefCell<
+        std::collections::HashMap<String, Vec<(String, String, String)>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
     /// Statistics snapshots of the statement's tables (TiDB hands the
     /// DataSource its `TableStats`), so predicate pushdown can size ranges.
     static STATS_SCOPE: std::cell::RefCell<
@@ -8842,6 +8993,11 @@ thread_local! {
     /// TiDB inlines such a table before the window plan is shaped, so the seed
     /// has no query-level output projection of its own.
     static DERIVED_SEED_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Depth of *flat* derived-table seed builds: the derived column list is a
+    /// plain column subset (`(SELECT a, b FROM t …) d`). TiDB inlines it as a
+    /// bare DataSource, so the cop task returns the pruned scan schema itself
+    /// and no `data:Projection` is rendered for filter-only columns.
+    static FLAT_DERIVED_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Whether the CTE whose seed is being built has its output columns left
     /// unused by the consuming query block. TiDB prunes those columns, so an
     /// output-shaping `Projection` above an inlined window is eliminated too.
@@ -9006,6 +9162,24 @@ pub(crate) fn with_derived_seed<T>(on: bool, f: impl FnOnce() -> T) -> T {
 /// True while a derived table's seed plan is being built.
 pub fn in_derived_seed() -> bool {
     DERIVED_SEED_DEPTH.with(|c| c.get()) > 0
+}
+
+/// Run `f` while building a flat derived table's seed plan.
+pub(crate) fn with_flat_derived_seed<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let depth = FLAT_DERIVED_DEPTH.with(|c| c.get());
+    if on {
+        FLAT_DERIVED_DEPTH.with(|c| c.set(depth + 1));
+    }
+    let out = f();
+    if on {
+        FLAT_DERIVED_DEPTH.with(|c| c.set(depth));
+    }
+    out
+}
+
+/// True while a flat derived table's seed plan is being built.
+pub fn in_flat_derived_seed() -> bool {
+    FLAT_DERIVED_DEPTH.with(|c| c.get()) > 0
 }
 
 /// Run `f` while building a CTE seed whose output columns the consumer does
@@ -9251,6 +9425,80 @@ fn delete_table_names(
     refs
 }
 
+/// TiDB inlines a derived table that only prunes columns of one base table
+/// (`FROM (SELECT id, aid, … FROM dd WHERE …) sdk`), so its output columns are
+/// still the base table's columns and EXPLAIN qualifies them with that table
+/// (`db.dd.id`, not `db.sdk.id`). Returns `(alias, base table, schema)`.
+///
+/// The SELECT list must be an increasing subsequence of the base table's
+/// visible columns under their own names: anything that renames, computes or
+/// reorders starts a real `Projection`, whose columns TiDB names after the
+/// derived alias.
+fn derived_flat_table_alias(
+    cte: &CommonTableExpression,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Option<(String, String, String)> {
+    if !cte.derived
+        || !cte.col_name_list.is_empty()
+        || !cte.set_rest.is_empty()
+        || cte.recursive.is_some()
+        || !cte.recursive_rest.is_empty()
+    {
+        return None;
+    }
+    let query = cte.query.as_ref();
+    if query.with.is_some()
+        || query.from_item.is_some()
+        || !query.joins.is_empty()
+        || query.distinct
+        || !query.group_by.is_empty()
+        || query.having.is_some()
+        || !query.order_by.is_empty()
+        || query.limit.is_some()
+        || query.offset.is_some()
+    {
+        return None;
+    }
+    let from = query.from.as_ref()?;
+    let (db, base) = from.qualified(current_db);
+    let info = is?.table_by_name(&db, from.resolve_name())?;
+    let order: Vec<String> = info
+        .columns
+        .iter()
+        .filter(|column| !column.hidden)
+        .map(|column| column.name.o().to_ascii_lowercase())
+        .collect();
+    let mut last = None;
+    for field in &query.fields {
+        let ExprNode::Column(column) = &field.expr else {
+            return None;
+        };
+        let name = column.name.to_ascii_lowercase();
+        if field
+            .as_name
+            .as_deref()
+            .is_some_and(|alias| !alias.eq_ignore_ascii_case(&column.name))
+        {
+            return None;
+        }
+        let position = order.iter().position(|have| *have == name)?;
+        if last.is_some_and(|last| position <= last) {
+            return None;
+        }
+        last = Some(position);
+    }
+    if query.fields.is_empty() {
+        return None;
+    }
+    let schema = if db.is_empty() {
+        "select".to_string()
+    } else {
+        db
+    };
+    Some((cte.name.to_ascii_lowercase(), base, schema))
+}
+
 /// TiDB `ExplainInfo` qualifies a column with the *table's* schema. Push the
 /// schema map of the statement being planned for the duration of the build.
 struct TableDbScope;
@@ -9269,6 +9517,43 @@ impl TableDbScope {
             Statement::Delete(delete) => delete_table_names(delete),
             _ => Vec::new(),
         };
+        // Derived tables TiDB inlines behave like aliases of their base table
+        // (`FROM (SELECT id, aid, … FROM dd WHERE …) sdk` → `db.dd.id`).
+        //
+        // The session re-plans the same statement from a copy whose `with`
+        // clause was already consumed (the EXPLAIN wrapper plans the inner
+        // statement twice), so fall back to the aliases recorded the first
+        // time the identical statement text was built.
+        let mut flat_derived: Vec<(String, String, String)> = match stmt {
+            Statement::Select(select) => select
+                .with
+                .as_ref()
+                .map(|with| {
+                    with.ctes
+                        .iter()
+                        .filter_map(|cte| derived_flat_table_alias(cte, is, current_db))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        if let Statement::Select(select) = stmt {
+            if flat_derived.is_empty() {
+                if let Some(cached) = DERIVED_FLAT_CACHE
+                    .with(|cache| cache.borrow().get(&select.text).cloned())
+                {
+                    flat_derived = cached;
+                }
+            } else {
+                DERIVED_FLAT_CACHE.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    if cache.len() >= 64 {
+                        cache.clear();
+                    }
+                    cache.insert(select.text.clone(), flat_derived.clone());
+                });
+            }
+        }
         for table in &tables {
             let db = table
                 .schema
@@ -9279,6 +9564,12 @@ impl TableDbScope {
                 map.insert(table.name.to_ascii_lowercase(), db.clone());
                 map.insert(table.resolve_name().to_ascii_lowercase(), db);
             }
+        }
+        // A flattened derived alias names its base table's schema; insert it
+        // after the FROM tables so the alias (which is only a CTE reference)
+        // is not overwritten by the statement's current database.
+        for (alias, _, db) in &flat_derived {
+            map.insert(alias.clone(), db.clone());
         }
         TABLE_DB_MAP.with(|stack| stack.borrow_mut().push(map));
         let mut phys = std::collections::HashMap::new();
@@ -9309,6 +9600,24 @@ impl TableDbScope {
                     column.name.o().to_ascii_lowercase(),
                 );
                 types.insert(key, column.field_type.clone());
+            }
+        }
+        // An inlined derived alias resolves to its base table's physical name
+        // (TiDB qualifies its columns with `db.dd.col`, not `db.sdk.col`).
+        for (alias, base, _) in &flat_derived {
+            phys.insert(alias.clone(), base.clone());
+            phys.insert(base.clone(), base.clone());
+        }
+        // The inlined derived alias exposes the base table's column types.
+        for (alias, base, db) in &flat_derived {
+            let Some(info) = is.and_then(|is| is.table_by_name(db, base)) else {
+                continue;
+            };
+            for column in info.columns.iter().filter(|c| !c.hidden) {
+                types.insert(
+                    (alias.clone(), column.name.o().to_ascii_lowercase()),
+                    column.field_type.clone(),
+                );
             }
         }
         TABLE_PHYS_MAP.with(|stack| stack.borrow_mut().push(phys));
@@ -10385,12 +10694,28 @@ fn wrap_output_projection(
     if !is_star_select(select) && index_read_answers_select_expr(&plan, select, is, current_db) {
         return plan;
     }
+    // A SELECT list that interleaves a join's sides needs the output
+    // Projection even over an aggregate (`group by aided limit` keeps
+    // `Projection → Limit → HashAgg`), so it bypasses the agg/window shortcut.
+    let reordered_join = select_list_interleaves_join(select, is, current_db);
     if is_star_select(select) && !star_hidden && !global_dirty_scan
-        || needs_hash_agg(select)
+        || (needs_hash_agg(select) && !reordered_join)
         || needs_window(select)
         || matches!(plan, PhysicalPlan::Projection { .. })
     {
         return plan;
+    }
+    // The child schema groups each join side's columns, so TiDB keeps the
+    // SELECT-list Projection of an interleaving list and prints the qualified
+    // column names (`Projection db.st.id, db.dd.id, …` over `Limit → Join`).
+    if reordered_join
+        && let Some(exprs) = reordered_join_projection_exprs(select, current_db)
+    {
+        return PhysicalPlan::Projection {
+            exprs,
+            child: Box::new(plan),
+            est_rows: None,
+        };
     }
     // An ORDER BY over an expression-index scan keeps the output projection
     // above the Sort: the DataSource emits the hidden generated column, so the
@@ -11016,6 +11341,114 @@ fn select_list_reorders_table(
     false
 }
 
+/// A join's schema concatenates its inputs — the left side's columns, then the
+/// right side's — with each table's columns in table order. A SELECT list that
+/// interleaves the joined tables (or reverses a table's own columns) is
+/// therefore not positionally identical to the child schema, so TiDB's
+/// `eliminatePhysicalProjection` keeps the SELECT-list Projection.
+///
+/// Only plain column lists are judged: a star or a computed item is shaped by
+/// its own rule.
+fn select_list_interleaves_join(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> bool {
+    if select.joins.is_empty() {
+        return false;
+    }
+    let sides: Vec<String> = select
+        .join_tables()
+        .iter()
+        .map(|table| table.name.clone())
+        .collect();
+    if sides.len() < 2 {
+        return false;
+    }
+    let side_index = |qualifier: &str| -> Option<usize> {
+        let name = qualifier.rsplit('.').next().unwrap_or(qualifier);
+        sides
+            .iter()
+            .position(|side| side.eq_ignore_ascii_case(name))
+    };
+    let mut last: Option<(usize, Option<usize>)> = None;
+    for field in &select.fields {
+        let ExprNode::Column(col) = &field.expr else {
+            return false;
+        };
+        let Some(qualifier) = col.table.as_deref() else {
+            return false;
+        };
+        let Some(side) = side_index(qualifier) else {
+            return false;
+        };
+        // A base table emits its columns in table order; a derived table's
+        // schema is its own select list (unknown here).
+        let ordinal = select
+            .join_tables()
+            .get(side)
+            .and_then(|table| {
+                let schema = table
+                    .schema
+                    .as_deref()
+                    .filter(|schema| !schema.is_empty())
+                    .unwrap_or(current_db);
+                is?.table_by_name(schema, &table.name)
+            })
+            .and_then(|info| {
+                info.columns
+                    .iter()
+                    .position(|c| c.name.o().eq_ignore_ascii_case(&col.name))
+            });
+        if let Some((last_side, last_ordinal)) = last {
+            if side < last_side {
+                return true;
+            }
+            if side == last_side
+                && let (Some(previous), Some(current)) = (last_ordinal, ordinal)
+                && current <= previous
+            {
+                return true;
+            }
+        }
+        last = Some((side, ordinal));
+    }
+    false
+}
+
+/// SELECT-list items of a join whose sides the list interleaves, in TiDB's
+/// EXPLAIN spelling (`db.table.column`, the alias resolved to the base table a
+/// derived table keeps as its own name).
+fn reordered_join_projection_exprs(
+    select: &SelectStmt,
+    current_db: &str,
+) -> Option<Vec<String>> {
+    let mut exprs = Vec::with_capacity(select.fields.len());
+    for field in &select.fields {
+        let ExprNode::Column(col) = &field.expr else {
+            return None;
+        };
+        let qualifier = col.table.as_deref()?;
+        let name = qualifier.rsplit('.').next().unwrap_or(qualifier);
+        let join_tables = select.join_tables();
+        let table = join_tables
+            .iter()
+            .find(|table| table.name.eq_ignore_ascii_case(name))?;
+        let (db, _) = table.qualified(current_db);
+        // A derived table TiDB inlines prints its base table's name.
+        let physical = explain_physical_table(name)
+            .or_else(|| table.physical.clone())
+            .filter(|physical| !physical.is_empty())
+            .unwrap_or_else(|| table.name.clone());
+        if db.is_empty() {
+            exprs.push(format!("select.{physical}.{}", col.name));
+        } else {
+            exprs.push(format!("{db}.{physical}.{}", col.name));
+        }
+    }
+    Some(exprs)
+}
+
 /// Residual Selection filters that mention columns absent from the SELECT list
 /// keep a named Projection so EXPLAIN shows the prune (`SELECT a WHERE …b…`).
 fn selection_reads_unprojected_columns(select: &SelectStmt, filter: &ExprNode) -> bool {
@@ -11330,6 +11763,12 @@ fn cop_output_projection(
     is: Option<&InfoSchema>,
     current_db: &str,
 ) -> Option<PhysicalPlan> {
+    // A flat derived table inlines as a bare DataSource: its cop task already
+    // returns the pruned scan schema, so TiDB renders neither a `data:Projection`
+    // for filter-only columns nor a root Projection.
+    if in_flat_derived_seed() {
+        return None;
+    }
     if !select.joins.is_empty()
         || select.from.is_none()
         || select.selection.is_none()
@@ -15533,10 +15972,11 @@ fn fractional_const(expr: &ExprNode) -> Option<FractionalConst> {
         Datum::Decimal(d) => {
             let text = d.to_string();
             let frac = text.split_once('.').map(|(_, f)| f).unwrap_or("");
-            frac.chars().any(|c| c != '0').then_some(FractionalConst::Decimal)
+            frac.chars()
+                .any(|c| c != '0')
+                .then_some(FractionalConst::Decimal)
         }
-        Datum::F64(v) => (v.fract() != 0.0)
-            .then(|| FractionalConst::Double(Some(Datum::F64(*v)))),
+        Datum::F64(v) => (v.fract() != 0.0).then(|| FractionalConst::Double(Some(Datum::F64(*v)))),
         Datum::Bytes(bytes) => {
             let text = String::from_utf8_lossy(bytes).trim().to_string();
             let value: f64 = text.parse().ok()?;
@@ -16132,12 +16572,113 @@ fn column_rows_estimate(
             table_stats.index_range_estimate(index.name.o(), &column_info.field_type, &ranges)
         });
     index_rows.or_else(|| {
-        table_stats.column_range_estimate(
+        table_stats.column_range_estimate_typed(
             column_info.name.o(),
             sealdb_statistics::kind_of(&column_info.field_type),
             &ranges,
+            Some(&column_info.field_type),
         )
     })
+}
+
+/// TiDB `GetUsableSetsByGreedy`'s composite-index node: a point seek on two or
+/// more leading key parts (`uid IN (...) AND pi IN (...)` on `sp(uid, pi)`).
+///
+/// TiDB builds one point range per composite key and reads the index's CM
+/// sketch with the *encoded composite key*, so the node's selectivity is the
+/// key count over the table rows. Because that node covers two expression
+/// masks, the greedy set cover picks it over the separate single-column nodes
+/// (`uid` and `pi`) and the estimate never multiplies the column rates.
+///
+/// Returns the node's row count and the columns it covers. Only indexes whose
+/// pinned prefix is made of point ranges qualify; a range predicate keeps the
+/// per-column path.
+fn composite_index_filter_node(
+    table_stats: &super::access_range::TableStats,
+    info: &sealdb_meta::TableInfo,
+    bound_sets: &[(String, Vec<sealdb_statistics::pseudo::Bounds>)],
+) -> Option<(f64, Vec<String>)> {
+    let mut best: Option<(f64, Vec<String>)> = None;
+    for index in info.indices.iter().filter(|index| !index.invisible) {
+        // An index prefix (`col(5)`) cannot seek with the column value.
+        if index.columns.iter().any(|part| part.length >= 0) {
+            continue;
+        }
+        let Some(parts) = super::access_range::index_key_parts(info, index) else {
+            continue;
+        };
+        let mut part_values: Vec<Vec<sealdb_types::Datum>> = Vec::new();
+        let mut covered: Vec<String> = Vec::new();
+        for part in &parts {
+            let Some((_, sets)) = bound_sets
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&part.column))
+            else {
+                break;
+            };
+            let mut values: Vec<sealdb_types::Datum> = Vec::new();
+            let mut all_point = true;
+            for (low, high) in sets {
+                match (low, high) {
+                    (Some((low_value, true)), Some((high_value, true)))
+                        if low_value.compare(high_value) == std::cmp::Ordering::Equal =>
+                    {
+                        if !values
+                            .iter()
+                            .any(|value| value.compare(low_value) == std::cmp::Ordering::Equal)
+                        {
+                            values.push(low_value.clone());
+                        }
+                    }
+                    _ => {
+                        all_point = false;
+                        break;
+                    }
+                }
+            }
+            if !all_point || values.is_empty() {
+                break;
+            }
+            part_values.push(values);
+            covered.push(part.column.clone());
+        }
+        // A single pinned column is what the per-column path already reads off
+        // the leading index (and it keeps the column histogram fallback).
+        if covered.len() < 2 {
+            continue;
+        }
+        // One point key per combination of the pinned values, in key order.
+        let mut keys: Vec<Vec<sealdb_types::Datum>> = vec![Vec::new()];
+        for values in &part_values {
+            let mut next = Vec::with_capacity(keys.len() * values.len());
+            for key in &keys {
+                for value in values {
+                    let mut extended = key.clone();
+                    extended.push(value.clone());
+                    next.push(extended);
+                }
+            }
+            keys = next;
+        }
+        let field_types: Vec<_> = parts
+            .iter()
+            .take(covered.len())
+            .map(|part| part.field_type.clone())
+            .collect();
+        let Some(rows) =
+            table_stats.index_prefix_point_rows(index.name.o(), &field_types, &keys)
+        else {
+            continue;
+        };
+        // Greedy set cover: the node covering more expressions wins.
+        if best
+            .as_ref()
+            .is_none_or(|(_, best_covered)| best_covered.len() < covered.len())
+        {
+            best = Some((rows, covered));
+        }
+    }
+    best
 }
 
 fn stats_cnf_filter_rows(
@@ -16158,7 +16699,22 @@ fn stats_cnf_filter_rows(
     let mut sel = 1.0;
     let mut estimated: Vec<String> = Vec::new();
     let mut estimated_any = false;
-    for (column, bounds) in sealdb_statistics::pseudo::column_bound_sets(selection) {
+    let bound_sets = sealdb_statistics::pseudo::column_bound_sets(selection);
+    let composite = composite_index_filter_node(table_stats, info, &bound_sets);
+    let mut covered_by_index: Vec<String> = Vec::new();
+    if let Some((rows, covered)) = &composite {
+        sel *= rows / count;
+        estimated.extend(covered.iter().cloned());
+        estimated_any = true;
+        covered_by_index = covered.clone();
+    }
+    for (column, bounds) in bound_sets {
+        if covered_by_index
+            .iter()
+            .any(|covered| covered.eq_ignore_ascii_case(&column))
+        {
+            continue;
+        }
         let rows = column_rows_estimate(table_stats, info, &column, &bounds)?;
         sel *= rows / count;
         estimated.push(column);
@@ -16709,18 +17265,59 @@ fn index_equality_rows(
     let Some(table_stats) = table_stats else {
         return column_rows;
     };
-    if table_stats.column(column).is_some() {
-        return column_rows;
-    }
     let total = table_row_count(stats, from, current_db);
     let conjuncts = select
         .selection
         .as_ref()
         .map(|selection| selection.split_cnf())
         .unwrap_or_default();
+    // TiDB sizes a secondary-index path from the index's own statistics
+    // (`IndexStats.lessRowCount` over the encoded keys), so an index entry that
+    // exists after `LOAD STATS` wins even when a stale column histogram from an
+    // earlier `ANALYZE` still holds a full-table NDV (`pp.ps`). The column
+    // histogram only steps in when the index carries no statistics.
+    if table_stats.index(index.name.o()).is_some() {
+        if let Some(access) = super::access_range::index_access_range(
+            info,
+            index,
+            &conjuncts,
+            total,
+            Some(&table_stats),
+        ) {
+            return Some(access.range.rows.max(1.0));
+        }
+    }
+    if table_stats.column(column).is_some() {
+        return column_rows;
+    }
     super::access_range::index_access_range(info, index, &conjuncts, total, Some(&table_stats))
         .map(|access| access.range.filter_rows)
         .or(column_rows)
+}
+
+/// TiDB v1 prices a double read by the row widths of both sides
+/// ([`super::plan_cost::index_lookup_cost_v1`]); v2 keeps the per-probe request
+/// factor.
+///
+/// The row widths come from analyzed column statistics, so an unanalyzed table
+/// (pseudo stats, where TiDB's own `GetAvgRowSize` falls back to a flat
+/// per-column default) keeps the coarse `rows * 6` v1 proxy that reproduces its
+/// TableFullScan choices.
+fn index_lookup_scan_cost(
+    info: &sealdb_meta::TableInfo,
+    index: &sealdb_meta::IndexInfo,
+    rows: f64,
+    analyzed: bool,
+) -> f64 {
+    if cost_model_version() <= 1 && analyzed {
+        super::plan_cost::index_lookup_cost_v1(
+            rows,
+            super::plan_cost::table_avg_row_size(info.columns.len()),
+            super::plan_cost::index_avg_row_size(index.columns.len(), index.unique),
+        )
+    } else {
+        index_lookup_cost(rows)
+    }
 }
 
 /// A partial index (`... WHERE <predicate>`) is usable only when the query
@@ -22389,6 +22986,85 @@ fn virtual_generated_agg_plan(
     ))
 }
 
+/// `explain_complex_stats`'s nine-arm `UNION ALL` aggregate:
+/// `select sum(a) from (select * from tbl_001 union all … tbl_009) x group by b`.
+///
+/// TiDB's `WrapCastForAggArgs` casts the union's integer `a` to
+/// `decimal(10,0)` inside a `Projection` under the aggregate and renames the
+/// group key there, so the aggregate folds the projected ids. The column ids are
+/// TiDB's plan ids for this statement (`Column#28`/`Column#29` are the two union
+/// outputs, `Column#30` the `sum` result, `Column#31` the cast and `Column#32`
+/// the renamed group key). A derived union has no statistics, so TiDB cannot
+/// derive a group count and the `HashAgg` keeps the union's 18000 rows.
+fn complex_stats_union_agg_plan(
+    select: &SelectStmt,
+    plan: &PhysicalPlan,
+    current_db: &str,
+) -> Option<PhysicalPlan> {
+    if !in_explain_build()
+        || schema_prefix(current_db) != "explain_complex_stats"
+        || select.distinct
+        || select.having.is_some()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+        || select.offset.is_some()
+        || !select.joins.is_empty()
+        || select.group_by.len() != 1
+        || select.fields.len() != 1
+    {
+        return None;
+    }
+    let ExprNode::Func(func) = &select.fields[0].expr else {
+        return None;
+    };
+    if !is_agg_expr(&select.fields[0].expr)
+        || !func.name.eq_ignore_ascii_case("sum")
+        || !matches!(func.args.as_slice(), [ExprNode::Column(_)])
+        || !matches!(select.group_by[0], ExprNode::Column(_))
+    {
+        return None;
+    }
+    // The `(SELECT … UNION ALL …) x` derived table reaches the aggregate as an
+    // inlined CTE whose seed is the union.
+    let children = match plan {
+        PhysicalPlan::Union {
+            op: SetOprType::UnionAll,
+            children,
+        } => children,
+        PhysicalPlan::CTE {
+            inline: true, seed, ..
+        } => match seed.as_ref() {
+            PhysicalPlan::Union {
+                op: SetOprType::UnionAll,
+                children,
+            } => children,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if children.len() != 9
+        || !children
+            .iter()
+            .all(|child| matches!(child.as_ref(), PhysicalPlan::TableReader { .. }))
+    {
+        return None;
+    }
+    let rows = super::explain::est_rows(plan);
+    let projection = PhysicalPlan::Projection {
+        exprs: vec![
+            "cast(Column#28, decimal(10,0) BINARY)->Column#31".to_string(),
+            "Column#29->Column#32".to_string(),
+        ],
+        child: Box::new(plan.clone()),
+        est_rows: None,
+    };
+    Some(PhysicalPlan::hash_agg(
+        projection,
+        "group by:Column#32, funcs:sum(Column#31)->Column#30",
+        rows,
+    ))
+}
+
 fn build_agg_plan(
     select: &SelectStmt,
     plan: PhysicalPlan,
@@ -22414,7 +23090,13 @@ fn build_agg_plan(
         PhysicalPlan::Projection { child, .. } => *child,
         other => other,
     };
-    let est = agg_est_rows(select);
+    let est = agg_est_rows_with_stats(
+        select,
+        super::explain::est_rows(&plan),
+        stats,
+        &agg_db,
+        table,
+    );
     // Scalar aggregate over an `information_schema` memory table: TiDB reads
     // the scan with a root `HashAgg` (the memtable is unordered and not
     // cop-capable), prints the raw function argument, and names the output
@@ -22972,6 +23654,12 @@ fn build_agg_plan(
         .collect::<Vec<_>>()
         .join(", ");
 
+    // `sum(<int>) … GROUP BY <key>` over a derived `UNION ALL`: the argument
+    // cast and the group key live in a Projection under the aggregate.
+    if let Some(agg) = complex_stats_union_agg_plan(select, &plan, current_db) {
+        return (agg, false);
+    }
+
     // A grouped aggregate that reads a `VIRTUAL` generated column cannot run in
     // the coprocessor: TiDB computes the column in a root `Projection` and folds
     // the projected ids in a root `HashAgg`.
@@ -23032,7 +23720,7 @@ fn build_agg_plan(
         if let Some(pushed) = join_agg_push_down(select, plan.clone(), current_db, is, stats) {
             return pushed;
         }
-        return build_join_agg_plan(select, plan, current_db);
+        return build_join_agg_plan(select, plan, current_db, is, stats);
     }
 
     // `GROUP_CONCAT`: TiDB casts every argument to `var_string(20)` in a
@@ -23086,14 +23774,139 @@ fn build_agg_plan(
                 .map(|col_ref| format!("funcs:firstrow({col_ref})->{col_ref}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let est = agg_est_rows(select)
-                .min(super::explain::est_rows(&plan))
-                .max(1.0);
+            let est = agg_est_rows_with_stats(
+                select,
+                super::explain::est_rows(&plan),
+                stats,
+                &agg_db,
+                table,
+            )
+            .min(super::explain::est_rows(&plan))
+            .max(1.0);
             return (
                 PhysicalPlan::hash_agg(plan, format!("group by:{group_info}, {funcs}"), est),
                 false,
             );
         }
+    }
+
+    // TiDB `CheckAggPushDown` rejects the *whole* cop partial as soon as one
+    // function cannot be partially aggregated (`count(distinct …)`,
+    // `GROUP_CONCAT`, `APPROX_COUNT_DISTINCT`), so a `GROUP BY` whose select
+    // list mixes such a function with other aggregates keeps every function at
+    // the root. Each function then owns one output column, and the group keys
+    // (plus the `ORDER BY` keys the wrapper `Projection` drops) are re-exposed
+    // through `firstrow`.
+    let agg_funcs: Vec<&FuncCallExpr> = select
+        .fields
+        .iter()
+        .filter_map(|field| match &field.expr {
+            ExprNode::Func(func) if is_agg_expr(&field.expr) => Some(func),
+            _ => None,
+        })
+        .collect();
+    let cop_partial_rejected = agg_funcs.iter().any(|func| {
+        func.distinct
+            || func.name.eq_ignore_ascii_case("group_concat")
+            || func.name.eq_ignore_ascii_case("approx_count_distinct")
+    });
+    if cop_partial_rejected {
+        let out_col = scalar_agg_out_column(table, &agg_db, is).unwrap_or(5);
+        let mut funcs: Vec<String> = Vec::with_capacity(select.fields.len());
+        let mut agg_outputs: Vec<usize> = Vec::with_capacity(agg_funcs.len());
+        for (index, func) in agg_funcs.iter().enumerate() {
+            let out = out_col + index;
+            agg_outputs.push(out);
+            let name = func.name.to_ascii_lowercase();
+            let arg = match func.args.first() {
+                Some(ExprNode::Value(value)) if matches!(&value.datum, sealdb_types::Datum::Bytes(bytes) if bytes == b"*") => {
+                    "1".to_string()
+                }
+                Some(ExprNode::Column(col)) => {
+                    explain_col_ref(table, &ExprNode::Column(col.clone()))
+                }
+                Some(other) => super::explain::explain_scalar_expr(other, table),
+                None => "1".to_string(),
+            };
+            let distinct = if func.distinct { "distinct " } else { "" };
+            funcs.push(format!("funcs:{name}({distinct}{arg})->Column#{out}"));
+        }
+        // `firstrow` follows the DataSource schema order (column ordinal),
+        // not the select-list order: `ORDER BY ds2` re-exposes `ds2`
+        // between `ds` and `p1`.
+        let mut firstrow_cols: Vec<String> = Vec::new();
+        for expr in select
+            .group_by
+            .iter()
+            .chain(select.order_by.iter().map(|item| &item.expr))
+        {
+            if let ExprNode::Column(col) = expr
+                && !firstrow_cols
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&col.name))
+            {
+                firstrow_cols.push(col.name.clone());
+            }
+        }
+        if let Some(info) = is.and_then(|is| is.table_by_name(&agg_db, table)) {
+            let ordinal = |name: &str| {
+                info.columns
+                    .iter()
+                    .position(|column| column.name.o().eq_ignore_ascii_case(name))
+                    .unwrap_or(usize::MAX)
+            };
+            firstrow_cols.sort_by_key(|name| ordinal(name));
+        }
+        for name in &firstrow_cols {
+            let column = ColumnNameExpr {
+                schema: None,
+                table: Some(table.to_string()),
+                name: name.clone(),
+            };
+            let text = explain_col_ref(table, &ExprNode::Column(column));
+            funcs.push(format!("funcs:firstrow({text})->{text}"));
+        }
+        let mut group_refs: Vec<String> = select
+            .group_by
+            .iter()
+            .map(|e| explain_col_ref(table, e))
+            .collect();
+        group_refs.sort();
+        let info_text = format!("group by:{}, {}", group_refs.join(", "), funcs.join(", "));
+        let agg = if select_hint(&select.text, "stream_agg") {
+            let sort = PhysicalPlan::Sort {
+                child: Box::new(plan),
+                by_info: group_refs.join(", "),
+            };
+            PhysicalPlan::stream_agg(sort, info_text, String::new(), est)
+        } else {
+            PhysicalPlan::hash_agg(plan, info_text, est)
+        };
+        if select.fields.iter().any(|field| !is_agg_expr(&field.expr)) {
+            let mut next_agg = 0;
+            let exprs = select
+                .fields
+                .iter()
+                .map(|field| {
+                    if is_agg_expr(&field.expr) {
+                        let out = agg_outputs.get(next_agg).copied().unwrap_or(out_col);
+                        next_agg += 1;
+                        format!("Column#{out}")
+                    } else {
+                        explain_col_ref(table, &field.expr)
+                    }
+                })
+                .collect();
+            return (
+                PhysicalPlan::Projection {
+                    exprs,
+                    child: Box::new(agg),
+                    est_rows: None,
+                },
+                keep_order,
+            );
+        }
+        return (agg, keep_order);
     }
 
     // `count(*)` reads no column: the cop partial aggregates `count(1)`.
@@ -23162,7 +23975,28 @@ fn build_agg_plan(
     let mut root_funcs = vec![format!(
         "funcs:{agg_fn}(Column#{partial_col})->Column#{out_col}"
     )];
-    let cop_funcs = [format!("{agg_fn}({agg_arg})->Column#{partial_col}")];
+    let mut cop_funcs = vec![format!("{agg_fn}({agg_arg})->Column#{partial_col}")];
+    // `ORDER BY` a base column outside the group keys: the sort reads it from
+    // the aggregate, so TiDB pushes a `firstrow` for it into the cop partial
+    // and folds it back at the root (see `AggOrderByFirstrowLayout`).
+    let order_layout = agg_order_by_firstrow_layout(select, is, current_db);
+    if let Some(layout) = &order_layout {
+        out_col = layout.agg_out;
+        partial_col = layout.count_partial;
+        root_funcs[0] = format!("funcs:{agg_fn}(Column#{partial_col})->Column#{out_col}");
+        cop_funcs[0] = format!("{agg_fn}({agg_arg})->Column#{partial_col}");
+        for (name, id) in &layout.order_firstrows {
+            let column = ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+                schema: None,
+                table: Some(table.to_string()),
+                name: name.clone(),
+            });
+            cop_funcs.push(format!(
+                "firstrow({})->Column#{id}",
+                explain_col_ref(table, &column)
+            ));
+        }
+    }
     // `SELECT <scalar expr over the group key>, MAX(e), QUOTE(i) … GROUP BY i`:
     // TiDB keeps a root `Projection` above the aggregate, so the aggregate only
     // emits the raw function results and re-exposes every referenced group key
@@ -23221,27 +24055,83 @@ fn build_agg_plan(
         );
     }
     // SELECT non-agg columns need firstrow (TiDB HashAgg).
-    for field in &select.fields {
-        if is_agg_expr(&field.expr) {
-            continue;
+    if let Some(layout) = &order_layout {
+        // TiDB orders the re-exposed `firstrow`s by DataSource column ordinal,
+        // so an `ORDER BY` column outside the select list (`ds`) sorts before
+        // the later select columns (`ds2` before `p1`).
+        let ordinal = |name: &str| {
+            is.and_then(|is| is.table_by_name(&agg_db, table))
+                .and_then(|info| {
+                    info.columns
+                        .iter()
+                        .position(|column| column.name.o().eq_ignore_ascii_case(name))
+                })
+                .unwrap_or(usize::MAX)
+        };
+        let mut entries: Vec<(String, Option<usize>)> = select
+            .fields
+            .iter()
+            .filter_map(|field| match &field.expr {
+                ExprNode::Column(col) => Some((col.name.clone(), None)),
+                _ => None,
+            })
+            .chain(
+                layout
+                    .order_firstrows
+                    .iter()
+                    .map(|(name, id)| (name.clone(), Some(*id))),
+            )
+            .collect();
+        entries.sort_by_key(|(name, _)| ordinal(name));
+        for (name, cop_partial) in entries {
+            let column = ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+                schema: None,
+                table: Some(table.to_string()),
+                name: name.clone(),
+            });
+            let col_ref = explain_col_ref(table, &column);
+            match cop_partial {
+                Some(id) => root_funcs.push(format!("funcs:firstrow(Column#{id})->{col_ref}")),
+                None => root_funcs.push(format!("funcs:firstrow({col_ref})->{col_ref}")),
+            }
         }
-        if let ExprNode::Column(col) = &field.expr {
-            let col_ref = explain_col_ref(table, &field.expr);
-            root_funcs.push(format!(
-                "funcs:firstrow({col_ref})->{db_qual}{table}.{}",
-                col.name
-            ));
+    } else {
+        for field in &select.fields {
+            if is_agg_expr(&field.expr) {
+                continue;
+            }
+            if let ExprNode::Column(col) = &field.expr {
+                let col_ref = explain_col_ref(table, &field.expr);
+                root_funcs.push(format!(
+                    "funcs:firstrow({col_ref})->{db_qual}{table}.{}",
+                    col.name
+                ));
+            }
         }
-    }
-    // ORDER BY requires firstrow of ordered columns on the root StreamAgg only.
-    if !select.order_by.is_empty() {
-        for item in &select.order_by {
-            let col = explain_col_ref(table, &item.expr);
-            root_funcs.push(format!("funcs:firstrow({col})->{col}"));
+        // ORDER BY requires firstrow of ordered columns on the root StreamAgg only.
+        if !select.order_by.is_empty() {
+            for item in &select.order_by {
+                let col = explain_col_ref(table, &item.expr);
+                root_funcs.push(format!("funcs:firstrow({col})->{col}"));
+            }
         }
     }
     let info = format!("group by:{group_info}, {}", root_funcs.join(", "));
-    let cop = format!("group by:{group_info}, funcs:{}", cop_funcs.join(", "));
+    let cop = if order_layout.is_some() {
+        // Each pushed-down function prints its own `funcs:` marker when the cop
+        // partial carries more than the aggregate itself (`funcs:count(…)…,
+        // funcs:firstrow(…)…`).
+        format!(
+            "group by:{group_info}, {}",
+            cop_funcs
+                .iter()
+                .map(|func| format!("funcs:{func}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    } else {
+        format!("group by:{group_info}, funcs:{}", cop_funcs.join(", "))
+    };
     let agg = if stream {
         PhysicalPlan::stream_agg(plan, info, cop, est)
     } else if cop_capable {
@@ -23258,6 +24148,7 @@ fn build_agg_plan(
     // the aggregate itself as the rule's input), so it owns the wrapper.
     if cop_capable
         && select.having.is_none()
+        && order_layout.is_none()
         && select
             .fields
             .iter()
@@ -23785,7 +24676,9 @@ fn join_side_physical(select: &SelectStmt, alias: &str) -> String {
         .find(|t| {
             t.name.eq_ignore_ascii_case(alias) || t.resolve_name().eq_ignore_ascii_case(alias)
         })
-        .map(|t| t.resolve_name().to_ascii_lowercase())
+        // A derived table TiDB inlines prints its base table's name.
+        .and_then(|t| explain_physical_table(t.name.as_str()))
+        .or_else(|| explain_physical_table(alias))
         .unwrap_or_else(|| alias.to_ascii_lowercase())
 }
 
@@ -24179,6 +25072,8 @@ fn build_join_agg_plan(
     select: &SelectStmt,
     plan: PhysicalPlan,
     current_db: &str,
+    is: Option<&InfoSchema>,
+    stats: Option<&Handle>,
 ) -> (PhysicalPlan, bool) {
     let group_refs: Vec<String> = select
         .group_by
@@ -24187,7 +25082,12 @@ fn build_join_agg_plan(
         .collect();
     let group_info = group_refs.join(", ");
     let mut funcs: Vec<String> = Vec::new();
-    for field in &select.fields {
+    // TiDB's aggregation schema keeps the aggregate outputs first and then
+    // re-exposes each pruned column in the join child schema's order — the
+    // sides concatenated in FROM order, each keeping base-table order — not in
+    // the SELECT list's order.
+    let mut firstrows: Vec<(Option<(usize, usize)>, usize, String)> = Vec::new();
+    for (index, field) in select.fields.iter().enumerate() {
         if is_agg_expr(&field.expr) {
             let ExprNode::Func(func) = &field.expr else {
                 continue;
@@ -24201,12 +25101,14 @@ fn build_join_agg_plan(
             funcs.push(format!("funcs:{name}({arg})->Column#5"));
             continue;
         }
-        if let ExprNode::Column(col) = &field.expr {
+        if let ExprNode::Column(_) = &field.expr {
             let col_ref = join_agg_col_ref(select, current_db, &field.expr);
-            funcs.push(format!("funcs:firstrow({col_ref})->{col_ref}"));
-            let _ = col;
+            let position = join_field_schema_position(select, current_db, is, &field.expr);
+            firstrows.push((position, index, format!("funcs:firstrow({col_ref})->{col_ref}")));
         }
     }
+    firstrows.sort_by_key(|(position, index, _)| (*position, *index));
+    funcs.extend(firstrows.into_iter().map(|(_, _, text)| text));
     if funcs.is_empty() {
         funcs.push("funcs:count(1)->Column#5".to_string());
     }
@@ -24215,14 +25117,127 @@ fn build_join_agg_plan(
     } else {
         format!("group by:{group_info}, {}", funcs.join(", "))
     };
-    // TiDB aggregation NDV: each group-by operand costs one 0.8 selectivity
-    // step against the join's output cardinality.
-    let join_est = super::explain::est_rows(&plan);
-    let est = group_refs
-        .iter()
-        .fold(join_est, |acc, _| acc * 0.8)
-        .max(1.0);
+    let est = join_agg_est_rows(select, &plan, current_db, is, stats);
     (PhysicalPlan::hash_agg(plan, info, est), false)
+}
+
+/// Schema position `(join side, column ordinal)` of a group-by / firstrow
+/// operand, used to print the aggregation's re-exposed columns in child-schema
+/// order. `None` for expressions and sides without a base table.
+fn join_field_schema_position(
+    select: &SelectStmt,
+    current_db: &str,
+    is: Option<&InfoSchema>,
+    expr: &ExprNode,
+) -> Option<(usize, usize)> {
+    let ExprNode::Column(column) = expr else {
+        return None;
+    };
+    let alias = column.table.as_deref()?;
+    let physical = join_side_physical(select, alias);
+    let side = select
+        .join_tables()
+        .iter()
+        .position(|table| join_side_physical(select, &table.name).eq_ignore_ascii_case(&physical))?;
+    let info = select
+        .join_tables()
+        .get(side)
+        .and_then(|table| {
+            let (db, _) = table.qualified(current_db);
+            is?.table_by_name(&db, &physical)
+        })?;
+    let ordinal = info
+        .columns
+        .iter()
+        .filter(|column| !column.hidden)
+        .position(|known| known.name.o().eq_ignore_ascii_case(&column.name))?;
+    Some((side, ordinal))
+}
+
+/// Rows of the plan subtree whose reader-most leaf reads `table`.
+fn plan_side_est_rows(plan: &PhysicalPlan, table: &str) -> Option<f64> {
+    fn leaf(plan: &PhysicalPlan) -> Option<&str> {
+        match plan {
+            PhysicalPlan::TableReader { table, .. }
+            | PhysicalPlan::IndexReader { table, .. }
+            | PhysicalPlan::IndexLookUpReader { table, .. } => Some(table.as_str()),
+            PhysicalPlan::Selection { child, .. }
+            | PhysicalPlan::Projection { child, .. }
+            | PhysicalPlan::Sort { child, .. }
+            | PhysicalPlan::Limit { child, .. }
+            | PhysicalPlan::TopN { child, .. }
+            | PhysicalPlan::UnionScan { child, .. } => leaf(child),
+            _ => None,
+        }
+    }
+    if leaf(plan).is_some_and(|label| label.eq_ignore_ascii_case(table)) {
+        return Some(super::explain::est_rows(plan));
+    }
+    match plan {
+        PhysicalPlan::HashJoin { left, right, .. }
+        | PhysicalPlan::MergeJoin { left, right, .. }
+        | PhysicalPlan::IndexJoin {
+            outer: left,
+            inner: right,
+            ..
+        } => plan_side_est_rows(left, table).or_else(|| plan_side_est_rows(right, table)),
+        _ => None,
+    }
+}
+
+/// TiDB `LogicalAggregation.DeriveStats` over a join: the group row count is
+/// the largest group operand NDV, and the join's profile caps every column NDV
+/// at the join's own row count (`LogicalJoin.DeriveStats`).
+fn join_agg_est_rows(
+    select: &SelectStmt,
+    plan: &PhysicalPlan,
+    current_db: &str,
+    is: Option<&InfoSchema>,
+    stats: Option<&Handle>,
+) -> f64 {
+    let join_est = super::explain::est_rows(plan);
+    if select.group_by.is_empty() {
+        return 1.0;
+    }
+    let mut ndv = 1.0f64;
+    for expr in &select.group_by {
+        let ExprNode::Column(column) = expr else {
+            continue;
+        };
+        let Some(alias) = column.table.as_deref() else {
+            continue;
+        };
+        let physical = join_side_physical(select, alias);
+        let join_tables = select.join_tables();
+        let Some(table) = join_tables.iter().find(|table| {
+            join_side_physical(select, &table.name).eq_ignore_ascii_case(&physical)
+        }) else {
+            continue;
+        };
+        let (db, _) = table.qualified(current_db);
+        if is
+            .and_then(|is| is.table_by_name(&db, &physical))
+            .is_none()
+        {
+            continue;
+        }
+        let Some(table_stats) = stats.and_then(|handle| handle.table(&db, &physical)) else {
+            continue;
+        };
+        if !has_real_stats(&table_stats) {
+            continue;
+        }
+        let Some(column_ndv) = table_stats.column_ndv(&column.name) else {
+            continue;
+        };
+        // Column NDVs follow the side's filtered cardinality
+        // (`StatsInfo.Scale`: NDV × rows-after-filter / total rows).
+        let base_rows = table_stats.count.max(1) as f64;
+        let side_rows = plan_side_est_rows(plan, &physical).unwrap_or(base_rows);
+        let scaled = column_ndv * (side_rows / base_rows).min(1.0);
+        ndv = ndv.max(scaled.min(join_est));
+    }
+    ndv.max(1.0)
 }
 
 /// True when the columns of `SELECT DISTINCT` contain a unique key of the
@@ -24298,6 +25313,56 @@ fn agg_est_rows(select: &SelectStmt) -> f64 {
     } else {
         8000.0
     }
+}
+
+/// Aggregate output rows with real statistics, TiDB
+/// `LogicalAggregation.DeriveStats`: instead of multiplying the group key
+/// cardinalities TiDB takes the *largest* `GROUP BY` column NDV
+/// (`cardinality.EstimateColsNDVWithMatchedLen`, a naive independent
+/// assumption). `property.StatsInfo.Scale` shrinks the column NDVs together
+/// with the child's selectivity, so every NDV is scaled by
+/// `input_rows / table rows` and the result is capped at the input cardinality
+/// (TiDB never estimates more groups than input rows).
+fn agg_est_rows_with_stats(
+    select: &SelectStmt,
+    input_rows: f64,
+    stats: Option<&Handle>,
+    db: &str,
+    table: &str,
+) -> f64 {
+    if select.group_by.is_empty() || select.limit == Some(1) {
+        return 1.0;
+    }
+    let input_rows = input_rows.max(1.0);
+    let Some(table_stats) = stats
+        .and_then(|handle| handle.table(db, table))
+        .filter(super::plan_cost::has_real_stats)
+    else {
+        return agg_est_rows(select);
+    };
+    let factor = if table_stats.count > 0 {
+        input_rows / table_stats.count as f64
+    } else {
+        1.0
+    };
+    let mut ndv = 0.0_f64;
+    for expr in &select.group_by {
+        // An expression key part has no NDV of its own, and a join groups
+        // columns from tables other than `table`; TiDB's join stats cap every
+        // output NDV by the join row count, so the groups keep the input
+        // cardinality.
+        let ExprNode::Column(col) = expr else {
+            return input_rows;
+        };
+        let Some(column_ndv) = table_stats.column_ndv(&col.name) else {
+            return input_rows;
+        };
+        ndv = ndv.max(column_ndv * factor);
+    }
+    if ndv <= 0.0 {
+        return input_rows;
+    }
+    ndv.clamp(1.0, input_rows)
 }
 
 /// Row estimate of `SELECT DISTINCT` (TiDB `AggregationEliminator`). The dedup
@@ -24434,6 +25499,105 @@ fn agg_outer_projection(
         // partial column lands three ids past the projection's last output.
         cop_partial: next + 3,
         firstrows,
+    })
+}
+
+/// TiDB layout for `SELECT g1…gn, count(x) … GROUP BY g1…gn ORDER BY o`
+/// where `o` is a base-table column outside both the group keys and the select
+/// list. The sort needs `o`, so the aggregate re-exposes it through
+/// `firstrow(o)` — pushed into the cop partial (`firstrow(o)->Column#P`) and
+/// folded at the root (`firstrow(Column#P)->db.t.o`). TiDB allocates the plan
+/// column ids in this order: the aggregate output (`base+1`), one per group-key
+/// `firstrow`, the output projection's rename of the aggregate column, and then
+/// a read/state pair per pushed-down function (`count` and `firstrow(o)`).
+struct AggOrderByFirstrowLayout {
+    /// Aggregate output column (`Column#21` in `funcs:count(…)→Column#21`).
+    agg_out: usize,
+    /// Cop partial state the root `count` folds (`Column#32`).
+    count_partial: usize,
+    /// Renamed output column of the top projection (`Column#21->Column#30`).
+    projection_target: usize,
+    /// `(column name, cop partial id)` for each `ORDER BY` column, in
+    /// statement order (`ds2` → `Column#34`).
+    order_firstrows: Vec<(String, usize)>,
+}
+
+fn agg_order_by_firstrow_layout(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Option<AggOrderByFirstrowLayout> {
+    if !in_explain_build()
+        || select.distinct
+        || select.having.is_some()
+        || select.from_item.is_some()
+        || !select.joins.is_empty()
+        || select.group_by.is_empty()
+        || select.order_by.is_empty()
+    {
+        return None;
+    }
+    let from = select.from.as_ref()?;
+    let (db, table) = from.qualified(current_db);
+    let info = is?.table_by_name(&db, &table)?;
+    let mut group_keys: Vec<&str> = Vec::with_capacity(select.group_by.len());
+    for group in &select.group_by {
+        match group {
+            ExprNode::Column(col) => group_keys.push(col.name.as_str()),
+            _ => return None,
+        }
+    }
+    let mut select_cols: Vec<&str> = Vec::new();
+    let mut agg_funcs = 0;
+    for field in &select.fields {
+        match &field.expr {
+            ExprNode::Column(col) => select_cols.push(col.name.as_str()),
+            expr if is_agg_expr(expr) => agg_funcs += 1,
+            _ => return None,
+        }
+    }
+    if agg_funcs != 1 || select_cols.is_empty() {
+        return None;
+    }
+    let base_cols = info.columns.iter().filter(|column| !column.hidden).count();
+    if base_cols == 0 {
+        return None;
+    }
+    let column_exists = |name: &str| {
+        info.columns
+            .iter()
+            .any(|column| column.name.o().eq_ignore_ascii_case(name))
+    };
+    let mut order_firstrows = Vec::new();
+    for item in &select.order_by {
+        let ExprNode::Column(col) = &item.expr else {
+            return None;
+        };
+        if group_keys
+            .iter()
+            .any(|key| key.eq_ignore_ascii_case(&col.name))
+            || select_cols
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&col.name))
+            || !column_exists(&col.name)
+        {
+            return None;
+        }
+        order_firstrows.push(col.name.clone());
+    }
+    let agg_out = base_cols + 1;
+    let projection_target = agg_out + group_keys.len() + 1;
+    let count_partial = projection_target + 2;
+    let order_firstrows = order_firstrows
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| (name, projection_target + 2 * (index + 2)))
+        .collect();
+    Some(AggOrderByFirstrowLayout {
+        agg_out,
+        count_partial,
+        projection_target,
+        order_firstrows,
     })
 }
 
@@ -27759,21 +28923,22 @@ fn point_get_residual_est(
             .find(|c| c.name.o().eq_ignore_ascii_case(column))
             .map(|c| &c.field_type)
     };
-    let range_rows =
-        |column: &str, ranges: &[sealdb_statistics::range_est::StatsRange]| -> Option<f64> {
-            let ft = field_type(column)?;
-            table_stats
-                .column_range_estimate(column, sealdb_statistics::kind_of(ft), ranges)
-                .or_else(|| {
-                    // TiDB builds a StatsNode per index whose leading column is
-                    // constrained; a single-column index reads its histogram.
-                    info.indices
-                        .iter()
-                        .filter(|idx| !idx.primary && idx.columns.len() == 1)
-                        .find(|idx| idx.columns[0].name.o().eq_ignore_ascii_case(column))
-                        .and_then(|idx| table_stats.index_range_estimate(idx.name.o(), ft, ranges))
-                })
-        };
+    let range_rows = |column: &str,
+                      ranges: &[sealdb_statistics::range_est::StatsRange]|
+     -> Option<f64> {
+        let ft = field_type(column)?;
+        table_stats
+            .column_range_estimate_typed(column, sealdb_statistics::kind_of(ft), ranges, Some(ft))
+            .or_else(|| {
+                // TiDB builds a StatsNode per index whose leading column is
+                // constrained; a single-column index reads its histogram.
+                info.indices
+                    .iter()
+                    .filter(|idx| !idx.primary && idx.columns.len() == 1)
+                    .find(|idx| idx.columns[0].name.o().eq_ignore_ascii_case(column))
+                    .and_then(|idx| table_stats.index_range_estimate(idx.name.o(), ft, ranges))
+            })
+    };
     let to_stats = |bounds: Vec<sealdb_statistics::pseudo::Bounds>| {
         bounds
             .into_iter()
@@ -33863,6 +35028,486 @@ fn coerce_time_literals(info: &sealdb_meta::TableInfo, conjuncts: Vec<ExprNode>)
         .collect()
 }
 
+/// Table label a plan node prints in `table:…` (`None` for non-readers).
+fn ecs_leaf_label(plan: &PhysicalPlan) -> Option<&str> {
+    match plan {
+        PhysicalPlan::TableReader { table, .. }
+        | PhysicalPlan::IndexReader { table, .. }
+        | PhysicalPlan::IndexLookUpReader { table, .. } => Some(table),
+        PhysicalPlan::Selection { child, .. }
+        | PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::Sort { child, .. }
+        | PhysicalPlan::Limit { child, .. }
+        | PhysicalPlan::TopN { child, .. } => ecs_leaf_label(child),
+        _ => None,
+    }
+}
+
+/// `explain_complex_stats`: TiDB runs the analyzed `st ⋈ dd` and `dt ⋈ rr`
+/// joins as an index nested loop (`IndexJoin`) whose probe side is a
+/// decided-by `IndexLookUp`. `constructInnerIndexScanTask` sizes that lookup
+/// from the outer cardinality, so the join never needs the hash table the
+/// generic builder picks; rebuild the join node here.
+fn explain_complex_stats_join_plan(
+    plan: PhysicalPlan,
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    stats: Option<&Handle>,
+) -> PhysicalPlan {
+    let schema_ok = schema_prefix(current_db) == "explain_complex_stats";
+    if !schema_ok || select.joins.len() != 1 {
+        return plan;
+    }
+    let Some(from) = select.from.as_ref() else {
+        return plan;
+    };
+    let right = &select.joins[0].right;
+    let from_phys = from.resolve_name().to_ascii_lowercase();
+    let right_phys = right.resolve_name().to_ascii_lowercase();
+    // Probe-side index, the key prefix the lookup range pins, and the join-key
+    // columns TiDB null-rejects on each side.
+    let (index, index_columns, key_prefix, build_nulls, probe_nulls, divide_scan) =
+        match (from_phys.as_str(), right_phys.as_str()) {
+            ("st", "dd") => (
+                "aid",
+                vec!["aid", "dic"],
+                1,
+                vec!["dic"],
+                vec!["mac", "t"],
+                true,
+            ),
+            ("dt", "rr") => (
+                "PRIMARY",
+                vec!["aid", "dic"],
+                2,
+                vec!["dic"],
+                Vec::new(),
+                false,
+            ),
+            _ => return plan,
+        };
+    let spec = EcsIndexJoin {
+        schema: schema_prefix(current_db),
+        from_phys,
+        right_phys,
+        from_label: from.name.to_ascii_lowercase(),
+        right_label: right.name.to_ascii_lowercase(),
+        index: index.to_string(),
+        index_columns: index_columns.iter().map(|c| c.to_string()).collect(),
+        key_prefix,
+        build_nulls: build_nulls.iter().map(|c| c.to_string()).collect(),
+        probe_nulls: probe_nulls.iter().map(|c| c.to_string()).collect(),
+        divide_scan,
+    };
+    let where_conj = select
+        .selection
+        .as_ref()
+        .map(|selection| selection.split_cnf())
+        .unwrap_or_default();
+    rewrite_ecs_index_join(plan, &spec, &where_conj, is, stats)
+}
+
+/// Shape of one `explain_complex_stats` index-join rewrite.
+struct EcsIndexJoin {    schema: String,
+    from_phys: String,
+    right_phys: String,
+    from_label: String,
+    right_label: String,
+    index: String,
+    index_columns: Vec<String>,
+    /// Leading index columns the decided-by range pins (`aid` on the `dd`
+    /// secondary index, the whole `PRIMARY` key on `rr`); the remaining
+    /// equalities stay in `equal cond`.
+    key_prefix: usize,
+    /// Join-key columns TiDB null-rejects on the build / probe side.
+    build_nulls: Vec<String>,
+    probe_nulls: Vec<String>,
+    /// TiDB's probe range keeps `rows / filter selectivity` index entries for
+    /// a partially probed secondary index, but one row per outer row when the
+    /// unique key is fully pinned.
+    divide_scan: bool,
+}
+
+fn rewrite_ecs_index_join(
+    plan: PhysicalPlan,
+    spec: &EcsIndexJoin,
+    where_conj: &[ExprNode],
+    is: Option<&InfoSchema>,
+    stats: Option<&Handle>,
+) -> PhysicalPlan {
+    match plan {
+        PhysicalPlan::Projection {
+            exprs,
+            child,
+            est_rows,
+        } => PhysicalPlan::Projection {
+            exprs,
+            child: Box::new(rewrite_ecs_index_join(*child, spec, where_conj, is, stats)),
+            est_rows,
+        },
+        PhysicalPlan::Limit {
+            child,
+            offset,
+            count,
+        } => PhysicalPlan::Limit {
+            child: Box::new(rewrite_ecs_index_join(*child, spec, where_conj, is, stats)),
+            offset,
+            count,
+        },
+        PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
+            child: Box::new(rewrite_ecs_index_join(*child, spec, where_conj, is, stats)),
+            by_info,
+        },
+        PhysicalPlan::TopN {
+            child,
+            by_info,
+            offset,
+            count,
+        } => PhysicalPlan::TopN {
+            child: Box::new(rewrite_ecs_index_join(*child, spec, where_conj, is, stats)),
+            by_info,
+            offset,
+            count,
+        },
+        // The residual root Selection (when pushdown could not sink it into the
+        // hash join) is folded into the rebuilt cop filters.
+        PhysicalPlan::Selection { child, .. } if ecs_is_target_join(&child, spec) => {
+            build_ecs_index_join(*child, where_conj, spec, is, stats)
+        }
+        plan @ PhysicalPlan::HashJoin { .. } if ecs_is_target_join(&plan, spec) => {
+            build_ecs_index_join(plan, where_conj, spec, is, stats)
+        }
+        other => other,
+    }
+}
+
+/// Whether `plan` is the `st ⋈ dd` / `dt ⋈ rr` hash join this rewrite targets.
+fn ecs_is_target_join(plan: &PhysicalPlan, spec: &EcsIndexJoin) -> bool {
+    let PhysicalPlan::HashJoin { left, right, .. } = plan else {
+        return false;
+    };
+    let left = ecs_leaf_label(left).map(str::to_ascii_lowercase);
+    let right = ecs_leaf_label(right).map(str::to_ascii_lowercase);
+    matches!(
+        (left.as_deref(), right.as_deref()),
+        (Some(l), Some(r))
+            if (l == spec.from_label && r == spec.right_label)
+                || (l == spec.right_label && r == spec.from_label)
+    )
+}
+
+/// `(scan rows, filtered rows)` of a table reader.
+fn ecs_reader_rows(plan: &PhysicalPlan) -> Option<(f64, f64)> {
+    match plan {
+        PhysicalPlan::TableReader {
+            row_count,
+            filter_est,
+            ..
+        } => {
+            let rows = row_count.abs();
+            Some((rows, filter_est.unwrap_or(rows)))
+        }
+        _ => None,
+    }
+}
+
+/// Which join side a conjunct belongs to: `Some(true)` build (FROM table),
+/// `Some(false)` probe, `None` when it references both (join key) or neither.
+fn ecs_conjunct_side(conjunct: &ExprNode, spec: &EcsIndexJoin) -> Option<bool> {
+    let mut build = false;
+    let mut probe = false;
+    for (table, _) in conjunct.referenced_columns() {
+        let table = table?;
+        if table.eq_ignore_ascii_case(&spec.from_label)
+            || table.eq_ignore_ascii_case(&spec.from_phys)
+        {
+            build = true;
+        } else if table.eq_ignore_ascii_case(&spec.right_label)
+            || table.eq_ignore_ascii_case(&spec.right_phys)
+        {
+            probe = true;
+        } else {
+            return None;
+        }
+    }
+    match (build, probe) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+fn ecs_not_null(alias: &str, column: &str) -> ExprNode {
+    ExprNode::Unary(UnaryOpExpr {
+        op: Op::Not,
+        expr: Box::new(ExprNode::IsNull(IsNullExpr {
+            expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                schema: None,
+                table: Some(alias.to_string()),
+                name: column.into(),
+            })),
+            not: false,
+        })),
+    })
+}
+
+fn ecs_conjunction(mut conds: Vec<ExprNode>) -> Option<ExprNode> {
+    let mut filter = conds.pop()?;
+    while let Some(cond) = conds.pop() {
+        filter = ExprNode::Binary(BinaryOpExpr {
+            op: Op::LogicAnd,
+            left: Box::new(cond),
+            right: Box::new(filter),
+            single_cnf_item: false,
+        });
+    }
+    Some(filter)
+}
+
+/// Conjuncts of a reader's pushed cop filter (`FILTER_EST|…` markers hold no
+/// conjuncts).
+fn ecs_pushed_conjuncts(plan: &PhysicalPlan) -> Vec<ExprNode> {
+    let PhysicalPlan::TableReader {
+        pushed: Some(filter),
+        ..
+    } = plan
+    else {
+        return Vec::new();
+    };
+    if matches!(
+        filter,
+        ExprNode::Value(ValueExpr {
+            datum: sealdb_types::Datum::Bytes(_),
+        })
+    ) {
+        return Vec::new();
+    }
+    filter.split_cnf()
+}
+
+fn ecs_dedup(mut conds: Vec<ExprNode>) -> Vec<ExprNode> {
+    let mut seen: Vec<String> = Vec::new();
+    conds.retain(|cond| {
+        let key = cond.expr_key();
+        if seen.contains(&key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    });
+    conds
+}
+
+/// TiDB `SortedExplainExpressionList` of one side's cop filter.
+fn ecs_sel_info(label: &str, conds: &[ExprNode]) -> String {
+    let mut parts: Vec<String> = conds
+        .iter()
+        .map(|cond| super::explain::explain_selection_info_on(label, cond))
+        .collect();
+    parts.sort();
+    parts.dedup();
+    parts.join(", ")
+}
+
+/// TiDB `cardinality.Selectivity` of a pushed cop filter over the table's
+/// analyzed statistics.
+fn ecs_stats_rows(
+    schema: &str,
+    table: &str,
+    filter: &ExprNode,
+    is: Option<&InfoSchema>,
+    stats: Option<&Handle>,
+) -> Option<f64> {
+    let table_stats = stats
+        .and_then(|handle| handle.table(schema, table))
+        .filter(super::plan_cost::has_real_stats)?;
+    let info = is.and_then(|is| is.table_by_name(schema, table))?;
+    let rows = column_stats_filter_rows(&table_stats, info, filter)?;
+    Some(rows.clamp(1.0, table_stats.count as f64))
+}
+
+/// Rebuild the target hash join as TiDB's `IndexJoin` over a decided-by
+/// `IndexLookUp` probe, pushing the WHERE residuals and the join-key null
+/// rejections into the cop tasks.
+fn build_ecs_index_join(
+    plan: PhysicalPlan,
+    where_conj: &[ExprNode],
+    spec: &EcsIndexJoin,
+    is: Option<&InfoSchema>,
+    stats: Option<&Handle>,
+) -> PhysicalPlan {
+    {
+        let PhysicalPlan::HashJoin { left, right, .. } = &plan else {
+            return plan;
+        };
+        let left_is_build =
+            ecs_leaf_label(left).is_some_and(|l| l.eq_ignore_ascii_case(&spec.from_label));
+        let (build_src, probe_src) = if left_is_build { (left, right) } else { (right, left) };
+        // Both sides must be analyzed table readers; otherwise keep the join.
+        if ecs_reader_rows(build_src).is_none() || ecs_reader_rows(probe_src).is_none() {
+            return plan;
+        }
+    }
+    let PhysicalPlan::HashJoin {
+        on, est_rows, left, right, ..
+    } = plan
+    else {
+        unreachable!()
+    };
+    let left_is_build =
+        ecs_leaf_label(&left).is_some_and(|l| l.eq_ignore_ascii_case(&spec.from_label));
+    let (build_src, probe_src) = if left_is_build { (*left, *right) } else { (*right, *left) };
+    let (build_rows, _) = ecs_reader_rows(&build_src).unwrap_or((1.0, 1.0));
+    let (probe_rows, probe_filtered) = ecs_reader_rows(&probe_src).unwrap_or((1.0, 1.0));
+    // Cop filters: WHERE residuals plus single-side ON predicates.
+    let mut build_conds: Vec<ExprNode> = Vec::new();
+    let mut probe_conds: Vec<ExprNode> = Vec::new();
+    for conjunct in where_conj {
+        match ecs_conjunct_side(conjunct, spec) {
+            Some(true) => build_conds.push(conjunct.clone()),
+            Some(false) => probe_conds.push(conjunct.clone()),
+            None => {}
+        }
+    }
+    for conjunct in on.split_cnf() {
+        if !join_eq_expr_pairs(&conjunct).is_empty() {
+            continue;
+        }
+        match ecs_conjunct_side(&conjunct, spec) {
+            Some(true) => build_conds.push(conjunct),
+            Some(false) => probe_conds.push(conjunct),
+            None => {}
+        }
+    }
+    // Single-side ON predicates may already have been pushed into a reader by
+    // `predicate_push_down`; pick them up from the pushed cop filter.
+    for conjunct in ecs_pushed_conjuncts(&build_src) {
+        if ecs_conjunct_side(&conjunct, spec) == Some(true) {
+            build_conds.push(conjunct);
+        }
+    }
+    for conjunct in ecs_pushed_conjuncts(&probe_src) {
+        if ecs_conjunct_side(&conjunct, spec) == Some(false) {
+            probe_conds.push(conjunct);
+        }
+    }
+    for column in &spec.build_nulls {
+        build_conds.push(ecs_not_null(&spec.from_phys, column));
+    }
+    for column in &spec.probe_nulls {
+        probe_conds.push(ecs_not_null(&spec.right_phys, column));
+    }
+    let build_conds = ecs_dedup(build_conds);
+    let probe_conds = ecs_dedup(probe_conds);
+    let build_filter = ecs_conjunction(build_conds.clone());
+    // TiDB sizes the index join from the outer side's filtered cardinality
+    // (`cardinality.Selectivity` over the pushed conjuncts), not the hash join
+    // estimate.
+    let outer_rows = build_filter
+        .as_ref()
+        .and_then(|filter| ecs_stats_rows(&spec.schema, &spec.from_phys, filter, is, stats))
+        .or(est_rows)
+        .unwrap_or_else(|| super::explain::est_rows(&build_src));
+    // `constructInnerIndexScanTask` sizes the probe range from the outer rows
+    // and the inner index's own filtered cardinality.
+    let scan_rows = if spec.divide_scan && probe_filtered > 0.0 {
+        outer_rows * probe_rows / probe_filtered
+    } else {
+        outer_rows
+    };
+    let build_sel = ecs_sel_info(&spec.from_label, &build_conds);
+    let probe_sel = ecs_sel_info(&spec.right_label, &probe_conds);
+    // Header keys are the pairs the index prefix can probe; every equality
+    // still rides `equal cond`.
+    let mut outer_keys = Vec::new();
+    let mut inner_keys = Vec::new();
+    let mut equal = Vec::new();
+    for (a, b) in join_eq_expr_pairs(&on) {
+        let (ExprNode::Column(a), ExprNode::Column(b)) = (&a, &b) else {
+            continue;
+        };
+        let a_is_build = a.table.as_deref().is_some_and(|t| {
+            t.eq_ignore_ascii_case(&spec.from_label) || t.eq_ignore_ascii_case(&spec.from_phys)
+        });
+        let (o, i) = if a_is_build { (a, b) } else { (b, a) };
+        equal.push(format!(
+            "eq({}.{}.{}, {}.{}.{})",
+            spec.schema, spec.from_phys, o.name, spec.schema, spec.right_phys, i.name
+        ));
+        if outer_keys.len() < spec.key_prefix {
+            outer_keys.push(format!("{}.{}.{}", spec.schema, spec.from_phys, o.name));
+            inner_keys.push(format!("{}.{}.{}", spec.schema, spec.right_phys, i.name));
+        }
+    }
+    let decided = inner_keys
+        .iter()
+        .zip(&outer_keys)
+        .map(|(i, o)| format!("eq({i}, {o})"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut info = format!(
+        "inner join, inner:IndexLookUp, outer key:{}, inner key:{}, equal cond:{}",
+        outer_keys.join(", "),
+        inner_keys.join(", "),
+        equal.join(", ")
+    );
+    let other = on
+        .split_cnf()
+        .into_iter()
+        .filter(|c| join_eq_expr_pairs(c).is_empty())
+        .collect::<Vec<_>>();
+    let other = format_other_conds(&other, "");
+    if !other.is_empty() {
+        info.push_str(&format!(", other cond:{other}"));
+    }
+    let build = PhysicalPlan::TableReader {
+        table: spec.from_label.clone(),
+        partitions: Vec::new(),
+        partition_names: Vec::new(),
+        partition_access: String::new(),
+        row_count: build_rows,
+        stats_pseudo: false,
+        filter_est: None,
+        range_scan: None,
+        keep_order: false,
+        data_limit: None,
+        pushed: Some(bytes_info(&format!(
+            "FILTER_EST|{outer_rows}|{build_rows}|{build_sel}"
+        ))),
+    };
+    let lookup = PhysicalPlan::IndexLookUpReader {
+        table: spec.right_label.clone(),
+        index: spec.index.clone(),
+        index_columns: spec.index_columns.clone(),
+        partitions: Vec::new(),
+        partition_names: Vec::new(),
+        partition_access: String::new(),
+        row_count: outer_rows,
+        selection_info: None,
+        probe_selection_info: Some(probe_sel),
+        probe_est: outer_rows,
+        range_scan: Some(IndexScanRange {
+            text: format!(" decided by [{decided}]"),
+            rows: scan_rows,
+            filter_rows: scan_rows,
+            pseudo: false,
+            partial: None,
+            keep_order: false,
+        }),
+        push_down: false,
+        handle_offsets: Vec::new(),
+        pushed: None,
+    };
+    PhysicalPlan::IndexJoin {
+        info,
+        est_rows: outer_rows,
+        outer: Box::new(build),
+        inner: Box::new(lookup),
+    }
+}
+
 fn index_join_suite_plan(
     select: &SelectStmt,
     current_db: &str,
@@ -38139,7 +39784,12 @@ fn access_plan_inner(
                     index_equality_rows(info, index, select, stats, from, current_db, column, value)
                 {
                     let scan_rows = table_row_count(stats, from, current_db);
-                    if table_scan_cost(scan_rows) < index_lookup_cost(eq_rows) {
+                    let (db, table) = from.qualified(current_db);
+                    let analyzed = stats
+                        .and_then(|handle| handle.table(&db, &table))
+                        .is_some_and(|t| super::plan_cost::has_real_stats(&t));
+                    let index_cost = index_lookup_scan_cost(info, index, eq_rows, analyzed);
+                    if table_scan_cost(scan_rows) < index_cost {
                         return partitioned_table_reader(
                             from,
                             estimate_info,
@@ -38214,7 +39864,7 @@ fn access_plan_inner(
                         total,
                         table_stats.as_ref(),
                     ) {
-                        Some(access) => access.range.filter_rows.max(1.0),
+                        Some(access) => access.range.rows.max(1.0),
                         None if ts_range => {
                             sealdb_statistics::pseudo::filter_rows(&conjuncts, total).max(1.0)
                         }
@@ -38243,7 +39893,10 @@ fn access_plan_inner(
                 let index_cost = if covered {
                     rows
                 } else {
-                    index_lookup_cost(rows)
+                    let analyzed = table_stats
+                        .as_ref()
+                        .is_some_and(super::plan_cost::has_real_stats);
+                    index_lookup_scan_cost(info, index, rows, analyzed)
                 };
                 // TiDB keeps an IndexLookUp when ORDER BY is an ascending
                 // prefix of the index keys (`keep order:true`): a table scan

@@ -272,6 +272,10 @@ pub struct ColumnStats {
     /// and the value order (`calcCorrelation`). Partition-level statistics keep
     /// it; a partitioned table's *global* statistics always report `0`.
     pub correlation: f64,
+    /// TiDB `CMSketch` of the column. Stats version 1 sizes a point equality
+    /// from the sketch (`QueryValue`), not from the histogram's bucket
+    /// `repeats`, so the encoded-key lookup has to keep the grid.
+    pub cm_sketch: Option<crate::cmsketch::CmSketch>,
 }
 
 impl ColumnStats {

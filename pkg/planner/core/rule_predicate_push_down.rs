@@ -1336,11 +1336,14 @@ fn push_into(
             limit,
             offset,
         } if inline => {
-            // Empty columns: seed names match CTE outputs — push through.
-            // Named outputs may differ from seed; keep Selection above unless
-            // caller rewrote the filter onto seed columns (HASH_JOIN path).
+            // Empty columns: seed names match CTE outputs — push through straight
+            // away. Otherwise a *flat derived table* that TiDB inlines keeps the
+            // base table's column names as its outputs, so a predicate over the
+            // derived alias (`sdk.t`, from the join null-reject derivation) names
+            // seed columns once rebound to the base table (`dd.t`) and can
+            // descend into the seed's cop filter.
             if columns.is_empty() {
-                PhysicalPlan::CTE {
+                return PhysicalPlan::CTE {
                     name,
                     alias,
                     columns,
@@ -1350,23 +1353,66 @@ fn push_into(
                     recursive,
                     limit,
                     offset,
-                }
-            } else {
-                wrap_residual(
-                    PhysicalPlan::CTE {
-                        name,
-                        alias,
-                        columns,
-                        seed,
-                        recursive_plan,
-                        inline,
-                        recursive,
-                        limit,
-                        offset,
-                    },
-                    conjuncts,
-                )
+                };
             }
+            let seed_table = seed_scan_table(&seed);
+            let flat_seed = seed_table.as_deref().is_some_and(|table| {
+                is.and_then(|is| is.table_by_name(current_db, table))
+                    .is_some_and(|info| {
+                        !columns.is_empty()
+                            && columns.iter().all(|name| {
+                                info.columns
+                                    .iter()
+                                    .any(|column| column.name.o().eq_ignore_ascii_case(name))
+                            })
+                    })
+            });
+            let mut onto_seed: Vec<ExprNode> = Vec::new();
+            let mut residual: Vec<ExprNode> = Vec::new();
+            let mut already_pushed: Vec<String> = Vec::new();
+            collect_pushed_filters(&seed, &mut already_pushed);
+            for conjunct in conjuncts {
+                let table = seed_table.as_deref().unwrap_or_default();
+                let rebound = if flat_seed {
+                    super::planbuilder::rebind_table_qualifier(&conjunct, &name, table).or_else(
+                        || {
+                            alias.as_deref().and_then(|alias| {
+                                super::planbuilder::rebind_table_qualifier(
+                                    &conjunct, alias, table,
+                                )
+                            })
+                        },
+                    )
+                } else {
+                    None
+                };
+                match rebound {
+                    Some(rebound) if references_only_seed_columns(&rebound, table, &columns) => {
+                        if !already_pushed
+                            .iter()
+                            .any(|have| have == &rebound.restore_string().to_ascii_lowercase())
+                        {
+                            onto_seed.push(rebound);
+                        }
+                    }
+                    _ => residual.push(conjunct),
+                }
+            }
+            let seed = Box::new(push_into(*seed, onto_seed, is, current_db));
+            wrap_residual(
+                PhysicalPlan::CTE {
+                    name,
+                    alias,
+                    columns,
+                    seed,
+                    recursive_plan,
+                    inline,
+                    recursive,
+                    limit,
+                    offset,
+                },
+                residual,
+            )
         }
         // An empty plan folds away its filters (TiDB TableDual rows:0).
         PhysicalPlan::TableDual { row_count: 0 } => PhysicalPlan::TableDual { row_count: 0 },
@@ -2134,6 +2180,59 @@ fn merge_memtable_pushed_parts(existing: &str, new_parts: &[String]) -> String {
         .map(|(_, v)| v)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Base table a single-scan plan reads, looking through the wrappers a CTE seed
+/// can carry (`Projection`, `Selection`, `Limit`, `Sort`).
+fn seed_scan_table(plan: &PhysicalPlan) -> Option<String> {
+    match plan {
+        PhysicalPlan::TableReader { table, .. }
+        | PhysicalPlan::IndexReader { table, .. }
+        | PhysicalPlan::IndexLookUpReader { table, .. } => Some(table.clone()),
+        PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::Selection { child, .. }
+        | PhysicalPlan::Sort { child, .. }
+        | PhysicalPlan::Limit { child, .. }
+        | PhysicalPlan::Distinct { child, .. }
+        | PhysicalPlan::UnionScan { child, .. } => seed_scan_table(child),
+        _ => None,
+    }
+}
+
+/// Pushed cop filters of every reader in `plan`, as normalised expression text.
+fn collect_pushed_filters(plan: &PhysicalPlan, out: &mut Vec<String>) {
+    if let PhysicalPlan::TableReader { pushed: Some(filter), .. }
+    | PhysicalPlan::IndexReader { pushed: Some(filter), .. }
+    | PhysicalPlan::IndexLookUpReader { pushed: Some(filter), .. } = plan
+    {
+        for conjunct in filter.split_cnf() {
+            out.push(conjunct.restore_string().to_ascii_lowercase());
+        }
+    }
+    match plan {
+        PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::Selection { child, .. }
+        | PhysicalPlan::Sort { child, .. }
+        | PhysicalPlan::Limit { child, .. }
+        | PhysicalPlan::Distinct { child, .. }
+        | PhysicalPlan::UnionScan { child, .. }
+        | PhysicalPlan::CTE { seed: child, .. } => collect_pushed_filters(child, out),
+        _ => {}
+    }
+}
+
+/// Does every column of `predicate` address `table` and name a seed output?
+fn references_only_seed_columns(
+    predicate: &ExprNode,
+    table: &str,
+    columns: &[String],
+) -> bool {
+    predicate.referenced_columns().iter().all(|(qualifier, name)| {
+        qualifier
+            .as_deref()
+            .is_some_and(|qualifier| qualifier.eq_ignore_ascii_case(table))
+            && columns.iter().any(|have| have.eq_ignore_ascii_case(name))
+    })
 }
 
 fn wrap_residual(plan: PhysicalPlan, residual: Vec<ExprNode>) -> PhysicalPlan {

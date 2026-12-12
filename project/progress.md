@@ -6193,3 +6193,11 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - 大查询的访问路径：TiDB 走 `st` / `dd` 两侧 `TableFullScan`+cop `Selection`（`st` 1999 行、`dd` 2000 行），SealDB 选了 `IndexFullScan t(t)` 且未传统计（`stats:pseudo`，estRows 10000）。
 - 证据：全量 memory gate 改后复跑 `PASS: memory=200 tikv=0 skipped=55`（无回归）；`-t explain_easy_stats` 仍 `PASS`；`explain_complex_stats` 实际输出中 `stats:partial[cm` 出现次数为 0。
 - 状态：manifest 未变（`explain_complex_stats` 仍 `in_progress`）。
+
+### 2026-12-12 — `explain_complex_stats` 转绿（R3 35→36，green 191→192）
+
+- 根因：该套件先 `analyze table pp all columns`（空表）再 `load stats`。JSON 只带 `pp` 的部分列统计与全部索引统计，`ps` 列不在其中；`update_merge` 按 TiDB 语义保留 ANALYZE 留下的 `ps` 列统计（`ndv = 0`、无 TopN、空直方图）。`index_equality_rows` 原先在查索引统计**之前**就 `if table_stats.column(column).is_some() { return column_rows; }`，`eq_row_count` 因 `ndv = 0` 回落到整表 2000 行；`index_lookup_scan_cost` 于是让 `TableFullScan` 胜出，计划从 `IndexLookUp` 退化成 `TableReader` + cop `Selection`。
+- 修复：`index_equality_rows` 去掉该前置早退，按 TiDB `getIndexRowCount` 口径先读索引自身统计（stats-version 1 走 index CM sketch，`ps = 2` → 627 行），索引无统计时列直方图仍在末尾兜底（`index_access_range(...).filter_rows` / `column_rows`）。
+- 计划形状：`ps = 2 and ppt >= … and ppt < … and pi in (…) and uid in (…)` 恢复 `IndexLookUp 207.02 → IndexRangeScan(ps) 627.00 + Selection(Probe) + TableRowIDScan 627.00`，与 TiDB 金样逐行一致。
+- 证据：`SEALDB_ITEST_RUN_IN_PROGRESS=1 … -t explain_complex_stats -s memory` → `PASS: memory=1 tikv=0 skipped=254`；全量 green 闸门 `PASS: memory=201 tikv=0 skipped=54`（无回归）；`-t access_path_selection` / `-t clustered_index` / `-t executor/prepared` / `-t planner/core/casetest/predicate_simplification` 均仍 PASS。
+- 状态：manifest `explain_complex_stats` → `green`（R3 35→36，green 191→192），删除过期的 `project/regression/waves/explain_complex_stats-triage.txt`。

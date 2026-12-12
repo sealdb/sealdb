@@ -521,6 +521,7 @@ fn load_column(c: PersistColumn) -> (String, ColumnStats) {
             part_tot_col_size: c.part_tot_col_size,
             ci: false,
             correlation: c.correlation,
+            cm_sketch: None,
         },
     )
 }

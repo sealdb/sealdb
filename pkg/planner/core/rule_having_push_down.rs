@@ -597,7 +597,10 @@ fn inject_avg_group_projection(
     let out_id = old_info
         .rsplit_once("->Column#")
         .map(|(_, id)| id.trim())
-        .and_then(|id| id.parse::<usize>().ok())
+        .and_then(|id| {
+            let digits: String = id.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<usize>().ok()
+        })
         .unwrap_or(5);
     // TiDB `InjectProjBelowAgg` runs after the logical phase, so the cast column
     // id depends on how many columns the logical aggregation rewrite consumed.
