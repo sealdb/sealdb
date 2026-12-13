@@ -900,6 +900,7 @@ fn push_into(
             paths,
             est_rows,
             probe_est,
+            logical_est,
             probe_selection,
             limit,
             keep_order,
@@ -934,6 +935,7 @@ fn push_into(
                     paths,
                     est_rows,
                     probe_est,
+                    logical_est,
                     probe_selection,
                     limit,
                     keep_order,
@@ -1857,6 +1859,14 @@ pub(crate) fn cop_pushable(expr: &ExprNode, table: &str) -> bool {
             ) {
                 return false;
             }
+            // TiKV's supported-function list leaves `greatest` / `least` /
+            // `interval` / `truncate` out (`infer_pushdown.go` has them
+            // commented out), so a predicate over one stays a root `Selection`.
+            if matches!(name.as_str(), "greatest" | "least" | "interval" | "truncate")
+                && std::env::var("SEALDB_NO_COPEXT").is_err()
+            {
+                return false;
+            }
             name != "tidb_shard" && func.args.iter().all(|arg| cop_pushable(arg, table))
         }
         ExprNode::Binary(bin) => cop_pushable(&bin.left, table) && cop_pushable(&bin.right, table),
@@ -2393,6 +2403,8 @@ fn wrap_residual(plan: PhysicalPlan, residual: Vec<ExprNode>) -> PhysicalPlan {
         // A conjunct the expression blacklist kept out of the coprocessor never
         // had a range derived for it, so TiDB sizes the `Selection` with the
         // plain 0.8 `selectionFactor` instead of the pseudo range selectivity.
+        // The same holds for a function the coprocessor cannot evaluate
+        // (`greatest`, `truncate`, …): it is filtered only on the TiDB side.
         let read_table = crate::core::explain::first_read_table(&plan).unwrap_or_default();
         let est_rows = residual
             .iter()
@@ -2400,6 +2412,7 @@ fn wrap_residual(plan: PhysicalPlan, residual: Vec<ExprNode>) -> PhysicalPlan {
                 super::blacklist::expr_contains_blacklisted_pushdown(expr)
                     || (super::blacklist::expr_pushdown_disabled("enum")
                         && expr_references_enum_column(expr, read_table))
+                    || !cop_pushable(expr, &read_table)
             })
             .then(|| super::explain::est_rows(&plan) * 0.8);
         PhysicalPlan::Selection {

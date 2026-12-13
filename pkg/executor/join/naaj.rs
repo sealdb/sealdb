@@ -22,6 +22,8 @@ pub struct NullAwareAntiJoinExec {
     left_outer: bool,
     bool_only: bool,
     null_aware: bool,
+    /// Emit the positive `in`/`exists` marker instead of `not in`/`not exists`.
+    semi: bool,
     bool_column: String,
     keys: Vec<(ExprNode, ExprNode)>,
     other_cond: Option<ExprNode>,
@@ -42,6 +44,7 @@ impl NullAwareAntiJoinExec {
         left_outer: bool,
         bool_only: bool,
         null_aware: bool,
+        semi: bool,
         bool_column: String,
         keys: Vec<(ExprNode, ExprNode)>,
         other_cond: Option<ExprNode>,
@@ -55,6 +58,7 @@ impl NullAwareAntiJoinExec {
             left_outer,
             bool_only,
             null_aware,
+            semi,
             bool_column,
             keys,
             other_cond,
@@ -160,7 +164,14 @@ impl Executor for NullAwareAntiJoinExec {
             } else {
                 Some(true)
             };
-            let bool_datum_value = match not_in {
+            // The operator natively computes the anti marker; `semi` flips it
+            // (three-valued) for `IN` / `EXISTS` decorrelation.
+            let marker_ = if self.semi {
+                not_in.map(|matched| !matched)
+            } else {
+                not_in
+            };
+            let bool_datum_value = match marker_ {
                 Some(true) => bool_datum(true),
                 Some(false) => bool_datum(false),
                 None => Datum::Null,
@@ -171,7 +182,7 @@ impl Executor for NullAwareAntiJoinExec {
                 let mut row = probe_row.clone();
                 row.push(bool_datum_value);
                 out.push(row);
-            } else if not_in == Some(true) {
+            } else if marker_ == Some(true) {
                 let row = match self.probe_width {
                     Some(width) => probe_row.iter().take(width).cloned().collect(),
                     None => probe_row.clone(),

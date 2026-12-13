@@ -111,6 +111,12 @@ pub struct IndexMergePath {
     /// arm re-checks it as a cop `Selection(Build)`: the residual filter.
     #[serde(skip)]
     pub residual_selection: Option<sealdb_parser::ast::ExprNode>,
+    /// Cardinality of the cop `Selection(Build)` above the residual filter.
+    /// A correlation equality the probe applies per outer row (`t1.c1 =
+    /// t2.c1` under an `Apply`) prints at its own selectivity instead of the
+    /// merged row count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_est: Option<f64>,
     /// KV seek bounds; `range` carries the EXPLAIN text / cardinality.
     #[serde(skip)]
     pub ranges: Vec<IndexBounds>,
@@ -375,6 +381,13 @@ pub enum PhysicalPlan {
         /// probe Selection filters them).
         #[serde(default)]
         probe_est: f64,
+        /// TiDB sizes the *logical* Selection over the base table
+        /// (`table_rows × filter selectivity`) and a `Sort`/`TopN` above the
+        /// merge keeps that estimate even though the physical `Selection` /
+        /// `IndexMerge` print their own. `None` when the merge has no residual
+        /// filter (both estimates agree).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        logical_est: Option<f64>,
         /// Residual filter above `TableRowIDScan` (`Selection(Probe)`).
         #[serde(skip)]
         probe_selection: Option<ExprNode>,
@@ -581,6 +594,10 @@ pub enum PhysicalPlan {
         /// Null-aware row-constructor semantics; `false` for the correlated
         /// equality rewrite, which behaves like a plain anti join.
         null_aware: bool,
+        /// Marker polarity: `true` emits the positive `in`/`exists` marker
+        /// (`Column#N` = 1 on a match), `false` the anti `not in`/`not exists`
+        /// marker the operator is named after.
+        semi: bool,
         /// Name of the appended boolean column (`Column#N`).
         bool_column: String,
         /// (probe expr, build expr) equality key pairs.

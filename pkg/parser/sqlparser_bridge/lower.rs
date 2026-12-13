@@ -19016,18 +19016,17 @@ fn lower_create_view(create: &CreateView) -> Result<Statement> {
         SetExpr::SetOperation { .. } => {
             let mut set = lower_set_opr(view_query)?;
             set.with = lower_with(view_query.with.as_ref())?;
-            let mut ctx = crate::format::RestoreCtx::new();
-            set.restore(&mut ctx)?;
-            let mut first = set.first.clone();
-            first.text = ctx.into_string();
+            // `lower_set_opr` keeps each arm's own source text, so the first
+            // arm's optimizer hints survive (`ViewInfo.select_stmt` is
+            // rendered from the AST by the DDL).
+            let first = set.first.clone();
             (first, Some(Box::new(set)))
         }
         _ => {
-            let mut select = lower_query(view_query)?;
-            // Keep restore text for ViewInfo.select_stmt persistence.
-            let mut ctx = crate::format::RestoreCtx::new();
-            select.restore(&mut ctx)?;
-            select.text = ctx.into_string();
+            // `lower_query` keeps the source text (with its `/*+ … */` query
+            // block hints): the planner and the persisted view definition both
+            // read hints from it.
+            let select = lower_query(view_query)?;
             (select, None)
         }
     };

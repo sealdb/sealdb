@@ -523,7 +523,14 @@ pub fn create_view(
         Some(set) => set.restore(&mut restore)?,
         None => view_select.restore(&mut restore)?,
     }
-    let select_text = restore.into_string();
+    let mut select_text = restore.into_string();
+    if view_set.is_none() {
+        // TiDB stores the query-block hints of the view body and re-emits
+        // them right after `SELECT` (`SELECT /*+ USE_INDEX_MERGE(`t1` )*/ …`).
+        if let Some(hint) = view_hint_block(&schema_select) {
+            select_text = insert_view_hint(&select_text, &hint);
+        }
+    }
     // TiDB rejects any variable / parameter in the view body (1351).
     if sql_has_variable(&select_text) {
         return Err(Error::new(
@@ -603,4 +610,237 @@ pub fn create_view(
     meta.create_table_or_view(db.id, &info)?;
     meta.gen_schema_version()?;
     Ok(info)
+}
+
+/// TiDB's `TableOptimizerHint.Restore` for hints whose arguments are a single
+/// table plus an index list (`use_index_merge(t1, idx)`).
+const HINT_TABLE_AND_INDEX: &[&str] = &[
+    "use_index",
+    "ignore_index",
+    "use_index_merge",
+    "force_index",
+    "order_index",
+    "no_order_index",
+    "index_lookup_pushdown",
+    "no_index_lookup_pushdown",
+];
+
+/// Hints TiDB re-emits as a plain comma-separated table list
+/// (`hash_join(t1, t2)`).
+const HINT_TABLE_LIST: &[&str] = &[
+    "tidb_hj",
+    "tidb_smj",
+    "tidb_inlj",
+    "hash_join",
+    "hash_join_build",
+    "hash_join_probe",
+    "merge_join",
+    "inl_join",
+    "broadcast_join",
+    "shuffle_join",
+    "inl_hash_join",
+    "inl_merge_join",
+    "no_hash_join",
+    "no_merge_join",
+    "no_index_join",
+    "no_index_hash_join",
+    "no_index_merge_join",
+];
+
+/// Hints that take no arguments; TiDB restores them as `name()`.
+const HINT_NO_ARG: &[&str] = &[
+    "mpp_1phase_agg",
+    "mpp_2phase_agg",
+    "hash_agg",
+    "stream_agg",
+    "agg_to_cop",
+    "read_consistent_replica",
+    "no_index_merge",
+    "ignore_plan_cache",
+    "limit_to_cop",
+    "straight_join",
+    "merge",
+    "no_decorrelate",
+];
+
+/// The persisted optimizer-hint block of a view body, in TiDB's
+/// `SHOW CREATE VIEW` form (`/*+ USE_INDEX_MERGE(`t1` )*/ `). `None` when the
+/// query block carries no hint.
+fn view_hint_block(select: &SelectStmt) -> Option<String> {
+    let text = select.text.as_str();
+    let start = text.find("/*+")?;
+    // The hint belongs to the query block only when it directly follows that
+    // block's `SELECT` keyword.
+    let before = &text[..start];
+    let select_at = before.to_ascii_lowercase().rfind("select")?;
+    if !before[select_at + 6..].trim().is_empty() {
+        return None;
+    }
+    let body_start = start + 3;
+    let body_end = text[body_start..].find("*/")? + body_start;
+    let mut out = String::from("/*+ ");
+    let mut first = true;
+    for item in split_top_level(&text[body_start..body_end]) {
+        let Some(rendered) = restore_hint_item(item.trim()) else {
+            continue;
+        };
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push_str(&rendered);
+    }
+    if first {
+        return None;
+    }
+    out.push_str("*/ ");
+    Some(out)
+}
+
+/// One hint item (already trimmed) rendered like TiDB's
+/// `TableOptimizerHint.Restore`: the name is uppercased and table / index names
+/// are back-quoted.
+fn restore_hint_item(item: &str) -> Option<String> {
+    if item.is_empty() {
+        return None;
+    }
+    let name_end = item
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(item.len());
+    let name = item[..name_end].to_ascii_uppercase();
+    if name.is_empty() {
+        return None;
+    }
+    let rest = item[name_end..].trim();
+    let args = rest
+        .strip_prefix('(')
+        .and_then(|inner| inner.strip_suffix(')'))
+        .map(str::trim)
+        .unwrap_or("");
+    let lower = name.to_ascii_lowercase();
+    if HINT_NO_ARG.contains(&lower.as_str()) || args.is_empty() {
+        return Some(format!("{name}()"));
+    }
+    let parts: Vec<&str> = split_top_level(args).iter().map(|p| p.trim()).collect();
+    if HINT_TABLE_AND_INDEX.contains(&lower.as_str()) {
+        let (table, indexes) = parts.split_first()?;
+        let mut out = format!("{name}({}", restore_hint_name(table));
+        out.push(' ');
+        out.push_str(
+            &indexes
+                .iter()
+                .map(|index| format!("`{index}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        out.push(')');
+        return Some(out);
+    }
+    if HINT_TABLE_LIST.contains(&lower.as_str()) {
+        return Some(format!(
+            "{name}({})",
+            parts
+                .iter()
+                .map(|part| restore_hint_name(part))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    // Unmodelled hints keep their source arguments rather than being dropped.
+    Some(format!("{name}({args})"))
+}
+
+/// `db.table` → `` `db`.`table` ``, `table` → `` `table` ``.
+fn restore_hint_name(name: &str) -> String {
+    match name.split_once('.') {
+        Some((db, table)) => format!("`{db}`.`{table}`"),
+        None => format!("`{name}`"),
+    }
+}
+
+/// Split on commas that are not inside parentheses / quotes.
+fn split_top_level(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut start = 0usize;
+    for (i, c) in text.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            None => match c {
+                '\'' | '"' | '`' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    out.push(&text[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    out.push(&text[start..]);
+    out
+}
+
+/// Insert the hint block right after the query block's `SELECT` keyword — the
+/// top-level one when the body starts with `WITH …`.
+fn insert_view_hint(sql: &str, hint: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    let mut query_select: Option<usize> = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        break;
+                    }
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0
+            && bytes.len() - i >= 6
+            && sql[i..i + 6].eq_ignore_ascii_case("select")
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && sql
+                .as_bytes()
+                .get(i + 6)
+                .is_none_or(|b| b.is_ascii_whitespace())
+        {
+            query_select = Some(i);
+        }
+        i += 1;
+    }
+    let Some(at) = query_select else {
+        return sql.to_string();
+    };
+    let mut out = String::with_capacity(sql.len() + hint.len());
+    out.push_str(&sql[..at + 6]);
+    out.push(' ');
+    out.push_str(hint);
+    out.push_str(&sql[at + 6..].trim_start_matches(' '));
+    out
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
 }

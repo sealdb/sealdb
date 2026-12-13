@@ -1456,6 +1456,26 @@ fn inner_filter_index_plan(
         // in the normal predicate-pushdown pass over a reader.
         super::rule_predicate_push_down::predicate_push_down(plan, filter, Some(is), current_db)
     });
+    // An OR over separately indexed columns (or a `use_index_merge(t1)` hint)
+    // becomes an `IndexMerge` on a standalone subquery, so the semi-join build
+    // side must plan the inner select the same way instead of falling back to
+    // a full table scan with root `Selection`s.
+    let plan = plan.or_else(|| {
+        let hinted = select.text.to_ascii_lowercase().contains("use_index_merge(");
+        let has_or = filter.split_cnf().iter().any(|item| item.split_dnf().len() > 1);
+        if !hinted && !has_or {
+            return None;
+        }
+        let plan = super::planbuilder::access_plan(
+            &select,
+            inner,
+            Some(is),
+            current_db,
+            None,
+            super::rule_partition_processor::PartitionPruneMode::Static,
+        );
+        matches!(plan, PhysicalPlan::IndexMerge { .. }).then_some(plan)
+    });
     if std::env::var("SEALDB_DEBUG_SEMI_INDEX").is_ok() {
         let idx = info
             .indices
@@ -1801,12 +1821,40 @@ pub(super) fn dedup_in_right(
             })
         })
         .collect();
-    let null_filter = ExprNode::compose_cnf(null_filters).expect("dedup keys are non-empty");
+    let null_filter = ExprNode::compose_cnf(null_filters.clone()).expect("dedup keys are non-empty");
+    // Clustered under an `IndexMerge`, the null rejection becomes part of the
+    // merge's probe filter (`Selection(Probe) not(isnull(…)), <residual>`), the
+    // way TiDB folds a pushed-down predicate into the merge root: the merge
+    // cardinality shrinks by the not-null rate while the row-id probe keeps
+    // reading the full union.
+    let not_null_rate = {
+        sealdb_statistics::pseudo::selectivity(std::slice::from_ref(&null_filter), 10_000.0, None)
+            .filter(|rate| *rate > 0.0 && *rate <= 1.0)
+            .unwrap_or(1.0)
+    };
     // On an `IndexLookUp` the null rejection filters the probed table rows, so
     // TiDB keeps it as `Selection(Probe)` under the cop aggregate rather than a
     // root Selection above the reader.
     let right = if matches!(right, PhysicalPlan::IndexLookUpReader { .. }) {
         super::rule_predicate_push_down::predicate_push_down(right, &null_filter, None, "")
+    } else if matches!(right, PhysicalPlan::IndexMerge { .. }) {
+        let mut merge = right;
+        if let PhysicalPlan::IndexMerge {
+            probe_selection,
+            est_rows,
+            logical_est,
+            ..
+        } = &mut merge
+        {
+            let merged = match probe_selection.take() {
+                Some(residual) => ExprNode::compose_cnf(vec![null_filter, residual]),
+                None => Some(null_filter),
+            };
+            *probe_selection = merged;
+            *est_rows = est_rows.map(|est| est * not_null_rate);
+            *logical_est = logical_est.map(|est| est * not_null_rate);
+        }
+        merge
     } else {
         push_isnull_filter(right, null_filter)
     };
@@ -1819,6 +1867,16 @@ pub(super) fn dedup_in_right(
     // Rows the de-duplicating aggregate reads (TiDB sizes its cost/selectivity
     // from the filtered child, not from the table count).
     let input_rows = super::explain::est_rows(&right);
+    // A hinted `IndexMerge` child was sized logically from the whole `WHERE`
+    // (its root only re-estimates the probe residual), so TiDB's de-duplicating
+    // aggregate inherits that logical `Selection` cardinality.
+    let logical_input_rows = match &right {
+        PhysicalPlan::IndexMerge {
+            logical_est: Some(logical),
+            ..
+        } => *logical,
+        _ => input_rows,
+    };
     // TiDB `GroupNDV`: the key column's NDV under real statistics, otherwise the
     // pseudo 0.8 distinct factor over the null-rejected rows.
     let est = match table_stats.as_ref() {
@@ -1842,7 +1900,7 @@ pub(super) fn dedup_in_right(
             .column_ndv(&keys[0])
             .map(|ndv| ndv.min(t.count as f64))
             .unwrap_or_else(|| super::explain::est_rows(&right)),
-        None => super::explain::est_rows(&right) * 0.8,
+        None => logical_input_rows * 0.8,
     };
     let info = format!(
         "group by:{}, funcs:{}",

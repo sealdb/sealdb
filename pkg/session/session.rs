@@ -3563,6 +3563,13 @@ impl Session {
             "affinity-force" => sealdb_planner::ILP_POLICY_AFFINITY_FORCE,
             _ => sealdb_planner::ILP_POLICY_HINT_ONLY,
         };
+        // Optimizer fix controls are session-scoped: publish #52869 for the
+        // plan build on this thread instead of a process-global flag (a suite
+        // that turns it on must not change any later session's plans).
+        sealdb_planner::set_opt_fix_control_52869(
+            read_session_sysvar(self, "tidb_opt_fix_control")
+                .is_some_and(|value| sealdb_planner::fix_control_52869_enabled(&value)),
+        );
         // Cost model version changes the chosen access path; keep it in the
         // Domain-shared plan-cache key so sessions cannot cross-read plans.
         // The connection collation decides how string comparisons seek, so a
@@ -4193,6 +4200,26 @@ impl Session {
                 // Parse-time hint warnings already sit at the front; append
                 // these optimizer inapplicable notices after them.
                 qr.warnings.extend(inl_warns);
+            }
+            // `use_index_merge(<cte/derived/missing table>)` cannot attach to
+            // a data source: TiDB's hint validation reports 1815 instead of
+            // the 1105 "no IndexMerge path" notice.
+            let im_hint_warns = match stmt {
+                Statement::Select(select) => {
+                    sealdb_planner::index_merge_hint_table_warnings(select, Some(&is), &current_db)
+                }
+                Statement::Explain(explain) => match explain.stmt.as_ref() {
+                    Statement::Select(select) => sealdb_planner::index_merge_hint_table_warnings(
+                        select,
+                        Some(&is),
+                        &current_db,
+                    ),
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            if !im_hint_warns.is_empty() {
+                qr.warnings.extend(im_hint_warns);
             }
             if !ilp_warnings.is_empty() {
                 qr.warnings.extend(ilp_warnings.iter().cloned());
@@ -9826,6 +9853,18 @@ fn select_prefers_fast_plan(select: &SelectStmt) -> bool {
     })
 }
 
+/// An IN-list item the fast plan splices in as a literal: a scalar constant,
+/// or a row of them for a composite key (`(a, b) in ((1, 1), (2, 2))`).
+fn in_list_item_constant(item: &ExprNode) -> bool {
+    match item {
+        ExprNode::Row(row) => row
+            .exprs
+            .iter()
+            .all(|expr| folded_constant(expr).is_some()),
+        other => folded_constant(other).is_some(),
+    }
+}
+
 /// The point / batch-point get a `TryFastPlan`-style statement resolves to,
 /// looking through the `Selection` wrapper a CBO-built batch point get adds
 /// for its extra predicates.
@@ -9866,14 +9905,13 @@ fn point_get_has_unsafe_predicate(
             return false;
         }
         // `pk in (1, ?, ?)` is a fast plan (`tryWhereIn2BatchPointGet`), which
-        // never runs the CBO safety check below.
+        // never runs the CBO safety check below. A composite key lists rows
+        // (`(a, b) in ((1, 1), (2, 2), (3, 3))`), which the fast plan splices in
+        // as tuples just like scalar values.
         if fast_plan
             && let ExprNode::InList(in_list) = conjunct
             && !in_list.not
-            && in_list
-                .list
-                .iter()
-                .all(|item| folded_constant(item).is_some())
+            && in_list.list.iter().all(in_list_item_constant)
         {
             return false;
         }
@@ -12759,10 +12797,13 @@ fn resolve_exec_params(session: &Session, params: &[ExprNode]) -> Result<Vec<Exp
 }
 
 fn needs_user_var_subst(stmt: &Statement) -> bool {
-    let Statement::Select(select) = stmt else {
-        return false;
-    };
-    select_has_session_var(select)
+    match stmt {
+        Statement::Select(select) => select_has_session_var(select),
+        // TiDB substitutes `@v` before planning, so `EXPLAIN` prints the
+        // variable's value instead of the reference.
+        Statement::Explain(explain) => needs_user_var_subst(&explain.stmt),
+        _ => false,
+    }
 }
 
 /// Session variables may sit anywhere in the statement tree (derived tables
@@ -12952,6 +12993,13 @@ fn expr_has_session_var(expr: &ExprNode) -> bool {
 }
 
 fn subst_user_vars_in_stmt(session: &Session, stmt: &Statement) -> Statement {
+    // `EXPLAIN <stmt>` plans the inner statement: TiDB folds `@v` there too, so
+    // the rendered plan shows the value.
+    if let Statement::Explain(explain) = stmt {
+        let mut explain = explain.clone();
+        explain.stmt = Box::new(subst_user_vars_in_stmt(session, &explain.stmt));
+        return Statement::Explain(explain);
+    }
     let Statement::Select(select) = stmt else {
         return stmt.clone();
     };
@@ -14233,13 +14281,10 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
             }
             "tidb_opt_fix_control" => {
                 // #52869 enables the automatic IndexMerge union for
-                // `a = c1 and (b = c2 or c = c3 …)`.
-                let enabled = !value.eq_ignore_ascii_case("DEFAULT")
-                    && value
-                        .to_ascii_lowercase()
-                        .split(',')
-                        .any(|item| item.trim() == "52869:on" || item.trim() == "52869:1");
-                sealdb_planner::set_opt_fix_control_52869(enabled);
+                // `a = c1 and (b = c2 or c = c3 …)`. The value is read back at
+                // plan time (`with_opt_fix_control_52869`) so it stays scoped
+                // to this session; storing it on a process-global flag would
+                // leak the setting into every later statement of every session.
             }
             "tidb_cost_model_version" => {
                 // `DEFAULT` resets to the 8.x model (v2). TiDB accepts 1 and 2.
@@ -22582,6 +22627,16 @@ impl Session {
                     // values: keep the original statement's constants (TiDB
                     // matches SQL by digest, so the shapes line up).
                     copy_original_literals(stmt, &mut bound);
+                    // `FOR UPDATE` / `FOR SHARE` is execution semantics, not a
+                    // hint: TiDB re-plans the original statement with the
+                    // binding's hint set, so a locking SELECT must keep
+                    // locking even when the bind SQL omits the clause.
+                    if let (Statement::Select(original), Statement::Select(bound)) =
+                        (stmt, &mut bound)
+                    {
+                        bound.lock = original.lock;
+                        bound.lock_wait = original.lock_wait;
+                    }
                     if !binding.db.is_empty() {
                         let db = binding.db.clone();
                         map_statement_tables(&mut bound, &mut |table| {

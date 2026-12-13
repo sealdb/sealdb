@@ -1032,6 +1032,12 @@ pub fn selectivity(conjuncts: &[ExprNode], table_rows: f64, handle: Option<&str>
         let (column, bounds) = if let Some(column) = not_isnull_column(conjunct) {
             // `not(isnull(col))` seeks `(MinNotNull, MaxValue)` on the column.
             (column, vec![(None, None)])
+        } else if truthy_column(conjunct).is_some() {
+            // A bare column in a condition is `col IS TRUE`: TiDB's ranger
+            // builds `(-inf, 0) ∪ (0, +inf)`, i.e. `2/3 - nullRate` of the
+            // table rather than the generic selection factor.
+            total *= 2.0 / PSEUDO_LESS_RATE - 1.0 / PSEUDO_EQUAL_RATE;
+            continue;
         } else if let Some((column, ranges)) = stats_bound_sets(conjunct) {
             // A key that is not a real column of the predicate — a cast around
             // the column (`cast(c, double) = 0`) reports its expression text —
@@ -1103,6 +1109,18 @@ pub fn selectivity(conjuncts: &[ExprNode], table_rows: f64, handle: Option<&str>
         total *= dnf_selectivity;
     }
     Some(total)
+}
+
+/// Column of a bare `col` conjunct (truthiness test). Derived output columns
+/// (`Column#N`) carry no pseudo statistics and keep the default factor.
+fn truthy_column(expr: &ExprNode) -> Option<String> {
+    let ExprNode::Column(column) = expr else {
+        return None;
+    };
+    if column.name.starts_with("Column#") {
+        return None;
+    }
+    Some(column.name.clone())
 }
 
 /// Column of a `col IS NULL` conjunct. Kept out of [`conjunct_bound_sets`] so

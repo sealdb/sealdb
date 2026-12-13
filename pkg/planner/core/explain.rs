@@ -776,7 +776,65 @@ fn brief_operator_info(mut info: String) -> String {
         }
         info.replace_range(start..pos + "._tidb_tid".len(), "_tidb_tid");
     }
+    brief_strip_cop_child_id(info)
+}
+
+/// TiDB `IGNORE_EXPLAIN_IDS_SUFFIX` (set by `FORMAT='brief'`) also strips the
+/// plan id a reader prints for its cop child: `data:Selection_9` →
+/// `data:Selection`. `data:CTE_0` keeps the CTE storage id (not a plan id).
+fn brief_strip_cop_child_id(mut info: String) -> String {
+    const COPS: [&str; 12] = [
+        "TableFullScan",
+        "TableRangeScan",
+        "TableRowIDScan",
+        "Selection",
+        "Projection",
+        "TopN",
+        "Limit",
+        "HashAgg",
+        "StreamAgg",
+        "IndexFullScan",
+        "IndexRangeScan",
+        "IndexRowIDScan",
+    ];
+    let Some((prefix, rest)) = info
+        .split_once(':')
+        .filter(|(p, _)| *p == "data" || *p == "index")
+    else {
+        return info;
+    };
+    let Some(split) = rest.rfind('_') else {
+        return info;
+    };
+    let (name, id) = (&rest[..split], &rest[split + 1..]);
+    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && COPS.contains(&name) {
+        info = format!("{prefix}:{name}");
+    }
     info
+}
+
+/// Patch a reader's `data:` / `index:` info with its cop child's plan id
+/// (`data:TableFullScan` + `TableFullScan_17` → `data:TableFullScan_17`).
+fn attach_cop_child_id(row: &mut ExplainRow, child_id: Option<&str>) {
+    if !(row.info.starts_with("data:") || row.info.starts_with("index:")) {
+        return;
+    }
+    let Some(child_id) = child_id else {
+        return;
+    };
+    let Some((_, digits)) = child_id.rsplit_once('_') else {
+        return;
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return;
+    }
+    // `data:CTE_0` carries the CTE storage id, not a plan id: leave it alone.
+    if let Some((_, tail)) = row.info.rsplit_once('_')
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        return;
+    }
+    row.info = format!("{}_{digits}", row.info);
 }
 
 /// TiDB `FORMAT=brief`: drop `_N` suffixes from operator ids (`TopN_3` → `TopN`).
@@ -4392,7 +4450,23 @@ fn walk_with_parent(
         },
         _ => false,
     };
-    let row_est = if pushed_topn.is_some() {
+    let row_est = if matches!(plan, PhysicalPlan::TopN { count: 1, .. })
+        && matches!(
+            parent,
+            Some(PhysicalPlan::Apply {
+                probe: Some(probe),
+                ..
+            }) if explain_plan_ptr(probe) == explain_plan_ptr(plan)
+        )
+    {
+        // A correlated scalar subquery's probe yields at most one row per
+        // outer row, so its `TopN … count:1` prints the Apply-scaled
+        // cardinality (the outer row count).
+        match parent {
+            Some(PhysicalPlan::Apply { child, .. }) => est_rows(child).max(1.0),
+            _ => est_rows(plan),
+        }
+    } else if pushed_topn.is_some() {
         1.0
     } else if let Some((by_info, _, count)) = topn_parent {
         if correlated_lookup {
@@ -4456,6 +4530,17 @@ fn walk_with_parent(
         } else {
             est_rows(plan)
         }
+    } else if let PhysicalPlan::IndexMerge {
+        probe_est,
+        logical_est: Some(_),
+        ..
+    } = plan
+        && matches!(parent, Some(PhysicalPlan::Selection { .. }))
+    {
+        // A root `Selection` over a hinted `IndexMerge`: TiDB prints the merge
+        // at the unfiltered rowid cardinality and lets the `Selection` apply the
+        // filter (it sized that from the merged rows, see `merge_logical_est`).
+        *probe_est
     } else {
         est_rows(plan)
     };
@@ -4532,8 +4617,19 @@ fn walk_with_parent(
             ));
     let under_merge_join = matches!(parent, Some(PhysicalPlan::MergeJoin { .. }));
     let under_index_join = matches!(parent, Some(PhysicalPlan::IndexJoin { .. }));
+    // TiDB's reader info names its cop child by `ExplainID()`
+    // (`data:TableFullScan_17`), so patch the reader row with the id of the
+    // first cop child emitted below.
+    let reader_row = rows.len().checked_sub(1).filter(|&idx| {
+        matches!(
+            plan,
+            PhysicalPlan::TableReader { .. } | PhysicalPlan::IndexReader { .. }
+        ) && idx < rows.len()
+    });
+    let cop_start = rows.len();
     if emit_cop_children(
         plan,
+        matches!(parent, Some(PhysicalPlan::Selection { .. })),
         topn_parent,
         stream_parent,
         under_bushy,
@@ -4548,6 +4644,10 @@ fn walk_with_parent(
         last,
         apply_factor,
     ) {
+        if let Some(idx) = reader_row {
+            let child_id = rows.get(cop_start).map(|row| row.id.clone());
+            attach_cop_child_id(&mut rows[idx], child_id.as_deref());
+        }
         return;
     }
     let children = children_of(plan);
@@ -4761,10 +4861,59 @@ fn emit_recursive_cte_producer(
             _ => None,
         });
     let orig_tbl = seed_orig_table(seed_part).unwrap_or_else(|| name.clone());
-    emit_cte_seed_part(seed_part, next_id, rows);
+    emit_cte_seed_part(seed_part, name, next_id, rows);
     if let Some(rec) = rec_part {
         emit_cte_recursive_part(rec, name, &orig_tbl, storage, est_rows(seed), next_id, rows);
     }
+}
+
+/// TiDB prints a bare string constant in a projection without quotes
+/// (`expression.Constant.String()`): `concat('a', 1)` folds to `a1->Column#4`.
+fn unquote_string_constants(info: &str) -> String {
+    let mut out = String::with_capacity(info.len());
+    let mut cursor = 0usize;
+    while let Some(pos) = info[cursor..].find("'->") {
+        let close = cursor + pos;
+        let Some(open_rel) = info[cursor..close].find('\'') else {
+            break;
+        };
+        let open = cursor + open_rel;
+        out.push_str(&info[cursor..open]);
+        out.push_str(&info[open + 1..close]);
+        out.push_str("->");
+        cursor = close + 3;
+    }
+    out.push_str(&info[cursor..]);
+    out
+}
+
+/// TiDB's seed rebuild allocates fresh output ids (`Projection(Seed Part)`),
+/// so rewrite the column reference each projection expr targets.
+fn rewrite_seed_output_ids(info: &str, cte_name: &str) -> String {
+    let Some(ids) = super::planbuilder::recursive_cte_ids(cte_name) else {
+        return info.to_string();
+    };
+    let info = unquote_string_constants(info);
+    let marker = "->Column#";
+    let mut out = String::with_capacity(info.len());
+    let mut cursor = 0usize;
+    let mut index = 0usize;
+    while let Some(pos) = info[cursor..].find(marker) {
+        let head = cursor + pos + marker.len();
+        let digits = info[head..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        out.push_str(&info[cursor..head]);
+        match ids.seed.get(index) {
+            Some(id) => out.push_str(&id.to_string()),
+            None => out.push_str(&info[head..head + digits]),
+        }
+        cursor = head + digits;
+        index += 1;
+    }
+    out.push_str(&info[cursor..]);
+    out
 }
 
 fn seed_orig_table(plan: &PhysicalPlan) -> Option<String> {
@@ -4791,7 +4940,23 @@ fn cte_table_rows(plan: &PhysicalPlan, cte_name: &str) -> Option<f64> {
         .find_map(|child| cte_table_rows(child, cte_name))
 }
 
-fn emit_cte_seed_part(plan: &PhysicalPlan, next_id: &mut usize, rows: &mut Vec<ExplainRow>) {
+/// TiDB sizes the recursive working table from the seed statistics
+/// (`SeedStat`), then scales by the default `selectionFactor` (0.8) for each
+/// residual conjunct. The CTE output is `seed + one recursive pass`.
+fn recursive_part_est(plan: &PhysicalPlan, cte_name: &str, seed_est: f64) -> f64 {
+    let tbl_est = cte_table_rows(plan, cte_name).unwrap_or(seed_est);
+    match recursive_arm_filter_conjuncts(plan) {
+        0 => tbl_est,
+        n => tbl_est * 0.8_f64.powi(n as i32),
+    }
+}
+
+fn emit_cte_seed_part(
+    plan: &PhysicalPlan,
+    cte_name: &str,
+    next_id: &mut usize,
+    rows: &mut Vec<ExplainRow>,
+) {
     // TiDB Seed Part is always a TableReader; column Projection / Selection sit
     // in the cop subtree (`data:Projection` / `data:Selection` / `data:TableFullScan`).
     // Remap projections (`col0` / bare names from build_cte_plan) are unwrap-only.
@@ -4834,7 +4999,10 @@ fn emit_cte_seed_part(plan: &PhysicalPlan, next_id: &mut usize, rows: &mut Vec<E
         let id = *next_id;
         *next_id += 1;
         let (name, access, info) = node_meta(plan);
-        let est = est_rows(plan);
+        let info = rewrite_seed_output_ids(&info, cte_name);
+        // The seed projection carries the logical CTE-body cardinality
+        // (`10000 × filter selectivity`), not the physical merge estimate.
+        let est = merge_logical_est(plan).unwrap_or_else(|| est_rows(plan));
         rows.push(ExplainRow {
             id: format!("├─{name}_{id}(Seed Part)"),
             est_rows: format!("{est:.2}"),
@@ -4853,6 +5021,21 @@ fn emit_cte_seed_part(plan: &PhysicalPlan, next_id: &mut usize, rows: &mut Vec<E
                 task: "root".to_string(),
                 access: String::new(),
                 info: format!("rows:{row_count}"),
+            });
+            return;
+        }
+        // A hinted `IndexMerge` (or another non-reader access path) keeps its
+        // body subtree below the seed projection.
+        let mut sub = explain_rows(plan).into_iter();
+        let _ = sub.next();
+        for row in sub {
+            *next_id += 1;
+            rows.push(ExplainRow {
+                id: format!("│ {}", row.id),
+                est_rows: row.est_rows,
+                task: row.task,
+                access: row.access,
+                info: row.info,
             });
         }
         return;
@@ -5070,14 +5253,19 @@ fn emit_cte_recursive_part(
             return;
         }
     }
-    let proj_info = rewrite_seed_col_names(
-        recursive_arm_proj_info(plan, &schema, orig_tbl, cte_name),
-        cte_name,
-        orig_tbl,
-        &schema,
-    );
-    let filter_info = recursive_arm_filter_info(plan, cte_name, orig_tbl)
-        .map(|f| rewrite_seed_col_names(f, cte_name, orig_tbl, &schema));
+    let ids = super::planbuilder::recursive_cte_ids(cte_name);
+    let proj_info = recursive_arm_proj_info(plan, &schema, orig_tbl, cte_name, ids.as_ref());
+    let proj_info = match ids {
+        Some(_) => proj_info,
+        None => rewrite_seed_col_names(proj_info, cte_name, orig_tbl, &schema),
+    };
+    let filter_info = recursive_arm_filter_info(plan, cte_name, orig_tbl).map(|f| {
+        let f = rewrite_working_cols(&f, cte_name, &schema, ids.as_ref());
+        match ids {
+            Some(_) => f,
+            None => rewrite_seed_col_names(f, cte_name, orig_tbl, &schema),
+        }
+    });
     // The working table reuses the seed statistics (TiDB `SeedStat`), so the
     // self-scan keeps the seed row count and the filter sizes from it.
     let tbl_est = cte_table_rows(plan, cte_name).unwrap_or(seed_est);
@@ -5085,10 +5273,7 @@ fn emit_cte_recursive_part(
     // seed schema's unique IDs, so the recursive arm's predicate finds no
     // statistics for the CTE columns and TiDB falls back to the default
     // `selectionFactor` (0.8) per conjunct (not the 1/3 pseudo range).
-    let proj_est = match recursive_arm_filter_conjuncts(plan) {
-        0 => tbl_est,
-        n => tbl_est * 0.8_f64.powi(n as i32),
-    };
+    let proj_est = recursive_part_est(plan, cte_name, seed_est);
     let sel_est = proj_est;
     let id = *next_id;
     *next_id += 1;
@@ -5205,11 +5390,99 @@ fn replace_qualified_col(s: &str, qualifier: &str, alias: &str, repl: &str) -> S
     out
 }
 
+/// Replace a `needle` only when both ends sit on token boundaries.
+fn replace_token(s: &str, needle: &str, repl: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0usize;
+    while let Some(pos) = s[cursor..].find(needle) {
+        let start = cursor + pos;
+        let end = start + needle.len();
+        let left_ok = s[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '.'));
+        let right_ok = s[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '.'));
+        out.push_str(&s[cursor..start]);
+        if left_ok && right_ok {
+            out.push_str(repl);
+        } else {
+            out.push_str(needle);
+        }
+        cursor = end;
+    }
+    out.push_str(&s[cursor..]);
+    out
+}
+
+/// Strip one `cast(<inner>, <type>)` wrapper (`int`, `bigint BINARY`, …).
+fn strip_outer_cast(expr: &str) -> String {
+    let expr = expr.trim();
+    let Some(rest) = expr.strip_prefix("cast(") else {
+        return expr.to_string();
+    };
+    let Some(body) = rest.strip_suffix(')') else {
+        return expr.to_string();
+    };
+    let Some((inner, ty)) = body.rsplit_once(", ") else {
+        return expr.to_string();
+    };
+    if ty.contains('(') || ty.contains(')') {
+        return expr.to_string();
+    }
+    inner.trim().to_string()
+}
+
+/// Rewrite working-table column references of a recursive arm: TiDB's
+/// `getResultCTESchema` keeps the seed origin name when the seed column has
+/// one, otherwise the arm reads `Column#<working schema id>`.
+fn rewrite_working_cols(
+    info: &str,
+    cte_name: &str,
+    db: &str,
+    ids: Option<&super::planbuilder::RecursiveCteIds>,
+) -> String {
+    let outputs = super::planbuilder::cte_working_seed_outputs(cte_name);
+    let mut out = info.to_string();
+    for (index, (alias, tbl, col)) in outputs.iter().enumerate() {
+        if alias.is_empty() {
+            continue;
+        }
+        let repl = if !tbl.is_empty() && !col.is_empty() {
+            format!("{db}.{tbl}.{col}")
+        } else {
+            match ids.and_then(|ids| ids.schema.get(index)) {
+                Some(id) => format!("Column#{id}"),
+                None => continue,
+            }
+        };
+        let mut needles = vec![
+            format!("{db}.{cte_name}.{alias}"),
+            format!("{cte_name}.{alias}"),
+        ];
+        // The arm may already print the seed's table with the declared alias
+        // (`t1.a` for `cte(a) AS (SELECT c2 FROM t1)`) or TiDB's placeholder
+        // qualifier `t` for an unnamed source.
+        if !tbl.is_empty() && !col.is_empty() && !alias.eq_ignore_ascii_case(col) {
+            needles.push(format!("{db}.{tbl}.{alias}"));
+            needles.push(format!("{tbl}.{alias}"));
+        }
+        needles.push(format!("{db}.t.{alias}"));
+        for needle in needles {
+            out = replace_token(&out, &needle, &repl);
+        }
+    }
+    out
+}
+
 fn recursive_arm_proj_info(
     plan: &PhysicalPlan,
     schema: &str,
     orig_tbl: &str,
     cte_name: &str,
+    ids: Option<&super::planbuilder::RecursiveCteIds>,
 ) -> String {
     let from_exprs = match plan {
         PhysicalPlan::Projection { exprs, .. } => Some(exprs.as_slice()),
@@ -5226,6 +5499,26 @@ fn recursive_arm_proj_info(
             .enumerate()
             .filter(|(_, e)| e.contains("plus") || e.contains("->"))
             .map(|(i, e)| {
+                if let Some(ids) = ids
+                    && let Some((left, right)) = e.split_once("->")
+                {
+                    let inner = strip_outer_cast(left);
+                    let inner = rewrite_working_cols(&inner, cte_name, schema, Some(ids));
+                    let target = match seed_outputs.get(i) {
+                        Some((_, tbl, col)) if !tbl.is_empty() && !col.is_empty() => {
+                            format!("{schema}.{tbl}.{col}")
+                        }
+                        _ => match ids.result.get(i) {
+                            Some(id) => format!("Column#{id}"),
+                            None => right.trim().to_string(),
+                        },
+                    };
+                    let core = match ids.types.get(i).and_then(|t| t.as_ref()) {
+                        Some(ty) => format!("cast({inner}, {ty})"),
+                        None => inner,
+                    };
+                    return format!("{core}->{target}");
+                }
                 let mut s = e.clone();
                 s = s.replace(".t.", &format!(".{orig_tbl}."));
                 s = s.replace(&format!(".{cte_name}."), &format!(".{orig_tbl}."));
@@ -5326,6 +5619,7 @@ fn recursive_arm_filter_info(
 #[allow(clippy::too_many_arguments)]
 fn emit_cop_children(
     plan: &PhysicalPlan,
+    parent_is_root_selection: bool,
     topn_parent: Option<(&str, u64, u64)>,
     stream_parent: Option<(&str, &str, &str, f64)>,
     under_bushy: bool,
@@ -5370,6 +5664,7 @@ fn emit_cop_children(
         COP_PROJECTION.with(|c| *c.borrow_mut() = None);
         return emit_cop_children(
             plan,
+            parent_is_root_selection,
             topn_parent,
             stream_parent,
             under_bushy,
@@ -7431,6 +7726,7 @@ fn emit_cop_children(
             est_rows: root_est,
             order_column,
             order_desc,
+            logical_est,
             ..
         } => {
             let task = "cop[tikv]";
@@ -7595,7 +7891,9 @@ fn emit_cop_children(
                             // range; the `_tidb_tid` filter alone keeps the
                             // scan's count.
                             est: if path.residual_selection.is_some() {
-                                root_est.unwrap_or(arm_est)
+                                path.selection_est
+                                    .or(*root_est)
+                                    .unwrap_or(arm_est)
                             } else {
                                 arm_est
                             },
@@ -7747,7 +8045,32 @@ fn emit_cop_children(
             // The probe block is the merge root's last child, so its own
             // continuation column is blank for the rows below it.
             if let Some(selection) = probe_selection {
-                let selection_est = root_est.as_ref().copied().unwrap_or(*probe_est);
+                let pseudo_stats = paths.iter().any(|path| {
+                    path.range.as_ref().is_some_and(|range| range.pseudo)
+                        || path.table_scan_pseudo
+                });
+                let selection_est = if probe_topn_info.is_some() && pseudo_stats {
+                    // The cop TopN above the probe Selection only shrinks the
+                    // merge's output; TiDB keeps the Selection sized from the
+                    // merge's residual-filter cardinality (`table_rows ×
+                    // pseudo selectivity`), not from the TopN count.
+                    logical_est
+                        .or_else(|| {
+                            sealdb_statistics::pseudo::selectivity(
+                                &selection.split_cnf(),
+                                *probe_est,
+                                None,
+                            )
+                            .map(|sel| sel * *probe_est)
+                        })
+                        .or(*root_est)
+                        .unwrap_or(*probe_est)
+                } else {
+                    root_est.as_ref().copied().unwrap_or(*probe_est)
+                };
+                // A root `Selection` above this merge already applies the same
+                // residual: TiDB prints the `TableRowIDScan(Probe)` directly.
+                let hide_selection = parent_is_root_selection && logical_est.is_some();
                 if let Some((info, probe_count)) = &probe_topn_info {
                     push_explain_row_spine(
                         rows,
@@ -7770,37 +8093,41 @@ fn emit_cop_children(
                 // The probe Selection is the merge root's last child; the
                 // TableRowIDScan it filters hangs below it, so it must not keep
                 // a sibling continuation bar.
-                push_explain_row_spine(
-                    rows,
-                    if probe_topn_info.is_some() {
-                        depth + 1
-                    } else {
-                        depth
-                    },
-                    true,
-                    next_id,
-                    CopRow {
-                        name: "Selection",
-                        est: selection_est,
-                        task,
-                        access: String::new(),
-                        info: explain_pushed_filter(table, selection),
-                    },
-                    &base_spine(if probe_topn_info.is_some() {
-                        Some(false)
-                    } else {
-                        None
-                    }),
-                );
-                if let Some(last) = rows.last_mut()
-                    && probe_topn_info.is_none()
-                {
-                    last.id.push_str("(Probe)");
+                if !hide_selection {
+                    push_explain_row_spine(
+                        rows,
+                        if probe_topn_info.is_some() {
+                            depth + 1
+                        } else {
+                            depth
+                        },
+                        true,
+                        next_id,
+                        CopRow {
+                            name: "Selection",
+                            est: selection_est,
+                            task,
+                            access: String::new(),
+                            info: explain_pushed_filter(table, selection),
+                        },
+                        &base_spine(if probe_topn_info.is_some() {
+                            Some(false)
+                        } else {
+                            None
+                        }),
+                    );
+                    if let Some(last) = rows.last_mut()
+                        && probe_topn_info.is_none()
+                    {
+                        last.id.push_str("(Probe)");
+                    }
                 }
                 push_explain_row_spine(
                     rows,
                     if probe_topn_info.is_some() {
                         depth + 2
+                    } else if hide_selection {
+                        depth
                     } else {
                         depth + 1
                     },
@@ -7819,6 +8146,12 @@ fn emit_cop_children(
                         None
                     }),
                 );
+                if hide_selection
+                    && probe_topn_info.is_none()
+                    && let Some(last) = rows.last_mut()
+                {
+                    last.id.push_str("(Probe)");
+                }
             } else {
                 if let Some((info, probe_count)) = &probe_topn_info {
                     push_explain_row_spine(
@@ -9569,6 +9902,28 @@ pub(crate) fn explain_expr_is_string(expr: &sealdb_parser::ast::ExprNode, table:
                 sealdb_statistics::kind_of(&ft) == sealdb_statistics::HistValueKind::Text
             })
         }
+        // `ifnull` / `coalesce` return the merged type of their arguments, so
+        // they are string-typed only when an argument is (`ifnull(int, 1)`
+        // stays an integer and prints no truthiness cast).
+        ExprNode::Func(f)
+            if matches!(
+                f.name.to_ascii_lowercase().as_str(),
+                "ifnull" | "coalesce"
+            ) =>
+        {
+            f.args.iter().any(|arg| explain_expr_is_string(arg, table))
+        }
+        // A cast yields a string only for a string target type; an
+        // integer/decimal target (`cast(c, bigint BINARY)`) keeps its number
+        // type, so `or(cast(c, bigint), 0)` prints no truthiness cast.
+        ExprNode::Func(f) if f.name.eq_ignore_ascii_case("cast") => match f.args.get(1) {
+            Some(ExprNode::Value(value)) => match &value.datum {
+                sealdb_types::Datum::Bytes(raw) => is_string_cast_target(&String::from_utf8_lossy(raw)),
+                _ => false,
+            },
+            Some(target) => is_string_cast_target(&explain_scalar_expr(target, table)),
+            None => false,
+        },
         ExprNode::Func(f) => matches!(
             f.name.to_ascii_lowercase().as_str(),
             "md5"
@@ -9576,6 +9931,7 @@ pub(crate) fn explain_expr_is_string(expr: &sealdb_parser::ast::ExprNode, table:
                 | "sha1"
                 | "sha2"
                 | "concat"
+                | "concat_ws"
                 | "upper"
                 | "lower"
                 | "substring"
@@ -9593,15 +9949,113 @@ pub(crate) fn explain_expr_is_string(expr: &sealdb_parser::ast::ExprNode, table:
                 | "date_format"
                 | "format"
                 | "char"
-                | "cast"
                 | "decode"
                 | "encode"
-                | "ifnull"
-                | "coalesce"
                 | "json_extract"
         ),
-        ExprNode::Cast(_) => true,
+        ExprNode::Cast(cast) => is_string_cast_target(&cast.target),
         _ => false,
+    }
+}
+
+/// Does a `CAST … AS <target>` yield a string value? Only the character /
+/// binary string types do; `cast(x as bigint BINARY)` keeps an integer type
+/// (TiDB's `BINARY` suffix is a collation flag there, not a string type).
+pub(crate) fn is_string_cast_target(target: &str) -> bool {
+    let head: String = target
+        .trim()
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphabetic() || *ch == '_')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(
+        head.as_str(),
+        "char"
+            | "varchar"
+            | "var_string"
+            | "string"
+            | "binary"
+            | "varbinary"
+            | "blob"
+            | "tinyblob"
+            | "mediumblob"
+            | "longblob"
+            | "text"
+            | "tinytext"
+            | "mediumtext"
+            | "longtext"
+            | "enum"
+            | "set"
+    )
+}
+
+/// Width of the implicit `var_string(N)` cast TiDB wraps around a non-string
+/// operand of a string builtin: integers / DECIMAL take `mysql.MaxIntWidth`
+/// (20), floating point results take `var_string(370)`.
+pub(crate) fn explain_string_cast_width(
+    expr: &sealdb_parser::ast::ExprNode,
+    table: &str,
+) -> &'static str {
+    if explain_expr_is_float(expr, table) {
+        "var_string(370)"
+    } else {
+        "var_string(20)"
+    }
+}
+
+/// Does `expr` evaluate to a floating-point value? Used for the `double` casts
+/// TiDB's math builtins print and for the width of their string casts.
+pub(crate) fn explain_expr_is_float(expr: &sealdb_parser::ast::ExprNode, table: &str) -> bool {
+    use sealdb_parser::ast::expressions::ExprNode;
+    match expr {
+        ExprNode::Column(col) => {
+            let qualifier = col.table.as_deref().unwrap_or(table);
+            let tp = if qualifier.is_empty() {
+                crate::core::planbuilder::explain_column_type_any(&col.name)
+            } else {
+                crate::core::planbuilder::explain_column_type(qualifier, &col.name)
+            };
+            tp.is_some_and(|ft| {
+                use sealdb_types::field_type;
+                matches!(
+                    ft.tp,
+                    field_type::TYPE_FLOAT | field_type::TYPE_DOUBLE
+                )
+            })
+        }
+        ExprNode::Func(f) => matches!(
+            f.name.to_ascii_lowercase().as_str(),
+            "sqrt"
+                | "exp"
+                | "ln"
+                | "log"
+                | "log2"
+                | "log10"
+                | "pow"
+                | "power"
+                | "radians"
+                | "degrees"
+                | "cbrt"
+                | "sin"
+                | "cos"
+                | "tan"
+                | "asin"
+                | "acos"
+                | "atan"
+                | "atan2"
+        ),
+        _ => false,
+    }
+}
+
+/// Render one operand of `and`/`or`, adding the truthiness cast TiDB applies to
+/// a string-typed operand.
+fn explain_logic_operand(expr: &sealdb_parser::ast::ExprNode, table: &str) -> String {
+    let rendered = explain_scalar_expr(expr, table);
+    if explain_expr_is_string(expr, table) {
+        format!("istrue_with_null(cast({rendered}, double BINARY))")
+    } else {
+        rendered
     }
 }
 
@@ -9701,6 +10155,9 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
             );
             if bin.op == Op::LogicOr {
                 return explain_or_chain(expr, table);
+            }
+            if bin.op == Op::LogicAnd {
+                return explain_and_chain(expr, table);
             }
             format!(
                 "{op}({}, {})",
@@ -9849,17 +10306,44 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
                     .join(", ");
                 return format!("{name}({args})");
             }
-            let casts_to_string = matches!(
+            // TiDB builtins declare their argument types, so a non-string
+            // operand prints the implicit `var_string(N)` cast: every argument
+            // for the digest / IP family (`md5(cast(s, var_string(20)))`), the
+            // leading string operand only for `substring` / `length`
+            // (`substring(cast(t.c3, var_string(20)), t.c2)`).
+            let casts_all_to_string = matches!(
                 name.as_str(),
                 "md5" | "sha" | "sha1" | "sha2" | "is_ipv4" | "is_ipv6"
+            );
+            let casts_receiver_to_string = matches!(
+                name.as_str(),
+                "substring" | "substr" | "char_length" | "character_length" | "length"
+            );
+            // TiDB's `sqrt` / `exp` / … take a `double` argument
+            // (`sqrt(cast(t.c3, double BINARY))`).
+            let casts_receiver_to_double = matches!(
+                name.as_str(),
+                "sqrt" | "exp" | "ln" | "log2" | "log10"
             );
             let args = f
                 .args
                 .iter()
-                .map(|arg| {
+                .enumerate()
+                .map(|(i, arg)| {
                     let rendered = explain_scalar_expr(arg, table);
-                    if casts_to_string && !explain_expr_is_string(arg, table) {
-                        format!("cast({rendered}, var_string(20))")
+                    let receiver = i == 0;
+                    if (casts_all_to_string || (receiver && casts_receiver_to_string))
+                        && !explain_expr_is_string(arg, table)
+                    {
+                        format!(
+                            "cast({rendered}, {})",
+                            explain_string_cast_width(arg, table)
+                        )
+                    } else if receiver
+                        && casts_receiver_to_double
+                        && !explain_expr_is_float(arg, table)
+                    {
+                        format!("cast({rendered}, double BINARY)")
                     } else {
                         rendered
                     }
@@ -10267,13 +10751,44 @@ fn explain_or_chain(expr: &sealdb_parser::ast::ExprNode, table: &str) -> String 
     }
     fn render(items: &[&ExprNode], table: &str) -> String {
         if items.len() == 1 {
-            return explain_scalar_expr(items[0], table);
+            return explain_logic_operand(items[0], table);
         }
         let mid = items.len() / 2;
         format!(
             "or({}, {})",
             render(&items[..mid], table),
             render(&items[mid..], table)
+        )
+    }
+    let mut leaves = Vec::new();
+    collect(expr, &mut leaves);
+    render(&leaves, table)
+}
+
+/// TiDB rebuilds a flattened CNF as a right-deep chain (`compCNF` keeps the
+/// first item on the left), so `a and b and c` prints as `and(a, and(b, c))`
+/// where the parser's tree is `and(and(a, b), c)`.
+fn explain_and_chain(expr: &sealdb_parser::ast::ExprNode, table: &str) -> String {
+    use sealdb_parser::ast::expressions::ExprNode;
+    use sealdb_parser::opcode::Op;
+    fn collect<'a>(expr: &'a ExprNode, out: &mut Vec<&'a ExprNode>) {
+        if let ExprNode::Binary(bin) = expr
+            && bin.op == Op::LogicAnd
+        {
+            collect(&bin.left, out);
+            collect(&bin.right, out);
+            return;
+        }
+        out.push(expr);
+    }
+    fn render(items: &[&ExprNode], table: &str) -> String {
+        if items.len() == 1 {
+            return explain_logic_operand(items[0], table);
+        }
+        format!(
+            "and({}, {})",
+            explain_logic_operand(items[0], table),
+            render(&items[1..], table)
         )
     }
     let mut leaves = Vec::new();
@@ -10347,6 +10862,7 @@ fn join_role_label(
                 | "Limit"
                 | "UnionScan"
                 | "IndexJoin"
+                | "IndexMerge"
                 | "PartitionUnion"
                 | "Sort"
                 | "CTE"
@@ -10369,6 +10885,7 @@ fn join_role_label(
                 | "Limit"
                 | "UnionScan"
                 | "IndexJoin"
+                | "IndexMerge"
                 | "PartitionUnion"
                 | "Sort"
                 | "CTE"
@@ -11848,12 +12365,36 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         PhysicalPlan::TableDual { row_count } => *row_count as f64,
         PhysicalPlan::PointGet { .. } => 1.0,
         PhysicalPlan::BatchPointGet { n_keys, .. } => *n_keys as f64,
-        PhysicalPlan::SelectLock { child, .. } => est_rows(child),
+        PhysicalPlan::SelectLock { child, .. } => {
+            // TiDB copies the lock's cardinality from the logical child (the
+            // DataSource with its pushed filters), not from the physical
+            // access path: an IndexMerge keeps the DataSource selection's
+            // estimate for the lock / Sort above it.
+            if let PhysicalPlan::IndexMerge {
+                logical_est: Some(est),
+                ..
+            } = child.as_ref()
+            {
+                return *est;
+            }
+            est_rows(child)
+        }
         PhysicalPlan::Selection {
             child,
             filter,
             est_rows: built_est,
         } => {
+            // A root `Selection` over a hinted `IndexMerge` prints the merge's
+            // probe-filtered cardinality: TiDB sized that Selection from the
+            // merged row ids, not from the base table.
+            if let PhysicalPlan::IndexMerge {
+                est_rows: Some(merge_est),
+                logical_est: Some(_),
+                ..
+            } = child.as_ref()
+            {
+                return *merge_est;
+            }
             // Cluster memtables keep pseudo statistics: the `time` handle range
             // sizes the scan and the other predicates scale the output
             // (`time BETWEEN … AND query != 'x'` → 10000 × 0.025 × 0.66567).
@@ -12122,6 +12663,16 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             pushed: None,
             ..
         } => *row_count,
+        // A keep-order lookup that still filters in the probe: TiDB sizes the
+        // lookup by the probe `Selection` output, not by the unfiltered index
+        // scan that feeds it.
+        PhysicalPlan::IndexLookUpReader {
+            pushed: Some(filter),
+            row_count,
+            probe_est,
+            probe_selection_info: Some(_),
+            ..
+        } if keep_order_pushed(Some(filter)) && *probe_est > 0.0 => *probe_est,
         PhysicalPlan::IndexLookUpReader {
             pushed: Some(filter),
             row_count,
@@ -12379,8 +12930,18 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
                 || (matches!(tp, super::physical_plans::JoinType::Inner)
                     && !join_on_has_equijoin(on))
             {
-                // Pure CARTESIAN (Cross or Inner with non-equality ON pushed away).
-                l * r
+                // A decorrelated `ANY` / `ALL` quantifier joins the outer
+                // DataSource with a one-row aggregate: TiDB sizes it from the
+                // outer's *logical* cardinality (the merge's arm-inclusive
+                // estimate), not the residual-filtered probe rows.
+                if quantified_join_other_cond(on).is_some()
+                    && let Some(est) = merge_logical_est(left)
+                {
+                    est
+                } else {
+                    // Pure CARTESIAN (Cross or Inner with non-equality ON pushed away).
+                    l * r
+                }
             } else if matches!(tp, super::physical_plans::JoinType::Inner) {
                 // Pseudo-ness is a property of the source statistics, not of the
                 // filtered row count: a pseudo scan under `col > k` is 3583.33
@@ -12435,9 +12996,15 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             est_rows: Some(est),
             ..
         } => *est,
+        // TiDB keeps the *logical* cardinality (base table rows × filter
+        // selectivity) on a `Sort`/`TopN` above a hinted `IndexMerge`, even
+        // though the physical `Selection`/`IndexMerge` print their own.
+        PhysicalPlan::Sort { child, .. } => match merge_logical_est(child) {
+            Some(est) => est,
+            None => est_rows(child),
+        },
         PhysicalPlan::Projection { child, .. }
         | PhysicalPlan::StarOrderProjection { child, .. }
-        | PhysicalPlan::Sort { child, .. }
         | PhysicalPlan::Apply { child, .. }
         | PhysicalPlan::Window { child, .. }
         | PhysicalPlan::Shuffle { child, .. }
@@ -12457,12 +13024,14 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             recursive_plan,
             ..
         } => {
-            let seed_est = est_rows(seed);
-            match recursive_plan.as_deref().map(est_rows) {
+            // The working table (and the CTE output) starts from the seed's
+            // *logical* cardinality, matching TiDB's `SeedStat`.
+            let seed_est = merge_logical_est(seed).unwrap_or_else(|| est_rows(seed));
+            match recursive_plan.as_deref() {
                 Some(_) if super::planbuilder::cte_recursive_distinct(name) => {
                     (seed_est * 0.8).max(1.0).round() + 1.0
                 }
-                Some(rec) => seed_est + rec,
+                Some(rec) => seed_est + recursive_part_est(rec, name, seed_est),
                 None => seed_est,
             }
         }
@@ -12474,6 +13043,44 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             .unwrap_or(1.0),
         _ => 10_000.0,
     }
+}
+
+/// Logical cardinality TiDB's optimizer carries above a hinted `IndexMerge`
+/// (`table_rows × filter selectivity`), looking through the unary nodes that
+/// pass it up. `None` for merges without a residual filter.
+/// TiDB keeps the *logical* cardinality (base table rows × filter
+/// selectivity) for a `Sort`/`TopN` above a hinted `IndexMerge`, the CTE seed
+/// projection, and the recursive working table.
+pub(crate) fn merge_logical_est(plan: &PhysicalPlan) -> Option<f64> {
+    match plan {
+        PhysicalPlan::IndexMerge { logical_est, .. } => *logical_est,
+        PhysicalPlan::Selection { child, .. }
+        | PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::StarOrderProjection { child, .. }
+        | PhysicalPlan::UnionScan { child, .. } => merge_logical_est(child),
+        // An inlined non-recursive CTE resolves to its seed body; a recursive
+        // CTE keeps its own `seed + recursive` estimate.
+        PhysicalPlan::CTE {
+            seed,
+            recursive: false,
+            ..
+        } => merge_logical_est(seed),
+        _ => None,
+    }
+}
+
+/// The residual `other cond:` text of a decorrelated `ANY` / `ALL` quantifier
+/// join (see `planbuilder::rewrite_where_quantified_cmp`), when `on` carries it.
+fn quantified_join_other_cond(on: &sealdb_parser::ast::ExprNode) -> Option<&[u8]> {
+    use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
+    use sealdb_types::Datum;
+    let ExprNode::Value(ValueExpr {
+        datum: Datum::Bytes(b),
+    }) = on
+    else {
+        return None;
+    };
+    b.starts_with(b"CARTESIAN inner join, other cond:").then_some(b)
 }
 
 /// CTE name + original seed table under a plan (for ExplainInfo qualification).

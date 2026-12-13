@@ -1532,7 +1532,18 @@ pub fn fold_constant_select_opts(
                 Some(conjuncts) => (conjuncts, true),
                 None => (uniq, false),
             };
-            if deduped || simplified {
+            // TiDB `FoldConstant` drops a constant-true CNF item: `a = 1 AND 1`
+            // keeps only `a = 1`, and `WHERE pi()` is no filter at all.
+            let before = if std::env::var("SEALDB_NO_FOLD_PRUNE").is_ok() { 0 } else { conjuncts.len() };
+            let conjuncts: Vec<ExprNode> = conjuncts
+                .into_iter()
+                .filter(|conjunct| {
+                    !matches!(conjunct, ExprNode::Value(value)
+                        if !value.datum.is_null() && truthy(&value.datum) == Some(true))
+                })
+                .collect();
+            let pruned = conjuncts.len() != before;
+            if deduped || simplified || pruned {
                 changed = true;
                 ExprNode::compose_cnf(conjuncts)
             } else {
