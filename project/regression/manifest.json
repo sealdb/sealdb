@@ -15,8 +15,8 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 194,
-      "in_progress": 3,
+      "green": 196,
+      "in_progress": 1,
       "local": 9,
       "pending": 47
     },
@@ -2056,7 +2056,7 @@
     {
       "name": "planner/core/join_reorder2",
       "wave": "R2",
-      "status": "in_progress",
+      "status": "green",
       "test": "t/planner/core/join_reorder2.test",
       "result": "r/planner/core/join_reorder2.result",
       "has_result": true,

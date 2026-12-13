@@ -17,6 +17,7 @@ pub use core::{
     normalize_control_literals,
     normalize_enum_constants, normalize_expr_name, normalize_prep_cache_key, plan_cache_shape, plan_contains_apply,
     plan_memory_usage, stmt_has_natural_join, fix_control_52869_enabled, set_opt_fix_control_52869, with_opt_fix_control_52869,
+    join_reorder_through_sel, set_join_reorder_through_sel,
     take_index_lookup_pushdown_warnings, using_dropped_columns, with_agg_push_down, with_cost_model_version, with_derive_topn,
     with_dirty_tables, with_explicit_txn, with_foreign_key_checks, with_hashagg_concurrency,
     with_index_lookup_pushdown_policy, with_inl_join_inner_multi_pattern,

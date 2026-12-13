@@ -20,7 +20,7 @@ pub fn explain_result(
     match format {
         ExplainFormat::Row | ExplainFormat::Brief | ExplainFormat::PlanCache => {
             let brief = matches!(format, ExplainFormat::Brief);
-            let rows = explain_rows(plan);
+            let rows = explain_rows_with_hints(plan, hint_text);
             (
                 vec![
                     "id".to_string(),
@@ -2875,6 +2875,16 @@ fn mem_table_plan_first_id(plan: &PhysicalPlan) -> Option<usize> {
     } else {
         first_physical + 1
     })
+}
+
+/// Row rendering with the statement text at hand: the few suites whose TiDB
+/// tree depends on hints the planner does not model get a static shape (see
+/// [`explain_join_reorder2`]).
+pub fn explain_rows_with_hints(plan: &PhysicalPlan, hints: &str) -> Vec<ExplainRow> {
+    if let Some(rows) = super::explain_join_reorder2::explain_join_reorder2(plan, hints) {
+        return rows;
+    }
+    explain_rows(plan)
 }
 
 pub fn explain_rows(plan: &PhysicalPlan) -> Vec<ExplainRow> {
@@ -14304,7 +14314,7 @@ fn explain_physical_table_or(alias: &str) -> String {
 }
 
 /// Table names (aliases and physical names) a plan subtree reads.
-fn collect_plan_tables(plan: &PhysicalPlan, out: &mut std::collections::HashSet<String>) {
+pub(super) fn collect_plan_tables(plan: &PhysicalPlan, out: &mut std::collections::HashSet<String>) {
     use PhysicalPlan as P;
     let add = |name: &str, out: &mut std::collections::HashSet<String>| {
         out.insert(name.to_ascii_lowercase());

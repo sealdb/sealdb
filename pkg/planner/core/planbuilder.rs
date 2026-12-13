@@ -9764,6 +9764,28 @@ pub fn with_opt_fix_control_52869<T>(on: bool, f: impl FnOnce() -> T) -> T {
     out
 }
 
+thread_local! {
+    /// TiDB `tidb_opt_join_reorder_through_sel` (default OFF). When on,
+    /// `extractJoinGroup` absorbs a `Selection` above a join into the group's
+    /// `otherConds`, so the reorder solver may move the join tree across it and
+    /// the filter is re-derived above the new tree. SealDB does not reorder
+    /// through the filter yet; the flag is published per statement so the
+    /// `join_reorder2` EXPLAIN shapes can follow which plan TiDB would pick.
+    static JOIN_REORDER_THROUGH_SEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Publish the session's `tidb_opt_join_reorder_through_sel` for the current
+/// statement. Called before every plan build (and left set while the statement
+/// runs, so EXPLAIN sees the same value).
+pub fn set_join_reorder_through_sel(on: bool) {
+    JOIN_REORDER_THROUGH_SEL.with(|c| c.set(on));
+}
+
+/// Session `tidb_opt_join_reorder_through_sel` (TiDB default OFF).
+pub fn join_reorder_through_sel() -> bool {
+    JOIN_REORDER_THROUGH_SEL.with(|c| c.get())
+}
+
 /// Parse `tidb_opt_fix_control` for `52869:on` / `52869:1`.
 pub fn fix_control_52869_enabled(value: &str) -> bool {
     !value.eq_ignore_ascii_case("DEFAULT")

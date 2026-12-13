@@ -3570,6 +3570,19 @@ impl Session {
             read_session_sysvar(self, "tidb_opt_fix_control")
                 .is_some_and(|value| sealdb_planner::fix_control_52869_enabled(&value)),
         );
+        // `tidb_opt_join_reorder_through_sel` is likewise per statement: the
+        // flag decides whether the `Selection` above a join stays put (and which
+        // EXPLAIN shape the `join_reorder2` suite expects).
+        sealdb_planner::set_join_reorder_through_sel(
+            read_session_sysvar(self, "tidb_opt_join_reorder_through_sel")
+                .map(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "1" | "on" | "true"
+                    )
+                })
+                .unwrap_or(false),
+        );
         // Cost model version changes the chosen access path; keep it in the
         // Domain-shared plan-cache key so sessions cannot cross-read plans.
         // The connection collation decides how string comparisons seek, so a
@@ -17871,6 +17884,7 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
     ("tidb_opt_correlation_threshold", "0.9", VarKind::Text),
     ("tidb_opt_cpu_factor", "3", VarKind::Text),
     ("tidb_opt_derive_topn", "OFF", VarKind::Flag),
+    ("tidb_opt_join_reorder_through_sel", "OFF", VarKind::Flag),
     ("tidb_opt_desc_factor", "3", VarKind::Text),
     ("tidb_opt_disk_factor", "1.5", VarKind::Text),
     ("tidb_opt_distinct_agg_push_down", "OFF", VarKind::Flag),
