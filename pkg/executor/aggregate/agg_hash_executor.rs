@@ -63,6 +63,11 @@ pub struct HashAggExec {
     agg_inputs: Vec<Vec<ExprNode>>,
     /// Collation of each aggregate input (aligned with `agg_inputs`).
     agg_collations: Vec<Vec<CollateMode>>,
+    /// `GROUP BY ... WITH ROLLUP`: number of group-by keys to roll up
+    /// (`0` = plain grouping). Each input row contributes to all
+    /// `rollup_levels + 1` grouping sets — `(k0..kn)`, `(k0..kn-1)`, …,
+    /// `()` — with the trailing keys nullified, like TiDB's `Expand`.
+    rollup_levels: usize,
 }
 
 impl HashAggExec {
@@ -72,6 +77,15 @@ impl HashAggExec {
         let mut any_exprs = Vec::new();
         let mut outputs = Vec::new();
         let mut schema = Vec::new();
+        // MySQL/TiDB: `GROUP BY alias` resolves to the select-list expression.
+        // Resolve before matching fields so an aliased grouping expression
+        // (`LEFT(product, 4) AS prod … GROUP BY prod`) is read from the group
+        // key, which is what `WITH ROLLUP` nullifies.
+        let group_by: Vec<ExprNode> = select
+            .group_by
+            .iter()
+            .map(|g| rewrite_group_by_alias(g, select))
+            .collect();
         for field in &select.fields {
             // `*` is lowered to a literal `*` so the planner can recognise a
             // star select; the aggregate still has to project every column of
@@ -86,21 +100,7 @@ impl HashAggExec {
             // TiDB `buildProjectionFieldNameFromExpressions`: an explicit alias
             // wins, a bare column keeps its column name (`t1. col1` → `col1`),
             // otherwise field.Text() (orig_text) without backticks.
-            let name = field
-                .as_name
-                .clone()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| match &field.expr {
-                    ExprNode::Column(col) => col.name.clone(),
-                    // A literal's name is its unquoted value (`SELECT 'p0'` →
-                    // `p0`), not the source text `'p0'`.
-                    ExprNode::Value(_) => crate::builder::field_output_name(field),
-                    _ => field
-                        .orig_text
-                        .as_deref()
-                        .map(sealdb_parser::sqlparser_bridge::trim_field_comment)
-                        .unwrap_or_else(|| restore_expr(&field.expr)),
-                });
+            let name = select_field_schema_name(field);
             schema.push(name);
             if let ExprNode::Func(func) = &field.expr
                 && is_agg_name(&func.name)
@@ -113,8 +113,7 @@ impl HashAggExec {
                 outputs.push(OutputItem::Const(v.datum.clone()));
                 continue;
             }
-            if let Some(idx) = select
-                .group_by
+            if let Some(idx) = group_by
                 .iter()
                 .position(|g| restore_expr(g).eq_ignore_ascii_case(&restore_expr(&field.expr)))
             {
@@ -171,12 +170,6 @@ impl HashAggExec {
             .having
             .as_ref()
             .map(|expr| rewrite_having(expr, select));
-        // MySQL/TiDB: `GROUP BY alias` resolves to the select-list expression.
-        let group_by = select
-            .group_by
-            .iter()
-            .map(|g| rewrite_group_by_alias(g, select))
-            .collect();
         let agg_inputs: Vec<Vec<ExprNode>> = agg_specs
             .iter()
             .map(|spec| {
@@ -186,6 +179,19 @@ impl HashAggExec {
             })
             .collect();
         let agg_collations = vec![Vec::new(); agg_specs.len()];
+        let rollup_levels = if select.with_rollup {
+            group_by.len()
+        } else {
+            0
+        };
+        // ROLLUP rows fan out into several grouping sets, so routing input rows
+        // by their base key could split one rolled-up group across spill
+        // partitions. Keep the whole input in memory when rolling up.
+        let mem_limit = if rollup_levels > 0 {
+            usize::MAX
+        } else {
+            mem_row_limit()
+        };
         Ok(Self {
             child,
             group_by,
@@ -199,12 +205,13 @@ impl HashAggExec {
             filter_schema,
             schema,
             rows: Vec::new(),
-            mem_limit: mem_row_limit(),
+            mem_limit,
             spilled: false,
             emitted: false,
             group_collations: Vec::new(),
             agg_inputs,
             agg_collations,
+            rollup_levels,
         })
     }
 
@@ -444,12 +451,37 @@ impl HashAggExec {
         let any_exprs = self.any_exprs.clone();
         let agg_inputs = self.agg_inputs.clone();
         let agg_collations = self.agg_collations.clone();
+        // `WITH ROLLUP` feeds every row into each of the `rollup_levels + 1`
+        // grouping sets; a leading level byte keeps equal-looking keys from
+        // different levels (`(NULL)`, `(1, NULL)`) in separate groups.
+        let levels = self.rollup_levels + 1;
         for row in rows {
-            let keys = group_by
+            let base_keys = group_by
                 .iter()
                 .map(|expr| self.eval(expr, input_schema, &row))
                 .collect::<Result<Vec<_>>>()?;
-            let map_key = encode_group_key(&keys, &self.group_collations);
+            let inputs: Vec<Vec<Datum>> = agg_inputs
+                .iter()
+                .map(|exprs| {
+                    exprs
+                .iter()
+                .map(|expr| self.eval(expr, input_schema, &row))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for level in 0..levels {
+                let mut keys = base_keys.clone();
+                for key in keys.iter_mut().rev().take(level) {
+                    *key = Datum::Null;
+                }
+                let map_key = if self.rollup_levels == 0 {
+                    encode_group_key(&keys, &self.group_collations)
+                } else {
+                    format!(
+                        "{level}\u{1e}{}",
+                        encode_group_key(&keys, &self.group_collations)
+                    )
+                };
             if !groups.contains_key(&map_key) {
                 let any_vals = any_exprs
                     .iter()
@@ -472,12 +504,9 @@ impl HashAggExec {
             let group = groups
                 .get_mut(&map_key)
                 .expect("group just inserted or already present");
-            for (inputs, agg) in agg_inputs.iter().zip(group.aggs.iter_mut()) {
-                let values = inputs
-                    .iter()
-                    .map(|expr| self.eval(expr, input_schema, &row))
-                    .collect::<Result<Vec<_>>>()?;
-                agg.update_row(&values)?;
+                for (values, agg) in inputs.iter().zip(group.aggs.iter_mut()) {
+                    agg.update_row(values)?;
+                }
             }
         }
         if groups.is_empty() {
@@ -561,7 +590,19 @@ impl HashAggExec {
                 OutputItem::Const(d) => Ok(d.clone()),
                 // Expanded away in `expand_stars` before any row is produced.
                 OutputItem::Star => Ok(Datum::Null),
-                OutputItem::Any(idx) => Ok(any_vals.get(*idx).cloned().unwrap_or(Datum::Null)),
+                // `SELECT CONCAT(':', product, ':') … GROUP BY product WITH
+                // ROLLUP` evaluates an expression over the grouping columns,
+                // so the grand total must observe the nullified key, not the
+                // base value.
+                OutputItem::Any(idx) => {
+                    if self.rollup_levels > 0
+                        && let Some(expr) = self.any_exprs.get(*idx)
+                        && let Some(substituted) = substitute_group_keys(expr, &self.group_by, keys)
+                    {
+                        return eval_expr_with_row(&substituted, &[], &[]);
+                    }
+                    Ok(any_vals.get(*idx).cloned().unwrap_or(Datum::Null))
+                }
                 OutputItem::Expr(expr) => {
                     let mut schema = Vec::with_capacity(self.group_by.len() + self.agg_specs.len());
                     let mut row = Vec::with_capacity(schema.capacity());
@@ -656,6 +697,28 @@ fn walk_aggs(expr: &ExprNode, out: &mut Vec<FuncCallExpr>) {
     }
 }
 
+/// Name a SELECT-list field is exposed under by the aggregate executor: an
+/// explicit alias wins, a bare column keeps its column name, otherwise
+/// `field.Text()` (`orig_text`) without comments/backticks. HAVING aggregate
+/// references resolve through this so they match the aggregate's schema.
+pub(crate) fn select_field_schema_name(field: &sealdb_parser::ast::SelectField) -> String {
+    field
+        .as_name
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| match &field.expr {
+            ExprNode::Column(col) => col.name.clone(),
+            // A literal's name is its unquoted value (`SELECT 'p0'` → `p0`),
+            // not the source text `'p0'`.
+            ExprNode::Value(_) => crate::builder::field_output_name(field),
+            _ => field
+                .orig_text
+                .as_deref()
+                .map(sealdb_parser::sqlparser_bridge::trim_field_comment)
+                .unwrap_or_else(|| restore_expr(&field.expr)),
+        })
+}
+
 fn rewrite_group_by_alias(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
     match expr {
         ExprNode::Column(col) if col.table.is_none() => {
@@ -676,12 +739,14 @@ fn rewrite_having(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
     match expr {
         ExprNode::Func(func) if is_agg_name(&func.name) => {
             let restored = restore_expr(expr);
+            // Resolve to the SELECT-list output name: the aggregate executor
+            // exposes the projected aggregate under that name (`sum(profit)`
+            // spelled as written, not the backticked restore text).
             let name = select
                 .fields
                 .iter()
                 .find(|field| restore_expr(&field.expr).eq_ignore_ascii_case(&restored))
-                .and_then(|field| field.as_name.clone())
-                .filter(|name| !name.is_empty())
+                .map(select_field_schema_name)
                 .unwrap_or(restored);
             ExprNode::Column(ColumnNameExpr {
                 schema: None,
@@ -776,6 +841,73 @@ fn restore_expr(expr: &ExprNode) -> String {
     let mut ctx = RestoreCtx::new();
     let _ = expr.restore(&mut ctx);
     ctx.into_string()
+}
+
+/// Substitute every grouping-column reference in `expr` with its (possibly
+/// rolled-up `NULL`) key value, so expressions over group keys follow the
+/// grand-total row. Returns `None` when a column cannot be resolved.
+fn substitute_group_keys(
+    expr: &ExprNode,
+    group_by: &[ExprNode],
+    keys: &[Datum],
+) -> Option<ExprNode> {
+    fn subst(expr: &ExprNode, group_by: &[ExprNode], keys: &[Datum]) -> ExprNode {
+        match expr {
+            ExprNode::Column(col) => {
+                for (i, group) in group_by.iter().enumerate() {
+                    if let ExprNode::Column(gcol) = group
+                        && gcol.name.eq_ignore_ascii_case(&col.name)
+                        && (gcol.table.is_none()
+                            || col.table.is_none()
+                            || gcol.table.as_deref().is_some_and(|t| {
+                                col.table
+                                    .as_deref()
+                                    .is_some_and(|c| t.eq_ignore_ascii_case(c))
+                            }))
+                    {
+                        return ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
+                            datum: keys.get(i).cloned().unwrap_or(Datum::Null),
+                        });
+                    }
+                }
+                expr.clone()
+            }
+            ExprNode::Func(func) => ExprNode::Func(FuncCallExpr {
+                name: func.name.clone(),
+                args: func
+                    .args
+                    .iter()
+                    .map(|arg| subst(arg, group_by, keys))
+                    .collect(),
+                distinct: func.distinct,
+                order_by: Vec::new(),
+                separator: None,
+            }),
+            ExprNode::Binary(bin) => {
+                ExprNode::Binary(sealdb_parser::ast::expressions::BinaryOpExpr {
+                    op: bin.op,
+                    left: Box::new(subst(&bin.left, group_by, keys)),
+                    right: Box::new(subst(&bin.right, group_by, keys)),
+                    single_cnf_item: false,
+                })
+            }
+            ExprNode::Unary(unary) => {
+                ExprNode::Unary(sealdb_parser::ast::expressions::UnaryOpExpr {
+                    op: unary.op,
+                    expr: Box::new(subst(&unary.expr, group_by, keys)),
+                })
+            }
+            ExprNode::Cast(cast) => ExprNode::Cast(sealdb_parser::ast::expressions::FuncCastExpr {
+                expr: Box::new(subst(&cast.expr, group_by, keys)),
+                target: cast.target.clone(),
+                json: cast.json,
+            }),
+            other => other.clone(),
+        }
+    }
+
+    let out = subst(expr, group_by, keys);
+    out.referenced_columns().is_empty().then_some(out)
 }
 
 /// Name an expression is exposed under in the HAVING filter schema. A bare

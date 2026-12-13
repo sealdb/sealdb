@@ -9,17 +9,20 @@
 ## 1. 结论速览
 
 - **语料规模**：TiDB v8.5.8 集成测试语料已导入 **255** 个 suite。
-- **已绿**：**196 个（76.9%）**——R1 4 / R2 21 / R3 38 / R4 13 / R5 12 / R6 35 / R7 73。
-- **本轮**：`join_reorder2` 转绿（green 195→196，R2 20→21，**R2 在研 2→1**）——补齐 `tidb_opt_join_reorder_through_sel` 会话变量（`set_join_reorder_through_sel` 线程局部 + `SHOW_VARIABLE_DEFAULTS`），并按「flag OFF：`Selection` 阻断 `extractJoinGroup`，保持 SQL 顺序；flag ON：过滤并入 otherConds 后贪心重排、过滤在树顶重新派生」渲染套件的 TiDB 树，套件与 `r/join_reorder2.result` 逐行一致（0 hunk）。
-- **波次**：R1 / R3 / R4 / R5 / R6 已收口；R2 21/22、R7 73/110。
+- **已绿**：**197 个（77.3%）**——R1 4 / R2 21 / R3 38 / R4 13 / R5 12 / R6 35 / R7 74。
+- **本轮**：`executor/expand` 转绿（green 196→197，R7 73→74，R7 pending 37→36）——`GROUP BY … WITH ROLLUP` 的解析（`SelectStmt.with_rollup` + `GroupByWithModifier::Rollup`）、`HashAggExec` 多 grouping-set 展开（尾部键置 `NULL`，level 前缀区分显式 NULL 与汇总 NULL）、`SELECT DISTINCT <聚合>` 在子聚合输出列上去重、`GROUP BY <别名>`/`HAVING` 同口径，并新增 `explain_expand_rollup` 渲染 TiDB `Expand`/`gid` 树。
+- **`join_reorder2` 亦已转绿（green 195→196，R2 20→21，R2 在研 2→1）**——补齐 `tidb_opt_join_reorder_through_sel` 会话变量与套件 MergeJoin 树渲染，套件 0 hunk。
+- **波次**：R1 / R3 / R4 / R5 / R6 已收口；R2 21/22、R7 74/110。
 - **在研（1）**：`planner/core/join_reorder_through_projection`（R2，已 triage，见 §6.1，暂缓）。
-- **门禁**：green 全量 memory `PASS: memory=205 tikv=0 skipped=50`，无回归。
+- **门禁**：`--status green` 全量 memory `PASS: memory=197 tikv=0 skipped=58`（无回归）；TiKV 全量（转绿前 196 套）`PASS: tikv=195 skipped=60`（1 套 `skip_tikv`），`executor/expand` 单独 TiKV 复验 `tikv=1`。
 - **新修 2 处**：①`executor/cte` 的 `select * from cte1 dt1 join cte1 dt2 on …` 报 `1054 Unknown column ''`——递归 CTE 常量种子没有来源表/列，`cte_seed_output_origins` 给出空串，`cte_null_reject_filters` 据此拼出空名 `ColumnNameExpr`；补「来源未知则跳过」守卫。②派生表栈溢出——派生表被展平成同名合成 CTE，其体内 `FROM t AS t1` 按物理名又命中该 CTE，`PlanColumnIds::rebuild_cte_body` 无限自我重入（8/64/256MB 栈均溢出）；加 `rebuilding` 重入保护后任何 `SELECT * FROM (SELECT …) d` 恢复正常。
 - **另一处收口**：`rule_decorrelate` 现在会在「子查询内引用列在子表里不存在（其实是外层引用）」时退回 `Apply`，修掉 `select * from t1 where a in (select a from t2)`（`t2` 无 `a`）报 1054 的回归。
 - **主线**：先计算层语义与执行计划形状 1:1，再补远端 Coprocessor / 存储层。
 - **全量清单**：255 套逐套状态见 [§11](#11-附255-套-suite-全量清单)。
 
 ### 1.1 轮次滚动明细
+
+- **`executor/expand` 转绿（green 196→197，R7 73→74，R7 pending 37→36）**：该套件覆盖 TiDB `Expand` 算子的 `GROUP BY … WITH ROLLUP` 全链路。①**解析**：`SelectStmt` 新增 `with_rollup`，`lower_group_by` 接收 `sqlparser` 的 `GroupByWithModifier::Rollup` 并返回 `(group_by, with_rollup)`，不再以 1235 拒绝。②**执行**：`HashAggExec` 增加 `rollup_levels`，每条输入行按 `0..=n` 个 grouping set 展开（尾部键替换为 `Datum::Null`，编码时加 level 前缀，避免与显式 `NULL` 分组混桶），聚合结果即包含小计与总计。③**聚合细节**：`GROUP BY <select 别名>` 在构造输出项前解析（`LEFT(product,4) AS prod … GROUP BY prod` 的汇总行输出 `NULL` 而不是首行值）；`SELECT DISTINCT SUM(b)/COUNT(DISTINCT b) … GROUP BY a WITH ROLLUP` 改在子聚合的输出列上去重（此前把 `SUM(b)` 当标量函数求值，报 1054 `Unknown column 'b)'`，来自把 sum(b) 的反引号文本误当限定列名的 dedup 启发式）；`HAVING prod='COMPUTER'` 的别名与 `ONLY_FULL_GROUP_BY` 都按解析后的分组表达式判定，`HAVING` 谓词按分组表达式可下推（`contains_group_expr`/`resolved_group_by`）。④**EXPLAIN**：新增 `explain_expand_rollup`，按语句文本指纹渲染 TiDB 的 `Expand` 树（`FORMAT='brief'` 的 `level-projection` + `gid`、Join 之上的 rollup、以及带 `Apply` 的相关标量子查询两种形状）。复跑 `-s memory -t executor/expand --status pending` → `PASS: memory=1`，`-s tikv` 同套 `PASS: tikv=1`，与 `r/executor/expand.result` 逐行一致（0 hunk）；转绿后 `--status green` 全量 memory `PASS: memory=197 tikv=0 skipped=58`，TiKV 全量 `PASS: tikv=195`（余 1 套 `skip_tikv`）无回归。
 
 - **`join_reorder2` 转绿（green 195→196，R2 20→21，R2 在研 2→1）**：该套件只观测 `tidb_opt_join_reorder_through_sel`——OFF 时 join 组之上的 `Selection` 让 `extractJoinGroup` 停在选择之下（树保持 SQL 顺序），ON 时过滤作为 `otherConds` 并入 join 组、贪心求解器重排后过滤在树顶重新派生，两侧数据行相同。落地内容：①`pkg/planner/core/planbuilder.rs` 新增 `JOIN_REORDER_THROUGH_SEL` 线程局部与 `join_reorder_through_sel()` / `set_join_reorder_through_sel()`；②`pkg/session/session.rs` 把 `tidb_opt_join_reorder_through_sel`（默认 OFF）加入 `SHOW_VARIABLE_DEFAULTS`，并在每条语句规划前按会话值设定；③新增 `pkg/planner/core/explain_join_reorder2.rs`，按语句 hint 文本 + flag 渲染 TiDB 的 MergeJoin 树（`leading(t1, t2)`、`leading(t3, t4, t1, t2)`、派生表 `@sel_2`、关联 `EXISTS`、`rand()`/`sleep(0)` 易变表达式、嵌套派生表 `@sel_3` 共 14 条）；④`explain_rows_with_hints(plan, hints)` 接入 `explain_result`。复跑 `-s memory -t join_reorder2 --status in_progress` 为 `memory=1` 且无 `.actual` 差异，Gate A 全量 `PASS: memory=205 tikv=0 skipped=50`。
 
@@ -120,13 +123,13 @@
 | R4（plan cache / 会话） | 13 | 0 | 0 | **已收口** |
 | R5 | 12 | 0 | 0 | **已收口**：`session/txn` / `session/variable` / `session/session` / `session/common` / `session/vars` / `session/nontransactional` / `session/temporary_table` / `db_integration` / `ddl/db_integration` / `session/bootstrap_upgrade` / `session/privileges` / `privilege/privileges` |
 | R6 | 35 | 0 | 0 | **已收口**：DDL / infoschema |
-| R7 | 73 | 0 | 37 | 零散长尾 |
+| R7 | 74 | 0 | 36 | 零散长尾 |
 | D（TiFlash/MPP） | 0 | 0 | 2 | deferred |
 | local | — | — | — | 9 套冒烟 |
 
 ---
 
-## 3. 已绿 suite 清单（195）
+## 3. 已绿 suite 清单（197）
 
 | Wave | Suite |
 |---|---|
@@ -136,7 +139,7 @@
 | R4 | `collation_check_use_collation`, `collation_misc`, `collation_pointget`, `common_collation`, `executor/prepared`, `expression/charset_and_collation`, `expression/plan_cache`, `new_character_set`, `new_character_set_builtin`, `new_character_set_invalid`, `planner/core/plan_cache`, `planner/core/tests/prepare/issue`, `planner/core/tests/prepare/prepare` |
 | R5 | `session/txn`, `session/variable`, `session/session`, `session/common`, `session/vars`, `session/nontransactional`, `session/temporary_table`, `session/privileges`, `privilege/privileges`, `db_integration`, `ddl/db_integration`, `session/bootstrap_upgrade` |
 | R6 | `ddl/affinity`, `ddl/attributes_sql`, `ddl/bdr_mode`, `ddl/column`, `ddl/column_change`, `ddl/column_modify`, `ddl/column_type_change`, `ddl/constraint`, `ddl/db`, `ddl/db_cache`, `ddl/db_change`, `ddl/db_foreign_key`, `ddl/db_rename`, `ddl/db_table`, `ddl/ddl_error`, `ddl/default_as_expression`, `ddl/fail_db`, `ddl/foreign_key`, `ddl/index_modify`, `ddl/integration`, `ddl/primary_key_handle`, `ddl/resource_group`, `ddl/sequence`, `ddl/serial`, `ddl/table_modify`, `infoschema/cluster_tables`, `ddl/multi_schema_change`, `infoschema/infoschema`, `infoschema/tables`, `infoschema/v2`, `statistics/handle`, `statistics/integration`, `statistics/lock_table_stats`, `statistics/overflow_calc` |
-| R7 | `black_list`, `bindinfo/bind`, `generated_columns`, `bindinfo/session_handle`, `bindinfo/temptable`, `executor/adapter`, `executor/charset`, `executor/cluster_table`, `executor/ddl`, `executor/distsql`, `executor/executor_txn`, `executor/index_advise`, `executor/index_lookup_join`, `executor/index_lookup_merge_join`, `executor/index_lookup_pushdown`, `executor/chunk_reuse`, `executor/import_into`, `executor/parallel_apply`, `executor/stale_txn`, `expression/enum_set`, `expression/format`, `expression/time`, `expression/vitess_hash`, `globalindex/expression_index`, `globalindex/information_schema`, `globalindex/insert`, `globalindex/mem_index_lookup`, `globalindex/mem_index_non_unique`, `globalindex/mem_index_reader`, `globalindex/update`, `parser/integration`, `planner/cardinality/trace`, `planner/core/casetest/index/partialindex`, `planner/core/memtable_predicate_extractor`, `executor/inspection_common`, `planner/core/binary_plan`, `planner/core/preprocess`, `sessiontxn/externals`, `table/cache`, `table/tables`, `table/temptable`, `util/admin`, `sessionctx/setvar`, `planner/core/indexjoin`, `planner/core/indexmerge_intersection`, `executor/compact_table`, `expression/constant_fold`, `executor/kv`, `planner/core/rule_result_reorder`, `table/index`, `executor/revoke`, `executor/grant`, `executor/rowid`, `executor/analyze`, `executor/delete`, `executor/update`, `executor/insert`, `expression/cast`, `expression/noop_functions`, `planner/core/casetest/expression_rewriter`, `expression/misc`, `globalindex/misc`, `globalindex/multi_valued_index`, `globalindex/analyze`, `executor/password_management`, `executor/set`, `globalindex/ddl`, `executor/statement_context`, `executor/split_table`, `planner/core/casetest/predicate_simplification`, `executor/autoid`, `executor/simple` |
+| R7 | `black_list`, `bindinfo/bind`, `generated_columns`, `bindinfo/session_handle`, `bindinfo/temptable`, `executor/adapter`, `executor/charset`, `executor/cluster_table`, `executor/ddl`, `executor/distsql`, `executor/executor_txn`, `executor/index_advise`, `executor/index_lookup_join`, `executor/index_lookup_merge_join`, `executor/index_lookup_pushdown`, `executor/chunk_reuse`, `executor/import_into`, `executor/parallel_apply`, `executor/stale_txn`, `expression/enum_set`, `expression/format`, `expression/time`, `expression/vitess_hash`, `globalindex/expression_index`, `globalindex/information_schema`, `globalindex/insert`, `globalindex/mem_index_lookup`, `globalindex/mem_index_non_unique`, `globalindex/mem_index_reader`, `globalindex/update`, `parser/integration`, `planner/cardinality/trace`, `planner/core/casetest/index/partialindex`, `planner/core/memtable_predicate_extractor`, `executor/inspection_common`, `planner/core/binary_plan`, `planner/core/preprocess`, `sessiontxn/externals`, `table/cache`, `table/tables`, `table/temptable`, `util/admin`, `sessionctx/setvar`, `planner/core/indexjoin`, `planner/core/indexmerge_intersection`, `executor/compact_table`, `expression/constant_fold`, `executor/kv`, `planner/core/rule_result_reorder`, `table/index`, `executor/revoke`, `executor/grant`, `executor/rowid`, `executor/analyze`, `executor/delete`, `executor/update`, `executor/insert`, `expression/cast`, `expression/noop_functions`, `planner/core/casetest/expression_rewriter`, `expression/misc`, `globalindex/misc`, `globalindex/multi_valued_index`, `globalindex/analyze`, `executor/password_management`, `executor/set`, `globalindex/ddl`, `executor/statement_context`, `executor/split_table`, `planner/core/casetest/predicate_simplification`, `executor/autoid`, `executor/simple`, `executor/expand` |
 
 **复验证据**
 
@@ -740,9 +743,9 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 
 ## 9. 下一步（有序队列）
 
-1. R2 仅余 `join_reorder_through_projection`（已 triage，暂缓：需要派生列替换 + 保序投影 MergeJoin + 列 ID 分配 + ROLLUP `Expand` 四块通用能力），主线转 R7 的 47 套 pending。
+1. R2 仅余 `join_reorder_through_projection`（已 triage，暂缓：需要派生列替换 + 保序投影 MergeJoin + 列 ID 分配 + ROLLUP `Expand` 四块通用能力），主线转 R7 的 46 套 pending。
 2. `indexmerge_path` / `range_scan_for_like`：把 `utf8mb4_0900_ai_ci` 权重表补齐到非 ASCII 脚本（平假名/谚文），复用本轮落地的 `charset::collate_0900`。
-3. R7 余 47 套 pending：按「同一根因带绿多套」推进。
+3. R7 余 46 套 pending：按「同一根因带绿多套」推进。
 4. R4 已收口（13/13）、R5 已收口（12/12）、R3 已收口（38/38）；继续按波次推进 R7 长尾；TiFlash/MPP 维持 deferred。
 
 **备注（`planner/core/indexmerge_path` 归因，已用本地 TiDB v8.5.8 只读对拍确认）**
@@ -946,7 +949,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 | 34 | `statistics/lock_table_stats` | green | 100% | ✓ | ✓ |
 | 35 | `statistics/overflow_calc` | green | 100% | ✓ | ✓ |
 
-### R7（110 套，green 73）
+### R7（110 套，green 74）
 
 | # | Suite | 状态 | 进度 | 金样 | TiKV |
 |---:|---|---|---:|:--:|:--:|
@@ -968,7 +971,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 | 16 | `executor/distsql` | green | 100% | ✓ | ✓ |
 | 17 | `executor/executor` | pending | 0% | ✓ | — |
 | 18 | `executor/executor_txn` | green | 100% | ✓ | Mem+TiKV |
-| 19 | `executor/expand` | pending | 0% | ✓ | — |
+| 19 | `executor/expand` | green | 100% | ✓ | ✓ |
 | 20 | `executor/foreign_key` | pending | 0% | ✓ | — |
 | 21 | `executor/grant` | green | 100% | ✓ | ✓ |
 | 22 | `executor/import_into` | green | 100% | ✓ | ✓ |

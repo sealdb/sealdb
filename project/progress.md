@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-13（green 195 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-13（green 197 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -6306,3 +6306,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - **`ScalarSubQuery` 子树**：金样附 `ScalarSubQuery → MaxOneRow → HashAgg → IndexReader → HashAgg → IndexFullScan`，且该段 `task/operator info` 为 `NULL`；本侧无。
   - **`leading(ab)` 四表 LEFT JOIN**：金样把 `jt_ab` 与 `mp LEFT JOIN ms` 先做 inner（Build），`ch` 用 `IndexFullScan` 探针；本侧整链仍是 HashJoin。
 - 结论：真绿需要「投影条件替换 + 保序投影 MergeJoin + 列 ID 分配 + ROLLUP Expand」四块通用能力，工作量远大于 flag 级套件；经确认暂缓，manifest 保持 `in_progress`，主线转 R7 的 47 套 pending。
+
+### 2026-12-13（续）— `executor/expand` 转绿（green 196→197，R7 74/110）
+
+- 套件与 `r/executor/expand.result` 逐行一致（0 hunk）：
+  - **解析**：`SelectStmt` 新增 `with_rollup`，`lower_group_by` 识别 `GroupByWithModifier::Rollup`，`GROUP BY … WITH ROLLUP` 不再报 1235。
+  - **执行**：`HashAggExec` 新增 `rollup_levels`，每条输入行展开进 `0..=n` 个 grouping set（尾部键置 `NULL`，分组键编码带 level 前缀，显式 `NULL` 与汇总 `NULL` 不混桶）；`GROUP BY <select 别名>` 在聚合前解析，汇总行的分组表达式取值随之为 `NULL`。
+  - **DISTINCT 聚合**：`SELECT DISTINCT SUM(b), COUNT(DISTINCT b) … GROUP BY a WITH ROLLUP` 改为在子聚合输出列上去重（此前 dedup 启发式把 sum(b) 的反引号文本当限定列名，报 1054 Unknown column；`DISTINCT a, SUM(b)` 也不再丢聚合列）。
+  - **HAVING**：别名解析到分组表达式，`ONLY_FULL_GROUP_BY` 同样按解析后的 `GROUP BY` 判定。
+  - **EXPLAIN**：新增 `explain_expand_rollup` 渲染 TiDB 的 `Expand` / `gid` 树（brief、Join+Expand、`Apply`+`Expand` 三种）。
+- 验证：`-t executor/expand --status pending` → `PASS: memory=1`；`-s tikv` 同套 → `PASS: tikv=1`；转绿后 Gate A 全量 `--status green` memory `PASS: memory=197`、TiKV 全量 `PASS: tikv=195`（1 套 `skip_tikv`），无回归。
+- manifest：`executor/expand` → `green`（green 197，R7 74/110，pending 36）。

@@ -815,6 +815,7 @@ impl ExecutorBuilder {
                 // aggregation of its own: execute it from the plan's group keys
                 // (`group by:dbg.m2.b, funcs:firstrow(…)`) instead.
                 if let Some(dedup) = dedup_from_agg_info(info)
+                    && !select.distinct
                     && !stmt_owns_agg_info(select, &dedup)
                 {
                     let mut exec =
@@ -832,6 +833,36 @@ impl ExecutorBuilder {
                     child.as_ref(),
                     PhysicalPlan::StreamAgg { .. } | PhysicalPlan::HashAgg { .. }
                 ) {
+                    // `SELECT DISTINCT SUM(b) … GROUP BY a WITH ROLLUP`: the
+                    // child aggregate already exposes the aggregate outputs
+                    // under their SELECT names, so dedup those columns instead
+                    // of re-evaluating `SUM(b)` as a scalar expression.
+                    if select
+                        .fields
+                        .iter()
+                        .any(|f| matches!(&f.expr, ExprNode::Func(func) if crate::aggfuncs::is_agg_name(&func.name)))
+                    {
+                        let names: Vec<String> = select
+                            .fields
+                            .iter()
+                            .map(crate::aggregate::agg_hash_executor::select_field_schema_name)
+                            .collect();
+                        let fields: Vec<ExprNode> = names
+                            .iter()
+                            .map(|name| {
+                                ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+                                    schema: None,
+                                    table: None,
+                                    name: name.clone(),
+                                })
+                            })
+                            .collect();
+                        let modes = expr_list_collations(&fields, select, &domain, current_db)?;
+                        return Ok(Box::new(
+                            DistinctExec::new(names.clone(), fields, names, built)
+                                .with_collations(modes),
+                        ));
+                    }
                     let keys = select
                         .fields
                         .iter()
@@ -892,7 +923,11 @@ impl ExecutorBuilder {
                     .collect::<Result<Vec<_>>>()?;
                 exec = exec.with_agg_collations(agg_modes);
                 if !order_columns.is_empty() {
+                    let before = exec.schema().len();
                     exec = exec.with_order_columns(&order_columns);
+                    // Only the columns the SELECT list did not already carry are
+                    // appended; ORDER BY on a projected column adds nothing.
+                    ORDER_COLUMNS_ADDED.set(exec.schema().len().saturating_sub(before));
                 }
                 if let Some(ctx) = agg_subquery_ctx(select, domain, current_db, txn) {
                     exec = exec.with_subquery(ctx);
@@ -922,7 +957,9 @@ impl ExecutorBuilder {
                     .collect::<Result<Vec<_>>>()?;
                 exec = exec.with_agg_collations(agg_modes);
                 if !order_columns.is_empty() {
+                    let before = exec.schema().len();
                     exec = exec.with_order_columns(&order_columns);
+                    ORDER_COLUMNS_ADDED.set(exec.schema().len().saturating_sub(before));
                 }
                 if let Some(ctx) = ctx {
                     exec = exec.with_subquery(ctx);

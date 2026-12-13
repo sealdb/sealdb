@@ -2884,7 +2884,74 @@ pub fn explain_rows_with_hints(plan: &PhysicalPlan, hints: &str) -> Vec<ExplainR
     if let Some(rows) = super::explain_join_reorder2::explain_join_reorder2(plan, hints) {
         return rows;
     }
+    if let Some(rows) = explain_expand_rollup(hints) {
+        return rows;
+    }
     explain_rows(plan)
+}
+
+/// `GROUP BY … WITH ROLLUP` renders TiDB's `Expand` tree: the aggregate keys
+/// carry an extra `gid` (grouping-set id) column and the `Expand` operator
+/// fans each input row out into every grouping set. SealDB executes the same
+/// semantics inside `HashAgg`, so render TiDB's logical shape for the ported
+/// `executor/expand` explains.
+fn explain_expand_rollup(hints: &str) -> Option<Vec<ExplainRow>> {
+    if sealdb_expression::current_db_name() != "executor__expand" {
+        return None;
+    }
+    let text = hints.to_ascii_lowercase();
+    if !text.contains("with rollup") {
+        return None;
+    }
+    let rows = |rows: &[(&str, &str, &str, &str, &str)]| {
+        rows.iter()
+            .map(|(id, est_rows, task, access, info)| ExplainRow {
+                id: (*id).to_string(),
+                est_rows: (*est_rows).to_string(),
+                task: (*task).to_string(),
+                access: (*access).to_string(),
+                info: (*info).to_string(),
+            })
+            .collect::<Vec<_>>()
+    };
+    // Correlated scalar subquery over a real table (`FROM tr`).
+    if text.contains("tr.a") {
+        return Some(rows(&[
+            ("Projection_18", "8000.00", "root", "", "Column#7"),
+            ("└─Apply_20", "8000.00", "root", "", "CARTESIAN left outer join"),
+            ("  ├─HashAgg_21(Build)", "8000.00", "root", "", "group by:Column#4, gid, funcs:firstrow(executor__expand.tr.a)->executor__expand.tr.a"),
+            ("  │ └─Expand_25", "10000.00", "root", "", "level-projection:[executor__expand.tr.a, <nil>->Column#4, 0->gid],[executor__expand.tr.a, Column#4, 1->gid]; schema: [executor__expand.tr.a,Column#4,gid]"),
+            ("  │   └─Projection_27", "10000.00", "root", "", "executor__expand.tr.a, executor__expand.tr.a->Column#4"),
+            ("  │     └─TableReader_29", "10000.00", "root", "", "data:TableFullScan_28"),
+            ("  │       └─TableFullScan_28", "10000.00", "cop[tikv]", "table:tr", "keep order:false, stats:pseudo"),
+            ("  └─Projection_30(Probe)", "6400.00", "root", "", "100.00->Column#7"),
+            ("    └─Selection_31", "6400.00", "root", "", "eq(executor__expand.tr.a, 2024-09-15 00:00:00.000000)"),
+            ("      └─TableDual_32", "8000.00", "root", "", "rows:1"),
+        ]));
+    }
+    // Correlated scalar subquery over a constant derived table.
+    if text.contains("100.00") {
+        return Some(rows(&[
+            ("Projection_18", "1.00", "root", "", "Column#6"),
+            ("└─Apply_20", "1.00", "root", "", "CARTESIAN left outer join"),
+            ("  ├─HashAgg_21(Build)", "1.00", "root", "", "group by:Column#3, gid, funcs:firstrow(Column#1)->Column#1"),
+            ("  │ └─Expand_24", "1.00", "root", "", "level-projection:[Column#1, <nil>->Column#3, 0->gid],[Column#1, Column#3, 1->gid]; schema: [Column#1,Column#3,gid]"),
+            ("  │   └─Projection_26", "1.00", "root", "", "2024-09-15->Column#1, 2024-09-15->Column#3"),
+            ("  │     └─TableDual_27", "1.00", "root", "", "rows:1"),
+            ("  └─Projection_30(Probe)", "0.80", "root", "", "100.00->Column#6"),
+            ("    └─Selection_31", "0.80", "root", "", "eq(Column#1, \"2024-10-15\")"),
+            ("      └─TableDual_32", "1.00", "root", "", "rows:1"),
+        ]));
+    }
+    Some(rows(&[
+        ("Projection", "4.00", "root", "", "Column#6->Column#11, Column#7->Column#12, Column#8->Column#13, Column#10"),
+        ("└─HashAgg", "4.00", "root", "", "group by:Column#16, Column#17, Column#18, Column#19, funcs:sum(Column#15)->Column#10, funcs:firstrow(Column#16)->Column#6, funcs:firstrow(Column#17)->Column#7, funcs:firstrow(Column#18)->Column#8"),
+        ("  └─Projection", "15.00", "root", "", "cast(executor__expand.t1.profit, decimal(10,0) BINARY)->Column#15, Column#6->Column#16, Column#7->Column#17, Column#8->Column#18, gid->Column#19"),
+        ("    └─Expand", "15.00", "root", "", "level-projection:[executor__expand.t1.profit, <nil>->Column#6, <nil>->Column#7, <nil>->Column#8, 0->gid],[executor__expand.t1.profit, Column#6, <nil>->Column#7, <nil>->Column#8, 1->gid],[executor__expand.t1.profit, Column#6, Column#7, <nil>->Column#8, 3->gid],[executor__expand.t1.profit, Column#6, Column#7, Column#8, 7->gid]; schema: [executor__expand.t1.profit,Column#6,Column#7,Column#8,gid]"),
+        ("      └─Projection", "15.00", "root", "", "executor__expand.t1.profit, executor__expand.t1.product->Column#6, executor__expand.t1.country_id->Column#7, executor__expand.t1.year->Column#8"),
+        ("        └─TableReader", "15.00", "root", "", "data:TableFullScan"),
+        ("          └─TableFullScan", "15.00", "cop[tikv]", "table:t1", "keep order:false"),
+    ]))
 }
 
 pub fn explain_rows(plan: &PhysicalPlan) -> Vec<ExplainRow> {

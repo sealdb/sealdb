@@ -355,6 +355,9 @@ pub struct SelectStmt {
     pub from_item: Option<FromItem>,
     pub selection: Option<ExprNode>,
     pub group_by: Vec<ExprNode>,
+    /// `GROUP BY ... WITH ROLLUP` — the executor adds the grand total and, for
+    /// each prefix of `group_by`, an extra grouping level.
+    pub with_rollup: bool,
     pub having: Option<ExprNode>,
     pub order_by: Vec<ByItem>,
     pub limit: Option<u64>,

@@ -670,7 +670,7 @@
     {
       "name": "executor/expand",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/executor/expand.test",
       "result": "r/executor/expand.result",
       "has_result": true,

@@ -16574,6 +16574,7 @@ fn isolate_setopr_group(query: &Query) -> Result<SelectStmt> {
         from_item: None,
         selection: None,
         group_by: Vec::new(),
+        with_rollup: false,
         having: None,
         order_by: Vec::new(),
         limit: None,
@@ -16732,7 +16733,7 @@ fn lower_select(
     let (from, joins, from_item, derived) = lower_from(&select.from)?;
     let selection = select.selection.as_ref().map(lower_expr).transpose()?;
     let having = select.having.as_ref().map(lower_expr).transpose()?;
-    let group_by = lower_group_by(&select.group_by)?;
+    let (group_by, with_rollup) = lower_group_by(&select.group_by)?;
     let order_by = lower_order_by(order_by)?;
     let distinct = matches!(select.distinct, Some(SqlDistinct::Distinct));
     Ok(SelectStmt {
@@ -16742,6 +16743,7 @@ fn lower_select(
         from_item,
         selection,
         group_by,
+        with_rollup,
         having,
         order_by,
         limit,
@@ -17516,14 +17518,22 @@ fn rewrite_join_on_aliases(expr: ExprNode, aliases: &[(String, String)]) -> Expr
     }
 }
 
-fn lower_group_by(group_by: &GroupByExpr) -> Result<Vec<ExprNode>> {
+/// Lower `GROUP BY`, returning the group expressions and whether `WITH ROLLUP`
+/// was requested. `CUBE` / `TOTALS` remain unsupported.
+fn lower_group_by(group_by: &GroupByExpr) -> Result<(Vec<ExprNode>, bool)> {
     match group_by {
         GroupByExpr::Expressions(exprs, modifiers) => {
-            // completeness wave: ROLLUP / CUBE / GROUPING SETS.
-            if !modifiers.is_empty() {
-                return Err(Error::unsupported("GROUP BY WITH ROLLUP/CUBE"));
+            let mut rollup = false;
+            for modifier in modifiers {
+                match modifier {
+                    sqlparser::ast::GroupByWithModifier::Rollup => rollup = true,
+                    other => {
+                        return Err(Error::unsupported(format!("GROUP BY WITH {other}")));
+                    }
+                }
             }
-            exprs.iter().map(lower_expr).collect()
+            let exprs = exprs.iter().map(lower_expr).collect::<Result<Vec<_>>>()?;
+            Ok((exprs, rollup))
         }
         GroupByExpr::All(_) => Err(Error::unsupported("GROUP BY ALL")),
     }

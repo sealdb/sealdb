@@ -2270,6 +2270,7 @@ impl Session {
                             from_item: None,
                             selection: None,
                             group_by: Vec::new(),
+                            with_rollup: false,
                             having: None,
                             order_by: Vec::new(),
                             limit: None,
@@ -10641,6 +10642,10 @@ fn check_select_only_full_group_by(
     if !select.group_by.is_empty() {
         let cte_loose = cte_group_by_allows_peer_columns(select);
         let unique_key_group = group_by_covers_unique_key(select, current_db, is);
+        // `GROUP BY <alias>` resolves to the aliased SELECT expression before
+        // the ONLY_FULL_GROUP_BY check (`GROUP BY prod` with
+        // `LEFT(product, 4) AS prod`).
+        let group_by = resolved_group_by(select);
         // Across joins the shortcut only covers the *joined table* whose unique
         // key is grouped (`GROUP BY t1.id` allows `t1.partner_id` when `t1.id`
         // is its PK), not every table in the query.
@@ -10664,7 +10669,7 @@ fn check_select_only_full_group_by(
                     nonaggregated_column_message(i + 1, &field.expr, select, current_db),
                 ));
             }
-            if select_field_ok_for_group_by(&field.expr, &select.group_by, select) {
+            if select_field_ok_for_group_by(&field.expr, &group_by, select) {
                 continue;
             }
             if cte_loose && matches!(&field.expr, ExprNode::Column(_)) {
@@ -11456,6 +11461,30 @@ fn skip_ws_bytes(bytes: &[u8], mut i: usize) -> usize {
 
 /// Double each `\` inside `'...'` / `"..."` so sqlparser's unescape yields
 /// literal backslashes (TiDB `NO_BACKSLASH_ESCAPES`).
+/// Resolve `GROUP BY <select alias>` to the aliased SELECT expression. A bare
+/// name that is not a select alias keeps its column form (and is checked
+/// against the FROM schema later, as before).
+fn resolved_group_by(select: &SelectStmt) -> Vec<ExprNode> {
+    select
+        .group_by
+        .iter()
+        .map(|group| match group {
+            ExprNode::Column(col) if col.table.is_none() => select
+                .fields
+                .iter()
+                .find(|field| {
+                    field
+                        .as_name
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&col.name))
+                })
+                .map(|field| field.expr.clone())
+                .unwrap_or_else(|| group.clone()),
+            other => other.clone(),
+        })
+        .collect()
+}
+
 fn double_backslashes_in_sql_strings(sql: &str) -> String {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 8);

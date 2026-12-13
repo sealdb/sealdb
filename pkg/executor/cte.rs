@@ -139,6 +139,7 @@ pub fn eval_named_cte(
         from_item: None,
         selection: None,
         group_by: Vec::new(),
+        with_rollup: false,
         having: None,
         order_by: Vec::new(),
         limit: None,

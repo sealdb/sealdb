@@ -1332,6 +1332,7 @@ fn dml_scan_select(
         from_item: None,
         selection,
         group_by: Vec::new(),
+        with_rollup: false,
         having: None,
         order_by: Vec::new(),
         limit: None,
@@ -25747,7 +25748,14 @@ fn build_agg_plan(
     // matches the aggregate's own output names and needs no wrapper.
     // HAVING builds its own output projection above the aggregate (and needs
     // the aggregate itself as the rule's input), so it owns the wrapper.
-    if cop_capable
+    //
+    // The wrapper only exists for the operator tree TiDB prints: its exprs are
+    // ExplainInfo text and the aggregate executor already emits the SELECT-list
+    // columns under those names, so an execution build skips it (a mixed field
+    // like `SUM(x)/COUNT(*)` would otherwise be re-evaluated as a scalar call
+    // above the aggregate).
+    if in_explain_build()
+        && cop_capable
         && select.having.is_none()
         && order_layout.is_none()
         && select

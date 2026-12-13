@@ -451,7 +451,42 @@ fn can_push_through_agg(expr: &ExprNode, select: &SelectStmt) -> bool {
     if expr_has_agg(expr) {
         return false;
     }
-    cols_in_group_by(expr, select)
+    // Every non-aggregate column is a bare grouping column, or the predicate
+    // contains a whole grouping *expression* (`HAVING prod = 'X'` with
+    // `GROUP BY prod` aliasing `UPPER(product)`) so it is constant per group.
+    cols_in_group_by(expr, select) || contains_group_expr(expr, select)
+}
+
+/// Resolve `GROUP BY <select alias>` to the aliased SELECT expression.
+fn resolved_group_by(select: &SelectStmt) -> Vec<ExprNode> {
+    select
+        .group_by
+        .iter()
+        .map(|group| match group {
+            ExprNode::Column(col) if col.table.is_none() => select
+                .fields
+                .iter()
+                .find(|field| {
+                    field
+                        .as_name
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&col.name))
+                })
+                .map(|field| field.expr.clone())
+                .unwrap_or_else(|| group.clone()),
+            other => other.clone(),
+        })
+        .collect()
+}
+
+/// True when `expr` repeats a non-column grouping expression verbatim, which
+/// makes the predicate a function of the group key alone.
+fn contains_group_expr(expr: &ExprNode, select: &SelectStmt) -> bool {
+    let text = expr.restore_string().to_ascii_lowercase();
+    resolved_group_by(select)
+        .iter()
+        .filter(|group| !matches!(group, ExprNode::Column(_)))
+        .any(|group| text.contains(&group.restore_string().to_ascii_lowercase()))
 }
 
 /// Strip aggregate comparisons from DNF/CNF so a residual OR/AND can still
@@ -526,8 +561,7 @@ fn is_agg_name(name: &str) -> bool {
 }
 
 fn cols_in_group_by(expr: &ExprNode, select: &SelectStmt) -> bool {
-    let group: Vec<String> = select
-        .group_by
+    let group: Vec<String> = resolved_group_by(select)
         .iter()
         .filter_map(|e| match e {
             ExprNode::Column(c) => Some(c.name.to_ascii_lowercase()),
