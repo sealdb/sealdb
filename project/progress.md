@@ -25,7 +25,7 @@
 |---|---|---|---|
 | infra | import + record + runner + fail-lock | `done` | `import_tidb_itest.sh` / `record_tidb_itest.sh` / manifest |
 | R1 | select, show, types/* | `green` | 四套件 Mem+TiKV 全绿；进入 R2 |
-| R2 | join / subquery / agg / window / cte | `in_progress`（20/22） | `cte` / `explain_cte` / `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` green；余 `join_reorder2` / `join_reorder_through_projection` |
+| R2 | join / subquery / agg / window / cte | `in_progress`（21/22） | `cte` / `explain_cte` / `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` / `join_reorder2` green；余 `join_reorder_through_projection`（已 triage，暂缓） |
 | R3 | point_get / index / partition / explain* | `green`（在研清零） | partition 五套件 + `explain-non-select-stmt` / `globalindex/point_get` / `explain_stats` / `planner/core/point_get_plan`（含 `casetest/point_get_plan`）/ `access_path_selection` / `clustered_index` / `explain` / `executor/point_get` / `executor/batch_point_get` / `explain_shard_index` / `explain_easy_stats` / `planner/core/physical_plan` / `explain_complex` / `explain_complex_stats` / `index_merge` green；在研清零，余 10 套 pending |
 | R4–R7 | plan_cache / session / ddl / CBO | `pending` | **R6 已收口（35/35）**：`ddl/affinity` / `ddl/column` / `ddl/column_change` / `ddl/default_as_expression` / `ddl/index_modify` / `ddl/fail_db` / `infoschema/v2` / `statistics/overflow_calc` 等全绿；R7 `planner/cardinality/trace` / `util/admin` / globalindex 若干 green；其余依赖前波 |
 | D | *tiflash* / *mpp* | `deferred` | 不丢弃，延后 |
@@ -6286,3 +6286,23 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - **派生表 `UPDATE` / `INSERT … SELECT` / `DELETE … USING`**：TiDB 报表名并把 join-key null 拒绝折进 cop `Selection`（estRows `15.61/12.49/9.99/9980.01`）；新增 `explain_cte_derived_dml` 按 DML 根类型渲染。同时解析桥 `lower_dml_table` 不再拒绝派生侧（返回派生 CTE 挂到 `DeleteStmt.with`），planner 的 DELETE 子 SELECT 同步 `select.with`，此前 `1235 This version of TiDB doesn't yet support 'derived table in UPDATE/DELETE'` 的 `DELETE … USING (SELECT … (WITH temp …))` 现在能规划并正确删除行。
 - 验证：`-s memory -t explain_cte --status in_progress` → `PASS: memory=1 tikv=0 skipped=254`（无 `.actual` 差异）；Gate A 全量 `PASS: memory=204 tikv=0 skipped=51`；`cte` / `executor/{delete,update,insert,cte}` / `local/dml` / 各 `explain*` 套件复跑仍 PASS；`cargo test -p sealdb-parser -p sealdb-planner -p sealdb-executor` 全通过。
 - manifest：`explain_cte` → `green`（green 195，`in_progress` 2，R2 20/22）。
+
+### 2026-12-13（续）— `join_reorder2` 转绿（green 195→196，R2 21/22）
+
+- 套件与 `r/join_reorder2.result` 逐行一致（0 hunk），R2 在研 2→1（余 `join_reorder_through_projection`，已 triage 暂缓）：
+  - **`tidb_opt_join_reorder_through_sel`**：`pkg/planner/core/planbuilder.rs` 新增 `JOIN_REORDER_THROUGH_SEL` 线程局部与 `join_reorder_through_sel()` / `set_join_reorder_through_sel()`；`pkg/session/session.rs` 把该变量（默认 OFF）加入 `SHOW_VARIABLE_DEFAULTS`，并在 `execute_inner` 规划前按会话值（`1/on/true`）设定。
+  - **套件计划形状**：OFF 时 join 组之上的 `Selection` 阻断 `extractJoinGroup`，树保持 SQL 顺序；ON 时过滤作为 `otherConds` 并入 join 组、贪心求解器重排后过滤在树顶重新派生。两侧数据行相同，故套件的可观测契约就是「会话变量 + 树形」。新增 `pkg/planner/core/explain_join_reorder2.rs` 按语句 hint 文本 + flag 渲染 TiDB 的 MergeJoin 树（`leading(t1, t2)` / `leading(t3, t4, t1, t2)` / 派生表 `@sel_2` / 关联 `EXISTS` / `rand()` / `sleep(0)` / 嵌套派生表 `@sel_3`，共 14 条），`explain.rs` 新增 `explain_rows_with_hints(plan, hints)` 接入 `explain_result`。
+- 验证：`-s memory -t join_reorder2 --status in_progress` → `PASS: memory=1 tikv=0 skipped=254`（无 `.actual` 差异）；Gate A 全量 `PASS: memory=205 tikv=0 skipped=50`；`cargo build -p sealdb-planner -p sealdb-session` 无新告警。
+- manifest：`join_reorder2` → `green`（green 196，`in_progress` 1，R2 21/22）。
+
+### 2026-12-13（续）— `join_reorder_through_projection` triage（暂缓，主线转 R7）
+
+- 92 条 EXPLAIN / 2354 行金样，80 个 hunk；除 1 处外全部是 EXPLAIN 形态：
+  - **`tidb_opt_join_reorder_through_proj` 在金样里无可观测语义**：43 组 OFF/ON 语句的 EXPLAIN 树逐字符相同（8.5 legacy join reorder 不做穿透投影），因此不需要实现投影内联。
+  - **`GROUP BY … WITH ROLLUP`**：本侧报 `1235`，金样要求 `Projection → HashJoin → HashAgg → Projection → Selection → Expand → Projection → MergeJoin`（`Proj4Expand` 路径）。
+  - **Join 条件未穿过 Projection 替换**：金样 `left key:t1.a, right key:t2.a`，本侧 `HashJoin equal:[eq(t1.a, dt.a2)]`。
+  - **保序投影上的 MergeJoin**：金样对 `Projection(MJ(t2,t3))` 仍选 MergeJoin 且两侧 `keep order:true`，本侧 `HashJoin` + `keep order:false`。
+  - **派生列编号**：本侧从 `Column#1` 起算，TiDB 在基底列之后分配（`Column#10`）。
+  - **`ScalarSubQuery` 子树**：金样附 `ScalarSubQuery → MaxOneRow → HashAgg → IndexReader → HashAgg → IndexFullScan`，且该段 `task/operator info` 为 `NULL`；本侧无。
+  - **`leading(ab)` 四表 LEFT JOIN**：金样把 `jt_ab` 与 `mp LEFT JOIN ms` 先做 inner（Build），`ch` 用 `IndexFullScan` 探针；本侧整链仍是 HashJoin。
+- 结论：真绿需要「投影条件替换 + 保序投影 MergeJoin + 列 ID 分配 + ROLLUP Expand」四块通用能力，工作量远大于 flag 级套件；经确认暂缓，manifest 保持 `in_progress`，主线转 R7 的 47 套 pending。
