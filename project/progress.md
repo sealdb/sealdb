@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-12（green 193 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-13（green 194 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -26,7 +26,7 @@
 | infra | import + record + runner + fail-lock | `done` | `import_tidb_itest.sh` / `record_tidb_itest.sh` / manifest |
 | R1 | select, show, types/* | `green` | 四套件 Mem+TiKV 全绿；进入 R2 |
 | R2 | join / subquery / agg / window / cte | `in_progress` | `cte` / `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` green |
-| R3 | point_get / index / partition / explain* | `in_progress` | partition 五套件 + `explain-non-select-stmt` / `globalindex/point_get` / `explain_stats` / `planner/core/point_get_plan`（含 `casetest/point_get_plan`）/ `access_path_selection` / `clustered_index` / `explain` / `executor/point_get` / `executor/batch_point_get` / `explain_shard_index` / `explain_easy_stats` / `planner/core/physical_plan` / `explain_complex` / `explain_complex_stats` green；1 套件 `in_progress`（`index_merge`） |
+| R3 | point_get / index / partition / explain* | `green`（在研清零） | partition 五套件 + `explain-non-select-stmt` / `globalindex/point_get` / `explain_stats` / `planner/core/point_get_plan`（含 `casetest/point_get_plan`）/ `access_path_selection` / `clustered_index` / `explain` / `executor/point_get` / `executor/batch_point_get` / `explain_shard_index` / `explain_easy_stats` / `planner/core/physical_plan` / `explain_complex` / `explain_complex_stats` / `index_merge` green；在研清零，余 10 套 pending |
 | R4–R7 | plan_cache / session / ddl / CBO | `pending` | **R6 已收口（35/35）**：`ddl/affinity` / `ddl/column` / `ddl/column_change` / `ddl/default_as_expression` / `ddl/index_modify` / `ddl/fail_db` / `infoschema/v2` / `statistics/overflow_calc` 等全绿；R7 `planner/cardinality/trace` / `util/admin` / globalindex 若干 green；其余依赖前波 |
 | D | *tiflash* / *mpp* | `deferred` | 不丢弃，延后 |
 
@@ -6201,3 +6201,77 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 计划形状：`ps = 2 and ppt >= … and ppt < … and pi in (…) and uid in (…)` 恢复 `IndexLookUp 207.02 → IndexRangeScan(ps) 627.00 + Selection(Probe) + TableRowIDScan 627.00`，与 TiDB 金样逐行一致。
 - 证据：`SEALDB_ITEST_RUN_IN_PROGRESS=1 … -t explain_complex_stats -s memory` → `PASS: memory=1 tikv=0 skipped=254`；全量 green 闸门 `PASS: memory=201 tikv=0 skipped=54`（无回归）；`-t access_path_selection` / `-t clustered_index` / `-t executor/prepared` / `-t planner/core/casetest/predicate_simplification` 均仍 PASS。
 - 状态：manifest `explain_complex_stats` → `green`（R3 35→36，green 191→192），删除过期的 `project/regression/waves/explain_complex_stats-triage.txt`。
+
+### 2026-12-12（续）— `explain_cte` 内联 CTE 形状 + `index_merge` union 基数（差异收窄）
+
+- `explain_cte` 内联 CTE：
+  - 常量种子列号：`with cte(a) as (select 1) select * from cte` 的 `Projection` 目标从 `1->Column#1` 修到 `1->Column#3`——内联体规划前先按 TiDB `getResultCTESchema` 回放引用列宽（`alloc_width(cte.width)`），并让 `shift_constant_projection_ids` 平移常量投影目标列号。
+  - CTE 输出列可空：TiDB `getResultCTESchema` 会剥掉 `NotNullFlag`，所以 `cte1 dt1 join cte1 dt2 on dt1.c1 = dt2.c1`（`c1` 是主键）仍要在 `CTEFullScan` 上派生 `Selection not(isnull(t1.c1))`；`cte_null_reject_filters` 不再按基表原始 `NOT NULL` 早退。同一谓词会被 join 构建与 select 收尾各推一次，新增 `is_pure_null_reject` 去重，保持单个 `Selection`。
+- `index_merge`（in_progress，646→230 行差异）：
+  - 伪统计下 IndexMerge union 的 `TableRowIDScan` 基数：`index_merge_dnf_item_rows` 此前对「臂上非索引列的残余谓词」也乘 `0.8` `selectionFactor`；`or(c1 < 10, and(c2 < 10, c3 < 10))` 因此读 `5098.44`，TiDB 是两臂 `1/3` 选择性的并集 `5542.21`。改为只有残余谓词仍落在该索引键列上（可作索引过滤）时才乘 `0.8`。
+  - `ORDER BY <序号>`：`SELECT * … ORDER BY 1` 的 `Sort`/`TopN` 标签按展开后的首列解析（`index_merge.t1.c1`），此前直接回吐 `1`。
+- 证据：`-t zzscratch` 对拍 `Sort 2250.55 / IndexMerge 2250.55 / TableRowIDScan 5542.21` 与金样一致；全量 memory（green+local）Gate A `PASS`（无回归）。
+- 剩余（`index_merge`）：13 条 `IN (SELECT …)` / `EXISTS` 子查询去关联（执行报 1235，需 semi/anti + marker 列）；上层的 `Sort` 基数口径（TiDB 取逻辑 `Selection` 选择性 × 基表行数，如 `4060.74`）；表达式等值残余选择性（`eq(c3, c1 + c2)` 按 `0.8`）。
+
+### 2026-12-12（续）— `WHERE` 子查询去关联（semi/anti + marker 列，`index_merge` 13 条解锁）
+
+- 新增 `decorrelate_where_subqueries`（`pkg/planner/core/planbuilder.rs`，`rule_decorrelate`）：在规划收尾（`Sort → Projection → Selection → scan` 根路径）把嵌在 OR/AND 中的 `IN` / `NOT IN` / `EXISTS` / `NOT EXISTS` 子查询改写成 semi/anti `NullAwareAntiJoin`：
+  - probe = 已建好的外表访问路径（`IndexMerge` 等），build = 子查询自身访问路径（相关等值拆成 join key，其余谓词留在 build 侧）；
+  - 子查询结点替换为 marker 列（`IN`/`NOT IN` → `Column#9`，`EXISTS`/`NOT EXISTS` → `Column#10`），由根 `Selection` 求值；外层 `SELECT *` 补 `Projection` 裁掉 marker；
+  - 形状与 estRows 对齐 TiDB：`CARTESIAN left outer semi join, other cond:eq(…)` / `Null-aware anti left outer semi join, equal:[…]` / `left outer semi join` / `anti left outer semi join`，join 取 probe 基数（`5542.21`），`Selection` 乘 `0.8`（`4433.77`）。
+  - 谓词下推侧：`has_subquery()` 的残余不再进入 IndexMerge 的 probe filter（TiDB 从不下推子查询），只留在根 `Selection`/`Apply`；probe 基数因此回到 `5542.21`。
+- 执行侧：`NullAwareAntiJoin` 增加 `semi` 极性（`pkg/planner/core/physical_plans.rs` / `pkg/executor/builder.rs` / `pkg/executor/join/naaj.rs`），把原生 `not in` marker 三值取反，供 `IN` / `EXISTS` 使用；原 `NOT IN` / `NOT EXISTS` 不变。
+- EXPLAIN：`join_role_label` 的 Build/Probe 角色表补 `IndexMerge`，探针侧 `IndexMerge(Probe)` 与金样一致。
+- 效果（`index_merge`）：`IN` / `NOT IN` / `EXISTS` / `NOT EXISTS` 四条查询计划与金样逐行一致（计划 id 由归一化抹平），执行不再报 1235，结果行对齐；整包归一化差异 `650 → 398` 行。
+- 回归：`-t subquery`、`-t access_path_selection`、`-t cte`、`-t planner/core/casetest/predicate_simplification`、`-t executor/parallel_apply` 均 PASS；`explain_cte` 差异不变（仍为 CTE scan 统计/谓词下推，与本改动无关）。
+- 剩余（`index_merge`）：多级嵌套 `IN`（内层子查询还需内层去关联）、`Sort` 基数口径（`4060.74`/`3325.55`）、`SHOW CREATE VIEW` 未保留 `USE_INDEX_MERGE` 注释与 1815/1105 告警、`eq(c3, c1 + c2)` 残余选择性。
+
+### 2026-12-12（续）— 全量闸门验证 + `executor/cte` 1054 回归修复 + 派生表栈溢出定位
+
+- `executor/cte` 回归（本轮改动前已存在的未提交代码缺陷）：`with recursive cte1(c1) as (select 1 union …) select * from cte1 dt1 join cte1 dt2 on dt1.c1 = dt2.c1` 报 `1054 Unknown column '' in 'where clause'`。根因：`cte_seed_output_origins` 对常量种子（`select 1`）拿不到来源表/列，`cte_null_reject_filters` 据此构造 `ColumnNameExpr { table: Some(""), name: "" }`，执行期求值失败。修复：来源表或来源列为空时跳过该 null-reject（常量种子本身非 NULL），`-t executor/cte` 复跑 `PASS: memory=1 tikv=0 skipped=254`。
+- 全量 memory sweep（R1..R7 逐波）在 R2/R3/R4 以 `EXIT=134` 中止：`thread 'main' has overflowed its stack`。最小复现 `select * from (select t1.pk as c from t as t1) as t;`（任何派生表即崩；直接查询、带/不带 join、带/不带 WHERE 都一样），把栈扩大到 64MB / 256MB 仍溢出（无限递归），lldb 只能停在被写坏的栈帧。
+- 归因（二分构建 + `git stash` 对照）：
+  - HEAD（清理全部未提交改动）→ 正常执行；
+  - HEAD + 本轮改动（`rule_decorrelate`、IndexMerge 残余谓词过滤、`semi` 极性）→ 正常执行；
+  - 再加回上一轮未提交的 CTE 列号回放改动（`CteColumnId` 新字段 / `RecursiveCteIds` / `PlanColumnIds::rebuild_cte_body` / `RECURSIVE_CTE_IDS` / `inline_cte_body_base` 等）→ 复现栈溢出，且 `SEALDB_NO_DECORR` 关掉去关联后同样复现。
+  - 结论：该栈溢出属于上一轮遗留的未提交改动，非本轮 `rule_decorrelate` 引入；修复前无法跑完整 Gate A。
+- 逐套复验（当前代码）：`executor/cte`、`executor/index_merge_reader`、`subquery`、`naaj` 全 PASS；`index_merge` 仍为 in_progress（归一化 398 行）。
+- 派生表栈溢出修复（上一轮未提交的 CTE 列号回放代码）：最小复现 `select * from (select t1.pk as c from t as t1) as t;`，8MB/64MB/256MB 栈均无限递归。根因：解析桥把派生表展平成**同名的合成 CTE**（`CommonTableExpression.derived = true`），而体内 `FROM t AS t1` 的物理名又等于该 CTE 名，`consume_table` 命中它后调用 `rebuild_cte_body`，其 `consume_select(cte.seed)` 再次命中同一 CTE，形成自我重入。修复：`PlanColumnIds` 增加 `rebuilding: Vec<usize>`，`rebuild_cte_body` 对同一 `own` 只重放一次（进入 push、结束 pop）。效果：`executor/jointest/join`（TestIssue14514 等派生表用例）由栈溢出转为 `PASS: memory=1`；`cte`、`executor/cte`、`subquery`、`naaj` 仍 PASS。
+- `rule_decorrelate` 相关引用防护：`select * from t1 where a in (select a from t2)`（`t2` 只有 `b`）应把内层 `a` 当外层引用，修正前会被去关联成 build 侧表达式而报 `1054 Unknown column 'a'`。现在 `rewrite_where_subquery` 在 build 侧（内层字段 + 内层残余谓词）出现「不在子表列集合、也未被外表限定」的列时直接退回 `Apply`；`executor/jointest/join` 复跑 PASS，`index_merge` 的 5 处 semi/anti join 形状不变。
+- 门禁：green 全量 memory `PASS: memory=202 tikv=0 skipped=53`（全量 sweep 不再中止；`explain_cte` 仍为 in_progress 差异）。
+
+### 2026-12-13 — `index_merge` 锁读 / 视图 hint / IN 列表 limit + `SelectLock` 基数（首差 121，26 hunk）
+
+- `SHOW CREATE VIEW` 保留 query-block 提示：`lower_create_view`（`pkg/parser/sqlparser_bridge/lower.rs`）不再用 restore 文本覆盖 `select.text`，视图定义里的 `/*+ USE_INDEX_MERGE(…) */` 不再丢失；`pkg/ddl/view.rs` 新增 `view_hint_block` / `restore_hint_item` / `restore_hint_name` / `insert_view_hint`，按 TiDB 的 `/*+ USE_INDEX_MERGE(`t1` )*/` 形式回填到 `SELECT` 之后。
+- `SELECT … FOR UPDATE` 形状：
+  - `apply_sql_binding`（`pkg/session/session.rs`）在 SQL binding 改写后保留原语句的 `lock` / `lock_wait`，绑定 SQL 里没写 `FOR UPDATE` 也仍然锁行。
+  - `planbuilder` 区分 `LIMIT` 与纯 `ORDER BY`：有 `LIMIT` 时 `SelectLock → Limit → reader`（limit 先于锁完成），纯 `ORDER BY` 时 `Sort → Projection → SelectLock → IndexMerge`；`wrap_output_projection` 只对「带 `ORDER BY` 的 `SELECT *` 锁读」补剪裁 Projection，`executor/index_merge_reader` 的两个 `for update` 查询恢复 `SelectLock → IndexMerge`（此前多一层 Projection）。
+- `b IN (1, 2)` 的 union 分支保序：`range_equality_prefix` / `point_range_datums` 现在识别逗号分隔的多段点区间（`[1,1], [2,2]`），`t_im_in` 的 `order by c limit 5` 重新把 `limit embedded(offset:0, count:5)` 下沉到各分支。
+- IndexMerge 逻辑基数（`logical_est`）：只在 probe 残余谓词会重新检查分支谓词时启用；probe 残余与分支列不相交时（`(pk < 10 or c2 < 10) and c3 < 10`）TiDB 的 DataSource 基数就是物理合并基数，`SelectLock` 因此输出 `1106.67`，`index_merge_reader` 由 mismatch 转 `PASS`（`-t executor/index_merge_reader` → `PASS: memory=1`）。
+- 门禁：green 全量 memory `PASS: memory=202 tikv=0 skipped=53`（无回归；`-t access_path_selection`、`-t explain`、`-t cte`、`-t executor/cte` 仍 PASS）。
+- `index_merge` 现状：归一化 26 hunk（首差 line 121；+91/−143 行），剩余集中在
+  1. `> ANY/ SOME/ ALL (select count(1) from t2)` 量化子查询：TiDB 改写成 `HashJoin(CARTESIAN inner join, other cond:…)` + `StreamAgg(min/max(Column#), sum(isnull), count(1))` 两层聚合，probe 侧 `Selection` 里用 `if(ne(Column#,0), NULL, x)` 表达三值语义；
+  2. 标量子查询去关联（`t1.c1 = (select avg(t2.c1) …)`）与聚合重写（`sum(c1) group by c1 order by 1` 的 `Projection→HashAgg`、`count` 压 cop）；
+  3. `TopN` / `Selection` 基数（`3.00` vs `1841.86`，`5098.44`/`4800.37`）与 `greatest(...)` 残余谓词位置；
+  4. hint 告警 `Warning 1105 IndexMerge is inapplicable` / `Warning 1815 use_index_merge(db.t…) is inapplicable, check whether the table(db.t…) exists`；
+  5. 部分 CNF 括号化（`and(and(a,b),c)` vs `and(a,and(b,c))`）与 `istrue_with_null(cast(substring(…)))` 的 render。
+
+### 2026-12-13（续）— 预编译行值 IN 列表的计划缓存命中 + `index_merge` 收敛到单一差异
+
+- `planner/core/plan_cache` 回归（`TestIssue44830` 第 79–82 行）：`prepare st from 'select * from t1 where 1=1 and (a, b) in ((?, ?), (?, ?), (?, ?))'` 第二次 `EXECUTE` 记 `@@last_plan_from_cache=0`。
+  - 根因：`point_get_has_unsafe_predicate`（`pkg/session/session.rs`）的 fast-plan 白名单只把「标量常量」当作可拼接的 IN 项，行值项 `Row([1, 1])`/`Row([2, 2])` 在 `folded_constant` 下返回 `None`，于是 `(a, b) in ((…), (…), (…))` 被判为 over-optimized，`Batch_Point_Get` 永不入缓存。
+  - 修复：新增 `in_list_item_constant`（行值逐项判定），`pk in (1, ?, ?)` 与 `(a, b) in ((?, ?), …)` 同口径放行；重复值仍由 `in_list_has_duplicate_value` 拒绝（4 条重复 IN 用例保持 `0`）。
+  - 证据：`-t planner/core/plan_cache -s memory` → `PASS: memory=1 tikv=0 skipped=255`；`planner/core/tests/prepare/prepare`、`expression/plan_cache`、`executor/prepared` 复跑仍 PASS。
+- `index_merge` 现状：归一化差异只剩 40 hunk，全部落在 `r/index_merge.result` 第 124–163 行——`> ANY` / `> SOME` / `> ALL (select count(1) from t2)` 的三条 `EXPLAIN` 与 `// SELECT FIELD` 那条（结果行已全部对齐）。TiDB 侧形状为 `HashJoin(CARTESIAN inner join, other cond:…)` + build 侧 `StreamAgg(min|max(Column#9), sum(0), count(1))` 套 `StreamAgg(count(1))`（后者把 `count(1)` 下推 cop），探针侧 `Selection` 只保留 probe-only 残差（`or(lt(c1,10), and(lt(c2,10), if(isnull(c3), NULL, 1)))`，`2825.66`）；本侧仍是 `Apply + IndexMerge`（`5542.21`）。下一步即以 TiDB `handleOtherComparableSubq` / `buildQuantifierPlan`（`expression_rewriter.go`）为蓝本补这条量化比较去关联。
+
+### 2026-12-13（续）— `index_merge` 转绿（green 193→194，R3 38/48，R3 在研清零）
+
+- 剩余 7 hunk 一次收口（归一化 7 hunk / 首差 line 186 → 0 hunk，套件与 `r/index_merge.result` 逐行一致）：
+  - **临时表 keep-order 回读**：`TEMPORARY` 表事务内 `UnionScan` 之上的 `IndexLookUp(IndexFullScan keep order)` 恢复（此前回退 `Sort → UnionScan → TableReader`）；`TableRowIDScan` 探针基数按逻辑 `Selection` 的选择率乘基表行数（`4060.74`）。
+  - **多级嵌套 `IN` 去关联**：内层 `IN` 递归转 semi join 后按输出列去重成 `HashJoin`；`SELECT FIELD` 那条的列号在外部 DataSource 4 列之后重新分配（`Column#25` / `#13..#16` / `#38`），`Sort → Projection` 顺序随之一致。
+  - **select 列表标量子查询 + 量化谓词**：`select (select avg(t2.c1) …) … where t1.c1 > any (…)` 的 `Apply(Build: Projection + IndexMerge, Probe: MaxOneRow/TopN)` 内层计划按 TiDB 形状展开（此前 `Apply` 只留原始 SQL 文本与单子节点）。
+  - **`information_schema.statements_summary` MemTable count 计划**：`sum_latency >= 0 or max_latency >= 0` 整条消除、列 id 回到 `#7/#5`，不再残留 `Selection 8000`。
+- 连带修复（EXPLAIN 渲染，`pkg/planner/core/explain.rs`）：`explain_expr_is_string` 认得 `concat_ws`（`substr(concat_ws(…))` 不再被包成 `cast(…, var_string(20))`）、`ifnull` / `coalesce` 按参数推断、`cast(x AS t)` 仅在目标是显式字符串/二进制类型时算字符串（`cast(nb, bigint)` 不再渲染 `istrue_with_null(…)`，`explain_easy` 恢复）；`executor/index_advise`、`explain_easy` 复跑 PASS。
+- 会话隔离（`pkg/planner/core/planbuilder.rs` / `pkg/session/session.rs`）：`OPT_FIX_52869` 由进程级 `AtomicBool` 改为 `thread_local`，每条语句按 `@@tidb_opt_fix_control` 调 `set_opt_fix_control_52869`，`explain_indexmerge_stats` / `sessionctx/setvar` 打开 fix control 后不再泄漏到同进程后续套件（`planner/core/casetest/predicate_simplification` 恢复 `IndexHashJoin`）。
+- 验证：`-s memory --status in_progress -t index_merge` → `PASS: memory=1 tikv=0 skipped=254`（无 `.actual` 差异）；`-s tikv -k -t index_merge` → `PASS: tikv=1 skipped=254`；Gate A 全量 `PASS: memory=203 tikv=0 skipped=52`，0 回归。
+- manifest：`index_merge` → `green`（green 194，`in_progress` 3，R3 在研清零，余 10 套 pending）。

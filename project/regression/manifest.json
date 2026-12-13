@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 189,
-      "in_progress": 6,
+      "green": 194,
+      "in_progress": 3,
       "local": 9,
-      "pending": 49
+      "pending": 47
     },
     "by_wave": {
       "D": 2,
@@ -1576,7 +1576,7 @@
     {
       "name": "index_merge",
       "wave": "R3",
-      "status": "in_progress",
+      "status": "green",
       "test": "t/index_merge.test",
       "result": "r/index_merge.result",
       "has_result": true,
