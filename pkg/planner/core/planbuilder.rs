@@ -1987,6 +1987,9 @@ impl PlanBuilder {
         select.limit = delete.limit;
         // Flattened `t1 JOIN t2 JOIN t3` chain: the child scan sees every side.
         select.joins.extend(delete.additional_joins.iter().cloned());
+        // Derived sides the parser kept as subqueries (`(SELECT …) t`) travel
+        // as inline CTEs on the DELETE, exactly like `UPDATE`.
+        select.with = delete.with.clone();
         // TiDB's DML children read the row handle only, which lets a covering
         // secondary index serve the scan (`Delete → IndexReader`). For an
         // integer PK the handle is the PK column itself.
@@ -30604,6 +30607,35 @@ fn rewrite_where_subquery(
     }
     let outer_tbl = select.from.as_ref()?;
     let outer_name = outer_tbl.resolve_name().to_string();
+    // `EXISTS (WITH … SELECT … FROM cte …)`: the subquery's own `WITH` clause
+    // materialises the CTE, which TiDB keeps as the probe of an uncorrelated
+    // `Apply(CARTESIAN semi join)` instead of decorating a semi join.
+    if let ExprNode::Exists(exists) = sub
+        && !exists.not
+        && let ResultSetNode::Select(inner) = exists.query.as_ref()
+        && inner.joins.is_empty()
+        && inner.from_item.is_none()
+        && let Some(with) = inner.with.as_ref()
+        && with.ctes.len() == 1
+        && let Some(inner_from) = inner.from.as_ref()
+        && let Some(cte) = with.find(inner_from.resolve_name())
+        // Only a self-contained `WITH RECURSIVE` producer whose seed is a
+        // bare `SELECT <expr>` (no `FROM`); CTEs defined by an enclosing
+        // statement keep the plain single-child `Apply` shape.
+        && (with.is_recursive || cte.recursive.is_some())
+        && cte.query.from.is_none()
+    {
+        let stmt = Statement::Select(inner.clone());
+        let inner_plan = PlanBuilder::new()
+            .build_with_schema(&stmt, is, current_db, stats, prune_mode)
+            .ok()?;
+        return Some(PhysicalPlan::Apply {
+            child: Box::new(probe),
+            filter: sub.clone(),
+            probe: Some(Box::new(inner_plan)),
+            info: Some("CARTESIAN semi join".into()),
+        });
+    }
     let schema = schema_prefix(current_db);
     // `IN` markers take `Column#9`, `EXISTS` markers `Column#10` (TiDB
     // allocates the marker after the subquery's own plan columns).

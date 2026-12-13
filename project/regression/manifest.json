@@ -1130,7 +1130,7 @@
     {
       "name": "explain_cte",
       "wave": "R2",
-      "status": "in_progress",
+      "status": "green",
       "test": "t/explain_cte.test",
       "result": "r/explain_cte.result",
       "has_result": true,

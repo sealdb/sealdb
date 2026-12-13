@@ -17278,19 +17278,20 @@ fn using_on_expr_opt(
 }
 
 /// Two-table DML only: reject n-table JOIN chains on UPDATE / DELETE.
-fn lower_dml_table(table: &TableWithJoins) -> Result<(TableName, Option<Join>)> {
+/// Derived sides arrive as synthetic CTEs (named by alias) for the caller to
+/// attach to the statement's `WITH`.
+fn lower_dml_table(
+    table: &TableWithJoins,
+) -> Result<(TableName, Option<Join>, Vec<CommonTableExpression>)> {
     let (name, mut joins, ctes) = lower_table_with_joins(table)?;
-    if !ctes.is_empty() {
-        return Err(Error::unsupported("derived table in UPDATE/DELETE"));
-    }
     match joins.len() {
-        0 => Ok((name, None)),
+        0 => Ok((name, None, ctes)),
         1 => {
             let join = joins.pop().expect("len == 1");
             if join.tp.is_semi_anti() {
                 return Err(Error::unsupported("SEMI/ANTI JOIN in UPDATE/DELETE"));
             }
-            Ok((name, Some(join)))
+            Ok((name, Some(join), ctes))
         }
         _ => Err(Error::unsupported("more than two tables in JOIN")),
     }
@@ -17803,11 +17804,11 @@ fn lower_delete(delete: &Delete) -> Result<Statement> {
     let from = match &delete.from {
         FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
     };
-    let ((table, join, additional_joins), tables) = if let Some(using) = &delete.using {
+    let (target, tables, derived_ctes) = if let Some(using) = &delete.using {
         if using.len() != 1 {
             return Err(Error::unsupported("comma joins"));
         }
-        let (rel_table, rel_join) = lower_dml_table(&using[0])?;
+        let (rel_table, rel_join, ctes) = lower_dml_table(&using[0])?;
         let tables = if !delete.tables.is_empty() {
             delete
                 .tables
@@ -17828,12 +17829,14 @@ fn lower_delete(delete: &Delete) -> Result<Statement> {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
-        ((rel_table, rel_join, Vec::new()), tables)
+        ((rel_table, rel_join, Vec::new()), tables, ctes)
     } else if from.len() == 2 && crate::parser::allow_derived_without_alias() {
         // Binding grammar (`CREATE BINDING ... DELETE t1 FROM t1, t2`) parses
         // the comma list; ordinary statements keep reporting it unsupported.
-        let (left, left_join) = lower_dml_table(&from[0])?;
-        let (right, right_join) = lower_dml_table(&from[1])?;
+        let (left, left_join, left_ctes) = lower_dml_table(&from[0])?;
+        let (right, right_join, right_ctes) = lower_dml_table(&from[1])?;
+        let mut ctes = left_ctes;
+        ctes.extend(right_ctes);
         if left_join.is_some() || right_join.is_some() {
             return Err(Error::unsupported("JOIN in DELETE FROM list"));
         }
@@ -17851,7 +17854,7 @@ fn lower_delete(delete: &Delete) -> Result<Statement> {
             .iter()
             .map(object_table_name)
             .collect::<Result<Vec<_>>>()?;
-        ((left, Some(join), Vec::new()), tables)
+        ((left, Some(join), Vec::new()), tables, ctes)
     } else if from.len() > 1 && !delete.tables.is_empty() {
         // `DELETE t1 FROM t1, t2 WHERE ...`: MySQL's comma-separated
         // multi-table form. Each FROM factor must be a plain table (a JOIN
@@ -17889,14 +17892,17 @@ fn lower_delete(delete: &Delete) -> Result<Statement> {
             .iter()
             .map(object_table_name)
             .collect::<Result<Vec<_>>>()?;
-        ((first, head, extra), tables)
+        ((first, head, extra), tables, Vec::new())
     } else {
         if from.len() != 1 {
             return Err(Error::unsupported("multi-table DELETE"));
         }
-        let (rel_table, rel_join, extra) = match lower_dml_table(&from[0]) {
-            Ok((table, join)) => (table, join, Vec::new()),
-            Err(e) if e.message.contains("nested join") => lower_delete_join_chain(&from[0])?,
+        let (rel_table, rel_join, extra, ctes) = match lower_dml_table(&from[0]) {
+            Ok((table, join, ctes)) => (table, join, Vec::new(), ctes),
+            Err(e) if e.message.contains("nested join") => {
+                let (table, join, extra) = lower_delete_join_chain(&from[0])?;
+                (table, join, extra, Vec::new())
+            }
             Err(e) => return Err(e),
         };
         let tables = delete
@@ -17904,8 +17910,9 @@ fn lower_delete(delete: &Delete) -> Result<Statement> {
             .iter()
             .map(object_table_name)
             .collect::<Result<Vec<_>>>()?;
-        ((rel_table, rel_join, extra), tables)
+        ((rel_table, rel_join, extra), tables, ctes)
     };
+    let (table, join, additional_joins) = target;
     let order_by = lower_order_by_exprs(&delete.order_by)?;
     let limit = delete.limit.as_ref().map(expr_as_u64).transpose()?;
     if join.is_some() && (!order_by.is_empty() || limit.is_some()) {
@@ -17915,6 +17922,7 @@ fn lower_delete(delete: &Delete) -> Result<Statement> {
         return Err(Error::unsupported("multi-table DELETE without table list"));
     }
     let ignore = has_dml_ignore_hint(&delete.optimizer_hints);
+    let with = merge_with_ctes(None, derived_ctes)?;
     Ok(Statement::Delete(DeleteStmt {
         text: delete.to_string(),
         ignore,
@@ -17925,7 +17933,7 @@ fn lower_delete(delete: &Delete) -> Result<Statement> {
         selection: delete.selection.as_ref().map(lower_expr).transpose()?,
         order_by,
         limit,
-        with: None,
+        with,
     }))
 }
 

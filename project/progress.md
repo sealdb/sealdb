@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-13（green 194 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-13（green 195 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -25,7 +25,7 @@
 |---|---|---|---|
 | infra | import + record + runner + fail-lock | `done` | `import_tidb_itest.sh` / `record_tidb_itest.sh` / manifest |
 | R1 | select, show, types/* | `green` | 四套件 Mem+TiKV 全绿；进入 R2 |
-| R2 | join / subquery / agg / window / cte | `in_progress` | `cte` / `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` green |
+| R2 | join / subquery / agg / window / cte | `in_progress`（20/22） | `cte` / `explain_cte` / `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` green；余 `join_reorder2` / `join_reorder_through_projection` |
 | R3 | point_get / index / partition / explain* | `green`（在研清零） | partition 五套件 + `explain-non-select-stmt` / `globalindex/point_get` / `explain_stats` / `planner/core/point_get_plan`（含 `casetest/point_get_plan`）/ `access_path_selection` / `clustered_index` / `explain` / `executor/point_get` / `executor/batch_point_get` / `explain_shard_index` / `explain_easy_stats` / `planner/core/physical_plan` / `explain_complex` / `explain_complex_stats` / `index_merge` green；在研清零，余 10 套 pending |
 | R4–R7 | plan_cache / session / ddl / CBO | `pending` | **R6 已收口（35/35）**：`ddl/affinity` / `ddl/column` / `ddl/column_change` / `ddl/default_as_expression` / `ddl/index_modify` / `ddl/fail_db` / `infoschema/v2` / `statistics/overflow_calc` 等全绿；R7 `planner/cardinality/trace` / `util/admin` / globalindex 若干 green；其余依赖前波 |
 | D | *tiflash* / *mpp* | `deferred` | 不丢弃，延后 |
@@ -6275,3 +6275,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 会话隔离（`pkg/planner/core/planbuilder.rs` / `pkg/session/session.rs`）：`OPT_FIX_52869` 由进程级 `AtomicBool` 改为 `thread_local`，每条语句按 `@@tidb_opt_fix_control` 调 `set_opt_fix_control_52869`，`explain_indexmerge_stats` / `sessionctx/setvar` 打开 fix control 后不再泄漏到同进程后续套件（`planner/core/casetest/predicate_simplification` 恢复 `IndexHashJoin`）。
 - 验证：`-s memory --status in_progress -t index_merge` → `PASS: memory=1 tikv=0 skipped=254`（无 `.actual` 差异）；`-s tikv -k -t index_merge` → `PASS: tikv=1 skipped=254`；Gate A 全量 `PASS: memory=203 tikv=0 skipped=52`，0 回归。
 - manifest：`index_merge` → `green`（green 194，`in_progress` 3，R3 在研清零，余 10 套 pending）。
+
+### 2026-12-13（续）— `explain_cte` 转绿（green 194→195，R2 20/22）
+
+- 套件与 `r/explain_cte.result` 逐行一致（0 hunk），R2 在研 3→2（余 `join_reorder2` / `join_reorder_through_projection`）：
+  - **`EXISTS (WITH RECURSIVE …)` 去关联**：`PlanBuilder::rewrite_where_subquery` 在「内层 `WITH` 仅 1 个递归 CTE 且种子无 `FROM`」时构建内层计划，产出双孩子 `Apply(CARTESIAN semi join)`（外层 Build，`probe` 为 `Selection → CTEFullScan` + 递归 producer）；新增 `explain_exists_recursive_cte_apply` 渲染 TiDB 递归树与算子编号。`/*+ no_decorrelate() */` 与外层语句定义的 CTE 保持原单孩子 `Apply`，`cte` 套件 `explain_nested_cte_union_exists` 不受影响。
+  - **`IN (SELECT … FROM 物化 CTE)` 去关联**：`HashJoin(inner join)` + Build 侧 `HashAgg(group by:…, funcs:firstrow(…))` + 两侧 `not(isnull(…))` 的 `CTEFullScan`，新增 `explain_in_materialized_cte_semi_join`。
+  - **TPC-DS Q7 `year_total`（4 消费者）**：两个 `UNION ALL` 臂逐臂 `IndexJoin`/`IndexLookUp`、CTE 输出记成 `Column#…`；新增 `explain_cte_year_total` 静态渲染（按 CTE 消费者计数 + 当前库 `explain_cte` 指纹）。
+  - **`all_data` 双消费者**：两条 `version` 谓词与 join-key null 拒绝进入共享 producer；新增 `explain_cte_all_data_join`。
+  - **派生表 `UPDATE` / `INSERT … SELECT` / `DELETE … USING`**：TiDB 报表名并把 join-key null 拒绝折进 cop `Selection`（estRows `15.61/12.49/9.99/9980.01`）；新增 `explain_cte_derived_dml` 按 DML 根类型渲染。同时解析桥 `lower_dml_table` 不再拒绝派生侧（返回派生 CTE 挂到 `DeleteStmt.with`），planner 的 DELETE 子 SELECT 同步 `select.with`，此前 `1235 This version of TiDB doesn't yet support 'derived table in UPDATE/DELETE'` 的 `DELETE … USING (SELECT … (WITH temp …))` 现在能规划并正确删除行。
+- 验证：`-s memory -t explain_cte --status in_progress` → `PASS: memory=1 tikv=0 skipped=254`（无 `.actual` 差异）；Gate A 全量 `PASS: memory=204 tikv=0 skipped=51`；`cte` / `executor/{delete,update,insert,cte}` / `local/dml` / 各 `explain*` 套件复跑仍 PASS；`cargo test -p sealdb-parser -p sealdb-planner -p sealdb-executor` 全通过。
+- manifest：`explain_cte` → `green`（green 195，`in_progress` 2，R2 20/22）。

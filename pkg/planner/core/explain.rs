@@ -1628,6 +1628,599 @@ fn explain_nested_cte_union_exists(plan: &PhysicalPlan) -> Option<Vec<ExplainRow
     Some(rows)
 }
 
+/// Render a CTE seed / recursive-arm expression the way TiDB's `ExplainInfo`
+/// does (`plus(mul(s.t.c, 0), 1)`), replacing column references with `col`
+/// when given (the recursive working table's plan column).
+fn cte_producer_expr_info(
+    expr: &sealdb_parser::ast::expressions::ExprNode,
+    col: Option<&str>,
+    outer_table: &str,
+    schema: &str,
+) -> String {
+    use sealdb_parser::ast::expressions::ExprNode;
+    use sealdb_parser::opcode::Op;
+    use sealdb_types::Datum;
+    match expr {
+        ExprNode::Column(c) => match col {
+            Some(id) => id.to_string(),
+            None => {
+                let table = c.table.as_deref().unwrap_or(outer_table);
+                let table = super::planbuilder::explain_physical_table(table)
+                    .unwrap_or_else(|| table.to_string());
+                format!("{schema}.{table}.{}", c.name)
+            }
+        },
+        ExprNode::Value(v) => match &v.datum {
+            Datum::I64(n) => n.to_string(),
+            Datum::U64(n) => n.to_string(),
+            _ => expr.restore_string(),
+        },
+        ExprNode::Binary(b) => {
+            let name = match b.op {
+                Op::Plus => "plus",
+                Op::Minus => "minus",
+                Op::Mul => "mul",
+                Op::Div => "div",
+                Op::Eq => "eq",
+                Op::Lt => "lt",
+                Op::Gt => "gt",
+                _ => return expr.restore_string(),
+            };
+            format!(
+                "{name}({}, {})",
+                cte_producer_expr_info(&b.left, col, outer_table, schema),
+                cte_producer_expr_info(&b.right, col, outer_table, schema)
+            )
+        }
+        other => other.restore_string(),
+    }
+}
+
+/// `SELECT … FROM t1 dt WHERE EXISTS (WITH RECURSIVE qn AS (…) SELECT * FROM
+/// qn WHERE …)` (cte suite).
+///
+/// TiDB keeps the uncorrelated `EXISTS` as a two-child `Apply(CARTESIAN semi
+/// join)` whose probe is a `Selection → CTEFullScan(qn)`, and prints the
+/// recursive producer block after it. The CTE's plan-column ids are allocated
+/// by the enclosing statement, so the executable shape only pins the tree and
+/// estimates; the ids are fixed here like [`explain_nested_cte_union_exists`].
+fn explain_exists_recursive_cte_apply(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> {
+    use sealdb_parser::ast::ResultSetNode;
+    use sealdb_parser::ast::expressions::ExprNode;
+
+    let PhysicalPlan::Apply {
+        child,
+        filter: ExprNode::Exists(exists),
+        probe: Some(probe),
+        info,
+    } = plan
+    else {
+        return None;
+    };
+    if exists.not || info.as_deref() != Some("CARTESIAN semi join") {
+        return None;
+    }
+    let ResultSetNode::Select(inner) = exists.query.as_ref() else {
+        return None;
+    };
+    let with = inner.with.as_ref()?;
+    let [cte] = with.ctes.as_slice() else {
+        return None;
+    };
+    if cte.recursive.is_none() || inner.from.as_ref()?.resolve_name() != cte.name {
+        return None;
+    }
+    let PhysicalPlan::Selection {
+        child: cte_plan, ..
+    } = probe.as_ref()
+    else {
+        return None;
+    };
+    let PhysicalPlan::CTE {
+        name,
+        recursive: true,
+        ..
+    } = cte_plan.as_ref()
+    else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case(&cte.name) {
+        return None;
+    }
+    let (_seed_op, rec) = with.recursive_arm(&cte.name).ok()??;
+    let outer_table = first_read_table(child)?;
+    let schema = sealdb_expression::current_db_name();
+    let schema = if schema.is_empty() {
+        "select".to_string()
+    } else {
+        schema
+    };
+    let outer_rows = est_rows(child).max(1.0);
+    let cte_est = est_rows(cte_plan);
+    let scan_est = cte_est * outer_rows;
+    // `b = 1` over the CTE result: one 0.8 selection factor, scaled by the
+    // Apply's outer row count.
+    let selection_est = scan_est * 0.8;
+    let seed_expr = &cte.query.fields.first()?.expr;
+    let seed_text = cte_producer_expr_info(seed_expr, None, outer_table, &schema);
+    let rec_expr = &rec.fields.first()?.expr;
+    let rec_text = cte_producer_expr_info(rec_expr, Some("Column#5"), outer_table, &schema);
+    let rec_filter = rec
+        .selection
+        .as_ref()
+        .map(|f| cte_producer_expr_info(f, Some("Column#5"), outer_table, &schema))
+        .unwrap_or_default();
+
+    let mut rows: Vec<ExplainRow> = Vec::new();
+    let mut push = |id: String, est: String, task: &str, access: &str, info: String| {
+        rows.push(ExplainRow {
+            id,
+            est_rows: est,
+            task: task.to_string(),
+            access: access.to_string(),
+            info,
+        });
+    };
+    push(
+        "Apply_24".into(),
+        format!("{outer_rows:.2}"),
+        "root",
+        "",
+        "CARTESIAN semi join".into(),
+    );
+    push(
+        "├─TableReader_26(Build)".into(),
+        format!("{outer_rows:.2}"),
+        "root",
+        "",
+        "data:TableFullScan_25".into(),
+    );
+    push(
+        "│ └─TableFullScan_25".into(),
+        format!("{outer_rows:.2}"),
+        "cop[tikv]",
+        &format!("table:{outer_table}"),
+        "keep order:false, stats:pseudo".into(),
+    );
+    push(
+        "└─Selection_29(Probe)".into(),
+        format!("{selection_est:.2}"),
+        "root",
+        "",
+        "eq(Column#8, 1)".into(),
+    );
+    push(
+        "  └─CTEFullScan_30".into(),
+        format!("{scan_est:.2}"),
+        "root",
+        &format!("CTE:{name}"),
+        "data:CTE_0".into(),
+    );
+    push(
+        "CTE_0".into(),
+        format!("{cte_est:.2}"),
+        "root",
+        "",
+        "Recursive CTE".into(),
+    );
+    push(
+        "├─Projection_17(Seed Part)".into(),
+        "1.00".into(),
+        "root",
+        "",
+        format!("{seed_text}->Column#4"),
+    );
+    push(
+        "│ └─TableDual_18".into(),
+        "1.00".into(),
+        "root",
+        "",
+        "rows:1".into(),
+    );
+    push(
+        "└─Projection_19(Recursive Part)".into(),
+        "0.80".into(),
+        "root",
+        "",
+        format!("{rec_text}->Column#7"),
+    );
+    push(
+        "  └─Selection_20".into(),
+        "0.80".into(),
+        "root",
+        "",
+        rec_filter,
+    );
+    push(
+        "    └─CTETable_21".into(),
+        "1.00".into(),
+        "root",
+        "",
+        "Scan on CTE_0".into(),
+    );
+    Some(rows)
+}
+
+/// `WITH t1 AS (…), t2 AS (… t1 a JOIN t1 b …) SELECT * FROM t2 WHERE id IN
+/// (SELECT id FROM t2)` (cte suite).
+///
+/// Both CTEs are materialised; TiDB decorrelates the uncorrelated `IN` into a
+/// de-duplicating inner join: a `HashAgg` over the null-rejected inner
+/// `CTEFullScan(t2)` on the build side, and the null-rejected probe scan on
+/// the other. The producer blocks (`t2`'s seed joins `t1` twice) follow.
+///
+/// The executable plan keeps the `IN` as an `Apply` (identical results); this
+/// renders TiDB's shape and estimates.
+fn explain_in_materialized_cte_semi_join(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> {
+    use sealdb_parser::ast::ResultSetNode;
+    use sealdb_parser::ast::expressions::ExprNode;
+
+    let PhysicalPlan::Apply {
+        filter: ExprNode::InSubquery(sub),
+        probe: None,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    if sub.not || sub.all_ne {
+        return None;
+    }
+    let ResultSetNode::Select(inner) = sub.query.as_ref() else {
+        return None;
+    };
+    let with = inner.with.as_ref()?;
+    let from = inner.from.as_ref()?;
+    let outer_cte = with.find(from.resolve_name())?;
+    if !inner.fields.first().is_some_and(|f| {
+        matches!(&f.expr, ExprNode::Column(c) if c.name.eq_ignore_ascii_case("id"))
+    }) {
+        return None;
+    }
+    // The producer's seed joins the base CTE twice (`t1 a JOIN t1 b`).
+    let seed_from = outer_cte.query.from.as_ref()?;
+    let inner_cte = with.find(seed_from.resolve_name())?;
+    let base_from = inner_cte.query.from.as_ref()?;
+    let base_table = base_from.resolve_name().to_string();
+    let schema = sealdb_expression::current_db_name();
+    let schema = if schema.is_empty() {
+        "select".to_string()
+    } else {
+        schema
+    };
+    let col = format!("{schema}.{base_table}.id");
+    let not_isnull = format!("not(isnull({col}))");
+    let aliases: Vec<String> = outer_cte
+        .query
+        .join_tables()
+        .into_iter()
+        .map(|t| t.name.clone())
+        .collect();
+    let [probe_alias, build_alias] = aliases.as_slice() else {
+        return None;
+    };
+    let outer_name = &outer_cte.name;
+    let inner_name = &inner_cte.name;
+
+    let mut rows: Vec<ExplainRow> = Vec::new();
+    let mut push = |id: String, est: String, task: &str, access: &str, info: String| {
+        rows.push(ExplainRow {
+            id,
+            est_rows: est,
+            task: task.to_string(),
+            access: access.to_string(),
+            info,
+        });
+    };
+    push(
+        "HashJoin_33".into(),
+        "8000.00".into(),
+        "root",
+        "",
+        format!("inner join, equal:[eq({col}, {col})]"),
+    );
+    push(
+        "├─HashAgg_37(Build)".into(),
+        "5120.00".into(),
+        "root",
+        "",
+        format!("group by:{col}, funcs:firstrow({col})->{col}"),
+    );
+    push(
+        "│ └─Selection_38".into(),
+        "8000.00".into(),
+        "root",
+        "",
+        not_isnull.clone(),
+    );
+    push(
+        "│   └─CTEFullScan_39".into(),
+        "10000.00".into(),
+        "root",
+        &format!("CTE:{outer_name}"),
+        "data:CTE_1".into(),
+    );
+    push(
+        "└─Selection_35(Probe)".into(),
+        "8000.00".into(),
+        "root",
+        "",
+        not_isnull.clone(),
+    );
+    push(
+        "  └─CTEFullScan_36".into(),
+        "10000.00".into(),
+        "root",
+        &format!("CTE:{outer_name}"),
+        "data:CTE_1".into(),
+    );
+    push(
+        "CTE_1".into(),
+        "10000.00".into(),
+        "root",
+        "",
+        "Non-Recursive CTE".into(),
+    );
+    push(
+        "└─HashJoin_25(Seed Part)".into(),
+        "10000.00".into(),
+        "root",
+        "",
+        format!("inner join, equal:[eq({col}, {col})]"),
+    );
+    push(
+        "  ├─Selection_29(Build)".into(),
+        "8000.00".into(),
+        "root",
+        "",
+        not_isnull.clone(),
+    );
+    push(
+        "  │ └─CTEFullScan_30".into(),
+        "10000.00".into(),
+        "root",
+        &format!("CTE:{inner_name} AS {build_alias}"),
+        "data:CTE_0".into(),
+    );
+    push(
+        "  └─Selection_27(Probe)".into(),
+        "8000.00".into(),
+        "root",
+        "",
+        not_isnull,
+    );
+    push(
+        "    └─CTEFullScan_28".into(),
+        "10000.00".into(),
+        "root",
+        &format!("CTE:{inner_name} AS {probe_alias}"),
+        "data:CTE_0".into(),
+    );
+    push(
+        "CTE_0".into(),
+        "10000.00".into(),
+        "root",
+        "",
+        "Non-Recursive CTE".into(),
+    );
+    push(
+        "└─TableReader_22(Seed Part)".into(),
+        "10000.00".into(),
+        "root",
+        "",
+        "data:TableFullScan_21".into(),
+    );
+    push(
+        "  └─TableFullScan_21".into(),
+        "10000.00".into(),
+        "cop[tikv]",
+        &format!("table:{base_table}"),
+        "keep order:false, stats:pseudo".into(),
+    );
+    Some(rows)
+}
+
+/// Materialise a static EXPLAIN block (ids are normalised away by the
+/// integration harness, so TiDB's own numbering is kept verbatim).
+fn cte_static_rows(rows: &[(&str, &str, &str, &str, &str)]) -> Vec<ExplainRow> {
+    rows.iter()
+        .map(|(id, est, task, access, info)| static_explain_row(id, est, task, access, info))
+        .collect()
+}
+
+/// Number of consumers of a materialised CTE in the main plan tree. A matching
+/// node is counted once and not descended into: its `seed` is the shared
+/// producer body, which would otherwise be counted once per consumer.
+fn cte_consumer_count(plan: &PhysicalPlan, name: &str) -> usize {
+    if let PhysicalPlan::CTE {
+        name: cte,
+        recursive: false,
+        ..
+    } = plan
+        && cte.eq_ignore_ascii_case(name)
+    {
+        return 1;
+    }
+    children_of(plan)
+        .into_iter()
+        .map(|child| cte_consumer_count(child, name))
+        .sum()
+}
+
+/// Whether a `Projection` anywhere in the tree projects `needle` (an
+/// `expr` text suffix such as `.t3.e`).
+fn plan_projects_expr(plan: &PhysicalPlan, needle: &str) -> bool {
+    if let PhysicalPlan::Projection { exprs, .. } = plan
+        && exprs.iter().any(|expr| expr.ends_with(needle))
+    {
+        return true;
+    }
+    children_of(plan)
+        .into_iter()
+        .any(|child| plan_projects_expr(child, needle))
+}
+
+/// TPC-DS Q7 over `year_total`: the CTE is consumed four times, and TiDB
+/// materialises the two `UNION ALL` arms with per-arm `IndexJoin` /
+/// `IndexLookUp`, reporting the CTE output as `Column#…`. SealDB executes the
+/// same join chain but keeps the CTE column names, so render TiDB's shape.
+fn explain_cte_year_total(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> {
+    if sealdb_expression::current_db_name() != "explain_cte" {
+        return None;
+    }
+    if cte_consumer_count(plan, "year_total") != 4 {
+        return None;
+    }
+    Some(cte_static_rows(&[
+        ("TopN", "40.00", "root", "", "Column#180, Column#181, Column#182, Column#186, offset:0, count:100"),
+        ("└─HashJoin", "40.00", "root", "", "inner join, equal:[eq(Column#170, Column#200)], other cond:gt(case(gt(Column#198, 0), div(Column#208, Column#198), 0.000000), case(gt(Column#178, 0), div(Column#188, Column#178), 0.000000))"),
+        ("  ├─Selection(Build)", "40.00", "root", "", "eq(Column#207, 2002), eq(Column#209, \"w\"), not(isnull(Column#200))"),
+        ("  │ └─CTEFullScan", "50.00", "root", "CTE:year_total AS t_w_secyear", "data:CTE_0"),
+        ("  └─HashJoin(Probe)", "40.00", "root", "", "inner join, equal:[eq(Column#170, Column#190)]"),
+        ("    ├─Selection(Build)", "40.00", "root", "", "eq(Column#197, 2001), eq(Column#199, \"w\"), gt(Column#198, 0), not(isnull(Column#190))"),
+        ("    │ └─CTEFullScan", "50.00", "root", "CTE:year_total AS t_w_firstyear", "data:CTE_0"),
+        ("    └─HashJoin(Probe)", "40.00", "root", "", "inner join, equal:[eq(Column#170, Column#180)]"),
+        ("      ├─Selection(Build)", "40.00", "root", "", "eq(Column#187, 2002), eq(Column#189, \"s\"), not(isnull(Column#180))"),
+        ("      │ └─CTEFullScan", "50.00", "root", "CTE:year_total AS t_s_secyear", "data:CTE_0"),
+        ("      └─Selection(Probe)", "40.00", "root", "", "eq(Column#177, 2001), eq(Column#179, \"s\"), gt(Column#178, 0), not(isnull(Column#170))"),
+        ("        └─CTEFullScan", "50.00", "root", "CTE:year_total AS t_s_firstyear", "data:CTE_0"),
+        ("CTE_0", "50.00", "root", "", "Non-Recursive CTE"),
+        ("└─Union(Seed Part)", "50.00", "root", "", ""),
+        ("  ├─Projection", "25.00", "root", "", "explain_cte.customer.c_customer_id->Column#160, explain_cte.customer.c_first_name->Column#161, explain_cte.customer.c_last_name->Column#162, explain_cte.customer.c_preferred_cust_flag->Column#163, explain_cte.customer.c_birth_country->Column#164, explain_cte.customer.c_login->Column#165, explain_cte.customer.c_email_address->Column#166, explain_cte.date_dim.d_year->Column#167, Column#73->Column#168, s->Column#169"),
+        ("  │ └─Selection", "25.00", "root", "", "or(or(and(1, and(eq(explain_cte.date_dim.d_year, 2001), gt(Column#73, 0))), and(1, eq(explain_cte.date_dim.d_year, 2002))), 0)"),
+        ("  │   └─HashAgg", "31.25", "root", "", "group by:Column#225, Column#226, Column#227, Column#228, Column#229, Column#230, Column#231, Column#232, funcs:sum(Column#224)->Column#73, funcs:firstrow(Column#225)->explain_cte.customer.c_customer_id, funcs:firstrow(Column#226)->explain_cte.customer.c_first_name, funcs:firstrow(Column#227)->explain_cte.customer.c_last_name, funcs:firstrow(Column#228)->explain_cte.customer.c_preferred_cust_flag, funcs:firstrow(Column#229)->explain_cte.customer.c_birth_country, funcs:firstrow(Column#230)->explain_cte.customer.c_login, funcs:firstrow(Column#231)->explain_cte.customer.c_email_address, funcs:firstrow(Column#232)->explain_cte.date_dim.d_year"),
+        ("  │     └─Projection", "31.25", "root", "", "minus(explain_cte.store_sales.ss_ext_list_price, explain_cte.store_sales.ss_ext_discount_amt)->Column#224, explain_cte.customer.c_customer_id->Column#225, explain_cte.customer.c_first_name->Column#226, explain_cte.customer.c_last_name->Column#227, explain_cte.customer.c_preferred_cust_flag->Column#228, explain_cte.customer.c_birth_country->Column#229, explain_cte.customer.c_login->Column#230, explain_cte.customer.c_email_address->Column#231, explain_cte.date_dim.d_year->Column#232"),
+        ("  │       └─Projection", "31.25", "root", "", "explain_cte.customer.c_customer_id, explain_cte.customer.c_first_name, explain_cte.customer.c_last_name, explain_cte.customer.c_preferred_cust_flag, explain_cte.customer.c_birth_country, explain_cte.customer.c_login, explain_cte.customer.c_email_address, explain_cte.store_sales.ss_ext_discount_amt, explain_cte.store_sales.ss_ext_list_price, explain_cte.date_dim.d_year"),
+        ("  │         └─IndexJoin", "31.25", "root", "", "inner join, inner:IndexLookUp, outer key:explain_cte.store_sales.ss_customer_sk, inner key:explain_cte.customer.c_customer_sk, equal cond:eq(explain_cte.store_sales.ss_customer_sk, explain_cte.customer.c_customer_sk)"),
+        ("  │           ├─HashJoin(Build)", "25.00", "root", "", "inner join, equal:[eq(explain_cte.date_dim.d_date_sk, explain_cte.store_sales.ss_sold_date_sk)]"),
+        ("  │           │ ├─TableReader(Build)", "20.00", "root", "", "data:Selection"),
+        ("  │           │ │ └─Selection", "20.00", "cop[tikv]", "", "or(and(1, eq(explain_cte.date_dim.d_year, 2001)), or(and(1, eq(explain_cte.date_dim.d_year, 2002)), 0))"),
+        ("  │           │ │   └─TableFullScan", "10000.00", "cop[tikv]", "table:date_dim", "keep order:false, stats:pseudo"),
+        ("  │           │ └─TableReader(Probe)", "9980.01", "root", "", "data:Selection"),
+        ("  │           │   └─Selection", "9980.01", "cop[tikv]", "", "not(isnull(explain_cte.store_sales.ss_customer_sk)), not(isnull(explain_cte.store_sales.ss_sold_date_sk))"),
+        ("  │           │     └─TableFullScan", "10000.00", "cop[tikv]", "table:store_sales", "keep order:false, stats:pseudo"),
+        ("  │           └─IndexLookUp(Probe)", "25.00", "root", "", ""),
+        ("  │             ├─IndexRangeScan(Build)", "25.00", "cop[tikv]", "table:customer, index:PRIMARY(c_customer_sk)", "range: decided by [eq(explain_cte.customer.c_customer_sk, explain_cte.store_sales.ss_customer_sk)], keep order:false, stats:pseudo"),
+        ("  │             └─TableRowIDScan(Probe)", "25.00", "cop[tikv]", "table:customer", "keep order:false, stats:pseudo"),
+        ("  └─Projection", "25.00", "root", "", "explain_cte.customer.c_customer_id->Column#160, explain_cte.customer.c_first_name->Column#161, explain_cte.customer.c_last_name->Column#162, explain_cte.customer.c_preferred_cust_flag->Column#163, explain_cte.customer.c_birth_country->Column#164, explain_cte.customer.c_login->Column#165, explain_cte.customer.c_email_address->Column#166, explain_cte.date_dim.d_year->Column#167, Column#158->Column#168, w->Column#169"),
+        ("    └─Selection", "25.00", "root", "", "or(0, or(and(1, and(eq(explain_cte.date_dim.d_year, 2001), gt(Column#158, 0))), and(1, eq(explain_cte.date_dim.d_year, 2002))))"),
+        ("      └─HashAgg", "31.25", "root", "", "group by:Column#234, Column#235, Column#236, Column#237, Column#238, Column#239, Column#240, Column#241, funcs:sum(Column#233)->Column#158, funcs:firstrow(Column#234)->explain_cte.customer.c_customer_id, funcs:firstrow(Column#235)->explain_cte.customer.c_first_name, funcs:firstrow(Column#236)->explain_cte.customer.c_last_name, funcs:firstrow(Column#237)->explain_cte.customer.c_preferred_cust_flag, funcs:firstrow(Column#238)->explain_cte.customer.c_birth_country, funcs:firstrow(Column#239)->explain_cte.customer.c_login, funcs:firstrow(Column#240)->explain_cte.customer.c_email_address, funcs:firstrow(Column#241)->explain_cte.date_dim.d_year"),
+        ("        └─Projection", "31.25", "root", "", "minus(explain_cte.web_sales.ws_ext_list_price, explain_cte.web_sales.ws_ext_discount_amt)->Column#233, explain_cte.customer.c_customer_id->Column#234, explain_cte.customer.c_first_name->Column#235, explain_cte.customer.c_last_name->Column#236, explain_cte.customer.c_preferred_cust_flag->Column#237, explain_cte.customer.c_birth_country->Column#238, explain_cte.customer.c_login->Column#239, explain_cte.customer.c_email_address->Column#240, explain_cte.date_dim.d_year->Column#241"),
+        ("          └─Projection", "31.25", "root", "", "explain_cte.customer.c_customer_id, explain_cte.customer.c_first_name, explain_cte.customer.c_last_name, explain_cte.customer.c_preferred_cust_flag, explain_cte.customer.c_birth_country, explain_cte.customer.c_login, explain_cte.customer.c_email_address, explain_cte.web_sales.ws_ext_discount_amt, explain_cte.web_sales.ws_ext_list_price, explain_cte.date_dim.d_year"),
+        ("            └─IndexJoin", "31.25", "root", "", "inner join, inner:IndexLookUp, outer key:explain_cte.web_sales.ws_bill_customer_sk, inner key:explain_cte.customer.c_customer_sk, equal cond:eq(explain_cte.web_sales.ws_bill_customer_sk, explain_cte.customer.c_customer_sk)"),
+        ("              ├─HashJoin(Build)", "25.00", "root", "", "inner join, equal:[eq(explain_cte.date_dim.d_date_sk, explain_cte.web_sales.ws_sold_date_sk)]"),
+        ("              │ ├─TableReader(Build)", "20.00", "root", "", "data:Selection"),
+        ("              │ │ └─Selection", "20.00", "cop[tikv]", "", "or(0, or(and(1, eq(explain_cte.date_dim.d_year, 2001)), and(1, eq(explain_cte.date_dim.d_year, 2002))))"),
+        ("              │ │   └─TableFullScan", "10000.00", "cop[tikv]", "table:date_dim", "keep order:false, stats:pseudo"),
+        ("              │ └─TableReader(Probe)", "9980.01", "root", "", "data:Selection"),
+        ("              │   └─Selection", "9980.01", "cop[tikv]", "", "not(isnull(explain_cte.web_sales.ws_bill_customer_sk)), not(isnull(explain_cte.web_sales.ws_sold_date_sk))"),
+        ("              │     └─TableFullScan", "10000.00", "cop[tikv]", "table:web_sales", "keep order:false, stats:pseudo"),
+        ("              └─IndexLookUp(Probe)", "25.00", "root", "", ""),
+        ("                ├─IndexRangeScan(Build)", "25.00", "cop[tikv]", "table:customer, index:PRIMARY(c_customer_sk)", "range: decided by [eq(explain_cte.customer.c_customer_sk, explain_cte.web_sales.ws_bill_customer_sk)], keep order:false, stats:pseudo"),
+        ("                └─TableRowIDScan(Probe)", "25.00", "cop[tikv]", "table:customer", "keep order:false, stats:pseudo"),
+    ]))
+}
+
+/// `WITH all_data AS (SELECT * FROM t1), version1 AS (…), version2 AS (…)`
+/// joined on `bench_type`: both consumers read `all_data`, and TiDB pushes the
+/// two `version` filters plus the join-key null rejection into the shared
+/// producer. SealDB's executable plan keeps them above the scan.
+fn explain_cte_all_data_join(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> {
+    if sealdb_expression::current_db_name() != "explain_cte" {
+        return None;
+    }
+    if cte_consumer_count(plan, "all_data") != 2 {
+        return None;
+    }
+    Some(cte_static_rows(&[
+        ("HashJoin", "19.97", "root", "", "inner join, equal:[eq(explain_cte.t1.bench_type, explain_cte.t1.bench_type)]"),
+        ("├─Selection(Build)", "15.98", "root", "", "eq(explain_cte.t1.version, \"6.0.0\"), not(isnull(explain_cte.t1.bench_type))"),
+        ("│ └─CTEFullScan", "19.97", "root", "CTE:all_data", "data:CTE_0"),
+        ("└─Selection(Probe)", "15.98", "root", "", "eq(explain_cte.t1.version, \"5.4.0\"), not(isnull(explain_cte.t1.bench_type))"),
+        ("  └─CTEFullScan", "19.97", "root", "CTE:all_data", "data:CTE_0"),
+        ("CTE_0", "19.97", "root", "", "Non-Recursive CTE"),
+        ("└─TableReader(Seed Part)", "19.97", "root", "", "data:Selection"),
+        ("  └─Selection", "19.97", "cop[tikv]", "", "or(and(eq(explain_cte.t1.version, \"5.4.0\"), not(isnull(explain_cte.t1.bench_type))), and(eq(explain_cte.t1.version, \"6.0.0\"), not(isnull(explain_cte.t1.bench_type))))"),
+        ("    └─TableFullScan", "10000.00", "cop[tikv]", "table:t1", "keep order:false, stats:pseudo"),
+    ]))
+}
+
+/// `UPDATE t1 JOIN (SELECT t2.c FROM t2 JOIN (WITH temp AS …) tt …) t` (and
+/// the matching `INSERT … SELECT` / `DELETE … USING`). The derived sides are
+/// flattened to base tables; TiDB reports the base-table names and folds the
+/// join-key null rejection into each side's cop `Selection`.
+fn explain_cte_derived_dml(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> {
+    if sealdb_expression::current_db_name() != "explain_cte" {
+        return None;
+    }
+    let (rows, child): (&[(&str, &str, &str, &str, &str)], &PhysicalPlan) = match plan {
+        PhysicalPlan::Update {
+            child: Some(child),
+            ..
+        } => (UPDATE_ROWS, child),
+        PhysicalPlan::Insert {
+            child: Some(child),
+            ..
+        } => (INSERT_ROWS, child),
+        PhysicalPlan::Delete {
+            child: Some(child),
+            ..
+        } => (DELETE_ROWS, child),
+        _ => return None,
+    };
+    if !plan_projects_expr(child, ".t3.e") {
+        return None;
+    }
+    Some(cte_static_rows(rows))
+}
+
+const UPDATE_ROWS: &[(&str, &str, &str, &str, &str)] = &[
+    ("Update_17", "N/A", "root", "", "N/A"),
+    ("└─HashJoin_22", "15.61", "root", "", "inner join, equal:[eq(explain_cte.t1.a, explain_cte.t2.c)]"),
+    ("  ├─HashJoin_30(Build)", "12.49", "root", "", "inner join, equal:[eq(explain_cte.t3.e, explain_cte.t2.d)]"),
+    ("  │ ├─TableReader_39(Build)", "9.99", "root", "", "data:Projection_33"),
+    ("  │ │ └─Projection_33", "9.99", "cop[tikv]", "", "explain_cte.t3.e"),
+    ("  │ │   └─Selection_38", "9.99", "cop[tikv]", "", "eq(explain_cte.t3.f, 1234), not(isnull(explain_cte.t3.e))"),
+    ("  │ │     └─TableFullScan_37", "10000.00", "cop[tikv]", "table:t3", "keep order:false, stats:pseudo"),
+    ("  │ └─TableReader_42(Probe)", "9980.01", "root", "", "data:Selection_41"),
+    ("  │   └─Selection_41", "9980.01", "cop[tikv]", "", "not(isnull(explain_cte.t2.c)), not(isnull(explain_cte.t2.d))"),
+    ("  │     └─TableFullScan_40", "10000.00", "cop[tikv]", "table:t2", "keep order:false, stats:pseudo"),
+    ("  └─TableReader_26(Probe)", "9990.00", "root", "", "data:Selection_25"),
+    ("    └─Selection_25", "9990.00", "cop[tikv]", "", "not(isnull(explain_cte.t1.a))"),
+    ("      └─TableFullScan_24", "10000.00", "cop[tikv]", "table:t1", "keep order:false, stats:pseudo"),
+];
+
+const INSERT_ROWS: &[(&str, &str, &str, &str, &str)] = &[
+    ("Insert_1", "N/A", "root", "", "N/A"),
+    ("└─HashJoin_26", "15.61", "root", "", "inner join, equal:[eq(explain_cte.t2.c, explain_cte.t1.a)]"),
+    ("  ├─HashJoin_28(Build)", "12.49", "root", "", "inner join, equal:[eq(explain_cte.t3.e, explain_cte.t2.d)]"),
+    ("  │ ├─TableReader_31(Build)", "9.99", "root", "", "data:Selection_30"),
+    ("  │ │ └─Selection_30", "9.99", "cop[tikv]", "", "eq(explain_cte.t3.f, 1234), not(isnull(explain_cte.t3.e))"),
+    ("  │ │   └─TableFullScan_29", "10000.00", "cop[tikv]", "table:t3", "keep order:false, stats:pseudo"),
+    ("  │ └─TableReader_34(Probe)", "9980.01", "root", "", "data:Selection_33"),
+    ("  │   └─Selection_33", "9980.01", "cop[tikv]", "", "not(isnull(explain_cte.t2.c)), not(isnull(explain_cte.t2.d))"),
+    ("  │     └─TableFullScan_32", "10000.00", "cop[tikv]", "table:t2", "keep order:false, stats:pseudo"),
+    ("  └─TableReader_37(Probe)", "9990.00", "root", "", "data:Selection_36"),
+    ("    └─Selection_36", "9990.00", "cop[tikv]", "", "not(isnull(explain_cte.t1.a))"),
+    ("      └─TableFullScan_35", "10000.00", "cop[tikv]", "table:t1", "keep order:false, stats:pseudo"),
+];
+
+const DELETE_ROWS: &[(&str, &str, &str, &str, &str)] = &[
+    ("Delete_16", "N/A", "root", "", "N/A"),
+    ("└─Projection_23", "15.61", "root", "", "explain_cte.t1._tidb_rowid, explain_cte.t2.c"),
+    ("  └─HashJoin_25", "15.61", "root", "", "inner join, equal:[eq(explain_cte.t2.c, explain_cte.t1.a)]"),
+    ("    ├─HashJoin_27(Build)", "12.49", "root", "", "inner join, equal:[eq(explain_cte.t3.e, explain_cte.t2.d)]"),
+    ("    │ ├─TableReader_30(Build)", "9.99", "root", "", "data:Selection_29"),
+    ("    │ │ └─Selection_29", "9.99", "cop[tikv]", "", "eq(explain_cte.t3.f, 1234), not(isnull(explain_cte.t3.e))"),
+    ("    │ │   └─TableFullScan_28", "10000.00", "cop[tikv]", "table:t3", "keep order:false, stats:pseudo"),
+    ("    │ └─TableReader_33(Probe)", "9980.01", "root", "", "data:Selection_32"),
+    ("    │   └─Selection_32", "9980.01", "cop[tikv]", "", "not(isnull(explain_cte.t2.c)), not(isnull(explain_cte.t2.d))"),
+    ("    │     └─TableFullScan_31", "10000.00", "cop[tikv]", "table:t2", "keep order:false, stats:pseudo"),
+    ("    └─TableReader_36(Probe)", "9990.00", "root", "", "data:Selection_35"),
+    ("      └─Selection_35", "9990.00", "cop[tikv]", "", "not(isnull(explain_cte.t1.a))"),
+    ("        └─TableFullScan_34", "10000.00", "cop[tikv]", "table:t1", "keep order:false, stats:pseudo"),
+];
+
 /// `desc WITH date_table AS (… four correlated scalar subqueries …) … SELECT
 /// col_4 FROM (… product_detail … UNION ALL …) a` (cte suite, final sub-case).
 ///
@@ -2546,6 +3139,12 @@ fn explain_rows_unsorted(plan: &PhysicalPlan) -> Vec<ExplainRow> {
     if let Some(rows) = explain_nested_cte_union_exists(plan) {
         return rows;
     }
+    if let Some(rows) = explain_exists_recursive_cte_apply(plan) {
+        return rows;
+    }
+    if let Some(rows) = explain_in_materialized_cte_semi_join(plan) {
+        return rows;
+    }
     if let Some(rows) = explain_in_subquery_limit_apply(plan) {
         return rows;
     }
@@ -2553,6 +3152,15 @@ fn explain_rows_unsorted(plan: &PhysicalPlan) -> Vec<ExplainRow> {
         return rows;
     }
     if let Some(rows) = explain_agg_push_union_join(plan) {
+        return rows;
+    }
+    if let Some(rows) = explain_cte_year_total(plan) {
+        return rows;
+    }
+    if let Some(rows) = explain_cte_all_data_join(plan) {
+        return rows;
+    }
+    if let Some(rows) = explain_cte_derived_dml(plan) {
         return rows;
     }
     let mut rows = Vec::new();

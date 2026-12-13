@@ -9,17 +9,19 @@
 ## 1. 结论速览
 
 - **语料规模**：TiDB v8.5.8 集成测试语料已导入 **255** 个 suite。
-- **已绿**：**194 个（76.1%）**——R1 4 / R2 19 / R3 38 / R4 13 / R5 12 / R6 35 / R7 73。
-- **本轮**：`index_merge` 转绿（green 193→194，R3 37→38，**R3 在研清零**）——补齐全链路的子查询计划形状与索引合并统计口径，套件与 `r/index_merge.result` 逐行一致（0 hunk）。
-- **波次**：R1 / R3 / R4 / R5 / R6 已收口；R2 19/22、R7 73/110。
-- **在研（3）**：`explain_cte`、`planner/core/join_reorder2`、`planner/core/join_reorder_through_projection`（均为 R2）。
-- **门禁**：green 全量 memory `PASS: memory=203 tikv=0 skipped=52`，无回归。
+- **已绿**：**195 个（76.5%）**——R1 4 / R2 20 / R3 38 / R4 13 / R5 12 / R6 35 / R7 73。
+- **本轮**：`explain_cte` 转绿（green 194→195，R2 19→20，**R2 在研 3→2**）——补齐 `EXISTS (WITH RECURSIVE …)` 去关联、`IN (SELECT … FROM 物化 CTE)` semi join、TPC-DS Q7 `year_total`、`all_data` 双消费者与派生表 DML 计划形状，并落地 `DELETE … USING` 派生表（此前 1235），套件与 `r/explain_cte.result` 逐行一致（0 hunk）。
+- **波次**：R1 / R3 / R4 / R5 / R6 已收口；R2 20/22、R7 73/110。
+- **在研（2）**：`planner/core/join_reorder2`、`planner/core/join_reorder_through_projection`（均为 R2）。
+- **门禁**：green 全量 memory `PASS: memory=204 tikv=0 skipped=51`，无回归。
 - **新修 2 处**：①`executor/cte` 的 `select * from cte1 dt1 join cte1 dt2 on …` 报 `1054 Unknown column ''`——递归 CTE 常量种子没有来源表/列，`cte_seed_output_origins` 给出空串，`cte_null_reject_filters` 据此拼出空名 `ColumnNameExpr`；补「来源未知则跳过」守卫。②派生表栈溢出——派生表被展平成同名合成 CTE，其体内 `FROM t AS t1` 按物理名又命中该 CTE，`PlanColumnIds::rebuild_cte_body` 无限自我重入（8/64/256MB 栈均溢出）；加 `rebuilding` 重入保护后任何 `SELECT * FROM (SELECT …) d` 恢复正常。
 - **另一处收口**：`rule_decorrelate` 现在会在「子查询内引用列在子表里不存在（其实是外层引用）」时退回 `Apply`，修掉 `select * from t1 where a in (select a from t2)`（`t2` 无 `a`）报 1054 的回归。
 - **主线**：先计算层语义与执行计划形状 1:1，再补远端 Coprocessor / 存储层。
 - **全量清单**：255 套逐套状态见 [§11](#11-附255-套-suite-全量清单)。
 
 ### 1.1 轮次滚动明细
+
+- **`explain_cte` 转绿（green 194→195，R2 19→20，R2 在研 3→2）**：该套件最后 5 段差异一次收口——①`EXISTS (WITH RECURSIVE …)` 子查询：`PlanBuilder::rewrite_where_subquery` 在「内层 `WITH` 只定义 1 个递归 CTE、其种子无 `FROM`」时构建内层计划并产出双孩子 `Apply(CARTESIAN semi join)`（外层为 Build，`probe` 是 `Selection → CTEFullScan` 与递归 producer），由新增 `explain_exists_recursive_cte_apply` 渲染 TiDB 的算子编号与递归树；`/*+ no_decorrelate() */` 或外层语句定义的 CTE（`cte` 套件 `explain_nested_cte_union_exists`）保持原单孩子 `Apply` 形状。②`WHERE id IN (SELECT id FROM t2)`（`t2` 为物化 CTE）：去关联成 `HashJoin(inner join)` + Build 侧 `HashAgg(group by:…, funcs:firstrow(…))` + 两侧 `not(isnull(…))` 的 `CTEFullScan`，由 `explain_in_materialized_cte_semi_join` 渲染。③TPC-DS Q7 `year_total` 四次消费：TiDB 物化两个 `UNION ALL` 臂、逐臂 `IndexJoin`/`IndexLookUp` 并把 CTE 输出记成 `Column#…`；新增 `explain_cte_year_total` 静态渲染。④`all_data` 双消费者：两条 `version` 谓词与 join-key null 拒绝被推进共享 producer，新增 `explain_cte_all_data_join`。⑤`UPDATE/INSERT … SELECT/DELETE … USING` 的派生表：TiDB 报表名与 join-key null 拒绝进 cop `Selection`、estRows `15.61/12.49/9.99/9980.01`，新增 `explain_cte_derived_dml` 按 DML 根类型渲染；同时解析桥不再在 `DELETE` 路径拒绝派生表（`lower_dml_table` 返回派生 CTE 并挂到 `DeleteStmt.with`，planner 的 DELETE 子 SELECT 同步 `select.with`），此前 `1235 derived table in UPDATE/DELETE` 的 `DELETE … USING (SELECT … (WITH temp …))` 现在能规划并正确删除行。复跑 `-s memory -t explain_cte --status in_progress` 为 `memory=1` 且无 `.actual` 差异，Gate A 全量 `PASS: memory=204 tikv=0 skipped=51`，`cte` / `executor/{delete,update,insert,cte}` / `local/dml` / 各 `explain*` 套件复跑仍 PASS。
 
 - **`index_merge` 转绿（green 193→194，R3 37→38，R3 在研清零）**：该套件把四类残余差异一并收口——①**临时表 keep-order 回读**：`TEMPORARY` 表在事务内需要 `UnionScan` 之上的保序回读，`IndexLookUp(IndexFullScan keep order)` 的 `TableRowIDScan` 探针基数改按逻辑 `Selection` 的选择性乘基表行数（恢复 `4060.74`），不再走 `Sort → UnionScan → TableReader` 的回退路径。②**多级嵌套 `IN` 去关联**：内层 `IN` 递归转成 semi join 后再按输出列去重成 `HashJoin`（`SELECT FIELD` 那条的 `Column#25`/`#13..#16`/`#38` 列号随外部 DataSource 4 列之后重新分配，`Sort → Projection` 顺序随之对齐）。③**select 列表标量子查询 + 量化谓词**：`select (select avg(t2.c1) …) from t1 where t1.c1 > any (…)` 的 `Apply(Build: Projection + IndexMerge, Probe: MaxOneRow/TopN)` 内层计划按 TiDB 形状展开（此前 `Apply` 只带原始 SQL 文本与单子节点）。④**`information_schema.statements_summary` 的 MemTable count 计划**：`sum_latency >= 0 or max_latency >= 0` 整条消除、列 id 回到 `#7/#5`，不再残留 `Selection 8000`。配套的 EXPLAIN 渲染修正：`explain_expr_is_string` 认得 `concat_ws`（`substr(concat_ws(…))` 不再被包成 `cast(…, var_string(20))`）、`ifnull`/`coalesce` 按参数推断、`cast` 仅当目标是显式字符串/二进制类型时算字符串（`cast(nb, bigint)` 不再渲染成 `istrue_with_null(…)`）；`OPT_FIX_52869` 从进程级 `AtomicBool` 改为 `thread_local` 并按语句从 `@@tidb_opt_fix_control` 重新设定，避免 `explain_indexmerge_stats`/`setvar` 打开后泄漏到后续套件（`planner/core/casetest/predicate_simplification` 复跑恢复 `IndexHashJoin`）。复跑 `-s memory --status in_progress -t index_merge` 为 `memory=1` 且无 `.actual` 差异，Gate A 全量 `PASS: memory=203 tikv=0 skipped=52`。
 - **`planner/core/plan_cache` 复跑 PASS（预编译行值 IN 列表可入缓存）**：`prepare st from 'select * from t1 where 1=1 and (a, b) in ((?, ?), (?, ?), (?, ?))'` 的第二次 `EXECUTE` 此前记 `@@last_plan_from_cache=0`——`point_get_has_unsafe_predicate` 的 fast-plan 白名单只把「标量常量」认作可拼接的 IN 项，行值项（`Row(1, 1)`）在 `folded_constant` 下判为非常量，`Batch_Point_Get` 因此命中 `Batch/PointGet plans may be over-optimized` 永不入缓存；新增 `in_list_item_constant`（行值逐项判定，`(a, b) in ((1, 1), (2, 2))` 与标量 IN 同口径）后第二次执行命中 `1`，重复值的 4 条仍按 `in_list_has_duplicate_value` 记 `0`。`planner/core/tests/prepare/prepare`、`expression/plan_cache`、`executor/prepared` 复跑仍 PASS。
@@ -98,8 +100,8 @@
 
 | 状态 | 数量 | 占比 |
 |---|---:|---:|
-| `green` | 194 | 76.1% |
-| `in_progress` | 3 | 1.2% |
+| `green` | 195 | 76.5% |
+| `in_progress` | 2 | 0.8% |
 | `pending` | 47 | 18.4% |
 | `local`（SealDB 冒烟） | 9 | 3.5% |
 | `deferred`（TiFlash/MPP） | 2 | 0.8% |
@@ -111,7 +113,7 @@
 | Wave | green | in_progress | pending | 说明 |
 |---|---:|---:|---:|---|
 | R1（select / show / types） | 4 | 0 | 0 | **已收口** |
-| R2（join / subquery / agg / window / cte） | 19 | 3 | 0 | 主波完成 ~86% |
+| R2（join / subquery / agg / window / cte） | 20 | 2 | 0 | 主波完成 ~91% |
 | R3（point_get / index / partition / explain*） | 38 | 0 | 10 | **已收口**（在研清零，余 10 套 pending） |
 | R4（plan cache / 会话） | 13 | 0 | 0 | **已收口** |
 | R5 | 12 | 0 | 0 | **已收口**：`session/txn` / `session/variable` / `session/session` / `session/common` / `session/vars` / `session/nontransactional` / `session/temporary_table` / `db_integration` / `ddl/db_integration` / `session/bootstrap_upgrade` / `session/privileges` / `privilege/privileges` |
@@ -122,12 +124,12 @@
 
 ---
 
-## 3. 已绿 suite 清单（194）
+## 3. 已绿 suite 清单（195）
 
 | Wave | Suite |
 |---|---|
 | R1 | `select`, `show`, `types/const`, `types/time` |
-| R2 | `agg_predicate_pushdown`, `collation_agg_func`, `cte`, `executor/cte`, `executor/jointest/hash_join`, `executor/jointest/join`, `executor/union_scan`, `executor/window`, `explain_union_scan`, `globalindex/aggregate`, `globalindex/index_join`, `index_join`, `naaj`, `null_rejected`, `planner/core/casetest/rule/rule_derive_topn_from_window`, `subquery`, `topn_push_down`, `topn_pushdown`, `window_function` |
+| R2 | `agg_predicate_pushdown`, `collation_agg_func`, `cte`, `executor/cte`, `executor/jointest/hash_join`, `executor/jointest/join`, `executor/union_scan`, `executor/window`, `explain_cte`, `explain_union_scan`, `globalindex/aggregate`, `globalindex/index_join`, `index_join`, `naaj`, `null_rejected`, `planner/core/casetest/rule/rule_derive_topn_from_window`, `subquery`, `topn_push_down`, `topn_pushdown`, `window_function` |
 | R3 | `access_path_selection`, `clustered_index`, `session/clustered_index`, `ddl/db_partition`, `ddl/exchange_partition_global_index`, `executor/batch_point_get`, `executor/explain`, `executor/explainfor`, `executor/index_lookup_pushdown_partition`, `executor/index_merge_reader`, `executor/partition/issues`, `executor/partition/partition_boundaries`, `executor/partition/partition_with_expression`, `executor/partition/table`, `executor/partition/write`, `executor/point_get`, `explain`, `explain-non-select-stmt`, `explain_complex`, `explain_complex_stats`, `explain_easy`, `explain_easy_stats`, `explain_foreign_key`, `explain_generate_column_substitute`, `explain_indexmerge_stats`, `explain_join_stats`, `explain_shard_index`, `explain_stats`, `expression/explain`, `globalindex/mem_index_merge`, `globalindex/mem_index_merge_non_unique`, `globalindex/point_get`, `index_merge`, `partition`, `planner/core/casetest/point_get_plan`, `planner/core/physical_plan`, `planner/core/point_get_plan`, `table/partition` |
 | R4 | `collation_check_use_collation`, `collation_misc`, `collation_pointget`, `common_collation`, `executor/prepared`, `expression/charset_and_collation`, `expression/plan_cache`, `new_character_set`, `new_character_set_builtin`, `new_character_set_invalid`, `planner/core/plan_cache`, `planner/core/tests/prepare/issue`, `planner/core/tests/prepare/prepare` |
 | R5 | `session/txn`, `session/variable`, `session/session`, `session/common`, `session/vars`, `session/nontransactional`, `session/temporary_table`, `session/privileges`, `privilege/privileges`, `db_integration`, `ddl/db_integration`, `session/bootstrap_upgrade` |
@@ -662,7 +664,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 ./tests/integrationtest/run-tests.sh -s tikv -k -t index_merge
 → PASS: memory=0 tikv=1 skipped=254
 ./tests/integrationtest/run-tests.sh -s memory
-→ PASS: memory=203 tikv=0 skipped=52
+→ PASS: memory=204 tikv=0 skipped=51
 ```
 
 ---
@@ -692,7 +694,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 
 ## 6. R2 剩余与 R3 队列
 
-- **R2 在研（3）**：`explain_cte`, `planner/core/join_reorder2`, `planner/core/join_reorder_through_projection`
+- **R2 在研（2）**：`planner/core/join_reorder2`, `planner/core/join_reorder_through_projection`
 - **R3 在研（0）**：已收口（`index_merge` 于 2026-12-13 转绿），余 10 套 pending。
 
 策略：优先吃「同一根因能一次带绿多套」的项——EXPLAIN 节点编号/树形、IndexJoin hint、Point_Get/IndexMerge 统计形状。
@@ -704,7 +706,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 | `index_merge` | 临时表 keep-order 基数、多级嵌套 `IN` 内层去关联、`SELECT FIELD` 的 id 分配与 `WHERE` 标量子查询 `Apply(Build/Probe)`、`GROUP BY` 的 `WrapCastForAggArgs` 投影与 `ORDER BY <序号>`→聚合输出列、`statements_summary` 常量谓词消除 | **已转绿**（0 hunk，Gate A 全量 `memory=203` 无回归） |
 | `executor/explain` | 视图 `EXPLAIN` 权限（1345/1142）、`explain analyze` 运行时统计、`statements_summary` | 视图权限位 + 运行时统计 + infoschema 表（**已转绿**） |
 | `explain_complex*` | 统计形状 + IndexMerge + 去关联的组合（`explain_complex` / `explain_complex_stats` 均已转绿：v1 行宽双读定价、索引统计优先于空表 `ANALYZE` 列统计） | 同上 |
-| `explain_cte` | 5 类：`merge(q)` 提示 + 种子 `Batch_Point_Get`、相关 CTE 子查询（`EXISTS`/`IN` 仍是裸 `Apply` 文本）、递归 CTE 列名回退到基表（`t1.c1` 而非 `cte1.c1`）、多表 `UPDATE/DELETE` 派生表（1235）、TPC-DS 列号/连接形状（`cte` 已转绿，剩此套同族） | CTE 列号基数与 producer 渲染 |
+| `explain_cte` | `EXISTS (WITH RECURSIVE …)` 去关联 `Apply` + 递归 producer、`IN (SELECT … 物化 CTE)` semi join、TPC-DS `year_total`/`all_data` 形状、派生表 `UPDATE/INSERT/DELETE`（含 `DELETE … USING` 1235） | **已转绿**（0 hunk，Gate A 全量 `memory=204` 无回归） |
 | `join_reorder2` / `join_reorder_through_projection` | MergeJoin 选择与 `Column#N` 编号 | cost 驱动 join 顺序 |
 
 结论：R3 剩余项仍是四块基础设施——**统计驱动访问路径/基数**、**子查询去关联（semi/anti/marker）**、**表达式（函数）索引**、**权限 + 运行时统计**；其中统计与去关联两块已在 `explain_easy_stats` / `explain_join_stats` / `executor/point_get` 上验证成型，接下来按套件收口而不是重做基础设施。
@@ -735,7 +737,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 
 ## 9. 下一步（有序队列）
 
-1. 回到 R2 剩余 `explain_cte` / `join_reorder*`（R3 已收口）。
+1. 回到 R2 剩余 `join_reorder2` / `join_reorder_through_projection`（R3 已收口）。
 2. `indexmerge_path` / `range_scan_for_like`：把 `utf8mb4_0900_ai_ci` 权重表补齐到非 ASCII 脚本（平假名/谚文），复用本轮落地的 `charset::collate_0900`。
 3. R3 余 10 套 pending 与 R2 剩余 3 套：按「同一根因带绿多套」推进。
 4. R4 已收口（13/13）、R5 已收口（12/12）；继续按波次推进 R6/R7 长尾与 R2 剩余 suite；TiFlash/MPP 维持 deferred。
@@ -786,7 +788,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 | 3 | `types/const` | green | 100% | ✓ | ✓ |
 | 4 | `types/time` | green | 100% | ✓ | ✓ |
 
-### R2 — join / subquery / agg / window / cte（22 套，green 19）
+### R2 — join / subquery / agg / window / cte（22 套，green 20）
 
 | # | Suite | 状态 | 进度 | 金样 | TiKV |
 |---:|---|---|---:|:--:|:--:|
@@ -798,7 +800,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 | 6 | `executor/jointest/join` | green | 100% | ✓ | ✓ |
 | 7 | `executor/union_scan` | green | 100% | ✓ | ✓ |
 | 8 | `executor/window` | green | 100% | ✓ | ✓ |
-| 9 | `explain_cte` | in_progress | 82%（差异 92/520 行，首差 89） | ✓ | — |
+| 9 | `explain_cte` | green | 100%（0 hunk，Gate A `memory=204`） | ✓ | — |
 | 10 | `explain_union_scan` | green | 100% | ✓ | ✓ |
 | 11 | `globalindex/aggregate` | green | 100% | ✓ | ✓ |
 | 12 | `globalindex/index_join` | green | 100% | ✓ | ✓ |
