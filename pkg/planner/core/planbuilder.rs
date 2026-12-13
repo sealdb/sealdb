@@ -493,6 +493,17 @@ impl PlanBuilder {
                     }
                     None => select,
                 };
+                // Consumer predicates over the CTE references in this block are
+                // pushed into the (shared) seed while it is built; see
+                // `cte_consumer_seed_pred`.
+                let saved_cte_preds = {
+                    let collected = collect_cte_consumer_preds(select);
+                    if collected.is_empty() {
+                        None
+                    } else {
+                        Some(CTE_CONSUMER_PREDS.replace(collected))
+                    }
+                };
                 let mut plan = if select.from_item.is_some() || !select.joins.is_empty() {
                     self.build_join_plan(select, is, current_db, stats, prune_mode)?
                 } else if let Some(from) = &select.from
@@ -540,6 +551,9 @@ impl PlanBuilder {
                         est_rows: None,
                     }
                 };
+                if let Some(saved) = saved_cte_preds {
+                    CTE_CONSUMER_PREDS.replace(saved);
+                }
                 // A point get on an expression index carries the hidden
                 // generated column in its schema; TiDB projects the select
                 // list above it so clients never see that column.
@@ -2059,6 +2073,45 @@ impl PlanBuilder {
                 listed
             }
         };
+        // A materialised CTE is built once and shared by every reference, so
+        // TiDB pushes the disjunction of the consumers' filters into the seed
+        // (`FROM q, q q1 WHERE q.a = 1 AND q1.a = 2` → seed `c1 IN (1, 2)`).
+        let recursive = cte.is_some_and(|cte| cte.recursive.is_some());
+        let refs = cte_ref_count(&from.name).unwrap_or_else(|| {
+            select
+                .join_tables()
+                .into_iter()
+                .filter(|t| t.resolve_name().eq_ignore_ascii_case(&from.name))
+                .count()
+        });
+        // `MERGE()` on the CTE body forces inlining even when the CTE is
+        // referenced more than once (`WITH cte AS (SELECT /*+ MERGE() */ …)`).
+        let merge_hint = {
+            let text = seed_select.text.to_ascii_lowercase();
+            text.contains("/*+ merge(") || text.contains("/*+merge(")
+        };
+        let seed_outputs = cte_seed_output_map(&seed_select, &columns, is, current_db);
+        if !recursive && !seed_outputs.is_empty() {
+            CTE_SEED_OUTPUTS.with(|cell| {
+                cell.borrow_mut()
+                    .insert(from.name.to_ascii_lowercase(), seed_outputs.clone())
+            });
+        }
+        if !recursive
+            && !merge_hint
+            && cte.is_some_and(|cte| cte_materialized(cte, refs))
+            && let Some(consumer_pred) = cte_consumer_seed_pred(&from.name, &seed_outputs)
+        {
+            seed_select.selection = Some(match seed_select.selection.take() {
+                Some(existing) => ExprNode::Binary(BinaryOpExpr {
+                    op: Op::LogicAnd,
+                    left: Box::new(existing),
+                    right: Box::new(consumer_pred),
+                    single_cnf_item: false,
+                }),
+                None => consumer_pred,
+            });
+        }
         // TiDB `DeriveTopNFromWindow` for a derived table: the row-number
         // bound lives in the outer query's filter, so hand it to the window
         // builder for the duration of the seed build.
@@ -2222,12 +2275,6 @@ impl PlanBuilder {
         // TiDB never inlines `WITH RECURSIVE`: the CTE needs a shared
         // `CTETableReader`, so even a constant seed (`select 1 union select
         // a+1 from cte`) stays a materialized `CTEFullScan`.
-        // `MERGE()` on the CTE body forces inlining even when the CTE is
-        // referenced more than once (`WITH cte AS (SELECT /*+ MERGE() */ …)`).
-        let merge_hint = {
-            let text = seed_select.text.to_ascii_lowercase();
-            text.contains("/*+ merge(") || text.contains("/*+merge(")
-        };
         let inline = !recursive
             && (merge_hint
                 || cte.is_some_and(|cte| !cte_materialized(cte, refs))
@@ -10399,6 +10446,297 @@ fn select_refs_cte(select: &SelectStmt, name: &str) -> bool {
     select.join_tables().into_iter().any(|table| {
         table.name.eq_ignore_ascii_case(name) || table.resolve_name().eq_ignore_ascii_case(name)
     })
+}
+
+thread_local! {
+    /// Consumer predicates on materialised CTE references of the query block
+    /// currently being built (`SELECT … FROM q WHERE q.a = 1`), keyed by the
+    /// CTE name and the qualifiers the predicates use. TiDB builds the CTE
+    /// body once and pushes the disjunction of every consumer's filter into
+    /// the shared seed.
+    pub(crate) static CTE_CONSUMER_PREDS: std::cell::RefCell<Vec<(String, Vec<String>, ExprNode)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `alias → (seed table, seed column)` for a CTE body, in output order.
+fn cte_seed_output_map(
+    seed_select: &SelectStmt,
+    columns: &[String],
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Vec<(String, String, String)> {
+    let mut named: Vec<(String, String, String)> = Vec::new();
+    if seed_select.fields.len() == 1 && seed_select.fields.iter().all(|f| is_star_field(&f.expr)) {
+        let cols = star_columns_for_table(seed_select, None, is, current_db);
+        for (i, (tbl, col)) in cols.into_iter().enumerate() {
+            let alias = columns.get(i).cloned().unwrap_or_else(|| col.clone());
+            named.push((alias, tbl, col));
+        }
+        return named;
+    }
+    let origins = cte_seed_output_origins(seed_select);
+    let names = cte_seed_output_names(seed_select);
+    for (i, (tbl, col)) in origins.into_iter().enumerate() {
+        let alias = columns
+            .get(i)
+            .cloned()
+            .or_else(|| names.get(i).cloned())
+            .unwrap_or_default();
+        if alias.is_empty() || tbl.is_empty() || col.is_empty() {
+            continue;
+        }
+        named.push((alias, tbl, col));
+    }
+    named
+}
+
+/// Rebind a consumer predicate over a CTE reference (`q.a`) to the seed's own
+/// column (`t1.c1`). Returns `None` when any referenced column is not one of
+/// the CTE's outputs, so the predicate is not pushed.
+fn rewrite_cte_consumer_pred(
+    expr: &ExprNode,
+    aliases: &[String],
+    outputs: &[(String, String, String)],
+) -> Option<ExprNode> {
+    let bind = |col: &ColumnNameExpr| -> Option<ExprNode> {
+        let table = col.table.as_deref()?;
+        if !aliases.iter().any(|a| a.eq_ignore_ascii_case(table)) {
+            return None;
+        }
+        let (alias, tbl, seed_col) = outputs
+            .iter()
+            .find(|(alias, _, _)| alias.eq_ignore_ascii_case(&col.name))?;
+        if alias.is_empty() {
+            return None;
+        }
+        Some(ExprNode::Column(ColumnNameExpr {
+            schema: None,
+            table: Some(tbl.clone()),
+            name: seed_col.clone(),
+        }))
+    };
+    match expr {
+        ExprNode::Column(c) => bind(c),
+        ExprNode::Value(_) => Some(expr.clone()),
+        ExprNode::Binary(bin) => Some(ExprNode::Binary(
+            sealdb_parser::ast::expressions::BinaryOpExpr {
+                op: bin.op,
+                left: Box::new(rewrite_cte_consumer_pred(&bin.left, aliases, outputs)?),
+                right: Box::new(rewrite_cte_consumer_pred(&bin.right, aliases, outputs)?),
+                single_cnf_item: bin.single_cnf_item,
+            },
+        )),
+        ExprNode::Unary(u) => Some(ExprNode::Unary(
+            sealdb_parser::ast::expressions::UnaryOpExpr {
+                op: u.op,
+                expr: Box::new(rewrite_cte_consumer_pred(&u.expr, aliases, outputs)?),
+            },
+        )),
+        ExprNode::IsNull(i) => Some(ExprNode::IsNull(
+            sealdb_parser::ast::expressions::IsNullExpr {
+                expr: Box::new(rewrite_cte_consumer_pred(&i.expr, aliases, outputs)?),
+                not: i.not,
+            },
+        )),
+        ExprNode::InList(list) => Some(ExprNode::InList(
+            sealdb_parser::ast::expressions::InListExpr {
+                expr: Box::new(rewrite_cte_consumer_pred(&list.expr, aliases, outputs)?),
+                not: list.not,
+                list: list
+                    .list
+                    .iter()
+                    .map(|item| rewrite_cte_consumer_pred(item, aliases, outputs))
+                    .collect::<Option<Vec<_>>>()?,
+            },
+        )),
+        ExprNode::Between(between) => Some(ExprNode::Between(
+            sealdb_parser::ast::expressions::BetweenExpr {
+                expr: Box::new(rewrite_cte_consumer_pred(
+                    &between.expr,
+                    aliases,
+                    outputs,
+                )?),
+                low: Box::new(rewrite_cte_consumer_pred(
+                    &between.low,
+                    aliases,
+                    outputs,
+                )?),
+                high: Box::new(rewrite_cte_consumer_pred(
+                    &between.high,
+                    aliases,
+                    outputs,
+                )?),
+                not: between.not,
+            },
+        )),
+        _ => None,
+    }
+}
+
+/// The single predicate pushed into a materialised CTE seed: `col IN (…)` when
+/// every consumer pins the same key, else the `OR` of the consumer filters.
+fn cte_consumer_seed_pred(cte_name: &str, outputs: &[(String, String, String)]) -> Option<ExprNode> {
+    let collected: Vec<(String, Vec<String>, ExprNode)> = CTE_CONSUMER_PREDS.with(|cell| {
+        cell.borrow()
+            .iter()
+            .filter(|(name, _, _)| name.eq_ignore_ascii_case(cte_name))
+            .cloned()
+            .collect()
+    });
+    let mut preds = Vec::new();
+    for (_, aliases, pred) in collected {
+        preds.push(rewrite_cte_consumer_pred(&pred, &aliases, outputs)?);
+    }
+    if preds.is_empty() {
+        return None;
+    }
+    // `q.a = 1 AND q1.a = 2` → `c1 IN (1, 2)` (TiDB `Batch_Point_Get`).
+    let mut key: Option<(String, String)> = None;
+    let mut values: Vec<ExprNode> = Vec::new();
+    let mut aligned = true;
+    for pred in &preds {
+        let ExprNode::Binary(bin) = pred else {
+            aligned = false;
+            break;
+        };
+        if bin.op != sealdb_parser::opcode::Op::Eq {
+            aligned = false;
+            break;
+        }
+        let (col, value) = match (bin.left.as_ref(), bin.right.as_ref()) {
+            (ExprNode::Column(c), value) if c.table.is_some() => (c, value),
+            (value, ExprNode::Column(c)) if c.table.is_some() => (c, value),
+            _ => {
+                aligned = false;
+                break;
+            }
+        };
+        if value.const_datum().is_none() {
+            aligned = false;
+            break;
+        }
+        let id = (
+            col.table.clone().unwrap_or_default(),
+            col.name.to_ascii_lowercase(),
+        );
+        match &key {
+            Some(prev) if prev != &id => {
+                aligned = false;
+                break;
+            }
+            None => key = Some(id),
+            _ => {}
+        }
+        let value = value.clone();
+        if !values
+            .iter()
+            .any(|v| v.restore_string() == value.restore_string())
+        {
+            values.push(value);
+        }
+    }
+    if aligned && let Some((table, name)) = key {
+        let column = ExprNode::Column(
+            sealdb_parser::ast::expressions::ColumnNameExpr {
+                schema: None,
+                table: Some(table),
+                name,
+            },
+        );
+        return Some(ExprNode::InList(
+            sealdb_parser::ast::expressions::InListExpr {
+                expr: Box::new(column),
+                not: false,
+                list: values,
+            },
+        ));
+    }
+    // Fallback: disjunction of the pushed consumer filters.
+    let mut iter = preds.into_iter();
+    let mut combined = iter.next()?;
+    for pred in iter {
+        combined = ExprNode::Binary(sealdb_parser::ast::expressions::BinaryOpExpr {
+            op: sealdb_parser::opcode::Op::LogicOr,
+            left: Box::new(pred),
+            right: Box::new(combined),
+            single_cnf_item: false,
+        });
+    }
+    Some(combined)
+}
+
+/// Consumer predicates over the CTE references of `select`'s FROM, keyed by
+/// CTE name (TiDB pushes them into the shared seed).
+fn collect_cte_consumer_preds(select: &SelectStmt) -> Vec<(String, Vec<String>, ExprNode)> {
+    let Some(with) = select.with.as_ref() else {
+        return Vec::new();
+    };
+    let mut owners: Vec<(String, String)> = Vec::new();
+    for table in select.join_tables() {
+        let resolved = table.resolve_name();
+        if with.find(resolved).is_none() {
+            continue;
+        }
+        for qualifier in [Some(table.name.as_str()), table.physical.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if !qualifier.is_empty() {
+                owners.push((
+                    qualifier.to_ascii_lowercase(),
+                    resolved.to_ascii_lowercase(),
+                ));
+            }
+        }
+    }
+    if owners.is_empty() {
+        return Vec::new();
+    }
+    let mut conjuncts = Vec::new();
+    if let Some(selection) = &select.selection {
+        conjuncts.extend(selection.split_cnf());
+    }
+    for join in &select.joins {
+        conjuncts.extend(join.on.split_cnf());
+    }
+    let mut out = Vec::new();
+    for pred in conjuncts {
+        let columns = pred.referenced_columns();
+        if columns.is_empty() {
+            continue;
+        }
+        let mut owner: Option<String> = None;
+        let mut aliases: Vec<String> = Vec::new();
+        let mut ok = true;
+        for (table, _) in &columns {
+            let Some(table) = table.as_deref() else {
+                ok = false;
+                break;
+            };
+            let Some((_, cte)) = owners
+                .iter()
+                .find(|(alias, _)| alias.eq_ignore_ascii_case(table))
+            else {
+                ok = false;
+                break;
+            };
+            match &owner {
+                Some(prev) if !prev.eq_ignore_ascii_case(cte) => {
+                    ok = false;
+                    break;
+                }
+                None => owner = Some(cte.clone()),
+                _ => {}
+            }
+            if !aliases.iter().any(|a| a.eq_ignore_ascii_case(table)) {
+                aliases.push(table.to_ascii_lowercase());
+            }
+        }
+        if ok && let Some(owner) = owner {
+            out.push((owner, aliases, pred));
+        }
+    }
+    out
 }
 
 fn cte_ref_count(name: &str) -> Option<usize> {
@@ -41581,6 +41919,27 @@ fn self_join_star_projection(
     let tables = select.join_tables();
     let from_first = tables.first().map(|t| t.name.clone());
     let from_second = tables.get(1).map(|t| t.name.clone());
+    // A self-join of a materialised CTE keeps the join schema: the two
+    // references share the CTE's output order, so no dedup Projection.
+    fn cte_name(child: &PhysicalPlan) -> Option<&str> {
+        match child {
+            PhysicalPlan::CTE {
+                name, inline: false, ..
+            } => Some(name.as_str()),
+            PhysicalPlan::Selection { child, .. } | PhysicalPlan::Projection { child, .. } => {
+                cte_name(child)
+            }
+            _ => None,
+        }
+    }
+    if from_first.as_deref() == Some(left_table.as_str())
+        && from_second.as_deref() == Some(right_table.as_str())
+        && cte_name(left_child).is_some_and(|l| {
+            cte_name(right_child).is_some_and(|r| l.eq_ignore_ascii_case(r))
+        })
+    {
+        return plan;
+    }
     let probe_matches = from_first.as_deref() == Some(left_table.as_str())
         && from_second.as_deref() == Some(right_table.as_str())
         && bare_access(left_child, &left_table)

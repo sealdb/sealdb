@@ -11275,16 +11275,27 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         PhysicalPlan::Selection { child, filter, .. } => (
             "Selection".to_string(),
             String::new(),
-            match child.as_ref() {
-                // TiDB memtable columns have no real table identity: residual
-                // predicates print the internal `Column#N` handle.
-                PhysicalPlan::InfoSchema { table, .. } => {
-                    explain_mem_table_selection(table, filter)
+            {
+                let info = match child.as_ref() {
+                    // TiDB memtable columns have no real table identity: residual
+                    // predicates print the internal `Column#N` handle.
+                    PhysicalPlan::InfoSchema { table, .. } => {
+                        explain_mem_table_selection(table, filter)
+                    }
+                    _ => match selection_table(child) {
+                        Some(table) => explain_selection_info_on(table, filter),
+                        None => explain_selection_info(filter),
+                    },
+                };
+                // A residual predicate over a materialized CTE reference names
+                // the seed's output alias (`t1.a`); TiDB prints the underlying
+                // seed column (`t1.c1`).
+                match child.as_ref() {
+                    PhysicalPlan::CTE {
+                        name, inline: false, ..
+                    } => rewrite_seed_col_names(info, name, "", ""),
+                    _ => info,
                 }
-                _ => match selection_table(child) {
-                    Some(table) => explain_selection_info_on(table, filter),
-                    None => explain_selection_info(filter),
-                },
             },
         ),
         PhysicalPlan::Sort { by_info, child, .. } => {
@@ -11326,7 +11337,12 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             on,
             ..
         } => {
-            let info = hash_join_explain_info(*tp, on, left, right);
+            let mut info = hash_join_explain_info(*tp, on, left, right);
+            // A join key over a materialised CTE reference prints the seed's
+            // column (`eq(t1.c1, t1.c1)`, not `eq(cte1.c1, …)`).
+            if let Some(name) = child_cte_name(left).or_else(|| child_cte_name(right)) {
+                info = rewrite_cte_key_cols(info, name);
+            }
             ("HashJoin".to_string(), String::new(), info)
         }
         PhysicalPlan::NullAwareAntiJoin { info, .. } => {
@@ -12422,6 +12438,19 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             if matches!(unwrap_cte(child.as_ref()), PhysicalPlan::Window { .. }) {
                 return est_rows(child) * 0.8;
             }
+            // TiDB sizes a Selection over a materialised non-recursive CTE with
+            // the single 0.8 `selectionFactor`: the CTE result carries no
+            // per-column statistics (`FROM q, q q1 WHERE q.a = 1` → 2.00 × 0.8).
+            if matches!(
+                child.as_ref(),
+                PhysicalPlan::CTE {
+                    inline: false,
+                    recursive: false,
+                    ..
+                }
+            ) {
+                return est_rows(child) * 0.8;
+            }
             if let Some(est) = built_est {
                 return *est;
             }
@@ -12958,6 +12987,10 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
                     l * 1.25
                 } else if lp && !rp {
                     r * 1.25
+                } else if cte_unique_self_join(left, right, on) {
+                    // An equijoin on a unique CTE key matches at most one row
+                    // per probe row (8001 ⋈ 8001 on the PK → 6400.80).
+                    l.min(r)
                 } else {
                     // Both pseudo: TiDB null-reject selectivity × 1.25
                     // (10000⋈10000 → 12500, 9990⋈9990 → 12487.50).
@@ -13364,6 +13397,65 @@ fn semi_explain_override(on: &sealdb_parser::ast::ExprNode) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Name of the materialised CTE under `plan` (through Selections/Projections).
+fn child_cte_name(plan: &PhysicalPlan) -> Option<&str> {
+    match plan {
+        PhysicalPlan::CTE {
+            name, inline: false, ..
+        } => Some(name.as_str()),
+        PhysicalPlan::Selection { child, .. }
+        | PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::Sort { child, .. }
+        | PhysicalPlan::Limit { child, .. } => child_cte_name(child),
+        _ => None,
+    }
+}
+
+/// Rewrite a join key over a materialised CTE reference (`cte1.c1`) to the
+/// seed column (`t1.c1`), including when the alias equals the seed column.
+fn rewrite_cte_key_cols(mut info: String, cte_name: &str) -> String {
+    for (alias, tbl, col) in super::planbuilder::cte_working_seed_outputs(cte_name) {
+        if alias.is_empty() || col.is_empty() || tbl.is_empty() {
+            continue;
+        }
+        info = replace_qualified_col(&info, cte_name, &alias, &format!("{tbl}.{col}"));
+    }
+    info
+}
+
+/// An equijoin between two references of the same CTE on a shared output
+/// column (`cte1 dt1 JOIN cte1 dt2 ON dt1.c1 = dt2.c1`).
+fn cte_unique_self_join(left: &PhysicalPlan, right: &PhysicalPlan, on: &sealdb_parser::ast::ExprNode) -> bool {
+    let Some(name) = child_cte_name(left) else {
+        return false;
+    };
+    if !child_cte_name(right).is_some_and(|r| r.eq_ignore_ascii_case(name)) {
+        return false;
+    }
+    on.split_cnf().iter().any(|conjunct| {
+        let sealdb_parser::ast::expressions::ExprNode::Binary(bin) = conjunct else {
+            return false;
+        };
+        if bin.op != sealdb_parser::opcode::Op::Eq {
+            return false;
+        }
+        let (
+            sealdb_parser::ast::expressions::ExprNode::Column(a),
+            sealdb_parser::ast::expressions::ExprNode::Column(b),
+        ) = (bin.left.as_ref(), bin.right.as_ref())
+        else {
+            return false;
+        };
+        a.table
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(name))
+            && b.table
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(name))
+            && a.name.eq_ignore_ascii_case(&b.name)
+    })
 }
 
 fn hash_join_explain_info(
