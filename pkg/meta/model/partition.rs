@@ -1097,6 +1097,84 @@ fn parse_bound_time(bound: &str) -> Option<sealdb_types::time::Time> {
         .or_else(|| {
             sealdb_types::time::relaxed_temporal(bound, sealdb_types::time::TimeType::Datetime)
         })
+        // MySQL also accepts a bare digit run as a datetime literal
+        // (`20220610` is `2022-06-10 00:00:00`, TiDB `parseDatetime`'s
+        // "No delimiter" cases). A `RANGE COLUMNS` bound on a DATETIME column
+        // is written that way in DDL dumps.
+        .or_else(|| compact_datetime_literal(bound.trim()))
+}
+
+/// TiDB `parseDatetime` with a single digit run (`YYYYMMDD`, `YYMMDDHHMMSS`,
+/// …). Years given with two digits follow MySQL's `70..=99 → 19xx` rule.
+fn compact_datetime_literal(s: &str) -> Option<sealdb_types::time::Time> {
+    if s.is_empty() || s.len() > 14 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let part = |range: std::ops::Range<usize>| -> Option<u32> { s.get(range)?.parse().ok() };
+    let two = |range: std::ops::Range<usize>| -> Option<u32> {
+        part(range).map(|y| if y <= 69 { 2000 + y } else { 1900 + y })
+    };
+    let (year, month, day, hour, minute, second) = match s.len() {
+        14 => (
+            part(0..4)?,
+            part(4..6)?,
+            part(6..8)?,
+            part(8..10)?,
+            part(10..12)?,
+            part(12..14)?,
+        ),
+        12 => (
+            two(0..2)?,
+            part(2..4)?,
+            part(4..6)?,
+            part(6..8)?,
+            part(8..10)?,
+            part(10..12)?,
+        ),
+        11 => (
+            two(0..2)?,
+            part(2..4)?,
+            part(4..6)?,
+            part(6..8)?,
+            part(8..10)?,
+            part(10..11)?,
+        ),
+        10 => (
+            two(0..2)?,
+            part(2..4)?,
+            part(4..6)?,
+            part(6..8)?,
+            part(8..10)?,
+            0,
+        ),
+        9 => (
+            two(0..2)?,
+            part(2..4)?,
+            part(4..6)?,
+            part(6..8)?,
+            part(8..9)?,
+            0,
+        ),
+        8 => (part(0..4)?, part(4..6)?, part(6..8)?, 0, 0, 0),
+        7 => (two(0..2)?, part(2..4)?, part(4..6)?, part(6..7)?, 0, 0),
+        6 | 5 => (two(0..2)?, part(2..4)?, part(4..5)?, 0, 0, 0),
+        _ => return None,
+    };
+    if month == 0 || month > 12 || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    Some(sealdb_types::time::Time {
+        year: u16::try_from(year).ok()?,
+        month: month as u8,
+        day: day as u8,
+        hour: hour as u16,
+        minute: minute as u8,
+        second: second as u8,
+        micro: 0,
+        fsp: 0,
+        neg: false,
+        tp: sealdb_types::time::TimeType::Datetime,
+    })
 }
 
 /// Partition interval is `[low, high)`; true when a value of the predicate's

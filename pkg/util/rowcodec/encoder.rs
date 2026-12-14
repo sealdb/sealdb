@@ -40,7 +40,10 @@ fn encode_value(buf: &mut Vec<u8>, value: &Datum) {
         Datum::Bit(b) => buf.extend_from_slice(b),
         Datum::Decimal(d) => buf.extend_from_slice(d.to_string().as_bytes()),
         Datum::Time(t) => encode_uint(buf, t.to_packed_u64()),
-        // ENUM/SET persist the member label text (see `cast_enum_set`).
-        Datum::Enum(e) => buf.extend_from_slice(&e.label),
+        // ENUM keeps its member index, SET its bitmask (TiDB rowcodec stores
+        // both as an unsigned integer). The label is rebuilt from the column's
+        // `elems` on decode: storing text cannot tell the invalid index 0 apart
+        // from an empty string member (`ENUM('a','','b')`).
+        Datum::Enum(e) => encode_uint(buf, e.number),
     }
 }

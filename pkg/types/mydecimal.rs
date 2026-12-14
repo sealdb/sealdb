@@ -473,6 +473,17 @@ impl MyDecimal {
         value
     }
 
+    /// Override the display scale without clamping it to [`MAX_DECIMAL_SCALE`].
+    ///
+    /// TiDB's aggregate result types carry a scale from type inference rather
+    /// than from the runtime value: `avg(nullif(<decimal>, <double>))` is
+    /// `decimal(52, 34)`, so the value prints 34 fractional digits even though
+    /// MySQL `DECIMAL` stops at 30.
+    pub fn with_display_scale(mut self, scale: i32) -> Self {
+        self.result_frac = Some(u8::try_from(scale.max(0)).unwrap_or(u8::MAX));
+        self
+    }
+
     /// Number of fractional digits in the literal (`1.500` → 3).
     pub fn frac_digits(&self) -> i32 {
         self.digits

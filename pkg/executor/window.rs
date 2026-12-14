@@ -254,6 +254,9 @@ fn fill_group(
         "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" => {
             fill_window_agg(window, schema, rows, &ordered, out)?
         }
+        "VAR_POP" | "VAR_SAMP" | "VARIANCE" | "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" => {
+            fill_window_agg(window, schema, rows, &ordered, out)?
+        }
         "LAG" | "LEAD" => fill_lag_lead(window, schema, rows, &ordered, out)?,
         "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" => {
             fill_nth_value(window, schema, rows, &ordered, out)?

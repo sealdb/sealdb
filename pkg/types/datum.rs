@@ -970,10 +970,54 @@ fn numeric_datetime_whole(text: &str) -> Option<&str> {
     Some(whole)
 }
 
+/// Byte length of the longest prefix that reads as a floating-point literal
+/// (`[+-]digits[.digits][e[+-]digits]`), or `None` when there is no digit at
+/// all — MySQL's `validFloatPrefix`, which stops at the first invalid byte.
+fn valid_float_prefix(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        i = 1;
+    }
+    let mut digits = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    let mut end = i;
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        if matches!(bytes.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        let start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > start {
+            end = j;
+        }
+    }
+    Some(end)
+}
+
 fn parse_f64(b: &[u8]) -> Result<f64> {
     let s = std::str::from_utf8(b).unwrap_or("").trim();
-    s.parse::<f64>()
-        .map_err(|_| Error::new(ERR_TRUNCATED_WRONG_VALUE, format!("truncated float {s}")))
+    // `sum('1ff')` is 1 in MySQL: the numeric text ends where the number ends.
+    // A string with no leading digits reads as 0.
+    match valid_float_prefix(s.as_bytes()) {
+        Some(end) => Ok(s[..end].parse::<f64>().unwrap_or(0.0)),
+        None => Ok(0.0),
+    }
 }
 
 /// TiDB `TimeToDecimal` text form: the packed `YYYYMMDDHHMMSS` number with the
@@ -1236,6 +1280,29 @@ pub fn format_float32(v: f64) -> String {
     let (mantissa, exponent) = rendered.split_once('e').unwrap_or((&rendered, ""));
     let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
     format!("{mantissa}e{exponent}")
+}
+
+/// Text form of a `DOUBLE` result: the shortest float64 digits, no float32
+/// narrowing. A FLOAT-typed source prints through `format_float32` instead, so
+/// a DOUBLE that happens to land on a float32 value keeps full precision
+/// (`max(case b when 'x' then c else 0 end)` → `12.190999984741211`).
+pub fn format_float_exact(v: f64) -> String {
+    if v.is_infinite() {
+        return if v > 0.0 {
+            "1.7976931348623157e308".to_string()
+        } else {
+            "-1.7976931348623157e308".to_string()
+        };
+    }
+    if v.is_nan() {
+        return "NaN".to_string();
+    }
+    let abs = v.abs();
+    if abs != 0.0 && (abs >= 1e15 || abs < 1e-4) {
+        let s = format!("{v:e}");
+        return s.replace("e+", "e").replace("E+", "e").replace('E', "e");
+    }
+    v.to_string()
 }
 
 fn format_float(v: f64) -> String {

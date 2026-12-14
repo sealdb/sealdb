@@ -79,6 +79,11 @@ impl Executor for BatchPointGetExec {
                 format!("Table '{schema}.{name}' doesn't exist"),
             )
         })?;
+        // Batch point get bypasses the scan executors, so register the table's
+        // FLOAT / binary / charset columns here as well.
+        sealdb_expression::note_binary_columns_from_table(&info);
+        sealdb_expression::note_float_columns_from_table(&info);
+        sealdb_expression::note_column_charsets_from_table(&info);
         self.schema = info
             .columns
             .iter()

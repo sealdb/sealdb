@@ -1,5 +1,6 @@
 use super::aggfuncs::{AggFunc, distinct_key};
 use sealdb_errno::Result;
+use sealdb_expression::note_warning;
 use sealdb_types::Datum;
 use sealdb_util::collate::{CollateMode, compare_bytes};
 use std::cmp::Ordering;
@@ -34,6 +35,8 @@ pub struct GroupConcat {
     /// Number of leading values that are aggregate arguments, i.e. the values
     /// that get concatenated; the rest are `ORDER BY` keys.
     arg_count: usize,
+    /// `ORDER BY` direction of each sort key, `true` for descending.
+    order_desc: Vec<bool>,
     rows: Vec<(Vec<Datum>, Vec<u8>)>,
     seen: HashSet<Vec<u8>>,
     collations: Vec<CollateMode>,
@@ -45,6 +48,7 @@ impl GroupConcat {
             separator: ",".to_string(),
             distinct,
             arg_count: 1,
+            order_desc: Vec::new(),
             rows: Vec::new(),
             seen: HashSet::new(),
             collations: Vec::new(),
@@ -56,6 +60,12 @@ impl GroupConcat {
             self.separator = separator;
         }
         self.arg_count = arg_count.max(1);
+        self
+    }
+
+    /// `ORDER BY` directions of the sort keys (`true` = descending).
+    pub fn with_order_dirs(mut self, desc: Vec<bool>) -> Self {
+        self.order_desc = desc;
         self
     }
 
@@ -85,18 +95,29 @@ impl GroupConcat {
                 _ => l.compare(r),
             };
             if ord != Ordering::Equal {
-                return ord;
+                // `DESC` reverses this key only (`ORDER BY a DESC, b ASC`).
+                return if self.order_desc.get(i).copied().unwrap_or(false) {
+                    ord.reverse()
+                } else {
+                    ord
+                };
             }
         }
         Ordering::Equal
     }
 
+    /// `GROUP_CONCAT(a, b)` concatenates every argument with no separator
+    /// (`('1','222')` → `1222`); rows are then joined by `separator`.
     fn value_of(&self, values: &[Datum]) -> Option<Vec<u8>> {
-        let value = values.first()?;
-        if value.is_null() {
+        let args = values.get(..self.arg_count.min(values.len()))?;
+        if args.is_empty() || args.iter().any(Datum::is_null) {
             return None;
         }
-        Some(value.as_bytes())
+        let mut out = Vec::new();
+        for arg in args {
+            out.extend_from_slice(&arg.as_bytes());
+        }
+        Some(out)
     }
 }
 
@@ -149,8 +170,30 @@ impl AggFunc for GroupConcat {
         let mut rows = self.rows.clone();
         // `ORDER BY` inside `GROUP_CONCAT` sorts the collected values under the
         // collation of the sort key; without a key TiDB keeps input order.
+        //
+        // TiDB collects rows into `topNRows`, a `container/heap` keyed by the
+        // argument-list `ORDER BY` (a max-heap under the *reversed* order), and
+        // only sorts that heap array in `concat`. Its sort is stable, so rows
+        // with equal keys come out in heap-array order — not the input order
+        // (`GROUP_CONCAT(name ORDER BY <constant>, name)` with two equal names
+        // emits them reversed once the heap has sifted them).
         if rows.iter().any(|(keys, _)| !keys.is_empty()) {
-            rows.sort_by(|a, b| self.compare_keys(&a.0, &b.0));
+            let mut heap: Vec<(Vec<Datum>, Vec<u8>)> = Vec::with_capacity(rows.len());
+            for row in rows {
+                heap.push(row);
+                // `container/heap`'s sift-up: `Less(i, j)` puts `i` after `j`.
+                let mut i = heap.len() - 1;
+                while i > 0 {
+                    let parent = (i - 1) / 2;
+                    if self.compare_keys(&heap[i].0, &heap[parent].0) != Ordering::Greater {
+                        break;
+                    }
+                    heap.swap(i, parent);
+                    i = parent;
+                }
+            }
+            heap.sort_by(|a, b| self.compare_keys(&a.0, &b.0));
+            rows = heap;
         }
         let mut out = Vec::new();
         for (i, (_, value)) in rows.iter().enumerate() {
@@ -159,11 +202,12 @@ impl AggFunc for GroupConcat {
             }
             out.extend_from_slice(value);
         }
-        // TiDB truncates the concatenation to `group_concat_max_len` bytes and
-        // keeps the leading part (no warning in the text protocol).
+        // TiDB truncates the concatenation to `group_concat_max_len` bytes,
+        // keeps the leading part and records warning 1260.
         let max_len = group_concat_max_len();
         if out.len() > max_len {
             out.truncate(max_len);
+            note_warning(1260, "Row 1 was cut by GROUP_CONCAT()");
         }
         Ok(Datum::Bytes(out))
     }

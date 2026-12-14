@@ -1627,6 +1627,13 @@ fn resolve_column(col: &ColumnNameExpr, schema: &[String], row: &[Datum]) -> Res
     for (i, name) in schema.iter().enumerate() {
         if column_matches(col, name) {
             if found.is_some() && col.table.is_none() {
+                if ambiguous_take_first() {
+                    continue;
+                }
+                if std::env::var("SEALDB_DEBUG_COL").is_ok() {
+                    eprintln!("DEBUG ambiguous column {col:?} schema={schema:?}");
+                    eprintln!("{}", std::backtrace::Backtrace::force_capture());
+                }
                 return Err(Error::new(
                     ERR_AMBIGUOUS_COLUMN,
                     format!("Column '{}' in field list is ambiguous", col.name),
@@ -2163,6 +2170,41 @@ thread_local! {
     /// statement (a bare `SELECT @v` goes through plan-time substitution).
     static USER_VARS: RefCell<Option<std::collections::HashMap<String, Datum>>> =
         const { RefCell::new(None) };
+    /// Sort key evaluation: a bare column matching duplicate output labels
+    /// (`SELECT i, i, i … ORDER BY i + 1`) binds the first match instead of
+    /// raising the field-list ambiguity error.
+    static AMBIGUOUS_TAKE_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `GROUP_CONCAT(… ORDER BY ?)`: TiDB keeps the bound value as a
+    /// `PositionExpr` wrapping the `ParamMarker`, so an out-of-range ordinal
+    /// still reports the marker (`Unknown column '?' in 'order clause'`)
+    /// instead of the value it evaluated to.
+    static AGG_ORDER_BY_PARAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn ambiguous_take_first() -> bool {
+    AMBIGUOUS_TAKE_FIRST.with(|cell| cell.get())
+}
+
+/// Is the statement's `GROUP_CONCAT` ordinal a bound `?` marker?
+pub fn agg_order_by_param() -> bool {
+    AGG_ORDER_BY_PARAM.with(|cell| cell.get())
+}
+
+/// Install `value` as the current statement's `GROUP_CONCAT` marker flag and
+/// return the previous one (restore it when the statement completes).
+pub fn set_agg_order_by_param(value: bool) -> bool {
+    AGG_ORDER_BY_PARAM.with(|cell| cell.replace(value))
+}
+
+/// Resolve an ambiguous bare column to its first schema match for the duration
+/// of `f` (ORDER BY expression keys over duplicate projected aliases).
+pub fn with_ambiguous_take_first<T>(f: impl FnOnce() -> T) -> T {
+    AMBIGUOUS_TAKE_FIRST.with(|cell| {
+        let prev = cell.replace(true);
+        let out = f();
+        cell.set(prev);
+        out
+    })
 }
 
 /// Run `f` with `vars` installed as the session user variables and return the
@@ -6033,6 +6075,54 @@ pub fn note_float_columns_from_table(info: &TableInfo) {
         if col.field_type.tp == sealdb_types::TYPE_FLOAT {
             let base = col.name.o().to_ascii_lowercase();
             FLOAT_COLUMN_NAMES.with(|set| set.borrow_mut().insert(base));
+        }
+    }
+}
+
+/// Register an output label whose value keeps `FLOAT` (float32) precision, such
+/// as `min(f)` / `max(f)` over a FLOAT column or a bare FLOAT column selected
+/// under an alias.
+pub fn note_float_column(name: &str) {
+    let base = name
+        .rsplit('.')
+        .next()
+        .unwrap_or(name)
+        .trim_start_matches('\u{1}')
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return;
+    }
+    FLOAT_COLUMN_NAMES.with(|set| {
+        set.borrow_mut().insert(base);
+    });
+}
+
+/// Register the SELECT list's `FLOAT`-valued outputs under their result labels.
+///
+/// A bare FLOAT column (`select c as x`) and the aggregates that keep their
+/// argument's type (`min`/`max`/`any_value`/first/last) stay float32 and print
+/// with `format_float32`. Everything else — `c + 0`, `max(case … then c else 0
+/// end)` — promotes to DOUBLE and prints full float64 digits even when the
+/// value happens to be float32-representable.
+pub fn note_select_float_outputs(select: &sealdb_parser::ast::SelectStmt, labels: &[String]) {
+    for (field, label) in select.fields.iter().zip(labels) {
+        let float = match &field.expr {
+            ExprNode::Column(col) => column_base_is_float(&col.name),
+            ExprNode::Func(func) => {
+                matches!(
+                    func.name.to_ascii_lowercase().as_str(),
+                    "min" | "max" | "any_value" | "first_value" | "last_value"
+                ) && func.args.iter().all(|arg| {
+                    matches!(
+                        arg,
+                        ExprNode::Column(col) if column_base_is_float(&col.name)
+                    )
+                })
+            }
+            _ => false,
+        };
+        if float {
+            note_float_column(label);
         }
     }
 }

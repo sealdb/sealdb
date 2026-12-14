@@ -2766,9 +2766,9 @@ fn cast_enum_set(v: &Datum, ft: &FieldType, col: &str) -> Result<Datum> {
         // `ON DUPLICATE KEY UPDATE`) carries its label, not an index.
         if matches!(v, Datum::Bytes(_) | Datum::Bit(_) | Datum::Enum(_)) {
             let s = String::from_utf8_lossy(&v.as_bytes()).into_owned();
-            if s.is_empty() {
-                return Ok(Datum::Enum(EnumValue::new(Vec::new(), 0)));
-            }
+            // `''` is a regular member when the ENUM declares one
+            // (`ENUM('a','','b')` stores index 2); only an ENUM without an
+            // empty label maps the empty string to the invalid index 0.
             if let Some(i) = label_index(elems, &s) {
                 return Ok(Datum::Enum(EnumValue::new(
                     elems[i].clone().into_bytes(),

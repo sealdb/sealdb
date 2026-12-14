@@ -7,6 +7,7 @@ pub mod func_count;
 pub mod func_group_concat;
 pub mod func_max_min;
 pub mod func_sum;
+pub mod func_variance;
 
 pub use aggfuncs::{AggFunc, is_agg_name};
 pub use builder::build_agg_func;

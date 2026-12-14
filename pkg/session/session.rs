@@ -1711,7 +1711,13 @@ impl Session {
         // `GROUP BY <n>` names the n-th SELECT-list item. Resolve the ordinal
         // before any check or plan build sees the literal constant.
         let expanded_group_by;
-        let stmt = match expand_group_by_ordinals(stmt)? {
+        let current_db_for_group = self
+            .current_db
+            .lock()
+            .expect("session current_db lock")
+            .clone();
+        let is_for_group = self.domain.infoschema();
+        let stmt = match expand_group_by_ordinals(stmt, &is_for_group, &current_db_for_group)? {
             Some(expanded) => {
                 expanded_group_by = expanded;
                 &expanded_group_by
@@ -2863,7 +2869,17 @@ impl Session {
                     .current_stmt_sql
                     .lock()
                     .expect("session current stmt sql lock") = prepared.sql.clone();
-                let result = self.execute_one(&inner);
+                let result = {
+                    // TiDB keeps `GROUP_CONCAT(… ORDER BY ?)` as a
+                    // `PositionExpr` over the `ParamMarker`, so diagnostics
+                    // quote `?` rather than the bound value.
+                    let prev_ord_param = sealdb_expression::set_agg_order_by_param(
+                        group_concat_order_by_param(&prepared.sql),
+                    );
+                    let result = self.execute_one(&inner);
+                    sealdb_expression::set_agg_order_by_param(prev_ord_param);
+                    result
+                };
                 sealdb_expression::exectime::clear_max_execution_time();
                 self.end_set_var_hint(set_var_state);
                 let result = result.map(|mut query_result| {
@@ -3355,7 +3371,10 @@ impl Session {
         }
         // Refuse unknown table qualifiers (`xxxxx.a`, or bare `t.a` when the
         // FROM item is aliased as `tmp`) with TiDB's 1054 clause wording.
-        validate_statement_column_refs(&expanded)?;
+        set_validate_stmt_sql(Some(&stmt_sql));
+        let column_refs = validate_statement_column_refs(&expanded);
+        set_validate_stmt_sql(None);
+        column_refs?;
         // `FROM t PARTITION (p5)` naming a partition `t` does not have is 1735,
         // raised before planning like TiDB's executor builder.
         validate_statement_partition_names(&expanded, &is, &current_db)?;
@@ -3406,6 +3425,10 @@ impl Session {
         // returns at most @@sql_select_limit rows). Internal statements are not
         // routed through here, matching TiDB's restricted-SQL exemption.
         apply_sql_select_limit(self, &mut expanded);
+        // TiDB `resolveHavingAndOrderBy` / `pushDownHaving`: resolve HAVING
+        // names against SELECT aliases and turn an unaggregated HAVING into a
+        // filter before the plan (and the aggregate executor) reads it.
+        normalize_having_aliases(&mut expanded);
         // TiDB's non-prepared plan-cache check runs on the parsed statement
         // before view / CTE / temporary-table expansion (`IsASTCacheable` and
         // `NonPreparedPlanCacheableWithCtx`), so keep the original for it.
@@ -3426,6 +3449,10 @@ impl Session {
             drop(mdl_guard);
             return Ok(show_variables_result(self, show));
         }
+        // TiDB resolves an unqualified name against the query block's tables
+        // before only_full_group_by is checked (`Column 'a' in field list is
+        // ambiguous` wins over 1055).
+        validate_statement_ambiguous_columns(stmt, &is, &current_db)?;
         check_group_by_ambiguity(stmt)?;
         check_window_func_arguments(stmt)?;
         check_only_full_group_by(self, stmt, &is)?;
@@ -4186,6 +4213,11 @@ impl Session {
         // Hint diagnostics precede executor warnings (TiDB reports them while
         // optimizing, before any execution-time warning).
         if let Ok(qr) = &mut result {
+            // FLOAT-typed outputs print with float32 precision; the table types
+            // are only known now that the executors ran, so label them here.
+            if let Some(select) = stmt.as_select() {
+                sealdb_expression::note_select_float_outputs(select, &qr.columns);
+            }
             if !rg_warnings.is_empty() {
                 let mut warnings = rg_warnings;
                 warnings.extend(qr.warnings.iter().cloned());
@@ -10217,7 +10249,11 @@ fn handle_column_names(
         .collect()
 }
 
-fn expand_group_by_ordinals(stmt: &Statement) -> Result<Option<Statement>> {
+fn expand_group_by_ordinals(
+    stmt: &Statement,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Result<Option<Statement>> {
     let mut out = stmt.clone();
     let select = match &mut out {
         Statement::Select(s) => s,
@@ -10231,17 +10267,13 @@ fn expand_group_by_ordinals(stmt: &Statement) -> Result<Option<Statement>> {
         },
         _ => return Ok(None),
     };
-    if select.group_by.is_empty()
-        || select.fields.iter().any(|field| {
-            matches!(
-                &field.expr,
-                ExprNode::Value(ValueExpr { datum: Datum::Bytes(b) }) if b == b"*"
-            )
-        })
-    {
+    if select.group_by.is_empty() {
         return Ok(None);
     }
-    let fields = select.fields.clone();
+    // `GROUP BY <n>` names the n-th *expanded* SELECT-list item: `SELECT *`
+    // counts its columns, so `SELECT * … GROUP BY 2` groups by the second
+    // table column (TiDB positional resolution expands stars first).
+    let fields = expand_select_fields_for_ordinal(select, is, current_db);
     let mut changed = false;
     for expr in &mut select.group_by {
         let ExprNode::Value(value) = expr else {
@@ -10258,17 +10290,149 @@ fn expand_group_by_ordinals(stmt: &Statement) -> Result<Option<Statement>> {
                 format!("Unknown column '{ordinal}' in 'group statement'"),
             ));
         }
-        let Some(field) = fields.get(ordinal as usize - 1) else {
+        let Some(field) = fields.as_ref().and_then(|fields| fields.get(ordinal as usize - 1))
+        else {
             return Err(sealdb_errno::Error::new(
                 sealdb_errno::ERR_UNKNOWN_ERROR,
                 format!("Unknown column '{ordinal}' in 'group statement'"),
             ));
         };
-        *expr = field.expr.clone();
+        *expr = field.clone();
+        changed = true;
+    }
+    // A bare GROUP BY / HAVING name that matches an unaliased SELECT column
+    // resolves to that output, even when a join makes the bare name ambiguous
+    // (`select t1.c from t t1, t t2 group by c having c > 5`).
+    if resolve_agg_bare_columns(select) {
         changed = true;
     }
     Ok(changed.then_some(out))
 }
+
+/// Expand the SELECT list for positional `GROUP BY` resolution. `None` when a
+/// star cannot be expanded (derived table / missing table), leaving the
+/// ordinals unresolved as before.
+fn expand_select_fields_for_ordinal(
+    select: &SelectStmt,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Option<Vec<ExprNode>> {
+    let is_star = |expr: &ExprNode| {
+        matches!(expr, ExprNode::Value(ValueExpr { datum: Datum::Bytes(b) }) if b == b"*")
+    };
+    let table_columns = |table: &sealdb_parser::ast::ddl::TableName| {
+        let db = table.schema.clone().unwrap_or_else(|| current_db.to_string());
+        let name = table.physical.clone().unwrap_or_else(|| table.name.clone());
+        let info = is.table_by_name(&db, &name)?;
+        Some(
+            info.columns
+                .iter()
+                .filter(|column| !column.hidden)
+                .map(|column| {
+                    ExprNode::Column(ColumnNameExpr {
+                        schema: Some(db.clone()),
+                        table: Some(table.name.clone()),
+                        name: column.name.o().to_string(),
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    let mut out = Vec::new();
+    for field in &select.fields {
+        if is_star(&field.expr) {
+            for table in select.join_tables() {
+                out.extend(table_columns(table)?);
+            }
+        } else if let ExprNode::Column(col) = &field.expr
+            && col.name == "*"
+        {
+            let wanted = col.table.as_deref()?;
+            let table = select
+                .join_tables()
+                .into_iter()
+                .find(|table| table.name.eq_ignore_ascii_case(wanted))?;
+            out.extend(table_columns(table)?);
+        } else {
+            out.push(field.expr.clone());
+        }
+    }
+    Some(out)
+}
+
+/// Qualify bare GROUP BY / HAVING columns that name an unaliased SELECT column,
+/// so a join's duplicate column names do not make the reference ambiguous.
+fn resolve_agg_bare_columns(select: &mut SelectStmt) -> bool {
+    let aliases: Vec<String> = select
+        .fields
+        .iter()
+        .filter_map(|field| field.as_name.clone().filter(|alias| !alias.is_empty()))
+        .map(|alias| alias.to_ascii_lowercase())
+        .collect();
+    let mut resolved: Vec<(String, ColumnNameExpr)> = Vec::new();
+    let mut ambiguous: Vec<String> = Vec::new();
+    for field in &select.fields {
+        if field.as_name.as_deref().is_some_and(|alias| !alias.is_empty()) {
+            continue;
+        }
+        if let ExprNode::Column(col) = &field.expr {
+            let name = col.name.to_ascii_lowercase();
+            if col.table.is_none() || aliases.contains(&name) {
+                continue;
+            }
+            if let Some((_, prev)) = resolved.iter().find(|(n, _)| *n == name) {
+                // Two SELECT columns with the same name from different tables
+                // (`select t1.a, t2.a … group by a`) keep the bare name bare so
+                // the ambiguous-column check still fires.
+                let same_table = prev
+                    .table
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    == col.table.as_deref().map(str::to_ascii_lowercase);
+                if !same_table && !ambiguous.contains(&name) {
+                    ambiguous.push(name);
+                }
+            } else {
+                resolved.push((name, col.clone()));
+            }
+        }
+    }
+    resolved.retain(|(name, _)| !ambiguous.contains(name));
+    if resolved.is_empty() {
+        return false;
+    }
+    fn rewrite(
+        expr: &mut ExprNode,
+        resolved: &[(String, ColumnNameExpr)],
+        changed: &mut bool,
+    ) {
+        match expr {
+            ExprNode::Column(col) if col.table.is_none() => {
+                if let Some((_, target)) =
+                    resolved.iter().find(|(name, _)| name.eq_ignore_ascii_case(&col.name))
+                {
+                    *col = target.clone();
+                    *changed = true;
+                }
+            }
+            ExprNode::Binary(binary) => {
+                rewrite(&mut binary.left, resolved, changed);
+                rewrite(&mut binary.right, resolved, changed);
+            }
+            ExprNode::Unary(unary) => rewrite(&mut unary.expr, resolved, changed),
+            _ => {}
+        }
+    }
+    let mut changed = false;
+    for expr in &mut select.group_by {
+        rewrite(expr, &resolved, &mut changed);
+    }
+    if let Some(having) = &mut select.having {
+        rewrite(having, &resolved, &mut changed);
+    }
+    changed
+}
+
 
 /// TiDB checks window function arguments while building the plan (its
 /// `NewWindowFuncDesc` returns no descriptor for an invalid constant):
@@ -10515,6 +10679,226 @@ fn check_select_group_by_ambiguity(select: &SelectStmt) -> Result<()> {
     Ok(())
 }
 
+/// TiDB `resolveHavingAndOrderBy` (HAVING half) plus `pushDownHaving`.
+///
+/// A bare name in HAVING resolves to the first matching SELECT alias before the
+/// base table, unless GROUP BY already holds that name as a plain column:
+///
+/// ```text
+/// select c1 as c2, c3 from t having c2 = 2           -- alias: c1 = 2
+/// select c1 as c2, c3 from t group by c2 having c2=2 -- column: c2 = 2
+/// ```
+///
+/// A HAVING on a query without aggregation is just a filter, so it joins WHERE
+/// (`select c1 as a from t having c1 = 1`).
+fn normalize_having_aliases(stmt: &mut Statement) {
+    match stmt {
+        Statement::Select(select) => normalize_select_having(select),
+        Statement::Explain(explain) => normalize_having_aliases(&mut explain.stmt),
+        Statement::SetOpr(set) => {
+            normalize_select_having(&mut set.first);
+            for (_, arm) in &mut set.rest {
+                normalize_select_having(arm);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_select_having(select: &mut SelectStmt) {
+    if let Some(with) = select.with.as_mut() {
+        for cte in &mut with.ctes {
+            normalize_select_having(&mut cte.query);
+            if let Some((_, rec)) = cte.recursive.as_mut() {
+                normalize_select_having(rec);
+            }
+            for (_, arm) in &mut cte.recursive_rest {
+                normalize_select_having(arm);
+            }
+            for (_, arm) in &mut cte.set_rest {
+                normalize_select_having(arm);
+            }
+        }
+    }
+    let Some(having) = select.having.clone() else {
+        return;
+    };
+    // First alias wins (`select d, 1-d as d, c as d … having d = -1` tests
+    // `1-d`). A plain column without an alias is not an alias entry.
+    let mut aliases: Vec<(String, ExprNode)> = Vec::new();
+    for field in &select.fields {
+        let Some(alias) = field.as_name.as_deref().filter(|alias| !alias.is_empty()) else {
+            continue;
+        };
+        if !aliases
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(alias))
+        {
+            aliases.push((alias.to_string(), field.expr.clone()));
+        }
+    }
+    let group_columns: Vec<String> = select
+        .group_by
+        .iter()
+        .filter_map(|expr| match expr {
+            ExprNode::Column(col) if col.table.is_none() => Some(col.name.clone()),
+            _ => None,
+        })
+        .collect();
+    // `select a.c1 as c … from t a, t b having c1 = 1`: the bare name picks up
+    // the SELECT-list column expression (TiDB resolves HAVING by the select
+    // list), so the qualifier keeps the reference unambiguous.
+    let field_columns: Vec<(String, ExprNode)> = select
+        .fields
+        .iter()
+        .filter_map(|field| match &field.expr {
+            ExprNode::Column(col) => {
+                Some((col.name.to_string(), ExprNode::Column(col.clone())))
+            }
+            _ => None,
+        })
+        .collect();
+    let resolved = resolve_having_names(&having, &aliases, &field_columns, &group_columns, false);
+    let aggregated = !select.group_by.is_empty()
+        || select.fields.iter().any(|f| expr_has_aggregate_func(&f.expr))
+        || expr_has_aggregate_func(&resolved);
+    if aggregated {
+        select.having = Some(resolved);
+    } else {
+        select.selection = Some(match select.selection.take() {
+            Some(selection) => ExprNode::compose_cnf(vec![selection, resolved.clone()])
+                .unwrap_or(resolved),
+            None => resolved,
+        });
+        select.having = None;
+    }
+}
+
+/// Resolve bare names in a HAVING predicate to their SELECT alias.
+///
+/// Aggregate arguments keep the table columns in scope (TiDB builds them over
+/// the child plan), so `group by c3 having sum(c2) = 2` sums the base `c2` even
+/// when `c1` is aliased as `c2`; only names that are not columns at all
+/// (`having sum(a) = 1` with `c1 as a`) fall back to the alias, which the
+/// aggregate executor resolves once it knows the child schema.
+fn resolve_having_names(
+    expr: &ExprNode,
+    aliases: &[(String, ExprNode)],
+    field_columns: &[(String, ExprNode)],
+    group_columns: &[String],
+    inside_agg: bool,
+) -> ExprNode {
+    let recurse = |child: &ExprNode| {
+        resolve_having_names(child, aliases, field_columns, group_columns, inside_agg)
+    };
+    match expr {
+        ExprNode::Column(col) if col.table.is_none() && !inside_agg => {
+            let in_group = group_columns
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&col.name));
+            if in_group {
+                return expr.clone();
+            }
+            match aliases
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&col.name))
+            {
+                Some((_, target)) => target.clone(),
+                None => field_columns
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(&col.name))
+                    .map(|(_, target)| target.clone())
+                    .unwrap_or_else(|| expr.clone()),
+            }
+        }
+        ExprNode::Binary(binary) => {
+            ExprNode::Binary(sealdb_parser::ast::expressions::BinaryOpExpr {
+                op: binary.op,
+                left: Box::new(recurse(&binary.left)),
+                right: Box::new(recurse(&binary.right)),
+                single_cnf_item: binary.single_cnf_item,
+            })
+        }
+        ExprNode::Unary(unary) => ExprNode::Unary(sealdb_parser::ast::expressions::UnaryOpExpr {
+            op: unary.op,
+            expr: Box::new(recurse(&unary.expr)),
+        }),
+        ExprNode::Func(func) => {
+            let mut out = func.clone();
+            let child_inside = inside_agg || is_aggregate_func_name(&func.name);
+            out.args = func
+                .args
+                .iter()
+                .map(|arg| {
+                    resolve_having_names(arg, aliases, field_columns, group_columns, child_inside)
+                })
+                .collect();
+            out.order_by = func
+                .order_by
+                .iter()
+                .map(|(key, desc)| {
+                    (
+                        resolve_having_names(
+                            key,
+                            aliases,
+                            field_columns,
+                            group_columns,
+                            child_inside,
+                        ),
+                        *desc,
+                    )
+                })
+                .collect();
+            ExprNode::Func(out)
+        }
+        ExprNode::Cast(cast) => {
+            let mut out = cast.clone();
+            out.expr = Box::new(recurse(&cast.expr));
+            ExprNode::Cast(out)
+        }
+        ExprNode::InList(list) => {
+            let mut out = list.clone();
+            out.expr = Box::new(recurse(&list.expr));
+            out.list = list.list.iter().map(recurse).collect();
+            ExprNode::InList(out)
+        }
+        ExprNode::Between(between) => ExprNode::Between(sealdb_parser::ast::expressions::BetweenExpr {
+            expr: Box::new(recurse(&between.expr)),
+            not: between.not,
+            low: Box::new(recurse(&between.low)),
+            high: Box::new(recurse(&between.high)),
+        }),
+        ExprNode::Like(like) => {
+            let mut out = like.clone();
+            out.expr = Box::new(recurse(&like.expr));
+            out.pattern = Box::new(recurse(&like.pattern));
+            ExprNode::Like(out)
+        }
+        ExprNode::IsNull(is_null) => {
+            let mut out = is_null.clone();
+            out.expr = Box::new(recurse(&is_null.expr));
+            ExprNode::IsNull(out)
+        }
+        ExprNode::Case(case) => {
+            let mut out = case.clone();
+            out.operand = case.operand.as_deref().map(|e| Box::new(recurse(e)));
+            out.when_then = case
+                .when_then
+                .iter()
+                .map(|(when, then)| (recurse(when), recurse(then)))
+                .collect();
+            out.else_expr = case.else_expr.as_deref().map(|e| Box::new(recurse(e)));
+            ExprNode::Case(out)
+        }
+        ExprNode::Row(row) => {
+            let mut out = row.clone();
+            out.exprs = row.exprs.iter().map(recurse).collect();
+            ExprNode::Row(out)
+        }
+        _ => expr.clone(),
+    }
+}
+
 /// TiDB rejects an explicit `COLLATE` clause on an `ENUM` / `SET` column
 /// (`use collate clause for enum or set`). The check needs the column types,
 /// so it runs here rather than in the parser bridge.
@@ -10626,7 +11010,15 @@ fn check_only_full_group_by(session: &Session, stmt: &Statement, is: &InfoSchema
         .lock()
         .expect("session current_db lock")
         .clone();
-    check_select_only_full_group_by(select, &current_db, is)
+    // TiDB's newer checker also validates ORDER BY items (which it appends to
+    // the SELECT list); the flag defaults to OFF.
+    let new_check = session
+        .sysvar_overrides
+        .lock()
+        .expect("session sysvar overrides lock")
+        .get("tidb_enable_new_only_full_group_by_check")
+        .is_some_and(|value| parse_sysvar_bool(value));
+    check_select_only_full_group_by(select, &current_db, is, new_check)
 }
 
 /// One SELECT block plus every nested block reachable from it.
@@ -10638,260 +11030,775 @@ fn check_select_only_full_group_by(
     select: &SelectStmt,
     current_db: &str,
     is: &InfoSchema,
+    new_check: bool,
 ) -> Result<()> {
     if !select.group_by.is_empty() {
         let cte_loose = cte_group_by_allows_peer_columns(select);
-        let unique_key_group = group_by_covers_unique_key(select, current_db, is);
-        // `GROUP BY <alias>` resolves to the aliased SELECT expression before
-        // the ONLY_FULL_GROUP_BY check (`GROUP BY prod` with
-        // `LEFT(product, 4) AS prod`).
-        let group_by = resolved_group_by(select);
-        // Across joins the shortcut only covers the *joined table* whose unique
-        // key is grouped (`GROUP BY t1.id` allows `t1.partner_id` when `t1.id`
-        // is its PK), not every table in the query.
-        let unique_key_tables = if unique_key_group {
-            Vec::new()
-        } else {
-            group_by_unique_key_tables(select, current_db, is)
-        };
+        // `GROUP BY <alias>` / `GROUP BY <ordinal>` resolve to the aliased
+        // SELECT item before the check (`GROUP BY prod` with
+        // `LEFT(product, 4) AS prod`, `GROUP BY 2`), and a unary `+` does not
+        // change the grouping expression (`GROUP BY +a`).
+        let group_by = group_by_for_check(select);
+        let fd = GroupByFd::build(select, &group_by, current_db, is);
         for (i, field) in select.fields.iter().enumerate() {
-            if unique_key_group {
+            let Some(offender) = fd.field_violation(&field.expr, select) else {
                 continue;
-            }
-            if field_dependent_on_unique_key(&field.expr, &unique_key_tables) {
-                continue;
-            }
-            // `SELECT *` is still the star marker here: expand it conceptually
-            // and require every base column to be a grouping column.
-            if is_star_select_expr(&field.expr) && !star_group_by_ok(select, current_db, is) {
-                return Err(sealdb_errno::Error::new(
-                    sealdb_errno::ERR_WRONG_FIELD_WITH_GROUP,
-                    nonaggregated_column_message(i + 1, &field.expr, select, current_db),
-                ));
-            }
-            if select_field_ok_for_group_by(&field.expr, &group_by, select) {
-                continue;
-            }
+            };
             if cte_loose && matches!(&field.expr, ExprNode::Column(_)) {
                 continue;
             }
             return Err(sealdb_errno::Error::new(
                 sealdb_errno::ERR_WRONG_FIELD_WITH_GROUP,
-                nonaggregated_column_message(i + 1, &field.expr, select, current_db),
+                nonaggregated_column_message(i + 1, offender.as_ref(), current_db),
             ));
+        }
+        // TiDB appends ORDER BY items to the SELECT list, so a non-grouped
+        // ORDER BY column is reported as the next position
+        // (`SELECT c FROM t GROUP BY c ORDER BY d` → Expression #2).
+        if new_check {
+            for (i, item) in select.order_by.iter().enumerate() {
+                if is_select_ordinal(&item.expr) {
+                    continue;
+                }
+                let Some(offender) = fd.field_violation(&item.expr, select) else {
+                    continue;
+                };
+                return Err(sealdb_errno::Error::new(
+                    sealdb_errno::ERR_WRONG_FIELD_WITH_GROUP,
+                    nonaggregated_column_message(
+                        select.fields.len() + i + 1,
+                        offender.as_ref(),
+                        current_db,
+                    ),
+                ));
+            }
         }
     } else if select
         .fields
         .iter()
         .any(|field| expr_has_aggregate_func(&field.expr))
     {
-        // Aggregated query without GROUP BY (MySQL/ TiDB 8123): every SELECT
-        // item must be constant or contain its columns only under an aggregate.
+        // Aggregated query without GROUP BY (MySQL/TiDB 8123): every SELECT
+        // item must be constant or contain its columns only under an aggregate,
+        // *unless* the column is limited to a single value by the WHERE clause
+        // (TiDB `extractSingeValueColNamesFromWhere` and the unique-key
+        // functional-dependency closure).
+        let mut offenders = Vec::new();
         for (i, field) in select.fields.iter().enumerate() {
             let mut columns = Vec::new();
             collect_group_by_check_columns(&field.expr, &mut columns);
-            if columns.is_empty() {
-                continue;
+            for col in columns {
+                offenders.push((i, col));
             }
-            return Err(sealdb_errno::Error::new(
-                sealdb_errno::ERR_MIX_OF_GROUP_FUNC_AND_FIELDS,
-                mix_group_func_message(i + 1, &field.expr, select),
-            ));
+        }
+        if !offenders.is_empty() {
+            let mut fd = GroupByFd::build(select, &[], current_db, is);
+            if seed_single_value_columns(select, &mut fd) {
+                fd.close();
+            }
+            for (i, col) in offenders {
+                let Some(key) = fd.resolve_column(col, select) else {
+                    continue;
+                };
+                if fd.key_determined(&key) {
+                    continue;
+                }
+                return Err(sealdb_errno::Error::new(
+                    sealdb_errno::ERR_MIX_OF_GROUP_FUNC_AND_FIELDS,
+                    mix_group_func_message(i + 1, &select.fields[i].expr, select, current_db),
+                ));
+            }
         }
     }
     if let Some(with) = &select.with {
         for cte in &with.ctes {
-            check_select_only_full_group_by(&cte.query, current_db, is)?;
+            check_select_only_full_group_by(&cte.query, current_db, is, new_check)?;
             if let Some((_, arm)) = &cte.recursive {
-                check_select_only_full_group_by(arm, current_db, is)?;
+                check_select_only_full_group_by(arm, current_db, is, new_check)?;
             }
             for (_, arm) in &cte.recursive_rest {
-                check_select_only_full_group_by(arm, current_db, is)?;
+                check_select_only_full_group_by(arm, current_db, is, new_check)?;
             }
             for (_, arm) in &cte.set_rest {
-                check_select_only_full_group_by(arm, current_db, is)?;
+                check_select_only_full_group_by(arm, current_db, is, new_check)?;
             }
         }
     }
     Ok(())
 }
 
-/// `SELECT *` under ONLY_FULL_GROUP_BY on a single base table: every column
-/// the star expands to must itself be a grouping column. (The unique-key
-/// shortcut is handled by the caller before this runs.)
-fn star_group_by_ok(select: &SelectStmt, current_db: &str, is: &InfoSchema) -> bool {
-    if !select.joins.is_empty() || select.from_item.is_some() {
-        return true;
-    }
-    let Some(from) = &select.from else {
-        return true;
-    };
-    let (db, table) = from.qualified(current_db);
-    let Some(info) = is.table_by_name(&db, &table) else {
-        return true;
-    };
-    info.columns.iter().all(|column| {
-        select.group_by.iter().any(|group| {
-            matches!(group, ExprNode::Column(col)
-                if col.name.eq_ignore_ascii_case(&column.name.l()))
-        })
-    })
+/// One table (or derived-table alias) taking part in the ONLY_FULL_GROUP_BY
+/// functional-dependency closure.
+struct GroupByFdTable<'a> {
+    /// Lower-case alias the block refers to the table by.
+    qualifier: String,
+    info: &'a sealdb_meta::TableInfo,
 }
 
-/// Qualifiers (aliases, else table names) of the joined tables whose unique
-/// key the GROUP BY list pins. Grouping by a table's unique key makes every
-/// column of *that* table functionally dependent, even when other tables are
-/// joined in (`SELECT DISTINCT t1.partner_id … GROUP BY t1.id` with `t1.id`
-/// the primary key: TiDB's functional-dependency closure follows the table's
-/// key, not the whole block).
-fn group_by_unique_key_tables(
-    select: &SelectStmt,
-    current_db: &str,
-    is: &InfoSchema,
-) -> Vec<String> {
-    if select.from_item.is_some() {
-        return Vec::new();
-    }
-    let mut tables: Vec<&TableName> = select.from.iter().collect();
-    tables.extend(select.joins.iter().map(|join| &join.right));
-    let grouped: Vec<(String, String)> = select
-        .group_by
-        .iter()
-        .filter_map(|expr| match expr {
-            // Unqualified grouping columns are left to the single-table
-            // shortcut: resolving them across several tables needs the name
-            // resolver, and guessing would over-accept.
-            ExprNode::Column(col) => col
-                .table
-                .as_ref()
-                .map(|owner| (owner.to_ascii_lowercase(), col.name.to_ascii_lowercase())),
-            _ => None,
-        })
-        .collect();
-    let mut dependent = Vec::new();
-    for table in tables {
-        let (db, name) = table.qualified(current_db);
-        let Some(info) = is.table_by_name(&db, &name) else {
-            continue;
+/// Column reference inside the functional-dependency closure.
+#[derive(Clone, PartialEq, Eq)]
+struct GroupByColumn {
+    /// Lower-case table qualifier; `None` for an unqualified reference.
+    qualifier: Option<String>,
+    /// Lower-case column name.
+    name: String,
+}
+
+/// TiDB's ONLY_FULL_GROUP_BY functional-dependency closure for one SELECT
+/// block: bare GROUP BY columns, equality edges from the join / WHERE
+/// predicates, and per-table unique keys (columns must be directly grouped and
+/// non-NULL to be strict functional dependencies).
+struct GroupByFd<'a> {
+    tables: Vec<GroupByFdTable<'a>>,
+    /// Grouping expressions (aliases / ordinals resolved, `+x` unwrapped).
+    group_by: Vec<ExprNode>,
+    /// Columns directly determined by the block (bare grouped columns).
+    determined: Vec<GroupByColumn>,
+    /// Qualifiers whose every column is determined by a unique key.
+    determined_tables: Vec<String>,
+    /// Equality edges `(a, b, a→b allowed, b→a allowed)`. Outer joins only
+    /// propagate from the preserved side to the null-supplying side.
+    edges: Vec<(GroupByColumn, GroupByColumn, bool, bool)>,
+    /// `USING (col)` connections: `(left qualifier, right qualifier, column)`.
+    using_edges: Vec<(String, String, String)>,
+}
+
+impl<'a> GroupByFd<'a> {
+    fn build(
+        select: &'a SelectStmt,
+        group_by: &[ExprNode],
+        current_db: &str,
+        is: &'a InfoSchema,
+    ) -> Self {
+        let mut fd = Self {
+            tables: Vec::new(),
+            group_by: group_by.to_vec(),
+            determined: Vec::new(),
+            determined_tables: Vec::new(),
+            edges: Vec::new(),
+            using_edges: Vec::new(),
         };
-        let qualifier = table.name.to_ascii_lowercase();
-        let covered = info.indices.iter().any(|index| {
-            index.unique
-                && !index.columns.is_empty()
-                && index.columns.iter().all(|col| {
-                    let not_null = info.columns.iter().any(|column| {
-                        column.name.l() == col.name.l()
-                            && column.field_type.flag & sealdb_types::NOT_NULL_FLAG != 0
-                    });
-                    not_null
-                        && grouped.iter().any(|(owner, grouped_col)| {
-                            *owner == qualifier && grouped_col.as_str() == col.name.l()
-                        })
-                })
-        });
-        if covered {
-            dependent.push(qualifier);
+        collect_using_pairs(select.from_item.as_ref(), &mut fd.using_edges);
+        // Bushy join trees (`from_item`) cannot be walked table-by-table here,
+        // so keep the historical (lenient) name-based handling for them.
+        if select.from_item.is_some() {
+            fd.seed_bare_columns(group_by);
+            return fd;
+        }
+        if let Some(from) = &select.from {
+            if let Some(info) = resolve_from_source(from, select, current_db, is) {
+                fd.tables.push(GroupByFdTable {
+                    qualifier: from.name.to_ascii_lowercase(),
+                    info,
+                });
+            }
+        }
+        for join in &select.joins {
+            if let Some(info) = resolve_from_source(&join.right, select, current_db, is) {
+                fd.tables.push(GroupByFdTable {
+                    qualifier: join.right.name.to_ascii_lowercase(),
+                    info,
+                });
+            }
+        }
+        fd.seed_bare_columns(group_by);
+        let mut left_quals: Vec<String> = select
+            .from
+            .iter()
+            .map(|t| t.name.to_ascii_lowercase())
+            .collect();
+        for join in &select.joins {
+            let right = join.right.name.to_ascii_lowercase();
+            let mut equalities = Vec::new();
+            collect_equal_columns(&join.on, &mut equalities);
+            for (left, right_expr) in equalities {
+                let Some(a) = fd.resolve_column_expr(&left, select) else {
+                    continue;
+                };
+                let Some(b) = fd.resolve_column_expr(&right_expr, select) else {
+                    continue;
+                };
+                let (fwd, back) = match join.tp {
+                    sealdb_parser::ast::JoinType::LeftOuter => {
+                        // Only the preserved (left) side determines the
+                        // null-supplying side.
+                        let left_is_a = a
+                            .qualifier
+                            .as_ref()
+                            .is_some_and(|q| left_quals.iter().any(|l| l.eq_ignore_ascii_case(q)));
+                        (left_is_a, !left_is_a)
+                    }
+                    sealdb_parser::ast::JoinType::RightOuter => {
+                        let left_is_a = a
+                            .qualifier
+                            .as_ref()
+                            .is_some_and(|q| left_quals.iter().any(|l| l.eq_ignore_ascii_case(q)));
+                        (!left_is_a, left_is_a)
+                    }
+                    sealdb_parser::ast::JoinType::Semi | sealdb_parser::ast::JoinType::Anti => {
+                        (false, false)
+                    }
+                    _ => (true, true),
+                };
+                fd.edges.push((a, b, fwd, back));
+            }
+            for col in &join.using_cols {
+                let name = col.to_ascii_lowercase();
+                fd.using_edges.push((
+                    join.left.name.to_ascii_lowercase(),
+                    right.clone(),
+                    name.clone(),
+                ));
+                let a = GroupByColumn {
+                    qualifier: Some(join.left.name.to_ascii_lowercase()),
+                    name: name.clone(),
+                };
+                let b = GroupByColumn {
+                    qualifier: Some(right.clone()),
+                    name,
+                };
+                fd.edges.push((a, b, true, true));
+            }
+            left_quals.push(right);
+        }
+        if let Some(selection) = &select.selection {
+            let mut equalities = Vec::new();
+            collect_equal_columns(selection, &mut equalities);
+            for (left, right_expr) in equalities {
+                let (Some(a), Some(b)) = (
+                    fd.resolve_column_expr(&left, select),
+                    fd.resolve_column_expr(&right_expr, select),
+                ) else {
+                    continue;
+                };
+                fd.edges.push((a, b, true, true));
+            }
+        }
+        fd.close();
+        fd
+    }
+
+    fn seed_bare_columns(&mut self, group_by: &[ExprNode]) {
+        for group in group_by {
+            if let ExprNode::Column(col) = group {
+                self.determined.push(GroupByColumn {
+                    qualifier: col.table.as_ref().map(|q| q.to_ascii_lowercase()),
+                    name: col.name.to_ascii_lowercase(),
+                });
+            }
         }
     }
-    dependent
-}
 
-/// SELECT item is a column of a table whose unique key the GROUP BY covers.
-fn field_dependent_on_unique_key(expr: &ExprNode, tables: &[String]) -> bool {
-    let ExprNode::Column(col) = expr else {
-        return false;
-    };
-    col.table
-        .as_ref()
-        .is_some_and(|owner| tables.iter().any(|table| table.eq_ignore_ascii_case(owner)))
-}
-
-/// A GROUP BY list that contains every column of a UNIQUE index determines a
-/// single row per group, so every other column in the block is functionally
-/// dependent on the grouping key and is legal under ONLY_FULL_GROUP_BY.
-fn group_by_covers_unique_key(select: &SelectStmt, current_db: &str, is: &InfoSchema) -> bool {
-    if !select.joins.is_empty() || select.from_item.is_some() {
-        return false;
+    /// Iterate determination (equality edges) and unique-key closure to a
+    /// fixpoint.
+    fn close(&mut self) {
+        loop {
+            let mut changed = false;
+            for (a, b, fwd, back) in self.edges.clone() {
+                if fwd && self.key_determined(&a) && !self.key_determined(&b) {
+                    self.determined.push(b.clone());
+                    changed = true;
+                }
+                if back && self.key_determined(&b) && !self.key_determined(&a) {
+                    self.determined.push(a.clone());
+                    changed = true;
+                }
+            }
+            for index in 0..self.tables.len() {
+                let qualifier = self.tables[index].qualifier.clone();
+                if self
+                    .determined_tables
+                    .iter()
+                    .any(|q| q.eq_ignore_ascii_case(&qualifier))
+                {
+                    continue;
+                }
+                let info = self.tables[index].info;
+                let covered = info.indices.iter().any(|index| {
+                    index.unique
+                        && !index.columns.is_empty()
+                        && index.columns.iter().all(|col| {
+                            let key = GroupByColumn {
+                                qualifier: Some(qualifier.clone()),
+                                name: col.name.l().to_string(),
+                            };
+                            // A unique index over a NULLable column is only a
+                            // *lax* functional dependency (several NULL rows
+                            // may repeat), unless an equality with a NOT NULL
+                            // determined column pins it (`WHERE c = d`).
+                            self.key_determined(&key)
+                                && (self.column_not_null(&key)
+                                    || self.not_null_via_equality(&key))
+                        })
+                });
+                if covered {
+                    self.determined_tables.push(qualifier);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
-    let Some(from) = &select.from else {
+
+    fn key_determined(&self, key: &GroupByColumn) -> bool {
+        if let Some(qualifier) = &key.qualifier {
+            if self
+                .determined_tables
+                .iter()
+                .any(|q| q.eq_ignore_ascii_case(qualifier))
+            {
+                return true;
+            }
+        }
+        self.determined.iter().any(|d| {
+            d.name == key.name
+                && match (&d.qualifier, &key.qualifier) {
+                    (Some(a), Some(b)) => {
+                        a.eq_ignore_ascii_case(b) || self.using_connects(&d.name, a, b)
+                    }
+                    _ => true,
+                }
+        })
+    }
+
+    /// Whether a `USING (col)` chain equates the `col` of table `a` with that
+    /// of table `b` (`t1 JOIN t2 USING (c) JOIN t3 USING (c)`).
+    fn using_connects(&self, col: &str, a: &str, b: &str) -> bool {
+        let mut reached: Vec<&str> = vec![a];
+        loop {
+            let mut grew = false;
+            for (left, right, name) in &self.using_edges {
+                if name != col {
+                    continue;
+                }
+                let (left, right) = (left.as_str(), right.as_str());
+                if reached.iter().any(|r| r.eq_ignore_ascii_case(left))
+                    || reached.iter().any(|r| r.eq_ignore_ascii_case(right))
+                {
+                    if left.eq_ignore_ascii_case(b) || right.eq_ignore_ascii_case(b) {
+                        return true;
+                    }
+                    if !reached.iter().any(|r| r.eq_ignore_ascii_case(left)) {
+                        reached.push(left);
+                        grew = true;
+                    }
+                    if !reached.iter().any(|r| r.eq_ignore_ascii_case(right)) {
+                        reached.push(right);
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                return false;
+            }
+        }
+    }
+
+    fn column_not_null(&self, key: &GroupByColumn) -> bool {
+        let Some(qualifier) = &key.qualifier else {
+            return false;
+        };
+        let Some(table) = self
+            .tables
+            .iter()
+            .find(|t| t.qualifier.eq_ignore_ascii_case(qualifier))
+        else {
+            return false;
+        };
+        table.info.columns.iter().any(|column| {
+            column.name.l() == key.name
+                && column.field_type.flag & sealdb_types::NOT_NULL_FLAG != 0
+        })
+    }
+
+    fn not_null_via_equality(&self, key: &GroupByColumn) -> bool {
+        self.edges.iter().any(|(a, b, fwd, back)| {
+            if a == key {
+                *back && self.column_not_null(b)
+            } else if b == key {
+                *fwd && self.column_not_null(a)
+            } else {
+                false
+            }
+        })
+    }
+
+    fn resolve_column_expr(
+        &self,
+        expr: &ExprNode,
+        select: &SelectStmt,
+    ) -> Option<GroupByColumn> {
+        let ExprNode::Column(col) = expr else {
+            return None;
+        };
+        self.resolve_column(col, select)
+    }
+
+    fn resolve_column(
+        &self,
+        col: &ColumnNameExpr,
+        _select: &SelectStmt,
+    ) -> Option<GroupByColumn> {
+        let name = col.name.to_ascii_lowercase();
+        let qualifier = match &col.table {
+            Some(qualifier) => Some(qualifier.to_ascii_lowercase()),
+            None => {
+                let mut owners = self
+                    .tables
+                    .iter()
+                    .filter(|t| t.info.columns.iter().any(|c| c.name.l() == name));
+                let first = owners.next()?;
+                if owners.next().is_some() {
+                    // Ambiguous across tables (TiDB reports 1052 elsewhere).
+                    return None;
+                }
+                Some(first.qualifier.clone())
+            }
+        };
+        Some(GroupByColumn { qualifier, name })
+    }
+
+    fn column_determined(&self, col: &ColumnNameExpr, select: &SelectStmt) -> bool {
+        let Some(key) = self.resolve_column(col, select) else {
+            // Unattributable (a derived-table expression column): fall back to
+            // a name match against the bare grouped columns.
+            let name = col.name.to_ascii_lowercase();
+            return self.determined.iter().any(|d| d.name == name);
+        };
+        self.key_determined(&key)
+    }
+
+    /// `None` when the field is legal; otherwise the offending column (or
+    /// `None` when TiDB cannot attribute it to a base table and prints `''`).
+    fn field_violation(
+        &self,
+        expr: &ExprNode,
+        select: &SelectStmt,
+    ) -> Option<Option<GroupByColumn>> {
+        if let ExprNode::Column(col) = expr {
+            if col.name == "*" {
+                return self
+                    .star_violation(col.table.as_deref(), select)
+                    .map(Some);
+            }
+        } else if is_star_select_expr(expr) {
+            return self.star_violation(None, select).map(Some);
+        }
+        if matches!(expr, ExprNode::Value(_)) {
+            return None;
+        }
+        if self.is_group_by_expr(expr) {
+            return None;
+        }
+        // TiDB's FD builder skips non-deterministic functions, so they never
+        // become functionally dependent on the grouping columns:
+        // `SELECT b*rand() … GROUP BY b` is 1055 and names `b`.
+        if contains_non_deterministic_func(expr) {
+            let mut columns = Vec::new();
+            collect_group_by_check_columns(expr, &mut columns);
+            return Some(columns.first().and_then(|col| self.resolve_column(col, select)));
+        }
+        let mut columns = Vec::new();
+        collect_group_by_check_columns(expr, &mut columns);
+        for col in columns {
+            if !self.column_determined(col, select) {
+                return Some(self.resolve_column(col, select));
+            }
+        }
+        None
+    }
+
+    fn is_group_by_expr(&self, expr: &ExprNode) -> bool {
+        let restored = expr.restore_string();
+        self.group_by
+            .iter()
+            .any(|group| group.restore_string().eq_ignore_ascii_case(&restored))
+    }
+
+    /// First column a `*` / `t.*` expands to that is not functionally
+    /// dependent (columns are checked in table order, as TiDB expands them).
+    fn star_violation(
+        &self,
+        qualifier: Option<&str>,
+        select: &SelectStmt,
+    ) -> Option<GroupByColumn> {
+        let tables: Vec<&GroupByFdTable> = match qualifier {
+            Some(qualifier) => self
+                .tables
+                .iter()
+                .filter(|t| t.qualifier.eq_ignore_ascii_case(qualifier))
+                .collect(),
+            None => self.tables.iter().collect(),
+        };
+        for table in tables {
+            if self
+                .determined_tables
+                .iter()
+                .any(|q| q.eq_ignore_ascii_case(&table.qualifier))
+            {
+                continue;
+            }
+            for column in &table.info.columns {
+                let key = GroupByColumn {
+                    qualifier: Some(table.qualifier.clone()),
+                    name: column.name.l().to_string(),
+                };
+                if !self.key_determined(&key) {
+                    let _ = select;
+                    return Some(key);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// `USING (col)` connections inside a bushy `from_item` tree.
+fn collect_using_pairs(
+    item: Option<&sealdb_parser::ast::FromItem>,
+    out: &mut Vec<(String, String, String)>,
+) {
+    let Some(sealdb_parser::ast::FromItem::Join {
+        left,
+        right,
+        using_cols,
+        ..
+    }) = item
+    else {
+        return;
+    };
+    for col in using_cols {
+        for l in from_item_table_names(left) {
+            for r in from_item_table_names(right) {
+                out.push((l.to_ascii_lowercase(), r.to_ascii_lowercase(), col.to_ascii_lowercase()));
+            }
+        }
+    }
+    collect_using_pairs(Some(left), out);
+    collect_using_pairs(Some(right), out);
+}
+
+/// Table names in a bushy `from_item` subtree.
+fn from_item_table_names(item: &sealdb_parser::ast::FromItem) -> Vec<String> {
+    match item {
+        sealdb_parser::ast::FromItem::Table(t) => vec![t.name.clone()],
+        sealdb_parser::ast::FromItem::Join { left, right, .. } => {
+            let mut names = from_item_table_names(left);
+            names.extend(from_item_table_names(right));
+            names
+        }
+    }
+}
+
+/// `(l, r)` column pairs from `a = b` conjuncts (top-level `AND` chain).
+fn collect_equal_columns(expr: &ExprNode, out: &mut Vec<(ExprNode, ExprNode)>) {
+    match expr {
+        ExprNode::Binary(bin) if bin.op == Op::Eq => {
+            out.push(((*bin.left).clone(), (*bin.right).clone()));
+        }
+        ExprNode::Binary(bin) if bin.op == Op::LogicAnd => {
+            collect_equal_columns(&bin.left, out);
+            collect_equal_columns(&bin.right, out);
+        }
+        _ => {}
+    }
+}
+
+/// TiDB `extractSingeValueColNamesFromWhere`: a `col = <literal>` /
+/// `<literal> = col` conjunct pins that column to a single value for the whole
+/// aggregation (MySQL permits nonaggregated columns in that case even under
+/// ONLY_FULL_GROUP_BY). Returns whether any column was added.
+fn seed_single_value_columns(select: &SelectStmt, fd: &mut GroupByFd) -> bool {
+    let Some(selection) = &select.selection else {
         return false;
     };
-    let (db, table) = from.qualified(current_db);
-    let Some(info) = is.table_by_name(&db, &table) else {
-        return false;
-    };
-    let grouped: Vec<String> = select
+    let mut equalities = Vec::new();
+    collect_equal_columns(selection, &mut equalities);
+    let mut changed = false;
+    for (left, right) in equalities {
+        for (col_expr, value_expr) in [(&left, &right), (&right, &left)] {
+            if !is_literal_expr(value_expr) {
+                continue;
+            }
+            let ExprNode::Column(col) = col_expr else {
+                continue;
+            };
+            if let Some(key) = fd.resolve_column(col, select) {
+                fd.determined.push(key);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// A literal, optionally behind a unary sign (`a = -1`).
+fn is_literal_expr(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::Value(_) => true,
+        ExprNode::Unary(unary) if matches!(unary.op, Op::Minus | Op::Plus) => {
+            is_literal_expr(&unary.expr)
+        }
+        _ => false,
+    }
+}
+
+/// Base-table info behind a FROM source: a real table, or a derived table that
+/// is a plain `SELECT *` over one (TiDB flattens those before the FD check, so
+/// the derived alias keeps the base table's columns and unique keys).
+fn resolve_from_source<'a>(
+    table: &TableName,
+    select: &'a SelectStmt,
+    current_db: &str,
+    is: &'a InfoSchema,
+) -> Option<&'a sealdb_meta::TableInfo> {
+    if let Some(with) = &select.with {
+        if let Some(cte) = with
+            .ctes
+            .iter()
+            .find(|cte| cte.derived && cte.name.eq_ignore_ascii_case(&table.name))
+        {
+            return derived_star_base_info(&cte.query, current_db, is);
+        }
+    }
+    let (db, name) = table.qualified(current_db);
+    is.table_by_name(&db, &name)
+}
+
+fn derived_star_base_info<'a>(
+    body: &'a SelectStmt,
+    current_db: &str,
+    is: &'a InfoSchema,
+) -> Option<&'a sealdb_meta::TableInfo> {
+    // Only a plain `SELECT *` keeps the base table's column names and keys.
+    if body.fields.len() != 1
+        || !is_star_select_expr(&body.fields[0].expr)
+        || !body.joins.is_empty()
+        || body.from_item.is_some()
+        || body.having.is_some()
+        || !body.group_by.is_empty()
+    {
+        return None;
+    }
+    let from = body.from.as_ref()?;
+    resolve_from_source(from, body, current_db, is)
+}
+
+/// `GROUP BY` items with aliases / ordinals resolved and a leading unary `+`
+/// removed.
+fn group_by_for_check(select: &SelectStmt) -> Vec<ExprNode> {
+    select
         .group_by
         .iter()
-        .filter_map(|expr| match expr {
-            ExprNode::Column(col) => Some(col.name.to_ascii_lowercase()),
-            _ => None,
+        .map(|group| {
+            let mut expr = match group {
+                ExprNode::Value(ValueExpr {
+                    datum: Datum::I64(n),
+                    ..
+                }) if *n > 0 => select
+                    .fields
+                    .get((*n - 1) as usize)
+                    .map(|field| field.expr.clone())
+                    .unwrap_or_else(|| group.clone()),
+                ExprNode::Value(ValueExpr {
+                    datum: Datum::U64(n),
+                    ..
+                }) if *n > 0 => select
+                    .fields
+                    .get((*n - 1) as usize)
+                    .map(|field| field.expr.clone())
+                    .unwrap_or_else(|| group.clone()),
+                ExprNode::Column(col) if col.table.is_none() => select
+                    .fields
+                    .iter()
+                    .find(|field| {
+                        field
+                            .as_name
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&col.name))
+                    })
+                    .map(|field| field.expr.clone())
+                    .unwrap_or_else(|| group.clone()),
+                other => other.clone(),
+            };
+            loop {
+                match expr {
+                    ExprNode::Unary(unary) if unary.op == Op::Plus => {
+                        expr = (*unary.expr).clone();
+                    }
+                    _ => break,
+                }
+            }
+            expr
         })
-        .collect();
-    if grouped.is_empty() {
-        return false;
+        .collect()
+}
+
+/// MySQL/TiDB `GROUP BY n` / `ORDER BY n` — 1-based select-list ordinal.
+fn is_select_ordinal(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::Value(value) => match &value.datum {
+            Datum::I64(n) => *n > 0,
+            Datum::U64(n) => *n > 0,
+            _ => false,
+        },
+        _ => false,
     }
-    info.indices.iter().any(|index| {
-        index.unique
-            && !index.columns.is_empty()
-            && index.columns.iter().all(|col| {
-                // A unique index over a NULLable column is only a *lax*
-                // functional dependency (several NULL rows may repeat), and
-                // ONLY_FULL_GROUP_BY's check uses the strict closure.
-                let not_null = info.columns.iter().any(|column| {
-                    column.name.l() == col.name.l()
-                        && column.field_type.flag & sealdb_types::NOT_NULL_FLAG != 0
-                });
-                not_null && grouped.iter().any(|g| g.as_str() == col.name.l())
-            })
-    })
 }
 
 /// TiDB names the offending column as `{db}.{table}.{col}` when it can
 /// resolve the owner (`e2.clock` for `SELECT clock FROM events e2 GROUP BY
-/// e2.source`), and omits the name for expressions without a single column.
+/// e2.source`), and prints `column ''` when the column cannot be attributed to
+/// a base table (`SELECT b+c FROM (SELECT b, b+rand() AS c …) t GROUP BY b`).
 fn nonaggregated_column_message(
     position: usize,
-    expr: &ExprNode,
-    select: &SelectStmt,
+    offender: Option<&GroupByColumn>,
     current_db: &str,
 ) -> String {
-    let column = match expr {
-        ExprNode::Column(col) => {
-            let owner = col
-                .table
-                .clone()
-                .or_else(|| select.from.as_ref().map(|t| t.name.clone()));
-            owner.map(|owner| {
-                let db = if current_db.is_empty() {
-                    "select"
-                } else {
-                    current_db
-                };
-                format!("column '{db}.{owner}.{}'", col.name)
-            })
+    let column = match offender {
+        Some(col) => {
+            let db = if current_db.is_empty() {
+                "select"
+            } else {
+                current_db
+            };
+            match &col.qualifier {
+                Some(qualifier) => format!("column '{db}.{qualifier}.{}'", col.name),
+                None => format!("column '{}'", col.name),
+            }
         }
-        _ => None,
-    }
-    .unwrap_or_else(|| "column".to_string());
+        None => "column ''".to_string(),
+    };
     format!(
         "Expression #{position} of SELECT list is not in GROUP BY clause and contains nonaggregated {column} which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by"
     )
 }
 
 /// MySQL/TiDB 8123 message for an aggregated query without `GROUP BY`.
-fn mix_group_func_message(position: usize, expr: &ExprNode, select: &SelectStmt) -> String {
+fn mix_group_func_message(
+    position: usize,
+    expr: &ExprNode,
+    select: &SelectStmt,
+    current_db: &str,
+) -> String {
     let mut columns = Vec::new();
     collect_group_by_check_columns(expr, &mut columns);
     let column = columns
         .first()
         .map(|col| {
+            let db = if current_db.is_empty() {
+                "select"
+            } else {
+                current_db
+            };
             match col
                 .table
                 .clone()
                 .or_else(|| select.from.as_ref().map(|t| t.name.clone()))
             {
-                Some(owner) => format!("column '{owner}.{}'", col.name),
+                Some(owner) => format!("column '{db}.{owner}.{}'", col.name),
                 None => format!("column '{}'", col.name),
             }
         })
@@ -11461,29 +12368,6 @@ fn skip_ws_bytes(bytes: &[u8], mut i: usize) -> usize {
 
 /// Double each `\` inside `'...'` / `"..."` so sqlparser's unescape yields
 /// literal backslashes (TiDB `NO_BACKSLASH_ESCAPES`).
-/// Resolve `GROUP BY <select alias>` to the aliased SELECT expression. A bare
-/// name that is not a select alias keeps its column form (and is checked
-/// against the FROM schema later, as before).
-fn resolved_group_by(select: &SelectStmt) -> Vec<ExprNode> {
-    select
-        .group_by
-        .iter()
-        .map(|group| match group {
-            ExprNode::Column(col) if col.table.is_none() => select
-                .fields
-                .iter()
-                .find(|field| {
-                    field
-                        .as_name
-                        .as_deref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(&col.name))
-                })
-                .map(|field| field.expr.clone())
-                .unwrap_or_else(|| group.clone()),
-            other => other.clone(),
-        })
-        .collect()
-}
 
 fn double_backslashes_in_sql_strings(sql: &str) -> String {
     let bytes = sql.as_bytes();
@@ -11539,148 +12423,10 @@ fn double_backslashes_in_sql_strings(sql: &str) -> String {
     out
 }
 
-fn select_field_ok_for_group_by(
-    expr: &ExprNode,
-    group_by: &[ExprNode],
-    select: &SelectStmt,
-) -> bool {
-    if matches!(expr, ExprNode::Value(_)) {
-        return true;
-    }
-    if let ExprNode::Func(func) = expr {
-        // TiDB `aggregation.IsAggFunc`: every registered aggregate takes its
-        // arguments out of the ONLY_FULL_GROUP_BY comparison, including
-        // multi-argument ones (`group_concat(a, b)`).
-        if is_aggregate_func_name(&func.name) {
-            return true;
-        }
-    }
-    let restored = expr.restore_string();
-    if group_by
-        .iter()
-        .any(|g| g.restore_string().eq_ignore_ascii_case(&restored))
-    {
-        return true;
-    }
-    // TiDB's FD builder skips non-deterministic functions, so they never
-    // become functionally dependent on the grouping columns: `SELECT b*rand()
-    // … GROUP BY b` is 1055 even though `b` is grouped.
-    if contains_non_deterministic_func(expr) {
-        return false;
-    }
-    // TiDB `checkOnlyFullGroupByWithGroupClause`: a select expression that is
-    // not itself a grouping item is legal as long as every column it reads is
-    // a bare grouped column (`a+1` / `if(a>2,1,0)` with `GROUP BY a`).
-    // Aggregate arguments are outside the check.
-    group_by_columns(expr, group_by, select)
-}
 
-/// Every non-aggregate column of `expr` is a bare column of `group_by`.
-///
-/// `USING (col)` makes the named column of both join sides the same value, so
-/// `SELECT t2.t0 … GROUP BY t1.t0` is legal under ONLY_FULL_GROUP_BY.
-fn group_by_columns(expr: &ExprNode, group_by: &[ExprNode], select: &SelectStmt) -> bool {
-    let grouped: Vec<&ColumnNameExpr> = group_by
-        .iter()
-        .filter_map(|g| match g {
-            ExprNode::Column(c) => Some(c),
-            _ => None,
-        })
-        .collect();
-    let mut cols = Vec::new();
-    collect_group_by_check_columns(expr, &mut cols);
-    cols.iter().all(|c| {
-        grouped.iter().any(|g| {
-            g.name.eq_ignore_ascii_case(&c.name)
-                && match (g.table.as_deref(), c.table.as_deref()) {
-                    (Some(gt), Some(ct)) => {
-                        gt.eq_ignore_ascii_case(ct)
-                            || using_connects_tables(select, &c.name, gt, ct)
-                    }
-                    _ => true,
-                }
-        })
-    })
-}
 
-/// Whether a `USING (col)` chain in `select` equates the `col` of table `a`
-/// with that of table `b` (`t1 JOIN t2 USING (c) JOIN t3 USING (c)`).
-fn using_connects_tables(select: &SelectStmt, col: &str, a: &str, b: &str) -> bool {
-    let mut edges: Vec<(String, String)> = Vec::new();
-    for join in &select.joins {
-        if join
-            .using_cols
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(col))
-        {
-            edges.push((join.left.name.clone(), join.right.name.clone()));
-        }
-    }
-    if let Some(item) = &select.from_item {
-        collect_using_edges(item, col, &mut edges);
-    }
-    // Breadth-first walk over the `USING` edges.
-    let mut reached: Vec<&str> = vec![a];
-    loop {
-        let mut grew = false;
-        for (left, right) in &edges {
-            let (left, right) = (left.as_str(), right.as_str());
-            if reached.contains(&left) || reached.contains(&right) {
-                if left == b || right == b {
-                    return true;
-                }
-                if !reached.contains(&left) {
-                    reached.push(left);
-                    grew = true;
-                }
-                if !reached.contains(&right) {
-                    reached.push(right);
-                    grew = true;
-                }
-            }
-        }
-        if !grew {
-            return false;
-        }
-    }
-}
 
-/// `USING` edges inside a bushy `FromItem` tree.
-fn collect_using_edges(
-    item: &sealdb_parser::ast::FromItem,
-    col: &str,
-    edges: &mut Vec<(String, String)>,
-) {
-    let sealdb_parser::ast::FromItem::Join {
-        left,
-        right,
-        using_cols,
-        ..
-    } = item
-    else {
-        return;
-    };
-    if using_cols.iter().any(|name| name.eq_ignore_ascii_case(col)) {
-        for l in from_item_tables(left) {
-            for r in from_item_tables(right) {
-                edges.push((l.clone(), r.clone()));
-            }
-        }
-    }
-    collect_using_edges(left, col, edges);
-    collect_using_edges(right, col, edges);
-}
 
-fn from_item_tables(item: &sealdb_parser::ast::FromItem) -> Vec<String> {
-    match item {
-        sealdb_parser::ast::FromItem::Table(t) => vec![t.name.clone()],
-        sealdb_parser::ast::FromItem::Join { left, right, .. } => {
-            let mut tables = from_item_tables(left);
-            tables.extend(from_item_tables(right));
-            tables
-        }
-    }
-}
 
 /// Column references that force a group-by dependency: aggregate arguments and
 /// subqueries are pruned (TiDB extracts columns from the outer expression).
@@ -19171,6 +19917,85 @@ fn parse_prepare_template(parser: &Parser, sql: &str) -> Option<Statement> {
     parser.parse_one_stmt(&bound).ok()
 }
 
+/// Does the prepared statement bind a `?` marker into a `GROUP_CONCAT`
+/// argument-list `ORDER BY` (`group_concat(x order by ?)`)? TiDB resolves such
+/// an ordinal against the `ParamMarker` position expression, so an
+/// out-of-range value is reported as `Unknown column '?' in 'order clause'`.
+fn group_concat_order_by_param(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    // One entry per open paren: whether the call it opens is `group_concat`.
+    let mut open: Vec<bool> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            // The callee name is the identifier just before the paren.
+            let mut j = i;
+            while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+                j -= 1;
+            }
+            let end = j;
+            while j > 0 && (bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == b'_') {
+                j -= 1;
+            }
+            open.push(&lower[j..end] == "group_concat");
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            open.pop();
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            if &lower[start..i] == "order" && open.last().copied() == Some(true) {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let by = j;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if &lower[by..j] == "by" {
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'?') {
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn bind_sql(sql: &str, params: &[ExprNode]) -> Result<String> {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len());
@@ -20106,6 +20931,72 @@ fn count_bind_markers(sql: &str) -> usize {
     count
 }
 
+thread_local! {
+    /// SQL text of the statement currently being validated, so a grammar-level
+    /// 1064 can report TiDB's `line/column near "…"` suffix.
+    static VALIDATE_STMT_SQL: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn set_validate_stmt_sql(sql: Option<&str>) {
+    VALIDATE_STMT_SQL.with(|cell| *cell.borrow_mut() = sql.map(str::to_string));
+}
+
+/// Locate the first plain multi-argument aggregate call (`count(a, b)`) in the
+/// statement text and return TiDB's `(column, near)` pair for the comma the
+/// grammar rejects: `select count(c,d) …` → column 15, near `",d) from t;"`.
+fn bare_multi_arg_agg_syntax(sql: &str, name: &str) -> Option<(usize, String)> {
+    let lower = sql.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(name) {
+        let start = from + rel;
+        let after = start + name.len();
+        let boundary = |i: usize| {
+            i >= bytes.len() || !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+        };
+        let before_ok = start == 0
+            || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        if before_ok && boundary(after) {
+            let mut i = after;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'(' {
+                let mut depth = 0usize;
+                let mut quote: Option<u8> = None;
+                let mut j = i;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if let Some(q) = quote {
+                        if b == q {
+                            quote = None;
+                        }
+                    } else if b == b'\'' || b == b'"' || b == b'`' {
+                        quote = Some(b);
+                    } else if b == b'(' {
+                        depth += 1;
+                    } else if b == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else if b == b',' && depth == 1 {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b',' {
+                    let near = sql[j..].trim_end_matches(';').trim_end();
+                    return Some((j + 1, near.to_string()));
+                }
+            }
+        }
+        from = after;
+    }
+    None
+}
+
 /// TiDB 1054 for a table-qualified column whose qualifier is not a visible
 /// FROM alias. An alias completely hides the physical table name. Correlated
 /// subqueries inherit the outer block's visible names.
@@ -20261,10 +21152,24 @@ fn validate_expr_column_refs(expr: &ExprNode, visible: &[String], clause: &str) 
             // `DISTINCT` (`count(distinct a, b)`); plain `count(a, b)` is a
             // syntax error (1064), not an execution-time arity error.
             if f.name.eq_ignore_ascii_case("count") && !f.distinct && f.args.len() > 1 {
+                let sql = VALIDATE_STMT_SQL.with(|cell| cell.borrow().clone());
+                let message = match sql
+                    .as_deref()
+                    .and_then(|sql| bare_multi_arg_agg_syntax(sql, &f.name))
+                {
+                    Some((col, near)) => format!(
+                        // TiDB's mysql err message keeps a trailing space after the quote.
+                        "You have an error in your SQL syntax; check the manual that \
+                         corresponds to your TiDB version for the right syntax to use line 1 \
+                         column {col} near \"{near};\" "
+                    ),
+                    None => "You have an error in your SQL syntax; check the manual that \
+                             corresponds to your TiDB version for the right syntax to use"
+                        .to_string(),
+                };
                 return Err(sealdb_errno::Error::new(
                     sealdb_errno::ERR_PARSE_ERROR,
-                    "You have an error in your SQL syntax; check the manual that \
-                     corresponds to your TiDB version for the right syntax to use",
+                    message,
                 ));
             }
             for arg in &f.args {
@@ -20316,6 +21221,321 @@ fn validate_expr_column_refs(expr: &ExprNode, visible: &[String], clause: &str) 
             Ok(())
         }
         ExprNode::Value(_) => Ok(()),
+    }
+}
+
+/// TiDB resolves an unqualified column name against every column the current
+/// query block exposes (`buildSelect` name resolution), so a name owned by two
+/// tables is 1052 even when the statement would return no row. Row evaluation
+/// cannot report it (an empty table never evaluates the column), hence this
+/// plan-time check.
+fn validate_statement_ambiguous_columns(
+    stmt: &Statement,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Result<()> {
+    match stmt {
+        Statement::Select(select) => validate_select_ambiguous_columns(select, is, current_db),
+        Statement::Explain(explain) => {
+            validate_statement_ambiguous_columns(&explain.stmt, is, current_db)
+        }
+        Statement::SetOpr(set) => {
+            validate_select_ambiguous_columns(&set.first, is, current_db)?;
+            for (_, arm) in &set.rest {
+                validate_select_ambiguous_columns(arm, is, current_db)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Ambiguous unqualified references in every clause of one query block.
+/// Subquery blocks are left to execution-time resolution: a bare column there
+/// may bind to the outer block instead.
+fn validate_select_ambiguous_columns(
+    select: &SelectStmt,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Result<()> {
+    let Some(owners) = select_block_column_owners(select, is, current_db) else {
+        return Ok(());
+    };
+    let check = |expr: &ExprNode, clause: &str| -> Result<()> {
+        let mut columns = Vec::new();
+        collect_bare_columns(expr, &mut columns);
+        for col in columns {
+            if col.table.is_some()
+                || col.name == "*"
+                || col.name.starts_with('@')
+                || col.name.eq_ignore_ascii_case("_tidb_rowid")
+            {
+                continue;
+            }
+            // HAVING / ORDER BY / GROUP BY resolve a bare name against the
+            // SELECT aliases first, so an alias of that name wins. An unaliased
+            // column carries its own output name (`select t1.c … group by c`
+            // resolves to `t1.c` even though `t2` also has `c`). When several
+            // SELECT columns share the name from *different* tables
+            // (`select t1.a, t2.a … group by a`) the output reference is
+            // ambiguous, so do not skip it.
+            if clause != "field list" && clause != "where clause" && clause != "on clause" {
+                let mut expr_match = false;
+                let mut distinct_cols: Vec<(Option<String>, String)> = Vec::new();
+                for f in &select.fields {
+                    let hit = f
+                        .as_name
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(&col.name))
+                        || matches!(&f.expr, ExprNode::Column(fc)
+                            if fc.name.eq_ignore_ascii_case(&col.name));
+                    if !hit {
+                        continue;
+                    }
+                    match &f.expr {
+                        ExprNode::Column(fc) => {
+                            let key = (
+                                fc.table.as_ref().map(|t| t.to_ascii_lowercase()),
+                                fc.name.to_ascii_lowercase(),
+                            );
+                            if !distinct_cols.contains(&key) {
+                                distinct_cols.push(key);
+                            }
+                        }
+                        _ => expr_match = true,
+                    }
+                }
+                if expr_match || distinct_cols.len() <= 1 {
+                    continue;
+                }
+            }
+            if owners
+                .get(&col.name.to_ascii_lowercase())
+                .is_some_and(|tables| tables.len() > 1)
+            {
+                return Err(sealdb_errno::Error::new(
+                    sealdb_errno::ERR_AMBIGUOUS_COLUMN,
+                    format!("Column '{}' in {clause} is ambiguous", col.name),
+                ));
+            }
+        }
+        Ok(())
+    };
+    for field in &select.fields {
+        check(&field.expr, "field list")?;
+    }
+    if let Some(selection) = &select.selection {
+        check(selection, "where clause")?;
+    }
+    for expr in &select.group_by {
+        check(expr, "group statement")?;
+    }
+    if let Some(having) = &select.having {
+        check(having, "having clause")?;
+    }
+    for item in &select.order_by {
+        check(&item.expr, "order clause")?;
+    }
+    for join in &select.joins {
+        check(&join.on, "on clause")?;
+    }
+    Ok(())
+}
+
+/// Column name → owning FROM entries for one query block. `USING` / `NATURAL`
+/// joins coalesce their common columns into a single owner, matching the join
+/// output (a bare reference to a merged column is never ambiguous).
+/// `None` when some FROM entry's columns are not statically known (derived
+/// tables with non-derivable output names, unknown tables, bushy join trees).
+fn select_block_column_owners(
+    select: &SelectStmt,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Option<HashMap<String, HashSet<String>>> {
+    // `NATURAL` is expanded after this point; `from_item` is a bushy tree whose
+    // join chain is not represented in `joins`.
+    if select.from_item.is_some() || select.joins.iter().any(|join| join.natural) {
+        return None;
+    }
+    let mut owners: HashMap<String, HashSet<String>> = HashMap::new();
+    for table in select.join_tables() {
+        let columns = table_static_columns(table, select, is, current_db)?;
+        let alias = table.name.to_ascii_lowercase();
+        for column in columns {
+            owners
+                .entry(column.to_ascii_lowercase())
+                .or_default()
+                .insert(alias.clone());
+        }
+    }
+    for join in &select.joins {
+        if join.using_cols.is_empty() {
+            continue;
+        }
+        let right = join.right.name.to_ascii_lowercase();
+        for column in &join.using_cols {
+            let name = column.to_ascii_lowercase();
+            match join.tp {
+                sealdb_parser::ast::JoinType::RightOuter => {
+                    owners.insert(name, HashSet::from([right.clone()]));
+                }
+                _ => {
+                    if let Some(tables) = owners.get_mut(&name) {
+                        tables.remove(&right);
+                    }
+                }
+            }
+        }
+    }
+    Some(owners)
+}
+
+/// Columns a FROM entry exposes to bare references.
+fn table_static_columns(
+    table: &TableName,
+    select: &SelectStmt,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Option<Vec<String>> {
+    if table.schema.is_none()
+        && let Some(cte) = select
+            .with
+            .as_ref()
+            .and_then(|with| with.find(table.name.as_str()))
+    {
+        if !cte.col_name_list.is_empty() {
+            return Some(cte.col_name_list.clone());
+        }
+        return cte_static_columns(cte, is, current_db);
+    }
+    let (schema, name) = table.qualified(current_db);
+    let info = is.table_by_name(&schema, &name)?;
+    if info.is_view() || info.is_sequence() {
+        return None;
+    }
+    let columns: Vec<String> = info
+        .columns
+        .iter()
+        .filter(|column| !column.hidden)
+        .map(|column| column.name.o().to_string())
+        .collect();
+    (!columns.is_empty()).then_some(columns)
+}
+
+/// Output column names of a CTE / flattened derived table.
+fn cte_static_columns(
+    cte: &CommonTableExpression,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Option<Vec<String>> {
+    let query = &cte.query;
+    if let [field] = query.fields.as_slice()
+        && field.expr.is_star_marker()
+    {
+        if query.from_item.is_some() || !query.joins.is_empty() {
+            return None;
+        }
+        let from = query.from.as_ref()?;
+        let (schema, name) = from.qualified(current_db);
+        let info = is.table_by_name(&schema, &name)?;
+        if info.is_view() || info.is_sequence() {
+            return None;
+        }
+        return Some(
+            info.columns
+                .iter()
+                .filter(|column| !column.hidden)
+                .map(|column| column.name.o().to_string())
+                .collect(),
+        );
+    }
+    let mut columns = Vec::with_capacity(query.fields.len());
+    for field in &query.fields {
+        if let Some(alias) = &field.as_name {
+            columns.push(alias.clone());
+            continue;
+        }
+        match &field.expr {
+            ExprNode::Column(column) => columns.push(column.name.clone()),
+            _ => {
+                let name = field.expr.name();
+                if name.is_empty() {
+                    return None;
+                }
+                columns.push(name);
+            }
+        }
+    }
+    Some(columns)
+}
+
+/// Every unqualified column reference in `expr` (subquery blocks excluded).
+fn collect_bare_columns<'a>(expr: &'a ExprNode, out: &mut Vec<&'a ColumnNameExpr>) {
+    match expr {
+        ExprNode::Column(column) => out.push(column),
+        ExprNode::Binary(binary) => {
+            collect_bare_columns(&binary.left, out);
+            collect_bare_columns(&binary.right, out);
+        }
+        ExprNode::Unary(unary) => collect_bare_columns(&unary.expr, out),
+        ExprNode::Func(func) => {
+            for arg in &func.args {
+                collect_bare_columns(arg, out);
+            }
+            for (arg, _) in &func.order_by {
+                collect_bare_columns(arg, out);
+            }
+        }
+        ExprNode::Cast(cast) => collect_bare_columns(&cast.expr, out),
+        ExprNode::InList(list) => {
+            collect_bare_columns(&list.expr, out);
+            for item in &list.list {
+                collect_bare_columns(item, out);
+            }
+        }
+        ExprNode::Between(between) => {
+            collect_bare_columns(&between.expr, out);
+            collect_bare_columns(&between.low, out);
+            collect_bare_columns(&between.high, out);
+        }
+        ExprNode::Like(like) => {
+            collect_bare_columns(&like.expr, out);
+            collect_bare_columns(&like.pattern, out);
+        }
+        ExprNode::IsNull(is_null) => collect_bare_columns(&is_null.expr, out),
+        ExprNode::Case(case) => {
+            if let Some(operand) = &case.operand {
+                collect_bare_columns(operand, out);
+            }
+            for (when, then) in &case.when_then {
+                collect_bare_columns(when, out);
+                collect_bare_columns(then, out);
+            }
+            if let Some(else_expr) = &case.else_expr {
+                collect_bare_columns(else_expr, out);
+            }
+        }
+        ExprNode::Row(row) => {
+            for item in &row.exprs {
+                collect_bare_columns(item, out);
+            }
+        }
+        ExprNode::Window(window) => {
+            for arg in &window.args {
+                collect_bare_columns(arg, out);
+            }
+            for expr in &window.spec.partition_by {
+                collect_bare_columns(expr, out);
+            }
+            for item in &window.spec.order_by {
+                collect_bare_columns(&item.expr, out);
+            }
+        }
+        ExprNode::Exists(_)
+        | ExprNode::ScalarSubquery(_)
+        | ExprNode::InSubquery(_)
+        | ExprNode::QuantifiedCmp(_)
+        | ExprNode::Value(_) => {}
     }
 }
 
@@ -28587,5 +29807,38 @@ mod view4_nested_derived_tests {
             create.contains("view_t") && create.contains("tb1"),
             "nested derived lost: {create}"
         );
+    }
+}
+
+#[cfg(test)]
+mod zz_scratch {
+    use super::*;
+
+    #[test]
+    fn zz_scratch_queries() {
+        let sqls = std::env::var("ZZ_SQL").unwrap_or_default();
+        if sqls.is_empty() {
+            return;
+        }
+        let session = Session::new();
+        session.execute_stmt("create database if not exists zz").unwrap();
+        session.execute_stmt("use zz").unwrap();
+        for sql in sqls.split(';') {
+            let sql = sql.trim();
+            if sql.is_empty() {
+                continue;
+            }
+            match session.execute_stmt(sql) {
+                Ok(ok) => {
+                    println!("SQL: {sql}");
+                    println!("COLS: {:?}", ok.columns);
+                    for row in &ok.rows {
+                        let cells: Vec<String> = row.iter().map(|d| d.display()).collect();
+                        println!("ROW: {:?}", cells);
+                    }
+                }
+                Err(e) => println!("SQL: {sql}\nERR: {} ({}) {}", e.code, e.sqlstate, e.message),
+            }
+        }
     }
 }

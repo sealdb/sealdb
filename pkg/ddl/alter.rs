@@ -1766,7 +1766,22 @@ fn column_default_datum(col: &ColumnInfo) -> Result<Option<sealdb_types::Datum>>
                 "Data truncated for column '%s' at row %d",
             ));
         }
-        return Ok(Some(sealdb_types::Datum::Bytes(Vec::new())));
+        return Ok(Some(sealdb_types::Datum::Enum(sealdb_types::EnumValue {
+            label: Vec::new(),
+            number: 0,
+        })));
+    }
+    // Rows persist an ENUM's member index / a SET's bitmask, so the default
+    // keeps both halves (`Datum::cast` yields the label text).
+    if matches!(col.field_type.tp, TYPE_ENUM | TYPE_SET)
+        && !matches!(value, sealdb_types::Datum::Enum(_))
+    {
+        let label = value.as_bytes();
+        let number = col.field_type.enum_set_number(&label);
+        return Ok(Some(sealdb_types::Datum::Enum(sealdb_types::EnumValue {
+            label,
+            number,
+        })));
     }
     Ok(Some(value))
 }
@@ -3489,7 +3504,10 @@ fn convert_column_value(
                 return Err(Error::new(sealdb_errno::ERR_WARN_DATA_TRUNCATED, truncated));
             }
             reorg_warnings.push((sealdb_errno::ERR_WARN_DATA_TRUNCATED, truncated));
-            return Ok(sealdb_types::Datum::Bytes(Vec::new()));
+            return Ok(sealdb_types::Datum::Enum(sealdb_types::EnumValue {
+                label: Vec::new(),
+                number: 0,
+            }));
         }
         let elems = ft.elems.as_deref().unwrap_or_default();
         let label = if ft.tp == TYPE_ENUM {
@@ -3507,7 +3525,10 @@ fn convert_column_value(
             }
             parts.join(",")
         };
-        return Ok(sealdb_types::Datum::Bytes(label.into_bytes()));
+        return Ok(sealdb_types::Datum::Enum(sealdb_types::EnumValue {
+            label: label.into_bytes(),
+            number: n as u64,
+        }));
     }
     // A numeric zero read as a date/datetime: strict mode reports 1292, while a
     // non-strict reorg stores the zero temporal value (TiDB treats the
@@ -3939,6 +3960,18 @@ fn convert_column_value(
         t = sealdb_expression::session_local_to_utc(t)?;
         t.tp = sealdb_types::TimeType::Timestamp;
         out = sealdb_types::Datum::Time(t);
+    }
+    // ENUM/SET rows persist the member index / bitmask, so a conversion that
+    // produced label text (`'a'`, `'a,b'`) carries both halves into the row.
+    if matches!(ft.tp, TYPE_ENUM | TYPE_SET)
+        && !matches!(out, sealdb_types::Datum::Enum(_))
+    {
+        let label = match &out {
+            sealdb_types::Datum::Bytes(bytes) => bytes.clone(),
+            other => datum_text(other).into_bytes(),
+        };
+        let number = ft.enum_set_number(&label);
+        out = sealdb_types::Datum::Enum(sealdb_types::EnumValue { label, number });
     }
     Ok(out)
 }

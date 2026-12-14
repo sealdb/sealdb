@@ -75,6 +75,14 @@ pub fn encode_index_datum(buf: &mut Vec<u8>, value: &Datum) {
             buf.push(1);
             encode_int(buf, *v as i64);
         }
+        // ENUM/SET keys carry the member index / bitmask (TiDB
+        // `codec.EncodeValue` on `KindMysqlEnum`), so a key scan groups and
+        // orders by the member ordinal. The label cannot be used: the invalid
+        // ENUM index 0 and a `''` member of `ENUM('a','','b')` are both empty.
+        Datum::Enum(e) => {
+            buf.push(1);
+            encode_int(buf, e.number as i64);
+        }
         Datum::F64(v) => {
             buf.push(2);
             encode_float(buf, *v);

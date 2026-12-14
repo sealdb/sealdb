@@ -20,8 +20,15 @@ pub fn apply_having_push_down(
 ) -> PhysicalPlan {
     // Resolve SELECT aliases before splitting: `having cnt > 100` names the
     // aggregate output, so it is a residual predicate, not a group-by filter.
-    let having = &resolve_having_aliases(having, select);
+    let having = &resolve_having_aliases(having, select, is, current_db);
     let (mut pushable, residual) = split_having(having, select);
+    // `SELECT DISTINCT … GROUP BY g HAVING <g>` is planned as
+    // `HashAgg(dedup) → StreamAgg(group by g)`: the inner aggregate filters
+    // HAVING against its group keys, so pushing the predicate out would place
+    // it where only the deduped select list is visible (`Unknown column`).
+    if select.distinct && !select.group_by.is_empty() {
+        pushable.clear();
+    }
     // TiDB EXPLAIN lists simple comparisons before OR conjuncts.
     pushable.sort_by_key(|e| match e {
         ExprNode::Binary(b) if matches!(b.op, Op::LogicOr | Op::LogicAnd) => 1,
@@ -71,10 +78,13 @@ pub fn apply_having_push_down(
     plan = set_agg_est(plan, agg_est);
 
     // The Selection above the aggregate resolves residual HAVING aggregates by
-    // their select-list output name (`Column#N`); only build it when every
-    // aggregate in HAVING is projected, otherwise the aggregate executor filters
-    // HAVING itself and no such output column exists.
-    let residual_supported = residual_aggs_projected(&residual, select);
+    // their select-list output name (`Column#N`); only build it when HAVING
+    // carries an aggregate, otherwise there is no such output column and the
+    // aggregate executor's own HAVING filter (which sees the group keys) is
+    // authoritative (`group by c2 having c2 = 2` reads the base column, while
+    // an output-named Selection would read the `c1 as c2` alias).
+    let residual_supported = residual.iter().any(expr_has_agg)
+        && residual_aggs_projected(&residual, select);
     let has_residual = !residual.is_empty();
     if residual_supported && let Some(filter) = compose_cnf_right(residual) {
         plan = PhysicalPlan::Selection {
@@ -94,23 +104,70 @@ pub fn apply_having_push_down(
     }
 }
 
+/// Does the statement's FROM table declare a column named `name`?
+///
+/// Only a real base column shadows a SELECT alias in HAVING; an alias-only name
+/// (`select upper(product) as prod … having prod='…'`) has no base column, so
+/// the alias is the only thing it can mean.
+fn base_column_exists(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    name: &str,
+) -> bool {
+    let Some(is) = is else {
+        return false;
+    };
+    // A join puts every operand in scope; a bare FROM has one table.
+    let mut tables: Vec<&sealdb_parser::ast::TableName> =
+        select.from.iter().chain(select.joins.iter().map(|join| &join.right)).collect();
+    tables.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
+    tables.into_iter().any(|table| {
+        let (schema, table_name) = table.qualified(current_db);
+        is.table_by_name(&schema, &table_name).is_some_and(|info| {
+            info.columns
+                .iter()
+                .any(|column| column.name.o().eq_ignore_ascii_case(name))
+        })
+    })
+}
+
 /// Resolve SELECT aliases in a HAVING predicate: TiDB resolves the name against
 /// the select list before the base table, so `having cnt > 100` filters on
 /// `count(*)`, not on a (possibly nonexistent) `t.cnt` column.
-fn resolve_having_aliases(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
-    let recurse = |e: &ExprNode| resolve_having_aliases(e, select);
+fn resolve_having_aliases(
+    expr: &ExprNode,
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> ExprNode {
+    let recurse = |e: &ExprNode| resolve_having_aliases(e, select, is, current_db);
     match expr {
-        ExprNode::Column(col) if col.table.is_none() => select
-            .fields
-            .iter()
-            .find(|field| {
-                field
-                    .as_name
-                    .as_deref()
-                    .is_some_and(|alias| alias.eq_ignore_ascii_case(&col.name))
-            })
-            .map(|field| field.expr.clone())
-            .unwrap_or_else(|| expr.clone()),
+        // A name that is a real column *and* a GROUP BY item is the group key,
+        // not the SELECT alias: `select c1 as c2 … group by c2 having c2=2`
+        // filters the base `c2` column. When no base column carries the name
+        // the alias still wins (`select upper(product) as prod … group by prod
+        // having prod='COMPUTER'`).
+        ExprNode::Column(col)
+            if col.table.is_none()
+                && !(base_column_exists(select, is, current_db, &col.name)
+                    && select.group_by.iter().any(|g| {
+                        matches!(g, ExprNode::Column(gc)
+                            if gc.table.is_none() && gc.name.eq_ignore_ascii_case(&col.name))
+                    })) =>
+        {
+            select
+                .fields
+                .iter()
+                .find(|field| {
+                    field
+                        .as_name
+                        .as_deref()
+                        .is_some_and(|alias| alias.eq_ignore_ascii_case(&col.name))
+                })
+                .map(|field| field.expr.clone())
+                .unwrap_or_else(|| expr.clone())
+        }
         ExprNode::Binary(b) => ExprNode::Binary(BinaryOpExpr {
             op: b.op,
             left: Box::new(recurse(&b.left)),

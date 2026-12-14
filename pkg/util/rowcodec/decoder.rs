@@ -127,11 +127,11 @@ fn decode_value(data: &[u8], ft: &FieldType) -> Datum {
             }
             Datum::Time(t)
         }
-        // ENUM/SET store member labels as text; rebuild the numeric form
-        // (enum index, set bitmask) from `FieldType.elems` for comparisons.
+        // ENUM stores its member index, SET its bitmask; rebuild the label
+        // from `FieldType.elems` (the invalid index 0 has no label).
         TYPE_ENUM | TYPE_SET => {
-            let label = data.to_vec();
-            let number = ft.enum_set_number(&label);
+            let number = decode_uint(data);
+            let label = ft.enum_set_label(number);
             Datum::Enum(EnumValue { label, number })
         }
         // CHAR keeps PAD SPACE semantics: the stored value is right-padded and

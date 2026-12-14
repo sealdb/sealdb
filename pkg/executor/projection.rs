@@ -17,6 +17,10 @@ pub struct ProjectionExec {
     /// Keep only the leading columns (drops an aggregate's ORDER BY-only
     /// trailing outputs, TiDB trims them in a Projection above the Sort).
     trim: bool,
+    /// When non-zero, resolve the kept names at `open` from the child schema:
+    /// an aggregate with `*` only materializes its columns at open, so the
+    /// build-time schema cannot count them.
+    trim_added: usize,
 }
 
 impl ProjectionExec {
@@ -29,6 +33,7 @@ impl ProjectionExec {
             opened: false,
             passthrough: false,
             trim: false,
+            trim_added: 0,
         }
     }
 
@@ -43,6 +48,7 @@ impl ProjectionExec {
             opened: false,
             passthrough: true,
             trim: false,
+            trim_added: 0,
         }
     }
 
@@ -57,6 +63,22 @@ impl ProjectionExec {
             opened: false,
             passthrough: false,
             trim: true,
+            trim_added: 0,
+        }
+    }
+
+    /// `trim_trailing` for an aggregate whose `*` expands only at `open`: the
+    /// trailing ORDER BY-only columns are counted against the opened schema.
+    pub(crate) fn trim_trailing_dynamic(added: usize, child: Box<dyn Executor>) -> Self {
+        Self {
+            exprs: Vec::new(),
+            names: Vec::new(),
+            child,
+            subquery: None,
+            opened: false,
+            passthrough: false,
+            trim: true,
+            trim_added: added,
         }
     }
 
@@ -70,7 +92,13 @@ impl ProjectionExec {
 impl Executor for ProjectionExec {
     fn open(&mut self) -> Result<()> {
         self.opened = true;
-        self.child.open()
+        self.child.open()?;
+        if self.trim_added > 0 {
+            let schema = self.child.schema();
+            let keep = schema.len().saturating_sub(self.trim_added);
+            self.names = schema[..keep].to_vec();
+        }
+        Ok(())
     }
 
     fn next(&mut self) -> Result<Option<Chunk>> {

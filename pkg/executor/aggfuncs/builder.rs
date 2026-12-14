@@ -5,8 +5,10 @@ use super::func_count::Count;
 use super::func_group_concat::GroupConcat;
 use super::func_max_min::Extremum;
 use super::func_sum::Sum;
+use super::func_variance::{Report, VarianceAgg, VarianceKind};
 use sealdb_errno::{ERR_UNKNOWN_FUNCTION, Error, Result};
-use sealdb_parser::ast::expressions::FuncCallExpr;
+use sealdb_parser::ast::expressions::{ExprNode, FuncCallExpr, ValueExpr};
+use sealdb_types::Datum;
 use sealdb_util::collate::CollateMode;
 
 pub fn build_agg_func(func: &FuncCallExpr, collations: &[CollateMode]) -> Result<Box<dyn AggFunc>> {
@@ -14,12 +16,14 @@ pub fn build_agg_func(func: &FuncCallExpr, collations: &[CollateMode]) -> Result
         "COUNT" if func.distinct => Box::new(Count::distinct()),
         "COUNT" => Box::new(Count::new(func.args.is_empty())),
         "GROUP_CONCAT" => Box::new(
-            GroupConcat::new(func.distinct).with_shape(func.separator.clone(), func.args.len()),
+            GroupConcat::new(func.distinct)
+                .with_shape(func.separator.clone(), func.args.len())
+                .with_order_dirs(func.order_by.iter().map(|(_, desc)| *desc).collect()),
         ),
         "SUM" if func.distinct => Box::new(Sum::distinct()),
         "SUM" => Box::new(Sum::default()),
-        "AVG" if func.distinct => Box::new(Avg::distinct()),
-        "AVG" => Box::new(Avg::default()),
+        "AVG" if func.distinct => Box::new(Avg::distinct().with_arg_scale(avg_arg_scale(func))),
+        "AVG" => Box::new(Avg::default().with_arg_scale(avg_arg_scale(func))),
         "MAX" if func.distinct => Box::new(Extremum::max_distinct()),
         "MAX" => Box::new(Extremum::max()),
         "MIN" if func.distinct => Box::new(Extremum::min_distinct()),
@@ -33,6 +37,14 @@ pub fn build_agg_func(func: &FuncCallExpr, collations: &[CollateMode]) -> Result
         // TiDB rewrites `approx_count_distinct` into the estimator aggregate
         // but still prints the original name; it dedups like `count(distinct)`.
         "APPROX_COUNT_DISTINCT" => Box::new(Count::distinct()),
+        // Statistical aggregates. TiDB registers `variance`/`std`/`stddev` as
+        // aliases of `var_pop`/`stddev_pop`.
+        "VAR_POP" | "VARIANCE" => statistical_variance(func, VarianceKind::Pop, Report::Variance),
+        "VAR_SAMP" => statistical_variance(func, VarianceKind::Samp, Report::Variance),
+        "STDDEV_POP" | "STD" | "STDDEV" => {
+            statistical_variance(func, VarianceKind::Pop, Report::Stddev)
+        }
+        "STDDEV_SAMP" => statistical_variance(func, VarianceKind::Samp, Report::Stddev),
         other => {
             return Err(Error::new(
                 ERR_UNKNOWN_FUNCTION,
@@ -42,4 +54,45 @@ pub fn build_agg_func(func: &FuncCallExpr, collations: &[CollateMode]) -> Result
     };
     agg.set_collations(collations);
     Ok(agg)
+}
+
+/// Argument scale TiDB infers for `avg(...)` that the runtime datum doesn't
+/// carry.
+///
+/// `nullif(<decimal>, <double>)` takes the control function's
+/// `MaxDecimalScale` (`InferType4ControlFuncs`), so `avg` prints 34 digits.
+fn avg_arg_scale(func: &FuncCallExpr) -> Option<i32> {
+    let ExprNode::Func(nullif) = func.args.first()? else {
+        return None;
+    };
+    if !nullif.name.eq_ignore_ascii_case("nullif") {
+        return None;
+    }
+    let [first, second] = nullif.args.as_slice() else {
+        return None;
+    };
+    let ExprNode::Value(ValueExpr {
+        datum: Datum::Decimal(_),
+    }) = first
+    else {
+        return None;
+    };
+    // Comparing the `DECIMAL` with an inexact type widens the result to the
+    // maximum scale; a `DECIMAL` peer keeps the argument's own scale.
+    let second_is_decimal = matches!(
+        second,
+        ExprNode::Value(ValueExpr {
+            datum: Datum::Decimal(_),
+        })
+    );
+    (!second_is_decimal).then_some(sealdb_types::mydecimal::MAX_DECIMAL_SCALE as i32)
+}
+
+fn statistical_variance(
+    func: &FuncCallExpr,
+    kind: VarianceKind,
+    report: Report,
+) -> Box<dyn AggFunc> {
+    let agg = VarianceAgg::new(kind, report);
+    Box::new(if func.distinct { agg.distinct() } else { agg })
 }

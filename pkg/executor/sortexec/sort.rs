@@ -97,6 +97,9 @@ impl Executor for SortExec {
         self.emitted = true;
         let schema = self.child.schema().to_vec();
         let collations = self.collations.clone();
+        if std::env::var("SEALDB_DEBUG_SORT").is_ok() {
+            eprintln!("SORTDBG open schema={schema:?} by={:?}", self.by);
+        }
         with_order_collations(collations, || {
             let mut buf = Vec::new();
             let mut runs: Vec<DataInDiskByRows> = Vec::new();
@@ -119,6 +122,14 @@ impl Executor for SortExec {
                 merge_runs(&mut runs, &self.by, &schema)?
             };
             let mut out = Chunk::new(schema.len(), rows.len());
+            if std::env::var("SEALDB_DEBUG_SORT").is_ok() {
+                let keys: Vec<_> = rows
+                    .iter()
+                    .take(10)
+                    .map(|r| eval_order_key(&self.by[0].expr, &schema, r))
+                    .collect();
+                eprintln!("SORTDBG after keys={keys:?} row0={:?} raw={:?}", rows[0], eval_expr_with_row(&self.by[0].expr, &schema, &rows[0]));
+            }
             for row in rows {
                 out.append_row(row);
             }
@@ -163,7 +174,10 @@ fn eval_order_key(expr: &sealdb_parser::ast::ExprNode, schema: &[String], row: &
             return cell.clone();
         }
     }
-    let value = eval_expr_with_row(expr, schema, row).unwrap_or(Datum::Null);
+    let value = sealdb_expression::with_ambiguous_take_first(|| {
+        eval_expr_with_row(expr, schema, row)
+    })
+    .unwrap_or(Datum::Null);
     // A bare ENUM column sorts by member index (`enum('c','b','a')` sorts
     // `c < b < a`), while an expression that merely yields an ENUM value
     // (e.g. `if(..., c_enum, c_enum)`) has a string type in TiDB and compares

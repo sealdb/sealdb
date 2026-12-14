@@ -67,5 +67,12 @@ pub fn is_agg_name(name: &str) -> bool {
             | "BIT_OR"
             | "BIT_XOR"
             | "APPROX_COUNT_DISTINCT"
+            | "VAR_POP"
+            | "VAR_SAMP"
+            | "VARIANCE"
+            | "STD"
+            | "STDDEV"
+            | "STDDEV_POP"
+            | "STDDEV_SAMP"
     )
 }

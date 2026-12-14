@@ -4877,28 +4877,25 @@ fn walk_with_parent(
         // HashJoin / MergeJoin: children_of lists right(Build) then left(Probe).
         // A RIGHT JOIN is executed with the left, null-supplying side as build.
         Some(PhysicalPlan::HashJoin {
-            left, right, tp, ..
+            left,
+            right,
+            tp,
+            left_table,
+            right_table,
+            ..
         }) => {
             // Build is the hashed input. Left outer normally hashes the right
             // (null-supplying) side. TiDB OuterBuild hashes the preserved left
             // when it is *much* cheaper than the right (filtered eq / range vs
             // a large probe) — not when both sides are close (`|t1|=4` vs
-            // `|t2 ⟕ t3|=3` keeps classic Build=t1).
-            let l = est_rows(left);
-            let r = est_rows(right);
-            // OuterBuild: hash the cheaper side. Right outer prefers the
-            // preserved right on a tie; left outer keeps classic Build=right
-            // unless the preserved left is much cheaper (< half the right).
-            let (build, probe) = match tp {
-                JoinType::RightOuter if r <= l + f64::EPSILON => {
-                    (explain_plan_ptr(right), explain_plan_ptr(left))
-                }
-                JoinType::RightOuter => (explain_plan_ptr(left), explain_plan_ptr(right)),
-                JoinType::LeftOuter if l + f64::EPSILON < r * 0.5 => {
+            // `|t2 ⟕ t3|=3` keeps classic Build=t1). `HASH_JOIN_BUILD` /
+            // `HASH_JOIN_PROBE` force the side naming that table.
+            let (build, probe) =
+                if hash_join_left_is_build(left, right, *tp, left_table, right_table) {
                     (explain_plan_ptr(left), explain_plan_ptr(right))
-                }
-                _ => (explain_plan_ptr(right), explain_plan_ptr(left)),
-            };
+                } else {
+                    (explain_plan_ptr(right), explain_plan_ptr(left))
+                };
             join_role_label(name.as_str(), explain_plan_ptr(plan), build, probe)
         }
         // MergeJoin hashes its left input, so a RIGHT JOIN — which lists
@@ -5151,8 +5148,8 @@ fn walk_with_parent(
             Some(PhysicalPlan::Apply { child, .. }) => est_rows(child).max(1.0),
             _ => est_rows(plan),
         }
-    } else if pushed_topn.is_some() {
-        1.0
+    } else if let Some((_, _, count, _, _)) = pushed_topn {
+        count as f64
     } else if let Some((by_info, _, count)) = topn_parent {
         if correlated_lookup {
             est_rows(plan)
@@ -6432,7 +6429,8 @@ fn emit_cop_children(
             let topn_shape: Option<(String, u64, u64)> = topn_parent
                 .map(|(by_info, offset, count)| (by_info.to_string(), offset, count))
                 .or_else(|| {
-                    minmax_topn_pushed(pushed.as_ref()).map(|(by_info, _, _)| (by_info, 0, 1))
+                    minmax_topn_pushed(pushed.as_ref())
+                        .map(|(by_info, offset, count, _, _)| (by_info, offset, count))
                 });
             if let Some((by_info, offset, count)) = topn_shape {
                 let cop_owned = bushy_cop_spine(spine, scan_depth, under_bushy, _parent_last);
@@ -6472,7 +6470,11 @@ fn emit_cop_children(
                 // elimination keeps the null-reject `Selection` inside the cop
                 // task, below the pushed TopN.
                 if let Some((sel_est, sel_info)) = minmax_sel_pushed(pushed.as_ref())
-                    .or_else(|| minmax_topn_pushed(pushed.as_ref()).map(|(_, est, sel)| (est, sel)))
+                    .or_else(|| {
+                        minmax_topn_pushed(pushed.as_ref())
+                            .map(|(_, _, _, est, sel)| (est, sel))
+                            .filter(|(_, sel)| !sel.is_empty())
+                    })
                 {
                     let mut deep_spine = scan_spine.clone();
                     if under_bushy {
@@ -10497,16 +10499,33 @@ fn minmax_sel_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<(f
 }
 
 /// `MINMAX_TOPN|<by info>|<est>|<sel info>`: reader under a `MIN`/`MAX`
-/// elimination whose sort expression materialises in a root `Projection`, so
-/// the pushed cop `TopN` is not the reader's direct parent
+/// elimination whose sort materialises in a root `Projection`, so the pushed
+/// cop `TopN` is not the reader's direct parent
 /// (`TopN → Projection(col, cast) → TableReader`).
+///
+/// `TOPN_PUSH|<by info>|<offset>|<count>|<est>|<sel info>`: a root `TopN` from
+/// `InjectProjBelowSort` pushed through the same projection shape.
 fn minmax_topn_pushed(
     pushed: Option<&sealdb_parser::ast::ExprNode>,
-) -> Option<(String, f64, String)> {
-    let rest = bytes_marker(pushed)?.strip_prefix("MINMAX_TOPN|")?;
+) -> Option<(String, u64, u64, f64, String)> {
+    let rest = bytes_marker(pushed)?;
+    if let Some(rest) = rest.strip_prefix("MINMAX_TOPN|") {
+        let (by_info, rest) = rest.split_once('|')?;
+        let (est, sel) = rest.split_once('|')?;
+        return Some((by_info.to_string(), 0, 1, est.parse().ok()?, sel.to_string()));
+    }
+    let rest = rest.strip_prefix("TOPN_PUSH|")?;
     let (by_info, rest) = rest.split_once('|')?;
+    let (offset, rest) = rest.split_once('|')?;
+    let (count, rest) = rest.split_once('|')?;
     let (est, sel) = rest.split_once('|')?;
-    Some((by_info.to_string(), est.parse().ok()?, sel.to_string()))
+    Some((
+        by_info.to_string(),
+        offset.parse().ok()?,
+        count.parse().ok()?,
+        est.parse().ok()?,
+        sel.to_string(),
+    ))
 }
 
 /// TiDB keeps `not(isnull(..))` selectivity on real stats; pseudo stats scale
@@ -11526,6 +11545,50 @@ fn explain_plan_ptr(plan: &PhysicalPlan) -> *const PhysicalPlan {
     }
 }
 
+/// Which `HashJoin` input TiDB hashes: `true` when the left child is the build
+/// side. A `HASH_JOIN_BUILD(t)` / `HASH_JOIN_PROBE(t)` hint forces the side
+/// that names `t`; otherwise the default (and the `OuterBuild` heuristic where
+/// the preserved side is much cheaper) applies.
+fn hash_join_left_is_build(
+    left: &PhysicalPlan,
+    right: &PhysicalPlan,
+    tp: JoinType,
+    left_table: &str,
+    right_table: &str,
+) -> bool {
+    if let Some((build, probe)) = super::planbuilder::hash_join_side_hint() {
+        let side = |name: &str| -> Option<bool> {
+            if name.eq_ignore_ascii_case(left_table)
+                || first_read_table(left).is_some_and(|table| table.eq_ignore_ascii_case(name))
+            {
+                Some(true)
+            } else if name.eq_ignore_ascii_case(right_table)
+                || first_read_table(right).is_some_and(|table| table.eq_ignore_ascii_case(name))
+            {
+                Some(false)
+            } else {
+                None
+            }
+        };
+        if let Some(left_is_build) = build.as_deref().and_then(side) {
+            return left_is_build;
+        }
+        if let Some(left_is_probe) = probe.as_deref().and_then(side) {
+            return !left_is_probe;
+        }
+    }
+    let l = est_rows(left);
+    let r = est_rows(right);
+    // OuterBuild: hash the cheaper side. Right outer prefers the preserved
+    // right on a tie; left outer keeps classic Build=right unless the preserved
+    // left is much cheaper (< half the right).
+    match tp {
+        JoinType::RightOuter => !(r <= l + f64::EPSILON),
+        JoinType::LeftOuter => l + f64::EPSILON < r * 0.5,
+        _ => false,
+    }
+}
+
 /// `(Build)` / `(Probe)` suffix for a join's direct child.
 fn join_role_label(
     name: &str,
@@ -11637,19 +11700,17 @@ pub(crate) fn children_of(plan: &PhysicalPlan) -> Vec<&PhysicalPlan> {
         // (smaller, reordered) side; left outer hashes the right unless
         // OuterBuild (preserved left cheaper than a pseudo-sized right).
         PhysicalPlan::HashJoin {
-            left, right, tp, ..
+            left,
+            right,
+            tp,
+            left_table,
+            right_table,
+            ..
         } => {
-            let l = est_rows(left);
-            let r = est_rows(right);
-            match tp {
-                JoinType::RightOuter if r <= l + f64::EPSILON => {
-                    vec![right.as_ref(), left.as_ref()]
-                }
-                JoinType::RightOuter => vec![left.as_ref(), right.as_ref()],
-                JoinType::LeftOuter if l + f64::EPSILON < r * 0.5 => {
-                    vec![left.as_ref(), right.as_ref()]
-                }
-                _ => vec![right.as_ref(), left.as_ref()],
+            if hash_join_left_is_build(left, right, *tp, left_table, right_table) {
+                vec![left.as_ref(), right.as_ref()]
+            } else {
+                vec![right.as_ref(), left.as_ref()]
             }
         }
         // MergeJoin hashes the left side and keeps the preserved side as Probe,

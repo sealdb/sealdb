@@ -45,54 +45,151 @@ pub fn order_by_has_scalar_func(select: &SelectStmt) -> bool {
 }
 
 /// InjectProjBelowSort: Projection(select cols) → Sort(Column#N) →
-/// Projection(select cols, expr→Column#N) → child.
+/// Projection(select cols, expr→Column#N) → child. With `limit` (offset 0) the
+/// Sort becomes a `TopN` and the scan carries the pushed cop `TopN`.
 pub fn inject_proj_below_sort(
-    child: PhysicalPlan,
+    mut child: PhysicalPlan,
     select: &SelectStmt,
     is: Option<&InfoSchema>,
     current_db: &str,
+    limit: Option<(u64, u64)>,
 ) -> PhysicalPlan {
     let table = select
         .from
         .as_ref()
         .map(|t| t.name.as_str())
         .unwrap_or("dual");
+    // TiDB `ExplainInfo` qualifies column refs with the physical table, e.g.
+    // `executor__aggregate.t.i`; `select.` is only the fallback when the
+    // current database name is unknown.
+    let prefix = if current_db.is_empty() {
+        format!("select.{table}.")
+    } else {
+        format!("{current_db}.{table}.")
+    };
+    let star_columns = star_table_columns(select, is, current_db);
+    let field_exprs = |fields: &[sealdb_parser::ast::SelectField]| -> Vec<String> {
+        let mut out = Vec::new();
+        for f in fields {
+            match star_field_columns(&f.expr, star_columns.as_deref()) {
+                Some(columns) => out.extend(
+                    columns
+                        .iter()
+                        .map(|col| format!("{prefix}{col}")),
+                ),
+                None => out.push(explain_select_field(&prefix, &f.expr)),
+            }
+        }
+        out
+    };
     let col_id = next_order_column_id(select, is, current_db);
-    let mut bottom_exprs: Vec<String> = select
-        .fields
-        .iter()
-        .map(|f| explain_select_field(table, &f.expr))
-        .collect();
+    let mut bottom_exprs: Vec<String> = field_exprs(&select.fields);
     let mut by_parts = Vec::new();
+    let mut cop_by_parts = Vec::new();
     let mut next_id = col_id;
     for item in &select.order_by {
         if matches!(item.expr, ExprNode::Column(_)) {
-            by_parts.push(explain_select_field(table, &item.expr));
+            by_parts.push(explain_select_field(&prefix, &item.expr));
+            cop_by_parts.push(explain_select_field(&prefix, &item.expr));
             continue;
         }
-        let expr_info = explain_scalar_expr(table, &item.expr);
+        let expr_info = explain_scalar_expr(&prefix, &item.expr);
+        cop_by_parts.push(expr_info.clone());
         bottom_exprs.push(format!("{expr_info}->Column#{next_id}"));
         by_parts.push(format!("Column#{next_id}"));
         next_id += 1;
+    }
+    if let Some((0, count)) = limit
+        && let PhysicalPlan::TableReader {
+            table,
+            partitions,
+            partition_names,
+            partition_access,
+            row_count,
+            stats_pseudo,
+            filter_est,
+            range_scan,
+            keep_order,
+            data_limit,
+            pushed,
+        } = &child
+        && pushed.is_none()
+    {
+        // TiDB pushes the `TopN` into the cop task as well; the reader keeps
+        // the marker so EXPLAIN prints `data:TopN` with the cop sort key.
+        let marker = super::planbuilder::bytes_info(&format!(
+            "TOPN_PUSH|{}|0|{count}|{row_count}|",
+            cop_by_parts.join(", ")
+        ));
+        child = PhysicalPlan::TableReader {
+            table: table.clone(),
+            partitions: partitions.clone(),
+            partition_names: partition_names.clone(),
+            partition_access: partition_access.clone(),
+            row_count: *row_count,
+            stats_pseudo: *stats_pseudo,
+            filter_est: *filter_est,
+            range_scan: range_scan.clone(),
+            keep_order: *keep_order,
+            data_limit: *data_limit,
+            pushed: Some(marker),
+        };
     }
     let bottom = PhysicalPlan::Projection {
         exprs: bottom_exprs,
         child: Box::new(child),
         est_rows: None,
     };
-    let sorted = PhysicalPlan::Sort {
-        child: Box::new(bottom),
-        by_info: by_parts.join(", "),
+    let sorted = match limit {
+        Some((0, count)) => PhysicalPlan::TopN {
+            child: Box::new(bottom),
+            by_info: by_parts.join(", "),
+            offset: 0,
+            count,
+        },
+        _ => PhysicalPlan::Sort {
+            child: Box::new(bottom),
+            by_info: by_parts.join(", "),
+        },
     };
-    let top_exprs: Vec<String> = select
-        .fields
-        .iter()
-        .map(|f| explain_select_field(table, &f.expr))
-        .collect();
+    let top_exprs: Vec<String> = field_exprs(&select.fields);
     PhysicalPlan::Projection {
         exprs: top_exprs,
         child: Box::new(sorted),
         est_rows: None,
+    }
+}
+
+/// Columns of the single FROM table, for expanding a `*` select field the way
+/// TiDB's `Projection` explain input does.
+fn star_table_columns(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Option<Vec<String>> {
+    if !select.joins.is_empty() {
+        return None;
+    }
+    let from = select.from.as_ref()?;
+    let schema = from
+        .schema
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(current_db);
+    let info = is?.table_by_name(schema, &from.name)?;
+    Some(info.columns.iter().map(|c| c.name.o().to_string()).collect())
+}
+
+/// `*` / `t.*` → the FROM table's columns; other expressions → `None`.
+fn star_field_columns(expr: &ExprNode, columns: Option<&[String]>) -> Option<Vec<String>> {
+    let columns = columns?;
+    match expr {
+        ExprNode::Value(v) => match &v.datum {
+            sealdb_types::Datum::Bytes(bytes) if bytes == b"*" => Some(columns.to_vec()),
+            _ => None,
+        },
+        ExprNode::Column(col) if col.name == "*" => Some(columns.to_vec()),
+        _ => None,
     }
 }
 
@@ -120,17 +217,17 @@ fn table_column_count(
         .map(|info| info.columns.len())
 }
 
-fn explain_select_field(table: &str, expr: &ExprNode) -> String {
+fn explain_select_field(prefix: &str, expr: &ExprNode) -> String {
     match expr {
-        ExprNode::Column(col) => format!("select.{table}.{}", col.name),
-        other => explain_scalar_expr(table, other),
+        ExprNode::Column(col) => format!("{prefix}{}", col.name),
+        other => explain_scalar_expr(prefix, other),
     }
 }
 
 /// TiDB ScalarFunction ExplainInfo: `plus(abs(rand()), 1)`, `rand()`, …
-fn explain_scalar_expr(table: &str, expr: &ExprNode) -> String {
+fn explain_scalar_expr(prefix: &str, expr: &ExprNode) -> String {
     match expr {
-        ExprNode::Column(col) => format!("select.{table}.{}", col.name),
+        ExprNode::Column(col) => format!("{prefix}{}", col.name),
         ExprNode::Value(v) => match &v.datum {
             sealdb_types::Datum::Null => "<nil>".into(),
             sealdb_types::Datum::I64(n) => n.to_string(),
@@ -142,7 +239,7 @@ fn explain_scalar_expr(table: &str, expr: &ExprNode) -> String {
             let args: Vec<String> = f
                 .args
                 .iter()
-                .map(|a| explain_scalar_expr(table, a))
+                .map(|a| explain_scalar_expr(prefix, a))
                 .collect();
             format!("{}({})", f.name.to_ascii_lowercase(), args.join(", "))
         }
@@ -166,14 +263,14 @@ fn explain_scalar_expr(table: &str, expr: &ExprNode) -> String {
             };
             format!(
                 "{op}({}, {})",
-                explain_scalar_expr(table, &bin.left),
-                explain_scalar_expr(table, &bin.right)
+                explain_scalar_expr(prefix, &bin.left),
+                explain_scalar_expr(prefix, &bin.right)
             )
         }
         ExprNode::Unary(u) => match u.op {
-            Op::UnaryMinus => format!("unaryminus({})", explain_scalar_expr(table, &u.expr)),
-            Op::BitNeg => format!("bitneg({})", explain_scalar_expr(table, &u.expr)),
-            Op::Not | Op::Not2 => format!("not({})", explain_scalar_expr(table, &u.expr)),
+            Op::UnaryMinus => format!("unaryminus({})", explain_scalar_expr(prefix, &u.expr)),
+            Op::BitNeg => format!("bitneg({})", explain_scalar_expr(prefix, &u.expr)),
+            Op::Not | Op::Not2 => format!("not({})", explain_scalar_expr(prefix, &u.expr)),
             _ => expr.restore_string(),
         },
         other => other.restore_string(),

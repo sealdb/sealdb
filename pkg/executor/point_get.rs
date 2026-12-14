@@ -80,6 +80,12 @@ impl Executor for PointGetExec {
                 format!("Table '{schema}.{name}' doesn't exist"),
             )
         })?;
+        // Point get reads the row directly, so it must register the table's
+        // FLOAT / binary / charset columns just like the scan executors do
+        // (`select * from t where pk = 1` still prints a FLOAT as float32).
+        sealdb_expression::note_binary_columns_from_table(&info);
+        sealdb_expression::note_float_columns_from_table(&info);
+        sealdb_expression::note_column_charsets_from_table(&info);
         self.schema = info
             .columns
             .iter()

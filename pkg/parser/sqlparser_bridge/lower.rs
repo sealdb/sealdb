@@ -8154,6 +8154,8 @@ fn rewrite_mysql_paren_from(sql: &str) -> String {
                 // A parenthesized table list that is a JOIN operand keeps its
                 // grouping: `(t3, t4) LEFT JOIN (t1, t2)` is not the same as
                 // `t3, t4 LEFT JOIN t1, t2`. Nest it as CROSS JOINs instead.
+                // A single table needs no grouping, and sqlparser's NestedJoin
+                // requires a join inside the parens, so unwrap it.
                 if follows_join_keyword(bytes, close) {
                     out.push_str(&sql[i..after]);
                     match cross_join_comma_list(inner) {
@@ -8163,9 +8165,8 @@ fn rewrite_mysql_paren_from(sql: &str) -> String {
                             out.push(')');
                         }
                         None => {
-                            out.push('(');
+                            out.push(' ');
                             out.push_str(inner);
-                            out.push(')');
                         }
                     }
                     i = close;
@@ -20977,7 +20978,8 @@ fn lower_window_func(func: &Function, over: &WindowType) -> Result<ExprNode> {
     let name = func.name.to_string();
     match name.to_ascii_uppercase().as_str() {
         "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "LAG"
-        | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" | "NTILE" => {}
+        | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" | "NTILE" | "VAR_POP"
+        | "VAR_SAMP" | "VARIANCE" | "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" => {}
         other => return Err(Error::unsupported(format!("window function {other}"))),
     }
     let args = match &func.args {
@@ -22521,6 +22523,10 @@ mod paren_from_tests {
         parse_sql("select * from (t)").expect("FROM (t)");
         parse_sql("select * from (t as a, t2 as b)").expect("FROM (t, t2)");
         parse_sql("select * from (t as a cross join t2 as b)").expect("FROM (t JOIN t2)");
+        // A single parenthesized table as a JOIN operand: `(t0) JOIN t49`.
+        parse_sql("select * from (t0) join t49 where true").expect("FROM (t0) JOIN t49");
+        parse_sql("select * from (t0) left outer join t1 on ('x')")
+            .expect("FROM (t0) LEFT JOIN t1");
     }
 
     #[test]

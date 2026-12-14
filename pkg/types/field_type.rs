@@ -196,7 +196,7 @@ impl FieldType {
         let Some(elems) = self.elems.as_deref() else {
             return 0;
         };
-        if label.is_empty() {
+        if label.is_empty() && !elems.iter().any(|e| e.is_empty()) {
             return 0;
         }
         let s = String::from_utf8_lossy(label);
@@ -214,6 +214,29 @@ impl FieldType {
             }
         }
         bits
+    }
+
+    /// Member label of an ENUM index / SET bitmask, rebuilt from `elems`.
+    /// Index 0 is the invalid ENUM value and renders as the empty string.
+    pub fn enum_set_label(&self, number: u64) -> Vec<u8> {
+        let Some(elems) = self.elems.as_deref() else {
+            return Vec::new();
+        };
+        if self.tp == TYPE_ENUM {
+            let index = number as usize;
+            return if index >= 1 && index <= elems.len() {
+                elems[index - 1].clone().into_bytes()
+            } else {
+                Vec::new()
+            };
+        }
+        let mut parts = Vec::new();
+        for (index, elem) in elems.iter().enumerate() {
+            if number & (1u64 << index) != 0 {
+                parts.push(elem.clone());
+            }
+        }
+        parts.join(",").into_bytes()
     }
 
     /// TiDB renders `enum('a','b')` / `set('a','b')` in SHOW/DESCRIBE output.

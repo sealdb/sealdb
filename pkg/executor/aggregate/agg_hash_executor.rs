@@ -24,8 +24,9 @@ enum OutputItem {
     Agg(usize),
     /// Literal / constant select item (always legal under ONLY_FULL_GROUP_BY).
     Const(Datum),
-    /// `*`: expanded against the child's schema once the child is open.
-    Star,
+    /// `*` / `t.*`: expanded against the child's schema once the child is
+    /// open. The payload is the table qualifier of `t.*` (`None` for `*`).
+    Star(Option<String>),
     /// Non-grouped column allowed when sql_mode lacks ONLY_FULL_GROUP_BY
     /// (MySQL "any value" — first row in the group).
     Any(usize),
@@ -72,6 +73,17 @@ pub struct HashAggExec {
 
 impl HashAggExec {
     pub fn new(select: &SelectStmt, child: Box<dyn Executor>) -> Result<Self> {
+        Self::new_with_from_columns(select, child, &[])
+    }
+
+    /// `from_columns` are the FROM clause's qualified column names. The child's
+    /// own schema is empty until `open` for lazily built inputs, so GROUP BY /
+    /// HAVING name resolution needs the logical FROM schema up front.
+    pub fn new_with_from_columns(
+        select: &SelectStmt,
+        child: Box<dyn Executor>,
+        from_columns: &[String],
+    ) -> Result<Self> {
         let mut agg_specs = Vec::new();
         let mut nested_agg_names: Vec<String> = Vec::new();
         let mut any_exprs = Vec::new();
@@ -80,21 +92,35 @@ impl HashAggExec {
         // MySQL/TiDB: `GROUP BY alias` resolves to the select-list expression.
         // Resolve before matching fields so an aliased grouping expression
         // (`LEFT(product, 4) AS prod … GROUP BY prod`) is read from the group
-        // key, which is what `WITH ROLLUP` nullifies.
+        // key, which is what `WITH ROLLUP` nullifies. A name that is also a
+        // base column stays a column: `select c1 as c2 … group by c2` groups
+        // by the base `c2`, not by `c1`.
+        let child_schema = if from_columns.is_empty() {
+            child.schema().to_vec()
+        } else {
+            from_columns.to_vec()
+        };
         let group_by: Vec<ExprNode> = select
             .group_by
             .iter()
-            .map(|g| rewrite_group_by_alias(g, select))
+            .map(|g| rewrite_group_by_alias(g, select, &child_schema))
             .collect();
+        // HAVING aggregate arguments are built over the child plan (so
+        // `sum(c2)` reads the base column); a name that is missing there can
+        // only be a SELECT alias (`having sum(a) = 1` with `c1 as a`).
+        let having_ast = select
+            .having
+            .as_ref()
+            .map(|h| resolve_having_agg_args(h, select, &child_schema));
         for field in &select.fields {
             // `*` is lowered to a literal `*` so the planner can recognise a
             // star select; the aggregate still has to project every column of
             // the child (TiDB expands it in `buildProjection`).
-            if is_star_field(&field.expr) {
+            if let Some(table) = star_table(&field.expr) {
                 // The child's schema is only known after `open`, so remember a
                 // marker and expand it there (TiDB expands `*` in buildProjection).
                 schema.push(String::new());
-                outputs.push(OutputItem::Star);
+                outputs.push(OutputItem::Star(table));
                 continue;
             }
             // TiDB `buildProjectionFieldNameFromExpressions`: an explicit alias
@@ -106,7 +132,7 @@ impl HashAggExec {
                 && is_agg_name(&func.name)
             {
                 outputs.push(OutputItem::Agg(agg_specs.len()));
-                agg_specs.push(func.clone());
+                agg_specs.push(resolve_agg_order_by(func)?);
                 continue;
             }
             if let ExprNode::Value(v) = &field.expr {
@@ -134,7 +160,7 @@ impl HashAggExec {
                     }) {
                         continue;
                     }
-                    agg_specs.push(agg.clone());
+                    agg_specs.push(resolve_agg_order_by(agg)?);
                     nested_agg_names.push(restored);
                 }
                 outputs.push(OutputItem::Expr(rewrite_having(&field.expr, select)));
@@ -147,7 +173,7 @@ impl HashAggExec {
         let mut extra_aggs = 0;
         let mut filter_schema = schema.clone();
         filter_schema.extend(nested_agg_names);
-        if let Some(having) = &select.having {
+        if let Some(having) = &having_ast {
             for agg in collect_aggs(having) {
                 let restored = restore_expr(&ExprNode::Func(agg.clone()));
                 if filter_schema
@@ -162,12 +188,11 @@ impl HashAggExec {
                 }
                 extra_aggs += 1;
                 outputs.push(OutputItem::Agg(agg_specs.len()));
-                agg_specs.push(agg);
+                agg_specs.push(resolve_agg_order_by(&agg)?);
                 filter_schema.push(restored);
             }
         }
-        let having = select
-            .having
+        let having = having_ast
             .as_ref()
             .map(|expr| rewrite_having(expr, select));
         let agg_inputs: Vec<Vec<ExprNode>> = agg_specs
@@ -179,6 +204,14 @@ impl HashAggExec {
             })
             .collect();
         let agg_collations = vec![Vec::new(); agg_specs.len()];
+        if std::env::var("SEALDB_DEBUG_AGG").is_ok() {
+            eprintln!(
+                "AGGDBG [{}] child={child_schema:?} group_by={group_by:?} fields={:?} any={any_exprs:?} inputs={agg_inputs:?} nout={}",
+                select.text,
+                select.fields.iter().map(|f| restore_expr(&f.expr)).collect::<Vec<_>>(),
+                outputs.len(),
+            );
+        }
         let rollup_levels = if select.with_rollup {
             group_by.len()
         } else {
@@ -242,10 +275,20 @@ impl HashAggExec {
                 continue;
             }
             let idx = self.any_exprs.len();
+            // Child schemas may be bare (`d`) while the aggregate's FROM column
+            // is qualified (`t.d`): bind a qualified reference by its table so
+            // the row evaluator matches the bare column.
+            let (table, column) = match name.rsplit_once('.') {
+                Some((qualifier, column)) => (
+                    qualifier.rsplit('.').next().map(str::to_string),
+                    column.to_string(),
+                ),
+                None => (None, name.clone()),
+            };
             self.any_exprs.push(ExprNode::Column(ColumnNameExpr {
                 schema: None,
-                table: None,
-                name: name.clone(),
+                table,
+                name: column,
             }));
             self.outputs.push(OutputItem::Any(idx));
             self.schema.push(name.clone());
@@ -291,21 +334,28 @@ impl HashAggExec {
         if !self
             .outputs
             .iter()
-            .any(|item| matches!(item, OutputItem::Star))
+            .any(|item| matches!(item, OutputItem::Star(_)))
         {
             return;
         }
-        let star_cols = expand_star_fields(self.child.schema());
         let split = self.filter_schema.len() - self.filter_tail_len;
         let mut tail = self.filter_schema.split_off(split);
         let mut schema = Vec::with_capacity(self.schema.len());
         let mut outputs = Vec::with_capacity(self.outputs.len());
         let mut names = std::mem::take(&mut self.schema).into_iter();
         for item in std::mem::take(&mut self.outputs) {
-            if matches!(item, OutputItem::Star) {
+            if let OutputItem::Star(table) = &item {
                 // The star field's placeholder name is replaced by the child's
                 // column names.
                 let _ = names.next();
+                let star_cols = expand_star_fields(self.child.schema(), table.as_deref());
+                if std::env::var("SEALDB_DEBUG_AGG").is_ok() {
+                    eprintln!(
+                        "STARDBG table={table:?} child={:?} cols={:?}",
+                        self.child.schema(),
+                        star_cols.iter().map(|(e, n)| format!("{} => {n}", restore_expr(e))).collect::<Vec<_>>()
+                    );
+                }
                 for (expr, col_name) in &star_cols {
                     schema.push(col_name.clone());
                     let idx = self.any_exprs.len();
@@ -549,11 +599,16 @@ impl HashAggExec {
             let mut row = full[..schema.len().min(full.len())].to_vec();
             for (idx, group) in self.group_by.iter().enumerate() {
                 let name = schema_expr_name(group);
-                if schema.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
+                let value = keys.get(idx).cloned().unwrap_or(Datum::Null);
+                // A group key shadows a same-named SELECT output: `select c1 as
+                // c2 … group by c2 having c2 = 2` filters on the base `c2`
+                // column, not on the projected alias.
+                if let Some(pos) = schema.iter().position(|c| c.eq_ignore_ascii_case(&name)) {
+                    row[pos] = value;
                     continue;
                 }
                 schema.push(name);
-                row.push(keys.get(idx).cloned().unwrap_or(Datum::Null));
+                row.push(value);
             }
             for (idx, expr) in self.any_exprs.iter().enumerate() {
                 let name = schema_expr_name(expr);
@@ -563,8 +618,7 @@ impl HashAggExec {
                 schema.push(name);
                 row.push(any_vals.get(idx).cloned().unwrap_or(Datum::Null));
             }
-            if !self.eval_bool(&having, &schema, &row)? {
-                return Ok(());
+            if !self.eval_bool(&having, &schema, &row)? {                return Ok(());
             }
         }
         let visible = full.len().saturating_sub(self.extra_aggs);
@@ -589,7 +643,7 @@ impl HashAggExec {
                 OutputItem::Agg(idx) => Ok(finals.get(*idx).cloned().unwrap_or(Datum::Null)),
                 OutputItem::Const(d) => Ok(d.clone()),
                 // Expanded away in `expand_stars` before any row is produced.
-                OutputItem::Star => Ok(Datum::Null),
+                OutputItem::Star(_) => Ok(Datum::Null),
                 // `SELECT CONCAT(':', product, ':') … GROUP BY product WITH
                 // ROLLUP` evaluates an expression over the grouping columns,
                 // so the grand total must observe the nullified key, not the
@@ -621,38 +675,57 @@ impl HashAggExec {
     }
 }
 
-/// `*` in a select list is lowered to this literal so the planner can tell a
-/// star select apart from ordinary expressions.
-fn is_star_field(expr: &ExprNode) -> bool {
-    matches!(expr, ExprNode::Value(v) if matches!(&v.datum, Datum::Bytes(b) if b == b"*"))
+/// Star select item: `Some(None)` for `*`, `Some(Some(t))` for `t.*`.
+fn star_table(expr: &ExprNode) -> Option<Option<String>> {
+    match expr {
+        ExprNode::Value(v) if matches!(&v.datum, Datum::Bytes(b) if b == b"*") => Some(None),
+        ExprNode::Column(col) if col.name == "*" => Some(col.table.clone()),
+        _ => None,
+    }
 }
 
 /// Expand a star select against the child's output columns. Qualified schema
 /// names (`dbg.t.a`) become the bare column when unambiguous so the header
 /// matches TiDB (`a`), and the value binds through the child row.
-fn expand_star_fields(schema: &[String]) -> Vec<(ExprNode, String)> {
-    let visible: Vec<&String> = schema
+fn expand_star_fields(schema: &[String], table: Option<&str>) -> Vec<(ExprNode, String)> {
+    let all_visible: Vec<&String> = schema
         .iter()
         .filter(|name| !name.starts_with('\u{1}'))
+        .collect();
+    // `t.*` expands only that table's columns. Child schemas carry
+    // `db.table.col` names; a bare schema has no owner to filter on.
+    let visible: Vec<&String> = all_visible
+        .iter()
+        .copied()
+        .filter(|name| match table {
+            Some(table) => match name.rsplit_once('.') {
+                Some((owner, _)) => owner
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|last| last.eq_ignore_ascii_case(table)),
+                None => true,
+            },
+            None => true,
+        })
         .collect();
     let bare = |name: &str| name.rsplit('.').next().unwrap_or(name).to_string();
     visible
         .iter()
         .map(|name| {
             let base = bare(name);
-            let unique = visible
+            // Disambiguate against the *whole* child schema: `t.*` on a join
+            // still feeds `t.a`/`x.a` into the row evaluator, where a bare `a`
+            // is ambiguous.
+            let unique = all_visible
                 .iter()
                 .filter(|other| bare(other).eq_ignore_ascii_case(&base))
                 .count()
                 == 1;
+            let reference = if unique { base.clone() } else { (*name).clone() };
             let col = ColumnNameExpr {
                 schema: None,
                 table: None,
-                name: if unique {
-                    base.clone()
-                } else {
-                    (*name).clone()
-                },
+                name: reference,
             };
             (ExprNode::Column(col), base)
         })
@@ -719,9 +792,50 @@ pub(crate) fn select_field_schema_name(field: &sealdb_parser::ast::SelectField) 
         })
 }
 
-fn rewrite_group_by_alias(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
+/// MySQL resolves `GROUP_CONCAT(... ORDER BY n)` ordinals against the
+/// aggregate's own argument list (`ORDER BY 3` with two arguments is 1054),
+/// not the SELECT list.
+fn resolve_agg_order_by(spec: &FuncCallExpr) -> Result<FuncCallExpr> {
+    if spec.order_by.is_empty() {
+        return Ok(spec.clone());
+    }
+    let mut resolved = spec.clone();
+    for (expr, _) in &mut resolved.order_by {
+        let ordinal = match expr {
+            ExprNode::Value(value) => match &value.datum {
+                Datum::I64(n) if *n > 0 => Some(*n as usize),
+                Datum::U64(n) if *n > 0 => Some(*n as usize),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(ordinal) = ordinal else { continue };
+        if ordinal > spec.args.len() {
+            // TiDB's `aggOrderByResolver` reports the ordinal's source text:
+            // a `?` marker keeps printing `?`, a literal prints its value.
+            let shown = if sealdb_expression::agg_order_by_param() {
+                "?".to_string()
+            } else {
+                ordinal.to_string()
+            };
+            return Err(sealdb_errno::Error::new(
+                sealdb_errno::ERR_BAD_FIELD,
+                format!("Unknown column '{shown}' in 'order clause'"),
+            ));
+        }
+        *expr = spec.args[ordinal - 1].clone();
+    }
+    Ok(resolved)
+}
+
+fn rewrite_group_by_alias(expr: &ExprNode, select: &SelectStmt, child_schema: &[String]) -> ExprNode {
     match expr {
         ExprNode::Column(col) if col.table.is_none() => {
+            // A real column of the FROM clause shadows the alias (MySQL
+            // resolves GROUP BY names against the table first).
+            if schema_has_column(child_schema, &col.name) {
+                return expr.clone();
+            }
             if let Some(field) = select.fields.iter().find(|f| {
                 f.as_name
                     .as_deref()
@@ -733,6 +847,113 @@ fn rewrite_group_by_alias(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
         }
         other => other.clone(),
     }
+}
+
+/// Does `schema` (qualified `t.c` or bare `c`) contain a column named `name`?
+fn schema_has_column(schema: &[String], name: &str) -> bool {
+    schema.iter().any(|entry| {
+        entry.eq_ignore_ascii_case(name)
+            || entry
+                .rsplit_once('.')
+                .is_some_and(|(_, bare)| bare.eq_ignore_ascii_case(name))
+    })
+}
+
+/// Expand a HAVING aggregate argument that names a SELECT alias instead of a
+/// child column: `having sum(a) = 1` with `c1 as a` sums `c1`. Names the child
+/// schema knows stay untouched (the aggregate reads the base column).
+fn resolve_having_agg_args(
+    expr: &ExprNode,
+    select: &SelectStmt,
+    child_schema: &[String],
+) -> ExprNode {
+    use sealdb_parser::ast::expressions::{
+        BinaryOpExpr, FuncCastExpr, IsNullExpr, PatternLikeExpr, UnaryOpExpr,
+    };
+    let recurse = |child: &ExprNode| resolve_having_agg_args(child, select, child_schema);
+    match expr {
+        ExprNode::Func(func) if is_agg_name(&func.name) => {
+            let mut out = func.clone();
+            out.args = func
+                .args
+                .iter()
+                .map(|arg| resolve_aliased_columns(arg, select, child_schema))
+                .collect();
+            out.order_by = func
+                .order_by
+                .iter()
+                .map(|(key, desc)| (resolve_aliased_columns(key, select, child_schema), *desc))
+                .collect();
+            ExprNode::Func(out)
+        }
+        ExprNode::Binary(binary) => ExprNode::Binary(BinaryOpExpr {
+            op: binary.op,
+            left: Box::new(recurse(&binary.left)),
+            right: Box::new(recurse(&binary.right)),
+            single_cnf_item: binary.single_cnf_item,
+        }),
+        ExprNode::Unary(unary) => ExprNode::Unary(UnaryOpExpr {
+            op: unary.op,
+            expr: Box::new(recurse(&unary.expr)),
+        }),
+        ExprNode::Func(func) => {
+            let mut out = func.clone();
+            out.args = func.args.iter().map(recurse).collect();
+            ExprNode::Func(out)
+        }
+        ExprNode::Cast(cast) => ExprNode::Cast(FuncCastExpr {
+            expr: Box::new(recurse(&cast.expr)),
+            target: cast.target.clone(),
+            json: cast.json,
+        }),
+        ExprNode::InList(list) => ExprNode::InList(
+            sealdb_parser::ast::expressions::InListExpr {
+                expr: Box::new(recurse(&list.expr)),
+                not: list.not,
+                list: list.list.iter().map(recurse).collect(),
+            },
+        ),
+        ExprNode::Between(between) => ExprNode::Between(
+            sealdb_parser::ast::expressions::BetweenExpr {
+                expr: Box::new(recurse(&between.expr)),
+                not: between.not,
+                low: Box::new(recurse(&between.low)),
+                high: Box::new(recurse(&between.high)),
+            },
+        ),
+        ExprNode::Like(like) => ExprNode::Like(PatternLikeExpr {
+            expr: Box::new(recurse(&like.expr)),
+            not: like.not,
+            pattern: Box::new(recurse(&like.pattern)),
+            ci: like.ci,
+        }),
+        ExprNode::IsNull(is_null) => ExprNode::IsNull(IsNullExpr {
+            expr: Box::new(recurse(&is_null.expr)),
+            not: is_null.not,
+        }),
+        other => other.clone(),
+    }
+}
+
+/// Replace bare column names that the child schema lacks with the matching
+/// SELECT-list expression.
+fn resolve_aliased_columns(
+    expr: &ExprNode,
+    select: &SelectStmt,
+    child_schema: &[String],
+) -> ExprNode {
+    if let ExprNode::Column(col) = expr
+        && col.table.is_none()
+        && !schema_has_column(child_schema, &col.name)
+        && let Some(field) = select.fields.iter().find(|f| {
+            f.as_name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&col.name))
+        })
+    {
+        return field.expr.clone();
+    }
+    expr.clone()
 }
 
 fn rewrite_having(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
@@ -936,6 +1157,11 @@ fn encode_group_key(keys: &[Datum], collations: &[CollateMode]) -> String {
                     key.iter().map(|b| format!("{b:02x}")).collect::<String>()
                 )
             }
+            // ENUM/SET groups order by the member ordinal: TiDB's StreamAgg
+            // reads an index in key order (the key holds the ordinal), while
+            // the `Debug` form sorts on the label text, which would put
+            // `ENUM('a','','b')` member `'b'` before the empty labels.
+            (Datum::Enum(e), _) => format!("e:{:020}", e.number),
             _ => format!("{d:?}"),
         })
         .collect::<Vec<_>>()

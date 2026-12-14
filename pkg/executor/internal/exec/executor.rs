@@ -92,10 +92,12 @@ impl QueryResult {
                         match d {
                             Datum::Time(t) => sealdb_expression::format_timestamp_display(*t),
                             // A `FLOAT` column prints with float32 precision; the
-                            // stored value is widened to f64 on read.
+                            // stored value is widened to f64 on read. Every other
+                            // float result is a DOUBLE and keeps its digits.
                             Datum::F64(v) if sealdb_expression::column_base_is_float(label) => {
                                 sealdb_types::datum::format_float32(*v)
                             }
+                            Datum::F64(v) => sealdb_types::datum::format_float_exact(*v),
                             Datum::Bytes(_) | Datum::Enum(_) => {
                                 sealdb_expression::encode_result_data(label, &d.display())
                             }

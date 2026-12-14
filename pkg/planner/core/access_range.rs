@@ -133,6 +133,44 @@ pub fn index_key_part_count(info: &TableInfo, index: &IndexInfo) -> Option<usize
     index_key_parts(info, index).map(|parts| parts.len())
 }
 
+/// Datum an index key stores for a seek bound.
+///
+/// ENUM/SET keys persist the member index / bitmask, while a WHERE bound keeps
+/// the literal it was written with (`a = 'B'`, `a = 2`), so the seek value has
+/// to take the stored shape or the encoded key never matches the written one.
+/// Everything else passes through untouched.
+pub fn index_key_datum(
+    field_type: &sealdb_types::FieldType,
+    datum: &sealdb_types::Datum,
+) -> sealdb_types::Datum {
+    if !matches!(
+        field_type.tp,
+        sealdb_types::field_type::TYPE_ENUM | sealdb_types::field_type::TYPE_SET
+    ) || matches!(datum, sealdb_types::Datum::Null | sealdb_types::Datum::Enum(_))
+    {
+        return datum.clone();
+    }
+    let number = match datum {
+        // A label (or hex/bit literal) is a member name: map it to its index /
+        // bitmask. A value that names no member is the invalid index 0.
+        sealdb_types::Datum::Bytes(bytes) | sealdb_types::Datum::Bit(bytes) => {
+            field_type.enum_set_number(bytes)
+        }
+        // A number is the member index itself (TiDB compares `enum = 2` by
+        // ordinal), so it needs no label round trip.
+        other => match other.as_i64() {
+            Ok(n) if n > 0 && (n as usize) <= field_type.elems.as_ref().map_or(0, Vec::len) => {
+                n as u64
+            }
+            _ => 0,
+        },
+    };
+    sealdb_types::Datum::Enum(sealdb_types::EnumValue {
+        label: field_type.enum_set_label(number),
+        number,
+    })
+}
+
 /// Coerce a seek key datum to the storage type of key part `pos`.
 ///
 /// Ranger converts every literal bound to the index column's type before

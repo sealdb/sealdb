@@ -530,7 +530,7 @@
     {
       "name": "executor/aggregate",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/executor/aggregate.test",
       "result": "r/executor/aggregate.result",
       "has_result": true,

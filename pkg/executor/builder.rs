@@ -95,7 +95,10 @@ impl ExecutorBuilder {
                 // aggregate purely for EXPLAIN shape; the aggregate executor
                 // already emits the SELECT-list columns in order.
                 if is_agg_plan(child) && is_agg_rename_projection(select) {
-                    let names: Vec<String> = select.fields.iter().map(field_output_name).collect();
+                    // Stars (`SELECT b, t.* …`) are expanded by the aggregate
+                    // executor; label them with the expanded FROM columns
+                    // rather than the literal `*`.
+                    let names = expand_projection_fields(select, &from_cols).1;
                     return Ok(Box::new(ProjectionExec::passthrough(names, child_exec)));
                 }
                 // GLOBAL index aggregation puts a placeholder cast/rename
@@ -130,6 +133,12 @@ impl ExecutorBuilder {
                         });
                     expand_projection_fields(substituted.as_ref().unwrap_or(select), &from_cols)
                 };
+                if std::env::var("SEALDB_DEBUG_PROJ").is_ok() {
+                    eprintln!(
+                        "PROJDBG [{}] from_cols={from_cols:?} names={names:?}",
+                        select.text
+                    );
+                }
                 // InjectProjBelowSort puts the SELECT list plus the ORDER BY
                 // scalar keys in the projection under Sort/TopN; the top
                 // projection must re-emit those already-computed columns
@@ -188,6 +197,13 @@ impl ExecutorBuilder {
                 remap_injected_sort_keys(child, stmt, &mut by);
                 let collations = order_by_collations(&domain, stmt, current_db, &by);
                 let built = build_with_order_columns(child, stmt, domain, current_db, txn)?;
+                remap_ambiguous_alias_keys(child, stmt, built.schema(), &mut by);
+                if std::env::var("SEALDB_DEBUG_SORT").is_ok() {
+                    eprintln!(
+                        "SORTDBG by_info={by_info:?} by={by:?} order_by={:?}",
+                        stmt.as_select().map(|s| &s.order_by)
+                    );
+                }
                 let sort = SortExec::with_collations(by, collations, built);
                 Ok(trim_order_columns(Box::new(sort)))
             }
@@ -216,6 +232,7 @@ impl ExecutorBuilder {
                     None => (*count, *offset),
                 };
                 let built = build_with_order_columns(child, stmt, domain, current_db, txn)?;
+                remap_ambiguous_alias_keys(child, stmt, built.schema(), &mut by);
                 let topn = TopNExec::with_collations(by, collations, limit, offset, built);
                 Ok(trim_order_columns(Box::new(topn)))
             }
@@ -912,8 +929,31 @@ impl ExecutorBuilder {
                     ));
                 }
                 let from_columns = select_from_column_names(select, &domain, current_db);
+                // `ORDER BY <agg>` names an aggregate the SELECT list omits
+                // (`ORDER BY avg(c)` over `SELECT max(c)`). TiDB keeps it as an
+                // extra output, so append it as a synthetic select field: the
+                // aggregate then exposes it and the Sort binds the restored
+                // expression name (the Sort/TopN builder trims it).
+                let order_aggs = take_order_agg_specs(select);
+                let select_with_order;
+                let select = if order_aggs.is_empty() {
+                    select
+                } else {
+                    let mut cloned = select.clone();
+                    for spec in &order_aggs {
+                        let text =
+                            sealdb_parser::ast::ExprNode::Func(spec.clone()).restore_string();
+                        cloned.fields.push(sealdb_parser::ast::SelectField {
+                            expr: sealdb_parser::ast::ExprNode::Func(spec.clone()),
+                            as_name: Some(text),
+                            orig_text: None,
+                        });
+                    }
+                    select_with_order = cloned;
+                    &select_with_order
+                };
                 let order_columns = take_order_columns(select, &from_columns);
-                let mut exec = HashAggExec::new(select, built)?
+                let mut exec = HashAggExec::new_with_from_columns(select, built, &from_columns)?
                     .with_group_collations(group_by_collations(select, &domain, current_db)?);
                 let scope = CollationScope::for_select(&domain, select, current_db);
                 let agg_modes = exec
@@ -922,13 +962,17 @@ impl ExecutorBuilder {
                     .map(|spec| agg_input_collations(spec, &scope))
                     .collect::<Result<Vec<_>>>()?;
                 exec = exec.with_agg_collations(agg_modes);
+                let mut added_order_columns = order_aggs.len();
                 if !order_columns.is_empty() {
                     let before = exec.schema().len();
                     exec = exec.with_order_columns(&order_columns);
                     // Only the columns the SELECT list did not already carry are
                     // appended; ORDER BY on a projected column adds nothing.
-                    ORDER_COLUMNS_ADDED.set(exec.schema().len().saturating_sub(before));
+                    added_order_columns += exec.schema().len().saturating_sub(before);
                 }
+                // ORDER BY on a projected column appends nothing, so the count
+                // (including zero) replaces anything the earlier probe recorded.
+                ORDER_COLUMNS_ADDED.set(added_order_columns);
                 if let Some(ctx) = agg_subquery_ctx(select, domain, current_db, txn) {
                     exec = exec.with_subquery(ctx);
                 }
@@ -983,8 +1027,14 @@ impl ExecutorBuilder {
                 // (`ROW_NUMBER() OVER ()->Column#1`) over TableDual. The Window
                 // executor evaluates the window functions itself, so that
                 // projection must not try to evaluate them.
-                let child_plan =
-                    strip_dual_window_projection(child).unwrap_or_else(|| (**child).clone());
+                let child_plan = strip_dual_window_projection(child).unwrap_or_else(|| {
+                    if chain_contains_window(child) {
+                        strip_window_internal_chain(child)
+                            .unwrap_or_else(|| (**child).clone())
+                    } else {
+                        (**child).clone()
+                    }
+                });
                 Ok(Box::new(WindowExec::new(
                     select,
                     Self::build(&child_plan, stmt, domain, current_db, txn)?,
@@ -1524,6 +1574,9 @@ impl ExecutorBuilder {
         with_shared_ctes(|| {
             crate::internal::reset_dml_summary();
             exec.open()?;
+            if std::env::var("SEALDB_DEBUG_SCHEMA").is_ok() {
+                eprintln!("SCHEMADBG {:?}", exec.schema());
+            }
             // Join schemas may keep `alias.col` for ORDER BY/WHERE; TiDB SELECT *
             // result headers are bare (duplicates allowed). Only strip a real
             // `alias.col` suffix — expressions like `t.c1 + t.c2` or `1.23`
@@ -1674,31 +1727,81 @@ fn take_order_columns(
     }
     let mut out: Vec<String> = Vec::new();
     for item in &select.order_by {
-        for (_, name) in item.expr.referenced_columns() {
+        for (table, name) in item.expr.referenced_columns() {
+            // Keep the qualifier of a qualified key: over a join both sides
+            // expose the bare column name, so appending `d` would be ambiguous.
+            // Use the child schema's own label when it carries that table.
+            let label = table
+                .as_deref()
+                .and_then(|table| {
+                    let suffix = format!(".{table}.{name}");
+                    child_schema.iter().find(|c| {
+                        c.eq_ignore_ascii_case(&format!("{table}.{name}"))
+                            || c.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase())
+                    })
+                })
+                .cloned()
+                .unwrap_or_else(|| name.clone());
             if child_schema.iter().any(|c| {
                 c.rsplit('.')
                     .next()
                     .unwrap_or(c)
                     .eq_ignore_ascii_case(&name)
-            }) && !out.iter().any(|n| n.eq_ignore_ascii_case(&name))
+            }) && !out.iter().any(|n| n.eq_ignore_ascii_case(&label))
             {
-                out.push(name);
+                out.push(label);
             }
         }
     }
-    ORDER_COLUMNS_ADDED.set(out.len());
     out
 }
 
-/// Trim the trailing ORDER BY-only columns an aggregate appended.
+/// ORDER BY aggregate calls the SELECT list does not already compute
+/// (`ORDER BY avg(c)` over `SELECT max(c) …`). The aggregate exposes them so
+/// the Sort can bind the key instead of evaluating the function per row.
+fn take_order_agg_specs(
+    select: &sealdb_parser::ast::SelectStmt,
+) -> Vec<sealdb_parser::ast::expressions::FuncCallExpr> {
+    if !ORDER_COLUMNS_WANTED.get() {
+        return Vec::new();
+    }
+    if std::env::var("SEALDB_DEBUG_AGG").is_ok() {
+        eprintln!("ORDERAGGDBG {select:?}");
+    }
+    let mut out = Vec::new();
+    for item in &select.order_by {
+        let sealdb_parser::ast::ExprNode::Func(func) = &item.expr else {
+            continue;
+        };
+        if !crate::aggfuncs::is_agg_name(&func.name) {
+            continue;
+        }
+        let text = sealdb_parser::ast::ExprNode::Func(func.clone())
+            .restore_string()
+            .replace('`', "");
+        let already = select.fields.iter().any(|field| {
+            sealdb_parser::ast::ExprNode::Func(match &field.expr {
+                sealdb_parser::ast::ExprNode::Func(f) => f.clone(),
+                _ => return false,
+            })
+            .restore_string()
+            .replace('`', "")
+            .eq_ignore_ascii_case(&text)
+        });
+        if !already {
+            out.push(func.clone());
+        }
+    }
+    out
+}
+
+
 fn trim_order_columns(exec: Box<dyn Executor>) -> Box<dyn Executor> {
     let added = ORDER_COLUMNS_ADDED.replace(0);
     if added == 0 {
         return exec;
     }
-    let schema = exec.schema().to_vec();
-    let keep = schema.len().saturating_sub(added);
-    Box::new(ProjectionExec::trim_trailing(schema[..keep].to_vec(), exec))
+    Box::new(ProjectionExec::trim_trailing_dynamic(added, exec))
 }
 
 fn stmt_order_by(stmt: &Statement) -> Option<Vec<ByItem>> {
@@ -2131,6 +2234,10 @@ fn index_key_values(
         {
             values[pos] = cast;
         }
+        // An ENUM/SET key stores the member index / bitmask, so the lookup takes
+        // the stored shape (`a = 'B'` seeks `1` on `enum('B','C')`).
+        values[pos] =
+            sealdb_planner::core::access_range::index_key_datum(&column.field_type, &values[pos]);
         // TiDB's ranger converts an integer/real key bound only when the
         // conversion is exact: `a = 1.0` on an `INT` key seeks `1`, while
         // `a = 1.1` keeps the decimal, which matches no stored integer key
@@ -2284,15 +2391,38 @@ fn index_access(
     if let Some(access) =
         sealdb_planner::core::access_range::index_key_ranges(info, index, &conjuncts)
     {
+        // The seek value must take the shape the writer stored: an ENUM/SET key
+        // holds the member index / bitmask, not the label the WHERE carried.
+        let parts = sealdb_planner::core::access_range::index_key_parts(info, index)
+            .unwrap_or_default();
+        let stored = |pos: usize, value: &sealdb_types::Datum| -> sealdb_types::Datum {
+            match parts.get(pos) {
+                Some(part) => sealdb_planner::core::access_range::index_key_datum(
+                    &part.field_type,
+                    value,
+                ),
+                None => value.clone(),
+            }
+        };
         return Some(
             access
                 .ranges
                 .iter()
                 .map(|range| IndexAccess::Range {
-                    low: range.low.iter().map(|(value, _)| value.clone()).collect(),
+                    low: range
+                        .low
+                        .iter()
+                        .enumerate()
+                        .map(|(pos, (value, _))| stored(pos, value))
+                        .collect(),
                     low_inclusive: range.low_open
                         || range.low.last().is_none_or(|(_, inclusive)| *inclusive),
-                    high: range.high.iter().map(|(value, _)| value.clone()).collect(),
+                    high: range
+                        .high
+                        .iter()
+                        .enumerate()
+                        .map(|(pos, (value, _))| stored(pos, value))
+                        .collect(),
                     high_inclusive: range.high_open
                         || range.high.last().is_none_or(|(_, inclusive)| *inclusive),
                 })
@@ -2502,6 +2632,42 @@ fn strip_dual_window_projection(plan: &PhysicalPlan) -> Option<PhysicalPlan> {
     matches!(**child, PhysicalPlan::TableDual { .. }).then(|| (**child).clone())
 }
 
+/// True when a window plan's child chain contains another `Window` (two or
+/// more window functions stacked by the planner).
+fn chain_contains_window(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Window { .. } => true,
+        PhysicalPlan::Sort { child, .. }
+        | PhysicalPlan::Shuffle { child, .. }
+        | PhysicalPlan::ShuffleReceiver { child } => chain_contains_window(child),
+        PhysicalPlan::Projection { exprs, child, .. } if is_explain_only_projection(exprs) => {
+            chain_contains_window(child)
+        }
+        _ => false,
+    }
+}
+
+/// Collapse the operator chain a window plan stacks below itself. With more
+/// than one window function TiDB layers `Window → Shuffle → Window → Sort` and
+/// `WindowExec` already evaluates every window in the select list from the raw
+/// input rows, so building the inner `Window` as the child would evaluate the
+/// outermost window against the inner window's *projected* schema (the column
+/// names are no longer visible and `var_pop(b)` fails to resolve `b`).
+fn strip_window_internal_chain(plan: &PhysicalPlan) -> Option<PhysicalPlan> {
+    match plan {
+        PhysicalPlan::Window { child, .. }
+        | PhysicalPlan::Sort { child, .. }
+        | PhysicalPlan::Shuffle { child, .. }
+        | PhysicalPlan::ShuffleReceiver { child } => Some(strip_window_internal_chain(child)
+            .unwrap_or_else(|| (**child).clone())),
+        // EXPLAIN placeholder projection (`Column#6->Column#7`) above a window.
+        PhysicalPlan::Projection { exprs, child, .. } if is_explain_only_projection(exprs) => {
+            Some(strip_window_internal_chain(child).unwrap_or_else(|| (**child).clone()))
+        }
+        _ => None,
+    }
+}
+
 /// True when the plan's top executor is an aggregation (optionally under
 /// shuffle), i.e. the executor already emits the SELECT-list columns.
 fn is_agg_plan(plan: &PhysicalPlan) -> bool {
@@ -2513,6 +2679,84 @@ fn is_agg_plan(plan: &PhysicalPlan) -> bool {
         // HAVING plans a Selection between the projection and the aggregation.
         PhysicalPlan::Selection { child, .. } => is_agg_plan(child),
         _ => false,
+    }
+}
+
+/// `ORDER BY <name>` prefers a matching SELECT-list alias over a table column
+/// of the same name (MySQL/TiDB). Over a projection the key binds to the
+/// alias' output ordinal; over a base reader (plan sorts before the
+/// projection) it binds to the alias expression instead.
+fn remap_ambiguous_alias_keys(
+    select_child: &PhysicalPlan,
+    stmt: &Statement,
+    schema: &[String],
+    by: &mut [ByItem],
+) {
+    let Some(select) = stmt.as_select() else {
+        return;
+    };
+    let projected = matches!(
+        select_child,
+        PhysicalPlan::Projection { .. } | PhysicalPlan::StarOrderProjection { .. }
+    );
+    for item in by {
+        let replacement = {
+            let ExprNode::Column(col) = &item.expr else {
+                continue;
+            };
+            if col.table.is_some() || col.schema.is_some() {
+                continue;
+            }
+            let Some((pos, field)) = select.fields.iter().enumerate().find(|(_, field)| {
+                field
+                    .as_name
+                    .as_deref()
+                    .is_some_and(|alias| alias.eq_ignore_ascii_case(&col.name))
+            }) else {
+                continue;
+            };
+            if projected {
+                Some((
+                    col.name.clone(),
+                    ExprNode::Value(ValueExpr {
+                        datum: sealdb_types::Datum::U64(pos as u64 + 1),
+                    }),
+                ))
+            } else {
+                let expr = &field.expr;
+                // Aggregate aliases sort by the aggregate output column, not
+                // by re-evaluating the function per row.
+                if matches!(expr, ExprNode::Func(func) if crate::aggfuncs::is_agg_name(&func.name))
+                    || expr.has_subquery()
+                {
+                    continue;
+                }
+                let refs = expr.referenced_columns();
+                // A reader child exposes its schema only at `open`; assume the
+                // referenced base columns exist when the schema is empty.
+                if refs.is_empty()
+                    || (!schema.is_empty()
+                        && !refs.iter().all(|(_, name)| {
+                            schema.iter().any(|label| {
+                                label
+                                    .rsplit('.')
+                                    .next()
+                                    .unwrap_or(label)
+                                    .eq_ignore_ascii_case(name)
+                            })
+                        }))
+                {
+                    continue;
+                }
+                Some((col.name.clone(), expr.clone()))
+            }
+        };
+        if let Some((name, expr)) = replacement {
+            item.expr = expr;
+            if std::env::var("SEALDB_DEBUG_SORT").is_ok() {
+                eprintln!("SORTDBG remap alias {name} -> {:?}", item.expr);
+            }
+        }
     }
 }
 

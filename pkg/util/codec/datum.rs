@@ -61,10 +61,12 @@ pub fn encode_value(buf: &mut Vec<u8>, value: &Datum) {
             buf.push(UINT_FLAG);
             encode_uint(buf, t.to_packed_u64());
         }
-        // Coprocessor rows carry the enum/set label text.
+        // ENUM/SET encode their member index / bitmask like TiDB, so a
+        // secondary index keeps the invalid ENUM index 0 apart from an empty
+        // string member (`ENUM('a','','b')`: index 2 also has an empty label).
         Datum::Enum(e) => {
-            buf.push(BYTES_FLAG);
-            encode_bytes(buf, &e.label);
+            buf.push(UINT_FLAG);
+            encode_uint(buf, e.number);
         }
     }
 }

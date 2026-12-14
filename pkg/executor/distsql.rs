@@ -796,6 +796,17 @@ fn merge_access_arms(
             .find_index_covering(&column)
             .cloned()
             .ok_or_else(|| Error::unsupported(format!("index merge missing index on {column}")))?;
+        // The arm seeks the written key: an ENUM/SET part stores the member
+        // index / bitmask rather than the label in the predicate.
+        let value = match sealdb_planner::core::access_range::index_key_parts(info, &index) {
+            Some(parts) => match parts.first() {
+                Some(part) => {
+                    sealdb_planner::core::access_range::index_key_datum(&part.field_type, &value)
+                }
+                None => value,
+            },
+            None => value,
+        };
         arms.push((index, IndexAccess::Equal(vec![value])));
     }
     Ok(arms)
@@ -1011,8 +1022,34 @@ fn rehydrate_index_datum(info: &TableInfo, offset: usize, value: Datum) -> Resul
                 sealdb_types::field_type::TYPE_ENUM | sealdb_types::field_type::TYPE_SET
             ) =>
         {
+            // Legacy index keys stored the member label text.
             let number = col.field_type.enum_set_number(&b);
             Ok(Datum::Enum(sealdb_types::EnumValue { label: b, number }))
+        }
+        // An ENUM/SET index key carries the member index (0 is the invalid
+        // ENUM value, whose label is empty).
+        Datum::I64(number)
+            if matches!(
+                col.field_type.tp,
+                sealdb_types::field_type::TYPE_ENUM | sealdb_types::field_type::TYPE_SET
+            ) =>
+        {
+            let number = number.max(0) as u64;
+            Ok(Datum::Enum(sealdb_types::EnumValue {
+                label: col.field_type.enum_set_label(number),
+                number,
+            }))
+        }
+        Datum::U64(number)
+            if matches!(
+                col.field_type.tp,
+                sealdb_types::field_type::TYPE_ENUM | sealdb_types::field_type::TYPE_SET
+            ) =>
+        {
+            Ok(Datum::Enum(sealdb_types::EnumValue {
+                label: col.field_type.enum_set_label(number),
+                number,
+            }))
         }
         other => Ok(other),
     }
