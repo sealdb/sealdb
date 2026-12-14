@@ -3118,6 +3118,7 @@ fn columns_from_select_scoped(
         }
     }
     let sources = select_sources(is, select, current_db, &scope)?;
+    let using_coalesced = coalesced_join_columns(select, &sources);
     let mut cols = Vec::new();
     for (i, field) in select.fields.iter().enumerate() {
         if is_star_expr(&field.expr) {
@@ -3148,7 +3149,7 @@ fn columns_from_select_scoped(
             continue;
         }
         let name = select_field_name(field, i);
-        let type_name = type_name_from_expr(&field.expr, &sources)?;
+        let type_name = type_name_from_expr(&field.expr, &sources, &using_coalesced)?;
         push_select_column(
             &mut cols,
             &name,
@@ -3271,9 +3272,13 @@ pub(crate) fn select_field_name(field: &sealdb_parser::ast::SelectField, offset:
     name
 }
 
-fn type_name_from_expr(expr: &ExprNode, sources: &[SelectSource]) -> Result<String> {
+fn type_name_from_expr(
+    expr: &ExprNode,
+    sources: &[SelectSource],
+    using_coalesced: &std::collections::HashSet<(String, String)>,
+) -> Result<String> {
     match expr {
-        ExprNode::Column(col) => Ok(lookup_select_column(col, sources)?),
+        ExprNode::Column(col) => Ok(lookup_select_column(col, sources, using_coalesced)?),
         ExprNode::Cast(cast) => Ok(cast_view_type_name(&cast.target)),
         ExprNode::Value(ValueExpr { datum }) => Ok(type_name_from_datum(datum).to_string()),
         ExprNode::Func(func) if func.name.eq_ignore_ascii_case("COUNT") => Ok("bigint".to_string()),
@@ -3297,7 +3302,11 @@ fn cast_view_type_name(target: &str) -> String {
     target.to_string()
 }
 
-fn lookup_select_column(col: &ColumnNameExpr, sources: &[SelectSource]) -> Result<String> {
+fn lookup_select_column(
+    col: &ColumnNameExpr,
+    sources: &[SelectSource],
+    using_coalesced: &std::collections::HashSet<(String, String)>,
+) -> Result<String> {
     let hinted = col.table.as_deref();
     let mut found = None;
     for source in sources {
@@ -3311,7 +3320,13 @@ fn lookup_select_column(col: &ColumnNameExpr, sources: &[SelectSource]) -> Resul
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(&col.name))
         {
-            if found.is_some() && hinted.is_none() {
+            if found.is_some()
+                && hinted.is_none()
+                && !using_coalesced.contains(&(
+                    source.table.to_ascii_lowercase(),
+                    col.name.to_ascii_lowercase(),
+                ))
+            {
                 return Err(Error::new(
                     ERR_BAD_FIELD,
                     format!("Column '{0}' in field list is ambiguous", col.name),
@@ -3326,6 +3341,111 @@ fn lookup_select_column(col: &ColumnNameExpr, sources: &[SelectSource]) -> Resul
             format!("Unknown column '{}' in 'field list'", col.name),
         )
     })
+}
+
+/// Columns on the right side of a `USING (...)` / `NATURAL JOIN` that the join
+/// merges into the left side's output, so an unqualified reference is not
+/// ambiguous.
+fn coalesced_join_columns(
+    select: &SelectStmt,
+    sources: &[SelectSource],
+) -> std::collections::HashSet<(String, String)> {
+    use sealdb_parser::ast::FromItem;
+    let mut merged = std::collections::HashSet::new();
+    fn source_columns<'a>(
+        sources: &'a [SelectSource],
+        name: &str,
+    ) -> Option<&'a SelectSource> {
+        sources
+            .iter()
+            .find(|s| s.table.eq_ignore_ascii_case(name))
+    }
+    fn mark_from(
+        item: &FromItem,
+        sources: &[SelectSource],
+        merged: &mut std::collections::HashSet<(String, String)>,
+    ) {
+        let FromItem::Join {
+            left,
+            right,
+            using_cols,
+            natural,
+            ..
+        } = item
+        else {
+            return;
+        };
+        let left_names = left
+            .tables()
+            .iter()
+            .map(|t| t.name.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        let right_names = right
+            .tables()
+            .iter()
+            .map(|t| t.name.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        for col in using_cols {
+            let col = col.to_ascii_lowercase();
+            for r in &right_names {
+                merged.insert((r.clone(), col.clone()));
+            }
+        }
+        if *natural {
+            for l in &left_names {
+                let Some(ls) = source_columns(sources, l) else {
+                    continue;
+                };
+                for r in &right_names {
+                    let Some(rs) = source_columns(sources, r) else {
+                        continue;
+                    };
+                    for (name, _) in &rs.columns {
+                        if ls
+                            .columns
+                            .iter()
+                            .any(|(ln, _)| ln.eq_ignore_ascii_case(name))
+                        {
+                            merged.insert((r.clone(), name.to_ascii_lowercase()));
+                        }
+                    }
+                }
+            }
+        }
+        mark_from(left, sources, merged);
+        mark_from(right, sources, merged);
+    }
+    if let Some(item) = &select.from_item {
+        mark_from(item, sources, &mut merged);
+    }
+    for join in &select.joins {
+        let right = join.right.name.to_ascii_lowercase();
+        for col in &join.using_cols {
+            merged.insert((right.clone(), col.to_ascii_lowercase()));
+        }
+        if join.natural {
+            let left = join.left.name.to_ascii_lowercase();
+            if let (Some(ls), Some(rs)) = (
+                source_columns(sources, &left),
+                source_columns(sources, &right),
+            ) {
+                let matching: Vec<String> = rs
+                    .columns
+                    .iter()
+                    .filter(|(name, _)| {
+                        ls.columns
+                            .iter()
+                            .any(|(ln, _)| ln.eq_ignore_ascii_case(name))
+                    })
+                    .map(|(name, _)| name.to_ascii_lowercase())
+                    .collect();
+                for col in matching {
+                    merged.insert((right.clone(), col));
+                }
+            }
+        }
+    }
+    merged
 }
 
 fn type_name_from_datum(datum: &Datum) -> &'static str {

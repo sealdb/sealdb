@@ -2246,7 +2246,7 @@
     {
       "name": "planner/funcdep/only_full_group_by",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/funcdep/only_full_group_by.test",
       "result": "r/planner/funcdep/only_full_group_by.result",
       "has_result": true,

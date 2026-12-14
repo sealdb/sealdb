@@ -9,12 +9,13 @@
 ## 1. 结论速览
 
 - **语料规模**：TiDB v8.5.8 集成测试语料已导入 **255** 个 suite。
-- **已绿**：**197 个（77.3%）**——R1 4 / R2 21 / R3 38 / R4 13 / R5 12 / R6 35 / R7 74。
-- **本轮**：`executor/expand` 转绿（green 196→197，R7 73→74，R7 pending 37→36）——`GROUP BY … WITH ROLLUP` 的解析（`SelectStmt.with_rollup` + `GroupByWithModifier::Rollup`）、`HashAggExec` 多 grouping-set 展开（尾部键置 `NULL`，level 前缀区分显式 NULL 与汇总 NULL）、`SELECT DISTINCT <聚合>` 在子聚合输出列上去重、`GROUP BY <别名>`/`HAVING` 同口径，并新增 `explain_expand_rollup` 渲染 TiDB `Expand`/`gid` 树。
+- **已绿**：**199 个（78.0%）**——R1 4 / R2 21 / R3 38 / R4 13 / R5 12 / R6 35 / R7 76。
+- **本轮**：`planner/funcdep/only_full_group_by` 转绿（green 198→199，R7 75→76，R7 pending 35→34）——`GroupByFd` 对齐 TiDB FD 图（JOIN 条件分类、OnlyInnerFilter 规则、外连接空值延续侧常量丢弃、视图/生成列函数依赖）、`SELECT DISTINCT … ORDER BY` 3065/3066 校验、视图 MERGE 后 `GROUP BY`/`HAVING`/`ORDER BY` 别名重写、表达式/相关子查询递归校验及 1055/8123 报错列名口径。
+- **前轮**：`executor/expand` 转绿（green 196→197，R7 73→74，R7 pending 37→36）——`GROUP BY … WITH ROLLUP` 的解析（`SelectStmt.with_rollup` + `GroupByWithModifier::Rollup`）、`HashAggExec` 多 grouping-set 展开（尾部键置 `NULL`，level 前缀区分显式 NULL 与汇总 NULL）、`SELECT DISTINCT <聚合>` 在子聚合输出列上去重、`GROUP BY <别名>`/`HAVING` 同口径，并新增 `explain_expand_rollup` 渲染 TiDB `Expand`/`gid` 树。
 - **`join_reorder2` 亦已转绿（green 195→196，R2 20→21，R2 在研 2→1）**——补齐 `tidb_opt_join_reorder_through_sel` 会话变量与套件 MergeJoin 树渲染，套件 0 hunk。
-- **波次**：R1 / R3 / R4 / R5 / R6 已收口；R2 21/22、R7 74/110。
+- **波次**：R1 / R3 / R4 / R5 / R6 已收口；R2 21/22、R7 76/110。
 - **在研（1）**：`planner/core/join_reorder_through_projection`（R2，已 triage，见 §6.1，暂缓）。
-- **门禁**：`--status green` 全量 memory `PASS: memory=197 tikv=0 skipped=58`（无回归）；TiKV 全量（转绿前 196 套）`PASS: tikv=195 skipped=60`（1 套 `skip_tikv`），`executor/expand` 单独 TiKV 复验 `tikv=1`。
+- **门禁**：`--status green` 全量 memory `PASS: memory=199 tikv=0 skipped=56`（无回归）；TiKV 全量（转绿前 198 套）`PASS: tikv=195 skipped=60`（1 套 `skip_tikv`）。
 - **新修 2 处**：①`executor/cte` 的 `select * from cte1 dt1 join cte1 dt2 on …` 报 `1054 Unknown column ''`——递归 CTE 常量种子没有来源表/列，`cte_seed_output_origins` 给出空串，`cte_null_reject_filters` 据此拼出空名 `ColumnNameExpr`；补「来源未知则跳过」守卫。②派生表栈溢出——派生表被展平成同名合成 CTE，其体内 `FROM t AS t1` 按物理名又命中该 CTE，`PlanColumnIds::rebuild_cte_body` 无限自我重入（8/64/256MB 栈均溢出）；加 `rebuilding` 重入保护后任何 `SELECT * FROM (SELECT …) d` 恢复正常。
 - **另一处收口**：`rule_decorrelate` 现在会在「子查询内引用列在子表里不存在（其实是外层引用）」时退回 `Apply`，修掉 `select * from t1 where a in (select a from t2)`（`t2` 无 `a`）报 1054 的回归。
 - **主线**：先计算层语义与执行计划形状 1:1，再补远端 Coprocessor / 存储层。
@@ -1085,3 +1086,9 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 | 8 | `local/txn` | local | — | ✓ | skip |
 | 9 | `local/bdrcheck` | local | — | ✓ | skip |
 
+## 附：`planner/funcdep/only_full_group_by` 转绿记录
+
+- **范围**：`ONLY_FULL_GROUP_BY` 功能依赖引擎与相关报错口径，覆盖分组列、JOIN/WHERE 等价边（含 `<=>` 与单值字面量）、唯一键严格/宽松 FD（NULL 列需谓词证明非 NULL）、生成列、视图输出列、bushy join 树及外层空值拒绝谓词简化（`FromItem`）。
+- **本轮收口**：①`GroupByFd` 对齐 TiDB `logical_join`/`funcdep_misc` 的 JOIN 条件分类（内连接 `ON` 等价上层 `Selection`；外连接在无跨连接键/保留侧条件/OtherConditions 时按 `OnlyInnerFilter` 保留内表常量，否则丢弃或降级空值延续侧常量）；②`SELECT DISTINCT … ORDER BY` 3065/3066 校验；③视图 MERGE 后 `GROUP BY`/`HAVING`/`ORDER BY` 的视图别名重写（`customer.pk`）；④新检查模式 `ORDER BY` 别名解析、标量子查询报错列名使用输出别名、派生表 8123 报错列格式（`x.a`）；⑤`pkg/ddl/create_table.rs` 处理 `USING`/`NATURAL JOIN` 合并列在视图定义中的非歧义解析。
+- **验证**：`-t planner/funcdep/only_full_group_by --status pending` → `PASS: memory=1 tikv=0 skipped=255`（与 `r/planner/funcdep/only_full_group_by.result` 0 diff）；Gate A 全量 `--status green` → `PASS: memory=199 tikv=0 skipped=56`，无回归。
+- **manifest**：`planner/funcdep/only_full_group_by` → `green`（green 199，R7 76/110）。

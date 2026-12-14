@@ -11021,6 +11021,127 @@ fn check_only_full_group_by(session: &Session, stmt: &Statement, is: &InfoSchema
     check_select_only_full_group_by(select, &current_db, is, new_check)
 }
 
+/// `SELECT DISTINCT … ORDER BY …`: every ORDER BY expression must be
+/// determined by the SELECT list (MySQL/TiDB 3065 / 3066).
+fn check_distinct_order_by(
+    select: &SelectStmt,
+    current_db: &str,
+    is: &InfoSchema,
+) -> Result<()> {
+    for (i, item) in select.order_by.iter().enumerate() {
+        let expr = &item.expr;
+        if is_select_ordinal(expr) {
+            continue;
+        }
+        let order_text = expr.restore_string();
+        if select
+            .fields
+            .iter()
+            .any(|field| field.expr.restore_string().eq_ignore_ascii_case(&order_text))
+        {
+            continue;
+        }
+        // A bare output alias is always legal.
+        if let ExprNode::Column(col) = expr
+            && col.table.is_none()
+            && select.fields.iter().any(|field| {
+                field
+                    .as_name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&col.name))
+            })
+        {
+            continue;
+        }
+        if expr_has_aggregate_func(expr) {
+            return Err(sealdb_errno::Error::new(
+                3066,
+                format!(
+                    "Expression #{} of ORDER BY clause is not in SELECT list, contains aggregate function; this is incompatible with DISTINCT",
+                    i + 1
+                ),
+            ));
+        }
+        let selected_naked_column = |qualifier: Option<&str>, name: &str| {
+            select.fields.iter().any(|field| {
+                let ExprNode::Column(fcol) = &field.expr else {
+                    return false;
+                };
+                if !fcol.name.eq_ignore_ascii_case(name) {
+                    return false;
+                }
+                match (qualifier, fcol.table.as_deref()) {
+                    (Some(q), Some(fq)) => q.eq_ignore_ascii_case(fq),
+                    (Some(_), None) | (None, _) => true,
+                }
+            })
+        };
+        let mut bad: Option<(Option<String>, String)> = None;
+        for (qualifier, name) in expr.referenced_columns() {
+            if qualifier.is_none()
+                && select.fields.iter().any(|field| {
+                    field
+                        .as_name
+                        .as_deref()
+                        .is_some_and(|alias| alias.eq_ignore_ascii_case(&name))
+                })
+            {
+                continue;
+            }
+            if selected_naked_column(qualifier.as_deref(), &name) {
+                continue;
+            }
+            bad = Some((qualifier, name));
+            break;
+        }
+        let Some((qualifier, name)) = bad else {
+            continue;
+        };
+        let fd = GroupByFd::build(select, &[], current_db, is);
+        let col_expr = ColumnNameExpr {
+            schema: None,
+            table: qualifier.clone(),
+            name: name.clone(),
+        };
+        let (owner, col_name) = match fd.resolve_column(&col_expr, select) {
+            Some(key) => {
+                let raw_qualifier = key.qualifier.clone().unwrap_or_default();
+                let physical = select
+                    .join_tables()
+                    .into_iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(&raw_qualifier))
+                    .map(|t| t.resolve_name().to_string())
+                    .unwrap_or(raw_qualifier);
+                (physical, key.name)
+            }
+            None => (
+                qualifier
+                    .or_else(|| select.from.as_ref().map(|t| t.resolve_name().to_string()))
+                    .unwrap_or_default(),
+                name.to_ascii_lowercase(),
+            ),
+        };
+        let db = if current_db.is_empty() {
+            "select".to_string()
+        } else {
+            current_db.to_string()
+        };
+        let reference = if owner.is_empty() {
+            format!("column '{db}.{col_name}'")
+        } else {
+            format!("column '{db}.{owner}.{col_name}'")
+        };
+        return Err(sealdb_errno::Error::new(
+            3065,
+            format!(
+                "Expression #{} of ORDER BY clause is not in SELECT list, references {reference} which is not in SELECT list; this is incompatible with DISTINCT",
+                i + 1
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// One SELECT block plus every nested block reachable from it.
 ///
 /// Derived `FROM (SELECT …)` tables are lowered into synthetic CTEs on the
@@ -11032,6 +11153,9 @@ fn check_select_only_full_group_by(
     is: &InfoSchema,
     new_check: bool,
 ) -> Result<()> {
+    if select.distinct && !select.order_by.is_empty() {
+        check_distinct_order_by(select, current_db, is)?;
+    }
     if !select.group_by.is_empty() {
         let cte_loose = cte_group_by_allows_peer_columns(select);
         // `GROUP BY <alias>` / `GROUP BY <ordinal>` resolve to the aliased
@@ -11047,9 +11171,19 @@ fn check_select_only_full_group_by(
             if cte_loose && matches!(&field.expr, ExprNode::Column(_)) {
                 continue;
             }
+            let message = if matches!(&field.expr, ExprNode::ScalarSubquery(_))
+                && field.as_name.as_deref().is_some_and(|name| !name.is_empty())
+            {
+                nonaggregated_column_alias_message(
+                    i + 1,
+                    field.as_name.as_deref().unwrap_or_default(),
+                )
+            } else {
+                nonaggregated_column_message(i + 1, offender.as_ref(), current_db)
+            };
             return Err(sealdb_errno::Error::new(
                 sealdb_errno::ERR_WRONG_FIELD_WITH_GROUP,
-                nonaggregated_column_message(i + 1, offender.as_ref(), current_db),
+                message,
             ));
         }
         // TiDB appends ORDER BY items to the SELECT list, so a non-grouped
@@ -11060,7 +11194,8 @@ fn check_select_only_full_group_by(
                 if is_select_ordinal(&item.expr) {
                     continue;
                 }
-                let Some(offender) = fd.field_violation(&item.expr, select) else {
+                let order_expr = resolve_select_alias_expr(&item.expr, select);
+                let Some(offender) = fd.field_violation(&order_expr, select) else {
                     continue;
                 };
                 return Err(sealdb_errno::Error::new(
@@ -11124,7 +11259,153 @@ fn check_select_only_full_group_by(
             }
         }
     }
+    // Subqueries in expressions are independent SELECT blocks and must satisfy
+    // ONLY_FULL_GROUP_BY on their own.
+    for field in &select.fields {
+        check_expr_subqueries_ofgb(&field.expr, current_db, is, new_check)?;
+    }
+    if let Some(selection) = &select.selection {
+        check_expr_subqueries_ofgb(selection, current_db, is, new_check)?;
+    }
+    for expr in &select.group_by {
+        check_expr_subqueries_ofgb(expr, current_db, is, new_check)?;
+    }
+    if let Some(having) = &select.having {
+        check_expr_subqueries_ofgb(having, current_db, is, new_check)?;
+    }
+    for item in &select.order_by {
+        check_expr_subqueries_ofgb(&item.expr, current_db, is, new_check)?;
+    }
+    for join in &select.joins {
+        check_expr_subqueries_ofgb(&join.on, current_db, is, new_check)?;
+    }
+    if let Some(item) = &select.from_item {
+        check_from_item_subqueries_ofgb(item, current_db, is, new_check)?;
+    }
     Ok(())
+}
+
+fn check_result_set_subqueries_ofgb(
+    node: &sealdb_parser::ast::ResultSetNode,
+    current_db: &str,
+    is: &InfoSchema,
+    new_check: bool,
+) -> Result<()> {
+    match node {
+        sealdb_parser::ast::ResultSetNode::Select(select) => {
+            check_select_only_full_group_by(select, current_db, is, new_check)
+        }
+        sealdb_parser::ast::ResultSetNode::SetOpr(set) => {
+            check_select_only_full_group_by(&set.first, current_db, is, new_check)?;
+            for (_, arm) in &set.rest {
+                check_select_only_full_group_by(arm, current_db, is, new_check)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_from_item_subqueries_ofgb(
+    item: &sealdb_parser::ast::FromItem,
+    current_db: &str,
+    is: &InfoSchema,
+    new_check: bool,
+) -> Result<()> {
+    match item {
+        sealdb_parser::ast::FromItem::Table(_) => Ok(()),
+        sealdb_parser::ast::FromItem::Join {
+            left, right, on, ..
+        } => {
+            check_from_item_subqueries_ofgb(left, current_db, is, new_check)?;
+            check_from_item_subqueries_ofgb(right, current_db, is, new_check)?;
+            check_expr_subqueries_ofgb(on, current_db, is, new_check)
+        }
+    }
+}
+
+fn check_expr_subqueries_ofgb(
+    expr: &ExprNode,
+    current_db: &str,
+    is: &InfoSchema,
+    new_check: bool,
+) -> Result<()> {
+    match expr {
+        ExprNode::ScalarSubquery(sub) => {
+            check_result_set_subqueries_ofgb(&sub.query, current_db, is, new_check)
+        }
+        ExprNode::Exists(exists) => {
+            check_result_set_subqueries_ofgb(&exists.query, current_db, is, new_check)
+        }
+        ExprNode::InSubquery(sub) => {
+            check_expr_subqueries_ofgb(&sub.expr, current_db, is, new_check)?;
+            check_result_set_subqueries_ofgb(&sub.query, current_db, is, new_check)
+        }
+        ExprNode::QuantifiedCmp(cmp) => {
+            check_expr_subqueries_ofgb(&cmp.expr, current_db, is, new_check)?;
+            check_result_set_subqueries_ofgb(&cmp.query, current_db, is, new_check)
+        }
+        ExprNode::Binary(binary) => {
+            check_expr_subqueries_ofgb(&binary.left, current_db, is, new_check)?;
+            check_expr_subqueries_ofgb(&binary.right, current_db, is, new_check)
+        }
+        ExprNode::Unary(unary) => {
+            check_expr_subqueries_ofgb(&unary.expr, current_db, is, new_check)
+        }
+        ExprNode::Func(func) => {
+            for arg in &func.args {
+                check_expr_subqueries_ofgb(arg, current_db, is, new_check)?;
+            }
+            Ok(())
+        }
+        ExprNode::Cast(cast) => {
+            check_expr_subqueries_ofgb(&cast.expr, current_db, is, new_check)
+        }
+        ExprNode::InList(list) => {
+            check_expr_subqueries_ofgb(&list.expr, current_db, is, new_check)?;
+            for item in &list.list {
+                check_expr_subqueries_ofgb(item, current_db, is, new_check)?;
+            }
+            Ok(())
+        }
+        ExprNode::Between(between) => {
+            check_expr_subqueries_ofgb(&between.expr, current_db, is, new_check)?;
+            check_expr_subqueries_ofgb(&between.low, current_db, is, new_check)?;
+            check_expr_subqueries_ofgb(&between.high, current_db, is, new_check)
+        }
+        ExprNode::Like(like) => {
+            check_expr_subqueries_ofgb(&like.expr, current_db, is, new_check)?;
+            check_expr_subqueries_ofgb(&like.pattern, current_db, is, new_check)
+        }
+        ExprNode::IsNull(is_null) => {
+            check_expr_subqueries_ofgb(&is_null.expr, current_db, is, new_check)
+        }
+        ExprNode::Case(case) => {
+            for operand in &case.operand {
+                check_expr_subqueries_ofgb(operand, current_db, is, new_check)?;
+            }
+            for (when, then) in &case.when_then {
+                check_expr_subqueries_ofgb(when, current_db, is, new_check)?;
+                check_expr_subqueries_ofgb(then, current_db, is, new_check)?;
+            }
+            if let Some(expr) = &case.else_expr {
+                check_expr_subqueries_ofgb(expr, current_db, is, new_check)?;
+            }
+            Ok(())
+        }
+        ExprNode::Window(window) => {
+            for arg in &window.args {
+                check_expr_subqueries_ofgb(arg, current_db, is, new_check)?;
+            }
+            Ok(())
+        }
+        ExprNode::Row(row) => {
+            for item in &row.exprs {
+                check_expr_subqueries_ofgb(item, current_db, is, new_check)?;
+            }
+            Ok(())
+        }
+        ExprNode::Column(_) | ExprNode::Value(_) => Ok(()),
+    }
 }
 
 /// One table (or derived-table alias) taking part in the ONLY_FULL_GROUP_BY
@@ -11150,6 +11431,9 @@ struct GroupByColumn {
 /// non-NULL to be strict functional dependencies).
 struct GroupByFd<'a> {
     tables: Vec<GroupByFdTable<'a>>,
+    selected: &'a SelectStmt,
+    current_db: String,
+    is: &'a InfoSchema,
     /// Grouping expressions (aliases / ordinals resolved, `+x` unwrapped).
     group_by: Vec<ExprNode>,
     /// Columns directly determined by the block (bare grouped columns).
@@ -11161,6 +11445,16 @@ struct GroupByFd<'a> {
     edges: Vec<(GroupByColumn, GroupByColumn, bool, bool)>,
     /// `USING (col)` connections: `(left qualifier, right qualifier, column)`.
     using_edges: Vec<(String, String, String)>,
+    /// Columns pinned to a single value by a `col = literal` predicate.
+    seeded_constants: Vec<GroupByColumn>,
+}
+
+struct PendingOfgbJoin<'s> {
+    tp: sealdb_parser::ast::JoinType,
+    on: &'s ExprNode,
+    using_cols: &'s [String],
+    left_quals: Vec<String>,
+    right_quals: Vec<String>,
 }
 
 impl<'a> GroupByFd<'a> {
@@ -11172,94 +11466,168 @@ impl<'a> GroupByFd<'a> {
     ) -> Self {
         let mut fd = Self {
             tables: Vec::new(),
+            selected: select,
+            current_db: current_db.to_string(),
+            is,
             group_by: group_by.to_vec(),
             determined: Vec::new(),
             determined_tables: Vec::new(),
             edges: Vec::new(),
             using_edges: Vec::new(),
+            seeded_constants: Vec::new(),
         };
-        collect_using_pairs(select.from_item.as_ref(), &mut fd.using_edges);
-        // Bushy join trees (`from_item`) cannot be walked table-by-table here,
-        // so keep the historical (lenient) name-based handling for them.
-        if select.from_item.is_some() {
-            fd.seed_bare_columns(group_by);
-            return fd;
-        }
-        if let Some(from) = &select.from {
-            if let Some(info) = resolve_from_source(from, select, current_db, is) {
-                fd.tables.push(GroupByFdTable {
-                    qualifier: from.name.to_ascii_lowercase(),
-                    info,
-                });
+        let mut pending: Vec<PendingOfgbJoin<'_>> = Vec::new();
+        if let Some(item) = &select.from_item {
+            let _ = collect_from_item_tables(&mut fd, item, select, &mut pending);
+        } else {
+            let mut left_quals: Vec<String> = Vec::new();
+            if let Some(from) = &select.from {
+                fd.add_source_table(from, select);
+                left_quals.push(from.name.to_ascii_lowercase());
             }
-        }
-        for join in &select.joins {
-            if let Some(info) = resolve_from_source(&join.right, select, current_db, is) {
-                fd.tables.push(GroupByFdTable {
-                    qualifier: join.right.name.to_ascii_lowercase(),
-                    info,
+            for join in &select.joins {
+                fd.add_source_table(&join.right, select);
+                let right = join.right.name.to_ascii_lowercase();
+                pending.push(PendingOfgbJoin {
+                    tp: join.tp,
+                    on: &join.on,
+                    using_cols: &join.using_cols,
+                    left_quals: left_quals.clone(),
+                    right_quals: vec![right.clone()],
                 });
+                left_quals.push(right);
             }
         }
         fd.seed_bare_columns(group_by);
-        let mut left_quals: Vec<String> = select
-            .from
-            .iter()
-            .map(|t| t.name.to_ascii_lowercase())
-            .collect();
-        for join in &select.joins {
-            let right = join.right.name.to_ascii_lowercase();
+        // A WHERE predicate that rejects NULL on an outer join's null-supplying
+        // side turns that outer join into an inner join for FD purposes.
+        for join in &mut pending {
+            match join.tp {
+                sealdb_parser::ast::JoinType::LeftOuter => {
+                    if join
+                        .right_quals
+                        .iter()
+                        .any(|q| fd.table_null_rejected(select, q))
+                    {
+                        join.tp = sealdb_parser::ast::JoinType::Inner;
+                    }
+                }
+                sealdb_parser::ast::JoinType::RightOuter => {
+                    if join
+                        .left_quals
+                        .iter()
+                        .any(|q| fd.table_null_rejected(select, q))
+                    {
+                        join.tp = sealdb_parser::ast::JoinType::Inner;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for join in &pending {
+            let class = classify_join_conditions(join.on, &fd, select, &join.left_quals, &join.right_quals);
+            let only_inner_filter = !class.has_eq_across
+                && !class.has_left_only
+                && !class.has_other;
+            let is_outer = matches!(
+                join.tp,
+                sealdb_parser::ast::JoinType::LeftOuter
+                    | sealdb_parser::ast::JoinType::RightOuter
+            );
+            if is_outer && !only_inner_filter {
+                // The null-supplying side's constants are dropped by the outer
+                // join (TiDB `MakeOuterJoin` rule #2.2).
+                let null_side = if join.tp == sealdb_parser::ast::JoinType::LeftOuter {
+                    &join.right_quals
+                } else {
+                    &join.left_quals
+                };
+                fd.determined.retain(|col| {
+                    !(fd.seeded_constants.contains(col)
+                        && col
+                            .qualifier
+                            .as_ref()
+                            .is_some_and(|q| null_side.iter().any(|s| s.eq_ignore_ascii_case(q))))
+                });
+                fd.seeded_constants.retain(|col| {
+                    !col.qualifier
+                        .as_ref()
+                        .is_some_and(|q| null_side.iter().any(|s| s.eq_ignore_ascii_case(q)))
+                });
+            }
+            let skip_rule_331 = is_outer && class.skip_rule_331(&fd, select, join);
             let mut equalities = Vec::new();
-            collect_equal_columns(&join.on, &mut equalities);
+            collect_equal_columns(join.on, &mut equalities);
             for (left, right_expr) in equalities {
-                let Some(a) = fd.resolve_column_expr(&left, select) else {
+                let (Some(a), Some(b)) = (
+                    fd.resolve_column_expr(&left, select),
+                    fd.resolve_column_expr(&right_expr, select),
+                ) else {
                     continue;
                 };
-                let Some(b) = fd.resolve_column_expr(&right_expr, select) else {
+                if is_outer {
+                    let a_left = qual_in(&a, &join.left_quals);
+                    let a_right = qual_in(&a, &join.right_quals);
+                    let b_left = qual_in(&b, &join.left_quals);
+                    let b_right = qual_in(&b, &join.right_quals);
+                    let across = (a_left && b_right) || (a_right && b_left);
+                    if across {
+                        if skip_rule_331 {
+                            continue;
+                        }
+                        let (fwd, back) = join_edge_directions(
+                            join.tp,
+                            &join.left_quals,
+                            &join.right_quals,
+                            &a,
+                            &b,
+                        );
+                        fd.edges.push((a, b, fwd, back));
+                    } else if only_inner_filter {
+                        fd.edges.push((a, b, true, true));
+                    }
                     continue;
-                };
-                let (fwd, back) = match join.tp {
-                    sealdb_parser::ast::JoinType::LeftOuter => {
-                        // Only the preserved (left) side determines the
-                        // null-supplying side.
-                        let left_is_a = a
-                            .qualifier
-                            .as_ref()
-                            .is_some_and(|q| left_quals.iter().any(|l| l.eq_ignore_ascii_case(q)));
-                        (left_is_a, !left_is_a)
-                    }
-                    sealdb_parser::ast::JoinType::RightOuter => {
-                        let left_is_a = a
-                            .qualifier
-                            .as_ref()
-                            .is_some_and(|q| left_quals.iter().any(|l| l.eq_ignore_ascii_case(q)));
-                        (!left_is_a, left_is_a)
-                    }
-                    sealdb_parser::ast::JoinType::Semi | sealdb_parser::ast::JoinType::Anti => {
-                        (false, false)
-                    }
-                    _ => (true, true),
-                };
+                }
+                let (fwd, back) = join_edge_directions(
+                    join.tp,
+                    &join.left_quals,
+                    &join.right_quals,
+                    &a,
+                    &b,
+                );
                 fd.edges.push((a, b, fwd, back));
             }
-            for col in &join.using_cols {
+            for col in join.using_cols {
                 let name = col.to_ascii_lowercase();
-                fd.using_edges.push((
-                    join.left.name.to_ascii_lowercase(),
-                    right.clone(),
-                    name.clone(),
-                ));
-                let a = GroupByColumn {
-                    qualifier: Some(join.left.name.to_ascii_lowercase()),
-                    name: name.clone(),
-                };
-                let b = GroupByColumn {
-                    qualifier: Some(right.clone()),
-                    name,
-                };
-                fd.edges.push((a, b, true, true));
+                for left_q in &join.left_quals {
+                    for right_q in &join.right_quals {
+                        fd.using_edges.push((left_q.clone(), right_q.clone(), name.clone()));
+                        let a = GroupByColumn {
+                            qualifier: Some(left_q.clone()),
+                            name: name.clone(),
+                        };
+                        let b = GroupByColumn {
+                            qualifier: Some(right_q.clone()),
+                            name: name.clone(),
+                        };
+                        let (fwd, back) = join_edge_directions(
+                            join.tp,
+                            &join.left_quals,
+                            &join.right_quals,
+                            &a,
+                            &b,
+                        );
+                        fd.edges.push((a, b, fwd, back));
+                    }
+                }
             }
-            left_quals.push(right);
+            if matches!(
+                join.tp,
+                sealdb_parser::ast::JoinType::Inner | sealdb_parser::ast::JoinType::Cross
+            ) || only_inner_filter
+            {
+                seed_single_value_from_predicate(join.on, select, &mut fd);
+            }
         }
         if let Some(selection) = &select.selection {
             let mut equalities = Vec::new();
@@ -11274,8 +11642,131 @@ impl<'a> GroupByFd<'a> {
                 fd.edges.push((a, b, true, true));
             }
         }
+        seed_single_value_columns(select, &mut fd);
         fd.close();
         fd
+    }
+
+    fn add_source_table(&mut self, table: &TableName, select: &'a SelectStmt) {
+        if let Some(info) = resolve_from_source(table, select, &self.current_db, self.is) {
+            self.tables.push(GroupByFdTable {
+                qualifier: table.name.to_ascii_lowercase(),
+                info,
+            });
+        }
+    }
+
+    fn table_null_rejected(&self, select: &SelectStmt, qualifier: &str) -> bool {
+        let Some(table) = self
+            .tables
+            .iter()
+            .find(|t| t.qualifier.eq_ignore_ascii_case(qualifier))
+        else {
+            return false;
+        };
+        table.info.columns.iter().any(|column| {
+            let key = GroupByColumn {
+                qualifier: Some(table.qualifier.clone()),
+                name: column.name.l().to_string(),
+            };
+            self.selection_proves_not_null(select, &key)
+        })
+    }
+
+    fn selection_proves_not_null(&self, select: &SelectStmt, key: &GroupByColumn) -> bool {
+        select
+            .selection
+            .as_ref()
+            .is_some_and(|sel| self.predicate_implies_not_null(sel, key, select))
+    }
+
+    fn column_matches_key(
+        &self,
+        col: &ColumnNameExpr,
+        key: &GroupByColumn,
+        select: &SelectStmt,
+    ) -> bool {
+        let Some(resolved) = self.resolve_column(col, select) else {
+            return false;
+        };
+        resolved.name == key.name
+            && match (&resolved.qualifier, &key.qualifier) {
+                (Some(a), Some(b)) => {
+                    a.eq_ignore_ascii_case(b) || self.using_connects(&key.name, a, b)
+                }
+                _ => true,
+            }
+    }
+
+    fn expr_matches_key(
+        &self,
+        expr: &ExprNode,
+        key: &GroupByColumn,
+        select: &SelectStmt,
+    ) -> bool {
+        matches!(expr, ExprNode::Column(col) if self.column_matches_key(col, key, select))
+    }
+
+    fn predicate_implies_not_null(
+        &self,
+        expr: &ExprNode,
+        key: &GroupByColumn,
+        select: &SelectStmt,
+    ) -> bool {
+        match expr {
+            ExprNode::Column(_) => self.expr_matches_key(expr, key, select),
+            ExprNode::Binary(binary) => match binary.op {
+                Op::LogicAnd => {
+                    self.predicate_implies_not_null(&binary.left, key, select)
+                        || self.predicate_implies_not_null(&binary.right, key, select)
+                }
+                Op::LogicOr => {
+                    self.predicate_implies_not_null(&binary.left, key, select)
+                        && self.predicate_implies_not_null(&binary.right, key, select)
+                }
+                Op::Eq
+                | Op::Ne
+                | Op::Lt
+                | Op::Le
+                | Op::Gt
+                | Op::Ge => {
+                    self.expr_matches_key(&binary.left, key, select)
+                        || self.expr_matches_key(&binary.right, key, select)
+                }
+                Op::NullSafeEq => {
+                    (self.expr_matches_key(&binary.left, key, select)
+                        && is_non_null_const(&binary.right))
+                        || (self.expr_matches_key(&binary.right, key, select)
+                            && is_non_null_const(&binary.left))
+                }
+                _ => false,
+            },
+            ExprNode::Unary(unary) => match unary.op {
+                Op::Not | Op::Not2 => match &*unary.expr {
+                    ExprNode::IsNull(is_null) if !is_null.not => {
+                        self.expr_matches_key(&is_null.expr, key, select)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            },
+            ExprNode::IsNull(is_null) => {
+                is_null.not && self.expr_matches_key(&is_null.expr, key, select)
+            }
+            ExprNode::InList(list) => self.expr_matches_key(&list.expr, key, select),
+            ExprNode::InSubquery(sub) => self.expr_matches_key(&sub.expr, key, select),
+            ExprNode::Between(between) => self.expr_matches_key(&between.expr, key, select),
+            ExprNode::Like(like) => self.expr_matches_key(&like.expr, key, select),
+            ExprNode::Func(func)
+                if func.name.eq_ignore_ascii_case("istrue")
+                    || func.name.eq_ignore_ascii_case("isfalse") =>
+            {
+                func.args
+                    .first()
+                    .is_some_and(|arg| self.predicate_implies_not_null(arg, key, select))
+            }
+            _ => false,
+        }
     }
 
     fn seed_bare_columns(&mut self, group_by: &[ExprNode]) {
@@ -11328,7 +11819,8 @@ impl<'a> GroupByFd<'a> {
                             // determined column pins it (`WHERE c = d`).
                             self.key_determined(&key)
                                 && (self.column_not_null(&key)
-                                    || self.not_null_via_equality(&key))
+                                    || self.not_null_via_equality(&key)
+                                    || self.selection_proves_not_null(self.selected, &key))
                         })
                 });
                 if covered {
@@ -11343,6 +11835,10 @@ impl<'a> GroupByFd<'a> {
     }
 
     fn key_determined(&self, key: &GroupByColumn) -> bool {
+        self.key_determined_inner(key, 0)
+    }
+
+    fn key_determined_inner(&self, key: &GroupByColumn, depth: usize) -> bool {
         if let Some(qualifier) = &key.qualifier {
             if self
                 .determined_tables
@@ -11352,7 +11848,7 @@ impl<'a> GroupByFd<'a> {
                 return true;
             }
         }
-        self.determined.iter().any(|d| {
+        if self.determined.iter().any(|d| {
             d.name == key.name
                 && match (&d.qualifier, &key.qualifier) {
                     (Some(a), Some(b)) => {
@@ -11360,6 +11856,125 @@ impl<'a> GroupByFd<'a> {
                     }
                     _ => true,
                 }
+        }) {
+            return true;
+        }
+        // A generated column (`c AS (a + 2)`) is functionally dependent on the
+        // columns its expression references: if they are determined, `c` is too.
+        if depth >= 8 {
+            return false;
+        }
+        let Some(qualifier) = &key.qualifier else {
+            return false;
+        };
+        let Some(table) = self
+            .tables
+            .iter()
+            .find(|t| t.qualifier.eq_ignore_ascii_case(qualifier))
+        else {
+            return false;
+        };
+        if table.info.is_view() {
+            return self.view_column_determined(table, key, depth);
+        }
+        let Some(column) = table
+            .info
+            .columns
+            .iter()
+            .find(|c| c.name.l() == key.name)
+        else {
+            return false;
+        };
+        let Some(text) = column.generated_expr.as_deref() else {
+            return false;
+        };
+        let Ok(expr) = sealdb_parser::sqlparser_bridge::lower::parse_expr(text) else {
+            return false;
+        };
+        let refs = expr.referenced_columns();
+        !refs.is_empty()
+            && refs.iter().all(|(_, name)| {
+                self.key_determined_inner(
+                    &GroupByColumn {
+                        qualifier: Some(qualifier.clone()),
+                        name: name.to_ascii_lowercase(),
+                    },
+                    depth + 1,
+                )
+            })
+    }
+
+    /// A view column is functionally dependent on the outer grouping when its
+    /// defining expression in the view body is determined by the view output
+    /// columns the outer query has already determined.
+    fn view_column_determined(
+        &self,
+        table: &GroupByFdTable<'a>,
+        key: &GroupByColumn,
+        depth: usize,
+    ) -> bool {
+        if depth >= 8 {
+            return false;
+        }
+        let Some(view) = &table.info.view else {
+            return false;
+        };
+        let Ok(sealdb_parser::ast::Statement::Select(view_select)) =
+            Parser::new().parse_one_stmt(&view.select_stmt)
+        else {
+            return false;
+        };
+        let outer_determined = |name: &str| -> bool {
+            if self
+                .determined_tables
+                .iter()
+                .any(|q| q.eq_ignore_ascii_case(&table.qualifier))
+            {
+                return true;
+            }
+            let lower = name.to_ascii_lowercase();
+            self.determined.iter().any(|d| {
+                d.name == lower
+                    && match (&d.qualifier, &Some(table.qualifier.clone())) {
+                        (Some(a), Some(b)) => {
+                            a.eq_ignore_ascii_case(b) || self.using_connects(&d.name, a, b)
+                        }
+                        _ => true,
+                    }
+            })
+        };
+        let output_name = |field: &sealdb_parser::ast::SelectField| -> String {
+            match &field.as_name {
+                Some(name) if !name.is_empty() => name.to_ascii_lowercase(),
+                _ => field.expr.name().to_ascii_lowercase(),
+            }
+        };
+        let mut group_exprs = Vec::new();
+        for field in &view_select.fields {
+            if outer_determined(&output_name(field)) {
+                group_exprs.push(field.expr.clone());
+            }
+        }
+        if group_exprs.is_empty() {
+            return false;
+        }
+        let internal = GroupByFd::build(&view_select, &group_exprs, &self.current_db, self.is);
+        let target = view_select
+            .fields
+            .iter()
+            .find(|field| output_name(field).eq_ignore_ascii_case(&key.name));
+        let Some(target) = target else {
+            return false;
+        };
+        let mut cols = Vec::new();
+        collect_group_by_check_columns(&target.expr, &mut cols);
+        if cols.is_empty() {
+            return true;
+        }
+        cols.iter().all(|col| {
+            internal
+                .resolve_column(col, &view_select)
+                .is_some_and(|resolved| internal.key_determined(&resolved))
         })
     }
 
@@ -11507,6 +12122,18 @@ impl<'a> GroupByFd<'a> {
                 return Some(self.resolve_column(col, select));
             }
         }
+        let mut correlated = Vec::new();
+        collect_correlated_for_expr(
+            expr,
+            &self.current_db,
+            self.is,
+            &mut correlated,
+        );
+        for col in &correlated {
+            if !self.column_determined(col, select) {
+                return Some(self.resolve_column(col, select));
+            }
+        }
         None
     }
 
@@ -11555,6 +12182,128 @@ impl<'a> GroupByFd<'a> {
     }
 }
 
+struct JoinConditionClass {
+    has_eq_across: bool,
+    has_left_only: bool,
+    has_other: bool,
+    left_only_cols: Vec<GroupByColumn>,
+    other_cols: Vec<GroupByColumn>,
+    cross_outer_cols: Vec<GroupByColumn>,
+}
+
+impl JoinConditionClass {
+    fn skip_rule_331(&self, fd: &GroupByFd, select: &SelectStmt, join: &PendingOfgbJoin) -> bool {
+        if self.cross_outer_cols.is_empty() {
+            return true;
+        }
+        let outer_quals = if join.tp == sealdb_parser::ast::JoinType::LeftOuter {
+            &join.left_quals
+        } else {
+            &join.right_quals
+        };
+        let mut cols = Vec::new();
+        cols.extend(self.left_only_cols.iter().cloned());
+        cols.extend(self.other_cols.iter().cloned());
+        let _ = (fd, select);
+        cols.iter().any(|col| {
+            qual_in(col, outer_quals)
+                && !self.cross_outer_cols.iter().any(|c| {
+                    c.name == col.name
+                        && c.qualifier.as_ref().is_some_and(|q| {
+                            col.qualifier.as_ref().is_some_and(|cq| q.eq_ignore_ascii_case(cq))
+                        })
+                })
+        })
+    }
+}
+
+fn qual_in(col: &GroupByColumn, quals: &[String]) -> bool {
+    col.qualifier
+        .as_ref()
+        .is_some_and(|q| quals.iter().any(|s| s.eq_ignore_ascii_case(q)))
+}
+
+fn split_and_conjuncts<'e>(expr: &'e ExprNode, out: &mut Vec<&'e ExprNode>) {
+    match expr {
+        ExprNode::Binary(bin) if bin.op == Op::LogicAnd => {
+            split_and_conjuncts(&bin.left, out);
+            split_and_conjuncts(&bin.right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn classify_join_conditions(
+    on: &ExprNode,
+    fd: &GroupByFd,
+    select: &SelectStmt,
+    left_quals: &[String],
+    right_quals: &[String],
+) -> JoinConditionClass {
+    let mut class = JoinConditionClass {
+        has_eq_across: false,
+        has_left_only: false,
+        has_other: false,
+        left_only_cols: Vec::new(),
+        other_cols: Vec::new(),
+        cross_outer_cols: Vec::new(),
+    };
+    let mut conjuncts = Vec::new();
+    split_and_conjuncts(on, &mut conjuncts);
+    for conjunct in conjuncts {
+        if let ExprNode::Binary(bin) = conjunct
+            && matches!(bin.op, Op::Eq | Op::NullSafeEq)
+            && let (ExprNode::Column(l), ExprNode::Column(r)) =
+                (bin.left.as_ref(), bin.right.as_ref())
+            && let (Some(a), Some(b)) = (
+                fd.resolve_column(l, select),
+                fd.resolve_column(r, select),
+            )
+        {
+            let a_left = qual_in(&a, left_quals);
+            let a_right = qual_in(&a, right_quals);
+            let b_left = qual_in(&b, left_quals);
+            let b_right = qual_in(&b, right_quals);
+            if (a_left && b_right) || (a_right && b_left) {
+                class.has_eq_across = true;
+                if a_left {
+                    class.cross_outer_cols.push(a);
+                } else {
+                    class.cross_outer_cols.push(b);
+                }
+                continue;
+            }
+        }
+        let mut col_exprs = Vec::new();
+        collect_group_by_check_columns(conjunct, &mut col_exprs);
+        if col_exprs.is_empty() {
+            // Constant / uncorrelated condition: behaves like a right-only
+            // filter for outer joins, ignored by `OnlyInnerFilter`.
+            continue;
+        }
+        let resolved: Option<Vec<GroupByColumn>> = col_exprs
+            .iter()
+            .map(|c| fd.resolve_column(c, select))
+            .collect();
+        let Some(cols) = resolved else {
+            class.has_other = true;
+            continue;
+        };
+        let all_left = !cols.is_empty() && cols.iter().all(|c| qual_in(c, left_quals));
+        let all_right = !cols.is_empty() && cols.iter().all(|c| qual_in(c, right_quals));
+        if all_left {
+            class.has_left_only = true;
+            class.left_only_cols.extend(cols);
+        } else if all_right {
+            // right-only / inner filter
+        } else {
+            class.has_other = true;
+            class.other_cols.extend(cols);
+        }
+    }
+    class
+}
+
 /// `USING (col)` connections inside a bushy `from_item` tree.
 fn collect_using_pairs(
     item: Option<&sealdb_parser::ast::FromItem>,
@@ -11595,7 +12344,7 @@ fn from_item_table_names(item: &sealdb_parser::ast::FromItem) -> Vec<String> {
 /// `(l, r)` column pairs from `a = b` conjuncts (top-level `AND` chain).
 fn collect_equal_columns(expr: &ExprNode, out: &mut Vec<(ExprNode, ExprNode)>) {
     match expr {
-        ExprNode::Binary(bin) if bin.op == Op::Eq => {
+        ExprNode::Binary(bin) if matches!(bin.op, Op::Eq | Op::NullSafeEq) => {
             out.push(((*bin.left).clone(), (*bin.right).clone()));
         }
         ExprNode::Binary(bin) if bin.op == Op::LogicAnd => {
@@ -11606,16 +12355,90 @@ fn collect_equal_columns(expr: &ExprNode, out: &mut Vec<(ExprNode, ExprNode)>) {
     }
 }
 
+fn is_non_null_const(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::Value(value) => !matches!(value.datum, Datum::Null),
+        ExprNode::Cast(cast) => is_non_null_const(&cast.expr),
+        ExprNode::Unary(unary) => is_non_null_const(&unary.expr),
+        _ => false,
+    }
+}
+
+fn collect_from_item_tables<'a>(
+    fd: &mut GroupByFd<'a>,
+    item: &'a sealdb_parser::ast::FromItem,
+    select: &'a SelectStmt,
+    out: &mut Vec<PendingOfgbJoin<'a>>,
+) -> Vec<String> {
+    match item {
+        sealdb_parser::ast::FromItem::Table(table) => {
+            fd.add_source_table(table, select);
+            vec![table.name.to_ascii_lowercase()]
+        }
+        sealdb_parser::ast::FromItem::Join {
+            left,
+            right,
+            tp,
+            on,
+            using_cols,
+            ..
+        } => {
+            let mut left_quals = collect_from_item_tables(fd, left, select, out);
+            let right_quals = collect_from_item_tables(fd, right, select, out);
+            out.push(PendingOfgbJoin {
+                tp: *tp,
+                on,
+                using_cols,
+                left_quals: left_quals.clone(),
+                right_quals: right_quals.clone(),
+            });
+            left_quals.extend(right_quals);
+            left_quals
+        }
+    }
+}
+
+fn join_edge_directions(
+    tp: sealdb_parser::ast::JoinType,
+    left_quals: &[String],
+    right_quals: &[String],
+    a: &GroupByColumn,
+    b: &GroupByColumn,
+) -> (bool, bool) {
+    let in_side = |col: &GroupByColumn, side: &[String]| -> bool {
+        col.qualifier.as_ref().is_some_and(|q| {
+            side.iter().any(|s| s.eq_ignore_ascii_case(q))
+        })
+    };
+    let directions_for_null_side = |null_side: &[String]| -> (bool, bool) {
+        let a_null = in_side(a, null_side);
+        let b_null = in_side(b, null_side);
+        match (a_null, b_null) {
+            (false, true) => (true, false),
+            (true, false) => (false, true),
+            (true, true) => (true, true),
+            (false, false) => (false, false),
+        }
+    };
+    match tp {
+        sealdb_parser::ast::JoinType::LeftOuter => directions_for_null_side(right_quals),
+        sealdb_parser::ast::JoinType::RightOuter => directions_for_null_side(left_quals),
+        sealdb_parser::ast::JoinType::Semi | sealdb_parser::ast::JoinType::Anti => (false, false),
+        _ => (true, true),
+    }
+}
+
 /// TiDB `extractSingeValueColNamesFromWhere`: a `col = <literal>` /
 /// `<literal> = col` conjunct pins that column to a single value for the whole
 /// aggregation (MySQL permits nonaggregated columns in that case even under
 /// ONLY_FULL_GROUP_BY). Returns whether any column was added.
-fn seed_single_value_columns(select: &SelectStmt, fd: &mut GroupByFd) -> bool {
-    let Some(selection) = &select.selection else {
-        return false;
-    };
+fn seed_single_value_from_predicate(
+    predicate: &ExprNode,
+    select: &SelectStmt,
+    fd: &mut GroupByFd,
+) -> bool {
     let mut equalities = Vec::new();
-    collect_equal_columns(selection, &mut equalities);
+    collect_equal_columns(predicate, &mut equalities);
     let mut changed = false;
     for (left, right) in equalities {
         for (col_expr, value_expr) in [(&left, &right), (&right, &left)] {
@@ -11626,12 +12449,24 @@ fn seed_single_value_columns(select: &SelectStmt, fd: &mut GroupByFd) -> bool {
                 continue;
             };
             if let Some(key) = fd.resolve_column(col, select) {
-                fd.determined.push(key);
+                if !fd.determined.contains(&key) {
+                    fd.determined.push(key.clone());
+                }
+                if !fd.seeded_constants.contains(&key) {
+                    fd.seeded_constants.push(key);
+                }
                 changed = true;
             }
         }
     }
     changed
+}
+
+fn seed_single_value_columns(select: &SelectStmt, fd: &mut GroupByFd) -> bool {
+    let Some(selection) = &select.selection else {
+        return false;
+    };
+    seed_single_value_from_predicate(selection, select, fd)
 }
 
 /// A literal, optionally behind a unary sign (`a = -1`).
@@ -11752,6 +12587,30 @@ fn is_select_ordinal(expr: &ExprNode) -> bool {
 /// resolve the owner (`e2.clock` for `SELECT clock FROM events e2 GROUP BY
 /// e2.source`), and prints `column ''` when the column cannot be attributed to
 /// a base table (`SELECT b+c FROM (SELECT b, b+rand() AS c …) t GROUP BY b`).
+fn nonaggregated_column_alias_message(position: usize, alias: &str) -> String {
+    format!(
+        "Expression #{position} of SELECT list is not in GROUP BY clause and contains nonaggregated column '{alias}' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by"
+    )
+}
+
+/// Resolve a bare ORDER BY name that matches a SELECT output alias.
+fn resolve_select_alias_expr(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
+    if let ExprNode::Column(col) = expr
+        && col.table.is_none()
+    {
+        for field in &select.fields {
+            if field
+                .as_name
+                .as_deref()
+                .is_some_and(|alias| alias.eq_ignore_ascii_case(&col.name))
+            {
+                return field.expr.clone();
+            }
+        }
+    }
+    expr.clone()
+}
+
 fn nonaggregated_column_message(
     position: usize,
     offender: Option<&GroupByColumn>,
@@ -11798,7 +12657,18 @@ fn mix_group_func_message(
                 .clone()
                 .or_else(|| select.from.as_ref().map(|t| t.name.clone()))
             {
-                Some(owner) => format!("column '{db}.{owner}.{}'", col.name),
+                Some(owner) => {
+                    let is_cte = select.with.as_ref().is_some_and(|with| {
+                        with.ctes
+                            .iter()
+                            .any(|cte| cte.name.eq_ignore_ascii_case(&owner))
+                    });
+                    if is_cte {
+                        format!("column '{owner}.{}'", col.name)
+                    } else {
+                        format!("column '{db}.{owner}.{}'", col.name)
+                    }
+                }
                 None => format!("column '{}'", col.name),
             }
         })
@@ -12495,6 +13365,324 @@ fn collect_group_by_check_columns<'a>(expr: &'a ExprNode, out: &mut Vec<&'a Colu
         | ExprNode::InSubquery(_)
         | ExprNode::ScalarSubquery(_)
         | ExprNode::QuantifiedCmp(_) => {}
+    }
+}
+
+/// Table qualifiers and columns visible in one subquery block, used to tell a
+/// column that resolves inside a scalar/EXISTS subquery from a correlated
+/// reference to the enclosing SELECT.
+#[derive(Clone)]
+struct OfgbLocalScope {
+    tables: Vec<(String, Vec<String>)>,
+}
+
+fn ofgb_local_scope(
+    select: &SelectStmt,
+    current_db: &str,
+    is: &InfoSchema,
+) -> OfgbLocalScope {
+    let mut tables = Vec::new();
+    for table in select.join_tables() {
+        let qualifier = table.name.to_ascii_lowercase();
+        let columns: Vec<String> = if let Some(info) =
+            resolve_from_source(table, select, current_db, is)
+        {
+            info.columns
+                .iter()
+                .map(|c| c.name.l().to_string())
+                .collect()
+        } else if let Some(with) = &select.with {
+            with.ctes
+                .iter()
+                .find(|cte| {
+                    cte.name.eq_ignore_ascii_case(table.name.as_str())
+                        || cte.name.eq_ignore_ascii_case(table.resolve_name())
+                })
+                .map(|cte| {
+                    cte.query
+                        .fields
+                        .iter()
+                        .map(|f| match &f.as_name {
+                            Some(name) if !name.is_empty() => name.to_ascii_lowercase(),
+                            _ => f.expr.name().to_ascii_lowercase(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        tables.push((qualifier, columns));
+    }
+    OfgbLocalScope { tables }
+}
+
+fn ofgb_scopes_resolve(scopes: &[OfgbLocalScope], col: &ColumnNameExpr) -> bool {
+    let name = col.name.to_ascii_lowercase();
+    if let Some(qualifier) = &col.table {
+        let qualifier = qualifier.to_ascii_lowercase();
+        for scope in scopes.iter().rev() {
+            if let Some((_, columns)) = scope
+                .tables
+                .iter()
+                .find(|(q, _)| q.eq_ignore_ascii_case(&qualifier))
+            {
+                return columns.iter().any(|c| c.eq_ignore_ascii_case(&name));
+            }
+        }
+        return false;
+    }
+    scopes.iter().rev().any(|scope| {
+        scope
+            .tables
+            .iter()
+            .any(|(_, columns)| columns.iter().any(|c| c.eq_ignore_ascii_case(&name)))
+    })
+}
+
+/// Walk the outer expression of a grouped SELECT looking for columns inside
+/// correlated subqueries that resolve to this outer block.
+fn collect_correlated_for_expr(
+    expr: &ExprNode,
+    current_db: &str,
+    is: &InfoSchema,
+    out: &mut Vec<ColumnNameExpr>,
+) {
+    match expr {
+        ExprNode::ScalarSubquery(sub) => {
+            collect_correlated_result(&sub.query, &[], current_db, is, out)
+        }
+        ExprNode::Exists(exists) => {
+            collect_correlated_result(&exists.query, &[], current_db, is, out)
+        }
+        ExprNode::InSubquery(sub) => {
+            collect_correlated_for_expr(&sub.expr, current_db, is, out);
+            collect_correlated_result(&sub.query, &[], current_db, is, out);
+        }
+        ExprNode::QuantifiedCmp(cmp) => {
+            collect_correlated_for_expr(&cmp.expr, current_db, is, out);
+            collect_correlated_result(&cmp.query, &[], current_db, is, out);
+        }
+        ExprNode::Func(func) => {
+            for arg in &func.args {
+                collect_correlated_for_expr(arg, current_db, is, out);
+            }
+        }
+        ExprNode::Binary(binary) => {
+            collect_correlated_for_expr(&binary.left, current_db, is, out);
+            collect_correlated_for_expr(&binary.right, current_db, is, out);
+        }
+        ExprNode::Unary(unary) => collect_correlated_for_expr(&unary.expr, current_db, is, out),
+        ExprNode::Cast(cast) => collect_correlated_for_expr(&cast.expr, current_db, is, out),
+        ExprNode::InList(list) => {
+            collect_correlated_for_expr(&list.expr, current_db, is, out);
+            for item in &list.list {
+                collect_correlated_for_expr(item, current_db, is, out);
+            }
+        }
+        ExprNode::Between(between) => {
+            collect_correlated_for_expr(&between.expr, current_db, is, out);
+            collect_correlated_for_expr(&between.low, current_db, is, out);
+            collect_correlated_for_expr(&between.high, current_db, is, out);
+        }
+        ExprNode::Like(like) => {
+            collect_correlated_for_expr(&like.expr, current_db, is, out);
+            collect_correlated_for_expr(&like.pattern, current_db, is, out);
+        }
+        ExprNode::IsNull(is_null) => {
+            collect_correlated_for_expr(&is_null.expr, current_db, is, out)
+        }
+        ExprNode::Case(case) => {
+            if let Some(operand) = &case.operand {
+                collect_correlated_for_expr(operand, current_db, is, out);
+            }
+            for (when, then) in &case.when_then {
+                collect_correlated_for_expr(when, current_db, is, out);
+                collect_correlated_for_expr(then, current_db, is, out);
+            }
+            if let Some(expr) = &case.else_expr {
+                collect_correlated_for_expr(expr, current_db, is, out);
+            }
+        }
+        ExprNode::Window(window) => {
+            for arg in &window.args {
+                collect_correlated_for_expr(arg, current_db, is, out);
+            }
+            for part in &window.spec.partition_by {
+                collect_correlated_for_expr(part, current_db, is, out);
+            }
+            for item in &window.spec.order_by {
+                collect_correlated_for_expr(&item.expr, current_db, is, out);
+            }
+        }
+        ExprNode::Row(row) => {
+            for item in &row.exprs {
+                collect_correlated_for_expr(item, current_db, is, out);
+            }
+        }
+        ExprNode::Column(_) | ExprNode::Value(_) => {}
+    }
+}
+
+fn collect_correlated_result(
+    query: &sealdb_parser::ast::ResultSetNode,
+    scopes: &[OfgbLocalScope],
+    current_db: &str,
+    is: &InfoSchema,
+    out: &mut Vec<ColumnNameExpr>,
+) {
+    match query {
+        sealdb_parser::ast::ResultSetNode::Select(select) => {
+            collect_correlated_select(select, scopes, current_db, is, out)
+        }
+        sealdb_parser::ast::ResultSetNode::SetOpr(set) => {
+            collect_correlated_select(&set.first, scopes, current_db, is, out);
+            for (_, arm) in &set.rest {
+                collect_correlated_select(arm, scopes, current_db, is, out);
+            }
+        }
+    }
+}
+
+fn collect_correlated_select(
+    select: &SelectStmt,
+    outer_scopes: &[OfgbLocalScope],
+    current_db: &str,
+    is: &InfoSchema,
+    out: &mut Vec<ColumnNameExpr>,
+) {
+    let local = ofgb_local_scope(select, current_db, is);
+    let mut scopes = outer_scopes.to_vec();
+    scopes.push(local);
+    for field in &select.fields {
+        collect_correlated_columns(&field.expr, &scopes, current_db, is, out);
+    }
+    if let Some(selection) = &select.selection {
+        collect_correlated_columns(selection, &scopes, current_db, is, out);
+    }
+    for expr in &select.group_by {
+        collect_correlated_columns(expr, &scopes, current_db, is, out);
+    }
+    if let Some(having) = &select.having {
+        collect_correlated_columns(having, &scopes, current_db, is, out);
+    }
+    for item in &select.order_by {
+        collect_correlated_columns(&item.expr, &scopes, current_db, is, out);
+    }
+    for join in &select.joins {
+        collect_correlated_columns(&join.on, &scopes, current_db, is, out);
+    }
+    if let Some(item) = &select.from_item {
+        collect_correlated_from_item(item, &scopes, current_db, is, out);
+    }
+}
+
+fn collect_correlated_from_item(
+    item: &sealdb_parser::ast::FromItem,
+    scopes: &[OfgbLocalScope],
+    current_db: &str,
+    is: &InfoSchema,
+    out: &mut Vec<ColumnNameExpr>,
+) {
+    if let sealdb_parser::ast::FromItem::Join {
+        left, right, on, ..
+    } = item
+    {
+        collect_correlated_from_item(left, scopes, current_db, is, out);
+        collect_correlated_from_item(right, scopes, current_db, is, out);
+        collect_correlated_columns(on, scopes, current_db, is, out);
+    }
+}
+
+fn collect_correlated_columns(
+    expr: &ExprNode,
+    scopes: &[OfgbLocalScope],
+    current_db: &str,
+    is: &InfoSchema,
+    out: &mut Vec<ColumnNameExpr>,
+) {
+    match expr {
+        ExprNode::Column(col) => {
+            if !ofgb_scopes_resolve(scopes, col) {
+                out.push(col.clone());
+            }
+        }
+        ExprNode::ScalarSubquery(sub) => {
+            collect_correlated_result(&sub.query, scopes, current_db, is, out)
+        }
+        ExprNode::Exists(exists) => {
+            collect_correlated_result(&exists.query, scopes, current_db, is, out)
+        }
+        ExprNode::InSubquery(sub) => {
+            collect_correlated_columns(&sub.expr, scopes, current_db, is, out);
+            collect_correlated_result(&sub.query, scopes, current_db, is, out);
+        }
+        ExprNode::QuantifiedCmp(cmp) => {
+            collect_correlated_columns(&cmp.expr, scopes, current_db, is, out);
+            collect_correlated_result(&cmp.query, scopes, current_db, is, out);
+        }
+        ExprNode::Func(func) => {
+            for arg in &func.args {
+                collect_correlated_columns(arg, scopes, current_db, is, out);
+            }
+        }
+        ExprNode::Binary(binary) => {
+            collect_correlated_columns(&binary.left, scopes, current_db, is, out);
+            collect_correlated_columns(&binary.right, scopes, current_db, is, out);
+        }
+        ExprNode::Unary(unary) => {
+            collect_correlated_columns(&unary.expr, scopes, current_db, is, out)
+        }
+        ExprNode::Cast(cast) => {
+            collect_correlated_columns(&cast.expr, scopes, current_db, is, out)
+        }
+        ExprNode::InList(list) => {
+            collect_correlated_columns(&list.expr, scopes, current_db, is, out);
+            for item in &list.list {
+                collect_correlated_columns(item, scopes, current_db, is, out);
+            }
+        }
+        ExprNode::Between(between) => {
+            collect_correlated_columns(&between.expr, scopes, current_db, is, out);
+            collect_correlated_columns(&between.low, scopes, current_db, is, out);
+            collect_correlated_columns(&between.high, scopes, current_db, is, out);
+        }
+        ExprNode::Like(like) => {
+            collect_correlated_columns(&like.expr, scopes, current_db, is, out);
+            collect_correlated_columns(&like.pattern, scopes, current_db, is, out);
+        }
+        ExprNode::IsNull(is_null) => {
+            collect_correlated_columns(&is_null.expr, scopes, current_db, is, out)
+        }
+        ExprNode::Case(case) => {
+            if let Some(operand) = &case.operand {
+                collect_correlated_columns(operand, scopes, current_db, is, out);
+            }
+            for (when, then) in &case.when_then {
+                collect_correlated_columns(when, scopes, current_db, is, out);
+                collect_correlated_columns(then, scopes, current_db, is, out);
+            }
+            if let Some(expr) = &case.else_expr {
+                collect_correlated_columns(expr, scopes, current_db, is, out);
+            }
+        }
+        ExprNode::Window(window) => {
+            for arg in &window.args {
+                collect_correlated_columns(arg, scopes, current_db, is, out);
+            }
+            for part in &window.spec.partition_by {
+                collect_correlated_columns(part, scopes, current_db, is, out);
+            }
+            for item in &window.spec.order_by {
+                collect_correlated_columns(&item.expr, scopes, current_db, is, out);
+            }
+        }
+        ExprNode::Row(row) => {
+            for item in &row.exprs {
+                collect_correlated_columns(item, scopes, current_db, is, out);
+            }
+        }
+        ExprNode::Value(_) => {}
     }
 }
 
@@ -21991,6 +23179,7 @@ fn view_star_schema_drifted(
 struct ViewCheckSource {
     names: Vec<String>,
     columns: Vec<String>,
+    is_cte: bool,
 }
 
 /// True when the view body references a table or column that no longer exists.
@@ -22084,17 +23273,32 @@ fn view_arm_invalid_scoped(
             cte_sources.push(ViewCheckSource {
                 names: vec![cte.name.clone()],
                 columns: cte_output_columns(cte),
+                is_cte: true,
             });
         }
     }
     let mut sources = cte_sources;
     for table in select.join_tables() {
-        if sources.iter().any(|source| {
-            source
+        // A CTE source may be referred to through an alias; find it by its
+        // physical/resolved name, then expose the alias too.
+        if let Some(index) = sources.iter().position(|source| {
+            source.is_cte
+                && source
+                    .names
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(table.resolve_name()))
+        }) {
+            if !sources[index]
                 .names
                 .iter()
-                .any(|n| n.eq_ignore_ascii_case(table.resolve_name()))
-        }) {
+                .any(|n| n.eq_ignore_ascii_case(&table.name))
+            {
+                sources.push(ViewCheckSource {
+                    names: vec![table.name.clone()],
+                    columns: sources[index].columns.clone(),
+                    is_cte: false,
+                });
+            }
             continue;
         }
         let (schema, name) = table.qualified(current_db);
@@ -22119,6 +23323,7 @@ fn view_arm_invalid_scoped(
                 .iter()
                 .map(|col| col.name.o().to_string())
                 .collect(),
+            is_cte: false,
         });
     }
     // SELECT-list exprs must resolve against FROM sources: a bare `a` in
@@ -23555,6 +24760,15 @@ fn try_merge_simple_view(
     }
     for join in &mut select.joins {
         rewrite_merged_view_cols(&mut join.on, view_name, &mapping);
+    }
+    for group in &mut select.group_by {
+        rewrite_merged_view_cols(group, view_name, &mapping);
+    }
+    if let Some(having) = select.having.as_mut() {
+        rewrite_merged_view_cols(having, view_name, &mapping);
+    }
+    for item in &mut select.order_by {
+        rewrite_merged_view_cols(&mut item.expr, view_name, &mapping);
     }
     if let Some(view_where) = &view_select.selection {
         select.selection = Some(match select.selection.take() {

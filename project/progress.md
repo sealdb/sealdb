@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-13（green 197 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-14（green 199 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -6317,3 +6317,12 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - **EXPLAIN**：新增 `explain_expand_rollup` 渲染 TiDB 的 `Expand` / `gid` 树（brief、Join+Expand、`Apply`+`Expand` 三种）。
 - 验证：`-t executor/expand --status pending` → `PASS: memory=1`；`-s tikv` 同套 → `PASS: tikv=1`；转绿后 Gate A 全量 `--status green` memory `PASS: memory=197`、TiKV 全量 `PASS: tikv=195`（1 套 `skip_tikv`），无回归。
 - manifest：`executor/expand` → `green`（green 197，R7 74/110，pending 36）。
+
+### 2026-12-14 — `planner/funcdep/only_full_group_by` 转绿（green 198→199，R7 75/110）
+
+- 套件与 `r/planner/funcdep/only_full_group_by.result` 逐行一致（0 hunk）：
+  - **功能依赖引擎（`GroupByFd`）**：对齐 TiDB FD 图——JOIN 条件分类（内连接 `ON` 按 `Selection`；外连接按 `OnlyInnerFilter` 保留内表常量，否则丢弃/降级空值延续侧常量）、`USING`/`NATURAL JOIN` 合并列的非歧义解析（`pkg/ddl/create_table.rs`）、唯一键严格/宽松 FD 与非 NULL 谓词判定、生成列与视图输出列的传递依赖、bushy `FromItem` 树与 join 方向约束（Left/Right/Semi/Anti）。
+  - **子查询与 DISTINCT**：表达式/相关子查询递归校验 `ONLY_FULL_GROUP_BY`，外层分组列经 `OfgbLocalScope` 校验；`SELECT DISTINCT … ORDER BY` 补 3065/3066。
+  - **视图与报错口径**：视图 MERGE 后重写 `GROUP BY`/`HAVING`/`ORDER BY` 的视图别名（`customer.pk`）；新检查模式 `ORDER BY` 别名解析、标量子查询报错列名取输出别名、派生表 8123 报错格式 `x.a`。
+- 验证：`-t planner/funcdep/only_full_group_by --status pending` → `PASS: memory=1 tikv=0 skipped=255`；Gate A 全量 `--status green` → `PASS: memory=199 tikv=0 skipped=56`，无回归。
+- manifest：`planner/funcdep/only_full_group_by` → `green`（green 199，R7 76/110，pending 44）。
