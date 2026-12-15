@@ -152,45 +152,6 @@ pub fn reject_add_when_default_exists(existing: &[PartitionDefinition]) -> Resul
     Ok(())
 }
 
-pub fn check_reorganize_coverage(
-    covered: &[ListInEntry],
-    new_defs: &[PartitionDefinition],
-    _remaining: &[PartitionDefinition],
-    list_columns: bool,
-) -> Result<()> {
-    // TiDB: an untouched DEFAULT partition does NOT absorb constants that were
-    // explicitly listed on the reorganized source. Only a DEFAULT declared in
-    // the INTO list covers leftover source constants.
-    let dest_has_default = new_defs.iter().any(|d| d.has_list_default());
-    if dest_has_default {
-        return Ok(());
-    }
-    for c in covered {
-        let ListInEntry::Row(row) = c else { continue };
-        let found = new_defs.iter().any(|d| {
-            d.in_values
-                .iter()
-                .any(|e| matches!(e, ListInEntry::Row(r) if r == row))
-        });
-        if !found {
-            let msg = if list_columns {
-                // TiDB `LIST COLUMNS` reports the whole key row, not the
-                // offending scalar (`ErrNoPartitionForGivenValue` wording).
-                "Table has no partition for value from column_list".to_string()
-            } else {
-                match row.as_slice() {
-                    [ListLiteral::Number(n)] => format!("Table has no partition for value {n}"),
-                    [ListLiteral::String(s)] => format!("Table has no partition for value '{s}'"),
-                    [ListLiteral::Null] => "Table has no partition for value NULL".into(),
-                    _ => "Table has no partition for value".into(),
-                }
-            };
-            return Err(Error::new(ERR_NO_PARTITION_FOR_GIVEN_VALUE, msg));
-        }
-    }
-    Ok(())
-}
-
 fn list_entries_equal(
     left: &ListInEntry,
     right: &ListInEntry,

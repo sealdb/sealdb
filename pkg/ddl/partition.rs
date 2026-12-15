@@ -3,7 +3,7 @@
 // SUBPARTITION BY under RANGE/LIST is accepted then stripped (TiDB parity);
 // under HASH/KEY it is rejected. Completeness wave: reorganize, job states.
 use crate::list_partition::{
-    ERR_SAME_NAME_PARTITION, check_reorganize_coverage, convert_list_values,
+    ERR_SAME_NAME_PARTITION, convert_list_values,
     reject_add_when_default_exists, validate_list_defs,
 };
 use crate::table::resolve_name;
@@ -153,6 +153,18 @@ pub fn attach_partitions(
     info: &mut TableInfo,
     spec: &PartitionOption,
 ) -> Result<()> {
+    attach_partitions_in(meta, info, spec, None)
+}
+
+/// `alter_schema` is set for `ALTER TABLE … PARTITION BY`, where TiDB
+/// resolves the key against the existing table (qualified names in 1659, and
+/// an empty `KEY()` without a primary key fails expression building).
+fn attach_partitions_in(
+    meta: &mut Mutator,
+    info: &mut TableInfo,
+    spec: &PartitionOption,
+    alter_schema: Option<&str>,
+) -> Result<()> {
     validate_partition_names(&spec.defs)?;
     // A partition expression that is not a plain column reference (a JSON
     // operator `j->'$.p'`, a subquery, an arithmetic expression, …) is not
@@ -195,17 +207,46 @@ pub fn attach_partitions(
     } else {
         Vec::new()
     };
+    let column_list = spec.range_columns || matches!(spec.tp, AstPartitionType::Key);
     for name in &key_cols {
         if !info
             .columns
             .iter()
             .any(|c| c.name.o().eq_ignore_ascii_case(name))
         {
+            // TiDB `checkColumnsPartitionType` (1488) for KEY / COLUMNS lists;
+            // an expression key fails column resolution (1054).
+            if column_list {
+                return Err(Error::new(
+                    1488,
+                    "Field in list of fields for partition function not found in table",
+                ));
+            }
             return Err(Error::new(
                 ERR_BAD_FIELD,
                 format!("Unknown column '{name}' in 'partition function'"),
             ));
         }
+    }
+    // TiDB `checkPartitionFuncType` (1659): a RANGE/LIST/HASH key on a bare
+    // column must evaluate to an integer.
+    if !column_list
+        && spec.expr.is_none()
+        && let [name] = key_cols.as_slice()
+        && let Some(col) = info
+            .columns
+            .iter()
+            .find(|c| c.name.o().eq_ignore_ascii_case(name))
+        && col.field_type.eval_type() != sealdb_types::EvalType::Int
+    {
+        let shown = match alter_schema {
+            Some(db) => format!("{}.{}.{}", db.to_lowercase(), info.name.l(), col.name.l()),
+            None => name.to_lowercase(),
+        };
+        return Err(Error::new(
+            1659,
+            format!("Field '{shown}' is of a not allowed type for this type of partitioning"),
+        ));
     }
     // TiDB 1564: a partition function may not carry a subquery or a row
     // constructor (`mod((select * from t), 5)`, `a + row(1, 2, 3)`). The text
@@ -261,6 +302,17 @@ pub fn attach_partitions(
         return Err(Error::new(
             sealdb_errno::ERR_UNKNOWN_ERROR,
             "Table partition metadata not correct, neither partition expression or list of partition columns",
+        ));
+    }
+    if alter_schema.is_some()
+        && matches!(tp, PartitionType::Key)
+        && key_cols.is_empty()
+        && spec.expr.is_none()
+        && primary_key_columns(info).is_empty()
+    {
+        return Err(Error::new(
+            sealdb_errno::ERR_UNKNOWN_ERROR,
+            "expression should not be an empty string",
         ));
     }
     // TiDB `isValidKeyPartitionColType`: KEY columns may be any type except
@@ -2346,7 +2398,15 @@ fn redistribute_reorganized_rows(
     let mut next_handle = 30001i64;
     let mut max_new = 0i64;
     let mut moves: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
-    for def in old_defs {
+    let mut handles: HashMap<(i64, i64), (i64, i64)> = HashMap::new();
+    // TiDB backfills reorganized rows into the added partitions only: an
+    // untouched partition (even DEFAULT) never absorbs them (1526).
+    let mut added_info = info.clone();
+    if let Some(part) = added_info.partition.as_mut() {
+        part.definitions
+            .retain(|d| !old_defs.iter().any(|old| old.id == d.id));
+    }
+    for def in old_defs.iter().filter(|d| drop_ids.contains(&d.id)) {
         let start = gen_table_record_prefix(def.id);
         let end = next_prefix(start.as_bytes());
         let pairs = txn.scan(start.as_bytes(), &end)?;
@@ -2364,10 +2424,7 @@ fn redistribute_reorganized_rows(
                         .unwrap_or(Datum::Null)
                 })
                 .collect();
-            let dest_id = sealdb_expression::locate_partition_for_row(info, &values)?;
-            if dest_id == def.id {
-                continue;
-            }
+            let dest_id = sealdb_expression::locate_partition_for_row(&added_info, &values)?;
             let taken = occupied.entry(dest_id).or_default();
             let final_handle = if taken.insert(handle) {
                 handle
@@ -2382,6 +2439,7 @@ fn redistribute_reorganized_rows(
                 h
             };
             let dest_key = encode_row_key_with_handle(dest_id, final_handle);
+            handles.insert((def.id, handle), (dest_id, final_handle));
             moves.push((key, dest_key.as_bytes().to_vec(), raw));
         }
     }
@@ -2389,8 +2447,9 @@ fn redistribute_reorganized_rows(
         txn.set(&new_key, &raw)?;
         txn.delete(&old_key)?;
     }
-    // Remove any leftover records (secondary indexes) under the replaced
-    // physical ids; all rows have already been rewritten above.
+    move_index_entries(txn.as_mut(), info, drop_ids, &handles)?;
+    // Remove any leftovers under the replaced physical ids; rows and their
+    // index entries have already been rewritten above.
     for id in drop_ids {
         if new_defs.iter().any(|d| d.id == *id) {
             continue;
@@ -2729,6 +2788,47 @@ fn reject_negative_unsigned_bounds(
                 "Partition constant is out of partition function domain",
             ));
         }
+    }
+    Ok(())
+}
+
+/// TiDB `checkReorgPartitionDefs` for RANGE: the rebuilt list must strictly
+/// increase, and unless the last partition is replaced the new last bound must
+/// equal the old one (1493).
+fn check_reorganized_range_bounds(
+    old_defs: &[PartitionDefinition],
+    rebuilt: &[PartitionDefinition],
+    remove_idxs: &[usize],
+    added: usize,
+    ci: bool,
+) -> Result<()> {
+    let tuple = |d: &PartitionDefinition| -> Vec<Option<String>> {
+        d.less_than
+            .iter()
+            .map(|b| Some(b.clone()).filter(|v| !v.eq_ignore_ascii_case("MAXVALUE")))
+            .collect()
+    };
+    let not_increasing = || {
+        Error::new(
+            1493,
+            "VALUES LESS THAN value must be strictly increasing for each partition",
+        )
+    };
+    for pair in rebuilt.windows(2) {
+        if !bound_tuple_greater(&tuple(&pair[1]), &tuple(&pair[0]), ci) {
+            return Err(not_increasing());
+        }
+    }
+    let (Some(&first_idx), Some(&last_idx)) = (remove_idxs.first(), remove_idxs.last()) else {
+        return Ok(());
+    };
+    if last_idx == old_defs.len() - 1 || added == 0 {
+        return Ok(());
+    }
+    let old_last = tuple(&old_defs[last_idx]);
+    let new_last = tuple(&rebuilt[first_idx + added - 1]);
+    if bound_tuple_greater(&new_last, &old_last, ci) || bound_tuple_greater(&old_last, &new_last, ci) {
+        return Err(not_increasing());
     }
     Ok(())
 }
@@ -3148,6 +3248,13 @@ pub fn reorganize_partitions(
         if !inserted {
             rebuilt.extend(new_iter);
         }
+        check_reorganized_range_bounds(
+            &old_defs,
+            &rebuilt,
+            &remove_idxs,
+            defs.len(),
+            key_columns_ci(&info, &key_cols),
+        )?;
         let part = info.partition.as_mut().unwrap();
         part.definitions = rebuilt.clone();
         part.num = rebuilt.len() as u64;
@@ -3157,14 +3264,6 @@ pub fn reorganize_partitions(
         return Ok(());
     }
 
-    let mut covered: Vec<ListInEntry> = Vec::new();
-    for &i in &remove_idxs {
-        for e in &part_ref.definitions[i].in_values {
-            if !matches!(e, ListInEntry::Default) {
-                covered.push(e.clone());
-            }
-        }
-    }
     let remaining: Vec<PartitionDefinition> = part_ref
         .definitions
         .iter()
@@ -3188,8 +3287,6 @@ pub fn reorganize_partitions(
                 .with_list_default(def.list_default),
         );
     }
-    check_reorganize_coverage(&covered, &new_defs, &remaining, range_columns)?;
-
     let mut rebuilt = Vec::new();
     let mut new_iter = new_defs.into_iter();
     let mut inserted = false;
@@ -3207,11 +3304,12 @@ pub fn reorganize_partitions(
         rebuilt.extend(new_iter);
     }
     let part = info.partition.as_mut().unwrap();
-    part.definitions = rebuilt;
-    part.num = part.definitions.len() as u64;
+    part.definitions = rebuilt.clone();
+    part.num = rebuilt.len() as u64;
+    redistribute_reorganized_rows(meta, storage, &info, &old_defs, &rebuilt, &drop_ids)?;
     meta.update_table(db.id, &info)?;
     meta.gen_schema_version()?;
-    drop_partition_keys(storage, &drop_ids)
+    Ok(())
 }
 
 /// `ALTER TABLE t PARTITION BY ...` — rebuild the partition metadata.
@@ -3269,7 +3367,7 @@ pub fn repartition(
     let mut reorganize: Option<TableInfo> = None;
     if has_rows {
         let mut candidate = info.clone();
-        attach_partitions(meta, &mut candidate, spec)?;
+        attach_partitions_in(meta, &mut candidate, spec, Some(&schema))?;
         let same = match (&info.partition, &candidate.partition) {
             (Some(old), Some(new)) => same_partitioning(old, new),
             (None, None) => true,
@@ -3364,7 +3462,7 @@ pub fn repartition(
         }
         (None, None) => {
             move_recreated_indexes_to_end(&mut info, new_global);
-            attach_partitions(meta, &mut info, spec)?;
+            attach_partitions_in(meta, &mut info, spec, Some(&schema))?;
         }
     }
     meta.update_table(db.id, &info)?;

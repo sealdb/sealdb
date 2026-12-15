@@ -9,8 +9,9 @@
 ## 1. 结论速览
 
 - **语料规模**：TiDB v8.5.8 集成测试语料已导入 **255** 个 suite。
-- **已绿**：**204 个（80.0%）**——R1 4 / R2 21 / R3 41 / R4 13 / R5 12 / R6 35 / R7 78。
-- **本轮**：`ddl/partition` 转绿（green 203→204，R3 40→41，R3 pending 8→7）——REMOVE PARTITIONING 迁移索引项、重分区 1105 告警、binary 串列 `_binary 0x…` 分区值、多列 RANGE COLUMNS 元组递增、`DROP KEY`、DATETIME INTERVAL 分区与 `ddl_jobs.QUERY` 语法糖展开。
+- **已绿**：**205 个（80.4%）**——R1 4 / R2 21 / R3 42 / R4 13 / R5 12 / R6 35 / R7 78。
+- **本轮**：`ddl/reorg_partition` 转绿（green 204→205，R3 41→42，R3 pending 7→6）——重组时索引项随行迁移、LIST 重组搬行且仅落入新增分区（1526）、RANGE 重组边界（1493）、主键列 reorg 类型变更 8200、分区函数 1659/1488/1105 校验。
+- **前轮**：`ddl/partition` 转绿（green 203→204，R3 40→41，R3 pending 8→7）——REMOVE PARTITIONING 迁移索引项、重分区 1105 告警、binary 串列 `_binary 0x…` 分区值、多列 RANGE COLUMNS 元组递增、`DROP KEY`、DATETIME INTERVAL 分区与 `ddl_jobs.QUERY` 语法糖展开。
 - **前轮**：`planner/core/cbo` 转绿（green 202→203，R3 39→40，R3 pending 9→8）——`tidb_cost_model_version` 作用域包裹执行期使 `cost_trace`/`EXPLAIN ANALYZE` 对齐、v2 `HashJoin` 按投影行宽比较 build 侧代价、null-reject 估行保留更紧的访问范围估计、`EXPLAIN ANALYZE FORMAT='brief'` 无 access 节点输出 `NULL`。
 - **前轮**：`planner/core/casetest/partition/partition_pruner` 转绿（green 201→202，R3 38→39，R3 pending 10→9）——唯一键 `GROUP BY … HAVING` 折叠为基表区间求交并收敛 `Point_Get`、`IN (…, NULL)` 去 NULL 化简、本地唯一键 `IN` 仍走 `IndexRangeScan`、本地索引动态裁剪保持 `stats:pseudo`、混合标量聚合 + JOIN 的 `StreamAgg`/`firstrow` 形状，以及 `tidb_cost_model_version=1` 逐行代价、`FORMAT='cost_trace'` 与 `FORMAT='brief'` 的 `EXPLAIN ANALYZE` 统计列。
 - **前轮**：`executor/sample` 转绿（green 200→201，R7 77→78，R7 pending 33→32）——`TABLESAMPLE REGIONS()` 解析与执行（按 region 切分键取每区首行、读快照跳过事务未提交写）、视图/虚拟表/索引提示限制口径（8128/1815）及 `tidb_scatter_region` 全局变量。
@@ -18,9 +19,9 @@
 - **前轮**：`planner/funcdep/only_full_group_by` 转绿（green 198→199，R7 75→76，R7 pending 35→34）——`GroupByFd` 对齐 TiDB FD 图（JOIN 条件分类、OnlyInnerFilter 规则、外连接空值延续侧常量丢弃、视图/生成列函数依赖）、`SELECT DISTINCT … ORDER BY` 3065/3066 校验、视图 MERGE 后 `GROUP BY`/`HAVING`/`ORDER BY` 别名重写、表达式/相关子查询递归校验及 1055/8123 报错列名口径。
 - **前轮**：`executor/expand` 转绿（green 196→197，R7 73→74，R7 pending 37→36）——`GROUP BY … WITH ROLLUP` 的解析（`SelectStmt.with_rollup` + `GroupByWithModifier::Rollup`）、`HashAggExec` 多 grouping-set 展开（尾部键置 `NULL`，level 前缀区分显式 NULL 与汇总 NULL）、`SELECT DISTINCT <聚合>` 在子聚合输出列上去重、`GROUP BY <别名>`/`HAVING` 同口径，并新增 `explain_expand_rollup` 渲染 TiDB `Expand`/`gid` 树。
 - **`join_reorder2` 亦已转绿（green 195→196，R2 20→21，R2 在研 2→1）**——补齐 `tidb_opt_join_reorder_through_sel` 会话变量与套件 MergeJoin 树渲染，套件 0 hunk。
-- **波次**：R1 / R4 / R5 / R6 已收口；R2 21/22、R3 41/48、R7 78/110。
+- **波次**：R1 / R4 / R5 / R6 已收口；R2 21/22、R3 42/48、R7 78/110。
 - **在研（1）**：`planner/core/join_reorder_through_projection`（R2，已 triage，见 §6.1，暂缓）。
-- **门禁**：`--status green` 全量 memory `PASS: memory=204 tikv=0 skipped=51`（无回归）；TiKV 全量 `PASS: tikv=203 skipped=52`（1 套 `skip_tikv`）。
+- **门禁**：`--status green` 全量 memory `PASS: memory=205 tikv=0 skipped=50`（无回归）；TiKV 全量 `PASS: tikv=204 skipped=51`（1 套 `skip_tikv`）。
 - **新修 2 处**：①`executor/cte` 的 `select * from cte1 dt1 join cte1 dt2 on …` 报 `1054 Unknown column ''`——递归 CTE 常量种子没有来源表/列，`cte_seed_output_origins` 给出空串，`cte_null_reject_filters` 据此拼出空名 `ColumnNameExpr`；补「来源未知则跳过」守卫。②派生表栈溢出——派生表被展平成同名合成 CTE，其体内 `FROM t AS t1` 按物理名又命中该 CTE，`PlanColumnIds::rebuild_cte_body` 无限自我重入（8/64/256MB 栈均溢出）；加 `rebuilding` 重入保护后任何 `SELECT * FROM (SELECT …) d` 恢复正常。
 - **另一处收口**：`rule_decorrelate` 现在会在「子查询内引用列在子表里不存在（其实是外层引用）」时退回 `Apply`，修掉 `select * from t1 where a in (select a from t2)`（`t2` 无 `a`）报 1054 的回归。
 - **主线**：先计算层语义与执行计划形状 1:1，再补远端 Coprocessor / 存储层。
@@ -836,7 +837,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 | 3 | `ddl/db_partition` | green | 100% | ✓ | ✓ |
 | 4 | `ddl/exchange_partition_global_index` | green | 100% | ✓ | ✓ |
 | 5 | `ddl/partition` | green | 100% | ✓ | ✓ |
-| 6 | `ddl/reorg_partition` | pending | 0% | ✓ | — |
+| 6 | `ddl/reorg_partition` | green | 100% | ✓ | ✓ |
 | 7 | `executor/batch_point_get` | green | 100% | ✓ | ✓ |
 | 8 | `executor/explain` | green | 100% | ✓ | ✓ |
 | 9 | `executor/explainfor` | green | 100% | ✓ | ✓ |
@@ -1126,3 +1127,10 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 - **本轮收口**：①`remove_partitioning` 迁移索引项（`move_index_entries`），修复去分区后经二级索引回表丢行；②重分区成功追加 1105 统计过期告警；③binary 串列分区值按连接字符集字节存为 `_binary 0x…`，路由/比较按原始字节；④多列 RANGE COLUMNS 元组严格递增校验（建表与 ADD PARTITION）；⑤`ALTER … DROP KEY` 改写为 `DROP INDEX`；⑥`INTERVAL (n MINUTE|HOUR|SECOND)` 的 DATETIME 展开与 FIRST/LAST PARTITION；⑦`Job.query` 记录语句文本，INTERVAL 语法糖按 TiDB `rewritePartitionQueryString` 展开。
 - **验证**：`-t ddl/partition` → `PASS: memory=1`；Gate A 全量 `--status green` → `PASS: memory=204 tikv=0 skipped=51`，无回归；TiKV 全量 → `PASS: tikv=203 skipped=52`。
 - **manifest**：`ddl/partition` → `green`（green 204，R3 41/48，R3 pending 7）。
+
+## 附：`ddl/reorg_partition` 转绿记录
+
+- **范围**：RANGE/LIST `REORGANIZE PARTITION` 的数据与索引迁移、重组边界校验、主键列类型变更、分区函数类型/列校验。
+- **本轮收口**：①重组时索引项随行迁移（`move_index_entries`），修复覆盖索引读丢行；②LIST 重组真正搬行，且被重组分区的行只能落入新增分区（1526），替代按值覆盖的旧检查；③RANGE 重组整表严格递增、非末分区新末界须等于旧末界（1493）；④主键列需 reorg 的 `MODIFY COLUMN` 报 8200；⑤裸列分区键非整型 1659（ALTER 用全名）、KEY/COLUMNS 未知列 1488、ALTER `KEY()` 无主键 1105。
+- **验证**：`-t ddl/reorg_partition` → `PASS: memory=1`；94 套分区/MODIFY 相关绿套件复跑 PASS；Gate A 全量 `--status green` → `PASS: memory=205 tikv=0 skipped=50`，无回归；TiKV 全量 → `PASS: tikv=204 skipped=51`。
+- **manifest**：`ddl/reorg_partition` → `green`（green 205，R3 42/48，R3 pending 6）。

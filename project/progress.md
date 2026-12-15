@@ -6376,3 +6376,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - **`ddl_jobs.QUERY`**：`Job` 新增 `query`（会话按语句文本经 `sealdb_ddl::set_query_text` 下发）；INTERVAL 语法糖按 TiDB `rewritePartitionQueryString` 替换为展开后的 `(PARTITION … VALUES LESS THAN …)` 列表。
 - 验证：`-t ddl/partition --status pending` → `PASS: memory=1`；Gate A 全量 `--status green` → `PASS: memory=204 tikv=0 skipped=51`，无回归；TiKV 全量 `--status green --require-tikv` → `PASS: tikv=203 skipped=52`（`executor/adapter` 为 `skip_tikv`）。
 - manifest：`ddl/partition` → `green`（green 204，R3 41/48，R3 pending 7）。
+
+### 2026-12-16（续）— `ddl/reorg_partition` 转绿（green 204→205，R3 41→42）
+
+- 套件与 `r/ddl/reorg_partition.result` 逐行一致（0 hunk）：
+  - **REORGANIZE 索引项随行迁移**：`redistribute_reorganized_rows` 记录 `(旧分区, 旧 handle) → (新分区, 新 handle)` 并调用 `move_index_entries`（此前直接删除旧分区的索引项，覆盖索引 `(c,b)` 读不到被搬走的行）。
+  - **LIST REORGANIZE 搬行**：LIST 分支此前只删旧分区键不搬行，改为与 RANGE 共用 `redistribute_reorganized_rows`；按 TiDB 回填语义，被重组分区的行只能落入新增分区（未参与的 DEFAULT 分区不吸收，否则 1526 `Table has no partition for value …`），取代按值列表覆盖的 `check_reorganize_coverage`。
+  - **RANGE 重组边界**（TiDB `checkReorgPartitionDefs`）：重建后的整表分区严格递增；未替换最后一个分区时新末界必须等于旧末界（1493）。
+  - **`MODIFY COLUMN` 主键列**：需 reorg 的类型变更（跨类型类、整数收窄/符号变化、字符串缩短）对主键列报 8200 `this column has primary key flag`。
+  - **分区函数校验**：RANGE/LIST/HASH 裸列键须为整型（1659；ALTER 报 `db.t.col` 全名）；KEY/COLUMNS 列表中未知列报 1488；ALTER `PARTITION BY KEY()` 无主键报 1105 `expression should not be an empty string`。
+- 验证：`-t ddl/reorg_partition` → `PASS: memory=1`；`ddl/db_partition`、`ddl/partition` 等 94 套含分区/MODIFY 的绿套件复跑 PASS；Gate A 全量 `--status green` → `PASS: memory=205 tikv=0 skipped=50`，无回归；TiKV 全量 → `PASS: tikv=204 skipped=51`。
+- manifest：`ddl/reorg_partition` → `green`（green 205，R3 42/48，R3 pending 6）。

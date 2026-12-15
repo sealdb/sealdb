@@ -2718,6 +2718,30 @@ fn check_type_change_supported(old_ft: &FieldType, new_ft: &FieldType) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Subset of TiDB `types.CheckModifyTypeCompatible`'s reorg verdict: moving
+/// across type classes, narrowing or re-signing an integer, or shortening a
+/// string all rewrite the stored data.
+fn modify_type_needs_reorg(old_ft: &FieldType, new_ft: &FieldType) -> bool {
+    use sealdb_types::field_type as ft;
+    let int_rank = |tp: u8| match tp {
+        ft::TYPE_TINY => Some(1),
+        ft::TYPE_SHORT => Some(2),
+        ft::TYPE_INT24 => Some(3),
+        ft::TYPE_LONG => Some(4),
+        ft::TYPE_LONG_LONG => Some(5),
+        _ => None,
+    };
+    let string_class = |tp: u8| matches!(tp, ft::TYPE_STRING | ft::TYPE_VARCHAR | ft::TYPE_VAR_STRING);
+    match (int_rank(old_ft.tp), int_rank(new_ft.tp)) {
+        (Some(a), Some(b)) => b < a || old_ft.is_unsigned() != new_ft.is_unsigned(),
+        (Some(_), None) | (None, Some(_)) => true,
+        (None, None) if string_class(old_ft.tp) && string_class(new_ft.tp) => {
+            new_ft.flen >= 0 && old_ft.flen >= 0 && new_ft.flen < old_ft.flen
+        }
+        (None, None) => false,
+    }
+}
+
 fn change_column(
     meta: &mut Mutator,
     is: &InfoSchema,
@@ -2827,6 +2851,17 @@ fn change_column(
                 old_ft.type_name(),
                 new_ft.type_name()
             ),
+        ));
+    }
+    // TiDB `checkModifyTypes`: a change that needs a reorg is refused on a
+    // PRIMARY KEY column (8200).
+    if type_name.is_some()
+        && is_primary_key_column(&info, old_name)
+        && modify_type_needs_reorg(old_ft, &new_ft)
+    {
+        return Err(Error::new(
+            ERR_UNSUPPORTED_DDL_OPERATION,
+            "Unsupported modify column: this column has primary key flag",
         ));
     }
     // TiDB resolves the new definition's collation before the charset rules

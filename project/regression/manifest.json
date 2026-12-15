@@ -460,7 +460,7 @@
     {
       "name": "ddl/reorg_partition",
       "wave": "R3",
-      "status": "pending",
+      "status": "green",
       "test": "t/ddl/reorg_partition.test",
       "result": "r/ddl/reorg_partition.result",
       "has_result": true,
