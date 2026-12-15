@@ -6353,3 +6353,13 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - **TiKV `scan_snapshot` 修正**：`TikvTransaction` 的 `scan_snapshot` 此前复用当前事务的 `txn.scan`（会读到本事务未提交的写入），TiKV 上 `executor/sample` 在事务内 `TABLESAMPLE REGIONS()` 因此多出未提交行而失败；新增 `scan_pairs_at_start_ts`（`read_snapshot` 存在时沿用，否则用 `client.snapshot(start_timestamp, read_only)` 读快照）后该套件 TiKV 转 PASS。
 - 验证：`-t planner/core/casetest/partition/partition_pruner --status green` → `PASS: memory=1`；`-s tikv` 同套 → `PASS: tikv=1`；Gate A 全量 `--status green` → `PASS: memory=202 tikv=0 skipped=53`，无回归；TiKV 全量 → `PASS: tikv=201 skipped=54`。
 - manifest：`planner/core/casetest/partition/partition_pruner` → `green`（green 202，R3 39/48，R3 pending 9）。
+
+### 2026-12-15（续 2）— `planner/core/cbo` 转绿（green 202→203，R3 39→40）
+
+- 套件与 `r/planner/core/cbo.result` 逐行一致（0 hunk）：
+  - **Cost Model / cost_trace 作用域**：`session.rs` 执行 `ExecutorBuilder::run` 时用 `sealdb_planner::with_cost_model_version(cost_model_version, …)` 包裹，`ExplainExec` 在运行时能看到当前会话的 `tidb_cost_model_version`；v1 下 `cost_trace` 保持 `N/A`，v2 下 `costFormula` 与 `tidb_cost_model_version=2` 对齐。
+  - **Join 方向与行宽**：`plan_cost_ver2.rs` 新增带 build 侧平均行宽的 `hash_join_cost_ver2_with_row_size` / `hash_join_cost_with_row_sizes`；`rule_join_reorder.rs` 增加 `reorder_hash_join_with_row_sizes`（v2 才按 `buildRows * buildRowSize * tidb_mem_factor` 比较方向，v1 退回 `(8.0, 8.0)` 保序）；`planbuilder.rs` 的 `join_side_row_size` 按投影列宽（含 `*` 全列）+ 8 字节行记录估算，派生表/无 schema 侧统一回落 `(8.0, 8.0)` 避免单侧偏置。
+  - **Null-reject 估行**：`refine_null_reject_scan_est` 在已有更紧 `filter_est` 时取 `min`（`a > 1` 已隐含 `not(isnull(a))`），并直接写回 `filter_est: Some(rows)`。
+  - **EXPLAIN ANALYZE brief**：`explain.rs` 对无 access 的节点在 `access object` 列输出 `NULL`。
+- 验证：`-t planner/core/cbo --status green` → `PASS: memory=1`；`-s tikv` 同套 → `PASS: tikv=1`；`collation_misc` / `explain_complex_stats` / `planner/core/join_reorder2` 复跑 PASS；Gate A 全量 `--status green` → `PASS: memory=203 tikv=0 skipped=52`，无回归；TiKV 全量 `--status green --require-tikv` → `PASS: tikv=202 skipped=53`。
+- manifest：`planner/core/cbo` → `green`（green 203，R3 40/48，R3 pending 8）。

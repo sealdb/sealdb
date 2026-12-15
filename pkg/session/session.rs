@@ -4144,7 +4144,12 @@ impl Session {
                                                                         || {
                                                                             sealdb_executor::insert::with_tmp_table_max_size(
                                                                                 tmp_table_limit,
-                                                                                || ExecutorBuilder::run(exec),
+                                                                                || {
+                                                                                    sealdb_planner::with_cost_model_version(
+                                                                                        cost_model_version,
+                                                                                        || ExecutorBuilder::run(exec),
+                                                                                    )
+                                                                                },
                                                                             )
                                                                         },
                                                                     )

@@ -125,7 +125,14 @@ pub fn index_lookup_cost_ver2(rows: f64, factors: &CostFactors) -> CostVer2 {
 
 /// Hash build: key hash + mem + build CPU (TiDB `hashBuildCostVer2`).
 fn hash_build_cost_ver2(build_rows: f64, factors: &CostFactors) -> CostVer2 {
-    let row_size = DEFAULT_ROW_SIZE;
+    hash_build_cost_ver2_with_row_size(build_rows, DEFAULT_ROW_SIZE, factors)
+}
+
+fn hash_build_cost_ver2_with_row_size(
+    build_rows: f64,
+    row_size: f64,
+    factors: &CostFactors,
+) -> CostVer2 {
     let hash_key = CostVer2::new(build_rows * N_JOIN_KEYS * factors.tidb_cpu.value);
     let hash_mem = CostVer2::new(build_rows * row_size * factors.tidb_mem.value);
     let hash_build = CostVer2::new(build_rows * factors.tidb_cpu.value);
@@ -149,8 +156,32 @@ pub fn hash_join_cost_ver2(
     build_cost: CostVer2,
     factors: &CostFactors,
 ) -> CostVer2 {
+    hash_join_cost_ver2_with_row_size(
+        probe_rows,
+        build_rows,
+        probe_cost,
+        build_cost,
+        DEFAULT_ROW_SIZE,
+        factors,
+    )
+}
+
+/// HashJoin v2 cost with an explicit build-side average row width (TiDB
+/// `getAvgRowSize(build.StatsInfo(), build.Schema().Columns)`).
+pub fn hash_join_cost_ver2_with_row_size(
+    probe_rows: f64,
+    build_rows: f64,
+    probe_cost: CostVer2,
+    build_cost: CostVer2,
+    build_row_size: f64,
+    factors: &CostFactors,
+) -> CostVer2 {
     let start = CostVer2::new(10.0 * 3.0 * factors.tidb_cpu.value);
-    let build_hash = hash_build_cost_ver2(build_rows.max(1.0), factors);
+    let build_hash = hash_build_cost_ver2_with_row_size(
+        build_rows.max(1.0),
+        build_row_size.max(MIN_ROW_SIZE),
+        factors,
+    );
     let probe_hash = hash_probe_cost_ver2(probe_rows, factors);
     CostVer2::sum(&[start, probe_cost, build_cost, build_hash, probe_hash])
 }
@@ -184,6 +215,24 @@ pub fn hash_join_cost(probe_rows: f64, build_rows: f64, probe_cost: f64, build_c
         build_rows,
         CostVer2::new(probe_cost),
         CostVer2::new(build_cost),
+        &CostFactors::DEFAULT,
+    )
+    .get_cost()
+}
+
+pub fn hash_join_cost_with_row_sizes(
+    probe_rows: f64,
+    build_rows: f64,
+    probe_cost: f64,
+    build_cost: f64,
+    build_row_size: f64,
+) -> f64 {
+    hash_join_cost_ver2_with_row_size(
+        probe_rows,
+        build_rows,
+        CostVer2::new(probe_cost),
+        CostVer2::new(build_cost),
+        build_row_size,
         &CostFactors::DEFAULT,
     )
     .get_cost()

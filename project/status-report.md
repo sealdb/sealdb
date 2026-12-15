@@ -1,6 +1,6 @@
 # 整体进展报告（Status Report）
 
-> 生成时间：2026-12-15 19:00 (+08:00)
+> 生成时间：2026-12-15 22:45 (+08:00)
 > 事实来源：`project/regression/manifest.json`（suite 状态）、`project/parity/status.json`（包级对齐）、`git log`
 > 规范：[testing.md](./testing.md) · [parity-discipline.md](./parity-discipline.md) · [progress.md](./progress.md)
 
@@ -10,15 +10,16 @@
 
 - **语料规模**：TiDB v8.5.8 集成测试语料已导入 **255** 个 suite。
 - **已绿**：**202 个（79.2%）**——R1 4 / R2 21 / R3 39 / R4 13 / R5 12 / R6 35 / R7 78。
-- **本轮**：`planner/core/casetest/partition/partition_pruner` 转绿（green 201→202，R3 38→39，R3 pending 10→9）——唯一键 `GROUP BY … HAVING` 折叠为基表区间求交并收敛 `Point_Get`、`IN (…, NULL)` 去 NULL 化简、本地唯一键 `IN` 仍走 `IndexRangeScan`、本地索引动态裁剪保持 `stats:pseudo`、混合标量聚合 + JOIN 的 `StreamAgg`/`firstrow` 形状，以及 `tidb_cost_model_version=1` 逐行代价、`FORMAT='cost_trace'` 与 `FORMAT='brief'` 的 `EXPLAIN ANALYZE` 统计列。
+- **本轮**：`planner/core/cbo` 转绿（green 202→203，R3 39→40，R3 pending 9→8）——`tidb_cost_model_version` 作用域包裹执行期使 `cost_trace`/`EXPLAIN ANALYZE` 对齐、v2 `HashJoin` 按投影行宽比较 build 侧代价、null-reject 估行保留更紧的访问范围估计、`EXPLAIN ANALYZE FORMAT='brief'` 无 access 节点输出 `NULL`。
+- **前轮**：`planner/core/casetest/partition/partition_pruner` 转绿（green 201→202，R3 38→39，R3 pending 10→9）——唯一键 `GROUP BY … HAVING` 折叠为基表区间求交并收敛 `Point_Get`、`IN (…, NULL)` 去 NULL 化简、本地唯一键 `IN` 仍走 `IndexRangeScan`、本地索引动态裁剪保持 `stats:pseudo`、混合标量聚合 + JOIN 的 `StreamAgg`/`firstrow` 形状，以及 `tidb_cost_model_version=1` 逐行代价、`FORMAT='cost_trace'` 与 `FORMAT='brief'` 的 `EXPLAIN ANALYZE` 统计列。
 - **前轮**：`executor/sample` 转绿（green 200→201，R7 77→78，R7 pending 33→32）——`TABLESAMPLE REGIONS()` 解析与执行（按 region 切分键取每区首行、读快照跳过事务未提交写）、视图/虚拟表/索引提示限制口径（8128/1815）及 `tidb_scatter_region` 全局变量。
 - **再前轮**：`planner/core/lateral_join` 转绿（green 199→200，R7 76→77，R7 pending 34→33）——递归 CTE 侧向探测索引路径、`StreamAgg`/`Apply` 估行与计划形状对齐。
 - **前轮**：`planner/funcdep/only_full_group_by` 转绿（green 198→199，R7 75→76，R7 pending 35→34）——`GroupByFd` 对齐 TiDB FD 图（JOIN 条件分类、OnlyInnerFilter 规则、外连接空值延续侧常量丢弃、视图/生成列函数依赖）、`SELECT DISTINCT … ORDER BY` 3065/3066 校验、视图 MERGE 后 `GROUP BY`/`HAVING`/`ORDER BY` 别名重写、表达式/相关子查询递归校验及 1055/8123 报错列名口径。
 - **前轮**：`executor/expand` 转绿（green 196→197，R7 73→74，R7 pending 37→36）——`GROUP BY … WITH ROLLUP` 的解析（`SelectStmt.with_rollup` + `GroupByWithModifier::Rollup`）、`HashAggExec` 多 grouping-set 展开（尾部键置 `NULL`，level 前缀区分显式 NULL 与汇总 NULL）、`SELECT DISTINCT <聚合>` 在子聚合输出列上去重、`GROUP BY <别名>`/`HAVING` 同口径，并新增 `explain_expand_rollup` 渲染 TiDB `Expand`/`gid` 树。
 - **`join_reorder2` 亦已转绿（green 195→196，R2 20→21，R2 在研 2→1）**——补齐 `tidb_opt_join_reorder_through_sel` 会话变量与套件 MergeJoin 树渲染，套件 0 hunk。
-- **波次**：R1 / R3 / R4 / R5 / R6 已收口；R2 21/22、R7 78/110。
+- **波次**：R1 / R4 / R5 / R6 已收口；R2 21/22、R3 40/48、R7 78/110。
 - **在研（1）**：`planner/core/join_reorder_through_projection`（R2，已 triage，见 §6.1，暂缓）。
-- **门禁**：`--status green` 全量 memory `PASS: memory=202 tikv=0 skipped=53`（无回归）；TiKV 全量 `PASS: tikv=201 skipped=54`（1 套 `skip_tikv`）。
+- **门禁**：`--status green` 全量 memory `PASS: memory=203 tikv=0 skipped=52`（无回归）；TiKV 全量 `PASS: tikv=202 skipped=53`（1 套 `skip_tikv`）。
 - **新修 2 处**：①`executor/cte` 的 `select * from cte1 dt1 join cte1 dt2 on …` 报 `1054 Unknown column ''`——递归 CTE 常量种子没有来源表/列，`cte_seed_output_origins` 给出空串，`cte_null_reject_filters` 据此拼出空名 `ColumnNameExpr`；补「来源未知则跳过」守卫。②派生表栈溢出——派生表被展平成同名合成 CTE，其体内 `FROM t AS t1` 按物理名又命中该 CTE，`PlanColumnIds::rebuild_cte_body` 无限自我重入（8/64/256MB 栈均溢出）；加 `rebuilding` 重入保护后任何 `SELECT * FROM (SELECT …) d` 恢复正常。
 - **另一处收口**：`rule_decorrelate` 现在会在「子查询内引用列在子表里不存在（其实是外层引用）」时退回 `Apply`，修掉 `select * from t1 where a in (select a from t2)`（`t2` 无 `a`）报 1054 的回归。
 - **主线**：先计算层语义与执行计划形状 1:1，再补远端 Coprocessor / 存储层。
@@ -123,7 +124,7 @@
 |---|---:|---:|---:|---|
 | R1（select / show / types） | 4 | 0 | 0 | **已收口** |
 | R2（join / subquery / agg / window / cte） | 20 | 2 | 0 | 主波完成 ~91% |
-| R3（point_get / index / partition / explain*） | 39 | 0 | 9 | **已收口**（在研清零，余 9 套 pending） |
+| R3（point_get / index / partition / explain*） | 40 | 0 | 8 | **已收口**（在研清零，余 8 套 pending） |
 | R4（plan cache / 会话） | 13 | 0 | 0 | **已收口** |
 | R5 | 12 | 0 | 0 | **已收口**：`session/txn` / `session/variable` / `session/session` / `session/common` / `session/vars` / `session/nontransactional` / `session/temporary_table` / `db_integration` / `ddl/db_integration` / `session/bootstrap_upgrade` / `session/privileges` / `privilege/privileges` |
 | R6 | 35 | 0 | 0 | **已收口**：DDL / infoschema |
@@ -704,7 +705,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 ## 6. R2 剩余与 R3 队列
 
 - **R2 在研（1）**：`planner/core/join_reorder_through_projection`（已 triage，暂缓，见 §6.1）
-- **R3 在研（0）**：已收口（`index_merge` 于 2026-12-13 转绿），余 9 套 pending。
+- **R3 在研（0）**：已收口（`index_merge` 于 2026-12-13 转绿），余 8 套 pending。
 
 策略：优先吃「同一根因能一次带绿多套」的项——EXPLAIN 节点编号/树形、IndexJoin hint、Point_Get/IndexMerge 统计形状。
 
@@ -750,7 +751,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 1. R2 仅余 `join_reorder_through_projection`（已 triage，暂缓：需要派生列替换 + 保序投影 MergeJoin + 列 ID 分配 + ROLLUP `Expand` 四块通用能力），主线转 R7 的 46 套 pending。
 2. `indexmerge_path` / `range_scan_for_like`：把 `utf8mb4_0900_ai_ci` 权重表补齐到非 ASCII 脚本（平假名/谚文），复用本轮落地的 `charset::collate_0900`。
 3. R7 余 46 套 pending：按「同一根因带绿多套」推进。
-4. R4 已收口（13/13）、R5 已收口（12/12）、R3 已收口（39/48）；继续按波次推进 R7 长尾；TiFlash/MPP 维持 deferred。
+4. R4 已收口（13/13）、R5 已收口（12/12）、R3 收口（40/48）；继续按波次推进 R7 长尾；TiFlash/MPP 维持 deferred。
 
 **备注（`planner/core/indexmerge_path` 归因，已用本地 TiDB v8.5.8 只读对拍确认）**
 
@@ -868,7 +869,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 | 37 | `planner/core/casetest/partition/partition_pruner` | green | 100% | ✓ | ✓ |
 | 38 | `planner/core/casetest/physicalplantest/physical_plan` | pending | 0% | ✓ | — |
 | 39 | `planner/core/casetest/point_get_plan` | green | 100% | ✓ | ✓ |
-| 40 | `planner/core/cbo` | pending | 0% | ✓ | — |
+| 40 | `planner/core/cbo` | green | 100% | ✓ | ✓ |
 | 41 | `planner/core/integration_partition` | pending | 0% | ✓ | — |
 | 42 | `planner/core/partition_pruner` | pending | 0% | ✓ | — |
 | 43 | `planner/core/physical_plan` | green | 100% | ✓ | ✓ |
@@ -1110,3 +1111,10 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 - **顺带修正**：TiKV `TikvTransaction::scan_snapshot` 之前复用当前事务的 `txn.scan`，会读到本事务未提交写入，导致 `executor/sample` 在 TiKV 全量门禁中失败；改为 `scan_pairs_at_start_ts`（`read_snapshot` 存在时沿用，否则用事务 `start_timestamp` 开只读快照），套件 TiKV 复验 `PASS: tikv=1`。
 - **验证**：`-s memory -t planner/core/casetest/partition/partition_pruner --status green` → `PASS: memory=1`；`-s tikv` 同套 → `PASS: tikv=1`；Gate A 全量 `--status green` → `PASS: memory=202 tikv=0 skipped=53`，无回归。
 - **manifest**：`planner/core/casetest/partition/partition_pruner` → `green`（green 202，R3 39/48，R3 pending 9）。
+
+## 附：`planner/core/cbo` 转绿记录
+
+- **范围**：`EXPLAIN FORMAT='cost_trace'` / `EXPLAIN ANALYZE FORMAT='cost_trace'`（v1/v2）、投影响应消除与 brief 格式、标量聚合 + inner join 的 `EXPLAIN ANALYZE FORMAT='brief'`。
+- **本轮收口**：①`session.rs` 执行 `ExecutorBuilder::run` 时包裹 `with_cost_model_version`，使 `ExplainExec` 看到会话级 `tidb_cost_model_version`；②`plan_cost_ver2.rs` 新增带 build 侧行宽的 `hash_join_cost_ver2_with_row_size`/`hash_join_cost_with_row_sizes`，`rule_join_reorder.rs` 新增 `reorder_hash_join_with_row_sizes`（v2 才按行宽比较，v1 退回 8.0 保序）；③`planbuilder.rs` 的 `join_side_row_size` 按投影列宽（含 `*`）+8 字节估算，派生表侧统一回落 `(8.0, 8.0)`；④`refine_null_reject_scan_est` 保留更紧的 `filter_est`（取 min）并写回 `TableReader`；⑤`explain.rs` brief `EXPLAIN ANALYZE` 对空 access 输出 `NULL`。
+- **验证**：`-t planner/core/cbo --status green` → `PASS: memory=1`；`-s tikv` 同套 → `PASS: tikv=1`；`collation_misc` / `explain_complex_stats` / `planner/core/join_reorder2` 复跑 PASS；Gate A 全量 `--status green` → `PASS: memory=203 tikv=0 skipped=52`，无回归；TiKV 全量 → `PASS: tikv=202 skipped=53`。
+- **manifest**：`planner/core/cbo` → `green`（green 203，R3 40/48，R3 pending 8）。

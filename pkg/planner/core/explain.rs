@@ -1073,7 +1073,11 @@ pub fn explain_analyze_result(
                         r.est_rows.clone(),
                         node_act_rows.to_string(),
                         r.task.clone(),
-                        r.access.clone(),
+                        if r.access.is_empty() {
+                            "NULL".to_string()
+                        } else {
+                            r.access.clone()
+                        },
                         node_exec,
                         brief_operator_info(r.info.clone()),
                         memory,

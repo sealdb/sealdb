@@ -1956,7 +1956,7 @@
     {
       "name": "planner/core/cbo",
       "wave": "R3",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/cbo.test",
       "result": "r/planner/core/cbo.result",
       "has_result": true,

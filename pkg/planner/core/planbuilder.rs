@@ -3009,7 +3009,21 @@ impl PlanBuilder {
         } else {
             right_base
         };
-        let mut plan = reorder_hash_join(
+        let (left_row_size, right_row_size) = if cost_model_version() >= 2 {
+            match (
+                join_side_row_size(select, is, current_db, &first.left),
+                join_side_row_size(select, is, current_db, &first.right),
+            ) {
+                (Some(left), Some(right)) => (left, right),
+                // Derived/multi-table sides carry no InfoSchema schema here;
+                // keep TiDB's symmetric default width rather than biasing the
+                // orientation with one measured and one default width.
+                _ => (8.0, 8.0),
+            }
+        } else {
+            (8.0, 8.0)
+        };
+        let mut plan = super::rule_join_reorder::reorder_hash_join_with_row_sizes(
             first_tp,
             left,
             right,
@@ -3017,6 +3031,8 @@ impl PlanBuilder {
             first.right.name.clone(),
             left_rows,
             right_rows,
+            left_row_size,
+            right_row_size,
             // EXPLAIN keys use OrigTblName (`t1` alias → `uk_hp16726`).
             explain_on_expr(&first_on, select),
         );
@@ -5376,6 +5392,10 @@ fn refine_null_reject_scan_est(
                     && let Some(rows) = column_stats_filter_rows(&table_stats, info, &pushed)
                 {
                     let rows = rows.max(1.0).min(row_count.abs());
+                    // The null-reject only narrows the filter; keep a tighter
+                    // estimator from the access range (`a > 1` already implies
+                    // `not(isnull(a))`).
+                    let rows = filter_est.map_or(rows, |prev| prev.min(rows));
                     if (rows - filter_est.unwrap_or(rows)).abs() > 1e-9 {
                         return PhysicalPlan::TableReader {
                             table: table.clone(),
@@ -5423,13 +5443,19 @@ fn refine_null_reject_scan_est(
                 rows *= (count - column_stats.null_count as f64) / count;
             }
             let rows = rows.max(1.0);
-            if (rows - row_count).abs() < 1e-9 {
-                return unchanged(Some(pushed));
+            PhysicalPlan::TableReader {
+                table: table.clone(),
+                partitions: partitions.clone(),
+                partition_names: partition_names.clone(),
+                partition_access: partition_access.clone(),
+                row_count,
+                stats_pseudo,
+                filter_est: Some(rows),
+                range_scan: range_scan.clone(),
+                keep_order,
+                data_limit,
+                pushed: Some(pushed),
             }
-            let info = super::explain::explain_selection_info(&pushed);
-            unchanged(Some(bytes_info(&format!(
-                "FILTER_EST|{rows}|{row_count}|{info}"
-            ))))
         }
         PhysicalPlan::Projection {
             exprs,
@@ -23463,6 +23489,65 @@ fn select_covers_index_for(
     // common handle still can when the PRIMARY KEY carries that column
     // (`covering_column_names` decides).
     info.index_covers(index, &needed)
+}
+
+/// TiDB v2 `getAvgRowSize` for a join child's output schema: each surviving
+/// column contributes its encoded width plus the 8-byte disk row record.
+/// HashJoin orientation compares `buildRows * buildRowSize`, so column pruning
+/// (for example an unprojected join-only table) decides which side builds.
+fn join_side_row_size(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    from: &TableName,
+) -> Option<f64> {
+    let (db, table) = from.qualified(current_db);
+    let info = is.and_then(|is| is.table_by_name(&db, &table))?;
+    let needed = select_needed_columns(select, Some(&from.name));
+    let all_columns = select.fields.iter().any(|field| match &field.expr {
+        ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr { datum }) => {
+            matches!(datum, sealdb_types::Datum::Bytes(bytes) if bytes == b"*")
+        }
+        ExprNode::Column(col) => col.name == "*",
+        _ => false,
+    });
+    let mut width = 0.0;
+    let mut matched = 0usize;
+    for col in &info.columns {
+        if all_columns
+            || needed
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(col.name.o()))
+        {
+            width += join_column_width(&col.field_type) + 8.0;
+            matched += 1;
+        }
+    }
+    if matched == 0 {
+        for col in &info.columns {
+            width += join_column_width(&col.field_type) + 8.0;
+        }
+    }
+    Some(width.max(2.0))
+}
+
+fn join_column_width(field_type: &sealdb_types::FieldType) -> f64 {
+    match field_type.tp {
+        sealdb_types::TYPE_FLOAT => 4.0,
+        sealdb_types::TYPE_TINY
+        | sealdb_types::TYPE_SHORT
+        | sealdb_types::TYPE_INT24
+        | sealdb_types::TYPE_LONG
+        | sealdb_types::TYPE_LONG_LONG
+        | sealdb_types::TYPE_DOUBLE
+        | sealdb_types::TYPE_YEAR
+        | sealdb_types::TYPE_DURATION => 8.0,
+        sealdb_types::TYPE_DATE
+        | sealdb_types::TYPE_DATETIME
+        | sealdb_types::TYPE_TIMESTAMP => 16.0,
+        sealdb_types::TYPE_NEW_DECIMAL => 40.0,
+        _ => 8.0,
+    }
 }
 
 fn select_needed_columns(select: &SelectStmt, table: Option<&str>) -> Vec<String> {

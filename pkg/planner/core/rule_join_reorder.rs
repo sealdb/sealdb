@@ -1,5 +1,7 @@
 use super::physical_plans::{JoinType, PhysicalPlan};
-use super::plan_cost_ver2::{hash_join_cost, index_join_cost, table_scan_cost};
+use super::plan_cost_ver2::{
+    hash_join_cost, hash_join_cost_with_row_sizes, index_join_cost, table_scan_cost,
+};
 
 /// Two-table greedy JoinReorder: Inner HashJoin builds the cheaper side by
 /// Cost Model v2 `hash_join_cost`. Semi/Anti keep the outer (left) as probe so
@@ -15,6 +17,38 @@ pub fn reorder_hash_join(
     right_table: String,
     left_rows: f64,
     right_rows: f64,
+    on: sealdb_parser::ast::ExprNode,
+) -> PhysicalPlan {
+    reorder_hash_join_with_row_sizes(
+        tp,
+        left,
+        right,
+        left_table,
+        right_table,
+        left_rows,
+        right_rows,
+        8.0,
+        8.0,
+        on,
+    )
+}
+
+/// Two-table greedy JoinReorder with the children's output row widths.
+///
+/// TiDB Cost Model v2 compares the two HashJoin orientations by the build-side
+/// hash-memory term (`buildRows * buildRowSize * tidb_mem_factor`); the CPU
+/// terms are symmetric because both build and probe charge `2 * rows * cpu`.
+#[allow(clippy::too_many_arguments)]
+pub fn reorder_hash_join_with_row_sizes(
+    tp: JoinType,
+    left: PhysicalPlan,
+    right: PhysicalPlan,
+    left_table: String,
+    right_table: String,
+    left_rows: f64,
+    right_rows: f64,
+    left_row_size: f64,
+    right_row_size: f64,
     on: sealdb_parser::ast::ExprNode,
 ) -> PhysicalPlan {
     if !matches!(tp, JoinType::Inner | JoinType::Cross) {
@@ -50,9 +84,21 @@ pub fn reorder_hash_join(
     let left_cost = table_scan_cost(left_rows);
     let right_cost = table_scan_cost(right_rows);
     // Cost of plan with `left` as probe and `right` as build.
-    let keep_cost = hash_join_cost(left_rows, right_rows, left_cost, right_cost);
+    let keep_cost = hash_join_cost_with_row_sizes(
+        left_rows,
+        right_rows,
+        left_cost,
+        right_cost,
+        right_row_size,
+    );
     // Cost after swapping so the original left builds (probe the larger side).
-    let swap_cost = hash_join_cost(right_rows, left_rows, right_cost, left_cost);
+    let swap_cost = hash_join_cost_with_row_sizes(
+        right_rows,
+        left_rows,
+        right_cost,
+        left_cost,
+        left_row_size,
+    );
     // Prefer the cheaper orientation; on a tie keep building the smaller side
     // on the right (TiDB-style greedy JoinReorder).
     let swap = if (swap_cost - keep_cost).abs() <= f64::EPSILON {
