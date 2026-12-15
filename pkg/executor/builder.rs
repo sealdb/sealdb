@@ -70,6 +70,29 @@ impl ExecutorBuilder {
                     current_db,
                     Arc::clone(&txn),
                 )?;
+                // Mixed scalar aggregate over a join: TiDB's top `Projection`
+                // only restores the SELECT-list order, while the aggregate
+                // executor already emits those columns in order.
+                if select.group_by.is_empty()
+                    && select.having.is_none()
+                    && select.fields.iter().any(|f| {
+                        matches!(&f.expr, ExprNode::Func(func) if crate::aggfuncs::is_agg_name(&func.name))
+                    })
+                    && select.fields.iter().any(|f| {
+                        !matches!(&f.expr, ExprNode::Func(func) if crate::aggfuncs::is_agg_name(&func.name))
+                    })
+                    && matches!(
+                        child.as_ref(),
+                        PhysicalPlan::StreamAgg { child: inner, .. }
+                            if matches!(
+                                inner.as_ref(),
+                                PhysicalPlan::Projection { child: join, .. }
+                                    if matches!(join.as_ref(), PhysicalPlan::HashJoin { .. })
+                            )
+                    )
+                {
+                    return Ok(child_exec);
+                }
                 // Window plans synthesize an identity projection above `Window`
                 // (`Column#8->Column#9`); `WindowExec` already emits the
                 // SELECT-list columns, so re-evaluating the fields would call
@@ -2090,6 +2113,23 @@ fn index_lookup_values(
         .iter()
         .find(|idx| idx.name.o().eq_ignore_ascii_case(index_name))?;
     let selection = select.selection.as_ref();
+    // A HAVING predicate on a unique grouping key was folded into the access
+    // filter while planning (`SELECT k … GROUP BY k HAVING <ranges>`), so the
+    // combined WHERE + HAVING predicate is what pins the lookup key when the
+    // statement still carries the original HAVING separately.
+    let combined_filter = match (selection, select.having.as_ref()) {
+        (Some(sel), Some(having)) => Some(sealdb_parser::ast::expressions::ExprNode::Binary(
+            sealdb_parser::ast::expressions::BinaryOpExpr {
+                op: sealdb_parser::opcode::Op::LogicAnd,
+                left: Box::new(sel.clone()),
+                right: Box::new(having.clone()),
+                single_cnf_item: false,
+            },
+        )),
+        (Some(sel), None) => Some(sel.clone()),
+        (None, Some(having)) => Some(having.clone()),
+        (None, None) => None,
+    };
     let mut known: Vec<(String, sealdb_types::Datum)> = selection
         .map(|expr| {
             expr.split_cnf()
@@ -2160,7 +2200,16 @@ fn index_lookup_values(
         // constant-folded while planning, so the plan is a point get but this
         // statement still carries the dynamic expression. Evaluate it with the
         // current session state (user variables, NOW(), …) to build the key.
-        let single = single.or_else(|| dynamic_eq_value(selection, &key));
+        let single = single
+            .or_else(|| dynamic_eq_value(selection, &key))
+            .or_else(|| {
+                combined_filter
+                    .as_ref()
+                    .and_then(|filter| {
+                        sealdb_planner::core::planbuilder::string_singleton_point(filter, &key)
+                    })
+                    .map(sealdb_types::Datum::Bytes)
+            });
         if let Some(value) = single {
             known.push((key, value));
         }

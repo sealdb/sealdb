@@ -6340,3 +6340,16 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - 系统变量：`SET GLOBAL tidb_scatter_region` 接受并记录全局覆盖。
 - 验证：`-t executor/sample --status pending` → `PASS: memory=1`；Gate A 全量 `--status green` → `PASS: memory=201 tikv=0 skipped=55`，无回归。
 - manifest：`executor/sample` → `green`（green 201，R7 78/110，pending 42）。
+
+### 2026-12-15（续）— `planner/core/casetest/partition/partition_pruner` 转绿（green 201→202，R3 38→39）
+
+- 套件与 `r/planner/core/casetest/partition/partition_pruner.result` 逐行一致（0 hunk）：
+  - **唯一键 GROUP BY + HAVING 折叠**：`SELECT k … GROUP BY k HAVING <pred on k>` 在单列唯一键上分组无意义，`fold_unique_key_group_having` 把 HAVING 折回基表谓词，再用 `string_filter_intervals` 对 ASCII 字符串列做 `BETWEEN`/比较/`IN`/`AND`/`OR` 的区间求交，收敛到单点后转成 `Point_Get`；执行侧 `index_lookup_values` 用 WHERE+HAVING 合并过滤经 `string_singleton_point` 重建键。
+  - **IN 列表 NULL 化简**：`col IN (v1, NULL, v2)` 去掉 NULL 成员，只剩一个时折成 `=`（唯一索引走 `Point_Get`）；本地唯一键上的 `IN` 列表动态裁剪仍保持 `IndexRangeScan(range:[1,1], [2,2])` 而非 `Batch_Point_Get`。
+  - **伪统计口径**：动态分区裁剪读取 LOCAL 索引时保持 `stats:pseudo`（全局表统计不描述单分区键范围），点区间按伪统计选择率估行（`IN (1,2)` → 2.00）。
+  - **混合标量聚合 + JOIN**：`SELECT t1.a, t1.b, sum(t1.c) … JOIN …` 在无 `ONLY_FULL_GROUP_BY` 时保留根 `StreamAgg`（参数投影对整型聚合输入做 `cast(c, decimal(10,0) BINARY)`，非聚合列为 `firstrow`），`ExecutorBuilder` 不再叠加多余 `Projection`。
+  - **EXPLAIN / EXPLAIN ANALYZE**：`tidb_cost_model_version=1` 的逐行代价（`TableFullScan`/`TableRangeScan` 扫描行 × 29 字节 × 1.5，`TableReader`/`IndexReader` `(child + est*8.125 + 20)/15`，costFormula 统一 `N/A`）；新增 `FORMAT='cost_trace'` 列集（id/estRows/estCost/costFormula/actRows/task/access object/execution info/operator info/memory/disk）；`FORMAT='brief'` 的混合标量聚合 JOIN 逐算子 actRows（`HashAggExec` 记录标量聚合输入行数）、execution info、memory/disk；Selection/标量表达式的列名按 TiDB `OrigName` 小写（`Column#N` 保留原样）。
+  - **Cartesian 行序**：`HashJoin` 无等值键时仅 `Cross` join 反转 build 侧顺序（哈希桶链头插），inner cartesian（常量 true ON）按扫描序探测。
+- **TiKV `scan_snapshot` 修正**：`TikvTransaction` 的 `scan_snapshot` 此前复用当前事务的 `txn.scan`（会读到本事务未提交的写入），TiKV 上 `executor/sample` 在事务内 `TABLESAMPLE REGIONS()` 因此多出未提交行而失败；新增 `scan_pairs_at_start_ts`（`read_snapshot` 存在时沿用，否则用 `client.snapshot(start_timestamp, read_only)` 读快照）后该套件 TiKV 转 PASS。
+- 验证：`-t planner/core/casetest/partition/partition_pruner --status green` → `PASS: memory=1`；`-s tikv` 同套 → `PASS: tikv=1`；Gate A 全量 `--status green` → `PASS: memory=202 tikv=0 skipped=53`，无回归；TiKV 全量 → `PASS: tikv=201 skipped=54`。
+- manifest：`planner/core/casetest/partition/partition_pruner` → `green`（green 202，R3 39/48，R3 pending 9）。

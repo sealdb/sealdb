@@ -185,7 +185,7 @@ impl Executor for HashJoinV1Exec {
                     right_width,
                 )?;
             } else {
-                self.rows = probe_cross_tracked(&left_rows, &right_rows)?;
+                self.rows = probe_cross_tracked(&left_rows, &right_rows, self.join.tp)?;
                 if !is_trivial_on_true(&self.join.on) {
                     self.rows = filter_rows_by_on(
                         std::mem::take(&mut self.rows),
@@ -580,6 +580,7 @@ fn probe_anti(
 fn probe_cross_tracked(
     left_rows: &[Vec<Datum>],
     right_rows: &[Vec<Datum>],
+    tp: JoinType,
 ) -> Result<Vec<Vec<Datum>>> {
     let mut out = Vec::with_capacity(left_rows.len().saturating_mul(right_rows.len()));
     let build_is_left = left_rows.len() < right_rows.len();
@@ -588,16 +589,27 @@ fn probe_cross_tracked(
         out.push(row);
         Ok(())
     };
+    // Hash bucket chains prepend, so matched build rows come back in reverse
+    // insertion order. Cross joins expose that build order; inner cartesian
+    // joins (e.g. a constant-true ON) probe each side in scan order.
+    let reverse = tp == JoinType::Cross;
+    let inner_loop = |rows: &[Vec<Datum>], rev: bool| -> Vec<Vec<Datum>> {
+        if rev {
+            rows.iter().rev().cloned().collect()
+        } else {
+            rows.to_vec()
+        }
+    };
     if build_is_left {
         for right in right_rows {
-            for left in left_rows.iter().rev() {
-                push(concat_row(left, right))?;
+            for left in inner_loop(left_rows, reverse) {
+                push(concat_row(&left, right))?;
             }
         }
     } else {
         for left in left_rows {
-            for right in right_rows.iter().rev() {
-                push(concat_row(left, right))?;
+            for right in inner_loop(right_rows, reverse) {
+                push(concat_row(left, &right))?;
             }
         }
     }

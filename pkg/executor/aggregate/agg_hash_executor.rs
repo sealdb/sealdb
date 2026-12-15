@@ -416,7 +416,9 @@ impl Executor for HashAggExec {
         let input_schema = self.child.schema().to_vec();
         let mut buf: Vec<Vec<Datum>> = Vec::new();
         let mut parts: Option<Vec<DataInDiskByRows>> = None;
+        let mut input_rows = 0usize;
         while let Some(chunk) = self.child.next()? {
+            input_rows += chunk.num_rows();
             for i in 0..chunk.num_rows() {
                 let row = chunk.get_row(i);
                 if parts.is_none() && buf.len() >= self.mem_limit {
@@ -433,6 +435,9 @@ impl Executor for HashAggExec {
                     buf.push(row);
                 }
             }
+        }
+        if self.group_by.is_empty() {
+            sealdb_planner::core::explain::record_scalar_agg_input_rows(input_rows);
         }
         if let Some(mut files) = parts {
             for file in &mut files {

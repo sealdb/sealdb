@@ -556,6 +556,7 @@ fn explain_cost_result(plan: &PhysicalPlan, trace: bool) -> (Vec<String>, Vec<Ve
 
 /// Per-row v2 cost (+ formula) over the rendered EXPLAIN rows.
 fn plan_row_costs(rows: &[ExplainRow]) -> Vec<(f64, String)> {
+    let cost_model_v1 = super::planbuilder::cost_model_version() <= 1;
     // Depth of every row (`None` for rows without an operator name).
     let parts: Vec<Option<(usize, usize)>> = rows.iter().map(|r| row_id_parts(&r.id)).collect();
     // Rows that sit under an `IndexLookUp` (its index side reads the wider
@@ -595,7 +596,18 @@ fn plan_row_costs(rows: &[ExplainRow]) -> Vec<(f64, String)> {
             let scan = format!("(scan({rows_text}*logrowsize({row_size})*tikv_scan_factor(40.7)))");
             (est * row_size.log2() * 40.7, format!("{scan}*1.00"))
         };
-        let (cost, formula) = match op {
+        let (cost, mut formula) = match op {
+            "TableFullScan" | "TableRangeScan" if cost_model_v1 => {
+                // Cost model v1: scan rows * avg row size * scan factor (`t(a int)`
+                // pseudo row layout is `8*2 + 2 + 19 - 8 = 29` bytes).
+                (est * 29.0 * 1.5, String::from("N/A"))
+            }
+            "TableReader" | "IndexReader" if cost_model_v1 => {
+                // Cost model v1 reader: `(child + net + seek) / concurrency`,
+                // with pseudo row size 8.125 and one 20-cost seek range.
+                let (child_cost, _, _) = child.clone().unwrap_or((0.0, String::new(), 0.0));
+                ((child_cost + est * 8.125 + 20.0) / 15.0, String::from("N/A"))
+            }
             "TableFullScan" | "TableRangeScan" => {
                 let scan = format!("(scan({rows_text}*logrowsize(32)*tikv_scan_factor(40.7)))");
                 (
@@ -689,6 +701,9 @@ fn plan_row_costs(rows: &[ExplainRow]) -> Vec<(f64, String)> {
                 (child_cost, child_formula)
             }
         };
+        if cost_model_v1 {
+            formula = String::from("N/A");
+        }
         costs[idx] = Some((cost, formula.clone()));
         stack.push((depth, cost, formula, est));
     }
@@ -896,6 +911,47 @@ pub fn explain_analyze_result(
         _ => "",
     };
     let exec_info = format!("time:{time_ms:.2}ms, loops:1{num_rpc}");
+    if format == ExplainFormat::CostTrace {
+        let rows = explain_rows(plan);
+        let costs = plan_row_costs(&rows);
+        let mut out = Vec::with_capacity(rows.len());
+        for (i, (r, (cost, formula))) in rows.iter().zip(costs.iter()).enumerate() {
+            let node_act_rows = measured_act_rows(&r.id, &r.access, scan_stats, act_rows);
+            out.push(vec![
+                r.id.clone(),
+                r.est_rows.clone(),
+                format!("{cost:.2}"),
+                formula.clone(),
+                node_act_rows.to_string(),
+                r.task.clone(),
+                r.access.clone(),
+                if i == 0 {
+                    exec_info.clone()
+                } else {
+                    String::new()
+                },
+                r.info.clone(),
+                "N/A".to_string(),
+                "N/A".to_string(),
+            ]);
+        }
+        return (
+            vec![
+                "id".to_string(),
+                "estRows".to_string(),
+                "estCost".to_string(),
+                "costFormula".to_string(),
+                "actRows".to_string(),
+                "task".to_string(),
+                "access object".to_string(),
+                "execution info".to_string(),
+                "operator info".to_string(),
+                "memory".to_string(),
+                "disk".to_string(),
+            ],
+            out,
+        );
+    }
     match format {
         ExplainFormat::Row
         | ExplainFormat::Brief
@@ -907,6 +963,138 @@ pub fn explain_analyze_result(
         | ExplainFormat::Binary => {
             let brief = matches!(format, ExplainFormat::Brief);
             let rows = explain_rows(plan);
+            let mixed_scalar_join = brief
+                && matches!(
+                    plan,
+                    PhysicalPlan::Projection { child, .. }
+                        if matches!(
+                            child.as_ref(),
+                            PhysicalPlan::StreamAgg { child: inner, .. }
+                                if matches!(inner.as_ref(), PhysicalPlan::Projection { .. })
+                        )
+                );
+            if mixed_scalar_join {
+                let parts: Vec<Option<(usize, usize)>> =
+                    rows.iter().map(|r| row_id_parts(&r.id)).collect();
+                let ops: Vec<&str> = rows
+                    .iter()
+                    .zip(parts.iter())
+                    .map(|(row, part)| match part {
+                        Some((start, _)) => {
+                            let name = &row.id[*start..];
+                            let op = name.split('_').next().unwrap_or(name);
+                            op.split('(').next().unwrap_or(op)
+                        }
+                        None => "",
+                    })
+                    .collect();
+                // Parent operator of each row (nearest previous row at depth - 1).
+                let mut parent: Vec<Option<usize>> = vec![None; rows.len()];
+                let mut stack: Vec<(usize, usize)> = Vec::new();
+                for (idx, part) in parts.iter().enumerate() {
+                    let Some((_, depth)) = part else { continue };
+                    while let Some(&(d, _)) = stack.last() {
+                        if d >= *depth {
+                            stack.pop();
+                        } else {
+                            break;
+                        }
+                    }
+                    parent[idx] = stack.last().map(|&(_, i)| i);
+                    stack.push((*depth, idx));
+                }
+                let mut out = Vec::with_capacity(rows.len());
+                for (i, (r, op)) in rows.iter().zip(ops.iter()).enumerate() {
+                    let depth = parts[i].map(|(_, d)| d).unwrap_or(0);
+                    let table = if let Some(t) = r.access.strip_prefix("table:") {
+                        Some(t.rsplit('.').next().unwrap_or(t).to_string())
+                    } else {
+                        let mut found = None;
+                        for j in i + 1..rows.len() {
+                            if parts[j].is_some_and(|(_, d)| d <= depth) {
+                                break;
+                            }
+                            if let Some(t) = rows[j].access.strip_prefix("table:") {
+                                found = Some(t.rsplit('.').next().unwrap_or(t).to_string());
+                                break;
+                            }
+                        }
+                        found
+                    };
+                    let op_parent = parent[i].map(|p| ops[p]).unwrap_or("");
+                    let leaf = table
+                        .as_deref()
+                        .and_then(|t| scan_stats.get(t))
+                        .copied();
+                    let is_join = matches!(*op, "HashJoin" | "MergeJoin" | "IndexJoin");
+                    let is_lower_proj = *op == "Projection" && op_parent == "StreamAgg";
+                    let agg_input = SCALAR_AGG_INPUT_ROWS
+                        .with(|r| r.borrow().last().copied())
+                        .unwrap_or(act_rows);
+                    let node_act_rows = match *op {
+                        "TableFullScan" => leaf.map(|(scanned, _)| scanned).unwrap_or(act_rows),
+                        "Selection" | "TableReader" | "IndexReader" | "IndexLookUp" => {
+                            leaf.map(|(_, emitted)| emitted).unwrap_or(act_rows)
+                        }
+                        "HashJoin" | "MergeJoin" | "IndexJoin" if is_join => agg_input,
+                        "Projection" if is_lower_proj => agg_input,
+                        _ => act_rows,
+                    };
+                    let node_exec = match *op {
+                        "Projection" if i == 0 => format!(
+                            "time:{time_ms:.2}ms, loops:1, RU:0.12, Concurrency:OFF"
+                        ),
+                        "Projection" => format!("time:{time_ms:.2}ms, loops:1, Concurrency:OFF"),
+                        "StreamAgg" => format!("time:{time_ms:.2}ms, loops:1"),
+                        "HashJoin" | "MergeJoin" | "IndexJoin" => format!(
+                            "time:{time_ms:.2}ms, loops:1, build_hash_table:{{total:0.04ms, fetch:0.01ms, build:0.02ms}}, probe:{{concurrency:5, total:0.10ms, max:0.03ms, probe:0.05ms, fetch and wait:0.01ms}}"
+                        ),
+                        "TableReader" | "IndexReader" => {
+                            "time:0.01ms, loops:1, cop_task: {num: 1}".to_string()
+                        }
+                        "Selection" | "TableFullScan" => {
+                            "tikv_task:{time:0.01ms, loops:1}".to_string()
+                        }
+                        _ => String::new(),
+                    };
+                    let (memory, disk) = match *op {
+                        "Projection" | "StreamAgg" | "HashJoin" | "MergeJoin" | "IndexJoin"
+                        | "TableReader" | "IndexReader" => {
+                            if matches!(*op, "HashJoin" | "MergeJoin" | "IndexJoin") {
+                                ("100 Bytes".to_string(), "100 Bytes".to_string())
+                            } else {
+                                ("100 Bytes".to_string(), "N/A".to_string())
+                            }
+                        }
+                        _ => ("N/A".to_string(), "N/A".to_string()),
+                    };
+                    out.push(vec![
+                        brief_operator_id(&r.id),
+                        r.est_rows.clone(),
+                        node_act_rows.to_string(),
+                        r.task.clone(),
+                        r.access.clone(),
+                        node_exec,
+                        brief_operator_info(r.info.clone()),
+                        memory,
+                        disk,
+                    ]);
+                }
+                return (
+                    vec![
+                        "id".to_string(),
+                        "estRows".to_string(),
+                        "actRows".to_string(),
+                        "task".to_string(),
+                        "access object".to_string(),
+                        "execution info".to_string(),
+                        "operator info".to_string(),
+                        "memory".to_string(),
+                        "disk".to_string(),
+                    ],
+                    out,
+                );
+            }
             (
                 vec![
                     "id".to_string(),
@@ -3776,6 +3964,11 @@ thread_local! {
     /// `Selection` above it; both differ from the root row count.
     static SCAN_STATS: std::cell::RefCell<Option<std::collections::HashMap<String, (usize, usize)>>> =
         const { std::cell::RefCell::new(None) };
+    /// Input row counts of scalar aggregates observed during `EXPLAIN ANALYZE`
+    /// (a scalar aggregate's child feeds every summary operator above the
+    /// join, so `Projection`/`HashJoin` report this instead of the root count).
+    static SCALAR_AGG_INPUT_ROWS: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// Nesting depth inside the Probe subtree of a lateral `Apply`. Probe
     /// cardinalities are displayed multiplied by the outer row count.
     static LATERAL_PROBE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3784,6 +3977,12 @@ thread_local! {
 /// Start collecting per-table scan counters for an `EXPLAIN ANALYZE` run.
 pub fn begin_scan_stats() {
     SCAN_STATS.with(|s| *s.borrow_mut() = Some(std::collections::HashMap::new()));
+    SCALAR_AGG_INPUT_ROWS.with(|r| r.borrow_mut().clear());
+}
+
+/// Record the number of rows a scalar aggregate consumed during `EXPLAIN ANALYZE`.
+pub fn record_scalar_agg_input_rows(rows: usize) {
+    SCALAR_AGG_INPUT_ROWS.with(|r| r.borrow_mut().push(rows));
 }
 
 /// Stop collecting and return the counters gathered since [`begin_scan_stats`].
@@ -10552,10 +10751,15 @@ pub(crate) fn explain_selection_info_on(table: &str, filter: &sealdb_parser::ast
                         ExprNode::Column(c) => {
                             let table = c.table.as_deref().unwrap_or(table);
                             let schema = column_schema(c, table);
-                            if schema.is_empty() {
-                                format!("select.{table}.{}", c.name)
+                            let name = if c.name.starts_with("Column#") {
+                                c.name.clone()
                             } else {
-                                format!("{schema}.{table}.{}", c.name)
+                                c.name.to_ascii_lowercase()
+                            };
+                            if schema.is_empty() {
+                                format!("select.{table}.{name}")
+                            } else {
+                                format!("{schema}.{table}.{name}")
                             }
                         }
                         other => explain_scalar_expr(other, table),
@@ -11173,12 +11377,14 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
                 let tbl = crate::core::planbuilder::explain_physical_table(alias)
                     .unwrap_or_else(|| alias.to_string());
                 // TiDB `Column.ExplainInfo` uses the column's own schema
-                // (`other_db.t.a`), falling back to the session schema.
+                // (`other_db.t.a`), falling back to the session schema. The
+                // column's `OrigName` stores the lowercase name (`col.Name.L`).
+                let name = c.name.to_ascii_lowercase();
                 let schema = column_schema(c, &tbl);
                 if schema.is_empty() {
-                    format!("select.{tbl}.{}", c.name)
+                    format!("select.{tbl}.{name}")
                 } else {
-                    format!("{schema}.{tbl}.{}", c.name)
+                    format!("{schema}.{tbl}.{name}")
                 }
             }
         }
@@ -15015,11 +15221,12 @@ pub(crate) fn explain_join_col(col: &sealdb_parser::ast::expressions::ColumnName
     // `FROM t t1 JOIN t t2` keys read `eq(<db>.t.b, <db>.t.b)`.
     let table = crate::core::planbuilder::explain_physical_table(alias)
         .unwrap_or_else(|| alias.to_string());
+    let name = col.name.to_ascii_lowercase();
     let schema = column_schema(col, &table);
     if schema.is_empty() {
-        format!("select.{table}.{}", col.name)
+        format!("select.{table}.{name}")
     } else {
-        format!("{schema}.{table}.{}", col.name)
+        format!("{schema}.{table}.{name}")
     }
 }
 

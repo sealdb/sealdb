@@ -250,6 +250,20 @@ impl PlanBuilder {
                     }
                     None => select,
                 };
+                // `SELECT k FROM t GROUP BY k HAVING <k>` on a single-column
+                // unique key: each group is one row, so the grouping is a no-op
+                // and the HAVING predicate filters the base rows directly.
+                // TiDB pushes it below the aggregate before access-path
+                // selection, which lets the range intersection collapse to a
+                // point get (`Test issue 61965`).
+                let pkey_group_select;
+                let select = match fold_unique_key_group_having(select, is, current_db) {
+                    Some(rewritten) => {
+                        pkey_group_select = rewritten;
+                        &pkey_group_select
+                    }
+                    None => select,
+                };
                 // TiDB folds an unsatisfiable predicate (`a = 2 AND a = 3`)
                 // to `0` (or `NULL` from `col = NULL`) and plans a zero-row
                 // TableDual. A scalar aggregate still has to produce its one
@@ -2880,8 +2894,15 @@ impl PlanBuilder {
         // A lone null-rejection (`not(isnull(key))` keeps 99.9%) is not a
         // selective filter though — leaving it in would break TiDB's near-tie
         // tie-break (build the table scan, probe the covering index scan).
-        let left_base = table_row_count(stats, &first.left, current_db);
-        let right_base = table_row_count(stats, &first.right, current_db);
+        let side_base = |plan: &PhysicalPlan, from: &TableName| -> f64 {
+            if matches!(plan, PhysicalPlan::PartitionUnion { .. }) {
+                super::explain::est_rows(plan)
+            } else {
+                table_row_count(stats, from, current_db)
+            }
+        };
+        let left_base = side_base(&left, &first.left);
+        let right_base = side_base(&right, &first.right);
         // TiDB's predicate pushdown runs before JoinReorder, so a WHERE
         // conjunct reading only one input already shrinks it. The pushdown
         // below happens after the join node is built, so estimate the
@@ -16375,6 +16396,9 @@ fn in_list_plan(
     info: &sealdb_meta::TableInfo,
     only_index: Option<&str>,
     prune_mode: PartitionPruneMode,
+    stats: Option<&Handle>,
+    current_db: &str,
+    join_keys: &[String],
 ) -> Option<PhysicalPlan> {
     let lists = select
         .selection
@@ -16425,7 +16449,51 @@ fn in_list_plan(
         if let Some(index) = info.find_unique_index_on(&column).filter(|idx| {
             !index_is_multi_valued(info, idx) && index_allowed(from, idx.name.o(), only_index)
         }) {
-            if !local_index_point_allowed(select, from, info, index, prune_mode) {
+            let planned = resolve_partitions(
+                info,
+                select.selection.as_ref(),
+                &from.partition_names,
+                prune_mode,
+            );
+            let multi_static = matches!(prune_mode, PartitionPruneMode::Static)
+                && !index.global
+                && planned.ids.len() > 1;
+            if !multi_static && !local_index_point_allowed(select, from, info, index, prune_mode) {
+                // Dynamic pruning with an IN list on a local unique key is an
+                // index range scan (`range:[1,1], [2,2]`), not a batch point
+                // get: the unique key is only unique inside one partition.
+                if matches!(prune_mode, PartitionPruneMode::Dynamic) {
+                    let mut plan = index_plan(select, from, info, index, prune_mode, join_keys);
+                    // TiDB's dynamic partition pruning reads a LOCAL index with
+                    // pseudo statistics (the global table stats do not describe
+                    // a single partition's key ranges), so the range scan keeps
+                    // `stats:pseudo` even after ANALYZE and sizes each point
+                    // range from the pseudo rate (`IN (1,2)` → 2.00).
+                    if let PhysicalPlan::IndexLookUpReader {
+                        index: index_name,
+                        row_count,
+                        range_scan,
+                        selection_info,
+                        pushed,
+                        ..
+                    } = &mut plan
+                        && let Some(selection) = select.selection.as_ref()
+                        && let Some(access) = super::access_range::index_access_range(
+                            info,
+                            index,
+                            &selection.split_cnf(),
+                            table_row_count(stats, from, current_db),
+                            None,
+                        )
+                    {
+                        *row_count = access.range.rows;
+                        *range_scan = Some(access.range);
+                        *selection_info = None;
+                        *pushed = None;
+                        let _ = index_name;
+                    }
+                    return Some(plan);
+                }
                 continue;
             }
             let hits: Vec<bool> = values
@@ -16439,6 +16507,46 @@ fn in_list_plan(
                 continue;
             }
             let index_columns = index_key_column_names(info, index);
+            if multi_static {
+                let (db, table) = from.qualified(current_db);
+                let table_stats = stats
+                    .and_then(|h| h.table(&db, &table))
+                    .filter(super::plan_cost::has_real_stats);
+                let children = planned
+                    .ids
+                    .iter()
+                    .zip(planned.names.iter())
+                    .map(|(id, name)| {
+                        let part_rows = table_stats
+                            .as_ref()
+                            .and_then(|t| {
+                                t.part_counts
+                                    .iter()
+                                    .find(|(pid, _)| *pid == *id)
+                                    .map(|(_, c)| *c)
+                            })
+                            .filter(|c| *c > 0)
+                            .map(|c| total.min(c as usize))
+                            .unwrap_or(total);
+                        let mut part_from = from.clone();
+                        part_from.partition_names = vec![name.clone()];
+                        let mut child = point_or_batch(
+                            &part_from,
+                            info,
+                            column.clone(),
+                            Some(index.name.o().to_string()),
+                            index_columns.clone(),
+                            values.clone(),
+                            part_rows,
+                        );
+                        if let PhysicalPlan::BatchPointGet { n_keys, .. } = &mut child {
+                            *n_keys = part_rows;
+                        }
+                        child
+                    })
+                    .collect();
+                return Some(PhysicalPlan::PartitionUnion { children });
+            }
             return Some(point_or_batch(
                 from,
                 info,
@@ -16851,6 +16959,7 @@ fn fold_partition_selection(
         info,
     );
     let folded = coerce_numeric_literals(&folded, info, true);
+    let folded = strip_in_list_nulls(&folded);
     let folded = simplify_partition_cnf(&folded);
     if folded.restore_string() == selection.restore_string() {
         return None;
@@ -16858,6 +16967,61 @@ fn fold_partition_selection(
     let mut folded_select = select.clone();
     folded_select.selection = Some(folded);
     Some(folded_select)
+}
+
+/// In a WHERE conjunct `col IN (v1, NULL, v2)` is equivalent to
+/// `col IN (v1, v2)`: a NULL member can only turn a non-match into UNKNOWN,
+/// which filters the same row out. A single surviving member folds to `=`
+/// (TiDB's constant fold turns a one-element IN list into an equality) so the
+/// unique index becomes a `Point_Get` on the partition holding `v1`.
+fn strip_in_list_nulls(expr: &ExprNode) -> ExprNode {
+    use sealdb_parser::ast::expressions::{BinaryOpExpr, InListExpr};
+    let parts = expr.split_cnf();
+    let mut changed = false;
+    let mut out: Vec<ExprNode> = Vec::with_capacity(parts.len());
+    for part in parts {
+        let ExprNode::InList(list) = &part else {
+            out.push(part);
+            continue;
+        };
+        if list.not
+            || !list
+                .list
+                .iter()
+                .any(|item| item.const_datum().is_some_and(|v| v.is_null()))
+            || !list.list.iter().all(|item| item.const_datum().is_some())
+        {
+            out.push(part);
+            continue;
+        }
+        let kept: Vec<ExprNode> = list
+            .list
+            .iter()
+            .filter(|item| !item.const_datum().is_some_and(|v| v.is_null()))
+            .cloned()
+            .collect();
+        changed = true;
+        match kept.as_slice() {
+            [] => out.push(ExprNode::Value(ValueExpr {
+                datum: Datum::I64(0),
+            })),
+            [only] => out.push(ExprNode::Binary(BinaryOpExpr {
+                op: Op::Eq,
+                left: Box::new((*list.expr).clone()),
+                right: Box::new(only.clone()),
+                single_cnf_item: false,
+            })),
+            _ => out.push(ExprNode::InList(InListExpr {
+                expr: Box::new((*list.expr).clone()),
+                not: false,
+                list: kept,
+            })),
+        }
+    }
+    if !changed {
+        return expr.clone();
+    }
+    ExprNode::compose_cnf(out).unwrap_or_else(|| expr.clone())
 }
 
 /// TiDB constant folding turns a string literal compared against a temporal
@@ -25589,6 +25753,112 @@ fn build_agg_plan(
     }
 
     if select.group_by.is_empty() {
+        // Mixed scalar aggregate over a join: without `ONLY_FULL_GROUP_BY`
+        // plain SELECT columns become `firstrow` functions alongside the
+        // aggregate. TiDB keeps a root `StreamAgg` whose argument projection
+        // casts integer aggregate inputs (`sum(c)` → `cast(c, decimal(10,0)
+        // BINARY)->Column#16`) and passes the `firstrow` columns through
+        // (`Column#17`/`Column#18`); a top `Projection` restores SELECT order.
+        if !select.joins.is_empty()
+            && select.having.is_none()
+            && select.order_by.is_empty()
+            && select.limit.is_none()
+            && select.offset.is_none()
+            && !select.distinct
+            && select.fields.iter().any(|f| is_agg_expr(&f.expr))
+            && select.fields.iter().any(|f| !is_agg_expr(&f.expr))
+            && matches!(
+                plan,
+                PhysicalPlan::HashJoin { .. }
+                    | PhysicalPlan::MergeJoin { .. }
+                    | PhysicalPlan::IndexJoin { .. }
+            )
+        {
+            let out_col = join_datasource_out_column(select, current_db, is).unwrap_or(5);
+            // The join DataSource schema ends at `out_col - 1`; the aggregate
+            // consumes `out_col`, and `InjectProjBelowAgg` then projects the
+            // aggregate arguments/firstrow inputs from ids `2 * out_col` on.
+            let mut next = out_col * 2;
+            let mut proj_exprs: Vec<String> = Vec::new();
+            let mut agg_funcs: Vec<String> = Vec::new();
+            let mut firstrow_funcs: Vec<String> = Vec::new();
+            let mut agg_outputs: std::collections::HashMap<usize, usize> =
+                std::collections::HashMap::new();
+            let mut agg_ord = 0usize;
+            for (index, field) in select.fields.iter().enumerate() {
+                if let ExprNode::Func(func) = &field.expr
+                    && is_agg_expr(&field.expr)
+                {
+                    let fn_name = func.name.to_ascii_lowercase();
+                    let arg = func
+                        .args
+                        .first()
+                        .map(|a| join_agg_col_ref(select, current_db, a))
+                        .unwrap_or_else(|| "1".to_string());
+                    let input_id = next;
+                    next += 1;
+                    let cast = agg_int_decimal_cast(
+                        &fn_name,
+                        func.args.first(),
+                        select,
+                        current_db,
+                        is,
+                    );
+                    let expr = match cast {
+                        Some((cast_type, unsigned)) => {
+                            let unsigned_txt = if unsigned { " UNSIGNED" } else { "" };
+                            format!(
+                                "cast({arg}, {cast_type}{unsigned_txt} BINARY)->Column#{input_id}"
+                            )
+                        }
+                        None => format!("{arg}->Column#{input_id}"),
+                    };
+                    proj_exprs.push(expr);
+                    let out = out_col + agg_ord;
+                    agg_ord += 1;
+                    agg_outputs.insert(index, out);
+                    agg_funcs.push(format!("funcs:{fn_name}(Column#{input_id})->Column#{out}"));
+                }
+            }
+            for field in &select.fields {
+                if let ExprNode::Column(_) = &field.expr {
+                    let col_ref = join_agg_col_ref(select, current_db, &field.expr);
+                    let input_id = next;
+                    next += 1;
+                    proj_exprs.push(format!("{col_ref}->Column#{input_id}"));
+                    firstrow_funcs
+                        .push(format!("funcs:firstrow(Column#{input_id})->{col_ref}"));
+                }
+            }
+            let mut funcs = agg_funcs;
+            funcs.extend(firstrow_funcs);
+            let lower = PhysicalPlan::Projection {
+                exprs: proj_exprs,
+                child: Box::new(plan),
+                est_rows: None,
+            };
+            let agg = PhysicalPlan::stream_agg(lower, funcs.join(", "), String::new(), 1.0);
+            let exprs = select
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    if let Some(out) = agg_outputs.get(&index) {
+                        format!("Column#{out}")
+                    } else {
+                        join_agg_col_ref(select, current_db, &field.expr)
+                    }
+                })
+                .collect();
+            return (
+                PhysicalPlan::Projection {
+                    exprs,
+                    child: Box::new(agg),
+                    est_rows: None,
+                },
+                false,
+            );
+        }
         // Scalar `GROUP_CONCAT` / `COUNT(DISTINCT …)` / `APPROX_COUNT_DISTINCT`
         // stay at the root: their state cannot be partially aggregated in cop
         // (distinct / ordering), and TiDB keeps the argument expression visible.
@@ -33168,6 +33438,10 @@ fn fill_join_est_rows(
             exprs,
             child: Box::new(fill_join_est_rows(*child, is, current_db, stats, aliases)),
         },
+        PhysicalPlan::StarOrderProjection { exprs, child } => PhysicalPlan::StarOrderProjection {
+            exprs,
+            child: Box::new(fill_join_est_rows(*child, is, current_db, stats, aliases)),
+        },
         PhysicalPlan::PartitionUnion { children } => PhysicalPlan::PartitionUnion {
             children: children
                 .into_iter()
@@ -33285,6 +33559,295 @@ fn expr_usable_ndv(
     ndv.or_else(|| Some(side_rows.max(1.0) * 0.8))
 }
 
+/// Fold `SELECT <unique-key-col> … GROUP BY <unique-key-col> HAVING <pred on it>`
+/// into a plain filtered scan: a single-column primary key determines each
+/// group, so grouping adds nothing and HAVING becomes a base-table predicate.
+fn fold_unique_key_group_having(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Option<SelectStmt> {
+    if select.from_item.is_some()
+        || !select.joins.is_empty()
+        || select.distinct
+        || select.group_by.len() != 1
+    {
+        return None;
+    }
+    let from = select.from.as_ref()?;
+    let (db, table) = from.qualified(current_db);
+    let info = is?.table_by_name(&db, &table)?;
+    let ExprNode::Column(group_col) = &select.group_by[0] else {
+        return None;
+    };
+    // Every select-list item must be a bare reference to the group column.
+    if select.fields.is_empty()
+        || !select.fields.iter().all(|f| {
+            matches!(&f.expr, ExprNode::Column(c)
+                if c.name.eq_ignore_ascii_case(&group_col.name))
+        })
+    {
+        return None;
+    }
+    let having = select.having.as_ref()?;
+    if !expr_only_columns(having, &group_col.name) {
+        return None;
+    }
+    // The group column must be the table's single-column primary key.
+    let pk_col = info
+        .indices
+        .iter()
+        .find(|idx| idx.primary && !idx.invisible)
+        .and_then(|idx| {
+            (idx.columns.len() == 1 && idx.columns[0].length <= 0)
+                .then(|| idx.columns[0].name.o().to_string())
+        })?;
+    if !pk_col.eq_ignore_ascii_case(&group_col.name) {
+        return None;
+    }
+    let filter = match &select.selection {
+        Some(sel) => ExprNode::Binary(BinaryOpExpr {
+            op: Op::LogicAnd,
+            left: Box::new(sel.clone()),
+            right: Box::new(having.clone()),
+            single_cnf_item: false,
+        }),
+        None => having.clone(),
+    };
+    // Intersect the combined predicate's ranges on the key column. When the
+    // surviving interval is a single inclusive point, TiDB's ranger turns the
+    // filter into `col = value` and selects a `Point_Get`.
+    let filter = match string_singleton_point(&filter, &group_col.name) {
+        Some(value) => ExprNode::Binary(BinaryOpExpr {
+            op: Op::Eq,
+            left: Box::new(ExprNode::Column(group_col.clone())),
+            right: Box::new(ExprNode::Value(ValueExpr {
+                datum: Datum::Bytes(value),
+            })),
+            single_cnf_item: false,
+        }),
+        None => filter,
+    };
+    let mut out = select.clone();
+    out.selection = Some(filter);
+    out.having = None;
+    out.group_by.clear();
+    Some(out)
+}
+
+#[derive(Clone)]
+enum StrBound {
+    Unbounded,
+    Included(Vec<u8>),
+    Excluded(Vec<u8>),
+}
+
+#[derive(Clone)]
+struct StrInterval {
+    lo: StrBound,
+    hi: StrBound,
+}
+
+impl StrInterval {
+    fn point(v: Vec<u8>) -> Self {
+        Self {
+            lo: StrBound::Included(v.clone()),
+            hi: StrBound::Included(v),
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        match (&self.lo, &self.hi) {
+            (StrBound::Unbounded, _) | (_, StrBound::Unbounded) => true,
+            (StrBound::Included(lo), StrBound::Included(hi)) => lo <= hi,
+            (StrBound::Included(lo), StrBound::Excluded(hi))
+            | (StrBound::Excluded(lo), StrBound::Included(hi)) => lo < hi,
+            (StrBound::Excluded(lo), StrBound::Excluded(hi)) => lo < hi,
+        }
+    }
+}
+
+fn bound_value(b: &StrBound) -> Option<&[u8]> {
+    match b {
+        StrBound::Unbounded => None,
+        StrBound::Included(v) | StrBound::Excluded(v) => Some(v.as_slice()),
+    }
+}
+
+/// The tighter (larger) of two lower bounds.
+fn max_lower(a: StrBound, b: StrBound) -> StrBound {
+    match (bound_value(&a), bound_value(&b)) {
+        (None, _) => b,
+        (_, None) => a,
+        (Some(av), Some(bv)) => {
+            if av > bv {
+                a
+            } else if bv > av {
+                b
+            } else {
+                match (a, b) {
+                    (StrBound::Excluded(v), _) | (_, StrBound::Excluded(v)) => {
+                        StrBound::Excluded(v)
+                    }
+                    (first, _) => first,
+                }
+            }
+        }
+    }
+}
+
+/// The tighter (smaller) of two upper bounds.
+fn min_upper(a: StrBound, b: StrBound) -> StrBound {
+    match (bound_value(&a), bound_value(&b)) {
+        (None, _) => b,
+        (_, None) => a,
+        (Some(av), Some(bv)) => {
+            if av < bv {
+                a
+            } else if bv < av {
+                b
+            } else {
+                match (a, b) {
+                    (StrBound::Excluded(v), _) | (_, StrBound::Excluded(v)) => {
+                        StrBound::Excluded(v)
+                    }
+                    (first, _) => first,
+                }
+            }
+        }
+    }
+}
+
+fn intersect_intervals(a: &[StrInterval], b: &[StrInterval]) -> Vec<StrInterval> {
+    let mut out = Vec::new();
+    for x in a {
+        for y in b {
+            let z = StrInterval {
+                lo: max_lower(x.lo.clone(), y.lo.clone()),
+                hi: min_upper(x.hi.clone(), y.hi.clone()),
+            };
+            if z.is_valid() {
+                out.push(z);
+            }
+        }
+    }
+    out
+}
+
+/// Evaluate a predicate on one string column as a set of ASCII byte ranges.
+/// Any shape outside BETWEEN / comparisons / IN / AND / OR yields `None`.
+fn string_filter_intervals(expr: &ExprNode, col: &str) -> Option<Vec<StrInterval>> {
+    let ascii_bytes = |e: &ExprNode| -> Option<Vec<u8>> {
+        match e {
+            ExprNode::Value(ValueExpr {
+                datum: Datum::Bytes(b),
+            }) if b.iter().all(u8::is_ascii) => Some(b.clone()),
+            _ => None,
+        }
+    };
+    let is_col = |e: &ExprNode| {
+        matches!(e, ExprNode::Column(c) if c.name.eq_ignore_ascii_case(col))
+    };
+    let one = |lo, hi| {
+        let iv = StrInterval { lo, hi };
+        if iv.is_valid() {
+            Some(vec![iv])
+        } else {
+            None
+        }
+    };
+    match expr {
+        ExprNode::Between(b) if !b.not && is_col(&b.expr) => {
+            let low = ascii_bytes(&b.low)?;
+            let high = ascii_bytes(&b.high)?;
+            one(StrBound::Included(low), StrBound::Included(high))
+        }
+        ExprNode::InList(l) if !l.not && is_col(&l.expr) => {
+            let mut out = Vec::new();
+            for item in &l.list {
+                out.push(StrInterval::point(ascii_bytes(item)?));
+            }
+            Some(out)
+        }
+        ExprNode::Binary(b) => match b.op {
+            Op::LogicAnd => {
+                let left = string_filter_intervals(&b.left, col)?;
+                let right = string_filter_intervals(&b.right, col)?;
+                Some(intersect_intervals(&left, &right))
+            }
+            Op::LogicOr => {
+                let mut out = string_filter_intervals(&b.left, col)?;
+                out.extend(string_filter_intervals(&b.right, col)?);
+                Some(out)
+            }
+            Op::Eq | Op::Ge | Op::Gt | Op::Le | Op::Lt => {
+                let (op, value) = if is_col(&b.left) {
+                    (b.op, ascii_bytes(&b.right)?)
+                } else if is_col(&b.right) {
+                    let flipped = match b.op {
+                        Op::Eq => Op::Eq,
+                        Op::Ge => Op::Le,
+                        Op::Gt => Op::Lt,
+                        Op::Le => Op::Ge,
+                        Op::Lt => Op::Gt,
+                        _ => return None,
+                    };
+                    (flipped, ascii_bytes(&b.left)?)
+                } else {
+                    return None;
+                };
+                match op {
+                    Op::Eq => one(StrBound::Included(value.clone()), StrBound::Included(value)),
+                    Op::Ge => one(StrBound::Included(value), StrBound::Unbounded),
+                    Op::Gt => one(StrBound::Excluded(value), StrBound::Unbounded),
+                    Op::Le => one(StrBound::Unbounded, StrBound::Included(value)),
+                    Op::Lt => one(StrBound::Unbounded, StrBound::Excluded(value)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A filter that constrains `col` to exactly one ASCII string point returns it.
+pub fn string_singleton_point(filter: &ExprNode, col: &str) -> Option<Vec<u8>> {
+    let intervals = string_filter_intervals(filter, col)?;
+    if intervals.len() != 1 {
+        return None;
+    }
+    let iv = &intervals[0];
+    match (&iv.lo, &iv.hi) {
+        (StrBound::Included(lo), StrBound::Included(hi)) if lo == hi => Some(lo.clone()),
+        _ => None,
+    }
+}
+
+/// True when every column reference in `expr` names `col` and the expression
+/// contains no aggregate calls (a safe predicate on the grouping key).
+fn expr_only_columns(expr: &ExprNode, col: &str) -> bool {
+    match expr {
+        ExprNode::Column(c) => c.name.eq_ignore_ascii_case(col),
+        ExprNode::Binary(b) => expr_only_columns(&b.left, col) && expr_only_columns(&b.right, col),
+        ExprNode::Unary(u) => expr_only_columns(&u.expr, col),
+        ExprNode::InList(l) => {
+            expr_only_columns(&l.expr, col)
+                && l.list.iter().all(|e| expr_only_columns(e, col))
+        }
+        ExprNode::Between(b) => {
+            expr_only_columns(&b.expr, col)
+                && expr_only_columns(&b.low, col)
+                && expr_only_columns(&b.high, col)
+        }
+        ExprNode::IsNull(i) => expr_only_columns(&i.expr, col),
+        ExprNode::Like(l) => expr_only_columns(&l.expr, col) && expr_only_columns(&l.pattern, col),
+        ExprNode::Cast(c) => expr_only_columns(&c.expr, col),
+        ExprNode::Value(_) => true,
+        _ => false,
+    }
+}
+
 /// Table names a plan reads (aliases and physical names alike).
 fn plan_table_names(plan: &PhysicalPlan, out: &mut Vec<String>) {
     match plan {
@@ -33381,6 +33944,26 @@ fn column_usable_ndv(
             .is_some_and(|info| side.iter().any(|n| n.eq_ignore_ascii_case(info.name.o())));
     if !owned {
         return None;
+    }
+    // TiDB `LogicalUnionAll.DeriveStats` sums the children's column NDVs.
+    // Static partition unions mix analyzed partitions with pseudo arms, so
+    // each child contributes its own NDV (a pseudo child starts at
+    // `rows * 0.8`, the distinct factor).
+    if let PhysicalPlan::PartitionUnion { children } = plan {
+        let mut total = 0.0_f64;
+        for child in children {
+            let rows = super::explain::est_rows(child);
+            if super::explain::is_pseudo_plan(child) || reader_is_pseudo(child) {
+                total += rows * 0.8;
+            } else if let Some(ndv) =
+                column_usable_ndv(stats, is, current_db, aliases, child, col, rows)
+            {
+                total += ndv;
+            } else {
+                return None;
+            }
+        }
+        return Some(total.max(1.0).min(side_rows.max(1.0)));
     }
     let table_stats = stats
         .and_then(|h| h.table(db, physical))
@@ -33511,12 +34094,12 @@ fn join_est_by_ndv(
             }
         }
         JoinType::Inner => {
-            // A static `PartitionUnion` that still carries an empty-partition
-            // pseudo child is treated as pseudo for the join formula (TiDB
-            // IndexJoin / HashJoin after a dropped `INL_MERGE_JOIN`): the
-            // analyzed side times 1.25, not `rows_l * rows_r / NDV`.
-            let lp = super::explain::is_pseudo_plan(left) || plan_has_pseudo_partition(left);
-            let rp = super::explain::is_pseudo_plan(right) || plan_has_pseudo_partition(right);
+            // A fully-pseudo side keeps TiDB's null-reject heuristic (`1.25`).
+            // A mixed static `PartitionUnion` (analyzed arms plus an empty
+            // partition's pseudo arm) is not pseudo: its summed key NDV gives
+            // TiDB's exact `rows_l * rows_r / NDV` estimate (`1.22`, `1.25`).
+            let lp = super::explain::is_pseudo_plan(left);
+            let rp = super::explain::is_pseudo_plan(right);
             if lp && !rp {
                 r * 1.25
             } else if !lp && rp {
@@ -44782,9 +45365,16 @@ fn access_plan_inner(
                     if let Some(plan) = dnf_unique_point(select, from, info, Some(hint.as_str())) {
                         return plan;
                     }
-                    if let Some(plan) =
-                        in_list_plan(select, from, info, Some(hint.as_str()), prune_mode)
-                    {
+                    if let Some(plan) = in_list_plan(
+                        select,
+                        from,
+                        info,
+                        Some(hint.as_str()),
+                        prune_mode,
+                        stats,
+                        current_db,
+                        &join_keys,
+                    ) {
                         return plan;
                     }
                     // An MVIndex hint still produces an IndexMerge: TiDB never
@@ -44970,7 +45560,9 @@ fn access_plan_inner(
             if let Some(plan) = dnf_unique_point(select, from, info, None) {
                 return plan;
             }
-            if let Some(plan) = in_list_plan(select, from, info, None, prune_mode) {
+            if let Some(plan) =
+                in_list_plan(select, from, info, None, prune_mode, stats, current_db, &join_keys)
+            {
                 return plan;
             }
         }
@@ -45290,7 +45882,9 @@ fn access_plan_inner(
             if let Some(plan) = dnf_unique_point(select, from, info, None) {
                 return plan;
             }
-            if let Some(plan) = in_list_plan(select, from, info, None, prune_mode) {
+            if let Some(plan) =
+                in_list_plan(select, from, info, None, prune_mode, stats, current_db, &join_keys)
+            {
                 return plan;
             }
         }

@@ -295,6 +295,55 @@ impl TikvTransaction {
         }
         Ok(out)
     }
+
+    /// Scan `[start, end)` at the transaction's snapshot timestamp, ignoring
+    /// this transaction's buffered mutations. The underlying TiKV transaction
+    /// scan reads its own pending writes, so a plain snapshot at `start_ts` is
+    /// used instead (TABLESAMPLE REGIONS reads committed rows only).
+    fn scan_pairs_at_start_ts(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        if end <= start {
+            return Ok(Vec::new());
+        }
+        if self.read_snapshot.is_some() {
+            return self.scan_pairs_inner(start, end, false);
+        }
+        let ts = self
+            .inner
+            .as_ref()
+            .ok_or_else(finished_txn)?
+            .start_timestamp();
+        let mut snap = self
+            .client
+            .snapshot(ts, TransactionOptions::default().read_only());
+        let mut out = Vec::new();
+        let mut cursor = start.to_vec();
+        loop {
+            let range_start = cursor.clone();
+            let range_end = end.to_vec();
+            let pairs = self
+                .rt
+                .block_on(snap.scan(Key::from(range_start)..Key::from(range_end), SCAN_LIMIT));
+            let batch: Vec<(Vec<u8>, Vec<u8>)> =
+                pairs.map_err(map_tikv_err)?.map(pair_owned).collect();
+            let n = batch.len();
+            out.extend(batch);
+            if n < SCAN_LIMIT as usize {
+                break;
+            }
+            let Some((last, _)) = out.last() else {
+                break;
+            };
+            cursor = successor(last);
+            if cursor.as_slice() >= end {
+                break;
+            }
+        }
+        Ok(out)
+    }
 }
 
 impl Transaction for TikvTransaction {
@@ -411,7 +460,7 @@ impl Transaction for TikvTransaction {
     }
 
     fn scan_snapshot(&mut self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.scan_pairs_inner(start, end, false)
+        self.scan_pairs_at_start_ts(start, end)
     }
 
     fn get_for_update(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
