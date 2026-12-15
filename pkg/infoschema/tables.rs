@@ -437,7 +437,11 @@ fn ddl_jobs() -> (Vec<String>, Vec<Vec<Datum>>) {
                 Datum::Null,
                 Datum::Null,
                 bytes(&job.state),
-                bytes(&job.job_type),
+                bytes(if job.query.is_empty() {
+                    &job.job_type
+                } else {
+                    &job.query
+                }),
             ]
         })
         .collect();
@@ -2562,7 +2566,7 @@ fn format_list_partition_description(
                         sealdb_meta::ListLiteral::Null => "NULL".to_string(),
                         sealdb_meta::ListLiteral::Number(n) => n.clone(),
                         sealdb_meta::ListLiteral::String(s) => {
-                            format!("'{}'", sealdb_meta::escape_mysql_string(s))
+                            sealdb_meta::render_list_string_literal(s)
                         }
                     })
                     .collect::<Vec<_>>()

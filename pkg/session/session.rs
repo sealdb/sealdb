@@ -579,6 +579,7 @@ impl Session {
         if let Some(batch) = parse_batch_dml(sql) {
             return self.execute_batch_dml(batch);
         }
+        sealdb_ddl::set_query_text(Some(sql.to_string()));
         let mode = self.sql_mode.lock().expect("session sql_mode lock").clone();
         // `SHOW CREATE TABLE` quotes identifiers with `"` under `ANSI_QUOTES`.
         sealdb_parser::set_ansi_quotes(sql_mode_has(&mode, "ANSI_QUOTES"));
@@ -1513,6 +1514,7 @@ impl Session {
                 job_type: job.tp,
                 schema_state: job.schema_state.as_str().to_string(),
                 state: job.state.as_str().to_string(),
+                query: job.query,
             })
             .collect();
         sealdb_infoschema::infoschema::set_thread_ddl_jobs(jobs);

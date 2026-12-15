@@ -593,6 +593,7 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_alter_index_visibility(&rewritten)?;
     // `ALTER CONSTRAINT name [NOT] ENFORCED` → marked RENAME COLUMN.
     let rewritten = rewrite_alter_constraint(&rewritten);
+    let rewritten = rewrite_alter_drop_key(&rewritten);
     // `DROP GLOBAL TEMPORARY TABLE` → `DROP TEMPORARY TABLE` + GLOBAL marker.
     let rewritten = rewrite_drop_global_temporary(&rewritten);
     let rewritten = rewrite_auto_random_option(&rewritten);
@@ -3897,6 +3898,29 @@ fn escape_backticks(name: &str) -> String {
 
 const ALTER_INDEX_MARKER: &str = "__sealdb_alter_index__";
 const ALTER_CHECK_MARKER: &str = "__sealdb_alter_check__";
+
+/// MySQL `ALTER TABLE t DROP KEY name` is a synonym of `DROP INDEX name`;
+/// sqlparser only knows the latter.
+fn rewrite_alter_drop_key(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    if !keyword_at(bytes, skip_ws(bytes, 0), "ALTER") {
+        return sql.to_string();
+    }
+    let mut out = String::with_capacity(sql.len() + 2);
+    let mut i = 0;
+    while i < bytes.len() {
+        if keyword_at(bytes, i, "DROP") {
+            let after_drop = skip_ws(bytes, i + "DROP".len());
+            if after_drop > i + "DROP".len() && keyword_at(bytes, after_drop, "KEY") {
+                out.push_str("DROP INDEX");
+                i = after_drop + "KEY".len();
+                continue;
+            }
+        }
+        i = push_sql_char(&mut out, sql, i);
+    }
+    out
+}
 
 /// sqlparser has no `ALTER TABLE t ALTER CONSTRAINT name [NOT] ENFORCED`.
 /// Rewrite to a marked `RENAME COLUMN` that `lower_alter_spec` turns back into
@@ -15415,6 +15439,15 @@ fn expand_temporal_interval(interval: &str, first: &str, last: &str) -> Result<V
     let strip = |s: &str| s.trim().trim_matches('\'').to_string();
     let first = strip(first);
     let last = strip(last);
+    let sub_day = matches!(
+        unit.as_str(),
+        "HOUR" | "HOURS" | "MINUTE" | "MINUTES" | "SECOND" | "SECONDS"
+    );
+    // A time-of-day bound or step means a DATETIME key: TiDB formats every
+    // generated bound with the full `YYYY-MM-DD HH:MM:SS` width.
+    if sub_day || first.len() > 10 || last.len() > 10 {
+        return expand_datetime_interval(interval, n, &unit, &first, &last);
+    }
     let mut defs = Vec::new();
     // TiDB adds `n` intervals to the ORIGINAL FIRST bound each time, so a
     // month step from the 31st keeps clamping per month (`2022-01-31` + 2
@@ -15468,6 +15501,112 @@ fn expand_temporal_interval(interval: &str, first: &str, last: &str) -> Result<V
         }
         step_index += 1;
         if step_index > 10_000 {
+            break;
+        }
+    }
+    Ok(defs)
+}
+
+/// `(days since epoch, seconds of day)` of `YYYY-MM-DD[ HH:MM:SS]`.
+fn parse_interval_datetime(text: &str) -> Option<(i64, i64)> {
+    let (date, time) = match text.split_once(' ') {
+        Some((d, t)) => (d, t.trim()),
+        None => (text, ""),
+    };
+    let mut ymd = date.split('-').map(|p| p.parse::<i64>().ok());
+    let (y, m, d) = (ymd.next()??, ymd.next()??, ymd.next()??);
+    if ymd.next().is_some() {
+        return None;
+    }
+    let secs = if time.is_empty() {
+        0
+    } else {
+        let mut hms = time.split(':').map(|p| p.parse::<i64>().ok());
+        let (h, mi, s) = (hms.next()??, hms.next()??, hms.next().unwrap_or(Some(0))?);
+        h * 3600 + mi * 60 + s
+    };
+    Some((ymd_to_days(y as i32, m as u32, d as u32), secs))
+}
+
+fn format_interval_datetime(days: i64, secs: i64) -> String {
+    let (y, m, d) = days_to_ymd(days);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+/// INTERVAL expansion over a DATETIME key: `FIRST + k * n UNIT` for
+/// `k = 0, 1, …` until it reaches LAST exactly (TiDB 8200 otherwise).
+fn expand_datetime_interval(
+    interval: &str,
+    n: i64,
+    unit: &str,
+    first: &str,
+    last: &str,
+) -> Result<Vec<PartitionDef>> {
+    let unsupported_unit = || {
+        Error::new(
+            8200,
+            "Unsupported INTERVAL partitioning, only supports YEAR, QUARTER, MONTH, WEEK, DAY, HOUR, MINUTE and SECOND as time unit",
+        )
+    };
+    let bad_value =
+        || Error::new(8200, "Unsupported INTERVAL partitioning: Error when generating partition values");
+    let (first_days, first_secs) = parse_interval_datetime(first).ok_or_else(bad_value)?;
+    let (last_days, last_secs) = parse_interval_datetime(last).ok_or_else(bad_value)?;
+    let first_text = format_interval_datetime(first_days, first_secs);
+    let last_text = format_interval_datetime(last_days, last_secs);
+    let advance = |count: i64| -> Result<String> {
+        let step = n * count;
+        let (days, secs) = match unit {
+            "SECOND" | "SECONDS" => (0, step),
+            "MINUTE" | "MINUTES" => (0, step * 60),
+            "HOUR" | "HOURS" => (0, step * 3600),
+            "DAY" | "DAYS" => (step, 0),
+            "WEEK" | "WEEKS" => (7 * step, 0),
+            "MONTH" | "MONTHS" | "QUARTER" | "QUARTERS" | "YEAR" | "YEARS" => {
+                let months = match unit {
+                    "QUARTER" | "QUARTERS" => 3 * step,
+                    "YEAR" | "YEARS" => 12 * step,
+                    _ => step,
+                };
+                let date = first_text.split(' ').next().unwrap_or_default();
+                let moved = add_months_ymd(date, months)?;
+                let (d, _) = parse_interval_datetime(&moved).ok_or_else(bad_value)?;
+                return Ok(format_interval_datetime(d, first_secs));
+            }
+            _ => return Err(unsupported_unit()),
+        };
+        let total = first_secs + secs;
+        Ok(format_interval_datetime(
+            first_days + days + total.div_euclid(86_400),
+            total.rem_euclid(86_400),
+        ))
+    };
+    let mut defs = Vec::new();
+    let mut k = 0i64;
+    loop {
+        let cur = advance(k)?;
+        if cur > last_text {
+            return Err(Error::new(
+                8200,
+                format!(
+                    "Unsupported INTERVAL: expr ({last}) not matching FIRST + n INTERVALs ({first} + n * {})",
+                    interval.trim()
+                ),
+            ));
+        }
+        let mut d = PartitionDef::named(format!("P_LT_{cur}"));
+        d.less_than = Some(format!("'{cur}'"));
+        defs.push(d);
+        if cur == last_text {
+            break;
+        }
+        k += 1;
+        if k > 10_000 {
             break;
         }
     }

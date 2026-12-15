@@ -1182,7 +1182,9 @@ impl Domain {
         // A BDR role (`ADMIN SET BDR ROLE`) refuses DDL that cannot replicate.
         sealdb_ddl::check_bdr_restricted(stmt, &snapshot, current_db, &self.bdr_role())?;
         let id = inner.jobs.last().map(|job| job.id + 1).unwrap_or(1);
-        inner.jobs.push(Job::from_stmt(id, stmt, current_db));
+        let mut job = Job::from_stmt(id, stmt, current_db);
+        job.query = sealdb_ddl::query_text().unwrap_or_default();
+        inner.jobs.push(job);
         let result = execute_ddl(
             &mut inner.meta,
             &snapshot,
@@ -1268,6 +1270,17 @@ impl Domain {
             }
         }
         inner.infoschema = InfoSchema::from_meta(&inner.meta)?;
+        let rewritten = inner.jobs.last().and_then(|job| {
+            let part = inner
+                .infoschema
+                .table_by_name(&job.schema_name, &job.table_name)?
+                .partition
+                .as_ref()?;
+            sealdb_ddl::rewrite_interval_query(&job.query, part)
+        });
+        if let (Some(query), Some(job)) = (rewritten, inner.jobs.last_mut()) {
+            job.query = query;
+        }
         if persist {
             persist_meta(self.storage.as_ref(), &mut inner.meta)?;
             inner.defer_persist = false;

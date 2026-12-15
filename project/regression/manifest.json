@@ -440,7 +440,7 @@
     {
       "name": "ddl/partition",
       "wave": "R3",
-      "status": "pending",
+      "status": "green",
       "test": "t/ddl/partition.test",
       "result": "r/ddl/partition.result",
       "has_result": true,

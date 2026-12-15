@@ -859,6 +859,10 @@ pub fn alter_table(
                     current_db,
                     storage,
                 )?;
+                sealdb_expression::note_warning(
+                    sealdb_errno::ERR_UNKNOWN_ERROR,
+                    "The statistics of new partitions will be outdated after reorganizing partitions. Please use 'ANALYZE TABLE' statement if you want to update it now".to_string(),
+                );
             }
             AlterTableSpec::ExchangePartition {
                 partition,

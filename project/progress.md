@@ -6363,3 +6363,16 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - **EXPLAIN ANALYZE brief**：`explain.rs` 对无 access 的节点在 `access object` 列输出 `NULL`。
 - 验证：`-t planner/core/cbo --status green` → `PASS: memory=1`；`-s tikv` 同套 → `PASS: tikv=1`；`collation_misc` / `explain_complex_stats` / `planner/core/join_reorder2` 复跑 PASS；Gate A 全量 `--status green` → `PASS: memory=203 tikv=0 skipped=52`，无回归；TiKV 全量 `--status green --require-tikv` → `PASS: tikv=202 skipped=53`。
 - manifest：`planner/core/cbo` → `green`（green 203，R3 40/48，R3 pending 8）。
+
+### 2026-12-16 — `ddl/partition` 转绿（green 203→204，R3 40→41）
+
+- 套件与 `r/ddl/partition.result` 逐行一致（0 hunk）：
+  - **REMOVE PARTITIONING 丢行**：`remove_partitioning` 先建旧/新 handle 映射，搬行后经新抽出的 `move_index_entries` 迁移索引项，再清旧分区前缀（此前 `key(b)` 回表丢行）。
+  - **重分区告警**：`ALTER TABLE … PARTITION BY` 成功后追加 TiDB `AlterTablePartitioning` 的 1105 `The statistics of new partitions will be outdated after reorganizing partitions…`。
+  - **二进制字符集分区值**：按 `generatePartValuesWithTp`，binary 串列的 RANGE/LIST COLUMNS 值存成连接字符集字节的 `_binary 0x<hex>`（GBK 下亦然）；`compare_bound`/`list_literal_eq` 对 `_binary` 按原始字节比较，`SHOW CREATE TABLE`/`information_schema.partitions` 不再加引号。
+  - **多列 RANGE COLUMNS**：建表与 ADD PARTITION 按元组比较严格递增（`bound_tuple`/`bound_tuple_greater`）。
+  - **`ALTER TABLE … DROP KEY`**：解析桥改写为 `DROP INDEX`。
+  - **DATETIME INTERVAL 分区**：`INTERVAL (1 MINUTE)` 等子日单位按 `YYYY-MM-DD HH:MM:SS` 展开 `P_LT_<datetime>`；FIRST/LAST PARTITION 走 `temporal_interval`/`advance_interval_bound`（含 HOUR/MINUTE/SECOND），LAST 不整除时报 8200。
+  - **`ddl_jobs.QUERY`**：`Job` 新增 `query`（会话按语句文本经 `sealdb_ddl::set_query_text` 下发）；INTERVAL 语法糖按 TiDB `rewritePartitionQueryString` 替换为展开后的 `(PARTITION … VALUES LESS THAN …)` 列表。
+- 验证：`-t ddl/partition --status pending` → `PASS: memory=1`；Gate A 全量 `--status green` → `PASS: memory=204 tikv=0 skipped=51`，无回归；TiKV 全量 `--status green --require-tikv` → `PASS: tikv=203 skipped=52`（`executor/adapter` 为 `skip_tikv`）。
+- manifest：`ddl/partition` → `green`（green 204，R3 41/48，R3 pending 7）。

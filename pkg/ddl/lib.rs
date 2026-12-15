@@ -21,4 +21,5 @@ pub use create_table::{build_table_info, renumber_check_constraints};
 pub use ddl::execute_ddl;
 pub use index::check_index_ranges;
 pub use index::recover_index;
+pub use partition::{query_text, rewrite_interval_query, set_query_text};
 pub use table::{clear_table_keys, clear_table_keys_in_txn};

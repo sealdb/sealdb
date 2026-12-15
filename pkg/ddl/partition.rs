@@ -835,7 +835,26 @@ pub fn add_partitions(
             validate_range_columns_add_bounds(defs, &info, &key_cols)?;
         }
         // New RANGE bounds must be strictly increasing vs the current last bound.
-        if let Some(last) = existing_defs.last() {
+        let multi_column = existing_defs.last().is_some_and(|d| d.less_than.len() > 1)
+            || defs.iter().any(|d| !d.extra_bounds.is_empty());
+        if multi_column && let Some(last) = existing_defs.last() {
+            let ci = key_columns_ci(&info, &key_cols);
+            let mut prev: Vec<Option<String>> = last
+                .less_than
+                .iter()
+                .map(|b| Some(b.clone()).filter(|v| !v.eq_ignore_ascii_case("MAXVALUE")))
+                .collect();
+            for def in defs {
+                let cur = bound_tuple(def);
+                if !bound_tuple_greater(&cur, &prev, ci) {
+                    return Err(Error::new(
+                        1493,
+                        "VALUES LESS THAN value must be strictly increasing for each partition",
+                    ));
+                }
+                prev = cur;
+            }
+        } else if let Some(last) = existing_defs.last() {
             let strip = |s: &str| -> String {
                 let b = s.as_bytes();
                 if b.len() >= 2
@@ -1736,17 +1755,8 @@ pub fn first_partition(
 /// Date/MONTH/WEEK INTERVAL scheme still matches regenerating from the current
 /// FIRST bound (TiDB gets stuck once FIRST is day 28/29/30 of a short month).
 fn date_interval_scheme_ok(part: &PartitionInfo) -> bool {
-    let expr = part.interval_expr.trim();
-    if expr.is_empty() {
+    let Some((n, unit)) = temporal_interval(part) else {
         return false;
-    }
-    let parts: Vec<&str> = expr.split_whitespace().collect();
-    let (n, unit) = match parts.as_slice() {
-        [n, u] => match (n.parse::<i64>(), u.to_ascii_uppercase()) {
-            (Ok(n), u) if n > 0 => (n, u),
-            _ => return false,
-        },
-        _ => return false,
     };
     let bounds: Vec<String> = part
         .definitions
@@ -1766,15 +1776,7 @@ fn date_interval_scheme_ok(part: &PartitionInfo) -> bool {
     // of a month gets stuck).
     let mut index = 1i64;
     for expect in bounds.iter().skip(1) {
-        let next = match unit.as_str() {
-            "WEEK" | "WEEKS" => add_days_ymd_str(&bounds[0], 7 * n * index),
-            "DAY" | "DAYS" => add_days_ymd_str(&bounds[0], n * index),
-            "MONTH" | "MONTHS" => add_months_ymd_str(&bounds[0], n * index),
-            "YEAR" | "YEARS" => add_months_ymd_str(&bounds[0], 12 * n * index),
-            "QUARTER" | "QUARTERS" => add_months_ymd_str(&bounds[0], 3 * n * index),
-            _ => return false,
-        };
-        let Some(next) = next else {
+        let Some(next) = advance_interval_bound(&bounds[0], n, &unit, index) else {
             return false;
         };
         if &next != expect {
@@ -1783,6 +1785,49 @@ fn date_interval_scheme_ok(part: &PartitionInfo) -> bool {
         index += 1;
     }
     true
+}
+
+/// `(n, UNIT)` of a temporal `INTERVAL (n UNIT)` expression.
+fn temporal_interval(part: &PartitionInfo) -> Option<(i64, String)> {
+    let parts: Vec<&str> = part.interval_expr.split_whitespace().collect();
+    match parts.as_slice() {
+        [n, u] => n
+            .parse::<i64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(|n| (n, u.to_ascii_uppercase())),
+        _ => None,
+    }
+}
+
+/// `base + count * n UNIT` in the bound's own text form.
+fn advance_interval_bound(base: &str, n: i64, unit: &str, count: i64) -> Option<String> {
+    let seconds = match unit {
+        "WEEK" | "WEEKS" => return add_days_ymd_str(base, 7 * n * count),
+        "DAY" | "DAYS" => return add_days_ymd_str(base, n * count),
+        "MONTH" | "MONTHS" => return add_months_ymd_str(base, n * count),
+        "YEAR" | "YEARS" => return add_months_ymd_str(base, 12 * n * count),
+        "QUARTER" | "QUARTERS" => return add_months_ymd_str(base, 3 * n * count),
+        "HOUR" | "HOURS" => 3600,
+        "MINUTE" | "MINUTES" => 60,
+        "SECOND" | "SECONDS" => 1,
+        _ => return None,
+    };
+    let (date, time) = base.split_once(' ')?;
+    let mut ymd = date.split('-').map(|p| p.parse::<i64>().ok());
+    let (y, m, d) = (ymd.next()??, ymd.next()??, ymd.next()??);
+    let mut hms = time.split(':').map(|p| p.parse::<i64>().ok());
+    let (h, mi, s) = (hms.next()??, hms.next()??, hms.next()??);
+    let total = h * 3600 + mi * 60 + s + seconds * n * count;
+    let days = ymd_to_days_local(y as i32, m as u32, d as u32) + total.div_euclid(86_400);
+    let secs = total.rem_euclid(86_400);
+    let (ny, nm, nd) = days_to_ymd_local(days);
+    Some(format!(
+        "{ny:04}-{nm:02}-{nd:02} {:02}:{:02}:{:02}",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    ))
 }
 
 fn add_days_ymd_str(date: &str, days: i64) -> Option<String> {
@@ -1909,6 +1954,9 @@ pub fn last_partition(
     }
     let step = match resolve_numeric_interval_step(part) {
         Some(s) => s,
+        None if date_interval_scheme_ok(part) => {
+            return last_partition_temporal(meta, db.id, info, bound);
+        }
         None => {
             return Err(Error::new(
                 ERR_UNSUPPORTED_DDL_OPERATION,
@@ -1979,6 +2027,82 @@ pub fn last_partition(
     }
     part.num = part.definitions.len() as u64;
     meta.update_table(db.id, &info)?;
+    meta.gen_schema_version()?;
+    Ok(())
+}
+
+/// LAST PARTITION over a DATE/DATETIME INTERVAL table: TiDB regenerates
+/// `FIRST + k * INTERVAL` and appends every bound past the current last one up
+/// to (and exactly hitting) the new LAST.
+fn last_partition_temporal(
+    meta: &mut Mutator,
+    db_id: i64,
+    mut info: TableInfo,
+    bound: &str,
+) -> Result<()> {
+    let part = info.partition.as_ref().unwrap();
+    if part.interval_maxvalue || part.definitions.iter().any(|d| d.is_maxvalue()) {
+        return Err(Error::new(
+            ERR_UNSUPPORTED_DDL_OPERATION,
+            "Unsupported LAST PARTITION when MAXVALUE partition exists",
+        ));
+    }
+    let (n, unit) = temporal_interval(part).unwrap();
+    let bounds: Vec<String> = part
+        .definitions
+        .iter()
+        .filter(|d| !d.name.o().eq_ignore_ascii_case("P_NULL"))
+        .filter_map(|d| d.less_than.first().map(|s| s.trim_matches('\'').to_string()))
+        .collect();
+    let first = bounds.first().cloned().unwrap_or_default();
+    let last = bounds.last().cloned().unwrap_or_default();
+    let target = bound.trim().trim_matches('\'').to_string();
+    let interval_expr = part.interval_expr.clone();
+    let mismatch = || {
+        Error::new(
+            ERR_UNSUPPORTED_DDL_OPERATION,
+            format!(
+                "Unsupported INTERVAL: expr ({bound}) not matching FIRST + n INTERVALs ({last} + n * {interval_expr})"
+            ),
+        )
+    };
+    if target <= last {
+        return Err(mismatch());
+    }
+    let mut added = Vec::new();
+    let mut k = bounds.len() as i64;
+    loop {
+        let cur = advance_interval_bound(&first, n, &unit, k).ok_or_else(mismatch)?;
+        if cur > target {
+            return Err(mismatch());
+        }
+        added.push(cur.clone());
+        if cur == target {
+            break;
+        }
+        k += 1;
+    }
+    let part = info.partition.as_mut().unwrap();
+    for cur in added {
+        let new_name = format!("P_LT_{cur}");
+        if part
+            .definitions
+            .iter()
+            .any(|d| d.name.o().eq_ignore_ascii_case(&new_name))
+        {
+            return Err(Error::new(
+                ERR_SAME_NAME_PARTITION,
+                format!("Duplicate partition name {new_name}"),
+            ));
+        }
+        part.definitions.push(PartitionDefinition::new(
+            meta.gen_global_id()?,
+            new_name,
+            vec![format!("'{cur}'")],
+        ));
+    }
+    part.num = part.definitions.len() as u64;
+    meta.update_table(db_id, &info)?;
     meta.gen_schema_version()?;
     Ok(())
 }
@@ -2083,10 +2207,10 @@ pub fn remove_partitioning(
     let mut next_handle = 30001i64;
     let mut max_new = 0i64;
     let mut moves: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
-    for id in &old_ids {
-        if *id == info.id {
-            continue;
-        }
+    let mut handles: std::collections::HashMap<(i64, i64), (i64, i64)> =
+        std::collections::HashMap::new();
+    let merged: Vec<i64> = old_ids.iter().copied().filter(|id| *id != info.id).collect();
+    for id in &merged {
         let start = gen_table_record_prefix(*id);
         let end = next_prefix(start.as_bytes());
         let pairs = txn.scan(start.as_bytes(), &end)?;
@@ -2106,20 +2230,23 @@ pub fn remove_partitioning(
                 max_new = max_new.max(h);
                 h
             };
+            handles.insert((*id, handle), (info.id, final_handle));
             let dest = encode_row_key_with_handle(info.id, final_handle);
             moves.push((key, dest.as_bytes().to_vec(), raw));
-        }
-        // Wipe the rest of the physical table prefix (indexes, etc.).
-        let start = encode_table_prefix(*id);
-        let end = next_prefix(start.as_bytes());
-        let pairs = txn.scan(start.as_bytes(), &end)?;
-        for (key, _) in pairs {
-            txn.delete(&key)?;
         }
     }
     for (old_key, new_key, raw) in moves {
         txn.set(&new_key, &raw)?;
         txn.delete(&old_key)?;
+    }
+    move_index_entries(txn.as_mut(), &info, &merged, &handles)?;
+    for id in &merged {
+        // Wipe the rest of the physical table prefix (stale entries).
+        let start = encode_table_prefix(*id);
+        let end = next_prefix(start.as_bytes());
+        for (key, _) in txn.scan(start.as_bytes(), &end)? {
+            txn.delete(&key)?;
+        }
     }
     txn.commit()?;
     if max_new > 0 {
@@ -2361,14 +2488,41 @@ fn repartition_rows(
         txn.set(dest_key.as_bytes(), &raw)?;
         txn.delete(&old_key)?;
     }
-    // Secondary-index entries travel with their row: keep the encoded index
-    // columns, but swap the physical-table prefix and the trailing handle.
+    move_index_entries(txn.as_mut(), old_info, old_ids, &handles)?;
+    // The old physical tables are no longer referenced; drop any leftovers.
+    for old_id in old_ids {
+        if new_ids.contains(old_id) {
+            continue;
+        }
+        let start = encode_table_prefix(*old_id);
+        let end = next_prefix(start.as_bytes());
+        let pairs = txn.scan(start.as_bytes(), &end)?;
+        for (key, _) in pairs {
+            txn.delete(&key)?;
+        }
+    }
+    txn.commit()?;
+    if max_new > 0 {
+        meta.bump_handle(old_info.id, max_new)?;
+    }
+    Ok(())
+}
+
+/// Secondary-index entries travel with their row: keep the encoded index
+/// columns, but swap the physical-table prefix and the trailing handle.
+/// `handles` maps `(old physical id, old handle)` to its new location.
+fn move_index_entries(
+    txn: &mut dyn sealdb_kv::Transaction,
+    info: &TableInfo,
+    old_ids: &[i64],
+    handles: &std::collections::HashMap<(i64, i64), (i64, i64)>,
+) -> Result<()> {
     let mut index_moves: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
     for old_id in old_ids {
-        for index in &old_info.indices {
+        for index in &info.indices {
             // A clustered integer PRIMARY KEY is the row handle: no separate
             // index entry exists for it.
-            if index.primary && old_info.pk_is_handle {
+            if index.primary && info.pk_is_handle {
                 continue;
             }
             let start = encode_index_seek_key(*old_id, index.id, &[]);
@@ -2407,22 +2561,6 @@ fn repartition_rows(
     for (old_key, new_key, new_value) in index_moves {
         txn.set(&new_key, &new_value)?;
         txn.delete(&old_key)?;
-    }
-    // The old physical tables are no longer referenced; drop any leftovers.
-    for old_id in old_ids {
-        if new_ids.contains(old_id) {
-            continue;
-        }
-        let start = encode_table_prefix(*old_id);
-        let end = next_prefix(start.as_bytes());
-        let pairs = txn.scan(start.as_bytes(), &end)?;
-        for (key, _) in pairs {
-            txn.delete(&key)?;
-        }
-    }
-    txn.commit()?;
-    if max_new > 0 {
-        meta.bump_handle(old_info.id, max_new)?;
     }
     Ok(())
 }
@@ -2467,6 +2605,34 @@ fn range_bounds(
                 });
             if string_col && bound.parse::<i64>().is_ok() {
                 *bound = format!("'{bound}'");
+            }
+        }
+        for (i, bound) in out.iter_mut().enumerate() {
+            if bound.eq_ignore_ascii_case("MAXVALUE") {
+                continue;
+            }
+            let binary_col = key_cols
+                .get(i)
+                .and_then(|name| {
+                    info.columns
+                        .iter()
+                        .find(|c| c.name.o().eq_ignore_ascii_case(name))
+                })
+                .is_some_and(|c| {
+                    matches!(
+                        c.field_type.tp,
+                        sealdb_types::field_type::TYPE_STRING
+                            | sealdb_types::field_type::TYPE_VAR_STRING
+                            | sealdb_types::field_type::TYPE_VARCHAR
+                    ) && c.field_type.charset.eq_ignore_ascii_case("binary")
+                });
+            if binary_col {
+                let text = if is_quoted_literal(bound) {
+                    sealdb_meta::unescape_mysql_string(&bound[1..bound.len() - 1])
+                } else {
+                    bound.clone()
+                };
+                *bound = crate::list_partition::binary_key_bound(&text);
             }
         }
     }
@@ -2567,8 +2733,50 @@ fn reject_negative_unsigned_bounds(
     Ok(())
 }
 
+/// One RANGE COLUMNS bound tuple; `None` is `MAXVALUE`.
+fn bound_tuple(def: &PartitionDef) -> Vec<Option<String>> {
+    std::iter::once(&def.less_than)
+        .chain(def.extra_bounds.iter())
+        .map(|b| b.clone().filter(|v| !v.eq_ignore_ascii_case("MAXVALUE")))
+        .collect()
+}
+
+/// TiDB `checkRangeColumnsPartitionValue`: multi-column bounds compare as
+/// tuples, column by column, with `MAXVALUE` above every value.
+fn bound_tuple_greater(cur: &[Option<String>], prev: &[Option<String>], ci: bool) -> bool {
+    for (c, p) in cur.iter().zip(prev.iter()) {
+        let ord = match (c, p) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(c), Some(p)) => {
+                let (c, p) = (strip_bound_literal(c), strip_bound_literal(p));
+                match (c.parse::<i128>(), p.parse::<i128>()) {
+                    (Ok(a), Ok(b)) => a.cmp(&b),
+                    _ => sealdb_meta::model::compare_partition_strings(&c, &p, ci),
+                }
+            }
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord == std::cmp::Ordering::Greater;
+        }
+    }
+    false
+}
+
 /// CREATE RANGE: consecutive LESS THAN bounds must strictly increase (1493).
 fn validate_range_create_increasing(defs: &[PartitionDef], ci: bool) -> Result<()> {
+    if defs.iter().any(|d| !d.extra_bounds.is_empty()) {
+        for pair in defs.windows(2) {
+            if !bound_tuple_greater(&bound_tuple(&pair[1]), &bound_tuple(&pair[0]), ci) {
+                return Err(Error::new(
+                    1493,
+                    "VALUES LESS THAN value must be strictly increasing for each partition",
+                ));
+            }
+        }
+        return Ok(());
+    }
     let mut prev: Option<&str> = None;
     for def in defs {
         let Some(bound) = def.less_than.as_deref() else {
@@ -3216,4 +3424,123 @@ fn move_recreated_indexes_to_end(
     }
     kept.extend(moved);
     info.indices = kept;
+}
+
+thread_local! {
+    /// Text of the statement executing on this thread (`ddl_jobs.QUERY`).
+    static QUERY_TEXT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_query_text(sql: Option<String>) {
+    QUERY_TEXT.with(|slot| *slot.borrow_mut() = sql);
+}
+
+pub fn query_text() -> Option<String> {
+    QUERY_TEXT.with(|slot| slot.borrow().clone())
+}
+
+/// TiDB `rewritePartitionQueryString`: the INTERVAL syntactic sugar in the
+/// job query is replaced by the generated `(PARTITION … VALUES LESS THAN …)`
+/// list. `None` when `sql` carries no INTERVAL clause.
+pub fn rewrite_interval_query(sql: &str, part: &PartitionInfo) -> Option<String> {
+    let (start, end) = interval_sugar_span(sql)?;
+    let defs = part
+        .definitions
+        .iter()
+        .map(|d| {
+            format!(
+                "PARTITION `{}` VALUES LESS THAN ({})",
+                d.name.o(),
+                d.less_than.join(",")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",\n ");
+    Some(format!("{}({defs}){}", &sql[..start], &sql[end..]))
+}
+
+fn interval_sugar_span(sql: &str) -> Option<(usize, usize)> {
+    let upper = sql.to_ascii_uppercase();
+    let by = upper.find("PARTITION BY")?;
+    let mut search = by;
+    let start = loop {
+        let idx = search + upper[search..].find("INTERVAL")?;
+        let before_ok = idx == 0 || !upper.as_bytes()[idx - 1].is_ascii_alphanumeric();
+        let after = skip_ws(&upper, idx + "INTERVAL".len());
+        if before_ok && upper.as_bytes().get(after) == Some(&b'(') {
+            break idx;
+        }
+        search = idx + "INTERVAL".len();
+    };
+    let mut end = balanced_paren_end(&upper, skip_ws(&upper, start + "INTERVAL".len()))?;
+    loop {
+        let pos = skip_ws(&upper, end);
+        if let Some(p) = eat_words(&upper, pos, &["FIRST", "PARTITION", "LESS", "THAN"])
+            .or_else(|| eat_words(&upper, pos, &["LAST", "PARTITION", "LESS", "THAN"]))
+        {
+            end = balanced_paren_end(&upper, skip_ws(&upper, p))?;
+        } else if let Some(p) = eat_words(&upper, pos, &["NULL", "PARTITION"])
+            .or_else(|| eat_words(&upper, pos, &["MAXVALUE", "PARTITION"]))
+        {
+            end = p;
+        } else {
+            break;
+        }
+    }
+    Some((start, end))
+}
+
+fn skip_ws(s: &str, mut pos: usize) -> usize {
+    let bytes = s.as_bytes();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+fn eat_words(s: &str, mut pos: usize, words: &[&str]) -> Option<usize> {
+    for (i, word) in words.iter().enumerate() {
+        if i > 0 {
+            let next = skip_ws(s, pos);
+            if next == pos {
+                return None;
+            }
+            pos = next;
+        }
+        if !s[pos..].starts_with(word) {
+            return None;
+        }
+        pos += word.len();
+    }
+    match s.as_bytes().get(pos) {
+        Some(b) if b.is_ascii_alphanumeric() || *b == b'_' => None,
+        _ => Some(pos),
+    }
+}
+
+fn balanced_paren_end(s: &str, pos: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(pos) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate().skip(pos) {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None => match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    None
 }

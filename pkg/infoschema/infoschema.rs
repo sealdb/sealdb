@@ -77,6 +77,7 @@ pub struct DdlJobInfo {
     pub job_type: String,
     pub schema_state: String,
     pub state: String,
+    pub query: String,
 }
 
 thread_local! {

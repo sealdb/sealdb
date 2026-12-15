@@ -1039,7 +1039,43 @@ pub fn compare_partition_strings(a: &str, b: &str, ci: bool) -> Ordering {
     compare_strings(a, b, ci)
 }
 
+/// Raw bytes of a `_binary 0x<hex>` bound — the form TiDB stores for a
+/// binary-charset key column (`generatePartValuesWithTp`).
+pub fn binary_bound_bytes(bound: &str) -> Option<Vec<u8>> {
+    let hex = bound.strip_prefix("_binary 0x")?;
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// `_binary 0x<hex>` spelling of raw key bytes.
+pub fn binary_bound_text(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(10 + bytes.len() * 2);
+    out.push_str("_binary 0x");
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// SQL text of a LIST string literal: `_binary 0x…` stays bare, anything else
+/// is single-quoted.
+pub fn render_list_string_literal(s: &str) -> String {
+    if binary_bound_bytes(s).is_some() {
+        s.to_string()
+    } else {
+        format!("'{}'", escape_mysql_string(s))
+    }
+}
+
 fn compare_bound(value: &Datum, bound: &str, ci: bool) -> Option<Ordering> {
+    if let (Datum::Bytes(v), Some(b)) = (value, binary_bound_bytes(bound)) {
+        return Some(v.as_slice().cmp(b.as_slice()));
+    }
     let raw = strip_bound_quotes(bound);
     let unescaped = unescape_mysql_string(raw);
     let bound = unescaped.as_str();
@@ -1387,7 +1423,12 @@ fn list_literal_from_datum(value: &Datum) -> Option<ListLiteral> {
         Datum::I64(v) => Some(ListLiteral::Number(v.to_string())),
         Datum::Year(v) => Some(ListLiteral::Number(v.to_string())),
         Datum::U64(v) => Some(ListLiteral::Number(v.to_string())),
-        Datum::Bytes(b) => Some(ListLiteral::String(String::from_utf8_lossy(b).into_owned())),
+        Datum::Bytes(b) => Some(ListLiteral::String(match std::str::from_utf8(b) {
+            Ok(text) => text.to_string(),
+            // Non-UTF-8 key bytes (a GBK literal stored in VARBINARY) keep
+            // their exact value for the `_binary` comparison.
+            Err(_) => binary_bound_text(b),
+        })),
         Datum::Decimal(d) => Some(ListLiteral::Number(d.to_string())),
         Datum::Time(t) => Some(ListLiteral::String(t.to_string())),
         _ => None,
@@ -1417,6 +1458,12 @@ fn list_literal_eq(a: &ListLiteral, b: &ListLiteral, ci: bool) -> bool {
                 (Ok(xv), Ok(yv)) => xv == yv,
                 _ => x == y,
             }
+        }
+        (ListLiteral::String(x), ListLiteral::String(y))
+            if binary_bound_bytes(x).is_some() || binary_bound_bytes(y).is_some() =>
+        {
+            let bytes = |s: &str| binary_bound_bytes(s).unwrap_or_else(|| s.as_bytes().to_vec());
+            bytes(x) == bytes(y)
         }
         (ListLiteral::String(x), ListLiteral::String(y)) => {
             compare_strings(x, y, ci) == Ordering::Equal || date_midnight_eq(x, y)

@@ -263,13 +263,28 @@ fn coerce_list_row(
             .columns
             .iter()
             .find(|c| c.name.o().eq_ignore_ascii_case(col_name));
-        out.push(coerce_list_literal(
-            lit,
-            col.map(|c| c.field_type.tp),
-            list_columns,
-        )?);
+        let literal = coerce_list_literal(lit, col.map(|c| c.field_type.tp), list_columns)?;
+        let binary_key = list_columns
+            && col.is_some_and(|c| {
+                is_string_tp(c.field_type.tp) && c.field_type.charset.eq_ignore_ascii_case("binary")
+            });
+        out.push(match literal {
+            ListLiteral::String(s) if binary_key => ListLiteral::String(binary_key_bound(&s)),
+            other => other,
+        });
     }
     Ok(out)
+}
+
+/// TiDB `generatePartValuesWithTp`: a value on a binary-charset key column is
+/// kept as its `character_set_connection` bytes and spelled `_binary 0x…`.
+pub(crate) fn binary_key_bound(text: &str) -> String {
+    if sealdb_meta::binary_bound_bytes(text).is_some() {
+        return text.to_string();
+    }
+    let bytes = sealdb_expression::connection_charset_bytes(text)
+        .unwrap_or_else(|| text.as_bytes().to_vec());
+    sealdb_meta::binary_bound_text(&bytes)
 }
 
 fn coerce_list_literal(

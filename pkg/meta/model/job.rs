@@ -70,6 +70,8 @@ pub struct Job {
     pub table_name: String,
     pub state: JobState,
     pub schema_state: SchemaState,
+    #[serde(default)]
+    pub query: String,
 }
 
 impl Job {
@@ -139,6 +141,7 @@ impl Job {
             table_name,
             state: JobState::Running,
             schema_state: STATE_PUBLIC,
+            query: String::new(),
         }
     }
 }

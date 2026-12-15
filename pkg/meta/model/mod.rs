@@ -15,7 +15,8 @@ pub use job::{
 };
 pub use partition::{
     ListInEntry, ListLiteral, PartitionDefinition, PartitionInfo, PartitionType,
-    compare_partition_strings, escape_mysql_string, unescape_mysql_string,
+    binary_bound_bytes, binary_bound_text, compare_partition_strings, escape_mysql_string,
+    render_list_string_literal, unescape_mysql_string,
 };
 pub use table::{
     CheckConstraint, ClusteredIndexMode, ForeignKeyInfo, SequenceInfo, TableInfo, TtlInfo,
