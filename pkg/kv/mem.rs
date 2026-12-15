@@ -497,6 +497,16 @@ impl Transaction for MemTransaction {
         Ok(out)
     }
 
+    fn scan_snapshot(&mut self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        for (k, versions) in self.snapshot.range(start.to_vec()..end.to_vec()) {
+            if let Some(value) = value_at(versions, self.read_ts) {
+                out.push((k.clone(), value));
+            }
+        }
+        Ok(out)
+    }
+
     fn get_for_update(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.get_locked(key, RowLock::Exclusive, LockWait::Block)
     }

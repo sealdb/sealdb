@@ -76,6 +76,7 @@ pub fn name_of(code: i32) -> &'static str {
         errcode::ERR_WRONG_NUMBER_OF_COLUMNS_IN_SELECT => "ErrWrongNumberOfColumnsInSelect",
         errcode::ERR_INCORRECT_USAGE => "ErrWrongUsage",
         errcode::ERR_VIEW_WRONG_LIST => "ErrViewWrongList",
+        errcode::ERR_INVALID_LATERAL_JOIN => "ErrInvalidLateralJoin",
         errcode::ERR_VIEW_NO_EXPLAIN => "ErrViewNoExplain",
         errcode::ERR_DUP_FIELDNAME => "ErrDupFieldName",
         errcode::ERR_FIELD_SPECIFIED_TWICE => "ErrFieldSpecifiedTwice",

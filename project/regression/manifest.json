@@ -980,7 +980,7 @@
     {
       "name": "executor/sample",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/executor/sample.test",
       "result": "r/executor/sample.result",
       "has_result": true,
@@ -2076,7 +2076,7 @@
     {
       "name": "planner/core/lateral_join",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/lateral_join.test",
       "result": "r/planner/core/lateral_join.result",
       "has_result": true,

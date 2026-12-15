@@ -27,6 +27,11 @@ pub struct TableName {
     /// `/*+ NO_INDEX_LOOKUP_PUSHDOWN(t) */` forbids push-down for this table
     /// (wins over the hint and over `tidb_index_lookup_pushdown_policy`).
     pub no_index_lookup_pushdown: bool,
+    /// `LATERAL` derived table (`FROM t1, LATERAL (SELECT …) dt`): the right
+    /// side may reference columns of the preceding FROM items.
+    pub lateral: bool,
+    /// `TABLESAMPLE REGIONS()` on this table factor (TiDB region sampling).
+    pub tablesample_regions: bool,
 }
 
 impl TableName {
@@ -43,6 +48,8 @@ impl TableName {
             as_of_ts: None,
             index_lookup_pushdown: false,
             no_index_lookup_pushdown: false,
+            lateral: false,
+            tablesample_regions: false,
         }
     }
 

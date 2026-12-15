@@ -79,6 +79,38 @@ fn push_into(
         return plan;
     }
     match plan {
+        // Lateral `Apply(CARTESIAN inner join)`: WHERE conjuncts that only
+        // reference outer columns filter the Build side before the probe runs.
+        PhysicalPlan::Apply {
+            child,
+            filter: apply_filter,
+            probe: Some(probe),
+            info,
+        } if info.as_deref() == Some("CARTESIAN inner join") => {
+            let mut probe_tables = std::collections::HashSet::new();
+            super::explain::collect_plan_tables(&probe, &mut probe_tables);
+            let (pushable, residual): (Vec<ExprNode>, Vec<ExprNode>) =
+                conjuncts.into_iter().partition(|expr| {
+                    expr.referenced_columns().iter().all(|(table, _)| {
+                        table.as_deref().is_none_or(|t| !probe_tables.contains(&t.to_ascii_lowercase()))
+                    })
+                });
+            let mut child = *child;
+            for expr in &pushable {
+                child = predicate_push_down(child, expr, is, current_db);
+            }
+            let apply = PhysicalPlan::Apply {
+                child: Box::new(child),
+                filter: apply_filter,
+                probe: Some(probe),
+                info,
+            };
+            if residual.is_empty() {
+                apply
+            } else {
+                wrap_residual(apply, residual)
+            }
+        }
         // An MVIndex merge keeps its `JSON_OVERLAPS` re-check at the merge root
         // (TiDB cannot push it into the cop task). The predicate pushdown has
         // already folded the WHERE conjuncts into the merge arms and the probe

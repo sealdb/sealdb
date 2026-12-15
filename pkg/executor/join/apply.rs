@@ -7,7 +7,9 @@ use crate::builder::ExecutorBuilder;
 use crate::cte::with_isolated_shared_ctes;
 use crate::internal::exec::{Executor, QueryResult};
 use sealdb_domain::Domain;
-use sealdb_errno::{ERR_SUBQUERY_NO_1_ROW, ERR_UNKNOWN_ERROR, Error, Result};
+use sealdb_errno::{
+    ERR_SUBQUERY_NO_1_ROW, ERR_UNKNOWN_ERROR, ERR_VIEW_WRONG_LIST, Error, Result,
+};
 use sealdb_expression::{
     CollateMode, collation_mode, compare_under, eval_expr_with_row, eval_filter, truthy,
     with_collation,
@@ -111,6 +113,222 @@ impl Executor for NestedLoopApplyExec {
     fn schema(&self) -> &[String] {
         &self.schema
     }
+}
+
+/// Lateral derived table execution (`FROM t1, LATERAL (SELECT …) lat`).
+///
+/// The outer Build child feeds each row to the correlated lateral subquery;
+/// references to outer columns are bound to literals before the inner query is
+/// planned/executed, and every inner row is appended to its outer row (inner
+/// join semantics).
+pub struct LateralApplyExec {
+    child: Box<dyn Executor>,
+    inner_select: SelectStmt,
+    alias: String,
+    cte_columns: Vec<String>,
+    outer_projection: Option<Vec<String>>,
+    outer_aliases: Vec<String>,
+    domain: Arc<Domain>,
+    current_db: String,
+    txn: Arc<TxnHandle>,
+    schema: Vec<String>,
+    rows: Vec<Vec<Datum>>,
+    emitted: bool,
+}
+
+impl LateralApplyExec {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        child: Box<dyn Executor>,
+        inner_select: SelectStmt,
+        alias: String,
+        cte_columns: Vec<String>,
+        outer_projection: Option<Vec<String>>,
+        outer_aliases: Vec<String>,
+        domain: Arc<Domain>,
+        current_db: impl Into<String>,
+        txn: Arc<TxnHandle>,
+    ) -> Self {
+        Self {
+            child,
+            inner_select,
+            alias,
+            cte_columns,
+            outer_projection,
+            outer_aliases,
+            domain,
+            current_db: current_db.into(),
+            txn,
+            schema: Vec::new(),
+            rows: Vec::new(),
+            emitted: false,
+        }
+    }
+}
+
+fn strip_hidden_schema(name: &str) -> &str {
+    name.strip_prefix('\u{1}').unwrap_or(name)
+}
+
+fn table_col_suffix(name: &str) -> String {
+    let clean = name.replace('`', "");
+    let parts: Vec<&str> = clean.split('.').collect();
+    if parts.len() >= 2 {
+        format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        clean
+    }
+}
+
+impl Executor for LateralApplyExec {
+    fn open(&mut self) -> Result<()> {
+        self.child.open()?;
+        let raw_schema: Vec<String> = self.child.schema().to_vec();
+        let mut raw_rows = Vec::new();
+        while let Some(chunk) = self.child.next()? {
+            for i in 0..chunk.num_rows() {
+                raw_rows.push(chunk.get_row(i));
+            }
+        }
+        let (outer_schema, outer_rows) = if let Some(proj) = &self.outer_projection {
+            let mut indices = Vec::with_capacity(proj.len());
+            for want in proj {
+                let want_suffix = table_col_suffix(want);
+                let idx = raw_schema
+                    .iter()
+                    .position(|have| {
+                        let have = strip_hidden_schema(have);
+                        have.eq_ignore_ascii_case(want)
+                            || table_col_suffix(have).eq_ignore_ascii_case(&want_suffix)
+                    })
+                    .ok_or_else(|| {
+                        Error::new(
+                            ERR_UNKNOWN_ERROR,
+                            format!("lateral outer projection missing column {want}"),
+                        )
+                    })?;
+                indices.push(idx);
+            }
+            let rows = raw_rows
+                .into_iter()
+                .map(|row| {
+                    indices
+                        .iter()
+                        .map(|&i| row.get(i).cloned().unwrap_or(Datum::Null))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            (proj.clone(), rows)
+        } else {
+            let schema: Vec<String> = raw_schema
+                .iter()
+                .map(|raw| {
+                    let clean = strip_hidden_schema(raw);
+                    if clean.contains('.') {
+                        clean.to_string()
+                    } else if self.outer_aliases.len() == 1 {
+                        format!("{}.{}", self.outer_aliases[0], clean)
+                    } else {
+                        clean.to_string()
+                    }
+                })
+                .collect();
+            (schema, raw_rows)
+        };
+        let mut inner_names: Vec<String> = if !self.cte_columns.is_empty() {
+            self.cte_columns.clone()
+        } else {
+            cte_output_names_for_select(&self.inner_select)
+        };
+        inner_names = inner_names
+            .into_iter()
+            .map(|c| {
+                if c.contains('.') {
+                    c
+                } else {
+                    format!("{}.{}", self.alias, c)
+                }
+            })
+            .collect();
+        self.schema = outer_schema.clone();
+        self.schema.extend(inner_names.clone());
+        let mut cache = HashMap::new();
+        let mut out = Vec::new();
+        for outer_row in outer_rows {
+            let ctx = ApplyCtx {
+                domain: Arc::clone(&self.domain),
+                current_db: self.current_db.clone(),
+                txn: Arc::clone(&self.txn),
+                outer_table: self.outer_aliases.first().cloned(),
+                outer_with: None,
+                outer_schema: outer_schema.clone(),
+                outer_row: outer_row.clone(),
+                enclosing_tables: Vec::new(),
+                enclosing_cols: Vec::new(),
+            };
+            let bound = bind_select_with_cte_schemas(&self.inner_select, &ctx, &HashMap::new())?;
+            let result =
+                run_result_set(&ResultSetNode::Select(bound), &ctx, &mut cache)?;
+            if !self.cte_columns.is_empty()
+                && result.columns.len() != self.cte_columns.len()
+            {
+                return Err(Error::new(
+                    ERR_VIEW_WRONG_LIST,
+                    "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts",
+                ));
+            }
+            for inner_row in result.rows.into_iter() {
+                let mut row = outer_row.clone();
+                row.extend(inner_row);
+                out.push(row);
+            }
+        }
+        self.rows = out;
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<Option<Chunk>> {
+        if self.emitted {
+            return Ok(None);
+        }
+        self.emitted = true;
+        let mut chunk = Chunk::new(self.schema.len(), self.rows.len());
+        for row in self.rows.drain(..) {
+            chunk.append_row(row);
+        }
+        Ok(Some(chunk))
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.child.close()
+    }
+
+    fn schema(&self) -> &[String] {
+        &self.schema
+    }
+}
+
+fn cte_output_names_for_select(select: &SelectStmt) -> Vec<String> {
+    let mut names = Vec::new();
+    for field in &select.fields {
+        if let Some(name) = &field.as_name
+            && !name.is_empty()
+        {
+            names.push(name.clone());
+        } else if let ExprNode::Column(c) = &field.expr {
+            names.push(c.name.clone());
+        } else if let ExprNode::Value(v) = &field.expr
+            && v.datum == Datum::Bytes(b"*".to_vec())
+        {
+            // `SELECT *` lateral: fall back to the inner table's columns.
+            if let Some(from) = &select.from {
+                names.push(format!("{}.*", from.resolve_name()));
+            }
+        } else {
+            names.push(String::new());
+        }
+    }
+    names
 }
 
 /// Worker count for NestedLoopApply. Default 1 (serial); set

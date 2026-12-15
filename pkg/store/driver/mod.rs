@@ -234,6 +234,15 @@ impl TikvTransaction {
     }
 
     fn scan_pairs(&mut self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.scan_pairs_inner(start, end, true)
+    }
+
+    fn scan_pairs_inner(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        overlay: bool,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         if end <= start {
             return Ok(Vec::new());
         }
@@ -272,16 +281,18 @@ impl TikvTransaction {
         }
         // Apply local overlay within [start, end): drop scanned keys we
         // mutated, then insert non-deleted overlay entries.
-        out.retain(|(k, _)| !self.writes.contains_key(k));
-        for (key, value) in &self.writes {
-            if key.as_slice() < start || key.as_slice() >= end {
-                continue;
+        if overlay {
+            out.retain(|(k, _)| !self.writes.contains_key(k));
+            for (key, value) in &self.writes {
+                if key.as_slice() < start || key.as_slice() >= end {
+                    continue;
+                }
+                if let Some(v) = value {
+                    out.push((key.clone(), v.clone()));
+                }
             }
-            if let Some(v) = value {
-                out.push((key.clone(), v.clone()));
-            }
+            out.sort_by(|a, b| a.0.cmp(&b.0));
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
 }
@@ -397,6 +408,10 @@ impl Transaction for TikvTransaction {
 
     fn scan(&mut self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         self.scan_pairs(start, end)
+    }
+
+    fn scan_snapshot(&mut self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.scan_pairs_inner(start, end, false)
     }
 
     fn get_for_update(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {

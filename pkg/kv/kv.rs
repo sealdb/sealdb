@@ -60,6 +60,12 @@ pub trait Transaction: Send {
     fn set(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
     fn delete(&mut self, key: &[u8]) -> Result<()>;
     fn scan(&mut self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
+    /// Snapshot-only range scan: like `scan`, but ignores this transaction's
+    /// uncommitted writes/deletes (TiDB `TABLESAMPLE REGIONS()` reads committed
+    /// rows and skips the `UnionScan` overlay).
+    fn scan_snapshot(&mut self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.scan(start, end)
+    }
     /// Batch get. Default loops `get`; TiKV overrides with `batch_get` RPC.
     /// Missing keys are omitted from the result (TiKV semantics).
     fn batch_get(&mut self, keys: &[Vec<u8>]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {

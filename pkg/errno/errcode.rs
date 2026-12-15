@@ -494,3 +494,6 @@ pub const ERR_ILLEGAL_PRIVILEGE_LEVEL: i32 = 3619;
 /// MySQL `ER_INVALID_USE_OF_NULL` (1138): adding a PRIMARY KEY over a column
 /// that still contains NULL values.
 pub const ERR_INVALID_USE_OF_NULL: i32 = 1138;
+
+/// TiDB `ErrInvalidLateralJoin` (3809): an unsupported join form uses LATERAL.
+pub const ERR_INVALID_LATERAL_JOIN: i32 = 3809;

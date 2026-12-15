@@ -9,7 +9,10 @@ use sealdb_errno::{ERR_NO_DB, ERR_NO_SUCH_TABLE, Error, Result};
 use sealdb_kv::{LockWait, RowLock, TxnHandle};
 use sealdb_meta::TableInfo;
 use sealdb_parser::ast::{ExprNode, TableName};
-use sealdb_tablecodec::{decode_handle_from_row_key, decode_row};
+use sealdb_tablecodec::{
+    decode_handle_from_row_key, decode_row, encode_index_values, encode_row_key,
+    gen_table_record_prefix, next_prefix,
+};
 use sealdb_types::Datum;
 use sealdb_util::chunk::Chunk;
 use std::sync::Arc;
@@ -106,14 +109,18 @@ impl Executor for TableReaderExec {
         } else {
             info.physical_ids()
         };
-        let scanned = scan_table_filtered(
-            &self.txn,
-            &info,
-            self.lock,
-            self.wait,
-            &physical,
-            self.pushed.as_ref(),
-        )?;
+        let scanned = if self.table.tablesample_regions {
+            scan_table_sampled(&self.txn, &self.domain, &info, &physical)?
+        } else {
+            scan_table_filtered(
+                &self.txn,
+                &info,
+                self.lock,
+                self.wait,
+                &physical,
+                self.pushed.as_ref(),
+            )?
+        };
         let scanned_rows = scanned.len();
         // Heap tables expose the row handle as `_tidb_rowid` when referenced.
         // The hidden column must be in the schema *before* the pushed filter runs:
@@ -283,6 +290,103 @@ pub(crate) fn scan_table_in_txn(
         }
         Ok(rows)
     }
+}
+
+/// TiDB `TABLESAMPLE REGIONS()`: read committed rows only (ignoring this
+/// transaction's pending writes) and keep the first row of every region.
+/// Region boundaries come from the split keys recorded by `SPLIT TABLE`.
+fn scan_table_sampled(
+    handle: &TxnHandle,
+    domain: &Domain,
+    info: &TableInfo,
+    physical_ids: &[i64],
+) -> Result<Vec<ScannedRow>> {
+    handle.with_txn(|txn| scan_table_sampled_in_txn(txn, domain, info, physical_ids))
+}
+
+fn scan_table_sampled_in_txn(
+    txn: &mut dyn sealdb_kv::Transaction,
+    domain: &Domain,
+    info: &TableInfo,
+    physical_ids: &[i64],
+) -> Result<Vec<ScannedRow>> {
+    let boundaries: Vec<Vec<u8>> = domain.split_boundaries().iter().cloned().collect();
+    let mut sampled = Vec::new();
+    for &physical_id in physical_ids {
+        let prefix = gen_table_record_prefix(physical_id).into_bytes();
+        let end = next_prefix(&prefix);
+        let mut pairs = txn.scan_snapshot(&prefix, &end)?;
+        if pairs.is_empty() {
+            continue;
+        }
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let decoded = decode_scanned_rows(pairs.clone(), info, physical_id)?;
+        // Clustered (common-handle) rows are keyed in TiDB by their PK values,
+        // which is also how their split keys are encoded; use that logical key
+        // so region membership matches the planner's split points.
+        let entries: Vec<(Vec<u8>, ScannedRow)> = if info.common_handle {
+            let pk_offsets: Vec<usize> = info
+                .indices
+                .iter()
+                .find(|idx| idx.primary)
+                .map(|idx| idx.columns.iter().map(|c| c.offset as usize).collect())
+                .unwrap_or_default();
+            let mut entries: Vec<_> = pairs
+                .iter()
+                .zip(decoded.into_iter())
+                .map(|(pair, row)| {
+                    let pk_values: Vec<Datum> = pk_offsets
+                        .iter()
+                        .filter_map(|&off| row.values.get(off).cloned())
+                        .collect();
+                    let key = if pk_values.len() == pk_offsets.len() {
+                        encode_row_key(physical_id, &encode_index_values(&pk_values)).into_bytes()
+                    } else {
+                        pair.0.clone()
+                    };
+                    (key, row)
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        } else {
+            let mut entries: Vec<(Vec<u8>, ScannedRow)> = pairs
+                .into_iter()
+                .zip(decoded.into_iter())
+                .map(|(pair, row)| (pair.0, row))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+        let mut cuts: Vec<Vec<u8>> = vec![prefix.clone()];
+        for boundary in &boundaries {
+            if boundary.starts_with(&prefix)
+                && boundary.as_slice() > prefix.as_slice()
+                && boundary.as_slice() < end.as_slice()
+            {
+                cuts.push(boundary.clone());
+            }
+        }
+        cuts.sort();
+        cuts.dedup();
+        let mut idx = 0usize;
+        for r in 0..cuts.len() {
+            let region_start = cuts[r].as_slice();
+            let region_end = if r + 1 < cuts.len() {
+                cuts[r + 1].as_slice()
+            } else {
+                end.as_slice()
+            };
+            while idx < entries.len() && entries[idx].0.as_slice() < region_start {
+                idx += 1;
+            }
+            if idx < entries.len() && entries[idx].0.as_slice() < region_end {
+                sampled.push(entries[idx].1.clone());
+                idx += 1;
+            }
+        }
+    }
+    Ok(sampled)
 }
 
 pub(crate) fn decode_scanned_rows(

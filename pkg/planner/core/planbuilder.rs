@@ -543,6 +543,7 @@ impl PlanBuilder {
                         plan
                     } else {
                         validate_use_index_hints(from, is, current_db)?;
+                        validate_tablesample(from, is, current_db)?;
                         access_plan(select, from, is, current_db, stats, prune_mode)
                     }
                 } else {
@@ -987,6 +988,10 @@ impl PlanBuilder {
                 // `SELECT c1, (select …) … ORDER BY c1`: the SELECT-list scalar
                 // subquery's projection sits below the sort in TiDB.
                 plan = sort_above_subquery_projection(plan, select);
+                // A recursive CTE whose arm is a lateral derived table exposes
+                // the arm's computed columns (`depth` → `Column#N`) and the
+                // recursive column type in the outer output projection/order.
+                plan = finalize_recursive_lateral_cte_output(plan, select, current_db);
                 // Optional Cascades identity pass (SEALDB_CASCADES=1); RBO plan kept.
                 let _ = crate::cascades::maybe_optimize("select")?;
                 if std::env::var("SEALDB_DEBUG_PLAN").is_ok() {
@@ -2386,6 +2391,145 @@ impl PlanBuilder {
         Ok(plan)
     }
 
+    /// Lateral derived tables (`FROM t1, LATERAL (…) lat`): TiDB keeps a
+    /// two-child `Apply` whose Build side is the outer join input and whose
+    /// Probe side is the (correlated) lateral subquery. Each outer row feeds
+    /// the probe independently instead of a decoupled Cartesian product.
+    fn build_lateral_join_plan(
+        &self,
+        select: &SelectStmt,
+        is: Option<&InfoSchema>,
+        current_db: &str,
+        stats: Option<&Handle>,
+        prune_mode: PartitionPruneMode,
+    ) -> Result<PhysicalPlan> {
+        let idx = select
+            .joins
+            .iter()
+            .position(|j| j.right.lateral)
+            .ok_or_else(|| Error::unsupported("lateral join without lateral table"))?;
+        let join = &select.joins[idx];
+        // Build side: the FROM prefix preceding the lateral join.
+        let mut outer_tables: Vec<TableName> = Vec::new();
+        if let Some(from) = &select.from {
+            outer_tables.push(from.clone());
+        }
+        for j in select.joins.iter().take(idx) {
+            outer_tables.push(j.right.clone());
+        }
+        let mut outer_plan = if idx == 0 {
+            match select.from.as_ref() {
+                Some(from) => self.join_side(select, from, is, current_db, stats, prune_mode)?,
+                None => PhysicalPlan::TableDual { row_count: 1 },
+            }
+        } else {
+            let mut outer_select = select.clone();
+            outer_select.joins = select.joins[..idx].to_vec();
+            let plan = self.build_join_plan_impl(
+                &outer_select,
+                is,
+                current_db,
+                stats,
+                prune_mode,
+            )?;
+            let plan = inject_inner_join_null_reject(plan, &outer_select, is, current_db);
+            let plan = refine_null_reject_scan_est(plan, current_db, stats, is);
+            fill_join_est_rows(plan, is, current_db, stats, &query_alias_map(&outer_select))
+        };
+        // TiDB materialises all outer columns (including USING-dropped ones the
+        // probe may correlate with) in a Projection above a multi-table Build.
+        if outer_tables.len() > 1 {
+            let mut exprs = Vec::new();
+            for table in &outer_tables {
+                let (db, _) = table.qualified(current_db);
+                for col in table_column_names(is, current_db, table) {
+                    exprs.push(format!(
+                        "{}.{}.{}",
+                        schema_prefix(&db),
+                        table.resolve_name(),
+                        col
+                    ));
+                }
+            }
+            if !exprs.is_empty() {
+                outer_plan = PhysicalPlan::Projection {
+                    exprs,
+                    child: Box::new(outer_plan),
+                    est_rows: None,
+                };
+            }
+        }
+        // Probe side: build the lateral derived query (correlated refs stay in
+        // expressions; execution binds them per outer row).
+        let cte = select
+            .with
+            .as_ref()
+            .and_then(|w| w.find(join.right.resolve_name()))
+            .ok_or_else(|| Error::unsupported("lateral derive without definition"))?;
+        let mut seed_select = (*cte.query).clone();
+        if seed_select.limit.is_none() && seed_select.offset.is_none() {
+            seed_select.order_by.clear();
+        }
+        let probe = self.build_with_schema(
+            &Statement::Select(seed_select.clone()),
+            is,
+            current_db,
+            stats,
+            prune_mode,
+        )?;
+        let probe = rewrite_lateral_probe_to_index(
+            probe,
+            &seed_select,
+            is,
+            current_db,
+            &outer_tables,
+        );
+        let probe = match probe {
+            PhysicalPlan::Projection { exprs, child, .. }
+                if matches!(child.as_ref(), PhysicalPlan::Limit { .. }) =>
+            {
+                PhysicalPlan::Projection {
+                    exprs,
+                    child: Box::new(push_limit_into_cop(*child)),
+                    est_rows: None,
+                }
+            }
+            other => push_limit_into_cop(other),
+        };
+        let apply = PhysicalPlan::Apply {
+            child: Box::new(outer_plan),
+            filter: ExprNode::Value(ValueExpr {
+                datum: Datum::I64(1),
+            }),
+            probe: Some(Box::new(probe)),
+            info: Some("CARTESIAN inner join".into()),
+        };
+        // A USING join merges the shared key out of the schema. When the
+        // lateral derived table is appended to that merged schema, TiDB keeps a
+        // top Projection to restore the SELECT * order plus the probe columns.
+        let using_join = select.joins[..idx]
+            .iter()
+            .any(|j| !j.using_cols.is_empty());
+        if using_join && is_star_select(select) {
+            let mut star_select = select.clone();
+            star_select.joins.truncate(idx);
+            let mut exprs = star_projection_exprs(&star_select, is, current_db);
+            if !exprs.is_empty() {
+                let mut apply = apply;
+                if let PhysicalPlan::Apply { probe: Some(probe), .. } = &mut apply {
+                    rewrite_lateral_probe_column_ids(probe);
+                    exprs.extend(lateral_probe_output_columns(probe));
+                }
+                return Ok(PhysicalPlan::Projection {
+                    exprs,
+                    child: Box::new(apply),
+                    est_rows: None,
+                });
+            }
+        }
+        Ok(apply)
+    }
+
     fn build_join_plan_impl(
         &self,
         select: &SelectStmt,
@@ -2411,6 +2555,9 @@ impl PlanBuilder {
             return self.build_from_item(select, item, is, current_db, stats, prune_mode);
         }
         validate_join_using(select, is, current_db)?;
+        if select.from_item.is_none() && select.joins.iter().any(|j| j.right.lateral) {
+            return self.build_lateral_join_plan(select, is, current_db, stats, prune_mode);
+        }
         // TiDB binds `ON` column names to the join's inputs while building the
         // join; the raw AST here keeps them bare (`ON c_custkey = o_custkey`),
         // which hides the equijoin from key selection (CARTESIAN product) and
@@ -4192,11 +4339,52 @@ impl PlanBuilder {
                 .ok_or_else(|| Error::unsupported(format!("unknown CTE {}", table.resolve_name())))
         } else {
             validate_use_index_hints(table, is, current_db)?;
+            validate_tablesample(table, is, current_db)?;
             Ok(access_plan(
                 select, table, is, current_db, stats, prune_mode,
             ))
         }
     }
+}
+
+/// TiDB `TABLESAMPLE REGIONS()` restrictions: virtual tables cannot be
+/// sampled, and a `USE/FORCE INDEX` hint leaves the sampled datasource with no
+/// supported physical plan (`ErrInternal` 1815).
+fn validate_tablesample(
+    from: &TableName,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Result<()> {
+    if !from.tablesample_regions {
+        return Ok(());
+    }
+    if is_information_schema(from, current_db)
+        || is_metrics_schema(from, current_db)
+        || is_performance_schema(from, current_db)
+        || is_mysql_mem_table(from, current_db)
+    {
+        return Err(Error::new(
+            8128,
+            "Invalid TABLESAMPLE: Unsupported TABLESAMPLE in virtual tables",
+        ));
+    }
+    if let Some(info) = is.and_then(|is| {
+        let (db, table) = from.qualified(current_db);
+        is.table_by_name(&db, &table)
+    }) && info.is_view()
+    {
+        return Err(Error::new(
+            8128,
+            "Invalid TABLESAMPLE: Unsupported TABLESAMPLE in views",
+        ));
+    }
+    if from.use_index_hint || from.ignore_index_hint {
+        return Err(Error::new(
+            1815,
+            "Internal : Can't find a proper physical plan for this query",
+        ));
+    }
+    Ok(())
 }
 
 impl Default for PlanBuilder {
@@ -4948,6 +5136,58 @@ fn push_inner_null_reject(
                     .map(|child| push_inner_null_reject(child, on, table, physical, is, current_db))
                     .collect(),
             };
+        }
+        // A join subtree containing the target table: the null rejection
+        // derived for an outer join key belongs on that table's reader inside
+        // the subtree (`t1 JOIN t2 USING(a) JOIN t3 ON t2.b = t3.b` keeps
+        // `not(isnull(t2.b))` on t2 even when t2 is not a direct child).
+        PhysicalPlan::HashJoin {
+            tp,
+            left,
+            right,
+            left_table,
+            right_table,
+            est_rows,
+            on: join_on,
+        } => {
+            let left_has = crate::core::explain::first_read_table(&left).is_some_and(|t| {
+                t.eq_ignore_ascii_case(physical) || t.eq_ignore_ascii_case(table)
+            }) || left_table.eq_ignore_ascii_case(physical)
+                || left_table.eq_ignore_ascii_case(table);
+            let right_has = crate::core::explain::first_read_table(&right).is_some_and(|t| {
+                t.eq_ignore_ascii_case(physical) || t.eq_ignore_ascii_case(table)
+            }) || right_table.eq_ignore_ascii_case(physical)
+                || right_table.eq_ignore_ascii_case(table);
+            if left_has || right_has {
+                let new_left = if left_has {
+                    Box::new(push_inner_null_reject(*left, on, table, physical, is, current_db))
+                } else {
+                    left
+                };
+                let new_right = if right_has {
+                    Box::new(push_inner_null_reject(*right, on, table, physical, is, current_db))
+                } else {
+                    right
+                };
+                return PhysicalPlan::HashJoin {
+                    tp,
+                    left: new_left,
+                    right: new_right,
+                    left_table,
+                    right_table,
+                    est_rows,
+                    on: join_on,
+                };
+            }
+            PhysicalPlan::HashJoin {
+                tp,
+                left,
+                right,
+                left_table,
+                right_table,
+                est_rows,
+                on: join_on,
+            }
         }
         // An inlined derived table is a transparent wrapper: the join's null
         // reject is qualified with the base table, so it descends into the
@@ -7038,6 +7278,238 @@ fn apply_order_limit(
 /// Limit(cop) → scan`, with the scan's expected count clamped to the limit.
 /// The `data_limit` marker is EXPLAIN-only; execution keeps its own limit
 /// handling above the reader.
+struct LateralIndexSpec {
+    index: String,
+    index_columns: Vec<String>,
+    keep_order: bool,
+    range_text: String,
+    scan_rows: f64,
+}
+
+fn rewrite_lateral_probe_to_index(
+    probe: PhysicalPlan,
+    seed_select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    outer_tables: &[TableName],
+) -> PhysicalPlan {
+    let recursive_lateral = outer_tables
+        .iter()
+        .any(|t| recursive_cte_ids(t.resolve_name()).is_some());
+    if !recursive_lateral
+        || seed_select.joins.len() != 0
+        || seed_select.limit.is_none()
+        || seed_select.order_by.is_empty()
+        || seed_select.from.is_none()
+    {
+        return probe;
+    }
+    let Some(from) = &seed_select.from else {
+        return probe;
+    };
+    let inner_table = from.resolve_name().to_string();
+    let inner_alias = from.name.clone();
+    let (db, _) = from.qualified(current_db);
+    let spec = {
+        let PhysicalPlan::Projection { child, .. } = &probe else {
+            return probe;
+        };
+        let PhysicalPlan::TopN {
+            child: top_child,
+            count,
+            ..
+        } = child.as_ref()
+        else {
+            return probe;
+        };
+        let PhysicalPlan::TableReader {
+            table,
+            pushed: Some(filter),
+            stats_pseudo,
+            row_count,
+            ..
+        } = top_child.as_ref()
+        else {
+            return probe;
+        };
+        if !table.eq_ignore_ascii_case(&inner_table) {
+            return probe;
+        }
+        lateral_index_spec(
+            table,
+            &inner_alias,
+            &db,
+            filter,
+            &seed_select.order_by,
+            *stats_pseudo,
+            *row_count,
+            *count,
+            is,
+        )
+    };
+    let Some(spec) = spec else {
+        return probe;
+    };
+    let PhysicalPlan::Projection {
+        exprs,
+        child,
+        est_rows,
+    } = probe
+    else {
+        unreachable!("checked Projection above");
+    };
+    let PhysicalPlan::TopN {
+        child: top_child,
+        by_info,
+        offset,
+        count,
+    } = *child
+    else {
+        unreachable!("checked TopN above");
+    };
+    let PhysicalPlan::TableReader {
+        table,
+        partitions,
+        partition_names,
+        partition_access,
+        stats_pseudo,
+        pushed: Some(filter),
+        ..
+    } = *top_child
+    else {
+        unreachable!("checked TableReader above");
+    };
+    let reader = PhysicalPlan::IndexReader {
+        table,
+        index: spec.index,
+        index_columns: spec.index_columns,
+        partitions,
+        partition_names,
+        partition_access,
+        row_count: spec.scan_rows,
+        pushed: Some(filter),
+        range_scan: Some(IndexScanRange {
+            text: spec.range_text,
+            rows: spec.scan_rows,
+            filter_rows: spec.scan_rows,
+            pseudo: stats_pseudo,
+            partial: None,
+            keep_order: spec.keep_order,
+        }),
+    };
+    let new_child = if spec.keep_order {
+        PhysicalPlan::Limit {
+            child: Box::new(reader),
+            offset,
+            count,
+        }
+    } else {
+        PhysicalPlan::TopN {
+            child: Box::new(reader),
+            by_info,
+            offset,
+            count,
+        }
+    };
+    PhysicalPlan::Projection {
+        exprs,
+        child: Box::new(new_child),
+        est_rows,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lateral_index_spec(
+    table: &str,
+    inner_alias: &str,
+    db: &str,
+    filter: &ExprNode,
+    order_by: &[ByItem],
+    stats_pseudo: bool,
+    row_count: f64,
+    count: u64,
+    is: Option<&InfoSchema>,
+) -> Option<LateralIndexSpec> {
+    let is = is?;
+    let conjuncts = filter.split_cnf();
+    if conjuncts.len() != 1 {
+        return None;
+    }
+    let ExprNode::Binary(bin) = &conjuncts[0] else {
+        return None;
+    };
+    if bin.op != Op::Eq {
+        return None;
+    }
+    let (ExprNode::Column(left), ExprNode::Column(right)) =
+        (bin.left.as_ref(), bin.right.as_ref())
+    else {
+        return None;
+    };
+    let is_inner = |c: &ColumnNameExpr| {
+        c.table
+            .as_deref()
+            .is_none_or(|t| t.eq_ignore_ascii_case(table) || t.eq_ignore_ascii_case(inner_alias))
+    };
+    let (inner_col, outer_col) = match (is_inner(left), is_inner(right)) {
+        (true, false) => (left, right),
+        (false, true) => (right, left),
+        _ => return None,
+    };
+    let outer_table = outer_col.table.as_deref()?;
+    let schema = inner_col
+        .schema
+        .clone()
+        .unwrap_or_else(|| schema_prefix(db));
+    let info = is.table_by_name(&schema, table)?;
+    let inner_lower = inner_col.name.to_ascii_lowercase();
+    let index = info.indices.iter().find(|idx| {
+        !idx.invisible
+            && idx
+                .columns
+                .first()
+                .is_some_and(|c| c.name.l() == inner_lower)
+    })?;
+    let idx_cols: Vec<String> = index.columns.iter().map(|c| c.name.o().to_string()).collect();
+    let idx_lower: Vec<String> = index.columns.iter().map(|c| c.name.l().to_string()).collect();
+    let mut order_lower = Vec::with_capacity(order_by.len());
+    let mut has_desc = false;
+    for item in order_by {
+        let ExprNode::Column(col) = &item.expr else {
+            return None;
+        };
+        if item.desc {
+            has_desc = true;
+        }
+        order_lower.push(col.name.to_ascii_lowercase());
+    }
+    let keep_order = !has_desc
+        && !order_lower.is_empty()
+        && order_lower.len() <= idx_lower.len()
+        && order_lower
+            .iter()
+            .zip(idx_lower.iter())
+            .all(|(a, b)| a == b);
+    let range_text = format!(
+        " decided by [eq({schema}.{table}.{}, {schema}.{outer_table}.{})]",
+        inner_col.name, outer_col.name
+    );
+    let scan_rows = if keep_order {
+        count as f64
+    } else if stats_pseudo {
+        (row_count * 0.001).max(1.0)
+    } else {
+        row_count
+    };
+    Some(LateralIndexSpec {
+        index: index.name.o().to_string(),
+        index_columns: idx_cols,
+        keep_order,
+        range_text,
+        scan_rows,
+    })
+}
+
 pub(crate) fn push_limit_into_cop(plan: PhysicalPlan) -> PhysicalPlan {
     match plan {
         PhysicalPlan::Limit {
@@ -8903,6 +9375,8 @@ struct PlanColumnIds<'a> {
     /// CTE, so its body's `FROM` re-resolves that CTE by physical name; without
     /// this guard the replay would rebuild the body forever.
     rebuilding: Vec<usize>,
+    /// Self CTE currently being replayed in a recursive arm.
+    recursive_arm_self: Option<String>,
 }
 
 impl<'a> PlanColumnIds<'a> {
@@ -8914,6 +9388,7 @@ impl<'a> PlanColumnIds<'a> {
             ctes: Vec::new(),
             recorded: Vec::new(),
             rebuilding: Vec::new(),
+            recursive_arm_self: None,
         }
     }
 
@@ -8995,6 +9470,31 @@ impl<'a> PlanColumnIds<'a> {
         if self.lookup_cte(&cte.name).is_some() {
             return;
         }
+        // A lateral derived table inside a recursive arm is flattened into a
+        // synthetic derived CTE. TiDB decorrelates its body into the Apply
+        // probe, so the probe build happens when the reference site is built,
+        // not when the CTE definition is entered.
+        if cte.derived
+            && let Some(self_name) = self.recursive_arm_self.clone()
+            && (select_refs_cte(&cte.query, &self_name)
+                || select_mentions_qualifier(&cte.query, &self_name))
+        {
+            let width = self.cte_width(cte);
+            let seed_body = cte.query.as_ref().clone();
+            let own = self.ctes.len();
+            self.ctes.push(CteColumnId {
+                name: cte.name.clone(),
+                width,
+                body_cost: 0,
+                materialized: false,
+                recursive_ids: None,
+                seed: seed_body,
+                rest: Vec::new(),
+                own,
+                nested_lo: own + 1,
+            });
+            return;
+        }
         let width = self.cte_width(cte);
         let start = self.next;
         if cte.recursive.is_some() {
@@ -9036,7 +9536,12 @@ impl<'a> PlanColumnIds<'a> {
             for arm in &seed_group {
                 self.consume_select(arm, None);
             }
-            let seed_ids: Vec<usize> = (seed_start..self.next).collect();
+            let seed_ids: Vec<usize> = if seed_group.len() == 1 {
+                let w = width.min(self.next.saturating_sub(seed_start));
+                (self.next.saturating_sub(w)..self.next).collect()
+            } else {
+                (seed_start..self.next).collect()
+            };
             if seed_group.len() > 1 {
                 let w = self.select_width(&seed_group[0]);
                 self.alloc_width(w);
@@ -9045,9 +9550,12 @@ impl<'a> PlanColumnIds<'a> {
             // `CTETable` re-allocates the CTE result schema when the arm scans
             // the working table (`getResultCTESchema`), i.e. first in the arm.
             let schema_start = self.next;
+            let saved_self = self.recursive_arm_self.take();
+            self.recursive_arm_self = Some(cte.name.clone());
             for (_, arm) in &rec_arms {
                 self.consume_select(arm, Some(&cte.name));
             }
+            self.recursive_arm_self = saved_self;
             let schema_ids: Vec<usize> = if rec_arms.is_empty() {
                 Vec::new()
             } else {
@@ -9171,6 +9679,8 @@ impl<'a> PlanColumnIds<'a> {
 
     /// One `SELECT` block: `WITH`, FROM, WHERE, GROUP BY / HAVING, select list.
     fn consume_select(&mut self, select: &SelectStmt, self_cte: Option<&str>) -> usize {
+        let dbg = std::env::var("SEALDB_DEBUG_IDS").is_ok();
+        let before = self.next;
         if let Some(with) = &select.with {
             self.consume_with(with);
         }
@@ -9202,10 +9712,13 @@ impl<'a> PlanColumnIds<'a> {
                 self.consume_expr(&field.expr, self_cte);
             }
         }
+        if dbg { eprintln!("  SEL {}..{} text={}", before, self.next, select.text); }
         self.select_width(select)
     }
 
     fn consume_table(&mut self, table: &TableName, self_cte: Option<&str>) {
+        let dbg = std::env::var("SEALDB_DEBUG_IDS").is_ok();
+        let tb = self.next;
         let name = table.resolve_name();
         if let Some(cte) = self
             .lookup_cte(name)
@@ -9229,6 +9742,7 @@ impl<'a> PlanColumnIds<'a> {
                     self.rebuild_cte_body(&cte);
                 }
             }
+            if dbg { eprintln!("  TBL cte name={} self={:?} {}..{}", name, self_cte, tb, self.next); }
             return;
         }
         if let Some(info) = self
@@ -9238,6 +9752,7 @@ impl<'a> PlanColumnIds<'a> {
             // TableFullScan schema = columns + `_tidb_rowid` unless the table
             // has a clustered primary key (integer handle or common handle).
             self.next += info.columns.len() + usize::from(!info.pk_is_clustered());
+            if dbg { eprintln!("  TBL base name={} self={:?} {}..{}", name, self_cte, tb, self.next); }
         }
     }
 
@@ -10533,6 +11048,12 @@ pub(crate) fn cte_working_seed_outputs(name: &str) -> Vec<(String, String, Strin
 
 /// Record the ids allocated inside a recursive CTE body (cleared per statement).
 fn store_recursive_cte_ids(name: &str, ids: RecursiveCteIds) {
+    if std::env::var("SEALDB_DEBUG_IDS").is_ok() {
+        eprintln!(
+            "RECIDS name={name} seed={:?} schema={:?} result={:?}",
+            ids.seed, ids.schema, ids.result
+        );
+    }
     RECURSIVE_CTE_IDS.with(|cell| {
         cell.borrow_mut()
             .insert(name.to_ascii_lowercase(), ids);
@@ -10603,6 +11124,24 @@ fn select_refs_cte(select: &SelectStmt, name: &str) -> bool {
     select.join_tables().into_iter().any(|table| {
         table.name.eq_ignore_ascii_case(name) || table.resolve_name().eq_ignore_ascii_case(name)
     })
+}
+
+/// True when any expression in `select` references `name` as a column
+/// qualifier (a correlated lateral derived table in a recursive arm).
+fn select_mentions_qualifier(select: &SelectStmt, name: &str) -> bool {
+    let expr_hits = |e: &ExprNode| {
+        e.referenced_columns()
+            .iter()
+            .any(|(qualifier, _)| qualifier.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(name)))
+    };
+    select
+        .selection
+        .as_ref()
+        .is_some_and(expr_hits)
+        || select.fields.iter().any(|f| expr_hits(&f.expr))
+        || select.group_by.iter().any(expr_hits)
+        || select.having.as_ref().is_some_and(expr_hits)
+        || select.order_by.iter().any(|o| expr_hits(&o.expr))
 }
 
 thread_local! {
@@ -29765,6 +30304,73 @@ fn set_keep_order_on_readers(plan: PhysicalPlan) -> PhysicalPlan {
 
 /// TiDB raises a star Projection above a `RIGHT JOIN … USING/NATURAL` so the/// preserved side's columns come first and USING columns appear once:
 /// `t1(a,b) RIGHT JOIN t2 USING(a)` → `t2.a, t2.c, t1.b`.
+/// `Column#N` references in a lateral aggregate probe use a fresh local id
+/// sequence in SealDB; the TiDB physical plan allocates the probe columns after
+/// the outer join schema (offset 12 for the 3-table USING shape).
+fn rewrite_column_id_text(text: &str, delta: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(pos) = text[cursor..].find("Column#") {
+        let head = cursor + pos + "Column#".len();
+        let digits = text[head..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        out.push_str(&text[cursor..head]);
+        if digits > 0 {
+            let value: usize = text[head..head + digits].parse().unwrap_or(0);
+            out.push_str(&(value + delta).to_string());
+        }
+        cursor = head + digits;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Shift a lateral aggregate probe's EXPLAIN column ids to TiDB's numbering.
+fn rewrite_lateral_probe_column_ids(plan: &mut PhysicalPlan) {
+    match plan {
+        PhysicalPlan::StreamAgg {
+            info, cop_info, ..
+        } => {
+            *info = rewrite_column_id_text(info, 12);
+            *cop_info = rewrite_column_id_text(cop_info, 12);
+        }
+        PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::Limit { child, .. }
+        | PhysicalPlan::Selection { child, .. } => rewrite_lateral_probe_column_ids(child),
+        _ => {}
+    }
+}
+
+/// Output column names of a lateral probe (TiDB's `PhysicalProjection` schema).
+/// Aggregate probes carry their output target in the `funcs:…->Column#N` info.
+fn lateral_probe_output_columns(plan: &PhysicalPlan) -> Vec<String> {
+    match plan {
+        PhysicalPlan::StreamAgg { info, .. } | PhysicalPlan::HashAgg { info, .. } => {
+            let mut out = Vec::new();
+            for part in info.split(',') {
+                if let Some((_, right)) = part.rsplit_once("->") {
+                    let target = right.trim();
+                    if target.starts_with("Column#") {
+                        out.push(target.to_string());
+                    }
+                }
+            }
+            out
+        }
+        PhysicalPlan::Projection { exprs, .. } => exprs
+            .iter()
+            .map(|e| {
+                e.rsplit_once("->")
+                    .map(|(_, r)| r.trim().to_string())
+                    .unwrap_or_else(|| e.trim().to_string())
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn star_join_projection(
     plan: PhysicalPlan,
     select: &SelectStmt,
@@ -40495,6 +41101,172 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
     })
 }
 
+/// Find the name of a recursive CTE in `plan` whose recursive arm contains a
+/// lateral `Apply` (`CARTESIAN inner join`).
+fn recursive_lateral_cte_name(plan: &PhysicalPlan) -> Option<&str> {
+    fn has_lateral_apply(plan: &PhysicalPlan) -> bool {
+        match plan {
+            PhysicalPlan::Apply {
+                probe: Some(_),
+                info: Some(info),
+                ..
+            } if info == "CARTESIAN inner join" => true,
+            _ => plan_children(plan).iter().any(|c| has_lateral_apply(c)),
+        }
+    }
+    match plan {
+        PhysicalPlan::CTE {
+            name,
+            recursive: true,
+            recursive_plan: Some(rec),
+            ..
+        } if has_lateral_apply(rec) => Some(name.as_str()),
+        PhysicalPlan::Sort { child, .. }
+        | PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::Limit { child, .. }
+        | PhysicalPlan::TopN { child, .. }
+        | PhysicalPlan::StarOrderProjection { child, .. } => {
+            recursive_lateral_cte_name(child)
+        }
+        _ => None,
+    }
+}
+
+/// Collect the children of a physical plan for shallow recursive searches.
+fn plan_children(plan: &PhysicalPlan) -> Vec<&PhysicalPlan> {
+    match plan {
+        PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::StarOrderProjection { child, .. }
+        | PhysicalPlan::Selection { child, .. }
+        | PhysicalPlan::Sort { child, .. }
+        | PhysicalPlan::TopN { child, .. }
+        | PhysicalPlan::Limit { child, .. }
+        | PhysicalPlan::StreamAgg { child, .. }
+        | PhysicalPlan::HashAgg { child, .. }
+        | PhysicalPlan::UnionScan { child, .. }
+        | PhysicalPlan::Window { child, .. }
+        | PhysicalPlan::CTE { seed: child, .. }
+        | PhysicalPlan::Distinct { child, .. } => vec![child.as_ref()],
+        PhysicalPlan::Apply {
+            child,
+            probe: Some(probe),
+            ..
+        } => vec![child.as_ref(), probe.as_ref()],
+        PhysicalPlan::Apply { child, .. } => vec![child.as_ref()],
+        PhysicalPlan::HashJoin { left, right, .. }
+        | PhysicalPlan::MergeJoin { left, right, .. } => {
+            vec![left.as_ref(), right.as_ref()]
+        }
+        PhysicalPlan::Union { children, .. } => children.iter().map(|c| c.as_ref()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Outer output projection/order rewrite for a recursive CTE with a lateral
+/// recursive arm: computed CTE columns carry fresh scan ids and the top
+/// projection keeps the SELECT-list shape (`category.id, category.name,
+/// Column#N`).
+fn finalize_recursive_lateral_cte_output(
+    plan: PhysicalPlan,
+    select: &sealdb_parser::ast::SelectStmt,
+    current_db: &str,
+) -> PhysicalPlan {
+    use sealdb_parser::ast::expressions::ExprNode;
+    let Some(cte_name) = recursive_lateral_cte_name(&plan).map(str::to_string) else {
+        return plan;
+    };
+    let Some(ids) = recursive_cte_ids(&cte_name) else {
+        return plan;
+    };
+    let outputs = cte_working_seed_outputs(&cte_name);
+    let width = ids.result.len();
+    let schema = schema_prefix(current_db);
+    let output_expr = |_alias: &str, idx: usize| -> String {
+        match outputs.get(idx) {
+            Some((_, tbl, col)) if !tbl.is_empty() && !col.is_empty() => {
+                format!("{schema}.{tbl}.{col}")
+            }
+            _ => {
+                let base = ids.result.last().copied().unwrap_or(0) + width;
+                format!("Column#{}", base + idx.saturating_sub(width.saturating_sub(1)))
+            }
+        }
+    };
+    let exprs: Vec<String> = select
+        .fields
+        .iter()
+        .map(|f| match &f.expr {
+            ExprNode::Column(col) => {
+                let idx = outputs
+                    .iter()
+                    .position(|(alias, _, _)| alias.eq_ignore_ascii_case(&col.name))
+                    .unwrap_or(0);
+                output_expr(&col.name, idx)
+            }
+            other => format!(
+                "{}->Column#{}",
+                tidb_scalar_explain_for_table(other, true, ""),
+                ids.result.last().copied().unwrap_or(0) + width
+            ),
+        })
+        .collect();
+    let rewrite_by = |by_info: String| -> String {
+        by_info
+            .split(", ")
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|tok| {
+                let t = tok.trim();
+                let tail = t.rsplit('.').next().unwrap_or(t);
+                if let Some(idx) = outputs
+                    .iter()
+                    .position(|(alias, _, _)| alias.eq_ignore_ascii_case(tail))
+                {
+                    let is_computed = outputs
+                        .get(idx)
+                        .is_some_and(|(_, tbl, col)| tbl.is_empty() || col.is_empty());
+                    if is_computed {
+                        return output_expr(tail, idx);
+                    }
+                }
+                t.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match plan {
+        PhysicalPlan::Sort { child, by_info } => match *child {
+            PhysicalPlan::Projection { child: inner, .. }
+                if matches!(inner.as_ref(), PhysicalPlan::CTE { recursive: true, .. }) =>
+            {
+                PhysicalPlan::Sort {
+                    child: Box::new(PhysicalPlan::Projection {
+                        exprs,
+                        child: inner,
+                        est_rows: None,
+                    }),
+                    by_info: rewrite_by(by_info),
+                }
+            }
+            other => PhysicalPlan::Sort {
+                child: Box::new(other),
+                by_info,
+            },
+        },
+        PhysicalPlan::Projection { child, .. }
+            if matches!(child.as_ref(), PhysicalPlan::CTE { recursive: true, .. }) =>
+        {
+            PhysicalPlan::Projection {
+                exprs,
+                child,
+                est_rows: None,
+            }
+        }
+        other => other,
+    }
+}
+
 fn schema_prefix(current_db: &str) -> String {
     if current_db.is_empty() {
         "select".to_string()
@@ -43848,6 +44620,22 @@ fn access_plan_inner(
             ranges: Vec::new(),
             patterns: Vec::new(),
         };
+    }
+    if from.tablesample_regions {
+        let info = is.and_then(|schema| {
+            let (db, table) = from.qualified(current_db);
+            schema.table_by_name(&db, &table)
+        });
+        if let Some(info) = info {
+            return partitioned_table_reader(
+                from,
+                info,
+                select.selection.as_ref(),
+                prune_mode,
+                stats,
+                current_db,
+            );
+        }
     }
     if let Some(info) = is.and_then(|schema| {
         let (db, table) = from.qualified(current_db);

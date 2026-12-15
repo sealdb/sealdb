@@ -212,6 +212,7 @@ fn take_tidb_table_options() -> (Option<u32>, Option<u32>, Option<String>) {
 }
 use sealdb_errno::{
     ERR_BAD_FIELD, ERR_COLLATION_CHARSET_MISMATCH, ERR_CONFLICTING_DECLARATIONS,
+    ERR_INVALID_LATERAL_JOIN,
     ERR_CTE_RECURSIVE_REQUIRES_NONRECURSIVE_FIRST, ERR_DUP_FIELDNAME, ERR_ILLEGAL_VALUE_FOR_TYPE,
     ERR_INCORRECT_USAGE, ERR_INVALID_DEFAULT, ERR_PARSE_ERROR, ERR_PRIMARY_KEY_ON_EXPR_COLUMN,
     ERR_TABLE_MUST_HAVE_COLUMNS, ERR_TABLE_OPTION_INSERT_METHOD_UNSUPPORTED,
@@ -430,6 +431,84 @@ fn tidb_syntax_error_at(sql: &str, pos: usize) -> Error {
     )
 }
 
+/// TiDB `TABLESAMPLE`:
+/// sqlparser only knows `BERNOULLI` / `ROW` / `SYSTEM` / `BLOCK` with a
+/// quantity, not `REGIONS()`, and rejects empty `()`. Rewrite every clause
+/// into a canonical `TABLESAMPLE ROW(<marker> ROWS)` where `0` marks
+/// `REGIONS()` and `1` marks any other (unsupported) method.
+fn rewrite_tablesample(sql: &str) -> String {
+    const KEYWORD: &str = "TABLESAMPLE";
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            let ch = sql[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            if b == b'\\' && q != b'`' {
+                if let Some(ch) = sql[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if keyword_at(bytes, i, KEYWORD) {
+            let after = skip_ws(bytes, i + KEYWORD.len());
+            let mut regions = false;
+            let mut end = after;
+            if keyword_at(bytes, after, "REGIONS") {
+                let k = skip_ws(bytes, after + "REGIONS".len());
+                if k < bytes.len() && bytes[k] == b'(' {
+                    let m = skip_ws(bytes, k + 1);
+                    if m < bytes.len() && bytes[m] == b')' {
+                        regions = true;
+                        end = m + 1;
+                    }
+                }
+            }
+            if !regions {
+                let mut k = after;
+                if k < bytes.len() && (bytes[k].is_ascii_alphabetic() || bytes[k] == b'_') {
+                    k += 1;
+                    while k < bytes.len() && is_ident_byte(bytes[k]) {
+                        k += 1;
+                    }
+                }
+                k = skip_ws(bytes, k);
+                if k < bytes.len() && bytes[k] == b'(' {
+                    if let Some(close) = matching_paren(bytes, k) {
+                        k = close + 1;
+                    }
+                }
+                end = k;
+            }
+            out.push_str(if regions {
+                "TABLESAMPLE ROW(0 ROWS)"
+            } else {
+                "TABLESAMPLE ROW(1 ROWS)"
+            });
+            i = end;
+            continue;
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     // TiDB decodes identifiers and string literals from `character_set_client`
     // into UTF-8 before lowering (`convert2System` / `convert2Connection`). The
@@ -619,6 +698,8 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_as_of_timestamp(&rewritten);
     // MySQL 8 / TiDB `x MEMBER OF (json_array)` — no sqlparser grammar.
     let rewritten = rewrite_member_of(&rewritten);
+    // TiDB `TABLESAMPLE REGIONS()` has no sqlparser grammar.
+    let rewritten = rewrite_tablesample(&rewritten);
     let stmts =
         Parser::parse_sql(&dialect(), &rewritten).map_err(|e| tidb_parse_error(&rewritten, &e))?;
     let mut flags = pessimistic_flags.into_iter();
@@ -16873,6 +16954,33 @@ fn lower_from_item_list(
     Ok((item, ctes))
 }
 
+/// Reject LATERAL forms TiDB does not support yet (Error 3809).
+fn validate_lateral_join(tp: &JoinType, using_cols: &[String], natural: bool) -> Result<()> {
+    if natural {
+        return Err(Error::new(
+            ERR_INVALID_LATERAL_JOIN,
+            "Invalid use of LATERAL: NATURAL JOIN is not supported with LATERAL",
+        ));
+    }
+    if !using_cols.is_empty() {
+        return Err(Error::new(
+            ERR_INVALID_LATERAL_JOIN,
+            "Invalid use of LATERAL: USING clause is not supported with LATERAL",
+        ));
+    }
+    match tp {
+        JoinType::LeftOuter => Err(Error::new(
+            ERR_INVALID_LATERAL_JOIN,
+            "Invalid use of LATERAL: LEFT JOIN is not supported with LATERAL",
+        )),
+        JoinType::RightOuter => Err(Error::new(
+            ERR_INVALID_LATERAL_JOIN,
+            "Invalid use of LATERAL: RIGHT JOIN is not supported with LATERAL",
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn lower_table_with_joins_item(
     table: &TableWithJoins,
 ) -> Result<(crate::ast::FromItem, Vec<CommonTableExpression>)> {
@@ -16948,6 +17056,11 @@ fn lower_table_with_joins_item(
                 )));
             }
         };
+        if let crate::ast::FromItem::Table(t) = &right
+            && t.lateral
+        {
+            validate_lateral_join(&tp, &using_cols, natural)?;
+        }
         // OrigTblName for ExplainInfo: `t t1` → select.t.a (not select.t1.a).
         let mut alias_map = Vec::new();
         collect_from_item_aliases(&left, &mut alias_map);
@@ -17168,6 +17281,9 @@ fn lower_table_with_joins(
             // Completeness wave: right semi/anti / full outer.
             other => return Err(Error::unsupported(format!("JOIN {other:?}"))),
         };
+        if right.lateral {
+            validate_lateral_join(&tp, &using_cols, natural)?;
+        }
         let mut alias_map = Vec::new();
         if let Some(alias) = &prev_alias {
             alias_map.push((alias.clone(), prev.name.clone()));
@@ -17349,6 +17465,38 @@ fn derived_select_names(query: &SelectStmt) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// Translate a sqlparser `TABLESAMPLE` clause: the bridge rewrites
+/// `TABLESAMPLE REGIONS()` to the internal `ROW(0 ROWS)` marker and every
+/// other form to `ROW(1 ROWS)`, so only the marker is accepted.
+fn lower_table_sample(sample: &Option<sqlparser::ast::TableSampleKind>) -> Result<bool> {
+    let Some(kind) = sample else {
+        return Ok(false);
+    };
+    let ts = match kind {
+        sqlparser::ast::TableSampleKind::BeforeTableAlias(ts)
+        | sqlparser::ast::TableSampleKind::AfterTableAlias(ts) => ts.as_ref(),
+    };
+    let regions = matches!(ts.name, Some(sqlparser::ast::TableSampleMethod::Row))
+        && ts.quantity.as_ref().is_some_and(|q| {
+            matches!(
+                &q.value,
+                sqlparser::ast::Expr::Value(v)
+                    if matches!(&v.value, sqlparser::ast::Value::Number(n, _) if n == "0")
+            )
+        })
+        && ts.seed.is_none()
+        && ts.bucket.is_none()
+        && ts.offset.is_none();
+    if regions {
+        Ok(true)
+    } else {
+        Err(Error::new(
+            8128,
+            "Invalid TABLESAMPLE: Only supports REGIONS sampling method",
+        ))
+    }
+}
+
 /// Resolve a FROM item. Returns `(physical_name, alias_for_on, ctes)`.
 /// Derived tables flatten to synthetic CTEs named by alias.
 fn table_factor(
@@ -17360,9 +17508,11 @@ fn table_factor(
             alias,
             index_hints,
             partitions,
+            sample,
             ..
         } => {
             let mut physical = object_table_name(name)?;
+            physical.tablesample_regions = lower_table_sample(sample)?;
             physical.partition_names = partitions.iter().map(|p| p.value.clone()).collect();
             // TiDB USE/FORCE INDEX — drive access_path selection in the planner.
             for hint in index_hints {
@@ -17405,11 +17555,12 @@ fn table_factor(
             alias,
             sample,
         } => {
-            if *lateral {
-                return Err(Error::unsupported("LATERAL"));
-            }
             if sample.is_some() {
-                return Err(Error::unsupported("TABLESAMPLE"));
+                let _ = lower_table_sample(sample)?;
+                return Err(Error::new(
+                    8128,
+                    "Invalid TABLESAMPLE: Only supports REGIONS sampling method",
+                ));
             }
             let name = match alias {
                 Some(a) => a.name.value.clone(),
@@ -17465,7 +17616,9 @@ fn table_factor(
                 derived: true,
             });
             // CTE physical name is the alias; ON refs already use that name.
-            Ok((TableName::new(None, name), None, ctes))
+            let mut table = TableName::new(None, name);
+            table.lateral = *lateral;
+            Ok((table, None, ctes))
         }
         // `FROM (t1 JOIN t2 …)` after sqlparser NestedJoin (parens not stripped).
         TableFactor::NestedJoin {

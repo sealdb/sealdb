@@ -6326,3 +6326,17 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - **视图与报错口径**：视图 MERGE 后重写 `GROUP BY`/`HAVING`/`ORDER BY` 的视图别名（`customer.pk`）；新检查模式 `ORDER BY` 别名解析、标量子查询报错列名取输出别名、派生表 8123 报错格式 `x.a`。
 - 验证：`-t planner/funcdep/only_full_group_by --status pending` → `PASS: memory=1 tikv=0 skipped=255`；Gate A 全量 `--status green` → `PASS: memory=199 tikv=0 skipped=56`，无回归。
 - manifest：`planner/funcdep/only_full_group_by` → `green`（green 199，R7 76/110，pending 44）。
+
+### 2026-12-14（续）— `planner/core/lateral_join` 转绿（green 199→200，R7 76→77）
+
+- 递归 CTE 侧向探测改为索引路径：`Limit(Probe) → IndexReader(index:Limit) → Limit(cop) → IndexRangeScan(keep order:true)`，以及无 `parent_id` 前缀排序时的 `TopN(Probe) → IndexReader(index:TopN) → TopN(cop) → IndexRangeScan(keep order:false)`。
+- 侧向派生表/CTE 列可见性与 `StreamAgg`/`Apply` 估行、计划形状对齐；manifest：`planner/core/lateral_join` → `green`。
+
+### 2026-12-15 — `executor/sample` 转绿（green 200→201，R7 77→78）
+
+- `TABLESAMPLE REGIONS()` 解析与执行：`sqlparser_bridge/lower.rs` 在解析前改写 `TABLESAMPLE` 子句（`REGIONS()` → 内部 `ROW(0 ROWS)`，其他方法 → `ROW(1 ROWS)`），`lower_table_sample` 落 `TableName.tablesample_regions` 并对非 REGIONS 报 8128。
+- 限制口径：视图（`inject_view_cte` / `validate_tablesample`）和虚拟表上 TABLESAMPLE 报 8128，索引提示组合报 1815。
+- 执行：`TableReaderExec` 按物理表/分区 region 切分键取每区首行（common handle 按主键 datum 前缀匹配切分键），通过新增 `Transaction::scan_snapshot` 读快照、跳过事务未提交写。
+- 系统变量：`SET GLOBAL tidb_scatter_region` 接受并记录全局覆盖。
+- 验证：`-t executor/sample --status pending` → `PASS: memory=1`；Gate A 全量 `--status green` → `PASS: memory=201 tikv=0 skipped=55`，无回归。
+- manifest：`executor/sample` → `green`（green 201，R7 78/110，pending 42）。

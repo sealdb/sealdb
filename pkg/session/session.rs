@@ -17155,6 +17155,19 @@ fn clamp_tmp_table_max_size(value: &str) -> Result<(u64, bool)> {
 fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i32, String)>> {
     let mut warnings = Vec::new();
     match name {
+        // Region-scatter policy (`""` / `"table"` / `"global"`): accepted and
+        // recorded as a global enum override.
+        "tidb_scatter_region" => {
+            if value.eq_ignore_ascii_case("DEFAULT") {
+                session.domain.set_global_override(name, None);
+            } else {
+                session.domain.set_global_override(
+                    name,
+                    Some(value.trim().to_ascii_lowercase()),
+                );
+            }
+            return Ok(warnings);
+        }
         // Statement-summary collection: toggling drops the collected rows.
         "tidb_enable_stmt_summary" => {
             if value.eq_ignore_ascii_case("DEFAULT") {
@@ -22220,21 +22233,37 @@ fn select_visible_table_names(select: &SelectStmt) -> Vec<String> {
 }
 
 fn validate_select_column_refs(select: &SelectStmt, outer: &[String]) -> Result<()> {
-    if let Some(with) = &select.with {
-        for cte in &with.ctes {
-            validate_select_column_refs(&cte.query, outer)?;
-            for (_, arm) in &cte.set_rest {
-                validate_select_column_refs(arm, outer)?;
-            }
-            for (_, rec) in &cte.recursive_rest {
-                validate_select_column_refs(rec, outer)?;
-            }
-        }
-    }
     let mut visible = outer.to_vec();
     visible.extend(select_visible_table_names(select));
     visible.sort();
     visible.dedup();
+    if let Some(with) = &select.with {
+        // LATERAL derived tables may reference columns of the SELECT's own
+        // FROM tables, so their bodies see the block's visible names.
+        let lateral_names: Vec<String> = select
+            .joins
+            .iter()
+            .filter(|j| j.right.lateral)
+            .map(|j| j.right.resolve_name().to_ascii_lowercase())
+            .collect();
+        for cte in &with.ctes {
+            let body_outer: &[String] = if lateral_names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&cte.name))
+            {
+                &visible
+            } else {
+                outer
+            };
+            validate_select_column_refs(&cte.query, body_outer)?;
+            for (_, arm) in &cte.set_rest {
+                validate_select_column_refs(arm, body_outer)?;
+            }
+            for (_, rec) in &cte.recursive_rest {
+                validate_select_column_refs(rec, body_outer)?;
+            }
+        }
+    }
     let check = |expr: &ExprNode, clause: &str| -> Result<()> {
         validate_expr_column_refs(expr, &visible, clause)
     };
@@ -22865,6 +22894,12 @@ fn inject_view_cte(
     let Some(view) = &info.view else {
         return Ok(());
     };
+    if table.tablesample_regions {
+        return Err(sealdb_errno::Error::new(
+            8128,
+            "Invalid TABLESAMPLE: Unsupported TABLESAMPLE in views",
+        ));
+    }
     if view_priv.explain {
         // `EXPLAIN` on a view needs SHOW VIEW on the view itself, and a view
         // referenced from another view's body additionally needs SELECT.

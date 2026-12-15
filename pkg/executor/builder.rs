@@ -9,7 +9,7 @@ use crate::explain::ExplainExec;
 use crate::grant::GrantExec;
 use crate::insert::InsertExec;
 use crate::internal::exec::{Executor, QueryResult};
-use crate::join::apply::SubqueryEvalCtx;
+use crate::join::apply::{LateralApplyExec, SubqueryEvalCtx};
 use crate::join::{HashJoinV1Exec, NestedLoopApplyExec, NullAwareAntiJoinExec};
 use crate::point_get::PointGetExec;
 use crate::projection::ProjectionExec;
@@ -1087,12 +1087,66 @@ impl ExecutorBuilder {
             PhysicalPlan::Apply {
                 child,
                 filter,
-                probe: _,
-                info: _,
+                probe,
+                info,
             } => {
                 let select = stmt
                     .as_select()
                     .ok_or_else(|| Error::unsupported("apply without select"))?;
+                if info.as_deref() == Some("CARTESIAN inner join")
+                    && probe.is_some()
+                    && let Some(lateral_idx) = select
+                        .joins
+                        .iter()
+                        .position(|j| j.right.lateral)
+                {
+                    let join = &select.joins[lateral_idx];
+                    let Some(cte) = select
+                        .with
+                        .as_ref()
+                        .and_then(|w| w.find(join.right.resolve_name()))
+                    else {
+                        return Err(Error::unsupported("lateral join without definition"));
+                    };
+                    let inner_select = (*cte.query).clone();
+                    let cte_columns = cte.col_name_list.clone();
+                    let mut outer_aliases = Vec::new();
+                    if let Some(from) = &select.from {
+                        outer_aliases.push(from.name.clone());
+                    }
+                    for j in select.joins.iter().take(lateral_idx) {
+                        outer_aliases.push(j.right.name.clone());
+                    }
+                    let (outer_plan, outer_projection) = match child.as_ref() {
+                        PhysicalPlan::Projection {
+                            exprs,
+                            child: proj_child,
+                            ..
+                        } if exprs.iter().all(|e| {
+                            !e.is_empty()
+                                && e.chars().all(|c| {
+                                    c.is_ascii_alphanumeric() || c == '_' || c == '.'
+                                })
+                        }) =>
+                        {
+                            (proj_child.as_ref(), Some(exprs.clone()))
+                        }
+                        other => (other, None),
+                    };
+                    let outer_exec =
+                        Self::build(outer_plan, stmt, Arc::clone(&domain), current_db, Arc::clone(&txn))?;
+                    return Ok(Box::new(LateralApplyExec::new(
+                        outer_exec,
+                        inner_select,
+                        join.right.name.clone(),
+                        cte_columns,
+                        outer_projection,
+                        outer_aliases,
+                        domain,
+                        current_db.to_string(),
+                        txn,
+                    )));
+                }
                 Ok(Box::new(NestedLoopApplyExec::new(
                     filter.clone(),
                     Self::build(

@@ -3749,6 +3749,17 @@ pub(crate) fn first_read_table(plan: &PhysicalPlan) -> Option<&str> {
     }
 }
 
+fn is_lateral_apply(plan: &PhysicalPlan) -> bool {
+    matches!(
+        plan,
+        PhysicalPlan::Apply {
+            probe: Some(_),
+            info: Some(info),
+            ..
+        } if info == "CARTESIAN inner join"
+    )
+}
+
 thread_local! {
     /// Set while rendering a plan with a pinned GLOBAL index read.
     static PINNED_PARTITION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3765,6 +3776,9 @@ thread_local! {
     /// `Selection` above it; both differ from the root row count.
     static SCAN_STATS: std::cell::RefCell<Option<std::collections::HashMap<String, (usize, usize)>>> =
         const { std::cell::RefCell::new(None) };
+    /// Nesting depth inside the Probe subtree of a lateral `Apply`. Probe
+    /// cardinalities are displayed multiplied by the outer row count.
+    static LATERAL_PROBE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Start collecting per-table scan counters for an `EXPLAIN ANALYZE` run.
@@ -5227,16 +5241,25 @@ fn walk_with_parent(
         est_rows(plan)
     };
     // TiDB Apply: probe-side cardinality is multiplied by the outer row count
-    // (Limit(1) / Selection over a CTEFullScan in correlated EXISTS).
-    let row_est = if apply_factor > 1.0
-        && (plan_contains_recursive_cte(plan) || has_data_limit_sel(plan))
-        && matches!(
-            plan,
-            PhysicalPlan::Limit { .. }
-                | PhysicalPlan::Selection { .. }
-                | PhysicalPlan::Projection { .. }
-                | PhysicalPlan::TableReader { .. }
-        ) {
+    // (Limit(1) / Selection over a CTEFullScan in correlated EXISTS, and every
+    // node in a lateral derived table's probe subtree).
+    let lateral_probe = LATERAL_PROBE_DEPTH.with(|c| c.get() > 0);
+    let probe_scaled = matches!(
+        plan,
+        PhysicalPlan::Limit { .. }
+            | PhysicalPlan::TopN { .. }
+            | PhysicalPlan::Selection { .. }
+            | PhysicalPlan::Projection { .. }
+            | PhysicalPlan::TableReader { .. }
+            | PhysicalPlan::IndexReader { .. }
+            | PhysicalPlan::Sort { .. }
+    ) && (lateral_probe || plan_contains_recursive_cte(plan) || has_data_limit_sel(plan))
+        || (lateral_probe
+            && matches!(
+                plan,
+                PhysicalPlan::StreamAgg { .. } | PhysicalPlan::HashAgg { .. }
+            ));
+    let row_est = if apply_factor > 1.0 && probe_scaled {
         row_est * apply_factor
     } else {
         row_est
@@ -5371,6 +5394,17 @@ fn walk_with_parent(
             }
             _ => apply_factor,
         };
+        let lateral_probe_child = is_lateral_apply(plan)
+            && matches!(
+                plan,
+                PhysicalPlan::Apply {
+                    probe: Some(probe),
+                    ..
+                } if explain_plan_ptr(child) == explain_plan_ptr(probe)
+            );
+        if lateral_probe_child {
+            LATERAL_PROBE_DEPTH.with(|c| c.set(c.get() + 1));
+        }
         walk_with_parent(
             child,
             Some(plan),
@@ -5383,6 +5417,9 @@ fn walk_with_parent(
             deferred,
             child_apply,
         );
+        if lateral_probe_child {
+            LATERAL_PROBE_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+        }
     }
     for (j, fk) in fk_nodes.iter().enumerate() {
         let fk_last = children.len() + j + 1 == child_count;
@@ -5577,30 +5614,37 @@ fn rewrite_seed_output_ids(info: &str, cte_name: &str) -> String {
     };
     let info = unquote_string_constants(info);
     let marker = "->Column#";
-    let mut out = String::with_capacity(info.len());
-    let mut cursor = 0usize;
-    let mut index = 0usize;
-    while let Some(pos) = info[cursor..].find(marker) {
-        let head = cursor + pos + marker.len();
-        let digits = info[head..]
+    let replace_one = |item: &str, target_id: Option<usize>| -> String {
+        let Some(id) = target_id else {
+            return item.to_string();
+        };
+        let Some(pos) = item.find(marker) else {
+            return item.to_string();
+        };
+        let head = pos + marker.len();
+        let digits = item[head..]
             .chars()
             .take_while(|c| c.is_ascii_digit())
             .count();
-        out.push_str(&info[cursor..head]);
-        match ids.seed.get(index) {
-            Some(id) => out.push_str(&id.to_string()),
-            None => out.push_str(&info[head..head + digits]),
-        }
-        cursor = head + digits;
-        index += 1;
+        format!("{}{}{}", &item[..head], id, &item[head + digits..])
+    };
+    let items = split_top_level(&info, ", ");
+    if items.len() > 1 && items.len() == info.split(", ").count() {
+        return items
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| replace_one(&item, ids.seed.get(i).copied()))
+            .collect::<Vec<_>>()
+            .join(", ");
     }
-    out.push_str(&info[cursor..]);
-    out
+    replace_one(&info, ids.seed.first().copied())
 }
 
 fn seed_orig_table(plan: &PhysicalPlan) -> Option<String> {
     match plan {
-        PhysicalPlan::TableReader { table, .. } => Some(table.clone()),
+        PhysicalPlan::TableReader { table, .. }
+        | PhysicalPlan::IndexReader { table, .. }
+        | PhysicalPlan::IndexLookUpReader { table, .. } => Some(table.clone()),
         PhysicalPlan::Projection { child, .. }
         | PhysicalPlan::Selection { child, .. }
         | PhysicalPlan::Sort { child, .. } => seed_orig_table(child),
@@ -5625,7 +5669,72 @@ fn cte_table_rows(plan: &PhysicalPlan, cte_name: &str) -> Option<f64> {
 /// TiDB sizes the recursive working table from the seed statistics
 /// (`SeedStat`), then scales by the default `selectionFactor` (0.8) for each
 /// residual conjunct. The CTE output is `seed + one recursive pass`.
+/// `(build filter conjuncts, probe Limit/TopN count)` for a recursive arm
+/// whose Apply probes a lateral derived table.
+fn recursive_lateral_apply_parts(
+    plan: &PhysicalPlan,
+    cte_name: &str,
+) -> Option<(usize, u64)> {
+    let apply_parts = |build: &PhysicalPlan, probe: &PhysicalPlan| -> Option<(usize, u64)> {
+        let conjuncts = match build {
+            PhysicalPlan::Selection { filter, .. } => filter.split_cnf().len(),
+            PhysicalPlan::TableReader {
+                pushed: Some(filter),
+                ..
+            } => filter.split_cnf().len(),
+            PhysicalPlan::TableReader {
+                table, row_count, ..
+            } if table.eq_ignore_ascii_case(cte_name) && *row_count > 0.0 => 0,
+            _ => return None,
+        };
+        let count = match probe {
+            PhysicalPlan::Limit { count, .. } | PhysicalPlan::TopN { count, .. } => *count,
+            PhysicalPlan::Projection { child, .. } => match child.as_ref() {
+                PhysicalPlan::Limit { count, .. } | PhysicalPlan::TopN { count, .. } => *count,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some((conjuncts, count))
+    };
+    match plan {
+        PhysicalPlan::Projection { child, .. } => {
+            recursive_lateral_apply_parts(child, cte_name)
+        }
+        PhysicalPlan::Apply {
+            child,
+            probe: Some(probe),
+            info: Some(info),
+            ..
+        } if info == "CARTESIAN inner join" => apply_parts(child, probe),
+        _ => children_of(plan)
+            .into_iter()
+            .find_map(|child| recursive_lateral_apply_parts(child, cte_name)),
+    }
+}
+
 fn recursive_part_est(plan: &PhysicalPlan, cte_name: &str, seed_est: f64) -> f64 {
+    fn has_lateral_apply(plan: &PhysicalPlan) -> bool {
+        if let PhysicalPlan::Apply {
+            probe: Some(_),
+            info: Some(info),
+            ..
+        } = plan
+            && info == "CARTESIAN inner join"
+        {
+            return true;
+        }
+        children_of(plan).iter().any(|c| has_lateral_apply(c))
+    }
+    if has_lateral_apply(plan)
+        && let Some((conjuncts, count)) = recursive_lateral_apply_parts(plan, cte_name)
+    {
+        let build_est = seed_est * 0.8_f64.powi(conjuncts as i32);
+        return build_est * count as f64;
+    }
+    if has_lateral_apply(plan) {
+        return est_rows(plan);
+    }
     let tbl_est = cte_table_rows(plan, cte_name).unwrap_or(seed_est);
     match recursive_arm_filter_conjuncts(plan) {
         0 => tbl_est,
@@ -5815,6 +5924,27 @@ fn emit_cte_seed_part(
     }
 }
 
+/// Prefix bare `table.col` entries in a comma-separated EXPLAIN list with the
+/// current schema (`category.sort_order` → `db.category.sort_order`), leaving
+/// the `offset:…` / `count:…` suffixes alone.
+fn prefix_schema_cols(list: &str, schema: &str) -> String {
+    list.split(',')
+        .map(|part| {
+            let t = part.trim();
+            if t.is_empty()
+                || t.starts_with(schema)
+                || t.contains(':')
+                || !t.contains('.')
+            {
+                t.to_string()
+            } else {
+                format!("{schema}.{t}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn emit_cte_recursive_part(
     plan: &PhysicalPlan,
     cte_name: &str,
@@ -5830,6 +5960,210 @@ fn emit_cte_recursive_part(
     } else {
         schema
     };
+    // A recursive arm with a lateral derived table
+    // (`cross join lateral (select … order by … limit n)`) keeps the Apply:
+    // `Projection(Recursive Part) → Apply(CARTESIAN inner join)` with a
+    // `Selection(Build) → CTETable` and `Limit/TopN(Probe) → IndexReader`.
+    if let PhysicalPlan::Projection {
+        exprs,
+        child,
+        ..
+    } = plan
+        && let PhysicalPlan::Apply {
+            child: build,
+            probe: Some(probe),
+            info: apply_info,
+            ..
+        } = child.as_ref()
+        && cte_table_rows(build, cte_name).is_some()
+        && let probe_inner = match probe.as_ref() {
+            PhysicalPlan::Projection { child, .. }
+                if matches!(
+                    child.as_ref(),
+                    PhysicalPlan::Limit { .. } | PhysicalPlan::TopN { .. }
+                ) =>
+            {
+                child.as_ref()
+            }
+            other => other,
+        }
+        && matches!(
+            probe_inner,
+            PhysicalPlan::Limit { .. } | PhysicalPlan::TopN { .. }
+        )
+        && let Some(ids) = super::planbuilder::recursive_cte_ids(cte_name)
+    {
+        let lateral_parts = recursive_lateral_apply_parts(plan, cte_name);
+        let (build_est, probe_disp, apply_est) = match lateral_parts {
+            Some((conjuncts, count)) => {
+                let build_est = seed_est * 0.8_f64.powi(conjuncts as i32);
+                let probe_disp = build_est * count as f64;
+                (build_est, probe_disp, probe_disp)
+            }
+            None => {
+                let build_est = est_rows(build);
+                let probe_raw = est_rows(probe_inner);
+                let probe_disp = probe_raw * build_est;
+                (build_est, probe_disp, est_rows(child))
+            }
+        };
+        let mut proj_info = recursive_arm_proj_info(plan, &schema, orig_tbl, cte_name, Some(&ids));
+        if proj_info.starts_with("cast(plus(") && exprs.is_empty() {
+            proj_info = String::new();
+        }
+        let id = *next_id;
+        *next_id += 1;
+        rows.push(ExplainRow {
+            id: format!("└─Projection_{id}(Recursive Part)"),
+            est_rows: format!("{apply_est:.2}"),
+            task: "root".into(),
+            access: String::new(),
+            info: proj_info,
+        });
+        let apply_id = *next_id;
+        *next_id += 1;
+        rows.push(ExplainRow {
+            id: format!("  └─Apply_{apply_id}"),
+            est_rows: format!("{apply_est:.2}"),
+            task: "root".into(),
+            access: String::new(),
+            info: apply_info
+                .clone()
+                .unwrap_or_else(|| "CARTESIAN inner join".into()),
+        });
+        if let Some(sel_info) = recursive_arm_filter_info(build.as_ref(), cte_name, orig_tbl) {
+            let sel_info = sel_info
+                .replace(&format!(".{orig_tbl}."), &format!(".{cte_name}."));
+            let sel_info = rewrite_working_cols(&sel_info, cte_name, &schema, Some(&ids));
+            let sel_id = *next_id;
+            *next_id += 1;
+            rows.push(ExplainRow {
+                id: format!("    ├─Selection_{sel_id}(Build)"),
+                est_rows: format!("{build_est:.2}"),
+                task: "root".into(),
+                access: String::new(),
+                info: sel_info,
+            });
+            let tbl_id = *next_id;
+            *next_id += 1;
+            rows.push(ExplainRow {
+                id: format!("    │ └─CTETable_{tbl_id}"),
+                est_rows: format!("{seed_est:.2}"),
+                task: "root".into(),
+                access: String::new(),
+                info: format!("Scan on CTE_{storage}"),
+            });
+        } else {
+            let tbl_id = *next_id;
+            *next_id += 1;
+            rows.push(ExplainRow {
+                id: format!("    ├─CTETable_{tbl_id}(Build)"),
+                est_rows: format!("{seed_est:.2}"),
+                task: "root".into(),
+                access: String::new(),
+                info: format!("Scan on CTE_{storage}"),
+            });
+        }
+        let (reader, kind, topn_info) = match probe_inner {
+            PhysicalPlan::Limit {
+                child,
+                count,
+                offset,
+            } => (
+                child.as_ref(),
+                "Limit",
+                format!("offset:{offset}, count:{count}"),
+            ),
+            PhysicalPlan::TopN {
+                child,
+                by_info,
+                offset,
+                count,
+            } => {
+                let by = prefix_schema_cols(by_info, &schema);
+                (
+                    child.as_ref(),
+                    "TopN",
+                    format!("{by}, offset:{offset}, count:{count}"),
+                )
+            }
+            _ => unreachable!("checked Limit/TopN above"),
+        };
+        let probe_id = *next_id;
+        *next_id += 1;
+        rows.push(ExplainRow {
+            id: format!("    └─{kind}_{probe_id}(Probe)"),
+            est_rows: format!("{probe_disp:.2}"),
+            task: "root".into(),
+            access: String::new(),
+            info: topn_info.clone(),
+        });
+        if let PhysicalPlan::IndexReader {
+            table,
+            index,
+            index_columns,
+            partitions,
+            row_count,
+            range_scan,
+            ..
+        } = reader
+        {
+            let reader_id = *next_id;
+            *next_id += 1;
+            rows.push(ExplainRow {
+                id: format!("      └─IndexReader_{reader_id}"),
+                est_rows: format!("{probe_disp:.2}"),
+                task: "root".into(),
+                access: String::new(),
+                info: format!("index:{kind}"),
+            });
+            let cop_id = *next_id;
+            *next_id += 1;
+            rows.push(ExplainRow {
+                id: format!("        └─{kind}_{cop_id}"),
+                est_rows: format!("{probe_disp:.2}"),
+                task: "cop[tikv]".into(),
+                access: String::new(),
+                info: topn_info,
+            });
+            let access = index_access_cols(table, index, index_columns, partitions);
+            let (range_text, keep_order, pseudo) = match range_scan {
+                Some(range) => (
+                    range
+                        .text
+                        .replace(&format!(".{cte_name}."), &format!(".{orig_tbl}.")),
+                    range.keep_order,
+                    range.pseudo,
+                ),
+                None => (String::new(), false, *row_count >= 9_000.0),
+            };
+            let info = if pseudo {
+                format!(
+                    "range:{range_text}, keep order:{keep_order}, stats:pseudo"
+                )
+            } else {
+                format!("range:{range_text}, keep order:{keep_order}")
+            };
+            let scan_est = if kind == "Limit" {
+                probe_disp
+            } else {
+                range_scan
+                    .as_ref()
+                    .map(|r| r.rows * build_est)
+                    .unwrap_or(*row_count)
+            };
+            let scan_id = *next_id;
+            *next_id += 1;
+            rows.push(ExplainRow {
+                id: format!("          └─IndexRangeScan_{scan_id}"),
+                est_rows: format!("{scan_est:.2}"),
+                task: "cop[tikv]".into(),
+                access,
+                info,
+            });
+        }
+        return;
+    }
     // `… where exists (select /*+ no_decorrelate() */ …)`: TiDB keeps the
     // correlated Apply and a Limit(1) probe over the inner scan.
     if let PhysicalPlan::Apply {
@@ -6175,12 +6509,28 @@ fn recursive_arm_proj_info(
         _ => None,
     };
     if let Some(exprs) = from_exprs {
+        let is_lateral_apply = matches!(
+            plan,
+            PhysicalPlan::Projection { child, .. }
+                if matches!(child.as_ref(), PhysicalPlan::Apply { .. })
+        );
         let seed_outputs = super::planbuilder::cte_working_seed_outputs(cte_name);
         let parts: Vec<String> = exprs
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.contains("plus") || e.contains("->"))
+            .filter(|(_, e)| is_lateral_apply || e.contains("plus") || e.contains("->"))
             .map(|(i, e)| {
+                if is_lateral_apply && !e.contains("->") {
+                    let segments: Vec<&str> = e.split('.').collect();
+                    if segments.len() >= 3 {
+                        let alias = segments[segments.len() - 2];
+                        let col = segments[segments.len() - 1];
+                        if alias.eq_ignore_ascii_case(cte_name) {
+                            return rewrite_working_cols(e, cte_name, schema, ids);
+                        }
+                        return format!("{schema}.{orig_tbl}.{col}");
+                    }
+                }
                 if let Some(ids) = ids
                     && let Some((left, right)) = e.split_once("->")
                 {
@@ -6408,7 +6758,11 @@ fn emit_cop_children(
                     next_id,
                     CopRow {
                         name: agg_name,
-                        est,
+                        est: if LATERAL_PROBE_DEPTH.with(|c| c.get() > 0) {
+                            est * apply_factor.max(1.0)
+                        } else {
+                            est
+                        },
                         task: "cop[tikv]",
                         access: String::new(),
                         info: cop_info.to_string(),
@@ -6550,7 +6904,7 @@ fn emit_cop_children(
                     )
                 } else {
                     (
-                        if probe_sel {
+                        if probe_sel || apply_factor > 1.0 {
                             limit_count as f64 * apply_factor.max(1.0)
                         } else {
                             limit_count as f64
@@ -6605,6 +6959,47 @@ fn emit_cop_children(
                     scan_depth += 1;
                     let scan_rows = scan_base.parse::<f64>().unwrap_or(limit_count as f64)
                         * apply_factor.max(1.0);
+                    push_explain_row_spine(
+                        rows,
+                        scan_depth,
+                        true,
+                        next_id,
+                        CopRow {
+                            name: "TableFullScan",
+                            est: scan_rows,
+                            task: scan_task,
+                            access: scan_access.clone(),
+                            info: scan_info.clone(),
+                        },
+                        if under_bushy { &deep_spine } else { &[] },
+                    );
+                    return true;
+                }
+                if apply_factor > 1.0
+                    && let Some(filter) = pushed.as_ref()
+                    && bytes_marker(Some(filter)).is_none()
+                {
+                    let sel_est = limit_count as f64 * apply_factor;
+                    push_explain_row_spine(
+                        rows,
+                        scan_depth,
+                        true,
+                        next_id,
+                        CopRow {
+                            name: "Selection",
+                            est: sel_est,
+                            task: scan_task,
+                            access: String::new(),
+                            info: explain_pushed_filter(table, filter),
+                        },
+                        if under_bushy { &scan_spine } else { &[] },
+                    );
+                    scan_depth += 1;
+                    let scan_rows = limit_count as f64 * 1000.0 * apply_factor;
+                    let mut deep_spine = scan_spine.clone();
+                    if under_bushy {
+                        deep_spine.push(false);
+                    }
                     push_explain_row_spine(
                         rows,
                         scan_depth,
@@ -13279,11 +13674,18 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             if std::env::var("SEALDB_DEBUG_CLUSTERRANGE").is_ok() {
                 eprintln!("ESTROWS TableReader {table} filter_est={est}");
             }
-            // Prefer the TiDB string-match factor over a stale 0.8 filter_est.
+            // Prefer the TiDB string-match factor over a stale 0.8 filter_est,
+            // and the cross-table equality pseudo rate (`1/1000`) for a
+            // correlated `outer.k = inner.k` pushed into the probe scan.
             if let Some(filter) = pushed.as_ref()
                 && filter_has_like(filter)
             {
                 str_match_filter_est(filter, *row_count).unwrap_or(*row_count * 0.8)
+            } else if let Some(filter) = pushed.as_ref()
+                && is_column_eq_filter(filter)
+                && column_eq_is_cross_table(filter)
+            {
+                (*row_count * 0.001).max(1.0)
             } else {
                 *est
             }
@@ -13760,6 +14162,27 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         // merges in do not change the estimated cardinality (`1841.86` merge
         // under `UnionScan` in `index_merge_reader`).
         PhysicalPlan::UnionScan { child, .. } => est_rows(child),
+        PhysicalPlan::Apply {
+            child,
+            probe: Some(probe),
+            info: Some(info),
+            ..
+        } if info == "CARTESIAN inner join" => {
+            // LogicalApply.DeriveStats: a lateral Apply with correlated columns
+            // divides by the outer correlated column NDV. Unanalyzed columns use
+            // TiDB's default NDV 8000; a recursive working table has NDV 1.
+            let left = est_rows(child).max(1.0);
+            let right = est_rows(probe).max(0.0);
+            let ndv = if first_read_table(child)
+                .and_then(super::planbuilder::recursive_cte_ids)
+                .is_some()
+            {
+                1.0
+            } else {
+                8000.0
+            };
+            left * right / ndv
+        }
         PhysicalPlan::Apply {
             child,
             probe: Some(_probe),
