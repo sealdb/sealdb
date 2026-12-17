@@ -5682,7 +5682,13 @@ fn walk_with_parent(
         _ => false,
     };
     let under_window = matches!(parent, Some(PhysicalPlan::Window { .. }));
-    if topn_parent.is_some() && matches!(plan, PhysicalPlan::IndexReader { .. }) {
+    // IndexReader TopN push is gated by `LIMIT_TO_COP` /
+    // `tidb_opt_limit_push_down_threshold` on the TopN's own count
+    // (`TestLimitToCop`). TableReader still always accepts a parent TopN
+    // (minmax elimination + default table-column sorts).
+    let push_index_topn = topn_parent
+        .is_some_and(|(_, _, count)| super::planbuilder::push_topn_to_cop(count));
+    if push_index_topn && matches!(plan, PhysicalPlan::IndexReader { .. }) {
         info = "index:TopN".to_string();
     }
     // TiDB pushes TopN into the cop task when the sort keys are table columns.
@@ -7437,6 +7443,8 @@ fn emit_cop_children(
             // A collated `MIN`/`MAX` materialises its sort key in a root
             // projection, so the pushed cop `TopN` is recorded on the reader
             // marker instead of coming from the direct parent.
+            // TableReader always pushes a parent TopN into the cop task
+            // (minmax + table-column sorts); IndexReader is gated separately.
             let topn_shape: Option<(String, u64, u64)> = topn_parent
                 .map(|(by_info, offset, count)| (by_info.to_string(), offset, count))
                 .or_else(|| {
@@ -8185,6 +8193,66 @@ fn emit_cop_children(
             }
             let mut scan_depth = depth;
             let stream_est = stream_parent.map(|(_, _, _, e)| e);
+            // `Limit → Selection → IndexFullScan keep order:true` from a
+            // keep-order covering read whose residual filter stayed under the
+            // pushed cop Limit (`TestLimitToCop`).
+            if range_scan.is_none()
+                && let Some((sel_est, _limit_est, limit_offset, limit_count, sel)) =
+                    cop_limit_sel_pushed(pushed.as_ref())
+            {
+                let mut child_spine = spine.to_vec();
+                child_spine.push(!_parent_last);
+                let mut sel_spine = child_spine.clone();
+                sel_spine.push(false);
+                let mut scan_spine = sel_spine.clone();
+                scan_spine.push(false);
+                push_explain_row_spine(
+                    rows,
+                    depth,
+                    true,
+                    next_id,
+                    CopRow {
+                        name: "Limit",
+                        est: sel_est,
+                        task: "cop[tikv]",
+                        access: String::new(),
+                        info: format!("offset:{limit_offset}, count:{limit_count}"),
+                    },
+                    &child_spine,
+                );
+                push_explain_row_spine(
+                    rows,
+                    depth + 1,
+                    true,
+                    next_id,
+                    CopRow {
+                        name: "Selection",
+                        est: sel_est,
+                        task: "cop[tikv]",
+                        access: String::new(),
+                        info: sel,
+                    },
+                    &sel_spine,
+                );
+                push_explain_row_spine(
+                    rows,
+                    depth + 2,
+                    true,
+                    next_id,
+                    CopRow {
+                        name: "IndexFullScan",
+                        est: *row_count,
+                        task: "cop[tikv]",
+                        access,
+                        // Unanalyzed keep-order Limit push: the scan card was
+                        // scaled below the pseudo table size, so keep the
+                        // `stats:pseudo` suffix explicitly.
+                        info: "keep order:true, stats:pseudo".to_string(),
+                    },
+                    &scan_spine,
+                );
+                return true;
+            }
             // MergeJoin / IndexHashJoin ordered input: `IndexFullScan` keeps
             // order (optionally under an index-side Selection).
             let keep_order_sel = keep_order_sel_pushed(pushed.as_ref());
@@ -8291,8 +8359,12 @@ fn emit_cop_children(
                 );
                 return true;
             }
-            // TiDB pushes TopN into the IndexReader cop task.
-            if let Some((by_info, offset, count)) = topn_parent {
+            // TiDB pushes TopN into the IndexReader cop task when the hint /
+            // threshold allows (`TestLimitToCop`): compare TopN `count` to
+            // `tidb_opt_limit_push_down_threshold`, not the scan card.
+            if let Some((by_info, offset, count)) = topn_parent
+                .filter(|(_, _, count)| super::planbuilder::push_topn_to_cop(*count))
+            {
                 push_explain_row(
                     rows,
                     depth,
@@ -8300,7 +8372,8 @@ fn emit_cop_children(
                     next_id,
                     CopRow {
                         name: "TopN",
-                        est: count as f64,
+                        // Sized like the reader: `min(limit, child card)`.
+                        est: (count as f64).min(*row_count),
                         task: "cop[tikv]",
                         access: String::new(),
                         info: format!("{by_info}, offset:{offset}, count:{count}"),

@@ -93,6 +93,14 @@ impl PlanBuilder {
     ) -> Result<PhysicalPlan> {
         match stmt {
             Statement::Select(select) => {
+                // `/*+ LIMIT_TO_COP() */` forces TopN/Limit into the cop task
+                // even when `tidb_opt_limit_push_down_threshold` is 0.
+                set_limit_to_cop_hint(
+                    select
+                        .text
+                        .to_ascii_lowercase()
+                        .contains("limit_to_cop"),
+                );
                 // ResultReorder: stable result mode sorts the outer block by its
                 // output columns (or row handle). DML source SELECTs are exempt.
                 let reordered;
@@ -7232,13 +7240,22 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
             // range: the EXPLAIN-only `KEEP_ORDER` marker is the only carrier,
             // and the executor reads it to avoid re-sorting by handle. A pinned
             // GLOBAL partition read keeps its cop Selection on `_tidb_tid`
-            // *above* the ordered scan (`KEEP_ORDER_SEL`).
+            // *above* the ordered scan (`KEEP_ORDER_SEL`). A residual index
+            // filter must stay as `KEEP_ORDER_SEL|<sel>` so
+            // `Limit → Selection → IndexFullScan keep order:true` can form
+            // (`TestLimitToCop`).
             let pushed = match pushed.as_ref().and_then(|p| plan_marker_text(p)) {
                 Some(marker) => match marker.strip_prefix("TID_SEL|") {
                     Some(tid) => Some(bytes_info(&format!("KEEP_ORDER_SEL|in(_tidb_tid, {tid})"))),
                     None => pushed,
                 },
-                None if range_scan.is_none() => Some(bytes_info("KEEP_ORDER")),
+                None if range_scan.is_none() => match pushed.as_ref() {
+                    Some(filter) => {
+                        let sel = super::explain::explain_pushed_filter(&table, filter);
+                        Some(bytes_info(&format!("KEEP_ORDER_SEL|{sel}")))
+                    }
+                    None => Some(bytes_info("KEEP_ORDER")),
+                },
                 None => pushed,
             };
             PhysicalPlan::IndexReader {
@@ -8457,12 +8474,22 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
             // cop `Limit` still prints `IndexFullScan keep order:true`.
             // A keep-order IndexRangeScan carries the flag on `range_scan`
             // rather than a `KEEP_ORDER` pushed marker.
+            // `KEEP_ORDER_SEL|<sel>` becomes `COP_LIMIT_SEL|…` so the residual
+            // filter stays a cop `Selection` under the pushed Limit.
             let keeps_order = pushed
                 .as_ref()
                 .and_then(plan_marker_text)
                 .is_some_and(|marker| marker.starts_with("KEEP_ORDER"))
                 || range_scan.as_ref().is_some_and(|range| range.keep_order);
-            let marker = if keeps_order {
+            let marker = if let Some(sel) = pushed
+                .as_ref()
+                .and_then(plan_marker_text)
+                .and_then(|marker| marker.strip_prefix("KEEP_ORDER_SEL|"))
+            {
+                let sel_est = (count as f64).min(row_count);
+                let limit_est = sel_est;
+                format!("COP_LIMIT_SEL|{sel_est}|{limit_est}|0|{count}|{sel}")
+            } else if keeps_order {
                 format!("COP_LIMIT|0|{count}|KEEP_ORDER")
             } else {
                 format!("COP_LIMIT|0|{count}")
@@ -9260,6 +9287,48 @@ fn scale_reader_by_limit(
                 push_down,
                 handle_offsets,
                 pushed,
+            }
+        }
+        // Covering keep-order IndexFullScan + residual Selection under LIMIT:
+        // TiDB `AdjustRowCountForIndexScanByLimit` sizes the scan as
+        // `n * total / filtered` (`TestLimitToCop`: IndexFullScan 1.25 under
+        // `where a div 2 order by a limit 1`).
+        PhysicalPlan::IndexReader {
+            table,
+            index,
+            index_columns,
+            partitions,
+            partition_names,
+            partition_access,
+            row_count,
+            pushed,
+            range_scan: None,
+        } => {
+            let access_rows = total.max(row_count);
+            if access_rows <= 0.0 || filtered <= 0.0 {
+                return PhysicalPlan::IndexReader {
+                    table,
+                    index,
+                    index_columns,
+                    partitions,
+                    partition_names,
+                    partition_access,
+                    row_count,
+                    pushed,
+                    range_scan: None,
+                };
+            }
+            let scan = (expected * access_rows / filtered).min(access_rows);
+            PhysicalPlan::IndexReader {
+                table,
+                index,
+                index_columns,
+                partitions,
+                partition_names,
+                partition_access,
+                row_count: scan,
+                pushed,
+                range_scan: None,
             }
         }
         other => other,
@@ -11136,6 +11205,38 @@ thread_local! {
     /// through the filter yet; the flag is published per statement so the
     /// `join_reorder2` EXPLAIN shapes can follow which plan TiDB would pick.
     static JOIN_REORDER_THROUGH_SEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// TiDB `tidb_opt_limit_push_down_threshold` (default 100). A TopN/Limit
+    /// pushes into the IndexReader cop task when its own row count (`LIMIT n` /
+    /// `TopN` count) is below this, or when the statement carries
+    /// `/*+ LIMIT_TO_COP() */` (`TestLimitToCop`).
+    static LIMIT_PUSH_DOWN_THRESHOLD: std::cell::Cell<u64> = const { std::cell::Cell::new(100) };
+    static LIMIT_TO_COP_HINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Publish the session's `tidb_opt_limit_push_down_threshold`.
+pub fn set_limit_push_down_threshold(threshold: u64) {
+    LIMIT_PUSH_DOWN_THRESHOLD.with(|c| c.set(threshold));
+}
+
+/// Publish whether the current statement carries `/*+ LIMIT_TO_COP() */`.
+pub fn set_limit_to_cop_hint(on: bool) {
+    LIMIT_TO_COP_HINT.with(|c| c.set(on));
+}
+
+/// Whether TiDB would push a root TopN/Limit into the IndexReader cop task.
+///
+/// `limit_count` is the operator's own fetch size (`LIMIT n` / TopN `count`),
+/// not the child's input cardinality — matching TiDB's
+/// `tidb_opt_limit_push_down_threshold` semantics.
+pub fn push_topn_to_cop(limit_count: u64) -> bool {
+    if LIMIT_TO_COP_HINT.with(|c| c.get()) {
+        return true;
+    }
+    let threshold = LIMIT_PUSH_DOWN_THRESHOLD.with(|c| c.get());
+    limit_count < threshold
 }
 
 /// Publish the session's `tidb_opt_join_reorder_through_sel` for the current
@@ -49674,7 +49775,18 @@ fn order_by_index_plan(
     stats: Option<&Handle>,
     current_db: &str,
 ) -> Option<PhysicalPlan> {
-    if select.order_by.is_empty() || select.selection.is_some() {
+    if select.order_by.is_empty() {
+        return None;
+    }
+    // A residual Selection used to bail out here. With `/*+ LIMIT_TO_COP() */`
+    // TiDB still prefers a keep-order covering `IndexFullScan` + cop
+    // `Selection` over `TableReader + TopN` when `ORDER BY` matches the index
+    // prefix (`TestLimitToCop`: `where a div 2 order by a limit 1`). Do not
+    // open this path for ordinary correlated `ORDER BY … LIMIT` (e.g. lateral
+    // recursive CTE) — those need the later decided-by IndexRangeScan.
+    if select.selection.is_some()
+        && (select.limit.is_none() || !LIMIT_TO_COP_HINT.with(|c| c.get()))
+    {
         return None;
     }
     // Only a single-table plan can be satisfied by the table's own index.
@@ -49753,6 +49865,13 @@ fn order_by_index_plan(
         // A decided range carries its own cardinality.
         if range_scan.is_none() {
             *row_count = table_row_count(stats, from, current_db);
+        }
+        // Residual WHERE is attached later by `predicate_push_down`. Stamping
+        // `KEEP_ORDER` here would `and_opt` with the filter into
+        // `KEEP_ORDER, intdiv(…)` (`TestLimitToCop`). The post-pushdown
+        // `index_order` path calls `set_index_range_keep_order` instead.
+        if select.selection.is_some() {
+            return Some(plan);
         }
         return Some(set_index_range_keep_order(plan));
     }

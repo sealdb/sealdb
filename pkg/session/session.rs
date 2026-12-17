@@ -3628,6 +3628,11 @@ impl Session {
                 })
                 .unwrap_or(false),
         );
+        sealdb_planner::set_limit_push_down_threshold(
+            read_session_sysvar(self, "tidb_opt_limit_push_down_threshold")
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .unwrap_or(100),
+        );
         sealdb_planner::core::access_range::set_regard_null_as_point(
             read_session_sysvar(self, "tidb_regard_null_as_point")
                 .map(|value| {
