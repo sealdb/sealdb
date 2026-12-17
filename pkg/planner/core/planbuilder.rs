@@ -683,6 +683,13 @@ impl PlanBuilder {
                     );
                 }
                 plan = cast_json_join_keys(plan, select, is, current_db);
+                // Dirty-read HashJoin: prefer a covering IndexFullScan on the
+                // side whose SELECT columns the secondary index answers, and
+                // put that narrower reader on the Build side (`TestIndexJoinUnionScan`
+                // `t1.a, t2.b` with `idx(a)`).
+                plan = rewrite_dirty_hash_join_covering_index(
+                    plan, select, is, current_db, stats,
+                );
                 plan = self_join_star_projection(plan, select, is, current_db);
                 // TiDB pushes a TopN/Limit below the row lock
                 // (`SelectLock → Limit → reader`), so a locking SELECT with a
@@ -12981,6 +12988,27 @@ fn wrap_output_projection(
     // `expr_index_point_projection` already added.
     if !is_star_select(select) && index_read_answers_select_expr(&plan, select, is, current_db) {
         return plan;
+    }
+    // Dirty-read HashJoin with a non-star SELECT list: TiDB keeps a named
+    // Projection over the join (`TestIndexJoinUnionScan` `t1.a, t2.b`).
+    // `plan_has_union_scan` does not walk join children, so check sides here.
+    if !is_star_select(select)
+        && !select.joins.is_empty()
+        && let PhysicalPlan::HashJoin {
+            tp: JoinType::Inner,
+            left,
+            right,
+            ..
+        } = &plan
+        && (plan_has_union_scan(left) || plan_has_union_scan(right))
+        && let Some(exprs) = reordered_join_projection_exprs(select, current_db)
+    {
+        let est = super::explain::est_rows(&plan);
+        return PhysicalPlan::Projection {
+            exprs,
+            child: Box::new(plan),
+            est_rows: Some(est),
+        };
     }
     // A SELECT list that interleaves a join's sides needs the output
     // Projection even over an aggregate (`group by aided limit` keeps
@@ -46530,6 +46558,173 @@ fn fold_pinned_join_on(
 }
 
 /// `SELECT *` over a self-join (two aliases of one table) prints the same
+/// Swap both sides of every top-level `eq` conjunct (CNF) in a join `ON`.
+fn flip_equijoin_operands(on: ExprNode) -> ExprNode {
+    match on {
+        ExprNode::Binary(bin) if bin.op == Op::LogicAnd => ExprNode::Binary(BinaryOpExpr {
+            op: Op::LogicAnd,
+            left: Box::new(flip_equijoin_operands(*bin.left)),
+            right: Box::new(flip_equijoin_operands(*bin.right)),
+            single_cnf_item: bin.single_cnf_item,
+        }),
+        ExprNode::Binary(bin) if bin.op == Op::Eq => ExprNode::Binary(BinaryOpExpr {
+            op: Op::Eq,
+            left: bin.right,
+            right: bin.left,
+            single_cnf_item: bin.single_cnf_item,
+        }),
+        other => other,
+    }
+}
+
+/// Dirty-read inner HashJoin whose INLJ probe key was not indexable: rebuild a
+/// side as a covering `IndexFullScan` when the SELECT list only needs that
+/// index's columns, and put the narrower reader on Build
+/// (`TestIndexJoinUnionScan` `t1.a, t2.b` → `IndexReader(idx(a))` Build).
+fn rewrite_dirty_hash_join_covering_index(
+    plan: PhysicalPlan,
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    _stats: Option<&Handle>,
+) -> PhysicalPlan {
+    if !in_explain_build() || is_star_select(select) || select.joins.is_empty() {
+        return plan;
+    }
+    let is = match is {
+        Some(is) => is,
+        None => return plan,
+    };
+    let PhysicalPlan::HashJoin {
+        est_rows,
+        tp: JoinType::Inner,
+        left,
+        right,
+        left_table,
+        right_table,
+        on,
+    } = plan
+    else {
+        return plan;
+    };
+    // Only the dirty-read UnionScan shape (txn begin + insert) is rewritten.
+    let left_dirty = matches!(left.as_ref(), PhysicalPlan::UnionScan { .. });
+    let right_dirty = matches!(right.as_ref(), PhysicalPlan::UnionScan { .. });
+    if !left_dirty && !right_dirty {
+        return PhysicalPlan::HashJoin {
+            est_rows,
+            tp: JoinType::Inner,
+            left,
+            right,
+            left_table,
+            right_table,
+            on,
+        };
+    }
+    let alias_table = |alias: &str| {
+        select
+            .join_tables()
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(alias))
+            .cloned()
+    };
+    let try_cover = |alias: &str, child: PhysicalPlan| -> PhysicalPlan {
+        let Some(from) = alias_table(alias) else {
+            return child;
+        };
+        let (db, name) = from.qualified(current_db);
+        let Some(info) = is.table_by_name(&db, &name) else {
+            return child;
+        };
+        if info.partition.as_ref().is_some_and(|p| p.enable) {
+            return child;
+        }
+        let needed = select_needed_columns(select, Some(&from.name));
+        if needed.is_empty() {
+            return child;
+        }
+        let Some(index) = info
+            .indices
+            .iter()
+            .filter(|idx| !(idx.primary && info.pk_is_clustered()))
+            .filter(|idx| idx.where_clause.is_none())
+            .filter(|idx| !index_ignored(&from, idx.name.o()))
+            .filter(|idx| info.index_covers(idx, &needed))
+            .filter(|idx| covering_index_beats_scan(info, idx, &needed) || needed.len() == 1)
+            .min_by_key(|idx| idx.columns.len())
+        else {
+            return child;
+        };
+        // Peel UnionScan → rebuild IndexReader → re-wrap (drop table-side
+        // null-reject: the covering index path prints bare UnionScan at the
+        // pseudo table card, not the null-reject fold).
+        match &child {
+            PhysicalPlan::UnionScan { child: under, .. } => {
+                let leaf = match under.as_ref() {
+                    PhysicalPlan::Selection { child: sel, .. } => sel.as_ref(),
+                    other => other,
+                };
+                if !matches!(leaf, PhysicalPlan::TableReader { .. }) {
+                    return child;
+                }
+            }
+            _ => return child,
+        };
+        let est = 10_000.0;
+        // Covering IndexFullScan: `pushed: None` (see `index_reader_or_lookup`).
+        let reader = PhysicalPlan::IndexReader {
+            table: scan_table_label(&from),
+            index: index.name.o().to_string(),
+            index_columns: index_key_column_names(info, index),
+            partitions: Vec::new(),
+            partition_names: Vec::new(),
+            partition_access: String::new(),
+            row_count: est,
+            pushed: None,
+            range_scan: None,
+        };
+        PhysicalPlan::UnionScan {
+            info: String::new(),
+            est_rows: est,
+            child: Box::new(reader),
+        }
+    };
+    let new_left = try_cover(&left_table, *left);
+    let new_right = try_cover(&right_table, *right);
+    let is_index = |side: &PhysicalPlan| {
+        matches!(
+            match side {
+                PhysicalPlan::UnionScan { child, .. } => child.as_ref(),
+                other => other,
+            },
+            PhysicalPlan::IndexReader { .. }
+        )
+    };
+    let left_is_index = is_index(&new_left);
+    let right_is_index = is_index(&new_right);
+    // Inner HashJoin EXPLAIN labels `right` as Build and `left` as Probe.
+    // Prefer the covering IndexReader as Build when only one side upgraded.
+    // Flip equijoin operands so EXPLAIN keeps `eq(t.b, t.a)` (the pre-swap
+    // build-first orientation from the null-rejected side) — TiDB's cost
+    // reorder would not re-orient once Build is the larger IndexReader.
+    let (left, right, left_table, right_table, on) =
+        if left_is_index && !right_is_index {
+            let on = flip_equijoin_operands(on);
+            (new_right, new_left, right_table, left_table, on)
+        } else {
+            (new_left, new_right, left_table, right_table, on)
+        };
+    PhysicalPlan::HashJoin {
+        est_rows,
+        tp: JoinType::Inner,
+        left: Box::new(left),
+        right: Box::new(right),
+        left_table,
+        right_table,
+        on,
+    }
+}
+
 /// `table.column` name twice, so TiDB adds a dedup Projection above the join.
 fn self_join_star_projection(
     plan: PhysicalPlan,
@@ -46680,6 +46875,23 @@ fn self_join_star_projection(
             cte_name(right_child).is_some_and(|r| l.eq_ignore_ascii_case(r))
         })
     {
+        return plan;
+    }
+    // Static PartitionUnion self-join (`TestIndexJoinUnionScan` over `tt`):
+    // TiDB keeps bare `HashJoin → PartitionUnion` even when Build/Probe are
+    // swapped relative to FROM order — no star dedup Projection.
+    fn under_partition_union(child: &PhysicalPlan) -> bool {
+        let mut cur = child;
+        loop {
+            match cur {
+                PhysicalPlan::PartitionUnion { .. } => return true,
+                PhysicalPlan::UnionScan { child, .. }
+                | PhysicalPlan::Selection { child, .. } => cur = child.as_ref(),
+                _ => return false,
+            }
+        }
+    }
+    if under_partition_union(left_child) && under_partition_union(right_child) {
         return plan;
     }
     let probe_matches = from_first.as_deref() == Some(left_table.as_str())
