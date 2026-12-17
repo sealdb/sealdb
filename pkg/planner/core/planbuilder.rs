@@ -6743,6 +6743,11 @@ fn prepare_merge_join_side(
     {
         return ordered;
     }
+    // PK-ordered handle scan: stamp `keep order:true` even under a dirty-read
+    // UnionScan (`TestMergeJoinUnionScan`).
+    if pk_ordered {
+        return set_keep_order(plan);
+    }
     // Strip CTE ORDER BY Sort — MergeJoin supplies order (#25674), including PK.
     plan = match plan {
         PhysicalPlan::CTE {
@@ -7366,6 +7371,26 @@ fn inner_batch_point_get(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
 /// Mark the table scan as `keep order:true` (the Sort was dropped).
 fn set_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
     match plan {
+        // Dirty-read UnionScan is transparent for MergeJoin ordered PK input
+        // (`TestMergeJoinUnionScan` Build side).
+        PhysicalPlan::UnionScan {
+            info,
+            est_rows,
+            child,
+        } => PhysicalPlan::UnionScan {
+            info,
+            est_rows,
+            child: Box::new(set_keep_order(*child)),
+        },
+        PhysicalPlan::Selection {
+            child,
+            filter,
+            est_rows,
+        } => PhysicalPlan::Selection {
+            child: Box::new(set_keep_order(*child)),
+            filter,
+            est_rows,
+        },
         PhysicalPlan::TableReader {
             table,
             partitions,
