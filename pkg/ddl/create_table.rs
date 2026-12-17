@@ -2271,6 +2271,24 @@ pub fn build_table_info_with_defaults(
             "Too many keys specified; max 64 keys allowed",
         ));
     }
+    // TiDB `checkAutoRandom` (8216): `AUTO_RANDOM` is only valid on a clustered
+    // primary-key column (`pk_is_handle` / `common_handle`). A bare
+    // `b bigint AUTO_RANDOM` without a clustered PK is rejected.
+    if info.columns.iter().any(|c| c.auto_random.is_some()) {
+        let on_clustered_pk = (info.pk_is_handle || info.common_handle)
+            && info.columns.iter().any(|c| {
+                c.auto_random.is_some()
+                    && info.indices.iter().any(|idx| {
+                        idx.primary && idx.columns.iter().any(|ic| ic.offset == c.offset)
+                    })
+            });
+        if !on_clustered_pk {
+            return Err(Error::new(
+                ERR_INVALID_AUTO_RANDOM,
+                "Invalid auto random: auto_random is only supported on the tables with clustered primary key",
+            ));
+        }
+    }
     // TiDB `BuildTableInfo`: AUTO_INCREMENT implies NOT NULL.
     for c in &mut info.columns {
         if c.auto_increment {

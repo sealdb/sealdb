@@ -1,6 +1,6 @@
 # 整体进展报告（Status Report）
 
-> 生成时间：2026-12-16 03:30 (+08:00)
+> 生成时间：2026-12-18 02:20 (+08:00)
 > 事实来源：`project/regression/manifest.json`（suite 状态）、`project/parity/status.json`（包级对齐）、`git log`
 > 规范：[testing.md](./testing.md) · [parity-discipline.md](./parity-discipline.md) · [progress.md](./progress.md)
 
@@ -9,8 +9,12 @@
 ## 1. 结论速览
 
 - **语料规模**：TiDB v8.5.8 集成测试语料已导入 **255** 个 suite。
-- **已绿**：**205 个（80.4%）**——R1 4 / R2 21 / R3 42 / R4 13 / R5 12 / R6 35 / R7 78。
-- **本轮**：`ddl/reorg_partition` 转绿（green 204→205，R3 41→42，R3 pending 7→6）——重组时索引项随行迁移、LIST 重组搬行且仅落入新增分区（1526）、RANGE 重组边界（1493）、主键列 reorg 类型变更 8200、分区函数 1659/1488/1105 校验。
+- **已绿**：**209 个（82.0%）**——R1 4 / R2 21 / R3 46 / R4 13 / R5 12 / R6 35 / R7 78。
+- **本轮**：`planner/core/casetest/partition/integration_partition` 转绿（green 208→209，R3 45→46，R3 pending 3→2）——静态 `PartitionUnion` 上 HashAgg/Limit/TopN 下推；聚簇句柄 `TableRangeScan` 打到每个分区臂；升序 handle `ORDER BY … LIMIT` 的 `data:Limit`/`keep order:true`（非 desc）与 `n/selectivity` FullScan 估行；handle ORDER BY 的限定列 Projection；`HOUR(TIME)` LIST 分区 DDL；DATE IN 午夜键精确估行；DATEDIFF/QUARTER/TO_SECONDS。
+- **前轮**：`planner/core/plan_cost_ver2` 转绿（green 207→208，R3 44→45，R3 pending 4→3）——Cost Model v2 `EXPLAIN FORMAT='verbose'`/`true_card_cost`：HashJoin/IndexJoin 子节点栈序（Build/Probe）与 hash/buildTask/double-read penalty 代价、分析表 range + null-reject 估行不再伪乘 0.999、IndexLookUp `Limit(Probe)` 经 `PROBE_LIMIT`、Selection true_card 公式括号。Gate A 回归两处已收口：①`self_join_star` 仅对真自连接剥 Projection（异表 `index_lookup_merge_join` 保留）；②TopN→TableReader 在已有 `range_scan` 残差 Selection 时不再重复渲染整条 WHERE（`rule_derive_topn_from_window`）。
+- **前轮**：`planner/core/integration_partition` 转绿（green 206→207，R3 43→44，R3 pending 5→4）——多列 RANGE COLUMNS 前缀等值 + 末列不等式 / 点积 `IN` 裁剪、前缀切片半开上界排除 `(prefix, MAXVALUE…)`、LIST `NOT IN`、紧凑 DATE 字面量 coerce、矛盾区间 `TableDual`（非分区）与 `partition:dual`、分区表 `_tidb_rowid` 禁止 Point_Get（具名单分区除外）、ALTER 分区 DDL 报 ALTER 权限、DNF `IS NULL` 精确点估行。
+- **前轮**：`util/ranger` 转绿（green 205→206，R3 42→43，R3 pending 6→5）——复合索引 DNF/`IN` 区间、关联 `IN (count(*))` 在 cost model v2 下走 `Apply`+`HashJoin`（`IndexFullScan` ⋈ `IndexRangeScan` with `in(c,…)`）、前缀索引探针 Selection、Batch_Point_Get 残余估行与 Union 派生过滤吸收。
+- **前轮**：`ddl/reorg_partition` 转绿（green 204→205，R3 41→42，R3 pending 7→6）——重组时索引项随行迁移、LIST 重组搬行且仅落入新增分区（1526）、RANGE 重组边界（1493）、主键列 reorg 类型变更 8200、分区函数 1659/1488/1105 校验。
 - **前轮**：`ddl/partition` 转绿（green 203→204，R3 40→41，R3 pending 8→7）——REMOVE PARTITIONING 迁移索引项、重分区 1105 告警、binary 串列 `_binary 0x…` 分区值、多列 RANGE COLUMNS 元组递增、`DROP KEY`、DATETIME INTERVAL 分区与 `ddl_jobs.QUERY` 语法糖展开。
 - **前轮**：`planner/core/cbo` 转绿（green 202→203，R3 39→40，R3 pending 9→8）——`tidb_cost_model_version` 作用域包裹执行期使 `cost_trace`/`EXPLAIN ANALYZE` 对齐、v2 `HashJoin` 按投影行宽比较 build 侧代价、null-reject 估行保留更紧的访问范围估计、`EXPLAIN ANALYZE FORMAT='brief'` 无 access 节点输出 `NULL`。
 - **前轮**：`planner/core/casetest/partition/partition_pruner` 转绿（green 201→202，R3 38→39，R3 pending 10→9）——唯一键 `GROUP BY … HAVING` 折叠为基表区间求交并收敛 `Point_Get`、`IN (…, NULL)` 去 NULL 化简、本地唯一键 `IN` 仍走 `IndexRangeScan`、本地索引动态裁剪保持 `stats:pseudo`、混合标量聚合 + JOIN 的 `StreamAgg`/`firstrow` 形状，以及 `tidb_cost_model_version=1` 逐行代价、`FORMAT='cost_trace'` 与 `FORMAT='brief'` 的 `EXPLAIN ANALYZE` 统计列。
@@ -19,9 +23,9 @@
 - **前轮**：`planner/funcdep/only_full_group_by` 转绿（green 198→199，R7 75→76，R7 pending 35→34）——`GroupByFd` 对齐 TiDB FD 图（JOIN 条件分类、OnlyInnerFilter 规则、外连接空值延续侧常量丢弃、视图/生成列函数依赖）、`SELECT DISTINCT … ORDER BY` 3065/3066 校验、视图 MERGE 后 `GROUP BY`/`HAVING`/`ORDER BY` 别名重写、表达式/相关子查询递归校验及 1055/8123 报错列名口径。
 - **前轮**：`executor/expand` 转绿（green 196→197，R7 73→74，R7 pending 37→36）——`GROUP BY … WITH ROLLUP` 的解析（`SelectStmt.with_rollup` + `GroupByWithModifier::Rollup`）、`HashAggExec` 多 grouping-set 展开（尾部键置 `NULL`，level 前缀区分显式 NULL 与汇总 NULL）、`SELECT DISTINCT <聚合>` 在子聚合输出列上去重、`GROUP BY <别名>`/`HAVING` 同口径，并新增 `explain_expand_rollup` 渲染 TiDB `Expand`/`gid` 树。
 - **`join_reorder2` 亦已转绿（green 195→196，R2 20→21，R2 在研 2→1）**——补齐 `tidb_opt_join_reorder_through_sel` 会话变量与套件 MergeJoin 树渲染，套件 0 hunk。
-- **波次**：R1 / R4 / R5 / R6 已收口；R2 21/22、R3 42/48、R7 78/110。
+- **波次**：R1 / R4 / R5 / R6 已收口；R2 21/22、R3 46/48、R7 78/110。
 - **在研（1）**：`planner/core/join_reorder_through_projection`（R2，已 triage，见 §6.1，暂缓）。
-- **门禁**：`--status green` 全量 memory `PASS: memory=205 tikv=0 skipped=50`（无回归）；TiKV 全量 `PASS: tikv=204 skipped=51`（1 套 `skip_tikv`）。
+- **门禁**：Gate A `PASS: memory=209 tikv=0 skipped=46`；Gate B `PASS: memory=0 tikv=208 skipped=47`（`executor/adapter` skip_tikv）——Mem + TiKV 双引擎无回归。
 - **新修 2 处**：①`executor/cte` 的 `select * from cte1 dt1 join cte1 dt2 on …` 报 `1054 Unknown column ''`——递归 CTE 常量种子没有来源表/列，`cte_seed_output_origins` 给出空串，`cte_null_reject_filters` 据此拼出空名 `ColumnNameExpr`；补「来源未知则跳过」守卫。②派生表栈溢出——派生表被展平成同名合成 CTE，其体内 `FROM t AS t1` 按物理名又命中该 CTE，`PlanColumnIds::rebuild_cte_body` 无限自我重入（8/64/256MB 栈均溢出）；加 `rebuilding` 重入保护后任何 `SELECT * FROM (SELECT …) d` 恢复正常。
 - **另一处收口**：`rule_decorrelate` 现在会在「子查询内引用列在子表里不存在（其实是外层引用）」时退回 `Apply`，修掉 `select * from t1 where a in (select a from t2)`（`t2` 无 `a`）报 1054 的回归。
 - **主线**：先计算层语义与执行计划形状 1:1，再补远端 Coprocessor / 存储层。
@@ -126,7 +130,7 @@
 |---|---:|---:|---:|---|
 | R1（select / show / types） | 4 | 0 | 0 | **已收口** |
 | R2（join / subquery / agg / window / cte） | 20 | 2 | 0 | 主波完成 ~91% |
-| R3（point_get / index / partition / explain*） | 40 | 0 | 8 | **已收口**（在研清零，余 8 套 pending） |
+| R3（point_get / index / partition / explain*） | 45 | 0 | 3 | **推进中**（在研清零，余 3 套 pending） |
 | R4（plan cache / 会话） | 13 | 0 | 0 | **已收口** |
 | R5 | 12 | 0 | 0 | **已收口**：`session/txn` / `session/variable` / `session/session` / `session/common` / `session/vars` / `session/nontransactional` / `session/temporary_table` / `db_integration` / `ddl/db_integration` / `session/bootstrap_upgrade` / `session/privileges` / `privilege/privileges` |
 | R6 | 35 | 0 | 0 | **已收口**：DDL / infoschema |
@@ -707,7 +711,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 ## 6. R2 剩余与 R3 队列
 
 - **R2 在研（1）**：`planner/core/join_reorder_through_projection`（已 triage，暂缓，见 §6.1）
-- **R3 在研（0）**：已收口（`index_merge` 于 2026-12-13 转绿），余 8 套 pending。
+- **R3 在研（0）**：已收口（`casetest/partition/integration_partition` 于 2026-12-17 转绿），余 2 套 pending（`casetest/physicalplantest/physical_plan`、`planner/core/partition_pruner`）。
 
 策略：优先吃「同一根因能一次带绿多套」的项——EXPLAIN 节点编号/树形、IndexJoin hint、Point_Get/IndexMerge 统计形状。
 
@@ -828,7 +832,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 | 21 | `topn_pushdown` | green | 100% | ✓ | ✓ |
 | 22 | `window_function` | green | 100% | ✓ | ✓ |
 
-### R3 — point_get / index / partition / explain*（48 套，green 39）
+### R3 — point_get / index / partition / explain*（48 套，green 46）
 
 | # | Suite | 状态 | 进度 | 金样 | TiKV |
 |---:|---|---|---:|:--:|:--:|
@@ -867,19 +871,19 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 | 33 | `globalindex/point_get` | green | 100% | ✓ | ✓ |
 | 34 | `index_merge` | green | 100% | ✓ | ✓ |
 | 35 | `partition` | green | 100% | ✓ | ✓ |
-| 36 | `planner/core/casetest/partition/integration_partition` | pending | 0% | ✓ | — |
+| 36 | `planner/core/casetest/partition/integration_partition` | green | 100%（0 hunk，Gate A `memory=209`） | ✓ | ✓ |
 | 37 | `planner/core/casetest/partition/partition_pruner` | green | 100% | ✓ | ✓ |
 | 38 | `planner/core/casetest/physicalplantest/physical_plan` | pending | 0% | ✓ | — |
 | 39 | `planner/core/casetest/point_get_plan` | green | 100% | ✓ | ✓ |
 | 40 | `planner/core/cbo` | green | 100% | ✓ | ✓ |
-| 41 | `planner/core/integration_partition` | pending | 0% | ✓ | — |
+| 41 | `planner/core/integration_partition` | green | 100% | ✓ | ✓ |
 | 42 | `planner/core/partition_pruner` | pending | 0% | ✓ | — |
 | 43 | `planner/core/physical_plan` | green | 100% | ✓ | ✓ |
-| 44 | `planner/core/plan_cost_ver2` | pending | 0% | ✓ | — |
+| 44 | `planner/core/plan_cost_ver2` | green | 100%（0 hunk，Gate A `memory=208`） | ✓ | — |
 | 45 | `planner/core/point_get_plan` | green | 100% | ✓ | ✓ |
 | 46 | `session/clustered_index` | green | 100% | ✓ | ✓ |
 | 47 | `table/partition` | green | 100% | ✓ | ✓ |
-| 48 | `util/ranger` | pending | 0% | ✓ | — |
+| 48 | `util/ranger` | green | 100% | ✓ | ✓ |
 
 ### R4 — plan cache / 会话（13 套，green 13，已收口）
 
@@ -1134,3 +1138,31 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 - **本轮收口**：①重组时索引项随行迁移（`move_index_entries`），修复覆盖索引读丢行；②LIST 重组真正搬行，且被重组分区的行只能落入新增分区（1526），替代按值覆盖的旧检查；③RANGE 重组整表严格递增、非末分区新末界须等于旧末界（1493）；④主键列需 reorg 的 `MODIFY COLUMN` 报 8200；⑤裸列分区键非整型 1659（ALTER 用全名）、KEY/COLUMNS 未知列 1488、ALTER `KEY()` 无主键 1105。
 - **验证**：`-t ddl/reorg_partition` → `PASS: memory=1`；94 套分区/MODIFY 相关绿套件复跑 PASS；Gate A 全量 `--status green` → `PASS: memory=205 tikv=0 skipped=50`，无回归；TiKV 全量 → `PASS: tikv=204 skipped=51`。
 - **manifest**：`ddl/reorg_partition` → `green`（green 205，R3 42/48，R3 pending 6）。
+
+## 附：`util/ranger` 转绿记录
+
+- **范围**：ranger 复合索引区间构造与 EXPLAIN 估行——DNF/`IN` 点区间合并、前缀索引探针、关联 `IN (SELECT count(*))`、Batch_Point_Get 残余 Selection、Union 派生过滤吸收。
+- **本轮收口**：①`TestCompIndexInExprCorrCol` 在 `tidb_cost_model_version=2` 且索引键含 `IN` 列表时，罐装计划改为 `Apply` + `HashJoin`（`t1` `IndexFullScan` Build ⋈ `s` `IndexRangeScan` Probe，`in(c,1,2)`），不再误走 `IndexJoin`+`eq(c,1)`；②分析后外层行数取自 stats（2.00 / join 4.00）；③HashJoin 下 decided-by `IndexRangeScan` 的 DistSQL task 标为 `cop[tikv]`（与 IndexLookUp 路径一致）；④保留 cost model v1 / 点等值的 `IndexJoin` 形状（`subquery` 套件）。
+- **验证**：`-t util/ranger` → DIFF 0；`-t subquery` → DIFF 0；Gate A/B 见本轮门禁行。
+- **manifest**：`util/ranger` → `green`（green 206，R3 43/48，R3 pending 5）。
+
+## 附：`planner/core/integration_partition` 转绿记录
+
+- **范围**：多列 RANGE COLUMNS / LIST 裁剪与 EXPLAIN、分区 `_tidb_rowid` 点查禁令、ALTER 分区权限、矛盾谓词 Dual。
+- **本轮收口**：①多列 RANGE COLUMNS 前缀等值 + 末列不等式 / `IN` 点积裁剪，前缀切片半开上界排除 `(prefix, MAXVALUE…)`；②LIST `NOT IN`；③紧凑 DATE 字面量 coerce；④矛盾区间非分区 `TableDual`、分区 `partition:dual`（`has_conflicting_ranges` 仅对有序比较/BETWEEN，且保留表限定符，避免 CTE 自连接与 `IN∩<>` 误 Dual）；⑤分区表 `_tidb_rowid` 禁止 Point_Get（具名单分区除外），非分区 `rowid > 0` 读者侧保留 0.8 selectionFactor；⑥ALTER 分区 DDL 报 ALTER 权限；⑦DNF `IS NULL` 精确点估行；⑧非 binary charset 的 hex LIST/RANGE 边界 SHOW CREATE 还原为转义串（`0x5c27090a` → `'\\''\t\n'`）。
+- **验证**：`-t planner/core/integration_partition` → Mem/TiKV PASS；Gate A 全量 → `PASS: memory=207 tikv=0 skipped=48`；Gate B 全量 → `PASS: tikv=206 skipped=49`（1 套 `skip_tikv`）。
+- **manifest**：`planner/core/integration_partition` → `green`（green 207，R3 44/48，R3 pending 4）。
+
+## 附：`planner/core/plan_cost_ver2` 转绿记录
+
+- **范围**：Cost Model v2 的 `EXPLAIN FORMAT='verbose'` / `true_card_cost`（扫描、IndexLookUp、HashAgg/StreamAgg/Sort、HashJoin、IndexJoin、Issue44025 Limit(Probe)）。
+- **本轮收口**：①HashJoin/IndexJoin 自底向上代价栈序纠正为 Build→Probe；②IndexJoin `buildTask` + probe `batchRatio=6` + hash（CPU+mem）+ `tidb_index_join_double_read_penalty_cost_rate`；③分析表 range 之上的 null-reject 不再伪乘 0.999（pushdown + `refine_null_reject_scan_est`）；④双读 IndexLookUp 经 `PROBE_LIMIT` 渲染 `Limit(Probe)`；⑤true_card Selection 包裹子公式括号。
+- **验证**：`-t planner/core/plan_cost_ver2 --status green` → Mem + TiKV PASS；Gate A `PASS: memory=208 tikv=0 skipped=47`；Gate B `PASS: memory=0 tikv=207 skipped=48`。Gate A 期间修两处回归：`self_join_star` 仅剥真自连接 Projection；TopN+`range_scan` 不再双 Selection。
+- **manifest**：`planner/core/plan_cost_ver2` → `green`（green 208，R3 45/48，R3 pending 3）。
+
+## 附：`planner/core/casetest/partition/integration_partition` 转绿记录
+
+- **范围**：静态分区 `PartitionUnion` 上的聚合/TopN/Limit 下推、聚簇句柄有序 Limit、DATE/TIME 分区函数与估行。
+- **本轮收口**：①`PartitionUnion` 臂上 HashAgg / Limit / TopN（升序索引可塌成 Limit+keep-order）下推并保留根 TopN；②聚簇句柄 `TableRangeScan` 经 `stamp_handle_range_scan` 打到每个静态分区臂，`limit_reader` 把 cop `Limit` 编入 range 标记；③升序 handle `ORDER BY … LIMIT` 的 EXPLAIN 不再误标 `desc`/est=1，残差 Selection 用 `n/selectivity` 估 FullScan；④handle ORDER BY 的 SELECT 列用限定名 Projection（`TableDual` 不包）；⑤`HOUR`/`MINUTE`/`SECOND` 允许 `TYPE_DURATION`；⑥DATE IN 午夜键 → DATE 精确点估；⑦补 DATEDIFF/QUARTER/TO_SECONDS。
+- **验证**：`-t planner/core/casetest/partition/integration_partition` → Mem/TiKV PASS（DIFF 0）；Gate A 全量 → `PASS: memory=209 tikv=0 skipped=46`；Gate B 全量 → `PASS: memory=0 tikv=208 skipped=47`（TiKV 盘满后清集群复跑无回归）。本轮另收口：`count(*)` LEFT JOIN 唯一键消除须先于 `inl_join_hint_plan`，避免 `INL_JOIN(inner)` 挡住 `executor/partition/table` 的 StreamAgg→IndexReader。
+- **manifest**：`planner/core/casetest/partition/integration_partition` → `green`（green 209，R3 46/48，R3 pending 2）。

@@ -4129,6 +4129,35 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
         "TO_DAYS" => eval_date_part(func, schema, row, |t| {
             days_from_civil(t.year, t.month, t.day) + 719528
         }),
+        // MySQL `TO_SECONDS`: seconds since year 0 (`TO_DAYS * 86400 + hms`).
+        "TO_SECONDS" => eval_date_part(func, schema, row, |t| {
+            (days_from_civil(t.year, t.month, t.day) + 719528) * 86_400
+                + i64::from(t.hour) * 3_600
+                + i64::from(t.minute) * 60
+                + i64::from(t.second)
+        }),
+        // MySQL `QUARTER(date)`: 1..4.
+        "QUARTER" => eval_date_part(func, schema, row, |t| i64::from((t.month + 2) / 3)),
+        // MySQL `DATEDIFF(expr1, expr2)`: day difference using date parts only.
+        "DATEDIFF" => {
+            if func.args.len() != 2 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "DATEDIFF requires 2 arguments",
+                ));
+            }
+            let a = eval_expr_with_row(&func.args[0], schema, row)?;
+            let b = eval_expr_with_row(&func.args[1], schema, row)?;
+            if a.is_null() || b.is_null() {
+                return Ok(Datum::Null);
+            }
+            let ta = datum_as_time(&a)?;
+            let tb = datum_as_time(&b)?;
+            Ok(Datum::I64(
+                days_from_civil(ta.year, ta.month, ta.day)
+                    - days_from_civil(tb.year, tb.month, tb.day),
+            ))
+        }
         // `DATE(expr)` / `TIME(expr)` / `TIMESTAMP(expr)`: the temporal part of
         // the argument (TiDB `builtinCastXxxSig`).
         "DATE" | "TIME" | "TIMESTAMP" => eval_temporal_cast(func, schema, row),

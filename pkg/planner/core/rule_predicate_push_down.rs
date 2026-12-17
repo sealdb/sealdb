@@ -287,6 +287,9 @@ fn push_into(
                         above.push(conjunct);
                     }
                     if fresh {
+                        // Pseudo selectivity (0.999 per null-reject). Analyzed
+                        // ranges with no NULLs are corrected later by
+                        // `refine_null_reject_scan_est` (plan_cost_ver2 → 10.00).
                         let sel = sealdb_statistics::pseudo::selectivity(&above, 1.0, None)
                             .unwrap_or(1.0);
                         filter_est = Some(access_rows * sel);
@@ -756,7 +759,18 @@ fn push_into(
                 .collect();
             let probe_est = probe_filter.as_ref().map_or(0.0, |filter| {
                 if probe_sel_side.is_empty() {
-                    return probe_base;
+                    // Prefix-column residuals stay on the probe after a
+                    // truncated index seek. They were stripped from
+                    // `probe_sel_side` so the range's `filter_rows` is not
+                    // charged twice. A single equality keeps the range card
+                    // (`t='aaaa'` on `index(t(3))` → IndexLookUp 10); a DNF
+                    // residual still takes the 0.8 `selectionFactor`
+                    // (`t='aaaa' OR t='a'` → 20 → 16).
+                    return if probe_side.iter().any(|expr| expr.split_dnf().len() > 1) {
+                        probe_base * sealdb_statistics::pseudo::SELECTION_FACTOR
+                    } else {
+                        probe_base
+                    };
                 }
                 let probe_sel_filter = if probe_sel_side.len() == probe_side.len() {
                     filter.clone()
@@ -1085,11 +1099,16 @@ fn push_into(
             keep_order,
             desc,
             common_handle,
+            consumed,
         } => {
             let key_columns = point_get_key_columns(is, current_db, &table, index.as_deref(), None);
             let mut residual: Vec<ExprNode> = conjuncts
                 .into_iter()
                 .filter_map(|expr| {
+                    if !consumed.is_empty() {
+                        let text = expr.restore_string();
+                        return (!consumed.contains(&text)).then_some(expr);
+                    }
                     if is_point_get_key(&expr, &key_columns) {
                         return None;
                     }
@@ -1122,6 +1141,7 @@ fn push_into(
                     keep_order,
                     desc,
                     common_handle,
+                    consumed,
                 },
                 residual,
             )

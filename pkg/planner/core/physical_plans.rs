@@ -294,6 +294,11 @@ pub enum PhysicalPlan {
         /// See [`PhysicalPlan::PointGet::common_handle`].
         #[serde(default)]
         common_handle: bool,
+        /// Conjuncts (restored text) the index point ranges encode. Non-empty
+        /// when the keys come from the ranger (`index_key_ranges`) rather than
+        /// one IN / row-IN / DNF list; every other conjunct is a residual.
+        #[serde(default)]
+        consumed: Vec<String>,
     },
     /// Row lock above a scan (`SELECT … FOR UPDATE`).
     SelectLock {

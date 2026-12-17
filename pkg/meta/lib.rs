@@ -14,7 +14,7 @@ pub use model::{
     PartitionType, STATE_DELETE_ONLY, STATE_DELETE_REORGANIZATION, STATE_NONE, STATE_PUBLIC,
     STATE_WRITE_ONLY, STATE_WRITE_REORGANIZATION, SchemaState, SequenceInfo, TableInfo, TtlInfo,
     ViewInfo, binary_bound_bytes, binary_bound_text, clustered_index_explicit,
-    clustered_index_mode, enable_check_constraint, escape_mysql_string,
+    clustered_index_mode, compact_datetime_literal, enable_check_constraint, escape_mysql_string,
     render_list_string_literal, unescape_mysql_string, with_clustered_index_explicit,
     with_clustered_index_mode, with_enable_check_constraint,
 };

@@ -44,16 +44,18 @@ pub use plan_cache_lru::LRUPlanCache;
 pub use plan_cache_param::{ParamTypeSig, normalize_prep_cache_key};
 pub use planbuilder::{
     ILP_POLICY_AFFINITY_FORCE, ILP_POLICY_FORCE, ILP_POLICY_HINT_ONLY, PlanBuilder, agg_push_down,
-    cost_model_version, derive_topn, hashagg_cpu_amortized, index_merge_hint_table_warnings,
-    inl_join_inapplicable_warnings,
-    insubq_to_join_and_agg, mark_json_temporal_cast_fields, merged_star_columns,
-    merged_star_visible_columns, normalize_bit_constants, normalize_comparison_literals,
-    normalize_control_literals, normalize_enum_constants, fix_control_52869_enabled, set_opt_fix_control_52869, with_opt_fix_control_52869,
-    take_index_lookup_pushdown_warnings,
-    join_reorder_through_sel, set_join_reorder_through_sel,
-    using_dropped_columns, with_agg_push_down, with_cost_model_version, with_derive_topn,
-    with_dirty_tables, with_explicit_txn, with_hashagg_concurrency,
-    with_index_lookup_pushdown_policy, with_inl_join_inner_multi_pattern,
+    cost_model_version, derive_topn, distsql_scan_concurrency, hashagg_cpu_amortized,
+    index_join_double_read_penalty_rate,
+    index_merge_hint_table_warnings, inl_join_inapplicable_warnings, insubq_to_join_and_agg,
+    mark_json_temporal_cast_fields, merged_star_columns, merged_star_visible_columns,
+    normalize_bit_constants, normalize_comparison_literals, normalize_control_literals,
+    normalize_enum_constants, fix_control_52869_enabled, set_opt_fix_control_52869,
+    with_opt_fix_control_52869, take_index_lookup_pushdown_warnings, join_reorder_through_sel,
+    set_join_reorder_through_sel, using_dropped_columns, with_agg_push_down,
+    with_cost_model_version, with_derive_topn, with_dirty_tables, with_distsql_scan_concurrency,
+    with_explicit_txn, with_hashagg_concurrency, with_index_join_double_read_penalty_rate,
+    with_index_lookup_concurrency, with_index_lookup_pushdown_policy,
+    with_inl_join_inner_multi_pattern,
     with_insubq_to_join_and_agg, with_stable_result_mode,
 };
 pub use rule_partition_processor::{PartitionPruneMode, prune_partitions};

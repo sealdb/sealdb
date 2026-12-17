@@ -12511,6 +12511,7 @@ fn map_explain_format_kw(value: &str) -> ExplainFormatRewrite {
         "binary" => ExplainFormatRewrite::Strip(Some(ExplainFormat::Binary)),
         "tidb_json" => ExplainFormatRewrite::Strip(Some(ExplainFormat::TidbJson)),
         "cost_trace" => ExplainFormatRewrite::Strip(Some(ExplainFormat::CostTrace)),
+        "true_card_cost" => ExplainFormatRewrite::Strip(Some(ExplainFormat::TrueCardCost)),
         "row" | "traditional" | "text" | "tree" => {
             ExplainFormatRewrite::Strip(Some(ExplainFormat::Row))
         }
@@ -14671,6 +14672,12 @@ fn parse_list_literal(v: &str, sql: &[u8], v_abs: usize) -> Result<ListLiteral> 
         return Err(syntax_error_at(sql, end, end));
     }
     let bytes = v.as_bytes();
+    // Hex / `0x…` / `x'…'` LIST values: keep the raw bytes as `_binary 0x…`
+    // (TiDB `generatePartValuesWithTp`). Decoding via UTF-8 lossy would mangle
+    // varbinary keys such as `x'ffacadeb…'` and then fail the flen 1654 check.
+    if let Some(raw) = decode_list_hex_literal(v) {
+        return Ok(ListLiteral::String(format_binary_hex_bound(&raw)));
+    }
     if let Some(canonical) = canonical_string_bound(v) {
         // `canonical_string_bound` returns the escaped `'…'` text; store the
         // raw value so comparisons and re-escaping work on real characters.
@@ -16047,6 +16054,33 @@ fn decode_partition_hex(body: &str) -> Option<Vec<u8>> {
         i += 2;
     }
     Some(out)
+}
+
+/// `0xAB` / `x'AB'` / `X'AB'` → raw bytes for a LIST COLUMNS literal.
+fn decode_list_hex_literal(v: &str) -> Option<Vec<u8>> {
+    let v = v.trim();
+    let bytes = v.as_bytes();
+    if let Some(body) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        return decode_partition_hex(body);
+    }
+    if bytes.len() >= 3
+        && (bytes[0] == b'x' || bytes[0] == b'X')
+        && bytes[1] == b'\''
+        && bytes[bytes.len() - 1] == b'\''
+    {
+        return decode_partition_hex(&v[2..v.len() - 1]);
+    }
+    None
+}
+
+/// TiDB `_binary 0x<hex>` spelling (same as `sealdb_meta::binary_bound_text`).
+fn format_binary_hex_bound(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(10 + bytes.len() * 2);
+    out.push_str("_binary 0x");
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 /// Canonical `'escaped'` form of a quoted or hex partition bound, or `None`

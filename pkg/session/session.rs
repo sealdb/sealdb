@@ -3550,6 +3550,21 @@ impl Session {
             .cost_model_version
             .lock()
             .expect("session cost model version lock");
+        let distsql_scan_concurrency = read_session_sysvar(self, "tidb_distsql_scan_concurrency")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(15)
+            .max(1);
+        let index_lookup_concurrency = read_session_sysvar(self, "tidb_index_lookup_concurrency")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(5)
+            .max(1);
+        let index_join_double_read_penalty_rate = read_session_sysvar(
+            self,
+            "tidb_index_join_double_read_penalty_cost_rate",
+        )
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .unwrap_or(0.0)
+        .max(0.0);
         let hashagg_partial_concurrency = *self
             .hashagg_partial_concurrency
             .lock()
@@ -3613,6 +3628,16 @@ impl Session {
                 })
                 .unwrap_or(false),
         );
+        sealdb_planner::core::access_range::set_regard_null_as_point(
+            read_session_sysvar(self, "tidb_regard_null_as_point")
+                .map(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "1" | "on" | "true"
+                    )
+                })
+                .unwrap_or(true),
+        );
         // Cost model version changes the chosen access path; keep it in the
         // Domain-shared plan-cache key so sessions cannot cross-read plans.
         // The connection collation decides how string comparisons seek, so a
@@ -3633,13 +3658,11 @@ impl Session {
         // TiDB `NewPlanCacheKey` folds the statistics version of every table
         // into the key when `tidb_plan_cache_invalidation_on_fresh_stats` is on
         // (the default), so `ANALYZE` invalidates the plan built on stale stats.
-        let cache_key = {
-            let stats_ver = plan_cache_stats_version(self, stmt, &current_db);
-            if stats_ver == 0 {
-                cache_key
-            } else {
-                format!("{cache_key}/*stats_ver={stats_ver}*/")
-            }
+        // The version is hashed even when it is 0, so turning the variable off
+        // changes the key as well.
+        let cache_key = match plan_cache_stats_version(self, stmt, &current_db) {
+            Some(stats_ver) => format!("{cache_key}/*stats_ver={stats_ver}*/"),
+            None => cache_key,
         };
         // `mysql.opt_rule_blacklist` / `mysql.expr_pushdown_blacklist`: load the
         // Domain snapshot lazily (or after `ADMIN RELOAD`) and publish it for
@@ -3661,6 +3684,15 @@ impl Session {
                 sealdb_planner::with_planner_blacklist(blacklist, || {
                     sealdb_expression::with_current_db(current_db.as_str(), || {
                         sealdb_planner::with_cost_model_version(cost_model_version, || {
+                          sealdb_planner::with_distsql_scan_concurrency(
+                            distsql_scan_concurrency,
+                            || {
+                          sealdb_planner::with_index_lookup_concurrency(
+                            index_lookup_concurrency,
+                            || {
+                          sealdb_planner::with_index_join_double_read_penalty_rate(
+                            index_join_double_read_penalty_rate,
+                            || {
                             sealdb_planner::with_index_lookup_pushdown_policy(ilp_policy, || {
                                 sealdb_planner::with_agg_push_down(opt_agg_push_down, || {
                                     sealdb_planner::with_insubq_to_join_and_agg(
@@ -3949,6 +3981,9 @@ impl Session {
                                     )
                                 })
                             })
+                            })
+                            })
+                            })
                         })
                     })
                 })
@@ -4149,7 +4184,22 @@ impl Session {
                                                                                 || {
                                                                                     sealdb_planner::with_cost_model_version(
                                                                                         cost_model_version,
-                                                                                        || ExecutorBuilder::run(exec),
+                                                                                        || {
+                                                                                            sealdb_planner::with_distsql_scan_concurrency(
+                                                                                                distsql_scan_concurrency,
+                                                                                                || {
+                                                                                                    sealdb_planner::with_index_lookup_concurrency(
+                                                                                                        index_lookup_concurrency,
+                                                                                                        || {
+                                                                                                            sealdb_planner::with_index_join_double_read_penalty_rate(
+                                                                                                                index_join_double_read_penalty_rate,
+                                                                                                                || ExecutorBuilder::run(exec),
+                                                                                                            )
+                                                                                                        },
+                                                                                                    )
+                                                                                                },
+                                                                                            )
+                                                                                        },
                                                                                     )
                                                                                 },
                                                                             )
@@ -5803,25 +5853,15 @@ impl Session {
                 )?;
             }
             Statement::AlterTable(alter) => {
-                // `EXCHANGE PARTITION` reports the modified table's missing
-                // ALTER (TiDB `buildExchangePartition`).
-                let exchange = alter.specs.iter().any(|spec| {
-                    matches!(
-                        spec,
-                        sealdb_parser::ast::AlterTableSpec::ExchangePartition { .. }
-                    )
-                });
+                // TiDB reports ALTER for partition DDL (`TRUNCATE`/`DROP`/
+                // `ADD PARTITION`) and for `EXCHANGE PARTITION`.
                 require(
                     &mgr,
                     &user,
                     &roles,
                     &alter.table,
                     &current_db,
-                    if exchange {
-                        PrivilegeType::ALTER
-                    } else {
-                        PrivilegeType::CREATE
-                    },
+                    PrivilegeType::ALTER,
                 )?;
             }
             Statement::DropDatabase(drop) => {
@@ -8775,7 +8815,7 @@ fn plan_cache_sql_mode(session: &Session) -> String {
 /// `mysql.stats_meta` version of every table in the statement (`ANALYZE`
 /// bumps it), so a plan built on the old statistics is not reused. `0` is the
 /// neutral value when the switch is off.
-fn plan_cache_stats_version(session: &Session, stmt: &Statement, current_db: &str) -> u64 {
+fn plan_cache_stats_version(session: &Session, stmt: &Statement, current_db: &str) -> Option<u64> {
     let enabled = read_session_sysvar(session, "tidb_plan_cache_invalidation_on_fresh_stats")
         .is_some_and(|value| {
             matches!(
@@ -8784,19 +8824,21 @@ fn plan_cache_stats_version(session: &Session, stmt: &Statement, current_db: &st
             )
         });
     if !enabled {
-        return 0;
+        return None;
     }
     let stats = session.domain.stats();
-    stmt_summary_table_names(stmt, current_db)
-        .iter()
-        .filter_map(|qualified| {
-            let (schema, table) = match qualified.split_once('.') {
-                Some((schema, table)) => (schema, table),
-                None => (current_db, qualified.as_str()),
-            };
-            stats.table(schema, table).map(|stats| stats.version)
-        })
-        .sum()
+    Some(
+        stmt_summary_table_names(stmt, current_db)
+            .iter()
+            .filter_map(|qualified| {
+                let (schema, table) = match qualified.split_once('.') {
+                    Some((schema, table)) => (schema, table),
+                    None => (current_db, qualified.as_str()),
+                };
+                stats.table(schema, table).map(|stats| stats.version)
+            })
+            .sum(),
+    )
 }
 
 /// TiDB `getMaxParamLimit` (fix control `44823`, default 200; `0` disables the
@@ -19788,6 +19830,8 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
         VarKind::Text,
     ),
     ("tidb_distsql_scan_concurrency", "15", VarKind::Text),
+    ("tidb_index_lookup_concurrency", "5", VarKind::Text),
+    ("tidb_index_join_double_read_penalty_cost_rate", "0", VarKind::Text),
     ("tidb_enable_cache_prepare_stmt", "OFF", VarKind::Flag),
     ("tidb_enable_cascades_planner", "OFF", VarKind::Flag),
     ("tidb_enable_extended_stats", "OFF", VarKind::Flag),
@@ -19868,6 +19912,7 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
     ("tidb_opt_cpu_factor", "3", VarKind::Text),
     ("tidb_opt_derive_topn", "OFF", VarKind::Flag),
     ("tidb_opt_join_reorder_through_sel", "OFF", VarKind::Flag),
+    ("tidb_regard_null_as_point", "ON", VarKind::Flag),
     ("tidb_opt_desc_factor", "3", VarKind::Text),
     ("tidb_opt_disk_factor", "1.5", VarKind::Text),
     ("tidb_opt_distinct_agg_push_down", "OFF", VarKind::Flag),

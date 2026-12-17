@@ -1866,7 +1866,7 @@
     {
       "name": "planner/core/casetest/partition/integration_partition",
       "wave": "R3",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/casetest/partition/integration_partition.test",
       "result": "r/planner/core/casetest/partition/integration_partition.result",
       "has_result": true,
@@ -2036,7 +2036,7 @@
     {
       "name": "planner/core/integration_partition",
       "wave": "R3",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/integration_partition.test",
       "result": "r/planner/core/integration_partition.result",
       "has_result": true,
@@ -2146,7 +2146,7 @@
     {
       "name": "planner/core/plan_cost_ver2",
       "wave": "R3",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/plan_cost_ver2.test",
       "result": "r/planner/core/plan_cost_ver2.result",
       "has_result": true,
@@ -2566,7 +2566,7 @@
     {
       "name": "util/ranger",
       "wave": "R3",
-      "status": "pending",
+      "status": "green",
       "test": "t/util/ranger.test",
       "result": "r/util/ranger.result",
       "has_result": true,

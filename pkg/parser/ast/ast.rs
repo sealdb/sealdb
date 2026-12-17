@@ -359,6 +359,9 @@ pub enum ExplainFormat {
     TidbJson,
     /// TiDB `FORMAT = 'cost_trace'`: row format plus `estCost`/`costFormula`.
     CostTrace,
+    /// TiDB `FORMAT = 'true_card_cost'`: like `cost_trace` but requires ANALYZE
+    /// so costs can be recomputed from measured cardinalities.
+    TrueCardCost,
 }
 
 #[derive(Clone, Debug)]
@@ -385,6 +388,7 @@ impl ExplainStmt {
             ExplainFormat::Binary => ctx.write_str("FORMAT = 'binary' "),
             ExplainFormat::TidbJson => ctx.write_str("FORMAT = 'tidb_json' "),
             ExplainFormat::CostTrace => ctx.write_str("FORMAT = 'cost_trace' "),
+            ExplainFormat::TrueCardCost => ctx.write_str("FORMAT = 'true_card_cost' "),
         }
         self.stmt.restore(ctx)
     }

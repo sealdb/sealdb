@@ -636,12 +636,21 @@ fn in_list_bound_sets(expr: &ExprNode) -> Option<(String, Vec<Bounds>)> {
         // A signed literal (`-30`) arrives as a unary minus node; TiDB's parser
         // folds it, so the ranger still sees a point.
         let value = item.const_datum()?;
+        // TiDB's ranger drops NULL members of an IN list when building point
+        // ranges (`col IN (NULL, 1)` → one equal-range), so selectivity is
+        // `1/1000` not `2/1000`.
+        if value.is_null() {
+            continue;
+        }
         let point = (Some((value.clone(), true)), Some((value, true)));
         // TiDB's ranger keeps the point set sorted and de-duplicated, so the
         // EXPLAIN range list follows value order, not the written order.
         if !ranges.contains(&point) {
             ranges.push(point);
         }
+    }
+    if ranges.is_empty() {
+        return None;
     }
     ranges.sort_by(|a, b| match (a.0.as_ref(), b.0.as_ref()) {
         (Some((left, _)), Some((right, _))) => left.compare(right),
@@ -1113,7 +1122,7 @@ pub fn selectivity(conjuncts: &[ExprNode], table_rows: f64, handle: Option<&str>
 
 /// Column of a bare `col` conjunct (truthiness test). Derived output columns
 /// (`Column#N`) carry no pseudo statistics and keep the default factor.
-fn truthy_column(expr: &ExprNode) -> Option<String> {
+pub fn truthy_column(expr: &ExprNode) -> Option<String> {
     let ExprNode::Column(column) = expr else {
         return None;
     };

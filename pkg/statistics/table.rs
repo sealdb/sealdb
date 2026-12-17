@@ -293,9 +293,28 @@ impl ColumnStats {
     /// Exact rows equal to `value` (integer, string and temporal keys alike —
     /// the store keeps per-value counts keyed by `datum_key`).
     pub fn exact_point_count(&self, value: &Datum) -> Option<u64> {
-        let key = self.value_key(value);
         let raw = self.value_counts.as_ref()?;
-        Some(raw.iter().filter(|(k, _)| *k == key).map(|(_, c)| *c).sum())
+        let key = self.value_key(value);
+        let mut total: u64 = raw.iter().filter(|(k, _)| *k == key).map(|(_, c)| *c).sum();
+        // DATE columns store `YYYY-MM-DD` keys; a string/DATETIME literal that
+        // coerced to midnight Datetime (`YYYY-MM-DD 00:00:00.000000`) must still
+        // hit those points (`IN ('2000-01-01', …)` on a DATE list partition).
+        if total == 0
+            && let Datum::Time(t) = value
+            && !matches!(t.tp, TimeType::Date)
+            && t.hour == 0
+            && t.minute == 0
+            && t.second == 0
+            && t.micro == 0
+        {
+            let date_key = format!("{:04}-{:02}-{:02}", t.year, t.month, t.day);
+            total = raw
+                .iter()
+                .filter(|(k, _)| *k == date_key)
+                .map(|(_, c)| *c)
+                .sum();
+        }
+        Some(total)
     }
 
     /// Exact rows whose value lies inside `[lower, upper]` with the given
@@ -331,15 +350,10 @@ impl ColumnStats {
 
     /// Exact rows for a set of point values.
     pub fn exact_points_count(&self, values: &[Datum]) -> Option<u64> {
-        let raw = self.value_counts.as_ref()?;
+        self.value_counts.as_ref()?;
         let mut total = 0u64;
         for value in values {
-            let key = self.value_key(value);
-            total += raw
-                .iter()
-                .filter(|(k, _)| *k == key)
-                .map(|(_, c)| *c)
-                .sum::<u64>();
+            total += self.exact_point_count(value)?;
         }
         Some(total)
     }

@@ -247,6 +247,19 @@ fn explain_key_ranges_text(
     pseudo::key_ranges_text(&encoded)
 }
 
+thread_local! {
+    /// TiDB `tidb_regard_null_as_point` (default ON), published per statement.
+    static REGARD_NULL_AS_POINT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+pub fn set_regard_null_as_point(on: bool) {
+    REGARD_NULL_AS_POINT.with(|c| c.set(on));
+}
+
+fn regard_null_as_point() -> bool {
+    REGARD_NULL_AS_POINT.with(|c| c.get())
+}
+
 /// Composite seek ranges of `index` decided by `conjuncts` alone (no
 /// statistics), or `None` when no range can be built.
 pub struct KeyRangeAccess {
@@ -260,68 +273,208 @@ pub fn index_key_ranges(
     index: &IndexInfo,
     conjuncts: &[ExprNode],
 ) -> Option<KeyRangeAccess> {
-    let conjunct_access = conjunction_key_ranges(info, index, conjuncts);
-    if conjunct_access.is_some() {
-        return conjunct_access;
-    }
-    // `(c1=1 and c2=2) or (c1=3 and c2=4)` over one index: every arm pins a
-    // common key prefix, so TiDB's ranger seeks the index once with one point
-    // range per arm (`range:[0 1,0 1], [1 3,1 3]`). The DNF may sit next to
-    // conjuncts the index does not use (`c = 10 or …`): those stay residual.
-    for conjunct in conjuncts {
-        let Some(ranges) = dnf_point_ranges(info, index, conjunct) else {
+    let base = conjunction_key_ranges(info, index, conjuncts, !regard_null_as_point());
+    let base_prefix = base
+        .as_ref()
+        .map(|access| access.ranges.iter().map(point_prefix_len).min().unwrap_or(0))
+        .unwrap_or(0);
+    let prefix_columns: Vec<String> = index_key_parts(info, index)
+        .map(|parts| parts.into_iter().take(base_prefix).map(|p| p.column).collect())
+        .unwrap_or_default();
+    // TiDB `extractIndexPointRangesForCNF`: a DNF conjunct whose arms pin key
+    // points (`(c1=1 and c2=2) or (c1=3 and c2=4)`) seeks one point range per
+    // arm; the DNF covering the most key columns wins over the plain prefix.
+    let mut best: Option<(usize, KeyRangeAccess)> = None;
+    for (pos, conjunct) in conjuncts.iter().enumerate() {
+        if base.as_ref().is_some_and(|access| {
+            access
+                .consumed
+                .iter()
+                .any(|used| used.restore_string() == conjunct.restore_string())
+        }) {
+            continue;
+        }
+        let Some((width, access)) = dnf_key_ranges(info, index, conjuncts, pos, &prefix_columns)
+        else {
             continue;
         };
-        return Some(KeyRangeAccess {
-            ranges,
-            consumed: vec![conjunct.clone()],
-        });
+        if best.as_ref().is_none_or(|(best_width, _)| width > *best_width) {
+            best = Some((width, access));
+        }
     }
-    None
+    match best {
+        Some((width, access)) if base.is_none() || width > base_prefix => Some(access),
+        _ => base,
+    }
 }
 
-/// One point range per DNF arm when every arm pins the same key prefix.
-fn dnf_point_ranges(
+/// Leading key parts a range pins to one inclusive value.
+fn point_prefix_len(range: &pseudo::KeyRange) -> usize {
+    range
+        .low
+        .iter()
+        .zip(range.high.iter())
+        .take_while(|(low, high)| {
+            low.1 && high.1 && low.0.compare(&high.0) == std::cmp::Ordering::Equal
+        })
+        .count()
+}
+
+/// Width of a range that is one key point (`[1 2,1 2]`), else `None`.
+fn point_width(range: &pseudo::KeyRange) -> Option<usize> {
+    (!range.low_open
+        && !range.high_open
+        && range.low.len() == range.high.len()
+        && point_prefix_len(range) == range.low.len())
+    .then_some(range.low.len())
+}
+
+/// Column a point conjunct (`col = c`, `col IN (…)`, `col IS NULL`) pins.
+fn point_conjunct_column(conjunct: &ExprNode) -> Option<String> {
+    if let Some(name) = pseudo::is_null_column(conjunct) {
+        return Some(name);
+    }
+    let (name, bounds) = pseudo::conjunct_bound_sets(conjunct)?;
+    (!bounds.is_empty()
+        && bounds.iter().all(|(low, high)| {
+            matches!(
+                (low, high),
+                (Some((low, true)), Some((high, true)))
+                    if low.compare(high) == std::cmp::Ordering::Equal
+            )
+        }))
+    .then_some(name)
+}
+
+/// Ranges for `conjuncts[pos]` as a DNF: every arm, together with the point
+/// conjuncts outside it, must pin key points. When all arms pin the same
+/// width, TiDB `AppendRanges2PointRanges` continues with the remaining
+/// conjuncts on the following key parts (`(a,b) in (…) and c > 2` →
+/// `(1 1 2,1 1 +inf]`); otherwise the arm points are the ranges. The DNF is
+/// consumed only when every arm is fully encoded.
+fn dnf_key_ranges(
     info: &TableInfo,
     index: &IndexInfo,
-    conjunct: &ExprNode,
-) -> Option<Vec<pseudo::KeyRange>> {
-    let arms = conjunct.split_dnf();
+    conjuncts: &[ExprNode],
+    pos: usize,
+    prefix_columns: &[String],
+) -> Option<(usize, KeyRangeAccess)> {
+    let dnf = &conjuncts[pos];
+    // TiDB expands a row IN (`(b, c) in ((1, 1), (2, 3))`) into its DNF of
+    // row equalities before the ranger sees it.
+    let arms = dnf.rewrite_row_in_dnf().split_dnf();
     if arms.len() < 2 {
         return None;
     }
-    let mut ranges: Vec<pseudo::KeyRange> = Vec::with_capacity(arms.len());
+    let others: Vec<ExprNode> = conjuncts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != pos)
+        .map(|(_, c)| c.clone())
+        .collect();
+    // Only simple point conjuncts (`a = 1`, `a IN (…)`, `a IS NULL`) pin a
+    // prefix for every arm. A sibling DNF (`(a = 1 or a = 2)`) must not sneak
+    // in here: TiDB keeps it as a residual once the winning DNF already pinned
+    // those key parts (`… and (a = 1 or a = 2)` above Batch_Point_Get).
+    let point_others: Vec<ExprNode> = others
+        .iter()
+        .filter(|c| {
+            c.split_dnf().len() < 2
+                && point_conjunct_column(c).is_some_and(|name| {
+                    prefix_columns
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(&name))
+                })
+        })
+        .cloned()
+        .collect();
+    let is_consumed = |access: &KeyRangeAccess, conjunct: &ExprNode| {
+        access
+            .consumed
+            .iter()
+            .any(|used| used.restore_string() == conjunct.restore_string())
+    };
+    let mut widths: Vec<usize> = Vec::new();
+    let mut arm_points: Vec<KeyRangeAccess> = Vec::with_capacity(arms.len());
+    let mut exact = true;
     for arm in &arms {
-        // Each arm is a conjunction: split it so every equality can pin a key
-        // part (`c1=0 and c2=1` → `[0 1,0 1]`).
-        let arm_access = index_key_ranges(info, index, &arm.split_cnf())?;
-        let [range] = arm_access.ranges.as_slice() else {
-            return None;
-        };
-        // The arm has to pin a fully-inclusive prefix of the key, so the range
-        // is a single key (`[0 1,0 1]`). Arms may pin different prefix widths:
-        // `a = 'xx' or (a = 'kk' and b = 1)` seeks `["kk" 1,"kk" 1], ["xx","xx"]`.
-        if range.low_open || range.high_open || range.low.len() != range.high.len() {
-            return None;
+        let arm_conjuncts = arm.split_cnf();
+        let mut input = point_others.clone();
+        input.extend(arm_conjuncts.iter().cloned());
+        let access = conjunction_key_ranges(info, index, &input, false)?;
+        for range in &access.ranges {
+            widths.push(point_width(range)?);
         }
-        let is_point = range.low.iter().zip(range.high.iter()).all(|(low, high)| {
-            low.1 && high.1 && low.0.compare(&high.0) == std::cmp::Ordering::Equal
-        });
-        if !is_point {
-            return None;
+        exact &= arm_conjuncts.iter().all(|c| is_consumed(&access, c));
+        arm_points.push(access);
+    }
+    let width = *widths.iter().max()?;
+    let same_width = widths.iter().all(|w| *w == width);
+    let arm_accesses: Vec<KeyRangeAccess> = if same_width && exact {
+        // Only the key parts after the DNF's width extend the points; a point
+        // conjunct on a pinned part (`… and (a = 1 or a = 2)`) stays a filter.
+        let pinned: Vec<String> = index_key_parts(info, index)
+            .map(|parts| parts.into_iter().take(width).map(|p| p.column).collect())
+            .unwrap_or_default();
+        let extend_others: Vec<ExprNode> = others
+            .iter()
+            .filter(|c| {
+                if point_others
+                    .iter()
+                    .any(|p| p.restore_string() == c.restore_string())
+                {
+                    return true;
+                }
+                // A filter that only names already-pinned key parts
+                // (`(a = 1 or a = 2)` after the DNF pinned `(a, b)`) cannot
+                // extend the ranges and must stay a residual.
+                let cols = c.referenced_columns();
+                if cols.is_empty() {
+                    return true;
+                }
+                !cols.iter().all(|(_, name)| {
+                    pinned.iter().any(|p| p.eq_ignore_ascii_case(name))
+                })
+            })
+            .cloned()
+            .collect();
+        let mut extended = Vec::with_capacity(arms.len());
+        for arm in &arms {
+            let mut input = extend_others.clone();
+            input.extend(arm.split_cnf());
+            extended.push(conjunction_key_ranges(info, index, &input, false)?);
         }
-        ranges.push(range.clone());
+        extended
+    } else {
+        arm_points
+    };
+    let mut ranges: Vec<pseudo::KeyRange> = Vec::new();
+    for access in &arm_accesses {
+        for range in &access.ranges {
+            if !ranges.contains(range) {
+                ranges.push(range.clone());
+            }
+        }
     }
     // TiDB sorts the DNF ranges by their key (`Range.StartValue`), so the
     // EXPLAIN text lists them in key order regardless of the arm order.
     ranges.sort_by(compare_key_ranges);
-    Some(ranges)
+    let mut consumed: Vec<ExprNode> = others
+        .iter()
+        .filter(|c| arm_accesses.iter().all(|access| is_consumed(access, c)))
+        .cloned()
+        .collect();
+    if exact {
+        consumed.push(dnf.clone());
+    }
+    Some((width, KeyRangeAccess { ranges, consumed }))
 }
 
 fn conjunction_key_ranges(
     info: &TableInfo,
     index: &IndexInfo,
     conjuncts: &[ExprNode],
+    null_stops: bool,
 ) -> Option<KeyRangeAccess> {
     let parts = index_key_parts(info, index)?;
     let leading = parts.first()?;
@@ -344,7 +497,7 @@ fn conjunction_key_ranges(
         let prefix_part = index
             .columns
             .get(pos)
-            .is_some_and(|index_column| index_column.length >= 0);
+            .is_some_and(|index_column| !info.index_part_is_full(index_column));
         // Bounds every conjunct imposes on this key part, intersected.
         let mut bounds_set: Vec<pseudo::Bounds> = Vec::new();
         let mut part_conjuncts: Vec<ExprNode> = Vec::new();
@@ -441,6 +594,11 @@ fn conjunction_key_ranges(
             prefixes = expanded;
             if !prefix_part {
                 consumed.extend(part_conjuncts);
+            }
+            // `tidb_regard_null_as_point = OFF`: an `IS NULL` point ends the
+            // key prefix (`[1 NULL,1 NULL]` + residual `c > 1`).
+            if null_stops && values.iter().any(|v| matches!(v, sealdb_types::Datum::Null)) {
+                break;
             }
             continue;
         }
@@ -560,7 +718,7 @@ pub fn index_access_range(
     let leading = index.columns.first()?;
     // A prefix leading part (`c2(1)`) only seeks on the leading characters, so
     // its equality conjunct stays a cop `Selection` to re-check the value.
-    let leading_prefix = leading.length >= 0;
+    let leading_prefix = !info.index_part_is_full(leading);
     // An expression key part is seeked through its generating expression
     // (`tidb_shard(a) = 8` → `range:[8,8]`), not through the hidden column.
     let column = super::expr_index::part_key(info, leading);
@@ -715,7 +873,33 @@ pub fn index_access_range(
                 .take(index_column_count)
                 .map(|part| part.field_type.clone())
                 .collect();
-            stats.index_prefix_point_rows(index.name.o(), &field_types, keys, index.unique)
+            // Clustered PRIMARY often has no separate index histogram after
+            // ANALYZE; unique full-key points are still one row each.
+            stats
+                .index_prefix_point_rows(index.name.o(), &field_types, keys, index.unique)
+                .or_else(|| {
+                    index
+                        .unique
+                        .then_some((keys.len() as f64).min(stats.count as f64).max(0.0))
+                })
+        }
+        (_, Some(keys)) if index.unique && key_len >= index_column_count => {
+            Some(keys.len() as f64)
+        }
+        // Mixed-width unique points (`[1 1,1 1], [1 2 3,1 2 3]`): TiDB still
+        // charges one row per point range on a UNIQUE index when the table is
+        // small / analyzed, rather than collapsing both onto the leading
+        // column histogram (which would read a single `a = 1` cell → 1.00).
+        _ if index.unique
+            && key_ranges.len() > 1
+            && key_ranges.iter().all(|range| range.is_point()) =>
+        {
+            let n = key_ranges.len() as f64;
+            let cap = table_stats
+                .map(|s| s.count as f64)
+                .filter(|c| *c > 0.0)
+                .unwrap_or(table_rows);
+            Some(n.min(cap).max(0.0))
         }
         _ => None,
     };
@@ -736,7 +920,13 @@ pub fn index_access_range(
             (table_rows, false)
         }
         _ => match composite_rows {
-            Some(rows) => (rows.max(0.0), false),
+            // Unique multi-point / full-key fallbacks can size the scan without
+            // a histogram (`col1 IN (…)` on an unanalyzed UNIQUE key → 3.00).
+            // Keep `stats:pseudo` until ANALYZE actually produced stats.
+            Some(rows) => {
+                let has_real = table_stats.is_some_and(|s| s.version > 0 && s.count > 0);
+                (rows.max(0.0), !has_real)
+            }
             None => match table_stats.and_then(|stats| {
                 stats
                     .index_range_estimate(index.name.o(), &column_info.field_type, &stat_ranges)
@@ -790,6 +980,33 @@ pub fn index_access_range(
         .collect();
     let filter_rows = if residual.is_empty() {
         rows
+    } else if !pseudo_scan
+        && residual.iter().all(|conjunct| {
+            pseudo::truthy_column(conjunct).is_some()
+                || matches!(
+                    conjunct,
+                    ExprNode::Func(f) if matches!(
+                        f.name.as_str(),
+                        "istrue" | "isfalse" | "isnottrue" | "isnotfalse"
+                    )
+                )
+        })
+    {
+        // Under real stats a bare / IS TRUE residual on a covering index keeps
+        // the scan row count (`where c0 and c0 > '123'` → Selection 1.00 above
+        // IndexRangeScan 1.00); pseudo tables still scale by the truthy 2/3.
+        rows
+    } else if !pseudo_scan
+        && let Some(stats) = table_stats.filter(|s| s.count > 0)
+    {
+        // Residual above a real-stats range uses column histograms
+        // (`c = 3` over a 2-row PRIMARY range → Selection 1.00), not the
+        // pseudo 1/1000 equal rate that would print 0.00.
+        let residual_expr =
+            ExprNode::compose_cnf(residual.clone()).unwrap_or_else(|| residual[0].clone());
+        super::planbuilder::stats_filter_selectivity(Some(info), Some(stats), &residual_expr)
+            .map(|sel| (rows * sel).clamp(0.0, rows))
+            .unwrap_or_else(|| pseudo::filter_rows(&residual, rows))
     } else {
         pseudo::filter_rows(&residual, rows)
     };

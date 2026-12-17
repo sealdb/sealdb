@@ -489,13 +489,74 @@ impl PartitionInfo {
             }
             return self.locate(&Datum::Null).ok().map(|id| vec![id]);
         }
+        // `col NOT IN (v1, v2, …)` / `NOT (col IN (…))` on LIST: keep partitions
+        // that still declare a value outside the excluded set (and DEFAULT).
+        if let ExprNode::InList(list) = expr
+            && list.not
+            && self.tp == PartitionType::List
+        {
+            let col = as_column(&list.expr)?;
+            if !col.eq_ignore_ascii_case(self.column()) {
+                return None;
+            }
+            let excluded: Vec<Datum> = list.list.iter().filter_map(const_datum).collect();
+            if excluded.len() != list.list.len() {
+                return None;
+            }
+            return Some(self.prune_list_not_in(&excluded));
+        }
+        if let ExprNode::Unary(unary) = expr
+            && unary.op == Op::Not
+            && let ExprNode::InList(list) = unary.expr.as_ref()
+            && !list.not
+            && self.tp == PartitionType::List
+        {
+            let col = as_column(&list.expr)?;
+            if !col.eq_ignore_ascii_case(self.column()) {
+                return None;
+            }
+            let excluded: Vec<Datum> = list.list.iter().filter_map(const_datum).collect();
+            if excluded.len() != list.list.len() {
+                return None;
+            }
+            return Some(self.prune_list_not_in(&excluded));
+        }
         // `col IN (v1, v2, …)` prunes to the union of the per-value partitions.
         if let ExprNode::InList(list) = expr
             && !list.not
         {
+            let col = as_column(&list.expr)?;
+            // Multi-column RANGE COLUMNS: only a leading-key IN can prune, and
+            // each value is a prefix equality (not a scalar first-bound point).
+            if self.range_columns && self.tp == PartitionType::Range && self.columns.len() > 1 {
+                let idx = self
+                    .columns
+                    .iter()
+                    .position(|c| c.o().eq_ignore_ascii_case(col))?;
+                if idx != 0 {
+                    return None;
+                }
+                let mut ids = Vec::new();
+                for item in &list.list {
+                    let value = const_datum(item)?;
+                    let point = ExprNode::Binary(BinaryOpExpr {
+                        op: Op::Eq,
+                        left: list.expr.clone(),
+                        right: Box::new(ExprNode::Value(ValueExpr {
+                            datum: value,
+                        })),
+                        single_cnf_item: false,
+                    });
+                    if let Some(part) = self.prune_expr(&point) {
+                        ids = union(&ids, &part);
+                    } else {
+                        return None;
+                    }
+                }
+                return Some(ids);
+            }
             // Only the partition key column may drive pruning; an unrelated
             // column (`id IN (…)` under a different key) pins nothing.
-            let col = as_column(&list.expr)?;
             if !col.eq_ignore_ascii_case(self.column()) {
                 return None;
             }
@@ -544,6 +605,23 @@ impl PartitionInfo {
                 }
                 if let Some(ids) = self.hash_conjunction_range(expr) {
                     return Some(ids);
+                }
+                // Multi-column RANGE COLUMNS: intersecting per-column prune
+                // results is wrong (`a = 10` ∩ `c <= "Wow"` drops p2). Prune
+                // the conjunction as a tuple box against each [L, U) slab.
+                if self.range_columns
+                    && self.tp == PartitionType::Range
+                    && self.columns.len() > 1
+                {
+                    if let Some(ids) = self.prune_range_columns_conjunction(expr) {
+                        return Some(ids);
+                    }
+                    // `a IN (…)` ∧ `b IN (…)` (and point eqs / IS NULL) needs
+                    // the cartesian product of leading key points — intersecting
+                    // the per-column partition sets over-prunes.
+                    if let Some(ids) = self.prune_range_columns_point_product(expr) {
+                        return Some(ids);
+                    }
                 }
                 let left = self.prune_expr(&bin.left);
                 let right = self.prune_expr(&bin.right);
@@ -607,6 +685,161 @@ impl PartitionInfo {
         Some(out)
     }
 
+    /// Multi-column `RANGE COLUMNS` AND prune, mirroring TiDB's ranger
+    /// attachment: consume leading equalities, then at most one trailing
+    /// range on the next key column; later conjuncts do not tighten further.
+    fn prune_range_columns_conjunction(&self, expr: &ExprNode) -> Option<Vec<i64>> {
+        let n = self.columns.len();
+        let mut eqs: Vec<Option<Datum>> = vec![None; n];
+        let mut lows: Vec<Option<(Datum, bool)>> = vec![None; n];
+        let mut highs: Vec<Option<(Datum, bool)>> = vec![None; n];
+        let mut conflict = false;
+        if !collect_range_columns_and(
+            expr,
+            &self.columns,
+            &mut eqs,
+            &mut lows,
+            &mut highs,
+            &mut conflict,
+            self.collation_ci,
+        ) {
+            return None;
+        }
+        if conflict {
+            return Some(Vec::new());
+        }
+
+        let mut prefix: Vec<Datum> = Vec::new();
+        let mut active: Option<usize> = None;
+        for i in 0..n {
+            if let Some(v) = eqs[i].clone() {
+                if let Some((lo, lo_inc)) = &lows[i] {
+                    match datum_ordering(&v, lo, self.collation_ci) {
+                        Some(Ordering::Less) => return Some(Vec::new()),
+                        Some(Ordering::Equal) if !*lo_inc => return Some(Vec::new()),
+                        None => return None,
+                        _ => {}
+                    }
+                }
+                if let Some((hi, hi_inc)) = &highs[i] {
+                    match datum_ordering(&v, hi, self.collation_ci) {
+                        Some(Ordering::Greater) => return Some(Vec::new()),
+                        Some(Ordering::Equal) if !*hi_inc => return Some(Vec::new()),
+                        None => return None,
+                        _ => {}
+                    }
+                }
+                prefix.push(v);
+                continue;
+            }
+            if lows[i].is_some() || highs[i].is_some() {
+                active = Some(i);
+            }
+            break;
+        }
+
+        if prefix.is_empty() && active.is_none() {
+            return None;
+        }
+
+        let (next_low, next_high) = match active {
+            Some(i) => (lows[i].clone(), highs[i].clone()),
+            None => (None, None),
+        };
+        // Contradictory range on the active column (`a > 2 AND a < 1`).
+        if let (Some((lo, lo_inc)), Some((hi, hi_inc))) = (&next_low, &next_high) {
+            match datum_ordering(lo, hi, self.collation_ci) {
+                Some(Ordering::Greater) => return Some(Vec::new()),
+                Some(Ordering::Equal) if !(*lo_inc && *hi_inc) => return Some(Vec::new()),
+                None => return None,
+                _ => {}
+            }
+        }
+        // Equalities alone on a proper prefix (e.g. `a = 0 AND c = "Wow"`)
+        // leave the trailing key columns unconstrained.
+        let (q_lo, lo_inc, q_hi, hi_inc) =
+            make_range_columns_query(&prefix, n, next_low, next_high);
+
+        let mut out = Vec::new();
+        let mut part_lo: Option<&[String]> = None;
+        for def in &self.definitions {
+            let part_hi = def.less_than.as_slice();
+            if range_columns_query_overlaps(
+                part_lo,
+                part_hi,
+                &q_lo,
+                lo_inc,
+                &q_hi,
+                hi_inc,
+                self.collation_ci,
+            ) {
+                out.push(def.id);
+            }
+            part_lo = Some(part_hi);
+        }
+        Some(out)
+    }
+
+    /// Leading-key point product for `a IN (…) AND b IN (…)` / eq / IS NULL.
+    /// Returns `None` when the AND is not a pure point-product (ranges, OR of
+    /// non-points, gaps in the prefix).
+    fn prune_range_columns_point_product(&self, expr: &ExprNode) -> Option<Vec<i64>> {
+        let n = self.columns.len();
+        let mut points: Vec<Option<Vec<Datum>>> = vec![None; n];
+        if !collect_range_columns_points(expr, &self.columns, &mut points) {
+            return None;
+        }
+        // Contiguous leading columns with at least one point each.
+        let mut depth = 0;
+        while depth < n {
+            match &points[depth] {
+                Some(vals) if !vals.is_empty() => depth += 1,
+                _ => break,
+            }
+        }
+        if depth == 0 {
+            return None;
+        }
+        // Build the cartesian product iteratively.
+        let mut rows: Vec<Vec<Datum>> = vec![Vec::new()];
+        for col in 0..depth {
+            let vals = points[col].as_ref()?;
+            let mut next = Vec::with_capacity(rows.len() * vals.len());
+            for prefix in &rows {
+                for v in vals {
+                    let mut row = prefix.clone();
+                    row.push(v.clone());
+                    next.push(row);
+                }
+            }
+            rows = next;
+        }
+        let mut ids = Vec::new();
+        for row in rows {
+            let (q_lo, lo_inc, q_hi, hi_inc) =
+                make_range_columns_query(&row, n, None, None);
+            let mut part_lo: Option<&[String]> = None;
+            for def in &self.definitions {
+                let part_hi = def.less_than.as_slice();
+                if range_columns_query_overlaps(
+                    part_lo,
+                    part_hi,
+                    &q_lo,
+                    lo_inc,
+                    &q_hi,
+                    hi_inc,
+                    self.collation_ci,
+                ) {
+                    if !ids.contains(&def.id) {
+                        ids.push(def.id);
+                    }
+                }
+                part_lo = Some(part_hi);
+            }
+        }
+        Some(ids)
+    }
+
     fn prune_cmp(&self, op: Op, left: &ExprNode, right: &ExprNode) -> Option<Vec<i64>> {
         // `COLLATE` on the literal changes the comparison collation. TiDB can
         // only keep pruning equality when the value can be located in the
@@ -627,6 +860,67 @@ impl PartitionInfo {
                 _ => return None,
             },
         };
+        // Multi-column RANGE COLUMNS: a lone predicate on a non-leading key
+        // cannot prune (`c = ""` → all); a leading-column predicate still
+        // needs the tuple-range path so `a = 10` keeps both p2 and p3.
+        if self.range_columns && self.tp == PartitionType::Range && self.columns.len() > 1 {
+            let idx = self
+                .columns
+                .iter()
+                .position(|c| c.o().eq_ignore_ascii_case(col))?;
+            let op = if flipped { flip_cmp(op)? } else { op };
+            let mut eqs: Vec<Option<Datum>> = vec![None; self.columns.len()];
+            let mut lows: Vec<Option<(Datum, bool)>> = vec![None; self.columns.len()];
+            let mut highs: Vec<Option<(Datum, bool)>> = vec![None; self.columns.len()];
+            match op {
+                Op::Eq | Op::NullSafeEq => eqs[idx] = Some(value),
+                Op::Ge => lows[idx] = Some((value, true)),
+                Op::Gt => lows[idx] = Some((value, false)),
+                Op::Le => highs[idx] = Some((value, true)),
+                Op::Lt => highs[idx] = Some((value, false)),
+                _ => return None,
+            }
+            if idx > 0 && eqs[0].is_none() && lows[0].is_none() && highs[0].is_none() {
+                // No leading-column constraint → cannot prune.
+                return None;
+            }
+            let mut prefix = Vec::new();
+            let mut active = None;
+            for i in 0..self.columns.len() {
+                if let Some(v) = eqs[i].clone() {
+                    prefix.push(v);
+                    continue;
+                }
+                if lows[i].is_some() || highs[i].is_some() {
+                    active = Some(i);
+                }
+                break;
+            }
+            let (next_low, next_high) = match active {
+                Some(i) => (lows[i].clone(), highs[i].clone()),
+                None => (None, None),
+            };
+            let (q_lo, lo_inc, q_hi, hi_inc) =
+                make_range_columns_query(&prefix, self.columns.len(), next_low, next_high);
+            let mut out = Vec::new();
+            let mut part_lo: Option<&[String]> = None;
+            for def in &self.definitions {
+                let part_hi = def.less_than.as_slice();
+                if range_columns_query_overlaps(
+                    part_lo,
+                    part_hi,
+                    &q_lo,
+                    lo_inc,
+                    &q_hi,
+                    hi_inc,
+                    self.collation_ci,
+                ) {
+                    out.push(def.id);
+                }
+                part_lo = Some(part_hi);
+            }
+            return Some(out);
+        }
         if !col.eq_ignore_ascii_case(self.column()) {
             return None;
         }
@@ -647,6 +941,32 @@ impl PartitionInfo {
             }
             PartitionType::Range => Some(self.prune_range(op, &value)),
         }
+    }
+
+    /// LIST `NOT IN` prune: keep a partition when at least one declared value
+    /// is outside the excluded set. `DEFAULT` always stays.
+    fn prune_list_not_in(&self, excluded: &[Datum]) -> Vec<i64> {
+        let excluded_lits: Vec<ListLiteral> = excluded
+            .iter()
+            .filter_map(list_literal_from_datum)
+            .collect();
+        let mut out = Vec::new();
+        for def in &self.definitions {
+            if def.has_list_default() {
+                out.push(def.id);
+                continue;
+            }
+            let hit = def.in_values.iter().any(|entry| match entry {
+                ListInEntry::Row(row) if row.len() == 1 => !excluded_lits
+                    .iter()
+                    .any(|ex| list_literal_eq(&row[0], ex, self.collation_ci)),
+                _ => false,
+            });
+            if hit {
+                out.push(def.id);
+            }
+        }
+        out
     }
 
     /// LIST pruning for a range predicate: a partition is kept when one of its
@@ -1119,7 +1439,11 @@ fn compare_bound(value: &Datum, bound: &str, ci: bool) -> Option<Ordering> {
             let b = bound.parse::<f64>().ok()?;
             v.partial_cmp(&b)
         }
-        Datum::Null | Datum::Enum(_) => None,
+        // RANGE COLUMNS: NULL sorts before every non-NULL bound (MySQL /
+        // TiDB). DDL already rejects a NULL bound itself (1566), so we never
+        // compare Null to Null here. LIST matching does not use this path.
+        Datum::Null => Some(Ordering::Less),
+        Datum::Enum(_) => None,
     }
 }
 
@@ -1142,7 +1466,7 @@ fn parse_bound_time(bound: &str) -> Option<sealdb_types::time::Time> {
 
 /// TiDB `parseDatetime` with a single digit run (`YYYYMMDD`, `YYMMDDHHMMSS`,
 /// …). Years given with two digits follow MySQL's `70..=99 → 19xx` rule.
-fn compact_datetime_literal(s: &str) -> Option<sealdb_types::time::Time> {
+pub fn compact_datetime_literal(s: &str) -> Option<sealdb_types::time::Time> {
     if s.is_empty() || s.len() > 14 || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -1309,6 +1633,352 @@ fn collect_cmp_bounds(
     }
 }
 
+/// Lex endpoint used when building a multi-column RANGE COLUMNS query range.
+#[derive(Clone, Debug)]
+enum BoundDatum {
+    NegInf,
+    Value(Datum),
+    PosInf,
+}
+
+/// Collect leading-key point sets (eq / IN / IS NULL) under AND, with OR only
+/// when both arms pin the same single key column. `IN (…, NULL)` drops NULL
+/// (TiDB ranger); `IS NULL` keeps it.
+fn collect_range_columns_points(
+    expr: &ExprNode,
+    columns: &[CIStr],
+    points: &mut [Option<Vec<Datum>>],
+) -> bool {
+    match expr {
+        ExprNode::Binary(bin) if bin.op == Op::LogicAnd => {
+            collect_range_columns_points(&bin.left, columns, points)
+                && collect_range_columns_points(&bin.right, columns, points)
+        }
+        ExprNode::Binary(bin) if bin.op == Op::LogicOr => {
+            let mut left = vec![None; columns.len()];
+            let mut right = vec![None; columns.len()];
+            if !collect_range_columns_points(&bin.left, columns, &mut left)
+                || !collect_range_columns_points(&bin.right, columns, &mut right)
+            {
+                return false;
+            }
+            let left_cols: Vec<usize> = left
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| v.as_ref().map(|_| i))
+                .collect();
+            let right_cols: Vec<usize> = right
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| v.as_ref().map(|_| i))
+                .collect();
+            if left_cols.len() != 1 || left_cols != right_cols {
+                return false;
+            }
+            let i = left_cols[0];
+            let mut vals = left[i].take().unwrap_or_default();
+            if let Some(r) = right[i].take() {
+                for v in r {
+                    if !vals
+                        .iter()
+                        .any(|x| datum_ordering(x, &v, false) == Some(Ordering::Equal))
+                    {
+                        vals.push(v);
+                    }
+                }
+            }
+            merge_point_column(&mut points[i], vals);
+            true
+        }
+        ExprNode::Binary(bin) if matches!(bin.op, Op::Eq | Op::NullSafeEq) => {
+            let (left, _) = unwrap_explicit_collate(&bin.left);
+            let (right, _) = unwrap_explicit_collate(&bin.right);
+            let (col, value) = match (as_column(left), const_datum(right)) {
+                (Some(col), Some(datum)) => (col, datum),
+                _ => match (const_datum(left), as_column(right)) {
+                    (Some(datum), Some(col)) => (col, datum),
+                    _ => return false,
+                },
+            };
+            let Some(idx) = columns
+                .iter()
+                .position(|c| c.o().eq_ignore_ascii_case(col))
+            else {
+                return true; // non-key predicate
+            };
+            merge_point_column(&mut points[idx], vec![value]);
+            true
+        }
+        ExprNode::InList(list) if !list.not => {
+            let Some(col) = as_column(&list.expr) else {
+                return false;
+            };
+            let Some(idx) = columns
+                .iter()
+                .position(|c| c.o().eq_ignore_ascii_case(col))
+            else {
+                return true;
+            };
+            let mut vals = Vec::new();
+            for item in &list.list {
+                let Some(v) = const_datum(item) else {
+                    return false;
+                };
+                if matches!(v, Datum::Null) {
+                    continue;
+                }
+                vals.push(v);
+            }
+            if vals.is_empty() {
+                return false;
+            }
+            merge_point_column(&mut points[idx], vals);
+            true
+        }
+        ExprNode::IsNull(isnull) if !isnull.not => {
+            let Some(col) = as_column(&isnull.expr) else {
+                return false;
+            };
+            let Some(idx) = columns
+                .iter()
+                .position(|c| c.o().eq_ignore_ascii_case(col))
+            else {
+                return true;
+            };
+            merge_point_column(&mut points[idx], vec![Datum::Null]);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn merge_point_column(slot: &mut Option<Vec<Datum>>, vals: Vec<Datum>) {
+    match slot {
+        None => *slot = Some(vals),
+        Some(existing) => {
+            // AND of two point-sets on the same column: intersect.
+            existing.retain(|e| {
+                vals.iter()
+                    .any(|v| datum_ordering(e, v, false) == Some(Ordering::Equal))
+            });
+        }
+    }
+}
+
+/// Fold AND-of-comparisons over RANGE COLUMNS keys into per-column eq/low/high.
+/// Returns `false` when the tree contains an OR / unusable key predicate so
+/// the caller can fall back to the generic AND intersect path.
+fn collect_range_columns_and(
+    expr: &ExprNode,
+    columns: &[CIStr],
+    eqs: &mut [Option<Datum>],
+    lows: &mut [Option<(Datum, bool)>],
+    highs: &mut [Option<(Datum, bool)>],
+    conflict: &mut bool,
+    ci: bool,
+) -> bool {
+    match expr {
+        ExprNode::Binary(bin) if bin.op == Op::LogicAnd => {
+            collect_range_columns_and(&bin.left, columns, eqs, lows, highs, conflict, ci)
+                && collect_range_columns_and(&bin.right, columns, eqs, lows, highs, conflict, ci)
+        }
+        ExprNode::Binary(bin) if bin.op == Op::LogicOr => false,
+        ExprNode::Binary(bin)
+            if matches!(
+                bin.op,
+                Op::Eq | Op::NullSafeEq | Op::Lt | Op::Le | Op::Gt | Op::Ge
+            ) =>
+        {
+            let (left, _) = unwrap_explicit_collate(&bin.left);
+            let (right, _) = unwrap_explicit_collate(&bin.right);
+            let (col, value, op) = match (as_column(left), const_datum(right)) {
+                (Some(col), Some(datum)) => (col, datum, bin.op),
+                _ => match (const_datum(left), as_column(right)) {
+                    (Some(datum), Some(col)) => match flip_cmp(bin.op) {
+                        Some(op) => (col, datum, op),
+                        None => return true,
+                    },
+                    // Non-key / non-const predicate: ignore for pruning.
+                    _ => return true,
+                },
+            };
+            let Some(idx) = columns
+                .iter()
+                .position(|c| c.o().eq_ignore_ascii_case(col))
+            else {
+                return true;
+            };
+            match op {
+                Op::Eq | Op::NullSafeEq => match &eqs[idx] {
+                    Some(prev) => {
+                        if datum_ordering(prev, &value, ci) != Some(Ordering::Equal) {
+                            *conflict = true;
+                        }
+                    }
+                    None => eqs[idx] = Some(value),
+                },
+                Op::Ge => set_lower(&mut lows[idx], value, true, ci),
+                Op::Gt => set_lower(&mut lows[idx], value, false, ci),
+                Op::Le => set_upper(&mut highs[idx], value, true, ci),
+                Op::Lt => set_upper(&mut highs[idx], value, false, ci),
+                _ => {}
+            }
+            true
+        }
+        // `col IS NULL` on a key column pins equality to NULL.
+        ExprNode::IsNull(isnull) if !isnull.not => {
+            let Some(col) = as_column(&isnull.expr) else {
+                return true;
+            };
+            let Some(idx) = columns
+                .iter()
+                .position(|c| c.o().eq_ignore_ascii_case(col))
+            else {
+                return true;
+            };
+            match &eqs[idx] {
+                Some(prev) if !matches!(prev, Datum::Null) => *conflict = true,
+                None => eqs[idx] = Some(Datum::Null),
+                _ => {}
+            }
+            true
+        }
+        // BETWEEN already rewritten in prune_expr; anything else is ignored.
+        _ => true,
+    }
+}
+
+/// Build inclusive/exclusive lex endpoints for a RANGE COLUMNS query.
+fn make_range_columns_query(
+    prefix: &[Datum],
+    ncols: usize,
+    next_low: Option<(Datum, bool)>,
+    next_high: Option<(Datum, bool)>,
+) -> (Vec<BoundDatum>, bool, Vec<BoundDatum>, bool) {
+    if prefix.len() >= ncols {
+        let row: Vec<BoundDatum> = prefix
+            .iter()
+            .take(ncols)
+            .map(|d| BoundDatum::Value(d.clone()))
+            .collect();
+        return (row.clone(), true, row, true);
+    }
+
+    let mut q_lo: Vec<BoundDatum> = prefix.iter().map(|d| BoundDatum::Value(d.clone())).collect();
+    let mut q_hi = q_lo.clone();
+
+    let lo_inc = match next_low {
+        Some((v, inc)) => {
+            q_lo.push(BoundDatum::Value(v));
+            inc
+        }
+        None => {
+            q_lo.push(BoundDatum::NegInf);
+            true
+        }
+    };
+    let hi_inc = match next_high {
+        Some((v, inc)) => {
+            q_hi.push(BoundDatum::Value(v));
+            inc
+        }
+        None => {
+            q_hi.push(BoundDatum::PosInf);
+            // Prefix equalities with unconstrained trailing columns form a
+            // half-open slice `[prefix|-inf, prefix|+inf)`. An inclusive
+            // +inf endpoint would also keep the next partition whose lower
+            // bound is `(prefix, MAXVALUE, …)`.
+            false
+        }
+    };
+
+    // Pad trailing columns: inclusive low starts at (-inf…); exclusive low
+    // starts just after the whole (prefix, v, +inf…) slice. Inclusive high
+    // ends at (+inf…); exclusive high ends at the start of that slice.
+    while q_lo.len() < ncols {
+        q_lo.push(if lo_inc {
+            BoundDatum::NegInf
+        } else {
+            BoundDatum::PosInf
+        });
+    }
+    while q_hi.len() < ncols {
+        q_hi.push(if hi_inc {
+            BoundDatum::PosInf
+        } else {
+            BoundDatum::NegInf
+        });
+    }
+    (q_lo, lo_inc, q_hi, hi_inc)
+}
+
+/// Whether partition slab `[part_lo, part_hi)` overlaps the query range.
+fn range_columns_query_overlaps(
+    part_lo: Option<&[String]>,
+    part_hi: &[String],
+    q_lo: &[BoundDatum],
+    _q_lo_inc: bool,
+    q_hi: &[BoundDatum],
+    q_hi_inc: bool,
+    ci: bool,
+) -> bool {
+    // [part_lo, part_hi) ∩ query ≠ ∅ ⇔ part_lo ≼ q_hi ∧ q_lo ≺ part_hi
+    // (with inclusivity: equal endpoints only count when the closed side
+    // includes the point). Exclusive q_lo with part_lo == q_lo still keeps
+    // the partition — TiDB over-approximates that case.
+    let part_before_q_end = match part_lo {
+        None => true,
+        Some(lo) => bound_strings_cmp_query(lo, q_hi, ci).map_or(false, |ord| match ord {
+            Ordering::Less => true,
+            Ordering::Equal => q_hi_inc,
+            Ordering::Greater => false,
+        }),
+    };
+    if !part_before_q_end {
+        return false;
+    }
+    match cmp_bound_row_to_strings(q_lo, part_hi, ci) {
+        Ordering::Less => true,
+        // part_hi is exclusive, so q_lo == part_hi never lands inside.
+        Ordering::Equal | Ordering::Greater => false,
+    }
+}
+
+fn cmp_bound_row_to_strings(row: &[BoundDatum], bound: &[String], ci: bool) -> Ordering {
+    let n = row.len().max(bound.len());
+    for i in 0..n {
+        let b = bound
+            .get(i)
+            .map(String::as_str)
+            .unwrap_or("MAXVALUE");
+        if b.eq_ignore_ascii_case("MAXVALUE") {
+            match row.get(i).unwrap_or(&BoundDatum::NegInf) {
+                BoundDatum::PosInf => continue,
+                BoundDatum::NegInf | BoundDatum::Value(_) => return Ordering::Less,
+            }
+        }
+        match row.get(i).unwrap_or(&BoundDatum::NegInf) {
+            BoundDatum::NegInf => return Ordering::Less,
+            BoundDatum::PosInf => return Ordering::Greater,
+            BoundDatum::Value(v) => match compare_bound(v, b, ci) {
+                Some(Ordering::Equal) => continue,
+                Some(ord) => return ord,
+                // Coercion gap: treat as not-less (same as tuple_less).
+                None => return Ordering::Greater,
+            },
+        }
+    }
+    Ordering::Equal
+}
+
+fn bound_strings_cmp_query(bound: &[String], row: &[BoundDatum], ci: bool) -> Option<Ordering> {
+    Some(match cmp_bound_row_to_strings(row, bound, ci) {
+        Ordering::Less => Ordering::Greater,
+        Ordering::Greater => Ordering::Less,
+        Ordering::Equal => Ordering::Equal,
+    })
+}
+
 /// Fold `col >= lo AND col <= hi` conjuncts into `Datum` bounds for LIST
 /// pruning. Unlike [`collect_cmp_bounds`] the operands need not be numeric:
 /// LIST COLUMNS varchar / date keys compare as text.
@@ -1381,13 +2051,19 @@ fn set_upper(slot: &mut Option<(Datum, bool)>, value: Datum, inclusive: bool, ci
 }
 
 fn datum_ordering(a: &Datum, b: &Datum, ci: bool) -> Option<Ordering> {
-    match (datum_i128(a), datum_i128(b)) {
-        (Some(l), Some(r)) => Some(l.cmp(&r)),
-        _ => {
-            let a = String::from_utf8_lossy(&a.as_bytes()).into_owned();
-            let b = String::from_utf8_lossy(&b.as_bytes()).into_owned();
-            Some(compare_strings(&a, &b, ci))
-        }
+    match (a, b) {
+        (Datum::Null, Datum::Null) => Some(Ordering::Equal),
+        (Datum::Null, _) => Some(Ordering::Less),
+        (_, Datum::Null) => Some(Ordering::Greater),
+        (Datum::Time(l), Datum::Time(r)) => Some(l.cmp(r)),
+        _ => match (datum_i128(a), datum_i128(b)) {
+            (Some(l), Some(r)) => Some(l.cmp(&r)),
+            _ => {
+                let a = String::from_utf8_lossy(&a.as_bytes()).into_owned();
+                let b = String::from_utf8_lossy(&b.as_bytes()).into_owned();
+                Some(compare_strings(&a, &b, ci))
+            }
+        },
     }
 }
 

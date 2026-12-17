@@ -675,6 +675,7 @@ impl ExecutorBuilder {
                 index_columns,
                 partition_names,
                 desc,
+                consumed,
                 ..
             } => {
                 let select = stmt
@@ -721,7 +722,29 @@ impl ExecutorBuilder {
                         }
                     }
                 };
-                let lookups: Vec<Vec<sealdb_types::Datum>> = if tuple_columns.is_empty() {
+                let lookups: Vec<Vec<sealdb_types::Datum>> = if !consumed.is_empty() {
+                    let (info, index) = info
+                        .as_ref()
+                        .zip(index_info)
+                        .ok_or_else(|| Error::unsupported("batch point get without index"))?;
+                    let conjuncts = selection.map(|expr| expr.split_cnf()).unwrap_or_default();
+                    let parts = sealdb_planner::core::access_range::index_key_parts(info, index)
+                        .ok_or_else(|| Error::unsupported("batch point get key parts"))?;
+                    sealdb_planner::core::access_range::index_key_ranges(info, index, &conjuncts)
+                        .ok_or_else(|| Error::unsupported("batch point get without key ranges"))?
+                        .ranges
+                        .into_iter()
+                        .map(|range| {
+                            let known: Vec<(String, sealdb_types::Datum)> = parts
+                                .iter()
+                                .map(|part| part.column.clone())
+                                .zip(range.low.into_iter().map(|(value, _)| value))
+                                .collect();
+                            key_values(&known)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| Error::unsupported("batch point get key values"))?
+                } else if tuple_columns.is_empty() {
                     selection
                         .and_then(|expr| expr.in_const_on(column))
                         .ok_or_else(|| Error::unsupported("batch point get without IN list"))?

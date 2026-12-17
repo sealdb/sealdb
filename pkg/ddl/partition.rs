@@ -92,6 +92,64 @@ fn expr_has_row(expr: &ExprNode) -> bool {
     }
 }
 
+/// TiDB `checkPartitionExpr` (1564): bitwise / shift / logical operators are
+/// not allowed in a partitioning function (`a|b`, `a^b`, `a&b`, `~a`, `a<<1`).
+/// Arithmetic (`+ - * / DIV %`) and a small allowlist of functions stay legal.
+fn expr_has_disallowed_partition_op(expr: &ExprNode) -> bool {
+    use sealdb_parser::opcode::Op;
+    match expr {
+        ExprNode::Binary(bin) => {
+            matches!(
+                bin.op,
+                Op::BitAnd
+                    | Op::BitOr
+                    | Op::BitXor
+                    | Op::LeftShift
+                    | Op::RightShift
+                    | Op::LogicAnd
+                    | Op::LogicOr
+                    | Op::LogicXor
+            ) || expr_has_disallowed_partition_op(&bin.left)
+                || expr_has_disallowed_partition_op(&bin.right)
+        }
+        ExprNode::Unary(unary) => {
+            matches!(unary.op, Op::BitNeg | Op::Not | Op::Not2)
+                || expr_has_disallowed_partition_op(&unary.expr)
+        }
+        ExprNode::Func(func) => func.args.iter().any(expr_has_disallowed_partition_op),
+        ExprNode::Cast(cast) => expr_has_disallowed_partition_op(&cast.expr),
+        ExprNode::InList(list) => {
+            expr_has_disallowed_partition_op(&list.expr)
+                || list.list.iter().any(expr_has_disallowed_partition_op)
+        }
+        ExprNode::Between(between) => {
+            expr_has_disallowed_partition_op(&between.expr)
+                || expr_has_disallowed_partition_op(&between.low)
+                || expr_has_disallowed_partition_op(&between.high)
+        }
+        ExprNode::Like(like) => {
+            expr_has_disallowed_partition_op(&like.expr)
+                || expr_has_disallowed_partition_op(&like.pattern)
+        }
+        ExprNode::IsNull(is_null) => expr_has_disallowed_partition_op(&is_null.expr),
+        ExprNode::Case(case) => {
+            case.operand
+                .as_deref()
+                .is_some_and(expr_has_disallowed_partition_op)
+                || case.when_then.iter().any(|(when, then)| {
+                    expr_has_disallowed_partition_op(when)
+                        || expr_has_disallowed_partition_op(then)
+                })
+                || case
+                    .else_expr
+                    .as_deref()
+                    .is_some_and(expr_has_disallowed_partition_op)
+        }
+        ExprNode::Row(row) => row.exprs.iter().any(expr_has_disallowed_partition_op),
+        _ => false,
+    }
+}
+
 /// `EXTRACT(YEAR FROM '1998-11-23')` → `1998` for a constant RANGE bound.
 fn fold_extract_year(text: &str) -> Option<i64> {
     let lower = text.trim().to_ascii_lowercase();
@@ -248,15 +306,20 @@ fn attach_partitions_in(
             format!("Field '{shown}' is of a not allowed type for this type of partitioning"),
         ));
     }
-    // TiDB 1564: a partition function may not carry a subquery or a row
-    // constructor (`mod((select * from t), 5)`, `a + row(1, 2, 3)`). The text
-    // check covers shapes sqlparser cannot lower (`row` inside arithmetic).
+    // TiDB 1564: a partition function may not carry a subquery, a row
+    // constructor (`mod((select * from t), 5)`, `a + row(1, 2, 3)`), or a
+    // bitwise / shift / logical operator (`a|b`, `a^b`, `a&b`). The text check
+    // covers shapes sqlparser cannot lower (`row` inside arithmetic).
     if let Some(expr) = &spec.expr {
         let lower = expr.to_ascii_lowercase();
         let text_hit =
             lower.contains("select") || lower.contains("row(") || lower.contains("row (");
         let parsed_hit = sealdb_parser::sqlparser_bridge::lower::parse_expr(expr)
-            .map(|parsed| parsed.has_subquery() || expr_has_row(&parsed))
+            .map(|parsed| {
+                parsed.has_subquery()
+                    || expr_has_row(&parsed)
+                    || expr_has_disallowed_partition_op(&parsed)
+            })
             .unwrap_or(false);
         if text_hit || parsed_hit {
             return Err(Error::new(
@@ -552,8 +615,8 @@ fn validate_partition_expr(info: &TableInfo, spec: &PartitionOption) -> Result<(
             return Err(err());
         }
     }
-    // Extractors that are timezone-dependent on TIMESTAMP/TIME, or illegal on
-    // non-DATE columns (`DAY(id)`, `TO_SECONDS(id)`).
+    // Extractors that are timezone-dependent on TIMESTAMP, or illegal on
+    // non-temporal columns (`DAY(id)`, `TO_SECONDS(id)`).
     for func in [
         "to_days(",
         "to_seconds(",
@@ -578,10 +641,14 @@ fn validate_partition_expr(info: &TableInfo, spec: &PartitionOption) -> Result<(
             .iter()
             .find(|c| c.name.o().eq_ignore_ascii_case(&arg));
         let tp = col.map(|c| c.field_type.tp).unwrap_or(0);
-        use sealdb_types::field_type::{TYPE_DATE, TYPE_DATETIME};
-        // DATE and DATETIME are OK for TO_DAYS/DAY/…; TIMESTAMP/TIME/INT/other
-        // are not (TiDB rejects them as timezone-dependent or ill-typed).
-        if tp != TYPE_DATE && tp != TYPE_DATETIME {
+        use sealdb_types::field_type::{TYPE_DATE, TYPE_DATETIME, TYPE_DURATION};
+        // DATE/DATETIME are OK for all of these. TIME (`TYPE_DURATION`) is OK
+        // for HOUR/MINUTE/SECOND (`HOUR(time_col)` list partitions); TO_DAYS /
+        // TO_SECONDS / DAY still need a date. TIMESTAMP/INT/other stay rejected.
+        let ok = matches!(tp, TYPE_DATE | TYPE_DATETIME)
+            || (matches!(tp, TYPE_DURATION)
+                && matches!(func, "hour(" | "minute(" | "second("));
+        if !ok {
             return Err(err());
         }
     }
@@ -2666,25 +2733,55 @@ fn range_bounds(
                 *bound = format!("'{bound}'");
             }
         }
+        // Compact DATE/DATETIME literals (`'19990601'`) are stored dashed so
+        // SHOW CREATE matches TiDB (`'1999-06-01'`).
+        for (i, bound) in out.iter_mut().enumerate() {
+            if bound.eq_ignore_ascii_case("MAXVALUE") || !is_quoted_literal(bound) {
+                continue;
+            }
+            let temporal = key_cols.get(i).and_then(|name| {
+                info.columns
+                    .iter()
+                    .find(|c| c.name.o().eq_ignore_ascii_case(name))
+            });
+            let Some(col) = temporal else {
+                continue;
+            };
+            let is_temporal = matches!(
+                col.field_type.tp,
+                sealdb_types::field_type::TYPE_DATE
+                    | sealdb_types::field_type::TYPE_DATETIME
+                    | sealdb_types::field_type::TYPE_TIMESTAMP
+            );
+            if !is_temporal {
+                continue;
+            }
+            let inner = &bound[1..bound.len() - 1];
+            if let Some(dashed) = compact_date_bound_dashed(inner) {
+                *bound = format!("'{dashed}'");
+            }
+        }
         for (i, bound) in out.iter_mut().enumerate() {
             if bound.eq_ignore_ascii_case("MAXVALUE") {
                 continue;
             }
-            let binary_col = key_cols
-                .get(i)
-                .and_then(|name| {
-                    info.columns
-                        .iter()
-                        .find(|c| c.name.o().eq_ignore_ascii_case(name))
-                })
-                .is_some_and(|c| {
-                    matches!(
-                        c.field_type.tp,
-                        sealdb_types::field_type::TYPE_STRING
-                            | sealdb_types::field_type::TYPE_VAR_STRING
-                            | sealdb_types::field_type::TYPE_VARCHAR
-                    ) && c.field_type.charset.eq_ignore_ascii_case("binary")
-                });
+            let Some(col) = key_cols.get(i).and_then(|name| {
+                info.columns
+                    .iter()
+                    .find(|c| c.name.o().eq_ignore_ascii_case(name))
+            }) else {
+                continue;
+            };
+            let is_string = matches!(
+                col.field_type.tp,
+                sealdb_types::field_type::TYPE_STRING
+                    | sealdb_types::field_type::TYPE_VAR_STRING
+                    | sealdb_types::field_type::TYPE_VARCHAR
+            );
+            if !is_string {
+                continue;
+            }
+            let binary_col = col.field_type.charset.eq_ignore_ascii_case("binary");
             if binary_col {
                 let text = if is_quoted_literal(bound) {
                     sealdb_meta::unescape_mysql_string(&bound[1..bound.len() - 1])
@@ -2692,16 +2789,67 @@ fn range_bounds(
                     bound.clone()
                 };
                 *bound = crate::list_partition::binary_key_bound(&text);
+                continue;
+            }
+            // Non-binary charset: hex / `_binary 0x…` becomes a quoted escape
+            // (`0x5c27090a` → `'\\''\t\n'`), matching TiDB SHOW CREATE.
+            if let Some(decoded) = decode_hex_bound_to_quoted(bound) {
+                *bound = decoded;
             }
         }
     }
     out
 }
 
+/// `0x5c27090a` / `_binary 0x5c27090a` → `'\\''\t\n'` when bytes are UTF-8.
+fn decode_hex_bound_to_quoted(bound: &str) -> Option<String> {
+    let bytes = if let Some(raw) = sealdb_meta::binary_bound_bytes(bound) {
+        raw
+    } else if bound.len() > 2
+        && (bound.starts_with("0x") || bound.starts_with("0X"))
+        && bound[2..].bytes().all(|b| b.is_ascii_hexdigit())
+        && bound[2..].len() % 2 == 0
+    {
+        (0..bound[2..].len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&bound[2 + i..2 + i + 2], 16).ok())
+            .collect::<Option<Vec<u8>>>()?
+    } else {
+        return None;
+    };
+    let text = String::from_utf8(bytes).ok()?;
+    Some(format!("'{}'", sealdb_meta::escape_mysql_string(&text)))
+}
+
 fn is_quoted_literal(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 2
         && ((b[0] == b'\'' && b[b.len() - 1] == b'\'') || (b[0] == b'"' && b[b.len() - 1] == b'"'))
+}
+
+/// `'YYYYMMDD'` / `'YYYYMMDDHHMMSS'` → dashed form for RANGE COLUMNS DATE bounds.
+fn compact_date_bound_dashed(inner: &str) -> Option<String> {
+    if !inner.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match inner.len() {
+        8 => Some(format!(
+            "{}-{}-{}",
+            &inner[0..4],
+            &inner[4..6],
+            &inner[6..8]
+        )),
+        14 => Some(format!(
+            "{}-{}-{} {}:{}:{}",
+            &inner[0..4],
+            &inner[4..6],
+            &inner[6..8],
+            &inner[8..10],
+            &inner[10..12],
+            &inner[12..14]
+        )),
+        _ => None,
+    }
 }
 
 /// TiDB INTERVAL `NULL PARTITION`: bound is the type minimum. Unsigned INT uses
@@ -2995,6 +3143,58 @@ fn validate_range_int_bounds(
     Ok(())
 }
 
+/// Whether an unquoted numeric RANGE COLUMNS bound fits the leading integer
+/// column's domain (TiDB 1654 on overflow, e.g. `-2147483649` for signed INT).
+fn range_columns_int_in_domain(tp: u8, unsigned: bool, bound: &str) -> bool {
+    use sealdb_types::field_type::{
+        TYPE_INT24, TYPE_LONG, TYPE_LONG_LONG, TYPE_SHORT, TYPE_TINY, TYPE_YEAR,
+    };
+    let text = bound.trim();
+    // Float/decimal keys keep textual form; only integer widths are checked.
+    match tp {
+        TYPE_TINY => {
+            if unsigned {
+                text.parse::<u8>().is_ok()
+            } else {
+                text.parse::<i8>().is_ok()
+            }
+        }
+        TYPE_SHORT => {
+            if unsigned {
+                text.parse::<u16>().is_ok()
+            } else {
+                text.parse::<i16>().is_ok()
+            }
+        }
+        TYPE_INT24 => {
+            if unsigned {
+                text.parse::<u32>()
+                    .ok()
+                    .is_some_and(|v| v <= 16_777_215)
+            } else {
+                text.parse::<i32>()
+                    .ok()
+                    .is_some_and(|v| (-8_388_608..=8_388_607).contains(&v))
+            }
+        }
+        TYPE_LONG | TYPE_YEAR => {
+            if unsigned {
+                text.parse::<u32>().is_ok()
+            } else {
+                text.parse::<i32>().is_ok()
+            }
+        }
+        TYPE_LONG_LONG => {
+            if unsigned {
+                text.parse::<u64>().is_ok()
+            } else {
+                text.parse::<i64>().is_ok()
+            }
+        }
+        _ => true,
+    }
+}
+
 /// RANGE COLUMNS: reject mistyped LESS THAN bounds (TiDB 1654).
 fn validate_range_columns_create_bounds(
     defs: &[PartitionDef],
@@ -3080,6 +3280,14 @@ fn validate_range_columns_bounds(
             if is_int {
                 // INT RANGE COLUMNS rejects hex (`0x10`) and quoted strings (`'g'`).
                 if hex || quoted {
+                    return Err(Error::new(
+                        1654,
+                        "Partition column values of incorrect type",
+                    ));
+                }
+                // Out-of-range integers (`-2147483649` for signed INT) are
+                // also "incorrect type" under TiDB 1654.
+                if !range_columns_int_in_domain(tp, col.field_type.unsigned, bound) {
                     return Err(Error::new(
                         1654,
                         "Partition column values of incorrect type",

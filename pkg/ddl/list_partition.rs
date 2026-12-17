@@ -231,6 +231,10 @@ fn coerce_list_row(
             });
         out.push(match literal {
             ListLiteral::String(s) if binary_key => ListLiteral::String(binary_key_bound(&s)),
+            // Hex / `0x…` lowers to `_binary 0x…` for flen checks, but a
+            // non-binary charset key must STORE the decoded characters so
+            // SHOW CREATE prints `'\\''\t\n'` (TiDB) rather than the hex form.
+            ListLiteral::String(s) => ListLiteral::String(decode_non_binary_hex_bound(&s)),
             other => other,
         });
     }
@@ -246,6 +250,19 @@ pub(crate) fn binary_key_bound(text: &str) -> String {
     let bytes = sealdb_expression::connection_charset_bytes(text)
         .unwrap_or_else(|| text.as_bytes().to_vec());
     sealdb_meta::binary_bound_text(&bytes)
+}
+
+/// Decode a `_binary 0x…` LIST literal into real characters when the bytes are
+/// valid UTF-8 (`0x5c27090a` → `\` `'` tab newline). Non-UTF-8 payloads keep
+/// the hex spelling (binary keys already took the other branch).
+fn decode_non_binary_hex_bound(text: &str) -> String {
+    match sealdb_meta::binary_bound_bytes(text) {
+        Some(bytes) => match String::from_utf8(bytes) {
+            Ok(decoded) => decoded,
+            Err(_) => text.to_string(),
+        },
+        None => text.to_string(),
+    }
 }
 
 fn coerce_list_literal(
@@ -353,7 +370,12 @@ fn check_list_columns_type(
                         return type_err();
                     }
                 }
-                if is_string_tp(tp) && flen > 0 && s.len() as i32 > flen {
+                // `_binary 0x…` bounds are measured by decoded byte length
+                // (varbinary flen), not the ASCII spelling length.
+                let nbytes = sealdb_meta::binary_bound_bytes(s)
+                    .map(|b| b.len())
+                    .unwrap_or_else(|| s.len());
+                if is_string_tp(tp) && flen > 0 && nbytes as i32 > flen {
                     return type_err();
                 }
                 if matches!(tp, TYPE_DATE | TYPE_DATETIME | TYPE_TIMESTAMP)

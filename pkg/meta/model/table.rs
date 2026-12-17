@@ -1,5 +1,5 @@
 use super::column::ColumnInfo;
-use super::index::IndexInfo;
+use super::index::{IndexColumn, IndexInfo};
 use super::job::{STATE_PUBLIC, SchemaState};
 use super::partition::PartitionInfo;
 use sealdb_parser::model::CIStr;
@@ -529,6 +529,33 @@ impl TableInfo {
             .find(|col| col.id == 1 && col.field_type.eval_type() == EvalType::Int)
     }
 
+    /// TiDB `isIndexColsCoveringCol`: a prefix key part as long as the column
+    /// itself (`c0(255)` on TINYTEXT) holds the whole value.
+    pub fn index_part_is_full(&self, part: &IndexColumn) -> bool {
+        part.length < 0
+            || self
+                .columns
+                .iter()
+                .find(|col| col.name.o().eq_ignore_ascii_case(part.name.o()))
+                .is_some_and(|col| {
+                    use sealdb_types::field_type::{
+                        TYPE_BLOB, TYPE_LONG_BLOB, TYPE_MEDIUM_BLOB, TYPE_TINY_BLOB,
+                    };
+                    let ft = &col.field_type;
+                    // TiDB `SetDefaultFlen` sizes TEXT/BLOB from the storage
+                    // class when the definition leaves the length open.
+                    let flen = match ft.tp {
+                        _ if ft.flen >= 0 => ft.flen as i64,
+                        TYPE_TINY_BLOB => 255,
+                        TYPE_BLOB => 65_535,
+                        TYPE_MEDIUM_BLOB => 16_777_215,
+                        TYPE_LONG_BLOB => 4_294_967_295,
+                        _ => return false,
+                    };
+                    part.length as i64 == flen
+                })
+    }
+
     pub fn covering_column_names(&self, index: &IndexInfo) -> Vec<String> {
         // A prefix key part (`name(2)`) stores only its leading characters, so
         // it cannot answer a read of the whole column; TiDB keeps a table
@@ -536,7 +563,7 @@ impl TableInfo {
         let mut names: Vec<String> = index
             .columns
             .iter()
-            .filter(|col| col.length < 0)
+            .filter(|col| col.length < 0 || self.index_part_is_full(col))
             .map(|col| col.name.o().to_string())
             .collect();
         // Only an integer PRIMARY KEY handle is free with the index key.

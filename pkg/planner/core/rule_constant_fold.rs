@@ -341,7 +341,11 @@ fn fold_children(
             // Memtable extractors need the conflict intact → skip when asked.
             if collapse_conflicts
                 && b.op == sealdb_parser::opcode::Op::LogicAnd
-                && has_conflicting_equalities(&rebuilt, ctx.select, ctx.is, ctx.current_db)
+                && (has_conflicting_equalities(&rebuilt, ctx.select, ctx.is, ctx.current_db)
+                    || (ctx
+                        .select
+                        .is_some_and(|s| !from_is_partitioned(s, ctx.is, ctx.current_db))
+                        && has_conflicting_ranges(&rebuilt)))
             {
                 *changed = true;
                 return ExprNode::Value(ValueExpr {
@@ -466,6 +470,129 @@ fn try_eval(expr: &ExprNode) -> Option<ExprNode> {
         return None;
     }
     eval_expr(expr).ok().map(value)
+}
+
+/// Whether the statement's single FROM table is partitioned. Conflicting
+/// ranges on partitioned tables stay as predicates so prune can emit
+/// `partition:dual` instead of folding the whole plan to `TableDual`.
+fn from_is_partitioned(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> bool {
+    let Some(is) = is else {
+        return false;
+    };
+    let Some(from) = select.from.as_ref() else {
+        return false;
+    };
+    let (db, table) = from.qualified(current_db);
+    is.table_by_name(&db, &table)
+        .and_then(|info| info.partition.as_ref())
+        .is_some_and(|p| p.enable && !p.definitions.is_empty())
+}
+
+/// `a > 2 AND a < 1` (and similar CNF range intersections) collapses to empty.
+///
+/// Only numeric / temporal bounds participate: string ranges need the column
+/// collation (`a > 'c' AND a < 'Q'` under `utf8mb4_unicode_ci` is non-empty
+/// even though ASCII `'c' > 'Q'`).
+///
+/// The written table qualifier is part of the identity (same as
+/// [`has_conflicting_equalities`]): `q.a = 1 AND q1.a = 2` are point ranges on
+/// two different CTE reads, not a contradiction on one column.
+fn has_conflicting_ranges(expr: &ExprNode) -> bool {
+    use std::collections::HashMap;
+    // `(table_qualifier_lower, column_lower)` — `None` table stays distinct
+    // from a written alias, matching equality conflict rules.
+    let mut by_col: HashMap<(Option<String>, String), Vec<sealdb_statistics::pseudo::Bounds>> =
+        HashMap::new();
+    for conjunct in expr.split_cnf_all() {
+        // Only ordered comparisons / BETWEEN: TiDB's PredicateSimplification
+        // keeps `IN (2) AND <> 2` as a zero-row Selection, not TableDual.
+        // Equality conflicts go through [`has_conflicting_equalities`].
+        if !is_ordered_range_conjunct(&conjunct) {
+            continue;
+        }
+        let Some((name, sets)) = sealdb_statistics::pseudo::conjunct_bound_sets(&conjunct) else {
+            continue;
+        };
+        // String / binary / hex (`0xc484`) bounds need collation or byte-order
+        // rules TiDB's ranger applies after type coercion — ASCII / integer
+        // compare of the raw datums can spuriously empty a satisfiable range
+        // (`col >= 0xc484 AND col <= 0xc3b3` still matches UTF-8 `Ȇ`).
+        if sets.iter().any(|(lo, hi)| {
+            matches!(
+                lo,
+                Some((Datum::Bytes(_) | Datum::Bit(_) | Datum::Enum(_), _))
+            ) || matches!(
+                hi,
+                Some((Datum::Bytes(_) | Datum::Bit(_) | Datum::Enum(_), _))
+            )
+        }) {
+            continue;
+        }
+        let table = range_conjunct_table(&conjunct).map(|t| t.to_ascii_lowercase());
+        let key = (table, name.to_ascii_lowercase());
+        match by_col.get_mut(&key) {
+            None => {
+                by_col.insert(key, sets);
+            }
+            Some(current) => {
+                sealdb_statistics::pseudo::intersect_sets(current, &sets);
+                if current.is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `col <op> const` / `BETWEEN` (and their `NOT` forms) — the shapes Dual-fold
+/// when their intersection is empty (`a > 2 AND a < 1`).
+fn is_ordered_range_conjunct(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::Binary(bin) => matches!(
+            bin.op,
+            sealdb_parser::opcode::Op::Lt
+                | sealdb_parser::opcode::Op::Le
+                | sealdb_parser::opcode::Op::Gt
+                | sealdb_parser::opcode::Op::Ge
+        ),
+        ExprNode::Between(_) => true,
+        ExprNode::Unary(u) if u.op == sealdb_parser::opcode::Op::Not => {
+            is_ordered_range_conjunct(&u.expr)
+        }
+        _ => false,
+    }
+}
+
+/// Table qualifier written on a column-vs-const / IN / BETWEEN / LIKE conjunct
+/// (or `None` when the column is unqualified / the key is an expression).
+fn range_conjunct_table(expr: &ExprNode) -> Option<String> {
+    match expr {
+        ExprNode::Binary(bin) => match (bin.left.as_ref(), bin.right.as_ref()) {
+            (ExprNode::Column(col), _) | (_, ExprNode::Column(col)) => col.table.clone(),
+            _ => None,
+        },
+        ExprNode::InList(list) => match list.expr.as_ref() {
+            ExprNode::Column(col) => col.table.clone(),
+            _ => None,
+        },
+        ExprNode::Between(b) => match b.expr.as_ref() {
+            ExprNode::Column(col) => col.table.clone(),
+            _ => None,
+        },
+        ExprNode::Like(like) => match like.expr.as_ref() {
+            ExprNode::Column(col) => col.table.clone(),
+            _ => None,
+        },
+        ExprNode::Unary(u) if u.op == sealdb_parser::opcode::Op::Not => {
+            range_conjunct_table(&u.expr)
+        }
+        _ => None,
+    }
 }
 
 /// `true` when two constant equalities on the same column disagree
@@ -1496,13 +1623,16 @@ pub fn fold_constant_select_opts(
     };
     let selection = fold_filter(&select.selection, &mut changed);
     // TiDB `PredicateSimplification`: conflicting constant equalities on one
-    // column (`a = 1 AND a = 2`) are unsatisfiable, so the WHERE folds to
-    // `0` and the plan is a zero-row `TableDual` (unless a memtable extractor
-    // needs the conflict for `skip_request` / `skip_inspection`).
+    // column (`a = 1 AND a = 2`) or contradictory ranges (`a > 2 AND a < 1`)
+    // are unsatisfiable, so the WHERE folds to `0` and the plan is a
+    // zero-row `TableDual` (unless a memtable extractor needs the conflict
+    // for `skip_request` / `skip_inspection`).
     let selection = match selection {
         Some(expr)
             if collapse_conflicts
-                && has_conflicting_equalities(&expr, Some(select), is, current_db) =>
+                && (has_conflicting_equalities(&expr, Some(select), is, current_db)
+                    || (!from_is_partitioned(select, is, current_db)
+                        && has_conflicting_ranges(&expr))) =>
         {
             changed = true;
             Some(ExprNode::Value(ValueExpr {
@@ -1638,5 +1768,73 @@ mod tests {
             select.selection,
             Some(ExprNode::Value(v)) if v.datum == Datum::I64(0)
         ));
+    }
+
+    #[test]
+    fn same_column_different_aliases_not_conflicting() {
+        let parser = sealdb_parser::Parser::new();
+        let sql = "select * from t q, t q1 where q.a = 1 and q1.a = 2";
+        let stmt = parser.parse_one_stmt(sql).expect("parse");
+        let sealdb_parser::ast::Statement::Select(select) = stmt else {
+            panic!("expected select");
+        };
+        let sel = select.selection.as_ref().expect("where");
+        assert!(
+            !has_conflicting_equalities(sel, Some(&select), None, ""),
+            "equalities must keep table qualifiers"
+        );
+        assert!(
+            !has_conflicting_ranges(sel),
+            "ranges must keep table qualifiers; got conflict on {sel:?}"
+        );
+        // Fold may still rewrite other things, but must not collapse WHERE to 0.
+        if let Some(folded) = fold_constant_select(&select, None, "") {
+            assert!(
+                !matches!(
+                    folded.selection,
+                    Some(ExprNode::Value(ref v)) if v.datum == Datum::I64(0)
+                ),
+                "must not Dual-fold cross-alias equalities: {:?}",
+                folded.selection
+            );
+        }
+    }
+
+    #[test]
+    fn same_alias_conflicting_ranges_still_fold() {
+        let parser = sealdb_parser::Parser::new();
+        let sql = "select * from t where a > 2 and a < 1";
+        let stmt = parser.parse_one_stmt(sql).expect("parse");
+        let sealdb_parser::ast::Statement::Select(select) = stmt else {
+            panic!("expected select");
+        };
+        let sel = select.selection.as_ref().expect("where");
+        assert!(has_conflicting_ranges(sel));
+    }
+
+    #[test]
+    fn cte_self_join_equal_consts_not_dual() {
+        let parser = sealdb_parser::Parser::new();
+        let sql = "with q as (select * from t1) \
+                   select /*+ merge(q) no_merge(q1) */ * from q, q q1 \
+                   where q.a=1 and q1.a=2";
+        let stmt = parser.parse_one_stmt(sql).expect("parse");
+        let sealdb_parser::ast::Statement::Select(select) = stmt else {
+            panic!("expected select");
+        };
+        let sel = select.selection.as_ref().expect("where");
+        eprintln!("selection={sel:?}");
+        assert!(!has_conflicting_equalities(sel, Some(&select), None, ""));
+        assert!(!has_conflicting_ranges(sel), "ranges conflict on {sel:?}");
+        if let Some(folded) = fold_constant_select(&select, None, "") {
+            eprintln!("folded.selection={:?}", folded.selection);
+            assert!(
+                !matches!(
+                    folded.selection,
+                    Some(ExprNode::Value(ref v)) if v.datum == Datum::I64(0)
+                ),
+                "CTE self-join must not Dual-fold"
+            );
+        }
     }
 }

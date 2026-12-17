@@ -286,7 +286,20 @@ fn rewrite_prune_selection(
                 return expr.clone();
             };
             let mut derived = Vec::with_capacity(list.list.len());
+            let mut has_null = false;
             for item in &list.list {
+                // A NULL member is not a partition-key constant; TiDB still
+                // keeps partitions that would hold a NULL key (RANGE → first
+                // definition). Skip it here and OR `IS NULL` below.
+                if matches!(
+                    item,
+                    ExprNode::Value(ValueExpr {
+                        datum: sealdb_types::Datum::Null
+                    })
+                ) {
+                    has_null = true;
+                    continue;
+                }
                 let Some(value) = const_datum(item) else {
                     return expr.clone();
                 };
@@ -295,11 +308,35 @@ fn rewrite_prune_selection(
                 };
                 derived.push(ExprNode::Value(ValueExpr { datum: value }));
             }
-            ExprNode::InList(InListExpr {
-                expr: Box::new(key_column_expr(key_text, &list.expr)),
-                list: derived,
-                not: false,
-            })
+            let key = key_column_expr(key_text, &list.expr);
+            let in_expr = if derived.is_empty() {
+                None
+            } else {
+                Some(ExprNode::InList(InListExpr {
+                    expr: Box::new(key.clone()),
+                    list: derived,
+                    not: false,
+                }))
+            };
+            match (in_expr, has_null) {
+                (Some(in_expr), false) => in_expr,
+                (Some(in_expr), true) => ExprNode::Binary(BinaryOpExpr {
+                    op: sealdb_parser::opcode::Op::LogicOr,
+                    left: Box::new(in_expr),
+                    right: Box::new(ExprNode::IsNull(
+                        sealdb_parser::ast::expressions::IsNullExpr {
+                            expr: Box::new(key),
+                            not: false,
+                        },
+                    )),
+                    single_cnf_item: false,
+                }),
+                (None, true) => ExprNode::IsNull(sealdb_parser::ast::expressions::IsNullExpr {
+                    expr: Box::new(key),
+                    not: false,
+                }),
+                (None, false) => expr.clone(),
+            }
         }
         _ => expr.clone(),
     }
