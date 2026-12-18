@@ -318,17 +318,30 @@ fn push_into(
             // cop filters (`or(eq(a, 1), 0)` → eq NDV = 10, not selectionFactor).
             // Prefer `explain::filter_selectivity` so builtins with a known
             // TiDB factor (`json_memberof` → 0.001) win over the generic
-            // pseudo `selectionFactor` (0.8).
+            // pseudo `selectionFactor` (0.8). Analyzed tables recompute via
+            // `stats_filter_selectivity` so a MERGE-inlined outer filter
+            // (`cte.a < 18` rebound onto `tc`) shrinks the reader past the
+            // seed's alone (`TestCTEMergeHint` → TableReader 4.00).
             let filter_est = if range_scan.is_none()
-                && stats_pseudo
                 && let Some(filter) = pushed.as_ref()
             {
                 let rows = row_count.abs().max(1.0);
-                // Recompute from the combined pushed filter so conflicting
-                // `isnull ∧ ¬isnull` becomes 0 after a second push. Keep a
-                // unique-eq `filter_est` (≤1) over pseudo NDV 10. Skip LIKE
-                // so `est_rows` can use the 5325.33 like+col factor.
-                if crate::core::explain::filter_has_like(filter) {
+                // Analyzed recomputation is CTE-scoped: MERGE-inlined rebound
+                // filters need `stats_filter_selectivity`, but applying it to
+                // every analyzed full scan regresses suites like
+                // `ddl/db_partition` (`eq(t.a,"4")` must stay 1.00).
+                if !stats_pseudo && super::planbuilder::cte_seed_outputs_active() {
+                    super::planbuilder::stats_filter_selectivity(
+                        table_info,
+                        super::planbuilder::statement_stats(&table).as_ref(),
+                        filter,
+                    )
+                    .map(|sel| rows * sel)
+                    .or(filter_est)
+                } else if !stats_pseudo {
+                    filter_est
+                } else if crate::core::explain::filter_has_like(filter) {
+                    // Skip LIKE so `est_rows` can use the 5325.33 like+col factor.
                     None
                 } else if let Some(sel) =
                     crate::core::explain::filter_selectivity(filter).or_else(|| {
@@ -1533,13 +1546,30 @@ fn push_into(
             limit,
             offset,
         } if inline => {
-            // Empty columns: seed names match CTE outputs — push through straight
-            // away. Otherwise a *flat derived table* that TiDB inlines keeps the
-            // base table's column names as its outputs, so a predicate over the
-            // derived alias (`sdk.t`, from the join null-reject derivation) names
-            // seed columns once rebound to the base table (`dd.t`) and can
-            // descend into the seed's cop filter.
+            // Empty columns: seed names match CTE outputs. Still rebind the
+            // CTE/alias qualifier onto the seed's base table so a MERGE-inlined
+            // `WHERE cte.a < 18` becomes `tc.a < 18` inside the cop Selection
+            // (`TestCTEMergeHint`), not a leftover `cte.a` conjunct.
             if columns.is_empty() {
+                let seed_table = seed_scan_table(&seed);
+                let conjuncts = if let Some(table) = seed_table.as_deref() {
+                    conjuncts
+                        .into_iter()
+                        .map(|conjunct| {
+                            super::planbuilder::rebind_table_qualifier(&conjunct, &name, table)
+                                .or_else(|| {
+                                    alias.as_deref().and_then(|alias| {
+                                        super::planbuilder::rebind_table_qualifier(
+                                            &conjunct, alias, table,
+                                        )
+                                    })
+                                })
+                                .unwrap_or(conjunct)
+                        })
+                        .collect()
+                } else {
+                    conjuncts
+                };
                 return PhysicalPlan::CTE {
                     name,
                     alias,

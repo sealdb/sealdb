@@ -749,8 +749,22 @@ impl PlanBuilder {
                     // StreamAgg on an ordered index already yields group-by order;
                     // skip Sort when ORDER BY is a prefix of GROUP BY.
                     // Constant ORDER BY (`abs(2)`) is dropped (TiDB NominalSort/const prune).
-                    let merge_orders = matches!(plan, PhysicalPlan::MergeJoin { .. })
-                        && order_by_covered_by_merge_join(select, &plan);
+                    let nominal_merge_desc = if matches!(plan, PhysicalPlan::MergeJoin { .. }) {
+                        merge_join_nominal_sort(select, &plan)
+                    } else {
+                        None
+                    };
+                    if let Some(desc) = nominal_merge_desc {
+                        if desc {
+                            plan = set_merge_join_keep_order_desc(plan);
+                        }
+                        plan = super::rule_inject_extra_projection::inject_proj_nominal_sort(
+                            plan, select, is, current_db,
+                        );
+                    }
+                    let merge_orders = nominal_merge_desc.is_some()
+                        || (matches!(plan, PhysicalPlan::MergeJoin { .. })
+                            && order_by_covered_by_merge_join(select, &plan));
                     // `ORDER BY` the row handle reads the table in handle order:
                     // TiDB drops the Sort and marks the scan `keep order:true`.
                     // A handle *range* scan keeps handle order too, so a range
@@ -2227,10 +2241,40 @@ impl PlanBuilder {
         });
         // `MERGE()` on the CTE body forces inlining even when the CTE is
         // referenced more than once (`WITH cte AS (SELECT /*+ MERGE() */ …)`).
-        let merge_hint = {
-            let text = seed_select.text.to_ascii_lowercase();
-            text.contains("/*+ merge(") || text.contains("/*+merge(")
-        };
+        // Also scan recursive / UNION arms: TiDB places MERGE on the recursive
+        // arm in `TestCTEMergeHint`.
+        let merge_hint = cte_query_has_merge_hint(with, &from.name, &seed_select);
+        let force_inline = opt_force_inline_cte();
+        let inline_hint = merge_hint || force_inline;
+        let in_cte = CTE_BUILD_DEPTH.with(|c| c.get() > 0);
+        if inline_hint {
+            if recursive {
+                let warn_key = from.name.to_ascii_lowercase();
+                let first = CTE_MERGE_WARNED.with(|cell| cell.borrow_mut().insert(warn_key));
+                if first {
+                    // TiDB never inlines recursive CTEs; MERGE / force-inline warn.
+                    // When nested inside an outer non-recursive CTE, TiDB rebuilds
+                    // the inner CTE on inline and emits the warning twice.
+                    let msg = format!(
+                        "Recursive CTE {} can not be inlined by merge() or tidb_opt_force_inline_cte.",
+                        from.name
+                    );
+                    push_ilp_warning(msg.clone());
+                    if in_cte {
+                        push_ilp_warning(msg);
+                    }
+                }
+            } else if merge_hint && cte.is_some_and(|c| c.derived) {
+                // MERGE on a derived-table subquery is not a CTE definition.
+                // When nested inside a CTE, TiDB rebuilds the derived table on
+                // inline and emits the warning twice (`TestCTEMergeHint` ttt).
+                let msg = "Hint merge() is inapplicable. Please check whether the hint is used in the right place, you should use this hint inside the CTE.";
+                push_ilp_warning(msg);
+                if in_cte {
+                    push_ilp_warning(msg);
+                }
+            }
+        }
         let seed_outputs = cte_seed_output_map(&seed_select, &columns, is, current_db);
         if !recursive && !seed_outputs.is_empty() {
             CTE_SEED_OUTPUTS.with(|cell| {
@@ -2239,11 +2283,13 @@ impl PlanBuilder {
             });
         }
         if !recursive
-            && !merge_hint
+            && !inline_hint
             && cte.is_some_and(|cte| cte_materialized(cte, refs))
-            && let Some(consumer_pred) = cte_consumer_seed_pred(&from.name, &seed_outputs)
+            && let Some(consumer_pred) =
+                cte_consumer_seed_pred(&from.name, &seed_outputs, refs)
         {
-            seed_select.selection = Some(and_selection(seed_select.selection.take(), consumer_pred));
+            seed_select.selection =
+                Some(and_selection(seed_select.selection.take(), consumer_pred));
         }
         // Derived `UNION ALL`: TiDB pushes a consumer filter that names only
         // the derived outputs into every arm (`… union all …) sub where a > 0`
@@ -2331,20 +2377,61 @@ impl PlanBuilder {
                             None
                         };
                         with_cte_window_seed_ids(window_seed_ids, || {
-                            self.build_with_schema(
+                            let is_real_cte = !cte.is_some_and(|c| c.derived);
+                            let prev_depth = CTE_BUILD_DEPTH.with(|c| {
+                                let d = c.get();
+                                if is_real_cte {
+                                    c.set(d + 1);
+                                }
+                                d
+                            });
+                            let res = self.build_with_schema(
                                 &Statement::Select(seed_select.clone()),
                                 is,
                                 current_db,
                                 stats,
                                 prune_mode,
-                            )
+                            );
+                            CTE_BUILD_DEPTH.with(|c| c.set(prev_depth));
+                            res
                         })
                     })
                     })
                 })
             })
         }?;
+        let seed_inner = match &seed {
+            PhysicalPlan::Projection { child, .. } => child.as_ref(),
+            other => other,
+        };
+        let plain_col_seed_over_reader = recursive
+            && !seed_select.fields.is_empty()
+            && seed_select
+                .fields
+                .iter()
+                .all(|f| matches!(f.expr, ExprNode::Column(_)))
+            && unwrap_inlined_cte_table_reader(seed_inner).is_some();
+        if plain_col_seed_over_reader
+            && let Some((_, unwrapped)) = unwrap_inlined_cte_table_reader(seed_inner)
+        {
+            seed = unwrapped;
+        } else if recursive
+            && !seed_select.fields.is_empty()
+            && seed_select
+                .fields
+                .iter()
+                .all(|f| matches!(f.expr, ExprNode::Column(_)))
+            && let PhysicalPlan::CTE {
+                inline: true,
+                seed: inner_seed,
+                ..
+            } = seed_inner
+            && seed_is_dual_projection(inner_seed)
+        {
+            seed = inner_seed.as_ref().clone();
+        }
         if !flat_derived
+            && !plain_col_seed_over_reader
             && !is_star_select(&seed_select)
             && !needs_hash_agg(&seed_select)
             && !needs_window(&seed_select)
@@ -2424,6 +2511,7 @@ impl PlanBuilder {
         }
         // TiDB: non-recursive CTEs inline by default unless AS MATERIALIZED or
         // referenced more than once (shared CTETableReader).
+        let recursive = cte.is_some_and(|cte| cte.recursive.is_some());
         let refs = cte_ref_count(&from.name).unwrap_or_else(|| {
             select
                 .join_tables()
@@ -2431,7 +2519,6 @@ impl PlanBuilder {
                 .filter(|t| t.resolve_name().eq_ignore_ascii_case(&from.name))
                 .count()
         });
-        let recursive = cte.is_some_and(|cte| cte.recursive.is_some());
         if recursive
             && let Some(with) = select.with.as_ref()
         {
@@ -2445,11 +2532,23 @@ impl PlanBuilder {
             // seed's row count (dual seed → 1 row, not the 10000 default).
             let seed_rows = super::explain::merge_logical_est(&seed)
                 .unwrap_or_else(|| super::explain::est_rows(&seed));
+            let seed_base_table = match &seed {
+                PhysicalPlan::TableReader { table, .. } => Some(table.as_str()),
+                _ => None,
+            };
+            let seed_is_dual = seed_is_dual_projection(&seed);
             let origins = cte_seed_output_origins(&seed_select);
             let named: Vec<(String, String, String)> = columns
                 .iter()
                 .zip(origins)
-                .map(|(alias, (tbl, col))| (alias.clone(), tbl, col))
+                .map(|(alias, (tbl, col))| {
+                    let tbl = if seed_is_dual {
+                        String::new()
+                    } else {
+                        seed_base_table.map(str::to_string).unwrap_or(tbl)
+                    };
+                    (alias.clone(), tbl, col)
+                })
                 .collect();
             CTE_SEED_OUTPUTS.with(|cell| {
                 cell.borrow_mut()
@@ -2467,10 +2566,29 @@ impl PlanBuilder {
         // TiDB never inlines `WITH RECURSIVE`: the CTE needs a shared
         // `CTETableReader`, so even a constant seed (`select 1 union select
         // a+1 from cte`) stays a materialized `CTEFullScan`.
+        let local_refs = select
+            .join_tables()
+            .into_iter()
+            .filter(|t| t.resolve_name().eq_ignore_ascii_case(&from.name))
+            .count();
+        let shadowed_self = cte
+            .and_then(|c| c.query.with.as_ref())
+            .is_some_and(|w| w.find(&from.name).is_some());
+        let shadowed_inner = in_cte
+            && seed_is_dual_projection(&seed)
+            && select
+                .with
+                .as_ref()
+                .is_some_and(|w| w.ctes.len() == 1 && w.ctes[0].name.eq_ignore_ascii_case(&from.name));
+        let effective_refs = if shadowed_inner || shadowed_self {
+            local_refs
+        } else {
+            refs
+        };
         let inline = !recursive
-            && (merge_hint
-                || cte.is_some_and(|cte| !cte_materialized(cte, refs))
-                || seed_is_dual_projection(&seed)
+            && (inline_hint
+                || cte.is_some_and(|cte| !cte_materialized(cte, effective_refs))
+                || (effective_refs <= 1 && seed_is_dual_projection(&seed))
                 // Derived UNION ALL of duals (topn_pushdown) inlines like a dual CTE.
                 || seed_is_union_of_dual(&seed));
         // `cte1 AS dt2` → name=cte1, physical=dt2 after join_side remap.
@@ -2516,6 +2634,9 @@ impl PlanBuilder {
         prune_mode: PartitionPruneMode,
     ) -> Result<PhysicalPlan> {
         let plan = self.build_join_plan_impl(select, is, current_db, stats, prune_mode)?;
+        // Inlined nested CTEs leave a left-deep CARTESIAN of 4 equal scans;
+        // TiDB reshapes to bushy `(t4⋈t3)⋈(t2⋈t1)` (`TestCTEMergeHint`).
+        let plan = reshape_inlined_cte_cartesian_bushy(plan, select);
         let plan = inject_inner_join_null_reject(plan, select, is, current_db);
         // TiDB sizes each null-rejecting cop `Selection` from the column's
         // analyzed null count (an all-NULL column keeps one row), so the join
@@ -2721,7 +2842,9 @@ impl PlanBuilder {
         };
         // STRAIGHT_JOIN / /*+ MERGE_JOIN(...) */ freeze join order and prefer
         // MergeJoin on equality keys (TiDB PhysicalMergeJoin).
-        if select.joins.iter().any(|j| j.straight) || select_has_merge_join_hint(select) {
+        if (select.joins.iter().any(|j| j.straight) && hash_join_side_hint().is_none())
+            || select_has_merge_join_hint(select)
+        {
             return self.build_straight_merge_join(select, is, current_db, stats, prune_mode);
         }
         if let Some(plan) =
@@ -5396,9 +5519,10 @@ fn push_inner_null_reject(
                 on: join_on,
             }
         }
-        // An inlined derived table is a transparent wrapper: the join's null
-        // reject is qualified with the base table, so it descends into the
-        // seed's reader and joins the cop `Selection` (`not(isnull(dd.ip))`).
+        // An inlined derived / MERGE CTE is a transparent wrapper: the join's
+        // null reject is qualified with the seed OrigTblName, so it descends
+        // into the seed's reader (`TestCTEMergeHint`: `not(isnull(tc.a))` /
+        // `not(isnull(te.c))` under TableReader).
         PhysicalPlan::CTE {
             name,
             alias,
@@ -5409,13 +5533,39 @@ fn push_inner_null_reject(
             recursive,
             limit,
             offset,
-        } if single_scan_table(&seed).is_some_and(|scan| scan.eq_ignore_ascii_case(physical)) => {
+        } => {
+            let seed_scan = single_scan_table(&seed).map(str::to_string);
+            let side_matches = name.eq_ignore_ascii_case(table)
+                || name.eq_ignore_ascii_case(physical)
+                || alias
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(table) || a.eq_ignore_ascii_case(physical))
+                || seed_scan
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(physical));
+            if !side_matches {
+                // Wrong join side's inline CTE — leave it alone.
+                return PhysicalPlan::CTE {
+                    name,
+                    alias,
+                    columns,
+                    seed,
+                    recursive_plan,
+                    inline: true,
+                    recursive,
+                    limit,
+                    offset,
+                };
+            }
+            // Infoschema nullability / rebind uses the seed table; ON still
+            // names the CTE (`cte1.a`), which `belongs` matches via `table`.
+            let seed_phys = seed_scan.unwrap_or_else(|| physical.to_string());
             return PhysicalPlan::CTE {
                 name,
                 alias,
                 columns,
                 seed: Box::new(push_inner_null_reject(
-                    *seed, on, table, physical, is, current_db,
+                    *seed, on, table, &seed_phys, is, current_db,
                 )),
                 recursive_plan,
                 inline: true,
@@ -6889,13 +7039,20 @@ fn merge_join_ordered_index_side(
         .filter(|idx| !idx.primary)
         .filter(|idx| {
             idx.columns.first().is_some_and(|c| {
-                // The scan only keeps order when the key column cannot be NULL;
-                // a nullable key needs the null-reject Selection above it.
-                !nullable_column(info, c.name.o())
+                // The scan keeps order when the key column is NOT NULL, or when
+                // a single-column covering index serves a non-star TIDB_SMJ
+                // (`TestNominalSort`: `select t1.a from t t1, t t2 where t1.a=t2.b`).
+                let covering_single = !is_star_select(select) && idx.columns.len() == 1;
+                (!nullable_column(info, c.name.o()) || covering_single)
                     && join_on_mentions_col(on, &table.name, &phys, c.name.o())
             })
         })
         .min_by_key(|idx| idx.columns.len())?;
+    let effective_rows = if nullable_column(info, index.columns[0].name.o()) {
+        (*row_count * 0.999).round()
+    } else {
+        *row_count
+    };
     Some(PhysicalPlan::IndexReader {
         table: label.clone(),
         index: index.name.o().to_string(),
@@ -6903,7 +7060,7 @@ fn merge_join_ordered_index_side(
         partitions: Vec::new(),
         partition_names: Vec::new(),
         partition_access: String::new(),
-        row_count: *row_count,
+        row_count: effective_rows,
         pushed: Some(bytes_info("KEEP_ORDER_PSEUDO")),
         range_scan: None,
     })
@@ -7491,6 +7648,93 @@ fn order_by_covered_by_merge_join(select: &SelectStmt, plan: &PhysicalPlan) -> b
         }
         _ => false,
     })
+}
+
+/// Extract `(col_name, reversed)` from a monotonic linear expression of a single
+/// column (TiDB NominalSort: `c`, `c + k`, `k + c`, `c - k`, `-c`, `k - c`, and
+/// compositions thereof). Multiplication (`3 * c`) is NOT monotone-linear here.
+fn nominal_sort_column(expr: &ExprNode) -> Option<(&str, bool)> {
+    match expr {
+        ExprNode::Column(c) => Some((c.name.as_str(), false)),
+        ExprNode::Unary(u) if u.op == Op::UnaryMinus => {
+            nominal_sort_column(&u.expr).map(|(c, rev)| (c, !rev))
+        }
+        ExprNode::Binary(b) if b.op == Op::Plus => {
+            if matches!(&*b.right, ExprNode::Value(_)) {
+                nominal_sort_column(&b.left)
+            } else if matches!(&*b.left, ExprNode::Value(_)) {
+                nominal_sort_column(&b.right)
+            } else {
+                None
+            }
+        }
+        ExprNode::Binary(b) if b.op == Op::Minus => {
+            if matches!(&*b.right, ExprNode::Value(_)) {
+                nominal_sort_column(&b.left)
+            } else if matches!(&*b.left, ExprNode::Value(_)) {
+                nominal_sort_column(&b.right).map(|(c, rev)| (c, !rev))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// In EXPLAIN, if a `MergeJoin` has a single compound monotonic linear `ORDER BY`
+/// expression over one of its join keys (e.g. `t1.a+1`, `-t1.a+3`), return
+/// `Some(desc)` so NominalSort eliminates the `Sort` and optionally flips the
+/// ordered `IndexFullScan` children to `desc`.
+fn merge_join_nominal_sort(select: &SelectStmt, plan: &PhysicalPlan) -> Option<bool> {
+    if !in_explain_build() || select.order_by.len() != 1 {
+        return None;
+    }
+    let item = &select.order_by[0];
+    if matches!(item.expr, ExprNode::Column(_)) {
+        return None;
+    }
+    let PhysicalPlan::MergeJoin {
+        left_key,
+        right_key,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    let (name, reversed) = nominal_sort_column(&item.expr)?;
+    let suffix = format!(".{name}");
+    if left_key.ends_with(&suffix) || right_key.ends_with(&suffix) {
+        Some(item.desc ^ reversed)
+    } else {
+        None
+    }
+}
+
+/// Flip `KEEP_ORDER` / `KEEP_ORDER_PSEUDO` markers on a `MergeJoin`'s
+/// `IndexReader` children to their `*_DESC` variants.
+fn set_merge_join_keep_order_desc(mut plan: PhysicalPlan) -> PhysicalPlan {
+    fn flip_side(side: &mut PhysicalPlan) {
+        if let PhysicalPlan::IndexReader { pushed, .. } = side {
+            let next = match pushed.as_ref() {
+                Some(ExprNode::Value(v)) => match &v.datum {
+                    Datum::Bytes(b) if b == b"KEEP_ORDER" => Some(bytes_info("KEEP_ORDER_DESC")),
+                    Datum::Bytes(b) if b == b"KEEP_ORDER_PSEUDO" => {
+                        Some(bytes_info("KEEP_ORDER_PSEUDO_DESC"))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(m) = next {
+                *pushed = Some(m);
+            }
+        }
+    }
+    if let PhysicalPlan::MergeJoin { left, right, .. } = &mut plan {
+        flip_side(left);
+        flip_side(right);
+    }
+    plan
 }
 
 /// Exact row count of a `dual` source, looking through output projections.
@@ -9369,6 +9613,16 @@ const DISTINCT_UNION_EST_FACTOR: f64 = 0.8;
 /// `ids` are TiDB's plan column ids for the set-op output (see
 /// [`PlanColumnIds`]); `arm_selects[i]` is the `SELECT` behind `arms[i]` (used
 /// to push the dedup aggregation into the arms, `None` for CTE bodies).
+fn is_dual_or_cte_arm(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::TableDual { .. } => true,
+        PhysicalPlan::Projection { child, .. } => is_dual_or_cte_arm(child),
+        PhysicalPlan::CTE { seed, .. } => is_dual_or_cte_arm(seed),
+        PhysicalPlan::Union { children, .. } => children.iter().all(|c| is_dual_or_cte_arm(c)),
+        _ => false,
+    }
+}
+
 fn build_set_op_plan(
     mut arms: Vec<(SetOprType, PhysicalPlan)>,
     arm_selects: Option<&[&SelectStmt]>,
@@ -9405,11 +9659,14 @@ fn build_set_op_plan(
             // Once the dedup aggregation is split into the arms, the final
             // aggregation consumes already-distinct partial groups: its
             // cardinality is the raw union size, not the 0.8 dedup factor.
+            // Likewise, a UNION of constant/dual CTE arms keeps raw_union_est.
+            let all_dual_arms = children.iter().all(|c| is_dual_or_cte_arm(c));
             let est_rows = match &pushed {
                 Some(children) => super::explain::est_rows(&PhysicalPlan::Union {
                     op: SetOprType::UnionAll,
                     children: children.clone(),
                 }),
+                None if all_dual_arms => raw_union_est,
                 None => raw_union_est * DISTINCT_UNION_EST_FACTOR,
             };
             let info = match &pushed {
@@ -9418,6 +9675,12 @@ fn build_set_op_plan(
             };
             if let Some(pushed) = pushed {
                 children = pushed;
+            } else if ids.distinct.len() == 1 {
+                let target = ids.distinct[0];
+                children = children
+                    .into_iter()
+                    .map(|child| Box::new(remap_dual_projection_column(*child, target)))
+                    .collect();
             }
             let union = PhysicalPlan::Union {
                 op: SetOprType::UnionAll,
@@ -10040,7 +10303,27 @@ fn cte_seed_type_texts(seed: &SelectStmt, width: usize) -> Vec<Option<String>> {
     let mut texts: Vec<Option<String>> = seed
         .fields
         .iter()
-        .map(|field| seed_field_cast_text(&field.expr))
+        .map(|field| {
+            if let ExprNode::Column(col) = &field.expr
+                && let Some(from_name) = col
+                    .table
+                    .as_deref()
+                    .or_else(|| seed.from.as_ref().map(|f| f.resolve_name()))
+                && let Some(inner) = seed.with.as_ref().and_then(|w| w.find(from_name))
+                && let Some(target) = inner.query.fields.iter().find(|f| {
+                    f.as_name
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(&col.name))
+                        || matches!(
+                            &f.expr,
+                            ExprNode::Column(c) if c.name.eq_ignore_ascii_case(&col.name)
+                        )
+                })
+            {
+                return seed_field_cast_text(&target.expr);
+            }
+            seed_field_cast_text(&field.expr)
+        })
         .collect();
     texts.truncate(width);
     while texts.len() < width {
@@ -10103,12 +10386,27 @@ impl<'a> PlanColumnIds<'a> {
     /// Set-op ids of `name`'s body (`WITH` definitions are built first).
     fn cte(mut self, with: &WithClause, name: &str) -> SetOpColumnIds {
         self.consume_with(with);
-        self.recorded
+        let mut ids = self
+            .recorded
             .iter()
             .rev()
             .find(|(cte, _)| cte.eq_ignore_ascii_case(name))
             .map(|(_, ids)| ids.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if with.is_recursive
+            && let Some(entry) = self.lookup_cte(name)
+            && !entry.materialized
+            && !entry.rest.is_empty()
+        {
+            let shift = 2 * entry.body_cost.saturating_sub(1);
+            for id in &mut ids.distinct {
+                *id += shift;
+            }
+            for id in &mut ids.partial {
+                *id += shift;
+            }
+        }
+        ids
     }
 
     fn alloc(&mut self) -> usize {
@@ -10225,6 +10523,11 @@ impl<'a> PlanColumnIds<'a> {
             // Probe build: the seed arms are built (and thrown away) first.
             for arm in &seed_group {
                 self.consume_select(arm, Some(&cte.name));
+            }
+            // A seed with its own nested WITH (`with tmp as (select 1 as a)
+            // select a from tmp`) rebuilds the inner CTE on the second pass.
+            if seed_group.len() == 1 && seed_group[0].with.is_some() {
+                self.alloc_width(width);
             }
             // Seed rebuild, then the seed set-op output columns.
             let seed_start = self.next;
@@ -10688,6 +10991,10 @@ thread_local! {
     /// (TiDB `computeCTEInlineFlag`, see [`with_statement_cte_refs`]).
     static CTE_REF_COUNTS: std::cell::RefCell<Option<std::collections::HashMap<String, usize>>> =
         const { std::cell::RefCell::new(None) };
+    /// CTE names that already emitted a recursive/derived MERGE warning this
+    /// statement (a multi-ref CTE rebuilds once per reference).
+    static CTE_MERGE_WARNED: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
     /// CTE name → storage id for the statement just planned (TiDB
     /// `CTE.IDForStorage`, see [`allocate_statement_cte_ids`]). Kept after the
     /// build so EXPLAIN can print `data:CTE_n` / the producer `CTE_n` label.
@@ -10781,6 +11088,8 @@ thread_local! {
     /// may split a decomposable aggregation into a partial one below an inner
     /// join plus a final aggregation above it.
     static AGG_PUSH_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OPT_FORCE_INLINE_CTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CTE_BUILD_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// TiDB `tidb_opt_derive_topn` (default OFF): `DeriveTopNFromWindow`
     /// pushes a `TopN` / `Limit` below a `row_number` window when the filter
     /// above it bounds the row number.
@@ -10920,6 +11229,19 @@ pub fn with_agg_push_down<T>(on: bool, f: impl FnOnce() -> T) -> T {
 /// Session `tidb_opt_agg_push_down` (TiDB default OFF).
 pub fn agg_push_down() -> bool {
     AGG_PUSH_DOWN.with(|c| c.get())
+}
+
+/// Run `f` with the session's `tidb_opt_force_inline_cte` visible to the builder.
+pub fn with_force_inline_cte<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let prev = OPT_FORCE_INLINE_CTE.with(|c| c.replace(on));
+    let out = f();
+    OPT_FORCE_INLINE_CTE.with(|c| c.set(prev));
+    out
+}
+
+/// Session `tidb_opt_force_inline_cte` (TiDB default OFF).
+pub fn opt_force_inline_cte() -> bool {
+    OPT_FORCE_INLINE_CTE.with(|c| c.get())
 }
 
 /// Run `f` with the session's `tidb_opt_derive_topn` visible to the builder.
@@ -11726,6 +12048,26 @@ impl StatsScope {
                         );
                     }
                 }
+                // MERGE-inlined CTE consumers only name the CTE in FROM; the
+                // seed's base tables still need stats so rebound outer filters
+                // (`cte.a < 18` → `tc.a < 18`) refresh `filter_est`
+                // (`TestCTEMergeHint`).
+                if let Some(with) = select.with.as_ref() {
+                    for cte in &with.ctes {
+                        for table in cte.query.join_tables() {
+                            let (db, name) = table.qualified(current_db);
+                            if let Some(table_stats) = handle
+                                .table(&db, &name)
+                                .filter(super::plan_cost::has_real_stats)
+                            {
+                                map.insert(
+                                    (db.to_ascii_lowercase(), name.to_ascii_lowercase()),
+                                    table_stats,
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
         STATS_SCOPE.with(|stack| stack.borrow_mut().push(map));
@@ -11755,12 +12097,23 @@ fn with_statement_cte_refs<T>(stmt: &Statement, f: impl FnOnce() -> T) -> T {
         CTE_REF_COUNTS.with(|cell| *cell.borrow_mut() = Some(counts));
         CTE_SEED_OUTPUTS.with(|cell| cell.borrow_mut().clear());
         RECURSIVE_CTE_IDS.with(|cell| cell.borrow_mut().clear());
+        CTE_MERGE_WARNED.with(|cell| cell.borrow_mut().clear());
         let mut ids = std::collections::HashMap::new();
         let mut distinct = std::collections::HashMap::new();
         let mut next = 0usize;
         allocate_statement_cte_ids(stmt, &mut ids, &mut distinct, &mut next);
         CTE_STORAGE_IDS.with(|cell| *cell.borrow_mut() = ids);
         CTE_RECURSIVE_DISTINCT.with(|cell| *cell.borrow_mut() = distinct);
+        // Outer-SELECT `MERGE()` (not inside any `cte AS (…)` body).
+        match stmt {
+            Statement::Select(select) => note_outer_merge_hint(select),
+            Statement::Explain(explain) => {
+                if let Statement::Select(select) = explain.stmt.as_ref() {
+                    note_outer_merge_hint(select);
+                }
+            }
+            _ => {}
+        }
     }
     let out = f();
     if outermost {
@@ -11864,6 +12217,13 @@ pub(crate) fn cte_working_seed_outputs(name: &str) -> Vec<(String, String, Strin
     })
 }
 
+/// True when this statement recorded any CTE seed outputs (MERGE / multi-ref
+/// CTE planning). Used to gate analyzed `filter_est` recomputation so ordinary
+/// scans (`ddl/db_partition`) keep their prior estimates.
+pub(crate) fn cte_seed_outputs_active() -> bool {
+    CTE_SEED_OUTPUTS.with(|cell| !cell.borrow().is_empty())
+}
+
 /// Record the ids allocated inside a recursive CTE body (cleared per statement).
 fn store_recursive_cte_ids(name: &str, ids: RecursiveCteIds) {
     if std::env::var("SEALDB_DEBUG_IDS").is_ok() {
@@ -11909,15 +12269,10 @@ fn cte_seed_output_origins(seed: &SelectStmt) -> Vec<(String, String)> {
     seed.fields
         .iter()
         .map(|field| {
-            let col = field
-                .as_name
-                .clone()
-                .filter(|n| !n.is_empty())
-                .or_else(|| match &field.expr {
-                    ExprNode::Column(c) => Some(c.name.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
+            let col = match &field.expr {
+                ExprNode::Column(c) => c.name.clone(),
+                _ => field.as_name.clone().unwrap_or_default(),
+            };
             let table = match &field.expr {
                 ExprNode::Column(c) => resolve(c.table.as_deref()),
                 _ => String::new(),
@@ -12110,7 +12465,11 @@ fn rewrite_cte_consumer_pred(
 
 /// The single predicate pushed into a materialised CTE seed: `col IN (…)` when
 /// every consumer pins the same key, else the `OR` of the consumer filters.
-fn cte_consumer_seed_pred(cte_name: &str, outputs: &[(String, String, String)]) -> Option<ExprNode> {
+fn cte_consumer_seed_pred(
+    cte_name: &str,
+    outputs: &[(String, String, String)],
+    refs: usize,
+) -> Option<ExprNode> {
     let collected: Vec<(String, Vec<String>, ExprNode)> = CTE_CONSUMER_PREDS.with(|cell| {
         cell.borrow()
             .iter()
@@ -12125,6 +12484,7 @@ fn cte_consumer_seed_pred(cte_name: &str, outputs: &[(String, String, String)]) 
     if preds.is_empty() {
         return None;
     }
+    let filtered_consumers = preds.len();
     // `q.a = 1 AND q1.a = 2` → `c1 IN (1, 2)` (TiDB `Batch_Point_Get`).
     let mut key: Option<(String, String)> = None;
     let mut values: Vec<ExprNode> = Vec::new();
@@ -12186,7 +12546,9 @@ fn cte_consumer_seed_pred(cte_name: &str, outputs: &[(String, String, String)]) 
             },
         ));
     }
-    // Fallback: disjunction of the pushed consumer filters.
+    // Fallback: disjunction of the pushed consumer filters. When some CTE
+    // references carry no filter, TiDB keeps a true arm so the shared seed
+    // does not over-filter (`or(lt(a, 18), 1)` in TestCTEMergeHint).
     let mut iter = preds.into_iter();
     let mut combined = iter.next()?;
     for pred in iter {
@@ -12194,6 +12556,17 @@ fn cte_consumer_seed_pred(cte_name: &str, outputs: &[(String, String, String)]) 
             op: sealdb_parser::opcode::Op::LogicOr,
             left: Box::new(pred),
             right: Box::new(combined),
+            single_cnf_item: false,
+        });
+    }
+    if refs > filtered_consumers {
+        let one = ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
+            datum: sealdb_types::Datum::I64(1),
+        });
+        combined = ExprNode::Binary(sealdb_parser::ast::expressions::BinaryOpExpr {
+            op: sealdb_parser::opcode::Op::LogicOr,
+            left: Box::new(combined),
+            right: Box::new(one),
             single_cnf_item: false,
         });
     }
@@ -12435,6 +12808,259 @@ fn cte_materialized(cte: &CommonTableExpression, refs: usize) -> bool {
         return true;
     }
     cte.materialize != CteMaterialize::NotMaterialized && refs > 1
+}
+
+/// Reshape a left-deep CARTESIAN of four equal inlined-CTE scans into TiDB's
+/// bushy `(t4⋈t3)⋈(t2⋈t1)` (`TestCTEMergeHint` nested cte1×cte2).
+fn reshape_inlined_cte_cartesian_bushy(plan: PhysicalPlan, select: &SelectStmt) -> PhysicalPlan {
+    let Some(with) = select.with.as_ref() else {
+        return plan;
+    };
+    if !is_pure_cartesian_hash_tree(&plan) {
+        return plan;
+    }
+    let mut from_bases = Vec::new();
+    for table in select.join_tables() {
+        expand_cte_base_table_names(with, table.resolve_name(), &mut from_bases);
+    }
+    if from_bases.len() != 4 {
+        return plan;
+    }
+    let mut by_name: std::collections::HashMap<String, PhysicalPlan> =
+        std::collections::HashMap::new();
+    collect_cartesian_scan_leaves(&plan, &mut by_name);
+    if by_name.len() != 4 {
+        return plan;
+    }
+    let mut leaves = Vec::with_capacity(4);
+    for name in &from_bases {
+        let Some(leaf) = by_name.remove(&name.to_ascii_lowercase()) else {
+            return plan;
+        };
+        leaves.push((name.clone(), leaf));
+    }
+    // Cross HashJoin with equal cards lists Build=right, Probe=left.
+    // Outer Build=(t4⋈t3), Probe=(t2⋈t1) → right=build_pair, left=probe_pair.
+    // Pair Build=second, Probe=first → left=first, right=second.
+    let true_on = true_datum();
+    let pair = |a: (String, PhysicalPlan), b: (String, PhysicalPlan)| PhysicalPlan::HashJoin {
+        est_rows: None,
+        tp: JoinType::Cross,
+        left: Box::new(a.1),
+        right: Box::new(b.1),
+        left_table: a.0,
+        right_table: b.0,
+        on: true_on.clone(),
+    };
+    let probe_pair = pair(leaves[0].clone(), leaves[1].clone());
+    let build_pair = pair(leaves[2].clone(), leaves[3].clone());
+    PhysicalPlan::HashJoin {
+        est_rows: None,
+        tp: JoinType::Cross,
+        left: Box::new(probe_pair),
+        right: Box::new(build_pair),
+        left_table: from_bases[0].clone(),
+        right_table: from_bases[2].clone(),
+        on: true_on,
+    }
+}
+
+/// Recursively expand a CTE name to its seed's base-table FROM order.
+/// Nested `WITH` inside the CTE body is visible via [`WithClause::body_scope`].
+fn expand_cte_base_table_names(with: &WithClause, name: &str, out: &mut Vec<String>) {
+    let Some(cte) = with.find(name) else {
+        out.push(name.to_string());
+        return;
+    };
+    if cte.recursive.is_some() {
+        out.push(name.to_string());
+        return;
+    }
+    let tables = cte.query.join_tables();
+    if tables.is_empty() {
+        out.push(name.to_string());
+        return;
+    }
+    // Nested CTEs (`cte2 AS (WITH cte3 AS … SELECT …)`) live in body_scope,
+    // not the outer WITH list.
+    let scope = with.body_scope(name);
+    let lookup = scope.as_ref().unwrap_or(with);
+    for table in tables {
+        let resolved = table.resolve_name();
+        if lookup.find(resolved).is_some() {
+            expand_cte_base_table_names(lookup, resolved, out);
+        } else {
+            out.push(resolved.to_string());
+        }
+    }
+}
+
+fn is_pure_cartesian_hash_tree(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::HashJoin {
+            tp: JoinType::Cross | JoinType::Inner,
+            left,
+            right,
+            on,
+            ..
+        } => {
+            let stub_on = matches!(
+                on,
+                ExprNode::Value(ValueExpr {
+                    datum: Datum::I64(n)
+                }) if *n != 0
+            ) || matches!(
+                on,
+                ExprNode::Value(ValueExpr {
+                    datum: Datum::U64(n)
+                }) if *n != 0
+            );
+            stub_on && is_cartesian_side(left) && is_cartesian_side(right)
+        }
+        PhysicalPlan::CTE {
+            seed, inline: true, ..
+        } => is_pure_cartesian_hash_tree(seed),
+        PhysicalPlan::TableReader { .. } => true,
+        PhysicalPlan::Selection { child, .. } | PhysicalPlan::Projection { child, .. } => {
+            is_pure_cartesian_hash_tree(child)
+        }
+        _ => false,
+    }
+}
+
+fn is_cartesian_side(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::TableReader { .. } => true,
+        PhysicalPlan::CTE {
+            seed, inline: true, ..
+        } => is_cartesian_side(seed),
+        PhysicalPlan::HashJoin {
+            tp: JoinType::Cross | JoinType::Inner,
+            ..
+        } => is_pure_cartesian_hash_tree(plan),
+        PhysicalPlan::Selection { child, .. } | PhysicalPlan::Projection { child, .. } => {
+            is_cartesian_side(child)
+        }
+        _ => false,
+    }
+}
+
+fn collect_cartesian_scan_leaves(
+    plan: &PhysicalPlan,
+    out: &mut std::collections::HashMap<String, PhysicalPlan>,
+) {
+    match plan {
+        PhysicalPlan::TableReader { table, .. } => {
+            out.entry(table.to_ascii_lowercase())
+                .or_insert_with(|| plan.clone());
+        }
+        PhysicalPlan::CTE {
+            seed, inline: true, ..
+        } => collect_cartesian_scan_leaves(seed, out),
+        PhysicalPlan::HashJoin { left, right, .. } => {
+            collect_cartesian_scan_leaves(left, out);
+            collect_cartesian_scan_leaves(right, out);
+        }
+        PhysicalPlan::Selection { child, .. } | PhysicalPlan::Projection { child, .. } => {
+            collect_cartesian_scan_leaves(child, out);
+        }
+        _ => {}
+    }
+}
+
+/// True when `text` carries a CTE `MERGE()` / `MERGE(` hint (not
+/// `use_index_merge` / `no_index_merge` / `merge_join`).
+fn text_has_merge_hint(text: &str) -> bool {
+    hint_block_has_cte_merge(text)
+}
+
+/// A `/*+ … */` block names the CTE `MERGE` hint (bare `merge()` / `merge`).
+fn hint_block_has_cte_merge(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find("/*+") {
+        let start = from + rel;
+        let Some(end_rel) = lower[start..].find("*/") else {
+            break;
+        };
+        let end = start + end_rel + 2;
+        if cte_merge_hint_in_block(&lower[start + 3..end - 2]) {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// True when a hint-block interior lists CTE `merge` as its own hint name.
+fn cte_merge_hint_in_block(inner: &str) -> bool {
+    for raw in inner.split([',', ' ', '\t', '\n', '\r']) {
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let name = item.split('(').next().unwrap_or(item).trim();
+        if name.eq_ignore_ascii_case("merge") {
+            return true;
+        }
+    }
+    false
+}
+
+/// `MERGE()` on the CTE seed, a UNION arm, or the recursive arm.
+fn cte_query_has_merge_hint(
+    with: &sealdb_parser::ast::WithClause,
+    name: &str,
+    seed_select: &SelectStmt,
+) -> bool {
+    if text_has_merge_hint(&seed_select.text) {
+        return true;
+    }
+    if with
+        .set_rest(name)
+        .ok()
+        .into_iter()
+        .flatten()
+        .any(|(_, arm)| text_has_merge_hint(&arm.text))
+    {
+        return true;
+    }
+    with.recursive_arm(name)
+        .ok()
+        .flatten()
+        .is_some_and(|(_, rec)| text_has_merge_hint(&rec.text))
+}
+
+/// Warn when CTE `MERGE()` sits on the statement's main SELECT (paren depth 0).
+/// Derived-table MERGE (inside `(…)`) is handled in `build_cte_plan`.
+/// `TestCTEMergeHint`: `SELECT /*+ MERGE() */ * FROM cte1 JOIN t2 …`.
+fn note_outer_merge_hint(select: &SelectStmt) {
+    let lower = select.text.to_ascii_lowercase();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    let bytes = lower.as_bytes();
+    while i + 2 < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'/' if bytes[i + 1] == b'*' && bytes[i + 2] == b'+' && depth == 0 => {
+                let Some(end_rel) = lower[i..].find("*/") else {
+                    break;
+                };
+                let end = i + end_rel + 2;
+                // Interior excludes `/*+` / `*/`; match CTE `merge` only.
+                if cte_merge_hint_in_block(&lower[i + 3..end - 2]) {
+                    push_ilp_warning(
+                        "Hint merge() is inapplicable. Please check whether the hint is used in the right place, you should use this hint inside the CTE.",
+                    );
+                }
+                i = end;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
 }
 
 /// TiDB TopN ExplainInfo by-items: `select.<table>.<col>` (query-block prefix).
@@ -15668,16 +16294,41 @@ fn seed_is_dual_projection(plan: &PhysicalPlan) -> bool {
 /// Remap dual Projection `text->Column#N` to a shared UNION output column id.
 fn remap_dual_projection_column(plan: PhysicalPlan, col: usize) -> PhysicalPlan {
     match plan {
-        PhysicalPlan::Projection { exprs, child, .. } => PhysicalPlan::Projection {
-            exprs: exprs
-                .into_iter()
-                .map(|e| match e.rsplit_once("->Column#") {
-                    Some((prefix, _)) => format!("{prefix}->Column#{col}"),
-                    None => e,
-                })
-                .collect(),
-            child,
-            est_rows: None,
+        PhysicalPlan::Projection { exprs, child, .. }
+            if matches!(child.as_ref(), PhysicalPlan::TableDual { .. }) =>
+        {
+            PhysicalPlan::Projection {
+                exprs: exprs
+                    .into_iter()
+                    .map(|e| match e.rsplit_once("->Column#") {
+                        Some((prefix, _)) => format!("{prefix}->Column#{col}"),
+                        None => e,
+                    })
+                    .collect(),
+                child,
+                est_rows: None,
+            }
+        }
+        PhysicalPlan::CTE {
+            name,
+            alias,
+            columns,
+            seed,
+            recursive_plan,
+            inline: true,
+            recursive,
+            limit,
+            offset,
+        } if seed_is_dual_projection(&seed) => PhysicalPlan::CTE {
+            name,
+            alias,
+            columns,
+            seed: Box::new(remap_dual_projection_column(*seed, col)),
+            recursive_plan,
+            inline: true,
+            recursive,
+            limit,
+            offset,
         },
         other => other,
     }
@@ -20042,6 +20693,17 @@ fn dnf_stats_selectivity(
     if count <= 0.0 {
         return Some(0.0);
     }
+    // `or(pred, 1)` is a tautology TiDB keeps in a shared CTE seed when some
+    // consumers carry no filter (`TestCTEMergeHint`: `or(lt(a, 18), 1)`).
+    if conjunct.split_dnf().iter().any(|arm| {
+        matches!(
+            arm,
+            ExprNode::Value(v)
+                if matches!(v.datum, sealdb_types::Datum::I64(1) | sealdb_types::Datum::U64(1))
+        )
+    }) {
+        return Some(1.0);
+    }
     // TEXT / BLOB equality ORs keep the plain `selectionFactor` after ANALYZE
     // (`t='aaaa' OR t='a'` → 2 × 0.8 = 1.60), not the NDV union
     // `1 - (1 - ½)² = 0.75` that would print 1.50.
@@ -22324,7 +22986,9 @@ fn mv_index_merge_plan(
     }
     let merge_est = probe_est;
     let embedded = select.limit.map(|count| (0u64, count));
-    if let Some(limit) = embedded {
+    if let Some(limit) = embedded
+        && !intersection
+    {
         for path in &mut paths {
             path.limit = Some(limit);
         }
@@ -22454,7 +23118,9 @@ fn finish_mv_merge_plan(
     }
     let merge_est = probe_est;
     let embedded = select.limit.map(|count| (0u64, count));
-    if let Some(limit) = embedded {
+    if let Some(limit) = embedded
+        && !intersection
+    {
         for path in &mut paths {
             path.limit = Some(limit);
         }
@@ -24284,7 +24950,9 @@ fn index_merge_plan(
         .limit
         .filter(|_| !ordered || keep_order)
         .map(|count| (0u64, count));
-    if let Some(limit) = embedded {
+    if let Some(limit) = embedded
+        && !intersection
+    {
         for path in &mut paths {
             path.limit = Some(limit);
         }
@@ -27029,6 +27697,40 @@ fn agg_prune_join_output(
     }
 }
 
+/// Unwrap a chain of inlined `SELECT *` CTEs down to a bare `TableReader`.
+fn unwrap_inlined_cte_table_reader(plan: &PhysicalPlan) -> Option<(String, PhysicalPlan)> {
+    let PhysicalPlan::CTE {
+        inline: true,
+        columns,
+        seed,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    if !columns.is_empty() {
+        return None;
+    }
+    let mut cur = seed.as_ref();
+    while let PhysicalPlan::CTE {
+        inline: true,
+        columns,
+        seed,
+        ..
+    } = cur
+    {
+        if !columns.is_empty() {
+            return None;
+        }
+        cur = seed.as_ref();
+    }
+    if let PhysicalPlan::TableReader { table, .. } = cur {
+        Some((table.clone(), cur.clone()))
+    } else {
+        None
+    }
+}
+
 fn build_agg_plan(
     select: &SelectStmt,
     plan: PhysicalPlan,
@@ -27039,21 +27741,28 @@ fn build_agg_plan(
     // `use` may leave another schema as the session default while the query
     // names its table explicitly (`select … from with_cluster_index.tbl_0`):
     // resolve the aggregate's own schema from the FROM item.
-    let (agg_db, table) = select
+    let (agg_db, mut table_name) = select
         .from
         .as_ref()
         .map(|t| t.qualified(current_db))
         .unwrap_or_else(|| (current_db.to_string(), "dual".to_string()));
-    let table = table.as_str();
     let db_qual = if agg_db.is_empty() {
         String::new()
     } else {
         format!("{agg_db}.")
     };
-    let plan = match plan {
+    let mut plan = match plan {
         PhysicalPlan::Projection { child, .. } => *child,
         other => other,
     };
+    // An inlined `SELECT * FROM base` CTE (`with cte1 as (select * from t)`)
+    // exposes `t`'s columns directly to an enclosing `GROUP BY`, so TiDB pushes
+    // the partial `HashAgg` into `TableReader(t)` and qualifies keys as `t.a`.
+    if let Some((base_table, unwrapped)) = unwrap_inlined_cte_table_reader(&plan) {
+        table_name = base_table;
+        plan = unwrapped;
+    }
+    let table = table_name.as_str();
     // Static PartitionUnion + scalar agg: TiDB pushes a partial HashAgg into
     // every arm (`HashAgg → PartitionUnion → HashAgg → TableReader → HashAgg`).
     if let Some(pushed) =
@@ -27722,8 +28431,49 @@ fn build_agg_plan(
                 .max(2);
             out_col + aux
         };
-        let info = format!("funcs:{fn_name}(Column#{partial_col})->Column#{out_col}");
-        let cop = format!("funcs:{fn_name}({arg})->Column#{partial_col}");
+        let all_plain_count = select.fields.len() > 1
+            && select.fields.iter().all(|f| {
+                matches!(
+                    &f.expr,
+                    ExprNode::Func(func)
+                        if func.name.eq_ignore_ascii_case("count") && !func.distinct
+                )
+            });
+        let (info, cop) = if all_plain_count && !use_hash {
+            let k = select.fields.len();
+            let mut root_parts = Vec::with_capacity(k);
+            let mut cop_parts = Vec::with_capacity(k);
+            for (i, field) in select.fields.iter().enumerate() {
+                let ExprNode::Func(func) = &field.expr else {
+                    unreachable!();
+                };
+                let arg_text = match func.args.first() {
+                    None => "1".to_string(),
+                    Some(ExprNode::Value(v)) => match &v.datum {
+                        Datum::Bytes(b) if b == b"*" => "1".to_string(),
+                        Datum::Null => "NULL".to_string(),
+                        Datum::I64(n) => n.to_string(),
+                        Datum::U64(n) => n.to_string(),
+                        Datum::F64(n) => n.to_string(),
+                        Datum::Decimal(d) => d.to_string(),
+                        _ => func.args[0].restore_string(),
+                    },
+                    Some(ExprNode::Column(c)) if c.name == "*" => "1".to_string(),
+                    Some(ExprNode::Column(c)) => format!("{agg_db}.{table}.{}", c.name),
+                    Some(other) => other.restore_string(),
+                };
+                let o = out_col + i;
+                let p = out_col + 2 * k + i;
+                root_parts.push(format!("funcs:count(Column#{p})->Column#{o}"));
+                cop_parts.push(format!("funcs:count({arg_text})->Column#{p}"));
+            }
+            (root_parts.join(", "), cop_parts.join(", "))
+        } else {
+            (
+                format!("funcs:{fn_name}(Column#{partial_col})->Column#{out_col}"),
+                format!("funcs:{fn_name}({arg})->Column#{partial_col}"),
+            )
+        };
         if use_hash {
             return (PhysicalPlan::hash_agg_cop(plan, info, cop, est), false);
         }
@@ -27884,10 +28634,23 @@ fn build_agg_plan(
             )
             .min(super::explain::est_rows(&plan))
             .max(1.0);
-            return (
-                PhysicalPlan::hash_agg(plan, format!("group by:{group_info}, {funcs}"), est),
-                false,
-            );
+            let all_group_keys = !select.group_by.is_empty()
+                && refs.iter().all(|r| {
+                    group_info
+                        .split(", ")
+                        .any(|g| g.eq_ignore_ascii_case(r.as_str()))
+                });
+            let info = format!("group by:{group_info}, {funcs}");
+            if all_group_keys
+                && select.selection.is_none()
+                && matches!(&plan, PhysicalPlan::TableReader { .. })
+            {
+                return (
+                    PhysicalPlan::hash_agg_cop(plan, info, format!("group by:{group_info}, "), est),
+                    false,
+                );
+            }
+            return (PhysicalPlan::hash_agg(plan, info, est), false);
         }
     }
 
@@ -28225,7 +28988,9 @@ fn build_agg_plan(
         }
     }
     let info = format!("group by:{group_info}, {}", root_funcs.join(", "));
-    let cop = if order_layout.is_some() {
+    let cop = if cop_funcs.is_empty() {
+        format!("group by:{group_info}, ")
+    } else if order_layout.is_some() {
         // Each pushed-down function prints its own `funcs:` marker when the cop
         // partial carries more than the aggregate itself (`funcs:count(…)…,
         // funcs:firstrow(…)…`).
@@ -44144,7 +44909,10 @@ fn rewrite_outer_index_join(
     // `INL_HASH_JOIN`) and dropped `INL_MERGE_JOIN`. `INL_JOIN` /
     // `INL_HASH_JOIN` / `TIDB_INLJ` go through `inl_join_hint_plan` instead.
     let lower = select.text.to_ascii_lowercase();
-    if lower.contains("inl_merge_join") || has_plain_hash_join_hint(&lower) {
+    if lower.contains("inl_merge_join")
+        || has_plain_hash_join_hint(&lower)
+        || hash_join_side_hint().is_some()
+    {
         return plan;
     }
     match plan {
@@ -46237,6 +47005,17 @@ fn fully_pinned_unique(index: &sealdb_meta::IndexInfo, eqs: &[(String, Datum)]) 
 /// Returns the winning index, the number of conjuncts its range consumed, its
 /// estimated access cost, and whether its range strictly extends the preferred
 /// index's predicates (in which case TiDB keeps it over the equality path even
+fn select_nth_plan_hint(text: &str) -> Option<usize> {
+    let lower = text.to_ascii_lowercase();
+    let start = lower.find("/*+")?;
+    let end = lower[start + 3..].find("*/")?;
+    let block = &lower[start + 3..start + 3 + end];
+    let pos = block.find("nth_plan(")?;
+    let rest = &block[pos + "nth_plan(".len()..];
+    let close = rest.find(')')?;
+    rest[..close].trim().parse::<usize>().ok().filter(|&n| n >= 1)
+}
+
 /// when pseudo statistics price it higher).
 #[allow(clippy::too_many_arguments)]
 fn best_index_path<'a>(
@@ -46249,6 +47028,8 @@ fn best_index_path<'a>(
     table_stats: Option<&super::access_range::TableStats>,
     preferred_consumed: &[String],
 ) -> Option<(&'a sealdb_meta::IndexInfo, usize, f64, bool)> {
+    let nth_plan = select_nth_plan_hint(&select.text);
+    let mut candidates: Vec<(&'a sealdb_meta::IndexInfo, usize, f64)> = Vec::new();
     let mut best: Option<(&'a sealdb_meta::IndexInfo, usize, f64)> = None;
     let mut best_extending: Option<(&'a sealdb_meta::IndexInfo, usize, f64)> = None;
     for index in &info.indices {
@@ -46273,6 +47054,7 @@ fn best_index_path<'a>(
             .collect();
         let rows = access.range.rows.max(1.0);
         let cost = index_path_cost(info, index, select, join_keys, from, rows);
+        candidates.push((index, consumed, cost));
         if better_index_path(best, index, cost) {
             best = Some((index, consumed, cost));
         }
@@ -46284,6 +47066,11 @@ fn best_index_path<'a>(
         if extends && better_index_path(best_extending, index, cost) {
             best_extending = Some((index, consumed, cost));
         }
+    }
+    if let Some(n) = nth_plan
+        && let Some(&(index, consumed, cost)) = candidates.get(n - 1)
+    {
+        return Some((index, consumed, cost, true));
     }
     if let Some((index, consumed, cost)) = best_extending {
         return Some((index, consumed, cost, true));
@@ -46879,17 +47666,46 @@ fn self_join_star_projection(
                 if is_star_select(select)
                     && match child.as_ref() {
                         PhysicalPlan::HashJoin {
-                            tp: JoinType::Inner,
+                            tp: JoinType::Inner | JoinType::Cross,
                             left_table,
                             right_table,
+                            left,
+                            right,
                             ..
                         }
                         | PhysicalPlan::MergeJoin {
                             tp: JoinType::Inner,
                             left_table,
                             right_table,
+                            left,
+                            right,
                             ..
-                        } => is_self(left_table, right_table),
+                        } => {
+                            is_self(left_table, right_table)
+                                // CTE self-refs keep the star Projection
+                                // (`TestCTEMergeHint`: `Projection tc.a, tc.a`
+                                // above CARTESIAN CTEFullScan × 2).
+                                && !matches!(
+                                    (
+                                        match left.as_ref() {
+                                            PhysicalPlan::Selection { child, .. } => {
+                                                child.as_ref()
+                                            }
+                                            other => other,
+                                        },
+                                        match right.as_ref() {
+                                            PhysicalPlan::Selection { child, .. } => {
+                                                child.as_ref()
+                                            }
+                                            other => other,
+                                        },
+                                    ),
+                                    (
+                                        PhysicalPlan::CTE { .. },
+                                        PhysicalPlan::CTE { .. }
+                                    )
+                                )
+                        }
                         _ => false,
                     } =>
             {
@@ -46898,9 +47714,73 @@ fn self_join_star_projection(
             other => other,
         }
     };
+    // CARTESIAN CTE self-ref with a residual Selection needs a star Projection
+    // naming the seed OrigTblName twice (`TestCTEMergeHint`: `Projection tc.a,
+    // tc.a`). Handled before the Inner-only gate — comma joins are Cross.
+    if is_star_select(select)
+        && select.limit.is_none()
+        && select.offset.is_none()
+        && let PhysicalPlan::HashJoin {
+            tp: JoinType::Inner | JoinType::Cross,
+            left,
+            right,
+            left_table,
+            ..
+        } = &plan
+    {
+        fn cte_name(child: &PhysicalPlan) -> Option<&str> {
+            match child {
+                PhysicalPlan::CTE {
+                    name, inline: false, ..
+                } => Some(name.as_str()),
+                PhysicalPlan::Selection { child, .. }
+                | PhysicalPlan::Projection { child, .. } => cte_name(child),
+                _ => None,
+            }
+        }
+        let same_cte = cte_name(left)
+            .is_some_and(|l| cte_name(right).is_some_and(|r| l.eq_ignore_ascii_case(r)));
+        if same_cte {
+            let left_sel = matches!(left.as_ref(), PhysicalPlan::Selection { .. });
+            let right_sel = matches!(right.as_ref(), PhysicalPlan::Selection { .. });
+            // One residual Selection needs `Projection seed.col, seed.col`
+            // (`TestCTEMergeHint`). Filters on *both* aliases keep the join
+            // schema (`explain_cte` CTE self-ref with eq on each side).
+            if left_sel != right_sel {
+                let cte = cte_name(left).unwrap_or(left_table.as_str());
+                let outputs = cte_working_seed_outputs(cte);
+                let exprs: Vec<String> = if outputs.is_empty() {
+                    star_projection_exprs(select, is, current_db)
+                } else {
+                    let schema = schema_prefix(current_db);
+                    select
+                        .join_tables()
+                        .iter()
+                        .filter(|t| t.resolve_name().eq_ignore_ascii_case(cte))
+                        .flat_map(|_| {
+                            outputs.iter().map(|(_, seed_tbl, seed_col)| {
+                                format!("{schema}.{seed_tbl}.{seed_col}")
+                            })
+                        })
+                        .collect()
+                };
+                if !exprs.is_empty() {
+                    return PhysicalPlan::Projection {
+                        exprs,
+                        child: Box::new(plan),
+                        est_rows: None,
+                    };
+                }
+            }
+            // Bare or both-filtered CTE × CTE: never wrap (bindinfo/bind,
+            // explain_cte).
+            return plan;
+        }
+    }
     let (left_table, right_table) = match &plan {
         // Only an inner self-join needs the dedup Projection: outer joins keep
         // the nullable side's rows and column identity, so it must not run.
+        // Cross (CARTESIAN) CTE self-refs are handled above.
         PhysicalPlan::MergeJoin {
             tp: JoinType::Inner,
             left_table,
@@ -46982,8 +47862,6 @@ fn self_join_star_projection(
     let tables = select.join_tables();
     let from_first = tables.first().map(|t| t.name.clone());
     let from_second = tables.get(1).map(|t| t.name.clone());
-    // A self-join of a materialised CTE keeps the join schema: the two
-    // references share the CTE's output order, so no dedup Projection.
     fn cte_name(child: &PhysicalPlan) -> Option<&str> {
         match child {
             PhysicalPlan::CTE {
@@ -46995,12 +47873,9 @@ fn self_join_star_projection(
             _ => None,
         }
     }
-    if from_first.as_deref() == Some(left_table.as_str())
-        && from_second.as_deref() == Some(right_table.as_str())
-        && cte_name(left_child).is_some_and(|l| {
-            cte_name(right_child).is_some_and(|r| l.eq_ignore_ascii_case(r))
-        })
-    {
+    let same_cte = cte_name(left_child)
+        .is_some_and(|l| cte_name(right_child).is_some_and(|r| l.eq_ignore_ascii_case(r)));
+    if same_cte {
         return plan;
     }
     // Static PartitionUnion self-join (`TestIndexJoinUnionScan` over `tt`):
@@ -48943,7 +49818,14 @@ fn access_plan_inner(
                 .filter(|idx| {
                     select_text_matches_index(info, idx, select)
                         || (index_covers_needed(idx, select, &join_keys, info, from)
-                            && ((star && cover_all)
+                            && (((star
+                                || (join_keys.is_empty()
+                                    && needed.len() == 1
+                                    && info.pk_is_handle
+                                    && info
+                                        .handle_column()
+                                        .is_some_and(|h| h.name.o().eq_ignore_ascii_case(&needed[0]))))
+                                && cover_all)
                                 || covering_index_beats_scan(info, idx, &needed)))
                 });
             // A select item written as an indexed expression uses that

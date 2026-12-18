@@ -52,7 +52,7 @@ pub use planbuilder::{
     normalize_enum_constants, fix_control_52869_enabled, set_opt_fix_control_52869,
     with_opt_fix_control_52869, take_index_lookup_pushdown_warnings, join_reorder_through_sel,
     set_join_reorder_through_sel, set_limit_push_down_threshold, set_limit_to_cop_hint,
-    push_topn_to_cop, using_dropped_columns, with_agg_push_down,
+    push_topn_to_cop, using_dropped_columns, with_agg_push_down, with_force_inline_cte,
     with_cost_model_version, with_derive_topn, with_dirty_tables, with_distsql_scan_concurrency,
     with_explicit_txn, with_hashagg_concurrency, with_index_join_double_read_penalty_rate,
     with_index_lookup_concurrency, with_index_lookup_pushdown_policy,

@@ -2988,8 +2988,14 @@ fn is_agg_rename_projection(select: &sealdb_parser::ast::SelectStmt) -> bool {
     !select.fields.is_empty()
         && select.fields.iter().all(|field| match &field.expr {
             ExprNode::Column(_) => true,
-            ExprNode::Func(f) => crate::aggfuncs::is_agg_name(&f.name),
-            _ => false,
+            ExprNode::Func(f) if crate::aggfuncs::is_agg_name(&f.name) => true,
+            other => {
+                let text = other.restore_string();
+                select
+                    .group_by
+                    .iter()
+                    .any(|g| g.restore_string().eq_ignore_ascii_case(&text))
+            }
         })
 }
 

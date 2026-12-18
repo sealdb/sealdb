@@ -16669,11 +16669,16 @@ fn lower_cte(cte: &Cte, recursive: bool) -> Result<CommonTableExpression> {
         }
         other => return Err(Error::unsupported(format!("CTE body {other}"))),
     };
-    if query.with.is_some() && nested_with.is_some() {
-        return Err(Error::unsupported("nested WITH"));
-    }
-    if query.with.is_none() {
-        query.with = nested_with;
+    match (&mut query.with, nested_with) {
+        (Some(existing), Some(mut nested)) => {
+            nested.is_recursive |= existing.is_recursive;
+            nested.ctes.append(&mut existing.ctes);
+            query.with = Some(nested);
+        }
+        (None, Some(nested)) => {
+            query.with = Some(nested);
+        }
+        _ => {}
     }
     Ok(CommonTableExpression {
         name: cte.alias.name.value.clone(),

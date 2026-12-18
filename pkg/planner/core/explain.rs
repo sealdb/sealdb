@@ -5225,7 +5225,11 @@ fn walk_with_parent(
         );
     }
     if let PhysicalPlan::CTE {
-        seed, inline: true, ..
+        seed,
+        inline: true,
+        limit,
+        offset,
+        ..
     } = plan
     {
         // TiDB inlines a flat derived table as its bare DataSource scan, so the
@@ -5241,6 +5245,29 @@ fn walk_with_parent(
             }
             other => other,
         };
+        if let Some(count) = *limit {
+            let wrapped = if count == 0 {
+                PhysicalPlan::TableDual { row_count: 0 }
+            } else {
+                PhysicalPlan::Limit {
+                    offset: offset.unwrap_or(0),
+                    count,
+                    child: Box::new(seed.clone()),
+                }
+            };
+            return walk_with_parent(
+                &wrapped,
+                parent,
+                depth,
+                last,
+                next_id,
+                rows,
+                under_order_projection,
+                spine,
+                deferred,
+                apply_factor,
+            );
+        }
         return walk_with_parent(
             seed,
             parent,
@@ -5865,14 +5892,14 @@ fn walk_with_parent(
         } else {
             est_rows(plan)
         }
-    } else if let Some(PhysicalPlan::Limit { count, .. }) = parent {
-        // TiDB Limit above HashJoin clamps join estRows to the limit count.
+    } else if let Some(PhysicalPlan::Limit { offset, count, .. }) = parent {
+        // TiDB Limit above HashJoin clamps join estRows to offset + count.
         // A Selection just under Limit whose estimate is a hair below the
         // count (pseudo residual on a limit-embedded lookup) still prints
         // the limit count (`Limit 4 / Selection 4`, not 3.99).
         if *count > 0 {
             let child = est_rows(plan);
-            let lim = *count as f64;
+            let lim = offset.saturating_add(*count) as f64;
             if matches!(plan, PhysicalPlan::Selection { .. })
                 && child > 0.0
                 && child < lim
@@ -6167,12 +6194,38 @@ fn emit_cte_full_scan(
         Some(PhysicalPlan::Apply {
             probe: Some(probe), ..
         }) if explain_plan_ptr(probe) == explain_plan_ptr(plan) => "(Probe)",
-        Some(PhysicalPlan::HashJoin { right, .. } | PhysicalPlan::MergeJoin { right, .. })
+        Some(PhysicalPlan::HashJoin {
+            left,
+            right,
+            tp,
+            left_table,
+            right_table,
+            ..
+        }) => {
+            let left_is_build =
+                hash_join_left_is_build(left, right, *tp, left_table, right_table);
+            if explain_plan_ptr(left) == explain_plan_ptr(plan) {
+                if left_is_build {
+                    "(Build)"
+                } else {
+                    "(Probe)"
+                }
+            } else if explain_plan_ptr(right) == explain_plan_ptr(plan) {
+                if left_is_build {
+                    "(Probe)"
+                } else {
+                    "(Build)"
+                }
+            } else {
+                ""
+            }
+        }
+        Some(PhysicalPlan::MergeJoin { right, .. })
             if explain_plan_ptr(right) == explain_plan_ptr(plan) =>
         {
             "(Build)"
         }
-        Some(PhysicalPlan::HashJoin { left, .. } | PhysicalPlan::MergeJoin { left, .. })
+        Some(PhysicalPlan::MergeJoin { left, .. })
             if explain_plan_ptr(left) == explain_plan_ptr(plan) =>
         {
             "(Probe)"
@@ -6953,6 +7006,24 @@ fn emit_cte_recursive_part(
     // `selectionFactor` (0.8) per conjunct (not the 1/3 pseudo range).
     let proj_est = recursive_part_est(plan, cte_name, seed_est);
     let sel_est = proj_est;
+    let is_passthrough = match plan {
+        PhysicalPlan::Projection { exprs, .. } => exprs
+            .iter()
+            .all(|e| !e.contains("plus") && !e.contains("->") && !e.contains("cast(")),
+        _ => true,
+    };
+    if filter_info.is_none() && is_passthrough {
+        let tbl_id = *next_id;
+        *next_id += 1;
+        rows.push(ExplainRow {
+            id: format!("└─CTETable_{tbl_id}(Recursive Part)"),
+            est_rows: format!("{tbl_est:.2}"),
+            task: "root".to_string(),
+            access: String::new(),
+            info: format!("Scan on CTE_{storage}"),
+        });
+        return;
+    }
     let id = *next_id;
     *next_id += 1;
     rows.push(ExplainRow {
@@ -8258,10 +8329,12 @@ fn emit_cop_children(
             let keep_order_sel = keep_order_sel_pushed(pushed.as_ref());
             if keep_order_pushed(pushed.as_ref()) || keep_order_sel.is_some() {
                 let pseudo = *row_count >= 9_000.0 || keep_order_pseudo_pushed(pushed.as_ref());
-                let scan_keep = if pseudo {
-                    "keep order:true, stats:pseudo"
-                } else {
-                    "keep order:true"
+                let desc = keep_order_desc_pushed(pushed.as_ref());
+                let scan_keep = match (desc, pseudo) {
+                    (true, true) => "keep order:true, desc, stats:pseudo",
+                    (true, false) => "keep order:true, desc",
+                    (false, true) => "keep order:true, stats:pseudo",
+                    (false, false) => "keep order:true",
                 };
                 // Grandchild continuation column: `│` while this reader still
                 // has a later sibling (Probe).
@@ -11790,14 +11863,28 @@ fn cop_limit_keeps_order(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool 
 fn keep_order_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
     matches!(
         bytes_marker(pushed),
-        Some("KEEP_ORDER") | Some("KEEP_ORDER_PSEUDO")
+        Some("KEEP_ORDER")
+            | Some("KEEP_ORDER_PSEUDO")
+            | Some("KEEP_ORDER_DESC")
+            | Some("KEEP_ORDER_PSEUDO_DESC")
     )
 }
 
 /// `KEEP_ORDER_PSEUDO`: an ordered IndexFullScan whose rows were scaled under
 /// a `LIMIT`, so the pseudo-stats suffix is not derivable from the row count.
 fn keep_order_pseudo_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
-    bytes_marker(pushed) == Some("KEEP_ORDER_PSEUDO")
+    matches!(
+        bytes_marker(pushed),
+        Some("KEEP_ORDER_PSEUDO") | Some("KEEP_ORDER_PSEUDO_DESC")
+    )
+}
+
+/// `KEEP_ORDER_DESC` / `KEEP_ORDER_PSEUDO_DESC`: descending ordered IndexFullScan.
+fn keep_order_desc_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
+    matches!(
+        bytes_marker(pushed),
+        Some("KEEP_ORDER_DESC") | Some("KEEP_ORDER_PSEUDO_DESC")
+    )
 }
 
 /// `KEEP_ORDER_SEL|<sel info>`: ordered IndexFullScan under an index Selection.
@@ -12976,7 +13063,28 @@ fn hash_join_left_is_build(
     match tp {
         JoinType::RightOuter => !(r <= l + f64::EPSILON),
         JoinType::LeftOuter => l + f64::EPSILON < r * 0.5,
-        _ => false,
+        // CARTESIAN CTE self-ref: a Selection on the left CTE stays Build when
+        // it is the cheaper side (`TestCTEMergeHint`: Selection(Build)→c1).
+        _ => {
+            let left_cte = matches!(
+                match left {
+                    PhysicalPlan::Selection { child, .. } => child.as_ref(),
+                    other => other,
+                },
+                PhysicalPlan::CTE { .. }
+            );
+            let right_cte = matches!(
+                match right {
+                    PhysicalPlan::Selection { child, .. } => child.as_ref(),
+                    other => other,
+                },
+                PhysicalPlan::CTE { .. }
+            );
+            left_cte
+                && right_cte
+                && matches!(left, PhysicalPlan::Selection { .. })
+                && l + f64::EPSILON < r
+        }
     }
 }
 
@@ -13478,9 +13586,12 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             ..
         } => {
             let mut info = hash_join_explain_info(*tp, on, left, right);
-            // A join key over a materialised CTE reference prints the seed's
-            // column (`eq(t1.c1, t1.c1)`, not `eq(cte1.c1, …)`).
-            if let Some(name) = child_cte_name(left).or_else(|| child_cte_name(right)) {
+            // Join keys over CTE references (materialised or MERGE-inlined)
+            // print the seed OrigTblName (`eq(tc.a, te.c)`, not `eq(cte1.a, cte2.c)`).
+            let mut cte_names = Vec::new();
+            child_cte_names(left, &mut cte_names);
+            child_cte_names(right, &mut cte_names);
+            for name in &cte_names {
                 info = rewrite_cte_key_cols(info, name);
             }
             ("HashJoin".to_string(), String::new(), info)
@@ -15619,6 +15730,30 @@ fn child_cte_name(plan: &PhysicalPlan) -> Option<&str> {
         | PhysicalPlan::Sort { child, .. }
         | PhysicalPlan::Limit { child, .. } => child_cte_name(child),
         _ => None,
+    }
+}
+
+/// CTE names under `plan`, including MERGE-inlined wrappers (through
+/// Selection/Projection). Used to rewrite `equal:[eq(cte1.a, cte2.c)]` to the
+/// seed OrigTblName (`tc.a`, `te.c`) for `TestCTEMergeHint`.
+fn child_cte_names(plan: &PhysicalPlan, out: &mut Vec<String>) {
+    match plan {
+        PhysicalPlan::CTE { name, .. } => {
+            if !out.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                out.push(name.clone());
+            }
+        }
+        PhysicalPlan::Selection { child, .. }
+        | PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::Sort { child, .. }
+        | PhysicalPlan::Limit { child, .. }
+        | PhysicalPlan::UnionScan { child, .. } => child_cte_names(child, out),
+        PhysicalPlan::HashJoin { left, right, .. }
+        | PhysicalPlan::MergeJoin { left, right, .. } => {
+            child_cte_names(left, out);
+            child_cte_names(right, out);
+        }
+        _ => {}
     }
 }
 

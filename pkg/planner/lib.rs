@@ -21,6 +21,7 @@ pub use core::{
     set_join_reorder_through_sel, set_limit_push_down_threshold, set_limit_to_cop_hint,
     push_topn_to_cop, take_index_lookup_pushdown_warnings, using_dropped_columns,
     with_agg_push_down, with_cost_model_version, with_derive_topn, with_dirty_tables,
+    with_force_inline_cte,
     with_distsql_scan_concurrency, with_explicit_txn, with_foreign_key_checks,
     with_hashagg_concurrency, with_index_join_double_read_penalty_rate,
     with_index_lookup_concurrency,

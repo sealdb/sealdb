@@ -3587,6 +3587,14 @@ impl Session {
                 )
             })
             .unwrap_or(false);
+        let opt_force_inline_cte = read_session_sysvar(self, "tidb_opt_force_inline_cte")
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "on" | "true"
+                )
+            })
+            .unwrap_or(false);
         let opt_insubq_to_join_and_agg = *self
             .opt_insubq_to_join_and_agg
             .lock()
@@ -3700,6 +3708,9 @@ impl Session {
                             || {
                             sealdb_planner::with_index_lookup_pushdown_policy(ilp_policy, || {
                                 sealdb_planner::with_agg_push_down(opt_agg_push_down, || {
+                                    sealdb_planner::with_force_inline_cte(
+                                        opt_force_inline_cte,
+                                        || {
                                     sealdb_planner::with_insubq_to_join_and_agg(
                                         opt_insubq_to_join_and_agg,
                                         || {
@@ -3982,6 +3993,8 @@ impl Session {
                                                     )
                                                 },
                                             )
+                                        },
+                                    )
                                         },
                                     )
                                 })

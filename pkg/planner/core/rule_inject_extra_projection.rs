@@ -57,7 +57,7 @@ pub fn inject_proj_below_sort(
     let table = select
         .from
         .as_ref()
-        .map(|t| t.name.as_str())
+        .map(|t| t.physical.as_deref().unwrap_or(t.name.as_str()))
         .unwrap_or("dual");
     // TiDB `ExplainInfo` qualifies column refs with the physical table, e.g.
     // `executor__aggregate.t.i`; `select.` is only the fallback when the
@@ -160,6 +160,59 @@ pub fn inject_proj_below_sort(
     }
 }
 
+/// TiDB NominalSort projection pair (`Projection → Projection → child`) when
+/// the `Sort` itself is eliminated by an ordered child (e.g. `MergeJoin` over
+/// monotonic linear `ORDER BY` expressions like `t1.a + 1` or `-t1.a`).
+pub fn inject_proj_nominal_sort(
+    child: PhysicalPlan,
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> PhysicalPlan {
+    let table = select
+        .from
+        .as_ref()
+        .map(|t| t.physical.as_deref().unwrap_or(t.name.as_str()))
+        .unwrap_or("dual");
+    let prefix = if current_db.is_empty() {
+        format!("select.{table}.")
+    } else {
+        format!("{current_db}.{table}.")
+    };
+    let star_columns = star_table_columns(select, is, current_db);
+    let field_exprs = |fields: &[sealdb_parser::ast::SelectField]| -> Vec<String> {
+        let mut out = Vec::new();
+        for f in fields {
+            match star_field_columns(&f.expr, star_columns.as_deref()) {
+                Some(columns) => out.extend(columns.iter().map(|col| format!("{prefix}{col}"))),
+                None => out.push(explain_select_field(&prefix, &f.expr)),
+            }
+        }
+        out
+    };
+    let mut bottom_exprs: Vec<String> = field_exprs(&select.fields);
+    let mut next_id = next_order_column_id(select, is, current_db);
+    for item in &select.order_by {
+        if matches!(item.expr, ExprNode::Column(_)) {
+            continue;
+        }
+        let expr_info = explain_scalar_expr(&prefix, &item.expr);
+        bottom_exprs.push(format!("{expr_info}->Column#{next_id}"));
+        next_id += 1;
+    }
+    let bottom = PhysicalPlan::Projection {
+        exprs: bottom_exprs,
+        child: Box::new(child),
+        est_rows: None,
+    };
+    let top_exprs: Vec<String> = field_exprs(&select.fields);
+    PhysicalPlan::Projection {
+        exprs: top_exprs,
+        child: Box::new(bottom),
+        est_rows: None,
+    }
+}
+
 /// Columns of the single FROM table, for expanding a `*` select field the way
 /// TiDB's `Projection` explain input does.
 fn star_table_columns(
@@ -194,13 +247,23 @@ fn star_field_columns(expr: &ExprNode, columns: Option<&[String]>) -> Option<Vec
 }
 
 fn next_order_column_id(select: &SelectStmt, is: Option<&InfoSchema>, current_db: &str) -> usize {
-    // TiDB AllocPlanColumnID after table cols + handle: t(a,b) → Column#4.
+    // TiDB AllocPlanColumnID after table cols + handle for each FROM/JOIN table:
+    // t(a,b) → Column#4; t t1, t t2 → 1 + 3 + 3 = Column#7.
+    let mut next = 1usize;
+    let mut found = false;
     if let Some(from) = &select.from
         && let Some(n) = table_column_count(from, is, current_db)
     {
-        return n + 2;
+        next += n + 1;
+        found = true;
     }
-    4
+    for j in &select.joins {
+        if let Some(n) = table_column_count(&j.right, is, current_db) {
+            next += n + 1;
+            found = true;
+        }
+    }
+    if found { next } else { 4 }
 }
 
 fn table_column_count(
@@ -213,7 +276,8 @@ fn table_column_count(
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(current_db);
-    is.and_then(|is| is.table_by_name(schema, &from.name))
+    let phys = from.physical.as_deref().unwrap_or(&from.name);
+    is.and_then(|is| is.table_by_name(schema, phys))
         .map(|info| info.columns.len())
 }
 

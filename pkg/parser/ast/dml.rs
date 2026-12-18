@@ -194,11 +194,14 @@ impl WithClause {
             ctes: Vec::new(),
         });
         scope.is_recursive |= self.is_recursive;
+        let mut ordered = Vec::new();
         for sibling in self.preceding(name) {
             if scope.find(&sibling.name).is_none() {
-                scope.ctes.push(sibling);
+                ordered.push(sibling);
             }
         }
+        ordered.append(&mut scope.ctes);
+        scope.ctes = ordered;
         if scope.ctes.is_empty() {
             None
         } else {
