@@ -2731,7 +2731,8 @@ fn modify_type_needs_reorg(old_ft: &FieldType, new_ft: &FieldType) -> bool {
         ft::TYPE_LONG_LONG => Some(5),
         _ => None,
     };
-    let string_class = |tp: u8| matches!(tp, ft::TYPE_STRING | ft::TYPE_VARCHAR | ft::TYPE_VAR_STRING);
+    let string_class =
+        |tp: u8| matches!(tp, ft::TYPE_STRING | ft::TYPE_VARCHAR | ft::TYPE_VAR_STRING);
     match (int_rank(old_ft.tp), int_rank(new_ft.tp)) {
         (Some(a), Some(b)) => b < a || old_ft.is_unsigned() != new_ft.is_unsigned(),
         (Some(_), None) | (None, Some(_)) => true,
@@ -4002,9 +4003,7 @@ fn convert_column_value(
     }
     // ENUM/SET rows persist the member index / bitmask, so a conversion that
     // produced label text (`'a'`, `'a,b'`) carries both halves into the row.
-    if matches!(ft.tp, TYPE_ENUM | TYPE_SET)
-        && !matches!(out, sealdb_types::Datum::Enum(_))
-    {
+    if matches!(ft.tp, TYPE_ENUM | TYPE_SET) && !matches!(out, sealdb_types::Datum::Enum(_)) {
         let label = match &out {
             sealdb_types::Datum::Bytes(bytes) => bytes.clone(),
             other => datum_text(other).into_bytes(),

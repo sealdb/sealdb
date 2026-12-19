@@ -117,7 +117,10 @@ fn unpad(data: &[u8]) -> Result<Vec<u8>, AesError> {
     if pad_len == 0 || pad_len > 16 || pad_len > data.len() {
         return Err(AesError::BadPadding);
     }
-    if data[data.len() - pad_len..].iter().any(|b| *b as usize != pad_len) {
+    if data[data.len() - pad_len..]
+        .iter()
+        .any(|b| *b as usize != pad_len)
+    {
         return Err(AesError::BadPadding);
     }
     Ok(data[..data.len() - pad_len].to_vec())
@@ -180,13 +183,7 @@ fn ofb(data: &[u8], key: &[u8], iv: [u8; 16], mode: BlockEncryptionMode) -> Vec<
 
 /// CFB-128 keystream: each block's ciphertext feeds the next encryption.
 /// `decrypt` selects plaintext or ciphertext for the feedback block.
-fn cfb(
-    data: &[u8],
-    key: &[u8],
-    iv: [u8; 16],
-    mode: BlockEncryptionMode,
-    decrypt: bool,
-) -> Vec<u8> {
+fn cfb(data: &[u8], key: &[u8], iv: [u8; 16], mode: BlockEncryptionMode, decrypt: bool) -> Vec<u8> {
     let mut out = data.to_vec();
     let mut feed = iv;
     for chunk in out.chunks_mut(16) {

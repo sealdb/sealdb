@@ -146,8 +146,10 @@ pub fn index_key_datum(
     if !matches!(
         field_type.tp,
         sealdb_types::field_type::TYPE_ENUM | sealdb_types::field_type::TYPE_SET
-    ) || matches!(datum, sealdb_types::Datum::Null | sealdb_types::Datum::Enum(_))
-    {
+    ) || matches!(
+        datum,
+        sealdb_types::Datum::Null | sealdb_types::Datum::Enum(_)
+    ) {
         return datum.clone();
     }
     let number = match datum {
@@ -184,7 +186,7 @@ pub fn coerce_key_datum(
 ) -> Option<sealdb_types::Datum> {
     let parts = index_key_parts(info, index)?;
     let part = parts.get(pos)?;
-    coerce_bound(&part.field_type, Some((datum.clone(), true))).map(|(value, _)| value)
+    coerce_bound(&part.field_type, Some((datum.clone(), true)), true).map(|(value, _)| value)
 }
 
 /// A collated index key is stored as the collation sort key, and `ranger`
@@ -276,10 +278,23 @@ pub fn index_key_ranges(
     let base = conjunction_key_ranges(info, index, conjuncts, !regard_null_as_point());
     let base_prefix = base
         .as_ref()
-        .map(|access| access.ranges.iter().map(point_prefix_len).min().unwrap_or(0))
+        .map(|access| {
+            access
+                .ranges
+                .iter()
+                .map(point_prefix_len)
+                .min()
+                .unwrap_or(0)
+        })
         .unwrap_or(0);
     let prefix_columns: Vec<String> = index_key_parts(info, index)
-        .map(|parts| parts.into_iter().take(base_prefix).map(|p| p.column).collect())
+        .map(|parts| {
+            parts
+                .into_iter()
+                .take(base_prefix)
+                .map(|p| p.column)
+                .collect()
+        })
         .unwrap_or_default();
     // TiDB `extractIndexPointRangesForCNF`: a DNF conjunct whose arms pin key
     // points (`(c1=1 and c2=2) or (c1=3 and c2=4)`) seeks one point range per
@@ -298,7 +313,10 @@ pub fn index_key_ranges(
         else {
             continue;
         };
-        if best.as_ref().is_none_or(|(best_width, _)| width > *best_width) {
+        if best
+            .as_ref()
+            .is_none_or(|(best_width, _)| width > *best_width)
+        {
             best = Some((width, access));
         }
     }
@@ -381,9 +399,7 @@ fn dnf_key_ranges(
         .filter(|c| {
             c.split_dnf().len() < 2
                 && point_conjunct_column(c).is_some_and(|name| {
-                    prefix_columns
-                        .iter()
-                        .any(|p| p.eq_ignore_ascii_case(&name))
+                    prefix_columns.iter().any(|p| p.eq_ignore_ascii_case(&name))
                 })
         })
         .cloned()
@@ -432,9 +448,9 @@ fn dnf_key_ranges(
                 if cols.is_empty() {
                     return true;
                 }
-                !cols.iter().all(|(_, name)| {
-                    pinned.iter().any(|p| p.eq_ignore_ascii_case(name))
-                })
+                !cols
+                    .iter()
+                    .all(|(_, name)| pinned.iter().any(|p| p.eq_ignore_ascii_case(name)))
             })
             .cloned()
             .collect();
@@ -577,6 +593,57 @@ fn conjunction_key_ranges(
                     if low.compare(high) == std::cmp::Ordering::Equal
             )
         });
+        // A comparison on an `ENUM` column selects whole members
+        // (`a > 'a'` → members `'b'`, `'c'`; `a = ''` → both the invalid member
+        // `0` and the trailing `''` member), so the ranger seeks one point range
+        // per surviving member instead of an open interval over the stored
+        // labels. Numeric bounds (`a > 1`) keep TiDB's interval shape and are
+        // coerced to an ordinal datum by `coerce_bound`.
+        if let Some(members) = enum_member_points(&part.field_type, &bounds_set) {
+            if members.is_empty() {
+                // An invalid ENUM label in an equality / IN list still yields
+                // the label's point range (TiDB's ranger keeps the point so an
+                // IndexMerge arm remains usable); an open comparison with no
+                // matching member (`e > 'd'`) has no range at all.
+                if !all_points {
+                    return None;
+                }
+            } else if all_points {
+                // A point equality on an ENUM key part still extends a
+                // composite prefix so later parts (`idx(b, a)`, `b = 'a' AND
+                // a = 'a'`) keep seeking on their own bounds.
+                let mut expanded: Vec<Vec<sealdb_types::Datum>> =
+                    Vec::with_capacity(prefixes.len() * members.len());
+                for prefix in &prefixes {
+                    for member in &members {
+                        let mut next = prefix.clone();
+                        next.push(member.clone());
+                        expanded.push(next);
+                    }
+                }
+                prefixes = expanded;
+                if !prefix_part {
+                    consumed.extend(part_conjuncts);
+                }
+                continue;
+            } else {
+                for prefix in &prefixes {
+                    for member in &members {
+                        let mut values: Vec<(sealdb_types::Datum, bool)> =
+                            prefix.iter().cloned().map(|value| (value, true)).collect();
+                        values.push((member.clone(), true));
+                        ranges.push(pseudo::KeyRange {
+                            low: values.clone(),
+                            high: values,
+                            low_open: false,
+                            high_open: false,
+                        });
+                    }
+                }
+                consumed.extend(part_conjuncts);
+                break;
+            }
+        }
         if all_points {
             let values: Vec<sealdb_types::Datum> = bounds_set
                 .iter()
@@ -597,31 +664,14 @@ fn conjunction_key_ranges(
             }
             // `tidb_regard_null_as_point = OFF`: an `IS NULL` point ends the
             // key prefix (`[1 NULL,1 NULL]` + residual `c > 1`).
-            if null_stops && values.iter().any(|v| matches!(v, sealdb_types::Datum::Null)) {
+            if null_stops
+                && values
+                    .iter()
+                    .any(|v| matches!(v, sealdb_types::Datum::Null))
+            {
                 break;
             }
             continue;
-        }
-        // A comparison on an `ENUM` column selects whole members
-        // (`a > 'a'` → members `'b'`, `'c'`; `a > 1` → every member after the
-        // first), so the ranger seeks one point range per surviving member
-        // instead of an open interval over the stored labels.
-        if let Some(members) = enum_member_points(&part.field_type, &bounds_set) {
-            for prefix in &prefixes {
-                for member in &members {
-                    let mut values: Vec<(sealdb_types::Datum, bool)> =
-                        prefix.iter().cloned().map(|value| (value, true)).collect();
-                    values.push((member.clone(), true));
-                    ranges.push(pseudo::KeyRange {
-                        low: values.clone(),
-                        high: values,
-                        low_open: false,
-                        high_open: false,
-                    });
-                }
-            }
-            consumed.extend(part_conjuncts);
-            break;
         }
         // The range stops at this part: every remaining bound becomes a range
         // on the pinned prefix (`(1 1,1 +inf]` for `c2 = 1 and c1 > 1`).
@@ -696,7 +746,12 @@ fn conjunction_key_ranges(
 /// Key order TiDB sorts ranger ranges in (`Range.StartValue`).
 fn compare_key_ranges(a: &pseudo::KeyRange, b: &pseudo::KeyRange) -> std::cmp::Ordering {
     for ((left, _), (right, _)) in a.low.iter().zip(b.low.iter()) {
-        match left.compare(right) {
+        let ord = match (left, right) {
+            // ENUM keys sort by the stored member ordinal, not by label text.
+            (Datum::Enum(left), Datum::Enum(right)) => left.number.cmp(&right.number),
+            _ => left.compare(right),
+        };
+        match ord {
             std::cmp::Ordering::Equal => continue,
             other => return other,
         }
@@ -757,13 +812,7 @@ pub fn index_access_range(
     .then(|| {
         key_ranges
             .iter()
-            .map(|range| {
-                range
-                    .low
-                    .iter()
-                    .map(|(value, _)| value.clone())
-                    .collect()
-            })
+            .map(|range| range.low.iter().map(|(value, _)| value.clone()).collect())
             .collect()
     });
     // The leading-column bounds drive the histogram lookup and the index-merge
@@ -883,9 +932,7 @@ pub fn index_access_range(
                         .then_some((keys.len() as f64).min(stats.count as f64).max(0.0))
                 })
         }
-        (_, Some(keys)) if index.unique && key_len >= index_column_count => {
-            Some(keys.len() as f64)
-        }
+        (_, Some(keys)) if index.unique && key_len >= index_column_count => Some(keys.len() as f64),
         // Mixed-width unique points (`[1 1,1 1], [1 2 3,1 2 3]`): TiDB still
         // charges one row per point range on a UNIQUE index when the table is
         // small / analyzed, rather than collapsing both onto the leading
@@ -996,9 +1043,7 @@ pub fn index_access_range(
         // the scan row count (`where c0 and c0 > '123'` → Selection 1.00 above
         // IndexRangeScan 1.00); pseudo tables still scale by the truthy 2/3.
         rows
-    } else if !pseudo_scan
-        && let Some(stats) = table_stats.filter(|s| s.count > 0)
-    {
+    } else if !pseudo_scan && let Some(stats) = table_stats.filter(|s| s.count > 0) {
         // Residual above a real-stats range uses column histograms
         // (`c = 3` over a 2-row PRIMARY range → Selection 1.00), not the
         // pseudo 1/1000 equal rate that would print 0.00.
@@ -1028,26 +1073,112 @@ pub fn index_access_range(
 /// Convert one range bound to the index column's type (TiDB `ranger` keeps a
 /// typed key so the encoded bound can be compared with the histogram's keys).
 /// `ENUM` member datum for a 1-based ordinal (`a = 2` on `enum('a','b')`).
-fn enum_datum_for_number(field_type: &sealdb_types::FieldType, number: i64) -> Option<Datum> {
-    if number <= 0 {
-        return None;
+/// Ordinal `0` is the invalid member (empty label) a numeric conversion of a
+/// non-positive value yields; a value above the member count clamps to the
+/// last member, matching TiDB's `convertToMysqlEnum` upper-bound path.
+fn enum_datum_for_ordinal(field_type: &sealdb_types::FieldType, ordinal: usize) -> Option<Datum> {
+    let elems = field_type.elems.as_ref()?;
+    if ordinal == 0 {
+        return Some(Datum::Enum(EnumValue::new(Vec::new(), 0)));
     }
-    let label = field_type.elems.as_ref()?.get(number as usize - 1)?;
+    let ordinal = ordinal.min(elems.len());
+    let label = elems.get(ordinal - 1)?;
     Some(Datum::Enum(EnumValue::new(
         label.as_bytes().to_vec(),
-        number as u64,
+        ordinal as u64,
     )))
 }
 
-/// Point values of the `ENUM` members a bound set selects.
+/// Numeric comparison of an `ENUM` bound with the converted member ordinal.
+/// TiDB's `convertPointInPlace` flips inclusivity when converting a bound
+/// rounded or clamped it: an out-of-range constant must keep excluding the
+/// side it lies beyond (`e > 5` seeks `("",+inf]`, `e > -1` seeks `["",+inf]`).
+fn coerce_enum_bound(
+    field_type: &sealdb_types::FieldType,
+    value: Datum,
+    inclusive: bool,
+    is_low: bool,
+) -> Option<(Datum, bool)> {
+    let elems = field_type.elems.as_ref()?;
+    let ordinal = match &value {
+        Datum::Enum(_) | Datum::Bytes(_) | Datum::Bit(_) => return Some((value, inclusive)),
+        Datum::Null => return Some((value, inclusive)),
+        Datum::I64(v) => {
+            if *v <= 0 {
+                0
+            } else {
+                (*v as usize).min(elems.len())
+            }
+        }
+        Datum::U64(v) => (*v as usize).min(elems.len()),
+        Datum::Year(v) => {
+            if *v <= 0 {
+                0
+            } else {
+                (*v as usize).min(elems.len())
+            }
+        }
+        Datum::F64(v) => {
+            if !v.is_finite() || *v <= 0.0 {
+                0
+            } else if *v >= elems.len() as f64 {
+                elems.len()
+            } else {
+                v.round() as usize
+            }
+        }
+        Datum::Decimal(d) => {
+            let v = d.to_f64().ok()?;
+            if !v.is_finite() || v <= 0.0 {
+                0
+            } else if v >= elems.len() as f64 {
+                elems.len()
+            } else {
+                v.round() as usize
+            }
+        }
+        _ => return Some((value, inclusive)),
+    };
+    let datum = enum_datum_for_ordinal(field_type, ordinal)?;
+    let ordering = match &value {
+        Datum::I64(v) => v.cmp(&(ordinal as i64)),
+        Datum::U64(v) => v.cmp(&(ordinal as u64)),
+        Datum::Year(v) => v.cmp(&(ordinal as i64)),
+        Datum::F64(v) => v
+            .partial_cmp(&(ordinal as f64))
+            .unwrap_or(std::cmp::Ordering::Equal),
+        Datum::Decimal(d) => d
+            .to_f64()
+            .ok()?
+            .partial_cmp(&(ordinal as f64))
+            .unwrap_or(std::cmp::Ordering::Equal),
+        _ => std::cmp::Ordering::Equal,
+    };
+    let inclusive = if is_low {
+        match ordering {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal => inclusive,
+        }
+    } else {
+        match ordering {
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Equal => inclusive,
+        }
+    };
+    Some((datum, inclusive))
+}
+
+/// Point values of the `ENUM` members a label bound set selects.
 ///
-/// ENUM index keys hold member *labels*, so ordinal ordering can disagree with
-/// the key order (`enum('c','b','a')` sorts `c < b < a` by ordinal but
-/// `a < b < c` by bytes). Label comparisons (`a > 'a'`) and ordinal ones on a
-/// non-monotonic ENUM (`a > 1`) therefore enumerate the selected members and
-/// seek one point range per member instead of relying on an interval. A
-/// monotonic ENUM keeps the interval shape (`("a" "a","a" +inf]`), because
-/// there the two orderings agree.
+/// TiDB's `handleEnumFromBinOp` iterates every member (including the invalid
+/// index `0` with the empty label) and keeps a point range for each member
+/// whose label satisfies the comparison. Member ordinals decide the range
+/// order, so non-monotonic ENUM labels (`enum('c','b','a')`) still yield one
+/// point seek per member instead of an interval over labels. Numeric bounds
+/// (`e > 2`) keep TiDB's interval shape and are coerced to an ordinal datum
+/// by `coerce_bound`.
 fn enum_member_points(
     field_type: &sealdb_types::FieldType,
     bounds_set: &[pseudo::Bounds],
@@ -1056,28 +1187,16 @@ fn enum_member_points(
         return None;
     }
     let elems = field_type.elems.as_ref()?;
-    // Ordinal bounds (`a > 1`) on an ENUM whose labels ascend with the member
-    // index are equivalent to an open interval over the labels, and that is the
-    // shape TiDB's ranger produces (`("a" "a","a" +inf]`). Only non-monotonic
-    // labels (`enum('c','b','a')`) need explicit point seeks.
-    let has_label_bound = bounds_set
+    if !bounds_set
         .iter()
-        .any(|(low, high)| bounds_have_label(low, high));
-    let monotonic = elems
-        .windows(2)
-        .all(|pair| pair[0].as_bytes() < pair[1].as_bytes());
-    if !has_label_bound && monotonic {
+        .any(|(low, high)| bounds_have_label(low, high))
+    {
         return None;
     }
-    let mut points: Vec<Datum> = Vec::new();
-    for (pos, label) in elems.iter().enumerate() {
-        let member = Datum::Enum(EnumValue::new(label.as_bytes().to_vec(), pos as u64 + 1));
-        let selected = bounds_set.iter().any(|(low, high)| {
-            // Ordinal bounds (`e > 2`) were coerced to an ENUM datum and
-            // compare by member index; label bounds stay strings and compare
-            // by label, matching TiDB's `e > 'b'` semantics.
+    let selected = |member: &Datum| {
+        bounds_set.iter().any(|(low, high)| {
             let above = match low {
-                Some((value, inclusive)) => match compare_member(&member, value) {
+                Some((value, inclusive)) => match compare_member(member, value) {
                     std::cmp::Ordering::Greater => true,
                     std::cmp::Ordering::Equal => *inclusive,
                     std::cmp::Ordering::Less => false,
@@ -1085,7 +1204,7 @@ fn enum_member_points(
                 None => true,
             };
             let below = match high {
-                Some((value, inclusive)) => match compare_member(&member, value) {
+                Some((value, inclusive)) => match compare_member(member, value) {
                     std::cmp::Ordering::Less => true,
                     std::cmp::Ordering::Equal => *inclusive,
                     std::cmp::Ordering::Greater => false,
@@ -1093,12 +1212,20 @@ fn enum_member_points(
                 None => true,
             };
             above && below
-        });
-        if selected && !points.contains(&member) {
+        })
+    };
+    let mut points: Vec<Datum> = Vec::new();
+    let zero = Datum::Enum(EnumValue::new(Vec::new(), 0));
+    if selected(&zero) {
+        points.push(zero);
+    }
+    for (pos, label) in elems.iter().enumerate() {
+        let member = Datum::Enum(EnumValue::new(label.as_bytes().to_vec(), pos as u64 + 1));
+        if selected(&member) {
             points.push(member);
         }
     }
-    (!points.is_empty()).then_some(points)
+    Some(points)
 }
 
 /// Does either side of a bound come from a string label (`e > 'b'`) rather
@@ -1120,8 +1247,12 @@ fn compare_member(member: &Datum, bound: &Datum) -> std::cmp::Ordering {
 fn coerce_bound(
     field_type: &sealdb_types::FieldType,
     bound: Option<(sealdb_types::Datum, bool)>,
+    is_low: bool,
 ) -> Option<(sealdb_types::Datum, bool)> {
     let (value, inclusive) = bound?;
+    if field_type.tp == sealdb_types::field_type::TYPE_ENUM {
+        return coerce_enum_bound(field_type, value, inclusive, is_low);
+    }
     let value = match field_type.tp {
         // A `DATE` key part is written as its date text (`2001-06-17`), while
         // a string constant compared with a DATE column is folded to a
@@ -1140,12 +1271,6 @@ fn coerce_bound(
                 sealdb_types::Datum::Time(t)
             }
             _ => value,
-        },
-        // An `ENUM` key part stores the member label, so a numeric bound is
-        // the member's ordinal (`a > 1` seeks past the first member).
-        sealdb_types::field_type::TYPE_ENUM => match &value {
-            sealdb_types::Datum::Enum(_) | sealdb_types::Datum::Bytes(_) => value,
-            other => enum_datum_for_number(field_type, other.as_i64().ok()?)?,
         },
         // A REAL key part is a float: `e = 3` seeks the encoded `3.0`, so an
         // integer (or decimal) literal has to take the column's type first or
@@ -1226,8 +1351,8 @@ fn ranger_bounds(
         .filter_map(|(low, high)| {
             // Ranger converts each bound to the key column's type before
             // building the key (`a < 5429` on a DECIMAL column).
-            let low = coerce_bound(field_type, low);
-            let high = coerce_bound(field_type, high);
+            let low = coerce_bound(field_type, low, true);
+            let high = coerce_bound(field_type, high, false);
             if !unsigned_numeric {
                 return Some((low, high));
             }
@@ -1239,7 +1364,7 @@ fn ranger_bounds(
             }
             let low = match low {
                 Some((value, _)) if negative_datum(&value) => {
-                    coerce_bound(field_type, Some((sealdb_types::Datum::I64(0), true)))
+                    coerce_bound(field_type, Some((sealdb_types::Datum::I64(0), true)), true)
                 }
                 other => other,
             };

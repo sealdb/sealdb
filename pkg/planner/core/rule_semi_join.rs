@@ -241,6 +241,28 @@ fn rewrite_apply(
         match try_semi_spec(&plan, &item, is, current_db) {
             Some(spec) => {
                 let left_table = plan_table(&plan).unwrap_or_else(|| spec.right_table.clone());
+                // Clustered integer handles on both sides: TiDB orders the two
+                // scans and joins with MergeJoin instead of building a hash
+                // table. For `IN` rewritten to an inner join this still holds
+                // (the handle is unique, so no de-dup aggregate is needed),
+                // unless a HASH_JOIN_BUILD/PROBE hint pins the build side.
+                let to_inner = spec.dedup_in && super::insubq_to_join_and_agg();
+                if matches!(spec.tp, JoinType::Semi | JoinType::Anti) || to_inner {
+                    let force_hash =
+                        to_inner && super::planbuilder::hash_join_side_hint().is_some();
+                    if !force_hash
+                        && let Some(merge) = natural_handle_merge_spec_join(
+                            &plan,
+                            &spec,
+                            if to_inner { JoinType::Inner } else { spec.tp },
+                            is,
+                            current_db,
+                        )
+                    {
+                        plan = merge;
+                        continue;
+                    }
+                }
                 if let Some(outer_filter) = spec.outer_filter {
                     plan = push_isnull_filter(plan, outer_filter);
                 }
@@ -255,7 +277,15 @@ fn rewrite_apply(
                     && let Some(keys) = in_eq_key_columns(&spec.on, true)
                 {
                     multi_key = keys.len() > 1;
-                    right = dedup_in_right(right, &keys, &spec.right_table, current_db, stats);
+                    if !inner_key_is_unique(&keys, &spec.right_physical, is, current_db) {
+                        right = dedup_in_right(
+                            right,
+                            &keys,
+                            &spec.right_table,
+                            current_db,
+                            stats,
+                        );
+                    }
                     tp = JoinType::Inner;
                 }
                 // The rewritten inner join rejects NULL keys on both sides:
@@ -297,6 +327,19 @@ fn rewrite_apply(
                         }),
                     );
                 }
+                // Mark an `IN` subquery rewritten to an inner join so the
+                // executor keeps emitting only the outer side's columns even
+                // when a unique inner key let the build de-dup aggregate be
+                // elided (`idx` on the build side would otherwise print the
+                // inner columns too).
+                if tp == JoinType::Inner && spec.dedup_in && super::insubq_to_join_and_agg() {
+                    on = and_expr(
+                        on,
+                        ExprNode::Value(ValueExpr {
+                            datum: Datum::Bytes(IN_REWRITE_MARKER.as_bytes().to_vec()),
+                        }),
+                    );
+                }
                 // TiDB sizes the `IN`-rewritten inner join from the probe rows:
                 // the de-duplicated build keeps at most one match per probe
                 // row, so a row-constructor join never multiplies the probe.
@@ -319,6 +362,214 @@ fn rewrite_apply(
         }
     }
     wrap_leftover(plan, leftover)
+}
+
+/// TiDB orders both inputs of a semi/anti/IN-inner join when they scan in
+/// handle order and the join key is each table's single integer clustered
+/// handle. The null-rejection filters derived for hash joins are not emitted
+/// on this path.
+fn natural_handle_merge_spec_join(
+    left_plan: &PhysicalPlan,
+    spec: &SemiSpec,
+    tp: JoinType,
+    is: Option<&sealdb_infoschema::InfoSchema>,
+    current_db: &str,
+) -> Option<PhysicalPlan> {
+    let is = is?;
+    let left = clean_ordered_handle_reader(left_plan)?;
+    let right = clean_ordered_handle_reader(&spec.right)?;
+    let left_alias = match &left {
+        PhysicalPlan::TableReader { table, .. } => table.clone(),
+        _ => return None,
+    };
+    let right_alias = match &right {
+        PhysicalPlan::TableReader { table, .. } => table.clone(),
+        _ => return None,
+    };
+    let left_phys = super::planbuilder::explain_physical_table(&left_alias)
+        .unwrap_or_else(|| left_alias.clone());
+    let right_phys = spec.right_physical.clone();
+    let left_info = is.table_by_name(current_db, &left_phys)?;
+    let right_info = is.table_by_name(current_db, &right_phys)?;
+    if left_info.is_view()
+        || right_info.is_view()
+        || left_info.partition.is_some()
+        || right_info.partition.is_some()
+    {
+        return None;
+    }
+    let left_key = single_int_clustered_key(left_info)?;
+    let right_key = single_int_clustered_key(right_info)?;
+    // Exactly one executable cross-table equality must remain in ON.
+    let mut key_pair: Option<(String, String)> = None;
+    for cond in spec.on.split_cnf_all() {
+        if matches!(&cond, ExprNode::Value(v) if matches!(v.datum, Datum::Bytes(_))) {
+            continue;
+        }
+        let ExprNode::Binary(bin) = cond else {
+            return None;
+        };
+        if bin.op != Op::Eq {
+            return None;
+        }
+        let (ExprNode::Column(lc), ExprNode::Column(rc)) = (bin.left.as_ref(), bin.right.as_ref())
+        else {
+            return None;
+        };
+        let rc_on_right = rc.table.as_deref().is_some_and(|table| {
+            table.eq_ignore_ascii_case(&right_alias) || table.eq_ignore_ascii_case(&right_phys)
+        });
+        let lc_on_left = lc.table.as_deref().is_some_and(|table| {
+            table.eq_ignore_ascii_case(&left_alias) || table.eq_ignore_ascii_case(&left_phys)
+        });
+        let lc_on_right = lc.table.as_deref().is_some_and(|table| {
+            table.eq_ignore_ascii_case(&right_alias) || table.eq_ignore_ascii_case(&right_phys)
+        });
+        let rc_on_left = rc.table.as_deref().is_some_and(|table| {
+            table.eq_ignore_ascii_case(&left_alias) || table.eq_ignore_ascii_case(&left_phys)
+        });
+        let pair = if lc_on_left && rc_on_right {
+            (lc.name.clone(), rc.name.clone())
+        } else if rc_on_left && lc_on_right {
+            (rc.name.clone(), lc.name.clone())
+        } else {
+            return None;
+        };
+        if key_pair.is_some() {
+            return None;
+        }
+        key_pair = Some(pair);
+    }
+    let (left_col, right_col) = key_pair?;
+    if !left_col.eq_ignore_ascii_case(&left_key) || !right_col.eq_ignore_ascii_case(&right_key) {
+        return None;
+    }
+    let left_q = format!("{current_db}.{left_phys}.{left_key}");
+    let right_q = format!("{current_db}.{right_phys}.{right_key}");
+    let label = match tp {
+        JoinType::Inner => "inner join",
+        JoinType::Anti => "anti semi join",
+        _ => "semi join",
+    };
+    let side_rows = super::explain::est_rows(&left).min(super::explain::est_rows(&right));
+    let est_rows = match tp {
+        JoinType::Inner => Some(side_rows * 1.25),
+        _ => Some(side_rows * 0.8),
+    };
+    Some(PhysicalPlan::MergeJoin {
+        est_rows,
+        left: Box::new(left),
+        right: Box::new(right),
+        left_table: left_alias.clone(),
+        right_table: right_alias.clone(),
+        left_key: left_q.clone(),
+        right_key: right_q.clone(),
+        tp,
+        info: Some(format!("{label}, left key:{left_q}, right key:{right_q}")),
+        on: spec.on.clone(),
+    })
+}
+
+/// A plain full table scan whose only pushed predicate (if any) is the
+/// derived null-rejection from the join key; returned in handle order.
+fn clean_ordered_handle_reader(plan: &PhysicalPlan) -> Option<PhysicalPlan> {
+    let PhysicalPlan::TableReader {
+        table,
+        partitions,
+        partition_names,
+        partition_access,
+        row_count,
+        stats_pseudo,
+        data_limit,
+        filter_est,
+        range_scan,
+        pushed,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    if !partitions.is_empty() || range_scan.is_some() || data_limit.is_some() {
+        return None;
+    }
+    if let Some(pushed) = pushed {
+        for conjunct in pushed.split_cnf_all() {
+            let text = conjunct.restore_string().to_ascii_lowercase();
+            let not_null = text.starts_with("not(isnull(")
+                || (text.starts_with("not") && text.contains("is null"));
+            if !not_null {
+                return None;
+            }
+        }
+    }
+    Some(PhysicalPlan::TableReader {
+        table: table.clone(),
+        partitions: partitions.clone(),
+        partition_names: partition_names.clone(),
+        partition_access: partition_access.clone(),
+        row_count: *row_count,
+        stats_pseudo: *stats_pseudo,
+        data_limit: *data_limit,
+        filter_est: filter_est.clone(),
+        range_scan: range_scan.clone(),
+        keep_order: true,
+        pushed: None,
+    })
+}
+
+fn inner_key_is_unique(
+    keys: &[String],
+    table: &str,
+    is: Option<&sealdb_infoschema::InfoSchema>,
+    current_db: &str,
+) -> bool {
+    let physical = super::planbuilder::explain_physical_table(table)
+        .unwrap_or_else(|| table.to_string());
+    let Some(info) = is.and_then(|is| is.table_by_name(current_db, &physical)) else {
+        return false;
+    };
+    if keys.is_empty() {
+        return false;
+    }
+    info.indices.iter().any(|index| {
+        (index.unique || index.primary)
+            && index.columns.len() == keys.len()
+            && keys.iter().all(|key| {
+                index
+                    .columns
+                    .iter()
+                    .any(|col| col.name.o().eq_ignore_ascii_case(key))
+            })
+            && keys.iter().all(|key| {
+                info.columns
+                    .iter()
+                    .find(|col| col.name.o().eq_ignore_ascii_case(key))
+                    .is_some_and(|col| {
+                        col.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0
+                    })
+            })
+    })
+}
+
+fn single_int_clustered_key(info: &sealdb_meta::model::table::TableInfo) -> Option<String> {
+    if !(info.pk_is_handle || info.common_handle) {
+        return None;
+    }
+    let pk = info.indices.iter().find(|index| index.primary)?;
+    if pk.columns.len() != 1 || pk.columns[0].length >= 0 {
+        return None;
+    }
+    let key = info.clustered_prefix_column()?.name.o().to_string();
+    let column = info
+        .columns
+        .iter()
+        .find(|col| col.name.o().eq_ignore_ascii_case(&key))?;
+    if column.field_type.is_unsigned()
+        || column.field_type.eval_type() != sealdb_types::field_type::EvalType::Int
+    {
+        return None;
+    }
+    Some(key)
 }
 
 /// Pin a reader's null-rejected cardinality from exact column statistics: each
@@ -926,6 +1177,11 @@ fn recursive_exists_cte_apply(
 /// Names the executor recognizes as the `NOT IN` null-aware anti marker.
 pub const NOT_IN_MARKER: &str = "__NOT_IN__";
 
+/// `Bytes(IN_REWRITE_MARKER)`: tags an inner join rewritten from a non-correlated
+/// `IN` subquery so the executor keeps only the outer side's columns even when
+/// the build side was left un-aggregated (unique key).
+pub const IN_REWRITE_MARKER: &str = "__SEALDB_IN_REWRITE__";
+
 /// `Bytes(NOT_IN_MARKER)`: tags an anti join as `NOT IN` (three-valued logic).
 fn not_in_marker() -> ExprNode {
     ExprNode::Value(ValueExpr {
@@ -982,10 +1238,15 @@ fn try_semi_spec(
     current_db: &str,
 ) -> Option<SemiSpec> {
     match expr {
-        ExprNode::Exists(exists) => exists
-            .query
-            .as_select()
-            .and_then(|query| from_exists(exists.not, query, plan_table(outer).as_deref())),
+        ExprNode::Exists(exists) => exists.query.as_select().and_then(|query| {
+            from_exists(
+                exists.not,
+                query,
+                plan_table(outer).as_deref(),
+                is,
+                current_db,
+            )
+        }),
         ExprNode::InSubquery(sub) => sub.query.as_select().and_then(|query| {
             from_in(
                 &sub.expr,
@@ -1040,14 +1301,23 @@ fn is_agg_name(name: &str) -> bool {
 
 /// Correlated `EXISTS` / `NOT EXISTS` with a single equality that mentions
 /// both the inner table and some outer table.
-fn from_exists(not: bool, query: &SelectStmt, outer_table: Option<&str>) -> Option<SemiSpec> {
+fn from_exists(
+    not: bool,
+    query: &SelectStmt,
+    outer_table: Option<&str>,
+    is: Option<&sealdb_infoschema::InfoSchema>,
+    current_db: &str,
+) -> Option<SemiSpec> {
     if query_has_aggregation(query) {
         return None;
     }
     // `/*+ SEMI_JOIN_REWRITE() */` on the subquery: TiDB turns the semi join
     // into an inner join against a de-duplicated inner side (one distinct key
     // set). `NOT EXISTS` keeps the semi/anti semantics.
-    if !not && let Some(spec) = from_exists_semi_join_rewrite(query) {
+    if !not
+        && let Some(spec) =
+            from_exists_semi_join_rewrite(query, outer_table, is, current_db)
+    {
         return Some(spec);
     }
     if let Some(inner) = simple_inner(query) {
@@ -1241,7 +1511,12 @@ fn derive_comparison_null_rejects(
 /// TiDB removes the correlated semi join and joins the outer side against the
 /// distinct inner key set (`HashAgg(firstrow(key))`), with the aggregate
 /// partially pushed into the coprocessor (`data:HashAgg`).
-fn from_exists_semi_join_rewrite(query: &SelectStmt) -> Option<SemiSpec> {
+fn from_exists_semi_join_rewrite(
+    query: &SelectStmt,
+    outer_table: Option<&str>,
+    is: Option<&sealdb_infoschema::InfoSchema>,
+    current_db: &str,
+) -> Option<SemiSpec> {
     if !query
         .text
         .to_ascii_lowercase()
@@ -1253,9 +1528,8 @@ fn from_exists_semi_join_rewrite(query: &SelectStmt) -> Option<SemiSpec> {
     let selection = query.selection.as_ref()?;
     let (on, _) = split_semi_pred(selection, &inner.name)?;
     let inner_physical = inner.physical.as_deref().unwrap_or(&inner.name).to_string();
-    let (inner_nulls, outer_nulls) =
-        derive_comparison_null_rejects(&on.split_cnf_all(), &inner.name, &inner_physical);
     let mut keys: Vec<String> = Vec::new();
+    let mut outer_keys: Vec<String> = Vec::new();
     for cond in on.split_cnf_all() {
         let ExprNode::Binary(bin) = cond else {
             continue;
@@ -1271,17 +1545,97 @@ fn from_exists_semi_join_rewrite(query: &SelectStmt) -> Option<SemiSpec> {
                 table.eq_ignore_ascii_case(&inner.name)
                     || table.eq_ignore_ascii_case(&inner_physical)
             });
-            if on_inner && !keys.iter().any(|key| key.eq_ignore_ascii_case(&col.name)) {
-                keys.push(col.name.clone());
+            if on_inner {
+                if !keys.iter().any(|key| key.eq_ignore_ascii_case(&col.name)) {
+                    keys.push(col.name.clone());
+                }
+            } else if let Some(outer) = outer_table
+                && col.table.as_deref().is_some_and(|table| {
+                    table.eq_ignore_ascii_case(outer)
+                        || table.eq_ignore_ascii_case(
+                            &super::planbuilder::explain_physical_table(outer)
+                                .unwrap_or_else(|| outer.to_string()),
+                        )
+                })
+                && !outer_keys.iter().any(|key| key.eq_ignore_ascii_case(&col.name))
+            {
+                outer_keys.push(col.name.clone());
             }
         }
     }
     if keys.is_empty() {
         return None;
     }
+    // Primary-key join keys are NOT NULL, so TiDB derives no `not(isnull())`
+    // filters (and no 0.999 row deduction) on either side.
+    let keys_not_null = outer_table.is_some_and(|outer| {
+        let outer_phys = super::planbuilder::explain_physical_table(outer)
+            .unwrap_or_else(|| outer.to_string());
+        outer_keys.len() == keys.len()
+            && outer_keys
+                .iter()
+                .all(|key| table_column_not_null(is, current_db, &outer_phys, key))
+            && keys
+                .iter()
+                .all(|key| table_column_not_null(is, current_db, &inner_physical, key))
+    });
+    let (inner_nulls, outer_nulls) = if keys_not_null {
+        (None, None)
+    } else {
+        derive_comparison_null_rejects(&on.split_cnf_all(), &inner.name, &inner_physical)
+    };
+    // Render the semi/anti join equal list with the outer column first.
+    let orient_on = |expr: &ExprNode| -> ExprNode {
+        let ExprNode::Binary(bin) = expr else {
+            return expr.clone();
+        };
+        if bin.op != Op::Eq {
+            return expr.clone();
+        }
+        let inner_on_left = match bin.left.as_ref() {
+            ExprNode::Column(col) => col.table.as_deref().is_some_and(|table| {
+                table.eq_ignore_ascii_case(&inner.name)
+                    || table.eq_ignore_ascii_case(&inner_physical)
+            }),
+            _ => false,
+        };
+        let inner_on_right = match bin.right.as_ref() {
+            ExprNode::Column(col) => col.table.as_deref().is_some_and(|table| {
+                table.eq_ignore_ascii_case(&inner.name)
+                    || table.eq_ignore_ascii_case(&inner_physical)
+            }),
+            _ => false,
+        };
+        if inner_on_left && !inner_on_right {
+            ExprNode::Binary(BinaryOpExpr {
+                op: Op::Eq,
+                left: bin.right.clone(),
+                right: bin.left.clone(),
+                single_cnf_item: false,
+            })
+        } else {
+            expr.clone()
+        }
+    };
+    let on = ExprNode::compose_cnf(
+        on.split_cnf_all().iter().map(orient_on).collect(),
+    )?;
+    // A single clustered integer handle can be scanned in key order, letting
+    // the de-dup aggregate run as a streaming aggregation.
+    let stream_handle = keys.len() == 1
+        && inner_nulls.is_none()
+        && is
+            .and_then(|is| is.table_by_name(current_db, &inner_physical))
+            .and_then(single_int_clustered_key)
+            .is_some_and(|key| key.eq_ignore_ascii_case(&keys[0]));
     let mut right = PhysicalPlan::table_reader(inner.name.clone(), Vec::new());
     if let Some(filter) = inner_nulls {
         right = push_isnull_filter(right, filter);
+    }
+    if stream_handle
+        && let Some(ordered) = clean_ordered_handle_reader(&right)
+    {
+        right = ordered;
     }
     let scan_est = super::explain::est_rows(&right);
     let qualifier = keys
@@ -1309,12 +1663,13 @@ fn from_exists_semi_join_rewrite(query: &SelectStmt) -> Option<SemiSpec> {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let right = PhysicalPlan::hash_agg_cop(
-        right,
-        format!("group by:{qualifier}, funcs:{funcs}"),
-        format!("group by:{qualifier}, "),
-        scan_est * 0.8,
-    );
+    let info = format!("group by:{qualifier}, funcs:{funcs}");
+    let cop_info = format!("group by:{qualifier}, ");
+    let right = if stream_handle {
+        PhysicalPlan::stream_agg(right, info, cop_info, scan_est * 0.8)
+    } else {
+        PhysicalPlan::hash_agg_cop(right, info, cop_info, scan_est * 0.8)
+    };
     Some(SemiSpec {
         tp: JoinType::Inner,
         right_table: inner.name.clone(),
@@ -1324,6 +1679,23 @@ fn from_exists_semi_join_rewrite(query: &SelectStmt) -> Option<SemiSpec> {
         dedup_in: false,
         right_physical: inner_physical,
     })
+}
+
+fn table_column_not_null(
+    is: Option<&sealdb_infoschema::InfoSchema>,
+    current_db: &str,
+    table: &str,
+    column: &str,
+) -> bool {
+    is.and_then(|is| is.table_by_name(current_db, table))
+        .and_then(|info| {
+            info.columns
+                .iter()
+                .find(|col| col.name.o().eq_ignore_ascii_case(column))
+        })
+        .is_some_and(|col| {
+            col.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0
+        })
 }
 
 fn from_exists_cte(not: bool, query: &SelectStmt, outer_table: Option<&str>) -> Option<SemiSpec> {
@@ -1461,8 +1833,14 @@ fn inner_filter_index_plan(
     // side must plan the inner select the same way instead of falling back to
     // a full table scan with root `Selection`s.
     let plan = plan.or_else(|| {
-        let hinted = select.text.to_ascii_lowercase().contains("use_index_merge(");
-        let has_or = filter.split_cnf().iter().any(|item| item.split_dnf().len() > 1);
+        let hinted = select
+            .text
+            .to_ascii_lowercase()
+            .contains("use_index_merge(");
+        let has_or = filter
+            .split_cnf()
+            .iter()
+            .any(|item| item.split_dnf().len() > 1);
         if !hinted && !has_or {
             return None;
         }
@@ -1703,36 +2081,70 @@ fn from_in(
         spec.right_physical = inner_physical.to_string();
         return Some(spec);
     }
-    // Correlated IN → semi join with equal + other cond (TiDB decorrelate).
+    // Correlated IN → semi join. Every cross-table equality (the correlated
+    // predicates plus the IN operand equality) becomes a hash key; TiDB lists
+    // the correlated keys first, then the IN key. Non-equality correlated
+    // predicates stay as `other cond`.
     let outer = outer_table?;
-    let mut cond_exprs = vec![equal.clone()];
-    cond_exprs.extend(other_conds.iter().cloned());
-    let right_nulls = not_isnull_cols(&cond_exprs, &inner.name);
-    let left_nulls = not_isnull_cols(&cond_exprs, outer);
+    let mut equal_keys: Vec<ExprNode> = Vec::new();
+    let mut residual: Vec<ExprNode> = Vec::new();
+    for cond in &other_conds {
+        if is_eq_across_tables_any(cond, &inner.name) {
+            equal_keys.push(cond.clone());
+        } else {
+            residual.push(cond.clone());
+        }
+    }
+    equal_keys.push(equal.clone());
+    let mut cond_exprs = equal_keys.clone();
+    cond_exprs.extend(residual.iter().cloned());
+    let right_nulls = nullable_not_isnull_cols(&cond_exprs, &inner.name, is, current_db);
+    let left_nulls = nullable_not_isnull_cols(&cond_exprs, outer, is, current_db);
     let mut right = PhysicalPlan::table_reader(inner.name.clone(), Vec::new());
     if let Some(filter) = merge_filters(inner_filter, right_nulls) {
         right = push_isnull_filter(right, filter);
     }
-    let info = format!(
-        "{join_label}, equal:[{}], other cond:{}",
-        explain_semi_eq(
-            &outer_expr,
-            &inner_expr,
+    let mut equal_info = Vec::with_capacity(equal_keys.len());
+    for eq in &equal_keys {
+        let ExprNode::Binary(bin) = eq else { continue };
+        let (outer, inn) =
+            if col_table(&bin.left).is_some_and(|t| t.eq_ignore_ascii_case(&inner.name)) {
+                (bin.right.as_ref(), bin.left.as_ref())
+            } else {
+                (bin.left.as_ref(), bin.right.as_ref())
+            };
+        equal_info.push(explain_semi_eq(
+            outer,
+            inn,
             Some((&inner.name, inner_physical)),
-        ),
-        other_conds
-            .iter()
-            .map(|c| explain_semi_pred_inner(c, &inner.name, inner_physical))
-            .collect::<Vec<_>>()
-            .join(", ")
+        ));
+    }
+    let mut info = format!("{join_label}, equal:[{}]", equal_info.join(" "));
+    if !residual.is_empty() {
+        info.push_str(", other cond:");
+        info.push_str(
+            &residual
+                .iter()
+                .map(|c| explain_semi_pred_inner(c, &inner.name, inner_physical))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    let mut on = ExprNode::compose_cnf(equal_keys)?;
+    if !residual.is_empty() {
+        on = and_expr(on, ExprNode::compose_cnf(residual)?);
+    }
+    on = and_expr(
+        on,
+        ExprNode::Value(ValueExpr {
+            datum: Datum::Bytes(info.into_bytes()),
+        }),
     );
     Some(SemiSpec {
         tp: join_tp,
         right_table: inner.name.clone(),
         right,
-        on: ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(info.into_bytes()),
-        }),
+        on,
         outer_filter: left_nulls,
         dedup_in: false,
         right_physical: inner_physical.to_string(),
@@ -1821,7 +2233,8 @@ pub(super) fn dedup_in_right(
             })
         })
         .collect();
-    let null_filter = ExprNode::compose_cnf(null_filters.clone()).expect("dedup keys are non-empty");
+    let null_filter =
+        ExprNode::compose_cnf(null_filters.clone()).expect("dedup keys are non-empty");
     // Clustered under an `IndexMerge`, the null rejection becomes part of the
     // merge's probe filter (`Selection(Probe) not(isnull(…)), <residual>`), the
     // way TiDB folds a pushed-down predicate into the merge root: the merge
@@ -1976,8 +2389,7 @@ fn reader_reads_extra_column(plan: &PhysicalPlan, table: &str, keys: &[String]) 
     let mut cols = Vec::new();
     collect_filter_columns(plan, &mut cols);
     cols.iter().any(|(tbl, name)| {
-        tbl.as_deref()
-            .is_none_or(|t| t.eq_ignore_ascii_case(table))
+        tbl.as_deref().is_none_or(|t| t.eq_ignore_ascii_case(table))
             && !keys.iter().any(|key| key.eq_ignore_ascii_case(name))
     })
 }
@@ -2725,11 +3137,7 @@ fn in_eq_key_columns(on: &ExprNode, inner: bool) -> Option<Vec<String>> {
         };
         keys.push(col.name.clone());
     }
-    if keys.is_empty() {
-        None
-    } else {
-        Some(keys)
-    }
+    if keys.is_empty() { None } else { Some(keys) }
 }
 
 /// `key` column references qualified by `table`, for helpers that take column

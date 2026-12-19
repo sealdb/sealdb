@@ -1144,6 +1144,7 @@ pub struct SetOprStmt {
     pub limit: Option<u64>,
     pub offset: Option<u64>,
     pub with: Option<WithClause>,
+    pub text: String,
 }
 
 impl SetOprStmt {

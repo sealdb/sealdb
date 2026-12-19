@@ -212,13 +212,13 @@ fn take_tidb_table_options() -> (Option<u32>, Option<u32>, Option<String>) {
 }
 use sealdb_errno::{
     ERR_BAD_FIELD, ERR_COLLATION_CHARSET_MISMATCH, ERR_CONFLICTING_DECLARATIONS,
-    ERR_INVALID_LATERAL_JOIN,
     ERR_CTE_RECURSIVE_REQUIRES_NONRECURSIVE_FIRST, ERR_DUP_FIELDNAME, ERR_ILLEGAL_VALUE_FOR_TYPE,
-    ERR_INCORRECT_USAGE, ERR_INVALID_DEFAULT, ERR_PARSE_ERROR, ERR_PRIMARY_KEY_ON_EXPR_COLUMN,
-    ERR_TABLE_MUST_HAVE_COLUMNS, ERR_TABLE_OPTION_INSERT_METHOD_UNSUPPORTED,
-    ERR_TABLE_OPTION_UNION_UNSUPPORTED, ERR_TOO_BIG_PRECISION, ERR_TTL_MULTI_SCHEMA_CHANGE,
-    ERR_TTL_NO_CONFIG, ERR_TTL_TEMPORARY_TABLE, ERR_UNKNOWN_CHARACTER_SET, ERR_UNKNOWN_ERROR,
-    ERR_UNSUPPORTED, ERR_UNSUPPORTED_DDL_OPERATION, Error, Result,
+    ERR_INCORRECT_USAGE, ERR_INVALID_DEFAULT, ERR_INVALID_LATERAL_JOIN, ERR_PARSE_ERROR,
+    ERR_PRIMARY_KEY_ON_EXPR_COLUMN, ERR_TABLE_MUST_HAVE_COLUMNS,
+    ERR_TABLE_OPTION_INSERT_METHOD_UNSUPPORTED, ERR_TABLE_OPTION_UNION_UNSUPPORTED,
+    ERR_TOO_BIG_PRECISION, ERR_TTL_MULTI_SCHEMA_CHANGE, ERR_TTL_NO_CONFIG, ERR_TTL_TEMPORARY_TABLE,
+    ERR_UNKNOWN_CHARACTER_SET, ERR_UNKNOWN_ERROR, ERR_UNSUPPORTED, ERR_UNSUPPORTED_DDL_OPERATION,
+    Error, Result,
 };
 use sealdb_types::{Datum, parse_date_literal, parse_time_literal, parse_timestamp_literal};
 use sqlparser::ast::{
@@ -15560,8 +15560,12 @@ fn expand_datetime_interval(
             "Unsupported INTERVAL partitioning, only supports YEAR, QUARTER, MONTH, WEEK, DAY, HOUR, MINUTE and SECOND as time unit",
         )
     };
-    let bad_value =
-        || Error::new(8200, "Unsupported INTERVAL partitioning: Error when generating partition values");
+    let bad_value = || {
+        Error::new(
+            8200,
+            "Unsupported INTERVAL partitioning: Error when generating partition values",
+        )
+    };
     let (first_days, first_secs) = parse_interval_datetime(first).ok_or_else(bad_value)?;
     let (last_days, last_secs) = parse_interval_datetime(last).ok_or_else(bad_value)?;
     let first_text = format_interval_datetime(first_days, first_secs);
@@ -16439,6 +16443,7 @@ fn lower_set_opr(query: &Query) -> Result<SetOprStmt> {
         limit,
         offset,
         with: None,
+        text: query.to_string(),
     })
 }
 

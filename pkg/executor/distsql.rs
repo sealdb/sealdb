@@ -466,6 +466,8 @@ pub struct IndexMergeExecutor {
     order_desc: bool,
     /// Limit carried by the merge root (`limit embedded(offset, count)`).
     limit: Option<(u64, u64)>,
+    /// Project TiDB's `_tidb_rowid` (the heap table handle) as an extra column.
+    with_rowid: bool,
     schema: Vec<String>,
     rows: Vec<Vec<Datum>>,
     emitted: bool,
@@ -489,6 +491,7 @@ impl IndexMergeExecutor {
         order_column: Option<String>,
         order_desc: bool,
         limit: Option<(u64, u64)>,
+        with_rowid: bool,
     ) -> Self {
         Self {
             domain,
@@ -506,6 +509,7 @@ impl IndexMergeExecutor {
             order_column,
             order_desc,
             limit,
+            with_rowid,
             schema: Vec::new(),
             rows: Vec::new(),
             emitted: false,
@@ -538,13 +542,20 @@ impl Executor for IndexMergeExecutor {
         } else {
             info.physical_ids()
         };
+        let expose_rowid = self.with_rowid && !info.pk_is_handle;
         // A clustered-PK arm scans the table rows themselves, so the whole
         // table is the row-ID superset; the WHERE filter below prunes it to the
         // merge's exact result.
         let mut rows: Vec<Vec<Datum>> = if self.paths.iter().any(|path| path.table_range) {
             crate::table_reader::scan_table(&self.txn, &info, self.lock, self.wait, &physical)?
                 .into_iter()
-                .map(|row| row.values)
+                .map(|row| {
+                    let mut values = row.values;
+                    if expose_rowid {
+                        values.push(Datum::I64(row.handle));
+                    }
+                    values
+                })
                 .collect()
         } else {
             let arms = if self.paths.is_empty() {
@@ -659,6 +670,10 @@ impl Executor for IndexMergeExecutor {
                             continue;
                         }
                         if seen.insert((physical_id, handle)) {
+                            let mut row = row;
+                            if expose_rowid {
+                                row.push(Datum::I64(handle));
+                            }
                             arm_rows.push(row);
                         }
                     }
@@ -668,19 +683,7 @@ impl Executor for IndexMergeExecutor {
                     let row_key = encode_row_key_with_handle(physical_id, handle);
                     let raw = txn.get_locked(row_key.as_bytes(), self.lock, self.wait)?;
                     if let Some(raw) = raw {
-                        let decoded = decode_row(&raw, &info.col_field_types());
-                        rows.push(
-                            info.columns
-                                .iter()
-                                .map(|col| {
-                                    decoded
-                                        .iter()
-                                        .find(|(id, _)| *id == col.id)
-                                        .map(|(_, v)| v.clone())
-                                        .unwrap_or(Datum::Null)
-                                })
-                                .collect(),
-                        );
+                        rows.push(decode_lookup_row(&info, &raw, expose_rowid, handle));
                     }
                 }
                 rows.append(&mut arm_rows);
@@ -702,6 +705,9 @@ impl Executor for IndexMergeExecutor {
                 Some(&filter),
                 Some(&info),
             )?;
+        }
+        if expose_rowid {
+            self.schema.push("\u{1}_tidb_rowid".to_string());
         }
         // An arm-ordered merge (`keep order:true`) yields the ORDER BY order;
         // a DESC order sorts the merged result backwards.

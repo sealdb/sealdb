@@ -475,11 +475,7 @@ fn try_eval(expr: &ExprNode) -> Option<ExprNode> {
 /// Whether the statement's single FROM table is partitioned. Conflicting
 /// ranges on partitioned tables stay as predicates so prune can emit
 /// `partition:dual` instead of folding the whole plan to `TableDual`.
-fn from_is_partitioned(
-    select: &SelectStmt,
-    is: Option<&InfoSchema>,
-    current_db: &str,
-) -> bool {
+fn from_is_partitioned(select: &SelectStmt, is: Option<&InfoSchema>, current_db: &str) -> bool {
     let Some(is) = is else {
         return false;
     };
@@ -1664,7 +1660,11 @@ pub fn fold_constant_select_opts(
             };
             // TiDB `FoldConstant` drops a constant-true CNF item: `a = 1 AND 1`
             // keeps only `a = 1`, and `WHERE pi()` is no filter at all.
-            let before = if std::env::var("SEALDB_NO_FOLD_PRUNE").is_ok() { 0 } else { conjuncts.len() };
+            let before = if std::env::var("SEALDB_NO_FOLD_PRUNE").is_ok() {
+                0
+            } else {
+                conjuncts.len()
+            };
             let conjuncts: Vec<ExprNode> = conjuncts
                 .into_iter()
                 .filter(|conjunct| {

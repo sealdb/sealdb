@@ -128,7 +128,11 @@ impl Executor for SortExec {
                     .take(10)
                     .map(|r| eval_order_key(&self.by[0].expr, &schema, r))
                     .collect();
-                eprintln!("SORTDBG after keys={keys:?} row0={:?} raw={:?}", rows[0], eval_expr_with_row(&self.by[0].expr, &schema, &rows[0]));
+                eprintln!(
+                    "SORTDBG after keys={keys:?} row0={:?} raw={:?}",
+                    rows[0],
+                    eval_expr_with_row(&self.by[0].expr, &schema, &rows[0])
+                );
             }
             for row in rows {
                 out.append_row(row);
@@ -174,10 +178,9 @@ fn eval_order_key(expr: &sealdb_parser::ast::ExprNode, schema: &[String], row: &
             return cell.clone();
         }
     }
-    let value = sealdb_expression::with_ambiguous_take_first(|| {
-        eval_expr_with_row(expr, schema, row)
-    })
-    .unwrap_or(Datum::Null);
+    let value =
+        sealdb_expression::with_ambiguous_take_first(|| eval_expr_with_row(expr, schema, row))
+            .unwrap_or(Datum::Null);
     // A bare ENUM column sorts by member index (`enum('c','b','a')` sorts
     // `c < b < a`), while an expression that merely yields an ENUM value
     // (e.g. `if(..., c_enum, c_enum)`) has a string type in TiDB and compares

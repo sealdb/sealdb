@@ -83,8 +83,8 @@ pub fn apply_having_push_down(
     // aggregate executor's own HAVING filter (which sees the group keys) is
     // authoritative (`group by c2 having c2 = 2` reads the base column, while
     // an output-named Selection would read the `c1 as c2` alias).
-    let residual_supported = residual.iter().any(expr_has_agg)
-        && residual_aggs_projected(&residual, select);
+    let residual_supported =
+        residual.iter().any(expr_has_agg) && residual_aggs_projected(&residual, select);
     let has_residual = !residual.is_empty();
     if residual_supported && let Some(filter) = compose_cnf_right(residual) {
         plan = PhysicalPlan::Selection {
@@ -119,8 +119,11 @@ fn base_column_exists(
         return false;
     };
     // A join puts every operand in scope; a bare FROM has one table.
-    let mut tables: Vec<&sealdb_parser::ast::TableName> =
-        select.from.iter().chain(select.joins.iter().map(|join| &join.right)).collect();
+    let mut tables: Vec<&sealdb_parser::ast::TableName> = select
+        .from
+        .iter()
+        .chain(select.joins.iter().map(|join| &join.right))
+        .collect();
     tables.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
     tables.into_iter().any(|table| {
         let (schema, table_name) = table.qualified(current_db);

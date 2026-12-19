@@ -1011,8 +1011,7 @@ fn aggregate_charset(args: &[ExprNode]) -> Option<String> {
         best = match best {
             None => Some((coer, charset)),
             Some((best_coer, best_charset)) => {
-                if coer < best_coer || (coer == best_coer && charset.as_deref() == Some("binary"))
-                {
+                if coer < best_coer || (coer == best_coer && charset.as_deref() == Some("binary")) {
                     Some((coer, charset))
                 } else {
                     Some((best_coer, best_charset))
@@ -1089,8 +1088,7 @@ fn coercion_charset(exprs: &[&ExprNode]) -> Option<String> {
         best = match best {
             None => Some((coer, charset)),
             Some((best_coer, best_charset)) => {
-                if coer < best_coer || (coer == best_coer && charset.as_deref() == Some("binary"))
-                {
+                if coer < best_coer || (coer == best_coer && charset.as_deref() == Some("binary")) {
                     Some((coer, charset))
                 } else {
                     Some((best_coer, best_charset))
@@ -1237,7 +1235,9 @@ fn zlib_stream_roundtrips(stream: &[u8], data: &[u8]) -> bool {
     let Ok(status) = d.decompress(stream, &mut out, FlushDecompress::Finish) else {
         return false;
     };
-    d.total_out() as usize == data.len() && status == Status::StreamEnd && out[..data.len()] == *data
+    d.total_out() as usize == data.len()
+        && status == Status::StreamEnd
+        && out[..data.len()] == *data
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -3200,18 +3200,12 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 // keep the logical UTF-8 form (the declared charset re-encodes
                 // it at the boundary).
                 Some(target) => {
-                    let text = String::from_utf8_lossy(&coerced_text(
-                        &func.args[0],
-                        &text,
-                        &target,
-                    )?)
-                    .into_owned();
-                    let newstr = String::from_utf8_lossy(&coerced_text(
-                        &func.args[3],
-                        &newstr,
-                        &target,
-                    )?)
-                    .into_owned();
+                    let text =
+                        String::from_utf8_lossy(&coerced_text(&func.args[0], &text, &target)?)
+                            .into_owned();
+                    let newstr =
+                        String::from_utf8_lossy(&coerced_text(&func.args[3], &newstr, &target)?)
+                            .into_owned();
                     let chars: Vec<char> = text.chars().collect();
                     let n = chars.len() as i64;
                     if pos < 1 || pos > n {
@@ -3369,10 +3363,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 // `D2BB`, `hex(gbk_col)` is the column's GBK bytes).
                 Datum::Bytes(b) => {
                     let bytes = string_expr_charset_bytes(&func.args[0], b);
-                    bytes
-                        .iter()
-                        .map(|x| format!("{x:02X}"))
-                        .collect::<String>()
+                    bytes.iter().map(|x| format!("{x:02X}")).collect::<String>()
                 }
                 // BIT is numeric: leading zero bytes never appear in HEX.
                 Datum::Bit(b) => format!(
@@ -3559,19 +3550,10 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 .args
                 .get(2)
                 .map(|expr| string_expr_charset_bytes(expr, &iv.as_bytes()));
-            let out = if encrypt {                crate::encryption::aes_encrypt(
-                    &data_bytes,
-                    &key_bytes,
-                    iv_bytes.as_deref(),
-                    mode,
-                )
+            let out = if encrypt {
+                crate::encryption::aes_encrypt(&data_bytes, &key_bytes, iv_bytes.as_deref(), mode)
             } else {
-                crate::encryption::aes_decrypt(
-                    &data_bytes,
-                    &key_bytes,
-                    iv_bytes.as_deref(),
-                    mode,
-                )
+                crate::encryption::aes_decrypt(&data_bytes, &key_bytes, iv_bytes.as_deref(), mode)
             };
             match out {
                 Ok(bytes) => Ok(Datum::Bytes(bytes)),
@@ -3581,14 +3563,22 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                     sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
                     format!(
                         "Incorrect parameter count in the call to native function '{}'",
-                        if encrypt { "aes_encrypt" } else { "aes_decrypt" }
+                        if encrypt {
+                            "aes_encrypt"
+                        } else {
+                            "aes_decrypt"
+                        }
                     ),
                 )),
                 Err(crate::encryption::AesError::ShortIv) => Err(Error::new(
                     sealdb_errno::ERR_WRONG_ARGUMENTS,
                     format!(
                         "The initialization vector supplied to {} is too short. Must be at least {} bytes long",
-                        if encrypt { "aes_encrypt" } else { "aes_decrypt" },
+                        if encrypt {
+                            "aes_encrypt"
+                        } else {
+                            "aes_decrypt"
+                        },
                         16
                     ),
                 )),
@@ -3881,7 +3871,9 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             // A binary-charset value reports its very first byte (TiDB's
             // `EncodingBin.Peek` is one byte wide).
             if expr_charset_of(&func.args[0]).as_deref() == Some("binary") {
-                return Ok(Datum::I64(i64::from(v.as_bytes().first().copied().unwrap_or(0))));
+                return Ok(Datum::I64(i64::from(
+                    v.as_bytes().first().copied().unwrap_or(0),
+                )));
             }
             let text = String::from_utf8_lossy(&v.as_bytes()).into_owned();
             let Some(ch) = text.chars().next() else {
@@ -6506,12 +6498,7 @@ fn eval_convert_using(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
 
 /// `LPAD` / `RPAD`: pad `str` to `len` characters with `padstr` (or work on
 /// bytes when the binary collation wins the aggregate, TiDB `deriveCollation`).
-fn eval_pad(
-    func: &FuncCallExpr,
-    schema: &[String],
-    row: &[Datum],
-    left: bool,
-) -> Result<Datum> {
+fn eval_pad(func: &FuncCallExpr, schema: &[String], row: &[Datum], left: bool) -> Result<Datum> {
     if func.args.len() != 3 {
         return Err(Error::new(
             sealdb_errno::ERR_WRONG_ARGUMENTS,
@@ -6580,7 +6567,8 @@ fn eval_pad(
     }
 }
 
-fn eval_locate(func: &FuncCallExpr, schema: &[String], row: &[Datum], swap: bool) -> Result<Datum> {    let (mode, args) = collation_marker_args(func);
+fn eval_locate(func: &FuncCallExpr, schema: &[String], row: &[Datum], swap: bool) -> Result<Datum> {
+    let (mode, args) = collation_marker_args(func);
     if !(2..=3).contains(&args.len()) {
         return Err(Error::new(
             sealdb_errno::ERR_WRONG_ARGUMENTS,
@@ -6618,8 +6606,8 @@ fn eval_locate(func: &FuncCallExpr, schema: &[String], row: &[Datum], swap: bool
     }
     let hay_raw = String::from_utf8_lossy(&hay.as_bytes()).into_owned();
     let needle_raw = String::from_utf8_lossy(&needle.as_bytes()).into_owned();
-    let binary_charset = target.is_none()
-        && (expr_is_binary_charset(hay_arg) || expr_is_binary_charset(needle_arg));
+    let binary_charset =
+        target.is_none() && (expr_is_binary_charset(hay_arg) || expr_is_binary_charset(needle_arg));
     let mode = if binary_charset {
         CollateMode::Bin
     } else {
@@ -9459,10 +9447,7 @@ fn eval_tidb_parse_tso(func: &FuncCallExpr, schema: &[String], row: &[Datum]) ->
         return Ok(Datum::Null);
     }
     let physical_ms = tso >> 18;
-    let mut t = utc_to_session_local(Time::from_unix_secs(
-        physical_ms / 1000,
-        TimeType::Datetime,
-    ))?;
+    let mut t = utc_to_session_local(Time::from_unix_secs(physical_ms / 1000, TimeType::Datetime))?;
     t.micro = ((physical_ms % 1000) * 1000) as u32;
     t.fsp = if t.micro == 0 { 0 } else { 6 };
     Ok(Datum::Time(t))
@@ -11124,7 +11109,12 @@ mod go_zlib_probe {
                 hex.push_str(&format!("{b:02x}"));
             }
             let digest = sealdb_meta::model::key_hash::md5(&full);
-            println!("in={} full={} md5={}", data.len(), hex, hex_upper(&digest).to_ascii_lowercase());
+            println!(
+                "in={} full={} md5={}",
+                data.len(),
+                hex,
+                hex_upper(&digest).to_ascii_lowercase()
+            );
         }
     }
 }

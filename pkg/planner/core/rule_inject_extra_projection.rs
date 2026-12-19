@@ -72,11 +72,7 @@ pub fn inject_proj_below_sort(
         let mut out = Vec::new();
         for f in fields {
             match star_field_columns(&f.expr, star_columns.as_deref()) {
-                Some(columns) => out.extend(
-                    columns
-                        .iter()
-                        .map(|col| format!("{prefix}{col}")),
-                ),
+                Some(columns) => out.extend(columns.iter().map(|col| format!("{prefix}{col}"))),
                 None => out.push(explain_select_field(&prefix, &f.expr)),
             }
         }
@@ -230,7 +226,12 @@ fn star_table_columns(
         .filter(|s| !s.is_empty())
         .unwrap_or(current_db);
     let info = is?.table_by_name(schema, &from.name)?;
-    Some(info.columns.iter().map(|c| c.name.o().to_string()).collect())
+    Some(
+        info.columns
+            .iter()
+            .map(|c| c.name.o().to_string())
+            .collect(),
+    )
 }
 
 /// `*` / `t.*` → the FROM table's columns; other expressions → `None`.

@@ -2888,9 +2888,10 @@ fn charset_convert(charset: &str, bytes: &[u8], binary: bool) -> CharsetOutcome 
                     "utf8" => allow_mb4 || ch.len_utf8() <= 3,
                     // Ask the encoder itself: a character GBK cannot spell is
                     // stored as MySQL's `?` (TiDB `EncodingGBKImpl.Encode`).
-                    "gbk" => sealdb_parser::charset::encoding_gbk::encode(
-                        ch.encode_utf8(&mut [0u8; 4]),
-                    ) != b"?",
+                    "gbk" => {
+                        sealdb_parser::charset::encoding_gbk::encode(ch.encode_utf8(&mut [0u8; 4]))
+                            != b"?"
+                    }
                     _ => true,
                 };
                 if representable {

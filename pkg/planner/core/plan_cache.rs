@@ -48,14 +48,14 @@ pub fn plan_memory_usage(plan: &PhysicalPlan) -> i64 {
     fn expr_usage(expr: &ExprNode) -> i64 {
         match expr {
             ExprNode::Value(v) => match &v.datum {
-                Datum::Bytes(bytes) => EXPRESSION_COST + STRING_CONSTANT_COPIES * bytes.len() as i64,
+                Datum::Bytes(bytes) => {
+                    EXPRESSION_COST + STRING_CONSTANT_COPIES * bytes.len() as i64
+                }
                 Datum::Bit(bytes) => EXPRESSION_COST + STRING_CONSTANT_COPIES * bytes.len() as i64,
                 _ => EXPRESSION_COST,
             },
             ExprNode::Column(_) => EXPRESSION_COST,
-            ExprNode::Binary(b) => {
-                EXPRESSION_COST + expr_usage(&b.left) + expr_usage(&b.right)
-            }
+            ExprNode::Binary(b) => EXPRESSION_COST + expr_usage(&b.left) + expr_usage(&b.right),
             ExprNode::Unary(u) => EXPRESSION_COST + expr_usage(&u.expr),
             ExprNode::Func(f) => {
                 EXPRESSION_COST
@@ -65,9 +65,7 @@ pub fn plan_memory_usage(plan: &PhysicalPlan) -> i64 {
             }
             ExprNode::Cast(c) => EXPRESSION_COST + expr_usage(&c.expr) + c.target.len() as i64,
             ExprNode::InList(i) => {
-                EXPRESSION_COST
-                    + expr_usage(&i.expr)
-                    + i.list.iter().map(expr_usage).sum::<i64>()
+                EXPRESSION_COST + expr_usage(&i.expr) + i.list.iter().map(expr_usage).sum::<i64>()
             }
             ExprNode::Between(b) => {
                 EXPRESSION_COST + expr_usage(&b.expr) + expr_usage(&b.low) + expr_usage(&b.high)
@@ -132,9 +130,7 @@ pub fn plan_memory_usage(plan: &PhysicalPlan) -> i64 {
             PhysicalPlan::Apply { filter, .. } => expr_usage(filter),
             PhysicalPlan::HashJoin { on, .. } => expr_usage(on),
             PhysicalPlan::MergeJoin { on, .. } => expr_usage(on),
-            PhysicalPlan::Distinct { fields, .. } => {
-                fields.iter().map(expr_usage).sum::<i64>()
-            }
+            PhysicalPlan::Distinct { fields, .. } => fields.iter().map(expr_usage).sum::<i64>(),
             PhysicalPlan::NullAwareAntiJoin {
                 keys, other_cond, ..
             } => {

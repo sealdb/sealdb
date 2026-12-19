@@ -116,7 +116,8 @@ pub fn decode(src: &[u8]) -> String {
         // `whatwg` GBK maps the PUA extension slots (e.g. `0xAD 0xE6` →
         // U+E17F) that `golang.org/x/text` GBK leaves unmapped; TiDB therefore
         // reports them as invalid (`OpDecodeReplace` → `?`).
-        let is_pua = matches!(decoded.chars().next(), Some(ch) if ('\u{e000}'..='\u{f8ff}').contains(&ch));
+        let is_pua =
+            matches!(decoded.chars().next(), Some(ch) if ('\u{e000}'..='\u{f8ff}').contains(&ch));
         if had_errors
             || decoded.is_empty()
             || decoded.starts_with('\u{fffd}')

@@ -84,21 +84,11 @@ pub fn reorder_hash_join_with_row_sizes(
     let left_cost = table_scan_cost(left_rows);
     let right_cost = table_scan_cost(right_rows);
     // Cost of plan with `left` as probe and `right` as build.
-    let keep_cost = hash_join_cost_with_row_sizes(
-        left_rows,
-        right_rows,
-        left_cost,
-        right_cost,
-        right_row_size,
-    );
+    let keep_cost =
+        hash_join_cost_with_row_sizes(left_rows, right_rows, left_cost, right_cost, right_row_size);
     // Cost after swapping so the original left builds (probe the larger side).
-    let swap_cost = hash_join_cost_with_row_sizes(
-        right_rows,
-        left_rows,
-        right_cost,
-        left_cost,
-        left_row_size,
-    );
+    let swap_cost =
+        hash_join_cost_with_row_sizes(right_rows, left_rows, right_cost, left_cost, left_row_size);
     // Prefer the cheaper orientation; on a tie keep building the smaller side
     // on the right (TiDB-style greedy JoinReorder).
     let swap = if (swap_cost - keep_cost).abs() <= f64::EPSILON {

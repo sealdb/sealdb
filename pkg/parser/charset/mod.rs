@@ -154,7 +154,13 @@ pub fn replace_unrepresentable(charset: &str, text: &str) -> String {
     match normalized_name(charset).as_str() {
         "gbk" => text
             .chars()
-            .map(|ch| if encoding_gbk::char_is_representable(ch) { ch } else { '?' })
+            .map(|ch| {
+                if encoding_gbk::char_is_representable(ch) {
+                    ch
+                } else {
+                    '?'
+                }
+            })
             .collect(),
         "ascii" => text
             .chars()

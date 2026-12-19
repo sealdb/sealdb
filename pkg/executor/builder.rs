@@ -619,6 +619,7 @@ impl ExecutorBuilder {
                     order_column.clone(),
                     *order_desc,
                     *limit,
+                    Self::select_references_tidb_rowid(select),
                 )))
             }
             PhysicalPlan::PointGet {
@@ -857,13 +858,57 @@ impl ExecutorBuilder {
                 let select = stmt
                     .as_select()
                     .ok_or_else(|| Error::unsupported("hash agg without select"))?;
-                let built = Self::build(
-                    child,
-                    stmt,
-                    Arc::clone(&domain),
-                    current_db,
-                    Arc::clone(&txn),
-                )?;
+                // Static `PartitionUnion` aggregate pushdown renders a partial
+                // HashAgg inside every arm for EXPLAIN. Execution has no partial
+                // aggregate state, so feed the union's raw per-partition scans
+                // into the outer aggregate and aggregate globally.
+                let built = if let PhysicalPlan::PartitionUnion { children } = child.as_ref()
+                    && !children.is_empty()
+                    && children
+                        .iter()
+                        .all(|c| matches!(c, PhysicalPlan::HashAgg { .. }))
+                {
+                    let mut iter = children.iter();
+                    let first = iter.next().expect("non-empty PartitionUnion");
+                    let first_raw = match first {
+                        PhysicalPlan::HashAgg { child, .. } => child.as_ref(),
+                        _ => unreachable!(),
+                    };
+                    let mut exec = Self::build(
+                        first_raw,
+                        stmt,
+                        Arc::clone(&domain),
+                        current_db,
+                        Arc::clone(&txn),
+                    )?;
+                    for arm in iter {
+                        let arm_raw = match arm {
+                            PhysicalPlan::HashAgg { child, .. } => child.as_ref(),
+                            _ => unreachable!(),
+                        };
+                        let right = Self::build(
+                            arm_raw,
+                            stmt,
+                            Arc::clone(&domain),
+                            current_db,
+                            Arc::clone(&txn),
+                        )?;
+                        exec = Box::new(UnionExec::new(
+                            exec,
+                            right,
+                            sealdb_parser::ast::SetOprType::UnionAll,
+                        ));
+                    }
+                    exec
+                } else {
+                    Self::build(
+                        child,
+                        stmt,
+                        Arc::clone(&domain),
+                        current_db,
+                        Arc::clone(&txn),
+                    )?
+                };
                 // `SELECT DISTINCT` plans as an aggregate grouped on the
                 // projected columns; execution de-duplicates them (TiDB's
                 // dedup HashAgg) instead of folding them into one row. A select
@@ -1035,6 +1080,27 @@ impl ExecutorBuilder {
                 if distinct_is_dedup(select) {
                     return distinct_exec_for_select(select, built, &domain, current_db);
                 }
+                // A subquery-side `StreamAgg(firstrow(key))` (e.g. the
+                // de-duplicated build side of `SEMI_JOIN_REWRITE()`): the
+                // outer statement has no aggregate of its own, so execute the
+                // dedup from the plan info instead of the outer SELECT list.
+                if let Some(info) = match plan {
+                    PhysicalPlan::StreamAgg { info, .. } => Some(info.as_str()),
+                    _ => None,
+                } && let Some(dedup) = dedup_from_agg_info(info)
+                    && !select.distinct
+                    && !stmt_owns_agg_info(select, &dedup)
+                {
+                    let mut exec =
+                        DistinctExec::new(dedup.keys, dedup.fields.clone(), dedup.names, built);
+                    exec = exec.with_collations(expr_list_collations(
+                        &dedup.fields,
+                        select,
+                        &domain,
+                        current_db,
+                    )?);
+                    return Ok(Box::new(exec));
+                }
                 let from_columns = select_from_column_names(select, &domain, current_db);
                 let order_columns = take_order_columns(select, &from_columns);
                 let mut exec = StreamAggExec::new(select, built)?
@@ -1075,8 +1141,7 @@ impl ExecutorBuilder {
                 // projection must not try to evaluate them.
                 let child_plan = strip_dual_window_projection(child).unwrap_or_else(|| {
                     if chain_contains_window(child) {
-                        strip_window_internal_chain(child)
-                            .unwrap_or_else(|| (**child).clone())
+                        strip_window_internal_chain(child).unwrap_or_else(|| (**child).clone())
                     } else {
                         (**child).clone()
                     }
@@ -1141,10 +1206,7 @@ impl ExecutorBuilder {
                     .ok_or_else(|| Error::unsupported("apply without select"))?;
                 if info.as_deref() == Some("CARTESIAN inner join")
                     && probe.is_some()
-                    && let Some(lateral_idx) = select
-                        .joins
-                        .iter()
-                        .position(|j| j.right.lateral)
+                    && let Some(lateral_idx) = select.joins.iter().position(|j| j.right.lateral)
                 {
                     let join = &select.joins[lateral_idx];
                     let Some(cte) = select
@@ -1170,17 +1232,21 @@ impl ExecutorBuilder {
                             ..
                         } if exprs.iter().all(|e| {
                             !e.is_empty()
-                                && e.chars().all(|c| {
-                                    c.is_ascii_alphanumeric() || c == '_' || c == '.'
-                                })
+                                && e.chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
                         }) =>
                         {
                             (proj_child.as_ref(), Some(exprs.clone()))
                         }
                         other => (other, None),
                     };
-                    let outer_exec =
-                        Self::build(outer_plan, stmt, Arc::clone(&domain), current_db, Arc::clone(&txn))?;
+                    let outer_exec = Self::build(
+                        outer_plan,
+                        stmt,
+                        Arc::clone(&domain),
+                        current_db,
+                        Arc::clone(&txn),
+                    )?;
                     return Ok(Box::new(LateralApplyExec::new(
                         outer_exec,
                         inner_select,
@@ -1248,6 +1314,7 @@ impl ExecutorBuilder {
                         limit: None,
                         offset: None,
                         with: None,
+                        text: String::new(),
                     })
                 };
                 let cte = with.find(name);
@@ -1483,11 +1550,20 @@ impl ExecutorBuilder {
         // (TiDB prunes them), and the de-dup keeps at most one build row per
         // key, so the join behaves exactly like the semi join it replaced.
         let in_rewrite = matches!(tp, JoinType::Inner)
-            && matches!(
-                right,
-                PhysicalPlan::HashAgg { info, .. } if dedup_from_agg_info(info).is_some()
-            );
-        let exec_tp = if in_rewrite { JoinType::Semi } else { tp };
+            && (join_on_has_in_rewrite_marker(on)
+                || matches!(
+                    right,
+                    PhysicalPlan::HashAgg { info, .. } if dedup_from_agg_info(info).is_some()
+                ));
+        let semi_rewrite_inner = matches!(tp, JoinType::Inner)
+            && stmt
+                .as_select()
+                .is_some_and(|select| select.text.to_ascii_lowercase().contains("semi_join_rewrite"));
+        let exec_tp = if in_rewrite || semi_rewrite_inner {
+            JoinType::Semi
+        } else {
+            tp
+        };
         // Hash/semi/anti joins probe by raw key equality. Wrap string equality
         // operands in their collation sort key so `'a'`/`'A'`/`'À'` hash
         // together under `utf8mb4_general_ci` (TiDB hashes `collator.Key`).
@@ -1837,7 +1913,8 @@ fn take_order_columns(
                     let suffix = format!(".{table}.{name}");
                     child_schema.iter().find(|c| {
                         c.eq_ignore_ascii_case(&format!("{table}.{name}"))
-                            || c.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase())
+                            || c.to_ascii_lowercase()
+                                .ends_with(&suffix.to_ascii_lowercase())
                     })
                 })
                 .cloned()
@@ -1894,7 +1971,6 @@ fn take_order_agg_specs(
     }
     out
 }
-
 
 fn trim_order_columns(exec: Box<dyn Executor>) -> Box<dyn Executor> {
     let added = ORDER_COLUMNS_ADDED.replace(0);
@@ -2375,7 +2451,9 @@ fn index_key_values(
             sealdb_types::Datum::Decimal(_) | sealdb_types::Datum::F64(_) => {
                 Some(values[pos].clone())
             }
-            sealdb_types::Datum::Bytes(_) => values[pos].as_f64().ok().map(sealdb_types::Datum::F64),
+            sealdb_types::Datum::Bytes(_) => {
+                values[pos].as_f64().ok().map(sealdb_types::Datum::F64)
+            }
             _ => None,
         };
         if matches!(
@@ -2519,14 +2597,13 @@ fn index_access(
     {
         // The seek value must take the shape the writer stored: an ENUM/SET key
         // holds the member index / bitmask, not the label the WHERE carried.
-        let parts = sealdb_planner::core::access_range::index_key_parts(info, index)
-            .unwrap_or_default();
+        let parts =
+            sealdb_planner::core::access_range::index_key_parts(info, index).unwrap_or_default();
         let stored = |pos: usize, value: &sealdb_types::Datum| -> sealdb_types::Datum {
             match parts.get(pos) {
-                Some(part) => sealdb_planner::core::access_range::index_key_datum(
-                    &part.field_type,
-                    value,
-                ),
+                Some(part) => {
+                    sealdb_planner::core::access_range::index_key_datum(&part.field_type, value)
+                }
                 None => value.clone(),
             }
         };
@@ -2784,8 +2861,9 @@ fn strip_window_internal_chain(plan: &PhysicalPlan) -> Option<PhysicalPlan> {
         PhysicalPlan::Window { child, .. }
         | PhysicalPlan::Sort { child, .. }
         | PhysicalPlan::Shuffle { child, .. }
-        | PhysicalPlan::ShuffleReceiver { child } => Some(strip_window_internal_chain(child)
-            .unwrap_or_else(|| (**child).clone())),
+        | PhysicalPlan::ShuffleReceiver { child } => {
+            Some(strip_window_internal_chain(child).unwrap_or_else(|| (**child).clone()))
+        }
         // EXPLAIN placeholder projection (`Column#6->Column#7`) above a window.
         PhysicalPlan::Projection { exprs, child, .. } if is_explain_only_projection(exprs) => {
             Some(strip_window_internal_chain(child).unwrap_or_else(|| (**child).clone()))
@@ -4002,8 +4080,7 @@ fn fold_collation(expr: ExprNode, scope: &CollationScope) -> Result<ExprNode> {
             if !matches!(value, ExprNode::Row(_))
                 && !list.iter().any(|item| matches!(item, ExprNode::Row(_)))
             {
-                let mut all_string =
-                    expr_between_kind(&value, scope)? == Some(BetweenKind::String);
+                let mut all_string = expr_between_kind(&value, scope)? == Some(BetweenKind::String);
                 for item in &list {
                     if expr_between_kind(item, scope)? != Some(BetweenKind::String) {
                         all_string = false;
@@ -5898,6 +5975,21 @@ struct DedupAgg {
 /// function is `firstrow(<key>)` returning that key, so the aggregate output
 /// is exactly the distinct group keys. Anything else (real aggregates such as
 /// `max`) returns `None` and the statement-driven path keeps handling it.
+/// Does the join `ON` carry the marker left by an `IN` subquery rewritten to
+/// an inner join? The build side may have been left un-aggregated when its key
+/// is unique, so the executor still needs to prune the inner columns.
+fn join_on_has_in_rewrite_marker(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::Value(value) => {
+            matches!(&value.datum, sealdb_types::Datum::Bytes(bytes) if bytes.as_slice() == sealdb_planner::core::rule_semi_join::IN_REWRITE_MARKER.as_bytes())
+        }
+        ExprNode::Binary(bin) => {
+            join_on_has_in_rewrite_marker(&bin.left) || join_on_has_in_rewrite_marker(&bin.right)
+        }
+        _ => false,
+    }
+}
+
 fn dedup_from_agg_info(info: &str) -> Option<DedupAgg> {
     let rest = info.strip_prefix("group by:")?;
     let (group_part, func_part) = rest.split_once(", funcs:")?;
@@ -6643,6 +6735,7 @@ fn explain_hint_text(stmt: &Statement) -> String {
         },
         Statement::Update(update) => update.text.clone(),
         Statement::Delete(delete) => delete.text.clone(),
+        Statement::SetOpr(set) => set.text.clone(),
         Statement::Explain(explain) => explain_hint_text(&explain.stmt),
         _ => String::new(),
     }

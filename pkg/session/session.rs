@@ -618,9 +618,8 @@ impl Session {
                     !charset.is_empty() && !sealdb_parser::charset::is_utf8_charset(charset)
                 })
                 .unwrap_or_else(|| "utf8mb4".to_string());
-            let parsed = sealdb_parser::with_client_charset(&client_charset, || {
-                self.parser.parse_sql(sql)
-            });
+            let parsed =
+                sealdb_parser::with_client_charset(&client_charset, || self.parser.parse_sql(sql));
             sealdb_parser::set_high_not_precedence(false);
             parsed?
         };
@@ -3558,13 +3557,11 @@ impl Session {
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(5)
             .max(1);
-        let index_join_double_read_penalty_rate = read_session_sysvar(
-            self,
-            "tidb_index_join_double_read_penalty_cost_rate",
-        )
-        .and_then(|value| value.trim().parse::<f64>().ok())
-        .unwrap_or(0.0)
-        .max(0.0);
+        let index_join_double_read_penalty_rate =
+            read_session_sysvar(self, "tidb_index_join_double_read_penalty_cost_rate")
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .unwrap_or(0.0)
+                .max(0.0);
         let hashagg_partial_concurrency = *self
             .hashagg_partial_concurrency
             .lock()
@@ -3697,16 +3694,16 @@ impl Session {
                 sealdb_planner::with_planner_blacklist(blacklist, || {
                     sealdb_expression::with_current_db(current_db.as_str(), || {
                         sealdb_planner::with_cost_model_version(cost_model_version, || {
-                          sealdb_planner::with_distsql_scan_concurrency(
-                            distsql_scan_concurrency,
-                            || {
-                          sealdb_planner::with_index_lookup_concurrency(
-                            index_lookup_concurrency,
-                            || {
-                          sealdb_planner::with_index_join_double_read_penalty_rate(
-                            index_join_double_read_penalty_rate,
-                            || {
-                            sealdb_planner::with_index_lookup_pushdown_policy(ilp_policy, || {
+                            sealdb_planner::with_distsql_scan_concurrency(
+                                distsql_scan_concurrency,
+                                || {
+                                    sealdb_planner::with_index_lookup_concurrency(
+                                        index_lookup_concurrency,
+                                        || {
+                                            sealdb_planner::with_index_join_double_read_penalty_rate(
+                                                index_join_double_read_penalty_rate,
+                                                || {
+                                                    sealdb_planner::with_index_lookup_pushdown_policy(ilp_policy, || {
                                 sealdb_planner::with_agg_push_down(opt_agg_push_down, || {
                                     sealdb_planner::with_force_inline_cte(
                                         opt_force_inline_cte,
@@ -3999,9 +3996,12 @@ impl Session {
                                     )
                                 })
                             })
-                            })
-                            })
-                            })
+                                                },
+                                            )
+                                        },
+                                    )
+                                },
+                            )
                         })
                     })
                 })
@@ -4300,6 +4300,19 @@ impl Session {
             }
             if !temp_hint_warnings.is_empty() {
                 qr.warnings.extend(temp_hint_warnings);
+            }
+            // Parse-time hint validation warnings (semi-join inapplicable hints,
+            // join-hint conflicts, NO_DECORRELATE placement).
+            let semantic_hint_warns = match stmt {
+                Statement::Select(select) => sealdb_planner::hint_semantic_warnings(select),
+                Statement::Explain(explain) => match explain.stmt.as_ref() {
+                    Statement::Select(select) => sealdb_planner::hint_semantic_warnings(select),
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            if !semantic_hint_warns.is_empty() {
+                qr.warnings.extend(semantic_hint_warns);
             }
             // INL_JOIN / INL_HASH_JOIN / TIDB_INLJ that cannot form an IndexJoin
             // (no equijoin key, outer-side force, or no usable index) → 1815.
@@ -9970,10 +9983,7 @@ fn select_prefers_fast_plan(select: &SelectStmt) -> bool {
 /// or a row of them for a composite key (`(a, b) in ((1, 1), (2, 2))`).
 fn in_list_item_constant(item: &ExprNode) -> bool {
     match item {
-        ExprNode::Row(row) => row
-            .exprs
-            .iter()
-            .all(|expr| folded_constant(expr).is_some()),
+        ExprNode::Row(row) => row.exprs.iter().all(|expr| folded_constant(expr).is_some()),
         other => folded_constant(other).is_some(),
     }
 }
@@ -10357,7 +10367,9 @@ fn expand_group_by_ordinals(
                 format!("Unknown column '{ordinal}' in 'group statement'"),
             ));
         }
-        let Some(field) = fields.as_ref().and_then(|fields| fields.get(ordinal as usize - 1))
+        let Some(field) = fields
+            .as_ref()
+            .and_then(|fields| fields.get(ordinal as usize - 1))
         else {
             return Err(sealdb_errno::Error::new(
                 sealdb_errno::ERR_UNKNOWN_ERROR,
@@ -10384,11 +10396,12 @@ fn expand_select_fields_for_ordinal(
     is: &InfoSchema,
     current_db: &str,
 ) -> Option<Vec<ExprNode>> {
-    let is_star = |expr: &ExprNode| {
-        matches!(expr, ExprNode::Value(ValueExpr { datum: Datum::Bytes(b) }) if b == b"*")
-    };
+    let is_star = |expr: &ExprNode| matches!(expr, ExprNode::Value(ValueExpr { datum: Datum::Bytes(b) }) if b == b"*");
     let table_columns = |table: &sealdb_parser::ast::ddl::TableName| {
-        let db = table.schema.clone().unwrap_or_else(|| current_db.to_string());
+        let db = table
+            .schema
+            .clone()
+            .unwrap_or_else(|| current_db.to_string());
         let name = table.physical.clone().unwrap_or_else(|| table.name.clone());
         let info = is.table_by_name(&db, &name)?;
         Some(
@@ -10439,7 +10452,11 @@ fn resolve_agg_bare_columns(select: &mut SelectStmt) -> bool {
     let mut resolved: Vec<(String, ColumnNameExpr)> = Vec::new();
     let mut ambiguous: Vec<String> = Vec::new();
     for field in &select.fields {
-        if field.as_name.as_deref().is_some_and(|alias| !alias.is_empty()) {
+        if field
+            .as_name
+            .as_deref()
+            .is_some_and(|alias| !alias.is_empty())
+        {
             continue;
         }
         if let ExprNode::Column(col) = &field.expr {
@@ -10451,10 +10468,7 @@ fn resolve_agg_bare_columns(select: &mut SelectStmt) -> bool {
                 // Two SELECT columns with the same name from different tables
                 // (`select t1.a, t2.a … group by a`) keep the bare name bare so
                 // the ambiguous-column check still fires.
-                let same_table = prev
-                    .table
-                    .as_deref()
-                    .map(str::to_ascii_lowercase)
+                let same_table = prev.table.as_deref().map(str::to_ascii_lowercase)
                     == col.table.as_deref().map(str::to_ascii_lowercase);
                 if !same_table && !ambiguous.contains(&name) {
                     ambiguous.push(name);
@@ -10468,15 +10482,12 @@ fn resolve_agg_bare_columns(select: &mut SelectStmt) -> bool {
     if resolved.is_empty() {
         return false;
     }
-    fn rewrite(
-        expr: &mut ExprNode,
-        resolved: &[(String, ColumnNameExpr)],
-        changed: &mut bool,
-    ) {
+    fn rewrite(expr: &mut ExprNode, resolved: &[(String, ColumnNameExpr)], changed: &mut bool) {
         match expr {
             ExprNode::Column(col) if col.table.is_none() => {
-                if let Some((_, target)) =
-                    resolved.iter().find(|(name, _)| name.eq_ignore_ascii_case(&col.name))
+                if let Some((_, target)) = resolved
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(&col.name))
                 {
                     *col = target.clone();
                     *changed = true;
@@ -10499,7 +10510,6 @@ fn resolve_agg_bare_columns(select: &mut SelectStmt) -> bool {
     }
     changed
 }
-
 
 /// TiDB checks window function arguments while building the plan (its
 /// `NewWindowFuncDesc` returns no descriptor for an invalid constant):
@@ -10819,22 +10829,24 @@ fn normalize_select_having(select: &mut SelectStmt) {
         .fields
         .iter()
         .filter_map(|field| match &field.expr {
-            ExprNode::Column(col) => {
-                Some((col.name.to_string(), ExprNode::Column(col.clone())))
-            }
+            ExprNode::Column(col) => Some((col.name.to_string(), ExprNode::Column(col.clone()))),
             _ => None,
         })
         .collect();
     let resolved = resolve_having_names(&having, &aliases, &field_columns, &group_columns, false);
     let aggregated = !select.group_by.is_empty()
-        || select.fields.iter().any(|f| expr_has_aggregate_func(&f.expr))
+        || select
+            .fields
+            .iter()
+            .any(|f| expr_has_aggregate_func(&f.expr))
         || expr_has_aggregate_func(&resolved);
     if aggregated {
         select.having = Some(resolved);
     } else {
         select.selection = Some(match select.selection.take() {
-            Some(selection) => ExprNode::compose_cnf(vec![selection, resolved.clone()])
-                .unwrap_or(resolved),
+            Some(selection) => {
+                ExprNode::compose_cnf(vec![selection, resolved.clone()]).unwrap_or(resolved)
+            }
             None => resolved,
         });
         select.having = None;
@@ -10929,12 +10941,14 @@ fn resolve_having_names(
             out.list = list.list.iter().map(recurse).collect();
             ExprNode::InList(out)
         }
-        ExprNode::Between(between) => ExprNode::Between(sealdb_parser::ast::expressions::BetweenExpr {
-            expr: Box::new(recurse(&between.expr)),
-            not: between.not,
-            low: Box::new(recurse(&between.low)),
-            high: Box::new(recurse(&between.high)),
-        }),
+        ExprNode::Between(between) => {
+            ExprNode::Between(sealdb_parser::ast::expressions::BetweenExpr {
+                expr: Box::new(recurse(&between.expr)),
+                not: between.not,
+                low: Box::new(recurse(&between.low)),
+                high: Box::new(recurse(&between.high)),
+            })
+        }
         ExprNode::Like(like) => {
             let mut out = like.clone();
             out.expr = Box::new(recurse(&like.expr));
@@ -11090,22 +11104,19 @@ fn check_only_full_group_by(session: &Session, stmt: &Statement, is: &InfoSchema
 
 /// `SELECT DISTINCT … ORDER BY …`: every ORDER BY expression must be
 /// determined by the SELECT list (MySQL/TiDB 3065 / 3066).
-fn check_distinct_order_by(
-    select: &SelectStmt,
-    current_db: &str,
-    is: &InfoSchema,
-) -> Result<()> {
+fn check_distinct_order_by(select: &SelectStmt, current_db: &str, is: &InfoSchema) -> Result<()> {
     for (i, item) in select.order_by.iter().enumerate() {
         let expr = &item.expr;
         if is_select_ordinal(expr) {
             continue;
         }
         let order_text = expr.restore_string();
-        if select
-            .fields
-            .iter()
-            .any(|field| field.expr.restore_string().eq_ignore_ascii_case(&order_text))
-        {
+        if select.fields.iter().any(|field| {
+            field
+                .expr
+                .restore_string()
+                .eq_ignore_ascii_case(&order_text)
+        }) {
             continue;
         }
         // A bare output alias is always legal.
@@ -11239,7 +11250,10 @@ fn check_select_only_full_group_by(
                 continue;
             }
             let message = if matches!(&field.expr, ExprNode::ScalarSubquery(_))
-                && field.as_name.as_deref().is_some_and(|name| !name.is_empty())
+                && field
+                    .as_name
+                    .as_deref()
+                    .is_some_and(|name| !name.is_empty())
             {
                 nonaggregated_column_alias_message(
                     i + 1,
@@ -11424,9 +11438,7 @@ fn check_expr_subqueries_ofgb(
             }
             Ok(())
         }
-        ExprNode::Cast(cast) => {
-            check_expr_subqueries_ofgb(&cast.expr, current_db, is, new_check)
-        }
+        ExprNode::Cast(cast) => check_expr_subqueries_ofgb(&cast.expr, current_db, is, new_check),
         ExprNode::InList(list) => {
             check_expr_subqueries_ofgb(&list.expr, current_db, is, new_check)?;
             for item in &list.list {
@@ -11592,14 +11604,13 @@ impl<'a> GroupByFd<'a> {
             }
         }
         for join in &pending {
-            let class = classify_join_conditions(join.on, &fd, select, &join.left_quals, &join.right_quals);
-            let only_inner_filter = !class.has_eq_across
-                && !class.has_left_only
-                && !class.has_other;
+            let class =
+                classify_join_conditions(join.on, &fd, select, &join.left_quals, &join.right_quals);
+            let only_inner_filter =
+                !class.has_eq_across && !class.has_left_only && !class.has_other;
             let is_outer = matches!(
                 join.tp,
-                sealdb_parser::ast::JoinType::LeftOuter
-                    | sealdb_parser::ast::JoinType::RightOuter
+                sealdb_parser::ast::JoinType::LeftOuter | sealdb_parser::ast::JoinType::RightOuter
             );
             if is_outer && !only_inner_filter {
                 // The null-supplying side's constants are dropped by the outer
@@ -11655,20 +11666,16 @@ impl<'a> GroupByFd<'a> {
                     }
                     continue;
                 }
-                let (fwd, back) = join_edge_directions(
-                    join.tp,
-                    &join.left_quals,
-                    &join.right_quals,
-                    &a,
-                    &b,
-                );
+                let (fwd, back) =
+                    join_edge_directions(join.tp, &join.left_quals, &join.right_quals, &a, &b);
                 fd.edges.push((a, b, fwd, back));
             }
             for col in join.using_cols {
                 let name = col.to_ascii_lowercase();
                 for left_q in &join.left_quals {
                     for right_q in &join.right_quals {
-                        fd.using_edges.push((left_q.clone(), right_q.clone(), name.clone()));
+                        fd.using_edges
+                            .push((left_q.clone(), right_q.clone(), name.clone()));
                         let a = GroupByColumn {
                             qualifier: Some(left_q.clone()),
                             name: name.clone(),
@@ -11765,12 +11772,7 @@ impl<'a> GroupByFd<'a> {
             }
     }
 
-    fn expr_matches_key(
-        &self,
-        expr: &ExprNode,
-        key: &GroupByColumn,
-        select: &SelectStmt,
-    ) -> bool {
+    fn expr_matches_key(&self, expr: &ExprNode, key: &GroupByColumn, select: &SelectStmt) -> bool {
         matches!(expr, ExprNode::Column(col) if self.column_matches_key(col, key, select))
     }
 
@@ -11791,12 +11793,7 @@ impl<'a> GroupByFd<'a> {
                     self.predicate_implies_not_null(&binary.left, key, select)
                         && self.predicate_implies_not_null(&binary.right, key, select)
                 }
-                Op::Eq
-                | Op::Ne
-                | Op::Lt
-                | Op::Le
-                | Op::Gt
-                | Op::Ge => {
+                Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
                     self.expr_matches_key(&binary.left, key, select)
                         || self.expr_matches_key(&binary.right, key, select)
                 }
@@ -11944,12 +11941,7 @@ impl<'a> GroupByFd<'a> {
         if table.info.is_view() {
             return self.view_column_determined(table, key, depth);
         }
-        let Some(column) = table
-            .info
-            .columns
-            .iter()
-            .find(|c| c.name.l() == key.name)
-        else {
+        let Some(column) = table.info.columns.iter().find(|c| c.name.l() == key.name) else {
             return false;
         };
         let Some(text) = column.generated_expr.as_deref() else {
@@ -12090,8 +12082,7 @@ impl<'a> GroupByFd<'a> {
             return false;
         };
         table.info.columns.iter().any(|column| {
-            column.name.l() == key.name
-                && column.field_type.flag & sealdb_types::NOT_NULL_FLAG != 0
+            column.name.l() == key.name && column.field_type.flag & sealdb_types::NOT_NULL_FLAG != 0
         })
     }
 
@@ -12107,22 +12098,14 @@ impl<'a> GroupByFd<'a> {
         })
     }
 
-    fn resolve_column_expr(
-        &self,
-        expr: &ExprNode,
-        select: &SelectStmt,
-    ) -> Option<GroupByColumn> {
+    fn resolve_column_expr(&self, expr: &ExprNode, select: &SelectStmt) -> Option<GroupByColumn> {
         let ExprNode::Column(col) = expr else {
             return None;
         };
         self.resolve_column(col, select)
     }
 
-    fn resolve_column(
-        &self,
-        col: &ColumnNameExpr,
-        _select: &SelectStmt,
-    ) -> Option<GroupByColumn> {
+    fn resolve_column(&self, col: &ColumnNameExpr, _select: &SelectStmt) -> Option<GroupByColumn> {
         let name = col.name.to_ascii_lowercase();
         let qualifier = match &col.table {
             Some(qualifier) => Some(qualifier.to_ascii_lowercase()),
@@ -12161,9 +12144,7 @@ impl<'a> GroupByFd<'a> {
     ) -> Option<Option<GroupByColumn>> {
         if let ExprNode::Column(col) = expr {
             if col.name == "*" {
-                return self
-                    .star_violation(col.table.as_deref(), select)
-                    .map(Some);
+                return self.star_violation(col.table.as_deref(), select).map(Some);
             }
         } else if is_star_select_expr(expr) {
             return self.star_violation(None, select).map(Some);
@@ -12180,7 +12161,11 @@ impl<'a> GroupByFd<'a> {
         if contains_non_deterministic_func(expr) {
             let mut columns = Vec::new();
             collect_group_by_check_columns(expr, &mut columns);
-            return Some(columns.first().and_then(|col| self.resolve_column(col, select)));
+            return Some(
+                columns
+                    .first()
+                    .and_then(|col| self.resolve_column(col, select)),
+            );
         }
         let mut columns = Vec::new();
         collect_group_by_check_columns(expr, &mut columns);
@@ -12190,12 +12175,7 @@ impl<'a> GroupByFd<'a> {
             }
         }
         let mut correlated = Vec::new();
-        collect_correlated_for_expr(
-            expr,
-            &self.current_db,
-            self.is,
-            &mut correlated,
-        );
+        collect_correlated_for_expr(expr, &self.current_db, self.is, &mut correlated);
         for col in &correlated {
             if !self.column_determined(col, select) {
                 return Some(self.resolve_column(col, select));
@@ -12277,7 +12257,9 @@ impl JoinConditionClass {
                 && !self.cross_outer_cols.iter().any(|c| {
                     c.name == col.name
                         && c.qualifier.as_ref().is_some_and(|q| {
-                            col.qualifier.as_ref().is_some_and(|cq| q.eq_ignore_ascii_case(cq))
+                            col.qualifier
+                                .as_ref()
+                                .is_some_and(|cq| q.eq_ignore_ascii_case(cq))
                         })
                 })
         })
@@ -12322,10 +12304,7 @@ fn classify_join_conditions(
             && matches!(bin.op, Op::Eq | Op::NullSafeEq)
             && let (ExprNode::Column(l), ExprNode::Column(r)) =
                 (bin.left.as_ref(), bin.right.as_ref())
-            && let (Some(a), Some(b)) = (
-                fd.resolve_column(l, select),
-                fd.resolve_column(r, select),
-            )
+            && let (Some(a), Some(b)) = (fd.resolve_column(l, select), fd.resolve_column(r, select))
         {
             let a_left = qual_in(&a, left_quals);
             let a_right = qual_in(&a, right_quals);
@@ -12388,7 +12367,11 @@ fn collect_using_pairs(
     for col in using_cols {
         for l in from_item_table_names(left) {
             for r in from_item_table_names(right) {
-                out.push((l.to_ascii_lowercase(), r.to_ascii_lowercase(), col.to_ascii_lowercase()));
+                out.push((
+                    l.to_ascii_lowercase(),
+                    r.to_ascii_lowercase(),
+                    col.to_ascii_lowercase(),
+                ));
             }
         }
     }
@@ -12473,9 +12456,9 @@ fn join_edge_directions(
     b: &GroupByColumn,
 ) -> (bool, bool) {
     let in_side = |col: &GroupByColumn, side: &[String]| -> bool {
-        col.qualifier.as_ref().is_some_and(|q| {
-            side.iter().any(|s| s.eq_ignore_ascii_case(q))
-        })
+        col.qualifier
+            .as_ref()
+            .is_some_and(|q| side.iter().any(|s| s.eq_ignore_ascii_case(q)))
     };
     let directions_for_null_side = |null_side: &[String]| -> (bool, bool) {
         let a_null = in_side(a, null_side);
@@ -13360,11 +13343,6 @@ fn double_backslashes_in_sql_strings(sql: &str) -> String {
     out
 }
 
-
-
-
-
-
 /// Column references that force a group-by dependency: aggregate arguments and
 /// subqueries are pruned (TiDB extracts columns from the outer expression).
 fn collect_group_by_check_columns<'a>(expr: &'a ExprNode, out: &mut Vec<&'a ColumnNameExpr>) {
@@ -13443,42 +13421,37 @@ struct OfgbLocalScope {
     tables: Vec<(String, Vec<String>)>,
 }
 
-fn ofgb_local_scope(
-    select: &SelectStmt,
-    current_db: &str,
-    is: &InfoSchema,
-) -> OfgbLocalScope {
+fn ofgb_local_scope(select: &SelectStmt, current_db: &str, is: &InfoSchema) -> OfgbLocalScope {
     let mut tables = Vec::new();
     for table in select.join_tables() {
         let qualifier = table.name.to_ascii_lowercase();
-        let columns: Vec<String> = if let Some(info) =
-            resolve_from_source(table, select, current_db, is)
-        {
-            info.columns
-                .iter()
-                .map(|c| c.name.l().to_string())
-                .collect()
-        } else if let Some(with) = &select.with {
-            with.ctes
-                .iter()
-                .find(|cte| {
-                    cte.name.eq_ignore_ascii_case(table.name.as_str())
-                        || cte.name.eq_ignore_ascii_case(table.resolve_name())
-                })
-                .map(|cte| {
-                    cte.query
-                        .fields
-                        .iter()
-                        .map(|f| match &f.as_name {
-                            Some(name) if !name.is_empty() => name.to_ascii_lowercase(),
-                            _ => f.expr.name().to_ascii_lowercase(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let columns: Vec<String> =
+            if let Some(info) = resolve_from_source(table, select, current_db, is) {
+                info.columns
+                    .iter()
+                    .map(|c| c.name.l().to_string())
+                    .collect()
+            } else if let Some(with) = &select.with {
+                with.ctes
+                    .iter()
+                    .find(|cte| {
+                        cte.name.eq_ignore_ascii_case(table.name.as_str())
+                            || cte.name.eq_ignore_ascii_case(table.resolve_name())
+                    })
+                    .map(|cte| {
+                        cte.query
+                            .fields
+                            .iter()
+                            .map(|f| match &f.as_name {
+                                Some(name) if !name.is_empty() => name.to_ascii_lowercase(),
+                                _ => f.expr.name().to_ascii_lowercase(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
         tables.push((qualifier, columns));
     }
     OfgbLocalScope { tables }
@@ -13700,9 +13673,7 @@ fn collect_correlated_columns(
         ExprNode::Unary(unary) => {
             collect_correlated_columns(&unary.expr, scopes, current_db, is, out)
         }
-        ExprNode::Cast(cast) => {
-            collect_correlated_columns(&cast.expr, scopes, current_db, is, out)
-        }
+        ExprNode::Cast(cast) => collect_correlated_columns(&cast.expr, scopes, current_db, is, out),
         ExprNode::InList(list) => {
             collect_correlated_columns(&list.expr, scopes, current_db, is, out);
             for item in &list.list {
@@ -17228,10 +17199,9 @@ fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i
             if value.eq_ignore_ascii_case("DEFAULT") {
                 session.domain.set_global_override(name, None);
             } else {
-                session.domain.set_global_override(
-                    name,
-                    Some(value.trim().to_ascii_lowercase()),
-                );
+                session
+                    .domain
+                    .set_global_override(name, Some(value.trim().to_ascii_lowercase()));
             }
             return Ok(warnings);
         }
@@ -19849,7 +19819,11 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
     ),
     ("tidb_distsql_scan_concurrency", "15", VarKind::Text),
     ("tidb_index_lookup_concurrency", "5", VarKind::Text),
-    ("tidb_index_join_double_read_penalty_cost_rate", "0", VarKind::Text),
+    (
+        "tidb_index_join_double_read_penalty_cost_rate",
+        "0",
+        VarKind::Text,
+    ),
     ("tidb_enable_cache_prepare_stmt", "OFF", VarKind::Flag),
     ("tidb_enable_cascades_planner", "OFF", VarKind::Flag),
     ("tidb_enable_extended_stats", "OFF", VarKind::Flag),
@@ -21237,9 +21211,7 @@ fn group_concat_order_by_param(sql: &str) -> bool {
         }
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-            {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
             if &lower[start..i] == "order" && open.last().copied() == Some(true) {
@@ -22223,11 +22195,10 @@ fn bare_multi_arg_agg_syntax(sql: &str, name: &str) -> Option<(usize, String)> {
     while let Some(rel) = lower[from..].find(name) {
         let start = from + rel;
         let after = start + name.len();
-        let boundary = |i: usize| {
-            i >= bytes.len() || !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-        };
-        let before_ok = start == 0
-            || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let boundary =
+            |i: usize| i >= bytes.len() || !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_');
+        let before_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
         if before_ok && boundary(after) {
             let mut i = after;
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -22942,6 +22913,80 @@ fn expand_views_in_select(
     Ok(())
 }
 
+/// TiDB `buildDataSourceFromView`: CTEs declared in a view body cannot be
+/// inlined by default (`CTE (inside of view) cannot be inlined by default`),
+/// unless the CTE body carries `/*+ merge() */` to force inlining.
+fn mark_view_body_ctes_materialized(select: &mut SelectStmt, raw_sql: &str) {
+    fn xray_cte_forced(raw: &str, name: &str) -> bool {
+        let lower = raw.to_ascii_lowercase();
+        let name = name.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(pos) = lower[from..].find(&name) {
+            let start = from + pos;
+            let before_ok = start == 0
+                || !lower.as_bytes()[start - 1].is_ascii_alphanumeric()
+                    && lower.as_bytes()[start - 1] != b'_';
+            let after = start + name.len();
+            let after_ok = after >= lower.len()
+                || !lower.as_bytes()[after].is_ascii_alphanumeric()
+                    && lower.as_bytes()[after] != b'_';
+            if before_ok && after_ok {
+                // Find the CTE body opening parenthesis after `AS`.
+                if let Some(as_pos) = lower[after..].find("as") {
+                    let mut i = after + as_pos + 2;
+                    let bytes = lower.as_bytes();
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b'(' {
+                        let mut depth = 0usize;
+                        let body_start = i;
+                        while i < bytes.len() {
+                            match bytes[i] {
+                                b'(' => depth += 1,
+                                b')' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        return lower[body_start..=i].contains("merge()");
+                                    }
+                                }
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            from = after;
+        }
+        false
+    }
+    fn walk_with(with: &mut sealdb_parser::ast::WithClause, raw_sql: &str) {
+        for cte in &mut with.ctes {
+            let forced = xray_cte_forced(raw_sql, &cte.name);
+            if !forced && cte.materialize == CteMaterialize::Default {
+                cte.materialize = CteMaterialize::Materialized;
+            }
+            walk_select(&mut cte.query, raw_sql);
+            for (_, arm) in &mut cte.set_rest {
+                walk_select(arm, raw_sql);
+            }
+            if let Some((_, rec)) = &mut cte.recursive {
+                walk_select(rec, raw_sql);
+            }
+            for (_, rec) in &mut cte.recursive_rest {
+                walk_select(rec, raw_sql);
+            }
+        }
+    }
+    fn walk_select(select: &mut SelectStmt, raw_sql: &str) {
+        if let Some(with) = &mut select.with {
+            walk_with(with, raw_sql);
+        }
+    }
+    walk_select(select, raw_sql);
+}
+
 fn inject_view_cte(
     select: &mut SelectStmt,
     table: &TableName,
@@ -22988,6 +23033,9 @@ fn inject_view_cte(
             ));
         }
     };
+    // TiDB: a CTE defined inside a view body is not inlined by default; it
+    // stays a shared CTE unless the body explicitly forces `merge()`.
+    mark_view_body_ctes_materialized(&mut view_select, &view.select_stmt);
     // Unqualified base tables in the view body resolve in the view's schema
     // (`USE cte1; SELECT * FROM cte.v1` still reads cte.t2, not cte1.t2).
     qualify_view_body_tables(&mut view_select, &schema);
@@ -23306,6 +23354,11 @@ fn select_has_derived_cte(select: &SelectStmt) -> bool {
 
 /// Columns a CTE exposes (`AS alias` or the expression's name).
 fn cte_output_columns(cte: &sealdb_parser::ast::CommonTableExpression) -> Vec<String> {
+    if !cte.col_name_list.is_empty()
+        && cte.col_name_list.len() == cte.query.fields.len()
+    {
+        return cte.col_name_list.clone();
+    }
     cte.query
         .fields
         .iter()
@@ -23380,6 +23433,20 @@ fn view_arm_invalid_scoped(
                 columns: cte_output_columns(cte),
                 is_cte: true,
             });
+            // Recursive arms may refer to the CTE itself; validate them with the
+            // CTE's output columns already in scope.
+            if let Some((_, rec)) = &cte.recursive
+                && view_arm_invalid_scoped(rec, is, current_db, &cte_sources)
+            {
+                return true;
+            }
+            if cte
+                .recursive_rest
+                .iter()
+                .any(|(_, arm)| view_arm_invalid_scoped(arm, is, current_db, &cte_sources))
+            {
+                return true;
+            }
         }
     }
     let mut sources = cte_sources;
@@ -31140,7 +31207,9 @@ mod zz_scratch {
             return;
         }
         let session = Session::new();
-        session.execute_stmt("create database if not exists zz").unwrap();
+        session
+            .execute_stmt("create database if not exists zz")
+            .unwrap();
         session.execute_stmt("use zz").unwrap();
         for sql in sqls.split(';') {
             let sql = sql.trim();

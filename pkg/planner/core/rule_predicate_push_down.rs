@@ -92,7 +92,9 @@ fn push_into(
             let (pushable, residual): (Vec<ExprNode>, Vec<ExprNode>) =
                 conjuncts.into_iter().partition(|expr| {
                     expr.referenced_columns().iter().all(|(table, _)| {
-                        table.as_deref().is_none_or(|t| !probe_tables.contains(&t.to_ascii_lowercase()))
+                        table
+                            .as_deref()
+                            .is_none_or(|t| !probe_tables.contains(&t.to_ascii_lowercase()))
                     })
                 });
             let mut child = *child;
@@ -613,11 +615,8 @@ fn push_into(
                     info,
                     index_info,
                     &{
-                        let mut candidates: Vec<ExprNode> = pushable
-                            .iter()
-                            .chain(residual.iter())
-                            .cloned()
-                            .collect();
+                        let mut candidates: Vec<ExprNode> =
+                            pushable.iter().chain(residual.iter()).cloned().collect();
                         candidates.extend(carried.iter().cloned());
                         candidates
                     },
@@ -718,9 +717,7 @@ fn push_into(
                 && let Some(filter) = ExprNode::compose_cnf(index_side.clone())
             {
                 if access_range.is_some() {
-                    if reset_rows_to_range
-                        && let Some(range) = access_range.as_ref()
-                    {
+                    if reset_rows_to_range && let Some(range) = access_range.as_ref() {
                         row_count = range.rows;
                     }
                     // TiDB's pseudo `Selectivity` returns `1 / rowCount` once an
@@ -848,9 +845,9 @@ fn push_into(
                                 .chain(range_filter.iter())
                                 // Carried filters are already part of `pushed`.
                                 .filter(|expr| {
-                                    !carried.iter().any(|old| {
-                                        old.restore_string() == expr.restore_string()
-                                    })
+                                    !carried
+                                        .iter()
+                                        .any(|old| old.restore_string() == expr.restore_string())
                                 })
                                 .cloned()
                                 .collect(),
@@ -1604,9 +1601,7 @@ fn push_into(
                     super::planbuilder::rebind_table_qualifier(&conjunct, &name, table).or_else(
                         || {
                             alias.as_deref().and_then(|alias| {
-                                super::planbuilder::rebind_table_qualifier(
-                                    &conjunct, alias, table,
-                                )
+                                super::planbuilder::rebind_table_qualifier(&conjunct, alias, table)
                             })
                         },
                     )
@@ -1944,8 +1939,10 @@ pub(crate) fn cop_pushable(expr: &ExprNode, table: &str) -> bool {
             // TiKV's supported-function list leaves `greatest` / `least` /
             // `interval` / `truncate` out (`infer_pushdown.go` has them
             // commented out), so a predicate over one stays a root `Selection`.
-            if matches!(name.as_str(), "greatest" | "least" | "interval" | "truncate")
-                && std::env::var("SEALDB_NO_COPEXT").is_err()
+            if matches!(
+                name.as_str(),
+                "greatest" | "least" | "interval" | "truncate"
+            ) && std::env::var("SEALDB_NO_COPEXT").is_err()
             {
                 return false;
             }
@@ -2436,9 +2433,18 @@ fn seed_scan_table(plan: &PhysicalPlan) -> Option<String> {
 
 /// Pushed cop filters of every reader in `plan`, as normalised expression text.
 fn collect_pushed_filters(plan: &PhysicalPlan, out: &mut Vec<String>) {
-    if let PhysicalPlan::TableReader { pushed: Some(filter), .. }
-    | PhysicalPlan::IndexReader { pushed: Some(filter), .. }
-    | PhysicalPlan::IndexLookUpReader { pushed: Some(filter), .. } = plan
+    if let PhysicalPlan::TableReader {
+        pushed: Some(filter),
+        ..
+    }
+    | PhysicalPlan::IndexReader {
+        pushed: Some(filter),
+        ..
+    }
+    | PhysicalPlan::IndexLookUpReader {
+        pushed: Some(filter),
+        ..
+    } = plan
     {
         for conjunct in filter.split_cnf() {
             out.push(conjunct.restore_string().to_ascii_lowercase());
@@ -2457,17 +2463,16 @@ fn collect_pushed_filters(plan: &PhysicalPlan, out: &mut Vec<String>) {
 }
 
 /// Does every column of `predicate` address `table` and name a seed output?
-fn references_only_seed_columns(
-    predicate: &ExprNode,
-    table: &str,
-    columns: &[String],
-) -> bool {
-    predicate.referenced_columns().iter().all(|(qualifier, name)| {
-        qualifier
-            .as_deref()
-            .is_some_and(|qualifier| qualifier.eq_ignore_ascii_case(table))
-            && columns.iter().any(|have| have.eq_ignore_ascii_case(name))
-    })
+fn references_only_seed_columns(predicate: &ExprNode, table: &str, columns: &[String]) -> bool {
+    predicate
+        .referenced_columns()
+        .iter()
+        .all(|(qualifier, name)| {
+            qualifier
+                .as_deref()
+                .is_some_and(|qualifier| qualifier.eq_ignore_ascii_case(table))
+                && columns.iter().any(|have| have.eq_ignore_ascii_case(name))
+        })
 }
 
 fn wrap_residual(plan: PhysicalPlan, residual: Vec<ExprNode>) -> PhysicalPlan {
@@ -3006,7 +3011,10 @@ fn classify_subtree(
     if cols.is_empty() {
         return Side::Residual;
     }
-    let owns = |table: Option<&str>, name: &str, tables: &std::collections::HashSet<String>, names: &[String]| {
+    let owns = |table: Option<&str>,
+                name: &str,
+                tables: &std::collections::HashSet<String>,
+                names: &[String]| {
         if let Some(table) = table {
             return tables.contains(&table.to_ascii_lowercase());
         }
@@ -3073,7 +3081,10 @@ fn table_columns_of(
     let mut out = Vec::new();
     for table in tables {
         for column in table_columns(is, current_db, table) {
-            if !out.iter().any(|known: &String| known.eq_ignore_ascii_case(&column)) {
+            if !out
+                .iter()
+                .any(|known: &String| known.eq_ignore_ascii_case(&column))
+            {
                 out.push(column);
             }
         }

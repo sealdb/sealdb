@@ -542,9 +542,7 @@ impl PartitionInfo {
                     let point = ExprNode::Binary(BinaryOpExpr {
                         op: Op::Eq,
                         left: list.expr.clone(),
-                        right: Box::new(ExprNode::Value(ValueExpr {
-                            datum: value,
-                        })),
+                        right: Box::new(ExprNode::Value(ValueExpr { datum: value })),
                         single_cnf_item: false,
                     });
                     if let Some(part) = self.prune_expr(&point) {
@@ -609,10 +607,7 @@ impl PartitionInfo {
                 // Multi-column RANGE COLUMNS: intersecting per-column prune
                 // results is wrong (`a = 10` ∩ `c <= "Wow"` drops p2). Prune
                 // the conjunction as a tuple box against each [L, U) slab.
-                if self.range_columns
-                    && self.tp == PartitionType::Range
-                    && self.columns.len() > 1
-                {
+                if self.range_columns && self.tp == PartitionType::Range && self.columns.len() > 1 {
                     if let Some(ids) = self.prune_range_columns_conjunction(expr) {
                         return Some(ids);
                     }
@@ -816,8 +811,7 @@ impl PartitionInfo {
         }
         let mut ids = Vec::new();
         for row in rows {
-            let (q_lo, lo_inc, q_hi, hi_inc) =
-                make_range_columns_query(&row, n, None, None);
+            let (q_lo, lo_inc, q_hi, hi_inc) = make_range_columns_query(&row, n, None, None);
             let mut part_lo: Option<&[String]> = None;
             for def in &self.definitions {
                 let part_hi = def.less_than.as_slice();
@@ -1700,10 +1694,7 @@ fn collect_range_columns_points(
                     _ => return false,
                 },
             };
-            let Some(idx) = columns
-                .iter()
-                .position(|c| c.o().eq_ignore_ascii_case(col))
-            else {
+            let Some(idx) = columns.iter().position(|c| c.o().eq_ignore_ascii_case(col)) else {
                 return true; // non-key predicate
             };
             merge_point_column(&mut points[idx], vec![value]);
@@ -1713,10 +1704,7 @@ fn collect_range_columns_points(
             let Some(col) = as_column(&list.expr) else {
                 return false;
             };
-            let Some(idx) = columns
-                .iter()
-                .position(|c| c.o().eq_ignore_ascii_case(col))
-            else {
+            let Some(idx) = columns.iter().position(|c| c.o().eq_ignore_ascii_case(col)) else {
                 return true;
             };
             let mut vals = Vec::new();
@@ -1739,10 +1727,7 @@ fn collect_range_columns_points(
             let Some(col) = as_column(&isnull.expr) else {
                 return false;
             };
-            let Some(idx) = columns
-                .iter()
-                .position(|c| c.o().eq_ignore_ascii_case(col))
-            else {
+            let Some(idx) = columns.iter().position(|c| c.o().eq_ignore_ascii_case(col)) else {
                 return true;
             };
             merge_point_column(&mut points[idx], vec![Datum::Null]);
@@ -1802,10 +1787,7 @@ fn collect_range_columns_and(
                     _ => return true,
                 },
             };
-            let Some(idx) = columns
-                .iter()
-                .position(|c| c.o().eq_ignore_ascii_case(col))
-            else {
+            let Some(idx) = columns.iter().position(|c| c.o().eq_ignore_ascii_case(col)) else {
                 return true;
             };
             match op {
@@ -1830,10 +1812,7 @@ fn collect_range_columns_and(
             let Some(col) = as_column(&isnull.expr) else {
                 return true;
             };
-            let Some(idx) = columns
-                .iter()
-                .position(|c| c.o().eq_ignore_ascii_case(col))
-            else {
+            let Some(idx) = columns.iter().position(|c| c.o().eq_ignore_ascii_case(col)) else {
                 return true;
             };
             match &eqs[idx] {
@@ -1864,7 +1843,10 @@ fn make_range_columns_query(
         return (row.clone(), true, row, true);
     }
 
-    let mut q_lo: Vec<BoundDatum> = prefix.iter().map(|d| BoundDatum::Value(d.clone())).collect();
+    let mut q_lo: Vec<BoundDatum> = prefix
+        .iter()
+        .map(|d| BoundDatum::Value(d.clone()))
+        .collect();
     let mut q_hi = q_lo.clone();
 
     let lo_inc = match next_low {
@@ -1947,10 +1929,7 @@ fn range_columns_query_overlaps(
 fn cmp_bound_row_to_strings(row: &[BoundDatum], bound: &[String], ci: bool) -> Ordering {
     let n = row.len().max(bound.len());
     for i in 0..n {
-        let b = bound
-            .get(i)
-            .map(String::as_str)
-            .unwrap_or("MAXVALUE");
+        let b = bound.get(i).map(String::as_str).unwrap_or("MAXVALUE");
         if b.eq_ignore_ascii_case("MAXVALUE") {
             match row.get(i).unwrap_or(&BoundDatum::NegInf) {
                 BoundDatum::PosInf => continue,

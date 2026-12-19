@@ -7,9 +7,7 @@ use crate::builder::ExecutorBuilder;
 use crate::cte::with_isolated_shared_ctes;
 use crate::internal::exec::{Executor, QueryResult};
 use sealdb_domain::Domain;
-use sealdb_errno::{
-    ERR_SUBQUERY_NO_1_ROW, ERR_UNKNOWN_ERROR, ERR_VIEW_WRONG_LIST, Error, Result,
-};
+use sealdb_errno::{ERR_SUBQUERY_NO_1_ROW, ERR_UNKNOWN_ERROR, ERR_VIEW_WRONG_LIST, Error, Result};
 use sealdb_expression::{
     CollateMode, collation_mode, compare_under, eval_expr_with_row, eval_filter, truthy,
     with_collation,
@@ -267,11 +265,8 @@ impl Executor for LateralApplyExec {
                 enclosing_cols: Vec::new(),
             };
             let bound = bind_select_with_cte_schemas(&self.inner_select, &ctx, &HashMap::new())?;
-            let result =
-                run_result_set(&ResultSetNode::Select(bound), &ctx, &mut cache)?;
-            if !self.cte_columns.is_empty()
-                && result.columns.len() != self.cte_columns.len()
-            {
+            let result = run_result_set(&ResultSetNode::Select(bound), &ctx, &mut cache)?;
+            if !self.cte_columns.is_empty() && result.columns.len() != self.cte_columns.len() {
                 return Err(Error::new(
                     ERR_VIEW_WRONG_LIST,
                     "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts",
@@ -826,6 +821,7 @@ fn bind_result_set(query: &ResultSetNode, ctx: &ApplyCtx) -> Result<ResultSetNod
                 limit: set.limit,
                 offset: set.offset,
                 with: set.with.clone(),
+                text: set.text.clone(),
             }))
         }
     }

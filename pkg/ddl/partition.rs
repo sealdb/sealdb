@@ -3,8 +3,8 @@
 // SUBPARTITION BY under RANGE/LIST is accepted then stripped (TiDB parity);
 // under HASH/KEY it is rejected. Completeness wave: reorganize, job states.
 use crate::list_partition::{
-    ERR_SAME_NAME_PARTITION, convert_list_values,
-    reject_add_when_default_exists, validate_list_defs,
+    ERR_SAME_NAME_PARTITION, convert_list_values, reject_add_when_default_exists,
+    validate_list_defs,
 };
 use crate::table::resolve_name;
 use sealdb_errno::{
@@ -137,8 +137,7 @@ fn expr_has_disallowed_partition_op(expr: &ExprNode) -> bool {
                 .as_deref()
                 .is_some_and(expr_has_disallowed_partition_op)
                 || case.when_then.iter().any(|(when, then)| {
-                    expr_has_disallowed_partition_op(when)
-                        || expr_has_disallowed_partition_op(then)
+                    expr_has_disallowed_partition_op(when) || expr_has_disallowed_partition_op(then)
                 })
                 || case
                     .else_expr
@@ -646,8 +645,7 @@ fn validate_partition_expr(info: &TableInfo, spec: &PartitionOption) -> Result<(
         // for HOUR/MINUTE/SECOND (`HOUR(time_col)` list partitions); TO_DAYS /
         // TO_SECONDS / DAY still need a date. TIMESTAMP/INT/other stay rejected.
         let ok = matches!(tp, TYPE_DATE | TYPE_DATETIME)
-            || (matches!(tp, TYPE_DURATION)
-                && matches!(func, "hour(" | "minute(" | "second("));
+            || (matches!(tp, TYPE_DURATION) && matches!(func, "hour(" | "minute(" | "second("));
         if !ok {
             return Err(err());
         }
@@ -2171,7 +2169,11 @@ fn last_partition_temporal(
         .definitions
         .iter()
         .filter(|d| !d.name.o().eq_ignore_ascii_case("P_NULL"))
-        .filter_map(|d| d.less_than.first().map(|s| s.trim_matches('\'').to_string()))
+        .filter_map(|d| {
+            d.less_than
+                .first()
+                .map(|s| s.trim_matches('\'').to_string())
+        })
         .collect();
     let first = bounds.first().cloned().unwrap_or_default();
     let last = bounds.last().cloned().unwrap_or_default();
@@ -2328,7 +2330,11 @@ pub fn remove_partitioning(
     let mut moves: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
     let mut handles: std::collections::HashMap<(i64, i64), (i64, i64)> =
         std::collections::HashMap::new();
-    let merged: Vec<i64> = old_ids.iter().copied().filter(|id| *id != info.id).collect();
+    let merged: Vec<i64> = old_ids
+        .iter()
+        .copied()
+        .filter(|id| *id != info.id)
+        .collect();
     for id in &merged {
         let start = gen_table_record_prefix(*id);
         let end = next_prefix(start.as_bytes());
@@ -2975,7 +2981,9 @@ fn check_reorganized_range_bounds(
     }
     let old_last = tuple(&old_defs[last_idx]);
     let new_last = tuple(&rebuilt[first_idx + added - 1]);
-    if bound_tuple_greater(&new_last, &old_last, ci) || bound_tuple_greater(&old_last, &new_last, ci) {
+    if bound_tuple_greater(&new_last, &old_last, ci)
+        || bound_tuple_greater(&old_last, &new_last, ci)
+    {
         return Err(not_increasing());
     }
     Ok(())
@@ -3168,9 +3176,7 @@ fn range_columns_int_in_domain(tp: u8, unsigned: bool, bound: &str) -> bool {
         }
         TYPE_INT24 => {
             if unsigned {
-                text.parse::<u32>()
-                    .ok()
-                    .is_some_and(|v| v <= 16_777_215)
+                text.parse::<u32>().ok().is_some_and(|v| v <= 16_777_215)
             } else {
                 text.parse::<i32>()
                     .ok()

@@ -347,12 +347,6 @@ fn expand_view_stars_scoped(
             for (_, arm) in cte.set_rest.iter_mut() {
                 expand_view_stars_scoped(is, arm, current_db, &scope)?;
             }
-            if let Some((_, rec)) = &mut cte.recursive {
-                expand_view_stars_scoped(is, rec, current_db, &scope)?;
-            }
-            for (_, rec) in cte.recursive_rest.iter_mut() {
-                expand_view_stars_scoped(is, rec, current_db, &scope)?;
-            }
             let mut names: Vec<String> = cte
                 .query
                 .fields
@@ -363,7 +357,15 @@ fn expand_view_stars_scoped(
             if !cte.col_name_list.is_empty() && cte.col_name_list.len() == names.len() {
                 names = cte.col_name_list.clone();
             }
+            // The recursive arms may refer to the CTE itself, so register its
+            // output columns before expanding them.
             scope.insert(cte.name.to_ascii_lowercase(), names);
+            if let Some((_, rec)) = &mut cte.recursive {
+                expand_view_stars_scoped(is, rec, current_db, &scope)?;
+            }
+            for (_, rec) in cte.recursive_rest.iter_mut() {
+                expand_view_stars_scoped(is, rec, current_db, &scope)?;
+            }
         }
     }
     let sources = view_sources(is, select, current_db, &scope)?;
@@ -438,6 +440,12 @@ fn expand_set_view_stars(is: &InfoSchema, set: &mut SetOprStmt, current_db: &str
                 names = cte.col_name_list.clone();
             }
             scope.insert(cte.name.to_ascii_lowercase(), names);
+            if let Some((_, rec)) = &mut cte.recursive {
+                expand_view_stars_scoped(is, rec, current_db, &scope)?;
+            }
+            for (_, rec) in cte.recursive_rest.iter_mut() {
+                expand_view_stars_scoped(is, rec, current_db, &scope)?;
+            }
         }
     }
     expand_view_stars_scoped(is, &mut set.first, current_db, &scope)?;

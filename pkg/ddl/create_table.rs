@@ -3370,13 +3370,8 @@ fn coalesced_join_columns(
 ) -> std::collections::HashSet<(String, String)> {
     use sealdb_parser::ast::FromItem;
     let mut merged = std::collections::HashSet::new();
-    fn source_columns<'a>(
-        sources: &'a [SelectSource],
-        name: &str,
-    ) -> Option<&'a SelectSource> {
-        sources
-            .iter()
-            .find(|s| s.table.eq_ignore_ascii_case(name))
+    fn source_columns<'a>(sources: &'a [SelectSource], name: &str) -> Option<&'a SelectSource> {
+        sources.iter().find(|s| s.table.eq_ignore_ascii_case(name))
     }
     fn mark_from(
         item: &FromItem,

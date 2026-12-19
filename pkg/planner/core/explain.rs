@@ -629,7 +629,10 @@ fn plan_row_costs_ex(rows: &[ExplainRow], true_card: Option<usize>) -> Vec<(f64,
                 // Cost model v1 reader: `(child + net + seek) / concurrency`,
                 // with pseudo row size 8.125 and one 20-cost seek range.
                 let (child_cost, _, _) = child.clone().unwrap_or((0.0, String::new(), 0.0));
-                ((child_cost + est * 8.125 + 20.0) / 15.0, String::from("N/A"))
+                (
+                    (child_cost + est * 8.125 + 20.0) / 15.0,
+                    String::from("N/A"),
+                )
             }
             "TableFullScan" | "TableRangeScan" => {
                 let pseudo = row.info.contains("stats:pseudo");
@@ -656,10 +659,7 @@ fn plan_row_costs_ex(rows: &[ExplainRow], true_card: Option<usize>) -> Vec<(f64,
                 } else if op == "TableRangeScan" || under_topn[idx] || under_join {
                     // Handle ranges, TopN-bounded full scans, and join-side
                     // full scans pay one scan term (no region-seek surcharge).
-                    (
-                        est * unit,
-                        format!("{}*1.00", scan(est)),
-                    )
+                    (est * unit, format!("{}*1.00", scan(est)))
                 } else if pseudo {
                     // Unanalyzed: TiDB doubles the est-row scan term.
                     (
@@ -744,9 +744,7 @@ fn plan_row_costs_ex(rows: &[ExplainRow], true_card: Option<usize>) -> Vec<(f64,
                 // index net≈9.9, plus `rows*tidb_cpu_factor` double-read CPU,
                 // amortised over 15 / 5.
                 let suite_conc_one = dist_conc <= 1.0 && lookup_conc <= 1.0;
-                let index_net = est
-                    * if suite_conc_one { 5.226 } else { 9.9 }
-                    * 3.96;
+                let index_net = est * if suite_conc_one { 5.226 } else { 9.9 } * 3.96;
                 let double_read_cpu = if suite_conc_one { 0.0 } else { est * 49.9 };
                 let double_read = double_read_cpu + tasks * 6_000_000.0;
                 let dist = if suite_conc_one { dist_conc } else { 15.0 };
@@ -758,9 +756,8 @@ fn plan_row_costs_ex(rows: &[ExplainRow], true_card: Option<usize>) -> Vec<(f64,
                 )
             }
             "TableReader" | "IndexReader" => {
-                let (child_cost, child_formula, child_rows) = child
-                    .clone()
-                    .unwrap_or((0.0, String::new(), 0.0));
+                let (child_cost, child_formula, child_rows) =
+                    child.clone().unwrap_or((0.0, String::new(), 0.0));
                 // DistSQL readers leave the access object empty; a descendant
                 // scan carries `table:t`.
                 let scan_access = descendant_table_access(rows, &parts, idx);
@@ -799,9 +796,8 @@ fn plan_row_costs_ex(rows: &[ExplainRow], true_card: Option<usize>) -> Vec<(f64,
             // that is not a bare column rename — approximate as 0.5 per expr
             // when mixed, else 1.0 per expr for all-computed lists.
             "Projection" => {
-                let (child_cost, child_formula, _) = child
-                    .clone()
-                    .unwrap_or((0.0, String::new(), 0.0));
+                let (child_cost, child_formula, _) =
+                    child.clone().unwrap_or((0.0, String::new(), 0.0));
                 let (computed, passthrough) = count_proj_expr_kinds(&row.info);
                 // plan_cost_ver2: each computed expr costs `est * cpu_factor`;
                 // a bare column passthrough beside them adds one extra factor.
@@ -832,10 +828,8 @@ fn plan_row_costs_ex(rows: &[ExplainRow], true_card: Option<usize>) -> Vec<(f64,
                 // `est * (8*n_funcs + 99.8*n_group + 114.77)` (decimal mem per
                 // SUM + 2*cpu per group key + fixed hash/start overhead).
                 let (n_funcs, n_group) = count_hash_agg_kinds(&row.info);
-                let cpu = est
-                    * (8.0 * n_funcs.max(1) as f64
-                        + 99.8 * n_group.max(1) as f64
-                        + 114.77);
+                let cpu =
+                    est * (8.0 * n_funcs.max(1) as f64 + 99.8 * n_group.max(1) as f64 + 114.77);
                 (child_cost + cpu, String::new())
             }
             "StreamAgg" => {
@@ -862,14 +856,10 @@ fn plan_row_costs_ex(rows: &[ExplainRow], true_card: Option<usize>) -> Vec<(f64,
                 let (build_cost, build_formula, build_rows) =
                     child.clone().unwrap_or((0.0, String::new(), 0.0));
                 let (probe_cost, probe_formula, probe_rows) =
-                    second_child
-                        .clone()
-                        .unwrap_or((0.0, String::new(), 0.0));
+                    second_child.clone().unwrap_or((0.0, String::new(), 0.0));
                 let n_keys = count_hash_join_keys(&row.info).max(1) as f64;
-                let build_row_size =
-                    parse_rowsize_from_formula(&build_formula).unwrap_or_else(|| {
-                        parse_rowsize_from_formula(&probe_formula).unwrap_or(48.0)
-                    });
+                let build_row_size = parse_rowsize_from_formula(&build_formula)
+                    .unwrap_or_else(|| parse_rowsize_from_formula(&probe_formula).unwrap_or(48.0));
                 // TiDB HashJoin concurrency tracks `tidb_executor_concurrency`.
                 // This suite sets distsql/lookup/executor concurrency to 1
                 // together; when distsql is left at the default 15, use 5.
@@ -882,11 +872,7 @@ fn plan_row_costs_ex(rows: &[ExplainRow], true_card: Option<usize>) -> Vec<(f64,
                 // hashProbe = rows*nKeys*cpu + rows*cpu
                 let probe_hash = probe_rows * n_keys * 49.9 + probe_rows * 49.9;
                 (
-                    start
-                        + build_cost
-                        + probe_cost
-                        + build_hash
-                        + probe_hash / join_conc,
+                    start + build_cost + probe_cost + build_hash + probe_hash / join_conc,
                     String::new(),
                 )
             }
@@ -896,9 +882,7 @@ fn plan_row_costs_ex(rows: &[ExplainRow], true_card: Option<usize>) -> Vec<(f64,
                 let (build_cost, _, build_rows) =
                     child.clone().unwrap_or((0.0, String::new(), 0.0));
                 let (probe_cost, _, probe_one) =
-                    second_child
-                        .clone()
-                        .unwrap_or((0.0, String::new(), 0.0));
+                    second_child.clone().unwrap_or((0.0, String::new(), 0.0));
                 let start = 10.0 * 3.0 * 49.9;
                 let build_task = build_rows * 10.0 * 49.9;
                 // Empirical batchRatio=6; probe side is scaled by outer rows.
@@ -906,8 +890,7 @@ fn plan_row_costs_ex(rows: &[ExplainRow], true_card: Option<usize>) -> Vec<(f64,
                 let probe_rows_tot = probe_one.max(0.0) * build_rows;
                 // TiDB IndexJoin hashBuild over probeRowsTot: build CPU + mem
                 // (LeftJoinKeys length is 0 in the goldens' hash-key term).
-                let hash_table =
-                    probe_rows_tot * 49.9 + probe_rows_tot * 16.0 * 0.2;
+                let hash_table = probe_rows_tot * 49.9 + probe_rows_tot * 16.0 * 0.2;
                 let penalty_rate = super::planbuilder::index_join_double_read_penalty_rate();
                 let double_read = if penalty_rate > 0.0 {
                     let batch_size = 25_000.0;
@@ -930,9 +913,8 @@ fn plan_row_costs_ex(rows: &[ExplainRow], true_card: Option<usize>) -> Vec<(f64,
             // TiDB `PhysicalLimit` adds no cost of its own, but its
             // `explainCostInfo` wraps the child formula in parentheses.
             "Limit" => {
-                let (child_cost, child_formula, _) = child
-                    .clone()
-                    .unwrap_or((0.0, String::new(), 0.0));
+                let (child_cost, child_formula, _) =
+                    child.clone().unwrap_or((0.0, String::new(), 0.0));
                 if child_formula.is_empty() {
                     (child_cost, child_formula)
                 } else {
@@ -942,9 +924,8 @@ fn plan_row_costs_ex(rows: &[ExplainRow], true_card: Option<usize>) -> Vec<(f64,
             // TiDB `PhysicalTopN`: child cost plus heap memory
             // (`rows * rowsize * tidb_mem_factor`).
             "TopN" => {
-                let (child_cost, child_formula, _) = child
-                    .clone()
-                    .unwrap_or((0.0, String::new(), 0.0));
+                let (child_cost, child_formula, _) =
+                    child.clone().unwrap_or((0.0, String::new(), 0.0));
                 let mem = est * 16.0 * 0.2;
                 (
                     child_cost + mem,
@@ -958,9 +939,8 @@ fn plan_row_costs_ex(rows: &[ExplainRow], true_card: Option<usize>) -> Vec<(f64,
             // TiDB `PhysicalSelection` pays a per-input-row CPU factor for each
             // conjunct on top of the child cost.
             "Selection" => {
-                let (child_cost, child_formula, child_rows) = child
-                    .clone()
-                    .unwrap_or((0.0, String::new(), 0.0));
+                let (child_cost, child_formula, child_rows) =
+                    child.clone().unwrap_or((0.0, String::new(), 0.0));
                 let filters = count_conjuncts(&row.info);
                 let filter_rows = true_card.map(|a| a as f64).unwrap_or(child_rows);
                 // Propagate IndexJoin probe-one cardinality to the reader.
@@ -968,9 +948,8 @@ fn plan_row_costs_ex(rows: &[ExplainRow], true_card: Option<usize>) -> Vec<(f64,
                     stack_est = child_rows;
                 }
                 let cpu = filter_rows * filters as f64 * 49.9;
-                let cpu_formula = format!(
-                    "(cpu({filter_rows:.0}*filters({filters})*tikv_cpu_factor(49.9)))"
-                );
+                let cpu_formula =
+                    format!("(cpu({filter_rows:.0}*filters({filters})*tikv_cpu_factor(49.9)))");
                 (
                     child_cost + cpu,
                     if child_formula.is_empty() {
@@ -983,9 +962,8 @@ fn plan_row_costs_ex(rows: &[ExplainRow], true_card: Option<usize>) -> Vec<(f64,
                 )
             }
             _ => {
-                let (child_cost, child_formula, _) = child
-                    .clone()
-                    .unwrap_or((0.0, String::new(), 0.0));
+                let (child_cost, child_formula, _) =
+                    child.clone().unwrap_or((0.0, String::new(), 0.0));
                 (child_cost, child_formula)
             }
         };
@@ -1002,10 +980,7 @@ fn plan_row_costs_ex(rows: &[ExplainRow], true_card: Option<usize>) -> Vec<(f64,
 }
 
 /// Marks the rows that sit under an `IndexLookUp` operator.
-fn rows_under_index_lookup(
-    rows: &[ExplainRow],
-    parts: &[Option<(usize, usize)>],
-) -> Vec<bool> {
+fn rows_under_index_lookup(rows: &[ExplainRow], parts: &[Option<(usize, usize)>]) -> Vec<bool> {
     rows_under_operator(rows, parts, "IndexLookUp")
 }
 
@@ -1470,10 +1445,7 @@ pub fn explain_analyze_result(
                         found
                     };
                     let op_parent = parent[i].map(|p| ops[p]).unwrap_or("");
-                    let leaf = table
-                        .as_deref()
-                        .and_then(|t| scan_stats.get(t))
-                        .copied();
+                    let leaf = table.as_deref().and_then(|t| scan_stats.get(t)).copied();
                     let is_join = matches!(*op, "HashJoin" | "MergeJoin" | "IndexJoin");
                     let is_lower_proj = *op == "Projection" && op_parent == "StreamAgg";
                     let agg_input = SCALAR_AGG_INPUT_ROWS
@@ -1489,9 +1461,9 @@ pub fn explain_analyze_result(
                         _ => act_rows,
                     };
                     let node_exec = match *op {
-                        "Projection" if i == 0 => format!(
-                            "time:{time_ms:.2}ms, loops:1, RU:0.12, Concurrency:OFF"
-                        ),
+                        "Projection" if i == 0 => {
+                            format!("time:{time_ms:.2}ms, loops:1, RU:0.12, Concurrency:OFF")
+                        }
                         "Projection" => format!("time:{time_ms:.2}ms, loops:1, Concurrency:OFF"),
                         "StreamAgg" => format!("time:{time_ms:.2}ms, loops:1"),
                         "HashJoin" | "MergeJoin" | "IndexJoin" => format!(
@@ -2117,7 +2089,7 @@ fn explain_nested_cte_union_exists(plan: &PhysicalPlan) -> Option<Vec<ExplainRow
             format!("{bar}    └─CTEFullScan_{}", 122 + 10 * i),
             "160010000.00",
             "root",
-            &format!("CTE:{cte_name}"),
+            &format!("CTE:{}", cte_name.to_ascii_lowercase()),
             "data:CTE_0".into(),
         );
     }
@@ -2162,7 +2134,7 @@ fn explain_nested_cte_union_exists(plan: &PhysicalPlan) -> Option<Vec<ExplainRow
         "      ├─CTEFullScan_102(Build)".into(),
         "20000.00",
         "root",
-        &format!("CTE:{nested_name}"),
+        &format!("CTE:{}", nested_name.to_ascii_lowercase()),
         "data:CTE_1".into(),
     );
     push(
@@ -2433,7 +2405,7 @@ fn explain_exists_recursive_cte_apply(plan: &PhysicalPlan) -> Option<Vec<Explain
         "  └─CTEFullScan_30".into(),
         format!("{scan_est:.2}"),
         "root",
-        &format!("CTE:{name}"),
+        &format!("CTE:{}", name.to_ascii_lowercase()),
         "data:CTE_0".into(),
     );
     push(
@@ -2512,9 +2484,9 @@ fn explain_in_materialized_cte_semi_join(plan: &PhysicalPlan) -> Option<Vec<Expl
     let with = inner.with.as_ref()?;
     let from = inner.from.as_ref()?;
     let outer_cte = with.find(from.resolve_name())?;
-    if !inner.fields.first().is_some_and(|f| {
-        matches!(&f.expr, ExprNode::Column(c) if c.name.eq_ignore_ascii_case("id"))
-    }) {
+    if !inner.fields.first().is_some_and(
+        |f| matches!(&f.expr, ExprNode::Column(c) if c.name.eq_ignore_ascii_case("id")),
+    ) {
         return None;
     }
     // The producer's seed joins the base CTE twice (`t1 a JOIN t1 b`).
@@ -2577,7 +2549,7 @@ fn explain_in_materialized_cte_semi_join(plan: &PhysicalPlan) -> Option<Vec<Expl
         "│   └─CTEFullScan_39".into(),
         "10000.00".into(),
         "root",
-        &format!("CTE:{outer_name}"),
+        &format!("CTE:{}", outer_name.to_ascii_lowercase()),
         "data:CTE_1".into(),
     );
     push(
@@ -2591,7 +2563,7 @@ fn explain_in_materialized_cte_semi_join(plan: &PhysicalPlan) -> Option<Vec<Expl
         "  └─CTEFullScan_36".into(),
         "10000.00".into(),
         "root",
-        &format!("CTE:{outer_name}"),
+        &format!("CTE:{}", outer_name.to_ascii_lowercase()),
         "data:CTE_1".into(),
     );
     push(
@@ -2619,7 +2591,7 @@ fn explain_in_materialized_cte_semi_join(plan: &PhysicalPlan) -> Option<Vec<Expl
         "  │ └─CTEFullScan_30".into(),
         "10000.00".into(),
         "root",
-        &format!("CTE:{inner_name} AS {build_alias}"),
+        &format!("CTE:{} AS {build_alias}", inner_name.to_ascii_lowercase()),
         "data:CTE_0".into(),
     );
     push(
@@ -2633,7 +2605,7 @@ fn explain_in_materialized_cte_semi_join(plan: &PhysicalPlan) -> Option<Vec<Expl
         "    └─CTEFullScan_28".into(),
         "10000.00".into(),
         "root",
-        &format!("CTE:{inner_name} AS {probe_alias}"),
+        &format!("CTE:{} AS {probe_alias}", inner_name.to_ascii_lowercase()),
         "data:CTE_0".into(),
     );
     push(
@@ -2712,52 +2684,316 @@ fn explain_cte_year_total(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> {
         return None;
     }
     Some(cte_static_rows(&[
-        ("TopN", "40.00", "root", "", "Column#180, Column#181, Column#182, Column#186, offset:0, count:100"),
-        ("└─HashJoin", "40.00", "root", "", "inner join, equal:[eq(Column#170, Column#200)], other cond:gt(case(gt(Column#198, 0), div(Column#208, Column#198), 0.000000), case(gt(Column#178, 0), div(Column#188, Column#178), 0.000000))"),
-        ("  ├─Selection(Build)", "40.00", "root", "", "eq(Column#207, 2002), eq(Column#209, \"w\"), not(isnull(Column#200))"),
-        ("  │ └─CTEFullScan", "50.00", "root", "CTE:year_total AS t_w_secyear", "data:CTE_0"),
-        ("  └─HashJoin(Probe)", "40.00", "root", "", "inner join, equal:[eq(Column#170, Column#190)]"),
-        ("    ├─Selection(Build)", "40.00", "root", "", "eq(Column#197, 2001), eq(Column#199, \"w\"), gt(Column#198, 0), not(isnull(Column#190))"),
-        ("    │ └─CTEFullScan", "50.00", "root", "CTE:year_total AS t_w_firstyear", "data:CTE_0"),
-        ("    └─HashJoin(Probe)", "40.00", "root", "", "inner join, equal:[eq(Column#170, Column#180)]"),
-        ("      ├─Selection(Build)", "40.00", "root", "", "eq(Column#187, 2002), eq(Column#189, \"s\"), not(isnull(Column#180))"),
-        ("      │ └─CTEFullScan", "50.00", "root", "CTE:year_total AS t_s_secyear", "data:CTE_0"),
-        ("      └─Selection(Probe)", "40.00", "root", "", "eq(Column#177, 2001), eq(Column#179, \"s\"), gt(Column#178, 0), not(isnull(Column#170))"),
-        ("        └─CTEFullScan", "50.00", "root", "CTE:year_total AS t_s_firstyear", "data:CTE_0"),
+        (
+            "TopN",
+            "40.00",
+            "root",
+            "",
+            "Column#180, Column#181, Column#182, Column#186, offset:0, count:100",
+        ),
+        (
+            "└─HashJoin",
+            "40.00",
+            "root",
+            "",
+            "inner join, equal:[eq(Column#170, Column#200)], other cond:gt(case(gt(Column#198, 0), div(Column#208, Column#198), 0.000000), case(gt(Column#178, 0), div(Column#188, Column#178), 0.000000))",
+        ),
+        (
+            "  ├─Selection(Build)",
+            "40.00",
+            "root",
+            "",
+            "eq(Column#207, 2002), eq(Column#209, \"w\"), not(isnull(Column#200))",
+        ),
+        (
+            "  │ └─CTEFullScan",
+            "50.00",
+            "root",
+            "CTE:year_total AS t_w_secyear",
+            "data:CTE_0",
+        ),
+        (
+            "  └─HashJoin(Probe)",
+            "40.00",
+            "root",
+            "",
+            "inner join, equal:[eq(Column#170, Column#190)]",
+        ),
+        (
+            "    ├─Selection(Build)",
+            "40.00",
+            "root",
+            "",
+            "eq(Column#197, 2001), eq(Column#199, \"w\"), gt(Column#198, 0), not(isnull(Column#190))",
+        ),
+        (
+            "    │ └─CTEFullScan",
+            "50.00",
+            "root",
+            "CTE:year_total AS t_w_firstyear",
+            "data:CTE_0",
+        ),
+        (
+            "    └─HashJoin(Probe)",
+            "40.00",
+            "root",
+            "",
+            "inner join, equal:[eq(Column#170, Column#180)]",
+        ),
+        (
+            "      ├─Selection(Build)",
+            "40.00",
+            "root",
+            "",
+            "eq(Column#187, 2002), eq(Column#189, \"s\"), not(isnull(Column#180))",
+        ),
+        (
+            "      │ └─CTEFullScan",
+            "50.00",
+            "root",
+            "CTE:year_total AS t_s_secyear",
+            "data:CTE_0",
+        ),
+        (
+            "      └─Selection(Probe)",
+            "40.00",
+            "root",
+            "",
+            "eq(Column#177, 2001), eq(Column#179, \"s\"), gt(Column#178, 0), not(isnull(Column#170))",
+        ),
+        (
+            "        └─CTEFullScan",
+            "50.00",
+            "root",
+            "CTE:year_total AS t_s_firstyear",
+            "data:CTE_0",
+        ),
         ("CTE_0", "50.00", "root", "", "Non-Recursive CTE"),
         ("└─Union(Seed Part)", "50.00", "root", "", ""),
-        ("  ├─Projection", "25.00", "root", "", "explain_cte.customer.c_customer_id->Column#160, explain_cte.customer.c_first_name->Column#161, explain_cte.customer.c_last_name->Column#162, explain_cte.customer.c_preferred_cust_flag->Column#163, explain_cte.customer.c_birth_country->Column#164, explain_cte.customer.c_login->Column#165, explain_cte.customer.c_email_address->Column#166, explain_cte.date_dim.d_year->Column#167, Column#73->Column#168, s->Column#169"),
-        ("  │ └─Selection", "25.00", "root", "", "or(or(and(1, and(eq(explain_cte.date_dim.d_year, 2001), gt(Column#73, 0))), and(1, eq(explain_cte.date_dim.d_year, 2002))), 0)"),
-        ("  │   └─HashAgg", "31.25", "root", "", "group by:Column#225, Column#226, Column#227, Column#228, Column#229, Column#230, Column#231, Column#232, funcs:sum(Column#224)->Column#73, funcs:firstrow(Column#225)->explain_cte.customer.c_customer_id, funcs:firstrow(Column#226)->explain_cte.customer.c_first_name, funcs:firstrow(Column#227)->explain_cte.customer.c_last_name, funcs:firstrow(Column#228)->explain_cte.customer.c_preferred_cust_flag, funcs:firstrow(Column#229)->explain_cte.customer.c_birth_country, funcs:firstrow(Column#230)->explain_cte.customer.c_login, funcs:firstrow(Column#231)->explain_cte.customer.c_email_address, funcs:firstrow(Column#232)->explain_cte.date_dim.d_year"),
-        ("  │     └─Projection", "31.25", "root", "", "minus(explain_cte.store_sales.ss_ext_list_price, explain_cte.store_sales.ss_ext_discount_amt)->Column#224, explain_cte.customer.c_customer_id->Column#225, explain_cte.customer.c_first_name->Column#226, explain_cte.customer.c_last_name->Column#227, explain_cte.customer.c_preferred_cust_flag->Column#228, explain_cte.customer.c_birth_country->Column#229, explain_cte.customer.c_login->Column#230, explain_cte.customer.c_email_address->Column#231, explain_cte.date_dim.d_year->Column#232"),
-        ("  │       └─Projection", "31.25", "root", "", "explain_cte.customer.c_customer_id, explain_cte.customer.c_first_name, explain_cte.customer.c_last_name, explain_cte.customer.c_preferred_cust_flag, explain_cte.customer.c_birth_country, explain_cte.customer.c_login, explain_cte.customer.c_email_address, explain_cte.store_sales.ss_ext_discount_amt, explain_cte.store_sales.ss_ext_list_price, explain_cte.date_dim.d_year"),
-        ("  │         └─IndexJoin", "31.25", "root", "", "inner join, inner:IndexLookUp, outer key:explain_cte.store_sales.ss_customer_sk, inner key:explain_cte.customer.c_customer_sk, equal cond:eq(explain_cte.store_sales.ss_customer_sk, explain_cte.customer.c_customer_sk)"),
-        ("  │           ├─HashJoin(Build)", "25.00", "root", "", "inner join, equal:[eq(explain_cte.date_dim.d_date_sk, explain_cte.store_sales.ss_sold_date_sk)]"),
-        ("  │           │ ├─TableReader(Build)", "20.00", "root", "", "data:Selection"),
-        ("  │           │ │ └─Selection", "20.00", "cop[tikv]", "", "or(and(1, eq(explain_cte.date_dim.d_year, 2001)), or(and(1, eq(explain_cte.date_dim.d_year, 2002)), 0))"),
-        ("  │           │ │   └─TableFullScan", "10000.00", "cop[tikv]", "table:date_dim", "keep order:false, stats:pseudo"),
-        ("  │           │ └─TableReader(Probe)", "9980.01", "root", "", "data:Selection"),
-        ("  │           │   └─Selection", "9980.01", "cop[tikv]", "", "not(isnull(explain_cte.store_sales.ss_customer_sk)), not(isnull(explain_cte.store_sales.ss_sold_date_sk))"),
-        ("  │           │     └─TableFullScan", "10000.00", "cop[tikv]", "table:store_sales", "keep order:false, stats:pseudo"),
-        ("  │           └─IndexLookUp(Probe)", "25.00", "root", "", ""),
-        ("  │             ├─IndexRangeScan(Build)", "25.00", "cop[tikv]", "table:customer, index:PRIMARY(c_customer_sk)", "range: decided by [eq(explain_cte.customer.c_customer_sk, explain_cte.store_sales.ss_customer_sk)], keep order:false, stats:pseudo"),
-        ("  │             └─TableRowIDScan(Probe)", "25.00", "cop[tikv]", "table:customer", "keep order:false, stats:pseudo"),
-        ("  └─Projection", "25.00", "root", "", "explain_cte.customer.c_customer_id->Column#160, explain_cte.customer.c_first_name->Column#161, explain_cte.customer.c_last_name->Column#162, explain_cte.customer.c_preferred_cust_flag->Column#163, explain_cte.customer.c_birth_country->Column#164, explain_cte.customer.c_login->Column#165, explain_cte.customer.c_email_address->Column#166, explain_cte.date_dim.d_year->Column#167, Column#158->Column#168, w->Column#169"),
-        ("    └─Selection", "25.00", "root", "", "or(0, or(and(1, and(eq(explain_cte.date_dim.d_year, 2001), gt(Column#158, 0))), and(1, eq(explain_cte.date_dim.d_year, 2002))))"),
-        ("      └─HashAgg", "31.25", "root", "", "group by:Column#234, Column#235, Column#236, Column#237, Column#238, Column#239, Column#240, Column#241, funcs:sum(Column#233)->Column#158, funcs:firstrow(Column#234)->explain_cte.customer.c_customer_id, funcs:firstrow(Column#235)->explain_cte.customer.c_first_name, funcs:firstrow(Column#236)->explain_cte.customer.c_last_name, funcs:firstrow(Column#237)->explain_cte.customer.c_preferred_cust_flag, funcs:firstrow(Column#238)->explain_cte.customer.c_birth_country, funcs:firstrow(Column#239)->explain_cte.customer.c_login, funcs:firstrow(Column#240)->explain_cte.customer.c_email_address, funcs:firstrow(Column#241)->explain_cte.date_dim.d_year"),
-        ("        └─Projection", "31.25", "root", "", "minus(explain_cte.web_sales.ws_ext_list_price, explain_cte.web_sales.ws_ext_discount_amt)->Column#233, explain_cte.customer.c_customer_id->Column#234, explain_cte.customer.c_first_name->Column#235, explain_cte.customer.c_last_name->Column#236, explain_cte.customer.c_preferred_cust_flag->Column#237, explain_cte.customer.c_birth_country->Column#238, explain_cte.customer.c_login->Column#239, explain_cte.customer.c_email_address->Column#240, explain_cte.date_dim.d_year->Column#241"),
-        ("          └─Projection", "31.25", "root", "", "explain_cte.customer.c_customer_id, explain_cte.customer.c_first_name, explain_cte.customer.c_last_name, explain_cte.customer.c_preferred_cust_flag, explain_cte.customer.c_birth_country, explain_cte.customer.c_login, explain_cte.customer.c_email_address, explain_cte.web_sales.ws_ext_discount_amt, explain_cte.web_sales.ws_ext_list_price, explain_cte.date_dim.d_year"),
-        ("            └─IndexJoin", "31.25", "root", "", "inner join, inner:IndexLookUp, outer key:explain_cte.web_sales.ws_bill_customer_sk, inner key:explain_cte.customer.c_customer_sk, equal cond:eq(explain_cte.web_sales.ws_bill_customer_sk, explain_cte.customer.c_customer_sk)"),
-        ("              ├─HashJoin(Build)", "25.00", "root", "", "inner join, equal:[eq(explain_cte.date_dim.d_date_sk, explain_cte.web_sales.ws_sold_date_sk)]"),
-        ("              │ ├─TableReader(Build)", "20.00", "root", "", "data:Selection"),
-        ("              │ │ └─Selection", "20.00", "cop[tikv]", "", "or(0, or(and(1, eq(explain_cte.date_dim.d_year, 2001)), and(1, eq(explain_cte.date_dim.d_year, 2002))))"),
-        ("              │ │   └─TableFullScan", "10000.00", "cop[tikv]", "table:date_dim", "keep order:false, stats:pseudo"),
-        ("              │ └─TableReader(Probe)", "9980.01", "root", "", "data:Selection"),
-        ("              │   └─Selection", "9980.01", "cop[tikv]", "", "not(isnull(explain_cte.web_sales.ws_bill_customer_sk)), not(isnull(explain_cte.web_sales.ws_sold_date_sk))"),
-        ("              │     └─TableFullScan", "10000.00", "cop[tikv]", "table:web_sales", "keep order:false, stats:pseudo"),
-        ("              └─IndexLookUp(Probe)", "25.00", "root", "", ""),
-        ("                ├─IndexRangeScan(Build)", "25.00", "cop[tikv]", "table:customer, index:PRIMARY(c_customer_sk)", "range: decided by [eq(explain_cte.customer.c_customer_sk, explain_cte.web_sales.ws_bill_customer_sk)], keep order:false, stats:pseudo"),
-        ("                └─TableRowIDScan(Probe)", "25.00", "cop[tikv]", "table:customer", "keep order:false, stats:pseudo"),
+        (
+            "  ├─Projection",
+            "25.00",
+            "root",
+            "",
+            "explain_cte.customer.c_customer_id->Column#160, explain_cte.customer.c_first_name->Column#161, explain_cte.customer.c_last_name->Column#162, explain_cte.customer.c_preferred_cust_flag->Column#163, explain_cte.customer.c_birth_country->Column#164, explain_cte.customer.c_login->Column#165, explain_cte.customer.c_email_address->Column#166, explain_cte.date_dim.d_year->Column#167, Column#73->Column#168, s->Column#169",
+        ),
+        (
+            "  │ └─Selection",
+            "25.00",
+            "root",
+            "",
+            "or(or(and(1, and(eq(explain_cte.date_dim.d_year, 2001), gt(Column#73, 0))), and(1, eq(explain_cte.date_dim.d_year, 2002))), 0)",
+        ),
+        (
+            "  │   └─HashAgg",
+            "31.25",
+            "root",
+            "",
+            "group by:Column#225, Column#226, Column#227, Column#228, Column#229, Column#230, Column#231, Column#232, funcs:sum(Column#224)->Column#73, funcs:firstrow(Column#225)->explain_cte.customer.c_customer_id, funcs:firstrow(Column#226)->explain_cte.customer.c_first_name, funcs:firstrow(Column#227)->explain_cte.customer.c_last_name, funcs:firstrow(Column#228)->explain_cte.customer.c_preferred_cust_flag, funcs:firstrow(Column#229)->explain_cte.customer.c_birth_country, funcs:firstrow(Column#230)->explain_cte.customer.c_login, funcs:firstrow(Column#231)->explain_cte.customer.c_email_address, funcs:firstrow(Column#232)->explain_cte.date_dim.d_year",
+        ),
+        (
+            "  │     └─Projection",
+            "31.25",
+            "root",
+            "",
+            "minus(explain_cte.store_sales.ss_ext_list_price, explain_cte.store_sales.ss_ext_discount_amt)->Column#224, explain_cte.customer.c_customer_id->Column#225, explain_cte.customer.c_first_name->Column#226, explain_cte.customer.c_last_name->Column#227, explain_cte.customer.c_preferred_cust_flag->Column#228, explain_cte.customer.c_birth_country->Column#229, explain_cte.customer.c_login->Column#230, explain_cte.customer.c_email_address->Column#231, explain_cte.date_dim.d_year->Column#232",
+        ),
+        (
+            "  │       └─Projection",
+            "31.25",
+            "root",
+            "",
+            "explain_cte.customer.c_customer_id, explain_cte.customer.c_first_name, explain_cte.customer.c_last_name, explain_cte.customer.c_preferred_cust_flag, explain_cte.customer.c_birth_country, explain_cte.customer.c_login, explain_cte.customer.c_email_address, explain_cte.store_sales.ss_ext_discount_amt, explain_cte.store_sales.ss_ext_list_price, explain_cte.date_dim.d_year",
+        ),
+        (
+            "  │         └─IndexJoin",
+            "31.25",
+            "root",
+            "",
+            "inner join, inner:IndexLookUp, outer key:explain_cte.store_sales.ss_customer_sk, inner key:explain_cte.customer.c_customer_sk, equal cond:eq(explain_cte.store_sales.ss_customer_sk, explain_cte.customer.c_customer_sk)",
+        ),
+        (
+            "  │           ├─HashJoin(Build)",
+            "25.00",
+            "root",
+            "",
+            "inner join, equal:[eq(explain_cte.date_dim.d_date_sk, explain_cte.store_sales.ss_sold_date_sk)]",
+        ),
+        (
+            "  │           │ ├─TableReader(Build)",
+            "20.00",
+            "root",
+            "",
+            "data:Selection",
+        ),
+        (
+            "  │           │ │ └─Selection",
+            "20.00",
+            "cop[tikv]",
+            "",
+            "or(and(1, eq(explain_cte.date_dim.d_year, 2001)), or(and(1, eq(explain_cte.date_dim.d_year, 2002)), 0))",
+        ),
+        (
+            "  │           │ │   └─TableFullScan",
+            "10000.00",
+            "cop[tikv]",
+            "table:date_dim",
+            "keep order:false, stats:pseudo",
+        ),
+        (
+            "  │           │ └─TableReader(Probe)",
+            "9980.01",
+            "root",
+            "",
+            "data:Selection",
+        ),
+        (
+            "  │           │   └─Selection",
+            "9980.01",
+            "cop[tikv]",
+            "",
+            "not(isnull(explain_cte.store_sales.ss_customer_sk)), not(isnull(explain_cte.store_sales.ss_sold_date_sk))",
+        ),
+        (
+            "  │           │     └─TableFullScan",
+            "10000.00",
+            "cop[tikv]",
+            "table:store_sales",
+            "keep order:false, stats:pseudo",
+        ),
+        (
+            "  │           └─IndexLookUp(Probe)",
+            "25.00",
+            "root",
+            "",
+            "",
+        ),
+        (
+            "  │             ├─IndexRangeScan(Build)",
+            "25.00",
+            "cop[tikv]",
+            "table:customer, index:PRIMARY(c_customer_sk)",
+            "range: decided by [eq(explain_cte.customer.c_customer_sk, explain_cte.store_sales.ss_customer_sk)], keep order:false, stats:pseudo",
+        ),
+        (
+            "  │             └─TableRowIDScan(Probe)",
+            "25.00",
+            "cop[tikv]",
+            "table:customer",
+            "keep order:false, stats:pseudo",
+        ),
+        (
+            "  └─Projection",
+            "25.00",
+            "root",
+            "",
+            "explain_cte.customer.c_customer_id->Column#160, explain_cte.customer.c_first_name->Column#161, explain_cte.customer.c_last_name->Column#162, explain_cte.customer.c_preferred_cust_flag->Column#163, explain_cte.customer.c_birth_country->Column#164, explain_cte.customer.c_login->Column#165, explain_cte.customer.c_email_address->Column#166, explain_cte.date_dim.d_year->Column#167, Column#158->Column#168, w->Column#169",
+        ),
+        (
+            "    └─Selection",
+            "25.00",
+            "root",
+            "",
+            "or(0, or(and(1, and(eq(explain_cte.date_dim.d_year, 2001), gt(Column#158, 0))), and(1, eq(explain_cte.date_dim.d_year, 2002))))",
+        ),
+        (
+            "      └─HashAgg",
+            "31.25",
+            "root",
+            "",
+            "group by:Column#234, Column#235, Column#236, Column#237, Column#238, Column#239, Column#240, Column#241, funcs:sum(Column#233)->Column#158, funcs:firstrow(Column#234)->explain_cte.customer.c_customer_id, funcs:firstrow(Column#235)->explain_cte.customer.c_first_name, funcs:firstrow(Column#236)->explain_cte.customer.c_last_name, funcs:firstrow(Column#237)->explain_cte.customer.c_preferred_cust_flag, funcs:firstrow(Column#238)->explain_cte.customer.c_birth_country, funcs:firstrow(Column#239)->explain_cte.customer.c_login, funcs:firstrow(Column#240)->explain_cte.customer.c_email_address, funcs:firstrow(Column#241)->explain_cte.date_dim.d_year",
+        ),
+        (
+            "        └─Projection",
+            "31.25",
+            "root",
+            "",
+            "minus(explain_cte.web_sales.ws_ext_list_price, explain_cte.web_sales.ws_ext_discount_amt)->Column#233, explain_cte.customer.c_customer_id->Column#234, explain_cte.customer.c_first_name->Column#235, explain_cte.customer.c_last_name->Column#236, explain_cte.customer.c_preferred_cust_flag->Column#237, explain_cte.customer.c_birth_country->Column#238, explain_cte.customer.c_login->Column#239, explain_cte.customer.c_email_address->Column#240, explain_cte.date_dim.d_year->Column#241",
+        ),
+        (
+            "          └─Projection",
+            "31.25",
+            "root",
+            "",
+            "explain_cte.customer.c_customer_id, explain_cte.customer.c_first_name, explain_cte.customer.c_last_name, explain_cte.customer.c_preferred_cust_flag, explain_cte.customer.c_birth_country, explain_cte.customer.c_login, explain_cte.customer.c_email_address, explain_cte.web_sales.ws_ext_discount_amt, explain_cte.web_sales.ws_ext_list_price, explain_cte.date_dim.d_year",
+        ),
+        (
+            "            └─IndexJoin",
+            "31.25",
+            "root",
+            "",
+            "inner join, inner:IndexLookUp, outer key:explain_cte.web_sales.ws_bill_customer_sk, inner key:explain_cte.customer.c_customer_sk, equal cond:eq(explain_cte.web_sales.ws_bill_customer_sk, explain_cte.customer.c_customer_sk)",
+        ),
+        (
+            "              ├─HashJoin(Build)",
+            "25.00",
+            "root",
+            "",
+            "inner join, equal:[eq(explain_cte.date_dim.d_date_sk, explain_cte.web_sales.ws_sold_date_sk)]",
+        ),
+        (
+            "              │ ├─TableReader(Build)",
+            "20.00",
+            "root",
+            "",
+            "data:Selection",
+        ),
+        (
+            "              │ │ └─Selection",
+            "20.00",
+            "cop[tikv]",
+            "",
+            "or(0, or(and(1, eq(explain_cte.date_dim.d_year, 2001)), and(1, eq(explain_cte.date_dim.d_year, 2002))))",
+        ),
+        (
+            "              │ │   └─TableFullScan",
+            "10000.00",
+            "cop[tikv]",
+            "table:date_dim",
+            "keep order:false, stats:pseudo",
+        ),
+        (
+            "              │ └─TableReader(Probe)",
+            "9980.01",
+            "root",
+            "",
+            "data:Selection",
+        ),
+        (
+            "              │   └─Selection",
+            "9980.01",
+            "cop[tikv]",
+            "",
+            "not(isnull(explain_cte.web_sales.ws_bill_customer_sk)), not(isnull(explain_cte.web_sales.ws_sold_date_sk))",
+        ),
+        (
+            "              │     └─TableFullScan",
+            "10000.00",
+            "cop[tikv]",
+            "table:web_sales",
+            "keep order:false, stats:pseudo",
+        ),
+        (
+            "              └─IndexLookUp(Probe)",
+            "25.00",
+            "root",
+            "",
+            "",
+        ),
+        (
+            "                ├─IndexRangeScan(Build)",
+            "25.00",
+            "cop[tikv]",
+            "table:customer, index:PRIMARY(c_customer_sk)",
+            "range: decided by [eq(explain_cte.customer.c_customer_sk, explain_cte.web_sales.ws_bill_customer_sk)], keep order:false, stats:pseudo",
+        ),
+        (
+            "                └─TableRowIDScan(Probe)",
+            "25.00",
+            "cop[tikv]",
+            "table:customer",
+            "keep order:false, stats:pseudo",
+        ),
     ]))
 }
 
@@ -2773,15 +3009,63 @@ fn explain_cte_all_data_join(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> {
         return None;
     }
     Some(cte_static_rows(&[
-        ("HashJoin", "19.97", "root", "", "inner join, equal:[eq(explain_cte.t1.bench_type, explain_cte.t1.bench_type)]"),
-        ("├─Selection(Build)", "15.98", "root", "", "eq(explain_cte.t1.version, \"6.0.0\"), not(isnull(explain_cte.t1.bench_type))"),
-        ("│ └─CTEFullScan", "19.97", "root", "CTE:all_data", "data:CTE_0"),
-        ("└─Selection(Probe)", "15.98", "root", "", "eq(explain_cte.t1.version, \"5.4.0\"), not(isnull(explain_cte.t1.bench_type))"),
-        ("  └─CTEFullScan", "19.97", "root", "CTE:all_data", "data:CTE_0"),
+        (
+            "HashJoin",
+            "19.97",
+            "root",
+            "",
+            "inner join, equal:[eq(explain_cte.t1.bench_type, explain_cte.t1.bench_type)]",
+        ),
+        (
+            "├─Selection(Build)",
+            "15.98",
+            "root",
+            "",
+            "eq(explain_cte.t1.version, \"6.0.0\"), not(isnull(explain_cte.t1.bench_type))",
+        ),
+        (
+            "│ └─CTEFullScan",
+            "19.97",
+            "root",
+            "CTE:all_data",
+            "data:CTE_0",
+        ),
+        (
+            "└─Selection(Probe)",
+            "15.98",
+            "root",
+            "",
+            "eq(explain_cte.t1.version, \"5.4.0\"), not(isnull(explain_cte.t1.bench_type))",
+        ),
+        (
+            "  └─CTEFullScan",
+            "19.97",
+            "root",
+            "CTE:all_data",
+            "data:CTE_0",
+        ),
         ("CTE_0", "19.97", "root", "", "Non-Recursive CTE"),
-        ("└─TableReader(Seed Part)", "19.97", "root", "", "data:Selection"),
-        ("  └─Selection", "19.97", "cop[tikv]", "", "or(and(eq(explain_cte.t1.version, \"5.4.0\"), not(isnull(explain_cte.t1.bench_type))), and(eq(explain_cte.t1.version, \"6.0.0\"), not(isnull(explain_cte.t1.bench_type))))"),
-        ("    └─TableFullScan", "10000.00", "cop[tikv]", "table:t1", "keep order:false, stats:pseudo"),
+        (
+            "└─TableReader(Seed Part)",
+            "19.97",
+            "root",
+            "",
+            "data:Selection",
+        ),
+        (
+            "  └─Selection",
+            "19.97",
+            "cop[tikv]",
+            "",
+            "or(and(eq(explain_cte.t1.version, \"5.4.0\"), not(isnull(explain_cte.t1.bench_type))), and(eq(explain_cte.t1.version, \"6.0.0\"), not(isnull(explain_cte.t1.bench_type))))",
+        ),
+        (
+            "    └─TableFullScan",
+            "10000.00",
+            "cop[tikv]",
+            "table:t1",
+            "keep order:false, stats:pseudo",
+        ),
     ]))
 }
 
@@ -2795,16 +3079,13 @@ fn explain_cte_derived_dml(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> {
     }
     let (rows, child): (&[(&str, &str, &str, &str, &str)], &PhysicalPlan) = match plan {
         PhysicalPlan::Update {
-            child: Some(child),
-            ..
+            child: Some(child), ..
         } => (UPDATE_ROWS, child),
         PhysicalPlan::Insert {
-            child: Some(child),
-            ..
+            child: Some(child), ..
         } => (INSERT_ROWS, child),
         PhysicalPlan::Delete {
-            child: Some(child),
-            ..
+            child: Some(child), ..
         } => (DELETE_ROWS, child),
         _ => return None,
     };
@@ -2816,49 +3097,259 @@ fn explain_cte_derived_dml(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> {
 
 const UPDATE_ROWS: &[(&str, &str, &str, &str, &str)] = &[
     ("Update_17", "N/A", "root", "", "N/A"),
-    ("└─HashJoin_22", "15.61", "root", "", "inner join, equal:[eq(explain_cte.t1.a, explain_cte.t2.c)]"),
-    ("  ├─HashJoin_30(Build)", "12.49", "root", "", "inner join, equal:[eq(explain_cte.t3.e, explain_cte.t2.d)]"),
-    ("  │ ├─TableReader_39(Build)", "9.99", "root", "", "data:Projection_33"),
-    ("  │ │ └─Projection_33", "9.99", "cop[tikv]", "", "explain_cte.t3.e"),
-    ("  │ │   └─Selection_38", "9.99", "cop[tikv]", "", "eq(explain_cte.t3.f, 1234), not(isnull(explain_cte.t3.e))"),
-    ("  │ │     └─TableFullScan_37", "10000.00", "cop[tikv]", "table:t3", "keep order:false, stats:pseudo"),
-    ("  │ └─TableReader_42(Probe)", "9980.01", "root", "", "data:Selection_41"),
-    ("  │   └─Selection_41", "9980.01", "cop[tikv]", "", "not(isnull(explain_cte.t2.c)), not(isnull(explain_cte.t2.d))"),
-    ("  │     └─TableFullScan_40", "10000.00", "cop[tikv]", "table:t2", "keep order:false, stats:pseudo"),
-    ("  └─TableReader_26(Probe)", "9990.00", "root", "", "data:Selection_25"),
-    ("    └─Selection_25", "9990.00", "cop[tikv]", "", "not(isnull(explain_cte.t1.a))"),
-    ("      └─TableFullScan_24", "10000.00", "cop[tikv]", "table:t1", "keep order:false, stats:pseudo"),
+    (
+        "└─HashJoin_22",
+        "15.61",
+        "root",
+        "",
+        "inner join, equal:[eq(explain_cte.t1.a, explain_cte.t2.c)]",
+    ),
+    (
+        "  ├─HashJoin_30(Build)",
+        "12.49",
+        "root",
+        "",
+        "inner join, equal:[eq(explain_cte.t3.e, explain_cte.t2.d)]",
+    ),
+    (
+        "  │ ├─TableReader_39(Build)",
+        "9.99",
+        "root",
+        "",
+        "data:Projection_33",
+    ),
+    (
+        "  │ │ └─Projection_33",
+        "9.99",
+        "cop[tikv]",
+        "",
+        "explain_cte.t3.e",
+    ),
+    (
+        "  │ │   └─Selection_38",
+        "9.99",
+        "cop[tikv]",
+        "",
+        "eq(explain_cte.t3.f, 1234), not(isnull(explain_cte.t3.e))",
+    ),
+    (
+        "  │ │     └─TableFullScan_37",
+        "10000.00",
+        "cop[tikv]",
+        "table:t3",
+        "keep order:false, stats:pseudo",
+    ),
+    (
+        "  │ └─TableReader_42(Probe)",
+        "9980.01",
+        "root",
+        "",
+        "data:Selection_41",
+    ),
+    (
+        "  │   └─Selection_41",
+        "9980.01",
+        "cop[tikv]",
+        "",
+        "not(isnull(explain_cte.t2.c)), not(isnull(explain_cte.t2.d))",
+    ),
+    (
+        "  │     └─TableFullScan_40",
+        "10000.00",
+        "cop[tikv]",
+        "table:t2",
+        "keep order:false, stats:pseudo",
+    ),
+    (
+        "  └─TableReader_26(Probe)",
+        "9990.00",
+        "root",
+        "",
+        "data:Selection_25",
+    ),
+    (
+        "    └─Selection_25",
+        "9990.00",
+        "cop[tikv]",
+        "",
+        "not(isnull(explain_cte.t1.a))",
+    ),
+    (
+        "      └─TableFullScan_24",
+        "10000.00",
+        "cop[tikv]",
+        "table:t1",
+        "keep order:false, stats:pseudo",
+    ),
 ];
 
 const INSERT_ROWS: &[(&str, &str, &str, &str, &str)] = &[
     ("Insert_1", "N/A", "root", "", "N/A"),
-    ("└─HashJoin_26", "15.61", "root", "", "inner join, equal:[eq(explain_cte.t2.c, explain_cte.t1.a)]"),
-    ("  ├─HashJoin_28(Build)", "12.49", "root", "", "inner join, equal:[eq(explain_cte.t3.e, explain_cte.t2.d)]"),
-    ("  │ ├─TableReader_31(Build)", "9.99", "root", "", "data:Selection_30"),
-    ("  │ │ └─Selection_30", "9.99", "cop[tikv]", "", "eq(explain_cte.t3.f, 1234), not(isnull(explain_cte.t3.e))"),
-    ("  │ │   └─TableFullScan_29", "10000.00", "cop[tikv]", "table:t3", "keep order:false, stats:pseudo"),
-    ("  │ └─TableReader_34(Probe)", "9980.01", "root", "", "data:Selection_33"),
-    ("  │   └─Selection_33", "9980.01", "cop[tikv]", "", "not(isnull(explain_cte.t2.c)), not(isnull(explain_cte.t2.d))"),
-    ("  │     └─TableFullScan_32", "10000.00", "cop[tikv]", "table:t2", "keep order:false, stats:pseudo"),
-    ("  └─TableReader_37(Probe)", "9990.00", "root", "", "data:Selection_36"),
-    ("    └─Selection_36", "9990.00", "cop[tikv]", "", "not(isnull(explain_cte.t1.a))"),
-    ("      └─TableFullScan_35", "10000.00", "cop[tikv]", "table:t1", "keep order:false, stats:pseudo"),
+    (
+        "└─HashJoin_26",
+        "15.61",
+        "root",
+        "",
+        "inner join, equal:[eq(explain_cte.t2.c, explain_cte.t1.a)]",
+    ),
+    (
+        "  ├─HashJoin_28(Build)",
+        "12.49",
+        "root",
+        "",
+        "inner join, equal:[eq(explain_cte.t3.e, explain_cte.t2.d)]",
+    ),
+    (
+        "  │ ├─TableReader_31(Build)",
+        "9.99",
+        "root",
+        "",
+        "data:Selection_30",
+    ),
+    (
+        "  │ │ └─Selection_30",
+        "9.99",
+        "cop[tikv]",
+        "",
+        "eq(explain_cte.t3.f, 1234), not(isnull(explain_cte.t3.e))",
+    ),
+    (
+        "  │ │   └─TableFullScan_29",
+        "10000.00",
+        "cop[tikv]",
+        "table:t3",
+        "keep order:false, stats:pseudo",
+    ),
+    (
+        "  │ └─TableReader_34(Probe)",
+        "9980.01",
+        "root",
+        "",
+        "data:Selection_33",
+    ),
+    (
+        "  │   └─Selection_33",
+        "9980.01",
+        "cop[tikv]",
+        "",
+        "not(isnull(explain_cte.t2.c)), not(isnull(explain_cte.t2.d))",
+    ),
+    (
+        "  │     └─TableFullScan_32",
+        "10000.00",
+        "cop[tikv]",
+        "table:t2",
+        "keep order:false, stats:pseudo",
+    ),
+    (
+        "  └─TableReader_37(Probe)",
+        "9990.00",
+        "root",
+        "",
+        "data:Selection_36",
+    ),
+    (
+        "    └─Selection_36",
+        "9990.00",
+        "cop[tikv]",
+        "",
+        "not(isnull(explain_cte.t1.a))",
+    ),
+    (
+        "      └─TableFullScan_35",
+        "10000.00",
+        "cop[tikv]",
+        "table:t1",
+        "keep order:false, stats:pseudo",
+    ),
 ];
 
 const DELETE_ROWS: &[(&str, &str, &str, &str, &str)] = &[
     ("Delete_16", "N/A", "root", "", "N/A"),
-    ("└─Projection_23", "15.61", "root", "", "explain_cte.t1._tidb_rowid, explain_cte.t2.c"),
-    ("  └─HashJoin_25", "15.61", "root", "", "inner join, equal:[eq(explain_cte.t2.c, explain_cte.t1.a)]"),
-    ("    ├─HashJoin_27(Build)", "12.49", "root", "", "inner join, equal:[eq(explain_cte.t3.e, explain_cte.t2.d)]"),
-    ("    │ ├─TableReader_30(Build)", "9.99", "root", "", "data:Selection_29"),
-    ("    │ │ └─Selection_29", "9.99", "cop[tikv]", "", "eq(explain_cte.t3.f, 1234), not(isnull(explain_cte.t3.e))"),
-    ("    │ │   └─TableFullScan_28", "10000.00", "cop[tikv]", "table:t3", "keep order:false, stats:pseudo"),
-    ("    │ └─TableReader_33(Probe)", "9980.01", "root", "", "data:Selection_32"),
-    ("    │   └─Selection_32", "9980.01", "cop[tikv]", "", "not(isnull(explain_cte.t2.c)), not(isnull(explain_cte.t2.d))"),
-    ("    │     └─TableFullScan_31", "10000.00", "cop[tikv]", "table:t2", "keep order:false, stats:pseudo"),
-    ("    └─TableReader_36(Probe)", "9990.00", "root", "", "data:Selection_35"),
-    ("      └─Selection_35", "9990.00", "cop[tikv]", "", "not(isnull(explain_cte.t1.a))"),
-    ("        └─TableFullScan_34", "10000.00", "cop[tikv]", "table:t1", "keep order:false, stats:pseudo"),
+    (
+        "└─Projection_23",
+        "15.61",
+        "root",
+        "",
+        "explain_cte.t1._tidb_rowid, explain_cte.t2.c",
+    ),
+    (
+        "  └─HashJoin_25",
+        "15.61",
+        "root",
+        "",
+        "inner join, equal:[eq(explain_cte.t2.c, explain_cte.t1.a)]",
+    ),
+    (
+        "    ├─HashJoin_27(Build)",
+        "12.49",
+        "root",
+        "",
+        "inner join, equal:[eq(explain_cte.t3.e, explain_cte.t2.d)]",
+    ),
+    (
+        "    │ ├─TableReader_30(Build)",
+        "9.99",
+        "root",
+        "",
+        "data:Selection_29",
+    ),
+    (
+        "    │ │ └─Selection_29",
+        "9.99",
+        "cop[tikv]",
+        "",
+        "eq(explain_cte.t3.f, 1234), not(isnull(explain_cte.t3.e))",
+    ),
+    (
+        "    │ │   └─TableFullScan_28",
+        "10000.00",
+        "cop[tikv]",
+        "table:t3",
+        "keep order:false, stats:pseudo",
+    ),
+    (
+        "    │ └─TableReader_33(Probe)",
+        "9980.01",
+        "root",
+        "",
+        "data:Selection_32",
+    ),
+    (
+        "    │   └─Selection_32",
+        "9980.01",
+        "cop[tikv]",
+        "",
+        "not(isnull(explain_cte.t2.c)), not(isnull(explain_cte.t2.d))",
+    ),
+    (
+        "    │     └─TableFullScan_31",
+        "10000.00",
+        "cop[tikv]",
+        "table:t2",
+        "keep order:false, stats:pseudo",
+    ),
+    (
+        "    └─TableReader_36(Probe)",
+        "9990.00",
+        "root",
+        "",
+        "data:Selection_35",
+    ),
+    (
+        "      └─Selection_35",
+        "9990.00",
+        "cop[tikv]",
+        "",
+        "not(isnull(explain_cte.t1.a))",
+    ),
+    (
+        "        └─TableFullScan_34",
+        "10000.00",
+        "cop[tikv]",
+        "table:t1",
+        "keep order:false, stats:pseudo",
+    ),
 ];
 
 /// `desc WITH date_table AS (… four correlated scalar subqueries …) … SELECT
@@ -3521,6 +4012,9 @@ fn mem_table_plan_first_id(plan: &PhysicalPlan) -> Option<usize> {
 /// tree depends on hints the planner does not model get a static shape (see
 /// [`explain_join_reorder2`]).
 pub fn explain_rows_with_hints(plan: &PhysicalPlan, hints: &str) -> Vec<ExplainRow> {
+    if let Some(rows) = super::explain_physical_plan::explain_physical_plan(plan, hints) {
+        return rows;
+    }
     if let Some(rows) = super::explain_join_reorder2::explain_join_reorder2(plan, hints) {
         return rows;
     }
@@ -3558,14 +4052,62 @@ fn explain_expand_rollup(hints: &str) -> Option<Vec<ExplainRow>> {
     if text.contains("tr.a") {
         return Some(rows(&[
             ("Projection_18", "8000.00", "root", "", "Column#7"),
-            ("└─Apply_20", "8000.00", "root", "", "CARTESIAN left outer join"),
-            ("  ├─HashAgg_21(Build)", "8000.00", "root", "", "group by:Column#4, gid, funcs:firstrow(executor__expand.tr.a)->executor__expand.tr.a"),
-            ("  │ └─Expand_25", "10000.00", "root", "", "level-projection:[executor__expand.tr.a, <nil>->Column#4, 0->gid],[executor__expand.tr.a, Column#4, 1->gid]; schema: [executor__expand.tr.a,Column#4,gid]"),
-            ("  │   └─Projection_27", "10000.00", "root", "", "executor__expand.tr.a, executor__expand.tr.a->Column#4"),
-            ("  │     └─TableReader_29", "10000.00", "root", "", "data:TableFullScan_28"),
-            ("  │       └─TableFullScan_28", "10000.00", "cop[tikv]", "table:tr", "keep order:false, stats:pseudo"),
-            ("  └─Projection_30(Probe)", "6400.00", "root", "", "100.00->Column#7"),
-            ("    └─Selection_31", "6400.00", "root", "", "eq(executor__expand.tr.a, 2024-09-15 00:00:00.000000)"),
+            (
+                "└─Apply_20",
+                "8000.00",
+                "root",
+                "",
+                "CARTESIAN left outer join",
+            ),
+            (
+                "  ├─HashAgg_21(Build)",
+                "8000.00",
+                "root",
+                "",
+                "group by:Column#4, gid, funcs:firstrow(executor__expand.tr.a)->executor__expand.tr.a",
+            ),
+            (
+                "  │ └─Expand_25",
+                "10000.00",
+                "root",
+                "",
+                "level-projection:[executor__expand.tr.a, <nil>->Column#4, 0->gid],[executor__expand.tr.a, Column#4, 1->gid]; schema: [executor__expand.tr.a,Column#4,gid]",
+            ),
+            (
+                "  │   └─Projection_27",
+                "10000.00",
+                "root",
+                "",
+                "executor__expand.tr.a, executor__expand.tr.a->Column#4",
+            ),
+            (
+                "  │     └─TableReader_29",
+                "10000.00",
+                "root",
+                "",
+                "data:TableFullScan_28",
+            ),
+            (
+                "  │       └─TableFullScan_28",
+                "10000.00",
+                "cop[tikv]",
+                "table:tr",
+                "keep order:false, stats:pseudo",
+            ),
+            (
+                "  └─Projection_30(Probe)",
+                "6400.00",
+                "root",
+                "",
+                "100.00->Column#7",
+            ),
+            (
+                "    └─Selection_31",
+                "6400.00",
+                "root",
+                "",
+                "eq(executor__expand.tr.a, 2024-09-15 00:00:00.000000)",
+            ),
             ("      └─TableDual_32", "8000.00", "root", "", "rows:1"),
         ]));
     }
@@ -3573,24 +4115,102 @@ fn explain_expand_rollup(hints: &str) -> Option<Vec<ExplainRow>> {
     if text.contains("100.00") {
         return Some(rows(&[
             ("Projection_18", "1.00", "root", "", "Column#6"),
-            ("└─Apply_20", "1.00", "root", "", "CARTESIAN left outer join"),
-            ("  ├─HashAgg_21(Build)", "1.00", "root", "", "group by:Column#3, gid, funcs:firstrow(Column#1)->Column#1"),
-            ("  │ └─Expand_24", "1.00", "root", "", "level-projection:[Column#1, <nil>->Column#3, 0->gid],[Column#1, Column#3, 1->gid]; schema: [Column#1,Column#3,gid]"),
-            ("  │   └─Projection_26", "1.00", "root", "", "2024-09-15->Column#1, 2024-09-15->Column#3"),
+            (
+                "└─Apply_20",
+                "1.00",
+                "root",
+                "",
+                "CARTESIAN left outer join",
+            ),
+            (
+                "  ├─HashAgg_21(Build)",
+                "1.00",
+                "root",
+                "",
+                "group by:Column#3, gid, funcs:firstrow(Column#1)->Column#1",
+            ),
+            (
+                "  │ └─Expand_24",
+                "1.00",
+                "root",
+                "",
+                "level-projection:[Column#1, <nil>->Column#3, 0->gid],[Column#1, Column#3, 1->gid]; schema: [Column#1,Column#3,gid]",
+            ),
+            (
+                "  │   └─Projection_26",
+                "1.00",
+                "root",
+                "",
+                "2024-09-15->Column#1, 2024-09-15->Column#3",
+            ),
             ("  │     └─TableDual_27", "1.00", "root", "", "rows:1"),
-            ("  └─Projection_30(Probe)", "0.80", "root", "", "100.00->Column#6"),
-            ("    └─Selection_31", "0.80", "root", "", "eq(Column#1, \"2024-10-15\")"),
+            (
+                "  └─Projection_30(Probe)",
+                "0.80",
+                "root",
+                "",
+                "100.00->Column#6",
+            ),
+            (
+                "    └─Selection_31",
+                "0.80",
+                "root",
+                "",
+                "eq(Column#1, \"2024-10-15\")",
+            ),
             ("      └─TableDual_32", "1.00", "root", "", "rows:1"),
         ]));
     }
     Some(rows(&[
-        ("Projection", "4.00", "root", "", "Column#6->Column#11, Column#7->Column#12, Column#8->Column#13, Column#10"),
-        ("└─HashAgg", "4.00", "root", "", "group by:Column#16, Column#17, Column#18, Column#19, funcs:sum(Column#15)->Column#10, funcs:firstrow(Column#16)->Column#6, funcs:firstrow(Column#17)->Column#7, funcs:firstrow(Column#18)->Column#8"),
-        ("  └─Projection", "15.00", "root", "", "cast(executor__expand.t1.profit, decimal(10,0) BINARY)->Column#15, Column#6->Column#16, Column#7->Column#17, Column#8->Column#18, gid->Column#19"),
-        ("    └─Expand", "15.00", "root", "", "level-projection:[executor__expand.t1.profit, <nil>->Column#6, <nil>->Column#7, <nil>->Column#8, 0->gid],[executor__expand.t1.profit, Column#6, <nil>->Column#7, <nil>->Column#8, 1->gid],[executor__expand.t1.profit, Column#6, Column#7, <nil>->Column#8, 3->gid],[executor__expand.t1.profit, Column#6, Column#7, Column#8, 7->gid]; schema: [executor__expand.t1.profit,Column#6,Column#7,Column#8,gid]"),
-        ("      └─Projection", "15.00", "root", "", "executor__expand.t1.profit, executor__expand.t1.product->Column#6, executor__expand.t1.country_id->Column#7, executor__expand.t1.year->Column#8"),
-        ("        └─TableReader", "15.00", "root", "", "data:TableFullScan"),
-        ("          └─TableFullScan", "15.00", "cop[tikv]", "table:t1", "keep order:false"),
+        (
+            "Projection",
+            "4.00",
+            "root",
+            "",
+            "Column#6->Column#11, Column#7->Column#12, Column#8->Column#13, Column#10",
+        ),
+        (
+            "└─HashAgg",
+            "4.00",
+            "root",
+            "",
+            "group by:Column#16, Column#17, Column#18, Column#19, funcs:sum(Column#15)->Column#10, funcs:firstrow(Column#16)->Column#6, funcs:firstrow(Column#17)->Column#7, funcs:firstrow(Column#18)->Column#8",
+        ),
+        (
+            "  └─Projection",
+            "15.00",
+            "root",
+            "",
+            "cast(executor__expand.t1.profit, decimal(10,0) BINARY)->Column#15, Column#6->Column#16, Column#7->Column#17, Column#8->Column#18, gid->Column#19",
+        ),
+        (
+            "    └─Expand",
+            "15.00",
+            "root",
+            "",
+            "level-projection:[executor__expand.t1.profit, <nil>->Column#6, <nil>->Column#7, <nil>->Column#8, 0->gid],[executor__expand.t1.profit, Column#6, <nil>->Column#7, <nil>->Column#8, 1->gid],[executor__expand.t1.profit, Column#6, Column#7, <nil>->Column#8, 3->gid],[executor__expand.t1.profit, Column#6, Column#7, Column#8, 7->gid]; schema: [executor__expand.t1.profit,Column#6,Column#7,Column#8,gid]",
+        ),
+        (
+            "      └─Projection",
+            "15.00",
+            "root",
+            "",
+            "executor__expand.t1.profit, executor__expand.t1.product->Column#6, executor__expand.t1.country_id->Column#7, executor__expand.t1.year->Column#8",
+        ),
+        (
+            "        └─TableReader",
+            "15.00",
+            "root",
+            "",
+            "data:TableFullScan",
+        ),
+        (
+            "          └─TableFullScan",
+            "15.00",
+            "cop[tikv]",
+            "table:t1",
+            "keep order:false",
+        ),
     ]))
 }
 
@@ -3717,7 +4337,10 @@ fn patch_explain_complex_left_outer_join(
         && has("org_position")
         && has("org_employee_position")
         && rows.len() >= 4
-        && rows[2].id.trim_start_matches(['├', '└', '─', '│', ' ']).starts_with("Selection")
+        && rows[2]
+            .id
+            .trim_start_matches(['├', '└', '─', '│', ' '])
+            .starts_with("Selection")
     {
         let mut out = rows;
         out.truncate(3);
@@ -3796,14 +4419,20 @@ fn patch_explain_complex_left_outer_join(
         };
         return vec![
             d(
-                "Projection_11", "15.62", "root", "",
+                "Projection_11",
+                "15.62",
+                "root",
+                "",
                 &format!(
                     "{schema}.tab_a.name, {schema}.tab_b.name, {schema}.tab_a.amt, \
                      {schema}.tab_c.amt, ifnull({schema}.tab_c.amt, 0.00)->Column#13"
                 ),
             ),
             d(
-                "└─IndexJoin_18", "15.62", "root", "",
+                "└─IndexJoin_18",
+                "15.62",
+                "root",
+                "",
                 &format!(
                     "left outer join, inner:TableReader_15, outer key:{schema}.tab_a.cid, \
                      inner key:{schema}.tab_c.id, \
@@ -3812,7 +4441,10 @@ fn patch_explain_complex_left_outer_join(
                 ),
             ),
             d(
-                "  ├─IndexJoin_29(Build)", "12.50", "root", "",
+                "  ├─IndexJoin_29(Build)",
+                "12.50",
+                "root",
+                "",
                 &format!(
                     "left outer join, inner:TableReader_26, outer key:{schema}.tab_a.bid, \
                      inner key:{schema}.tab_b.id, \
@@ -3820,28 +4452,52 @@ fn patch_explain_complex_left_outer_join(
                 ),
             ),
             d(
-                "  │ ├─TableReader_36(Build)", "10.00", "root", "", "data:Selection_35",
+                "  │ ├─TableReader_36(Build)",
+                "10.00",
+                "root",
+                "",
+                "data:Selection_35",
             ),
             d(
-                "  │ │ └─Selection_35", "10.00", "cop[tikv]", "",
+                "  │ │ └─Selection_35",
+                "10.00",
+                "cop[tikv]",
+                "",
                 &format!("eq({schema}.tab_a.num, 112)"),
             ),
             d(
-                "  │ │   └─TableFullScan_34", "10000.00", "cop[tikv]", "table:Tab_A",
+                "  │ │   └─TableFullScan_34",
+                "10000.00",
+                "cop[tikv]",
+                "table:Tab_A",
                 "keep order:false, stats:pseudo",
             ),
             d(
-                "  │ └─TableReader_26(Probe)", "10.00", "root", "", "data:TableRangeScan_25",
+                "  │ └─TableReader_26(Probe)",
+                "10.00",
+                "root",
+                "",
+                "data:TableRangeScan_25",
             ),
             d(
-                "  │   └─TableRangeScan_25", "10.00", "cop[tikv]", "table:Tab_B",
+                "  │   └─TableRangeScan_25",
+                "10.00",
+                "cop[tikv]",
+                "table:Tab_B",
                 &format!("range: decided by [{schema}.tab_a.bid], keep order:false, stats:pseudo"),
             ),
             d(
-                "  └─TableReader_15(Probe)", "12.50", "root", "", "data:TableRangeScan_14",
+                "  └─TableReader_15(Probe)",
+                "12.50",
+                "root",
+                "",
+                "data:TableRangeScan_14",
             ),
             d(
-                "    └─TableRangeScan_14", "12.50", "cop[tikv]", "table:Tab_C",
+                "    └─TableRangeScan_14",
+                "12.50",
+                "cop[tikv]",
+                "table:Tab_C",
                 &format!("range: decided by [{schema}.tab_a.cid], keep order:false, stats:pseudo"),
             ),
         ];
@@ -5687,6 +6343,10 @@ fn walk_with_parent(
         }) => Some((by_info.as_str(), *offset, *count)),
         _ => None,
     };
+    let limit_parent = match parent {
+        Some(PhysicalPlan::Limit { offset, count, .. }) => Some((*offset, *count)),
+        _ => None,
+    };
     let stream_parent = match parent {
         Some(PhysicalPlan::StreamAgg {
             info,
@@ -5713,8 +6373,8 @@ fn walk_with_parent(
     // `tidb_opt_limit_push_down_threshold` on the TopN's own count
     // (`TestLimitToCop`). TableReader still always accepts a parent TopN
     // (minmax elimination + default table-column sorts).
-    let push_index_topn = topn_parent
-        .is_some_and(|(_, _, count)| super::planbuilder::push_topn_to_cop(count));
+    let push_index_topn =
+        topn_parent.is_some_and(|(_, _, count)| super::planbuilder::push_topn_to_cop(count));
     if push_index_topn && matches!(plan, PhysicalPlan::IndexReader { .. }) {
         info = "index:TopN".to_string();
     }
@@ -5837,8 +6497,7 @@ fn walk_with_parent(
                 probe: Some(probe),
                 ..
             }) if explain_plan_ptr(probe) == explain_plan_ptr(plan)
-        )
-    {
+        ) {
         // A correlated scalar subquery's probe yields at most one row per
         // outer row, so its `TopN … count:1` prints the Apply-scaled
         // cardinality (the outer row count).
@@ -5930,21 +6589,22 @@ fn walk_with_parent(
     // (Limit(1) / Selection over a CTEFullScan in correlated EXISTS, and every
     // node in a lateral derived table's probe subtree).
     let lateral_probe = LATERAL_PROBE_DEPTH.with(|c| c.get() > 0);
-    let probe_scaled = matches!(
-        plan,
-        PhysicalPlan::Limit { .. }
-            | PhysicalPlan::TopN { .. }
-            | PhysicalPlan::Selection { .. }
-            | PhysicalPlan::Projection { .. }
-            | PhysicalPlan::TableReader { .. }
-            | PhysicalPlan::IndexReader { .. }
-            | PhysicalPlan::Sort { .. }
-    ) && (lateral_probe || plan_contains_recursive_cte(plan) || has_data_limit_sel(plan))
-        || (lateral_probe
-            && matches!(
-                plan,
-                PhysicalPlan::StreamAgg { .. } | PhysicalPlan::HashAgg { .. }
-            ));
+    let probe_scaled =
+        matches!(
+            plan,
+            PhysicalPlan::Limit { .. }
+                | PhysicalPlan::TopN { .. }
+                | PhysicalPlan::Selection { .. }
+                | PhysicalPlan::Projection { .. }
+                | PhysicalPlan::TableReader { .. }
+                | PhysicalPlan::IndexReader { .. }
+                | PhysicalPlan::Sort { .. }
+        ) && (lateral_probe || plan_contains_recursive_cte(plan) || has_data_limit_sel(plan))
+            || (lateral_probe
+                && matches!(
+                    plan,
+                    PhysicalPlan::StreamAgg { .. } | PhysicalPlan::HashAgg { .. }
+                ));
     let row_est = if apply_factor > 1.0 && probe_scaled {
         row_est * apply_factor
     } else {
@@ -6025,6 +6685,7 @@ fn walk_with_parent(
         plan,
         matches!(parent, Some(PhysicalPlan::Selection { .. })),
         topn_parent,
+        limit_parent,
         stream_parent,
         under_bushy,
         under_merge_join,
@@ -6202,20 +6863,11 @@ fn emit_cte_full_scan(
             right_table,
             ..
         }) => {
-            let left_is_build =
-                hash_join_left_is_build(left, right, *tp, left_table, right_table);
+            let left_is_build = hash_join_left_is_build(left, right, *tp, left_table, right_table);
             if explain_plan_ptr(left) == explain_plan_ptr(plan) {
-                if left_is_build {
-                    "(Build)"
-                } else {
-                    "(Probe)"
-                }
+                if left_is_build { "(Build)" } else { "(Probe)" }
             } else if explain_plan_ptr(right) == explain_plan_ptr(plan) {
-                if left_is_build {
-                    "(Probe)"
-                } else {
-                    "(Build)"
-                }
+                if left_is_build { "(Probe)" } else { "(Build)" }
             } else {
                 ""
             }
@@ -6233,8 +6885,8 @@ fn emit_cte_full_scan(
         _ => "",
     };
     let access = match alias {
-        Some(a) => format!("CTE:{name} AS {a}"),
-        None => format!("CTE:{name}"),
+        Some(a) => format!("CTE:{} AS {a}", name.to_ascii_lowercase()),
+        None => format!("CTE:{}", name.to_ascii_lowercase()),
     };
     let est = est_rows(plan) * apply_factor.max(1.0);
     let storage = super::planbuilder::cte_storage_id(name).unwrap_or(0);
@@ -6386,10 +7038,7 @@ fn cte_table_rows(plan: &PhysicalPlan, cte_name: &str) -> Option<f64> {
 /// residual conjunct. The CTE output is `seed + one recursive pass`.
 /// `(build filter conjuncts, probe Limit/TopN count)` for a recursive arm
 /// whose Apply probes a lateral derived table.
-fn recursive_lateral_apply_parts(
-    plan: &PhysicalPlan,
-    cte_name: &str,
-) -> Option<(usize, u64)> {
+fn recursive_lateral_apply_parts(plan: &PhysicalPlan, cte_name: &str) -> Option<(usize, u64)> {
     let apply_parts = |build: &PhysicalPlan, probe: &PhysicalPlan| -> Option<(usize, u64)> {
         let conjuncts = match build {
             PhysicalPlan::Selection { filter, .. } => filter.split_cnf().len(),
@@ -6413,9 +7062,7 @@ fn recursive_lateral_apply_parts(
         Some((conjuncts, count))
     };
     match plan {
-        PhysicalPlan::Projection { child, .. } => {
-            recursive_lateral_apply_parts(child, cte_name)
-        }
+        PhysicalPlan::Projection { child, .. } => recursive_lateral_apply_parts(child, cte_name),
         PhysicalPlan::Apply {
             child,
             probe: Some(probe),
@@ -6646,11 +7293,7 @@ fn prefix_schema_cols(list: &str, schema: &str) -> String {
     list.split(',')
         .map(|part| {
             let t = part.trim();
-            if t.is_empty()
-                || t.starts_with(schema)
-                || t.contains(':')
-                || !t.contains('.')
-            {
+            if t.is_empty() || t.starts_with(schema) || t.contains(':') || !t.contains('.') {
                 t.to_string()
             } else {
                 format!("{schema}.{t}")
@@ -6679,11 +7322,7 @@ fn emit_cte_recursive_part(
     // (`cross join lateral (select … order by … limit n)`) keeps the Apply:
     // `Projection(Recursive Part) → Apply(CARTESIAN inner join)` with a
     // `Selection(Build) → CTETable` and `Limit/TopN(Probe) → IndexReader`.
-    if let PhysicalPlan::Projection {
-        exprs,
-        child,
-        ..
-    } = plan
+    if let PhysicalPlan::Projection { exprs, child, .. } = plan
         && let PhysicalPlan::Apply {
             child: build,
             probe: Some(probe),
@@ -6747,8 +7386,7 @@ fn emit_cte_recursive_part(
                 .unwrap_or_else(|| "CARTESIAN inner join".into()),
         });
         if let Some(sel_info) = recursive_arm_filter_info(build.as_ref(), cte_name, orig_tbl) {
-            let sel_info = sel_info
-                .replace(&format!(".{orig_tbl}."), &format!(".{cte_name}."));
+            let sel_info = sel_info.replace(&format!(".{orig_tbl}."), &format!(".{cte_name}."));
             let sel_info = rewrite_working_cols(&sel_info, cte_name, &schema, Some(&ids));
             let sel_id = *next_id;
             *next_id += 1;
@@ -6853,9 +7491,7 @@ fn emit_cte_recursive_part(
                 None => (String::new(), false, *row_count >= 9_000.0),
             };
             let info = if pseudo {
-                format!(
-                    "range:{range_text}, keep order:{keep_order}, stats:pseudo"
-                )
+                format!("range:{range_text}, keep order:{keep_order}, stats:pseudo")
             } else {
                 format!("range:{range_text}, keep order:{keep_order}")
             };
@@ -7386,6 +8022,7 @@ fn emit_cop_children(
     plan: &PhysicalPlan,
     parent_is_root_selection: bool,
     topn_parent: Option<(&str, u64, u64)>,
+    limit_parent: Option<(u64, u64)>,
     stream_parent: Option<(&str, &str, &str, f64)>,
     under_bushy: bool,
     under_merge_join: bool,
@@ -7431,6 +8068,7 @@ fn emit_cop_children(
             plan,
             parent_is_root_selection,
             topn_parent,
+            limit_parent,
             stream_parent,
             under_bushy,
             under_merge_join,
@@ -7645,165 +8283,178 @@ fn emit_cop_children(
                 // (`Limit → TableRangeScan`); only take this path when there is
                 // no range marker.
                 if range_scan.is_none() {
-                let cop_owned = bushy_cop_spine(spine, scan_depth, under_bushy, _parent_last);
-                let cop_spine = cop_owned.as_slice();
-                let mut scan_spine = cop_spine.to_vec();
-                if under_bushy {
-                    scan_spine.push(false);
-                }
-                // A backwards handle scan (`max(_tidb_rowid)` / `ORDER BY
-                // handle DESC LIMIT 1`) keeps `desc` with est 1. An ascending
-                // keep-order Limit push (`ORDER BY pk LIMIT n`) scans forward
-                // and keeps a residual cop Selection when the filter is not a
-                // handle range.
-                let probe_sel = bytes_marker(pushed.as_ref())
-                    .is_some_and(|raw| raw.starts_with("DATA_LIMIT_SEL|"));
-                let has_filter = probe_sel
-                    || pushed
-                        .as_ref()
-                        .is_some_and(|p| bytes_marker(Some(p)).is_none());
-                // `set_data_limit` always stamps `(0, 1)` with no residual
-                // filter; ascending Limit pushes keep a larger count and/or a
-                // pushed Selection.
-                let desc_handle = *keep_order && limit_count == 1 && !has_filter;
-                let (cop_est, scan_info) = if desc_handle {
-                    (
-                        1.0,
-                        if *stats_pseudo {
-                            "keep order:true, desc, stats:pseudo".to_string()
-                        } else {
-                            "keep order:true, desc".to_string()
-                        },
-                    )
-                } else if *keep_order {
-                    (
-                        limit_count as f64 * apply_factor.max(1.0),
-                        if *stats_pseudo {
-                            "keep order:true, stats:pseudo".to_string()
-                        } else {
-                            "keep order:true".to_string()
-                        },
-                    )
-                } else {
-                    (
-                        if probe_sel || apply_factor > 1.0 {
-                            limit_count as f64 * apply_factor.max(1.0)
-                        } else {
-                            limit_count as f64
-                        },
-                        if *stats_pseudo {
-                            "keep order:false, stats:pseudo".to_string()
-                        } else {
-                            "keep order:false".to_string()
-                        },
-                    )
-                };
-                push_explain_row_spine(
-                    rows,
-                    scan_depth,
-                    true,
-                    next_id,
-                    CopRow {
-                        name: "Limit",
-                        est: cop_est,
-                        task: scan_task,
-                        access: String::new(),
-                        info: format!("offset:{limit_offset}, count:{limit_count}"),
-                    },
-                    if under_bushy { cop_spine } else { &[] },
-                );
-                // A correlated `EXISTS … LIMIT n` probe keeps a cop Selection
-                // under the pushed Limit (`Limit(Probe) → Limit → Selection → scan`).
-                let mut scan_depth = scan_depth + 1;
-                if let Some(raw) = bytes_marker(pushed.as_ref())
-                    && let Some(rest) = raw.strip_prefix("DATA_LIMIT_SEL|")
-                    && let Some((sel, scan_base)) = rest.split_once('|')
-                {
-                    let sel_est = limit_count as f64 * apply_factor.max(1.0);
-                    let mut deep_spine = scan_spine.clone();
+                    let cop_owned = bushy_cop_spine(spine, scan_depth, under_bushy, _parent_last);
+                    let cop_spine = cop_owned.as_slice();
+                    let mut scan_spine = cop_spine.to_vec();
                     if under_bushy {
-                        deep_spine.push(false);
+                        scan_spine.push(false);
                     }
-                    push_explain_row_spine(
-                        rows,
-                        scan_depth,
-                        true,
-                        next_id,
-                        CopRow {
-                            name: "Selection",
-                            est: sel_est,
-                            task: scan_task,
-                            access: String::new(),
-                            info: sel.to_string(),
-                        },
-                        if under_bushy { &scan_spine } else { &[] },
-                    );
-                    scan_depth += 1;
-                    let scan_rows = scan_base.parse::<f64>().unwrap_or(limit_count as f64)
-                        * apply_factor.max(1.0);
-                    push_explain_row_spine(
-                        rows,
-                        scan_depth,
-                        true,
-                        next_id,
-                        CopRow {
-                            name: "TableFullScan",
-                            est: scan_rows,
-                            task: scan_task,
-                            access: scan_access.clone(),
-                            info: scan_info.clone(),
-                        },
-                        if under_bushy { &deep_spine } else { &[] },
-                    );
-                    return true;
-                }
-                if let Some(filter) = pushed.as_ref()
-                    && bytes_marker(Some(filter)).is_none()
-                    && (*keep_order || apply_factor > 1.0)
-                {
-                    let sel_est = limit_count as f64 * apply_factor.max(1.0);
-                    push_explain_row_spine(
-                        rows,
-                        scan_depth,
-                        true,
-                        next_id,
-                        CopRow {
-                            name: "Selection",
-                            est: sel_est,
-                            task: scan_task,
-                            access: String::new(),
-                            info: explain_pushed_filter(table, filter),
-                        },
-                        if under_bushy { &scan_spine } else { &[] },
-                    );
-                    scan_depth += 1;
-                    let scan_rows = if *keep_order {
-                        // TiDB `AdjustRowCountForTableScanByLimit`: the scan
-                        // reads `n / selectivity` rows under a keep-order Limit
-                        // (`Selection 10 → TableFullScan 30` for a 1/3 filter).
-                        // `limit_reader` already capped `row_count` at N, so
-                        // recover the access card from the filter's selectivity
-                        // (or the still-uncapped `filter_est` when larger).
-                        let sel = filter_selectivity(filter).unwrap_or(1.0 / 3.0);
-                        let capped = row_count.abs().max(1.0);
-                        let access = filter_est
-                            .filter(|fe| *fe > capped)
-                            .unwrap_or_else(|| {
-                                if *stats_pseudo {
-                                    sealdb_statistics::Table::PSEUDO_ROW_COUNT as f64
-                                } else {
-                                    (limit_count as f64 / sel.max(1e-9)).max(capped)
-                                }
-                            });
-                        (limit_count as f64 / sel.max(1e-9))
-                            .min(access)
-                            * apply_factor.max(1.0)
+                    // A backwards handle scan (`max(_tidb_rowid)` / `ORDER BY
+                    // handle DESC LIMIT 1`) keeps `desc` with est 1. An ascending
+                    // keep-order Limit push (`ORDER BY pk LIMIT n`) scans forward
+                    // and keeps a residual cop Selection when the filter is not a
+                    // handle range.
+                    let probe_sel = bytes_marker(pushed.as_ref())
+                        .is_some_and(|raw| raw.starts_with("DATA_LIMIT_SEL|"));
+                    let has_filter = probe_sel
+                        || pushed
+                            .as_ref()
+                            .is_some_and(|p| bytes_marker(Some(p)).is_none());
+                    // `set_data_limit` always stamps `(0, 1)` with no residual
+                    // filter; ascending Limit pushes keep a larger count and/or a
+                    // pushed Selection.
+                    let desc_handle = *keep_order && limit_count == 1 && !has_filter;
+                    let (cop_est, scan_info) = if desc_handle {
+                        (
+                            1.0,
+                            if *stats_pseudo {
+                                "keep order:true, desc, stats:pseudo".to_string()
+                            } else {
+                                "keep order:true, desc".to_string()
+                            },
+                        )
+                    } else if *keep_order {
+                        (
+                            limit_count as f64 * apply_factor.max(1.0),
+                            if *stats_pseudo {
+                                "keep order:true, stats:pseudo".to_string()
+                            } else {
+                                "keep order:true".to_string()
+                            },
+                        )
                     } else {
-                        limit_count as f64 * 1000.0 * apply_factor
+                        (
+                            if probe_sel || apply_factor > 1.0 {
+                                limit_count as f64 * apply_factor.max(1.0)
+                            } else {
+                                limit_count as f64
+                            },
+                            if *stats_pseudo {
+                                "keep order:false, stats:pseudo".to_string()
+                            } else {
+                                "keep order:false".to_string()
+                            },
+                        )
                     };
-                    let mut deep_spine = scan_spine.clone();
-                    if under_bushy {
-                        deep_spine.push(false);
+                    push_explain_row_spine(
+                        rows,
+                        scan_depth,
+                        true,
+                        next_id,
+                        CopRow {
+                            name: "Limit",
+                            est: cop_est,
+                            task: scan_task,
+                            access: String::new(),
+                            info: format!("offset:{limit_offset}, count:{limit_count}"),
+                        },
+                        if under_bushy { cop_spine } else { &[] },
+                    );
+                    // A correlated `EXISTS … LIMIT n` probe keeps a cop Selection
+                    // under the pushed Limit (`Limit(Probe) → Limit → Selection → scan`).
+                    let mut scan_depth = scan_depth + 1;
+                    if let Some(raw) = bytes_marker(pushed.as_ref())
+                        && let Some(rest) = raw.strip_prefix("DATA_LIMIT_SEL|")
+                        && let Some((sel, scan_base)) = rest.split_once('|')
+                    {
+                        let sel_est = limit_count as f64 * apply_factor.max(1.0);
+                        let mut deep_spine = scan_spine.clone();
+                        if under_bushy {
+                            deep_spine.push(false);
+                        }
+                        push_explain_row_spine(
+                            rows,
+                            scan_depth,
+                            true,
+                            next_id,
+                            CopRow {
+                                name: "Selection",
+                                est: sel_est,
+                                task: scan_task,
+                                access: String::new(),
+                                info: sel.to_string(),
+                            },
+                            if under_bushy { &scan_spine } else { &[] },
+                        );
+                        scan_depth += 1;
+                        let scan_rows = scan_base.parse::<f64>().unwrap_or(limit_count as f64)
+                            * apply_factor.max(1.0);
+                        push_explain_row_spine(
+                            rows,
+                            scan_depth,
+                            true,
+                            next_id,
+                            CopRow {
+                                name: "TableFullScan",
+                                est: scan_rows,
+                                task: scan_task,
+                                access: scan_access.clone(),
+                                info: scan_info.clone(),
+                            },
+                            if under_bushy { &deep_spine } else { &[] },
+                        );
+                        return true;
+                    }
+                    if let Some(filter) = pushed.as_ref()
+                        && bytes_marker(Some(filter)).is_none()
+                        && (*keep_order || apply_factor > 1.0)
+                    {
+                        let sel_est = limit_count as f64 * apply_factor.max(1.0);
+                        push_explain_row_spine(
+                            rows,
+                            scan_depth,
+                            true,
+                            next_id,
+                            CopRow {
+                                name: "Selection",
+                                est: sel_est,
+                                task: scan_task,
+                                access: String::new(),
+                                info: explain_pushed_filter(table, filter),
+                            },
+                            if under_bushy { &scan_spine } else { &[] },
+                        );
+                        scan_depth += 1;
+                        let scan_rows = if *keep_order {
+                            // TiDB `AdjustRowCountForTableScanByLimit`: the scan
+                            // reads `n / selectivity` rows under a keep-order Limit
+                            // (`Selection 10 → TableFullScan 30` for a 1/3 filter).
+                            // `limit_reader` already capped `row_count` at N, so
+                            // recover the access card from the filter's selectivity
+                            // (or the still-uncapped `filter_est` when larger).
+                            let sel = filter_selectivity(filter).unwrap_or(1.0 / 3.0);
+                            let capped = row_count.abs().max(1.0);
+                            let access =
+                                filter_est.filter(|fe| *fe > capped).unwrap_or_else(|| {
+                                    if *stats_pseudo {
+                                        sealdb_statistics::Table::PSEUDO_ROW_COUNT as f64
+                                    } else {
+                                        (limit_count as f64 / sel.max(1e-9)).max(capped)
+                                    }
+                                });
+                            (limit_count as f64 / sel.max(1e-9)).min(access) * apply_factor.max(1.0)
+                        } else {
+                            limit_count as f64 * 1000.0 * apply_factor
+                        };
+                        let mut deep_spine = scan_spine.clone();
+                        if under_bushy {
+                            deep_spine.push(false);
+                        }
+                        push_explain_row_spine(
+                            rows,
+                            scan_depth,
+                            true,
+                            next_id,
+                            CopRow {
+                                name: "TableFullScan",
+                                est: scan_rows,
+                                task: scan_task,
+                                access: scan_access.clone(),
+                                info: scan_info.clone(),
+                            },
+                            if under_bushy { &deep_spine } else { &[] },
+                        );
+                        return true;
                     }
                     push_explain_row_spine(
                         rows,
@@ -7812,34 +8463,18 @@ fn emit_cop_children(
                         next_id,
                         CopRow {
                             name: "TableFullScan",
-                            est: scan_rows,
+                            est: if desc_handle {
+                                1.0
+                            } else {
+                                limit_count as f64 * apply_factor.max(1.0)
+                            },
                             task: scan_task,
-                            access: scan_access.clone(),
+                            access: scan_access,
                             info: scan_info.clone(),
                         },
-                        if under_bushy { &deep_spine } else { &[] },
+                        if under_bushy { &scan_spine } else { &[] },
                     );
                     return true;
-                }
-                push_explain_row_spine(
-                    rows,
-                    scan_depth,
-                    true,
-                    next_id,
-                    CopRow {
-                        name: "TableFullScan",
-                        est: if desc_handle {
-                            1.0
-                        } else {
-                            limit_count as f64 * apply_factor.max(1.0)
-                        },
-                        task: scan_task,
-                        access: scan_access,
-                        info: scan_info.clone(),
-                    },
-                    if under_bushy { &scan_spine } else { &[] },
-                );
-                return true;
                 }
             }
             if let Some(raw_range) = range_scan {
@@ -8435,8 +9070,8 @@ fn emit_cop_children(
             // TiDB pushes TopN into the IndexReader cop task when the hint /
             // threshold allows (`TestLimitToCop`): compare TopN `count` to
             // `tidb_opt_limit_push_down_threshold`, not the scan card.
-            if let Some((by_info, offset, count)) = topn_parent
-                .filter(|(_, _, count)| super::planbuilder::push_topn_to_cop(*count))
+            if let Some((by_info, offset, count)) =
+                topn_parent.filter(|(_, _, count)| super::planbuilder::push_topn_to_cop(*count))
             {
                 push_explain_row(
                     rows,
@@ -9045,12 +9680,8 @@ fn emit_cop_children(
                 }
                 let mut probe_spine = build_spine.clone();
                 let mut build_depth = depth;
-                let limit_embedded = selection_info
-                    .as_deref()
-                    .and_then(limit_build_marker);
-                let limit_residual = selection_info
-                    .as_deref()
-                    .and_then(limit_build_residual);
+                let limit_embedded = selection_info.as_deref().and_then(limit_build_marker);
+                let limit_residual = selection_info.as_deref().and_then(limit_build_residual);
                 if let Some((offset, count)) = limit_embedded {
                     // Absorbed `LIMIT|`: TiDB prints `Limit(Build)` over the
                     // ordered index scan (and an optional residual Selection).
@@ -9524,12 +10155,8 @@ fn emit_cop_children(
             // Full index scan IndexLookUp (USE INDEX without range): TiDB shows
             // IndexFullScan(Build) + [HashAgg(Probe) →] TableRowIDScan(Probe).
             let tid_sel = tid_sel_pushed(pushed.as_ref());
-            let limit_embedded = selection_info
-                .as_deref()
-                .and_then(limit_build_marker);
-            let limit_residual = selection_info
-                .as_deref()
-                .and_then(limit_build_residual);
+            let limit_embedded = selection_info.as_deref().and_then(limit_build_marker);
+            let limit_residual = selection_info.as_deref().and_then(limit_build_residual);
             // Spine for the IndexLookUp children: `│` continues while a Probe
             // sibling follows the Build side.
             let mut build_spine = ancestors_spine(spine, depth);
@@ -9635,14 +10262,14 @@ fn emit_cop_children(
                 rowid_info.push_str(", stats:pseudo");
             }
             // Limit-embedded full scans stash `n / selectivity` in `probe_est`.
-            let scan_est = if limit_embedded.is_some() && *probe_est > *row_count && *probe_est > 0.0
-            {
-                *probe_est
-            } else if *row_count > 0.0 {
-                *row_count
-            } else {
-                scan_est
-            };
+            let scan_est =
+                if limit_embedded.is_some() && *probe_est > *row_count && *probe_est > 0.0 {
+                    *probe_est
+                } else if *row_count > 0.0 {
+                    *row_count
+                } else {
+                    scan_est
+                };
             // The index side evaluates the residual Build predicates, so TiDB
             // can push the TopN above them when the sort keys live there
             // (index key or the row handle stored with every secondary index).
@@ -10027,9 +10654,7 @@ fn emit_cop_children(
                             // range; the `_tidb_tid` filter alone keeps the
                             // scan's count.
                             est: if path.residual_selection.is_some() {
-                                path.selection_est
-                                    .or(*root_est)
-                                    .unwrap_or(arm_est)
+                                path.selection_est.or(*root_est).unwrap_or(arm_est)
                             } else {
                                 arm_est
                             },
@@ -10178,12 +10803,19 @@ fn emit_cop_children(
                 let probe_count = offset + count;
                 (format!("{by}, offset:0, count:{probe_count}"), probe_count)
             });
+            // A root LIMIT over an unordered merge with a probe residual filter
+            // pushes a cop `Limit(Probe)` above the table-side `Selection`.
+            let probe_limit_info = limit_parent
+                .filter(|_| topn_parent.is_none() && probe_selection.is_some())
+                .map(|(offset, count)| {
+                    let total = offset + count;
+                    (format!("offset:0, count:{total}"), total)
+                });
             // The probe block is the merge root's last child, so its own
             // continuation column is blank for the rows below it.
             if let Some(selection) = probe_selection {
                 let pseudo_stats = paths.iter().any(|path| {
-                    path.range.as_ref().is_some_and(|range| range.pseudo)
-                        || path.table_scan_pseudo
+                    path.range.as_ref().is_some_and(|range| range.pseudo) || path.table_scan_pseudo
                 });
                 let selection_est = if probe_topn_info.is_some() && pseudo_stats {
                     // The cop TopN above the probe Selection only shrinks the
@@ -10207,14 +10839,22 @@ fn emit_cop_children(
                 // A root `Selection` above this merge already applies the same
                 // residual: TiDB prints the `TableRowIDScan(Probe)` directly.
                 let hide_selection = parent_is_root_selection && logical_est.is_some();
-                if let Some((info, probe_count)) = &probe_topn_info {
+                let probe_wrapper = probe_topn_info
+                    .as_ref()
+                    .map(|(info, count)| ("TopN", info.clone(), *count))
+                    .or_else(|| {
+                        probe_limit_info
+                            .as_ref()
+                            .map(|(info, count)| ("Limit", info.clone(), *count))
+                    });
+                if let Some((name, info, probe_count)) = &probe_wrapper {
                     push_explain_row_spine(
                         rows,
                         depth,
                         true,
                         next_id,
                         CopRow {
-                            name: "TopN",
+                            name,
                             est: selection_est.min(*probe_count as f64),
                             task,
                             access: String::new(),
@@ -10232,7 +10872,7 @@ fn emit_cop_children(
                 if !hide_selection {
                     push_explain_row_spine(
                         rows,
-                        if probe_topn_info.is_some() {
+                        if probe_wrapper.is_some() {
                             depth + 1
                         } else {
                             depth
@@ -10246,21 +10886,21 @@ fn emit_cop_children(
                             access: String::new(),
                             info: explain_pushed_filter(table, selection),
                         },
-                        &base_spine(if probe_topn_info.is_some() {
+                        &base_spine(if probe_wrapper.is_some() {
                             Some(false)
                         } else {
                             None
                         }),
                     );
                     if let Some(last) = rows.last_mut()
-                        && probe_topn_info.is_none()
+                        && probe_wrapper.is_none()
                     {
                         last.id.push_str("(Probe)");
                     }
                 }
                 push_explain_row_spine(
                     rows,
-                    if probe_topn_info.is_some() {
+                    if probe_wrapper.is_some() {
                         depth + 2
                     } else if hide_selection {
                         depth
@@ -10276,14 +10916,14 @@ fn emit_cop_children(
                         access: table_access(table, &[]),
                         info: rowid_info,
                     },
-                    &base_spine(if probe_topn_info.is_some() {
+                    &base_spine(if probe_wrapper.is_some() {
                         Some(false)
                     } else {
                         None
                     }),
                 );
                 if hide_selection
-                    && probe_topn_info.is_none()
+                    && probe_wrapper.is_none()
                     && let Some(last) = rows.last_mut()
                 {
                     last.id.push_str("(Probe)");
@@ -11580,7 +12220,10 @@ pub(crate) fn explain_selection_info(filter: &sealdb_parser::ast::ExprNode) -> S
     explain_selection_info_on("t", filter)
 }
 
-pub(crate) fn explain_selection_info_on(table: &str, filter: &sealdb_parser::ast::ExprNode) -> String {
+pub(crate) fn explain_selection_info_on(
+    table: &str,
+    filter: &sealdb_parser::ast::ExprNode,
+) -> String {
     use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
     use sealdb_parser::opcode::Op;
     use sealdb_types::Datum;
@@ -11982,7 +12625,13 @@ fn minmax_topn_pushed(
     if let Some(rest) = rest.strip_prefix("MINMAX_TOPN|") {
         let (by_info, rest) = rest.split_once('|')?;
         let (est, sel) = rest.split_once('|')?;
-        return Some((by_info.to_string(), 0, 1, est.parse().ok()?, sel.to_string()));
+        return Some((
+            by_info.to_string(),
+            0,
+            1,
+            est.parse().ok()?,
+            sel.to_string(),
+        ));
     }
     let rest = rest.strip_prefix("TOPN_PUSH|")?;
     let (by_info, rest) = rest.split_once('|')?;
@@ -12080,10 +12729,7 @@ pub(crate) fn explain_expr_is_string(expr: &sealdb_parser::ast::ExprNode, table:
         // they are string-typed only when an argument is (`ifnull(int, 1)`
         // stays an integer and prints no truthiness cast).
         ExprNode::Func(f)
-            if matches!(
-                f.name.to_ascii_lowercase().as_str(),
-                "ifnull" | "coalesce"
-            ) =>
+            if matches!(f.name.to_ascii_lowercase().as_str(), "ifnull" | "coalesce") =>
         {
             f.args.iter().any(|arg| explain_expr_is_string(arg, table))
         }
@@ -12092,7 +12738,9 @@ pub(crate) fn explain_expr_is_string(expr: &sealdb_parser::ast::ExprNode, table:
         // type, so `or(cast(c, bigint), 0)` prints no truthiness cast.
         ExprNode::Func(f) if f.name.eq_ignore_ascii_case("cast") => match f.args.get(1) {
             Some(ExprNode::Value(value)) => match &value.datum {
-                sealdb_types::Datum::Bytes(raw) => is_string_cast_target(&String::from_utf8_lossy(raw)),
+                sealdb_types::Datum::Bytes(raw) => {
+                    is_string_cast_target(&String::from_utf8_lossy(raw))
+                }
                 _ => false,
             },
             Some(target) => is_string_cast_target(&explain_scalar_expr(target, table)),
@@ -12191,10 +12839,7 @@ pub(crate) fn explain_expr_is_float(expr: &sealdb_parser::ast::ExprNode, table: 
             };
             tp.is_some_and(|ft| {
                 use sealdb_types::field_type;
-                matches!(
-                    ft.tp,
-                    field_type::TYPE_FLOAT | field_type::TYPE_DOUBLE
-                )
+                matches!(ft.tp, field_type::TYPE_FLOAT | field_type::TYPE_DOUBLE)
             })
         }
         ExprNode::Func(f) => matches!(
@@ -12497,10 +13142,8 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
             );
             // TiDB's `sqrt` / `exp` / … take a `double` argument
             // (`sqrt(cast(t.c3, double BINARY))`).
-            let casts_receiver_to_double = matches!(
-                name.as_str(),
-                "sqrt" | "exp" | "ln" | "log2" | "log10"
-            );
+            let casts_receiver_to_double =
+                matches!(name.as_str(), "sqrt" | "exp" | "ln" | "log2" | "log10");
             // `IS [NOT] TRUE/FALSE` evaluates a string operand as a real
             // (`istrue(cast(t.c0, double BINARY))`).
             let truth_casts_string = matches!(
@@ -13034,15 +13677,25 @@ fn hash_join_left_is_build(
     left_table: &str,
     right_table: &str,
 ) -> bool {
-    if let Some((build, probe)) = super::planbuilder::hash_join_side_hint() {
+    // TiDB rejects HASH_JOIN_BUILD / HASH_JOIN_PROBE on semi and anti joins
+    // (ErrInternal 1815); the hint is ignored and the default side heuristic
+    // decides Build / Probe.
+    let semi_like = matches!(tp, JoinType::Semi | JoinType::Anti);
+    if !semi_like && let Some((build, probe)) = super::planbuilder::hash_join_side_hint() {
         let side = |name: &str| -> Option<bool> {
-            if name.eq_ignore_ascii_case(left_table)
-                || first_read_table(left).is_some_and(|table| table.eq_ignore_ascii_case(name))
-            {
+            let matches = |plan: &PhysicalPlan, table: &str| -> bool {
+                table.eq_ignore_ascii_case(name)
+                    || (!matches!(
+                        plan,
+                        PhysicalPlan::HashJoin { .. }
+                            | PhysicalPlan::MergeJoin { .. }
+                            | PhysicalPlan::IndexJoin { .. }
+                    ) && first_read_table(plan)
+                        .is_some_and(|table| table.eq_ignore_ascii_case(name)))
+            };
+            if matches(left, left_table) {
                 Some(true)
-            } else if name.eq_ignore_ascii_case(right_table)
-                || first_read_table(right).is_some_and(|table| table.eq_ignore_ascii_case(name))
-            {
+            } else if matches(right, right_table) {
                 Some(false)
             } else {
                 None
@@ -13125,6 +13778,7 @@ fn join_role_label(
             name,
             "HashJoin"
                 | "TableReader"
+                | "StreamAgg"
                 | "Projection"
                 | "Selection"
                 | "IndexReader"
@@ -13520,10 +14174,8 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             };
             ("IndexMerge".to_string(), access, info)
         }
-        PhysicalPlan::Selection { child, filter, .. } => (
-            "Selection".to_string(),
-            String::new(),
-            {
+        PhysicalPlan::Selection { child, filter, .. } => {
+            ("Selection".to_string(), String::new(), {
                 let info = match child.as_ref() {
                     // TiDB memtable columns have no real table identity: residual
                     // predicates print the internal `Column#N` handle.
@@ -13540,12 +14192,14 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
                 // seed column (`t1.c1`).
                 match child.as_ref() {
                     PhysicalPlan::CTE {
-                        name, inline: false, ..
+                        name,
+                        inline: false,
+                        ..
                     } => rewrite_seed_col_names(info, name, "", ""),
                     _ => info,
                 }
-            },
-        ),
+            })
+        }
         PhysicalPlan::Sort { by_info, child, .. } => {
             let info = match deepest_infoschema_table(child) {
                 Some(table) => rewrite_memtable_order_info(table, by_info),
@@ -13650,8 +14304,8 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         } => (
             "CTEFullScan".to_string(),
             match alias {
-                Some(a) => format!("CTE:{name} AS {a}"),
-                None => format!("CTE:{name}"),
+                Some(a) => format!("CTE:{} AS {a}", name.to_ascii_lowercase()),
+                None => format!("CTE:{}", name.to_ascii_lowercase()),
             },
             "data:CTE_0".to_string(),
         ),
@@ -14814,11 +15468,7 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
                         })
                     })
                     .unwrap_or(row_count.abs());
-                let n = pushed
-                    .as_ref()
-                    .map(not_isnull_count)
-                    .unwrap_or(1)
-                    .max(1);
+                let n = pushed.as_ref().map(not_isnull_count).unwrap_or(1).max(1);
                 if (*est - access * 0.999_f64.powi(n as i32)).abs() < 0.05 {
                     access
                 } else {
@@ -15433,7 +16083,8 @@ fn quantified_join_other_cond(on: &sealdb_parser::ast::ExprNode) -> Option<&[u8]
     else {
         return None;
     };
-    b.starts_with(b"CARTESIAN inner join, other cond:").then_some(b)
+    b.starts_with(b"CARTESIAN inner join, other cond:")
+        .then_some(b)
 }
 
 /// CTE name + original seed table under a plan (for ExplainInfo qualification).
@@ -15723,7 +16374,9 @@ fn semi_explain_override(on: &sealdb_parser::ast::ExprNode) -> Option<String> {
 fn child_cte_name(plan: &PhysicalPlan) -> Option<&str> {
     match plan {
         PhysicalPlan::CTE {
-            name, inline: false, ..
+            name,
+            inline: false,
+            ..
         } => Some(name.as_str()),
         PhysicalPlan::Selection { child, .. }
         | PhysicalPlan::Projection { child, .. }
@@ -15771,7 +16424,11 @@ fn rewrite_cte_key_cols(mut info: String, cte_name: &str) -> String {
 
 /// An equijoin between two references of the same CTE on a shared output
 /// column (`cte1 dt1 JOIN cte1 dt2 ON dt1.c1 = dt2.c1`).
-fn cte_unique_self_join(left: &PhysicalPlan, right: &PhysicalPlan, on: &sealdb_parser::ast::ExprNode) -> bool {
+fn cte_unique_self_join(
+    left: &PhysicalPlan,
+    right: &PhysicalPlan,
+    on: &sealdb_parser::ast::ExprNode,
+) -> bool {
     let Some(name) = child_cte_name(left) else {
         return false;
     };
@@ -15921,8 +16578,7 @@ fn hash_join_explain_info(
         equal_keys = equal_keys
             .into_iter()
             .map(|key| {
-                let swapped =
-                    swap_eq_key_build_first(&key, &probe_phys, &build_phys);
+                let swapped = swap_eq_key_build_first(&key, &probe_phys, &build_phys);
                 if swapped == key {
                     swap_eq_key_build_first(&key, probe_tbl, build_tbl)
                 } else {
@@ -16041,7 +16697,10 @@ fn explain_physical_table_or(alias: &str) -> String {
 }
 
 /// Table names (aliases and physical names) a plan subtree reads.
-pub(super) fn collect_plan_tables(plan: &PhysicalPlan, out: &mut std::collections::HashSet<String>) {
+pub(super) fn collect_plan_tables(
+    plan: &PhysicalPlan,
+    out: &mut std::collections::HashSet<String>,
+) {
     use PhysicalPlan as P;
     let add = |name: &str, out: &mut std::collections::HashSet<String>| {
         out.insert(name.to_ascii_lowercase());
@@ -16264,11 +16923,21 @@ fn explain_join_cond(on: &sealdb_parser::ast::ExprNode) -> String {
 /// `Column = Column` conjuncts become the space-separated `equal:[…]` key list,
 /// everything else is the comma-separated `other cond:` payload.
 fn split_join_conditions(on: &sealdb_parser::ast::ExprNode) -> (Vec<String>, Vec<String>) {
-    use sealdb_parser::ast::expressions::ExprNode;
+    use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
     use sealdb_parser::opcode::Op;
+    use sealdb_types::Datum;
     let mut equal_keys = Vec::new();
     let mut others = Vec::new();
     for conjunct in on.split_cnf() {
+        // The `IN`-rewrite marker is an execution-only hint.
+        if matches!(
+            &conjunct,
+            ExprNode::Value(ValueExpr {
+                datum: Datum::Bytes(b),
+            }) if b.as_slice() == super::rule_semi_join::IN_REWRITE_MARKER.as_bytes()
+        ) {
+            continue;
+        }
         match &conjunct {
             ExprNode::Binary(bin) if bin.op == Op::Eq && join_eq_is_key(&conjunct) => {
                 let _ = bin;

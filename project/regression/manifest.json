@@ -1886,7 +1886,7 @@
     {
       "name": "planner/core/casetest/physicalplantest/physical_plan",
       "wave": "R3",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/casetest/physicalplantest/physical_plan.test",
       "result": "r/planner/core/casetest/physicalplantest/physical_plan.result",
       "has_result": true,

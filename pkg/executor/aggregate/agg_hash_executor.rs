@@ -192,9 +192,7 @@ impl HashAggExec {
                 filter_schema.push(restored);
             }
         }
-        let having = having_ast
-            .as_ref()
-            .map(|expr| rewrite_having(expr, select));
+        let having = having_ast.as_ref().map(|expr| rewrite_having(expr, select));
         let agg_inputs: Vec<Vec<ExprNode>> = agg_specs
             .iter()
             .map(|spec| {
@@ -208,7 +206,11 @@ impl HashAggExec {
             eprintln!(
                 "AGGDBG [{}] child={child_schema:?} group_by={group_by:?} fields={:?} any={any_exprs:?} inputs={agg_inputs:?} nout={}",
                 select.text,
-                select.fields.iter().map(|f| restore_expr(&f.expr)).collect::<Vec<_>>(),
+                select
+                    .fields
+                    .iter()
+                    .map(|f| restore_expr(&f.expr))
+                    .collect::<Vec<_>>(),
                 outputs.len(),
             );
         }
@@ -353,7 +355,10 @@ impl HashAggExec {
                     eprintln!(
                         "STARDBG table={table:?} child={:?} cols={:?}",
                         self.child.schema(),
-                        star_cols.iter().map(|(e, n)| format!("{} => {n}", restore_expr(e))).collect::<Vec<_>>()
+                        star_cols
+                            .iter()
+                            .map(|(e, n)| format!("{} => {n}", restore_expr(e)))
+                            .collect::<Vec<_>>()
                     );
                 }
                 for (expr, col_name) in &star_cols {
@@ -519,8 +524,8 @@ impl HashAggExec {
                 .iter()
                 .map(|exprs| {
                     exprs
-                .iter()
-                .map(|expr| self.eval(expr, input_schema, &row))
+                        .iter()
+                        .map(|expr| self.eval(expr, input_schema, &row))
                         .collect::<Result<Vec<_>>>()
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -537,28 +542,28 @@ impl HashAggExec {
                         encode_group_key(&keys, &self.group_collations)
                     )
                 };
-            if !groups.contains_key(&map_key) {
-                let any_vals = any_exprs
-                    .iter()
-                    .map(|expr| self.eval(expr, input_schema, &row))
-                    .collect::<Result<Vec<_>>>()?;
-                groups.insert(
-                    map_key.clone(),
-                    GroupState {
-                        keys,
-                        any_vals,
-                        aggs: self
-                            .agg_specs
-                            .iter()
-                            .zip(agg_collations.iter())
-                            .map(|(spec, collations)| build_agg_func(spec, collations))
-                            .collect::<Result<Vec<_>>>()?,
-                    },
-                );
-            }
-            let group = groups
-                .get_mut(&map_key)
-                .expect("group just inserted or already present");
+                if !groups.contains_key(&map_key) {
+                    let any_vals = any_exprs
+                        .iter()
+                        .map(|expr| self.eval(expr, input_schema, &row))
+                        .collect::<Result<Vec<_>>>()?;
+                    groups.insert(
+                        map_key.clone(),
+                        GroupState {
+                            keys,
+                            any_vals,
+                            aggs: self
+                                .agg_specs
+                                .iter()
+                                .zip(agg_collations.iter())
+                                .map(|(spec, collations)| build_agg_func(spec, collations))
+                                .collect::<Result<Vec<_>>>()?,
+                        },
+                    );
+                }
+                let group = groups
+                    .get_mut(&map_key)
+                    .expect("group just inserted or already present");
                 for (values, agg) in inputs.iter().zip(group.aggs.iter_mut()) {
                     agg.update_row(values)?;
                 }
@@ -623,7 +628,8 @@ impl HashAggExec {
                 schema.push(name);
                 row.push(any_vals.get(idx).cloned().unwrap_or(Datum::Null));
             }
-            if !self.eval_bool(&having, &schema, &row)? {                return Ok(());
+            if !self.eval_bool(&having, &schema, &row)? {
+                return Ok(());
             }
         }
         let visible = full.len().saturating_sub(self.extra_aggs);
@@ -726,7 +732,11 @@ fn expand_star_fields(schema: &[String], table: Option<&str>) -> Vec<(ExprNode, 
                 .filter(|other| bare(other).eq_ignore_ascii_case(&base))
                 .count()
                 == 1;
-            let reference = if unique { base.clone() } else { (*name).clone() };
+            let reference = if unique {
+                base.clone()
+            } else {
+                (*name).clone()
+            };
             let col = ColumnNameExpr {
                 schema: None,
                 table: None,
@@ -833,7 +843,11 @@ fn resolve_agg_order_by(spec: &FuncCallExpr) -> Result<FuncCallExpr> {
     Ok(resolved)
 }
 
-fn rewrite_group_by_alias(expr: &ExprNode, select: &SelectStmt, child_schema: &[String]) -> ExprNode {
+fn rewrite_group_by_alias(
+    expr: &ExprNode,
+    select: &SelectStmt,
+    child_schema: &[String],
+) -> ExprNode {
     match expr {
         ExprNode::Column(col) if col.table.is_none() => {
             // A real column of the FROM clause shadows the alias (MySQL
@@ -911,21 +925,19 @@ fn resolve_having_agg_args(
             target: cast.target.clone(),
             json: cast.json,
         }),
-        ExprNode::InList(list) => ExprNode::InList(
-            sealdb_parser::ast::expressions::InListExpr {
-                expr: Box::new(recurse(&list.expr)),
-                not: list.not,
-                list: list.list.iter().map(recurse).collect(),
-            },
-        ),
-        ExprNode::Between(between) => ExprNode::Between(
-            sealdb_parser::ast::expressions::BetweenExpr {
+        ExprNode::InList(list) => ExprNode::InList(sealdb_parser::ast::expressions::InListExpr {
+            expr: Box::new(recurse(&list.expr)),
+            not: list.not,
+            list: list.list.iter().map(recurse).collect(),
+        }),
+        ExprNode::Between(between) => {
+            ExprNode::Between(sealdb_parser::ast::expressions::BetweenExpr {
                 expr: Box::new(recurse(&between.expr)),
                 not: between.not,
                 low: Box::new(recurse(&between.low)),
                 high: Box::new(recurse(&between.high)),
-            },
-        ),
+            })
+        }
         ExprNode::Like(like) => ExprNode::Like(PatternLikeExpr {
             expr: Box::new(recurse(&like.expr)),
             not: like.not,
