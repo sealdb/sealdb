@@ -13035,9 +13035,37 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
             let name = f.name.to_ascii_lowercase();
             // `expr COLLATE name` is internal collation metadata: TiDB prints
             // the operand (`eq(t.a, "AA")`), never the `__collate` wrapper.
+            // When the collation overrides a column's declared collation,
+            // TiDB coerces the column with a cast to the target collation
+            // (`cast(t.a, varchar(255) CHARACTER SET utf8mb4 COLLATE …)`).
             if name == "__collate"
                 && let Some(arg) = f.args.first()
             {
+                if let (
+                    ExprNode::Column(col),
+                    Some(ExprNode::Value(ValueExpr {
+                        datum: Datum::Bytes(coll),
+                    })),
+                ) = (arg, f.args.get(1))
+                {
+                    let collation = String::from_utf8_lossy(coll).to_ascii_lowercase();
+                    let qualifier = col.table.as_deref().unwrap_or(table);
+                    let field_type = crate::core::planbuilder::explain_column_type(
+                        qualifier,
+                        &col.name,
+                    )
+                    .or_else(|| crate::core::planbuilder::explain_column_type_any(&col.name));
+                    if let Some(field_type) = field_type
+                        && !field_type.collate.eq_ignore_ascii_case(&collation)
+                    {
+                        let charset = collation.split('_').next().unwrap_or("utf8mb4");
+                        let type_name = field_type.type_name();
+                        return format!(
+                            "cast({}, {type_name} CHARACTER SET {charset} COLLATE {collation})",
+                            explain_scalar_expr(arg, table)
+                        );
+                    }
+                }
                 return explain_scalar_expr(arg, table);
             }
             // TiDB `1 MEMBER OF (…)` ExplainInfo keeps `cast(1, json BINARY)`
@@ -15093,13 +15121,31 @@ fn cast_wraps_column(expr: &sealdb_parser::ast::ExprNode) -> bool {
 /// `None` when a conjunct has no TiDB pseudo factor, so callers keep their
 /// existing estimates.
 pub(crate) fn filter_selectivity(filter: &sealdb_parser::ast::ExprNode) -> Option<f64> {
+    filter_selectivity_with_domains(filter, &[])
+}
+
+/// Like [`filter_selectivity`], but drops point-equality arms whose constant
+/// falls outside the column's numeric domain (TiDB ranger discards overflowed
+/// `IN` list values on integer columns).
+pub(crate) fn filter_selectivity_with_domains(
+    filter: &sealdb_parser::ast::ExprNode,
+    domains: &[(String, sealdb_statistics::pseudo::NumericDomain)],
+) -> Option<f64> {
     // TiDB `not between` over pseudo stats: `1 - between(1/3) - nullRate(0.001)`.
     // The lowered `or(lt, gt)` DNF would otherwise estimate `5/9` under
     // independence; an accompanying `not(isnull)` is already in the null term.
     if has_not_between(filter) {
         return Some(1.0 - 1.0 / 3.0 - 0.001);
     }
-    let arms = filter.split_dnf();
+    let raw_arms = filter.split_dnf();
+    let arms: Vec<sealdb_parser::ast::expressions::ExprNode> = raw_arms
+        .iter()
+        .filter(|arm| !arm_out_of_domain(arm, domains))
+        .cloned()
+        .collect();
+    if arms.is_empty() {
+        return Some(0.0);
+    }
     if arms.len() > 1 {
         // TiDB `MergeDNFItems4Col`: every range-buildable item on a single
         // column merges into one stats node, whose selectivity is the *sum* of
@@ -15138,7 +15184,51 @@ pub(crate) fn filter_selectivity(filter: &sealdb_parser::ast::ExprNode) -> Optio
         }
         return Some(1.0 - product);
     }
-    conjunct_list_selectivity(&filter.split_cnf())
+    conjunct_list_selectivity(&arms[0].split_cnf())
+}
+
+/// Whether a single `col = const` DNF arm names a value outside the column's
+/// numeric domain.
+fn arm_out_of_domain(
+    arm: &sealdb_parser::ast::ExprNode,
+    domains: &[(String, sealdb_statistics::pseudo::NumericDomain)],
+) -> bool {
+    use sealdb_parser::ast::expressions::ExprNode;
+    use sealdb_parser::opcode::Op;
+    if domains.is_empty() {
+        return false;
+    }
+    let conjuncts = arm.split_cnf();
+    let [ExprNode::Binary(bin)] = conjuncts.as_slice() else {
+        return false;
+    };
+    if bin.op != Op::Eq {
+        return false;
+    }
+    let (col, value) = match (bin.left.as_ref(), bin.right.as_ref()) {
+        (ExprNode::Column(col), other) if other.const_datum().is_some() => (col, other),
+        (other, ExprNode::Column(col)) if other.const_datum().is_some() => (col, other),
+        _ => return false,
+    };
+    let Some((_, domain)) = domains.iter().find(|(name, _)| {
+        name.eq_ignore_ascii_case(&col.name)
+            || name
+                .rsplit('.')
+                .next()
+                .is_some_and(|short| short.eq_ignore_ascii_case(&col.name))
+    }) else {
+        return false;
+    };
+    let Some(datum) = value.const_datum() else {
+        return false;
+    };
+    let value = match datum {
+        sealdb_types::Datum::I64(v) => i128::from(v),
+        sealdb_types::Datum::U64(v) => i128::from(v),
+        sealdb_types::Datum::Year(v) => i128::from(v),
+        _ => return false,
+    };
+    value < domain.min || value > domain.max
 }
 
 /// `or(ifnull(col, const), col is null)` over the same column.

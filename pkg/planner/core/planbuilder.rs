@@ -519,7 +519,7 @@ fn wrap_scalar_outer_agg_parity(stmt: &Statement, plan: PhysicalPlan) -> Physica
                 }
                 // Row constructor `(a, b) NOT IN (subq)` / `!= ALL` → null-aware
                 // anti join (TiDB `convertToNullAwareAntiJoin`).
-                if let Some(plan) = naaj_plan(select, is, current_db, stats) {
+                if let Some(plan) = naaj_plan(select, is, current_db, stats, prune_mode) {
                     let _ = crate::cascades::maybe_optimize("select")?;
                     return Ok(plan);
                 }
@@ -7050,19 +7050,23 @@ fn merge_join_ordered_index_side(
     if !in_explain_build() || !select.text.to_ascii_lowercase().contains("tidb_smj") {
         return None;
     }
-    let PhysicalPlan::TableReader {
-        table: label,
-        row_count,
-        pushed,
-        range_scan: None,
-        ..
-    } = plan
-    else {
-        return None;
+    let (label, row_count) = match plan {
+        PhysicalPlan::TableReader {
+            table: label,
+            row_count,
+            pushed,
+            range_scan: None,
+            ..
+        }
+        | PhysicalPlan::IndexReader {
+            table: label,
+            row_count,
+            pushed,
+            range_scan: None,
+            ..
+        } if pushed.is_none() => (label, row_count),
+        _ => return None,
     };
-    if pushed.is_some() {
-        return None;
-    }
     let is = is?;
     let phys = merge_join_orig_table(select, table);
     let (db, name) = table.qualified(current_db);
@@ -8970,7 +8974,11 @@ fn apply_limit_scan_scale(
     }
     let conjuncts = selection.split_cnf();
     let total = table_row_count(stats, from, current_db);
-    let filtered = sealdb_statistics::pseudo::filter_rows(&conjuncts, total);
+    let filtered = sealdb_statistics::pseudo::filter_rows_with_domains(
+        &conjuncts,
+        total,
+        &pseudo_column_domains(info),
+    );
     // TiDB only adjusts when the limit is below the filtered row count.
     if filtered <= 0.0 || expected >= filtered {
         return PhysicalPlan::Limit {
@@ -9339,7 +9347,11 @@ fn scale_reader_by_limit(
                 };
             }
             let _ = conjuncts;
-            let access_rows = sealdb_statistics::pseudo::filter_rows(&access, total);
+            let access_rows = sealdb_statistics::pseudo::filter_rows_with_domains(
+                &access,
+                total,
+                &pseudo_column_domains(info),
+            );
             if access_rows <= 0.0 {
                 return PhysicalPlan::TableReader {
                     table,
@@ -9552,7 +9564,11 @@ fn scale_reader_by_limit(
             let after_index = if index_filters.is_empty() {
                 access_rows
             } else {
-                sealdb_statistics::pseudo::filter_rows(&index_filters, access_rows)
+                sealdb_statistics::pseudo::filter_rows_with_domains(
+                    &index_filters,
+                    access_rows,
+                    &pseudo_column_domains(info),
+                )
             };
             let scan = (expected * access_rows / filtered).min(access_rows);
             let build_rows = scan * after_index / access_rows;
@@ -21490,7 +21506,7 @@ fn stats_key_datum(key: &str, kind: sealdb_statistics::HistValueKind) -> Option<
 }
 
 /// Build a TableReader / PartitionUnion for a (possibly partitioned) table.
-fn partitioned_table_reader(
+pub(crate) fn partitioned_table_reader(
     from: &TableName,
     info: &sealdb_meta::TableInfo,
     selection: Option<&ExprNode>,
@@ -21741,7 +21757,7 @@ fn index_lookup_scan_cost(
     if cost_model_version() <= 1 {
         super::plan_cost::index_lookup_cost_v1(
             rows,
-            super::plan_cost::table_avg_row_size(info.columns.len()),
+            super::plan_cost::table_avg_row_size(table_scan_columns(info)),
             super::plan_cost::index_avg_row_size(index.columns.len(), index.unique),
         )
     } else {
@@ -21764,7 +21780,7 @@ fn index_path_cost(
 ) -> f64 {
     if index_covers_needed(index, select, join_keys, info, from) {
         let index_size = super::plan_cost::index_avg_row_size(index.columns.len(), index.unique);
-        let table_size = super::plan_cost::table_avg_row_size(info.columns.len()).max(1.0);
+        let table_size = super::plan_cost::table_avg_row_size(table_scan_columns(info)).max(1.0);
         rows * index_size / table_size
     } else {
         index_lookup_scan_cost(info, index, rows)
@@ -25835,7 +25851,7 @@ fn select_covers_index_for(
     info: &sealdb_meta::TableInfo,
     index: &sealdb_meta::IndexInfo,
 ) -> bool {
-    if is_star_select(select) {
+    if is_star_select(select) || table_star_select(select, name) {
         // Every column is required, and a prefix key part shorter than the
         // column never has the full value.
         if index
@@ -26054,6 +26070,22 @@ fn is_star_select(select: &SelectStmt) -> bool {
             ExprNode::Value(ValueExpr { datum: Datum::Bytes(b) }) if b == b"*"
         )
     )
+}
+
+/// Whether the SELECT list expands to every column of the table named `name`
+/// (`t.*`, or an unqualified `*`). Such a read needs the whole row, so a
+/// covering index only serves it when it carries every column.
+fn table_star_select(select: &SelectStmt, name: Option<&str>) -> bool {
+    select.fields.iter().any(|field| match &field.expr {
+        ExprNode::Column(col) if col.name == "*" => match (name, col.table.as_deref()) {
+            (Some(table), Some(owner)) => owner.eq_ignore_ascii_case(table),
+            _ => true,
+        },
+        ExprNode::Value(ValueExpr {
+            datum: Datum::Bytes(b),
+        }) if b == b"*" => true,
+        _ => false,
+    })
 }
 
 /// Does `expr` reference the heap table's `_tidb_rowid` pseudo column?
@@ -27039,8 +27071,12 @@ fn partition_union_scalar_agg_push(
     };
 
     let mut arms = Vec::with_capacity(children.len());
+    // Per-arm plan columns: TiDB reserves `out+1` for the shared partial
+    // output and `out+2` for the arm's scratch; `avg` pushes two aggregates
+    // (count + sum) to cop while the rest push one (strides 4 vs 3).
+    let stride = if name == "avg" { 4 } else { 3 };
     for (i, child) in children.iter().enumerate() {
-        let cop = out + 3 + i * 4;
+        let cop = out + 3 + i * stride;
         let (root_info, cop_info) = match name.as_str() {
             "avg" => {
                 let count_col = out + 1;
@@ -34561,6 +34597,7 @@ fn naaj_plan(
     is: Option<&InfoSchema>,
     current_db: &str,
     stats: Option<&Handle>,
+    prune_mode: PartitionPruneMode,
 ) -> Option<PhysicalPlan> {
     if !select.joins.is_empty()
         || select.from_item.is_some()
@@ -34691,8 +34728,36 @@ fn naaj_plan(
     let schema = schema_prefix(current_db);
     let outer_q = format!("{schema}.{}", outer_name.to_ascii_lowercase());
     let inner_q = format!("{schema}.{}", inner_name.to_ascii_lowercase());
-    let mut probe = PhysicalPlan::table_reader(outer_tbl.name.clone(), Vec::new());
-    let mut build = PhysicalPlan::table_reader(inner_tbl.name.clone(), Vec::new());
+    let outer_info = is.and_then(|schema| {
+        let (db, table) = outer_tbl.qualified(current_db);
+        schema.table_by_name(&db, &table)
+    });
+    let inner_info = is.and_then(|schema| {
+        let (db, table) = inner_tbl.qualified(current_db);
+        schema.table_by_name(&db, &table)
+    });
+    let mut probe = match outer_info {
+        Some(info) => partitioned_table_reader(
+            outer_tbl,
+            info,
+            None,
+            prune_mode,
+            stats,
+            current_db,
+        ),
+        None => PhysicalPlan::table_reader(outer_tbl.name.clone(), Vec::new()),
+    };
+    let mut build = match inner_info {
+        Some(info) => partitioned_table_reader(
+            inner_tbl,
+            info,
+            None,
+            prune_mode,
+            stats,
+            current_db,
+        ),
+        None => PhysicalPlan::table_reader(inner_tbl.name.clone(), Vec::new()),
+    };
     if let Some(count) = naaj_scan_count(stats, current_db, &outer_tbl.name) {
         probe = super::rule_semi_join::pin_scan_count(probe, count);
     }
@@ -48326,8 +48391,27 @@ fn covering_index_beats_scan(
         scan_columns += 1;
     }
     let index_size = super::plan_cost::index_avg_row_size(scan_columns, index.unique);
-    let table_size = super::plan_cost::table_avg_row_size(info.columns.len());
+    let table_size = super::plan_cost::table_avg_row_size(table_scan_columns(info));
     index_size < table_size
+}
+
+/// TiDB `DataSource.TblCols` charges the hidden `_tidb_rowid` handle column
+/// on a table without an integer or common handle: the table scan's row width
+/// is one column wider than `TableInfo.columns`.
+fn table_scan_columns(info: &sealdb_meta::TableInfo) -> usize {
+    info.columns.len() + usize::from(!info.pk_is_handle && !info.common_handle)
+}
+
+pub(crate) fn pseudo_column_domains(
+    info: &sealdb_meta::TableInfo,
+) -> Vec<(String, sealdb_statistics::pseudo::NumericDomain)> {
+    info.columns
+        .iter()
+        .filter_map(|column| {
+            sealdb_statistics::pseudo::NumericDomain::from_field_type(&column.field_type)
+                .map(|domain| (column.name.o().to_string(), domain))
+        })
+        .collect()
 }
 
 /// The covering index TiDB reads as `IndexFullScan` + index `Selection` when
@@ -48342,7 +48426,7 @@ fn covering_filter_index<'a>(
 ) -> Option<&'a sealdb_meta::IndexInfo> {
     let selection = select.selection.as_ref()?;
     let has_cast = selection_has_cast_column(selection);
-    let star = is_star_select(select);
+    let star = is_star_select(select) || table_star_select(select, Some(&from.name));
     let needed = if star {
         info.columns
             .iter()
@@ -48431,7 +48515,7 @@ fn covering_full_scan_cost(
     total: f64,
 ) -> f64 {
     let index_size = super::plan_cost::index_avg_row_size(index.columns.len(), index.unique);
-    let table_size = super::plan_cost::table_avg_row_size(info.columns.len()).max(1.0);
+    let table_size = super::plan_cost::table_avg_row_size(table_scan_columns(info)).max(1.0);
     total * index_size / table_size
 }
 
@@ -50202,7 +50286,11 @@ fn access_plan_inner(
             && let Some(range) = prefix_handle_point_range(selection, column, part.length as usize)
         {
             let total = table_row_count(stats, from, current_db);
-            let filtered = sealdb_statistics::pseudo::filter_rows(&selection.split_cnf(), total);
+            let filtered = sealdb_statistics::pseudo::filter_rows_with_domains(
+                &selection.split_cnf(),
+                total,
+                &pseudo_column_domains(info),
+            );
             let mut plan = partitioned_table_reader(
                 from,
                 info,
@@ -50520,9 +50608,14 @@ fn access_plan_inner(
                 // the access cardinality, the Selection the post-filter one.
                 let total = table_row_count(stats, from, current_db);
                 let access = access_conjuncts(selection, handle);
-                let access_rows = sealdb_statistics::pseudo::filter_rows(&access, total);
-                let filtered =
-                    sealdb_statistics::pseudo::filter_rows(&selection.split_cnf(), total);
+                let domains = pseudo_column_domains(info);
+                let access_rows =
+                    sealdb_statistics::pseudo::filter_rows_with_domains(&access, total, &domains);
+                let filtered = sealdb_statistics::pseudo::filter_rows_with_domains(
+                    &selection.split_cnf(),
+                    total,
+                    &domains,
+                );
                 let range_text = residual_range_scan(&range, &residual, &access, from);
                 stamp_handle_range_scan(&mut plan, range_text, Some(filtered), Some(access_rows));
             }
@@ -50717,8 +50810,10 @@ fn access_plan_inner(
                             *filter_est =
                                 clustered_range_rows(from, info, stats, current_db, selection)
                                     .or_else(|| {
-                                        Some(sealdb_statistics::pseudo::filter_rows(
-                                            &conjuncts, total,
+                                        Some(sealdb_statistics::pseudo::filter_rows_with_domains(
+                                            &conjuncts,
+                                            total,
+                                            &pseudo_column_domains(info),
                                         ))
                                     });
                             *pushed = ExprNode::compose_cnf(residual.clone());
@@ -50782,6 +50877,19 @@ fn access_plan_inner(
                     }
                     let scan_rows = table_row_count(stats, from, current_db);
                     let index_cost = index_lookup_scan_cost(info, index, eq_rows);
+                    // A full covering index can undercut both a table scan and
+                    // a non-covering lookup (`select * … where partition_no = v`
+                    // reads PRIMARY with a cop Selection rather than probing the
+                    // narrow secondary index).
+                    if let Some(cover) =
+                        covering_filter_index(select, from, info, &join_keys)
+                            .filter(|cover| cover.name.o() != index.name.o())
+                    {
+                        let cover_cost = covering_full_scan_cost(info, cover, scan_rows);
+                        if cover_cost < table_scan_cost(scan_rows) && cover_cost < index_cost {
+                            return index_plan(select, from, info, cover, prune_mode, &join_keys);
+                        }
+                    }
                     if table_scan_cost(scan_rows) < index_cost {
                         return partitioned_table_reader(
                             from,
@@ -50860,9 +50968,12 @@ fn access_plan_inner(
                         table_stats.as_ref(),
                     ) {
                         Some(access) => access.range.rows.max(1.0),
-                        None if ts_range => {
-                            sealdb_statistics::pseudo::filter_rows(&conjuncts, total).max(1.0)
-                        }
+                        None if ts_range => sealdb_statistics::pseudo::filter_rows_with_domains(
+                            &conjuncts,
+                            total,
+                            &pseudo_column_domains(info),
+                        )
+                        .max(1.0),
                         None => continue,
                     };
                     let slot = if index_covers_needed(index, select, &join_keys, info, from) {
@@ -50985,7 +51096,7 @@ fn access_plan_inner(
             // index key carries the row handle (`t(id)` + `idx(id)` → TiDB
             // reads `IndexFullScan`), while v1 keeps the v1 scan charge and
             // only switches once the index row is actually narrower.
-            let star = is_star_select(select);
+            let star = is_star_select(select) || table_star_select(select, Some(&from.name));
             let cover_all = cost_model_version() >= 2;
             let needed = if star {
                 info.columns
@@ -51348,12 +51459,20 @@ fn rowid_access_plan(
         // (`TestForbidPartitionTableGeneratePointGetPlanWithTidbRowid`).
         total
     } else {
-        sealdb_statistics::pseudo::filter_rows(&rowid_conjuncts, total)
+        sealdb_statistics::pseudo::filter_rows_with_domains(
+            &rowid_conjuncts,
+            total,
+            &pseudo_column_domains(info),
+        )
     };
     let residual_ratio = if residual.is_empty() {
         1.0
     } else {
-        sealdb_statistics::pseudo::filter_rows(&residual, total) / total
+        sealdb_statistics::pseudo::filter_rows_with_domains(
+            &residual,
+            total,
+            &pseudo_column_domains(info),
+        ) / total
     };
     let access_rows = (range_rows * residual_ratio).clamp(0.0, total);
     // Non-partitioned heap: TiDB absorbs `_tidb_rowid` into `TableRangeScan`

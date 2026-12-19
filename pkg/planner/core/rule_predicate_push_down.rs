@@ -140,6 +140,10 @@ fn push_into(
             ..
         } => {
             let table_info = statement_table_info(is, current_db, &table);
+            let domains = table_info
+                .as_ref()
+                .map(|info| super::planbuilder::pseudo_column_domains(info))
+                .unwrap_or_default();
             // A predicate derived across a join key (`t1.col < '…'` mirrored
             // into `t2.col < '…'`) reaches the reader as a raw string literal;
             // TiDB compares temporal columns with a `Time` datum, and EXPLAIN
@@ -345,11 +349,17 @@ fn push_into(
                 } else if crate::core::explain::filter_has_like(filter) {
                     // Skip LIKE so `est_rows` can use the 5325.33 like+col factor.
                     None
-                } else if let Some(sel) =
-                    crate::core::explain::filter_selectivity(filter).or_else(|| {
-                        sealdb_statistics::pseudo::selectivity(&filter.split_cnf(), rows, None)
-                    })
-                {
+                } else if let Some(sel) = crate::core::explain::filter_selectivity_with_domains(
+                    filter, &domains,
+                )
+                .or_else(|| {
+                    sealdb_statistics::pseudo::selectivity_with_domains(
+                        &filter.split_cnf(),
+                        rows,
+                        None,
+                        &domains,
+                    )
+                }) {
                     let computed = rows * sel;
                     if computed < 1e-12 {
                         // `isnull ∧ ¬isnull` (and other empty ranges) win over
@@ -865,7 +875,7 @@ fn push_into(
             partition_names,
             partition_access,
             row_count,
-            pushed,
+            mut pushed,
             range_scan,
         } => {
             let table_info = statement_table_info(is, current_db, &table);
@@ -922,6 +932,38 @@ fn push_into(
                     residual.retain(|expr| !consumed(expr));
                     row_count = access.range.filter_rows;
                     range_scan = Some(access.range);
+                }
+            }
+            // Analyzed covering full scan: a predicate that cannot seek the
+            // index leading column stays a cop Selection. Size the reader from
+            // the analyzed cardinality and the column statistics rather than the
+            // pseudo 10000-row estimate.
+            if range_scan.is_none()
+                && pushed.is_none()
+                && let Some(info) = table_info.as_ref()
+                && let Some(table_stats) = super::planbuilder::statement_stats(&table)
+                && let Some(filter) = ExprNode::compose_cnf(
+                    pushable
+                        .iter()
+                        .cloned()
+                        .map(|expr| expr.rewrite_row_in_dnf())
+                        .collect(),
+                )
+                && let Some(sel) = super::planbuilder::stats_filter_selectivity(
+                    Some(info),
+                    Some(&table_stats),
+                    &filter,
+                )
+            {
+                let scan_rows = table_stats.count as f64;
+                if scan_rows > 0.0 {
+                    let sel_rows = (scan_rows * sel).clamp(1.0, scan_rows);
+                    let sel_info = super::explain::explain_pushed_filter(&table, &filter);
+                    row_count = sel_rows;
+                    pushed = Some(super::planbuilder::bytes_info(&format!(
+                        "FILTER_EST|{sel_rows:.2}|{scan_rows:.2}|{sel_info}"
+                    )));
+                    pushable.clear();
                 }
             }
             wrap_residual(

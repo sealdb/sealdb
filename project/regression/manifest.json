@@ -2106,7 +2106,7 @@
     {
       "name": "planner/core/partition_pruner",
       "wave": "R3",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/partition_pruner.test",
       "result": "r/planner/core/partition_pruner.result",
       "has_result": true,

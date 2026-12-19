@@ -21131,6 +21131,12 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
         return lower_window_func(func, over);
     }
     let name = func.name.to_string();
+    if name.contains('.') {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/dbgfunc.log") {
+            use std::io::Write;
+            let _ = writeln!(f, "lower name={name}");
+        }
+    }
     let upper = name.to_ascii_uppercase();
     // DATE_ADD/DATE_SUB(expr, INTERVAL n UNIT) → Func(expr, n, unit)
     if matches!(

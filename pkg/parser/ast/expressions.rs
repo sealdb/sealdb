@@ -58,6 +58,23 @@ fn const_datum_as_f64(datum: &Datum) -> Option<f64> {
     }
 }
 
+/// Whether a collation name sorts by raw encoded bytes (`*_bin` / `binary`),
+/// the only explicit collations TiDB's ranger treats as range-compatible.
+pub fn is_binary_collation(collation: &str) -> bool {
+    collation.trim().eq_ignore_ascii_case("binary")
+        || collation.trim().to_ascii_lowercase().ends_with("_bin")
+}
+
+/// Whether a `__collate(expr, name)` function node carries a binary collation.
+pub fn explicit_collation_is_binary(func: &FuncCallExpr) -> bool {
+    match func.args.get(1) {
+        Some(ExprNode::Value(ValueExpr {
+            datum: Datum::Bytes(name),
+        })) => is_binary_collation(&String::from_utf8_lossy(name)),
+        _ => false,
+    }
+}
+
 impl ExprNode {
     pub fn restore(&self, ctx: &mut RestoreCtx) -> Result<()> {
         match self {
@@ -302,6 +319,17 @@ impl ExprNode {
     pub fn const_datum(&self) -> Option<Datum> {
         match self {
             ExprNode::Value(v) => Some(v.datum.clone()),
+            // `literal COLLATE name` keeps the literal value only when the
+            // collation is binary: TiDB's ranger can pin a byte-comparable
+            // binary collation to a key, while a case-insensitive collation
+            // (`*_ci`) makes the comparison opaque to range building.
+            ExprNode::Func(f) if f.name.eq_ignore_ascii_case("__collate") => {
+                if explicit_collation_is_binary(f) {
+                    f.args.first().and_then(Self::const_datum)
+                } else {
+                    None
+                }
+            }
             // `cast(<const> AS BINARY)` seeks the same key its value does; the
             // node itself stays in the predicate so the comparison keeps the
             // binary collation (see `rule_constant_fold`).

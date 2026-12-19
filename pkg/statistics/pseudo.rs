@@ -984,6 +984,16 @@ fn tighter_high(
 /// Conjuncts that describe the same column intersect (TiDB `MergeDNF`), so
 /// `a IN (1,2) AND a IN (1,3)` estimates as the single remaining point range.
 pub fn filter_rows(conjuncts: &[ExprNode], table_rows: f64) -> f64 {
+    filter_rows_with_domains(conjuncts, table_rows, &[])
+}
+
+/// Like [`filter_rows`], but first clamps integer literals/ranges into each
+/// column's numeric domain (TiDB ranger does this while building the DNF).
+pub fn filter_rows_with_domains(
+    conjuncts: &[ExprNode],
+    table_rows: f64,
+    domains: &[(String, NumericDomain)],
+) -> f64 {
     if table_rows <= 0.0 {
         return 0.0;
     }
@@ -995,10 +1005,13 @@ pub fn filter_rows(conjuncts: &[ExprNode], table_rows: f64) -> f64 {
             total *= 1.0 / PSEUDO_EQUAL_RATE;
             continue;
         }
-        let Some((column, ranges)) = stats_bound_sets(conjunct) else {
+        let Some((column, mut ranges)) = stats_bound_sets(conjunct) else {
             total *= SELECTION_FACTOR;
             continue;
         };
+        if let Some(domain) = domain_for(domains, &column) {
+            ranges = clamp_ranges_to_domain(ranges, *domain);
+        }
         match per_column
             .iter_mut()
             .find(|(name, _)| name.eq_ignore_ascii_case(&column))
@@ -1025,7 +1038,53 @@ pub fn filter_rows(conjuncts: &[ExprNode], table_rows: f64) -> f64 {
 /// and a DNF arm combines its terms under the independence assumption
 /// (`1 - Π(1 - sᵢ)`). Predicates with no range keep `selectionFactor`.
 /// Returns `None` for a DNF arm it cannot model, so callers can fall back.
+/// Does `expr` contain an explicit `COLLATE` metadata wrapper? TiDB's ranger
+/// cannot build a plain column range for such a comparison.
+fn contains_explicit_collation(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::Func(f) if f.name.eq_ignore_ascii_case("__collate") => {
+            // A binary collation stays range-compatible; a case-insensitive
+            // (or otherwise non-binary) override makes the comparison opaque.
+            if !sealdb_parser::ast::expressions::explicit_collation_is_binary(f) {
+                return true;
+            }
+            f.args.first().is_some_and(contains_explicit_collation)
+        }
+        ExprNode::Func(f) => f.args.iter().any(contains_explicit_collation),
+        ExprNode::Binary(b) => {
+            contains_explicit_collation(&b.left) || contains_explicit_collation(&b.right)
+        }
+        ExprNode::Unary(u) => contains_explicit_collation(&u.expr),
+        ExprNode::Cast(c) => contains_explicit_collation(&c.expr),
+        ExprNode::InList(i) => {
+            contains_explicit_collation(&i.expr)
+                || i.list.iter().any(contains_explicit_collation)
+        }
+        ExprNode::Between(b) => {
+            contains_explicit_collation(&b.expr)
+                || contains_explicit_collation(&b.low)
+                || contains_explicit_collation(&b.high)
+        }
+        ExprNode::Like(l) => {
+            contains_explicit_collation(&l.expr) || contains_explicit_collation(&l.pattern)
+        }
+        ExprNode::IsNull(i) => contains_explicit_collation(&i.expr),
+        _ => false,
+    }
+}
+
 pub fn selectivity(conjuncts: &[ExprNode], table_rows: f64, handle: Option<&str>) -> Option<f64> {
+    selectivity_with_domains(conjuncts, table_rows, handle, &[])
+}
+
+/// Like [`selectivity`], but clamps integer ranges into each column's numeric
+/// domain first (see [`filter_rows_with_domains`]).
+pub fn selectivity_with_domains(
+    conjuncts: &[ExprNode],
+    table_rows: f64,
+    handle: Option<&str>,
+    domains: &[(String, NumericDomain)],
+) -> Option<f64> {
     if table_rows <= 0.0 {
         return Some(1.0);
     }
@@ -1047,7 +1106,18 @@ pub fn selectivity(conjuncts: &[ExprNode], table_rows: f64, handle: Option<&str>
             // table rather than the generic selection factor.
             total *= 2.0 / PSEUDO_LESS_RATE - 1.0 / PSEUDO_EQUAL_RATE;
             continue;
-        } else if let Some((column, ranges)) = stats_bound_sets(conjunct) {
+        } else if contains_explicit_collation(conjunct) {
+            // An explicit `COLLATE` in a comparison prevents TiDB's ranger
+            // from deriving a column range (the comparison may use a
+            // different collation than the column's), so the default
+            // selection factor applies.
+            if matches!(conjunct, ExprNode::Binary(bin) if bin.op == Op::LogicOr) {
+                dnf.push(conjunct.clone());
+            } else {
+                total *= SELECTION_FACTOR;
+            }
+            continue;
+        } else if let Some((column, mut ranges)) = stats_bound_sets(conjunct) {
             // A key that is not a real column of the predicate — a cast around
             // the column (`cast(c, double) = 0`) reports its expression text —
             // has no pseudo range: TiDB keeps the default selection factor.
@@ -1058,6 +1128,9 @@ pub fn selectivity(conjuncts: &[ExprNode], table_rows: f64, handle: Option<&str>
             {
                 total *= SELECTION_FACTOR;
                 continue;
+            }
+            if let Some(domain) = domain_for(domains, &column) {
+                ranges = clamp_ranges_to_domain(ranges, *domain);
             }
             (column, ranges)
         } else if matches!(conjunct, ExprNode::Binary(bin) if bin.op == Op::LogicOr) {
@@ -1112,12 +1185,123 @@ pub fn selectivity(conjuncts: &[ExprNode], table_rows: f64, handle: Option<&str>
                     break;
                 }
             }
-            let arm = selectivity(&item.split_cnf(), table_rows, handle)?;
+            let arm = selectivity_with_domains(&item.split_cnf(), table_rows, handle, domains)?;
             dnf_selectivity = dnf_selectivity + arm - dnf_selectivity * arm;
         }
         total *= dnf_selectivity;
     }
     Some(total)
+}
+
+/// Numeric domain of an integer column. TiDB's ranger discards `IN` values
+/// outside the column's signed/unsigned range and clamps range bounds into it
+/// before estimating rows (`a BETWEEN -… AND …` on `BIGINT UNSIGNED`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NumericDomain {
+    pub min: i128,
+    pub max: i128,
+}
+
+impl NumericDomain {
+    pub fn from_field_type(ft: &sealdb_types::FieldType) -> Option<Self> {
+        let (min, max) = match ft.tp {
+            sealdb_types::TYPE_TINY if ft.is_unsigned() => (0, 255),
+            sealdb_types::TYPE_TINY => (-128, 127),
+            sealdb_types::TYPE_SHORT if ft.is_unsigned() => (0, 65_535),
+            sealdb_types::TYPE_SHORT => (-32_768, 32_767),
+            sealdb_types::TYPE_INT24 if ft.is_unsigned() => (0, 16_777_215),
+            sealdb_types::TYPE_INT24 => (-8_388_608, 8_388_607),
+            sealdb_types::TYPE_LONG if ft.is_unsigned() => (0, 4_294_967_295),
+            sealdb_types::TYPE_LONG => (-2_147_483_648, 2_147_483_647),
+            sealdb_types::TYPE_LONG_LONG if ft.is_unsigned() => {
+                (0, 18_446_744_073_709_551_615)
+            }
+            sealdb_types::TYPE_LONG_LONG => {
+                (-9_223_372_036_854_775_808, 9_223_372_036_854_775_807)
+            }
+            _ => return None,
+        };
+        Some(Self { min, max })
+    }
+}
+
+fn datum_as_i128(datum: &Datum) -> Option<i128> {
+    match datum {
+        Datum::I64(v) => Some(i128::from(*v)),
+        Datum::U64(v) => Some(i128::from(*v)),
+        Datum::Year(v) => Some(i128::from(*v)),
+        _ => None,
+    }
+}
+
+fn i128_as_datum(value: i128) -> Datum {
+    if value >= i128::from(i64::MIN) && value <= i128::from(i64::MAX) {
+        Datum::I64(value as i64)
+    } else if value >= 0 && value <= i128::from(u64::MAX) {
+        Datum::U64(value as u64)
+    } else {
+        Datum::I64(value as i64)
+    }
+}
+
+fn clamp_bounds_to_domain(mut low: Option<(Datum, bool)>, mut high: Option<(Datum, bool)>, domain: NumericDomain) -> Option<Bounds> {
+    if let (Some((lo, true)), Some((hi, true))) = (&low, &high)
+        && lo.compare(hi) == Ordering::Equal
+    {
+        let value = datum_as_i128(lo)?;
+        return (value >= domain.min && value <= domain.max).then_some((low, high));
+    }
+    if let Some((value, _)) = &low
+        && let Some(value) = datum_as_i128(value)
+    {
+        if value > domain.max {
+            return None;
+        }
+        if value < domain.min {
+            low = Some((i128_as_datum(domain.min), true));
+        }
+    }
+    if let Some((value, inclusive)) = &high
+        && let Some(value) = datum_as_i128(value)
+    {
+        if value < domain.min || (value == domain.min && !*inclusive) {
+            return None;
+        }
+        if value > domain.max {
+            high = Some((i128_as_datum(domain.max), true));
+        }
+    }
+    if let (Some((lo, lo_inc)), Some((hi, hi_inc))) = (&low, &high) {
+        match lo.compare(hi) {
+            Ordering::Greater => return None,
+            Ordering::Equal if !(*lo_inc && *hi_inc) => return None,
+            _ => {}
+        }
+    }
+    Some((low, high))
+}
+
+fn domain_for<'a>(
+    domains: &'a [(String, NumericDomain)],
+    column: &str,
+) -> Option<&'a NumericDomain> {
+    domains
+        .iter()
+        .find(|(name, _)| {
+            name.eq_ignore_ascii_case(column)
+                || name
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|short| short.eq_ignore_ascii_case(column))
+        })
+        .map(|(_, domain)| domain)
+}
+
+fn clamp_ranges_to_domain(ranges: Vec<Bounds>, domain: NumericDomain) -> Vec<Bounds> {
+    ranges
+        .into_iter()
+        .filter_map(|(low, high)| clamp_bounds_to_domain(low, high, domain))
+        .collect()
 }
 
 /// Column of a bare `col` conjunct (truthiness test). Derived output columns

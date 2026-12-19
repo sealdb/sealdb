@@ -1341,11 +1341,13 @@ fn from_exists(
             // the executor's alias-keyed ON and break its side resolution.
             let mut spec = build_spec(
                 if not { JoinType::Anti } else { JoinType::Semi },
-                inner.name.clone(),
+                inner,
                 None,
                 on,
                 outer_filter,
                 false,
+                is,
+                current_db,
             )
             .with_physical(inner_physical);
             // Null rejection belongs in the coprocessor task, below the
@@ -1791,6 +1793,36 @@ fn not_isnull_for_eq(on: &ExprNode, table: &str) -> Option<ExprNode> {
     None
 }
 
+
+/// Subquery-side table reader: honor a partitioned table's `PARTITION (pN)`
+/// list and partition-key predicates instead of reading every partition.
+fn inner_table_reader(
+    inner: &TableName,
+    filter: Option<&ExprNode>,
+    is: Option<&sealdb_infoschema::InfoSchema>,
+    current_db: &str,
+) -> PhysicalPlan {
+    if let Some(is) = is {
+        let (db, table) = inner.qualified(current_db);
+        if let Some(info) = is.table_by_name(&db, &table)
+            && info
+                .partition
+                .as_ref()
+                .is_some_and(|p| p.enable && !p.definitions.is_empty())
+        {
+            return super::planbuilder::partitioned_table_reader(
+                inner,
+                info,
+                filter,
+                super::rule_partition_processor::PartitionPruneMode::Static,
+                None,
+                current_db,
+            );
+        }
+    }
+    PhysicalPlan::table_reader(inner.name.clone(), Vec::new())
+}
+
 /// Access path for a semi-join inner side from its own WHERE filter.
 /// TiDB plans the subquery like any table reader, so `t2.c_int + 1 = 9`
 /// becomes an `IndexLookUp` over `expression_index(c_int + 1)` instead of a
@@ -1994,7 +2026,7 @@ fn from_in(
         return Some(SemiSpec {
             tp: join_tp,
             right_table: inner.name.clone(),
-            right: PhysicalPlan::table_reader(inner.name.clone(), Vec::new()),
+            right: inner_table_reader(inner, inner_filter.as_ref(), is, current_db),
             on,
             outer_filter: None,
             dedup_in: false,
@@ -2025,7 +2057,7 @@ fn from_in(
             explain_semi_pred_inner(&inner_expr, &inner.name, inner_physical)
         );
         let info = format!("{join_label}, equal:[{equal_info}], other cond:{other}");
-        let mut right = PhysicalPlan::table_reader(inner.name.clone(), Vec::new());
+        let mut right = inner_table_reader(inner, inner_filter.as_ref(), is, current_db);
         if let Some(filter) = inner_filter {
             right = push_isnull_filter(right, filter);
         }
@@ -2063,13 +2095,15 @@ fn from_in(
     if other_conds.is_empty() {
         let mut spec = build_spec(
             join_tp,
-            inner.name.clone(),
+            inner,
             inner_filter.clone(),
             equal,
             None,
             // `x IN (SELECT c FROM t)`: TiDB rewrites the semi join into an
             // inner join against the de-duplicated subquery.
             !not,
+            is,
+            current_db,
         );
         // The inner WHERE filter is a real access predicate: seek an index
         // (`t2.c_int + 1 = 8 + 1` → `expression_index(c_int + 1)`).
@@ -2100,8 +2134,9 @@ fn from_in(
     cond_exprs.extend(residual.iter().cloned());
     let right_nulls = nullable_not_isnull_cols(&cond_exprs, &inner.name, is, current_db);
     let left_nulls = nullable_not_isnull_cols(&cond_exprs, outer, is, current_db);
-    let mut right = PhysicalPlan::table_reader(inner.name.clone(), Vec::new());
-    if let Some(filter) = merge_filters(inner_filter, right_nulls) {
+    let merged_filter = merge_filters(inner_filter, right_nulls);
+    let mut right = inner_table_reader(inner, merged_filter.as_ref(), is, current_db);
+    if let Some(filter) = merged_filter {
         right = push_isnull_filter(right, filter);
     }
     let mut equal_info = Vec::with_capacity(equal_keys.len());
@@ -2483,13 +2518,16 @@ impl SemiSpec {
 
 fn build_spec(
     tp: JoinType,
-    right_table: String,
+    inner: &TableName,
     inner_filter: Option<ExprNode>,
     on: ExprNode,
     outer_filter: Option<ExprNode>,
     dedup_in: bool,
+    is: Option<&sealdb_infoschema::InfoSchema>,
+    current_db: &str,
 ) -> SemiSpec {
-    let mut right = PhysicalPlan::table_reader(right_table.clone(), Vec::new());
+    let right_table = inner.name.clone();
+    let mut right = inner_table_reader(inner, inner_filter.as_ref(), is, current_db);
     if let Some(filter) = inner_filter {
         right = PhysicalPlan::Selection {
             child: Box::new(right),

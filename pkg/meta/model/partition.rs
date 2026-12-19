@@ -403,6 +403,49 @@ impl PartitionInfo {
         self.locate_key_columns(&vals).ok().map(|id| vec![id])
     }
 
+    /// Multi-column `LIST COLUMNS` pruning for column predicates (`col = v`,
+    /// `col IN (…)`, `col IS NULL` and their conjunction). A declared partition
+    /// is kept when at least one of its tuples satisfies every constrained
+    /// column; the DEFAULT partition is always kept because its row values are
+    /// not enumerable. Unsupported predicates return `None` (fall back to all).
+    fn prune_list_columns_multi(&self, expr: &ExprNode) -> Option<Vec<i64>> {
+        let n = self.columns.len();
+        let mut constraints: Vec<Option<Vec<ListLiteral>>> = vec![None; n];
+        if !collect_list_column_constraints(self, expr, &mut constraints) {
+            return None;
+        }
+        if constraints.iter().all(Option::is_none) {
+            return None;
+        }
+        let mut ids = Vec::new();
+        for def in &self.definitions {
+            if def.has_list_default() {
+                ids.push(def.id);
+                continue;
+            }
+            let matched = def.in_values.iter().any(|entry| {
+                let ListInEntry::Row(row) = entry else {
+                    return false;
+                };
+                if row.len() != n {
+                    return false;
+                }
+                constraints.iter().enumerate().all(|(i, allowed)| {
+                    let Some(allowed) = allowed else {
+                        return true;
+                    };
+                    allowed
+                        .iter()
+                        .any(|value| list_literal_eq(&row[i], value, self.collation_ci))
+                })
+            });
+            if matched {
+                ids.push(def.id);
+            }
+        }
+        Some(ids)
+    }
+
     /// Gather `col = const` / `col IS NULL` facts for the multi-column KEY
     /// pruning above. Conjuncts that do not pin a key column (ranges, `OR`,
     /// unrelated columns) leave it unset, which widens pruning to all
@@ -467,6 +510,13 @@ impl PartitionInfo {
         // column would read the wrong partition.
         if self.tp == PartitionType::Key && self.columns.len() > 1 {
             return self.prune_key_multi_column(expr);
+        }
+        // Multi-column `LIST COLUMNS`: individual column predicates cannot be
+        // mapped to a single partition, but a partition whose declared tuples
+        // can never satisfy the constraints is excluded; DEFAULT always stays
+        // (its tuples are unknown).
+        if self.tp == PartitionType::List && self.columns.len() > 1 {
+            return Some(self.prune_list_columns_multi(expr).unwrap_or_else(|| self.physical_ids()));
         }
         // Folded boolean constants from predicate simplification.
         if let ExprNode::Value(_) = expr {
@@ -538,7 +588,7 @@ impl PartitionInfo {
                 }
                 let mut ids = Vec::new();
                 for item in &list.list {
-                    let value = const_datum(item)?;
+                    let value = in_list_item_datum(item, self.collation_ci)?;
                     let point = ExprNode::Binary(BinaryOpExpr {
                         op: Op::Eq,
                         left: list.expr.clone(),
@@ -560,7 +610,7 @@ impl PartitionInfo {
             }
             let mut ids = Vec::new();
             for item in &list.list {
-                let value = const_datum(item)?;
+                let value = in_list_item_datum(item, self.collation_ci)?;
                 ids = union(&ids, &self.prune_point(&value));
             }
             return Some(ids);
@@ -1951,11 +2001,28 @@ fn cmp_bound_row_to_strings(row: &[BoundDatum], bound: &[String], ci: bool) -> O
 }
 
 fn bound_strings_cmp_query(bound: &[String], row: &[BoundDatum], ci: bool) -> Option<Ordering> {
-    Some(match cmp_bound_row_to_strings(row, bound, ci) {
-        Ordering::Less => Ordering::Greater,
-        Ordering::Greater => Ordering::Less,
-        Ordering::Equal => Ordering::Equal,
-    })
+    let n = bound.len().max(row.len());
+    for i in 0..n {
+        let b = bound.get(i).map(String::as_str).unwrap_or("MAXVALUE");
+        let q = row.get(i).unwrap_or(&BoundDatum::NegInf);
+        if b.eq_ignore_ascii_case("MAXVALUE") {
+            // A real row value is always below MAXVALUE, even when the query
+            // upper bound is extended by unconstrained trailing columns
+            // (`a <= 20` → `(20, +inf)`). A partition slab starting at
+            // `(20, MAXVALUE)` therefore cannot overlap that query.
+            return Some(Ordering::Greater);
+        }
+        match q {
+            BoundDatum::NegInf => return Some(Ordering::Greater),
+            BoundDatum::PosInf => return Some(Ordering::Less),
+            BoundDatum::Value(v) => match compare_bound(v, b, ci) {
+                Some(Ordering::Equal) => continue,
+                Some(ord) => return Some(ord.reverse()),
+                None => return Some(Ordering::Less),
+            },
+        }
+    }
+    Some(Ordering::Equal)
 }
 
 /// Fold `col >= lo AND col <= hi` conjuncts into `Datum` bounds for LIST
@@ -2072,6 +2139,88 @@ fn datum_i128(value: &Datum) -> Option<i128> {
     }
 }
 
+/// Accumulate one column constraint (`col = v`, `col IN (…)`, `col IS NULL`)
+/// for multi-column LIST COLUMNS pruning. Repeated constraints on the same
+/// column intersect their allowed sets.
+fn collect_list_column_constraints(
+    part: &PartitionInfo,
+    expr: &ExprNode,
+    constraints: &mut [Option<Vec<ListLiteral>>],
+) -> bool {
+    fn constrain(
+        slot: &mut Option<Vec<ListLiteral>>,
+        values: Vec<ListLiteral>,
+        ci: bool,
+    ) {
+        match slot {
+            None => *slot = Some(values),
+            Some(current) => {
+                current.retain(|a| {
+                    values
+                        .iter()
+                        .any(|b| list_literal_eq(a, b, ci))
+                });
+            }
+        }
+    }
+    fn key_index(part: &PartitionInfo, expr: &ExprNode) -> Option<usize> {
+        let name = as_column(expr)?;
+        part.columns
+            .iter()
+            .position(|c| c.o().eq_ignore_ascii_case(name))
+    }
+    match expr {
+        ExprNode::Binary(bin) if bin.op == Op::LogicAnd => {
+            collect_list_column_constraints(part, &bin.left, constraints)
+                && collect_list_column_constraints(part, &bin.right, constraints)
+        }
+        ExprNode::Binary(bin) if bin.op == Op::Eq => {
+            let (idx, datum) = match (key_index(part, &bin.left), const_datum(&bin.right)) {
+                (Some(idx), Some(datum)) => (idx, datum),
+                _ => match (const_datum(&bin.left), key_index(part, &bin.right)) {
+                    (Some(datum), Some(idx)) => (idx, datum),
+                    _ => return false,
+                },
+            };
+            let Some(literal) = list_literal_from_datum(&datum) else {
+                return false;
+            };
+            constrain(&mut constraints[idx], vec![literal], part.collation_ci);
+            true
+        }
+        ExprNode::InList(list) if !list.not => {
+            let Some(idx) = key_index(part, &list.expr) else {
+                return false;
+            };
+            let Some(values) = list
+                .list
+                .iter()
+                .map(|item| {
+                    let datum = in_list_item_datum(item, part.collation_ci)?;
+                    list_literal_from_datum(&datum)
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return false;
+            };
+            constrain(&mut constraints[idx], values, part.collation_ci);
+            true
+        }
+        ExprNode::IsNull(isnull) if !isnull.not => {
+            let Some(idx) = key_index(part, &isnull.expr) else {
+                return false;
+            };
+            constrain(
+                &mut constraints[idx],
+                vec![ListLiteral::Null],
+                part.collation_ci,
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
 fn list_literal_from_datum(value: &Datum) -> Option<ListLiteral> {
     match value {
         Datum::Null => Some(ListLiteral::Null),
@@ -2185,9 +2334,22 @@ fn unwrap_explicit_collate(expr: &ExprNode) -> (&ExprNode, Option<bool>) {
     (inner, Some(ci))
 }
 
+/// Constant member of an `IN` list. A `*_ci` literal cannot be binary-searched
+/// over binary partition bounds, so it disables pruning (like `prune_cmp`).
+fn in_list_item_datum(expr: &ExprNode, bounds_ci: bool) -> Option<Datum> {
+    let (inner, explicit_ci) = unwrap_explicit_collate(expr);
+    if explicit_ci == Some(true) && !bounds_ci {
+        return None;
+    }
+    const_datum(inner)
+}
+
 fn const_datum(expr: &ExprNode) -> Option<Datum> {
     match expr {
         ExprNode::Value(ValueExpr { datum }) => Some(datum.clone()),
+        ExprNode::Func(func) if func.name.eq_ignore_ascii_case("__collate") => {
+            func.args.first().and_then(const_datum)
+        }
         ExprNode::Unary(u) if u.op == Op::UnaryMinus => match u.expr.as_ref() {
             ExprNode::Value(ValueExpr {
                 datum: Datum::I64(v),

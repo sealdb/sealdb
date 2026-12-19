@@ -690,15 +690,23 @@ fn maybe_index_for_window(
     current_db: &str,
     keys: &[String],
 ) -> (PhysicalPlan, bool) {
-    let PhysicalPlan::TableReader {
-        table,
-        partitions,
-        row_count,
-        pushed,
-        ..
-    } = &child
-    else {
-        return (child, false);
+    let (table, partitions, row_count, pushed, existing_index) = match &child {
+        PhysicalPlan::TableReader {
+            table,
+            partitions,
+            row_count,
+            pushed,
+            ..
+        } => (table, partitions, row_count, pushed, None),
+        PhysicalPlan::IndexReader {
+            table,
+            partitions,
+            row_count,
+            pushed,
+            index,
+            ..
+        } => (table, partitions, row_count, pushed, Some(index.as_str())),
+        _ => return (child, false),
     };
     let Some(from) = &select.from else {
         return (child, false);
@@ -744,6 +752,21 @@ fn maybe_index_for_window(
     let covering = |index: &sealdb_meta::model::IndexInfo| -> bool {
         !needs_all && info.index_covers(index, &needed)
     };
+    // The access path may already have picked a covering index (e.g. a
+    // predicate on a non-leading key part). Keep it and just report whether it
+    // delivers the window keys in order.
+    if let Some(current) = existing_index {
+        let keeps_order = info
+            .indices
+            .iter()
+            .filter(|index| !index.invisible)
+            .any(|index| {
+                index.name.o().eq_ignore_ascii_case(current)
+                    && covering(index)
+                    && index_orders(index, keys)
+            });
+        return (child, keeps_order);
+    }
     // PRIMARY first: it leads both the covering and the ordered choice on the
     // clustered-index suites. An ordered index only wins when it also covers
     // every column the window (and its parent) reads, otherwise the read

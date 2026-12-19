@@ -3063,17 +3063,23 @@ fn is_scalar_over_agg(expr: &sealdb_parser::ast::expressions::ExprNode) -> bool 
 }
 
 fn is_agg_rename_projection(select: &sealdb_parser::ast::SelectStmt) -> bool {
+    let normalize = |text: &str| text.to_ascii_lowercase().replace('`', "");
+    let matches_group = |text: &str, alias: Option<&str>| {
+        let text = normalize(text);
+        let alias = alias.map(normalize).unwrap_or_default();
+        select.group_by.iter().any(|g| {
+            let grouped = normalize(&g.restore_string());
+            grouped == text
+                || grouped == alias
+                || grouped.ends_with(&format!(".{text}"))
+                || (!alias.is_empty() && grouped.ends_with(&format!(".{alias}")))
+        })
+    };
     !select.fields.is_empty()
         && select.fields.iter().all(|field| match &field.expr {
             ExprNode::Column(_) => true,
             ExprNode::Func(f) if crate::aggfuncs::is_agg_name(&f.name) => true,
-            other => {
-                let text = other.restore_string();
-                select
-                    .group_by
-                    .iter()
-                    .any(|g| g.restore_string().eq_ignore_ascii_case(&text))
-            }
+            other => matches_group(&other.restore_string(), field.as_name.as_deref()),
         })
 }
 
