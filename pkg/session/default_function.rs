@@ -226,6 +226,12 @@ fn rewrite_update(
     local.scopes.push(scope);
 
     for assignment in &mut update.list {
+        // `UPDATE gen_col = DEFAULT(gen_col)` must stay a bare `DEFAULT(...)`
+        // for the executor's generated-column recompute path; rewriting it to
+        // the generated column's (absent) default raises 3105.
+        if update_defaults_generated_self(assignment, &tables, is, current_db) {
+            continue;
+        }
         rewrite_expr(&mut assignment.expr, &local, is, current_db)?;
     }
     if let Some(selection) = update.selection.as_mut() {
@@ -242,6 +248,56 @@ fn rewrite_update(
         rewrite_expr(&mut join.on, &local, is, current_db)?;
     }
     Ok(())
+}
+
+/// True when `assignment` is `gen_col = DEFAULT(gen_col)` for a generated
+/// column of its target table.
+fn update_defaults_generated_self(
+    assignment: &sealdb_parser::ast::dml::Assignment,
+    tables: &[TableName],
+    is: &InfoSchema,
+    current_db: &str,
+) -> bool {
+    let ExprNode::Func(func) = &assignment.expr else {
+        return false;
+    };
+    if !func.name.eq_ignore_ascii_case("default") || func.args.len() != 1 {
+        return false;
+    }
+    let ExprNode::Column(arg) = &func.args[0] else {
+        return false;
+    };
+    if !arg.name.eq_ignore_ascii_case(&assignment.column) {
+        return false;
+    }
+    if let (Some(arg_table), Some(target_table)) =
+        (arg.table.as_deref(), assignment.table.as_deref())
+        && !arg_table.eq_ignore_ascii_case(target_table)
+    {
+        return false;
+    }
+    tables
+        .iter()
+        .filter(|table| match assignment.table.as_deref() {
+            Some(target) => {
+                table.name.eq_ignore_ascii_case(target)
+                    || table
+                        .physical
+                        .as_deref()
+                        .is_some_and(|physical| physical.eq_ignore_ascii_case(target))
+                    || table.resolve_name().eq_ignore_ascii_case(target)
+            }
+            None => true,
+        })
+        .any(|table| {
+            let (schema, name) = table.qualified(current_db);
+            is.table_by_name(&schema, &name).is_some_and(|info| {
+                info.columns.iter().any(|col| {
+                    col.name.o().eq_ignore_ascii_case(&assignment.column)
+                        && col.generated_expr.is_some()
+                })
+            })
+        })
 }
 
 fn rewrite_delete(

@@ -5,7 +5,8 @@ use super::plan_cost::{
 };
 use super::rule_having_push_down::{apply_having_push_down, refresh_having_agg_est};
 use super::rule_inject_extra_projection::{
-    inject_proj_below_sort, order_by_all_constant, order_by_has_scalar_func,
+    inject_proj_below_sort, order_by_all_constant, order_by_has_alias_scalar,
+    order_by_has_scalar_func,
 };
 use super::rule_join_reorder::reorder_hash_join;
 use super::rule_join_reorder_dp::{JoinEqEdge, dp_join_steps, edge_for_extension, eq_join_edge};
@@ -752,6 +753,15 @@ impl PlanBuilder {
                         );
                     }
                 }
+                validate_order_index_hints(select, select.from.as_ref(), is, current_db)?;
+                if !select.order_by.is_empty()
+                    && let Some((table, index)) = lookup_full_scan_plan(&plan)
+                    && let Some((info, idx)) = lookup_index_info(is, table, index, current_db)
+                    && idx.columns.iter().any(|part| part.length >= 0)
+                {
+                    let _ = info;
+                    plan = mark_prefix_lookup(plan);
+                }
                 let mut stream_keep_order = false;
                 if needs_hash_agg(select) {
                     if needs_window(select) {
@@ -902,7 +912,139 @@ impl PlanBuilder {
                                     if matches!(v.datum, Datum::I64(_) | Datum::U64(_))
                             )
                         });
-                    if need_sort
+                    let partial_spec = if need_sort {
+                        partial_order_spec(select, &plan, select.from.as_ref(), is, current_db)
+                    } else {
+                        None
+                    };
+                    if need_sort && let Some((prefix_col, prefix_len, desc)) = partial_spec {
+                        let marker = format!(
+                            "KEEP_ORDER_PARTIAL|{}|{}|{}",
+                            if desc { 1 } else { 0 },
+                            prefix_col,
+                            prefix_len
+                        );
+                        let off = select.offset.unwrap_or(0);
+                        let count = select.limit.unwrap_or(0);
+                        let fetch = off.saturating_add(count);
+                        let index_meta = lookup_full_scan_plan(&plan).and_then(|(table, index)| {
+                            lookup_index_info(is, table, index, current_db)
+                        });
+                        // A root Selection that evaluates an indexed column
+                        // cannot stay on the table-row probe: TiDB keeps it
+                        // above the lookup (the index scan itself stays
+                        // ordered) and does not absorb LIMIT into the reader.
+                        let hoisted_selection = match &plan {
+                            PhysicalPlan::Selection {
+                                child: inner,
+                                filter,
+                                ..
+                            } if matches!(
+                                inner.as_ref(),
+                                PhysicalPlan::IndexLookUpReader {
+                                    range_scan: None,
+                                    ..
+                                }
+                            ) =>
+                            {
+                                index_meta.as_ref().and_then(|(_, index)| {
+                                    selection_references_index_column(filter, index)
+                                        .then(|| filter.clone())
+                                })
+                            }
+                            PhysicalPlan::IndexLookUpReader {
+                                probe_selection_info: Some(_),
+                                range_scan: None,
+                                ..
+                            } => index_meta.as_ref().and_then(|(_, index)| {
+                                select.selection.as_ref().and_then(|filter| {
+                                    selection_references_index_column(filter, index)
+                                        .then(|| filter.clone())
+                                })
+                            }),
+                            _ => None,
+                        };
+                        let mut child = set_lookup_partial_marker(plan, marker);
+                        if let Some(filter) = hoisted_selection {
+                            if let PhysicalPlan::Selection { child: inner, .. } = child {
+                                child = *inner;
+                            }
+                            if let PhysicalPlan::IndexLookUpReader {
+                                probe_selection_info,
+                                probe_est,
+                                ..
+                            } = &mut child
+                            {
+                                *probe_selection_info = None;
+                                *probe_est = 0.0;
+                            }
+                            if let PhysicalPlan::IndexLookUpReader {
+                                row_count,
+                                selection_info,
+                                ..
+                            } = &mut child
+                                && selection_info.is_some()
+                                && select
+                                    .selection
+                                    .as_ref()
+                                    .zip(index_meta.as_ref())
+                                    .is_some_and(|(sel, (info, _))| pins_unique_key(info, sel))
+                            {
+                                *row_count = 1.0;
+                            }
+                            child = PhysicalPlan::Selection {
+                                child: Box::new(child),
+                                filter,
+                                est_rows: None,
+                            };
+                        } else {
+                            if let PhysicalPlan::IndexLookUpReader {
+                                row_count,
+                                selection_info,
+                                ..
+                            } = &mut child
+                                && selection_info.is_some()
+                                && select
+                                    .selection
+                                    .as_ref()
+                                    .zip(index_meta.as_ref())
+                                    .is_some_and(|(sel, (info, _))| pins_unique_key(info, sel))
+                            {
+                                *row_count = 1.0;
+                            }
+                            child = absorb_partial_limit(child, 0, fetch);
+                        }
+                        plan = PhysicalPlan::TopN {
+                            child: Box::new(child),
+                            by_info: topn_by_info(select, is, current_db),
+                            offset: off,
+                            count,
+                        };
+                        let single_plain_projection = select.fields.len() == 1
+                            && matches!(select.fields[0].expr, ExprNode::Column(_));
+                        if single_plain_projection {
+                            if let PhysicalPlan::TopN {
+                                child,
+                                by_info,
+                                offset,
+                                count,
+                            } = plan
+                            {
+                                let wrapped =
+                                    wrap_output_projection(*child, select, None, is, current_db);
+                                plan = PhysicalPlan::TopN {
+                                    child: Box::new(wrapped),
+                                    by_info,
+                                    offset,
+                                    count,
+                                };
+                            }
+                        } else {
+                            plan = wrap_output_projection(plan, select, None, is, current_db);
+                        }
+                        plan = inject_lookup_probe_filter_projections(plan, select, is, current_db);
+                        plan = merge_extra_projection(plan, select, is, current_db);
+                    } else if need_sort
                         && let Some(sorted) =
                             sort_over_projected_subquery(plan.clone(), select, is, current_db)
                     {
@@ -910,7 +1052,8 @@ impl PlanBuilder {
                         // sort the projected column (`Sort → Projection`).
                         plan = sorted;
                     } else if need_sort
-                        && order_by_has_scalar_func(select)
+                        && (order_by_has_scalar_func(select)
+                            || (in_explain_build() && order_by_has_alias_scalar(select)))
                         && !needs_hash_agg(select)
                         && !needs_window(select)
                     {
@@ -970,6 +1113,42 @@ impl PlanBuilder {
                         // (see `push_ordered_join_limit`).
                         plan = limited;
                     } else {
+                        let lift_agg_projection = needs_hash_agg(select)
+                            && select.order_by.iter().all(|item| {
+                                matches!(&item.expr, ExprNode::Column(col)
+                                if select.group_by.iter().any(|group| matches!(
+                                    group,
+                                    ExprNode::Column(group_col)
+                                        if group_col.name.eq_ignore_ascii_case(&col.name)
+                                )))
+                            })
+                            && matches!(
+                                &plan,
+                                PhysicalPlan::Projection { child, .. }
+                                    if matches!(
+                                        child.as_ref(),
+                                        PhysicalPlan::HashAgg { .. }
+                                            | PhysicalPlan::StreamAgg { .. }
+                                    )
+                            );
+                        let lifted_agg_projection = if lift_agg_projection {
+                            match plan {
+                                PhysicalPlan::Projection {
+                                    exprs,
+                                    est_rows,
+                                    child,
+                                } => {
+                                    plan = *child;
+                                    Some((exprs, est_rows))
+                                }
+                                other => {
+                                    plan = other;
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         plan = apply_order_limit(
                             plan,
                             need_sort,
@@ -1056,6 +1235,13 @@ impl PlanBuilder {
                                 is,
                                 current_db,
                             );
+                        }
+                        if let Some((exprs, est_rows)) = lifted_agg_projection {
+                            plan = PhysicalPlan::Projection {
+                                exprs,
+                                child: Box::new(plan),
+                                est_rows,
+                            };
                         }
                         // Keep-order IndexLookUp with probe filters on columns
                         // outside the SELECT list: TiDB keeps
@@ -8442,7 +8628,9 @@ fn apply_order_limit(
         // a root `TopN` (the merge itself is already the narrowed input), even
         // with a non-zero offset.
         let merge_topn = inner_merge(&plan).is_some();
-        if (off == 0 && prefer_topn(est_rows, lim)) || merge_topn {
+        let offset_covers_input =
+            off > 0 && off.saturating_add(lim) >= super::explain::est_rows(&plan).ceil() as u64;
+        if (off == 0 && prefer_topn(est_rows, lim)) || merge_topn || offset_covers_input {
             // Static prune: push TopN into each PartitionUnion arm while keeping
             // a root TopN that merges the per-partition tops (TiDB). When an arm
             // already walks an index in ORDER BY key order, TiDB collapses that
@@ -8484,8 +8672,23 @@ fn apply_order_limit(
                     count: lim,
                 };
             }
+            let child = match plan {
+                PhysicalPlan::Union {
+                    op: SetOprType::UnionAll,
+                    children,
+                } => PhysicalPlan::Union {
+                    op: SetOprType::UnionAll,
+                    children: children
+                        .into_iter()
+                        .map(|child| {
+                            Box::new(PhysicalPlan::limit(*child, 0, off.saturating_add(lim)))
+                        })
+                        .collect(),
+                },
+                other => other,
+            };
             return PhysicalPlan::TopN {
-                child: Box::new(plan),
+                child: Box::new(child),
                 by_info,
                 offset: off,
                 count: lim,
@@ -12853,6 +13056,24 @@ pub fn set_limit_to_cop_hint(on: bool) {
     LIMIT_TO_COP_HINT.with(|c| c.set(on));
 }
 
+thread_local! {
+    /// TiDB `tidb_opt_partial_ordered_index_for_topn = COST`: a prefix index
+    /// can supply partial key order for `ORDER BY … LIMIT` (the root TopN
+    /// still refines the truncated key).
+    static OPT_PARTIAL_ORDERED_INDEX_FOR_TOPN: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Publish the session's `tidb_opt_partial_ordered_index_for_topn` setting.
+pub fn set_opt_partial_ordered_index_for_topn(on: bool) {
+    OPT_PARTIAL_ORDERED_INDEX_FOR_TOPN.with(|c| c.set(on));
+}
+
+/// Session `tidb_opt_partial_ordered_index_for_topn == COST` (default DISABLE).
+pub fn opt_partial_ordered_index_for_topn() -> bool {
+    OPT_PARTIAL_ORDERED_INDEX_FOR_TOPN.with(|c| c.get())
+}
+
 /// Whether TiDB would push a root TopN/Limit into the IndexReader cop task.
 ///
 /// `limit_count` is the operator's own fetch size (`LIMIT n` / TopN `count`),
@@ -14422,35 +14643,7 @@ pub(crate) fn topn_by_info(
     // inlined into the outer query before the plan is shaped, so
     // `ORDER BY alias.col` names the owning base table (`dt.pk`, not `tb.pk`).
     let derived_inline_owner = |col_name: &str| -> Option<String> {
-        let cte = select
-            .with
-            .as_ref()?
-            .find(table?)
-            .filter(|cte| cte.derived)?;
-        for field in &cte.query.fields {
-            match &field.expr {
-                // `SELECT dt.a …`: the field carries its source qualifier.
-                ExprNode::Column(col) if col.name != "*" => {
-                    let name = field.as_name.as_deref().unwrap_or(&col.name);
-                    if name.eq_ignore_ascii_case(col_name) {
-                        return col.table.clone();
-                    }
-                }
-                // `SELECT dt.*`: every column of the star's table is exported.
-                ExprNode::Column(col) if col.name == "*" => {
-                    if let Some(owner) = col.table.clone() {
-                        return Some(owner);
-                    }
-                }
-                other if is_star_field(other) => {
-                    if let Some(from) = cte.query.from.as_ref() {
-                        return Some(from.resolve_name().to_string());
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
+        derived_inline_field(select, col_name).and_then(|(owner, _)| owner)
     };
     // TiDB also inlines the window itself: `ORDER BY rownumber` over the
     // derived table sorts by the window's plan column (`Column#5`).
@@ -14526,7 +14719,10 @@ pub(crate) fn topn_by_info(
                                 .find(|tbl| tbl.name.eq_ignore_ascii_case(&t))
                                 .map(|tbl| merge_join_orig_table(select, &tbl))
                                 .unwrap_or(t);
-                            format!("{}.{physical}.{}", schema_prefix(from_schema), col.name)
+                            let label_col = derived_inline_field(select, &col.name)
+                                .map(|(_, base)| base)
+                                .unwrap_or_else(|| col.name.clone());
+                            format!("{}.{physical}.{label_col}", schema_prefix(from_schema))
                         }
                         None => item.expr.restore_string(),
                     }
@@ -14954,10 +15150,13 @@ fn wrap_output_projection(
         && from_table_info(select, is, current_db).is_some_and(|info| {
             plan_has_union_scan(&plan) && partition_global_index_read(&plan, info)
         });
-    // Dynamic dirty-read: TiDB keeps `Projection → TopN → UnionScan → …`
-    // even for `SELECT *` (static PartitionUnion arms omit the Projection).
+    // Dynamic dirty-read over a partitioned table: TiDB keeps
+    // `Projection → TopN → UnionScan → …` even for `SELECT *` (static
+    // PartitionUnion arms and non-partitioned tables omit the Projection).
     // Use qualified column names so EXPLAIN does not elide a `colN` remap.
     if is_star_select(select)
+        && from_table_info(select, is, current_db)
+            .is_some_and(|info| info.partition.as_ref().is_some_and(|p| p.enable))
         && matches!(
             &plan,
             PhysicalPlan::TopN {
@@ -16053,12 +16252,10 @@ fn lookup_needs_projection(
         return false;
     };
     if idx.columns.iter().any(|part| {
-        part.length != -1
-            || info
-                .columns
-                .iter()
-                .find(|col| col.name.o().eq_ignore_ascii_case(part.name.o()))
-                .is_some_and(|col| col.generated_expr.is_some() && !col.generated_stored)
+        info.columns
+            .iter()
+            .find(|col| col.name.o().eq_ignore_ascii_case(part.name.o()))
+            .is_some_and(|col| col.generated_expr.is_some() && !col.generated_stored)
     }) {
         return true;
     }
@@ -16104,6 +16301,16 @@ fn lookup_needs_projection(
         for (_, name) in pushed.referenced_columns() {
             add(&name);
         }
+    }
+    for item in &select.order_by {
+        for (_, name) in item.expr.referenced_columns() {
+            add(&name);
+        }
+    }
+    if info.pk_is_handle
+        && let Some(handle) = info.handle_column()
+    {
+        add(handle.name.o());
     }
     let child: Vec<&str> = info
         .columns
@@ -27450,6 +27657,19 @@ fn rewrite_derived_agg(plan: PhysicalPlan, ids: DerivedAggIds) -> PhysicalPlan {
 }
 
 /// Prefer IndexReader when GROUP BY columns are a leading prefix of an index.
+/// Whether any of `cols` is stored only as a truncated prefix key part, so
+/// the index cannot supply exact column values (no StreamAgg/HashAgg pushdown).
+fn index_truncates_columns(
+    info: &sealdb_meta::TableInfo,
+    index: &sealdb_meta::IndexInfo,
+    cols: &[String],
+) -> bool {
+    let keys = super::expr_index::part_keys(info, index);
+    keys.iter()
+        .zip(index.columns.iter())
+        .any(|(key, part)| part.length >= 0 && cols.iter().any(|c| c.eq_ignore_ascii_case(key)))
+}
+
 fn group_by_index_plan(
     select: &SelectStmt,
     from: &TableName,
@@ -27490,6 +27710,9 @@ fn group_by_index_plan(
             continue;
         }
         if !index_has_group_prefix(info, index, &group_cols) {
+            continue;
+        }
+        if index_truncates_columns(info, index, &group_cols) {
             continue;
         }
         // An expression index key part answers `GROUP BY upper(b)` from the
@@ -27533,7 +27756,10 @@ fn group_by_index_plan(
                 && !index_is_multi_valued(info, index)
                 && !super::expr_index::has_expression_part(info, index)
         })
-        .filter(|index| select_covers_index_for(select, Some(&from.name), info, index))
+        .filter(|index| {
+            !index_truncates_columns(info, index, &group_cols)
+                && select_covers_index_for(select, Some(&from.name), info, index)
+        })
         .min_by_key(|index| index.columns.len())
         .map(|index| index_plan(select, from, info, index, prune_mode, join_keys))
 }
@@ -30631,8 +30857,26 @@ fn build_agg_plan(
             }
         }
         // ORDER BY requires firstrow of ordered columns on the root StreamAgg only.
+        // A plain SELECT-list column already gets a firstrow above; do not add a
+        // duplicate one for the same ORDER BY column. GROUP BY columns that are
+        // not selected still need their own firstrow above.
         if !select.order_by.is_empty() {
+            let selected: Vec<String> = select
+                .fields
+                .iter()
+                .filter_map(|field| match &field.expr {
+                    ExprNode::Column(col) if !is_agg_expr(&field.expr) => Some(col.name.clone()),
+                    _ => None,
+                })
+                .collect();
             for item in &select.order_by {
+                if let ExprNode::Column(col) = &item.expr
+                    && selected
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&col.name))
+                {
+                    continue;
+                }
                 let col = explain_col_ref(table, &item.expr);
                 root_funcs.push(format!("funcs:firstrow({col})->{col}"));
             }
@@ -52906,6 +53150,30 @@ fn access_plan_inner(
                     !index_ignored(from, idx.name.o()) && !index_is_multi_valued(info, idx)
                 })
                 .or(covering);
+            let eq_cols: Vec<String> = eqs.iter().map(|(c, _)| c.clone()).collect();
+            let preferred = match preferred {
+                Some(index)
+                    if from.use_indexes.is_empty()
+                        && !fully_pinned_unique(index, &eqs)
+                        && !index_keeps_order_after_eq(select, info, index, &eq_cols) =>
+                {
+                    info.indices
+                        .iter()
+                        .find(|idx| {
+                            !(idx.primary && info.pk_is_clustered())
+                                && index_allowed(from, idx.name.o(), None)
+                                && !index_is_multi_valued(info, idx)
+                                && !super::expr_index::has_expression_part(info, idx)
+                                && idx
+                                    .columns
+                                    .first()
+                                    .is_some_and(|part| part.name.o().eq_ignore_ascii_case(&column))
+                                && index_keeps_order_after_eq(select, info, idx, &eq_cols)
+                        })
+                        .or(Some(index))
+                }
+                other => other,
+            };
             // A second index on the same leading column can fold an extra
             // conjunct into its access range (`a = 'x' and pk > 1` seeks
             // `f(a, pk)` directly instead of reading the wider `a(a, d, c, pk)`
@@ -54020,6 +54288,499 @@ fn handle_range_covers_domain(
 /// the read's order flag. A GLOBAL index is a single ordered index across the
 /// partitions, so `partition:all` keeps its order too.
 #[allow(clippy::too_many_arguments)]
+/// Arguments of an optimizer index hint (`hint_name(table[, index…])`).
+fn optimizer_index_hint_args(text: &str, hint_name: &str) -> Vec<(String, Vec<String>)> {
+    let lower = text.to_ascii_lowercase();
+    let needle = format!("{hint_name}(");
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(offset) = lower[from..].find(&needle) {
+        let abs = from + offset;
+        if abs > 0 {
+            let prev = lower.as_bytes()[abs - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                from = abs + 1;
+                continue;
+            }
+        }
+        let open = abs + needle.len() - 1;
+        let bytes = text.as_bytes();
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, &b) in bytes.iter().enumerate().skip(open) {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            break;
+        };
+        let parts: Vec<String> = text[open + 1..end]
+            .split(',')
+            .map(|arg| arg.trim().trim_matches('`').trim_matches('"').to_string())
+            .filter(|arg| !arg.is_empty() && !arg.starts_with('@'))
+            .collect();
+        if let Some((table, indexes)) = parts.split_first() {
+            out.push((table.clone(), indexes.to_vec()));
+        }
+        from = end + 1;
+    }
+    out
+}
+
+fn order_hint_table_matches(hint_table: &str, from: &TableName) -> bool {
+    hint_table.eq_ignore_ascii_case(&from.name)
+        || hint_table.eq_ignore_ascii_case(from.resolve_name())
+        || from.schema.as_deref().is_some_and(|schema| {
+            hint_table.eq_ignore_ascii_case(&format!("{schema}.{}", from.resolve_name()))
+        })
+}
+
+fn index_named_in_optimizer_hint(
+    text: &str,
+    from: &TableName,
+    hint_name: &str,
+    index_name: &str,
+) -> bool {
+    optimizer_index_hint_args(text, hint_name)
+        .into_iter()
+        .any(|(table, indexes)| {
+            order_hint_table_matches(&table, from)
+                && indexes
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(index_name))
+        })
+}
+
+/// Resolves an output column name of an inlined derived table to its source
+/// column qualifier and base column name (`SELECT name AS inner_name ...`).
+fn derived_inline_field(select: &SelectStmt, col_name: &str) -> Option<(Option<String>, String)> {
+    let cte = select
+        .with
+        .as_ref()?
+        .find(select.from.as_ref()?.name.as_str())
+        .filter(|cte| cte.derived)?;
+    for field in &cte.query.fields {
+        match &field.expr {
+            ExprNode::Column(col) if col.name != "*" => {
+                let name = field.as_name.as_deref().unwrap_or(&col.name);
+                if name.eq_ignore_ascii_case(col_name) {
+                    return Some((col.table.clone(), col.name.clone()));
+                }
+            }
+            ExprNode::Column(col) if col.name == "*" => {
+                if let Some(owner) = col.table.clone() {
+                    return Some((Some(owner), col_name.to_string()));
+                }
+            }
+            other if is_star_field(other) => {
+                if let Some(from) = cte.query.from.as_ref() {
+                    return Some((Some(from.resolve_name().to_string()), col_name.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn order_by_item_index_column(select: &SelectStmt, item: &ByItem) -> Option<String> {
+    match &item.expr {
+        ExprNode::Column(col) => Some(
+            derived_inline_field(select, &col.name)
+                .map(|(_, base)| base)
+                .unwrap_or_else(|| col.name.clone()),
+        ),
+        _ => None,
+    }
+}
+
+fn index_keeps_order_after_eq(
+    select: &SelectStmt,
+    info: &sealdb_meta::TableInfo,
+    index: &sealdb_meta::IndexInfo,
+    eq_cols: &[String],
+) -> bool {
+    if select.order_by.is_empty() || select.order_by.iter().any(|item| item.desc) {
+        return false;
+    }
+    let keys = super::expr_index::part_keys(info, index);
+    let first = order_by_item_index_column(select, &select.order_by[0]);
+    let Some(first) = first else {
+        return false;
+    };
+    let Some(pos) = keys.iter().position(|key| key.eq_ignore_ascii_case(&first)) else {
+        return false;
+    };
+    if !keys[..pos]
+        .iter()
+        .all(|key| eq_cols.iter().any(|c| c.eq_ignore_ascii_case(key)))
+    {
+        return false;
+    }
+    if pos + select.order_by.len() > keys.len() {
+        return false;
+    }
+    for (i, item) in select.order_by.iter().enumerate() {
+        let key_pos = pos + i;
+        let Some(col) = order_by_item_index_column(select, item) else {
+            return false;
+        };
+        if !keys[key_pos].eq_ignore_ascii_case(&col) {
+            return false;
+        }
+        if index
+            .columns
+            .get(key_pos)
+            .is_some_and(|part| part.length >= 0)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// `ORDER BY` matches a leading prefix of `index`'s key columns with one
+/// direction. Returns `(trailing_matched_part_length, descending)`; `-1` length
+/// means the trailing key is not a prefix index (`name(10)` has length `10`).
+fn order_by_index_match(
+    select: &SelectStmt,
+    info: &sealdb_meta::TableInfo,
+    index: &sealdb_meta::IndexInfo,
+) -> Option<(i32, bool)> {
+    if select.order_by.is_empty() || select.order_by.len() > index.columns.len() {
+        return None;
+    }
+    let keys = super::expr_index::part_keys(info, index);
+    if keys.len() < select.order_by.len() {
+        return None;
+    }
+    let desc = select.order_by[0].desc;
+    for (item, key) in select.order_by.iter().zip(keys.iter()) {
+        if item.desc != desc {
+            return None;
+        }
+        let matched = match &item.expr {
+            ExprNode::Column(_) => order_by_item_index_column(select, item)
+                .is_some_and(|name| name.eq_ignore_ascii_case(key)),
+            other => other.expr_key().eq_ignore_ascii_case(key),
+        };
+        if !matched {
+            return None;
+        }
+    }
+    let trailing = index
+        .columns
+        .get(select.order_by.len() - 1)
+        .map(|part| part.length)
+        .unwrap_or(-1);
+    Some((trailing, desc))
+}
+
+fn lookup_index_info<'a>(
+    is: Option<&'a InfoSchema>,
+    table: &str,
+    index: &str,
+    current_db: &str,
+) -> Option<(&'a sealdb_meta::TableInfo, &'a sealdb_meta::IndexInfo)> {
+    let schema = schema_prefix(current_db);
+    if let Some(info) = is.and_then(|is| is.table_by_name(&schema, table))
+        && let Some(idx) = info
+            .indices
+            .iter()
+            .find(|idx| idx.name.o().eq_ignore_ascii_case(index))
+    {
+        return Some((info, idx));
+    }
+    for (db, info) in is?.listing_tables() {
+        if info.name.o().eq_ignore_ascii_case(table)
+            && let Some(idx) = info
+                .indices
+                .iter()
+                .find(|idx| idx.name.o().eq_ignore_ascii_case(index))
+        {
+            let _ = db;
+            return Some((info, idx));
+        }
+    }
+    None
+}
+
+/// The full-scan `IndexLookUpReader` serving a single-table query (possibly
+/// below a residual `Selection`/`Projection`), returning `(table, index)`.
+fn lookup_full_scan_plan(plan: &PhysicalPlan) -> Option<(&str, &str)> {
+    match plan {
+        PhysicalPlan::IndexLookUpReader {
+            table,
+            index,
+            range_scan: None,
+            ..
+        } => Some((table.as_str(), index.as_str())),
+        PhysicalPlan::Selection { child, .. }
+        | PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::SelectLock { child, .. }
+        | PhysicalPlan::CTE { seed: child, .. } => lookup_full_scan_plan(child),
+        _ => None,
+    }
+}
+
+fn set_lookup_partial_marker(plan: PhysicalPlan, marker: String) -> PhysicalPlan {
+    match plan {
+        PhysicalPlan::IndexLookUpReader {
+            table,
+            index,
+            index_columns,
+            partitions,
+            partition_names,
+            partition_access,
+            row_count,
+            selection_info,
+            probe_selection_info,
+            probe_est,
+            range_scan,
+            push_down,
+            handle_offsets,
+            pushed: _,
+        } => PhysicalPlan::IndexLookUpReader {
+            table,
+            index,
+            index_columns,
+            partitions,
+            partition_names,
+            partition_access,
+            row_count,
+            selection_info,
+            probe_selection_info,
+            probe_est,
+            range_scan,
+            push_down,
+            handle_offsets,
+            pushed: Some(bytes_info(&marker)),
+        },
+        PhysicalPlan::Selection {
+            child,
+            filter,
+            est_rows,
+        } => PhysicalPlan::Selection {
+            child: Box::new(set_lookup_partial_marker(*child, marker)),
+            filter,
+            est_rows,
+        },
+        PhysicalPlan::Projection {
+            exprs,
+            est_rows,
+            child,
+        } => PhysicalPlan::Projection {
+            exprs,
+            child: Box::new(set_lookup_partial_marker(*child, marker)),
+            est_rows,
+        },
+        PhysicalPlan::SelectLock { child, info } => PhysicalPlan::SelectLock {
+            child: Box::new(set_lookup_partial_marker(*child, marker)),
+            info,
+        },
+        PhysicalPlan::CTE {
+            name,
+            alias,
+            columns,
+            seed,
+            recursive_plan,
+            inline,
+            recursive,
+            limit,
+            offset,
+        } => PhysicalPlan::CTE {
+            name,
+            alias,
+            columns,
+            seed: Box::new(set_lookup_partial_marker(*seed, marker)),
+            recursive_plan,
+            inline,
+            recursive,
+            limit,
+            offset,
+        },
+        other => other,
+    }
+}
+
+fn mark_prefix_lookup(plan: PhysicalPlan) -> PhysicalPlan {
+    match plan {
+        PhysicalPlan::IndexLookUpReader { pushed: None, .. } => {
+            set_lookup_partial_marker(plan, "PREFIX_INDEX|".to_string())
+        }
+        PhysicalPlan::IndexLookUpReader {
+            pushed: Some(ref p),
+            ..
+        } if plan_marker_text(p).is_none() => plan,
+        PhysicalPlan::IndexLookUpReader {
+            pushed: Some(_), ..
+        } => plan,
+        PhysicalPlan::Selection {
+            child,
+            filter,
+            est_rows,
+        } => PhysicalPlan::Selection {
+            child: Box::new(mark_prefix_lookup(*child)),
+            filter,
+            est_rows,
+        },
+        PhysicalPlan::Projection {
+            exprs,
+            est_rows,
+            child,
+        } => PhysicalPlan::Projection {
+            exprs,
+            child: Box::new(mark_prefix_lookup(*child)),
+            est_rows,
+        },
+        other => other,
+    }
+}
+
+fn validate_order_index_hints(
+    select: &SelectStmt,
+    from: Option<&TableName>,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Result<()> {
+    let Some(from) = from else {
+        return Ok(());
+    };
+    for (table, indexes) in optimizer_index_hint_args(&select.text, "order_index") {
+        if !order_hint_table_matches(&table, from) {
+            continue;
+        }
+        for index_name in indexes {
+            let Some((info, index)) =
+                lookup_index_info(is, from.resolve_name(), &index_name, current_db)
+            else {
+                continue;
+            };
+            let usable = match order_by_index_match(select, info, index) {
+                Some((len, _)) if len >= 0 => opt_partial_ordered_index_for_topn(),
+                Some(_) => true,
+                None => false,
+            };
+            if !usable {
+                return Err(Error::new(
+                    1815,
+                    "Internal : Can't find a proper physical plan for this query",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn selection_references_index_column(selection: &ExprNode, index: &sealdb_meta::IndexInfo) -> bool {
+    let cols = selection.referenced_columns();
+    index.columns.iter().any(|col| {
+        cols.iter()
+            .any(|(_, name)| name.eq_ignore_ascii_case(col.name.o()))
+    })
+}
+
+fn partial_order_spec(
+    select: &SelectStmt,
+    plan: &PhysicalPlan,
+    from: Option<&TableName>,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Option<(String, i64, bool)> {
+    if !opt_partial_ordered_index_for_topn() || select.limit.is_none() || plan_has_union_scan(plan)
+    {
+        return None;
+    }
+    let (table, index_name) = lookup_full_scan_plan(plan)?;
+    let from = from?;
+    if index_named_in_optimizer_hint(&select.text, from, "no_order_index", index_name) {
+        return None;
+    }
+    let (info, index) = lookup_index_info(is, table, index_name, current_db)?;
+    let (len, desc) = order_by_index_match(select, info, index)?;
+    if len < 0 {
+        return None;
+    }
+    // TiDB qualifies the partial-order column with the physical table name.
+    let db = info.name.o();
+    let _ = db;
+    let schema = is
+        .and_then(|is| {
+            is.listing_tables()
+                .into_iter()
+                .find(|(_, t)| t.name.o().eq_ignore_ascii_case(table))
+                .map(|(db, _)| db.to_string())
+        })
+        .unwrap_or_else(|| current_db.to_string());
+    let col_name = index.columns[select.order_by.len() - 1].name.o();
+    let prefix_col = format!("{}.{}.{}", schema_prefix(&schema), table, col_name);
+    Some((prefix_col, len as i64, desc))
+}
+
+/// Absorb a partial-order TopN's fetch limit into the index lookup behind any
+/// inline derived-table wrapper (`CTE` seed projection).
+fn absorb_partial_limit(plan: PhysicalPlan, offset: u64, count: u64) -> PhysicalPlan {
+    match plan {
+        PhysicalPlan::IndexLookUpReader { .. } => {
+            let limited =
+                absorb_limit_into_pushdown_lookup(PhysicalPlan::limit(plan, offset, count));
+            match limited {
+                PhysicalPlan::Limit { child, .. } => *child,
+                other => other,
+            }
+        }
+        PhysicalPlan::CTE {
+            name,
+            alias,
+            columns,
+            seed,
+            recursive_plan,
+            inline,
+            recursive,
+            limit,
+            offset: cte_offset,
+        } => PhysicalPlan::CTE {
+            name,
+            alias,
+            columns,
+            seed: Box::new(absorb_partial_limit(*seed, offset, count)),
+            recursive_plan,
+            inline,
+            recursive,
+            limit,
+            offset: cte_offset,
+        },
+        PhysicalPlan::Projection {
+            exprs,
+            est_rows,
+            child,
+        } => PhysicalPlan::Projection {
+            exprs,
+            child: Box::new(absorb_partial_limit(*child, offset, count)),
+            est_rows,
+        },
+        PhysicalPlan::Selection {
+            child,
+            filter,
+            est_rows,
+        } => PhysicalPlan::Selection {
+            child: Box::new(absorb_partial_limit(*child, offset, count)),
+            filter,
+            est_rows,
+        },
+        other => other,
+    }
+}
+
 fn ordered_index_plan(
     select: &SelectStmt,
     from: &TableName,
@@ -54032,6 +54793,16 @@ fn ordered_index_plan(
 ) -> PhysicalPlan {
     let plan = index_plan(select, from, info, index, prune_mode, join_keys);
     if select.selection.is_some() || select.order_by.is_empty() {
+        return plan;
+    }
+    if index_named_in_optimizer_hint(&select.text, from, "no_order_index", index.name.o()) {
+        return plan;
+    }
+    // A prefix key cannot satisfy a full `ORDER BY` here: `COST` partial order
+    // keeps the root TopN, and `DISABLE` treats the index as unordered.
+    if let Some((len, _)) = order_by_index_match(select, info, index)
+        && len >= 0
+    {
         return plan;
     }
     let keys = index_key_column_names(info, index);
@@ -54172,7 +54943,7 @@ fn order_by_index_plan(
     stats: Option<&Handle>,
     current_db: &str,
 ) -> Option<PhysicalPlan> {
-    if select.order_by.is_empty() {
+    if select.order_by.is_empty() || !select.group_by.is_empty() || needs_hash_agg(select) {
         return None;
     }
     // A residual Selection used to bail out here. With `/*+ LIMIT_TO_COP() */`
@@ -54213,14 +54984,38 @@ fn order_by_index_plan(
                 && !index_is_multi_valued(info, idx)
         })
         .find(|idx| {
+            if index_named_in_optimizer_hint(&select.text, from, "no_order_index", idx.name.o()) {
+                return false;
+            }
             let keys = super::expr_index::part_keys(info, idx);
-            keys.len() >= columns.len()
+            if !(keys.len() >= columns.len()
                 && keys
                     .iter()
                     .zip(&columns)
-                    .all(|(key, col)| key.eq_ignore_ascii_case(col))
+                    .all(|(key, col)| key.eq_ignore_ascii_case(col)))
+            {
+                return false;
+            }
+            // A trailing prefix key only supplies partial order under `COST`;
+            // under `DISABLE` TiDB falls back to a table scan (`Sort`).
+            if idx
+                .columns
+                .get(columns.len() - 1)
+                .is_some_and(|part| part.length >= 0)
+            {
+                return opt_partial_ordered_index_for_topn();
+            }
+            true
         })?;
+    let partial_prefix = index
+        .columns
+        .get(columns.len() - 1)
+        .is_some_and(|part| part.length >= 0);
     let mut plan = index_plan(select, from, info, index, prune_mode, join_keys);
+    if partial_prefix {
+        // The root TopN + marker is installed by the partial-order pass.
+        return Some(plan);
+    }
     if partition_read_spans_multiple(info, from) && !index.global {
         // Rows arrive partition by partition, so the index keys only order each
         // partition, not the whole result. A GLOBAL index is one ordered index
@@ -54794,8 +55589,9 @@ fn plan_provides_order(
     // ordered by the remaining keys). A non-equality decided range carries its
     // own `keep order` flag (and `Sort` semantics) in EXPLAIN, and a
     // multi-partition read returns rows partition by partition.
-    let (keys, fixed, index_name) = match plan {
+    let (keys, fixed, index_name, table_name) = match plan {
         PhysicalPlan::IndexLookUpReader {
+            table,
             index_columns,
             range_scan,
             pushed,
@@ -54808,8 +55604,10 @@ fn plan_provides_order(
                     .max(range_equality_prefix(&range.text))
             }),
             index,
+            table,
         ),
         PhysicalPlan::IndexReader {
+            table,
             index_columns,
             range_scan,
             pushed,
@@ -54822,9 +55620,15 @@ fn plan_provides_order(
                     .max(range_equality_prefix(&range.text))
             }),
             index,
+            table,
         ),
         _ => return false,
     };
+    if let Some(from) = select.from.as_ref()
+        && index_named_in_optimizer_hint(&select.text, from, "no_order_index", index_name)
+    {
+        return false;
+    }
     // Expression key parts are ordered through their generating expression
     // (`ORDER BY a+1` on `expr_idx_c((a+1))`), so compare against the canonical
     // part keys instead of the printed index columns.
@@ -54848,6 +55652,19 @@ fn plan_provides_order(
             return false;
         };
         if item.desc || !key_part.eq_ignore_ascii_case(&key) {
+            return false;
+        }
+    }
+    // A trailing prefix index key only gives partial order (`TopN` still
+    // finishes the truncated tail), never full keep-order.
+    if let Some((_, index)) = lookup_index_info(is, table_name, index_name, current_db) {
+        let end = fixed + select.order_by.len();
+        if end > 0
+            && index
+                .columns
+                .get(end - 1)
+                .is_some_and(|part| part.length >= 0)
+        {
             return false;
         }
     }

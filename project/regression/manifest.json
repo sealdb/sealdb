@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 215,
+      "green": 216,
       "in_progress": 1,
       "local": 9,
-      "pending": 28
+      "pending": 27
     },
     "by_wave": {
       "D": 2,
@@ -2096,7 +2096,7 @@
     {
       "name": "planner/core/partial_order_topn",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/partial_order_topn.test",
       "result": "r/planner/core/partial_order_topn.result",
       "has_result": true,

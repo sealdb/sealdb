@@ -2984,10 +2984,13 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             let target = coercion_charset(&[&func.args[1], &func.args[2]]);
             let value = eval_expr_with_row(&func.args[1], schema, row)?;
             let pattern = eval_expr_with_row(&func.args[2], schema, row)?;
-            let not = matches!(
-                eval_expr_with_row(&func.args[3], schema, row)?,
-                Datum::I64(1) | Datum::U64(1)
-            );
+            let flags = match eval_expr_with_row(&func.args[3], schema, row)? {
+                Datum::I64(v) => v,
+                Datum::U64(v) => v as i64,
+                _ => 0,
+            };
+            let not = flags & 1 == 1;
+            let ci = flags & 2 == 2;
             if value.is_null() || pattern.is_null() {
                 return Ok(Datum::Null);
             }
@@ -2997,7 +3000,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             let pat: Vec<char> = String::from_utf8_lossy(&pattern.as_bytes())
                 .chars()
                 .collect();
-            let matched = like_at_chars(&text, 0, &pat, 0, mode);
+            let matched = like_at_chars(&text, 0, &pat, 0, mode, ci);
             Ok(bool_datum(if not { !matched } else { matched }))
         }
         // `expr [NOT] IN (item, …)` over strings with an explicit collation
@@ -10035,20 +10038,27 @@ fn bytes_eq(a: u8, b: u8, ci: bool) -> bool {
 }
 
 /// LIKE over characters with an explicit collation (`__STR_LIKE`).
-fn like_at_chars(text: &[char], ti: usize, pattern: &[char], pi: usize, mode: CollateMode) -> bool {
+fn like_at_chars(
+    text: &[char],
+    ti: usize,
+    pattern: &[char],
+    pi: usize,
+    mode: CollateMode,
+    ci: bool,
+) -> bool {
     if pi == pattern.len() {
         return ti == text.len();
     }
     match pattern[pi] {
         '%' => {
-            like_at_chars(text, ti, pattern, pi + 1, mode)
-                || (ti < text.len() && like_at_chars(text, ti + 1, pattern, pi, mode))
+            like_at_chars(text, ti, pattern, pi + 1, mode, ci)
+                || (ti < text.len() && like_at_chars(text, ti + 1, pattern, pi, mode, ci))
         }
-        '_' => ti < text.len() && like_at_chars(text, ti + 1, pattern, pi + 1, mode),
+        '_' => ti < text.len() && like_at_chars(text, ti + 1, pattern, pi + 1, mode, ci),
         ch => {
             ti < text.len()
-                && like_char_eq(mode, text[ti], ch)
-                && like_at_chars(text, ti + 1, pattern, pi + 1, mode)
+                && like_char_eq(mode, text[ti], ch, ci)
+                && like_at_chars(text, ti + 1, pattern, pi + 1, mode, ci)
         }
     }
 }
@@ -10056,9 +10066,12 @@ fn like_at_chars(text: &[char], ti: usize, pattern: &[char], pi: usize, mode: Co
 /// TiDB `WildcardPattern` per-rune equality. Unlike full collation equality,
 /// `unicode_ci` pattern matching never collapses non-BMP runes (they must be
 /// identical) and long-rune weights stay exact.
-fn like_char_eq(mode: CollateMode, a: char, b: char) -> bool {
+fn like_char_eq(mode: CollateMode, a: char, b: char, ci: bool) -> bool {
+    if a == b || (ci && a.eq_ignore_ascii_case(&b)) {
+        return true;
+    }
     match mode {
-        CollateMode::Bin => a == b,
+        CollateMode::Bin => false,
         CollateMode::GeneralCi => {
             sealdb_util::collate::general_ci::weight(a)
                 == sealdb_util::collate::general_ci::weight(b)

@@ -1606,10 +1606,23 @@ pub fn fold_constant_select_opts(
 
     let fold_filter = |filter: &Option<ExprNode>, changed: &mut bool| match filter {
         Some(expr) => {
-            let (folded, did_fold) = match fold_constants_opts(expr, collapse_conflicts, fold_ctx) {
+            let (mut folded, did_fold) = match fold_constants_opts(expr, collapse_conflicts, fold_ctx) {
                 Some(folded) => (folded, true),
                 None => (expr.clone(), false),
             };
+            // In a WHERE clause `expr AND NULL` can never be TRUE for any row
+            // (even under outer joins), so the whole filter folds to NULL and
+            // the planner emits `TableDual` instead of leaving a NULL residual
+            // Selection that pushdown can strand below an index merge.
+            let folded_null_and = matches!(
+                &folded,
+                ExprNode::Binary(b) if b.op == sealdb_parser::opcode::Op::LogicAnd
+            ) && folded.split_cnf_all().iter().any(|conjunct| {
+                matches!(conjunct, ExprNode::Value(v) if v.datum.is_null())
+            });
+            if folded_null_and {
+                folded = ExprNode::Value(ValueExpr { datum: Datum::Null });
+            }
             // `WHERE <true>` is not a filter at all (including a constant `1`
             // already produced by an earlier rewrite); a false/`NULL`
             // predicate stays so the planner can prune to `TableDual`.
@@ -1619,7 +1632,7 @@ pub fn fold_constant_select_opts(
                     None
                 }
                 _ => {
-                    if did_fold {
+                    if did_fold || folded_null_and {
                         *changed = true;
                     }
                     Some(folded)

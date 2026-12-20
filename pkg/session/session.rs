@@ -3334,7 +3334,7 @@ impl Session {
         let rebound = self.apply_sql_binding(stmt, Some(&stmt_sql))?;
         let binding_used = rebound.is_some();
         let mut expanded = rebound.unwrap_or_else(|| stmt.clone());
-        apply_optimizer_index_hints(&mut expanded);
+        apply_optimizer_index_hints(&mut expanded, &is, &current_db);
         inherit_cte_scope(&mut expanded);
         // Temporary tables shadow permanent ones only for unqualified names;
         // rewrite them before VIEW expansion so a view body (qualified with its
@@ -3643,6 +3643,12 @@ impl Session {
             read_session_sysvar(self, "tidb_opt_limit_push_down_threshold")
                 .and_then(|value| value.trim().parse::<u64>().ok())
                 .unwrap_or(100),
+        );
+        // TiDB 8.5 `tidb_opt_partial_ordered_index_for_topn`: only `COST`
+        // enables prefix-index partial order for ORDER BY … LIMIT.
+        sealdb_planner::set_opt_partial_ordered_index_for_topn(
+            read_session_sysvar(self, "tidb_opt_partial_ordered_index_for_topn")
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("COST")),
         );
         sealdb_planner::core::access_range::set_regard_null_as_point(
             read_session_sysvar(self, "tidb_regard_null_as_point")
@@ -16912,6 +16918,22 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                         .unwrap_or_else(|| "InnoDB".to_string());
                 }
             }
+            // TiDB `tidb_opt_partial_ordered_index_for_topn` is a string enum
+            // (`DISABLE` / `COST`); any other operand is error 1231.
+            "tidb_opt_partial_ordered_index_for_topn" => {
+                if value.eq_ignore_ascii_case("DEFAULT") {
+                    record_value = "DISABLE".to_string();
+                } else if value.eq_ignore_ascii_case("COST")
+                    || value.eq_ignore_ascii_case("DISABLE")
+                {
+                    record_value = value.to_ascii_uppercase();
+                } else {
+                    return Err(sealdb_errno::Error::new(
+                        1231,
+                        format!("Variable '{name}' can't be set to the value of '{value}'"),
+                    ));
+                }
+            }
             // TiDB `removedSysVars`: the assignment is silently accepted.
             other if removed_sysvar_reason(other).is_some() => {}
             // TiDB session vars used by integrationtest setup; accept as no-op
@@ -19898,6 +19920,11 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
         VarKind::Flag,
     ),
     ("tidb_opt_network_factor", "1", VarKind::Text),
+    (
+        "tidb_opt_partial_ordered_index_for_topn",
+        "DISABLE",
+        VarKind::Text,
+    ),
     (
         "tidb_opt_ordering_index_selectivity_ratio",
         "-1",
@@ -24100,19 +24127,60 @@ fn statement_hint_text(stmt: &Statement) -> &str {
 
 /// Apply `/*+ use_index(table[, index…]) */` hints by forcing the named
 /// indexes on the matching table references (TiDB hint `USE_INDEX`).
-fn apply_optimizer_index_hints(stmt: &mut Statement) {
+fn apply_optimizer_index_hints(
+    stmt: &mut Statement,
+    is: &sealdb_infoschema::InfoSchema,
+    current_db: &str,
+) {
     let hints = use_index_optimizer_hints(statement_hint_text(stmt));
     if hints.is_empty() {
         return;
     }
     map_statement_tables(stmt, &mut |table| {
         let name = table.resolve_name();
-        if let Some((_, indexes)) = hints.iter().find(|(hint_table, _)| {
+        let Some((_, indexes)) = hints.iter().find(|(hint_table, _)| {
             hint_table.eq_ignore_ascii_case(name) || hint_table.eq_ignore_ascii_case(&table.name)
-        }) {
+        }) else {
+            return;
+        };
+        // Optimizer hints ignore an index name missing from the table (TiDB
+        // only emits a warning); keep only indexes that exist or resolve by a
+        // unique prefix, and skip the hint entirely when none match.
+        let (db, table_name) = table.qualified(current_db);
+        let Some(info) = is.table_by_name(&db, &table_name) else {
+            return;
+        };
+        let valid: Vec<String> = indexes
+            .iter()
+            .filter(|hint| {
+                if info
+                    .indices
+                    .iter()
+                    .any(|idx| idx.name.o().eq_ignore_ascii_case(hint))
+                {
+                    return true;
+                }
+                let lower = hint.to_ascii_lowercase();
+                let mut matches = info.indices.iter().filter(|idx| {
+                    idx.name
+                        .o()
+                        .to_ascii_lowercase()
+                        .starts_with(lower.as_str())
+                });
+                matches.next().is_some() && matches.next().is_none()
+            })
+            .cloned()
+            .collect();
+        if indexes.is_empty() {
             table.use_index_hint = true;
-            table.use_indexes = indexes.clone();
+            table.use_indexes.clear();
+            return;
         }
+        if valid.is_empty() {
+            return;
+        }
+        table.use_index_hint = true;
+        table.use_indexes = valid;
     });
 }
 
@@ -24369,7 +24437,14 @@ fn use_index_optimizer_hints(text: &str) -> Vec<(String, Vec<String>)> {
     // `use_index(mis,)` (a trailing/empty index list) still forces the table
     // scan: keep the table with an empty index list so the planner forbids
     // every index on it.
-    named_index_optimizer_hints(text, "use_index")
+    let mut hints = named_index_optimizer_hints(text, "use_index");
+    // TiDB access/order hints also pin the named index. `ORDER_INDEX` and
+    // `NO_ORDER_INDEX` only differ in whether the index may supply key order,
+    // which the planner reads from the statement text.
+    for name in ["force_index", "order_index", "no_order_index"] {
+        hints.extend(named_index_optimizer_hints(text, name));
+    }
+    hints
 }
 
 /// `hint_name(tbl[, idx…])` arguments from statement text (case-insensitive).

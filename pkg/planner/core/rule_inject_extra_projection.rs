@@ -44,6 +44,35 @@ pub fn order_by_has_scalar_func(select: &SelectStmt) -> bool {
         .any(|item| !matches!(item.expr, ExprNode::Column(_)) && !is_order_by_ordinal(&item.expr))
 }
 
+/// True when an ORDER BY column name aliases a computed SELECT-list expression.
+pub fn order_by_has_alias_scalar(select: &SelectStmt) -> bool {
+    select
+        .order_by
+        .iter()
+        .any(|item| alias_scalar_expr(select, &item.expr).is_some())
+}
+
+/// Resolve an ORDER BY name that aliases a computed SELECT-list expression.
+fn alias_scalar_expr<'a>(select: &'a SelectStmt, expr: &ExprNode) -> Option<&'a ExprNode> {
+    let ExprNode::Column(col) = expr else {
+        return None;
+    };
+    let field = select.fields.iter().find(|field| {
+        let name = field
+            .as_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(field.orig_text.as_deref());
+        name.is_some_and(|name| name.eq_ignore_ascii_case(&col.name))
+    })?;
+    match &field.expr {
+        ExprNode::Func(_) | ExprNode::Binary(_) | ExprNode::Unary(_) | ExprNode::Cast(_) => {
+            Some(&field.expr)
+        }
+        _ => None,
+    }
+}
+
 /// InjectProjBelowSort: Projection(select cols) → Sort(Column#N) →
 /// Projection(select cols, expr→Column#N) → child. With `limit` (offset 0) the
 /// Sort becomes a `TopN` and the scan carries the pushed cop `TopN`.
@@ -54,6 +83,13 @@ pub fn inject_proj_below_sort(
     current_db: &str,
     limit: Option<(u64, u64)>,
 ) -> PhysicalPlan {
+    if select
+        .order_by
+        .iter()
+        .any(|item| alias_scalar_expr(select, &item.expr).is_some())
+    {
+        return inject_proj_below_sort_alias(child, select, is, current_db, limit);
+    }
     let table = select
         .from
         .as_ref()
@@ -156,6 +192,121 @@ pub fn inject_proj_below_sort(
     }
 }
 
+/// TiDB `InjectProjBelowSort` shape for `ORDER BY <select expression alias>`:
+/// Projection(out) → Projection(needed cols) → TopN(Column#N) →
+/// Projection(needed cols, expr→Column#N) → child.
+fn inject_proj_below_sort_alias(
+    child: PhysicalPlan,
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    limit: Option<(u64, u64)>,
+) -> PhysicalPlan {
+    let table = select
+        .from
+        .as_ref()
+        .map(|t| t.physical.as_deref().unwrap_or(t.name.as_str()))
+        .unwrap_or("dual");
+    let prefix = if current_db.is_empty() {
+        format!("select.{table}.")
+    } else {
+        format!("{current_db}.{table}.")
+    };
+    let star_columns = star_table_columns(select, is, current_db);
+    let next_id = next_order_column_id(select, is, current_db);
+    let mut expr_id = next_id;
+    let mut top_exprs = Vec::new();
+    for field in &select.fields {
+        if let Some(columns) = star_field_columns(&field.expr, star_columns.as_deref()) {
+            top_exprs.extend(columns.iter().map(|col| format!("{prefix}{col}")));
+        } else if let ExprNode::Column(col) = &field.expr {
+            top_exprs.push(format!("{prefix}{}", col.name));
+        } else {
+            top_exprs.push(format!(
+                "{}->Column#{expr_id}",
+                explain_scalar_expr(&prefix, &field.expr)
+            ));
+            expr_id += 1;
+        }
+    }
+    let mut inner_exprs: Vec<String> = Vec::new();
+    let mut add_inner = |name: &str| {
+        let item = format!("{prefix}{name}");
+        if !inner_exprs.contains(&item) {
+            inner_exprs.push(item);
+        }
+    };
+    for field in &select.fields {
+        if let Some(columns) = star_field_columns(&field.expr, star_columns.as_deref()) {
+            for col in &columns {
+                add_inner(col);
+            }
+        } else if let ExprNode::Column(col) = &field.expr {
+            add_inner(&col.name);
+        } else {
+            for (_, name) in field.expr.referenced_columns() {
+                add_inner(&name);
+            }
+        }
+    }
+    for item in &select.order_by {
+        let resolved = alias_scalar_expr(select, &item.expr).unwrap_or(&item.expr);
+        for (_, name) in resolved.referenced_columns() {
+            add_inner(&name);
+        }
+    }
+    let mut bottom_exprs = inner_exprs.clone();
+    let mut by_parts = Vec::new();
+    let mut cop_by_parts = Vec::new();
+    let mut sort_id = expr_id;
+    for item in &select.order_by {
+        if let Some(resolved) = alias_scalar_expr(select, &item.expr) {
+            let expr_info = explain_scalar_expr(&prefix, resolved);
+            cop_by_parts.push(expr_info.clone());
+            bottom_exprs.push(format!("{expr_info}->Column#{sort_id}"));
+            by_parts.push(format!("Column#{sort_id}"));
+            sort_id += 1;
+        } else if let ExprNode::Column(col) = &item.expr {
+            let info = format!("{prefix}{}", col.name);
+            cop_by_parts.push(info.clone());
+            by_parts.push(info);
+        } else {
+            let expr_info = explain_scalar_expr(&prefix, &item.expr);
+            cop_by_parts.push(expr_info.clone());
+            bottom_exprs.push(format!("{expr_info}->Column#{sort_id}"));
+            by_parts.push(format!("Column#{sort_id}"));
+            sort_id += 1;
+        }
+    }
+    let bottom = PhysicalPlan::Projection {
+        exprs: bottom_exprs,
+        child: Box::new(child),
+        est_rows: None,
+    };
+    let sorted = match limit {
+        Some((0, count)) => PhysicalPlan::TopN {
+            child: Box::new(bottom),
+            by_info: by_parts.join(", "),
+            offset: 0,
+            count,
+        },
+        _ => PhysicalPlan::Sort {
+            child: Box::new(bottom),
+            by_info: by_parts.join(", "),
+        },
+    };
+    let prune = PhysicalPlan::Projection {
+        exprs: inner_exprs,
+        child: Box::new(sorted),
+        est_rows: None,
+    };
+    PhysicalPlan::Projection {
+        exprs: top_exprs,
+        child: Box::new(prune),
+        est_rows: None,
+    }
+}
+
 /// TiDB NominalSort projection pair (`Projection → Projection → child`) when
 /// the `Sort` itself is eliminated by an ordered child (e.g. `MergeJoin` over
 /// monotonic linear `ORDER BY` expressions like `t1.a + 1` or `-t1.a`).
@@ -253,25 +404,27 @@ fn next_order_column_id(select: &SelectStmt, is: Option<&InfoSchema>, current_db
     let mut next = 1usize;
     let mut found = false;
     if let Some(from) = &select.from
-        && let Some(n) = table_column_count(from, is, current_db)
+        && let Some((n, extra_handle)) = table_column_count(from, is, current_db)
     {
-        next += n + 1;
+        next += n + usize::from(extra_handle);
         found = true;
     }
     for j in &select.joins {
-        if let Some(n) = table_column_count(&j.right, is, current_db) {
-            next += n + 1;
+        if let Some((n, extra_handle)) = table_column_count(&j.right, is, current_db) {
+            next += n + usize::from(extra_handle);
             found = true;
         }
     }
     if found { next } else { 4 }
 }
 
+/// `(column count, has hidden handle column)` for a table factor. Clustered
+/// primary keys are stored in the row itself and add no plan column.
 fn table_column_count(
     from: &TableName,
     is: Option<&InfoSchema>,
     current_db: &str,
-) -> Option<usize> {
+) -> Option<(usize, bool)> {
     let schema = from
         .schema
         .as_deref()
@@ -279,7 +432,12 @@ fn table_column_count(
         .unwrap_or(current_db);
     let phys = from.physical.as_deref().unwrap_or(&from.name);
     is.and_then(|is| is.table_by_name(schema, phys))
-        .map(|info| info.columns.len())
+        .map(|info| {
+            (
+                info.columns.len(),
+                !(info.pk_is_handle || info.common_handle),
+            )
+        })
 }
 
 fn explain_select_field(prefix: &str, expr: &ExprNode) -> String {

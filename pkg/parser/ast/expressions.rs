@@ -516,6 +516,12 @@ impl ExprNode {
     }
 
     fn write_expr_key(&self, out: &mut String) {
+        // `_utf8mb4'…'` is a transparent introducer wrapper: expression
+        // matching (generated columns, index parts) should see the literal.
+        if let Some(inner) = self.utf8mb4_literal_inner() {
+            inner.write_expr_key(out);
+            return;
+        }
         match self {
             ExprNode::Column(col) => out.push_str(&col.name.to_ascii_lowercase()),
             ExprNode::Value(value) => {
@@ -1237,11 +1243,23 @@ impl FuncCallExpr {
         }
         if self.name.eq_ignore_ascii_case("__STR_LIKE") && self.args.len() == 4 {
             self.args[1].restore(ctx)?;
-            let not = matches!(
-                &self.args[3],
-                ExprNode::Value(v) if matches!(v.datum, sealdb_types::Datum::I64(1) | sealdb_types::Datum::U64(1))
-            );
-            ctx.write_str(if not { " not like " } else { " like " });
+            let flags = match &self.args[3] {
+                ExprNode::Value(v) => match v.datum {
+                    sealdb_types::Datum::I64(v) => v,
+                    sealdb_types::Datum::U64(v) => v as i64,
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            let not = flags & 1 == 1;
+            let ci = flags & 2 == 2;
+            ctx.write_str(if ci {
+                if not { " not ilike " } else { " ilike " }
+            } else if not {
+                " not like "
+            } else {
+                " like "
+            });
             return self.args[2].restore(ctx);
         }
         if self.name.eq_ignore_ascii_case("__COLL_KEY") && !self.args.is_empty() {
@@ -1600,10 +1618,10 @@ pub struct PatternLikeExpr {
 impl PatternLikeExpr {
     pub fn restore(&self, ctx: &mut RestoreCtx) -> Result<()> {
         self.expr.restore(ctx)?;
-        if self.not {
-            ctx.write_str(" NOT LIKE ");
+        if self.ci {
+            ctx.write_str(if self.not { " NOT ILIKE " } else { " ILIKE " });
         } else {
-            ctx.write_str(" LIKE ");
+            ctx.write_str(if self.not { " NOT LIKE " } else { " LIKE " });
         }
         self.pattern.restore(ctx)
     }

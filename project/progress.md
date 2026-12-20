@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-20（green 215 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-20（green 216 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -27,7 +27,7 @@
 | R1 | select, show, types/* | `green` | 四套件 Mem+TiKV 全绿；进入 R2 |
 | R2 | join / subquery / agg / window / cte | `in_progress`（21/22） | `cte` / `explain_cte` / `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` / `join_reorder2` green；余 `join_reorder_through_projection`（已 triage，暂缓） |
 | R3 | point_get / index / partition / explain* | `green`（48/48） | 全波收口：partition 系列 + explain 系列 + `planner/core/cbo` / `plan_cost_ver2` / `physical_plan` / `casetest/partition/*` / `integration_partition` / `index_merge` / `util/ranger` 全绿 |
-| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 81/110） | R4/R5/R6 已收口；R7 余 28 套 pending，本轮 `planner/core/expression_rewriter` 转绿 |
+| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 83/110） | R4/R5/R6 已收口；R7 余 27 套 pending，本轮 `planner/core/partial_order_topn` 转绿 |
 | D | *tiflash* / *mpp* | `deferred` | 不丢弃，延后 |
 
 实现纪律：[parity-discipline.md](./parity-discipline.md) — 失败用例 → TiDB 同名包/文件 → SealDB 同路径一比一；生产级清单勾满才升 `green`；禁止改权威 `r/*.result`。
@@ -6424,3 +6424,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - **`BETWEEN` 估行回归**：`pkg/planner/core/rule_predicate_push_down.rs` `between_operand_kind` 先 `unwrap_utf8mb4_literal`，保持 `BETWEEN` → `ge AND le` 折叠与 `executor/explain` 逆序字符串边界 estRows 3333.33。
 - 验证：`-t planner/core/expression_rewriter --status pending`（memory / tikv）均 PASS（0 hunk）；受影响 green 套件复跑（`executor/explain` / `executor/aggregate` / `executor/ddl` / `planner/core/rule_outer2inner` / `collation_*` / `common_collation` / `ddl/default_as_expression` / `planner/funcdep/only_full_group_by`）无回归。
 - manifest：`planner/core/expression_rewriter` → `green`（green 215，R7 82/110，pending 28；`counts.by_status` 同步为 `green=215, pending=28, in_progress=1, local=9, deferred=2`）。
+
+### 2026-12-20 — `planner/core/partial_order_topn` 转绿（green 215→216，R7 82→83）
+
+- 套件与 `r/planner/core/partial_order_topn.result` 逐行一致（0 hunk）：
+  - **系统变量**：新增字符串枚举会话变量 `tidb_opt_partial_ordered_index_for_topn`（`DISABLE` 默认 / `COST`，大小写不敏感并归一为规范大写；非法值报 1231），按语句下发到 planner 线程局部开关；`SHOW VARIABLES` 默认值同步。
+  - **部分有序 TopN 计划**：`planbuilder.rs` 的 `order_by_index_match` / `partial_order_spec` / `mark_prefix_lookup` 在 `COST` 模式下识别前缀索引（`order by <col> limit …`），`absorb_partial_limit` 把 `Limit(offset, count)` 吸收到 `IndexLookUp` 构建侧，并支持 CTE/派生表种子计划、`ORDER_INDEX`/`NO_ORDER_INDEX`/`FORCE INDEX` 索引提示及索引存在性/前缀校验；`GROUP BY`/聚合路径回到原有有序索引/聚合计划。
+  - **EXPLAIN 渲染**：`explain.rs` 的 `partial_order_from_plan` / `partial_order_marker` 递归穿透 CTE 种子计划，根 `TopN` 输出 `prefix_col:<qualified_col>, prefix_len:<len>`，Build 侧 `Limit(Build) offset:0, count:(O+C)`，`IndexLookUp` operator info 为空；`probe_topn` 仅在 `offset == 0` 时下推 `TopN(Probe)`。
+  - **结果与形状细节**：前缀索引上的残余 `Selection` 按 TiDB 口径保留在 `IndexLookUp` 之上；`UNION ALL` 上的 `TopN` 将 `Limit(0, offset+limit)` 下推到各分支；标量函数别名排序走 `InjectProjBelowSort` 四层投影（`Projection → Projection → TopN/Sort → Projection`）；`GROUP BY` 分组列已暴露有序列时去掉重复 `firstrow`。
+  - **门禁回归修复**：`__STR_LIKE` 的下标参数 3 由 `like.not` 扩展为位标记 `like.not | (like.ci << 1)`，求值器 `like_at_chars` / `like_char_eq` 与 AST `restore` 识别 `ILIKE` 大小写不敏感位（修 `expression/plan_cache` 预编译 `a ilike ?` 命中差异）；`is_numeric_result_func` 补入 `date_add` / `date_sub` / `adddate` / `subdate` / `timestampadd` / `convert_tz` / `makedate` / `maketime` / `period_add` / `period_diff`，避免 TableReader 折叠把时间函数比较误包成 `__STR_CMP`（修 `types/time` 的 `date_add(ts, interval …) = '…'`）。
+- 验证：`-t planner/core/partial_order_topn --status pending`（memory / tikv）均 PASS（0 hunk）；Gate A 全量 `--status green` → `PASS: memory=216 tikv=0 skipped=39`；Gate B 全量 `--status green --require-tikv` → `PASS: memory=0 tikv=215 skipped=40`；`expression/plan_cache`、`types/time` 复跑 PASS。
+- manifest：`planner/core/partial_order_topn` → `green`（green 216，R7 83/110，pending 27；`counts.by_status` 同步为 `green=216, pending=27, in_progress=1, local=9, deferred=2`）。

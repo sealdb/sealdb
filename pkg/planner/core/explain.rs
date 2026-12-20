@@ -5324,6 +5324,13 @@ fn is_lateral_apply(plan: &PhysicalPlan) -> bool {
 }
 
 thread_local! {
+    /// `(by_info, offset, count, probe TopN expression)` inherited from a
+    /// `TopN` through the sort-key `Projection` it sits above.
+    static INHERITED_TOPN: std::cell::RefCell<Option<(String, u64, u64, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
     /// Set while rendering a plan with a pinned GLOBAL index read.
     static PINNED_PARTITION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Set while replaying TiDB's statement plan ids for a plan that is a pure
@@ -6601,7 +6608,7 @@ fn walk_with_parent(
     // TopN → IndexReader: `index:TopN` + cop TopN.
     // StreamAgg → TableReader: `data:StreamAgg` + cop StreamAgg.
     // StreamAgg → IndexReader: `index:StreamAgg` + cop StreamAgg keep order:true.
-    let topn_parent = match parent {
+    let immediate_topn = match parent {
         Some(PhysicalPlan::TopN {
             by_info,
             offset,
@@ -6609,6 +6616,25 @@ fn walk_with_parent(
             ..
         }) => Some((by_info.as_str(), *offset, *count)),
         _ => None,
+    };
+    let inherited_topn = if matches!(parent, Some(PhysicalPlan::Projection { .. })) {
+        INHERITED_TOPN.with(|cell| cell.borrow().clone())
+    } else {
+        None
+    };
+    let topn_parent = immediate_topn.or_else(|| {
+        inherited_topn
+            .as_ref()
+            .map(|(by_info, offset, count, _)| (by_info.as_str(), *offset, *count))
+    });
+    let topn_probe_expr = if let Some((by_info, _, _)) = immediate_topn {
+        if matches!(plan, PhysicalPlan::Projection { .. }) {
+            projection_topn_probe_expr(plan, by_info)
+        } else {
+            None
+        }
+    } else {
+        inherited_topn.as_ref().map(|(_, _, _, expr)| expr.clone())
     };
     let limit_parent = match parent {
         Some(PhysicalPlan::Limit { offset, count, .. }) => Some((*offset, *count)),
@@ -6794,10 +6820,22 @@ fn walk_with_parent(
                 | PhysicalPlan::TableReader { .. }
                 | PhysicalPlan::IndexLookUpReader { .. }
         ) {
-            // TiDB sizes the reader at `min(limit, child card)` so a huge
-            // `LIMIT` over a one-row table still prints `1.00`.
-            (count as f64).min(est_rows(plan))
-        } else if sort_key_projection {
+            // Partial-order lookups keep the reader cardinality TiDB computed
+            // from the probe filter/limit absorption; the root TopN only clamps
+            // its own estimate to `count`.
+            if matches!(plan, PhysicalPlan::IndexLookUpReader { .. })
+                && partial_order_from_plan(plan).is_some()
+            {
+                est_rows(plan)
+            } else {
+                // TiDB sizes the reader at `min(limit, child card)` so a huge
+                // `LIMIT` over a one-row table still prints `1.00`.
+                (count as f64).min(est_rows(plan))
+            }
+        } else if sort_key_projection
+            || (matches!(plan, PhysicalPlan::Projection { .. })
+                && projection_has_sort_key_expr(plan, by_info))
+        {
             // The projection materialising a pushed `TopN`'s sort key is sized
             // by that limit (`TopN(1) → Projection(col, cast)`).
             (count as f64).min(est_rows(plan))
@@ -6982,6 +7020,19 @@ fn walk_with_parent(
         _ => &[],
     };
     let child_count = children.len() + fk_nodes.len();
+    let prev_inherited_topn = if matches!(plan, PhysicalPlan::Projection { .. })
+        && let Some((by_info, offset, count)) = topn_parent
+    {
+        let expr = topn_probe_expr
+            .clone()
+            .unwrap_or_else(|| by_info.to_string());
+        Some(
+            INHERITED_TOPN
+                .with(|cell| cell.replace(Some((by_info.to_string(), offset, count, expr)))),
+        )
+    } else {
+        None
+    };
     for (i, child) in children.iter().enumerate() {
         let child_last = i + 1 == child_count;
         let mut child_spine = spine.to_vec();
@@ -7037,6 +7088,9 @@ fn walk_with_parent(
         if lateral_probe_child {
             LATERAL_PROBE_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
         }
+    }
+    if let Some(prev) = prev_inherited_topn {
+        INHERITED_TOPN.with(|cell| *cell.borrow_mut() = prev);
     }
     for (j, fk) in fk_nodes.iter().enumerate() {
         let fk_last = children.len() + j + 1 == child_count;
@@ -8303,6 +8357,15 @@ fn emit_cop_children(
     _parent_last: bool,
     apply_factor: f64,
 ) -> bool {
+    let topn_probe_expr = INHERITED_TOPN.with(|cell| cell.borrow().clone()).and_then(
+        |(by_info, offset, count, expr)| {
+            topn_parent
+                .is_some_and(|(parent_by, parent_off, parent_count)| {
+                    parent_by == by_info && parent_off == offset && parent_count == count
+                })
+                .then_some(expr)
+        },
+    );
     let under_stream_agg = stream_parent.is_some();
     // Cop projection pushed above a reader's cop subtree: TiDB prints it as the
     // reader's cop child, with the scan/selection one level deeper.
@@ -8421,11 +8484,10 @@ fn emit_cop_children(
             // marker instead of coming from the direct parent.
             // TableReader always pushes a parent TopN into the cop task
             // (minmax + table-column sorts); IndexReader is gated separately.
-            let topn_shape: Option<(String, u64, u64)> = topn_parent
-                .map(|(by_info, offset, count)| (by_info.to_string(), offset, count))
+            let topn_shape: Option<(String, u64, u64)> = minmax_topn_pushed(pushed.as_ref())
+                .map(|(by_info, offset, count, _, _)| (by_info, offset, count))
                 .or_else(|| {
-                    minmax_topn_pushed(pushed.as_ref())
-                        .map(|(by_info, offset, count, _, _)| (by_info, offset, count))
+                    topn_parent.map(|(by_info, offset, count)| (by_info.to_string(), offset, count))
                 });
             if let Some((by_info, offset, count)) = topn_shape {
                 let cop_owned = bushy_cop_spine(spine, scan_depth, under_bushy, _parent_last);
@@ -10074,6 +10136,38 @@ fn emit_cop_children(
                     probe_spine.push(false);
                     probe_agg_pushed = true;
                 }
+                // An unordered range lookup whose sort keys cannot be
+                // satisfied by the build range pushes the TopN into the probe.
+                let range_probe_topn = topn_parent.filter(|_| {
+                    partial_order_marker(pushed.as_ref()).is_none()
+                        && !range.keep_order
+                        && limit_embedded.is_none()
+                        && probe_selection_info
+                            .as_deref()
+                            .is_none_or(|sel| probe_limit_marker(sel).is_none())
+                });
+                if let Some((by_info, offset, count)) = range_probe_topn {
+                    push_explain_row_spine(
+                        rows,
+                        probe_depth,
+                        true,
+                        next_id,
+                        CopRow {
+                            name: "TopN",
+                            est: count as f64,
+                            task: "cop[tikv]",
+                            access: String::new(),
+                            info: format!("{by_info}, offset:{offset}, count:{count}"),
+                        },
+                        &probe_spine,
+                    );
+                    if let Some(last) = rows.last_mut() {
+                        last.id.push_str("(Probe)");
+                    }
+                    probe_depth += 1;
+                    probe_spine.push(false);
+                    probe_spine_locked = true;
+                }
                 // TiDB pushes a `LIMIT` above a double-read probe as a cop
                 // `Limit` (`Limit(Probe)`), unless it merged it into the reader
                 // (`limit embedded`) or the probe keeps the index order.
@@ -10424,6 +10518,8 @@ fn emit_cop_children(
             let tid_sel = tid_sel_pushed(pushed.as_ref());
             let limit_embedded = selection_info.as_deref().and_then(limit_build_marker);
             let limit_residual = selection_info.as_deref().and_then(limit_build_residual);
+            let prefix_index = prefix_index_marker(pushed.as_ref());
+            let partial_marker = partial_order_marker(pushed.as_ref());
             // Spine for the IndexLookUp children: `│` continues while a Probe
             // sibling follows the Build side.
             let mut build_spine = ancestors_spine(spine, depth);
@@ -10436,7 +10532,15 @@ fn emit_cop_children(
             if let Some((offset, count)) = limit_embedded {
                 // Absorbed `LIMIT|` over a full index read: `Limit(Build)` then
                 // optional residual Selection, then ordered IndexFullScan.
-                let lim_est = (offset + count) as f64;
+                let lim_est = if partial_marker.is_some() {
+                    ((offset + count) as f64).min(*row_count)
+                } else {
+                    (offset + count) as f64
+                };
+                let mut limit_info = format!("offset:{offset}, count:{count}");
+                if let Some((_, col, len)) = &partial_marker {
+                    limit_info.push_str(&format!(", prefix_col:{col}, prefix_len:{len}"));
+                }
                 push_explain_row_spine(
                     rows,
                     depth,
@@ -10447,7 +10551,7 @@ fn emit_cop_children(
                         est: lim_est,
                         task: "cop[tikv]",
                         access: String::new(),
-                        info: format!("offset:{offset}, count:{count}"),
+                        info: limit_info,
                     },
                     &build_spine,
                 );
@@ -10504,14 +10608,28 @@ fn emit_cop_children(
                 // `ORDER BY` the index key: the index scan yields key order.
                 // Limit-embedded full scans keep `stats:pseudo` even when the
                 // lookup card was clamped to the fetch size.
-                if *row_count >= 9_000.0 || limit_embedded.is_some() || *probe_est >= 9_000.0 {
-                    "keep order:true, stats:pseudo".to_string()
+                let mut info = if partial_marker.as_ref().is_some_and(|(desc, _, _)| *desc) {
+                    "keep order:true, desc".to_string()
                 } else {
                     "keep order:true".to_string()
+                };
+                if *row_count >= 9_000.0
+                    || limit_embedded.is_some()
+                    || *probe_est >= 9_000.0
+                    || partial_marker.is_some()
+                {
+                    info.push_str(", stats:pseudo");
                 }
+                info
             } else if probe_selection_info.is_some() || selection_info.is_some() {
                 // Probe-side filters display as `Selection(Probe)`, not scan
                 // pushdown; Build-side filters become `Selection(Build)`.
+                if *row_count >= 9_000.0 {
+                    "keep order:false, stats:pseudo".to_string()
+                } else {
+                    "keep order:false".to_string()
+                }
+            } else if prefix_index {
                 if *row_count >= 9_000.0 {
                     "keep order:false, stats:pseudo".to_string()
                 } else {
@@ -10529,19 +10647,24 @@ fn emit_cop_children(
                 rowid_info.push_str(", stats:pseudo");
             }
             // Limit-embedded full scans stash `n / selectivity` in `probe_est`.
-            let scan_est =
-                if limit_embedded.is_some() && *probe_est > *row_count && *probe_est > 0.0 {
-                    *probe_est
-                } else if *row_count > 0.0 {
-                    *row_count
-                } else {
-                    scan_est
-                };
+            // Partial-order lookups keep the full pseudo index scan card under
+            // the pushed Limit; the limit only bounds the probe side.
+            let scan_est = if limit_embedded.is_some() && partial_marker.is_some() {
+                10_000.0
+            } else if limit_embedded.is_some() && *probe_est > *row_count && *probe_est > 0.0 {
+                *probe_est
+            } else if *row_count > 0.0 {
+                *row_count
+            } else {
+                scan_est
+            };
             // The index side evaluates the residual Build predicates, so TiDB
             // can push the TopN above them when the sort keys live there
             // (index key or the row handle stored with every secondary index).
             let build_topn = topn_parent.filter(|(by_info, _, _)| {
-                build_side_has_sort_keys(by_info, index_columns, selection_info.as_deref())
+                !prefix_index
+                    && partial_marker.is_none()
+                    && build_side_has_sort_keys(by_info, index_columns, selection_info.as_deref())
             });
             let mut build_marked = tid_sel.is_some() || limit_embedded.is_some();
             if limit_embedded.is_none()
@@ -10568,12 +10691,25 @@ fn emit_cop_children(
                 build_spine.push(true);
                 build_depth += 1;
             }
+            // Unordered lookup whose sort keys are not all on the Build side:
+            // TiDB pushes the TopN into the row-ID probe instead.
+            let probe_topn = topn_parent.filter(|(_, offset, _)| {
+                *offset == 0
+                    && partial_marker.is_none()
+                    && build_topn.is_none()
+                    && limit_embedded.is_none()
+                    && !keep_order
+            });
             // Build-side residual selectivity also sizes the Probe row scan:
             // TiDB's TableRowIDScan inherits the Build Selection cardinality.
             let build_sel_est = if limit_embedded.is_some() {
-                limit_embedded
-                    .map(|(o, c)| (o + c) as f64)
-                    .unwrap_or(*row_count)
+                if partial_marker.is_some() && limit_residual.is_some() {
+                    *row_count
+                } else {
+                    limit_embedded
+                        .map(|(o, c)| (o + c) as f64)
+                        .unwrap_or(*row_count)
+                }
             } else if tid_sel.is_none() && selection_info.is_some() {
                 pushed
                     .as_ref()
@@ -10627,10 +10763,16 @@ fn emit_cop_children(
             }
             // Probe reaches the limit after the Build TopN, so its scan is sized
             // from the TopN count; otherwise it matches the Build filter card.
-            let probe_scan_est = limit_embedded
-                .map(|(o, c)| (o + c) as f64)
-                .or_else(|| build_topn.map(|(_, _, count)| count as f64))
-                .unwrap_or(build_sel_est);
+            let probe_scan_est = if partial_marker.is_some() {
+                limit_embedded
+                    .map(|(o, c)| ((o + c) as f64).min(*row_count))
+                    .unwrap_or(build_sel_est)
+            } else {
+                limit_embedded
+                    .map(|(o, c)| (o + c) as f64)
+                    .or_else(|| build_topn.map(|(_, _, count)| count as f64))
+                    .unwrap_or(build_sel_est)
+            };
             if build_marked {
                 push_explain_row_spine(
                     rows,
@@ -10696,6 +10838,28 @@ fn emit_cop_children(
                 probe_depth = depth + 1;
                 probe_spine.push(false);
             }
+            if let Some((by_info, offset, count)) = probe_topn {
+                let topn_info = topn_probe_expr.as_deref().unwrap_or(by_info);
+                push_explain_row_spine(
+                    rows,
+                    probe_depth,
+                    true,
+                    next_id,
+                    CopRow {
+                        name: "TopN",
+                        est: count as f64,
+                        task: "cop[tikv]",
+                        access: String::new(),
+                        info: format!("{topn_info}, offset:{offset}, count:{count}"),
+                    },
+                    &probe_spine,
+                );
+                if let Some(last) = rows.last_mut() {
+                    last.id.push_str("(Probe)");
+                }
+                probe_depth += 1;
+                probe_spine.push(false);
+            }
             // Probe-side filter for a full index scan: `a = 1` cannot be pushed
             // into `index:bb(b, c)`, so TiDB filters table rows with Selection.
             if let Some(probe_sel) = probe_selection_info.as_ref() {
@@ -10739,6 +10903,7 @@ fn emit_cop_children(
             );
             if probe_agg.is_none()
                 && probe_selection_info.is_none()
+                && probe_topn.is_none()
                 && let Some(last) = rows.last_mut()
             {
                 last.id.push_str("(Probe)");
@@ -12777,7 +12942,39 @@ fn keep_order_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
             | Some("KEEP_ORDER_PSEUDO")
             | Some("KEEP_ORDER_DESC")
             | Some("KEEP_ORDER_PSEUDO_DESC")
-    )
+    ) || bytes_marker(pushed).is_some_and(|marker| marker.starts_with("KEEP_ORDER_PARTIAL|"))
+}
+
+/// `KEEP_ORDER_PARTIAL|<desc>|<qualified col>|<len>`: a prefix index supplying
+/// partial order for `ORDER BY … LIMIT` (root TopN finishes the truncated key).
+fn partial_order_marker(
+    pushed: Option<&sealdb_parser::ast::ExprNode>,
+) -> Option<(bool, String, i64)> {
+    let rest = bytes_marker(pushed)?.strip_prefix("KEEP_ORDER_PARTIAL|")?;
+    let mut parts = rest.splitn(3, '|');
+    let desc = parts.next()? == "1";
+    let col = parts.next()?.to_string();
+    let len = parts.next()?.parse::<i64>().ok()?;
+    Some((desc, col, len))
+}
+
+/// Find a partial-order marker under a root TopN's child.
+fn partial_order_from_plan(plan: &PhysicalPlan) -> Option<(String, i64)> {
+    match plan {
+        PhysicalPlan::IndexLookUpReader { pushed, .. } => {
+            let (_, col, len) = partial_order_marker(pushed.as_ref())?;
+            Some((col, len))
+        }
+        PhysicalPlan::Selection { child, .. }
+        | PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::SelectLock { child, .. }
+        | PhysicalPlan::CTE { seed: child, .. } => partial_order_from_plan(child),
+        _ => None,
+    }
+}
+
+fn prefix_index_marker(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
+    bytes_marker(pushed).is_some_and(|marker| marker == "PREFIX_INDEX|")
 }
 
 /// `KEEP_ORDER_PSEUDO`: an ordered IndexFullScan whose rows were scaled under
@@ -12996,10 +13193,19 @@ pub(crate) fn explain_expr_is_string(expr: &sealdb_parser::ast::ExprNode, table:
         // they are string-typed only when an argument is (`ifnull(int, 1)`
         // stays an integer and prints no truthiness cast).
         ExprNode::Func(f)
-            if matches!(f.name.to_ascii_lowercase().as_str(), "ifnull" | "coalesce") =>
+            if matches!(
+                f.name.to_ascii_lowercase().as_str(),
+                "ifnull" | "coalesce" | "if"
+            ) =>
         {
-            f.args.iter().any(|arg| explain_expr_is_string(arg, table))
+            // `if(cond, a, b)` merges the types of its value arms, not the
+            // condition; NULL is neutral (`if(isnull(c), NULL, 1)` is numeric).
+            f.args.iter().skip(1).any(|arg| explain_expr_is_string(arg, table))
         }
+        ExprNode::Func(f) if f.name.eq_ignore_ascii_case("nullif") => f
+            .args
+            .first()
+            .is_some_and(|arg| explain_expr_is_string(arg, table)),
         // A cast yields a string only for a string target type; an
         // integer/decimal target (`cast(c, bigint BINARY)`) keeps its number
         // type, so `or(cast(c, bigint), 0)` prints no truthiness cast.
@@ -13039,8 +13245,6 @@ pub(crate) fn explain_expr_is_string(expr: &sealdb_parser::ast::ExprNode, table:
                 | "format"
                 | "char"
                 | "char_func"
-                | "if"
-                | "nullif"
                 | "decode"
                 | "encode"
                 | "json_extract"
@@ -14460,6 +14664,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         PhysicalPlan::IndexLookUpReader {
             partition_access,
             selection_info,
+            pushed,
             ..
         } => (
             "IndexLookUp".to_string(),
@@ -14470,11 +14675,15 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             },
             // TiDB IndexLookUp root info is empty unless a `LIMIT` was merged
             // into the reader; Build/Probe children carry the rest of the shape.
-            match selection_info.as_deref().and_then(limit_build_marker) {
-                Some((offset, count)) => {
-                    format!("limit embedded(offset:{offset}, count:{count})")
+            if partial_order_marker(pushed.as_ref()).is_some() {
+                String::new()
+            } else {
+                match selection_info.as_deref().and_then(limit_build_marker) {
+                    Some((offset, count)) => {
+                        format!("limit embedded(offset:{offset}, count:{count})")
+                    }
+                    None => String::new(),
                 }
-                None => String::new(),
             },
         ),
         PhysicalPlan::IndexReader {
@@ -14573,15 +14782,17 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             ("Sort".to_string(), String::new(), info)
         }
         PhysicalPlan::TopN {
+            child,
             by_info,
             offset,
             count,
-            ..
-        } => (
-            "TopN".to_string(),
-            String::new(),
-            format!("{by_info}, offset:{offset}, count:{count}"),
-        ),
+        } => {
+            let mut info = format!("{by_info}, offset:{offset}, count:{count}");
+            if let Some((col, len)) = partial_order_from_plan(child) {
+                info.push_str(&format!(", prefix_col:{col}, prefix_len:{len}"));
+            }
+            ("TopN".to_string(), String::new(), info)
+        }
         PhysicalPlan::Limit { offset, count, .. } => (
             "Limit".to_string(),
             String::new(),
@@ -15686,6 +15897,44 @@ pub(crate) fn set_filter_est(plan: &PhysicalPlan, est: f64) -> Option<PhysicalPl
         }),
         _ => None,
     }
+}
+
+/// Map `TopN` sort-key plan columns back to the expressions materialised by
+/// the injected sort-key `Projection` (`upper(t.name)->Column#4`).
+fn projection_topn_probe_expr(plan: &PhysicalPlan, by_info: &str) -> Option<String> {
+    let PhysicalPlan::Projection { exprs, .. } = plan else {
+        return None;
+    };
+    let mut mapped = Vec::new();
+    let mut found_expr = false;
+    for raw in by_info.split(", ") {
+        let (key, suffix) = match raw.strip_suffix(":desc") {
+            Some(key) => (key, ":desc"),
+            None => (raw, ""),
+        };
+        let arrow = format!("->{key}");
+        if let Some(item) = exprs.iter().find(|item| item.ends_with(&arrow)) {
+            let lhs = item.strip_suffix(&arrow)?;
+            found_expr = true;
+            mapped.push(format!("{lhs}{suffix}"));
+        } else if exprs.iter().any(|item| item == key) {
+            mapped.push(raw.to_string());
+        } else {
+            return None;
+        }
+    }
+    found_expr.then(|| mapped.join(", "))
+}
+
+fn projection_has_sort_key_expr(plan: &PhysicalPlan, by_info: &str) -> bool {
+    let PhysicalPlan::Projection { exprs, .. } = plan else {
+        return false;
+    };
+    by_info.split(", ").any(|raw| {
+        let key = raw.strip_suffix(":desc").unwrap_or(raw);
+        let arrow = format!("->{key}");
+        exprs.iter().any(|item| item.ends_with(&arrow))
+    })
 }
 
 pub(crate) fn est_rows(plan: &PhysicalPlan) -> f64 {

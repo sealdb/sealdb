@@ -4232,7 +4232,10 @@ fn fold_collation(expr: ExprNode, scope: &CollationScope) -> Result<ExprNode> {
                             value,
                             pattern,
                             ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
-                                datum: sealdb_types::Datum::I64(i64::from(like.not)),
+                                // Bit 0: NOT, bit 1: case-insensitive (`ILIKE`).
+                                datum: sealdb_types::Datum::I64(
+                                    i64::from(like.not) | (i64::from(like.ci) << 1),
+                                ),
                             }),
                         ],
                         distinct: false,
@@ -4907,6 +4910,16 @@ fn is_numeric_result_func(name: &str) -> bool {
             | "find_in_set"
             | "strcmp"
             | "timestampdiff"
+            | "date_add"
+            | "date_sub"
+            | "adddate"
+            | "subdate"
+            | "timestampadd"
+            | "convert_tz"
+            | "makedate"
+            | "maketime"
+            | "period_add"
+            | "period_diff"
     ) {
         return true;
     }
