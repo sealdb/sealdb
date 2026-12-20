@@ -233,7 +233,7 @@ impl InfoSchema {
                 out.push((self.display_schema_name(db), table));
             }
         }
-        out.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.name.l().cmp(&b.1.name.l())));
+        out.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.name.l().cmp(b.1.name.l())));
         out
     }
 

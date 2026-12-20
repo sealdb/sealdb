@@ -1752,15 +1752,16 @@ fn estimate_partition_row_lengths(
 /// GLOBAL value (a `SET GLOBAL` override), falling back to the default.
 pub fn variables_info(current: &dyn Fn(&str) -> Option<String>) -> (Vec<String>, Vec<Vec<Datum>>) {
     // name, scope, default, min, max, possible values, is_noop
-    const VARIABLES: &[(
-        &str,
-        &str,
-        &str,
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
-        &str,
-    )] = &[
+    type VariableInfoRow = (
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<&'static str>,
+        &'static str,
+    );
+    const VARIABLES: &[VariableInfoRow] = &[
         (
             "innodb_compression_level",
             "GLOBAL",

@@ -487,10 +487,11 @@ fn rewrite_tablesample(sql: &str) -> String {
                     }
                 }
                 k = skip_ws(bytes, k);
-                if k < bytes.len() && bytes[k] == b'(' {
-                    if let Some(close) = matching_paren(bytes, k) {
-                        k = close + 1;
-                    }
+                if k < bytes.len()
+                    && bytes[k] == b'('
+                    && let Some(close) = matching_paren(bytes, k)
+                {
+                    k = close + 1;
                 }
                 end = k;
             }
@@ -2385,19 +2386,20 @@ fn rewrite_char_using_charset(sql: &str) -> String {
         }
         if keyword_at(bytes, i, "CHAR") {
             let open = skip_ws(bytes, i + "CHAR".len());
-            if open < bytes.len() && bytes[open] == b'(' {
-                if let Some(close) = matching_paren(bytes, open) {
-                    let inner = &sql[open + 1..close];
-                    if let Some((expr, charset)) = split_char_using(inner) {
-                        out.push_str(SEALDB_CHAR_USING_FN);
-                        out.push('(');
-                        out.push_str(expr.trim());
-                        out.push_str(", '");
-                        out.push_str(&charset);
-                        out.push_str("')");
-                        i = close + 1;
-                        continue;
-                    }
+            if open < bytes.len()
+                && bytes[open] == b'('
+                && let Some(close) = matching_paren(bytes, open)
+            {
+                let inner = &sql[open + 1..close];
+                if let Some((expr, charset)) = split_char_using(inner) {
+                    out.push_str(SEALDB_CHAR_USING_FN);
+                    out.push('(');
+                    out.push_str(expr.trim());
+                    out.push_str(", '");
+                    out.push_str(&charset);
+                    out.push_str("')");
+                    i = close + 1;
+                    continue;
                 }
             }
         }
@@ -21131,12 +21133,6 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
         return lower_window_func(func, over);
     }
     let name = func.name.to_string();
-    if name.contains('.') {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/dbgfunc.log") {
-            use std::io::Write;
-            let _ = writeln!(f, "lower name={name}");
-        }
-    }
     let upper = name.to_ascii_uppercase();
     // DATE_ADD/DATE_SUB(expr, INTERVAL n UNIT) → Func(expr, n, unit)
     if matches!(

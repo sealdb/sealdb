@@ -278,13 +278,7 @@ fn rewrite_apply(
                 {
                     multi_key = keys.len() > 1;
                     if !inner_key_is_unique(&keys, &spec.right_physical, is, current_db) {
-                        right = dedup_in_right(
-                            right,
-                            &keys,
-                            &spec.right_table,
-                            current_db,
-                            stats,
-                        );
+                        right = dedup_in_right(right, &keys, &spec.right_table, current_db, stats);
                     }
                     tp = JoinType::Inner;
                 }
@@ -523,8 +517,8 @@ fn inner_key_is_unique(
     is: Option<&sealdb_infoschema::InfoSchema>,
     current_db: &str,
 ) -> bool {
-    let physical = super::planbuilder::explain_physical_table(table)
-        .unwrap_or_else(|| table.to_string());
+    let physical =
+        super::planbuilder::explain_physical_table(table).unwrap_or_else(|| table.to_string());
     let Some(info) = is.and_then(|is| is.table_by_name(current_db, &physical)) else {
         return false;
     };
@@ -1314,10 +1308,7 @@ fn from_exists(
     // `/*+ SEMI_JOIN_REWRITE() */` on the subquery: TiDB turns the semi join
     // into an inner join against a de-duplicated inner side (one distinct key
     // set). `NOT EXISTS` keeps the semi/anti semantics.
-    if !not
-        && let Some(spec) =
-            from_exists_semi_join_rewrite(query, outer_table, is, current_db)
-    {
+    if !not && let Some(spec) = from_exists_semi_join_rewrite(query, outer_table, is, current_db) {
         return Some(spec);
     }
     if let Some(inner) = simple_inner(query) {
@@ -1559,7 +1550,9 @@ fn from_exists_semi_join_rewrite(
                                 .unwrap_or_else(|| outer.to_string()),
                         )
                 })
-                && !outer_keys.iter().any(|key| key.eq_ignore_ascii_case(&col.name))
+                && !outer_keys
+                    .iter()
+                    .any(|key| key.eq_ignore_ascii_case(&col.name))
             {
                 outer_keys.push(col.name.clone());
             }
@@ -1571,8 +1564,8 @@ fn from_exists_semi_join_rewrite(
     // Primary-key join keys are NOT NULL, so TiDB derives no `not(isnull())`
     // filters (and no 0.999 row deduction) on either side.
     let keys_not_null = outer_table.is_some_and(|outer| {
-        let outer_phys = super::planbuilder::explain_physical_table(outer)
-            .unwrap_or_else(|| outer.to_string());
+        let outer_phys =
+            super::planbuilder::explain_physical_table(outer).unwrap_or_else(|| outer.to_string());
         outer_keys.len() == keys.len()
             && outer_keys
                 .iter()
@@ -1619,9 +1612,7 @@ fn from_exists_semi_join_rewrite(
             expr.clone()
         }
     };
-    let on = ExprNode::compose_cnf(
-        on.split_cnf_all().iter().map(orient_on).collect(),
-    )?;
+    let on = ExprNode::compose_cnf(on.split_cnf_all().iter().map(orient_on).collect())?;
     // A single clustered integer handle can be scanned in key order, letting
     // the de-dup aggregate run as a streaming aggregation.
     let stream_handle = keys.len() == 1
@@ -1634,9 +1625,7 @@ fn from_exists_semi_join_rewrite(
     if let Some(filter) = inner_nulls {
         right = push_isnull_filter(right, filter);
     }
-    if stream_handle
-        && let Some(ordered) = clean_ordered_handle_reader(&right)
-    {
+    if stream_handle && let Some(ordered) = clean_ordered_handle_reader(&right) {
         right = ordered;
     }
     let scan_est = super::explain::est_rows(&right);
@@ -1695,9 +1684,7 @@ fn table_column_not_null(
                 .iter()
                 .find(|col| col.name.o().eq_ignore_ascii_case(column))
         })
-        .is_some_and(|col| {
-            col.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0
-        })
+        .is_some_and(|col| col.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0)
 }
 
 fn from_exists_cte(not: bool, query: &SelectStmt, outer_table: Option<&str>) -> Option<SemiSpec> {
@@ -1792,7 +1779,6 @@ fn not_isnull_for_eq(on: &ExprNode, table: &str) -> Option<ExprNode> {
     }
     None
 }
-
 
 /// Subquery-side table reader: honor a partitioned table's `PARTITION (pN)`
 /// list and partition-key predicates instead of reading every partition.
@@ -2644,36 +2630,6 @@ fn nullable_not_isnull_cols(
                 .find(|c| c.name.o().eq_ignore_ascii_case(&name))
                 .is_some_and(|c| c.field_type.flag & 1 == 0);
             if !nullable {
-                continue;
-            }
-            seen.push((table.to_string(), name.clone()));
-            filters.push(ExprNode::Unary(UnaryOpExpr {
-                op: Op::Not,
-                expr: Box::new(ExprNode::IsNull(IsNullExpr {
-                    expr: Box::new(ExprNode::Column(ColumnNameExpr {
-                        schema: None,
-                        table: Some(table.to_string()),
-                        name,
-                    })),
-                    not: false,
-                })),
-            }));
-        }
-    }
-    ExprNode::compose_cnf(filters)
-}
-
-fn not_isnull_cols(exprs: &[ExprNode], table: &str) -> Option<ExprNode> {
-    let mut seen = Vec::new();
-    let mut filters = Vec::new();
-    for expr in exprs {
-        for (t, name) in expr.referenced_columns() {
-            if !t.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(table)) {
-                continue;
-            }
-            if seen.iter().any(|(tn, cn): &(String, String)| {
-                tn.eq_ignore_ascii_case(table) && cn.eq_ignore_ascii_case(&name)
-            }) {
                 continue;
             }
             seen.push((table.to_string(), name.clone()));

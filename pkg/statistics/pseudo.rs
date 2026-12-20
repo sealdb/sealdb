@@ -1057,8 +1057,7 @@ fn contains_explicit_collation(expr: &ExprNode) -> bool {
         ExprNode::Unary(u) => contains_explicit_collation(&u.expr),
         ExprNode::Cast(c) => contains_explicit_collation(&c.expr),
         ExprNode::InList(i) => {
-            contains_explicit_collation(&i.expr)
-                || i.list.iter().any(contains_explicit_collation)
+            contains_explicit_collation(&i.expr) || i.list.iter().any(contains_explicit_collation)
         }
         ExprNode::Between(b) => {
             contains_explicit_collation(&b.expr)
@@ -1213,12 +1212,8 @@ impl NumericDomain {
             sealdb_types::TYPE_INT24 => (-8_388_608, 8_388_607),
             sealdb_types::TYPE_LONG if ft.is_unsigned() => (0, 4_294_967_295),
             sealdb_types::TYPE_LONG => (-2_147_483_648, 2_147_483_647),
-            sealdb_types::TYPE_LONG_LONG if ft.is_unsigned() => {
-                (0, 18_446_744_073_709_551_615)
-            }
-            sealdb_types::TYPE_LONG_LONG => {
-                (-9_223_372_036_854_775_808, 9_223_372_036_854_775_807)
-            }
+            sealdb_types::TYPE_LONG_LONG if ft.is_unsigned() => (0, 18_446_744_073_709_551_615),
+            sealdb_types::TYPE_LONG_LONG => (-9_223_372_036_854_775_808, 9_223_372_036_854_775_807),
             _ => return None,
         };
         Some(Self { min, max })
@@ -1244,7 +1239,11 @@ fn i128_as_datum(value: i128) -> Datum {
     }
 }
 
-fn clamp_bounds_to_domain(mut low: Option<(Datum, bool)>, mut high: Option<(Datum, bool)>, domain: NumericDomain) -> Option<Bounds> {
+fn clamp_bounds_to_domain(
+    mut low: Option<(Datum, bool)>,
+    mut high: Option<(Datum, bool)>,
+    domain: NumericDomain,
+) -> Option<Bounds> {
     if let (Some((lo, true)), Some((hi, true))) = (&low, &high)
         && lo.compare(hi) == Ordering::Equal
     {

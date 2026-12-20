@@ -11459,7 +11459,7 @@ fn check_expr_subqueries_ofgb(
             check_expr_subqueries_ofgb(&is_null.expr, current_db, is, new_check)
         }
         ExprNode::Case(case) => {
-            for operand in &case.operand {
+            if let Some(operand) = &case.operand {
                 check_expr_subqueries_ofgb(operand, current_db, is, new_check)?;
             }
             for (when, then) in &case.when_then {
@@ -12348,47 +12348,6 @@ fn classify_join_conditions(
         }
     }
     class
-}
-
-/// `USING (col)` connections inside a bushy `from_item` tree.
-fn collect_using_pairs(
-    item: Option<&sealdb_parser::ast::FromItem>,
-    out: &mut Vec<(String, String, String)>,
-) {
-    let Some(sealdb_parser::ast::FromItem::Join {
-        left,
-        right,
-        using_cols,
-        ..
-    }) = item
-    else {
-        return;
-    };
-    for col in using_cols {
-        for l in from_item_table_names(left) {
-            for r in from_item_table_names(right) {
-                out.push((
-                    l.to_ascii_lowercase(),
-                    r.to_ascii_lowercase(),
-                    col.to_ascii_lowercase(),
-                ));
-            }
-        }
-    }
-    collect_using_pairs(Some(left), out);
-    collect_using_pairs(Some(right), out);
-}
-
-/// Table names in a bushy `from_item` subtree.
-fn from_item_table_names(item: &sealdb_parser::ast::FromItem) -> Vec<String> {
-    match item {
-        sealdb_parser::ast::FromItem::Table(t) => vec![t.name.clone()],
-        sealdb_parser::ast::FromItem::Join { left, right, .. } => {
-            let mut names = from_item_table_names(left);
-            names.extend(from_item_table_names(right));
-            names
-        }
-    }
 }
 
 /// `(l, r)` column pairs from `a = b` conjuncts (top-level `AND` chain).
@@ -23354,9 +23313,7 @@ fn select_has_derived_cte(select: &SelectStmt) -> bool {
 
 /// Columns a CTE exposes (`AS alias` or the expression's name).
 fn cte_output_columns(cte: &sealdb_parser::ast::CommonTableExpression) -> Vec<String> {
-    if !cte.col_name_list.is_empty()
-        && cte.col_name_list.len() == cte.query.fields.len()
-    {
+    if !cte.col_name_list.is_empty() && cte.col_name_list.len() == cte.query.fields.len() {
         return cte.col_name_list.clone();
     }
     cte.query
@@ -24401,10 +24358,10 @@ fn begin_was_stale(session: &Session) -> bool {
 
 /// `use_index(tbl, idx…)` hint arguments from statement text.
 fn use_index_optimizer_hints(text: &str) -> Vec<(String, Vec<String>)> {
+    // `use_index(mis,)` (a trailing/empty index list) still forces the table
+    // scan: keep the table with an empty index list so the planner forbids
+    // every index on it.
     named_index_optimizer_hints(text, "use_index")
-        .into_iter()
-        .filter(|(_, indexes)| !indexes.is_empty())
-        .collect()
 }
 
 /// `hint_name(tbl[, idx…])` arguments from statement text (case-insensitive).
@@ -24880,6 +24837,7 @@ fn try_merge_simple_view(
             // Column refs are rewritten to view exprs; expose the base table
             // name so EXPLAIN / DistSQL use `table:t1` (TiDB MERGE).
             *t = base.clone();
+            t.from_merged_view = true;
             true
         } else {
             false

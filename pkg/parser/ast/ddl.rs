@@ -32,6 +32,8 @@ pub struct TableName {
     pub lateral: bool,
     /// `TABLESAMPLE REGIONS()` on this table factor (TiDB region sampling).
     pub tablesample_regions: bool,
+    /// Set when a simple view was inlined in place of this table factor.
+    pub from_merged_view: bool,
 }
 
 impl TableName {
@@ -50,6 +52,7 @@ impl TableName {
             no_index_lookup_pushdown: false,
             lateral: false,
             tablesample_regions: false,
+            from_merged_view: false,
         }
     }
 

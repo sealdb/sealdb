@@ -14,9 +14,7 @@ use sealdb_errno::{
 };
 use sealdb_infoschema::InfoSchema;
 use sealdb_kv::Storage;
-use sealdb_meta::{
-    ListInEntry, Mutator, PartitionDefinition, PartitionInfo, PartitionType, TableInfo,
-};
+use sealdb_meta::{Mutator, PartitionDefinition, PartitionInfo, PartitionType, TableInfo};
 use sealdb_parser::ast::{
     ExprNode, IndexUpdate, PartitionDef, PartitionOption, PartitionType as AstPartitionType,
     TableName,

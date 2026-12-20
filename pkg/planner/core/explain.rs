@@ -1066,14 +1066,6 @@ fn descendant_table_access<'a>(
     ""
 }
 
-/// Number of projected expressions in a Projection `operator info` string.
-fn count_projection_exprs(info: &str) -> usize {
-    if info.trim().is_empty() {
-        return 0;
-    }
-    count_conjuncts(info)
-}
-
 /// Parse net `rowsize(N)` out of a TableReader/IndexReader cost formula.
 /// Avoids matching the `rowsize` suffix inside `logrowsize(…)`.
 fn parse_rowsize_from_formula(formula: &str) -> Option<f64> {
@@ -13050,11 +13042,11 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
                 {
                     let collation = String::from_utf8_lossy(coll).to_ascii_lowercase();
                     let qualifier = col.table.as_deref().unwrap_or(table);
-                    let field_type = crate::core::planbuilder::explain_column_type(
-                        qualifier,
-                        &col.name,
-                    )
-                    .or_else(|| crate::core::planbuilder::explain_column_type_any(&col.name));
+                    let field_type =
+                        crate::core::planbuilder::explain_column_type(qualifier, &col.name)
+                            .or_else(|| {
+                                crate::core::planbuilder::explain_column_type_any(&col.name)
+                            });
                     if let Some(field_type) = field_type
                         && !field_type.collate.eq_ignore_ascii_case(&collation)
                     {
@@ -15521,15 +15513,11 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         PhysicalPlan::TableReader {
             filter_est: Some(est),
             pushed,
-            table,
             row_count,
             stats_pseudo,
             range_scan,
             ..
         } => {
-            if std::env::var("SEALDB_DEBUG_CLUSTERRANGE").is_ok() {
-                eprintln!("ESTROWS TableReader {table} filter_est={est}");
-            }
             // Prefer the TiDB string-match factor over a stale 0.8 filter_est,
             // and the cross-table equality pseudo rate (`1/1000`) for a
             // correlated `outer.k = inner.k` pushed into the probe scan.
@@ -16284,7 +16272,12 @@ fn eq_operand_table(operand: &str) -> Option<&str> {
     Some(table)
 }
 
-fn swap_eq_key_build_first(key: &str, probe: &str, build: &str) -> String {
+fn swap_eq_key_build_first(
+    key: &str,
+    probe: &str,
+    build: &str,
+    allow_build_column: bool,
+) -> String {
     let Some(rest) = key.strip_prefix("eq(") else {
         return key.to_string();
     };
@@ -16294,11 +16287,16 @@ fn swap_eq_key_build_first(key: &str, probe: &str, build: &str) -> String {
     let Some((left, right)) = rest.split_once(", ") else {
         return key.to_string();
     };
-    let (Some(left_tbl), Some(right_tbl)) = (eq_operand_table(left), eq_operand_table(right))
-    else {
-        return key.to_string();
-    };
-    if left_tbl.eq_ignore_ascii_case(probe) && right_tbl.eq_ignore_ascii_case(build) {
+    let left_tbl = eq_operand_table(left);
+    let right_tbl = eq_operand_table(right);
+    let is_table =
+        |tbl: Option<&str>, name: &str| tbl.is_some_and(|tbl| tbl.eq_ignore_ascii_case(name));
+    if is_table(left_tbl, probe) && is_table(right_tbl, build) {
+        return format!("eq({right}, {left})");
+    }
+    // A plain expression/plan-column operand (`Column#N`) has no table name;
+    // on an inlined derived build side it belongs to the build and moves first.
+    if allow_build_column && is_table(left_tbl, probe) && right_tbl.is_none() {
         return format!("eq({right}, {left})");
     }
     key.to_string()
@@ -16632,35 +16630,53 @@ fn hash_join_explain_info(
     // TiDB stores an inner HashJoin's equality as `eq(build, probe)` once join
     // reorder picked the smaller side as build; an unanalyzed pair keeps the
     // original (ON/WHERE) order. Outer joins never reorder and keep ON order.
-    // Only a two-table reorder counts (both children are bare accesses): the
-    // build of a semi-join-rewrite aggregate keeps the ON order. An inlined
-    // flat derived table is a bare access too (`gad ⋈ (select … from dd)`).
-    fn bare_read(plan: &PhysicalPlan) -> bool {
+    // The build of a semi-join-rewrite aggregate (a `HashAgg` that only
+    // re-exposes its group key via `firstrow`) keeps the ON order; a derived
+    // table with real aggregation (or a TopN) still follows join reorder.
+    fn build_reorderable(plan: &PhysicalPlan, derived: bool) -> bool {
         match plan {
             PhysicalPlan::TableReader { .. }
             | PhysicalPlan::IndexReader { .. }
             | PhysicalPlan::IndexLookUpReader { .. } => true,
             PhysicalPlan::CTE {
                 seed, inline: true, ..
-            } => bare_read(seed),
+            } => build_reorderable(seed, true),
             // Dirty-read UnionScan is transparent for build/probe key orient.
             PhysicalPlan::UnionScan { child, .. }
             | PhysicalPlan::Projection { child, .. }
-            | PhysicalPlan::Selection { child, .. } => bare_read(child),
+            | PhysicalPlan::Selection { child, .. } => build_reorderable(child, derived),
+            PhysicalPlan::TopN { child, .. } => derived && build_reorderable(child, derived),
+            PhysicalPlan::HashAgg { child, info, .. } => {
+                let has_real_agg = info
+                    .split("funcs:")
+                    .skip(1)
+                    .any(|part| !part.trim_start().starts_with("firstrow("));
+                derived && has_real_agg && build_reorderable(child, derived)
+            }
+            _ => false,
+        }
+    }
+    fn has_inline_cte(plan: &PhysicalPlan) -> bool {
+        match plan {
+            PhysicalPlan::CTE { inline: true, .. } => true,
+            PhysicalPlan::UnionScan { child, .. }
+            | PhysicalPlan::Projection { child, .. }
+            | PhysicalPlan::Selection { child, .. }
+            | PhysicalPlan::TopN { child, .. }
+            | PhysicalPlan::HashAgg { child, .. } => has_inline_cte(child),
             _ => false,
         }
     }
     if matches!(tp, JoinType::Inner)
-        && bare_read(_left)
-        && bare_read(_right)
+        && build_reorderable(_left, false)
+        && build_reorderable(_right, false)
         && est_rows(_right) + f64::EPSILON < est_rows(_left)
         && let (Some(probe_tbl), Some(build_tbl)) = (
             single_table_orig_name(_left),
             single_table_orig_name(_right),
         )
     {
-        // Table labels are the FROM aliases (`gad`), while the rendered keys are
-        // qualified with the OrigTblName (`st`); compare against both.
+        let allow_build_column = has_inline_cte(_right);
         let probe_phys = super::planbuilder::explain_physical_table(probe_tbl)
             .unwrap_or_else(|| probe_tbl.to_string());
         let build_phys = super::planbuilder::explain_physical_table(build_tbl)
@@ -16668,12 +16684,12 @@ fn hash_join_explain_info(
         equal_keys = equal_keys
             .into_iter()
             .map(|key| {
-                let swapped = swap_eq_key_build_first(&key, &probe_phys, &build_phys);
-                if swapped == key {
-                    swap_eq_key_build_first(&key, probe_tbl, build_tbl)
-                } else {
-                    swapped
+                let swapped =
+                    swap_eq_key_build_first(&key, &probe_phys, &build_phys, allow_build_column);
+                if swapped != key {
+                    return swapped;
                 }
+                swap_eq_key_build_first(&key, probe_tbl, build_tbl, allow_build_column)
             })
             .collect();
     }

@@ -1556,9 +1556,12 @@ impl ExecutorBuilder {
                     PhysicalPlan::HashAgg { info, .. } if dedup_from_agg_info(info).is_some()
                 ));
         let semi_rewrite_inner = matches!(tp, JoinType::Inner)
-            && stmt
-                .as_select()
-                .is_some_and(|select| select.text.to_ascii_lowercase().contains("semi_join_rewrite"));
+            && stmt.as_select().is_some_and(|select| {
+                select
+                    .text
+                    .to_ascii_lowercase()
+                    .contains("semi_join_rewrite")
+            });
         let exec_tp = if in_rewrite || semi_rewrite_inner {
             JoinType::Semi
         } else {

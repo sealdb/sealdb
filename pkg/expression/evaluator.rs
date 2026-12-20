@@ -588,15 +588,15 @@ fn compare_datums(left: &Datum, right: &Datum) -> Result<std::cmp::Ordering> {
         // binary stays byte-ordered.
         if l_ok != r_ok {
             if !l_ok {
-                ensure_utf8mb4_convertible(&lb)?;
+                ensure_utf8mb4_convertible(lb)?;
             }
             if !r_ok {
-                ensure_utf8mb4_convertible(&rb)?;
+                ensure_utf8mb4_convertible(rb)?;
             }
         }
         let mode = collation_mode();
         if mode != CollateMode::Bin {
-            return Ok(compare_bytes(mode, &lb, &rb));
+            return Ok(compare_bytes(mode, lb, rb));
         }
     }
     // A binary literal compared with a string takes the string's charset, so
@@ -2919,13 +2919,6 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             };
             Ok(bool_datum(matched))
         }
-        // `expr COLLATE <name>`: collation is a comparison attribute, so
-        // evaluating the operand keeps its value. An aggregate argument depends
-        // on this (`min(a collate utf8mb4_bin)`).
-        "__collate" => match func.args.first() {
-            Some(arg) => eval_expr_with_row(arg, schema, row),
-            None => Ok(Datum::Null),
-        },
         // MySQL `CONVERT(expr USING cs)` is handled above (`__CONVERT_USING`).
         "__STR_BETWEEN" => {
             if func.args.len() != 4 {
@@ -3412,7 +3405,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 return Ok(Datum::Null);
             }
             let text = String::from_utf8_lossy(&v.as_bytes()).into_owned();
-            let padded = if text.len() % 2 == 0 {
+            let padded = if text.len().is_multiple_of(2) {
                 text
             } else {
                 format!("0{text}")
@@ -4129,7 +4122,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 + i64::from(t.second)
         }),
         // MySQL `QUARTER(date)`: 1..4.
-        "QUARTER" => eval_date_part(func, schema, row, |t| i64::from((t.month + 2) / 3)),
+        "QUARTER" => eval_date_part(func, schema, row, |t| i64::from(t.month.div_ceil(3))),
         // MySQL `DATEDIFF(expr1, expr2)`: day difference using date parts only.
         "DATEDIFF" => {
             if func.args.len() != 2 {
@@ -4188,7 +4181,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             match &value {
                 Datum::I64(v) => return Ok(Datum::I64(truncate_int(*v, scale))),
                 Datum::U64(v) => return Ok(Datum::U64(truncate_uint(*v, scale))),
-                Datum::Year(v) => return Ok(Datum::I64(truncate_int(i64::from(*v), scale))),
+                Datum::Year(v) => return Ok(Datum::I64(truncate_int(*v, scale))),
                 _ => {}
             }
             let decimal = match &value {
@@ -4757,12 +4750,11 @@ fn round_i64(value: i64, digits: i32) -> i64 {
     let shift = (-digits).min(18) as u32;
     let factor = 10i64.checked_pow(shift).unwrap_or(i64::MAX);
     let half = factor / 2;
-    let rounded = if value >= 0 {
+    if value >= 0 {
         (value + half) / factor * factor
     } else {
         (value - half) / factor * factor
-    };
-    rounded
+    }
 }
 
 /// `ROUND(decimal, d)`: `d >= 0` rounds the fractional part (TiDB keeps the
@@ -5011,7 +5003,7 @@ pub fn json_arg_value(datum: &Datum) -> serde_json::Value {
         Datum::Decimal(d) => {
             let text = d.to_string();
             serde_json::from_str::<serde_json::Value>(&text)
-                .unwrap_or_else(|_| serde_json::Value::String(text))
+                .unwrap_or(serde_json::Value::String(text))
         }
         Datum::Bytes(bytes) | Datum::Bit(bytes) => {
             match serde_json::from_slice::<serde_json::Value>(bytes) {
@@ -5026,10 +5018,10 @@ pub fn json_arg_value(datum: &Datum) -> serde_json::Value {
 
 /// JSON equality with MySQL's numeric coercion (`1` matches `1.0`).
 fn json_value_eq(left: &serde_json::Value, right: &serde_json::Value) -> bool {
-    if let (serde_json::Value::Number(a), serde_json::Value::Number(b)) = (left, right) {
-        if let (Some(a), Some(b)) = (a.as_f64(), b.as_f64()) {
-            return a == b;
-        }
+    if let (serde_json::Value::Number(a), serde_json::Value::Number(b)) = (left, right)
+        && let (Some(a), Some(b)) = (a.as_f64(), b.as_f64())
+    {
+        return a == b;
     }
     left == right
 }
@@ -5586,10 +5578,8 @@ fn json_search_value(
                 json_search_value(child, &child_path, needle, escape, one, out);
             }
         }
-        serde_json::Value::String(text) => {
-            if json_search_match(text, needle, escape) {
-                out.push(path.to_string());
-            }
+        serde_json::Value::String(text) if json_search_match(text, needle, escape) => {
+            out.push(path.to_string());
         }
         _ => {}
     }
@@ -6955,7 +6945,7 @@ fn eval_regexp_substr(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
     };
     let re = build_mysql_regexp(&args.pattern, &args.match_type)?;
     match regexp_find_nth(&re, &args.text, args.pos, args.occurrence) {
-        Some((start, end)) => Ok(Datum::Bytes(args.text[start..end].as_bytes().to_vec())),
+        Some((start, end)) => Ok(Datum::Bytes(args.text.as_bytes()[start..end].to_vec())),
         None => Ok(Datum::Null),
     }
 }
@@ -7221,13 +7211,12 @@ fn eval_weight_string(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
     // The executor's trailing collation literal is the only string argument at
     // the end that is not the `CHAR`/`BINARY` keyword.
     let mut collation = String::from("utf8mb4_bin");
-    if let Some(last) = rest.last() {
-        if let Some(text) = weight_string_literal(last) {
-            if looks_like_collation(&text) {
-                collation = text;
-                rest.pop();
-            }
-        }
+    if let Some(last) = rest.last()
+        && let Some(text) = weight_string_literal(last)
+        && looks_like_collation(&text)
+    {
+        collation = text;
+        rest.pop();
     }
     let kind = rest
         .first()
@@ -7878,10 +7867,10 @@ fn extract_temporal(value: &Datum) -> Option<Time> {
         ..FieldType::default()
     };
     if let Ok(Datum::Time(mut t)) = value.cast(&datetime) {
-        if matches!(t.tp, TimeType::Timestamp) {
-            if let Ok(local) = utc_to_session_local(t) {
-                t = local;
-            }
+        if matches!(t.tp, TimeType::Timestamp)
+            && let Ok(local) = utc_to_session_local(t)
+        {
+            t = local;
         }
         return Some(t);
     }
@@ -8299,7 +8288,7 @@ fn interval_amount(d: &Datum) -> Result<Option<i64>> {
     };
     match d {
         Datum::I64(v) => Ok(Some(*v)),
-        Datum::Year(v) => Ok(Some(i64::from(*v))),
+        Datum::Year(v) => Ok(Some(*v)),
         Datum::U64(v) => match i64::try_from(*v) {
             Ok(v) => Ok(Some(v)),
             Err(_) if strict_dml() => Err(Error::new(
@@ -9157,10 +9146,8 @@ fn eval_add_sub_time(
     }
     // MySQL normalises the zero month/day of a partial date (`2024-0-1` is
     // 2023-12-01, `2024-1-0` is 2023-12-31) before the arithmetic.
-    if t.month == 0 || t.day == 0 {
-        if !normalize_zero_date(&mut t) {
-            return Ok(Datum::Null);
-        }
+    if (t.month == 0 || t.day == 0) && !normalize_zero_date(&mut t) {
+        return Ok(Datum::Null);
     }
     t.tp = TimeType::Datetime;
     match add_micros(t, signed) {
@@ -10196,7 +10183,7 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
         if trimmed.len() < 2 || !trimmed.starts_with('"') || !trimmed.ends_with('"') {
             return Ok(Datum::Null);
         }
-        let inner = trimmed[1..trimmed.len() - 1].as_bytes().to_vec();
+        let inner = trimmed.as_bytes()[1..trimmed.len() - 1].to_vec();
         return Datum::Bytes(inner).cast(&ft);
     }
     // `CAST(bit AS CHAR)`: raw bytes; invalid utf8mb4 becomes NULL (3854).
@@ -10462,7 +10449,7 @@ fn decimal_of(d: &Datum) -> Result<MyDecimal> {
         Datum::Decimal(dec) => Ok(dec.clone()),
         Datum::I64(v) => Ok(MyDecimal::from_i64(*v)),
         Datum::U64(v) => Ok(MyDecimal::from_i64(*v as i64)),
-        Datum::Year(v) => Ok(MyDecimal::from_i64(i64::from(*v))),
+        Datum::Year(v) => Ok(MyDecimal::from_i64(*v)),
         Datum::Enum(e) => Ok(MyDecimal::from_i64(e.number as i64)),
         other => MyDecimal::parse(&format!("{}", other.as_f64()?)),
     }

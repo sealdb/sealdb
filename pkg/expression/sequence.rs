@@ -7,19 +7,22 @@
 use sealdb_errno::{Error, Result};
 use std::cell::RefCell;
 
+type SequenceValueFn = Box<dyn FnMut(&str, &str) -> Result<i64>>;
+type SequenceSetvalFn = Box<dyn FnMut(&str, &str, i64) -> Result<Option<i64>>>;
+
 /// Catalog/session callbacks for the three sequence builtins.
 pub struct SequenceHooks {
     /// Current database, used when a call site names the sequence without a
     /// schema (`nextval(seq)`).
     pub current_db: String,
     /// `NEXTVAL(seq)`: allocate the next value.
-    pub nextval: Box<dyn FnMut(&str, &str) -> Result<i64>>,
+    pub nextval: SequenceValueFn,
     /// `LASTVAL(seq)`: the value this session last took from the sequence.
-    pub lastval: Box<dyn FnMut(&str, &str) -> Result<i64>>,
+    pub lastval: SequenceValueFn,
     /// `SETVAL(seq, value)`: `Ok(Some(v))` for the first call in the
     /// statement, `Ok(None)` afterwards (TiDB evaluates `setval` once and
     /// yields NULL for the remaining rows).
-    pub setval: Box<dyn FnMut(&str, &str, i64) -> Result<Option<i64>>>,
+    pub setval: SequenceSetvalFn,
 }
 
 thread_local! {

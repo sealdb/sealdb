@@ -1,7 +1,5 @@
 //! LIST / LIST COLUMNS partition value conversion and validation (TiDB parity).
-use sealdb_errno::{
-    ERR_NO_PARTITION_FOR_GIVEN_VALUE, ERR_UNSUPPORTED_DDL_OPERATION, Error, Result,
-};
+use sealdb_errno::{ERR_UNSUPPORTED_DDL_OPERATION, Error, Result};
 use sealdb_meta::{ListInEntry, ListLiteral, PartitionDefinition, TableInfo};
 use sealdb_parser::ast::{
     ListInEntry as AstListInEntry, ListLiteral as AstListLiteral, PartitionDef,

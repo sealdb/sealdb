@@ -516,7 +516,10 @@ impl PartitionInfo {
         // can never satisfy the constraints is excluded; DEFAULT always stays
         // (its tuples are unknown).
         if self.tp == PartitionType::List && self.columns.len() > 1 {
-            return Some(self.prune_list_columns_multi(expr).unwrap_or_else(|| self.physical_ids()));
+            return Some(
+                self.prune_list_columns_multi(expr)
+                    .unwrap_or_else(|| self.physical_ids()),
+            );
         }
         // Folded boolean constants from predicate simplification.
         if let ExprNode::Value(_) = expr {
@@ -595,11 +598,8 @@ impl PartitionInfo {
                         right: Box::new(ExprNode::Value(ValueExpr { datum: value })),
                         single_cnf_item: false,
                     });
-                    if let Some(part) = self.prune_expr(&point) {
-                        ids = union(&ids, &part);
-                    } else {
-                        return None;
-                    }
+                    let part = self.prune_expr(&point)?;
+                    ids = union(&ids, &part);
                 }
                 return Some(ids);
             }
@@ -847,8 +847,8 @@ impl PartitionInfo {
         }
         // Build the cartesian product iteratively.
         let mut rows: Vec<Vec<Datum>> = vec![Vec::new()];
-        for col in 0..depth {
-            let vals = points[col].as_ref()?;
+        for point in points.iter().take(depth) {
+            let vals = point.as_ref()?;
             let mut next = Vec::with_capacity(rows.len() * vals.len());
             for prefix in &rows {
                 for v in vals {
@@ -873,10 +873,9 @@ impl PartitionInfo {
                     &q_hi,
                     hi_inc,
                     self.collation_ci,
-                ) {
-                    if !ids.contains(&def.id) {
-                        ids.push(def.id);
-                    }
+                ) && !ids.contains(&def.id)
+                {
+                    ids.push(def.id);
                 }
                 part_lo = Some(part_hi);
             }
@@ -1960,7 +1959,7 @@ fn range_columns_query_overlaps(
     // the partition — TiDB over-approximates that case.
     let part_before_q_end = match part_lo {
         None => true,
-        Some(lo) => bound_strings_cmp_query(lo, q_hi, ci).map_or(false, |ord| match ord {
+        Some(lo) => bound_strings_cmp_query(lo, q_hi, ci).is_some_and(|ord| match ord {
             Ordering::Less => true,
             Ordering::Equal => q_hi_inc,
             Ordering::Greater => false,
@@ -2147,19 +2146,11 @@ fn collect_list_column_constraints(
     expr: &ExprNode,
     constraints: &mut [Option<Vec<ListLiteral>>],
 ) -> bool {
-    fn constrain(
-        slot: &mut Option<Vec<ListLiteral>>,
-        values: Vec<ListLiteral>,
-        ci: bool,
-    ) {
+    fn constrain(slot: &mut Option<Vec<ListLiteral>>, values: Vec<ListLiteral>, ci: bool) {
         match slot {
             None => *slot = Some(values),
             Some(current) => {
-                current.retain(|a| {
-                    values
-                        .iter()
-                        .any(|b| list_literal_eq(a, b, ci))
-                });
+                current.retain(|a| values.iter().any(|b| list_literal_eq(a, b, ci)));
             }
         }
     }

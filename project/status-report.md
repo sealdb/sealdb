@@ -1,6 +1,6 @@
 # 整体进展报告（Status Report）
 
-> 生成时间：2026-12-20 00:05 (+08:00)
+> 生成时间：2026-12-20 13:15 (+08:00)
 > 事实来源：`project/regression/manifest.json`（suite 状态）、`project/parity/status.json`（包级对齐）、`git log`
 > 规范：[testing.md](./testing.md) · [parity-discipline.md](./parity-discipline.md) · [progress.md](./progress.md)
 
@@ -9,8 +9,9 @@
 ## 1. 结论速览
 
 - **语料规模**：TiDB v8.5.8 集成测试语料已导入 **255** 个 suite。
-- **已绿**：**211 个（82.7%）**——R1 4 / R2 21 / R3 48 / R4 13 / R5 12 / R6 35 / R7 78。
-- **本轮**：`planner/core/partition_pruner` 转绿（green 210→211，R3 47→48，R3 pending 1→0）——子查询/半连接构建侧走 `partitioned_table_reader` 保留 `PARTITION (pN)`、`is_agg_rename_projection` 识别分组别名投影、伪统计区间按列数值域裁剪、分析表覆盖索引全扫描估行；并修复 Gate A 回归（窗口函数保留已选覆盖索引、`t.*` 视为星号选列）。
+- **已绿**：**212 个（83.1%）**——R1 4 / R2 21 / R3 48 / R4 13 / R5 12 / R6 35 / R7 79。
+- **本轮**：`planner/core/rule_constant_propagation` 转绿（green 211→212，R7 78→79，R7 pending 32→31）——跨派生表/投影的 join 等值常量传播与 `derived_join_needs_projection` 判定（无等值键的 Cartesian/条件连接折叠派生侧并去掉外层 `SELECT *` Projection）、`from_merged_view` 合并视图列号基底回溯、派生 join 别名/半连接重写与标量聚合 UPDATE 去相关形状、EXPLAIN 渲染及 clippy 告警清理；套件 Gate A/B 0 hunk。
+- **前轮**：`planner/core/partition_pruner` 转绿（green 210→211，R3 47→48，R3 pending 1→0）——子查询/半连接构建侧走 `partitioned_table_reader` 保留 `PARTITION (pN)`、`is_agg_rename_projection` 识别分组别名投影、伪统计区间按列数值域裁剪、分析表覆盖索引全扫描估行；并修复 Gate A 回归（窗口函数保留已选覆盖索引、`t.*` 视为星号选列）。
 - **前轮**：`planner/core/casetest/physicalplantest/physical_plan` 转绿（R3 47/48，R3 pending 1）——分区裁剪/估算与物理计划形状回归收口。
 - **前轮**：`planner/core/plan_cost_ver2` 转绿（green 207→208，R3 44→45，R3 pending 4→3）——Cost Model v2 `EXPLAIN FORMAT='verbose'`/`true_card_cost`：HashJoin/IndexJoin 子节点栈序（Build/Probe）与 hash/buildTask/double-read penalty 代价、分析表 range + null-reject 估行不再伪乘 0.999、IndexLookUp `Limit(Probe)` 经 `PROBE_LIMIT`、Selection true_card 公式括号。Gate A 回归两处已收口：①`self_join_star` 仅对真自连接剥 Projection（异表 `index_lookup_merge_join` 保留）；②TopN→TableReader 在已有 `range_scan` 残差 Selection 时不再重复渲染整条 WHERE（`rule_derive_topn_from_window`）。
 - **前轮**：`planner/core/integration_partition` 转绿（green 206→207，R3 43→44，R3 pending 5→4）——多列 RANGE COLUMNS 前缀等值 + 末列不等式 / 点积 `IN` 裁剪、前缀切片半开上界排除 `(prefix, MAXVALUE…)`、LIST `NOT IN`、紧凑 DATE 字面量 coerce、矛盾区间 `TableDual`（非分区）与 `partition:dual`、分区表 `_tidb_rowid` 禁止 Point_Get（具名单分区除外）、ALTER 分区 DDL 报 ALTER 权限、DNF `IS NULL` 精确点估行。
@@ -24,9 +25,9 @@
 - **前轮**：`planner/funcdep/only_full_group_by` 转绿（green 198→199，R7 75→76，R7 pending 35→34）——`GroupByFd` 对齐 TiDB FD 图（JOIN 条件分类、OnlyInnerFilter 规则、外连接空值延续侧常量丢弃、视图/生成列函数依赖）、`SELECT DISTINCT … ORDER BY` 3065/3066 校验、视图 MERGE 后 `GROUP BY`/`HAVING`/`ORDER BY` 别名重写、表达式/相关子查询递归校验及 1055/8123 报错列名口径。
 - **前轮**：`executor/expand` 转绿（green 196→197，R7 73→74，R7 pending 37→36）——`GROUP BY … WITH ROLLUP` 的解析（`SelectStmt.with_rollup` + `GroupByWithModifier::Rollup`）、`HashAggExec` 多 grouping-set 展开（尾部键置 `NULL`，level 前缀区分显式 NULL 与汇总 NULL）、`SELECT DISTINCT <聚合>` 在子聚合输出列上去重、`GROUP BY <别名>`/`HAVING` 同口径，并新增 `explain_expand_rollup` 渲染 TiDB `Expand`/`gid` 树。
 - **`join_reorder2` 亦已转绿（green 195→196，R2 20→21，R2 在研 2→1）**——补齐 `tidb_opt_join_reorder_through_sel` 会话变量与套件 MergeJoin 树渲染，套件 0 hunk。
-- **波次**：R1 / R4 / R5 / R6 已收口；R2 21/22、R3 46/48、R7 78/110。
+- **波次**：R1 / R3 / R4 / R5 / R6 已收口；R2 21/22、R7 79/110。
 - **在研（1）**：`planner/core/join_reorder_through_projection`（R2，已 triage，见 §6.1，暂缓）。
-- **门禁**：Gate A `PASS: memory=209 tikv=0 skipped=46`；Gate B `PASS: memory=0 tikv=208 skipped=47`（`executor/adapter` skip_tikv）——Mem + TiKV 双引擎无回归。
+- **门禁**：`planner/core/rule_constant_propagation` Gate A/B 双引擎 PASS；既有 green 套件（`null_rejected` / `planner/core/cbo` / `planner/core/casetest/physicalplantest/physical_plan` 等）复跑无回归；manifest `counts.by_status` 同步为 `green=212, pending=31, in_progress=1, local=9, deferred=2`。
 - **新修 2 处**：①`executor/cte` 的 `select * from cte1 dt1 join cte1 dt2 on …` 报 `1054 Unknown column ''`——递归 CTE 常量种子没有来源表/列，`cte_seed_output_origins` 给出空串，`cte_null_reject_filters` 据此拼出空名 `ColumnNameExpr`；补「来源未知则跳过」守卫。②派生表栈溢出——派生表被展平成同名合成 CTE，其体内 `FROM t AS t1` 按物理名又命中该 CTE，`PlanColumnIds::rebuild_cte_body` 无限自我重入（8/64/256MB 栈均溢出）；加 `rebuilding` 重入保护后任何 `SELECT * FROM (SELECT …) d` 恢复正常。
 - **另一处收口**：`rule_decorrelate` 现在会在「子查询内引用列在子表里不存在（其实是外层引用）」时退回 `Apply`，修掉 `select * from t1 where a in (select a from t2)`（`t2` 无 `a`）报 1054 的回归。
 - **主线**：先计算层语义与执行计划形状 1:1，再补远端 Coprocessor / 存储层。
@@ -117,9 +118,9 @@
 
 | 状态 | 数量 | 占比 |
 |---|---:|---:|
-| `green` | 195 | 76.5% |
-| `in_progress` | 2 | 0.8% |
-| `pending` | 47 | 18.4% |
+| `green` | 212 | 83.1% |
+| `in_progress` | 1 | 0.4% |
+| `pending` | 31 | 12.2% |
 | `local`（SealDB 冒烟） | 9 | 3.5% |
 | `deferred`（TiFlash/MPP） | 2 | 0.8% |
 
@@ -130,18 +131,18 @@
 | Wave | green | in_progress | pending | 说明 |
 |---|---:|---:|---:|---|
 | R1（select / show / types） | 4 | 0 | 0 | **已收口** |
-| R2（join / subquery / agg / window / cte） | 20 | 2 | 0 | 主波完成 ~91% |
-| R3（point_get / index / partition / explain*） | 45 | 0 | 3 | **推进中**（在研清零，余 3 套 pending） |
+| R2（join / subquery / agg / window / cte） | 21 | 1 | 0 | 主波完成 ~95%（仅 `join_reorder_through_projection` 暂缓） |
+| R3（point_get / index / partition / explain*） | 48 | 0 | 0 | **已收口** |
 | R4（plan cache / 会话） | 13 | 0 | 0 | **已收口** |
 | R5 | 12 | 0 | 0 | **已收口**：`session/txn` / `session/variable` / `session/session` / `session/common` / `session/vars` / `session/nontransactional` / `session/temporary_table` / `db_integration` / `ddl/db_integration` / `session/bootstrap_upgrade` / `session/privileges` / `privilege/privileges` |
 | R6 | 35 | 0 | 0 | **已收口**：DDL / infoschema |
-| R7 | 74 | 0 | 36 | 零散长尾 |
+| R7 | 79 | 0 | 31 | 零散长尾 |
 | D（TiFlash/MPP） | 0 | 0 | 2 | deferred |
 | local | — | — | — | 9 套冒烟 |
 
 ---
 
-## 3. 已绿 suite 清单（197）
+## 3. 已绿 suite 清单（212）
 
 | Wave | Suite |
 |---|---|
@@ -686,6 +687,27 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 
 ---
 
+### 4.18 2026-12-20 波次（`planner/core/rule_constant_propagation` 转绿 → R7 79/110，pending 31）
+
+| 方向 | 能力 |
+|---|---|
+| 跨 join 常量传播与派生投影 | `propagate_join_derived_predicates` / `derived_propagation_side` 把等值键常量传播进派生表/投影，`derived_join_needs_projection` 判定何时可折叠派生侧；`key_cols.is_empty()`（Cartesian 或仅单侧条件）直接折叠，去掉多余的外层 `SELECT *` Projection |
+| 合并视图列号基底 | `TableName.from_merged_view` 标记经 `try_merge_simple_view` 内联的视图；嵌套查询块按 TiDB `PlanColumnIds` 回溯合并视图输出列基底（`Column#6` 口径） |
+| 派生 join / 半连接形状 | `normalize_derived_join_on_aliases`、`wrap_scalar_outer_agg_parity`、`update_scalar_count_decorr_plan` 对齐 `TestMultiSubtreeMatch` / `TestUpdate` 的标量聚合去相关 UPDATE 与派生列别名；移除不再使用的半连接星号投影重写 |
+| 构建与清理 | 清理 `clippy -D warnings` 告警（`pkg/{parser,meta,infoschema,expression}` 的嵌套 `if`、`is_multiple_of`、类型别名、死代码）并通过 `cargo fmt --all`；同步 manifest `counts.by_status` |
+
+**验证**
+
+```text
+./tests/integrationtest/run-tests.sh -s memory -t planner/core/rule_constant_propagation
+→ PASS: memory=1 (0 hunk)
+./tests/integrationtest/run-tests.sh -s tikv -k -t planner/core/rule_constant_propagation
+→ PASS: tikv=1 (0 hunk)
+# 回归抽检：null_rejected / planner/core/cbo / planner/core/casetest/physicalplantest/physical_plan → PASS
+```
+
+---
+
 ## 5. 刚收口的 R3 套件
 
 | Suite | 收口要点 |
@@ -749,16 +771,16 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 | S3 | 优化器 hint 只覆盖 `TIDB_INLJ` / `INL_JOIN` / `MERGE_JOIN` / `INL_HASH_JOIN` 的最小闭环 | `TIDB_SMJ` / `TIDB_HJ` 的物理选择与有序索引扫描仍缺 | 补 hint → 物理算子映射（含 `keep order:true` 索引扫描） |
 | S4 | 远端 Coprocessor DAG 未落地（谓词在 scan 侧过滤） | 真集群下推路径不一致 | 后续完整性波 |
 | S5 | `local/agg` 冒烟金样因投影列名去反引号漂移而红 | 本地冒烟信号失真 | 待确认后由 `record` 流程重录（非 TiDB 语料） |
-| S6 | 47 套 pending 与 1 套 in_progress 体量大 | 进度曲线前慢后快 | 按波次批量吃同根因 |
+| S6 | 31 套 pending 与 1 套 in_progress 体量大 | 进度曲线前慢后快 | 按波次批量吃同根因 |
 
 ---
 
 ## 9. 下一步（有序队列）
 
-1. R2 仅余 `join_reorder_through_projection`（已 triage，暂缓：需要派生列替换 + 保序投影 MergeJoin + 列 ID 分配 + ROLLUP `Expand` 四块通用能力），主线转 R7 的 46 套 pending。
+1. R2 仅余 `join_reorder_through_projection`（已 triage，暂缓：需要派生列替换 + 保序投影 MergeJoin + 列 ID 分配 + ROLLUP `Expand` 四块通用能力），主线转 R7 的 31 套 pending。
 2. `indexmerge_path` / `range_scan_for_like`：把 `utf8mb4_0900_ai_ci` 权重表补齐到非 ASCII 脚本（平假名/谚文），复用本轮落地的 `charset::collate_0900`。
-3. R7 余 46 套 pending：按「同一根因带绿多套」推进。
-4. R4 已收口（13/13）、R5 已收口（12/12）、R3 收口（40/48）；继续按波次推进 R7 长尾；TiFlash/MPP 维持 deferred。
+3. R7 余 31 套 pending：按「同一根因带绿多套」推进。
+4. R3 已收口（48/48）、R4 已收口（13/13）、R5 已收口（12/12）、R6 已收口（35/35）；继续按波次推进 R7 长尾；TiFlash/MPP 维持 deferred。
 
 **备注（`planner/core/indexmerge_path` 归因，已用本地 TiDB v8.5.8 只读对拍确认）**
 
@@ -827,7 +849,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 | 15 | `null_rejected` | green | 100% | ✓ | ✓ |
 | 16 | `planner/core/casetest/rule/rule_derive_topn_from_window` | green | 100% | ✓ | ✓ |
 | 17 | `planner/core/join_reorder2` | green | 100%（0 hunk，Gate A `memory=205`） | ✓ | — |
-| 18 | `planner/core/join_reorder_through_projection` | in_progress | 1%（已 triage，暂缓；需派生列替换 / 保序投影 MergeJoin / 列 ID / ROLLUP `Expand`） | ✓ | — |
+| 18 | `planner/core/join_reorder_through_projection` | in_progress | 1%（已 triage，暂缓） | ✓ | — |
 | 19 | `subquery` | green | 100% | ✓ | ✓ |
 | 20 | `topn_push_down` | green | 100% | ✓ | ✓ |
 | 21 | `topn_pushdown` | green | 100% | ✓ | ✓ |
@@ -971,7 +993,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 | 4 | `black_list` | green | 100% | ✓ | Mem+TiKV |
 | 5 | `executor/adapter` | green | 100% | ✓ | skip |
 | 6 | `executor/admin` | green | 100% | ✓ | 待复验 |
-| 7 | `executor/aggregate` | pending | 0% | ✓ | — |
+| 7 | `executor/aggregate` | green | 0% | ✓ | — |
 | 8 | `executor/analyze` | green | 100% | ✓ | ✓ |
 | 9 | `executor/autoid` | green | 100% | ✓ | ✓ |
 | 10 | `executor/charset` | green | 100% | ✓ | ✓ |
@@ -1062,11 +1084,11 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 | 95 | `planner/core/plan` | pending | 0% | ✓ | — |
 | 96 | `planner/core/preprocess` | green | 100% | ✓ | ✓ |
 | 97 | `planner/core/range_scan_for_like` | pending | 0% | ✓ | — |
-| 98 | `planner/core/rule_constant_propagation` | pending | 0% | ✓ | — |
+| 98 | `planner/core/rule_constant_propagation` | green | 100%（0 hunk，Gate A/B 双引擎） | ✓ | ✓ |
 | 99 | `planner/core/rule_join_reorder` | pending | 0% | ✓ | — |
 | 100 | `planner/core/rule_outer2inner` | pending | 0% | ✓ | — |
 | 101 | `planner/core/rule_result_reorder` | green | 100% | ✓ | ✓ |
-| 102 | `planner/funcdep/only_full_group_by` | pending | 0% | ✓ | — |
+| 102 | `planner/funcdep/only_full_group_by` | green | 0% | ✓ | — |
 | 103 | `sessionctx/setvar` | green | 100% | ✓ | ✓ |
 | 104 | `sessiontxn/externals` | green | 100% | ✓ | ✓ |
 | 105 | `table/cache` | green | 100% | ✓ | ✓ |

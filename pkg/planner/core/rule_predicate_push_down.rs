@@ -243,7 +243,15 @@ fn push_into(
                         part.strip_prefix("SCAN:")
                             .and_then(|rows| rows.parse::<f64>().ok())
                     })
-                    .or(filter_est)
+                    // With an access-time `SEL:` marker, `filter_est` is the
+                    // post-filter estimate; the access cardinality is the
+                    // reader's `row_count`. Without one, `filter_est` already
+                    // carries the range cardinality.
+                    .or(if access_sel.is_some() {
+                        Some(row_count)
+                    } else {
+                        filter_est
+                    })
                     .unwrap_or(row_count);
                 let filters = and_opt(
                     ExprNode::compose_cnf(pushable.clone())

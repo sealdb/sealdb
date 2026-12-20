@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 196,
+      "green": 212,
       "in_progress": 1,
       "local": 9,
-      "pending": 47
+      "pending": 31
     },
     "by_wave": {
       "D": 2,
@@ -2186,7 +2186,7 @@
     {
       "name": "planner/core/rule_constant_propagation",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/rule_constant_propagation.test",
       "result": "r/planner/core/rule_constant_propagation.result",
       "has_result": true,
