@@ -39,6 +39,10 @@ pub fn name_of(code: i32) -> &'static str {
         errcode::ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD => "ErrTruncatedWrongValueForField",
         errcode::ERR_UNKNOWN_FUNCTION => "ErrUnknownFunction",
         errcode::ERR_INVALID_JSON_TEXT => "ErrInvalidJSONText",
+        errcode::ERR_INVALID_DATA_TYPE_FOR_CAST_AS_ARRAY => "ErrInvalidDataTypeForCastAsArray",
+        errcode::ERR_VALUE_OUT_OF_RANGE_FOR_EXPR_INDEX => "ErrValueOutOfRangeForExprIndex",
+        errcode::ERR_INVALID_JSON_VALUE_FOR_CAST => "ErrInvalidJSONValueForCast",
+        errcode::ERR_DATA_TOO_LONG_FOR_EXPR_INDEX => "ErrDataTooLongForExprIndex",
         errcode::ERR_FK_INCOMPATIBLE_COLUMNS => "ErrFKIncompatibleColumns",
         errcode::ERR_WRONG_FK_DEF => "ErrWrongFkDef",
         errcode::ERR_TABLE_MUST_HAVE_COLUMNS => "ErrTableMustHaveColumns",
@@ -278,7 +282,10 @@ pub fn sqlstate_of(code: i32) -> &'static str {
         errcode::ERR_ILLEGAL_VALUE_FOR_TYPE => "22007",
         errcode::ERR_DIVISION_BY_ZERO => "22012",
         errcode::ERR_DATETIME_FUNCTION_OVERFLOW => "22008",
-        errcode::ERR_INVALID_JSON_TEXT | errcode::ERR_INVALID_JSON_TEXT_IN_PARAM => "22032",
+        errcode::ERR_INVALID_JSON_TEXT
+        | errcode::ERR_INVALID_JSON_TEXT_IN_PARAM
+        | errcode::ERR_INVALID_DATA_TYPE_FOR_CAST_AS_ARRAY => "22032",
+        errcode::ERR_INVALID_JSON_VALUE_FOR_CAST => "22018",
         errcode::ERR_SUBQUERY_NO_1_ROW => "21000",
         errcode::ERR_OPERAND_COLUMNS => "21000",
         errcode::ERR_WRONG_NUMBER_OF_COLUMNS_IN_SELECT => "21000",

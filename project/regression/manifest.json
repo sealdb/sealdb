@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 212,
+      "green": 213,
       "in_progress": 1,
       "local": 9,
-      "pending": 31
+      "pending": 30
     },
     "by_wave": {
       "D": 2,
@@ -1336,7 +1336,7 @@
     {
       "name": "expression/multi_valued_index",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/expression/multi_valued_index.test",
       "result": "r/expression/multi_valued_index.result",
       "has_result": true,

@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-20（green 212 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-20（green 213 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -27,7 +27,7 @@
 | R1 | select, show, types/* | `green` | 四套件 Mem+TiKV 全绿；进入 R2 |
 | R2 | join / subquery / agg / window / cte | `in_progress`（21/22） | `cte` / `explain_cte` / `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` / `join_reorder2` green；余 `join_reorder_through_projection`（已 triage，暂缓） |
 | R3 | point_get / index / partition / explain* | `green`（48/48） | 全波收口：partition 系列 + explain 系列 + `planner/core/cbo` / `plan_cost_ver2` / `physical_plan` / `casetest/partition/*` / `integration_partition` / `index_merge` / `util/ranger` 全绿 |
-| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 79/110） | R4/R5/R6 已收口；R7 余 31 套 pending，本轮 `planner/core/rule_constant_propagation` 转绿 |
+| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 80/110） | R4/R5/R6 已收口；R7 余 30 套 pending，本轮 `expression/multi_valued_index` 转绿 |
 | D | *tiflash* / *mpp* | `deferred` | 不丢弃，延后 |
 
 实现纪律：[parity-discipline.md](./parity-discipline.md) — 失败用例 → TiDB 同名包/文件 → SealDB 同路径一比一；生产级清单勾满才升 `green`；禁止改权威 `r/*.result`。
@@ -6397,3 +6397,13 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - **清理与格式**：移除不再使用的 `wrap_semi_join_rewrite_star_projection` / `not_isnull_cols`，清理 `sealdb-{parser,meta,infoschema,expression}` 的 `clippy -D warnings` 告警（`is_multiple_of`、类型别名、嵌套 `if`、死代码），并执行 `cargo fmt --all`。
 - 验证：`-t planner/core/rule_constant_propagation`（memory/tikv）均 PASS；回归抽检 `null_rejected` / `planner/core/cbo` / `planner/core/casetest/physicalplantest/physical_plan` PASS。
 - manifest：`planner/core/rule_constant_propagation` → `green`（green 212，R7 79/110，pending 31；`counts.by_status` 同步为 `green=212, pending=31, in_progress=1, local=9, deferred=2`）。
+
+### 2026-12-20 — `expression/multi_valued_index` 转绿（green 212→213，R7 80/110）
+
+- 套件与 `r/expression/multi_valued_index.result` 逐行一致（0 hunk）：
+  - **DDL 校验**：`pkg/ddl/expr_index.rs` 新增 `is_multi_valued_expr` / `validate_multi_valued_part` / `expr_contains_array_cast`，`pkg/ddl/create_table.rs` 的 `validate_generated_expr` 拒绝生成列中的 array cast；`CAST(… AS … ARRAY)` 仅允许在函数索引顶层键部，嵌套 array cast、普通表达式/子查询/主键中的 array cast 报 1235；单索引多值键部至多一个（1105），`->>` 报 3146，元素类型约束按 3754/3756/3757/3761 口径。
+  - **解析桥**：`pkg/parser/sqlparser_bridge/lower.rs` 增加线程局部 `ALLOW_ARRAY_CAST` 作用域与 `check_array_cast_allowed`，仅 `index_expr_text` 降级期间允许 array cast；外键表达式列名改写保留普通/带引号标识符，表达式键部才替换为 `_V$_<fk>_<pos>`；`lower_primary_key` 先拦截嵌套 array cast。
+  - **DML 校验**：`pkg/executor/insert.rs` 新增 `validate_multi_valued_value`，在隐藏多值索引虚拟列求值后校验 JSON 数组元素：负值 unsigned 报 3752，非法 JSON/类型转换（含 temporal/JSON 文本写入 CHAR/BINARY）报 3903，CHAR/BINARY 长度越界报 3907；`pkg/errno/{errcode,errname}.rs` 补齐 3752/3903/3907 等错误码文案。
+  - **回归修复**：`pkg/planner/core/planbuilder.rs` 修正 LeftOuter/RightOuter 空值拒绝下推方向与「外连接 + 内连接」重排识别，避免自连接/嵌套外连接把 `not(isnull(...))` 误推到保留侧（`select` line 331 与 `planner/core/rule_constant_propagation` 无回归）。
+- 验证：`-t expression/multi_valued_index --status pending`（memory / tikv）均 PASS；回归抽检 `select` / `planner/core/rule_constant_propagation` PASS；全量 Gate A `PASS: memory=222 skipped=33`、Gate B `PASS: tikv=219 skipped=36`，无回归。
+- manifest：`expression/multi_valued_index` → `green`（green 213，R7 80/110，pending 30；`counts.by_status` 同步为 `green=213, pending=30, in_progress=1, local=9, deferred=2`）。

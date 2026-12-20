@@ -5,14 +5,14 @@ use crate::table_reader::scan_table;
 use sealdb_domain::Domain;
 use sealdb_errno::{
     ERR_AMBIGUOUS_COLUMN, ERR_AUTOINC_READ_FAILED, ERR_BAD_FIELD, ERR_BAD_NULL,
-    ERR_DATA_OUT_OF_RANGE, ERR_DATA_TOO_LONG, ERR_DUP_ENTRY, ERR_FIELD_NOT_DEFAULT,
-    ERR_FIELD_SPECIFIED_TWICE, ERR_INVALID_AUTO_RANDOM, ERR_NO_DB,
-    ERR_NO_PARTITION_FOR_GIVEN_VALUE, ERR_NO_SUCH_TABLE,
-    ERR_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN, ERR_RECORD_FILE_FULL,
+    ERR_DATA_OUT_OF_RANGE, ERR_DATA_TOO_LONG, ERR_DATA_TOO_LONG_FOR_EXPR_INDEX, ERR_DUP_ENTRY,
+    ERR_FIELD_NOT_DEFAULT, ERR_FIELD_SPECIFIED_TWICE, ERR_INVALID_AUTO_RANDOM,
+    ERR_INVALID_JSON_VALUE_FOR_CAST, ERR_NO_DB, ERR_NO_PARTITION_FOR_GIVEN_VALUE,
+    ERR_NO_SUCH_TABLE, ERR_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN, ERR_RECORD_FILE_FULL,
     ERR_ROW_DOES_NOT_MATCH_GIVEN_PARTITION_SET, ERR_TRUNCATED_WRONG_VALUE,
     ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD, ERR_UNKNOWN_ERROR, ERR_UNKNOWN_PARTITION,
-    ERR_WARN_DATA_OUT_OF_RANGE, ERR_WARN_DATA_TRUNCATED, ERR_WRONG_VALUE_COUNT_ON_ROW, Error,
-    Result,
+    ERR_VALUE_OUT_OF_RANGE_FOR_EXPR_INDEX, ERR_WARN_DATA_OUT_OF_RANGE, ERR_WARN_DATA_TRUNCATED,
+    ERR_WRONG_VALUE_COUNT_ON_ROW, Error, Result,
 };
 use sealdb_expression::{eval_expr_with_row, locate_partition_for_row};
 use sealdb_kv::{LockWait, TxnHandle};
@@ -1723,6 +1723,15 @@ pub(crate) fn fill_generated_columns(
                 && c.target.trim().to_ascii_uppercase().ends_with("ARRAY")
             {
                 let raw = eval_expr_with_row(&c.expr, &schema, values)?;
+                if col.hidden {
+                    let index_name = info
+                        .indices
+                        .iter()
+                        .find(|idx| idx.columns.iter().any(|ic| ic.offset == col.offset))
+                        .map(|idx| idx.name.o().to_string())
+                        .unwrap_or_default();
+                    validate_multi_valued_value(&c.target, &raw, &index_name, cast_row_no())?;
+                }
                 values[offset] = Datum::Bytes(canonical_array_text(&raw).into_bytes());
                 continue;
             }
@@ -3237,6 +3246,155 @@ fn indexed_part_value(column: &sealdb_meta::IndexColumn, value: &Datum) -> Datum
         Err(_) => bytes[..bytes.len().min(length)].to_vec(),
     };
     Datum::Bytes(truncated)
+}
+
+/// Validate one JSON value against a multi-valued index element type, matching
+/// TiDB `castAsArray`: invalid elements report 3903, out-of-range integers
+/// 3752 and overlong CHAR/BINARY strings 3907.
+fn validate_multi_valued_value(
+    target: &str,
+    value: &Datum,
+    index_name: &str,
+    row_no: usize,
+) -> Result<()> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let lower = target.trim().to_ascii_lowercase();
+    let base = lower
+        .strip_suffix("array")
+        .map(str::trim)
+        .unwrap_or(lower.as_str());
+    let text = match value {
+        Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+        Datum::I64(n) => format!("[{n}]"),
+        Datum::U64(n) => format!("[{n}]"),
+        other => other.display(),
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+        return Ok(());
+    };
+    let serde_json::Value::Array(items) = parsed else {
+        return Ok(());
+    };
+    let invalid = || {
+        Error::new(
+            ERR_INVALID_JSON_VALUE_FOR_CAST,
+            format!("Invalid JSON value for CAST for expression index '{index_name}'"),
+        )
+    };
+    let out_of_range = || {
+        Error::new(
+            ERR_VALUE_OUT_OF_RANGE_FOR_EXPR_INDEX,
+            format!("Value is out of range for expression index '{index_name}' at row {row_no}"),
+        )
+    };
+    let too_long = || {
+        Error::new(
+            ERR_DATA_TOO_LONG_FOR_EXPR_INDEX,
+            format!("Data too long for expression index '{index_name}'"),
+        )
+    };
+    for item in &items {
+        match base {
+            "signed" | "bigint" => {
+                if !matches!(
+                    item,
+                    serde_json::Value::Number(n) if n.is_i64() || n.is_u64()
+                ) {
+                    return Err(invalid());
+                }
+            }
+            "unsigned" => match item {
+                serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => {
+                    if let Some(i) = n.as_i64()
+                        && i < 0
+                    {
+                        return Err(out_of_range());
+                    }
+                }
+                _ => return Err(invalid()),
+            },
+            "double" | "real" => {
+                if !matches!(item, serde_json::Value::Number(_)) {
+                    return Err(invalid());
+                }
+            }
+            "date" => match item {
+                serde_json::Value::String(s) => {
+                    if s.contains(':') || sealdb_types::parse_date_literal(s).is_err() {
+                        return Err(invalid());
+                    }
+                }
+                _ => return Err(invalid()),
+            },
+            "datetime" => match item {
+                serde_json::Value::String(s) => {
+                    if !s.contains('-')
+                        || !s.contains(':')
+                        || sealdb_types::parse_datetime_literal(s).is_err()
+                    {
+                        return Err(invalid());
+                    }
+                }
+                _ => return Err(invalid()),
+            },
+            "time" => match item {
+                serde_json::Value::String(s) => {
+                    if s.contains('-')
+                        || !s.contains(':')
+                        || sealdb_types::parse_time_literal(s).is_err()
+                    {
+                        return Err(invalid());
+                    }
+                }
+                _ => return Err(invalid()),
+            },
+            base if base.starts_with("char") || base.starts_with("varchar") => {
+                let serde_json::Value::String(s) = item else {
+                    return Err(invalid());
+                };
+                if temporal_or_json_text(s) {
+                    return Err(invalid());
+                }
+                if let Some(limit) = cast_length(base)
+                    && s.chars().count() > limit
+                {
+                    return Err(too_long());
+                }
+            }
+            base if base.starts_with("binary") || base.starts_with("varbinary") => {
+                let serde_json::Value::String(s) = item else {
+                    return Err(invalid());
+                };
+                if temporal_or_json_text(s) {
+                    return Err(invalid());
+                }
+                if let Some(limit) = cast_length(base)
+                    && s.len() > limit
+                {
+                    return Err(too_long());
+                }
+            }
+            _ => match item {
+                serde_json::Value::Number(_) | serde_json::Value::String(_) => {}
+                _ => return Err(invalid()),
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Temporal-formatted or JSON-looking strings are not accepted by the CHAR
+/// element cast of a multi-valued index (3903 takes precedence over 3907).
+fn temporal_or_json_text(s: &str) -> bool {
+    s.contains(':') || s.contains('-') || s.starts_with('{') || s.starts_with('[')
+}
+
+fn cast_length(target: &str) -> Option<usize> {
+    let open = target.find('(')?;
+    let close = target[open..].find(')')? + open;
+    target[open + 1..close].trim().parse().ok()
 }
 
 /// Canonical text of a JSON array of integers: `[2,22]` → `[2, 22]`.

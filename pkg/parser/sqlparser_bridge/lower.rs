@@ -41,6 +41,11 @@ use crate::ast::{ExplainFormat, ExplainStmt, Node, Statement, StmtNode};
 use crate::opcode::Op;
 
 thread_local! {
+    /// `CAST(.. AS .. ARRAY)` is only legal as the whole functional-index key
+    /// part; general SQL expressions reject it with 1235. `parse_expr` parses
+    /// the raw stored index/generated expressions and opts into allowing it so
+    /// DDL can perform the multi-valued index validation itself.
+    static ALLOW_ARRAY_CAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// TiDB table options sqlparser rejects (`SHARD_ROW_ID_BITS`,
     /// `PRE_SPLIT_REGIONS`). `strip_tidb_create_table_options` records them and
     /// the `CREATE TABLE` lowering consumes them.
@@ -611,6 +616,10 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     // MySQL `INSERT … PARTITION (p0, p1) (cols) VALUES` — sqlparser wants the
     // column list first.
     let rewritten = rewrite_insert_partition_columns(&rewritten);
+    // TiDB accepts expression columns in FOREIGN KEY; sqlparser only parses
+    // identifiers, so replace an expression key column with the hidden name
+    // TiDB assigns (`_V$_<fk>_<pos>`).
+    let rewritten = rewrite_foreign_key_expression_columns(&rewritten);
     // TiDB `!` SimpleExpr → opcode.Not2; sqlparser rejects bare `!`.
     let rewritten = rewrite_mysql_bang(&rewritten);
     // TiDB `NEXT VALUE FOR seq` is `nextval(seq)` (no sqlparser grammar).
@@ -14530,6 +14539,15 @@ fn split_cast_charset(inner: &str) -> Option<(String, String)> {
         return None;
     }
     let charset = rest.trim().trim_start_matches('`').trim_end_matches('`');
+    // Multi-valued index form `CHAR(..) CHARSET gbk ARRAY` keeps the trailing
+    // ARRAY keyword so DDL can report the dedicated unsupported error.
+    let (charset, array_suffix) = match charset
+        .strip_suffix(" array")
+        .or_else(|| charset.strip_suffix(" ARRAY"))
+    {
+        Some(base) => (base.trim(), " array"),
+        None => (charset, ""),
+    };
     if charset.is_empty()
         || !charset
             .chars()
@@ -14537,7 +14555,108 @@ fn split_cast_charset(inner: &str) -> Option<(String, String)> {
     {
         return None;
     }
-    Some((inner[..pos].to_string(), charset.to_string()))
+    Some((inner[..pos].to_string(), format!("{charset}{array_suffix}")))
+}
+
+/// TiDB allows expressions in a `FOREIGN KEY` column list (`FOREIGN KEY fk
+/// ((cast(doc->'$[*]' as signed array)))`). sqlparser's grammar only accepts
+/// identifiers there; replace each non-identifier item with the hidden column
+/// name TiDB generates (`_V$_<constraint>_<pos>`) so DDL reports the same
+/// missing-column error.
+fn rewrite_foreign_key_expression_columns(sql: &str) -> String {
+    let lower = sql.to_ascii_lowercase();
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut cursor = 0usize;
+    let mut search = 0usize;
+    while let Some(pos) = find_word(&lower, "foreign", search) {
+        let key_pos = skip_ws(bytes, pos + "foreign".len());
+        if !keyword_at(bytes, key_pos, "key") {
+            search = pos + "foreign".len();
+            continue;
+        }
+        let i = skip_ws(bytes, key_pos + "key".len());
+        // Optional index/constraint name.
+        let (fk_name, open) = if i < bytes.len() && bytes[i] != b'(' {
+            let end = skip_ident_or_quoted(bytes, i);
+            let name = sql[i..end]
+                .trim()
+                .trim_matches('`')
+                .trim_matches('"')
+                .to_string();
+            (name, skip_ws(bytes, end))
+        } else {
+            (format!("fk_{}", search), i)
+        };
+        if open >= bytes.len() || bytes[open] != b'(' {
+            search = pos + "foreign".len();
+            continue;
+        }
+        let Some(close) = matching_paren(bytes, open) else {
+            break;
+        };
+        let inner = &sql[open + 1..close];
+        // Split on top-level commas.
+        let ib = inner.as_bytes();
+        let mut items = Vec::new();
+        let mut depth = 0i32;
+        let mut start = 0usize;
+        let mut j = 0usize;
+        while j < ib.len() {
+            match ib[j] {
+                b'\'' | b'"' | b'`' => {
+                    let q = ib[j];
+                    j += 1;
+                    while j < ib.len() && ib[j] != q {
+                        if ib[j] == b'\\' && q != b'`' {
+                            j += 1;
+                        }
+                        j += 1;
+                    }
+                }
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b',' if depth == 0 => {
+                    items.push(inner[start..j].trim().to_string());
+                    start = j + 1;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        items.push(inner[start..].trim().to_string());
+        let mut changed = false;
+        let mut rendered = Vec::new();
+        for (part_idx, item) in items.iter().enumerate() {
+            let ident = item
+                .strip_prefix('`')
+                .and_then(|rest| rest.strip_suffix('`'))
+                .or_else(|| {
+                    item.strip_prefix('"')
+                        .and_then(|rest| rest.strip_suffix('"'))
+                })
+                .unwrap_or(item);
+            let simple = !ident.is_empty()
+                && ident
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'));
+            if simple {
+                rendered.push(item.clone());
+            } else {
+                changed = true;
+                rendered.push(format!("_V$_{fk_name}_{part_idx}"));
+            }
+        }
+        if changed {
+            out.push_str(&sql[cursor..open + 1]);
+            out.push_str(&rendered.join(", "));
+            out.push(')');
+            cursor = close + 1;
+        }
+        search = close + 1;
+    }
+    out.push_str(&sql[cursor..]);
+    out
 }
 
 /// MySQL `INSERT INTO t PARTITION (p0, p1) (a, b) VALUES …` — sqlparser only
@@ -15892,15 +16011,38 @@ pub fn parse_expr(sql: &str) -> Result<ExprNode> {
     let stmt = stmts
         .first()
         .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "empty partition expression"))?;
-    let lowered = lower_statement(stmt)?;
-    let Statement::Select(select) = lowered else {
-        return Err(Error::unsupported("partition expression"));
-    };
-    select
-        .fields
-        .first()
-        .map(|f| f.expr.clone())
-        .ok_or_else(|| Error::unsupported("partition expression"))
+    let previous = ALLOW_ARRAY_CAST.with(|flag| flag.replace(true));
+    let result = (|| {
+        let lowered = lower_statement(stmt)?;
+        let Statement::Select(select) = lowered else {
+            return Err(Error::unsupported("partition expression"));
+        };
+        select
+            .fields
+            .first()
+            .map(|f| f.expr.clone())
+            .ok_or_else(|| Error::unsupported("partition expression"))
+    })();
+    ALLOW_ARRAY_CAST.with(|flag| flag.set(previous));
+    result
+}
+
+/// TiDB `ErrNotSupportedYet` message for `CAST(.. AS .. ARRAY)` used outside a
+/// functional index definition.
+pub const ARRAY_CAST_OUTSIDE_INDEX_MESSAGE: &str = "This version of TiDB doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'";
+
+fn array_cast_target(target: &str) -> bool {
+    target.trim().to_ascii_uppercase().ends_with("ARRAY")
+}
+
+fn check_array_cast_allowed(target: &str) -> Result<()> {
+    if array_cast_target(target) && !ALLOW_ARRAY_CAST.with(|flag| flag.get()) {
+        return Err(Error::new(
+            ERR_UNSUPPORTED,
+            ARRAY_CAST_OUTSIDE_INDEX_MESSAGE,
+        ));
+    }
+    Ok(())
 }
 
 fn parse_range_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<Vec<PartitionDef>> {
@@ -20670,9 +20812,11 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             expr, data_type, ..
         } => {
             check_cast_temporal_precision(data_type)?;
+            let target = data_type_name(data_type);
+            check_array_cast_allowed(&target)?;
             Ok(ExprNode::Cast(FuncCastExpr {
                 expr: Box::new(lower_expr(expr)?),
-                target: data_type_name(data_type),
+                target,
                 json: false,
             }))
         }
@@ -20712,11 +20856,15 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             data_type: Some(data_type),
             charset: None,
             ..
-        } => Ok(ExprNode::Cast(FuncCastExpr {
-            expr: Box::new(lower_expr(expr)?),
-            target: data_type_name(data_type),
-            json: false,
-        })),
+        } => {
+            let target = data_type_name(data_type);
+            check_array_cast_allowed(&target)?;
+            Ok(ExprNode::Cast(FuncCastExpr {
+                expr: Box::new(lower_expr(expr)?),
+                target,
+                json: false,
+            }))
+        }
         Expr::TypedString(ts) => lower_typed_string(ts),
         Expr::Interval(iv) => {
             // Bare INTERVAL is only meaningful inside DATE_ADD/DATE_SUB; keep as
@@ -21262,9 +21410,14 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
             },
             _ => return Err(Error::unsupported("cast charset argument")),
         };
+        let target = if let Some(base) = charset.strip_suffix(" array") {
+            format!("char charset {base} array")
+        } else {
+            format!("char charset {charset}")
+        };
         return Ok(ExprNode::Cast(FuncCastExpr {
             expr: Box::new(expr),
-            target: format!("char charset {charset}"),
+            target,
             json: false,
         }));
     }
@@ -22435,7 +22588,19 @@ fn lower_primary_key(idx: &sqlparser::ast::PrimaryKeyConstraint) -> Result<Index
     }
     // TiDB `buildTableInfoWithCheck`: ErrPrimaryKeyOnExprColumn.
     for part in &columns {
-        if part.as_expression().is_some() {
+        if let Some(text) = part.as_expression() {
+            // Malformed nested array casts are rejected while the expression
+            // itself is built, before the primary-key expression check.
+            if let Ok(ExprNode::Cast(outer)) = parse_expr(text)
+                && array_cast_target(&outer.target)
+                && let ExprNode::Cast(inner) = outer.expr.as_ref()
+                && array_cast_target(&inner.target)
+            {
+                return Err(Error::new(
+                    ERR_UNSUPPORTED,
+                    ARRAY_CAST_OUTSIDE_INDEX_MESSAGE,
+                ));
+            }
             return Err(Error::new(
                 ERR_PRIMARY_KEY_ON_EXPR_COLUMN,
                 "The primary key cannot be an expression index",
@@ -22543,7 +22708,12 @@ fn index_part(col: &sqlparser::ast::IndexColumn) -> Result<IndexPart> {
 /// `field.Text()` spelling of an index expression, used by SHOW CREATE TABLE
 /// and `information_schema.tidb_indexes`.
 fn index_expr_text(expr: &Expr) -> Result<String> {
-    let text = lower_expr(expr)?.restore_string();
+    // Functional-index key parts are allowed to contain `CAST(.. AS .. ARRAY)`;
+    // the DDL layer validates its placement and element type afterwards.
+    let previous = ALLOW_ARRAY_CAST.with(|flag| flag.replace(true));
+    let lowered = lower_expr(expr);
+    ALLOW_ARRAY_CAST.with(|flag| flag.set(previous));
+    let text = lowered?.restore_string();
     // TiDB stores `GeneratedExprString` with the charset introducer each
     // literal was written with (`_utf8'$.p'`); the lowered AST drops it, so
     // replay the source text's introducers onto the rendered literals.

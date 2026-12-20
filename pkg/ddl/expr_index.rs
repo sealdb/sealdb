@@ -12,8 +12,9 @@ use sealdb_errno::{
     ERR_BAD_FIELD, ERR_BLOB_USED_AS_KEY, ERR_DUP_FIELDNAME, ERR_FUNCTIONAL_INDEX_ON_AUTO_INCREMENT,
     ERR_FUNCTIONAL_INDEX_ON_BLOB, ERR_FUNCTIONAL_INDEX_ON_BLOB_RESULT,
     ERR_FUNCTIONAL_INDEX_ON_FIELD, ERR_FUNCTIONAL_INDEX_ON_JSON_OR_GEOMETRY_FUNCTION,
-    ERR_FUNCTIONAL_INDEX_ROW_VALUE_IS_NOT_ALLOWED, ERR_KEY_COLUMN_DOES_NOT_EXIST, ERR_TOO_LONG_KEY,
-    ERR_WRONG_KEY_COLUMN, ERR_WRONG_STORAGE_ENGINE_KEY, ERR_WRONG_SUB_KEY, Error, Result,
+    ERR_FUNCTIONAL_INDEX_ROW_VALUE_IS_NOT_ALLOWED, ERR_INVALID_DATA_TYPE_FOR_CAST_AS_ARRAY,
+    ERR_KEY_COLUMN_DOES_NOT_EXIST, ERR_TOO_LONG_KEY, ERR_UNSUPPORTED, ERR_WRONG_KEY_COLUMN,
+    ERR_WRONG_STORAGE_ENGINE_KEY, ERR_WRONG_SUB_KEY, Error, Result,
 };
 use sealdb_meta::{ColumnInfo, IndexColumn, TableInfo};
 use sealdb_parser::ast::ExprNode;
@@ -42,6 +43,21 @@ pub(crate) fn resolve_index_parts(
     let mut hidden: Vec<ColumnInfo> = Vec::new();
     let mut columns = Vec::with_capacity(parts.len());
     let mut seen: Vec<String> = Vec::with_capacity(parts.len());
+    // TiDB `checkIndexInfo`: at most one multi-valued key part per index.
+    let mvi_parts = parts
+        .iter()
+        .filter_map(|part| match part {
+            IndexPart::Expression(text) => parse_expr(text).ok(),
+            _ => None,
+        })
+        .filter(is_multi_valued_expr)
+        .count();
+    if mvi_parts > 1 {
+        return Err(Error::new(
+            ERR_UNSUPPORTED,
+            "This version of TiDB doesn't yet support 'more than one multi-valued key part per index'",
+        ));
+    }
     // TiDB `buildIndexColumns`: the sum of all key parts must fit 3072 bytes
     // (under the default strict mode the DDL fails instead of truncating).
     let mut sum_length: i64 = 0;
@@ -95,8 +111,10 @@ pub(crate) fn resolve_index_parts(
                 columns.push(ic);
             }
             IndexPart::Expression(text) => {
+                let parsed_part = parse_expr(text)?;
+                validate_multi_valued_part(&parsed_part)?;
                 if !sealdb_expression::allow_auto_increment_in_generated() {
-                    let expr = parse_expr(text)?;
+                    let expr = &parsed_part;
                     for (_table, col_name) in expr.referenced_columns() {
                         if info.columns.iter().any(|c| {
                             !c.hidden
@@ -393,6 +411,153 @@ fn arg_fsp(args: &[ExprNode], info: &TableInfo, index_name: &str, text: &str) ->
         })
         .map(|ft| ft.decimal.max(0))
         .unwrap_or(0)
+}
+
+/// True when the expression is a multi-valued key part (`CAST(.. AS .. ARRAY)`
+/// at the top level).
+fn is_multi_valued_expr(expr: &ExprNode) -> bool {
+    matches!(expr, ExprNode::Cast(c) if cast_target_is_array(&c.target))
+}
+
+fn cast_target_is_array(target: &str) -> bool {
+    target.trim().to_ascii_uppercase().ends_with("ARRAY")
+}
+
+/// TiDB `validateMultiValuedIndexPart`: the index key part must be a direct
+/// `CAST(<json value> AS <element type> ARRAY)` with a supported element type.
+fn validate_multi_valued_part(expr: &ExprNode) -> Result<()> {
+    let ExprNode::Cast(cast) = expr else {
+        if expr_contains_array_cast(expr) {
+            return Err(Error::new(
+                ERR_UNSUPPORTED,
+                sealdb_parser::sqlparser_bridge::lower::ARRAY_CAST_OUTSIDE_INDEX_MESSAGE,
+            ));
+        }
+        return Ok(());
+    };
+    if !cast_target_is_array(&cast.target) {
+        if expr_contains_array_cast(expr) {
+            return Err(Error::new(
+                ERR_UNSUPPORTED,
+                sealdb_parser::sqlparser_bridge::lower::ARRAY_CAST_OUTSIDE_INDEX_MESSAGE,
+            ));
+        }
+        return Ok(());
+    }
+    // Nested `CAST(CAST(.. AS .. ARRAY) AS .. ARRAY)` is not a valid part.
+    if expr_contains_array_cast(&cast.expr) {
+        return Err(Error::new(
+            ERR_UNSUPPORTED,
+            sealdb_parser::sqlparser_bridge::lower::ARRAY_CAST_OUTSIDE_INDEX_MESSAGE,
+        ));
+    }
+    let lower = cast.target.trim().to_ascii_lowercase();
+    let base = lower
+        .strip_suffix("array")
+        .map(str::trim)
+        .unwrap_or(lower.as_str());
+    if base.contains("charset") || base.contains("character set") {
+        return Err(Error::new(
+            ERR_UNSUPPORTED,
+            "This version of TiDB doesn't yet support 'specifying charset for multi-valued index'",
+        ));
+    }
+    // TiDB requires the argument to be a JSON value; `->>` unquotes to a string.
+    if let ExprNode::Func(func) = cast.expr.as_ref()
+        && func.name.eq_ignore_ascii_case("json_unquote")
+    {
+        return Err(Error::new(
+            ERR_INVALID_DATA_TYPE_FOR_CAST_AS_ARRAY,
+            "Invalid data type for JSON data in argument 1 to function cast_as_array; a JSON string or JSON type is required.",
+        ));
+    }
+    let unsupported = |detail: String| {
+        Error::new(
+            ERR_UNSUPPORTED,
+            format!("This version of TiDB doesn't yet support '{detail}'"),
+        )
+    };
+    if base == "year" || base.starts_with("year(") {
+        return Err(unsupported(
+            "CAST-ing data to array of year(-1) BINARY".to_string(),
+        ));
+    }
+    if base == "json" {
+        return Err(unsupported(
+            "CAST-ing data to array of json BINARY".to_string(),
+        ));
+    }
+    if base == "float" || base.starts_with("float(") {
+        return Err(unsupported(
+            "CAST-ing data to array of float BINARY".to_string(),
+        ));
+    }
+    if base.starts_with("decimal") || base.starts_with("numeric") {
+        let rendered = base
+            .strip_prefix("decimal")
+            .or_else(|| base.strip_prefix("numeric"))
+            .unwrap_or("");
+        return Err(unsupported(format!(
+            "CAST-ing data to array of decimal{rendered} BINARY"
+        )));
+    }
+    if matches!(base, "char" | "binary" | "varbinary" | "character")
+        || (base.starts_with("char(") && false)
+    {
+        return Err(unsupported(
+            "CAST-ing data to array of char/binary BLOBs with unspecified length".to_string(),
+        ));
+    }
+    if base.starts_with("char") && !base.contains('(') {
+        return Err(unsupported(
+            "CAST-ing data to array of char/binary BLOBs with unspecified length".to_string(),
+        ));
+    }
+    if (base.starts_with("binary") || base.starts_with("varbinary")) && !base.contains('(') {
+        return Err(unsupported(
+            "CAST-ing data to array of char/binary BLOBs with unspecified length".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Walk `expr` looking for any `CAST(.. AS .. ARRAY)`.
+pub(crate) fn expr_contains_array_cast(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::Cast(c) => cast_target_is_array(&c.target) || expr_contains_array_cast(&c.expr),
+        ExprNode::Binary(b) => {
+            expr_contains_array_cast(&b.left) || expr_contains_array_cast(&b.right)
+        }
+        ExprNode::Unary(u) => expr_contains_array_cast(&u.expr),
+        ExprNode::Func(f) => f.args.iter().any(expr_contains_array_cast),
+        ExprNode::InList(i) => {
+            expr_contains_array_cast(&i.expr) || i.list.iter().any(expr_contains_array_cast)
+        }
+        ExprNode::Between(b) => {
+            expr_contains_array_cast(&b.expr)
+                || expr_contains_array_cast(&b.low)
+                || expr_contains_array_cast(&b.high)
+        }
+        ExprNode::Like(l) => {
+            expr_contains_array_cast(&l.expr) || expr_contains_array_cast(&l.pattern)
+        }
+        ExprNode::IsNull(i) => expr_contains_array_cast(&i.expr),
+        ExprNode::Case(c) => {
+            c.operand.as_deref().is_some_and(expr_contains_array_cast)
+                || c.when_then
+                    .iter()
+                    .any(|(w, t)| expr_contains_array_cast(w) || expr_contains_array_cast(t))
+                || c.else_expr.as_deref().is_some_and(expr_contains_array_cast)
+        }
+        ExprNode::Row(r) => r.exprs.iter().any(expr_contains_array_cast),
+        ExprNode::Window(w) => w.args.iter().any(expr_contains_array_cast),
+        ExprNode::InSubquery(i) => expr_contains_array_cast(&i.expr),
+        ExprNode::QuantifiedCmp(q) => expr_contains_array_cast(&q.expr),
+        ExprNode::Value(_)
+        | ExprNode::Column(_)
+        | ExprNode::Exists(_)
+        | ExprNode::ScalarSubquery(_) => false,
+    }
 }
 
 /// Is this index part a multi-valued one (`CAST(json_col AS … ARRAY)`)?

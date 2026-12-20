@@ -6540,12 +6540,47 @@ fn inject_inner_join_null_reject(
             );
             let inner_like = matches!(tp, JoinType::Inner | JoinType::Cross)
                 || (matches!(tp, JoinType::Semi) && !super::explain::semi_join_is_left_outer(&on));
+            let left_is_inner_join = matches!(
+                &left,
+                PhysicalPlan::HashJoin {
+                    tp: JoinType::Inner,
+                    ..
+                }
+            );
+            let right_is_inner_join = matches!(
+                &right,
+                PhysicalPlan::HashJoin {
+                    tp: JoinType::Inner,
+                    ..
+                }
+            );
+            let reordered_outer_inner = select.joins.len() == 2
+                && matches!(
+                    map_join_type(select.joins[0].tp),
+                    JoinType::LeftOuter | JoinType::RightOuter
+                )
+                && matches!(map_join_type(select.joins[1].tp), JoinType::Inner)
+                && match tp {
+                    JoinType::LeftOuter => {
+                        right_is_inner_join
+                            && !left_is_inner_join
+                            && left_table.eq_ignore_ascii_case(&select.joins[0].right.name)
+                            && right_table.eq_ignore_ascii_case(&select.joins[0].left.name)
+                    }
+                    JoinType::RightOuter => {
+                        left_is_inner_join
+                            && !right_is_inner_join
+                            && left_table.eq_ignore_ascii_case(&select.joins[0].right.name)
+                            && right_table.eq_ignore_ascii_case(&select.joins[0].left.name)
+                    }
+                    _ => false,
+                };
             let (push_left, push_right) = if inner_like {
                 (true, true)
             } else if matches!(tp, JoinType::LeftOuter) {
-                (false, true)
+                (reordered_outer_inner, !reordered_outer_inner)
             } else if matches!(tp, JoinType::RightOuter) {
-                (true, false)
+                (!reordered_outer_inner, reordered_outer_inner)
             } else {
                 (false, false)
             };

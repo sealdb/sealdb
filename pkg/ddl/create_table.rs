@@ -257,6 +257,14 @@ pub(crate) fn validate_generated_expr(col_name: &str, expr: &str) -> Result<()> 
     // A builtin called with the wrong parameter count (e.g. `lower(a, 2)`)
     // fails while the expression is built, exactly as in TiDB (1582).
     if let Ok(parsed) = sealdb_parser::sqlparser_bridge::lower::parse_expr(expr) {
+        // `CAST(.. AS .. ARRAY)` is only allowed as a functional-index key
+        // part, never inside a generated column expression.
+        if crate::expr_index::expr_contains_array_cast(&parsed) {
+            return Err(Error::new(
+                sealdb_errno::ERR_UNSUPPORTED,
+                sealdb_parser::sqlparser_bridge::lower::ARRAY_CAST_OUTSIDE_INDEX_MESSAGE,
+            ));
+        }
         // TiDB `checkIllegalFn4Generated`: grouping() and every aggregate
         // function are rejected with 1111 before other ALTER checks run.
         if expr_has_aggregate(&parsed) {

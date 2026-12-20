@@ -111,6 +111,18 @@ pub const ERR_UNKNOWN_FUNCTION: i32 = 1305;
 pub const ERR_INVALID_JSON_TEXT: i32 = 3140;
 /// TiDB `ErrInvalidJSONTextInParam`: malformed JSON passed to a function (3141).
 pub const ERR_INVALID_JSON_TEXT_IN_PARAM: i32 = 3141;
+/// TiDB `ErrInvalidDataTypeForCastAsArray`: `CAST` to an `ARRAY` of a non-JSON
+/// argument (3146).
+pub const ERR_INVALID_DATA_TYPE_FOR_CAST_AS_ARRAY: i32 = 3146;
+/// TiDB `ErrValueOutOfRangeForExprIndex`: multi-valued index element outside
+/// the target type's range (3752).
+pub const ERR_VALUE_OUT_OF_RANGE_FOR_EXPR_INDEX: i32 = 3752;
+/// TiDB `ErrInvalidJSONValueForCast`: multi-valued index element cannot be
+/// cast to the array element type (3903).
+pub const ERR_INVALID_JSON_VALUE_FOR_CAST: i32 = 3903;
+/// TiDB `ErrDataTooLongForExprIndex`: multi-valued string element exceeds the
+/// declared CHAR/BINARY length (3907).
+pub const ERR_DATA_TOO_LONG_FOR_EXPR_INDEX: i32 = 3907;
 pub const ERR_WRONG_ARGUMENTS: i32 = 1210;
 /// MySQL `ER_WRONG_TYPE_FOR_VAR`: a variable assignment operand has the wrong
 /// type (e.g. a non-numeric `tidb_read_staleness`).
