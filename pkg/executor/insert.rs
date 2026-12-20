@@ -503,6 +503,12 @@ impl Executor for InsertExec {
         let source = pending.len() as u64;
         let mut duplicates = 0u64;
         let mut affected = 0u64;
+        let mut odku_subquery = SubqueryEvalCtx::new(
+            Arc::clone(&self.domain),
+            self.current_db.clone(),
+            Arc::clone(&self.txn),
+            Some(info.name.o().to_string()),
+        );
         for (
             row_no,
             PendingRow {
@@ -526,6 +532,7 @@ impl Executor for InsertExec {
                         &values,
                         extra,
                         &mut merged,
+                        &mut odku_subquery,
                     )?;
                     fill_generated_columns(info, &mut merged)?;
                     // `ON DUPLICATE KEY UPDATE col = NULL` on a NOT NULL
@@ -862,6 +869,7 @@ fn apply_on_duplicate_assignments(
     inserted: &[Datum],
     extra_values: &[Datum],
     merged: &mut [Datum],
+    subquery: &mut SubqueryEvalCtx,
 ) -> Result<()> {
     let table_name = info.name.o();
     let mut schema: Vec<String> = target_names
@@ -885,7 +893,7 @@ fn apply_on_duplicate_assignments(
             })?;
         let mut expr = item.expr.clone();
         substitute_values(&mut expr, target_names, inserted);
-        let value = eval_expr_with_row(&expr, &schema, &row)?;
+        let value = subquery.eval(&expr, &schema, &row)?;
         // The assignment lands in `merged` as the expression's datum; storage
         // expects the column's own type/scale (`c1 = 1` into DECIMAL(6,4)
         // stores and prints `1.0000`).

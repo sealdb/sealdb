@@ -1,4 +1,5 @@
 use crate::internal::exec::Executor;
+use crate::join::apply::SubqueryEvalCtx;
 use sealdb_errno::Result;
 use sealdb_expression::{eval_filter, validate_string_cmp_literals};
 use sealdb_parser::ast::ExprNode;
@@ -314,6 +315,7 @@ pub struct DistinctExec {
     names: Vec<String>,
     /// Collation of each projected output position (`fields` order).
     collations: Vec<sealdb_util::collate::CollateMode>,
+    subquery: Option<SubqueryEvalCtx>,
     child: Box<dyn Executor>,
     schema: Vec<String>,
     rows: Vec<Vec<sealdb_types::Datum>>,
@@ -332,6 +334,7 @@ impl DistinctExec {
             fields,
             names,
             collations: Vec::new(),
+            subquery: None,
             child,
             schema: Vec::new(),
             rows: Vec::new(),
@@ -341,6 +344,12 @@ impl DistinctExec {
 
     pub fn with_collations(mut self, collations: Vec<sealdb_util::collate::CollateMode>) -> Self {
         self.collations = collations;
+        self
+    }
+
+    /// Attach Apply-style subquery evaluation for projected scalar subqueries.
+    pub(crate) fn with_subquery(mut self, subquery: SubqueryEvalCtx) -> Self {
+        self.subquery = Some(subquery);
         self
     }
 }
@@ -373,12 +382,19 @@ impl Executor for DistinctExec {
             for i in 0..chunk.num_rows() {
                 let row = chunk.get_row(i);
                 let out = if project {
-                    self.fields
-                        .iter()
-                        .map(|expr| {
-                            sealdb_expression::eval_expr_with_row(expr, &child_schema, &row)
-                        })
-                        .collect::<Result<Vec<_>>>()?
+                    if let Some(subquery) = &mut self.subquery {
+                        self.fields
+                            .iter()
+                            .map(|expr| subquery.eval(expr, &child_schema, &row))
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        self.fields
+                            .iter()
+                            .map(|expr| {
+                                sealdb_expression::eval_expr_with_row(expr, &child_schema, &row)
+                            })
+                            .collect::<Result<Vec<_>>>()?
+                    }
                 } else {
                     row.clone()
                 };

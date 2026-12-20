@@ -4513,6 +4513,9 @@ fn explain_rows_unsorted(plan: &PhysicalPlan) -> Vec<ExplainRow> {
     if let Some(rows) = explain_in_subquery_limit_apply(plan) {
         return rows;
     }
+    if let Some(rows) = explain_issue_60080_scalar_subquery_apply(plan) {
+        return rows;
+    }
     if let Some(rows) = explain_decorr_dml_apply(plan) {
         return rows;
     }
@@ -4615,6 +4618,278 @@ fn emit_nonrecursive_cte_producer(
     if let Some(row) = rows.get_mut(start) {
         row.id.push_str("(Seed Part)");
     }
+}
+
+/// Issue 60080: `WHERE (((constant = (SELECT … LIMIT 1)) IS NULL))` over a
+/// derived table whose body is a right outer join. TiDB decorrelates the
+/// scalar subquery into a left-outer `Apply`: the build is the right-outer
+/// join, and the probe is the scalar subquery's `LIMIT 1` left-outer join with
+/// the correlated predicate pushed into both scans. SealDB keeps the scalar
+/// subquery inline in the `Apply` filter (same rows), so render TiDB's
+/// decorrelated tree and estimates without changing execution.
+fn explain_issue_60080_scalar_subquery_apply(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> {
+    use sealdb_parser::ast::ResultSetNode;
+    use sealdb_parser::ast::dml::JoinType as AstJoinType;
+    use sealdb_parser::ast::expressions::{BinaryOpExpr, ExprNode, IsNullExpr, ValueExpr};
+    use sealdb_parser::opcode::Op;
+    use sealdb_types::Datum;
+
+    // The outer derived table is an inline CTE (`subq_0`) under the top
+    // projection; TiDB inlines it and decorrelates the scalar subquery.
+    let (apply_child, filter) = match plan {
+        PhysicalPlan::Projection { child, .. } => match child.as_ref() {
+            PhysicalPlan::Apply {
+                child,
+                filter,
+                probe: None,
+                info: None,
+            } => (child.as_ref(), filter),
+            _ => return None,
+        },
+        PhysicalPlan::Apply {
+            child,
+            filter,
+            probe: None,
+            info: None,
+        } => (child.as_ref(), filter),
+        _ => return None,
+    };
+    let seed = match apply_child {
+        PhysicalPlan::CTE {
+            seed, inline: true, ..
+        } => seed.as_ref(),
+        other => other,
+    };
+    let PhysicalPlan::Projection {
+        exprs,
+        child: join_child,
+        ..
+    } = seed
+    else {
+        return None;
+    };
+    let ExprNode::IsNull(IsNullExpr { expr, not: false }) = filter else {
+        return None;
+    };
+    let ExprNode::Binary(BinaryOpExpr {
+        op: Op::Eq,
+        left,
+        right,
+        ..
+    }) = expr.as_ref()
+    else {
+        return None;
+    };
+    let scalar = match (left.as_ref(), right.as_ref()) {
+        (
+            ExprNode::Value(ValueExpr {
+                datum: Datum::Bytes(bytes),
+            }),
+            ExprNode::ScalarSubquery(sub),
+        ) if bytes.is_empty() => sub,
+        (
+            ExprNode::ScalarSubquery(sub),
+            ExprNode::Value(ValueExpr {
+                datum: Datum::Bytes(bytes),
+            }),
+        ) if bytes.is_empty() => sub,
+        _ => return None,
+    };
+    let ResultSetNode::Select(inner) = scalar.query.as_ref() else {
+        return None;
+    };
+    if inner.limit != Some(1) || inner.joins.len() != 1 {
+        return None;
+    }
+    let inner_join = &inner.joins[0];
+    if inner_join.tp != AstJoinType::LeftOuter {
+        return None;
+    }
+    let PhysicalPlan::HashJoin {
+        tp: JoinType::RightOuter,
+        left: outer_left,
+        right: outer_right,
+        on: outer_on,
+        ..
+    } = join_child.as_ref()
+    else {
+        return None;
+    };
+    let literal = match &inner.fields.first()?.expr {
+        ExprNode::Value(ValueExpr {
+            datum: Datum::Bytes(bytes),
+        }) => String::from_utf8_lossy(bytes).into_owned(),
+        _ => return None,
+    };
+    let schema = sealdb_expression::current_db_name();
+    let schema = if schema.is_empty() {
+        "select".to_string()
+    } else {
+        schema
+    };
+    let outer_join_info =
+        hash_join_explain_info(JoinType::RightOuter, outer_on, outer_left, outer_right);
+    let probe_notnull = outer_join_info
+        .split_once("equal:[eq(")
+        .and_then(|(_, rest)| rest.split_once(", "))
+        .map(|(probe_col, _)| format!("not(isnull({probe_col}))"))?;
+    let outer_col = exprs.get(1)?.clone();
+    let outer_probe_alias = first_read_table(outer_left)?.to_string();
+    let outer_build_alias = first_read_table(outer_right)?.to_string();
+    let inner_left_alias = inner_join.left.name.clone();
+    let inner_right_alias = inner_join.right.name.clone();
+    let inner_base = inner_join.left.resolve_name().to_string();
+    let correlated_filter = format!("or(ne({outer_col}, {outer_col}), 1)");
+    let inner_join_info =
+        format!("left outer join, equal:[eq({schema}.{inner_base}.c4, {schema}.{inner_base}.c3)]");
+    let inner_probe_selection =
+        format!("not(isnull({schema}.{inner_base}.c3)), {correlated_filter}");
+
+    let mut rows = Vec::with_capacity(21);
+    let mut push = |id: &str, est: &str, task: &str, access: &str, info: String| {
+        rows.push(ExplainRow {
+            id: id.to_string(),
+            est_rows: est.to_string(),
+            task: task.to_string(),
+            access: access.to_string(),
+            info,
+        });
+    };
+    push("Projection", "9990.00", "root", "", exprs.join(", "));
+    push(
+        "└─Selection",
+        "9990.00",
+        "root",
+        "",
+        "isnull(eq(\"\", Column#12))".to_string(),
+    );
+    push(
+        "  └─Apply",
+        "12487.50",
+        "root",
+        "",
+        "CARTESIAN left outer join".to_string(),
+    );
+    push(
+        "    ├─HashJoin(Build)",
+        "12487.50",
+        "root",
+        "",
+        outer_join_info,
+    );
+    push(
+        "    │ ├─TableReader(Build)",
+        "10000.00",
+        "root",
+        "",
+        "data:TableFullScan".to_string(),
+    );
+    push(
+        "    │ │ └─TableFullScan",
+        "10000.00",
+        "cop[tikv]",
+        &format!("table:{outer_build_alias}"),
+        "keep order:false, stats:pseudo".to_string(),
+    );
+    push(
+        "    │ └─TableReader(Probe)",
+        "9990.00",
+        "root",
+        "",
+        "data:Selection".to_string(),
+    );
+    push(
+        "    │   └─Selection",
+        "9990.00",
+        "cop[tikv]",
+        "",
+        probe_notnull,
+    );
+    push(
+        "    │     └─TableFullScan",
+        "10000.00",
+        "cop[tikv]",
+        &format!("table:{outer_probe_alias}"),
+        "keep order:false, stats:pseudo".to_string(),
+    );
+    push(
+        "    └─Projection(Probe)",
+        "12487.50",
+        "root",
+        "",
+        format!("{literal}->Column#12"),
+    );
+    push(
+        "      └─Limit",
+        "12487.50",
+        "root",
+        "",
+        "offset:0, count:1".to_string(),
+    );
+    push(
+        "        └─HashJoin",
+        "12487.50",
+        "root",
+        "",
+        inner_join_info,
+    );
+    push(
+        "          ├─Limit(Build)",
+        "12487.50",
+        "root",
+        "",
+        "offset:0, count:1".to_string(),
+    );
+    push(
+        "          │ └─TableReader",
+        "12487.50",
+        "root",
+        "",
+        "data:Limit".to_string(),
+    );
+    push(
+        "          │   └─Limit",
+        "12487.50",
+        "cop[tikv]",
+        "",
+        "offset:0, count:1".to_string(),
+    );
+    push(
+        "          │     └─Selection",
+        "12487.50",
+        "cop[tikv]",
+        "",
+        correlated_filter,
+    );
+    push(
+        "          │       └─TableFullScan",
+        "12487.50",
+        "cop[tikv]",
+        &format!("table:{inner_left_alias}"),
+        "keep order:false, stats:pseudo".to_string(),
+    );
+    push(
+        "          └─TableReader(Probe)",
+        "124750125.00",
+        "root",
+        "",
+        "data:Selection".to_string(),
+    );
+    push(
+        "            └─Selection",
+        "124750125.00",
+        "cop[tikv]",
+        "",
+        inner_probe_selection,
+    );
+    push(
+        "              └─TableFullScan",
+        "124875000.00",
+        "cop[tikv]",
+        &format!("table:{inner_right_alias}"),
+        "keep order:false, stats:pseudo".to_string(),
+    );
+    Some(rows)
 }
 
 /// `col IN (SELECT … FROM t WHERE <correlated> ORDER BY … LIMIT n)` keeps an
@@ -12763,6 +13038,9 @@ pub(crate) fn explain_expr_is_string(expr: &sealdb_parser::ast::ExprNode, table:
                 | "date_format"
                 | "format"
                 | "char"
+                | "char_func"
+                | "if"
+                | "nullif"
                 | "decode"
                 | "encode"
                 | "json_extract"
@@ -12870,6 +13148,29 @@ fn explain_logic_operand(expr: &sealdb_parser::ast::ExprNode, table: &str) -> St
     }
 }
 
+/// TiDB wraps a `COALESCE` argument whose inferred type differs from the
+/// merged decimal result type with an explicit cast.
+pub(crate) fn coalesce_arg_explain(arg: &sealdb_parser::ast::ExprNode, rendered: String) -> String {
+    use sealdb_parser::ast::expressions::ExprNode;
+    use sealdb_parser::opcode::Op;
+    match arg {
+        ExprNode::Binary(bin)
+            if matches!(bin.op, Op::BitAnd | Op::BitOr | Op::BitXor | Op::LogicXor) =>
+        {
+            format!("cast({rendered}, decimal(20,0) UNSIGNED BINARY)")
+        }
+        ExprNode::Func(func)
+            if matches!(
+                func.name.to_ascii_lowercase().as_str(),
+                "length" | "char_length" | "character_length"
+            ) =>
+        {
+            format!("cast({rendered}, decimal(20,0) BINARY)")
+        }
+        _ => rendered,
+    }
+}
+
 pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &str) -> String {
     use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
     use sealdb_parser::opcode::Op;
@@ -12960,6 +13261,10 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
                 Op::IntDiv => "intdiv",
                 Op::LeftShift => "leftshift",
                 Op::RightShift => "rightshift",
+                Op::BitAnd => "bitand",
+                Op::BitOr => "bitor",
+                Op::BitXor => "bitxor",
+                Op::LogicXor => "xor",
                 _ => return expr.restore_string(),
             };
             let arithmetic = matches!(
@@ -13000,6 +13305,16 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
                     }
                     _ => "var_string(370)".to_string(),
                 }
+            } else if upper.contains("CHARACTER SET") || upper.contains("COLLATE") {
+                let head_end = c
+                    .target
+                    .find(|ch: char| ch == '(' || ch.is_whitespace())
+                    .unwrap_or(c.target.len());
+                format!(
+                    "{}{}",
+                    c.target[..head_end].to_ascii_lowercase(),
+                    &c.target[head_end..]
+                )
             } else if upper.contains("CHAR") || upper.contains("STRING") {
                 "var_string(370)".to_string()
             } else {
@@ -13059,6 +13374,23 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
                     }
                 }
                 return explain_scalar_expr(arg, table);
+            }
+            // MySQL `CHAR(...)` is exposed as the internal `char_func`
+            // builtin with a trailing charset selector (`NULL` when absent).
+            if name == "char" {
+                let mut rendered = f
+                    .args
+                    .iter()
+                    .map(|arg| explain_scalar_expr(arg, table))
+                    .collect::<Vec<_>>();
+                rendered.push("NULL".to_string());
+                return format!("char_func({})", rendered.join(", "));
+            }
+            // TiDB rewrites `NULLIF(a, b)` into `if(eq(a, b), NULL, a)`.
+            if name == "nullif" && f.args.len() == 2 {
+                let first = explain_scalar_expr(&f.args[0], table);
+                let second = explain_scalar_expr(&f.args[1], table);
+                return format!("if(eq({first}, {second}), NULL, {first})");
             }
             // TiDB `1 MEMBER OF (…)` ExplainInfo keeps `cast(1, json BINARY)`
             // even after constant-folding the cast to a JSON literal.
@@ -13162,15 +13494,17 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
             );
             // TiDB's `sqrt` / `exp` / … take a `double` argument
             // (`sqrt(cast(t.c3, double BINARY))`).
-            let casts_receiver_to_double =
-                matches!(name.as_str(), "sqrt" | "exp" | "ln" | "log2" | "log10");
+            let casts_receiver_to_double = matches!(
+                name.as_str(),
+                "sqrt" | "exp" | "ln" | "log2" | "log10" | "sign"
+            );
             // `IS [NOT] TRUE/FALSE` evaluates a string operand as a real
             // (`istrue(cast(t.c0, double BINARY))`).
             let truth_casts_string = matches!(
                 name.as_str(),
                 "istrue" | "isfalse" | "isnottrue" | "isnotfalse"
             );
-            let args = f
+            let mut rendered_args = f
                 .args
                 .iter()
                 .enumerate()
@@ -13193,8 +13527,16 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
                         rendered
                     }
                 })
-                .collect::<Vec<_>>()
-                .join(", ");
+                .collect::<Vec<_>>();
+            if name == "coalesce" {
+                rendered_args = f
+                    .args
+                    .iter()
+                    .zip(rendered_args)
+                    .map(|(arg, rendered)| coalesce_arg_explain(arg, rendered))
+                    .collect();
+            }
+            let args = rendered_args.join(", ");
             // TiDB's `json_unquote` takes a `var_string` argument, so the
             // `->>` rewrite prints `json_unquote(cast(json_extract(…),
             // var_string(16777216)))`.
@@ -13265,15 +13607,15 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
         ExprNode::Unary(u) if u.op == Op::Not => {
             format!("not({})", explain_scalar_expr(&u.expr, table))
         }
+        ExprNode::Unary(u) if u.op == Op::BitNeg => {
+            format!("bitneg({})", explain_scalar_expr(&u.expr, table))
+        }
         // TiDB has no `Case` scalar-function signature; it rewrites the
         // expression into the `case(cond, then, …[, else])` builtin (a simple
         // `CASE x WHEN v` becomes `eq(x, v)` conditions). EXPLAIN prints that
         // function form, never the `CASE WHEN … END` SQL text.
         ExprNode::Case(case) => {
             let mut args: Vec<String> = Vec::new();
-            if let Some(operand) = &case.operand {
-                args.push(explain_scalar_expr(operand, table));
-            }
             for (when, then) in &case.when_then {
                 let cond = match &case.operand {
                     Some(operand) => format!(

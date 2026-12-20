@@ -275,21 +275,30 @@ fn fold_children(
             let left = fold(&b.left, changed, collapse_conflicts, ctx);
             let right = fold(&b.right, changed, collapse_conflicts, ctx);
             // Short-circuit boolean folds TiDB applies even with a non-constant
-            // sibling: `x AND false` → `0`, `x AND NULL` → `NULL`, `x OR true` → `1`.
+            // sibling: `x AND false` → `0`. A NULL operand only folds when the
+            // other side is constant as well: `x AND NULL` stays in place
+            // (TiDB prints `and(t.c0, NULL)` and the runtime can still turn the
+            // whole expression false when `x` is `0`).
             if b.op == sealdb_parser::opcode::Op::LogicAnd {
-                for side in [&left, &right] {
-                    if let ExprNode::Value(v) = side {
-                        if v.datum.is_null() {
-                            *changed = true;
-                            return ExprNode::Value(ValueExpr { datum: Datum::Null });
-                        }
-                        if truthy(&v.datum) == Some(false) {
-                            *changed = true;
-                            return ExprNode::Value(ValueExpr {
-                                datum: Datum::I64(0),
-                            });
-                        }
-                    }
+                let is_false = |side: &ExprNode| matches!(side, ExprNode::Value(v) if truthy(&v.datum) == Some(false));
+                if is_false(&left) || is_false(&right) {
+                    *changed = true;
+                    return ExprNode::Value(ValueExpr {
+                        datum: Datum::I64(0),
+                    });
+                }
+                let left_null = matches!(&left, ExprNode::Value(v) if v.datum.is_null());
+                let right_null = matches!(&right, ExprNode::Value(v) if v.datum.is_null());
+                let other_const = if left_null {
+                    matches!(&right, ExprNode::Value(_))
+                } else if right_null {
+                    matches!(&left, ExprNode::Value(_))
+                } else {
+                    false
+                };
+                if other_const && (left_null || right_null) {
+                    *changed = true;
+                    return ExprNode::Value(ValueExpr { datum: Datum::Null });
                 }
             }
             if b.op == sealdb_parser::opcode::Op::LogicOr {

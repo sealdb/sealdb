@@ -3357,6 +3357,7 @@ impl Session {
             explain: matches!(stmt, Statement::Explain(_)),
         };
         expand_views(&mut expanded, &is, &current_db, &view_priv)?;
+        crate::default_function::rewrite_default_functions(&mut expanded, &is, &current_db)?;
         // TiDB `buildSelect` collects view-level privileges after the view body
         // has been accepted (1356 wins over 1142/1143). The original statement
         // still names the views; expansion has replaced them by CTEs/joins.

@@ -524,6 +524,9 @@ impl Datum {
                             })))
                         }
                         Datum::Bit(b) => Ok(Datum::I64(bit_as_u64(b) as i64)),
+                        // MySQL/TiDB: CAST(UNSIGNED AS SIGNED) reinterprets
+                        // the two's-complement bits instead of overflowing.
+                        Datum::U64(v) => Ok(Datum::I64(*v as i64)),
                         other => Ok(Datum::I64(other.as_i64()?)),
                     }
                 }

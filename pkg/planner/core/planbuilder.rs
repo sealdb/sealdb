@@ -17365,6 +17365,10 @@ fn tidb_scalar_explain(expr: &ExprNode, nil_as_angle: bool) -> String {
                 Op::Ge => "ge",
                 Op::LogicAnd => "and",
                 Op::LogicOr => "or",
+                Op::BitAnd => "bitand",
+                Op::BitOr => "bitor",
+                Op::BitXor => "bitxor",
+                Op::LogicXor => "xor",
                 _ => return expr.restore_string(),
             };
             format!(
@@ -17372,6 +17376,43 @@ fn tidb_scalar_explain(expr: &ExprNode, nil_as_angle: bool) -> String {
                 tidb_scalar_explain(&bin.left, nil_as_angle),
                 tidb_scalar_explain(&bin.right, nil_as_angle)
             )
+        }
+        ExprNode::Unary(u) => {
+            let inner = tidb_scalar_explain(&u.expr, nil_as_angle);
+            match u.op {
+                Op::Not => format!("not({inner})"),
+                Op::BitNeg => format!("bitneg({inner})"),
+                Op::Plus => inner,
+                Op::Minus => format!("minus(0, {inner})"),
+                _ => expr.restore_string(),
+            }
+        }
+        ExprNode::Case(case) => {
+            let mut args: Vec<String> = Vec::new();
+            for (when, then) in &case.when_then {
+                let cond = match &case.operand {
+                    Some(operand) => format!(
+                        "eq({}, {})",
+                        tidb_scalar_explain(operand, nil_as_angle),
+                        tidb_scalar_explain(when, nil_as_angle)
+                    ),
+                    None => tidb_scalar_explain(when, nil_as_angle),
+                };
+                args.push(cond);
+                args.push(tidb_scalar_explain(then, nil_as_angle));
+            }
+            if let Some(else_expr) = &case.else_expr {
+                args.push(tidb_scalar_explain(else_expr, nil_as_angle));
+            }
+            format!("case({})", args.join(", "))
+        }
+        ExprNode::IsNull(i) => {
+            let inner = format!("isnull({})", tidb_scalar_explain(&i.expr, nil_as_angle));
+            if i.not {
+                format!("not({inner})")
+            } else {
+                inner
+            }
         }
         ExprNode::Cast(c) => {
             let target = cast_target_explain(&c.target);
@@ -17403,6 +17444,21 @@ fn tidb_scalar_explain(expr: &ExprNode, nil_as_angle: bool) -> String {
             // casts every argument; `substring` / `length` only the leading
             // string operand.
             let name = f.name.to_ascii_lowercase();
+            if name == "char" {
+                let mut args: Vec<String> = f
+                    .args
+                    .iter()
+                    .map(|arg| tidb_scalar_explain(arg, nil_as_angle))
+                    .collect();
+                args.push(if nil_as_angle { "<nil>" } else { "NULL" }.to_string());
+                return format!("char_func({})", args.join(", "));
+            }
+            if name == "nullif" && f.args.len() == 2 {
+                let first = tidb_scalar_explain(&f.args[0], nil_as_angle);
+                let second = tidb_scalar_explain(&f.args[1], nil_as_angle);
+                let nil = if nil_as_angle { "<nil>" } else { "NULL" };
+                return format!("if(eq({first}, {second}), {nil}, {first})");
+            }
             let casts_all_to_string = matches!(
                 name.as_str(),
                 "md5" | "sha" | "sha1" | "sha2" | "is_ipv4" | "is_ipv6"
@@ -17411,9 +17467,11 @@ fn tidb_scalar_explain(expr: &ExprNode, nil_as_angle: bool) -> String {
                 name.as_str(),
                 "substring" | "substr" | "char_length" | "character_length" | "length"
             );
-            let casts_receiver_to_double =
-                matches!(name.as_str(), "sqrt" | "exp" | "ln" | "log2" | "log10");
-            let args: Vec<String> = f
+            let casts_receiver_to_double = matches!(
+                name.as_str(),
+                "sqrt" | "exp" | "ln" | "log2" | "log10" | "sign"
+            );
+            let mut args: Vec<String> = f
                 .args
                 .iter()
                 .enumerate()
@@ -17437,6 +17495,14 @@ fn tidb_scalar_explain(expr: &ExprNode, nil_as_angle: bool) -> String {
                     }
                 })
                 .collect();
+            if name == "coalesce" {
+                args = f
+                    .args
+                    .iter()
+                    .zip(args)
+                    .map(|(arg, rendered)| super::explain::coalesce_arg_explain(arg, rendered))
+                    .collect();
+            }
             format!("{name}({})", args.join(", "))
         }
         other => other.restore_string(),
@@ -17447,6 +17513,15 @@ fn cast_target_explain(target: &str) -> String {
     let upper = target.to_ascii_uppercase();
     if upper.contains("DOUBLE") || upper == "FLOAT8" {
         "double BINARY".into()
+    } else if upper.contains("CHARACTER SET") || upper.contains("COLLATE") {
+        let head_end = target
+            .find(|ch: char| ch == '(' || ch.is_whitespace())
+            .unwrap_or(target.len());
+        format!(
+            "{}{}",
+            target[..head_end].to_ascii_lowercase(),
+            &target[head_end..]
+        )
     } else if upper.contains("CHAR") || upper.contains("STRING") || upper.contains("BINARY") {
         // TiDB LIKE cast width for NULL+NULL stringification.
         "var_string(370)".into()
@@ -21098,18 +21173,22 @@ fn zoned_temporal_literal(text: &str, field_type: &sealdb_types::FieldType) -> O
     Some(Datum::Time(time))
 }
 
+fn literal_string_bytes(expr: &ExprNode) -> Option<&[u8]> {
+    match expr {
+        ExprNode::Value(ValueExpr {
+            datum: Datum::Bytes(bytes),
+        }) => Some(bytes.as_slice()),
+        _ => None,
+    }
+}
+
 /// Parse a string literal into the column's temporal type (`fsp` from the
 /// column), returning `None` when the text is not a valid temporal value.
 pub(crate) fn temporal_literal(
     expr: &ExprNode,
     field_type: &sealdb_types::FieldType,
 ) -> Option<Datum> {
-    let ExprNode::Value(ValueExpr {
-        datum: Datum::Bytes(bytes),
-    }) = expr
-    else {
-        return None;
-    };
+    let bytes = literal_string_bytes(expr)?;
     let text = String::from_utf8_lossy(bytes);
     if let Some(datum) = zoned_temporal_literal(&text, field_type) {
         return Some(datum);
@@ -21211,16 +21290,12 @@ fn bytes_number(expr: &ExprNode) -> Option<Datum> {
 fn comparison_temporal_literal(expr: &ExprNode, ft: &sealdb_types::FieldType) -> Option<Datum> {
     match ft.tp {
         sealdb_types::TYPE_DATE => {
-            let mut time = match expr {
-                ExprNode::Value(ValueExpr {
-                    datum: Datum::Bytes(bytes),
-                }) => {
-                    let text = std::str::from_utf8(bytes).ok()?;
-                    sealdb_types::parse_date_literal(text)
-                        .or_else(|_| sealdb_types::parse_datetime_literal(text))
-                        .ok()?
-                }
-                _ => return None,
+            let mut time = {
+                let bytes = literal_string_bytes(expr)?;
+                let text = std::str::from_utf8(bytes).ok()?;
+                sealdb_types::parse_date_literal(text)
+                    .or_else(|_| sealdb_types::parse_datetime_literal(text))
+                    .ok()?
             };
             time.tp = sealdb_types::TimeType::Datetime;
             time.fsp = 6;
@@ -21228,39 +21303,35 @@ fn comparison_temporal_literal(expr: &ExprNode, ft: &sealdb_types::FieldType) ->
         }
         sealdb_types::TYPE_DATETIME | sealdb_types::TYPE_TIMESTAMP => temporal_literal(expr, ft),
         sealdb_types::TYPE_DURATION => {
-            let time = match expr {
-                ExprNode::Value(ValueExpr {
-                    datum: Datum::Bytes(bytes),
-                }) => {
-                    let text = std::str::from_utf8(bytes).ok()?;
-                    sealdb_types::parse_duration_string(text)?
+            let time = if let Some(bytes) = literal_string_bytes(expr) {
+                let text = std::str::from_utf8(bytes).ok()?;
+                sealdb_types::parse_duration_string(text)?
+            } else if let ExprNode::Value(ValueExpr { datum }) = expr {
+                let secs = match datum {
+                    Datum::I64(v) => *v,
+                    Datum::U64(v) => *v as i64,
+                    Datum::F64(v) => *v as i64,
+                    Datum::Decimal(d) => d.to_i64().ok()?,
+                    _ => return None,
+                };
+                if !(0..=838 * 3600 + 59 * 60 + 59).contains(&secs) {
+                    return None;
                 }
-                ExprNode::Value(ValueExpr { datum }) => {
-                    let secs = match datum {
-                        Datum::I64(v) => *v,
-                        Datum::U64(v) => *v as i64,
-                        Datum::F64(v) => *v as i64,
-                        Datum::Decimal(d) => d.to_i64().ok()?,
-                        _ => return None,
-                    };
-                    if !(0..=838 * 3600 + 59 * 60 + 59).contains(&secs) {
-                        return None;
-                    }
-                    let secs = secs as u32;
-                    sealdb_types::Time {
-                        year: 0,
-                        month: 0,
-                        day: 0,
-                        hour: (secs / 3600) as u16,
-                        minute: ((secs % 3600) / 60) as u8,
-                        second: (secs % 60) as u8,
-                        micro: 0,
-                        fsp: 6,
-                        neg: false,
-                        tp: sealdb_types::TimeType::Time,
-                    }
+                let secs = secs as u32;
+                sealdb_types::Time {
+                    year: 0,
+                    month: 0,
+                    day: 0,
+                    hour: (secs / 3600) as u16,
+                    minute: ((secs % 3600) / 60) as u8,
+                    second: (secs % 60) as u8,
+                    micro: 0,
+                    fsp: 6,
+                    neg: false,
+                    tp: sealdb_types::TimeType::Time,
                 }
-                _ => return None,
+            } else {
+                return None;
             };
             Some(Datum::Time(time))
         }
@@ -36903,6 +36974,12 @@ fn rewrite_where_subquery(
     // allocates the marker after the subquery's own plan columns).
     let (marker, operand, query, negative, null_aware) = match sub {
         ExprNode::InSubquery(s) => {
+            // A subquery on the left operand (`(SELECT …) = ANY (SELECT …)`,
+            // `(SELECT …) != ALL (SELECT …)`) must evaluate per outer row, so
+            // keep the `Apply` path instead of lifting it into a semi/anti join.
+            if s.expr.has_subquery() {
+                return None;
+            }
             let operand = match s.expr.as_ref() {
                 ExprNode::Row(row) if row.exprs.len() == 1 => row.exprs[0].clone(),
                 ExprNode::Row(_) => return None,
@@ -38944,7 +39021,7 @@ fn quantified_cmp_plan(
     stats: Option<&Handle>,
     prune_mode: PartitionPruneMode,
 ) -> Option<PhysicalPlan> {
-    if select.fields.len() != 1 || select.selection.is_some() {
+    if !in_explain_build() || select.fields.len() != 1 || select.selection.is_some() {
         return None;
     }
     let ExprNode::QuantifiedCmp(q) = &select.fields[0].expr else {

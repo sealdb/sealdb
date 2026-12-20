@@ -758,6 +758,20 @@ pub(crate) fn check_column_attributes(name: &str, field_type: &FieldType) -> Res
 /// TiDB `checkColumnDefaultValue`: `NO_ZERO_DATE` together with strict mode
 /// makes a temporal default that evaluates to `0000-00-00 00:00:00` invalid
 /// (1067). Outside strict mode the mode is advisory and the default is kept.
+/// Parse a DATETIME/TIMESTAMP default literal: strict literal, date-only
+/// spelling padded with midnight, or compact digits (`'20180101'`).
+fn parse_datetime_default_literal(text: &str) -> Option<sealdb_types::Time> {
+    sealdb_types::parse_datetime_literal(text)
+        .or_else(|_| sealdb_types::parse_datetime_literal(&format!("{text} 00:00:00")))
+        .ok()
+        .or_else(|| {
+            sealdb_types::time::datetime_from_numeric_string(
+                text.trim(),
+                sealdb_types::time::TimeType::Datetime,
+            )
+        })
+}
+
 fn is_zero_temporal_default(field_type: &FieldType, default: &str) -> bool {
     if !matches!(field_type.tp, TYPE_DATE | TYPE_DATETIME | TYPE_TIMESTAMP)
         || !sealdb_expression::sql_mode_flag("NO_ZERO_DATE")
@@ -779,11 +793,10 @@ fn is_zero_temporal_default(field_type: &FieldType, default: &str) -> bool {
     if text.bytes().all(|b| matches!(b, b'0' | b'.' | b'+' | b'-')) {
         return true;
     }
-    let time = sealdb_types::parse_datetime_literal(text)
-        .or_else(|_| sealdb_types::parse_datetime_literal(&format!("{text} 00:00:00")))
-        .or_else(|_| sealdb_types::parse_date_literal(text));
+    let time = parse_datetime_default_literal(text)
+        .or_else(|| sealdb_types::parse_date_literal(text).ok());
     match time {
-        Ok(t) => {
+        Some(t) => {
             t.year == 0
                 && t.month == 0
                 && t.day == 0
@@ -792,7 +805,7 @@ fn is_zero_temporal_default(field_type: &FieldType, default: &str) -> bool {
                 && t.second == 0
                 && t.micro == 0
         }
-        Err(_) => false,
+        None => false,
     }
 }
 
@@ -1039,10 +1052,7 @@ pub(crate) fn validate_default_literal(
                 sealdb_types::parse_date_literal(text).is_ok()
                     || sealdb_types::parse_datetime_literal(text).is_ok()
             }
-            TYPE_DATETIME | TYPE_TIMESTAMP => {
-                sealdb_types::parse_datetime_literal(text).is_ok()
-                    || sealdb_types::parse_datetime_literal(&format!("{text} 00:00:00")).is_ok()
-            }
+            TYPE_DATETIME | TYPE_TIMESTAMP => parse_datetime_default_literal(text).is_some(),
             TYPE_DURATION => {
                 normalize_duration_default(text, field_type.decimal.clamp(0, 6)).is_some()
             }
@@ -1066,8 +1076,7 @@ pub(crate) fn validate_default_literal(
     // time zone, and only 1970-01-01 00:00:01 .. 2038-01-19 03:14:07 UTC is
     // representable (`GetColDefaultValue` reports 1067 outside that range).
     if field_type.tp == TYPE_TIMESTAMP
-        && let Ok(time) = sealdb_types::parse_datetime_literal(text)
-            .or_else(|_| sealdb_types::parse_datetime_literal(&format!("{text} 00:00:00")))
+        && let Some(time) = parse_datetime_default_literal(text)
         && let Ok(utc) = sealdb_expression::session_local_to_utc(time)
     {
         let stamp = (
@@ -1380,11 +1389,9 @@ pub(crate) fn normalize_default(field_type: &FieldType, default: &str) -> String
         TYPE_DURATION => normalize_duration_default(&value, fsp)
             .map(|text| format!("'{text}'"))
             .unwrap_or_else(|| trimmed.to_string()),
-        TYPE_DATETIME | TYPE_TIMESTAMP => match sealdb_types::parse_datetime_literal(&value)
-            .or_else(|_| sealdb_types::parse_datetime_literal(&format!("{value} 00:00:00")))
-        {
-            Ok(time) => format!("'{}'", round_time(time, fsp)),
-            Err(_) => trimmed.to_string(),
+        TYPE_DATETIME | TYPE_TIMESTAMP => match parse_datetime_default_literal(&value) {
+            Some(time) => format!("'{}'", round_time(time, fsp)),
+            None => trimmed.to_string(),
         },
         TYPE_DATE => match sealdb_types::parse_date_literal(&value) {
             Ok(time) => format!("'{time}'"),
@@ -1460,9 +1467,7 @@ pub(crate) fn origin_default_for(field_type: &FieldType, default: &str) -> Optio
     if value.starts_with('(') {
         return None;
     }
-    let mut t = sealdb_types::parse_datetime_literal(&value)
-        .or_else(|_| sealdb_types::parse_datetime_literal(&format!("{value} 00:00:00")))
-        .ok()?;
+    let mut t = parse_datetime_default_literal(&value)?;
     t.tp = sealdb_types::TimeType::Timestamp;
     // A zero timestamp is not shifted (TiDB keeps `0000-00-00 00:00:00`).
     if t.year == 0 {

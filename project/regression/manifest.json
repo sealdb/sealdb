@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 213,
+      "green": 214,
       "in_progress": 1,
       "local": 9,
-      "pending": 30
+      "pending": 29
     },
     "by_wave": {
       "D": 2,
@@ -2206,7 +2206,7 @@
     {
       "name": "planner/core/rule_outer2inner",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/rule_outer2inner.test",
       "result": "r/planner/core/rule_outer2inner.result",
       "has_result": true,

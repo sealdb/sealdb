@@ -628,14 +628,29 @@ fn eval_exists(
     Ok(bool_datum(result.rows.is_empty() == exists.not))
 }
 
-fn eval_in_subquery(
-    sub: &InSubqueryExpr,
+/// Evaluate the left operand of `IN (subquery)` / quantified comparison: a
+/// row constructor yields its element values and a scalar subquery yields its
+/// single row as a tuple (`(SELECT a, b FROM …) = ANY (SELECT x, y FROM …)`).
+fn eval_row_operand(
+    expr: &ExprNode,
     ctx: &ApplyCtx,
     cache: &mut HashMap<String, QueryResult>,
-) -> Result<Datum> {
-    let left_expr = materialize(&sub.expr, ctx, cache)?;
-    // Row constructors compare element-wise: `(a, b) IN (SELECT x, y …)`.
-    let left_values: Vec<Datum> = match &left_expr {
+) -> Result<Vec<Datum>> {
+    match expr {
+        ExprNode::ScalarSubquery(sub) => {
+            let inner = bind_result_set(&sub.query, ctx)?;
+            let result = run_result_set(&inner, ctx, cache)?;
+            if result.rows.len() > 1 {
+                return Err(Error::new(
+                    ERR_SUBQUERY_NO_1_ROW,
+                    "Subquery returns more than 1 row",
+                ));
+            }
+            match result.rows.first() {
+                Some(row) if !row.is_empty() => Ok(row.clone()),
+                _ => Ok(vec![Datum::Null]),
+            }
+        }
         ExprNode::Row(row) => {
             let mut values = Vec::with_capacity(row.exprs.len());
             for item in &row.exprs {
@@ -646,14 +661,26 @@ fn eval_in_subquery(
                     &ctx.outer_row,
                 )?);
             }
-            values
+            Ok(values)
         }
-        other => vec![eval_expr_with_row(
-            other,
-            &ctx.outer_schema,
-            &ctx.outer_row,
-        )?],
-    };
+        other => {
+            let left = materialize(other, ctx, cache)?;
+            Ok(vec![eval_expr_with_row(
+                &left,
+                &ctx.outer_schema,
+                &ctx.outer_row,
+            )?])
+        }
+    }
+}
+
+fn eval_in_subquery(
+    sub: &InSubqueryExpr,
+    ctx: &ApplyCtx,
+    cache: &mut HashMap<String, QueryResult>,
+) -> Result<Datum> {
+    // Row constructors compare element-wise: `(a, b) IN (SELECT x, y …)`.
+    let left_values = eval_row_operand(&sub.expr, ctx, cache)?;
     let inner = bind_result_set(&sub.query, ctx)?;
     let result = run_result_set(&inner, ctx, cache)?;
     let mode = subquery_output_collation(&sub.query);
@@ -702,25 +729,61 @@ fn eval_quantified_cmp(
     ctx: &ApplyCtx,
     cache: &mut HashMap<String, QueryResult>,
 ) -> Result<Datum> {
-    let left_expr = materialize(&cmp.expr, ctx, cache)?;
-    let left = eval_expr_with_row(&left_expr, &ctx.outer_schema, &ctx.outer_row)?;
+    let left_values = eval_row_operand(&cmp.expr, ctx, cache)?;
     let mode = subquery_output_collation(&cmp.query);
     let inner = bind_result_set(&cmp.query, ctx)?;
     let result = run_result_set(&inner, ctx, cache)?;
     if result.rows.is_empty() {
         return Ok(bool_datum(cmp.all));
     }
-    if left.is_null() {
+    if left_values.len() == 1 && left_values[0].is_null() {
         return Ok(Datum::Null);
     }
+    let eval_row = |row: &[Datum]| -> Result<Option<bool>> {
+        if left_values.len() == 1 {
+            let value = row.first().cloned().unwrap_or(Datum::Null);
+            if value.is_null() {
+                return Ok(None);
+            }
+            return cmp_op(&left_values[0], cmp.op, &value, mode).map(Some);
+        }
+        let mut saw_null = false;
+        for (i, left) in left_values.iter().enumerate() {
+            let value = row.get(i).cloned().unwrap_or(Datum::Null);
+            if left.is_null() || value.is_null() {
+                saw_null = true;
+                continue;
+            }
+            let matched = cmp_op(left, cmp.op, &value, mode)?;
+            // Equality/inequality over a tuple is decided by the first
+            // definite mismatch; ordering operators stay element-wise and are
+            // not exercised for row subqueries here.
+            match cmp.op {
+                Op::Eq => {
+                    if !matched {
+                        return Ok(Some(false));
+                    }
+                }
+                Op::Ne => {
+                    if matched {
+                        return Ok(Some(false));
+                    }
+                }
+                _ => {
+                    if !matched {
+                        return Ok(Some(false));
+                    }
+                }
+            }
+        }
+        if saw_null { Ok(None) } else { Ok(Some(true)) }
+    };
     let mut saw_null = false;
     for row in &result.rows {
-        let value = row.first().cloned().unwrap_or(Datum::Null);
-        if value.is_null() {
+        let Some(matched) = eval_row(row)? else {
             saw_null = true;
             continue;
-        }
-        let matched = cmp_op(&left, cmp.op, &value, mode)?;
+        };
         if cmp.all {
             if !matched {
                 return Ok(bool_datum(false));

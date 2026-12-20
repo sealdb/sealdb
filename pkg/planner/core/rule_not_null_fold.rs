@@ -102,16 +102,27 @@ fn is_number_type(tp: u8) -> bool {
         )
 }
 
-/// TiDB cast target text for the merged `ifnull` type. Only the numeric mixes
-/// the rewriter has to reproduce are handled; anything else keeps `ifnull`.
-fn cast_target(column_tp: u8, rhs: &Datum) -> Option<&'static str> {
-    if !is_number_type(column_tp) {
+/// TiDB cast target text for the merged `ifnull` type. Only the mixes the
+/// rewriter has to reproduce are handled; anything else keeps `ifnull`.
+fn cast_target(column: &ColumnInfo, rhs: &Datum) -> Option<String> {
+    if !is_number_type(column.field_type.tp) {
         return None;
     }
     match rhs {
-        Datum::I64(_) | Datum::U64(_) => Some("bigint"),
-        Datum::F64(_) => Some("double"),
-        Datum::Decimal(_) => Some("decimal"),
+        Datum::I64(_) | Datum::U64(_) => Some("bigint".to_string()),
+        Datum::F64(_) => Some("double".to_string()),
+        Datum::Decimal(_) => Some("decimal".to_string()),
+        // `ifnull(tinyint_not_null, '1')`: the common type is a string wide
+        // enough for the column's display width (`varchar(4)`), typed with the
+        // connection charset/collation.
+        Datum::Bytes(bytes) => {
+            let literal_len = String::from_utf8_lossy(bytes).chars().count() as i32;
+            let width = column.field_type.flen.max(literal_len).max(1);
+            let (charset, collation) = sealdb_expression::session_collation();
+            Some(format!(
+                "varchar({width}) BINARY CHARACTER SET {charset} COLLATE {collation}"
+            ))
+        }
         _ => None,
     }
 }
@@ -139,10 +150,10 @@ fn rewrite_ifnull(func: &FuncCallExpr, cols: &Columns<'_>) -> Option<ExprNode> {
     let ExprNode::Value(ValueExpr { datum }) = &func.args[1] else {
         return None;
     };
-    let target = cast_target(info.field_type.tp, datum)?;
+    let target = cast_target(info, datum)?;
     Some(ExprNode::Cast(FuncCastExpr {
         expr: Box::new(func.args[0].clone()),
-        target: target.to_string(),
+        target,
         json: false,
     }))
 }

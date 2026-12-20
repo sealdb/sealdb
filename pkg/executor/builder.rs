@@ -202,8 +202,10 @@ impl ExecutorBuilder {
                 )? {
                     return Ok(exec);
                 }
+                let has_subquery = exprs.iter().any(|expr| expr.has_subquery())
+                    || select.fields.iter().any(|field| field.expr.has_subquery());
                 let mut exec = ProjectionExec::new(exprs, names, child_exec);
-                if select.fields.iter().any(|field| field.expr.has_subquery()) {
+                if has_subquery {
                     exec = exec.with_subquery(SubqueryEvalCtx::new(
                         domain,
                         current_db.to_string(),
@@ -320,12 +322,28 @@ impl ExecutorBuilder {
                     keys.clone(),
                     fields.clone(),
                     names.clone(),
-                    Self::build(child, stmt, Arc::clone(&domain), current_db, txn)?,
+                    Self::build(
+                        child,
+                        stmt,
+                        Arc::clone(&domain),
+                        current_db,
+                        Arc::clone(&txn),
+                    )?,
                 );
+                let mut outer_table = None;
                 if let Some(select) = stmt.as_select() {
+                    outer_table = select.from.as_ref().map(|table| table.name.clone());
                     exec = exec.with_collations(expr_list_collations(
                         fields, select, &domain, current_db,
                     )?);
+                }
+                if fields.iter().any(|expr| expr.has_subquery()) {
+                    exec = exec.with_subquery(SubqueryEvalCtx::new(
+                        domain,
+                        current_db.to_string(),
+                        txn,
+                        outer_table,
+                    ));
                 }
                 Ok(Box::new(exec))
             }
@@ -804,6 +822,20 @@ impl ExecutorBuilder {
                 let with_rowid = stmt
                     .as_select()
                     .is_some_and(Self::select_references_tidb_rowid);
+                // The pushed cop filter is evaluated at scan time; derive the
+                // collation of its comparisons the same way as a root
+                // `Selection` so mixed-column predicates compare under the
+                // collation TiDB resolved for the statement.
+                let pushed = match stmt.as_select() {
+                    Some(select) => match pushed.as_ref() {
+                        Some(filter) => {
+                            let scope = CollationScope::for_select(&domain, select, current_db);
+                            Some(fold_collation(filter.clone(), &scope)?)
+                        }
+                        None => None,
+                    },
+                    None => pushed.clone(),
+                };
                 Ok(Box::new(TableReaderExec::new(
                     domain,
                     from,
@@ -812,7 +844,7 @@ impl ExecutorBuilder {
                     stmt_row_lock(stmt),
                     stmt_lock_wait(stmt),
                     partitions.clone(),
-                    pushed.clone(),
+                    pushed,
                     with_rowid,
                 )))
             }
@@ -915,7 +947,13 @@ impl ExecutorBuilder {
                 // list holding aggregate functions is the scalar aggregate
                 // itself (the single row is already distinct).
                 if distinct_is_dedup(select) {
-                    return distinct_exec_for_select(select, built, &domain, current_db);
+                    return distinct_exec_for_select(
+                        select,
+                        built,
+                        &domain,
+                        current_db,
+                        Arc::clone(&txn),
+                    );
                 }
                 // `RewriteINToJoinAndAgg` puts a `HashAgg(firstrow)` over the
                 // subquery as the build side of an inner join. That aggregate
@@ -1075,10 +1113,22 @@ impl ExecutorBuilder {
                     .ok_or_else(|| Error::unsupported("stream agg without select"))?;
                 let ctx =
                     agg_subquery_ctx(select, Arc::clone(&domain), current_db, Arc::clone(&txn));
-                let built = Self::build(child, stmt, Arc::clone(&domain), current_db, txn)?;
+                let built = Self::build(
+                    child,
+                    stmt,
+                    Arc::clone(&domain),
+                    current_db,
+                    Arc::clone(&txn),
+                )?;
                 // `SELECT DISTINCT` under `STREAM_AGG()` is the same dedup.
                 if distinct_is_dedup(select) {
-                    return distinct_exec_for_select(select, built, &domain, current_db);
+                    return distinct_exec_for_select(
+                        select,
+                        built,
+                        &domain,
+                        current_db,
+                        Arc::clone(&txn),
+                    );
                 }
                 // A subquery-side `StreamAgg(firstrow(key))` (e.g. the
                 // de-duplicated build side of `SEMI_JOIN_REWRITE()`): the
@@ -2143,10 +2193,43 @@ fn find_table_in_select(select: &SelectStmt, table: &str) -> Option<TableName> {
             }
         }
     }
-    select
+    // Subqueries in the SELECT list (`SELECT (SELECT … FROM t2) FROM t1`) and
+    // other expression clauses also reference reader tables.
+    for field in &select.fields {
+        if let Some(found) = find_table_in_expr(&field.expr, table) {
+            return Some(found);
+        }
+    }
+    if let Some(found) = select
         .selection
         .as_ref()
         .and_then(|expr| find_table_in_expr(expr, table))
+    {
+        return Some(found);
+    }
+    if let Some(found) = select
+        .having
+        .as_ref()
+        .and_then(|expr| find_table_in_expr(expr, table))
+    {
+        return Some(found);
+    }
+    for expr in &select.group_by {
+        if let Some(found) = find_table_in_expr(expr, table) {
+            return Some(found);
+        }
+    }
+    for item in &select.order_by {
+        if let Some(found) = find_table_in_expr(&item.expr, table) {
+            return Some(found);
+        }
+    }
+    for join in &select.joins {
+        if let Some(found) = find_table_in_expr(&join.on, table) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn find_table_in_expr(expr: &ExprNode, table: &str) -> Option<TableName> {
@@ -2766,8 +2849,9 @@ fn distinct_is_dedup(select: &SelectStmt) -> bool {
 fn distinct_exec_for_select(
     select: &SelectStmt,
     child: Box<dyn Executor>,
-    domain: &Domain,
+    domain: &Arc<Domain>,
     current_db: &str,
+    txn: Arc<TxnHandle>,
 ) -> Result<Box<dyn Executor>> {
     // `SELECT DISTINCT *` keeps the full child row.
     let star = select.fields.iter().all(|field| {
@@ -2792,10 +2876,18 @@ fn distinct_exec_for_select(
     } else {
         select.fields.iter().map(field_output_name).collect()
     };
-    let modes = expr_list_collations(&fields, select, domain, current_db)?;
-    Ok(Box::new(
-        DistinctExec::new(names.clone(), fields, names, child).with_collations(modes),
-    ))
+    let modes = expr_list_collations(&fields, select, domain.as_ref(), current_db)?;
+    let mut exec =
+        DistinctExec::new(names.clone(), fields.clone(), names, child).with_collations(modes);
+    if fields.iter().any(|expr| expr.has_subquery()) {
+        exec = exec.with_subquery(SubqueryEvalCtx::new(
+            Arc::clone(domain),
+            current_db.to_string(),
+            txn,
+            select.from.as_ref().map(|table| table.name.clone()),
+        ));
+    }
+    Ok(Box::new(exec))
 }
 
 fn truncate_alias_identifier(name: String) -> String {
@@ -3496,9 +3588,11 @@ fn validate_expr_collation(
         }
         ExprNode::QuantifiedCmp(cmp) => {
             walk(&cmp.expr)?;
-            validate_result_set_collations(&cmp.query, scope, domain, current_db)
+            validate_result_set_collations(&cmp.query, scope, domain, current_db)?;
+            validate_quantified_collation(cmp, scope, domain, current_db)
         }
         ExprNode::Between(between) => {
+            validate_between_collation(&between.expr, &between.low, &between.high, scope)?;
             walk(&between.expr)?;
             walk(&between.low)?;
             walk(&between.high)
@@ -3563,6 +3657,10 @@ fn validate_comparison(
 ) -> Result<()> {
     let a = expr_collation(left, scope)?;
     let b = expr_collation(right, scope)?;
+    validate_comparison_infos(a, b, op)
+}
+
+fn validate_comparison_infos(a: CollationInfo, b: CollationInfo, op: &str) -> Result<()> {
     // A non-string comparison (`i = 1`) never derives a collation.
     if a.charset == "binary" && b.charset == "binary" {
         return Ok(());
@@ -3574,6 +3672,87 @@ fn validate_comparison(
     };
     if dst.coercibility == COERCIBILITY_NONE {
         return Err(illegal_mix_of_collations(&a, &b, op));
+    }
+    Ok(())
+}
+
+/// `expr <op> ANY/ALL (subquery)`: the outer operand and the subquery's
+/// output column derive one comparison collation just like a binary op.
+fn validate_quantified_collation(
+    cmp: &sealdb_parser::ast::expressions::QuantifiedCmpExpr,
+    outer: &CollationScope,
+    domain: &Domain,
+    current_db: &str,
+) -> Result<()> {
+    let Some(inner) = cmp.query.as_select() else {
+        return Ok(());
+    };
+    let Some(field) = inner.fields.first() else {
+        return Ok(());
+    };
+    if field.expr.is_star_marker() {
+        return Ok(());
+    }
+    let scope = CollationScope::for_select(domain, inner, current_db);
+    let scope = if scope.tables.is_empty() {
+        outer.clone()
+    } else {
+        scope
+    };
+    let a = expr_collation(&cmp.expr, outer)?;
+    let b = expr_collation(&field.expr, &scope)?;
+    validate_comparison_infos(a, b, cmp.op.restore())
+}
+
+/// `expr BETWEEN low AND high` aggregates three collations; when they cannot
+/// be unified MySQL reports the three-collation error (1270).
+fn validate_between_collation(
+    expr: &ExprNode,
+    low: &ExprNode,
+    high: &ExprNode,
+    scope: &CollationScope,
+) -> Result<()> {
+    let operands = [
+        expr_collation(expr, scope)?,
+        expr_collation(low, scope)?,
+        expr_collation(high, scope)?,
+    ];
+    let is_string = |info: &CollationInfo| {
+        !(info.charset == "binary" && info.coercibility == COERCIBILITY_NUMERIC)
+            && !info.is_neutral()
+    };
+    let mut acc: Option<CollationInfo> = None;
+    for info in &operands {
+        if !is_string(info) {
+            continue;
+        }
+        acc = Some(match acc {
+            None => info.clone(),
+            Some(current) => {
+                let combined = if current.charset == info.charset {
+                    comparison_same_charset(&current, info, "BETWEEN")
+                } else {
+                    aggregate_collation_pair(current.clone(), info.clone(), "BETWEEN")
+                };
+                match combined {
+                    Ok(dst) if dst.coercibility != COERCIBILITY_NONE => dst,
+                    _ => {
+                        let parts = operands
+                            .iter()
+                            .filter(|info| is_string(info))
+                            .map(|info| {
+                                format!("({},{})", info.collation, info.coercibility_name())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(Error::new(
+                            1270,
+                            format!("Illegal mix of collations {parts} for operation 'BETWEEN'"),
+                        ));
+                    }
+                }
+            }
+        });
     }
     Ok(())
 }
@@ -5091,10 +5270,12 @@ fn aggregate_collation_pair(a: CollationInfo, b: CollationInfo, op: &str) -> Res
         (&b, &a)
     };
     if strong.coercibility < weak.coercibility {
-        // An explicit collation over an implicit operand is not allowed even
-        // though it has higher precedence (TiDB parity).
+        // An explicit collation over an implicit operand of another charset is
+        // not allowed even though it has higher precedence (TiDB parity); within
+        // one charset the explicit collation simply wins.
         if strong.coercibility == COERCIBILITY_EXPLICIT
             && weak.coercibility == COERCIBILITY_IMPLICIT
+            && strong.charset != weak.charset
         {
             return Err(illegal_mix_of_collations(&a, &b, op));
         }

@@ -6,6 +6,7 @@ pub mod brie_agent;
 pub mod brie_gcs;
 pub mod brie_hdfs;
 pub mod brie_s3;
+mod default_function;
 pub mod import_into;
 pub mod session;
 pub use session::Session;

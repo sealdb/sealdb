@@ -1241,24 +1241,32 @@ fn try_semi_spec(
                 current_db,
             )
         }),
-        ExprNode::InSubquery(sub) => sub.query.as_select().and_then(|query| {
-            from_in(
-                &sub.expr,
-                query,
-                plan_table(outer).as_deref(),
-                sub.not,
-                is,
-                current_db,
-            )
-            .map(|mut spec| {
-                // `NOT IN` needs three-valued anti-join semantics: a NULL on
-                // either side yields UNKNOWN (row filtered), unlike NOT EXISTS.
-                if sub.not {
-                    spec.on = and_expr(spec.on, not_in_marker());
-                }
-                spec
+        ExprNode::InSubquery(sub) => {
+            // A subquery on the left operand (`(SELECT …) = ANY (SELECT …)`,
+            // `(SELECT …) != ALL (SELECT …)`) is evaluated per outer row and
+            // cannot be lifted into a semi join.
+            if sub.expr.has_subquery() {
+                return None;
+            }
+            sub.query.as_select().and_then(|query| {
+                from_in(
+                    &sub.expr,
+                    query,
+                    plan_table(outer).as_deref(),
+                    sub.not,
+                    is,
+                    current_db,
+                )
+                .map(|mut spec| {
+                    // `NOT IN` needs three-valued anti-join semantics: a NULL on
+                    // either side yields UNKNOWN (row filtered), unlike NOT EXISTS.
+                    if sub.not {
+                        spec.on = and_expr(spec.on, not_in_marker());
+                    }
+                    spec
+                })
             })
-        }),
+        }
         _ => None,
     }
 }

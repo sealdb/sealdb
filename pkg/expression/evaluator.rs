@@ -3630,6 +3630,33 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
         "__SEALDB_TRIM_BOTH" => eval_trim_string(func, schema, row, true, true),
         "__SEALDB_TRIM_LEADING" => eval_trim_string(func, schema, row, true, false),
         "__SEALDB_TRIM_TRAILING" => eval_trim_string(func, schema, row, false, true),
+        // MySQL `STRCMP(str1, str2)`: -1 / 0 / 1 (NULL when either is NULL).
+        "STRCMP" => {
+            if func.args.len() != 2 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "STRCMP requires 2 arguments",
+                ));
+            }
+            let (mode, args) = collation_marker_args(func);
+            let left = eval_expr_with_row(&args[0], schema, row)?;
+            if left.is_null() {
+                return Ok(Datum::Null);
+            }
+            let right = eval_expr_with_row(&args[1], schema, row)?;
+            if right.is_null() {
+                return Ok(Datum::Null);
+            }
+            let target = coercion_charset(&[&args[0], &args[1]]);
+            let left = coerce_cmp_datum(&args[0], left, target.as_deref())?;
+            let right = coerce_cmp_datum(&args[1], right, target.as_deref())?;
+            let ord = compare_under(mode, &left, &right)?;
+            Ok(Datum::I64(match ord {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            }))
+        }
         // `LOCATE(substr, str[, pos])` / `INSTR(str, substr)`.
         "LOCATE" => eval_locate(func, schema, row, false),
         "INSTR" => eval_locate(func, schema, row, true),
@@ -4473,7 +4500,20 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             if first.is_null() || second.is_null() {
                 return Ok(first);
             }
-            if compare_datums(&first, &second)?.is_eq() {
+            // A binary-charset argument (`CHAR(...)`, a binary literal) keeps
+            // the comparison binary even against a utf8mb4 literal, so invalid
+            // bytes never go through a strict charset conversion.
+            let binary =
+                expr_is_binary_charset(&func.args[0]) || expr_is_binary_charset(&func.args[1]);
+            let equal = if binary
+                && let (Some(lb), Some(rb)) =
+                    (string_like_bytes(&first), string_like_bytes(&second))
+            {
+                lb == rb
+            } else {
+                compare_datums(&first, &second)?.is_eq()
+            };
+            if equal {
                 return Ok(Datum::Null);
             }
             Ok(first)
@@ -6195,6 +6235,8 @@ fn expr_is_binary_charset(expr: &ExprNode) -> bool {
         // CAST(... AS BINARY) / binary literals stay binary under case convert.
         ExprNode::Cast(c) if c.target.to_ascii_uppercase().contains("BINARY") => true,
         ExprNode::Value(v) if matches!(v.datum, Datum::Bit(_)) => true,
+        // `CHAR(...)` (without `USING`) produces a binary-charset string.
+        ExprNode::Func(f) if f.name.eq_ignore_ascii_case("CHAR") => true,
         _ => false,
     }
 }
@@ -9655,6 +9697,36 @@ fn eval_between(expr: &BetweenExpr, schema: &[String], row: &[Datum]) -> Result<
     let any_temporal = operands.iter().any(|d| temporal(d));
     let any_string = operands.iter().any(|d| stringish(d));
     let any_numeric = operands.iter().any(|d| numeric(d));
+    // A temporal operand turns string bounds into the same temporal type
+    // (`time BETWEEN '23:22:22' AND '23:22:22'`). Without this the string
+    // compares by its numeric prefix (`23`), which never matches the time.
+    let (value, low, high) = if any_temporal {
+        let tp = operands.iter().find_map(|d| match d {
+            Datum::Time(t) => Some(t.tp),
+            _ => None,
+        });
+        let coerce = |d: &Datum| -> Result<Datum> {
+            match (d, tp) {
+                (Datum::Bytes(bytes), Some(tp)) => {
+                    let text = String::from_utf8_lossy(bytes);
+                    let parsed = match tp {
+                        sealdb_types::time::TimeType::Time => {
+                            sealdb_types::time::parse_time_literal(&text)
+                        }
+                        sealdb_types::time::TimeType::Date => {
+                            sealdb_types::time::parse_date_literal(&text)
+                        }
+                        _ => sealdb_types::time::parse_datetime_literal(&text),
+                    };
+                    Ok(Datum::Time(parsed?))
+                }
+                _ => Ok(d.clone()),
+            }
+        };
+        (coerce(&value)?, coerce(&low)?, coerce(&high)?)
+    } else {
+        (value, low, high)
+    };
     if !any_temporal && any_string && any_numeric {
         // TiDB wraps each operand in `cast(… as double)`, which reads a
         // string's numeric prefix with a truncation *warning* (never an

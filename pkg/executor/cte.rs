@@ -6,8 +6,8 @@ use crate::internal::exec::{Executor, QueryResult};
 use sealdb_domain::Domain;
 use sealdb_errno::{
     ERR_BAD_FIELD, ERR_CTE_MAX_RECURSION_DEPTH, ERR_CTE_RECURSIVE_FORBIDDEN_OPERATOR,
-    ERR_DUP_FIELDNAME, ERR_INVALID_REQUIRES_SINGLE_REFERENCE, ERR_UNSUPPORTED, ERR_VIEW_WRONG_LIST,
-    ERR_WRONG_NUMBER_OF_COLUMNS_IN_SELECT, Error, Result,
+    ERR_DUP_FIELDNAME, ERR_INVALID_REQUIRES_SINGLE_REFERENCE, ERR_SUBQUERY_NO_1_ROW,
+    ERR_UNSUPPORTED, ERR_VIEW_WRONG_LIST, ERR_WRONG_NUMBER_OF_COLUMNS_IN_SELECT, Error, Result,
 };
 use sealdb_kv::TxnHandle;
 use sealdb_parser::ast::ddl::TableName;
@@ -611,6 +611,48 @@ pub fn pre_evaluate_dml_predicate(
                 Err(e) if e.code == ERR_BAD_FIELD => return Ok(expr.clone()),
                 Err(e) => return Err(e),
             };
+            // Row operands (`(SELECT a, b …) = ANY (SELECT …)` or `(a, b) IN
+            // (SELECT x, y …)`) cannot be represented as an `IN` list of
+            // scalars: evaluate the 3-valued row comparison to a constant.
+            if matches!(&*i.expr, ExprNode::ScalarSubquery(_) | ExprNode::Row(_))
+                || result.rows.iter().any(|row| row.len() > 1)
+            {
+                let left_values = match pre_eval_row_operand(&i.expr, domain, current_db, txn)? {
+                    Some(values) => values,
+                    None => return Ok(expr.clone()),
+                };
+                let mut saw_null = false;
+                for row in &result.rows {
+                    let mut mismatch = false;
+                    let mut row_null = false;
+                    for (k, left) in left_values.iter().enumerate() {
+                        let value = row.get(k).cloned().unwrap_or(Datum::Null);
+                        if left.is_null() || value.is_null() {
+                            row_null = true;
+                            continue;
+                        }
+                        if !left.compare(&value).is_eq() {
+                            mismatch = true;
+                            break;
+                        }
+                    }
+                    if mismatch {
+                        continue;
+                    }
+                    if !row_null {
+                        return Ok(ExprNode::Value(ValueExpr {
+                            datum: Datum::I64(i64::from(!i.not)),
+                        }));
+                    }
+                    saw_null = true;
+                }
+                let datum = if saw_null {
+                    Datum::Null
+                } else {
+                    Datum::I64(i64::from(i.not))
+                };
+                return Ok(ExprNode::Value(ValueExpr { datum }));
+            }
             let list = result
                 .rows
                 .into_iter()
@@ -728,6 +770,12 @@ pub fn pre_evaluate_dml_predicate(
                 Err(e) if e.code == ERR_BAD_FIELD => return Ok(expr.clone()),
                 Err(e) => return Err(e),
             };
+            if result.rows.len() > 1 {
+                return Err(Error::new(
+                    ERR_SUBQUERY_NO_1_ROW,
+                    "Subquery returns more than 1 row",
+                ));
+            }
             let datum = result
                 .rows
                 .into_iter()
@@ -743,6 +791,61 @@ pub fn pre_evaluate_dml_predicate(
             Ok(ExprNode::Value(ValueExpr { datum }))
         }
         _ => Ok(expr.clone()),
+    }
+}
+
+/// Pre-evaluate the left operand of a row-valued `IN`/`ANY`/`ALL` subquery:
+/// `None` when it references an outer column (correlated, leave for Apply).
+fn pre_eval_row_operand(
+    expr: &ExprNode,
+    domain: &Arc<Domain>,
+    current_db: &str,
+    txn: &Arc<TxnHandle>,
+) -> Result<Option<Vec<Datum>>> {
+    match expr {
+        ExprNode::ScalarSubquery(s) => {
+            let result = match run_result_set(&s.query, domain, current_db, txn) {
+                Ok(result) => result,
+                Err(e) if e.code == ERR_BAD_FIELD => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            if result.rows.len() > 1 {
+                return Err(Error::new(
+                    ERR_SUBQUERY_NO_1_ROW,
+                    "Subquery returns more than 1 row",
+                ));
+            }
+            Ok(Some(
+                result
+                    .rows
+                    .into_iter()
+                    .next()
+                    .filter(|row| !row.is_empty())
+                    .unwrap_or_else(|| vec![Datum::Null]),
+            ))
+        }
+        ExprNode::Row(row) => {
+            let mut values = Vec::with_capacity(row.exprs.len());
+            for item in &row.exprs {
+                let evaluated = pre_evaluate_dml_predicate(item, domain, current_db, txn)?;
+                let value = match sealdb_expression::eval_expr(&evaluated) {
+                    Ok(value) => value,
+                    Err(e) if e.code == ERR_BAD_FIELD => return Ok(None),
+                    Err(e) => return Err(e),
+                };
+                values.push(value);
+            }
+            Ok(Some(values))
+        }
+        other => {
+            let evaluated = pre_evaluate_dml_predicate(other, domain, current_db, txn)?;
+            let value = match sealdb_expression::eval_expr(&evaluated) {
+                Ok(value) => value,
+                Err(e) if e.code == ERR_BAD_FIELD => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            Ok(Some(vec![value]))
+        }
     }
 }
 

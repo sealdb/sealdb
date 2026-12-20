@@ -7,7 +7,7 @@ use super::physical_plans::{JoinType, PhysicalPlan};
 use crate::core::planbuilder::pins_unique_key;
 use sealdb_infoschema::InfoSchema;
 use sealdb_parser::ast::ExprNode;
-use sealdb_parser::ast::expressions::BinaryOpExpr;
+use sealdb_parser::ast::expressions::{BinaryOpExpr, ColumnNameExpr};
 use sealdb_parser::opcode::Op;
 use sealdb_types::Datum;
 
@@ -1310,6 +1310,95 @@ fn push_into(
                 // way); keep the predicates above the join to stay correct.
                 residual.extend(std::mem::take(&mut null_supplying));
             }
+            // TiDB `outerJoinPropConst` (`propagateColumnEQ`): an equality
+            // join key on a LEFT/RIGHT outer join lets a mixed WHERE predicate
+            // be mirrored onto the null-supplying side by substituting the
+            // preserved-side key column. Matched rows share the key, and the
+            // null-supplying side's unmatched rows never survive the join, so
+            // the copy can filter that inner input before probing.
+            if matches!(tp, JoinType::LeftOuter | JoinType::RightOuter) && !residual.is_empty() {
+                let left_map = column_owners(&left_tables, is, current_db);
+                let right_map = column_owners(&right_tables, is, current_db);
+                let mut derived: Vec<(bool, ExprNode)> = Vec::new();
+                for key in on.split_cnf() {
+                    let ExprNode::Binary(bin) = &key else {
+                        continue;
+                    };
+                    if bin.op != Op::Eq {
+                        continue;
+                    }
+                    let (ExprNode::Column(a), ExprNode::Column(b)) =
+                        (bin.left.as_ref(), bin.right.as_ref())
+                    else {
+                        continue;
+                    };
+                    let a_left = owner_of(a.table.as_deref(), &a.name, &left_map, &left_tables);
+                    let b_right = owner_of(b.table.as_deref(), &b.name, &right_map, &right_tables);
+                    let a_right = owner_of(a.table.as_deref(), &a.name, &right_map, &right_tables);
+                    let b_left = owner_of(b.table.as_deref(), &b.name, &left_map, &left_tables);
+                    // (preserved column, null-supplying column)
+                    let mut pairs: Vec<(&ColumnNameExpr, &ColumnNameExpr, String, String)> =
+                        Vec::new();
+                    match tp {
+                        JoinType::RightOuter => {
+                            if let (Some(l), Some(r)) = (a_left.as_ref(), b_right.as_ref()) {
+                                pairs.push((b, a, r.clone(), l.clone()));
+                            }
+                            if let (Some(l), Some(r)) = (b_left.as_ref(), a_right.as_ref()) {
+                                pairs.push((a, b, r.clone(), l.clone()));
+                            }
+                        }
+                        JoinType::LeftOuter => {
+                            if let (Some(l), Some(r)) = (a_left.as_ref(), b_right.as_ref()) {
+                                pairs.push((a, b, l.clone(), r.clone()));
+                            }
+                            if let (Some(l), Some(r)) = (b_left.as_ref(), a_right.as_ref()) {
+                                pairs.push((b, a, l.clone(), r.clone()));
+                            }
+                        }
+                        _ => {}
+                    }
+                    for (pres, supply, pres_owner, supply_owner) in pairs {
+                        for expr in &residual {
+                            let Some(mirrored) = mirror_outer_join_predicate(
+                                expr,
+                                &pres_owner,
+                                &pres.name,
+                                &supply_owner,
+                                &supply.name,
+                            ) else {
+                                continue;
+                            };
+                            let target_left = matches!(tp, JoinType::RightOuter);
+                            let side = resolve_conjunct_side(
+                                &mirrored,
+                                &left_map,
+                                &right_map,
+                                &left_tables,
+                                &right_tables,
+                            );
+                            let is_target = match (&side, target_left) {
+                                (Some(Side::Left), true) | (Some(Side::Right), false) => true,
+                                _ => false,
+                            };
+                            if is_target {
+                                derived.push((target_left, mirrored));
+                            }
+                        }
+                    }
+                }
+                for (target_left, expr) in derived {
+                    let text = expr.restore_string();
+                    let target = if target_left {
+                        &mut left_preds
+                    } else {
+                        &mut right_preds
+                    };
+                    if !target.iter().any(|p| p.restore_string() == text) {
+                        target.push(expr);
+                    }
+                }
+            }
             // Comma joins (`FROM a, b WHERE a.x = b.x`) plan as CARTESIAN until
             // the WHERE equality becomes the join key. Split remaining
             // conjuncts by the tables owned by each subtree: cross-side column
@@ -2041,6 +2130,64 @@ fn references_virtual_column(
     })
 }
 
+/// True when an explicit `COLLATE` wrapper or columns with different
+/// collations make a string `BETWEEN`'s three-way collation aggregation differ
+/// from the pairwise `>=`/`<=` rewrite.
+fn between_needs_collation_aggregation(
+    value: &ExprNode,
+    low: &ExprNode,
+    high: &ExprNode,
+    info: Option<&sealdb_meta::model::table::TableInfo>,
+) -> bool {
+    fn has_explicit_collate(expr: &ExprNode) -> bool {
+        match expr {
+            ExprNode::Func(f) => {
+                f.name.eq_ignore_ascii_case("__collate") || f.args.iter().any(has_explicit_collate)
+            }
+            ExprNode::Binary(b) => has_explicit_collate(&b.left) || has_explicit_collate(&b.right),
+            ExprNode::Unary(u) => has_explicit_collate(&u.expr),
+            ExprNode::Cast(c) => has_explicit_collate(&c.expr),
+            _ => false,
+        }
+    }
+    if [value, low, high]
+        .iter()
+        .any(|expr| has_explicit_collate(expr))
+    {
+        return true;
+    }
+    let Some(info) = info else {
+        return false;
+    };
+    let mut seen: Option<String> = None;
+    for operand in [value, low, high] {
+        for (_, name) in operand.referenced_columns() {
+            let Some(col) = info
+                .columns
+                .iter()
+                .find(|col| col.name.o().eq_ignore_ascii_case(&name))
+            else {
+                continue;
+            };
+            let ft = &col.field_type;
+            if ft.eval_type() != sealdb_types::field_type::EvalType::String {
+                continue;
+            }
+            let identity = if ft.collate.is_empty() {
+                format!("{}:default", ft.charset)
+            } else {
+                ft.collate.clone()
+            };
+            match &seen {
+                None => seen = Some(identity),
+                Some(current) if *current != identity => return true,
+                Some(_) => {}
+            }
+        }
+    }
+    false
+}
+
 /// TiDB rewrites `BETWEEN` into `>=` / `<=` when the value and both bounds
 /// share one comparison kind. Mixed kinds keep the single `between` node:
 /// TiDB resolves one comparison type for all three operands
@@ -2069,6 +2216,16 @@ pub(crate) fn fold_homogeneous_between(
             if kind.is_none()
                 || kind != between_operand_kind(&b.low, info)
                 || kind != between_operand_kind(&b.high, info)
+            {
+                return None;
+            }
+            // A string `BETWEEN` aggregates the collation of all three operands
+            // (`ResolveType4Between`), so two independent comparisons can pick
+            // a different collation per pair when the operands disagree (e.g.
+            // `latin1_bin BETWEEN 'B' AND utf8mb4_general_ci`). Keep the node
+            // for the executor's collation resolution in that case.
+            if kind == Some(sealdb_statistics::HistValueKind::Text)
+                && between_needs_collation_aggregation(&b.expr, &b.low, &b.high, info)
             {
                 return None;
             }
@@ -3520,6 +3677,274 @@ fn coerce_temporal_comparison(
         right: Box::new(right),
         single_cnf_item: bin.single_cnf_item,
     }))
+}
+
+/// TiDB `tryToReplaceCond` refuses to substitute a column inside a
+/// null-sensitive or non-foldable function (`case`, `if`, `ifnull`, `<=>`,
+/// `isnull`, volatile builtins). A subtree that still carries one of those
+/// must not be mirrored across an outer-join key.
+fn outer_join_mirror_blocked(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::Case(_) | ExprNode::IsNull(_) => true,
+        ExprNode::Binary(b) => {
+            b.op == Op::NullSafeEq
+                || outer_join_mirror_blocked(&b.left)
+                || outer_join_mirror_blocked(&b.right)
+        }
+        ExprNode::Unary(u) => outer_join_mirror_blocked(&u.expr),
+        ExprNode::Cast(c) => outer_join_mirror_blocked(&c.expr),
+        ExprNode::Func(f) => {
+            let name = f.name.to_ascii_lowercase();
+            matches!(
+                name.as_str(),
+                "if" | "ifnull"
+                    | "sysdate"
+                    | "found_rows"
+                    | "rand"
+                    | "random_bytes"
+                    | "uuid"
+                    | "uuid_v4"
+                    | "uuid_v7"
+                    | "uuid_short"
+                    | "sleep"
+                    | "row"
+                    | "values"
+                    | "set_var"
+                    | "get_var"
+                    | "get_param"
+                    | "benchmark"
+                    | "dayname"
+                    | "nextval"
+                    | "lastval"
+                    | "setval"
+                    | "any_value"
+                    | "now"
+                    | "current_timestamp"
+                    | "utc_time"
+                    | "curtime"
+                    | "current_time"
+                    | "utc_timestamp"
+                    | "unix_timestamp"
+                    | "curdate"
+                    | "current_date"
+                    | "utc_date"
+            ) || f.args.iter().any(outer_join_mirror_blocked)
+        }
+        ExprNode::InList(l) => {
+            outer_join_mirror_blocked(&l.expr) || l.list.iter().any(outer_join_mirror_blocked)
+        }
+        ExprNode::Between(b) => {
+            outer_join_mirror_blocked(&b.expr)
+                || outer_join_mirror_blocked(&b.low)
+                || outer_join_mirror_blocked(&b.high)
+        }
+        ExprNode::Like(l) => {
+            outer_join_mirror_blocked(&l.expr) || outer_join_mirror_blocked(&l.pattern)
+        }
+        ExprNode::Row(r) => r.exprs.iter().any(outer_join_mirror_blocked),
+        _ => false,
+    }
+}
+
+/// Substitute the preserved-side join key column of an outer join with its
+/// null-supplying counterpart inside a predicate. Only columns qualified by
+/// `from_table` (or unqualified columns with the same name) are rewritten.
+fn mirror_outer_join_predicate(
+    expr: &ExprNode,
+    from_table: &str,
+    from_name: &str,
+    to_table: &str,
+    to_name: &str,
+) -> Option<ExprNode> {
+    use sealdb_parser::ast::expressions::{
+        BetweenExpr, CaseExpr, FuncCastExpr, InListExpr, IsNullExpr, PatternLikeExpr, RowExpr,
+        UnaryOpExpr,
+    };
+    if outer_join_mirror_blocked(expr) {
+        return None;
+    }
+    fn walk(
+        expr: &ExprNode,
+        from_table: &str,
+        from_name: &str,
+        to_table: &str,
+        to_name: &str,
+    ) -> (ExprNode, bool) {
+        match expr {
+            ExprNode::Column(c) => {
+                let same_table = c
+                    .table
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(from_table));
+                let unqualified = c.table.is_none();
+                if c.name.eq_ignore_ascii_case(from_name) && (same_table || unqualified) {
+                    (
+                        ExprNode::Column(ColumnNameExpr {
+                            schema: c.schema.clone(),
+                            table: Some(to_table.to_string()),
+                            name: to_name.to_string(),
+                        }),
+                        true,
+                    )
+                } else {
+                    (expr.clone(), false)
+                }
+            }
+            ExprNode::Binary(b) => {
+                let (left, lc) = walk(&b.left, from_table, from_name, to_table, to_name);
+                let (right, rc) = walk(&b.right, from_table, from_name, to_table, to_name);
+                (
+                    ExprNode::Binary(BinaryOpExpr {
+                        op: b.op,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                        single_cnf_item: b.single_cnf_item,
+                    }),
+                    lc || rc,
+                )
+            }
+            ExprNode::Unary(u) => {
+                let (inner, changed) = walk(&u.expr, from_table, from_name, to_table, to_name);
+                (
+                    ExprNode::Unary(UnaryOpExpr {
+                        op: u.op,
+                        expr: Box::new(inner),
+                    }),
+                    changed,
+                )
+            }
+            ExprNode::Func(f) => {
+                let mut changed = false;
+                let args = f
+                    .args
+                    .iter()
+                    .map(|arg| {
+                        let (new, c) = walk(arg, from_table, from_name, to_table, to_name);
+                        changed |= c;
+                        new
+                    })
+                    .collect();
+                let mut f = f.clone();
+                f.args = args;
+                (ExprNode::Func(f), changed)
+            }
+            ExprNode::Cast(c) => {
+                let (inner, changed) = walk(&c.expr, from_table, from_name, to_table, to_name);
+                (
+                    ExprNode::Cast(FuncCastExpr {
+                        expr: Box::new(inner),
+                        target: c.target.clone(),
+                        json: c.json,
+                    }),
+                    changed,
+                )
+            }
+            ExprNode::InList(l) => {
+                let (base, mut changed) = walk(&l.expr, from_table, from_name, to_table, to_name);
+                let list = l
+                    .list
+                    .iter()
+                    .map(|item| {
+                        let (new, c) = walk(item, from_table, from_name, to_table, to_name);
+                        changed |= c;
+                        new
+                    })
+                    .collect();
+                (
+                    ExprNode::InList(InListExpr {
+                        expr: Box::new(base),
+                        not: l.not,
+                        list,
+                    }),
+                    changed,
+                )
+            }
+            ExprNode::Between(b) => {
+                let (base, c1) = walk(&b.expr, from_table, from_name, to_table, to_name);
+                let (low, c2) = walk(&b.low, from_table, from_name, to_table, to_name);
+                let (high, c3) = walk(&b.high, from_table, from_name, to_table, to_name);
+                (
+                    ExprNode::Between(BetweenExpr {
+                        expr: Box::new(base),
+                        not: b.not,
+                        low: Box::new(low),
+                        high: Box::new(high),
+                    }),
+                    c1 || c2 || c3,
+                )
+            }
+            ExprNode::Like(l) => {
+                let (base, c1) = walk(&l.expr, from_table, from_name, to_table, to_name);
+                let (pattern, c2) = walk(&l.pattern, from_table, from_name, to_table, to_name);
+                (
+                    ExprNode::Like(PatternLikeExpr {
+                        expr: Box::new(base),
+                        not: l.not,
+                        pattern: Box::new(pattern),
+                        ci: l.ci,
+                    }),
+                    c1 || c2,
+                )
+            }
+            ExprNode::IsNull(n) => {
+                let (inner, changed) = walk(&n.expr, from_table, from_name, to_table, to_name);
+                (
+                    ExprNode::IsNull(IsNullExpr {
+                        expr: Box::new(inner),
+                        not: n.not,
+                    }),
+                    changed,
+                )
+            }
+            ExprNode::Case(c) => {
+                let mut changed = false;
+                let operand = c.operand.as_ref().map(|op| {
+                    let (new, ch) = walk(op, from_table, from_name, to_table, to_name);
+                    changed |= ch;
+                    Box::new(new)
+                });
+                let when_then = c
+                    .when_then
+                    .iter()
+                    .map(|(w, t)| {
+                        let (nw, cw) = walk(w, from_table, from_name, to_table, to_name);
+                        let (nt, ct) = walk(t, from_table, from_name, to_table, to_name);
+                        changed |= cw || ct;
+                        (nw, nt)
+                    })
+                    .collect();
+                let else_expr = c.else_expr.as_ref().map(|e| {
+                    let (ne, ce) = walk(e, from_table, from_name, to_table, to_name);
+                    changed |= ce;
+                    Box::new(ne)
+                });
+                (
+                    ExprNode::Case(CaseExpr {
+                        operand,
+                        when_then,
+                        else_expr,
+                    }),
+                    changed,
+                )
+            }
+            ExprNode::Row(r) => {
+                let mut changed = false;
+                let exprs = r
+                    .exprs
+                    .iter()
+                    .map(|item| {
+                        let (new, c) = walk(item, from_table, from_name, to_table, to_name);
+                        changed |= c;
+                        new
+                    })
+                    .collect();
+                (ExprNode::Row(RowExpr { exprs }), changed)
+            }
+            other => (other.clone(), false),
+        }
+    }
+    let (out, changed) = walk(expr, from_table, from_name, to_table, to_name);
+    changed.then_some(out)
 }
 
 /// Mirror a single-side predicate across an inner-join equality

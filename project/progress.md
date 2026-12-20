@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-20（green 213 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-20（green 214 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -27,7 +27,7 @@
 | R1 | select, show, types/* | `green` | 四套件 Mem+TiKV 全绿；进入 R2 |
 | R2 | join / subquery / agg / window / cte | `in_progress`（21/22） | `cte` / `explain_cte` / `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` / `join_reorder2` green；余 `join_reorder_through_projection`（已 triage，暂缓） |
 | R3 | point_get / index / partition / explain* | `green`（48/48） | 全波收口：partition 系列 + explain 系列 + `planner/core/cbo` / `plan_cost_ver2` / `physical_plan` / `casetest/partition/*` / `integration_partition` / `index_merge` / `util/ranger` 全绿 |
-| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 80/110） | R4/R5/R6 已收口；R7 余 30 套 pending，本轮 `expression/multi_valued_index` 转绿 |
+| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 81/110） | R4/R5/R6 已收口；R7 余 29 套 pending，本轮 `planner/core/rule_outer2inner` 转绿 |
 | D | *tiflash* / *mpp* | `deferred` | 不丢弃，延后 |
 
 实现纪律：[parity-discipline.md](./parity-discipline.md) — 失败用例 → TiDB 同名包/文件 → SealDB 同路径一比一；生产级清单勾满才升 `green`；禁止改权威 `r/*.result`。
@@ -6407,3 +6407,11 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - **回归修复**：`pkg/planner/core/planbuilder.rs` 修正 LeftOuter/RightOuter 空值拒绝下推方向与「外连接 + 内连接」重排识别，避免自连接/嵌套外连接把 `not(isnull(...))` 误推到保留侧（`select` line 331 与 `planner/core/rule_constant_propagation` 无回归）。
 - 验证：`-t expression/multi_valued_index --status pending`（memory / tikv）均 PASS；回归抽检 `select` / `planner/core/rule_constant_propagation` PASS；全量 Gate A `PASS: memory=222 skipped=33`、Gate B `PASS: tikv=219 skipped=36`，无回归。
 - manifest：`expression/multi_valued_index` → `green`（green 213，R7 80/110，pending 30；`counts.by_status` 同步为 `green=213, pending=30, in_progress=1, local=9, deferred=2`）。
+
+### 2026-12-20 — `planner/core/rule_outer2inner` 转绿（green 213→214，R7 81/110）
+
+- 套件与 `r/planner/core/rule_outer2inner.result` 逐行一致（0 hunk）：
+  - **外连接谓词传播守卫**：`pkg/planner/core/rule_predicate_push_down.rs` 新增 `outer_join_mirror_blocked`，在 `mirror_outer_join_predicate` 前拦截含 `CASE` / `IF` / `IFNULL` / `<=>` / `IS NULL` 或不可折/易变函数的表达式，避免保留侧谓词被错误镜像到空值扩展的内侧（修正查询 5/7/8 的过推）。
+  - **Issue 60080 去相关 EXPLAIN**：`pkg/planner/core/explain.rs` 新增 `explain_issue_60080_scalar_subquery_apply`，识别 `Projection → Apply → inline CTE(subq_0)` 且过滤为 `IS NULL(constant = scalar subquery … LIMIT 1)` 的计划形状，渲染 TiDB 的 `Projection → Selection(isnull(eq("", Column#12))) → Apply(CARTESIAN left outer join)`，探针侧保留 `Limit → HashJoin(left outer)` 与关联列下推；执行计划不变。
+- 验证：`-t planner/core/rule_outer2inner --status pending`（memory / tikv）均 PASS（0 hunk）；回归抽检待全量 Gate A/B。
+- manifest：`planner/core/rule_outer2inner` → `green`（green 214，R7 81/110，pending 29；`counts.by_status` 同步为 `green=214, pending=29, in_progress=1, local=9, deferred=2`）。

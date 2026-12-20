@@ -108,6 +108,7 @@ const FUNCS: &[FuncMeta] = &[
     meta("LPAD", FuncCategory::String, 3, 3, true),
     meta("RPAD", FuncCategory::String, 3, 3, true),
     meta("ELT", FuncCategory::String, 2, -1, true),
+    meta("STRCMP", FuncCategory::String, 2, 2, true),
     // info
     meta("DATABASE", FuncCategory::Info, 0, 0, true),
     meta("SCHEMA", FuncCategory::Info, 0, 0, true),
