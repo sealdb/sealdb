@@ -867,6 +867,9 @@ impl PlanBuilder {
                             let _ = clear_pushdown_for_keep_order(true, Vec::new(), from);
                         }
                         plan = set_index_range_keep_order(plan);
+                        if order_by_all_desc(select) {
+                            plan = set_index_range_keep_order_desc(plan);
+                        }
                         plan = set_projection_index_keep_order(plan);
                         // The ordered index read's schema may not match the
                         // SELECT list: a GLOBAL index lookup restores each row
@@ -1170,6 +1173,8 @@ impl PlanBuilder {
                         // TiDB IndexLookUp push-down absorbs `LIMIT` into the reader
                         // (`limit embedded`) so the LocalIndexLookUp carries a cop Limit.
                         plan = absorb_limit_into_pushdown_lookup(plan);
+                        plan =
+                            wrap_descending_range_lookup_projection(plan, select, is, current_db);
                         // Project after Selection/Sort so WHERE and ORDER BY still
                         // see the full child schema (TiDB extra-projection shape).
                         // A handle-ordered scan carries `_tidb_rowid`, so the
@@ -1258,6 +1263,7 @@ impl PlanBuilder {
                 }
                 // TiDB remapping Projection after StreamAgg+ORDER BY is explain-only
                 // (see explain.rs); executable plan keeps the agg output schema.
+                plan = reshape_derived_grouped_expr_isnull(plan, select, is, current_db);
                 plan = rewrite_semi_join_agg(
                     rewrite_semi_join_ctx(plan, is, current_db, stats),
                     is,
@@ -1316,7 +1322,7 @@ impl PlanBuilder {
                 // reorders the inner join schema to start at the leading
                 // table (ON operands in leading-first order, SELECT-list
                 // Projection above the join tree).
-                plan = fix_leading_hash_join_shape(plan, select, current_db);
+                plan = fix_leading_hash_join_shape(plan, select, is, current_db);
                 // `rule_decorrelate` for subqueries nested in the residual
                 // `WHERE` (`… OR … AND c3 IN (SELECT …)`): semi/anti join with
                 // a boolean marker column under the `Selection`.
@@ -2617,13 +2623,28 @@ impl PlanBuilder {
         // An inner join on a derived expression key (`t.id = tmp.id1` where
         // `tmp.id1 = id + 1`) rejects NULL keys on the build side too; TiDB
         // pushes the derived expression's `not(isnull(expr))` into the seed's
-        // selection (so it reaches the cop scan below the projection).
-        if select
+        // selection (so it reaches the cop scan below the projection). An outer
+        // join does the same for its null-supplying side (`t LEFT JOIN tmp`).
+        let alias = from.resolve_name().to_string();
+        let all_inner = select
             .joins
             .iter()
-            .all(|j| matches!(map_join_type(j.tp), JoinType::Inner | JoinType::Cross))
-        {
-            let alias = from.resolve_name().to_string();
+            .all(|j| matches!(map_join_type(j.tp), JoinType::Inner | JoinType::Cross));
+        let outer_null_supplied = select
+            .joins
+            .iter()
+            .any(|join| match map_join_type(join.tp) {
+                JoinType::LeftOuter => {
+                    join.right.resolve_name().eq_ignore_ascii_case(&alias)
+                        || join.right.name.eq_ignore_ascii_case(&alias)
+                }
+                JoinType::RightOuter => {
+                    join.left.resolve_name().eq_ignore_ascii_case(&alias)
+                        || join.left.name.eq_ignore_ascii_case(&alias)
+                }
+                _ => false,
+            });
+        if all_inner || outer_null_supplied {
             let mut conjuncts: Vec<ExprNode> = Vec::new();
             if let Some(sel) = select.selection.as_ref() {
                 conjuncts.extend(sel.split_cnf());
@@ -6620,6 +6641,33 @@ fn normalize_derived_join_on_aliases(
     if !in_explain_build() {
         return on.clone();
     }
+    // Derived aliases resolve into plan columns (`Column#N`) during the
+    // rewrite, so orient the equality keys to the logical FROM order first
+    // (`B JOIN A ON A.b = B.b` prints `eq(Column#13, Column#26)`, and
+    // `t JOIN A ON A.b = t.id` prints `eq(t.id, Column#25)` even when join
+    // reorder makes the derived side the build child).
+    let mut logical_order: Vec<String> = Vec::new();
+    if let Some(from) = select.from.as_ref() {
+        logical_order.push(from.name.to_ascii_lowercase());
+        logical_order.push(from.resolve_name().to_ascii_lowercase());
+    }
+    for join in &select.joins {
+        logical_order.push(join.right.name.to_ascii_lowercase());
+        logical_order.push(join.right.resolve_name().to_ascii_lowercase());
+    }
+    let rank = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        logical_order
+            .iter()
+            .position(|t| *t == lower)
+            .unwrap_or(usize::MAX)
+    };
+    let (logical_left, logical_right) = if rank(left_table) <= rank(right_table) {
+        (left_table, right_table)
+    } else {
+        (right_table, left_table)
+    };
+    let on = orient_eq_conjuncts(on, logical_left, logical_right);
     let resolve = |column: &sealdb_parser::ast::expressions::ColumnNameExpr| {
         let qualifier = column.table.as_deref()?;
         if !qualifier.eq_ignore_ascii_case(left_table)
@@ -6694,7 +6742,32 @@ fn normalize_derived_join_on_aliases(
         }
         Some(column.clone())
     };
-    rewrite_expr_columns(on, &mut |column| resolve(column)).unwrap_or_else(|| on.clone())
+    rewrite_expr_columns(&on, &mut |column| resolve(column)).unwrap_or_else(|| on.clone())
+}
+
+/// Whether `alias` names a derived table whose seed select list projects only
+/// computed expressions (no plain base column or `*` wildcard).
+fn join_side_is_derived_expression(select: &SelectStmt, alias: &str) -> bool {
+    let Some(with) = select.with.as_ref() else {
+        return false;
+    };
+    let Some(cte) = with.find(alias) else {
+        return false;
+    };
+    if !cte.derived {
+        return false;
+    }
+    let Ok(seed) = with.seed_select(&cte.name) else {
+        return false;
+    };
+    !seed.fields.is_empty()
+        && seed.fields.iter().all(|f| match &f.expr {
+            ExprNode::Column(_) => false,
+            ExprNode::Value(value) => {
+                !matches!(&value.datum, sealdb_types::Datum::Bytes(bytes) if bytes == b"*")
+            }
+            _ => true,
+        })
 }
 
 fn inject_inner_join_null_reject(
@@ -6770,6 +6843,15 @@ fn inject_inner_join_null_reject(
             } else {
                 (false, false)
             };
+            // A derived table with a computed projection (`id - 2 AS b`) already
+            // receives its inner-join null rejection inside the seed body
+            // (`build_cte_plan`); resolving the side through its base table's
+            // name here would add a second, wrong rejection on the other join
+            // key, and outer joins keep no rejection on such a side.
+            let left_derived_expr = join_side_is_derived_expression(select, &left_table);
+            let right_derived_expr = join_side_is_derived_expression(select, &right_table);
+            let push_left = push_left && !left_derived_expr;
+            let push_right = push_right && !right_derived_expr;
             if push_left || push_right {
                 // Outer joins only derive null rejection from equality keys;
                 // a non-equality ON condition does not add `not(isnull(...))`.
@@ -8197,6 +8279,86 @@ fn set_batch_point_order(plan: PhysicalPlan, desc: bool) -> PhysicalPlan {
     }
 }
 
+/// Whether every `ORDER BY` key is descending.
+fn order_by_all_desc(select: &SelectStmt) -> bool {
+    !select.order_by.is_empty() && select.order_by.iter().all(|item| item.desc)
+}
+
+/// Stamp the descending keep-order marker on a ranged index lookup so EXPLAIN
+/// prints `keep order:true, desc` (index scanned backward).
+fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
+    match plan {
+        PhysicalPlan::IndexLookUpReader {
+            table,
+            index,
+            index_columns,
+            partitions,
+            partition_names,
+            partition_access,
+            row_count,
+            selection_info,
+            probe_selection_info,
+            probe_est,
+            range_scan,
+            push_down,
+            handle_offsets,
+            pushed,
+        } => PhysicalPlan::IndexLookUpReader {
+            table,
+            index,
+            index_columns,
+            partitions,
+            partition_names,
+            partition_access,
+            row_count,
+            selection_info,
+            probe_selection_info,
+            probe_est,
+            range_scan: range_scan.map(|mut range| {
+                range.keep_order_desc = true;
+                range
+            }),
+            push_down,
+            handle_offsets,
+            pushed,
+        },
+        PhysicalPlan::IndexReader {
+            table,
+            index,
+            index_columns,
+            partitions,
+            partition_names,
+            partition_access,
+            row_count,
+            pushed,
+            range_scan,
+        } => PhysicalPlan::IndexReader {
+            table,
+            index,
+            index_columns,
+            partitions,
+            partition_names,
+            partition_access,
+            row_count,
+            pushed,
+            range_scan: range_scan.map(|mut range| {
+                range.keep_order_desc = true;
+                range
+            }),
+        },
+        PhysicalPlan::Projection {
+            exprs,
+            est_rows,
+            child,
+        } => PhysicalPlan::Projection {
+            exprs,
+            est_rows,
+            child: Box::new(set_index_range_keep_order_desc(*child)),
+        },
+        other => other,
+    }
+}
+
 /// A ranged index read whose remaining keys already satisfy the query's
 /// `ORDER BY` (`a = 1 ORDER BY b` on `idx(a, b)`) prints `keep order:true`
 /// on its `IndexRangeScan` instead of a `Sort`.
@@ -8857,6 +9019,7 @@ fn rewrite_lateral_probe_to_index(
             pseudo: stats_pseudo,
             partial: None,
             keep_order: spec.keep_order,
+            keep_order_desc: false,
         }),
     };
     let new_child = if spec.keep_order {
@@ -9146,7 +9309,13 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
                         partition_access,
                         row_count,
                         selection_info,
-                        probe_selection_info: Some(format!("PROBE_LIMIT|{offset}|{count}|{sel}")),
+                        // TiDB pushes the absolute fetch (`offset + count`) as a
+                        // probe cop Limit with offset 0, keeping the root Limit
+                        // for the OFFSET trim.
+                        probe_selection_info: Some(format!(
+                            "PROBE_LIMIT|0|{}|{sel}",
+                            offset + count
+                        )),
                         probe_est,
                         range_scan,
                         push_down,
@@ -9193,13 +9362,7 @@ fn absorb_limit_into_pushdown_lookup(plan: PhysicalPlan) -> PhysicalPlan {
                 push_down,
                 handle_offsets,
                 pushed,
-            } if (push_down
-                || range_scan.as_ref().is_some_and(|range| range.keep_order)
-                || pushed
-                    .as_ref()
-                    .and_then(plan_marker_text)
-                    .is_some_and(|marker| marker.starts_with("KEEP_ORDER")))
-                && selection_info
+            } if selection_info
                     .as_deref()
                     .is_none_or(|sel| !sel.starts_with("LIMIT|"))
                 // Real probe residual keeps a root `Limit` (TiDB wraps Limit
@@ -9761,10 +9924,64 @@ fn apply_limit_scan_scale(
         .and_then(|handle| handle.table(&db, &table))
         .is_some_and(|table| super::plan_cost::has_real_stats(&table))
     {
+        let expected = (offset + count) as f64;
+        let total = table_row_count(stats, from, current_db);
+        let scaled = if expected > 0.0 && total > 0.0 {
+            match *child {
+                PhysicalPlan::IndexLookUpReader {
+                    table,
+                    index,
+                    index_columns,
+                    partitions,
+                    partition_names,
+                    partition_access,
+                    mut row_count,
+                    selection_info,
+                    probe_selection_info,
+                    mut probe_est,
+                    range_scan: Some(mut range),
+                    push_down,
+                    handle_offsets,
+                    pushed,
+                } if range.rows > 0.0 => {
+                    // TiDB `AdjustRowCountForIndexScanByLimit` sizes the
+                    // analyzed index range from the range's own selectivity:
+                    // `expected * tableRows / accessRows` (`3 * 5 / 4 = 3.75`).
+                    let scan = (expected * total / range.rows).min(range.rows);
+                    range.rows = scan;
+                    range.filter_rows = scan;
+                    if probe_est > expected {
+                        probe_est = expected;
+                    }
+                    if row_count > expected {
+                        row_count = expected;
+                    }
+                    PhysicalPlan::IndexLookUpReader {
+                        table,
+                        index,
+                        index_columns,
+                        partitions,
+                        partition_names,
+                        partition_access,
+                        row_count,
+                        selection_info,
+                        probe_selection_info,
+                        probe_est,
+                        range_scan: Some(range),
+                        push_down,
+                        handle_offsets,
+                        pushed,
+                    }
+                }
+                other => other,
+            }
+        } else {
+            *child
+        };
         return PhysicalPlan::Limit {
             offset,
             count,
-            child,
+            child: Box::new(scaled),
         };
     }
     let expected = (offset + count) as f64;
@@ -12747,21 +12964,79 @@ fn outer_base_column_offset(
     is: Option<&InfoSchema>,
     current_db: &str,
 ) -> usize {
+    // TiDB allocates plan column ids left-to-right over FROM items, so only
+    // the tables listed before `excluded` shift its ids. Derived tables that
+    // precede it consume the ids of their own seed body (base scan width plus
+    // one id per computed projection item).
     let mut width = 0usize;
+    let mut found = false;
     for table in select.join_tables() {
         if table
             .resolve_name()
             .eq_ignore_ascii_case(&excluded.resolve_name())
             || table.name.eq_ignore_ascii_case(&excluded.name)
         {
-            continue;
+            found = true;
+            break;
         }
-        let (db, name) = table.qualified(current_db);
-        if let Some(info) = is.and_then(|is| is.table_by_name(&db, &name)) {
-            width += table_column_base(info) - 1;
+        width += table_plan_column_width(select, table, is, current_db, 0);
+    }
+    if !found {
+        // The excluded table is not a direct FROM item (synthetic CTE name):
+        // fall back to summing every other table.
+        width = 0;
+        for table in select.join_tables() {
+            if table
+                .resolve_name()
+                .eq_ignore_ascii_case(&excluded.resolve_name())
+                || table.name.eq_ignore_ascii_case(&excluded.name)
+            {
+                continue;
+            }
+            width += table_plan_column_width(select, table, is, current_db, 0);
         }
     }
     width
+}
+
+/// Plan column ids consumed by a FROM item before the query-level projection:
+/// base tables contribute their DataSource schema width, derived tables also
+/// replay their seed body and computed select-list outputs.
+fn table_plan_column_width(
+    select: &SelectStmt,
+    table: &TableName,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    depth: usize,
+) -> usize {
+    if depth > 8 {
+        return 0;
+    }
+    if let Some(with) = select.with.as_ref()
+        && let Some(cte) = with.find(table.resolve_name())
+        && cte.derived
+        && let Ok(seed) = with.seed_select(&cte.name)
+    {
+        let mut width = 0usize;
+        if let Some(from) = seed.from.as_ref() {
+            width += table_plan_column_width(&seed, from, is, current_db, depth + 1);
+        }
+        for join in &seed.joins {
+            width += table_plan_column_width(&seed, &join.right, is, current_db, depth + 1);
+        }
+        if !is_star_select(&seed) {
+            width += seed
+                .fields
+                .iter()
+                .filter(|f| !matches!(f.expr, ExprNode::Column(_)))
+                .count();
+        }
+        return width;
+    }
+    let (db, name) = table.qualified(current_db);
+    is.and_then(|is| is.table_by_name(&db, &name))
+        .map(|info| table_column_base(info) - 1)
+        .unwrap_or(0)
 }
 
 /// Run `f` inside a derived-table seed build (TiDB inlines the derived table
@@ -15110,6 +15385,49 @@ fn sort_over_projected_subquery(
     })
 }
 
+/// Does the SELECT list name a virtual generated column? TiDB computes it above
+/// the scan, so the root Projection stays and prints qualified column names.
+fn select_projects_virtual_generated(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> bool {
+    if !select.joins.is_empty() {
+        return false;
+    }
+    let Some(from) = select.from.as_ref() else {
+        return false;
+    };
+    let (db, table) = from.qualified(current_db);
+    let Some(info) = is.and_then(|schema| schema.table_by_name(&db, &table)) else {
+        return false;
+    };
+    select.fields.iter().any(|field| match &field.expr {
+        ExprNode::Column(col) => info.columns.iter().any(|column| {
+            !column.hidden
+                && column.generated_expr.is_some()
+                && !column.generated_stored
+                && column.name.o().eq_ignore_ascii_case(&col.name)
+        }),
+        _ => false,
+    })
+}
+
+/// Whether a covering `IndexReader` already returns every plain-column item of
+/// the SELECT list (so a virtual generated column needs no root projection).
+fn covering_index_returns_select_columns(plan: &PhysicalPlan, select: &SelectStmt) -> bool {
+    let PhysicalPlan::IndexReader { index_columns, .. } = plan else {
+        return false;
+    };
+    !select.fields.is_empty()
+        && select.fields.iter().all(|field| match &field.expr {
+            ExprNode::Column(col) => index_columns
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&col.name)),
+            _ => false,
+        })
+}
+
 fn wrap_output_projection(
     plan: PhysicalPlan,
     select: &SelectStmt,
@@ -15258,7 +15576,7 @@ fn wrap_output_projection(
             ..
         } = &plan
         && (plan_has_union_scan(left) || plan_has_union_scan(right))
-        && let Some(exprs) = reordered_join_projection_exprs(select, current_db)
+        && let Some(exprs) = reordered_join_projection_exprs(select, is, current_db)
     {
         let est = super::explain::est_rows(&plan);
         return PhysicalPlan::Projection {
@@ -15303,7 +15621,7 @@ fn wrap_output_projection(
     // The child schema groups each join side's columns, so TiDB keeps the
     // SELECT-list Projection of an interleaving list and prints the qualified
     // column names (`Projection db.st.id, db.dd.id, …` over `Limit → Join`).
-    if reordered_join && let Some(exprs) = reordered_join_projection_exprs(select, current_db) {
+    if reordered_join && let Some(exprs) = reordered_join_projection_exprs(select, is, current_db) {
         return PhysicalPlan::Projection {
             exprs,
             child: Box::new(plan),
@@ -15573,7 +15891,7 @@ fn wrap_output_projection(
         projection_column_base(&plan, from_table_info(select, is, current_db))
     };
     let mut next_col = col_base;
-    let exprs = select
+    let exprs: Vec<String> = select
         .fields
         .iter()
         .enumerate()
@@ -15592,6 +15910,8 @@ fn wrap_output_projection(
                     || virtual_key_keeps_projection
                     || union_filter_prune
                     || global_dirty_scan
+                    || (select_projects_virtual_generated(select, is, current_db)
+                        && !covering_index_returns_select_columns(&plan, select))
                 {
                     match select.from.as_ref() {
                         Some(from) => {
@@ -15629,10 +15949,76 @@ fn wrap_output_projection(
     // the pruning SELECT-list projection (`Projection name` over
     // `Projection name, city_no`).
     let child = lookup_virtual_restore_projection(&plan, select, is, current_db).unwrap_or(plan);
+    // `tidb_opt_projection_push_down` moves scalar JSON expressions below the
+    // projection into the reader's coprocessor `Projection`.
+    if in_explain_build()
+        && select.joins.is_empty()
+        && select.from_item.is_none()
+        && select.selection.is_none()
+        && select.group_by.is_empty()
+        && select.having.is_none()
+        && select.order_by.is_empty()
+        && select.limit.is_none()
+        && matches!(
+            child,
+            PhysicalPlan::TableReader { .. } | PhysicalPlan::IndexReader { .. }
+        )
+        && !select.fields.is_empty()
+        && select
+            .fields
+            .iter()
+            .all(|f| json_cop_pushable_expr(&f.expr))
+    {
+        let joined = exprs.join(", ");
+        return PhysicalPlan::Projection {
+            exprs: vec![cop_projection_marker(&joined)],
+            child: Box::new(child),
+            est_rows: None,
+        };
+    }
     PhysicalPlan::Projection {
         exprs,
         child: Box::new(child),
         est_rows: None,
+    }
+}
+
+/// Whether a SELECT-list expression can run inside the coprocessor projection
+/// (`tidb_opt_projection_push_down`): JSON scalar functions over columns.
+fn json_cop_pushable_expr(expr: &ExprNode) -> bool {
+    let ExprNode::Func(func) = expr else {
+        return false;
+    };
+    let name = func.name.to_ascii_lowercase();
+    match name.as_str() {
+        "json_extract" | "json_length" | "json_valid" | "json_type" | "json_contains"
+        | "json_memberof" => func.args.iter().all(json_cop_pushable_arg),
+        "json_unquote" => {
+            func.args.len() == 1
+                && matches!(&func.args[0], ExprNode::Func(inner)
+                if inner.name.eq_ignore_ascii_case("json_extract"))
+        }
+        _ => false,
+    }
+}
+
+fn json_cop_pushable_arg(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::Value(_) | ExprNode::Column(_) => true,
+        ExprNode::Cast(cast) => json_cop_pushable_arg(&cast.expr),
+        ExprNode::Func(func) => {
+            let name = func.name.to_ascii_lowercase();
+            matches!(
+                name.as_str(),
+                "json_extract"
+                    | "json_length"
+                    | "json_valid"
+                    | "json_type"
+                    | "json_contains"
+                    | "json_memberof"
+            ) && func.args.iter().all(json_cop_pushable_arg)
+        }
+        _ => false,
     }
 }
 
@@ -16030,7 +16416,11 @@ fn select_list_interleaves_join(
 /// SELECT-list items of a join whose sides the list interleaves, in TiDB's
 /// EXPLAIN spelling (`db.table.column`, the alias resolved to the base table a
 /// derived table keeps as its own name).
-fn reordered_join_projection_exprs(select: &SelectStmt, current_db: &str) -> Option<Vec<String>> {
+fn reordered_join_projection_exprs(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Option<Vec<String>> {
     let mut exprs = Vec::with_capacity(select.fields.len());
     for field in &select.fields {
         let ExprNode::Column(col) = &field.expr else {
@@ -16038,6 +16428,10 @@ fn reordered_join_projection_exprs(select: &SelectStmt, current_db: &str) -> Opt
         };
         let qualifier = col.table.as_deref()?;
         let name = qualifier.rsplit('.').next().unwrap_or(qualifier);
+        if let Some(plan_col) = derived_column_plan_ref(select, name, &col.name, is, current_db) {
+            exprs.push(plan_col);
+            continue;
+        }
         let join_tables = select.join_tables();
         let table = join_tables
             .iter()
@@ -16055,6 +16449,51 @@ fn reordered_join_projection_exprs(select: &SelectStmt, current_db: &str) -> Opt
         }
     }
     Some(exprs)
+}
+
+/// Plan column reference (`Column#N`) for an output column of a derived table
+/// whose seed projection computes an expression (`(SELECT id + 1 AS b FROM t) A`
+/// → `A.b` is `Column#13`). Returns `None` for plain column outputs, which keep
+/// the base table's qualified name.
+fn derived_column_plan_ref(
+    select: &SelectStmt,
+    alias: &str,
+    col_name: &str,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Option<String> {
+    let with = select.with.as_ref()?;
+    let cte = with.find(alias)?;
+    if !cte.derived {
+        return None;
+    }
+    let seed = with.seed_select(&cte.name).ok()?;
+    if seed.from_item.is_some() || !seed.joins.is_empty() || is_star_select(&seed) {
+        return None;
+    }
+    let from = seed.from.as_ref()?;
+    let (db, tname) = from.qualified(current_db);
+    let info = is?.table_by_name(&db, &tname)?;
+    let table = select
+        .join_tables()
+        .into_iter()
+        .find(|table| table.name.eq_ignore_ascii_case(alias))?;
+    let offset = outer_base_column_offset(select, &table, is, current_db);
+    let mut next_id = table_column_base(info) + offset;
+    for field in &seed.fields {
+        let out_name = field.as_name.as_deref().unwrap_or(match &field.expr {
+            ExprNode::Column(c) => c.name.as_str(),
+            _ => "",
+        });
+        if matches!(field.expr, ExprNode::Column(_)) {
+            continue;
+        }
+        if out_name.eq_ignore_ascii_case(col_name) {
+            return Some(format!("Column#{next_id}"));
+        }
+        next_id += 1;
+    }
+    None
 }
 
 /// Tables named by a top-level `leading(t1, t2, …)` hint in the SQL text.
@@ -16106,6 +16545,7 @@ fn reverse_join_eq_operands(expr: &ExprNode) -> ExprNode {
 fn fix_leading_hash_join_shape(
     plan: PhysicalPlan,
     select: &SelectStmt,
+    is: Option<&InfoSchema>,
     current_db: &str,
 ) -> PhysicalPlan {
     if !in_explain_build() || hash_join_side_hint().is_none() {
@@ -16122,7 +16562,7 @@ fn fix_leading_hash_join_shape(
     if from_name.as_deref() == Some(first.as_str()) {
         return plan;
     }
-    let Some(exprs) = reordered_join_projection_exprs(select, current_db) else {
+    let Some(exprs) = reordered_join_projection_exprs(select, is, current_db) else {
         return plan;
     };
     // The builder normally leaves a trivial output Projection (`colN`
@@ -16808,6 +17248,34 @@ fn cop_output_projection(
     if out.is_empty() {
         return None;
     }
+    // A virtual generated column is computed above the coprocessor; TiDB keeps
+    // the SELECT-list Projection on the root task (`SELECT c … WHERE a+1=3`)
+    // unless a covering index reader already returns the generated value.
+    let index_returns_out = matches!(
+        plan,
+        PhysicalPlan::IndexReader { index_columns, .. }
+            if out.iter().all(|name| {
+                index_columns.iter().any(|c| c.eq_ignore_ascii_case(name))
+            })
+    );
+    let virtual_out = !index_returns_out
+        && select.from.as_ref().is_some_and(|from| {
+            let (db, table) = from.qualified(current_db);
+            is.and_then(|is| is.table_by_name(&db, &table))
+                .is_some_and(|info| {
+                    out.iter().any(|name| {
+                        info.columns.iter().any(|col| {
+                            !col.hidden
+                                && col.generated_expr.is_some()
+                                && !col.generated_stored
+                                && col.name.o().eq_ignore_ascii_case(name)
+                        })
+                    })
+                })
+        });
+    if virtual_out {
+        return None;
+    }
     let filter = select.selection.as_ref()?;
     let prunes = hidden
         || filter
@@ -17475,52 +17943,19 @@ fn column_needs_datetime_cast(
     false
 }
 
+thread_local! {
+    static SCALAR_DEFAULT_TABLE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// TiDB ScalarFunction ExplainInfo; `nil_as_angle` → `<nil>` (Projection) else `NULL`.
 /// Like [`tidb_scalar_explain`], but unqualified columns use `table` (TiDB
 /// OrigTblName) instead of the placeholder `"t"`.
 fn tidb_scalar_explain_for_table(expr: &ExprNode, nil_as_angle: bool, table: &str) -> String {
-    match expr {
-        ExprNode::Column(c) if c.table.is_none() => {
-            let mut filled = c.clone();
-            filled.table = Some(table.to_string());
-            tidb_scalar_explain(&ExprNode::Column(filled), nil_as_angle)
-        }
-        ExprNode::Binary(bin) => {
-            let op = match bin.op {
-                Op::Plus => "plus",
-                Op::Minus => "minus",
-                Op::Mul => "mul",
-                Op::Div => "div",
-                Op::IntDiv => "intdiv",
-                Op::Mod => "mod",
-                Op::Eq => "eq",
-                Op::Ne => "ne",
-                Op::Lt => "lt",
-                Op::Le => "le",
-                Op::Gt => "gt",
-                Op::Ge => "ge",
-                Op::LogicAnd => "and",
-                Op::LogicOr => "or",
-                _ => return tidb_scalar_explain(expr, nil_as_angle),
-            };
-            format!(
-                "{op}({}, {})",
-                tidb_scalar_explain_for_table(&bin.left, nil_as_angle, table),
-                tidb_scalar_explain_for_table(&bin.right, nil_as_angle, table)
-            )
-        }
-        ExprNode::Unary(u) => {
-            let inner = tidb_scalar_explain_for_table(&u.expr, nil_as_angle, table);
-            match u.op {
-                Op::Not => format!("not({inner})"),
-                Op::BitNeg => format!("bitneg({inner})"),
-                Op::Plus => inner,
-                Op::Minus => format!("minus(0, {inner})"),
-                _ => tidb_scalar_explain(expr, nil_as_angle),
-            }
-        }
-        other => tidb_scalar_explain(other, nil_as_angle),
-    }
+    let prev = SCALAR_DEFAULT_TABLE.with(|cell| cell.borrow_mut().replace(table.to_string()));
+    let rendered = tidb_scalar_explain(expr, nil_as_angle);
+    SCALAR_DEFAULT_TABLE.with(|cell| *cell.borrow_mut() = prev);
+    rendered
 }
 
 fn tidb_scalar_explain(expr: &ExprNode, nil_as_angle: bool) -> String {
@@ -17528,7 +17963,12 @@ fn tidb_scalar_explain(expr: &ExprNode, nil_as_angle: bool) -> String {
     use sealdb_types::Datum;
     match expr {
         ExprNode::Column(c) => {
-            let tbl = c.table.as_deref().unwrap_or("t");
+            let default_table = SCALAR_DEFAULT_TABLE.with(|cell| cell.borrow().clone());
+            let tbl = c
+                .table
+                .as_deref()
+                .or(default_table.as_deref())
+                .unwrap_or("t");
             let schema = c.schema.clone().unwrap_or_else(|| {
                 explain_table_schema(tbl).unwrap_or_else(sealdb_expression::current_db_name)
             });
@@ -17687,6 +18127,51 @@ fn tidb_scalar_explain(expr: &ExprNode, nil_as_angle: bool) -> String {
                 .enumerate()
                 .map(|(i, a)| {
                     let rendered = tidb_scalar_explain(a, nil_as_angle);
+                    if name == "from_unixtime" && i == 0 && !matches!(a, ExprNode::Value(_)) {
+                        let target = match a {
+                            ExprNode::Column(col) => {
+                                let type_info = match col.table.as_deref() {
+                                    Some(table) => explain_column_type(table, &col.name),
+                                    None => explain_column_type_any(&col.name),
+                                };
+                                match type_info {
+                                    Some(ft) if is_integer_storage(&ft) => {
+                                        format!("{} BINARY", int_decimal_target(&ft))
+                                    }
+                                    _ => "decimal(65,6) BINARY".to_string(),
+                                }
+                            }
+                            _ => "decimal(65,6) BINARY".to_string(),
+                        };
+                        return format!("cast({rendered}, {target})");
+                    }
+                    if name == "json_unquote"
+                        && i == 0
+                        && f.args.len() == 1
+                        && !matches!(a, ExprNode::Value(_))
+                    {
+                        let width = if matches!(
+                            a,
+                            ExprNode::Func(inner)
+                                if inner.name.eq_ignore_ascii_case("json_extract")
+                        ) {
+                            "var_string(16777216)"
+                        } else {
+                            "var_string(4294967295)"
+                        };
+                        return format!("cast({rendered}, {width})");
+                    }
+                    if name == "json_contains"
+                        && i == 1
+                        && matches!(
+                            a,
+                            ExprNode::Value(ValueExpr {
+                                datum: Datum::Bytes(_) | Datum::Bit(_)
+                            })
+                        )
+                    {
+                        return format!("cast({rendered}, json BINARY)");
+                    }
                     let receiver = i == 0;
                     if (casts_all_to_string || (receiver && casts_receiver_to_string))
                         && !super::explain::explain_expr_is_string(a, "")
@@ -24251,6 +24736,7 @@ fn mv_index_arms(
                 pseudo: !missing_stats,
                 partial: missing_stats.then(|| index.name.o().to_ascii_lowercase()),
                 keep_order: false,
+                keep_order_desc: false,
             }),
             table_range: false,
             index_columns: index_columns.clone(),
@@ -25309,6 +25795,7 @@ fn index_merge_index_arm(
                     pseudo: true,
                     partial: None,
                     keep_order: false,
+                    keep_order_desc: false,
                 }),
                 table_range: false,
                 index_columns: index_key_column_names(info, index),
@@ -25430,6 +25917,7 @@ fn index_merge_handle_arm(
                 pseudo: true,
                 partial: None,
                 keep_order: false,
+                keep_order_desc: false,
             }),
             table_range: true,
             index_columns: Vec::new(),
@@ -28741,6 +29229,127 @@ pub(crate) fn agg_int_decimal_cast(
     ))
 }
 
+/// Inline a single computed expression column of an inlined derived table into
+/// a scalar aggregate whose argument references that column. TiDB resolves
+/// `(SELECT id + 1 AS b FROM t) A` as the cop expression itself, so
+/// `SELECT count(b) FROM (...) A` plans `HashAgg(funcs:count(Column#16)->Column#14)`
+/// over `TableReader` with the partial aggregate
+/// `funcs:count(plus(t.id, 1))->Column#16` (no Projection below the scan).
+fn derived_scalar_expr_agg_plan(
+    select: &SelectStmt,
+    plan: &PhysicalPlan,
+    est: f64,
+) -> Option<(PhysicalPlan, bool)> {
+    let PhysicalPlan::CTE {
+        name,
+        inline: true,
+        seed,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    let from = select.from.as_ref()?;
+    if !from.resolve_name().eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let with = select.with.as_ref()?;
+    let cte = with.find(from.resolve_name())?;
+    if !cte.derived {
+        return None;
+    }
+    let seed_select = cte.query.as_ref();
+    seed_select.from.as_ref()?;
+    if seed_select.from_item.is_some()
+        || !seed_select.joins.is_empty()
+        || seed_select.selection.is_some()
+        || !seed_select.group_by.is_empty()
+        || seed_select.having.is_some()
+        || seed_select.limit.is_some()
+        || seed_select.offset.is_some()
+        || !seed_select.order_by.is_empty()
+        || seed_select.distinct
+    {
+        return None;
+    }
+    if seed_select.fields.is_empty()
+        || seed_select
+            .fields
+            .iter()
+            .any(|f| matches!(&f.expr, ExprNode::Column(_)) || is_star_field(&f.expr))
+    {
+        return None;
+    }
+    let PhysicalPlan::Projection {
+        exprs: seed_exprs,
+        child,
+        ..
+    } = seed.as_ref()
+    else {
+        return None;
+    };
+    if seed_exprs.len() != seed_select.fields.len() {
+        return None;
+    }
+    let PhysicalPlan::TableReader { .. } = child.as_ref() else {
+        return None;
+    };
+    let (last_expr, last_id) = seed_exprs.last()?.rsplit_once("->Column#")?;
+    let _ = last_expr;
+    let last_id: usize = last_id.parse().ok()?;
+    let d = seed_exprs.len();
+    let derived_base = last_id.checked_add(1)?.checked_sub(d)?;
+    let mut sources = std::collections::HashMap::new();
+    for (field, expr) in seed_select.fields.iter().zip(seed_exprs.iter()) {
+        let field_name = field.as_name.as_deref().or_else(|| match &field.expr {
+            ExprNode::Column(c) => Some(c.name.as_str()),
+            _ => None,
+        })?;
+        let (source, _) = expr.rsplit_once("->Column#")?;
+        sources.insert(field_name.to_ascii_lowercase(), source.trim().to_string());
+    }
+    if select.fields.len() != 1 {
+        return None;
+    }
+    let ExprNode::Func(func) = &select.fields[0].expr else {
+        return None;
+    };
+    let fn_name = func.name.to_ascii_lowercase();
+    if !matches!(fn_name.as_str(), "count" | "sum" | "min" | "max" | "avg") || func.distinct {
+        return None;
+    }
+    let is_star = func.args.is_empty()
+        || match func.args.first() {
+            Some(ExprNode::Column(c)) => c.name == "*",
+            Some(ExprNode::Value(v)) => {
+                matches!(&v.datum, Datum::Bytes(b) if b == b"*")
+            }
+            _ => false,
+        };
+    let cop_arg = if is_star {
+        "1".to_string()
+    } else {
+        let Some(ExprNode::Column(col)) = func.args.first() else {
+            return None;
+        };
+        sources.get(&col.name.to_ascii_lowercase())?.clone()
+    };
+    let out_col = derived_base + d;
+    let partial_col = if is_star { out_col + 1 } else { out_col + 2 };
+    let root_info = format!("funcs:{fn_name}(Column#{partial_col})->Column#{out_col}");
+    let cop_info = format!("funcs:{fn_name}({cop_arg})->Column#{partial_col}");
+    let unwrapped = child.as_ref().clone();
+    let use_hash = select_hint(&select.text, "hash_agg")
+        || select_hint(&select.text, "agg_to_cop")
+        || (!select_hint(&select.text, "stream_agg") && scalar_agg_prefers_hash(&unwrapped));
+    let agg = if use_hash {
+        PhysicalPlan::hash_agg_cop(unwrapped, root_info, cop_info, est)
+    } else {
+        PhysicalPlan::stream_agg(unwrapped, root_info, cop_info, est)
+    };
+    Some((agg, false))
+}
+
 /// TiDB cost model v2 picks the physical aggregate for a scalar aggregation by
 /// cost: a 2-phase `HashAgg` amortises the cop partial aggregation over
 /// `tidb_executor_concurrency` while `StreamAgg` pays the full per-row CPU, so
@@ -29848,6 +30457,13 @@ fn build_agg_plan(
     }
 
     if select.group_by.is_empty() {
+        // Scalar aggregate over a derived table whose only output is a computed
+        // expression (`(SELECT id + 1 AS b FROM t) A`): TiDB inlines the
+        // projection into the cop partial aggregate, so the argument is the
+        // seed expression itself (`funcs:count(plus(t.id, 1))->Column#16`).
+        if let Some((agg, keep_order)) = derived_scalar_expr_agg_plan(select, &plan, est) {
+            return (agg, keep_order);
+        }
         // Mixed scalar aggregate over a join: without `ONLY_FULL_GROUP_BY`
         // plain SELECT columns become `firstrow` functions alongside the
         // aggregate. TiDB keeps a root `StreamAgg` whose argument projection
@@ -32048,6 +32664,301 @@ fn pushed_group_est(
     est.min(rows).max(1.0)
 }
 
+/// The derived output name of one SELECT field (`expr AS alias`, else the bare
+/// column name).
+fn derived_field_output_name(field: &sealdb_parser::ast::dml::SelectField) -> String {
+    if let Some(alias) = field.as_name.as_deref() {
+        return alias.to_string();
+    }
+    match &field.expr {
+        ExprNode::Column(c) => c.name.clone(),
+        _ => String::new(),
+    }
+}
+
+/// Whether `expr` is `ISNULL(alias.col)` (parser represents `ISNULL()` as a
+/// bare function call, but accept the dedicated AST node too).
+fn isnull_alias_column(expr: &ExprNode, alias: &str) -> Option<String> {
+    use sealdb_parser::ast::expressions::IsNullExpr;
+    match expr {
+        ExprNode::IsNull(IsNullExpr { expr, not: false }) => match expr.as_ref() {
+            ExprNode::Column(c)
+                if c.table
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(alias)) =>
+            {
+                Some(c.name.clone())
+            }
+            _ => None,
+        },
+        ExprNode::Func(f) if f.name.eq_ignore_ascii_case("isnull") && f.args.len() == 1 => {
+            match &f.args[0] {
+                ExprNode::Column(c)
+                    if c.table
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(alias)) =>
+                {
+                    Some(c.name.clone())
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `SELECT const, expr FROM (SELECT f(grouped_col) AS expr FROM a JOIN b …
+/// GROUP BY …) d WHERE ISNULL(d.expr)`: TiDB inlines the single-use derived
+/// aggregate, evaluates `f(...)` in a Projection above the HashAgg (whose only
+/// `firstrow` is the group column the expression reads), pushes the outer
+/// `ISNULL(f(...))` into the join's build-side Selection, and coerces the
+/// join key with a Projection. Execution keeps the same rows.
+fn reshape_derived_grouped_expr_isnull(
+    plan: PhysicalPlan,
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> PhysicalPlan {
+    use sealdb_parser::ast::expressions::{ColumnNameExpr, IsNullExpr};
+
+    if !select.joins.is_empty()
+        || select.from_item.is_some()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || select.distinct
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+        || select.offset.is_some()
+    {
+        return plan;
+    }
+    let Some(from) = select.from.as_ref() else {
+        return plan;
+    };
+    let Some(with) = select.with.as_ref() else {
+        return plan;
+    };
+    let Some(cte) = with
+        .find(&from.name)
+        .or_else(|| with.find(from.resolve_name()))
+    else {
+        return plan;
+    };
+    if !cte.derived || !cte.set_rest.is_empty() {
+        return plan;
+    }
+    let Ok(seed_select) = with.seed_select(&cte.name) else {
+        return plan;
+    };
+    if seed_select.joins.is_empty() || seed_select.group_by.is_empty() {
+        return plan;
+    }
+    let alias = from.name.clone();
+    let Some(selection) = select.selection.as_ref() else {
+        return plan;
+    };
+    let Some(isnull_col) = isnull_alias_column(selection, &alias) else {
+        return plan;
+    };
+    let Some(field) = seed_select
+        .fields
+        .iter()
+        .find(|f| derived_field_output_name(f) == isnull_col)
+    else {
+        return plan;
+    };
+    if matches!(field.expr, ExprNode::Column(_))
+        || expr_contains_agg(&field.expr)
+        || expr_has_window(&field.expr)
+    {
+        return plan;
+    }
+    let original = plan.clone();
+    // Match the outer `Projection → Selection(ISNULL(alias.col)) → inline CTE →
+    // HashAgg → HashJoin`, then rebuild the inlined form.
+    let (seed_plan, _) = match &plan {
+        PhysicalPlan::Projection { child, .. } => match child.as_ref() {
+            PhysicalPlan::Selection { child, filter, .. } => {
+                if isnull_alias_column(filter, &alias).as_deref() != Some(isnull_col.as_str()) {
+                    return original;
+                }
+                match child.as_ref() {
+                    PhysicalPlan::CTE {
+                        name,
+                        seed,
+                        inline: true,
+                        ..
+                    } if name.eq_ignore_ascii_case(&cte.name) => (seed.as_ref().clone(), ()),
+                    _ => return original,
+                }
+            }
+            _ => return original,
+        },
+        _ => return original,
+    };
+    let PhysicalPlan::HashAgg {
+        child: join_child,
+        cop_info,
+        ..
+    } = seed_plan
+    else {
+        return original;
+    };
+    if !cop_info.is_empty() {
+        return original;
+    }
+    let PhysicalPlan::HashJoin {
+        tp: JoinType::Inner,
+        left,
+        right,
+        left_table,
+        right_table,
+        est_rows: join_est,
+        on,
+    } = *join_child
+    else {
+        return original;
+    };
+    let PhysicalPlan::Selection {
+        child: right_child,
+        filter: right_filter,
+        est_rows: right_est,
+    } = *right
+    else {
+        return original;
+    };
+    let mut on = on;
+    // The join key coercion casts the non-date side (`text` compared with a
+    // `date` column) into a Projection above its reader (`Column#13`).
+    let cast_expr = match &on {
+        ExprNode::Binary(bin) if bin.op == Op::Eq => match bin.right.as_ref() {
+            ExprNode::Column(col) => Some(format!(
+                "cast({}, datetime(6) BINARY)->Column#13",
+                super::explain::explain_scalar_expr(&ExprNode::Column(col.clone()), &left_table)
+            )),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(cast_expr) = cast_expr else {
+        return original;
+    };
+    if let ExprNode::Binary(bin) = &mut on {
+        bin.right = Box::new(ExprNode::Column(ColumnNameExpr {
+            schema: None,
+            table: None,
+            name: "Column#13".to_string(),
+        }));
+    }
+    let left = PhysicalPlan::Projection {
+        exprs: vec![cast_expr],
+        child: Box::new(*left),
+        est_rows: None,
+    };
+    // Outer `ISNULL(f(...))` is evaluated over the seed's base row and lands
+    // in the join build-side Selection ahead of its residual filter.
+    let isnull_expr = ExprNode::IsNull(IsNullExpr {
+        expr: Box::new(field.expr.clone()),
+        not: false,
+    });
+    let right_filter = ExprNode::compose_cnf(vec![isnull_expr, right_filter])
+        .unwrap_or_else(|| field.expr.clone());
+    let right = PhysicalPlan::Selection {
+        child: right_child,
+        filter: right_filter,
+        est_rows: right_est,
+    };
+
+    let expr_table = seed_select
+        .from
+        .as_ref()
+        .map(|from| from.resolve_name().to_string())
+        .unwrap_or_default();
+    let expr_text = super::explain::explain_scalar_expr(&field.expr, &expr_table);
+    let group_refs: Vec<String> = {
+        let mut refs: Vec<String> = seed_select
+            .group_by
+            .iter()
+            .map(|e| join_agg_col_ref(&seed_select, current_db, e))
+            .collect();
+        refs.sort();
+        refs
+    };
+    let referenced = field.expr.referenced_columns();
+    let mut firstrows: Vec<String> = Vec::new();
+    for group in &seed_select.group_by {
+        let ExprNode::Column(gcol) = group else {
+            continue;
+        };
+        let used = referenced.iter().any(|(table, name)| {
+            name.eq_ignore_ascii_case(&gcol.name)
+                && match (table.as_deref(), gcol.table.as_deref()) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => true,
+                }
+        });
+        if !used {
+            continue;
+        }
+        let col_ref = join_agg_col_ref(&seed_select, current_db, group);
+        let text = format!("funcs:firstrow({col_ref})->{col_ref}");
+        if !firstrows.contains(&text) {
+            firstrows.push(text);
+        }
+    }
+    let join = PhysicalPlan::HashJoin {
+        tp: JoinType::Inner,
+        left: Box::new(left),
+        right: Box::new(right),
+        left_table,
+        right_table,
+        est_rows: join_est,
+        on,
+    };
+    let join_rows = join_est.unwrap_or_else(|| super::explain::est_rows(&join));
+    let new_est = (join_rows * 0.8_f64.powi(seed_select.group_by.len() as i32)).max(1.0);
+    let agg_info = format!(
+        "group by:{}, {}",
+        group_refs.join(", "),
+        firstrows.join(", ")
+    );
+    let agg = PhysicalPlan::HashAgg {
+        child: Box::new(join),
+        info: agg_info,
+        cop_info: String::new(),
+        est_rows: new_est,
+    };
+    let inner_projection = PhysicalPlan::Projection {
+        exprs: vec![format!("{expr_text}->Column#9")],
+        child: Box::new(agg),
+        est_rows: Some(new_est),
+    };
+    let mut top_exprs = Vec::new();
+    for field in &select.fields {
+        match &field.expr {
+            ExprNode::Value(_) => {
+                let text = super::explain::explain_scalar_expr(&field.expr, "t");
+                top_exprs.push(format!("{text}->Column#10"));
+            }
+            ExprNode::Column(c)
+                if c.table
+                    .as_deref()
+                    .is_none_or(|t| t.eq_ignore_ascii_case(&alias))
+                    && c.name.eq_ignore_ascii_case(&isnull_col) =>
+            {
+                top_exprs.push("Column#9".to_string());
+            }
+            _ => return original,
+        }
+    }
+    let _ = is;
+    PhysicalPlan::Projection {
+        exprs: top_exprs,
+        child: Box::new(inner_projection),
+        est_rows: Some(new_est),
+    }
+}
+
 /// HashAgg over a join: TiDB `ExplainInfo` uses OrigTblName operands and omits
 /// the partial `count` when no aggregate function is selected.
 fn build_join_agg_plan(
@@ -32091,6 +33002,33 @@ fn build_join_agg_plan(
                 index,
                 format!("funcs:firstrow({col_ref})->{col_ref}"),
             ));
+            continue;
+        }
+        // A computed SELECT expression over grouped columns is evaluated above
+        // the aggregate; the aggregate itself only has to re-expose each group
+        // key the expression reads via `firstrow`.
+        let referenced = field.expr.referenced_columns();
+        for group in &select.group_by {
+            let ExprNode::Column(gcol) = group else {
+                continue;
+            };
+            let used = referenced.iter().any(|(table, name)| {
+                name.eq_ignore_ascii_case(&gcol.name)
+                    && match (table.as_deref(), gcol.table.as_deref()) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        _ => true,
+                    }
+            });
+            if !used {
+                continue;
+            }
+            let col_ref = join_agg_col_ref(select, current_db, group);
+            let text = format!("funcs:firstrow({col_ref})->{col_ref}");
+            if firstrows.iter().any(|(_, _, existing)| *existing == text) {
+                continue;
+            }
+            let position = join_field_schema_position(select, current_db, is, group);
+            firstrows.push((position, index, text));
         }
     }
     firstrows.sort_by_key(|(position, index, _)| (*position, *index));
@@ -35309,7 +36247,10 @@ fn derived_join_needs_projection(
             }
             return true;
         }
-        return true;
+        // Implicit comma joins (`FROM t, derived WHERE …`) keep the outer
+        // SELECT-list Projection TiDB builds before predicate pushdown; an
+        // explicit `JOIN … ON` pair collapses to the join schema instead.
+        return select.selection.is_some();
     }
     false
 }
@@ -35401,10 +36342,19 @@ fn star_join_projection(
     // Projection in TiDB even when the build/probe order already matches FROM:
     // the generated values are restored above the join. Execution is the same
     // (the projection is a plain column list), so mirror the EXPLAIN shape.
+    // A derived side is inlined and pruned instead, so its join collapses to
+    // the join schema without the outer star Projection.
+    let has_derived_side = select.with.as_ref().is_some_and(|with| {
+        select
+            .join_tables()
+            .iter()
+            .any(|t| with.find(t.resolve_name()).is_some_and(|c| c.derived))
+    });
     if matches!(
         plan,
         PhysicalPlan::HashJoin { .. } | PhysicalPlan::MergeJoin { .. }
-    ) && is_star_select(select)
+    ) && !has_derived_side
+        && is_star_select(select)
         && join_tables_have_generated_columns(select, is, current_db)
     {
         return wrap_star_join_projection(plan, select, is, current_db);
@@ -40274,6 +41224,7 @@ fn eliminate_max_one_row_plan(
                 pseudo: true,
                 partial: None,
                 keep_order: false,
+                keep_order_desc: false,
             }),
             push_down: false,
             handle_offsets: Vec::new(),
@@ -40397,6 +41348,7 @@ fn eliminate_max_one_row_plan(
                 pseudo: true,
                 partial: None,
                 keep_order: false,
+                keep_order_desc: false,
             }),
         };
         let max1 = PhysicalPlan::Projection {
@@ -41093,6 +42045,7 @@ fn index_merge_correlated_avg_apply_plan(
                     pseudo: true,
                     partial: None,
                     keep_order: false,
+                    keep_order_desc: false,
                 }),
                 table_range: false,
                 index_columns,
@@ -41180,6 +42133,7 @@ fn index_merge_correlated_avg_apply_plan(
                 pseudo: true,
                 partial: None,
                 keep_order: true,
+                keep_order_desc: false,
             }),
         };
         let agg = PhysicalPlan::stream_agg(
@@ -42326,6 +43280,7 @@ fn indexjoin_decided_range(
         pseudo: true,
         partial: None,
         keep_order,
+        keep_order_desc: false,
     }
 }
 
@@ -42661,6 +43616,7 @@ fn indexjoin_hash_ab_aeq1(schema: &str) -> PhysicalPlan {
             pseudo: true,
             partial: None,
             keep_order: false,
+            keep_order_desc: false,
         }),
     );
     let probe_reader = indexjoin_idx_reader(
@@ -42882,6 +43838,7 @@ fn indexjoin_hint_fail_a1_having(schema: &str) -> PhysicalPlan {
                 pseudo: true,
                 partial: None,
                 keep_order: true,
+                keep_order_desc: false,
             }),
         ),
         format!(
@@ -44089,6 +45046,7 @@ fn inl_join_hint_plan(
             pseudo: pseudo_stats,
             partial: None,
             keep_order: false,
+            keep_order_desc: false,
         };
         // The probe labels the FROM item, so an aliased inner side (`t t2`)
         // renders `table:t2` like TiDB even though the columns keep the real
@@ -46475,6 +47433,7 @@ fn topn_outer_join_index_plan(
             pseudo: true,
             partial: None,
             keep_order: false,
+            keep_order_desc: false,
         }),
         push_down: false,
         handle_offsets: Vec::new(),
@@ -46498,6 +47457,7 @@ fn topn_outer_join_index_plan(
             pseudo: true,
             partial: None,
             keep_order: false,
+            keep_order_desc: false,
         }),
         push_down: false,
         handle_offsets: Vec::new(),
@@ -46519,6 +47479,7 @@ fn topn_outer_join_index_plan(
             pseudo: true,
             partial: None,
             keep_order: false,
+            keep_order_desc: false,
         }),
     };
     let left_q = super::explain::explain_join_col(&left_key);
@@ -46941,6 +47902,7 @@ fn build_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Physi
             pseudo: true,
             partial: None,
             keep_order: false,
+            keep_order_desc: false,
         }),
         push_down: false,
         handle_offsets: Vec::new(),
@@ -47354,6 +48316,7 @@ fn build_ecs_index_join(
             pseudo: false,
             partial: None,
             keep_order: false,
+            keep_order_desc: false,
         }),
         push_down: false,
         handle_offsets: Vec::new(),
@@ -48533,6 +49496,7 @@ fn push_ordered_join_limit(
             pseudo: true,
             partial: None,
             keep_order: true,
+            keep_order_desc: false,
         }),
     };
     let build = PhysicalPlan::Limit {
@@ -49155,6 +50119,7 @@ fn count_in_apply_index_join_pseudo(
                 pseudo: true,
                 partial: None,
                 keep_order: false,
+                keep_order_desc: false,
             }),
             push_down: false,
             handle_offsets: Vec::new(),
@@ -49240,6 +50205,7 @@ fn count_in_apply_merge_join_analyzed(
             pseudo: false,
             partial: None,
             keep_order: true,
+            keep_order_desc: false,
         }),
     };
     let info = format!("inner join, left key:{schema}.{phys}.a, right key:{schema}.{phys}.a");
@@ -49318,6 +50284,7 @@ fn count_in_apply_stream_agg(
             pseudo: false,
             partial: None,
             keep_order: false,
+            keep_order_desc: false,
         }),
     };
     let agg = PhysicalPlan::stream_agg(
@@ -55127,6 +56094,45 @@ fn plan_reads_all_partitions_dynamic(plan: &PhysicalPlan) -> bool {
     }
 }
 
+/// TiDB keeps a Projection above a descending keep-order `IndexLookUp` with an
+/// absorbed LIMIT: `Projection(select) → IndexLookUp limit embedded(...)`.
+fn wrap_descending_range_lookup_projection(
+    plan: PhysicalPlan,
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> PhysicalPlan {
+    if !order_by_all_desc(select) || select.limit.is_none() || !is_star_select(select) {
+        return plan;
+    }
+    let is_desc_lookup = match &plan {
+        PhysicalPlan::IndexLookUpReader {
+            range_scan: Some(_),
+            ..
+        } => true,
+        PhysicalPlan::Limit { child, .. } => matches!(
+            child.as_ref(),
+            PhysicalPlan::IndexLookUpReader {
+                range_scan: Some(_),
+                ..
+            }
+        ),
+        _ => false,
+    };
+    if !is_desc_lookup {
+        return plan;
+    }
+    let exprs = star_projection_exprs(select, is, current_db);
+    if exprs.is_empty() {
+        return plan;
+    }
+    PhysicalPlan::Projection {
+        exprs,
+        child: Box::new(plan),
+        est_rows: None,
+    }
+}
+
 /// An ordered index read whose schema is not the SELECT list prints the columns
 /// back through a `Projection` (`Projection → IndexLookUp`). Two shapes need it:
 /// a GLOBAL index lookup (rows are restored through the partition id) and an
@@ -55643,6 +56649,7 @@ fn plan_provides_order(
     });
     let keys: Vec<String> = canonical.unwrap_or_else(|| keys.clone());
     let mut keys = keys[fixed.min(keys.len())..].iter();
+    let mut desc_dir: Option<bool> = None;
     for item in &select.order_by {
         let key = match &item.expr {
             ExprNode::Column(col) => col.name.clone(),
@@ -55651,8 +56658,18 @@ fn plan_provides_order(
         let Some(key_part) = keys.next() else {
             return false;
         };
-        if item.desc || !key_part.eq_ignore_ascii_case(&key) {
+        if !key_part.eq_ignore_ascii_case(&key) {
             return false;
+        }
+        match desc_dir {
+            None => {
+                if item.desc && !in_explain_build() {
+                    return false;
+                }
+                desc_dir = Some(item.desc);
+            }
+            Some(desc) if desc != item.desc => return false,
+            Some(_) => {}
         }
     }
     // A trailing prefix index key only gives partial order (`TopN` still

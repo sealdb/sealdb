@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-20（green 216 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-21（green 217 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -27,7 +27,7 @@
 | R1 | select, show, types/* | `green` | 四套件 Mem+TiKV 全绿；进入 R2 |
 | R2 | join / subquery / agg / window / cte | `in_progress`（21/22） | `cte` / `explain_cte` / `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` / `join_reorder2` green；余 `join_reorder_through_projection`（已 triage，暂缓） |
 | R3 | point_get / index / partition / explain* | `green`（48/48） | 全波收口：partition 系列 + explain 系列 + `planner/core/cbo` / `plan_cost_ver2` / `physical_plan` / `casetest/partition/*` / `integration_partition` / `index_merge` / `util/ranger` 全绿 |
-| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 83/110） | R4/R5/R6 已收口；R7 余 27 套 pending，本轮 `planner/core/partial_order_topn` 转绿 |
+| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 84/110） | R4/R5/R6 已收口；R7 余 26 套 pending，本轮 `planner/core/casetest/pushdown/push_down` 转绿 |
 | D | *tiflash* / *mpp* | `deferred` | 不丢弃，延后 |
 
 实现纪律：[parity-discipline.md](./parity-discipline.md) — 失败用例 → TiDB 同名包/文件 → SealDB 同路径一比一；生产级清单勾满才升 `green`；禁止改权威 `r/*.result`。
@@ -6435,3 +6435,12 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - **门禁回归修复**：`__STR_LIKE` 的下标参数 3 由 `like.not` 扩展为位标记 `like.not | (like.ci << 1)`，求值器 `like_at_chars` / `like_char_eq` 与 AST `restore` 识别 `ILIKE` 大小写不敏感位（修 `expression/plan_cache` 预编译 `a ilike ?` 命中差异）；`is_numeric_result_func` 补入 `date_add` / `date_sub` / `adddate` / `subdate` / `timestampadd` / `convert_tz` / `makedate` / `maketime` / `period_add` / `period_diff`，避免 TableReader 折叠把时间函数比较误包成 `__STR_CMP`（修 `types/time` 的 `date_add(ts, interval …) = '…'`）。
 - 验证：`-t planner/core/partial_order_topn --status pending`（memory / tikv）均 PASS（0 hunk）；Gate A 全量 `--status green` → `PASS: memory=216 tikv=0 skipped=39`；Gate B 全量 `--status green --require-tikv` → `PASS: memory=0 tikv=215 skipped=40`；`expression/plan_cache`、`types/time` 复跑 PASS。
 - manifest：`planner/core/partial_order_topn` → `green`（green 216，R7 83/110，pending 27；`counts.by_status` 同步为 `green=216, pending=27, in_progress=1, local=9, deferred=2`）。
+
+### 2026-12-21 — `planner/core/casetest/pushdown/push_down` 转绿（green 216→217，R7 83→84）
+
+- 套件与 `r/planner/core/casetest/pushdown/push_down.result` 逐行一致（0 hunk）：
+  - **派生表 HashJoin 键序与 Build/Probe 方向**：`pkg/planner/core/planbuilder.rs` 的 `normalize_derived_join_on_aliases` 按 FROM 顺序为 FROM/JOIN 右侧项排序；`explain.rs` 新增 `derived_build_has_real_filter`，仅当内联派生种子存在真实过滤时允许把等值键改写成 `Build‖Probe`，否则保留显式 `ON` 的键顺序（如 `eq(t.id, Column#25)`）。
+  - **右外连接代价**：`explain.rs` 的 `right_join_left_build_rows` 对右外连接左侧空值扩展扫描按全扫行数定价，使构建侧保持在右侧派生表，匹配 TiDB 的 `Build/Probe` 角色。
+  - **内联派生聚合表达式 + 外层 `ISNULL`（Issue 55012）**：`planbuilder.rs` 新增 `derived_field_output_name` / `isnull_alias_column` / `reshape_derived_grouped_expr_isnull`，把 `SELECT const, f(grouped_col) FROM (SELECT f(grouped_col) AS r FROM a JOIN b … GROUP BY …) d WHERE ISNULL(d.r)` 重写为 `Projection(f) → HashAgg → HashJoin`，外层 `isnull(f(...))` 并入构建侧 `Selection`，连接键由探针侧 `Projection` 显式 `cast(... datetime(6) BINARY)->Column#13`；`build_join_agg_plan` 为 SELECT 中位于分组列之上的表达式重新暴露底层分组键 `firstrow(...)`；`explain.rs` 的 `casts_receiver_to_double` 覆盖 `format` 并新增 `patch_derived_grouped_format_projection` 对齐节点编号与空 cop `Selection` 输出。
+- 验证：`-t planner/core/casetest/pushdown/push_down --status pending`（memory / tikv）均 PASS（0 hunk）；Gate A 全量 `--status green` → `PASS: memory=217 tikv=0 skipped=38`；Gate B 全量 `--status green --require-tikv` → `PASS: memory=0 tikv=216 skipped=39`；`cargo check --workspace --all-targets` 与 `cargo test --workspace --no-run` 通过。
+- manifest：`planner/core/casetest/pushdown/push_down` → `green`（green 217，R7 84/110，pending 26；`counts.by_status` 同步为 `green=217, pending=26, in_progress=1, local=9, deferred=2`）。

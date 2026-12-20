@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 216,
+      "green": 217,
       "in_progress": 1,
       "local": 9,
-      "pending": 27
+      "pending": 26
     },
     "by_wave": {
       "D": 2,
@@ -1916,7 +1916,7 @@
     {
       "name": "planner/core/casetest/pushdown/push_down",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/casetest/pushdown/push_down.test",
       "result": "r/planner/core/casetest/pushdown/push_down.result",
       "has_result": true,

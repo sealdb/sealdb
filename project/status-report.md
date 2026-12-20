@@ -1,6 +1,6 @@
 # 整体进展报告（Status Report）
 
-> 生成时间：2026-12-20 20:25 (+08:00)
+> 生成时间：2026-12-21 01:20 (+08:00)
 > 事实来源：`project/regression/manifest.json`（suite 状态）、`project/parity/status.json`（包级对齐）、`git log`
 > 规范：[testing.md](./testing.md) · [parity-discipline.md](./parity-discipline.md) · [progress.md](./progress.md)
 
@@ -9,8 +9,9 @@
 ## 1. 结论速览
 
 - **语料规模**：TiDB v8.5.8 集成测试语料已导入 **255** 个 suite。
-- **已绿**：**216 个（84.7%）**——R1 4 / R2 21 / R3 48 / R4 13 / R5 12 / R6 35 / R7 83。
-- **本轮**：`planner/core/partial_order_topn` 转绿（green 215→216，R7 82→83，R7 pending 28→27）——新增 `tidb_opt_partial_ordered_index_for_topn` 会话变量（`DISABLE`/`COST` 及变更校验）与 `COST` 模式下前缀索引部分有序 TopN：根 `TopN prefix_col/prefix_len`、`IndexLookUp` 构建侧 `Limit(Build) offset:0, count:(O+C)`、CTE/派生种子计划识别、`ORDER_INDEX`/`NO_ORDER_INDEX`/`FORCE INDEX` 索引提示校验；并覆盖残余 Selection 提升、`UNION ALL` 分支 Limit 下推、标量函数别名排序四层投影形状与分组有序列去重 `firstrow`；套件 Gate A/B 0 hunk。
+- **已绿**：**217 个（85.1%）**——R1 4 / R2 21 / R3 48 / R4 13 / R5 12 / R6 35 / R7 84。
+- **本轮**：`planner/core/casetest/pushdown/push_down` 转绿（green 216→217，R7 83→84，R7 pending 27→26）——派生表 HashJoin 等值键顺序与 Build/Probe 方向按显式 `ON`/真实种子过滤判定；右外连接左侧空值扩展扫描按全扫行数定价；实现内联派生聚合表达式 + 外层 `ISNULL`（Issue 55012）重写与 `format(...isnull)` 构建侧 Selection、探针侧 `cast(... datetime(6) BINARY)` 投影及节点编号/空 cop Selection 渲染；套件 Gate A/B 0 hunk。
+- **前轮**：`planner/core/partial_order_topn` 转绿（green 215→216，R7 82→83，R7 pending 28→27）——新增 `tidb_opt_partial_ordered_index_for_topn` 会话变量（`DISABLE`/`COST` 及变更校验）与 `COST` 模式下前缀索引部分有序 TopN：根 `TopN prefix_col/prefix_len`、`IndexLookUp` 构建侧 `Limit(Build) offset:0, count:(O+C)`、CTE/派生种子计划识别、`ORDER_INDEX`/`NO_ORDER_INDEX`/`FORCE INDEX` 索引提示校验；并覆盖残余 Selection 提升、`UNION ALL` 分支 Limit 下推、标量函数别名排序四层投影形状与分组有序列去重 `firstrow`；套件 Gate A/B 0 hunk。
 - **前轮**：`planner/core/expression_rewriter` 转绿（green 214→215，R7 81→82，R7 pending 29→28）——`ONLY_FULL_GROUP_BY` 8123 标量子查询列名改输出裸列名；`_utf8mb4'…'` introducer 改存透明 `__utf8mb4_literal` 包装并按 `@@default_collation_for_utf8mb4` 推导 collation（`COLLATION()`/比较/执行/EXPLAIN 全链路透传）；`BETWEEN` 操作数种类判定透传包装，保持 `executor/explain` 逆序字符串区间估行 3333.33 与 Gate A/B 0 hunk。
 - **前轮**：`planner/core/rule_outer2inner` 转绿（green 213→214，R7 80→81，R7 pending 30→29）——外连接常量/谓词传播补充空值敏感镜像守卫（`outer_join_mirror_blocked`：含 `CASE/IF/IFNULL/<=>/IS NULL` 或不可折函数时禁止把谓词镜像到空值扩展内侧，修正查询 5/7/8 过推）；新增 Issue 60080 去相关标量子查询 EXPLAIN 渲染 `explain_issue_60080_scalar_subquery_apply`（`Projection → Selection(isnull(eq("", Column#12))) → Apply(CARTESIAN left outer join)`，探针侧 `Limit → HashJoin left outer` 与关联列下推）；套件 Gate A/B 0 hunk。
 - **前轮**：`expression/multi_valued_index` 转绿（green 212→213，R7 79→80，R7 pending 31→30）——多值索引 DDL 校验（`CAST(… AS … ARRAY)` 仅允许作为函数索引顶层键部、生成列/子查询/主键嵌套 array cast 报 1235、单索引至多一个多值键部 1105、`->>` 的 3146 与元素类型校验 3756/3754）、DML 入库 JSON 数组元素类型校验（负值 unsigned 报 3752、非法字符串/时间非法类型报 3903、CHAR/BINARY 超长报 3907），以及外连接 null-reject 下推回归修复（自连接别名/嵌套外连接保留侧不再误注 `not(isnull(...))`）；套件 Gate A/B 0 hunk。
@@ -29,9 +30,9 @@
 - **前轮**：`planner/funcdep/only_full_group_by` 转绿（green 198→199，R7 75→76，R7 pending 35→34）——`GroupByFd` 对齐 TiDB FD 图（JOIN 条件分类、OnlyInnerFilter 规则、外连接空值延续侧常量丢弃、视图/生成列函数依赖）、`SELECT DISTINCT … ORDER BY` 3065/3066 校验、视图 MERGE 后 `GROUP BY`/`HAVING`/`ORDER BY` 别名重写、表达式/相关子查询递归校验及 1055/8123 报错列名口径。
 - **前轮**：`executor/expand` 转绿（green 196→197，R7 73→74，R7 pending 37→36）——`GROUP BY … WITH ROLLUP` 的解析（`SelectStmt.with_rollup` + `GroupByWithModifier::Rollup`）、`HashAggExec` 多 grouping-set 展开（尾部键置 `NULL`，level 前缀区分显式 NULL 与汇总 NULL）、`SELECT DISTINCT <聚合>` 在子聚合输出列上去重、`GROUP BY <别名>`/`HAVING` 同口径，并新增 `explain_expand_rollup` 渲染 TiDB `Expand`/`gid` 树。
 - **`join_reorder2` 亦已转绿（green 195→196，R2 20→21，R2 在研 2→1）**——补齐 `tidb_opt_join_reorder_through_sel` 会话变量与套件 MergeJoin 树渲染，套件 0 hunk。
-- **波次**：R1 / R3 / R4 / R5 / R6 已收口；R2 21/22、R7 83/110。
+- **波次**：R1 / R3 / R4 / R5 / R6 已收口；R2 21/22、R7 84/110。
 - **在研（1）**：`planner/core/join_reorder_through_projection`（R2，已 triage，见 §6.1，暂缓）。
-- **门禁**：`planner/core/partial_order_topn` Gate A/B 双引擎 PASS（0 hunk）；Gate A 全量 `--status green` 与 Gate B 全量 `--status green --require-tikv` 无回归，详见 §4.22；manifest `counts.by_status` 同步为 `green=216, pending=27, in_progress=1, local=9, deferred=2`。
+- **门禁**：`planner/core/casetest/pushdown/push_down` Gate A/B 双引擎 PASS（0 hunk）；Gate A 全量 `--status green` 与 Gate B 全量 `--status green --require-tikv` 无回归，详见 §4.23；manifest `counts.by_status` 同步为 `green=217, pending=26, in_progress=1, local=9, deferred=2`。
 - **新修 2 处**：①`executor/cte` 的 `select * from cte1 dt1 join cte1 dt2 on …` 报 `1054 Unknown column ''`——递归 CTE 常量种子没有来源表/列，`cte_seed_output_origins` 给出空串，`cte_null_reject_filters` 据此拼出空名 `ColumnNameExpr`；补「来源未知则跳过」守卫。②派生表栈溢出——派生表被展平成同名合成 CTE，其体内 `FROM t AS t1` 按物理名又命中该 CTE，`PlanColumnIds::rebuild_cte_body` 无限自我重入（8/64/256MB 栈均溢出）；加 `rebuilding` 重入保护后任何 `SELECT * FROM (SELECT …) d` 恢复正常。
 - **另一处收口**：`rule_decorrelate` 现在会在「子查询内引用列在子表里不存在（其实是外层引用）」时退回 `Apply`，修掉 `select * from t1 where a in (select a from t2)`（`t2` 无 `a`）报 1054 的回归。
 - **主线**：先计算层语义与执行计划形状 1:1，再补远端 Coprocessor / 存储层。
@@ -799,6 +800,28 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 → PASS: memory=0 tikv=215 skipped=40
 ```
 
+### 4.23 2026-12-21 波次（`planner/core/casetest/pushdown/push_down` 转绿 → R7 84/110，pending 26）
+
+| 方向 | 能力 |
+|---|---|
+| 派生表 HashJoin 键序 | `pkg/planner/core/planbuilder.rs` 的 `normalize_derived_join_on_aliases` 按逻辑 FROM 顺序排列 FROM/JOIN 右侧项；`pkg/planner/core/explain.rs` 的 `derived_build_has_real_filter` 仅在派生种子含真实过滤时把等值键改写成 `Build‖Probe`，否则保留显式 `ON` 键顺序（`eq(t.id, Column#25)`） |
+| 右外连接代价 | `pkg/planner/core/explain.rs` 的 `right_join_left_build_rows` 对右外连接左侧的空值扩展扫描按全扫行数定价，保持右侧派生表构建角色 |
+| 内联派生聚合 + `ISNULL`（Issue 55012） | `planbuilder.rs` 新增 `derived_field_output_name` / `isnull_alias_column` / `reshape_derived_grouped_expr_isnull`，把外层 `ISNULL(d.r)` 合并进连接构建侧 `Selection` 并生成 `Projection(format(...)) → HashAgg → HashJoin`；`build_join_agg_plan` 为 SELECT 中基于分组列的表达式用 `firstrow(...)` 重新暴露底层分组键 |
+| EXPLAIN 形状 | `explain.rs` 的 `casts_receiver_to_double` 纳入 `format` 并在探针侧渲染 `cast(... datetime(6) BINARY)->Column#13` 投影；`patch_derived_grouped_format_projection` 对齐 `Projection_14/15 → HashAgg_16 → HashJoin_19` 节点编号与空 cop `Selection_25` 输出|
+
+**验证**
+
+```text
+./tests/integrationtest/run-tests.sh -s memory -t planner/core/casetest/pushdown/push_down --status pending
+→ PASS: memory=1 (0 hunk)
+./tests/integrationtest/run-tests.sh -s tikv -t planner/core/casetest/pushdown/push_down --status pending
+→ PASS: tikv=1 (0 hunk)
+./tests/integrationtest/run-tests.sh -s memory --status green
+→ PASS: memory=217 tikv=0 skipped=38
+./tests/integrationtest/run-tests.sh -s tikv --status green --require-tikv
+→ PASS: memory=0 tikv=216 skipped=39
+```
+
 ---
 
 ## 5. 刚收口的 R3 套件
@@ -1161,7 +1184,7 @@ SEALDB_ITEST_KEEP_GOING=1 ./tests/integrationtest/run-tests.sh -s memory
 | 79 | `planner/core/casetest/index/partialindex` | green | 100% | ✓ | ✓ |
 | 80 | `planner/core/casetest/integration` | pending | 0% | ✓ | — |
 | 81 | `planner/core/casetest/predicate_simplification` | green | 100% | ✓ | ✓ |
-| 82 | `planner/core/casetest/pushdown/push_down` | pending | 0% | ✓ | — |
+| 82 | `planner/core/casetest/pushdown/push_down` | green | 100%（0 hunk，Gate A/B 双引擎） | ✓ | ✓ |
 | 83 | `planner/core/casetest/rule/rule_join_reorder` | pending | 0% | ✓ | — |
 | 84 | `planner/core/casetest/rule/rule_result_reorder` | pending | 0% | ✓ | — |
 | 85 | `planner/core/expression_rewriter` | green | 100%（0 hunk，Gate A/B 双引擎） | ✓ | ✓ |

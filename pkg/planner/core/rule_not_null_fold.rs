@@ -294,8 +294,23 @@ mod tests {
 
     #[test]
     fn cast_target_mixes() {
-        assert_eq!(cast_target(TYPE_LONG, &Datum::I64(0)), Some("bigint"));
-        assert_eq!(cast_target(TYPE_LONG, &Datum::F64(0.0)), Some("double"));
-        assert_eq!(cast_target(TYPE_LONG, &Datum::Null), None);
+        let column = ColumnInfo::new(
+            1,
+            0,
+            "c",
+            sealdb_types::FieldType {
+                tp: TYPE_LONG,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            cast_target(&column, &Datum::I64(0)),
+            Some("bigint".to_string())
+        );
+        assert_eq!(
+            cast_target(&column, &Datum::F64(0.0)),
+            Some("double".to_string())
+        );
+        assert_eq!(cast_target(&column, &Datum::Null), None);
     }
 }

@@ -1063,6 +1063,7 @@ pub fn index_access_range(
             pseudo: pseudo_scan,
             partial: partial_columns,
             keep_order: false,
+            keep_order_desc: false,
         },
         consumed,
         ranges,

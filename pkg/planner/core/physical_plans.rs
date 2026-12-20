@@ -64,6 +64,10 @@ pub struct IndexScanRange {
     /// remaining keys (`a = 1 ORDER BY b` on `idx(a, b)` keeps key order).
     #[serde(default)]
     pub keep_order: bool,
+    /// The ordered range scan walks the index backward (`ORDER BY … DESC`),
+    /// printed as `keep order:true, desc`.
+    #[serde(default)]
+    pub keep_order_desc: bool,
 }
 
 /// Inclusive/exclusive bounds of one index range, `None` meaning the

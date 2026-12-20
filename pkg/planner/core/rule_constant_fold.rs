@@ -1606,10 +1606,11 @@ pub fn fold_constant_select_opts(
 
     let fold_filter = |filter: &Option<ExprNode>, changed: &mut bool| match filter {
         Some(expr) => {
-            let (mut folded, did_fold) = match fold_constants_opts(expr, collapse_conflicts, fold_ctx) {
-                Some(folded) => (folded, true),
-                None => (expr.clone(), false),
-            };
+            let (mut folded, did_fold) =
+                match fold_constants_opts(expr, collapse_conflicts, fold_ctx) {
+                    Some(folded) => (folded, true),
+                    None => (expr.clone(), false),
+                };
             // In a WHERE clause `expr AND NULL` can never be TRUE for any row
             // (even under outer joins), so the whole filter folds to NULL and
             // the planner emits `TableDual` instead of leaving a NULL residual
@@ -1617,9 +1618,10 @@ pub fn fold_constant_select_opts(
             let folded_null_and = matches!(
                 &folded,
                 ExprNode::Binary(b) if b.op == sealdb_parser::opcode::Op::LogicAnd
-            ) && folded.split_cnf_all().iter().any(|conjunct| {
-                matches!(conjunct, ExprNode::Value(v) if v.datum.is_null())
-            });
+            ) && folded
+                .split_cnf_all()
+                .iter()
+                .any(|conjunct| matches!(conjunct, ExprNode::Value(v) if v.datum.is_null()));
             if folded_null_and {
                 folded = ExprNode::Value(ValueExpr { datum: Datum::Null });
             }

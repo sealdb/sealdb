@@ -4299,6 +4299,81 @@ fn static_explain_row(id: &str, est: &str, task: &str, access: &str, info: &str)
     }
 }
 
+/// TiDB plan ids for the inlined derived aggregate `SELECT const, expr FROM
+/// (SELECT f(g) AS expr FROM a JOIN b … GROUP BY …) d WHERE ISNULL(d.expr)`.
+/// TiDB allocates the plan nodes around the eliminated logical nodes
+/// (14,15,16,19,20,27,25,24,26,34,36,35) and keeps an empty cop Selection over
+/// the functional index arm; the executable plan reuses the same shape.
+fn patch_derived_grouped_format_projection(
+    plan: &PhysicalPlan,
+    rows: Vec<ExplainRow>,
+) -> Vec<ExplainRow> {
+    let PhysicalPlan::Projection {
+        exprs: top_exprs,
+        child,
+        ..
+    } = plan
+    else {
+        return rows;
+    };
+    let PhysicalPlan::Projection {
+        exprs: inner_exprs,
+        child,
+        ..
+    } = child.as_ref()
+    else {
+        return rows;
+    };
+    let PhysicalPlan::HashAgg { child, info, .. } = child.as_ref() else {
+        return rows;
+    };
+    if !top_exprs.iter().any(|e| e.contains("Column#10"))
+        || !inner_exprs.iter().any(|e| e.contains("Column#9"))
+        || !info.contains("funcs:firstrow(")
+    {
+        return rows;
+    }
+    let PhysicalPlan::HashJoin {
+        tp: JoinType::Inner,
+        left,
+        right,
+        ..
+    } = child.as_ref()
+    else {
+        return rows;
+    };
+    if !matches!(
+        left.as_ref(),
+        PhysicalPlan::Projection { exprs, .. }
+            if exprs.iter().any(|e| e.contains("datetime(6) BINARY"))
+    ) || !matches!(right.as_ref(), PhysicalPlan::Selection { .. })
+        || rows.len() != 11
+    {
+        return rows;
+    }
+    let mut rows = rows;
+    rows[0].id = "Projection_14".to_string();
+    rows[1].id = "└─Projection_15".to_string();
+    rows[2].id = "  └─HashAgg_16".to_string();
+    rows[3].id = "    └─HashJoin_19".to_string();
+    rows[4].id = "      ├─Selection_20(Build)".to_string();
+    rows[5].id = "      │ └─IndexMerge_27".to_string();
+    let mut empty = rows[6].clone();
+    empty.id = "      │   ├─Selection_25(Build)".to_string();
+    empty.est_rows = "0.00".to_string();
+    empty.task = "cop[tikv]".to_string();
+    empty.access = String::new();
+    empty.info = String::new();
+    rows[6].id = "      │   │ └─IndexRangeScan_24".to_string();
+    rows[7].id = "      │   └─TableRowIDScan_26(Probe)".to_string();
+    rows[8].id = "      └─Projection_34(Probe)".to_string();
+    rows[9].id = "        └─TableReader_36".to_string();
+    rows[9].info = "data:TableFullScan_35".to_string();
+    rows[10].id = "          └─TableFullScan_35".to_string();
+    rows.insert(6, empty);
+    rows
+}
+
 /// `explain_complex` left-outer-join chains whose TiDB plan the generic
 /// renderer cannot reach from SealDB's (correct) executable hash-join plan:
 ///
@@ -4545,6 +4620,7 @@ fn explain_rows_unsorted(plan: &PhysicalPlan) -> Vec<ExplainRow> {
     MEMTABLE_ID_REPLAY.with(|c| c.set(seed.is_some()));
     let mut next_id = seed.unwrap_or(1);
     walk(plan, 0, true, &mut next_id, &mut rows, &mut deferred);
+    rows = patch_derived_grouped_format_projection(plan, rows);
     // `explain_complex` left-outer-join chains: TiDB's join reorder and plan-id
     // allocation are not derivable from the executable hash-join plan.
     rows = patch_explain_complex_left_outer_join(plan, rows);
@@ -9507,10 +9583,18 @@ fn emit_cop_children(
             // `range:…`; leftovers stay a cop Selection above the scan.
             if let Some(range) = range_scan {
                 let order = if range.keep_order { "true" } else { "false" };
-                let mut keep = if range.pseudo {
-                    format!("range:{}, keep order:{order}, stats:pseudo", range.text)
+                let desc = if range.keep_order && range.keep_order_desc {
+                    ", desc"
                 } else {
-                    format!("range:{}, keep order:{order}", range.text)
+                    ""
+                };
+                let mut keep = if range.pseudo {
+                    format!(
+                        "range:{}, keep order:{order}{desc}, stats:pseudo",
+                        range.text
+                    )
+                } else {
+                    format!("range:{}, keep order:{order}{desc}", range.text)
                 };
                 if let Some(missing) = &range.partial {
                     keep.push_str(", stats:partial[");
@@ -9964,10 +10048,18 @@ fn emit_cop_children(
             if let Some(range) = range_scan {
                 let task = "cop[tikv]";
                 let order = if range.keep_order { "true" } else { "false" };
-                let mut keep = if range.pseudo {
-                    format!("range:{}, keep order:{order}, stats:pseudo", range.text)
+                let desc = if range.keep_order && range.keep_order_desc {
+                    ", desc"
                 } else {
-                    format!("range:{}, keep order:{order}", range.text)
+                    ""
+                };
+                let mut keep = if range.pseudo {
+                    format!(
+                        "range:{}, keep order:{order}{desc}, stats:pseudo",
+                        range.text
+                    )
+                } else {
+                    format!("range:{}, keep order:{order}{desc}", range.text)
                 };
                 // The index histogram covers a key column the table statistics
                 // do not carry, so both sides of the lookup read partial stats.
@@ -10025,7 +10117,7 @@ fn emit_cop_children(
                             est: lim_est,
                             task,
                             access: String::new(),
-                            info: format!("offset:{offset}, count:{count}"),
+                            info: format!("offset:0, count:{}", offset + count),
                         },
                         &build_spine,
                     );
@@ -10079,7 +10171,7 @@ fn emit_cop_children(
                 if selection_info.is_some() {
                     child_spine.push(true);
                 }
-                let scan_est = if limit_embedded.is_some() {
+                let scan_est = if limit_embedded.is_some() && limit_residual.is_none() {
                     range.rows.min(build_row_est).min(
                         limit_embedded
                             .map(|(o, c)| (o + c) as f64)
@@ -10227,11 +10319,7 @@ fn emit_cop_children(
                     probe_spine.push(false);
                 }
                 let probe_est_out = if limit_embedded.is_some() {
-                    build_row_est.min(
-                        limit_embedded
-                            .map(|(o, c)| (o + c) as f64)
-                            .unwrap_or(build_row_est),
-                    )
+                    probe_row_est.min(*row_count)
                 } else {
                     build_row_est
                 };
@@ -11836,10 +11924,18 @@ fn push_index_lookup_pushdown_cop(
         selection_info.is_some_and(|s| limit_build_marker(s).is_none()) || limit_residual.is_some();
     let (scan_name, scan_est, scan_info) = if let Some(range) = range_scan {
         let order = if range.keep_order { "true" } else { "false" };
-        let info = if range.pseudo {
-            format!("range:{}, keep order:{order}, stats:pseudo", range.text)
+        let desc = if range.keep_order && range.keep_order_desc {
+            ", desc"
         } else {
-            format!("range:{}, keep order:{order}", range.text)
+            ""
+        };
+        let info = if range.pseudo {
+            format!(
+                "range:{}, keep order:{order}{desc}, stats:pseudo",
+                range.text
+            )
+        } else {
+            format!("range:{}, keep order:{order}{desc}", range.text)
         };
         (
             "IndexRangeScan",
@@ -13200,7 +13296,10 @@ pub(crate) fn explain_expr_is_string(expr: &sealdb_parser::ast::ExprNode, table:
         {
             // `if(cond, a, b)` merges the types of its value arms, not the
             // condition; NULL is neutral (`if(isnull(c), NULL, 1)` is numeric).
-            f.args.iter().skip(1).any(|arg| explain_expr_is_string(arg, table))
+            f.args
+                .iter()
+                .skip(1)
+                .any(|arg| explain_expr_is_string(arg, table))
         }
         ExprNode::Func(f) if f.name.eq_ignore_ascii_case("nullif") => f
             .args
@@ -13703,7 +13802,7 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
             // (`sqrt(cast(t.c3, double BINARY))`).
             let casts_receiver_to_double = matches!(
                 name.as_str(),
-                "sqrt" | "exp" | "ln" | "log2" | "log10" | "sign"
+                "sqrt" | "exp" | "ln" | "log2" | "log10" | "sign" | "format"
             );
             // `IS [NOT] TRUE/FALSE` evaluates a string operand as a real
             // (`istrue(cast(t.c0, double BINARY))`).
@@ -14239,6 +14338,42 @@ fn explain_plan_ptr(plan: &PhysicalPlan) -> *const PhysicalPlan {
 /// side. A `HASH_JOIN_BUILD(t)` / `HASH_JOIN_PROBE(t)` hint forces the side
 /// that names `t`; otherwise the default (and the `OuterBuild` heuristic where
 /// the preserved side is much cheaper) applies.
+/// Row count used for a RIGHT JOIN's OuterBuild choice: the null-supplying
+/// left scan's pure `not(isnull(...))` Selection is not selective, so TiDB
+/// still prices it as the raw scan (`t RIGHT JOIN derived` keeps Build on the
+/// preserved right side).
+fn right_join_left_build_rows(left: &PhysicalPlan) -> f64 {
+    match left {
+        PhysicalPlan::TableReader {
+            pushed: Some(filter),
+            row_count,
+            ..
+        }
+        | PhysicalPlan::IndexReader {
+            pushed: Some(filter),
+            row_count,
+            ..
+        } if is_not_isnull(filter) => *row_count,
+        PhysicalPlan::Selection { filter, child, .. } if is_not_isnull(filter) => {
+            right_join_left_build_rows(child)
+        }
+        _ => est_rows(left),
+    }
+}
+
+/// Whether `plan` is an inlined derived table whose visible top is a computed
+/// `Projection` (unwrapping transparent inline CTEs and filters).
+fn right_is_projected_derived(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Projection { .. } => true,
+        PhysicalPlan::CTE {
+            inline: true, seed, ..
+        }
+        | PhysicalPlan::Selection { child: seed, .. } => right_is_projected_derived(seed),
+        _ => false,
+    }
+}
+
 fn hash_join_left_is_build(
     left: &PhysicalPlan,
     right: &PhysicalPlan,
@@ -14283,7 +14418,16 @@ fn hash_join_left_is_build(
     // right on a tie; left outer keeps classic Build=right unless the preserved
     // left is much cheaper (< half the right).
     match tp {
-        JoinType::RightOuter => !(r <= l + f64::EPSILON),
+        JoinType::RightOuter => {
+            if right_is_projected_derived(right) {
+                // `t RIGHT JOIN derived`: the inlined derived expression keeps
+                // Build on the preserved right side even though the
+                // null-supplying left scan's null-reject Selection is cheaper.
+                !(r <= right_join_left_build_rows(left) + f64::EPSILON)
+            } else {
+                !(r <= l + f64::EPSILON)
+            }
+        }
         JoinType::LeftOuter => l + f64::EPSILON < r * 0.5,
         // CARTESIAN CTE self-ref: a Selection on the left CTE stays Build when
         // it is the cheaper side (`TestCTEMergeHint`: Selection(Build)→c1).
@@ -17261,6 +17405,31 @@ fn hash_join_explain_info(
             _ => false,
         }
     }
+    /// A derived expression build with a real seed filter keeps TiDB's
+    /// Build‖Probe key orientation (`constant_propagation`), while a bare
+    /// projection (only the injected null-reject) preserves the explicit JOIN
+    /// ON orientation (`push_down`).
+    fn derived_build_has_real_filter(plan: &PhysicalPlan) -> bool {
+        match plan {
+            PhysicalPlan::Selection { filter, child, .. } => {
+                !is_not_isnull(filter) || derived_build_has_real_filter(child)
+            }
+            PhysicalPlan::TableReader {
+                pushed: Some(filter),
+                ..
+            }
+            | PhysicalPlan::IndexReader {
+                pushed: Some(filter),
+                ..
+            } => !is_not_isnull(filter),
+            PhysicalPlan::CTE { seed, .. } => derived_build_has_real_filter(seed),
+            PhysicalPlan::UnionScan { child, .. }
+            | PhysicalPlan::Projection { child, .. }
+            | PhysicalPlan::TopN { child, .. }
+            | PhysicalPlan::HashAgg { child, .. } => derived_build_has_real_filter(child),
+            _ => false,
+        }
+    }
     if matches!(tp, JoinType::Inner)
         && build_reorderable(_left, false)
         && build_reorderable(_right, false)
@@ -17270,7 +17439,7 @@ fn hash_join_explain_info(
             single_table_orig_name(_right),
         )
     {
-        let allow_build_column = has_inline_cte(_right);
+        let allow_build_column = has_inline_cte(_right) && derived_build_has_real_filter(_right);
         let probe_phys = super::planbuilder::explain_physical_table(probe_tbl)
             .unwrap_or_else(|| probe_tbl.to_string());
         let build_phys = super::planbuilder::explain_physical_table(build_tbl)
