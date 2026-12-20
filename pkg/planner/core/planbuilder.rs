@@ -17459,6 +17459,9 @@ fn tidb_scalar_explain(expr: &ExprNode, nil_as_angle: bool) -> String {
                 let nil = if nil_as_angle { "<nil>" } else { "NULL" };
                 return format!("if(eq({first}, {second}), {nil}, {first})");
             }
+            if name == "__utf8mb4_literal" && f.args.len() == 1 {
+                return tidb_scalar_explain(&f.args[0], nil_as_angle);
+            }
             let casts_all_to_string = matches!(
                 name.as_str(),
                 "md5" | "sha" | "sha1" | "sha2" | "is_ipv4" | "is_ipv6"
@@ -21178,6 +21181,14 @@ fn literal_string_bytes(expr: &ExprNode) -> Option<&[u8]> {
         ExprNode::Value(ValueExpr {
             datum: Datum::Bytes(bytes),
         }) => Some(bytes.as_slice()),
+        ExprNode::Func(fc) if fc.name.eq_ignore_ascii_case("__utf8mb4_literal") => {
+            fc.args.first().and_then(|arg| match arg {
+                ExprNode::Value(ValueExpr {
+                    datum: Datum::Bytes(bytes),
+                }) => Some(bytes.as_slice()),
+                _ => None,
+            })
+        }
         _ => None,
     }
 }
@@ -32910,6 +32921,9 @@ fn render_agg_projection_expr(expr: &ExprNode, table: &str) -> Option<String> {
     use sealdb_parser::opcode::Op;
     use sealdb_types::Datum;
     fn render(expr: &ExprNode, table: &str) -> Option<String> {
+        if let Some(inner) = expr.utf8mb4_literal_inner() {
+            return render(inner, table);
+        }
         let inner = |e: &ExprNode| render(e, table);
         match expr {
             ExprNode::Column(_) => Some(explain_col_ref(table, expr)),

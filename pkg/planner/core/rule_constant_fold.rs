@@ -66,6 +66,8 @@ fn is_volatile_func(name: &str) -> bool {
             // collation.
             | "__collate"
             | "__convert_using"
+            // `_utf8mb4'…'` introducer carries literal collation metadata.
+            | "__utf8mb4_literal"
     )
 }
 

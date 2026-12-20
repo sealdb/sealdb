@@ -13484,6 +13484,9 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
             // for the digest / IP family (`md5(cast(s, var_string(20)))`), the
             // leading string operand only for `substring` / `length`
             // (`substring(cast(t.c3, var_string(20)), t.c2)`).
+            if name == "__utf8mb4_literal" && f.args.len() == 1 {
+                return explain_scalar_expr(&f.args[0], table);
+            }
             let casts_all_to_string = matches!(
                 name.as_str(),
                 "md5" | "sha" | "sha1" | "sha2" | "is_ipv4" | "is_ipv6"
@@ -13724,7 +13727,7 @@ fn cop_between_kind(
     use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
     use sealdb_parser::opcode::Op;
     use sealdb_types::Datum;
-    match expr {
+    match expr.unwrap_utf8mb4_literal() {
         ExprNode::Value(ValueExpr { datum }) => match datum {
             Datum::I64(_) | Datum::U64(_) | Datum::F64(_) | Datum::Decimal(_) => {
                 Some(sealdb_statistics::HistValueKind::Number)

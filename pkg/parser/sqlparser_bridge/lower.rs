@@ -19633,6 +19633,9 @@ fn default_literal_text(arg: &ExprNode) -> Option<String> {
         ExprNode::Value(ValueExpr {
             datum: Datum::Bytes(bytes),
         }) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        ExprNode::Func(f) if f.name.eq_ignore_ascii_case("__utf8mb4_literal") => {
+            f.args.first().and_then(default_literal_text)
+        }
         _ => None,
     }
 }
@@ -20715,9 +20718,22 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                     format!("Unsupported character introducer: '{introducer}'"),
                 ));
             }
-            Ok(ExprNode::Value(ValueExpr {
+            let literal = ExprNode::Value(ValueExpr {
                 datum: lower_value_from_expr(value)?,
-            }))
+            });
+            // `_utf8mb4'…'` carries its own default collation
+            // (`@@default_collation_for_utf8mb4`), which `COLLATION()` and
+            // comparison collation derivation must see. Keep a transparent
+            // wrapper for that introducer instead of dropping it like the
+            // other introducers.
+            if introducer == "utf8mb4" {
+                return Ok(ExprNode::Func(FuncCallExpr::new(
+                    "__utf8mb4_literal",
+                    vec![literal],
+                    false,
+                )));
+            }
+            Ok(literal)
         }
         Expr::BinaryOp { left, op, right } => {
             // MySQL/TiDB assignment operator `@v := expr`. The session

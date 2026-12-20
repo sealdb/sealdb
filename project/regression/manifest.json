@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 214,
+      "green": 215,
       "in_progress": 1,
       "local": 9,
-      "pending": 29
+      "pending": 28
     },
     "by_wave": {
       "D": 2,
@@ -1976,7 +1976,7 @@
     {
       "name": "planner/core/expression_rewriter",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/expression_rewriter.test",
       "result": "r/planner/core/expression_rewriter.result",
       "has_result": true,

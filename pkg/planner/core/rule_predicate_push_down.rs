@@ -2315,6 +2315,7 @@ fn between_operand_kind(
 ) -> Option<sealdb_statistics::HistValueKind> {
     use sealdb_parser::ast::expressions::ExprNode as E;
     use sealdb_statistics::HistValueKind;
+    let expr = expr.unwrap_utf8mb4_literal();
     match expr {
         E::Value(v) => match &v.datum {
             Datum::I64(_) | Datum::U64(_) | Datum::F64(_) | Datum::Decimal(_) => {

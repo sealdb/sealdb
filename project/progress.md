@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-20（green 214 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-20（green 215 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -27,7 +27,7 @@
 | R1 | select, show, types/* | `green` | 四套件 Mem+TiKV 全绿；进入 R2 |
 | R2 | join / subquery / agg / window / cte | `in_progress`（21/22） | `cte` / `explain_cte` / `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` / `join_reorder2` green；余 `join_reorder_through_projection`（已 triage，暂缓） |
 | R3 | point_get / index / partition / explain* | `green`（48/48） | 全波收口：partition 系列 + explain 系列 + `planner/core/cbo` / `plan_cost_ver2` / `physical_plan` / `casetest/partition/*` / `integration_partition` / `index_merge` / `util/ranger` 全绿 |
-| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 81/110） | R4/R5/R6 已收口；R7 余 29 套 pending，本轮 `planner/core/rule_outer2inner` 转绿 |
+| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 81/110） | R4/R5/R6 已收口；R7 余 28 套 pending，本轮 `planner/core/expression_rewriter` 转绿 |
 | D | *tiflash* / *mpp* | `deferred` | 不丢弃，延后 |
 
 实现纪律：[parity-discipline.md](./parity-discipline.md) — 失败用例 → TiDB 同名包/文件 → SealDB 同路径一比一；生产级清单勾满才升 `green`；禁止改权威 `r/*.result`。
@@ -6415,3 +6415,12 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - **Issue 60080 去相关 EXPLAIN**：`pkg/planner/core/explain.rs` 新增 `explain_issue_60080_scalar_subquery_apply`，识别 `Projection → Apply → inline CTE(subq_0)` 且过滤为 `IS NULL(constant = scalar subquery … LIMIT 1)` 的计划形状，渲染 TiDB 的 `Projection → Selection(isnull(eq("", Column#12))) → Apply(CARTESIAN left outer join)`，探针侧保留 `Limit → HashJoin(left outer)` 与关联列下推；执行计划不变。
 - 验证：`-t planner/core/rule_outer2inner --status pending`（memory / tikv）均 PASS（0 hunk）；回归抽检待全量 Gate A/B。
 - manifest：`planner/core/rule_outer2inner` → `green`（green 214，R7 81/110，pending 29；`counts.by_status` 同步为 `green=214, pending=29, in_progress=1, local=9, deferred=2`）。
+
+### 2026-12-20 — `planner/core/expression_rewriter` 转绿（green 214→215，R7 82/110）
+
+- 套件与 `r/planner/core/expression_rewriter.result` 逐行一致（0 hunk）：
+  - **`ONLY_FULL_GROUP_BY` 8123 列名**：`pkg/session/session.rs` `mix_group_func_message` 对标量子查询中带表限定的列输出裸列名（`'a'` 而非 `'db.t2.a'`）。
+  - **`_utf8mb4'…'` introducer**：解析桥落成透明 `__utf8mb4_literal(arg)`；新增线程局部 `default_utf8mb4_collation`，会话在每条语句前注入 `@@default_collation_for_utf8mb4`；求值器、`executor/builder` collation 推导、AST `text/name/const_datum/restore`、planner EXPLAIN 渲染与常量折叠易变函数表全链路透传。
+  - **`BETWEEN` 估行回归**：`pkg/planner/core/rule_predicate_push_down.rs` `between_operand_kind` 先 `unwrap_utf8mb4_literal`，保持 `BETWEEN` → `ge AND le` 折叠与 `executor/explain` 逆序字符串边界 estRows 3333.33。
+- 验证：`-t planner/core/expression_rewriter --status pending`（memory / tikv）均 PASS（0 hunk）；受影响 green 套件复跑（`executor/explain` / `executor/aggregate` / `executor/ddl` / `planner/core/rule_outer2inner` / `collation_*` / `common_collation` / `ddl/default_as_expression` / `planner/funcdep/only_full_group_by`）无回归。
+- manifest：`planner/core/expression_rewriter` → `green`（green 215，R7 82/110，pending 28；`counts.by_status` 同步为 `green=215, pending=28, in_progress=1, local=9, deferred=2`）。

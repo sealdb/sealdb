@@ -4546,6 +4546,26 @@ fn expr_collation(expr: &ExprNode, scope: &CollationScope) -> Result<CollationIn
                 coercibility: COERCIBILITY_IMPLICIT,
                 text: None,
             })),
+        // `_utf8mb4'…'`: the literal is coercible and takes
+        // `@@default_collation_for_utf8mb4`, independent of
+        // `collation_connection`.
+        ExprNode::Func(func) if func.name.eq_ignore_ascii_case("__utf8mb4_literal") => {
+            let text = func.args.first().and_then(|arg| match arg {
+                ExprNode::Value(v) => match &v.datum {
+                    sealdb_types::Datum::Bytes(bytes) => {
+                        Some(String::from_utf8_lossy(bytes).into_owned())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            });
+            Ok(CollationInfo {
+                collation: sealdb_expression::default_utf8mb4_collation(),
+                charset: "utf8mb4".to_string(),
+                coercibility: COERCIBILITY_COERCIBLE,
+                text,
+            })
+        }
         // `expr COLLATE <name>`: the explicit collation decides the charset and
         // keeps the operand's coercibility (explicit).
         ExprNode::Func(func) if func.name.eq_ignore_ascii_case("__collate") => {

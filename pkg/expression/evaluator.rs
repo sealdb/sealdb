@@ -57,6 +57,9 @@ thread_local! {
     /// literals take this collation (TiDB `ctx.GetCharsetInfo()`).
     static SESSION_COLLATION: RefCell<(String, String)> =
         const { RefCell::new((String::new(), String::new())) };
+    /// Session `@@default_collation_for_utf8mb4`: collation of `_utf8mb4'…'`
+    /// string literals (defaults to `utf8mb4_bin`).
+    static DEFAULT_UTF8MB4_COLLATION: RefCell<String> = const { RefCell::new(String::new()) };
     static SQL_MODE: RefCell<String> = const { RefCell::new(String::new()) };
     static TIME_ZONE: RefCell<String> = const { RefCell::new(String::new()) };
     /// Session `@@block_encryption_mode` (`aes-128-ecb` when unset).
@@ -262,6 +265,23 @@ pub fn session_collation() -> (String, String) {
             ("utf8mb4".to_string(), "utf8mb4_bin".to_string())
         } else {
             (slot.0.clone(), slot.1.clone())
+        }
+    })
+}
+
+/// Publish `@@default_collation_for_utf8mb4` for `_utf8mb4'…'` literals.
+pub fn set_default_utf8mb4_collation(collation: &str) {
+    DEFAULT_UTF8MB4_COLLATION.with(|cell| *cell.borrow_mut() = collation.to_string());
+}
+
+/// Collation of `_utf8mb4'…'` literals (`utf8mb4_bin` unless overridden).
+pub fn default_utf8mb4_collation() -> String {
+    DEFAULT_UTF8MB4_COLLATION.with(|cell| {
+        let slot = cell.borrow();
+        if slot.is_empty() {
+            "utf8mb4_bin".to_string()
+        } else {
+            slot.clone()
         }
     })
 }
@@ -2427,6 +2447,16 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                     }
                 }
             }
+        }
+        // `_utf8mb4'…'` introducer: transparent for evaluation.
+        "__UTF8MB4_LITERAL" => {
+            let arg = func.args.first().ok_or_else(|| {
+                Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "UTF8MB4 literal requires 1 argument",
+                )
+            })?;
+            eval_expr_with_row(arg, schema, row)
         }
         // `expr COLLATE name`: metadata-only wrapper, the value is unchanged.
         "__COLLATE" => {

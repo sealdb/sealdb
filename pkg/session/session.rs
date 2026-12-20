@@ -1740,6 +1740,11 @@ impl Session {
             let coll = self.collation.lock().expect("session collation lock");
             sealdb_expression::set_session_collation(&coll.charset, &coll.name);
         }
+        // `_utf8mb4'…'` literals take `@@default_collation_for_utf8mb4`
+        // (`utf8mb4_bin` unless the session overrode it).
+        sealdb_expression::set_default_utf8mb4_collation(
+            &session_default_collation(self, "utf8mb4").name,
+        );
         // String literals were decoded from `character_set_client`; `JSON`
         // targets parse the client's raw bytes back.
         sealdb_expression::set_client_charset(
@@ -12481,6 +12486,7 @@ fn seed_single_value_columns(select: &SelectStmt, fd: &mut GroupByFd) -> bool {
 
 /// A literal, optionally behind a unary sign (`a = -1`).
 fn is_literal_expr(expr: &ExprNode) -> bool {
+    let expr = expr.unwrap_utf8mb4_literal();
     match expr {
         ExprNode::Value(_) => true,
         ExprNode::Unary(unary) if matches!(unary.op, Op::Minus | Op::Plus) => {
@@ -12657,16 +12663,17 @@ fn mix_group_func_message(
     let column = columns
         .first()
         .map(|col| {
+            // A qualified column (typically inside a scalar subquery) carries
+            // only its bare column name in TiDB's 8123 message.
+            if col.table.is_some() {
+                return format!("column '{}'", col.name);
+            }
             let db = if current_db.is_empty() {
                 "select"
             } else {
                 current_db
             };
-            match col
-                .table
-                .clone()
-                .or_else(|| select.from.as_ref().map(|t| t.name.clone()))
-            {
+            match select.from.as_ref().map(|t| t.name.clone()) {
                 Some(owner) => {
                     let is_cte = select.with.as_ref().is_some_and(|with| {
                         with.ctes

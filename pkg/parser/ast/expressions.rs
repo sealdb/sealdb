@@ -76,6 +76,28 @@ pub fn explicit_collation_is_binary(func: &FuncCallExpr) -> bool {
 }
 
 impl ExprNode {
+    /// `_utf8mb4'…'` is stored as a transparent `__utf8mb4_literal(arg)`
+    /// wrapper so collation derivation can see the introducer's default
+    /// collation; most expression consumers should treat it as `arg`.
+    pub fn utf8mb4_literal_inner(&self) -> Option<&ExprNode> {
+        match self {
+            ExprNode::Func(f)
+                if f.name.eq_ignore_ascii_case("__utf8mb4_literal") && f.args.len() == 1 =>
+            {
+                Some(&f.args[0])
+            }
+            _ => None,
+        }
+    }
+
+    pub fn unwrap_utf8mb4_literal(&self) -> &ExprNode {
+        let mut cur = self;
+        while let Some(inner) = cur.utf8mb4_literal_inner() {
+            cur = inner;
+        }
+        cur
+    }
+
     pub fn restore(&self, ctx: &mut RestoreCtx) -> Result<()> {
         match self {
             ExprNode::Value(v) => v.restore(ctx),
@@ -159,6 +181,9 @@ impl ExprNode {
     /// field's implicit name: identifiers unquoted, functions lowercased,
     /// binary operators without surrounding spaces.
     pub fn text(&self) -> String {
+        if let Some(inner) = self.utf8mb4_literal_inner() {
+            return inner.text();
+        }
         match self {
             ExprNode::Column(c) => {
                 let mut out = String::new();
@@ -232,6 +257,9 @@ impl ExprNode {
     /// an empty string when the expression has no usable name (subqueries), so
     /// callers can fall back to `name_exp_N`.
     pub fn name(&self) -> String {
+        if let Some(inner) = self.utf8mb4_literal_inner() {
+            return inner.name();
+        }
         match self {
             ExprNode::Column(c) => c.name.clone(),
             ExprNode::Value(v) => match &v.datum {
@@ -317,6 +345,9 @@ impl ExprNode {
 
     /// Fold a literal constant (including unary `-`/`+`) to a datum.
     pub fn const_datum(&self) -> Option<Datum> {
+        if let Some(inner) = self.utf8mb4_literal_inner() {
+            return inner.const_datum();
+        }
         match self {
             ExprNode::Value(v) => Some(v.datum.clone()),
             // `literal COLLATE name` keeps the literal value only when the
@@ -1155,6 +1186,13 @@ impl FuncCallExpr {
         // `expr COLLATE name` is collation metadata: TiDB renders the operand
         // itself (`eq(t.a, "aa")`), not the internal wrapper.
         if self.name.eq_ignore_ascii_case("__collate")
+            && let Some(arg) = self.args.first()
+        {
+            return arg.restore(ctx);
+        }
+        // `_utf8mb4'…'` keeps its introducer transparent on restore; the
+        // literal's own restore adds `_utf8mb4` in generated/view contexts.
+        if self.name.eq_ignore_ascii_case("__utf8mb4_literal")
             && let Some(arg) = self.args.first()
         {
             return arg.restore(ctx);
