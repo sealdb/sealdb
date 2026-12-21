@@ -3037,7 +3037,55 @@ pub(crate) fn add_foreign_key(
         ref_cols: fk.ref_columns.clone(),
         on_update_cascade: fk.on_update_cascade,
         on_delete_cascade: fk.on_delete_cascade,
+        on_update_set_null: fk.on_update_set_null,
+        on_delete_set_null: fk.on_delete_set_null,
+        invalid: !sealdb_meta::foreign_key_enabled(),
     });
+    Ok(())
+}
+
+/// TiDB `getFKInfo`: a foreign key referencing a virtual generated column on
+/// the parent table is rejected with 3733.
+pub(crate) fn validate_fk_referenced_columns(
+    is: &InfoSchema,
+    child_schema: &str,
+    info: &TableInfo,
+) -> Result<()> {
+    for fk in &info.foreign_keys {
+        let parent_schema = fk.ref_schema.as_deref().unwrap_or(child_schema);
+        let Some(parent) = is.table_by_name(parent_schema, &fk.ref_table) else {
+            continue;
+        };
+        let ref_cols: Vec<String> = if fk.ref_cols.is_empty() {
+            parent
+                .indices
+                .iter()
+                .find(|idx| idx.primary)
+                .map(|idx| idx.columns.iter().map(|c| c.name.o().to_string()).collect())
+                .unwrap_or_default()
+        } else {
+            fk.ref_cols.clone()
+        };
+        for column in ref_cols {
+            let Some(col) = parent
+                .columns
+                .iter()
+                .find(|c| c.name.o().eq_ignore_ascii_case(&column))
+            else {
+                continue;
+            };
+            if col.generated_expr.is_some() && !col.generated_stored {
+                return Err(Error::new(
+                    ERR_FK_CANNOT_USE_VIRTUAL_COLUMN,
+                    format!(
+                        "Foreign key '{}' uses virtual column '{}' which is not supported.",
+                        fk.name,
+                        col.name.o()
+                    ),
+                ));
+            }
+        }
+    }
     Ok(())
 }
 

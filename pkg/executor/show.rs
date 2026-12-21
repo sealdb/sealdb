@@ -1309,19 +1309,32 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>) -> String {
             .map(|c| format!("`{c}`"))
             .collect::<Vec<_>>()
             .join(",");
-        let on_update = if fk.on_update_cascade {
-            " ON UPDATE CASCADE"
-        } else {
-            ""
-        };
         let on_delete = if fk.on_delete_cascade {
             " ON DELETE CASCADE"
+        } else if fk.on_delete_set_null {
+            " ON DELETE SET NULL"
         } else {
             ""
         };
+        let on_update = if fk.on_update_cascade {
+            " ON UPDATE CASCADE"
+        } else if fk.on_update_set_null {
+            " ON UPDATE SET NULL"
+        } else {
+            ""
+        };
+        let invalid = if fk.invalid {
+            " /* FOREIGN KEY INVALID */"
+        } else {
+            ""
+        };
+        let ref_table = match &fk.ref_schema {
+            Some(schema) => format!("`{schema}`.`{}`", fk.ref_table),
+            None => format!("`{}`", fk.ref_table),
+        };
         cols.push(format!(
-            "  CONSTRAINT `{}` FOREIGN KEY ({local}) REFERENCES `{}` ({referenced}){on_update}{on_delete}",
-            fk.name, fk.ref_table
+            "  CONSTRAINT `{}` FOREIGN KEY ({local}) REFERENCES {ref_table} ({referenced}){on_delete}{on_update}{invalid}",
+            fk.name
         ));
     }
     // CHECK constraints come last (`CONSTRAINT `x` CHECK ((…))`), with the

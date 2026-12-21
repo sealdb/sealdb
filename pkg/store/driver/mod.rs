@@ -9,7 +9,7 @@ use sealdb_errno::{
     ERR_UNKNOWN_FUNCTION, Error, Result,
 };
 use sealdb_kv::{Storage, Transaction};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tikv_client::{
@@ -142,7 +142,7 @@ impl TikvStorage {
             rt: Arc::clone(&self.rt),
             pessimistic,
             read_snapshot: None,
-            writes: HashMap::new(),
+            writes: BTreeMap::new(),
             savepoints: Vec::new(),
         }))
     }
@@ -177,7 +177,7 @@ impl Storage for TikvStorage {
             rt: Arc::clone(&self.rt),
             pessimistic: false,
             read_snapshot: Some(snapshot),
-            writes: HashMap::new(),
+            writes: BTreeMap::new(),
             savepoints: Vec::new(),
         }))
     }
@@ -208,14 +208,14 @@ impl Storage for TikvStorage {
             rt: Arc::clone(&self.rt),
             pessimistic: false,
             read_snapshot: Some(snapshot),
-            writes: HashMap::new(),
+            writes: BTreeMap::new(),
             savepoints: Vec::new(),
         }))
     }
 }
 
 /// Buffered mutations: key → `Some(value)` for a write, `None` for a delete.
-type WriteOverlay = HashMap<Vec<u8>, Option<Vec<u8>>>;
+type WriteOverlay = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
 struct TikvTransaction {
     inner: Option<TikvTxn>,
@@ -467,6 +467,57 @@ impl Transaction for TikvTransaction {
 
     fn scan(&mut self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         self.scan_pairs(start, end)
+    }
+
+    fn scan_first(&mut self, start: &[u8], end: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        if end <= start {
+            return Ok(None);
+        }
+        // Overlay entries in the range (sorted, so the first is the min).
+        let overlay_first = self
+            .writes
+            .range(start.to_vec()..end.to_vec())
+            .find_map(|(key, value)| value.clone().map(|value| (key.clone(), value)));
+        let mut cursor = start.to_vec();
+        let mut raw_first = None;
+        while cursor.as_slice() < end {
+            let range_end = end.to_vec();
+            let range_start = cursor.clone();
+            let pair: Option<(Vec<u8>, Vec<u8>)> = if let Some(snap) = self.read_snapshot.as_mut() {
+                let pairs = self
+                    .rt
+                    .block_on(snap.scan(Key::from(range_start)..Key::from(range_end), 1));
+                pairs.map_err(map_tikv_err)?.next().map(pair_owned)
+            } else {
+                let mut txn = self.take_txn()?;
+                let pairs = self
+                    .rt
+                    .block_on(txn.scan(Key::from(range_start)..Key::from(range_end), 1));
+                self.put_txn(txn);
+                pairs.map_err(map_tikv_err)?.next().map(pair_owned)
+            };
+            let Some((key, value)) = pair else {
+                break;
+            };
+            if self.writes.contains_key(key.as_slice()) {
+                cursor = successor(&key);
+                continue;
+            }
+            raw_first = Some((key, value));
+            break;
+        }
+        Ok(match (raw_first, overlay_first) {
+            (Some(raw), Some(overlay)) => {
+                if raw.0 <= overlay.0 {
+                    Some(raw)
+                } else {
+                    Some(overlay)
+                }
+            }
+            (Some(raw), None) => Some(raw),
+            (None, Some(overlay)) => Some(overlay),
+            (None, None) => None,
+        })
     }
 
     fn scan_snapshot(&mut self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {

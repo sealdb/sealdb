@@ -21,5 +21,6 @@ pub use partition::{
 pub use table::{
     CheckConstraint, ClusteredIndexMode, ForeignKeyInfo, SequenceInfo, TableInfo, TtlInfo,
     ViewInfo, clustered_index_explicit, clustered_index_mode, enable_check_constraint,
-    with_clustered_index_explicit, with_clustered_index_mode, with_enable_check_constraint,
+    foreign_key_enabled, set_foreign_key_enabled, with_clustered_index_explicit,
+    with_clustered_index_mode, with_enable_check_constraint,
 };

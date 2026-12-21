@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-21（green 219 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-21（green 220 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -27,7 +27,7 @@
 | R1 | select, show, types/* | `green` | 四套件 Mem+TiKV 全绿；进入 R2 |
 | R2 | join / subquery / agg / window / cte | `in_progress`（21/22） | `cte` / `explain_cte` / `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` / `join_reorder2` green；余 `join_reorder_through_projection`（已 triage，暂缓） |
 | R3 | point_get / index / partition / explain* | `green`（48/48） | 全波收口：partition 系列 + explain 系列 + `planner/core/cbo` / `plan_cost_ver2` / `physical_plan` / `casetest/partition/*` / `integration_partition` / `index_merge` / `util/ranger` 全绿 |
-| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 86/110） | R4/R5/R6 已收口；R7 余 24 套 pending，本轮 `imdbload` 转绿 |
+| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 87/110） | R4/R5/R6 已收口；R7 余 23 套 pending，本轮 `executor/foreign_key` 转绿 |
 | D | *tiflash* / *mpp* | `deferred` | 不丢弃，延后 |
 
 实现纪律：[parity-discipline.md](./parity-discipline.md) — 失败用例 → TiDB 同名包/文件 → SealDB 同路径一比一；生产级清单勾满才升 `green`；禁止改权威 `r/*.result`。
@@ -6466,3 +6466,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - **TiKV gRPC 响应上限与统计清理**：`pkg/store/driver/mod.rs` 将 `tikv-client` 解码上限由默认 4MB 提高到 64MB，避免 `mstats` 大统计 blob 在 domain meta 扫描时报 `message length too large`；`Handle::delete_database` + Domain `DROP DATABASE` 落盘清理该库统计（`persist_stats`），集成测试 `reset_tikv_schemas` 同步清除持久统计快照，避免跨 suite 累积超过 TiKV 8MB raft entry 上限（修 `explain_complex_stats` Gate B `raft entry is too large`）。
 - 验证：`-t imdbload --status pending`（memory / tikv）均 PASS（0 hunk）；Gate A 全量 `--status green` → `PASS: memory=219 tikv=0 skipped=36`；`planner/core/point_get_plan` 复跑 PASS；`-s tikv -t imdbload --status green` → `PASS: tikv=1`；`-s tikv -t explain_complex_stats --status green` → `PASS: tikv=1`；`delete_database_drops_live_and_soft_deleted_stats` 单测通过。
 - manifest：`imdbload` → `green`（green 219，R7 86/110，pending 24；`counts.by_status` 同步为 `green=219, pending=24, in_progress=1, local=9, deferred=2`）。
+
+### 2026-12-21 — `executor/foreign_key` 转绿（green 219→220，R7 86→87）
+
+- 套件与 `r/executor/foreign_key.result` 逐行一致（0 hunk）：
+  - **外键有效性/元数据**：`ForeignKeyInfo` 增加 `on_update_set_null` / `on_delete_set_null` / `invalid`；`tidb_enable_foreign_key=OFF` 时创建的外键标记失效并跳过 DML 检查，`SHOW CREATE TABLE` 先输出 `ON DELETE …` 再输出 `ON UPDATE …`、跨库 `` `db`.`table` `` 与 `/* FOREIGN KEY INVALID */`。
+  - **DDL 校验**：`create_table` / `alter_table` 通过 `validate_fk_referenced_columns` 拒绝引用虚拟生成列（3733）；`DROP INDEX` 检查子表/父表外键依赖并仅在有其它覆盖索引时放行（1553）；跨 schema REFERENCES 统一按 `fk_ref_schema` 解析。
+  - **级联与 DML**：`apply_update_cascades_pairs` / `apply_delete_cascades` 覆盖 `CASCADE` 与 `SET NULL`、递归深度与 memory tracker（8175）；`REPLACE INTO` 接入子表 1452、父表 1451 与级联删除；`fk_insert_violation` 支持自引用插入；跨会话 `LOCK TABLES … READ` 下触发级联写入报 8020（`ERR_TABLE_LOCKED`）。
+  - **批量性能**：`validate_update_uniqueness_fast` 用唯一键哈希与快照键集合取代 O(n²)/O(n³) 行对比较；`apply_update_cascades_batch` 按子表单次扫描并使用 key map；`fk_parent_index_exists` 配合 `Transaction::scan_first`（Mem/TiKV 覆盖）走父表索引存在性检查，30k 行更新/级联/插入从卡顿降至秒级。
+  - **门禁回归修复**：`next_row_handle` 区分临时表（`step=1`）、`AUTO_INCREMENT` 表（沿用列缓存策略 `auto_id_cache.unwrap_or(1)`）与普通堆表（默认 30,000 批缓存）；`Domain::bump_handle` 在显式 `_tidb_rowid` 写入时丢弃未消费缓存尾部并按 `rebase_handle` 回写（TiDB `Allocator.Rebase`）；`InsertExec` 的 `needs_existing_scan` 仅对临时表、复合/前缀/非 clustered 主键及唯一二级索引启用，恢复 `executor/autoid`、`executor/insert`、`executor/rowid` 0 hunk。
+- 验证：`-t executor/foreign_key`（memory / tikv）均 PASS（0 hunk）；Gate A 全量 `--status green` → `PASS: memory=220 tikv=0 skipped=35`；Gate B 全量 `--status green --require-tikv` → `PASS: memory=0 tikv=219 skipped=36`（`executor/adapter` 为 `skip_tikv`）。
+- manifest：`executor/foreign_key` → `green`（green 220，R7 87/110，pending 23；`counts.by_status` 同步为 `green=220, pending=23, in_progress=1, local=9, deferred=2`）。

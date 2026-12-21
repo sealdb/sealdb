@@ -60,6 +60,12 @@ pub trait Transaction: Send {
     fn set(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
     fn delete(&mut self, key: &[u8]) -> Result<()>;
     fn scan(&mut self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
+    /// First key/value pair in `[start, end)`, if any. Callers that only need
+    /// existence can avoid materialising every matching key (e.g. FK checks
+    /// over a non-unique parent index).
+    fn scan_first(&mut self, start: &[u8], end: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        Ok(self.scan(start, end)?.into_iter().next())
+    }
     /// Snapshot-only range scan: like `scan`, but ignores this transaction's
     /// uncommitted writes/deletes (TiDB `TABLESAMPLE REGIONS()` reads committed
     /// rows and skips the `UnionScan` overlay).

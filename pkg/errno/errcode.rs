@@ -222,6 +222,9 @@ pub const ERR_ILLEGAL_GRANT_FOR_TABLE: i32 = 1144;
 /// TiDB `ErrViewNoExplain`: EXPLAIN/SHOW on a VIEW without the needed
 /// privileges on the view / underlying tables.
 pub const ERR_VIEW_NO_EXPLAIN: i32 = 1345;
+/// TiDB `ErrTableLocked`: a DML/DDL touched a table another session holds
+/// under `LOCK TABLES`.
+pub const ERR_TABLE_LOCKED: i32 = 8020;
 pub const ERR_INFO_SCHEMA_EXPIRED: i32 = 8027;
 pub const ERR_INFO_SCHEMA_CHANGED: i32 = 8028;
 pub const ERR_UNKNOWN_STMT_HANDLER: i32 = 1243;

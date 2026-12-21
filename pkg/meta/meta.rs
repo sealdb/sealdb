@@ -150,6 +150,16 @@ impl Mutator {
         Ok(())
     }
 
+    /// Rebase the `_tidb_rowid` allocation counter to `value`. Used when an
+    /// explicit handle drops the unused tail of a reserved `AUTO_ID_CACHE`
+    /// chunk (TiDB `Allocator.Rebase`): the counter becomes the larger of the
+    /// actually consumed row id and the explicit value.
+    pub fn rebase_handle(&mut self, table_id: i64, value: i64) -> Result<()> {
+        let key = encode_string_data_key(format!("NextHandle:{table_id}").as_bytes()).into_bytes();
+        self.put(key, value.to_string().into_bytes());
+        Ok(())
+    }
+
     /// TiDB `AutoIDAllocator` for a table's `AUTO_INCREMENT` column. Explicit
     /// user values above the counter bump it via [`Mutator::bump_auto_id`].
     pub fn alloc_auto_id(&mut self, table_id: i64) -> Result<i128> {

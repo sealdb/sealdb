@@ -324,6 +324,13 @@ impl DeleteExec {
                 for key in left_del {
                     if let Some(scanned) = left_scanned.remove(&key) {
                         apply_row_delete(txn, left, &scanned)?;
+                        crate::update::apply_delete_cascades(
+                            txn,
+                            &self.domain,
+                            &self.current_db,
+                            left,
+                            &scanned.values,
+                        )?;
                         affected += 1;
                     }
                 }
@@ -332,6 +339,13 @@ impl DeleteExec {
                 for key in right_del {
                     if let Some(scanned) = right_scanned.remove(&key) {
                         apply_row_delete(txn, right, &scanned)?;
+                        crate::update::apply_delete_cascades(
+                            txn,
+                            &self.domain,
+                            &self.current_db,
+                            right,
+                            &scanned.values,
+                        )?;
                         affected += 1;
                     }
                 }
@@ -452,6 +466,13 @@ impl DeleteExec {
                 };
                 for &index in &delete_rows[side] {
                     apply_row_delete(txn, info, &rows[side][index])?;
+                    crate::update::apply_delete_cascades(
+                        txn,
+                        &self.domain,
+                        &self.current_db,
+                        info,
+                        &rows[side][index].values,
+                    )?;
                     affected += 1;
                 }
             }
@@ -481,7 +502,16 @@ impl DeleteExec {
             let db = schema.name.o().to_string();
             for child in is.schema_tables(&db) {
                 for fk in &child.foreign_keys {
-                    if fk.on_delete_cascade || !fk.ref_table.eq_ignore_ascii_case(parent.name.o()) {
+                    if fk.invalid
+                        || fk.on_delete_cascade
+                        || fk.on_delete_set_null
+                        || !fk.ref_table.eq_ignore_ascii_case(parent.name.o())
+                        || !fk
+                            .ref_schema
+                            .as_deref()
+                            .unwrap_or(db.as_str())
+                            .eq_ignore_ascii_case(&self.current_db)
+                    {
                         continue;
                     }
                     let ref_cols: Vec<String> = if fk.ref_cols.is_empty() {

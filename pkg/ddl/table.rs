@@ -59,7 +59,8 @@ pub fn create_table(
         validate_ttl(&info)?;
         // A FOREIGN KEY child cannot reference a TTL table (8152).
         for fk in &info.foreign_keys {
-            if let Some(parent) = is.table_by_name(&schema, &fk.ref_table)
+            let parent_schema = fk.ref_schema.as_deref().unwrap_or(&schema);
+            if let Some(parent) = is.table_by_name(parent_schema, &fk.ref_table)
                 && parent.ttl.is_some()
             {
                 return Err(Error::new(
@@ -89,6 +90,7 @@ pub fn create_table(
         if let Some(raw) = &built.affinity {
             info.affinity = affinity_setting(raw, info.temporary, info.partition.is_some())?;
         }
+        crate::create_table::validate_fk_referenced_columns(is, &schema, &info)?;
         info
     };
     // TiDB `checkGlobalIndexes`: a GLOBAL index only makes sense on a

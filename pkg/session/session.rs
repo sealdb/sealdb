@@ -4258,7 +4258,9 @@ impl Session {
             )
         };
         let mut result =
-            sealdb_expression::with_charset_checks(skip_utf8, skip_ascii, check_mb4, run_exec);
+            sealdb_expression::with_charset_checks(skip_utf8, skip_ascii, check_mb4, || {
+                sealdb_planner::with_foreign_key_checks(foreign_key_checks, run_exec)
+            });
         if let Some(txn) = &statement_savepoint {
             if result.is_err() {
                 let _ = txn.with_txn(|txn| txn.rollback_to(STATEMENT_SAVEPOINT));
@@ -4668,6 +4670,7 @@ impl Session {
                     ));
                 }
             }
+            self.check_fk_cascade_table_locks(stmt, current_db)?;
         }
         for key in keys {
             if key.ends_with('.') || key.starts_with('.') {
@@ -4677,6 +4680,70 @@ impl Session {
                 self.domain.mdl_lock_exclusive(&key, self.session_id)?;
             } else {
                 self.domain.mdl_lock_shared(&key, self.session_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// TiDB's FK cascade runs child-table DML under that table's metadata /
+    /// table lock: a child table another session locked with `LOCK TABLES`
+    /// fails with 8020 before any row is touched.
+    fn check_fk_cascade_table_locks(&self, stmt: &Statement, current_db: &str) -> Result<()> {
+        let (targets, on_update): (Vec<TableName>, bool) = match stmt {
+            Statement::Delete(delete) => {
+                let tables = if delete.tables.is_empty() {
+                    vec![delete.table.clone()]
+                } else {
+                    delete.tables.clone()
+                };
+                (tables, false)
+            }
+            Statement::Update(update) => (vec![update.table.clone()], true),
+            _ => return Ok(()),
+        };
+        let is = self.domain.infoschema();
+        for target in targets {
+            let (schema, table) = target.qualified(current_db);
+            let Some(info) = is.table_by_name(&schema, &table) else {
+                continue;
+            };
+            for db_schema in is.all_schemas() {
+                let db = db_schema.name.o().to_string();
+                for child in is.schema_tables(&db) {
+                    for fk in &child.foreign_keys {
+                        if fk.invalid
+                            || !fk.ref_table.eq_ignore_ascii_case(info.name.o())
+                            || !fk
+                                .ref_schema
+                                .as_deref()
+                                .unwrap_or(db.as_str())
+                                .eq_ignore_ascii_case(&schema)
+                        {
+                            continue;
+                        }
+                        let cascades = if on_update {
+                            fk.on_update_cascade || fk.on_update_set_null
+                        } else {
+                            fk.on_delete_cascade || fk.on_delete_set_null
+                        };
+                        if !cascades {
+                            continue;
+                        }
+                        let key = table_key(&db, child.name.o());
+                        if let Some((write, holder)) =
+                            self.domain.other_session_table_lock(self.session_id, &key)
+                        {
+                            let mode = if write { "WRITE" } else { "READ" };
+                            return Err(sealdb_errno::Error::new(
+                                sealdb_errno::ERR_TABLE_LOCKED,
+                                format!(
+                                    "Table '{}' was locked in {mode} by server: localhost session: {holder}",
+                                    child.name.o()
+                                ),
+                            ));
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -16190,6 +16257,10 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                     .lock()
                     .expect("session check constraint lock") = on;
             }
+            "tidb_enable_foreign_key" => {
+                let on = parse_sysvar_flag("tidb_enable_foreign_key", &value)?;
+                sealdb_meta::set_foreign_key_enabled(on);
+            }
             "tidb_enable_resource_control" => {
                 // The global flag gates `RESOURCE_GROUP()` hints; the session
                 // value mirrors it (`@@tidb_enable_resource_control`).
@@ -17455,8 +17526,10 @@ fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i
                 ));
             }
         }
-        // Foreign-key feature gate: SealDB always accepts FK DDL, so the flag is a no-op.
-        "tidb_enable_foreign_key" => {}
+        "tidb_enable_foreign_key" => {
+            let on = parse_sysvar_flag("tidb_enable_foreign_key", value)?;
+            sealdb_meta::set_foreign_key_enabled(on);
+        }
         "tidb_enable_auto_increment_in_generated" => {}
         "tidb_enable_strict_not_null_check" => {}
         "tidb_enable_table_partition" => {

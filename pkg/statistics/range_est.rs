@@ -1562,5 +1562,4 @@ mod composite_tests {
             .unwrap();
         assert!((rows - 901.0).abs() < 1.0, "rows = {rows}");
     }
-
 }

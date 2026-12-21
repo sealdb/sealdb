@@ -149,6 +149,7 @@ impl InsertExec {
         let source = pending.len() as u64;
         let mut affected = 0u64;
         let mut duplicates = 0u64;
+        let schema = self.stmt.table.qualified(&self.current_db).0;
         self.txn.with_txn(|txn| {
             for PendingRow {
                 values,
@@ -163,6 +164,16 @@ impl InsertExec {
                     .map(|(i, _)| i)
                     .collect();
                 if conflicts.is_empty() {
+                    // `REPLACE` checks the child side exactly like `INSERT`.
+                    if let Some((code, message)) = crate::update::fk_insert_violation(
+                        &self.domain,
+                        txn,
+                        &schema,
+                        info,
+                        &values,
+                    )? {
+                        return Err(Error::new(code, message));
+                    }
                     let (handle, physical_id) = write_row(txn, &self.domain, info, &values, rowid)?;
                     if let Some(id) = generated_id {
                         record_last_insert_id(id);
@@ -181,10 +192,46 @@ impl InsertExec {
                     affected += 1;
                     continue;
                 }
-                for idx in conflicts.into_iter().rev() {
-                    let row = existing.remove(idx);
-                    crate::delete::apply_row_delete(txn, info, &row)?;
+                let conflict_rows: Vec<crate::table_reader::ScannedRow> =
+                    conflicts.iter().map(|&idx| existing[idx].clone()).collect();
+                // Parent-side RESTRICT check for every row REPLACE deletes.
+                for row in &conflict_rows {
+                    if let Some((code, message)) = crate::update::fk_parent_delete_violation(
+                        &self.domain,
+                        txn,
+                        &schema,
+                        info,
+                        &row.values,
+                    )? {
+                        return Err(Error::new(code, message));
+                    }
+                }
+                for row in &conflict_rows {
+                    crate::delete::apply_row_delete(txn, info, row)?;
+                    crate::update::apply_delete_cascades(
+                        txn,
+                        &self.domain,
+                        &schema,
+                        info,
+                        &row.values,
+                    )?;
                     affected += 1;
+                }
+                // Cascades may have deleted other existing rows too; keep the
+                // in-memory conflict snapshot in sync with the transaction.
+                let mut retained = Vec::with_capacity(existing.len());
+                for row in existing {
+                    let key = encode_row_key_with_handle(row.physical_id, row.handle);
+                    if txn.get(key.as_bytes())?.is_some() {
+                        retained.push(row);
+                    }
+                }
+                existing = retained;
+                // Check the new row after the conflicting old rows are gone.
+                if let Some((code, message)) =
+                    crate::update::fk_insert_violation(&self.domain, txn, &schema, info, &values)?
+                {
+                    return Err(Error::new(code, message));
                 }
                 let (handle, physical_id) = write_row(txn, &self.domain, info, &values, rowid)?;
                 if let Some(id) = generated_id {
@@ -365,9 +412,25 @@ impl Executor for InsertExec {
             let ignore = self.stmt.ignore;
             // Unique secondary indexes need the same pre-write check TiDB does
             // for every insert row (the KV layer only guards the PK handle).
-            let lock = crate::update::dml_row_lock(&self.txn)?;
-            let physical = sealdb_planner::core::prune_partitions(info, None);
-            let mut existing = scan_table(&self.txn, info, lock, LockWait::Block, &physical)?;
+            // Tables without unique secondary indexes (and non-temporary
+            // tables) skip the full scan: checking every inserted row against
+            // every existing row turned bulk `INSERT ... SELECT` into O(n²).
+            let needs_existing_scan = info.temporary
+                || info.indices.iter().any(|idx| {
+                    // A single integer primary key is the row handle, so its
+                    // uniqueness is already enforced by the KV write in
+                    // `write_row`. Composite/prefix/non-clustered primary keys
+                    // (and every secondary unique index) live in index keys
+                    // and need the snapshot check.
+                    idx.unique && (!idx.primary || !info.pk_is_handle)
+                });
+            let mut existing = if needs_existing_scan {
+                let lock = crate::update::dml_row_lock(&self.txn)?;
+                let physical = sealdb_planner::core::prune_partitions(info, None);
+                scan_table(&self.txn, info, lock, LockWait::Block, &physical)?
+            } else {
+                Vec::new()
+            };
             let mut affected = 0u64;
             let mut duplicates = 0u64;
             // Temporary tables are capped by `tidb_tmp_table_max_size`; the
@@ -395,10 +458,11 @@ impl Executor for InsertExec {
                     generated_id,
                 } in &pending
                 {
-                    if let Some((row_idx, idx)) =
-                        existing.iter().enumerate().find_map(|(row_idx, row)| {
-                            index_conflict(info, &row.values, values).map(|idx| (row_idx, idx))
-                        })
+                    if needs_existing_scan
+                        && let Some((row_idx, idx)) =
+                            existing.iter().enumerate().find_map(|(row_idx, row)| {
+                                index_conflict(info, &row.values, values).map(|idx| (row_idx, idx))
+                            })
                     {
                         let e = duplicate_error_from_row(
                             info,
@@ -441,11 +505,13 @@ impl Executor for InsertExec {
                             if temp_limit.is_some() {
                                 temp_size += row_data_size(&col_ids, values);
                             }
-                            existing.push(crate::table_reader::ScannedRow {
-                                handle,
-                                physical_id,
-                                values: values.clone(),
-                            });
+                            if needs_existing_scan {
+                                existing.push(crate::table_reader::ScannedRow {
+                                    handle,
+                                    physical_id,
+                                    values: values.clone(),
+                                });
+                            }
                             affected += 1;
                         }
                         Err(e) if ignore && e.code == ERR_DUP_ENTRY => {
@@ -477,12 +543,6 @@ impl Executor for InsertExec {
         let physical = sealdb_planner::core::prune_partitions(info, None);
         let existing = scan_table(&self.txn, info, lock, LockWait::Block, &physical)?;
         let names = crate::update::col_names(info);
-        let assigned: std::collections::HashSet<String> = self
-            .stmt
-            .on_duplicate
-            .iter()
-            .map(|item| item.column.to_ascii_lowercase())
-            .collect();
         enum OdkuAction {
             Update {
                 idx: usize,
@@ -563,8 +623,8 @@ impl Executor for InsertExec {
                         &self.txn,
                         &schema,
                         info,
+                        &old,
                         &merged,
-                        &assigned,
                     )?;
                     if crate::update::apply_fk_outcome(child, self.stmt.ignore)? {
                         continue;
@@ -572,10 +632,10 @@ impl Executor for InsertExec {
                     let parent = crate::update::fk_parent_violation(
                         &self.domain,
                         &self.txn,
+                        &schema,
                         info,
                         &old,
                         &merged,
-                        &assigned,
                     )?;
                     if crate::update::apply_fk_outcome(parent, self.stmt.ignore)? {
                         continue;
@@ -3125,7 +3185,21 @@ fn rowid_override(columns: &[String], row: &[Datum]) -> Result<Option<i64>> {
 /// hands both out of the same auto-id chunk (TiDB `table.Allocator`), and both
 /// honour `AUTO_ID_CACHE`; `SHARD_ROW_ID_BITS` randomizes the high bits.
 fn next_row_handle(domain: &Domain, info: &sealdb_meta::TableInfo) -> Result<i64> {
-    let step = info.auto_id_cache.unwrap_or(1);
+    // On an `AUTO_INCREMENT` table the hidden row id shares the column's
+    // allocator, so it must keep the column's cache policy (including the
+    // uncached default when no `AUTO_ID_CACHE` was given). A plain heap table
+    // has no `AUTO_INCREMENT` column: TiDB still allocates its hidden row ids
+    // in the default 30,000-id cache batches (`AUTO_ID_CACHE=1` only applies to
+    // auto-increment columns, not row ids).
+    let step = if info.temporary {
+        1
+    } else if info.columns.iter().any(|c| c.auto_increment) {
+        info.auto_id_cache.unwrap_or(1)
+    } else {
+        info.auto_id_cache
+            .filter(|&cache| cache > 1)
+            .unwrap_or(AUTO_ID_CACHE_DEFAULT)
+    };
     if info.shard_row_id_bits > 0 {
         // TiDB `SHARD_ROW_ID_BITS`: heap-table row ids embed a shard prefix that
         // changes every `tidb_shard_allocate_step` rows of a batch.
@@ -3450,6 +3524,42 @@ fn multi_valued_column(info: &sealdb_meta::TableInfo, col: &sealdb_meta::IndexCo
         .get(col.offset as usize)
         .and_then(|c| c.generated_expr.as_deref())
         .is_some_and(|expr| expr.to_ascii_uppercase().contains("ARRAY"))
+}
+
+/// Whether a unique index contains a multi-valued (`CAST(... AS ... ARRAY)`)
+/// part, whose conflict relation is element-set overlap rather than tuple
+/// equality and therefore needs the pairwise fallback.
+pub(crate) fn index_has_multi_valued(
+    info: &sealdb_meta::TableInfo,
+    index: &sealdb_meta::IndexInfo,
+) -> bool {
+    index.columns.iter().any(|c| multi_valued_column(info, c))
+}
+
+/// Hashable equality token for a simple unique index: `None` when the index
+/// does not apply or any key column is NULL (NULL never conflicts). Prefix
+/// parts use their stored prefix, matching `index_conflict`.
+pub(crate) fn unique_index_token(
+    info: &sealdb_meta::TableInfo,
+    index: &sealdb_meta::IndexInfo,
+    values: &[Datum],
+) -> Option<String> {
+    if !index.unique || !index_applies(info, index, values) {
+        return None;
+    }
+    let mut token = String::new();
+    for (n, col) in index.columns.iter().enumerate() {
+        let value = values.get(col.offset as usize)?;
+        let value = indexed_part_value(col, value);
+        if value.is_null() {
+            return None;
+        }
+        if n > 0 {
+            token.push('\u{1f}');
+        }
+        token.push_str(&format!("{value:?}"));
+    }
+    Some(token)
 }
 
 /// Index columns equal on every column (NULL never conflicts). Prefix parts

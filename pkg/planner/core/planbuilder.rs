@@ -24413,7 +24413,10 @@ fn dnf_same_index_plan(
         .filter(|idx| {
             super::access_range::index_key_ranges(info, idx, &cnf).is_some_and(|access| {
                 access.ranges.len() >= 2
-                    && access.ranges.iter().all(|range| range.prefix_equal_len(usize::MAX) > 0)
+                    && access
+                        .ranges
+                        .iter()
+                        .all(|range| range.prefix_equal_len(usize::MAX) > 0)
                     && !super::access_range::key_ranges_overlap(&access.ranges)
             })
         })

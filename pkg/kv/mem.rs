@@ -488,13 +488,50 @@ impl Transaction for MemTransaction {
                 out.push((k.clone(), value));
             }
         }
-        for (k, v) in &self.writes {
-            if k.as_slice() >= start && k.as_slice() < end && !out.iter().any(|(ek, _)| ek == k) {
+        for (k, v) in self.writes.range(start.to_vec()..end.to_vec()) {
+            if !out.iter().any(|(ek, _)| ek == k) {
                 out.push((k.clone(), v.clone()));
             }
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
+    }
+
+    fn scan_first(&mut self, start: &[u8], end: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        if end <= start {
+            return Ok(None);
+        }
+        let snapshot_first =
+            self.snapshot
+                .range(start.to_vec()..end.to_vec())
+                .find_map(|(k, versions)| {
+                    if self.deletes.contains(k) {
+                        return None;
+                    }
+                    let value = self
+                        .writes
+                        .get(k)
+                        .cloned()
+                        .or_else(|| value_at(versions, self.read_ts));
+                    value.map(|value| (k.clone(), value))
+                });
+        let write_first = self
+            .writes
+            .range(start.to_vec()..end.to_vec())
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()));
+        Ok(match (snapshot_first, write_first) {
+            (Some(snapshot), Some(written)) => {
+                if snapshot.0 <= written.0 {
+                    Some(snapshot)
+                } else {
+                    Some(written)
+                }
+            }
+            (Some(snapshot), None) => Some(snapshot),
+            (None, Some(written)) => Some(written),
+            (None, None) => None,
+        })
     }
 
     fn scan_snapshot(&mut self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {

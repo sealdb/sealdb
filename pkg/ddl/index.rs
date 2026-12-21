@@ -5,9 +5,9 @@
 use crate::reorg::{INDEX_REORG_STATES, is_write_reorg};
 use crate::table::resolve_name;
 use sealdb_errno::{
-    ERR_BAD_DB, ERR_CANT_DROP_FIELD_OR_KEY, ERR_DUP_ENTRY, ERR_DUP_KEYNAME,
-    ERR_INVALID_USE_OF_NULL, ERR_NO_SUCH_TABLE, ERR_TOO_MANY_KEYS, ERR_UNSUPPORTED_DDL_OPERATION,
-    ERR_UNSUPPORTED_ON_CACHE_TABLE, Error, Result,
+    ERR_BAD_DB, ERR_CANT_DROP_FIELD_OR_KEY, ERR_DROP_INDEX_NEEDED_IN_FK, ERR_DUP_ENTRY,
+    ERR_DUP_KEYNAME, ERR_INVALID_USE_OF_NULL, ERR_NO_SUCH_TABLE, ERR_TOO_MANY_KEYS,
+    ERR_UNSUPPORTED_DDL_OPERATION, ERR_UNSUPPORTED_ON_CACHE_TABLE, Error, Result,
 };
 use sealdb_infoschema::InfoSchema;
 use sealdb_kv::Storage;
@@ -281,6 +281,83 @@ pub fn add_index(
     Ok(())
 }
 
+fn index_covers_columns(index: &IndexInfo, cols: &[String]) -> bool {
+    index.columns.len() >= cols.len()
+        && index
+            .columns
+            .iter()
+            .zip(cols.iter())
+            .all(|(index_col, col)| index_col.name.o().eq_ignore_ascii_case(col))
+}
+
+fn fk_covered_after_drop(info: &TableInfo, cols: &[String], remaining: &[IndexInfo]) -> bool {
+    if remaining.iter().any(|idx| index_covers_columns(idx, cols)) {
+        return true;
+    }
+    // A single-column integer PRIMARY KEY is the row handle and needs no
+    // separate secondary index entry.
+    if info.pk_is_handle && cols.len() == 1 {
+        if let Some(col) = info
+            .columns
+            .iter()
+            .find(|c| c.name.o().eq_ignore_ascii_case(&cols[0]))
+        {
+            return info.indices.iter().any(|idx| {
+                idx.primary && idx.columns.len() == 1 && idx.columns[0].offset == col.offset
+            });
+        }
+    }
+    false
+}
+
+fn index_needed_by_fk(
+    is: &InfoSchema,
+    schema: &str,
+    info: &TableInfo,
+    removed: &IndexInfo,
+    remaining: &[IndexInfo],
+) -> bool {
+    // Child side: this table's own foreign keys.
+    for fk in &info.foreign_keys {
+        if fk.invalid || !index_covers_columns(removed, &fk.cols) {
+            continue;
+        }
+        if !fk_covered_after_drop(info, &fk.cols, remaining) {
+            return true;
+        }
+    }
+    // Parent side: every foreign key in any schema that references this table.
+    for db in is.all_schemas() {
+        let db_name = db.name.o().to_string();
+        for child in is.schema_tables(&db_name) {
+            for fk in &child.foreign_keys {
+                if fk.invalid || !fk.ref_table.eq_ignore_ascii_case(info.name.o()) {
+                    continue;
+                }
+                if !crate::create_table::fk_ref_schema(&db_name, fk).eq_ignore_ascii_case(schema) {
+                    continue;
+                }
+                let ref_cols: Vec<String> = if fk.ref_cols.is_empty() {
+                    info.indices
+                        .iter()
+                        .find(|idx| idx.primary)
+                        .map(|idx| idx.columns.iter().map(|c| c.name.o().to_string()).collect())
+                        .unwrap_or_default()
+                } else {
+                    fk.ref_cols.clone()
+                };
+                if !index_covers_columns(removed, &ref_cols) {
+                    continue;
+                }
+                if !fk_covered_after_drop(info, &ref_cols, remaining) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn remove_index(
     meta: &mut Mutator,
     is: &InfoSchema,
@@ -321,6 +398,26 @@ pub fn remove_index(
         ));
     };
     let idx_id = info.indices[pos].id;
+    // TiDB `checkOperateDropIndexUseByForeignKey`: an index (or the clustered
+    // integer handle) backing a foreign key on either side cannot be dropped
+    // while the constraint exists (1553).
+    let removed = info.indices[pos].clone();
+    let remaining: Vec<IndexInfo> = info
+        .indices
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != pos)
+        .map(|(_, idx)| idx.clone())
+        .collect();
+    if index_needed_by_fk(is, &schema, &info, &removed, &remaining) {
+        return Err(Error::new(
+            ERR_DROP_INDEX_NEEDED_IN_FK,
+            format!(
+                "Cannot drop index '{}': needed in a foreign key constraint",
+                removed.name.o()
+            ),
+        ));
+    }
     // Dropping a visible index may hand the implicit primary key role to a
     // hidden UNIQUE index over NOT NULL columns (3522).
     let mut probe = info.clone();

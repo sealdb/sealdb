@@ -526,6 +526,18 @@ impl Domain {
             .is_some_and(|(holder, write)| *holder == session_id && !*write)
     }
 
+    /// A LOCK TABLES hold on `table_key` by a different session:
+    /// `Some((write, holder_session_id))`.
+    pub fn other_session_table_lock(
+        &self,
+        session_id: u64,
+        table_key: &str,
+    ) -> Option<(bool, u64)> {
+        let table = self.table_locks.lock().expect("domain table locks");
+        let &(holder, write) = table.held.get(table_key)?;
+        (holder != session_id).then_some((write, holder))
+    }
+
     /// True when `session_id` currently holds a LOCK TABLES entry.
     pub fn session_holds_table_lock(&self, session_id: u64, table_key: &str) -> bool {
         self.table_locks
@@ -1140,8 +1152,21 @@ impl Domain {
     /// Raise the `_tidb_rowid` allocator after an explicitly written handle.
     pub fn bump_handle(&self, table_id: i64, value: i64) -> Result<()> {
         let mut inner = self.inner.lock().expect("domain handle lock");
-        inner.handle_chunks.remove(&table_id);
-        inner.meta.bump_handle(table_id, value)?;
+        let consumed = inner
+            .handle_chunks
+            .remove(&table_id)
+            .map(|(next, _, _)| next.saturating_sub(1));
+        match consumed {
+            // The unspent tail of a cached batch is discarded when an explicit
+            // handle rebases the allocator (TiDB `Allocator.Rebase`).
+            Some(consumed) => {
+                let target = consumed.max(value);
+                if target > 0 {
+                    inner.meta.rebase_handle(table_id, target)?;
+                }
+            }
+            None => inner.meta.bump_handle(table_id, value)?,
+        }
         if !inner.defer_persist {
             persist_meta(self.storage.as_ref(), &mut inner.meta)?;
         }
@@ -1152,6 +1177,7 @@ impl Domain {
     /// each transaction from 1).
     pub fn reset_handle(&self, table_id: i64) -> Result<()> {
         let mut inner = self.inner.lock().expect("domain handle lock");
+        inner.handle_chunks.remove(&table_id);
         inner.meta.reset_handle(table_id);
         if !inner.defer_persist {
             persist_meta(self.storage.as_ref(), &mut inner.meta)?;

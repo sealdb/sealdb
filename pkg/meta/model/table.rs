@@ -7,6 +7,7 @@ use sealdb_types::{EvalType, FieldType};
 use sealdb_util::collate::CollateMode;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const CURR_LATEST_TABLE_INFO_VERSION: u16 = 5;
 
@@ -111,6 +112,19 @@ pub fn with_enable_check_constraint<T>(on: bool, f: impl FnOnce() -> T) -> T {
     let out = f();
     ENABLE_CHECK_CONSTRAINT.with(|cell| cell.set(previous));
     out
+}
+
+/// TiDB global `tidb_enable_foreign_key` (default ON). Foreign keys created
+/// while it is OFF are persisted as invalid and rendered with `/* FOREIGN KEY
+/// INVALID */` by SHOW CREATE TABLE.
+static FOREIGN_KEY_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn foreign_key_enabled() -> bool {
+    FOREIGN_KEY_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn set_foreign_key_enabled(on: bool) {
+    FOREIGN_KEY_ENABLED.store(on, Ordering::Relaxed);
 }
 
 /// TiDB `model.SequenceInfo`.
@@ -361,6 +375,14 @@ pub struct ForeignKeyInfo {
     pub on_update_cascade: bool,
     #[serde(default)]
     pub on_delete_cascade: bool,
+    #[serde(default)]
+    pub on_update_set_null: bool,
+    #[serde(default)]
+    pub on_delete_set_null: bool,
+    /// Created while `tidb_enable_foreign_key` was OFF; rendered with the
+    /// `/* FOREIGN KEY INVALID */` marker and not enforced.
+    #[serde(default)]
+    pub invalid: bool,
 }
 
 impl TableInfo {

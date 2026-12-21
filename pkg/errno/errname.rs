@@ -115,6 +115,7 @@ pub fn name_of(code: i32) -> &'static str {
         errcode::ERR_UNKNOWN_AUTHID => "ErrUnknownAuthID",
         errcode::ERR_NONEXISTING_GRANT => "ErrNonexistingGrant",
         errcode::ERR_ROLE_NOT_GRANTED => "ErrRoleNotGranted",
+        errcode::ERR_TABLE_LOCKED => "ErrTableLocked",
         errcode::ERR_INFO_SCHEMA_EXPIRED => "ErrInfoSchemaExpired",
         errcode::ERR_INFO_SCHEMA_CHANGED => "ErrInfoSchemaChanged",
         errcode::ERR_UNKNOWN_STMT_HANDLER => "ErrUnknownStmtHandler",

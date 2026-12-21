@@ -22,7 +22,9 @@ use sealdb_meta::{ColumnInfo, TableInfo};
 use sealdb_parser::ast::ddl::TableName;
 use sealdb_parser::ast::expressions::ValueExpr;
 use sealdb_parser::ast::{Assignment, ExprNode, Join, JoinType, UpdateStmt, WithClause};
-use sealdb_tablecodec::{encode_row, encode_row_key_with_handle};
+use sealdb_tablecodec::{
+    encode_index_seek_prefix_collated, encode_row, encode_row_key_with_handle, next_prefix,
+};
 use sealdb_types::Datum;
 use sealdb_util::chunk::Chunk;
 use std::collections::{HashMap, HashSet};
@@ -349,14 +351,13 @@ impl UpdateExec {
                 continue;
             }
             crate::insert::bump_auto_increment(&self.domain, &info, &new_values)?;
-            let assigned = assigned_columns(&assignments);
             let child = fk_child_violation(
                 &self.domain,
                 &self.txn,
                 &self.current_db,
                 &info,
+                &scanned.values,
                 &new_values,
-                &assigned,
             )?;
             if apply_fk_outcome(child, self.stmt.ignore)? {
                 continue;
@@ -364,10 +365,10 @@ impl UpdateExec {
             let parent = fk_parent_violation(
                 &self.domain,
                 &self.txn,
+                &self.current_db,
                 &info,
                 &scanned.values,
                 &new_values,
-                &assigned,
             )?;
             if apply_fk_outcome(parent, self.stmt.ignore)? {
                 continue;
@@ -418,16 +419,11 @@ impl UpdateExec {
         let changed = writes.len() as u64;
         self.txn.with_txn(|txn| {
             apply_row_updates(txn, &info, &writes)?;
-            for (scanned, new_values) in &writes {
-                apply_update_cascades(
-                    txn,
-                    &self.domain,
-                    &self.current_db,
-                    &info,
-                    &scanned.values,
-                    new_values,
-                )?;
-            }
+            let updates: Vec<(&[Datum], &[Datum])> = writes
+                .iter()
+                .map(|(scanned, new_values)| (scanned.values.as_slice(), new_values.as_slice()))
+                .collect();
+            apply_update_cascades_batch(txn, &self.domain, &self.current_db, &info, &updates)?;
             Ok(())
         })?;
         crate::internal::note_dml_affected(changed);
@@ -1016,9 +1012,13 @@ pub(crate) fn fk_failure_body(
     let mut actions = String::new();
     if fk.on_delete_cascade {
         actions.push_str(" ON DELETE CASCADE");
+    } else if fk.on_delete_set_null {
+        actions.push_str(" ON DELETE SET NULL");
     }
     if fk.on_update_cascade {
         actions.push_str(" ON UPDATE CASCADE");
+    } else if fk.on_update_set_null {
+        actions.push_str(" ON UPDATE SET NULL");
     }
     format!(
         "(`{db}`.`{}`, CONSTRAINT `{}` FOREIGN KEY (`{columns}`) REFERENCES `{parent}` (`{refs}`){actions})",
@@ -1034,22 +1034,15 @@ pub(crate) fn fk_child_violation(
     txn: &Arc<TxnHandle>,
     db: &str,
     info: &TableInfo,
+    old_values: &[Datum],
     values: &[Datum],
-    assigned: &HashSet<String>,
 ) -> Result<Option<FkViolation>> {
     if !sealdb_planner::core::foreign_key_checks() {
         return Ok(None);
     }
     let names = col_names(info);
     for fk in &info.foreign_keys {
-        if fk.on_update_cascade {
-            continue;
-        }
-        if !fk
-            .cols
-            .iter()
-            .any(|c| assigned.contains(&c.to_ascii_lowercase()))
-        {
+        if fk.invalid {
             continue;
         }
         let Some(local): Option<Vec<usize>> = fk
@@ -1061,12 +1054,14 @@ pub(crate) fn fk_child_violation(
             continue;
         };
         let key_values: Vec<Datum> = local.iter().map(|&i| values[i].clone()).collect();
-        if key_values.iter().any(Datum::is_null) {
+        let old_key: Vec<Datum> = local.iter().map(|&i| old_values[i].clone()).collect();
+        if key_values.iter().any(Datum::is_null) || key_values == old_key {
             continue;
         }
+        let parent_schema = fk.ref_schema.as_deref().unwrap_or(db);
         let Some(parent) = domain
             .infoschema()
-            .table_by_name(db, &fk.ref_table)
+            .table_by_name(parent_schema, &fk.ref_table)
             .cloned()
         else {
             continue;
@@ -1126,6 +1121,9 @@ pub(crate) fn fk_insert_violation(
     }
     let names = col_names(info);
     for fk in &info.foreign_keys {
+        if fk.invalid {
+            continue;
+        }
         let Some(local): Option<Vec<usize>> = fk
             .cols
             .iter()
@@ -1164,22 +1162,48 @@ pub(crate) fn fk_insert_violation(
         else {
             continue;
         };
-        let physical = sealdb_planner::core::prune_partitions(&parent, None);
-        let parent_rows = crate::table_reader::scan_table_in_txn(
-            txn,
-            &parent,
-            RowLock::None,
-            LockWait::Block,
-            &physical,
-            None,
-        )?;
-        let exists = parent_rows.iter().any(|row| {
-            ref_idx.iter().zip(&key_values).all(|(&i, value)| {
-                !row.values[i].is_null()
-                    && (row.values[i] == *value
-                        || sealdb_expression::datum_sql_eq(&row.values[i], value).unwrap_or(false))
+        // Self-referential insert: the row being written can itself be the
+        // parent row (`insert into t values (1, 1)` with fk(b) → id).
+        let self_match = parent_schema.eq_ignore_ascii_case(db)
+            && parent.name.o().eq_ignore_ascii_case(info.name.o())
+            && ref_idx.iter().zip(&key_values).all(|(&i, value)| {
+                let own = &values[i];
+                !own.is_null()
+                    && (own == value
+                        || sealdb_expression::datum_sql_eq(own, value).unwrap_or(false))
+            });
+        // Fast path: TiDB requires the referenced columns to be an index
+        // prefix of the parent table. Look the key up directly in that index
+        // instead of scanning the whole parent table for every inserted row
+        // (which made bulk INSERT ... SELECT into a child table O(n²)).
+        let indexed = if self_match {
+            Some(true)
+        } else if parent.partition.is_none() {
+            fk_parent_index_exists(txn, &parent, &ref_idx, &key_values)?
+        } else {
+            None
+        };
+        let exists = if indexed == Some(true) {
+            true
+        } else {
+            let physical = sealdb_planner::core::prune_partitions(&parent, None);
+            let parent_rows = crate::table_reader::scan_table_in_txn(
+                txn,
+                &parent,
+                RowLock::None,
+                LockWait::Block,
+                &physical,
+                None,
+            )?;
+            parent_rows.iter().any(|row| {
+                ref_idx.iter().zip(&key_values).all(|(&i, value)| {
+                    !row.values[i].is_null()
+                        && (row.values[i] == *value
+                            || sealdb_expression::datum_sql_eq(&row.values[i], value)
+                                .unwrap_or(false))
+                })
             })
-        });
+        };
         if !exists {
             return Ok(Some((
                 ERR_NO_REFERENCED_ROW_2,
@@ -1193,15 +1217,61 @@ pub(crate) fn fk_insert_violation(
     Ok(None)
 }
 
+/// Check whether `key_values` match a parent row through a covering index
+/// prefix. Returns `None` when the parent has no suitable index, letting the
+/// caller fall back to a full table scan.
+fn fk_parent_index_exists(
+    txn: &mut dyn Transaction,
+    parent: &TableInfo,
+    ref_idx: &[usize],
+    key_values: &[Datum],
+) -> Result<Option<bool>> {
+    for index in &parent.indices {
+        if index.where_clause.is_some() || index.columns.len() < ref_idx.len() {
+            continue;
+        }
+        let matches_prefix = index
+            .columns
+            .iter()
+            .take(ref_idx.len())
+            .zip(ref_idx)
+            .all(|(col, &off)| col.offset == off as i32 && col.length < 0);
+        if !matches_prefix {
+            continue;
+        }
+        if index.primary && parent.pk_is_handle {
+            // A clustered integer primary key is the row handle, which has no
+            // separate index entry.
+            let handle = key_values.first().and_then(|value| match value {
+                Datum::I64(v) | Datum::Year(v) => Some(*v),
+                Datum::U64(v) => Some(*v as i64),
+                _ => None,
+            });
+            let Some(handle) = handle else {
+                continue;
+            };
+            let key = encode_row_key_with_handle(parent.id, handle);
+            return Ok(Some(txn.get(key.as_bytes())?.is_some()));
+        }
+        let collations = parent.index_collations(index);
+        let prefix =
+            encode_index_seek_prefix_collated(parent.id, index.id, key_values, &collations);
+        let end = next_prefix(prefix.as_bytes());
+        let found = txn.scan_first(prefix.as_bytes(), &end)?.is_some();
+        return Ok(Some(found));
+    }
+    Ok(None)
+}
+
 /// Parent-side FK check for one updated row (`1451`): if a key column that a
 /// child references changes, no child row may still reference the old value.
 pub(crate) fn fk_parent_violation(
     domain: &Domain,
     txn: &Arc<TxnHandle>,
+    parent_db: &str,
     info: &TableInfo,
     old_values: &[Datum],
     new_values: &[Datum],
-    assigned: &HashSet<String>,
 ) -> Result<Option<FkViolation>> {
     if !sealdb_planner::core::foreign_key_checks() {
         return Ok(None);
@@ -1212,7 +1282,16 @@ pub(crate) fn fk_parent_violation(
         let db = schema.name.o().to_string();
         for child in is.schema_tables(&db) {
             for fk in &child.foreign_keys {
-                if fk.on_update_cascade || !fk.ref_table.eq_ignore_ascii_case(info.name.o()) {
+                if fk.invalid
+                    || fk.on_update_cascade
+                    || fk.on_update_set_null
+                    || !fk.ref_table.eq_ignore_ascii_case(info.name.o())
+                    || !fk
+                        .ref_schema
+                        .as_deref()
+                        .unwrap_or(db.as_str())
+                        .eq_ignore_ascii_case(parent_db)
+                {
                     continue;
                 }
                 let ref_cols: Vec<String> = if fk.ref_cols.is_empty() {
@@ -1224,12 +1303,6 @@ pub(crate) fn fk_parent_violation(
                 } else {
                     fk.ref_cols.clone()
                 };
-                if !ref_cols
-                    .iter()
-                    .any(|c| assigned.contains(&c.to_ascii_lowercase()))
-                {
-                    continue;
-                }
                 let Some(parent_idx): Option<Vec<usize>> = ref_cols
                     .iter()
                     .map(|c| names.iter().position(|n| n.eq_ignore_ascii_case(c)))
@@ -1279,12 +1352,99 @@ pub(crate) fn fk_parent_violation(
     Ok(None)
 }
 
-/// Assigned column names (lower-case) of the UPDATE list.
-fn assigned_columns(assignments: &[Assignment]) -> HashSet<String> {
-    assignments
-        .iter()
-        .map(|item| item.column.to_ascii_lowercase())
-        .collect()
+/// Parent-side FK check for deleting a single row (`1451`), used by REPLACE
+/// where the deleted rows are discovered per incoming row.
+pub(crate) fn fk_parent_delete_violation(
+    domain: &Domain,
+    txn: &mut dyn Transaction,
+    parent_db: &str,
+    parent: &TableInfo,
+    values: &[Datum],
+) -> Result<Option<FkViolation>> {
+    if !sealdb_planner::core::foreign_key_checks() {
+        return Ok(None);
+    }
+    let is = domain.infoschema();
+    let names = col_names(parent);
+    for schema in is.all_schemas() {
+        let db = schema.name.o().to_string();
+        for child in is.schema_tables(&db) {
+            for fk in &child.foreign_keys {
+                if fk.invalid
+                    || fk.on_delete_cascade
+                    || fk.on_delete_set_null
+                    || !fk.ref_table.eq_ignore_ascii_case(parent.name.o())
+                    || !fk
+                        .ref_schema
+                        .as_deref()
+                        .unwrap_or(db.as_str())
+                        .eq_ignore_ascii_case(parent_db)
+                {
+                    continue;
+                }
+                let ref_cols: Vec<String> = if fk.ref_cols.is_empty() {
+                    parent
+                        .indices
+                        .iter()
+                        .find(|idx| idx.primary)
+                        .map(|idx| idx.columns.iter().map(|c| c.name.o().to_string()).collect())
+                        .unwrap_or_default()
+                } else {
+                    fk.ref_cols.clone()
+                };
+                let Some(parent_idx): Option<Vec<usize>> = ref_cols
+                    .iter()
+                    .map(|c| names.iter().position(|n| n.eq_ignore_ascii_case(c)))
+                    .collect()
+                else {
+                    continue;
+                };
+                let key: Vec<Datum> = parent_idx.iter().map(|&i| values[i].clone()).collect();
+                if key.iter().any(Datum::is_null) {
+                    continue;
+                }
+                let child_names = col_names(&child);
+                let Some(child_idx): Option<Vec<usize>> = fk
+                    .cols
+                    .iter()
+                    .map(|c| child_names.iter().position(|n| n.eq_ignore_ascii_case(c)))
+                    .collect()
+                else {
+                    continue;
+                };
+                let physical = sealdb_planner::core::prune_partitions(&child, None);
+                let child_rows = crate::table_reader::scan_table_in_txn(
+                    txn,
+                    &child,
+                    RowLock::None,
+                    LockWait::Block,
+                    &physical,
+                    None,
+                )?;
+                let referenced = child_rows.iter().any(|row| {
+                    if child.id == parent.id && row.values == values {
+                        return false;
+                    }
+                    child_idx.iter().zip(&key).all(|(&i, value)| {
+                        !row.values[i].is_null()
+                            && (row.values[i] == *value
+                                || sealdb_expression::datum_sql_eq(&row.values[i], value)
+                                    .unwrap_or(false))
+                    })
+                });
+                if referenced {
+                    return Ok(Some((
+                        sealdb_errno::ERR_ROW_IS_REFERENCED_2,
+                        format!(
+                            "Cannot delete or update a parent row: a foreign key constraint fails {}",
+                            fk_failure_body(&db, &child, fk, parent.name.o())
+                        ),
+                    )));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// `UPDATE IGNORE` drops the offending row instead of failing: child-side
@@ -1741,6 +1901,18 @@ fn validate_update_uniqueness(
     plans: &[(ScannedRow, Vec<Datum>)],
     ignore: bool,
 ) -> Result<Vec<bool>> {
+    // Hash the unique keys instead of comparing every planned row against
+    // every other row and every snapshot row (O(n²), which made bulk UPDATE
+    // on a 32k-row table spin indefinitely). Multi-valued unique indexes keep
+    // the pairwise fallback because their conflict is element-set overlap.
+    let fast_ok = info
+        .indices
+        .iter()
+        .filter(|idx| idx.unique)
+        .all(|idx| !crate::insert::index_has_multi_valued(info, idx));
+    if fast_ok {
+        return validate_update_uniqueness_fast(info, snapshot, plans, ignore);
+    }
     // `keep[i]` is false for rows skipped by `UPDATE IGNORE`.
     let mut keep = vec![true; plans.len()];
     for i in 0..plans.len() {
@@ -1781,6 +1953,108 @@ fn validate_update_uniqueness(
                     break;
                 }
                 return Err(crate::insert::duplicate_error(info, idx, new_values));
+            }
+        }
+    }
+    Ok(keep)
+}
+
+fn validate_update_uniqueness_fast(
+    info: &TableInfo,
+    snapshot: &[ScannedRow],
+    plans: &[(ScannedRow, Vec<Datum>)],
+    ignore: bool,
+) -> Result<Vec<bool>> {
+    let unique_indices: Vec<usize> = info
+        .indices
+        .iter()
+        .enumerate()
+        .filter(|(_, idx)| idx.unique)
+        .map(|(i, _)| i)
+        .collect();
+    if unique_indices.is_empty() || plans.is_empty() {
+        return Ok(vec![true; plans.len()]);
+    }
+    let mut keep = vec![true; plans.len()];
+    let mut plan_tokens: Vec<Vec<(usize, String)>> = Vec::with_capacity(plans.len());
+    for (_, values) in plans {
+        let mut tokens = Vec::new();
+        for &idx in &unique_indices {
+            if let Some(token) = crate::insert::unique_index_token(info, &info.indices[idx], values)
+            {
+                tokens.push((idx, token));
+            }
+        }
+        plan_tokens.push(tokens);
+    }
+    // Bucket planned row indexes by unique key token, keeping ascending row
+    // order so the first conflicting later row matches the pairwise loop.
+    let mut buckets: HashMap<(usize, String), Vec<usize>> = HashMap::new();
+    for (i, tokens) in plan_tokens.iter().enumerate() {
+        for (idx, token) in tokens {
+            buckets.entry((*idx, token.clone())).or_default().push(i);
+        }
+    }
+    // Snapshot rows replaced by this statement are not conflicts; every
+    // other existing row's unique tokens are potential conflicts.
+    let updated_keys: HashSet<(i64, i64)> = plans
+        .iter()
+        .map(|(scanned, _)| (scanned.physical_id, scanned.handle))
+        .collect();
+    let mut snapshot_keys: HashSet<(usize, String)> = HashSet::new();
+    for row in snapshot {
+        if updated_keys.contains(&(row.physical_id, row.handle)) {
+            continue;
+        }
+        for &idx in &unique_indices {
+            if let Some(token) =
+                crate::insert::unique_index_token(info, &info.indices[idx], &row.values)
+            {
+                snapshot_keys.insert((idx, token));
+            }
+        }
+    }
+    for i in 0..plans.len() {
+        if !keep[i] {
+            continue;
+        }
+        // In pairwise order, row i first checks every later planned row j,
+        // noting each `UPDATE IGNORE` conflict in ascending j order.
+        let mut after = i;
+        loop {
+            let mut best: Option<(usize, usize)> = None;
+            for (idx, token) in &plan_tokens[i] {
+                let Some(rows) = buckets.get(&(*idx, token.clone())) else {
+                    continue;
+                };
+                let start = rows.partition_point(|&row| row <= after);
+                if let Some(&j) = rows[start..].iter().find(|&&row| keep[row]) {
+                    if best.is_none_or(|(best_j, _)| j < best_j) {
+                        best = Some((j, *idx));
+                    }
+                }
+            }
+            let Some((j, idx)) = best else {
+                break;
+            };
+            if ignore {
+                let err = crate::insert::duplicate_error(info, idx, &plans[j].1);
+                sealdb_expression::note_warning(err.code, err.message);
+                keep[j] = false;
+                after = j;
+            } else {
+                return Err(crate::insert::duplicate_error(info, idx, &plans[i].1));
+            }
+        }
+        for (idx, token) in &plan_tokens[i] {
+            if snapshot_keys.contains(&(*idx, token.clone())) {
+                if ignore {
+                    let err = crate::insert::duplicate_error(info, *idx, &plans[i].1);
+                    sealdb_expression::note_warning(err.code, err.message);
+                    keep[i] = false;
+                    break;
+                }
+                return Err(crate::insert::duplicate_error(info, *idx, &plans[i].1));
             }
         }
     }
@@ -1920,35 +2194,31 @@ fn has_truncating_numeric_prefix(text: &str) -> bool {
     i < bytes.len()
 }
 
-/// Rewrite one row: drop old index keys, delete the old record if the handle or
-/// partition moved, then put the new row and unique/secondary indexes.
-/// Child tables whose foreign key references `parent` with `cascade`, with the
-/// parent's schema resolved the way the FK was declared.
+/// Child tables whose foreign key references `parent`, with the parent's
+/// schema resolved the way the FK was declared. Invalid constraints (created
+/// while `tidb_enable_foreign_key` was OFF) are not enforced.
 fn cascade_targets(
     domain: &Domain,
     parent_db: &str,
     parent: &TableInfo,
-    on_update: bool,
-) -> Vec<(TableInfo, sealdb_meta::ForeignKeyInfo)> {
+) -> Vec<(String, TableInfo, sealdb_meta::ForeignKeyInfo)> {
     let is = domain.infoschema();
     let mut out = Vec::new();
     for schema in is.all_schemas() {
         let db = schema.name.o().to_string();
         for child in is.schema_tables(&db) {
             for fk in &child.foreign_keys {
+                if fk.invalid {
+                    continue;
+                }
                 if fk.ref_table.eq_ignore_ascii_case(parent.name.o())
                     && fk
                         .ref_schema
                         .as_deref()
                         .unwrap_or(&db)
                         .eq_ignore_ascii_case(parent_db)
-                    && (if on_update {
-                        fk.on_update_cascade
-                    } else {
-                        fk.on_delete_cascade
-                    })
                 {
-                    out.push((child.clone(), fk.clone()));
+                    out.push((db.clone(), child.clone(), fk.clone()));
                 }
             }
         }
@@ -1985,20 +2255,51 @@ fn key_matches(row_values: &[Datum], columns: &[usize], key: &[Datum]) -> bool {
     })
 }
 
-/// `ON UPDATE CASCADE`: child rows that referenced the parent's old key follow
-/// it to the new value.
-pub(crate) fn apply_update_cascades(
+/// `ON UPDATE CASCADE` / `ON UPDATE SET NULL` for a whole statement's row changes:
+/// scans each child table once and matches all old parent keys via a hash
+/// map, so a bulk parent update does not rescan the child table per row.
+pub(crate) fn apply_update_cascades_batch(
     txn: &mut dyn Transaction,
     domain: &Domain,
     parent_db: &str,
     parent: &TableInfo,
-    old_values: &[Datum],
-    new_values: &[Datum],
+    updates: &[(&[Datum], &[Datum])],
 ) -> Result<()> {
-    if !sealdb_planner::core::foreign_key_checks() {
+    apply_update_cascades_pairs(txn, domain, parent_db, parent, updates, 0)
+}
+
+/// Hash token for a foreign-key tuple; `None` when any column is NULL
+/// (NULL never matches in a foreign-key check).
+fn fk_key_token(row_values: &[Datum], columns: &[usize]) -> Option<String> {
+    let mut token = String::new();
+    for (n, &i) in columns.iter().enumerate() {
+        let value = &row_values[i];
+        if value.is_null() {
+            return None;
+        }
+        if n > 0 {
+            token.push('\u{1f}');
+        }
+        token.push_str(&sealdb_statistics::datum_key(value));
+    }
+    Some(token)
+}
+
+fn apply_update_cascades_pairs(
+    txn: &mut dyn Transaction,
+    domain: &Domain,
+    parent_db: &str,
+    parent: &TableInfo,
+    updates: &[(&[Datum], &[Datum])],
+    depth: usize,
+) -> Result<()> {
+    if !sealdb_planner::core::foreign_key_checks() || depth > 32 {
         return Ok(());
     }
-    for (child, fk) in cascade_targets(domain, parent_db, parent, true) {
+    for (child_db, child, fk) in cascade_targets(domain, parent_db, parent) {
+        if !fk.on_update_cascade && !fk.on_update_set_null {
+            continue;
+        }
         let ref_cols = fk_parent_columns(&fk, parent);
         let (Some(parent_idx), Some(child_idx)) = (
             column_positions(parent, &ref_cols),
@@ -2006,9 +2307,23 @@ pub(crate) fn apply_update_cascades(
         ) else {
             continue;
         };
-        let old_key: Vec<Datum> = parent_idx.iter().map(|&i| old_values[i].clone()).collect();
-        let new_key: Vec<Datum> = parent_idx.iter().map(|&i| new_values[i].clone()).collect();
-        if old_key == new_key || old_key.iter().any(Datum::is_null) {
+        let mut mapping: HashMap<String, Vec<Datum>> = HashMap::new();
+        for (old_values, new_values) in updates {
+            let old_key: Vec<Datum> = parent_idx.iter().map(|&i| old_values[i].clone()).collect();
+            let new_key: Vec<Datum> = parent_idx.iter().map(|&i| new_values[i].clone()).collect();
+            if old_key == new_key || old_key.iter().any(Datum::is_null) {
+                continue;
+            }
+            let mut token = String::new();
+            for (n, value) in old_key.iter().enumerate() {
+                if n > 0 {
+                    token.push('\u{1f}');
+                }
+                token.push_str(&sealdb_statistics::datum_key(value));
+            }
+            mapping.insert(token, new_key);
+        }
+        if mapping.is_empty() {
             continue;
         }
         let physical = sealdb_planner::core::prune_partitions(&child, None);
@@ -2020,22 +2335,46 @@ pub(crate) fn apply_update_cascades(
             &physical,
             None,
         )?;
+        let mut child_updates: Vec<(Vec<Datum>, Vec<Datum>)> = Vec::new();
         for row in rows {
-            if !key_matches(&row.values, &child_idx, &old_key) {
+            // TiDB's Foreign_Key_Cascade executor tracks referenced rows in
+            // the statement memory tracker; charge both matched and inspected
+            // rows so a tight tidb_mem_quota_query cancels with 8175.
+            sealdb_expression::consume_query_mem(
+                sealdb_expression::row_mem_size(&row.values) + 512,
+            )?;
+            let Some(token) = fk_key_token(&row.values, &child_idx) else {
                 continue;
-            }
+            };
+            let Some(new_key) = mapping.get(&token) else {
+                continue;
+            };
             let mut updated = row.values.clone();
-            for (&i, value) in child_idx.iter().zip(new_key.iter()) {
-                updated[i] = value.clone();
+            if fk.on_update_set_null {
+                for &i in &child_idx {
+                    updated[i] = Datum::Null;
+                }
+            } else {
+                for (&i, value) in child_idx.iter().zip(new_key.iter()) {
+                    updated[i] = value.clone();
+                }
             }
-            apply_row_update(txn, &child, &row, updated)?;
+            apply_row_update(txn, &child, &row, updated.clone())?;
+            child_updates.push((row.values, updated));
+        }
+        if !child_updates.is_empty() {
+            let child_pairs: Vec<(&[Datum], &[Datum])> = child_updates
+                .iter()
+                .map(|(old, new)| (old.as_slice(), new.as_slice()))
+                .collect();
+            apply_update_cascades_pairs(txn, domain, &child_db, &child, &child_pairs, depth + 1)?;
         }
     }
     Ok(())
 }
 
-/// `ON DELETE CASCADE`: deleting a parent row deletes the child rows that
-/// reference it.
+/// `ON DELETE CASCADE` / `ON DELETE SET NULL`: deleting a parent row deletes
+/// the child rows that reference it (recursively) or clears their key.
 pub(crate) fn apply_delete_cascades(
     txn: &mut dyn Transaction,
     domain: &Domain,
@@ -2046,7 +2385,10 @@ pub(crate) fn apply_delete_cascades(
     if !sealdb_planner::core::foreign_key_checks() {
         return Ok(());
     }
-    for (child, fk) in cascade_targets(domain, parent_db, parent, false) {
+    for (child_db, child, fk) in cascade_targets(domain, parent_db, parent) {
+        if !fk.on_delete_cascade && !fk.on_delete_set_null {
+            continue;
+        }
         let ref_cols = fk_parent_columns(&fk, parent);
         let (Some(parent_idx), Some(child_idx)) = (
             column_positions(parent, &ref_cols),
@@ -2068,8 +2410,26 @@ pub(crate) fn apply_delete_cascades(
             None,
         )?;
         for row in rows {
-            if key_matches(&row.values, &child_idx, &key) {
+            if !key_matches(&row.values, &child_idx, &key) {
+                continue;
+            }
+            if fk.on_delete_cascade {
                 crate::delete::apply_row_delete(txn, &child, &row)?;
+                apply_delete_cascades(txn, domain, &child_db, &child, &row.values)?;
+            } else {
+                let mut updated = row.values.clone();
+                for &i in &child_idx {
+                    updated[i] = Datum::Null;
+                }
+                apply_row_update(txn, &child, &row, updated.clone())?;
+                apply_update_cascades_pairs(
+                    txn,
+                    domain,
+                    &child_db,
+                    &child,
+                    &[(&row.values, &updated)],
+                    1,
+                )?;
             }
         }
     }

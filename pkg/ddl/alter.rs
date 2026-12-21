@@ -4917,7 +4917,8 @@ fn add_foreign_key_spec(
             format!("Table '{schema}.{table}' doesn't exist"),
         )
     })?;
-    if let Some(parent) = is.table_by_name(&schema, &fk.ref_table)
+    let parent_schema = fk.ref_schema.as_deref().unwrap_or(&schema);
+    if let Some(parent) = is.table_by_name(parent_schema, &fk.ref_table)
         && parent.ttl.is_some()
     {
         return Err(Error::new(
@@ -4927,6 +4928,7 @@ fn add_foreign_key_spec(
     }
     let position = info.foreign_keys.len();
     crate::create_table::add_foreign_key(&mut info, fk, position)?;
+    crate::create_table::validate_fk_referenced_columns(is, &schema, &info)?;
     meta.update_table(db.id, &info)?;
     meta.gen_schema_version()?;
     Ok(())

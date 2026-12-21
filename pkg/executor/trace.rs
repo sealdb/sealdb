@@ -177,8 +177,7 @@ fn estimation_records(domain: &Domain, current_db: &str, select: &SelectStmt) ->
         for arm in &dnf_arms {
             let arm_conjuncts = arm.split_cnf_all();
             for index in &info.indices {
-                if let Some((record, _)) =
-                    index_record(&info, coll, index, &arm_conjuncts, &table)
+                if let Some((record, _)) = index_record(&info, coll, index, &arm_conjuncts, &table)
                 {
                     records.push(record);
                 }
@@ -186,13 +185,9 @@ fn estimation_records(domain: &Domain, current_db: &str, select: &SelectStmt) ->
         }
         let full_conjuncts = selection.split_cnf_all();
         for index in &info.indices {
-            if let Some((record, covered)) = index_record(
-                &info,
-                coll,
-                index,
-                &full_conjuncts,
-                &table,
-            ) {
+            if let Some((record, covered)) =
+                index_record(&info, coll, index, &full_conjuncts, &table)
+            {
                 if predicate_columns.is_subset(&covered) {
                     full_estimates.push(record.row_count);
                 }
@@ -202,13 +197,7 @@ fn estimation_records(domain: &Domain, current_db: &str, select: &SelectStmt) ->
     } else {
         let conjuncts = selection.split_cnf_all();
         for index in &info.indices {
-            if let Some((record, covered)) = index_record(
-                &info,
-                coll,
-                index,
-                &conjuncts,
-                &table,
-            ) {
+            if let Some((record, covered)) = index_record(&info, coll, index, &conjuncts, &table) {
                 if predicate_columns.is_subset(&covered) {
                     full_estimates.push(record.row_count);
                 }
@@ -225,10 +214,8 @@ fn estimation_records(domain: &Domain, current_db: &str, select: &SelectStmt) ->
     if is_dnf {
         // Conditions shared by every DNF arm are extracted as standalone
         // single-column items and estimated first.
-        let arm_lists: Vec<Vec<ExprNode>> = dnf_arms
-            .iter()
-            .map(|arm| arm.split_cnf_all())
-            .collect();
+        let arm_lists: Vec<Vec<ExprNode>> =
+            dnf_arms.iter().map(|arm| arm.split_cnf_all()).collect();
         for conjunct in &arm_lists[0] {
             let rendered = conjunct.restore_string();
             if !arm_lists[1..]
@@ -366,12 +353,7 @@ fn clamp_count(value: f64, total: u64) -> u64 {
     (value as u64).clamp(1, total.max(1))
 }
 
-fn column_estimate(
-    info: &TableInfo,
-    coll: &Table,
-    column: &str,
-    ranges: &[StatsRange],
-) -> u64 {
+fn column_estimate(info: &TableInfo, coll: &Table, column: &str, ranges: &[StatsRange]) -> u64 {
     let Some(col_info) = info
         .columns
         .iter()
@@ -440,12 +422,14 @@ fn index_ranges_to_string(
             let Some((column, prefix)) = columns.get(pos) else {
                 break;
             };
-            let low = range.low.get(pos).map(|(datum, inclusive)| {
-                adjust_prefixed_datum(datum, *inclusive, *prefix)
-            });
-            let high = range.high.get(pos).map(|(datum, inclusive)| {
-                adjust_prefixed_datum(datum, *inclusive, *prefix)
-            });
+            let low = range
+                .low
+                .get(pos)
+                .map(|(datum, inclusive)| adjust_prefixed_datum(datum, *inclusive, *prefix));
+            let high = range
+                .high
+                .get(pos)
+                .map(|(datum, inclusive)| adjust_prefixed_datum(datum, *inclusive, *prefix));
             let cond = bound_condition(column, low, high);
             if cond == "true" {
                 continue;
