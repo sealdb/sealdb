@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-21（green 220 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-22（green 221 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -27,7 +27,7 @@
 | R1 | select, show, types/* | `green` | 四套件 Mem+TiKV 全绿；进入 R2 |
 | R2 | join / subquery / agg / window / cte | `in_progress`（21/22） | `cte` / `explain_cte` / `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` / `join_reorder2` green；余 `join_reorder_through_projection`（已 triage，暂缓） |
 | R3 | point_get / index / partition / explain* | `green`（48/48） | 全波收口：partition 系列 + explain 系列 + `planner/core/cbo` / `plan_cost_ver2` / `physical_plan` / `casetest/partition/*` / `integration_partition` / `index_merge` / `util/ranger` 全绿 |
-| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 87/110） | R4/R5/R6 已收口；R7 余 23 套 pending，本轮 `executor/foreign_key` 转绿 |
+| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 88/110） | R4/R5/R6 已收口；R7 余 22 套 pending，本轮 `planner/core/range_scan_for_like` 转绿 |
 | D | *tiflash* / *mpp* | `deferred` | 不丢弃，延后 |
 
 实现纪律：[parity-discipline.md](./parity-discipline.md) — 失败用例 → TiDB 同名包/文件 → SealDB 同路径一比一；生产级清单勾满才升 `green`；禁止改权威 `r/*.result`。
@@ -6477,3 +6477,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - **门禁回归修复**：`next_row_handle` 区分临时表（`step=1`）、`AUTO_INCREMENT` 表（沿用列缓存策略 `auto_id_cache.unwrap_or(1)`）与普通堆表（默认 30,000 批缓存）；`Domain::bump_handle` 在显式 `_tidb_rowid` 写入时丢弃未消费缓存尾部并按 `rebase_handle` 回写（TiDB `Allocator.Rebase`）；`InsertExec` 的 `needs_existing_scan` 仅对临时表、复合/前缀/非 clustered 主键及唯一二级索引启用，恢复 `executor/autoid`、`executor/insert`、`executor/rowid` 0 hunk。
 - 验证：`-t executor/foreign_key`（memory / tikv）均 PASS（0 hunk）；Gate A 全量 `--status green` → `PASS: memory=220 tikv=0 skipped=35`；Gate B 全量 `--status green --require-tikv` → `PASS: memory=0 tikv=219 skipped=36`（`executor/adapter` 为 `skip_tikv`）。
 - manifest：`executor/foreign_key` → `green`（green 220，R7 87/110，pending 23；`counts.by_status` 同步为 `green=220, pending=23, in_progress=1, local=9, deferred=2`）。
+
+### 2026-12-22 — `planner/core/range_scan_for_like` 转绿（green 220→221，R7 87→88）
+
+- 套件与 `r/planner/core/range_scan_for_like.result` 逐行一致（0 hunk）：
+  - **LIKE 前缀范围扫描**：`pkg/statistics/pseudo.rs` 新增 `LikePattern` / `like_pattern`，`like_prefix_bound` 区分无通配精确点、`prefix%` 范围与含通配残余；`pkg/planner/core/access_range.rs` 将 `LIKE`、`=`、`!=`、`IN` 编译进复合/前缀索引区间，按 `IndexInfo.columns[].length` 截断（`CutDatumByPrefixLen` 口径），`KeyRange.high_prefix` 按 TiDB `newBuildFromPatternLike` 输出上界（最后非 0xFF 字节 +1）；NO PAD 下 `_` 起始排他，PAD SPACE、前缀索引、`_` 与非末尾 `%` 保留 cop `Selection` 重检。
+  - **估行与计划回归**：伪统计下通配 `LIKE` 残余按 `range.rows * selectivity` 估算（`prefix%` 250 行 → 6.25），命中 bound 的探针残余沿用构建侧基数；`index_key_ranges_rows` 对 `high_prefix` 使用 `PSEUDO_BETWEEN_RATE`；`refine_null_reject_scan_est` 在 join null-reject 下推后恢复分析表 `TableReader` 估行，修 `planner/core/plan_cost_ver2` 的 9.99。
+  - **前缀索引点查限制**：`planbuilder.rs` 新增 `index_point_get_ok`（要求全部键部为完整列值），`unique_index_eq_point` / `dnf_unique_point` / `in_list_plan` / `range_point_plan` 对前缀唯一索引禁用 `Point_Get` / `Batch_Point_Get`，保留 `IndexRangeScan` + cop 残余校验（修 `session/session` 中 `c3 = 'abcde'` 误匹配 `'abcdeXXX'`）；`TableInfo::index_key_values` 同步截断索引键值。
+  - **排序规则全量权重表**：`gbk_chinese_ci_data.bin`（`[0xFFFF+1]uint16`）与 `ucadata/unicode_ci_data.bin`（DUCET 4.0.0 `MapTable4[65536]uint64` + `LongRuneMap`）替代 MVB 子集，`gbk_chinese_ci::sort_key_value` / `ucadata::weight` + `long_rune_weight` 按 TiDB `GetWeight` 查表，支撑中文 LIKE/比较/排序。
+  - **构建**：清理本轮新增代码 clippy 告警（`bool::then` → `then_some`、collate 表 `as_chunks`），`cargo fmt --all --check` 通过。
+- 验证：`-t planner/core/range_scan_for_like`（memory / tikv）均 PASS（0 hunk）；Gate A 全量 `--status green` → `PASS: memory=221 tikv=0 skipped=34`；Gate B 全量 `--status green --require-tikv` → `PASS: memory=0 tikv=220 skipped=35`。
+- manifest：`planner/core/range_scan_for_like` → `green`（green 221，R7 88/110，pending 22；`counts.by_status` 同步为 `green=221, pending=22, in_progress=1, local=9, deferred=2`）。

@@ -56,7 +56,7 @@ impl ExecutorBuilder {
             | PhysicalPlan::StarOrderProjection { exprs, child } => {
                 // A Projection re-emits only the SELECT list, so ORDER BY-only
                 // aggregate outputs could not survive it: cancel the request.
-                ORDER_COLUMNS_WANTED.set(false);
+                let order_columns_wanted = ORDER_COLUMNS_WANTED.replace(false);
                 let select = stmt
                     .as_select()
                     .ok_or_else(|| Error::unsupported("projection without select"))?;
@@ -70,6 +70,28 @@ impl ExecutorBuilder {
                     current_db,
                     Arc::clone(&txn),
                 )?;
+                // `SELECT *, length(a) ... ORDER BY a, _tidb_rowid`: the
+                // planner inserts an inner Projection under the Sort that also
+                // carries `_tidb_rowid` for the ordering. Executing the scan
+                // directly already emits the handle, so let it through rather
+                // than dropping the column with the SELECT-list projection.
+                let order_only_rowid = order_columns_wanted
+                    && select.fields.iter().any(|f| {
+                        matches!(
+                            &f.expr,
+                            ExprNode::Column(c) if c.name == "*"
+                        ) || matches!(
+                            &f.expr,
+                            ExprNode::Value(v)
+                                if matches!(&v.datum, sealdb_types::Datum::Bytes(b) if b == b"*")
+                        )
+                    })
+                    && exprs
+                        .iter()
+                        .any(|expr| expr == "_tidb_rowid" || expr.ends_with("._tidb_rowid"));
+                if order_only_rowid {
+                    return Ok(child_exec);
+                }
                 // Mixed scalar aggregate over a join: TiDB's top `Projection`
                 // only restores the SELECT-list order, while the aggregate
                 // executor already emits those columns in order.
@@ -544,7 +566,13 @@ impl ExecutorBuilder {
                     if index_fetch.is_some() {
                         select.selection.clone()
                     } else {
-                        None
+                        keep_order_residual_filter(
+                            pushed.as_ref(),
+                            select,
+                            &domain,
+                            current_db,
+                            &from,
+                        )
                     }
                 });
                 Ok(Box::new(
@@ -587,6 +615,9 @@ impl ExecutorBuilder {
                 let access =
                     index_access(&domain, current_db, &from, index, select.selection.as_ref())
                         .ok_or_else(|| Error::unsupported("index lookup without access path"))?;
+                let lookup_filter = keep_order_filter(pushed).or_else(|| {
+                    keep_order_residual_filter(pushed.as_ref(), select, &domain, current_db, &from)
+                });
                 Ok(Box::new(IndexLookUpExecutor::new(
                     domain,
                     from,
@@ -597,7 +628,7 @@ impl ExecutorBuilder {
                     select_row_lock(select),
                     select_lock_wait(select),
                     partitions.clone(),
-                    keep_order_filter(pushed),
+                    lookup_filter,
                     true,
                     keep_order,
                     Self::select_references_tidb_rowid(select),
@@ -2334,7 +2365,13 @@ fn index_lookup_values(
         .map(|expr| {
             expr.split_cnf()
                 .into_iter()
-                .filter_map(|conjunct| conjunct.eq_key_const())
+                .filter_map(|conjunct| {
+                    conjunct.eq_key_const().or_else(|| {
+                        let pattern = sealdb_statistics::pseudo::like_pattern(&conjunct)?;
+                        (!pattern.has_wildcard)
+                            .then(|| (pattern.column, sealdb_types::Datum::Bytes(pattern.prefix)))
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -2621,6 +2658,53 @@ fn keep_order_filter(pushed: &Option<ExprNode>) -> Option<ExprNode> {
     }
 }
 
+/// Raw marker text carried by an EXPLAIN-only `pushed` value.
+fn pushed_marker_text(pushed: Option<&ExprNode>) -> Option<&str> {
+    match pushed {
+        Some(ExprNode::Value(value)) => match &value.datum {
+            sealdb_types::Datum::Bytes(bytes) => std::str::from_utf8(bytes).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Recover the residual `WHERE` predicate when the planner replaced a
+/// keep-order reader's pushed filter with an EXPLAIN-only marker
+/// (`KEEP_ORDER_SEL|<sel info>`), so execution still evaluates it on the read
+/// rows. Only conjuncts whose columns belong to the table are kept: the
+/// statement selection may also name outer join inputs.
+fn keep_order_residual_filter(
+    pushed: Option<&ExprNode>,
+    select: &SelectStmt,
+    domain: &Domain,
+    current_db: &str,
+    from: &TableName,
+) -> Option<ExprNode> {
+    let marker = pushed_marker_text(pushed)?;
+    if !marker.starts_with("KEEP_ORDER") {
+        return None;
+    }
+    let selection = select.selection.as_ref()?;
+    let (schema, name) = from.qualified(current_db);
+    let is = domain.infoschema();
+    let info = is.table_by_name(&schema, &name)?;
+    let conjuncts: Vec<ExprNode> = selection
+        .split_cnf()
+        .into_iter()
+        .filter(|conjunct| {
+            let refs = conjunct.referenced_columns();
+            refs.is_empty()
+                || refs.iter().all(|(_, column)| {
+                    info.columns
+                        .iter()
+                        .any(|col| col.name.o().eq_ignore_ascii_case(column))
+                })
+        })
+        .collect();
+    ExprNode::compose_cnf(conjuncts)
+}
+
 /// Rewrite a covering read's projection onto the hidden key columns an
 /// expression index stores: the read cannot provide the base columns the
 /// expression spells out (`a + 1`), only the stored value.
@@ -2729,6 +2813,7 @@ fn index_access(
                         .collect(),
                     high_inclusive: range.high_open
                         || range.high.last().is_none_or(|(_, inclusive)| *inclusive),
+                    high_prefix: range.high_prefix,
                 })
                 .collect(),
         );
@@ -2739,6 +2824,7 @@ fn index_access(
         low_inclusive: true,
         high: Vec::new(),
         high_inclusive: true,
+        high_prefix: false,
     }])
 }
 

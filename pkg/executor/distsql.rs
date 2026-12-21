@@ -31,6 +31,9 @@ pub enum IndexAccess {
         low_inclusive: bool,
         high: Vec<Datum>,
         high_inclusive: bool,
+        /// The upper bound came from a `LIKE 'prefix%'` seek: encode the last
+        /// high datum as its no-trim sort key and bump the last byte.
+        high_prefix: bool,
     },
 }
 
@@ -607,6 +610,7 @@ impl Executor for IndexMergeExecutor {
                             low_inclusive: true,
                             high: seek.clone(),
                             high_inclusive: true,
+                            high_prefix: false,
                         }],
                         None => path
                             .ranges
@@ -624,6 +628,7 @@ impl Executor for IndexMergeExecutor {
                                 high_inclusive: high
                                     .as_ref()
                                     .is_none_or(|(_, inclusive)| *inclusive),
+                                high_prefix: false,
                             })
                             .collect(),
                     };
@@ -835,6 +840,7 @@ fn scan_bounds(
             low_inclusive,
             high,
             high_inclusive,
+            high_prefix,
         } => {
             let start = if low.is_empty() {
                 encode_index_seek_key(physical_id, index_id, &[])
@@ -848,6 +854,36 @@ fn scan_bounds(
             };
             let end = if high.is_empty() {
                 next_prefix(encode_index_seek_key(physical_id, index_id, &[]).as_bytes())
+            } else if *high_prefix {
+                // Encode the pinned parts normally, then the last datum as its
+                // no-trim sort key bumped by one (TiDB `newBuildFromPatternLike`).
+                let last = high.len() - 1;
+                let mut values = high.clone();
+                let mut end_modes: Vec<Option<sealdb_util::collate::CollateMode>> =
+                    modes.iter().copied().take(high.len()).collect();
+                while end_modes.len() < high.len() {
+                    end_modes.push(None);
+                }
+                if let (Datum::Bytes(bytes), Some(mode)) =
+                    (&high[last], modes.get(last).copied().flatten())
+                {
+                    let key = sealdb_util::collate::key_bytes_no_trim(mode, bytes)
+                        .unwrap_or_else(|| bytes.clone());
+                    let mut end_key = key;
+                    for i in (0..end_key.len()).rev() {
+                        if end_key[i] != 0xFF {
+                            end_key[i] += 1;
+                            end_key.truncate(i + 1);
+                            break;
+                        }
+                    }
+                    values[last] = Datum::Bytes(end_key);
+                    end_modes[last] = None;
+                }
+                let encoded = sealdb_tablecodec::encode_index_values_collated(&values, &end_modes);
+                encode_index_seek_key(physical_id, index_id, &encoded)
+                    .as_bytes()
+                    .to_vec()
             } else {
                 let prefix = encode_index_seek_prefix_collated(physical_id, index_id, high, modes);
                 if *high_inclusive {

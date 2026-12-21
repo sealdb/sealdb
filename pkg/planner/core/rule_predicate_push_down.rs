@@ -63,7 +63,13 @@ pub fn eq_key_consts(selection: Option<&ExprNode>) -> Vec<(String, Datum)> {
         .map(|expr| {
             expr.split_cnf()
                 .into_iter()
-                .filter_map(|item| item.eq_key_const())
+                .filter_map(|item| {
+                    item.eq_key_const().or_else(|| {
+                        let pattern = sealdb_statistics::pseudo::like_pattern(&item)?;
+                        (!pattern.has_wildcard)
+                            .then_some((pattern.column, Datum::Bytes(pattern.prefix)))
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -539,6 +545,7 @@ fn push_into(
             // A second pushdown must not drop the range the ranger already
             // picked (`not(isnull(key))` added by the join null rejection).
             let mut access_range = range_scan;
+            let mut range_bound_exprs: Vec<String> = Vec::new();
             // The ranger detaches the predicates it folded into the access
             // range; the range is EXPLAIN-only for execution, which re-reads
             // the scanned rows, so they stay a real filter there.
@@ -580,11 +587,18 @@ fn push_into(
                         row_count,
                         super::planbuilder::statement_stats(&table).as_ref(),
                     ) {
-                        Some(access) if access.range.text == range.text => access
-                            .consumed
-                            .iter()
-                            .map(|consumed| consumed.restore_string())
-                            .collect(),
+                        Some(access) if access.range.text == range.text => {
+                            range_bound_exprs = access
+                                .bound
+                                .iter()
+                                .map(|bound| bound.restore_string())
+                                .collect();
+                            access
+                                .consumed
+                                .iter()
+                                .map(|consumed| consumed.restore_string())
+                                .collect()
+                        }
                         _ => Vec::new(),
                     }
                 }
@@ -674,7 +688,16 @@ fn push_into(
                     combined_filters = Some(filters);
                 }
                 selection_info = None;
-                row_count = access.range.rows;
+                range_bound_exprs = access
+                    .bound
+                    .iter()
+                    .map(|bound| bound.restore_string())
+                    .collect();
+                row_count = if access.range.pseudo && access.range.filter_rows > 0.0 {
+                    access.range.filter_rows
+                } else {
+                    access.range.rows
+                };
                 access_range = Some(access.range);
             } else if !carried.is_empty() && access_range.is_some() {
                 // The seek already exists, so this pass only adds cop filters;
@@ -748,11 +771,31 @@ fn push_into(
                     let sel = unique_pin
                         .then_some(1.0 / 10_000.0)
                         .or_else(|| crate::core::explain::filter_selectivity(&filter));
-                    if let Some(sel) = sel {
+                    let pseudo_range = access_range.as_ref().is_some_and(|range| range.pseudo);
+                    if let Some(sel) = sel
+                        && (!pseudo_range || unique_pin)
+                    {
                         row_count *= sel;
                     }
                 }
                 selection_info = Some(crate::core::explain::explain_pushed_filter(&table, &filter));
+                // A wildcard LIKE residual on the build side keeps TiDB's
+                // pseudo range selectivity over the scan (`like(a, "测试%")`
+                // over 250 range rows → 6.25), while a probe-side residual only
+                // sizes the probe estimate.
+                if access_range.as_ref().is_some_and(|range| range.pseudo)
+                    && matches!(&filter, ExprNode::Like(_))
+                    && sealdb_statistics::pseudo::like_pattern(&filter)
+                        .is_some_and(|pattern| pattern.has_wildcard)
+                    && let Some(range) = access_range.as_ref()
+                    && let Some(sel) = sealdb_statistics::pseudo::selectivity(
+                        std::slice::from_ref(&filter),
+                        range.rows.max(1.0),
+                        None,
+                    )
+                {
+                    row_count = row_count.max(range.rows * sel);
+                }
             }
             // The index scan feeds the build side, so its output cardinality is
             // what remains after the *index-side* residual only; probe-side
@@ -763,6 +806,7 @@ fn push_into(
                 range.filter_rows = if selection_info.is_some() {
                     row_count
                 } else {
+                    row_count = range.rows;
                     range.rows
                 };
             }
@@ -794,11 +838,51 @@ fn push_into(
                     // (`t='aaaa'` on `index(t(3))` → IndexLookUp 10); a DNF
                     // residual still takes the 0.8 `selectionFactor`
                     // (`t='aaaa' OR t='a'` → 20 → 16).
-                    return if probe_side.iter().any(|expr| expr.split_dnf().len() > 1) {
-                        probe_base * sealdb_statistics::pseudo::SELECTION_FACTOR
-                    } else {
-                        probe_base
-                    };
+                    if probe_side.iter().any(|expr| expr.split_dnf().len() > 1) {
+                        return probe_base * sealdb_statistics::pseudo::SELECTION_FACTOR;
+                    }
+                    // A prefix-column residual that actually seeded the key
+                    // range keeps the build-side card (`not in(…)` → range
+                    // rows). Otherwise TiDB sizes the probe `Selection` over
+                    // the scan rows (`bonjour _%` + `b = ''` → 250 / 1000).
+                    if probe_side.iter().any(|expr| {
+                        range_bound_exprs
+                            .iter()
+                            .any(|bound| bound == &expr.restore_string())
+                    }) {
+                        return row_count;
+                    }
+                    if let Some(range) = access_range.as_ref().filter(|range| range.pseudo) {
+                        let sel = sealdb_statistics::pseudo::selectivity(
+                            &probe_side,
+                            range.rows.max(1.0),
+                            None,
+                        )
+                        .unwrap_or(1.0);
+                        return range.rows * sel;
+                    }
+                    if let Some(range) = access_range.as_ref() {
+                        return range.rows;
+                    }
+                    if access_range.is_none()
+                        && let Some(filter) = probe_filter.as_ref()
+                    {
+                        let sel = super::planbuilder::stats_filter_selectivity(
+                            table_info,
+                            super::planbuilder::statement_stats(&table).as_ref(),
+                            filter,
+                        )
+                        .or_else(|| {
+                            sealdb_statistics::pseudo::selectivity(
+                                &probe_side,
+                                probe_base.max(1.0),
+                                None,
+                            )
+                        })
+                        .unwrap_or(1.0);
+                        return probe_base * sel;
+                    }
+                    return probe_base;
                 }
                 let probe_sel_filter = if probe_sel_side.len() == probe_side.len() {
                     filter.clone()

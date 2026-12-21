@@ -125,11 +125,12 @@ impl Executor for PointGetExec {
                 .clone()
                 .ok_or_else(|| Error::unsupported("index point get without lookup"))?;
             self.txn.with_txn(|txn| {
+                let key_values = info.index_key_values(&index, &lookup);
                 for physical_id in scan_ids.iter().copied() {
                     let key = encode_index_key_collated(
                         physical_id,
                         index.id,
-                        &lookup,
+                        &key_values,
                         0,
                         true,
                         &info.index_collations(&index),

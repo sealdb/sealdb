@@ -1,16 +1,9 @@
 //! `gbk_chinese_ci` collator — TiDB `pkg/util/collate/gbk_chinese_ci.go`.
 //!
-//! Sort keys come from the MVB subset in `gbk_chinese_ci_data`.
+//! Sort keys come from the full table in `gbk_chinese_ci_data.bin`.
 
-use super::gbk_chinese_ci_data::SORT_KEY_SUBSET;
+use super::gbk_chinese_ci_data::sort_key_value;
 use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::sync::OnceLock;
-
-fn sort_key_map() -> &'static HashMap<char, u16> {
-    static MAP: OnceLock<HashMap<char, u16>> = OnceLock::new();
-    MAP.get_or_init(|| SORT_KEY_SUBSET.iter().copied().collect())
-}
 
 fn truncate_trailing_space(s: &str) -> &str {
     s.trim_end_matches(' ')
@@ -18,10 +11,7 @@ fn truncate_trailing_space(s: &str) -> &str {
 
 /// TiDB `gbkChineseCISortKey`.
 pub fn sort_key(r: char) -> u32 {
-    if r as u32 > 0xffff {
-        return 0x3f;
-    }
-    u32::from(sort_key_map().get(&r).copied().unwrap_or(0x3f))
+    u32::from(sort_key_value(r))
 }
 
 /// Compare under `gbk_chinese_ci` (TiDB `compareCommon` + sort key).
@@ -55,7 +45,7 @@ pub fn key(s: &str) -> Vec<u8> {
 pub fn key_no_trim(s: &str) -> Vec<u8> {
     let mut buf = Vec::with_capacity(s.len() * 2);
     for r in s.chars() {
-        let u16 = sort_key(r);
+        let u16 = sort_key_value(r);
         if u16 > 0xff {
             buf.push((u16 >> 8) as u8);
         }
@@ -79,5 +69,12 @@ mod tests {
         // 阿 key 0x8453 < 啊 key 0x8454 under gbk_chinese_ci.
         assert_eq!(compare("阿", "啊"), Ordering::Less);
         assert_eq!(compare("啊", "阿"), Ordering::Greater);
+    }
+
+    #[test]
+    fn full_table_matches_tidb_weights() {
+        assert_eq!(sort_key_value('测'), 0x8907);
+        assert_eq!(sort_key_value('试'), 0xba25);
+        assert_eq!(sort_key_value('á'), 0x82b2);
     }
 }

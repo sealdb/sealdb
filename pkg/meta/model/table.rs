@@ -3,7 +3,7 @@ use super::index::{IndexColumn, IndexInfo};
 use super::job::{STATE_PUBLIC, SchemaState};
 use super::partition::PartitionInfo;
 use sealdb_parser::model::CIStr;
-use sealdb_types::{EvalType, FieldType};
+use sealdb_types::{Datum, EvalType, FieldType};
 use sealdb_util::collate::CollateMode;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -549,6 +549,48 @@ impl TableInfo {
         self.columns
             .iter()
             .find(|col| col.id == 1 && col.field_type.eval_type() == EvalType::Int)
+    }
+
+    /// Values stored in an index key for `values` (already in index-column
+    /// order): string parts of a prefix index are cut to their declared prefix
+    /// length (`CutDatumByPrefixLen`), matching TiDB's key encoding. The full
+    /// value remains in the table row and is restored by the lookup probe.
+    pub fn index_key_values(&self, index: &IndexInfo, values: &[Datum]) -> Vec<Datum> {
+        index
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(pos, part)| {
+                let value = values.get(pos).cloned().unwrap_or(Datum::Null);
+                if part.length < 0 {
+                    return value;
+                }
+                let Datum::Bytes(bytes) = &value else {
+                    return value;
+                };
+                let field_type = self
+                    .columns
+                    .get(part.offset as usize)
+                    .map(|column| column.field_type.clone())
+                    .unwrap_or_default();
+                let byte_counted = field_type.charset.eq_ignore_ascii_case("binary")
+                    || field_type.charset.eq_ignore_ascii_case("ascii");
+                let length = part.length as usize;
+                if byte_counted {
+                    if bytes.len() <= length {
+                        return value;
+                    }
+                    return Datum::Bytes(bytes[..length].to_vec());
+                }
+                let Ok(text) = std::str::from_utf8(bytes) else {
+                    return value;
+                };
+                if text.chars().count() <= length {
+                    return value;
+                }
+                Datum::Bytes(text.chars().take(length).collect::<String>().into_bytes())
+            })
+            .collect()
     }
 
     /// TiDB `isIndexColsCoveringCol`: a prefix key part as long as the column

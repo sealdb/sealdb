@@ -13239,7 +13239,14 @@ fn minmax_topn_pushed(
 pub(crate) fn keep_order_est(row_count: f64, sel_info: &str) -> f64 {
     if row_count >= 9_000.0 {
         let n = sel_info.matches("not(isnull(").count() as i32;
-        row_count * 0.999_f64.powi(n)
+        let mut est = row_count * 0.999_f64.powi(n);
+        // An ordered full scan whose cop Selection keeps a residual LIKE
+        // estimates the string match with TiDB's default 0.8 factor
+        // (`like(a, "%%")` over 10000 pseudo rows → 8000).
+        if sel_info.contains("like(") {
+            est *= 0.8;
+        }
+        est
     } else {
         row_count
     }
@@ -16176,6 +16183,16 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
                 let (scan_est, residual_sel, _) = cluster_mem_table_est(Some(filter));
                 return scan_est * residual_sel;
             }
+            // A residual `LIKE` over a point get (exact pattern on a unique
+            // index) keeps TiDB's one-row estimate instead of applying the
+            // default string-match factor.
+            if matches!(
+                child.as_ref(),
+                PhysicalPlan::PointGet { index: Some(_), .. }
+            ) && filter_has_like(filter)
+            {
+                return built_est.unwrap_or_else(|| est_rows(child));
+            }
             // Stats-derived cardinality from plan build (`cardinality.Selectivity`).
             // A string match applies TiDB's 0.8 default once; any range-buildable
             // conjunct keeps its own pseudo factor (`like(NULL,…) AND col` →
@@ -16286,10 +16303,18 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             range_scan,
             ..
         } => {
-            // Prefer the TiDB string-match factor over a stale 0.8 filter_est,
-            // and the cross-table equality pseudo rate (`1/1000`) for a
-            // correlated `outer.k = inner.k` pushed into the probe scan.
-            if let Some(filter) = pushed.as_ref()
+            // A decided range with residual cop filters carries its filtered
+            // estimate in `filter_est` (`[... ]\u{1}SEL:...`); the linear
+            // composite keys keep that estimate instead of re-applying a
+            // generic string-match factor.
+            if pushed.is_some()
+                && range_scan
+                    .as_ref()
+                    .is_some_and(|raw| raw.contains("\u{1}SEL:"))
+                && *est >= 0.0
+            {
+                *est
+            } else if let Some(filter) = pushed.as_ref()
                 && filter_has_like(filter)
             {
                 str_match_filter_est(filter, *row_count).unwrap_or(*row_count * 0.8)
@@ -16404,7 +16429,18 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             row_count,
             ..
         } if filter_has_like(filter) => {
-            str_match_filter_est(filter, *row_count).unwrap_or(*row_count * 0.8)
+            let has_modeled_like = filter
+                .split_cnf()
+                .iter()
+                .any(|conjunct| sealdb_statistics::pseudo::like_prefix_bound(conjunct).is_some());
+            if has_modeled_like
+                && let Some(sel) =
+                    sealdb_statistics::pseudo::selectivity(&filter.split_cnf(), *row_count, None)
+            {
+                (*row_count * sel).max(0.0)
+            } else {
+                str_match_filter_est(filter, *row_count).unwrap_or(*row_count * 0.8)
+            }
         }
         PhysicalPlan::TableReader {
             pushed: Some(filter),
@@ -16449,7 +16485,13 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             pushed: Some(filter),
             row_count,
             ..
-        } if keep_order_pushed(Some(filter)) => *row_count,
+        } if keep_order_pushed(Some(filter)) => {
+            if *row_count >= 9_000.0 && filter_has_like(filter) {
+                str_match_filter_est(filter, *row_count).unwrap_or(*row_count * 0.8)
+            } else {
+                *row_count
+            }
+        }
         PhysicalPlan::IndexReader {
             pushed: Some(filter),
             row_count,

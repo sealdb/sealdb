@@ -46,6 +46,8 @@ pub struct IndexAccessRange {
     pub range: IndexScanRange,
     /// Conjuncts fully encoded by the range (they leave the cop Selection).
     pub consumed: Vec<ExprNode>,
+    /// Conjuncts that bounded a key part (consumed or residual).
+    pub bound: Vec<ExprNode>,
     /// Coerced seek bounds of every range in the set.
     pub ranges: Vec<pseudo::Bounds>,
     /// Composite seek ranges (TiDB `ranger.Range`), one per access path.
@@ -197,6 +199,33 @@ pub fn coerce_key_datum(
 ///
 /// Only the `range:…` text is encoded: the plan's `ranges`/`seek` bounds keep
 /// the literal datum the executor compares against the stored key.
+/// Cut a `LIKE` prefix literal to an index key part's prefix length.
+fn truncate_like_prefix(pos: usize, bytes: &[u8], index: &IndexInfo) -> Vec<u8> {
+    let Some(part) = index.columns.get(pos) else {
+        return bytes.to_vec();
+    };
+    if part.length < 0 {
+        return bytes.to_vec();
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let prefix: String = text.chars().take(part.length as usize).collect();
+    prefix.into_bytes()
+}
+
+/// TiDB's end-key bump: increment the last non-0xFF byte and drop the tail.
+fn bump_sort_key(key: &[u8]) -> Vec<u8> {
+    let mut end = key.to_vec();
+    for i in (0..end.len()).rev() {
+        if end[i] != 0xFF {
+            end[i] += 1;
+            end.truncate(i + 1);
+            return end;
+        }
+    }
+    end.push(0);
+    end
+}
+
 fn explain_key_ranges_text(
     info: &TableInfo,
     index: &IndexInfo,
@@ -238,11 +267,34 @@ fn explain_key_ranges_text(
             })
             .collect()
     };
+    // A `LIKE 'prefix%'` upper bound is built in sort-key space: encode the
+    // prefix without trimming trailing spaces, then bump the last byte
+    // (TiDB `newBuildFromPatternLike`). A prefix key part cuts the literal
+    // first (`CutDatumByPrefixLen`).
+    let display_prefix_high = |bound: &[(Datum, bool)]| -> Vec<(Datum, bool)> {
+        let mut shown = display(bound);
+        if let Some(pos) = bound.len().checked_sub(1) {
+            let (raw, _) = &bound[pos];
+            if let (Some(part), Datum::Bytes(bytes)) =
+                (parts.as_ref().and_then(|parts| parts.get(pos)), raw)
+            {
+                let text = truncate_like_prefix(pos, bytes, index);
+                let mode = sealdb_util::collate::CollateMode::from_name(&part.field_type.collate);
+                let key = sealdb_util::collate::key_bytes_no_trim(mode, &text).unwrap_or(text);
+                shown[pos].0 = Datum::Bytes(bump_sort_key(&key));
+            }
+        }
+        shown
+    };
     let encoded: Vec<pseudo::KeyRange> = ranges
         .iter()
         .map(|range| pseudo::KeyRange {
             low: display(&range.low),
-            high: display(&range.high),
+            high: if range.high_prefix {
+                display_prefix_high(&range.high)
+            } else {
+                display(&range.high)
+            },
             ..range.clone()
         })
         .collect();
@@ -268,6 +320,10 @@ pub struct KeyRangeAccess {
     pub ranges: Vec<pseudo::KeyRange>,
     /// Conjuncts the ranges fully encode.
     pub consumed: Vec<ExprNode>,
+    /// Conjuncts that bounded a key part (including `LIKE` kept as a cop
+    /// re-check under PAD SPACE / prefix indexes). Their selectivity is
+    /// already accounted for by the range.
+    pub bound: Vec<ExprNode>,
 }
 
 pub fn index_key_ranges(
@@ -482,7 +538,95 @@ fn dnf_key_ranges(
     if exact {
         consumed.push(dnf.clone());
     }
-    Some((width, KeyRangeAccess { ranges, consumed }))
+    Some((
+        width,
+        KeyRangeAccess {
+            ranges,
+            consumed,
+            bound: Vec::new(),
+        },
+    ))
+}
+
+/// Truncate a string datum to the first `length` characters (bytes for ASCII /
+/// binary charsets), mirroring TiDB `CutDatumByPrefixLen`. Returns the
+/// truncated value, whether it was cut, and whether it already reached the
+/// prefix length exactly.
+fn cut_datum_prefix(
+    value: &Datum,
+    field_type: &sealdb_types::FieldType,
+    length: usize,
+) -> (Datum, bool, bool) {
+    let Datum::Bytes(bytes) = value else {
+        return (value.clone(), false, false);
+    };
+    let byte_counted = field_type.charset.eq_ignore_ascii_case("binary")
+        || field_type.charset.eq_ignore_ascii_case("ascii");
+    if byte_counted {
+        if bytes.len() > length {
+            return (Datum::Bytes(bytes[..length].to_vec()), true, false);
+        }
+        return (value.clone(), false, bytes.len() == length);
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let count = text.chars().count();
+    if count > length {
+        let truncated: String = text.chars().take(length).collect();
+        return (Datum::Bytes(truncated.into_bytes()), true, false);
+    }
+    (value.clone(), false, count == length)
+}
+
+/// Whether a `LIKE` predicate must stay in the cop Selection even when its
+/// leading prefix is encoded into the seek range (TiDB `checker.go`'s
+/// `likeFuncReserve`). Exact literals and full-length trailing `%` under NO PAD
+/// collations are fully covered by the range; prefix indexes, PAD SPACE
+/// collations, `_` and interior/last `%` need the residual filter.
+fn like_condition_reserved(
+    pattern: &pseudo::LikePattern,
+    full_key_part: bool,
+    field_type: &sealdb_types::FieldType,
+) -> bool {
+    if !full_key_part {
+        return true;
+    }
+    if sealdb_util_collate_mode(&field_type.collate).is_pad_space() {
+        return true;
+    }
+    if !pattern.has_wildcard {
+        return false;
+    }
+    pattern.first_underscore || !pattern.wildcard_is_last
+}
+
+fn sealdb_util_collate_mode(collate: &str) -> sealdb_util::collate::CollateMode {
+    sealdb_util::collate::CollateMode::from_name(collate)
+}
+
+/// `col != const` / `NOT (col = const)` on a prefix key part.
+fn is_ne_conjunct(expr: &ExprNode) -> bool {
+    if expr.ne_column_const().is_some() {
+        return true;
+    }
+    match expr {
+        ExprNode::Binary(binary) if binary.op == Op::Ne => {
+            binary.left.eq_key_const().is_some() || binary.right.eq_key_const().is_some()
+        }
+        ExprNode::Unary(unary) if unary.op == Op::Not => unary.expr.eq_key_const().is_some(),
+        _ => false,
+    }
+}
+
+/// `col [NOT] IN (…)` spelled as `NOT IN` or `NOT (col IN (…))`.
+fn not_in_conjunct(expr: &ExprNode) -> Option<&sealdb_parser::ast::expressions::InListExpr> {
+    match expr {
+        ExprNode::InList(list) if list.not => Some(list),
+        ExprNode::Unary(unary) if unary.op == Op::Not => match unary.expr.as_ref() {
+            ExprNode::InList(list) if !list.not => Some(list),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn conjunction_key_ranges(
@@ -503,6 +647,7 @@ fn conjunction_key_ranges(
     // later part turns them into ranges.
     let mut prefixes: Vec<Vec<sealdb_types::Datum>> = vec![Vec::new()];
     let mut consumed: Vec<ExprNode> = Vec::new();
+    let mut bound: Vec<ExprNode> = Vec::new();
     let mut ranges: Vec<pseudo::KeyRange> = Vec::new();
     for (pos, part) in parts.iter().enumerate() {
         // A prefix key part (`c2(1)`) stores only its leading characters, so a
@@ -513,6 +658,21 @@ fn conjunction_key_ranges(
             .columns
             .get(pos)
             .is_some_and(|index_column| !info.index_part_is_full(index_column));
+        let prefix_len: Option<usize> = if prefix_part {
+            index
+                .columns
+                .get(pos)
+                .and_then(|index_column| usize::try_from(index_column.length).ok())
+        } else {
+            None
+        };
+        let mut part_high_prefix = false;
+        // A prefix part reached through an inequality whose bounds collapse to
+        // one truncated prefix value cannot seek later key parts: the original
+        // comparison was a range, so TiDB stops at the prefix part and keeps
+        // later key parts as residual cop filters. An equality (including a
+        // wildcard-free LIKE) still extends the composite key.
+        let mut part_had_range = false;
         // Bounds every conjunct imposes on this key part, intersected.
         let mut bounds_set: Vec<pseudo::Bounds> = Vec::new();
         let mut part_conjuncts: Vec<ExprNode> = Vec::new();
@@ -544,8 +704,93 @@ fn conjunction_key_ranges(
                     )],
                     true,
                 )
-            } else if let Some((name, low, high)) = pseudo::like_prefix_bound(conjunct) {
-                (name, vec![(Some((low, true)), Some((high, false)))], false)
+            } else if prefix_part && is_ne_conjunct(conjunct) {
+                // A prefix key part stores only its leading characters, so
+                // `a != 'v'` cannot carve out the truncated key `v` alone:
+                // values sharing that prefix may still satisfy the predicate.
+                // TiDB keeps the full scan and filters the rows.
+                continue;
+            } else if prefix_part && let Some(in_list) = not_in_conjunct(conjunct) {
+                let column = match in_list.expr.as_ref() {
+                    ExprNode::Column(column) => column.name.clone(),
+                    other => other.expr_key(),
+                };
+                if !column.eq_ignore_ascii_case(&part.column) {
+                    continue;
+                }
+                let length = prefix_len.unwrap_or(usize::MAX);
+                let mut values: Vec<Datum> = Vec::new();
+                let mut unsupported = false;
+                for item in &in_list.list {
+                    let Some(value) = item.const_datum() else {
+                        unsupported = true;
+                        break;
+                    };
+                    if value.is_null() {
+                        unsupported = true;
+                        break;
+                    }
+                    // A literal longer than the prefix cannot be excluded: its
+                    // truncated key also holds longer values that survive.
+                    let (_, cut, _) = cut_datum_prefix(&value, &part.field_type, length);
+                    if cut {
+                        continue;
+                    }
+                    if !values.iter().any(|known| known.compare(&value).is_eq()) {
+                        values.push(value);
+                    }
+                }
+                if unsupported || values.is_empty() {
+                    continue;
+                }
+                values.sort_by(|left, right| left.compare(right));
+                let mut complement: Vec<pseudo::Bounds> = Vec::with_capacity(values.len() + 1);
+                complement.push((Some((Datum::Null, false)), Some((values[0].clone(), false))));
+                for pair in values.windows(2) {
+                    complement.push((
+                        Some((pair[0].clone(), false)),
+                        Some((pair[1].clone(), false)),
+                    ));
+                }
+                complement.push((Some((values[values.len() - 1].clone(), false)), None));
+                if bounds_set.is_empty() {
+                    bounds_set = complement;
+                } else {
+                    pseudo::intersect_sets(&mut bounds_set, &complement);
+                    if bounds_set.is_empty() {
+                        return None;
+                    }
+                }
+                if !bound
+                    .iter()
+                    .any(|used| used.restore_string() == conjunct.restore_string())
+                {
+                    bound.push(conjunct.clone());
+                }
+                continue;
+            } else if let Some(pattern) = pseudo::like_pattern(conjunct) {
+                // An empty prefix with a wildcard (`LIKE '%'` / `'%%'`) covers
+                // the whole index, so the range carries no key bound.
+                if pattern.has_wildcard && pattern.prefix.is_empty() {
+                    continue;
+                }
+                let wildcard = pattern.has_wildcard;
+                // Under NO PAD collations an underscore start is exclusive;
+                // PAD SPACE trims trailing spaces so the start stays inclusive.
+                let low_inclusive = !(pattern.first_underscore
+                    && !sealdb_util_collate_mode(&part.field_type.collate).is_pad_space());
+                let reserved = like_condition_reserved(&pattern, !prefix_part, &part.field_type);
+                let encoded = !reserved;
+                if wildcard && pattern.column.eq_ignore_ascii_case(&part.column) {
+                    part_high_prefix = true;
+                }
+                let low = Datum::Bytes(pattern.prefix.clone());
+                let high = Datum::Bytes(pattern.prefix);
+                (
+                    pattern.column,
+                    vec![(Some((low, low_inclusive)), Some((high, !wildcard)))],
+                    encoded,
+                )
             } else if let Some((name, bounds)) = pseudo::conjunct_bound_sets(conjunct) {
                 (name, bounds, true)
             } else {
@@ -558,6 +803,39 @@ fn conjunction_key_ranges(
             // building the key (`a < 5429` on a DECIMAL column), and drops
             // the points an unsigned part cannot hold.
             let bounds = ranger_bounds(&part.field_type, bounds);
+            if !bounds.iter().all(|(low, high)| {
+                matches!(
+                    (low, high),
+                    (Some((low, true)), Some((high, true)))
+                        if low.compare(high) == std::cmp::Ordering::Equal
+                )
+            }) {
+                part_had_range = true;
+            }
+            // A prefix key part only stores its leading characters, so TiDB
+            // truncates every seek bound to the prefix length (`CutDatumByPrefixLen`).
+            // Cutting a bound (or a start bound already at the prefix length)
+            // makes it inclusive so values sharing that prefix are not missed.
+            let bounds: Vec<pseudo::Bounds> = if let Some(length) = prefix_len {
+                bounds
+                    .into_iter()
+                    .map(|(low, high)| {
+                        let low = low.map(|(value, inclusive)| {
+                            let (value, cut, reaches) =
+                                cut_datum_prefix(&value, &part.field_type, length);
+                            (value, if cut || reaches { true } else { inclusive })
+                        });
+                        let high = high.map(|(value, inclusive)| {
+                            let (value, cut, _) =
+                                cut_datum_prefix(&value, &part.field_type, length);
+                            (value, if cut { true } else { inclusive })
+                        });
+                        (low, high)
+                    })
+                    .collect()
+            } else {
+                bounds
+            };
             // Ranger converts each bound to the column charset; a binary
             // literal that is not valid UTF-8 must surface the conversion
             // error from the cop Selection instead of being seeked as bytes.
@@ -575,6 +853,12 @@ fn conjunction_key_ranges(
                     return None;
                 }
             }
+            if !bound
+                .iter()
+                .any(|used| used.restore_string() == conjunct.restore_string())
+            {
+                bound.push(conjunct.clone());
+            }
             if encoded && !binary_collation_conjunct(conjunct) {
                 part_conjuncts.push(conjunct.clone());
             }
@@ -585,13 +869,14 @@ fn conjunction_key_ranges(
         // `PrefixEqualLen`: a part pinned by `col = const` or an `IN` list
         // (`a IN (1, 2) AND b = 3` → `[1 3,1 3], [2 3,2 3]`) extends the key
         // prefix with every point value.
-        let all_points = bounds_set.iter().all(|(low, high)| {
-            matches!(
-                (low, high),
-                (Some((low, true)), Some((high, true)))
-                    if low.compare(high) == std::cmp::Ordering::Equal
-            )
-        });
+        let all_points = !part_high_prefix
+            && bounds_set.iter().all(|(low, high)| {
+                matches!(
+                    (low, high),
+                    (Some((low, true)), Some((high, true)))
+                        if low.compare(high) == std::cmp::Ordering::Equal
+                )
+            });
         // A comparison on an `ENUM` column selects whole members
         // (`a > 'a'` → members `'b'`, `'c'`; `a = ''` → both the invalid member
         // `0` and the trailing `''` member), so the ranger seeks one point range
@@ -636,6 +921,7 @@ fn conjunction_key_ranges(
                             high: values,
                             low_open: false,
                             high_open: false,
+                            high_prefix: false,
                         });
                     }
                 }
@@ -648,6 +934,25 @@ fn conjunction_key_ranges(
                 .iter()
                 .filter_map(|(low, _)| low.clone().map(|(value, _)| value))
                 .collect();
+            if prefix_part && part_had_range {
+                // The inequality bounds collapsed to one truncated prefix
+                // value; later key parts stay Filters (`Selection(Build)`).
+                for prefix in &prefixes {
+                    for value in &values {
+                        let mut values: Vec<(sealdb_types::Datum, bool)> =
+                            prefix.iter().cloned().map(|value| (value, true)).collect();
+                        values.push((value.clone(), true));
+                        ranges.push(pseudo::KeyRange {
+                            low: values.clone(),
+                            high: values,
+                            low_open: false,
+                            high_open: false,
+                            high_prefix: false,
+                        });
+                    }
+                }
+                break;
+            }
             let mut expanded: Vec<Vec<sealdb_types::Datum>> =
                 Vec::with_capacity(prefixes.len() * values.len());
             for prefix in &prefixes {
@@ -698,6 +1003,7 @@ fn conjunction_key_ranges(
                     high: high_vals,
                     low_open,
                     high_open,
+                    high_prefix: part_high_prefix,
                 });
             }
         }
@@ -720,6 +1026,7 @@ fn conjunction_key_ranges(
                 high: values,
                 low_open: false,
                 high_open: false,
+                high_prefix: false,
             });
         }
         if ranges.is_empty() {
@@ -739,6 +1046,7 @@ fn conjunction_key_ranges(
     Some(KeyRangeAccess {
         ranges: unique,
         consumed,
+        bound,
     })
 }
 
@@ -902,6 +1210,7 @@ pub fn index_access_range(
         && key_ranges.iter().all(|range| {
             !range.low_open
                 && !range.high_open
+                && !range.high_prefix
                 && range.low.len() == index_column_count
                 && range.high.len() == index_column_count
                 && range.low.iter().zip(range.high.iter()).all(|(low, high)| {
@@ -938,8 +1247,13 @@ pub fn index_access_range(
                 )],
                 true,
             )
-        } else if let Some((name, low, high)) = pseudo::like_prefix_bound(conjunct) {
-            (name, vec![(Some((low, true)), Some((high, false)))], false)
+        } else if let Some((name, low, high, high_inclusive)) = pseudo::like_prefix_bound(conjunct)
+        {
+            (
+                name,
+                vec![(Some((low, true)), Some((high, high_inclusive)))],
+                false,
+            )
         } else if let Some((name, bounds)) = pseudo::conjunct_bound_sets(conjunct) {
             (name, bounds, true)
         } else {
@@ -1161,12 +1475,22 @@ pub fn index_access_range(
     // Both the encoded conjuncts the ranger consumed (a DNF of point arms is
     // consumed by `index_key_ranges`, not by the leading-column loop) and the
     // `LIKE 'prefix%'` bounds already feed the range estimate.
+    let covered_index_column = |column: &str| {
+        parts
+            .iter()
+            .any(|part| part.column.eq_ignore_ascii_case(column))
+    };
     let residual: Vec<ExprNode> = conjuncts
         .iter()
+        .filter(|conjunct| {
+            let refs = conjunct.referenced_columns();
+            refs.is_empty() || refs.iter().all(|(_, column)| covered_index_column(column))
+        })
         .filter(|conjunct| {
             !consumed
                 .iter()
                 .chain(bound_conjuncts.iter())
+                .chain(key_access.bound.iter())
                 .any(|used| used.restore_string() == conjunct.restore_string())
         })
         .cloned()
@@ -1201,6 +1525,15 @@ pub fn index_access_range(
     } else {
         pseudo::filter_rows(&residual, rows)
     };
+    let mut bound = key_access.bound;
+    for conjunct in bound_conjuncts {
+        if !bound
+            .iter()
+            .any(|used| used.restore_string() == conjunct.restore_string())
+        {
+            bound.push(conjunct);
+        }
+    }
     Some(IndexAccessRange {
         range: IndexScanRange {
             text: explain_key_ranges_text(info, index, &key_ranges),
@@ -1212,6 +1545,7 @@ pub fn index_access_range(
             keep_order_desc: false,
         },
         consumed,
+        bound,
         ranges,
         key_ranges,
     })

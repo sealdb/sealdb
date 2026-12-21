@@ -9980,8 +9980,19 @@ fn eval_like(expr: &PatternLikeExpr, schema: &[String], row: &[Datum]) -> Result
             }
         }
     }
+    let mode = collation_mode();
     let ci = expr.ci || collation_ci();
-    let matched = like_match(&value.as_bytes(), &pattern.as_bytes(), ci);
+    let matched = match (
+        std::str::from_utf8(&value.as_bytes()),
+        std::str::from_utf8(&pattern.as_bytes()),
+    ) {
+        (Ok(text), Ok(pat)) => {
+            let text: Vec<char> = text.chars().collect();
+            let pat: Vec<char> = pat.chars().collect();
+            like_at_chars(&text, 0, &pat, 0, mode, ci)
+        }
+        _ => like_match(&value.as_bytes(), &pattern.as_bytes(), ci),
+    };
     Ok(bool_datum(if expr.not { !matched } else { matched }))
 }
 

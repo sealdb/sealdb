@@ -648,6 +648,7 @@ impl PlanBuilder {
                         // key here, so the null rejection (`not(isnull(key))`)
                         // for the promoted keys must be derived afterwards.
                         plan = inject_inner_join_null_reject(plan, select, is, current_db);
+                        plan = refine_null_reject_scan_est(plan, current_db, stats, is);
                         // Predicate pushdown rebuilds join nodes, so their
                         // cardinality (derived from the pushed-down children)
                         // has to be recomputed before any aggregate above them.
@@ -666,6 +667,7 @@ impl PlanBuilder {
                     // pushes `not(isnull(c_str))` into each child, including
                     // static PartitionUnion leaves.
                     plan = inject_inner_join_null_reject(plan, select, is, current_db);
+                    plan = refine_null_reject_scan_est(plan, current_db, stats, is);
                     plan =
                         fill_join_est_rows(plan, is, current_db, stats, &query_alias_map(select));
                 }
@@ -15941,6 +15943,34 @@ fn wrap_output_projection(
             };
         }
     }
+    // `SELECT * … ORDER BY a, _tidb_rowid` sorts on a hidden handle column the
+    // output does not name: TiDB keeps the pruning Projection above the Sort
+    // (`Projection t.a, t.b → Sort t.a, t._tidb_rowid → IndexLookUp`) while a
+    // direct `ORDER BY a` scan elides it.
+    if is_star_select(select)
+        && !star_hidden
+        && !global_dirty_scan
+        && matches!(plan, PhysicalPlan::Sort { .. })
+        && select.order_by.iter().any(|item| {
+            item.expr
+                .referenced_columns()
+                .iter()
+                .any(|(_, name)| name.eq_ignore_ascii_case("_tidb_rowid"))
+        })
+    {
+        let prefix = schema_prefix(current_db);
+        let items: Vec<String> = star_columns_for_table(select, None, is, current_db)
+            .into_iter()
+            .map(|(table, col)| format!("{prefix}.{table}.{col}"))
+            .collect();
+        if !items.is_empty() {
+            return PhysicalPlan::Projection {
+                exprs: items,
+                child: Box::new(plan),
+                est_rows: None,
+            };
+        }
+    }
     if is_star_select(select) && !star_hidden && !global_dirty_scan
         || (needs_hash_agg(select) && !reordered_join)
         || needs_window(select)
@@ -17807,7 +17837,20 @@ fn wrap_star_mixed_projection(
     current_db: &str,
 ) -> PhysicalPlan {
     let prefix = schema_prefix(current_db);
+    // ORDER BY a `_tidb_rowid` that the SELECT list does not name: TiDB adds
+    // it to an inner Projection (so the sort sees the handle column) and
+    // remaps the SELECT list through a second Projection above
+    // (`Projection t.a, Column#3->Column#5` over
+    //  `Projection t.a, length(t.a)->Column#3, t._tidb_rowid`).
+    let rowid_order = select.order_by.iter().any(|item| {
+        item.expr
+            .referenced_columns()
+            .iter()
+            .any(|(_, name)| name.eq_ignore_ascii_case("_tidb_rowid"))
+    });
     let mut items: Vec<String> = Vec::new();
+    let mut outer: Vec<String> = Vec::new();
+    let mut inner_cols: Vec<(String, Option<usize>)> = Vec::new();
     let mut star_cols = 0usize;
     let mut next_col = 0usize;
     let mut derived = false;
@@ -17817,29 +17860,97 @@ fn wrap_star_mixed_projection(
                 for (table, col) in
                     star_columns_for_table(select, c.table.as_deref(), is, current_db)
                 {
-                    items.push(format!("{prefix}.{table}.{col}"));
+                    let text = format!("{prefix}.{table}.{col}");
+                    items.push(text.clone());
+                    outer.push(text);
+                    inner_cols.push((col, None));
                     star_cols += 1;
                 }
             }
             ExprNode::Value(v) if matches!(&v.datum, sealdb_types::Datum::Bytes(b) if b == b"*") => {
                 for (table, col) in star_columns_for_table(select, None, is, current_db) {
-                    items.push(format!("{prefix}.{table}.{col}"));
+                    let text = format!("{prefix}.{table}.{col}");
+                    items.push(text.clone());
+                    outer.push(text);
+                    inner_cols.push((col, None));
                     star_cols += 1;
                 }
             }
-            ExprNode::Column(_) => items.push(tidb_scalar_explain(&field.expr, true)),
+            ExprNode::Column(_) => {
+                let text = tidb_scalar_explain(&field.expr, true);
+                items.push(text.clone());
+                outer.push(text);
+                if let ExprNode::Column(c) = &field.expr {
+                    inner_cols.push((c.name.clone(), None));
+                }
+            }
             other => {
                 // TiDB numbers the first derived column after the point get's
                 // output (`…, _tidb_rowid, date_format(...)->Column#4`).
                 if next_col == 0 {
-                    next_col = star_cols + 2;
+                    next_col = if rowid_order {
+                        projection_column_base(&plan, from_table_info(select, is, current_db))
+                    } else {
+                        star_cols + 2
+                    };
                 }
                 let text = projection_expr_explain(other, select, is, current_db);
                 items.push(format!("{text}->Column#{next_col}"));
+                outer.push(format!("Column#{next_col}"));
+                inner_cols.push((String::new(), Some(next_col)));
                 next_col += 1;
                 derived = true;
             }
         }
+    }
+    if !derived && rowid_order {
+        // Star-only SELECT ordered by `_tidb_rowid`: TiDB adds the handle (and
+        // any other sort key) to an inner Projection feeding the Sort, then
+        // drops it again through the output Projection above
+        // (`Projection t.a, t.b` over `Sort` over
+        //  `Projection t.a, t.b, t._tidb_rowid`).
+        let table = select
+            .from
+            .as_ref()
+            .map(|from| from.resolve_name().to_string())
+            .unwrap_or_else(|| "t".to_string());
+        for item in &select.order_by {
+            for (tbl, name) in item.expr.referenced_columns() {
+                if inner_cols
+                    .iter()
+                    .any(|(col, _)| !col.is_empty() && col.eq_ignore_ascii_case(&name))
+                {
+                    continue;
+                }
+                let tbl = tbl.unwrap_or_else(|| table.clone());
+                let text = format!("{prefix}.{tbl}.{name}");
+                if !items.contains(&text) {
+                    items.push(text);
+                }
+                inner_cols.push((name, None));
+            }
+        }
+        let (under, sort_by_info) = match plan {
+            PhysicalPlan::Sort { child, by_info } => (*child, Some(by_info)),
+            other => (other, None),
+        };
+        let inner = PhysicalPlan::Projection {
+            exprs: items,
+            child: Box::new(under),
+            est_rows: None,
+        };
+        let child = match sort_by_info {
+            Some(by_info) => Box::new(PhysicalPlan::Sort {
+                child: Box::new(inner),
+                by_info,
+            }),
+            None => Box::new(inner),
+        };
+        return PhysicalPlan::Projection {
+            exprs: outer,
+            child,
+            est_rows: None,
+        };
     }
     if !derived {
         // A star-only list still needs the Projection for execution (it is
@@ -17849,6 +17960,62 @@ fn wrap_star_mixed_projection(
         return PhysicalPlan::Projection {
             exprs: items,
             child: Box::new(plan),
+            est_rows: None,
+        };
+    }
+    if rowid_order {
+        let table = select
+            .from
+            .as_ref()
+            .map(|from| from.resolve_name().to_string())
+            .unwrap_or_else(|| "t".to_string());
+        for item in &select.order_by {
+            for (tbl, name) in item.expr.referenced_columns() {
+                if inner_cols
+                    .iter()
+                    .any(|(col, _)| !col.is_empty() && col.eq_ignore_ascii_case(&name))
+                {
+                    continue;
+                }
+                let tbl = tbl.unwrap_or_else(|| table.clone());
+                let text = format!("{prefix}.{tbl}.{name}");
+                if !items.contains(&text) {
+                    items.push(text);
+                }
+                inner_cols.push((name, None));
+            }
+        }
+        let inner_len = items.len();
+        let outer_items: Vec<String> = outer
+            .into_iter()
+            .enumerate()
+            .map(|(i, expr)| {
+                if let Some(src) = expr.strip_prefix("Column#") {
+                    format!("Column#{src}->Column#{}", inner_len + 1 + i)
+                } else {
+                    expr
+                }
+            })
+            .collect();
+        let (under, sort_by_info) = match plan {
+            PhysicalPlan::Sort { child, by_info } => (*child, Some(by_info)),
+            other => (other, None),
+        };
+        let inner = PhysicalPlan::Projection {
+            exprs: items,
+            child: Box::new(under),
+            est_rows: None,
+        };
+        let child = match sort_by_info {
+            Some(by_info) => Box::new(PhysicalPlan::Sort {
+                child: Box::new(inner),
+                by_info,
+            }),
+            None => Box::new(inner),
+        };
+        return PhysicalPlan::Projection {
+            exprs: outer_items,
+            child,
             est_rows: None,
         };
     }
@@ -20529,6 +20696,18 @@ fn point_index_is_common_handle(info: &sealdb_meta::TableInfo, index: &str) -> b
     info.common_handle && index.eq_ignore_ascii_case("PRIMARY")
 }
 
+/// Whether every key part stores the whole column value. A prefix key part
+/// (`c3(5)`) stores only its leading characters, so a point lookup on the raw
+/// literal key would also match rows whose full value merely shares the prefix
+/// (`c3 = 'abcde'` returning `'abcdeXXX'`); TiDB keeps an index range with the
+/// predicate re-checked instead of a `Point_Get`/`Batch_Point_Get`.
+fn index_point_get_ok(info: &sealdb_meta::TableInfo, index: &sealdb_meta::IndexInfo) -> bool {
+    index
+        .columns
+        .iter()
+        .all(|part| info.index_part_is_full(part))
+}
+
 /// `a = 1 AND b = 2 …` fully constrains a multi-column unique key → PointGet.
 fn unique_index_eq_point(
     from: &TableName,
@@ -20550,8 +20729,13 @@ fn unique_index_eq_point(
             && !idx.invisible
             && !index_is_multi_valued(info, idx)
             // A unique expression index pins its hidden key just like a plain
-            // unique column (`where a+1 = 3` → `Point_Get`).
-            && (idx.columns.len() > 1 || super::expr_index::has_expression_part(info, idx))
+            // unique column (`where a+1 = 3` → `Point_Get`). A hinted
+            // single-column unique index also chooses `Point_Get` directly
+            // (exact `LIKE`/equality under `USE INDEX`).
+            && index_point_get_ok(info, idx)
+            && (idx.columns.len() > 1
+                || super::expr_index::has_expression_part(info, idx)
+                || only_index.is_some())
             && index_allowed(from, idx.name.o(), only_index)
             && idx
                 .columns
@@ -20625,6 +20809,7 @@ fn dnf_unique_point(
             && !idx.invisible
             && !index_is_multi_valued(info, idx)
             && idx.columns.len() > 1
+            && index_point_get_ok(info, idx)
             && index_allowed(from, idx.name.o(), only_index)
             && super::expr_index::pinned_tuple(info, idx, &arms[0]).is_some()
     })?;
@@ -20790,7 +20975,9 @@ fn in_list_plan(
     }
     for (column, values, total) in lists {
         if let Some(index) = info.find_unique_index_on(&column).filter(|idx| {
-            !index_is_multi_valued(info, idx) && index_allowed(from, idx.name.o(), only_index)
+            !index_is_multi_valued(info, idx)
+                && index_point_get_ok(info, idx)
+                && index_allowed(from, idx.name.o(), only_index)
         }) {
             let planned = resolve_partitions(
                 info,
@@ -20906,6 +21093,7 @@ fn in_list_plan(
         if let Some(index) = info.indices.iter().find(|idx| {
             idx.unique
                 && !idx.invisible
+                && index_point_get_ok(info, idx)
                 && super::expr_index::has_expression_part(info, idx)
                 && index_allowed(from, idx.name.o(), only_index)
         }) && let Some(tuples) = in_list_part_tuples(info, index, &column, &values)
@@ -20935,6 +21123,7 @@ fn in_list_plan(
     let index = info.indices.iter().find(|idx| {
         idx.unique
             && !idx.invisible
+            && index_point_get_ok(info, idx)
             && index_allowed(from, idx.name.o(), only_index)
             && row_in_columns_cover(info, idx, &names)
             && row_in_part_tuples(info, idx, &names, &tuples).is_some()
@@ -21128,6 +21317,7 @@ fn range_point_plan(
             || (index.primary && info.pk_is_handle)
             || index.invisible
             || index_is_multi_valued(info, index)
+            || !index_point_get_ok(info, index)
             || super::expr_index::has_expression_part(info, index)
             || !index_allowed(from, index.name.o(), None)
         {
@@ -55046,6 +55236,76 @@ fn access_plan_inner(
         // clustered PRIMARY as a secondary index path. Only an equality seeks
         // the handle here: an inequality range still weighs secondary indexes
         // first (`col >= c` reads `idx(col)` when that index covers the query).
+        let primary_only_hint = from
+            .use_indexes
+            .iter()
+            .all(|hint| hint.trim_matches('`').eq_ignore_ascii_case("primary"));
+        if info.common_handle
+            && (from.use_indexes.is_empty() || primary_only_hint)
+            && let Some(pk) = info
+                .indices
+                .iter()
+                .find(|idx| idx.primary)
+                .filter(|pk| pk.columns.len() > 1)
+            && pk.columns.first().is_some_and(|part| part.length >= 0)
+            && let Some(selection) = select.selection.as_ref()
+        {
+            let total = table_row_count(stats, from, current_db);
+            let conjuncts = selection.split_cnf();
+            if let Some(access) =
+                super::access_range::index_access_range(info, pk, &conjuncts, total, None)
+            {
+                let residual: Vec<ExprNode> = conjuncts
+                    .iter()
+                    .filter(|conjunct| {
+                        !access
+                            .consumed
+                            .iter()
+                            .any(|used| used.restore_string() == conjunct.restore_string())
+                    })
+                    .cloned()
+                    .collect();
+                let mut plan = partitioned_table_reader(
+                    from,
+                    info,
+                    select.selection.as_ref(),
+                    prune_mode,
+                    stats,
+                    current_db,
+                );
+                if let PhysicalPlan::TableReader {
+                    range_scan,
+                    filter_est,
+                    row_count,
+                    pushed,
+                    ..
+                } = &mut plan
+                {
+                    *row_count = access.range.rows;
+                    *filter_est = clustered_range_rows(from, info, stats, current_db, selection)
+                        .or_else(|| {
+                            Some(sealdb_statistics::pseudo::filter_rows_with_domains(
+                                &conjuncts,
+                                total,
+                                &pseudo_column_domains(info),
+                            ))
+                        });
+                    *pushed = ExprNode::compose_cnf(residual.clone());
+                    let sel_text = ExprNode::compose_cnf(residual)
+                        .map(|filter| super::explain::explain_pushed_filter(&from.name, &filter))
+                        .unwrap_or_default();
+                    let mut text = access.range.text.clone();
+                    if !sel_text.is_empty() {
+                        text.push_str(&format!("\u{1}SEL:{sel_text}"));
+                    }
+                    text.push_str(&format!("\u{1}SCAN:{:.2}", access.range.rows));
+                    *range_scan = Some(consumed_range_scan(&text, &access.consumed, from));
+                }
+                return plan;
+            }
+        }
+        // A full leading clustered PRIMARY KEY column seeks the handle range
+        // only on equality; inequalities keep weighing secondary indexes first.
         if info.common_handle
             && from.use_indexes.is_empty()
             && info
@@ -55058,9 +55318,6 @@ fn access_plan_inner(
             && eqs
                 .iter()
                 .any(|(column, _)| column.eq_ignore_ascii_case(pk_col.name.o()))
-            // A unique secondary index on the prefix column is a single-row
-            // point get (`Point_Get, index:idx(a)`), and TiDB keeps it instead
-            // of scanning the handle range.
             && !info
                 .find_unique_index_on(pk_col.name.o())
                 .is_some_and(|idx| index_allowed(from, idx.name.o(), None))
@@ -55276,7 +55533,7 @@ fn access_plan_inner(
                 }
                 // PointGet needs every column of a unique key constrained; a
                 // composite-key prefix is an index range, not a single row.
-                if index.unique && index.columns.len() == 1 {
+                if index.unique && index.columns.len() == 1 && index_point_get_ok(info, index) {
                     if !point_value_hits_float(info, column, value) {
                         return PhysicalPlan::TableDual { row_count: 0 };
                     }
@@ -57645,19 +57902,36 @@ fn plan_provides_order(
             .indices
             .iter()
             .find(|idx| idx.name.o().eq_ignore_ascii_case(index_name))?;
-        Some(super::expr_index::part_keys(info, index))
+        Some(
+            super::access_range::index_key_parts(info, index)?
+                .into_iter()
+                .map(|part| part.column)
+                .collect(),
+        )
     });
     let keys: Vec<String> = canonical.unwrap_or_else(|| keys.clone());
+    // Equality-constrained key parts have one value across the whole scan, so
+    // `ORDER BY` naming them is trivially satisfied and consumes no ordered
+    // suffix (`a = 1 ORDER BY a, _tidb_rowid` still keeps index order).
+    let fixed_keys: Vec<String> = keys[..fixed.min(keys.len())].to_vec();
     let mut keys = keys[fixed.min(keys.len())..].iter();
     let mut desc_dir: Option<bool> = None;
+    let mut matched_parts = fixed;
     for item in &select.order_by {
         let key = match &item.expr {
             ExprNode::Column(col) => col.name.clone(),
             other => other.expr_key(),
         };
+        if fixed_keys
+            .iter()
+            .any(|fixed| fixed.eq_ignore_ascii_case(&key))
+        {
+            continue;
+        }
         let Some(key_part) = keys.next() else {
             return false;
         };
+        matched_parts += 1;
         if !key_part.eq_ignore_ascii_case(&key) {
             return false;
         }
@@ -57675,7 +57949,7 @@ fn plan_provides_order(
     // A trailing prefix index key only gives partial order (`TopN` still
     // finishes the truncated tail), never full keep-order.
     if let Some((_, index)) = lookup_index_info(is, table_name, index_name, current_db) {
-        let end = fixed + select.order_by.len();
+        let end = matched_parts;
         if end > 0
             && index
                 .columns

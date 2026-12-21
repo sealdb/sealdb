@@ -2,4 +2,4 @@
 
 mod unicode_ci_data_generated;
 
-pub use unicode_ci_data_generated::WEIGHT_SUBSET;
+pub use unicode_ci_data_generated::{long_rune_weight, weight};

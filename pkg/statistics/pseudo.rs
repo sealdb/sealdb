@@ -36,6 +36,10 @@ pub struct KeyRange {
     pub high: Vec<(Datum, bool)>,
     pub low_open: bool,
     pub high_open: bool,
+    /// The last high bound came from a `LIKE 'prefix%'` pattern: its printed
+    /// key is TiDB's `KeyWithoutTrimRightSpace(prefix)` with the last non-0xFF
+    /// byte incremented (rather than encoding the bumped literal).
+    pub high_prefix: bool,
 }
 
 impl KeyRange {
@@ -47,6 +51,7 @@ impl KeyRange {
             high: bounds,
             low_open: false,
             high_open: false,
+            high_prefix: false,
         }
     }
 
@@ -54,6 +59,7 @@ impl KeyRange {
     pub fn is_point(&self) -> bool {
         !self.low_open
             && !self.high_open
+            && !self.high_prefix
             && self.low.len() == self.high.len()
             && self
                 .low
@@ -67,7 +73,7 @@ impl KeyRange {
     }
 
     fn high_exclusive(&self) -> bool {
-        !self.high_open && self.high.last().is_some_and(|(_, inc)| !*inc)
+        self.high_prefix || (!self.high_open && self.high.last().is_some_and(|(_, inc)| !*inc))
     }
 
     /// `ranger.Range.PrefixEqualLen`: leading key parts both sides pin to the
@@ -75,6 +81,9 @@ impl KeyRange {
     pub fn prefix_equal_len(&self, key_len: usize) -> usize {
         let mut len = 0;
         while len < key_len {
+            if self.high_prefix && len + 1 == self.high.len() {
+                break;
+            }
             let (Some((low, low_inc)), Some((high, high_inc))) =
                 (self.low.get(len), self.high.get(len))
             else {
@@ -178,7 +187,12 @@ pub fn index_key_ranges_rows(
         } else {
             range.low.get(index)
         };
-        let mut count = column_range_rows(table_rows, low, range.high.get(index));
+        let high = range.high.get(index);
+        let mut count = if range.high_prefix && index + 1 == range.high.len() {
+            table_rows / PSEUDO_BETWEEN_RATE
+        } else {
+            column_range_rows(table_rows, low, high)
+        };
         if count > table_rows {
             count = table_rows;
         }
@@ -363,8 +377,11 @@ pub fn conjunct_bound_sets(expr: &ExprNode) -> Option<(String, Vec<Bounds>)> {
         let above = (Some((value, false)), None);
         return Some((column, vec![below, above]));
     }
-    if let Some((column, low, high)) = like_prefix_bound(expr) {
-        return Some((column, vec![(Some((low, true)), Some((high, false)))]));
+    if let Some((column, low, high, high_inclusive)) = like_prefix_bound(expr) {
+        return Some((
+            column,
+            vec![(Some((low, true)), Some((high, high_inclusive)))],
+        ));
     }
     if let Some((column, op, value)) = expr.column_cmp_const() {
         if op == Op::Ne {
@@ -444,11 +461,25 @@ fn cmp_bounds(op: Op, value: Datum) -> Option<Vec<Bounds>> {
     })
 }
 
-/// `expr LIKE 'prefix%'`: the leading literal bytes of a literal pattern seek
-/// `[prefix, prefix_next)`. A prefix shorter than the whole pattern keeps the
-/// LIKE as a residual filter (the range alone matches extra rows), so callers
-/// must not consume the conjunct.
-pub fn like_prefix_bound(expr: &ExprNode) -> Option<(String, Datum, Datum)> {
+/// Parsed literal `LIKE` pattern: the column and the literal prefix before
+/// the first wildcard (`%` or `_`, unescaped). `has_wildcard` distinguishes
+/// an exact literal (`LIKE 'aa'`) from a range pattern (`LIKE 'aa%'`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LikePattern {
+    pub column: String,
+    pub prefix: Vec<u8>,
+    pub has_wildcard: bool,
+    /// The first wildcard is `_` (a range start must stay exclusive under
+    /// NO PAD collations; PAD SPACE keeps it inclusive).
+    pub first_underscore: bool,
+    /// A wildcard (`%` or `_`) appears anywhere after the first one.
+    pub more_wildcards: bool,
+    /// The first wildcard is the final byte of the pattern (`prefix%`).
+    pub wildcard_is_last: bool,
+}
+
+/// Parse the literal prefix of a `col LIKE 'pattern'` conjunct.
+pub fn like_pattern(expr: &ExprNode) -> Option<LikePattern> {
     let ExprNode::Like(like) = expr else {
         return None;
     };
@@ -463,12 +494,20 @@ pub fn like_prefix_bound(expr: &ExprNode) -> Option<(String, Datum, Datum)> {
         return None;
     };
     let mut prefix: Vec<u8> = Vec::new();
-    let mut wildcard = false;
+    let mut has_wildcard = false;
+    let mut first_underscore = false;
+    let mut more_wildcards = false;
+    let mut wildcard_is_last = false;
     let mut index = 0;
     while index < pattern.len() {
         match pattern[index] {
             b'%' | b'_' => {
-                wildcard = true;
+                has_wildcard = true;
+                first_underscore = pattern[index] == b'_';
+                more_wildcards = pattern[index + 1..]
+                    .iter()
+                    .any(|b| *b == b'%' || *b == b'_');
+                wildcard_is_last = index + 1 == pattern.len();
                 break;
             }
             // MySQL escapes: `\%`, `\_`, `\\`.
@@ -481,7 +520,42 @@ pub fn like_prefix_bound(expr: &ExprNode) -> Option<(String, Datum, Datum)> {
         }
         index += 1;
     }
-    if !wildcard || prefix.is_empty() {
+    Some(LikePattern {
+        column,
+        prefix,
+        has_wildcard,
+        first_underscore,
+        more_wildcards,
+        wildcard_is_last,
+    })
+}
+
+/// `expr LIKE 'prefix%'`: the leading literal bytes of a literal pattern seek
+/// `[prefix, prefix_next)`. A pattern without wildcards is an exact point
+/// `[pattern, pattern]` (the bounds are returned with `high_inclusive = true`).
+/// A prefix shorter than the whole pattern keeps the LIKE as a residual filter
+/// (the range alone matches extra rows), so callers must not consume the
+/// conjunct.
+pub fn like_prefix_bound(expr: &ExprNode) -> Option<(String, Datum, Datum, bool)> {
+    let pattern = like_pattern(expr)?;
+    let LikePattern {
+        column,
+        prefix,
+        has_wildcard,
+        ..
+    } = pattern;
+    if !has_wildcard {
+        // A literal pattern with no wildcards compares as an equality point
+        // (`a LIKE 'aa'` seeks `range:["\x00A\x00A","\x00A\x00A"]`). Under a
+        // PAD SPACE collation trailing spaces fold away in the encoded key.
+        return Some((
+            column,
+            Datum::Bytes(prefix.clone()),
+            Datum::Bytes(prefix),
+            true,
+        ));
+    }
+    if prefix.is_empty() {
         return None;
     }
     // Next prefix: bump the last byte that is not already saturated.
@@ -489,7 +563,7 @@ pub fn like_prefix_bound(expr: &ExprNode) -> Option<(String, Datum, Datum)> {
     while let Some(last) = upper.pop() {
         if last < 0xff {
             upper.push(last + 1);
-            return Some((column, Datum::Bytes(prefix), Datum::Bytes(upper)));
+            return Some((column, Datum::Bytes(prefix), Datum::Bytes(upper), false));
         }
     }
     None
@@ -840,8 +914,24 @@ fn quote_go_string(bytes: &[u8]) -> String {
                 out.push_str("\\\\");
                 index += 1;
             }
+            b'\x07' => {
+                out.push_str("\\a");
+                index += 1;
+            }
+            b'\x08' => {
+                out.push_str("\\b");
+                index += 1;
+            }
             b'\t' => {
                 out.push_str("\\t");
+                index += 1;
+            }
+            b'\x0b' => {
+                out.push_str("\\v");
+                index += 1;
+            }
+            b'\x0c' => {
+                out.push_str("\\f");
                 index += 1;
             }
             b'\n' => {
@@ -1009,6 +1099,16 @@ pub fn filter_rows_with_domains(
             total *= SELECTION_FACTOR;
             continue;
         };
+        // A cast around the column (`cast(c, double) = 0`) cannot build a
+        // range on the column: TiDB keeps the default selection factor.
+        if !conjunct
+            .referenced_columns()
+            .iter()
+            .any(|(_, name)| name.eq_ignore_ascii_case(&column))
+        {
+            total *= SELECTION_FACTOR;
+            continue;
+        }
         if let Some(domain) = domain_for(domains, &column) {
             ranges = clamp_ranges_to_domain(ranges, *domain);
         }
@@ -1600,6 +1700,7 @@ mod tests {
             high: vec![(int(1), true)],
             low_open: false,
             high_open: true,
+            high_prefix: false,
         }
     }
 
@@ -1612,6 +1713,7 @@ mod tests {
                 high: vec![(int(1), true), (int(5), false)],
                 low_open: true,
                 high_open: false,
+                high_prefix: false,
             }),
             "[1 -inf,1 5)"
         );

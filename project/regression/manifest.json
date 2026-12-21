@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 220,
+      "green": 221,
       "in_progress": 1,
       "local": 9,
-      "pending": 23
+      "pending": 22
     },
     "by_wave": {
       "D": 2,
@@ -2176,7 +2176,7 @@
     {
       "name": "planner/core/range_scan_for_like",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/range_scan_for_like.test",
       "result": "r/planner/core/range_scan_for_like.result",
       "has_result": true,

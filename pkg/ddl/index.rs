@@ -531,10 +531,11 @@ pub(crate) fn backfill_index(
                 .collect();
             // Unique indexes omit the handle from the key; a second row with the
             // same indexed values is 1062 even during write-reorg backfill.
+            let key_vals = info.index_key_values(index, &idx_vals);
             let ikey = encode_index_key_collated(
                 physical_id,
                 index.id,
-                &idx_vals,
+                &key_vals,
                 handle,
                 index.unique,
                 &info.index_collations(index),
@@ -614,10 +615,11 @@ pub fn recover_index(
                         .unwrap_or(Datum::Null)
                 })
                 .collect();
+            let key_vals = info.index_key_values(index, &idx_vals);
             let ikey = encode_index_key_collated(
                 physical_id,
                 index.id,
-                &idx_vals,
+                &key_vals,
                 handle,
                 index.unique,
                 &info.index_collations(index),

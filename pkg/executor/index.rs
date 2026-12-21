@@ -162,10 +162,11 @@ pub(crate) fn write_index_keys(
         // so the row never conflicts with itself.
         let mut written: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         for entry in index_value_variants(info, index, values) {
+            let key_entry = info.index_key_values(index, &entry);
             let key = encode_index_key_collated(
                 physical_id,
                 index.id,
-                &entry,
+                &key_entry,
                 handle,
                 index.unique,
                 &info.index_collations(index),
@@ -217,10 +218,11 @@ pub(crate) fn delete_index_keys(
             continue;
         }
         for entry in index_value_variants(info, index, values) {
+            let key_entry = info.index_key_values(index, &entry);
             let key = encode_index_key_collated(
                 physical_id,
                 index.id,
-                &entry,
+                &key_entry,
                 handle,
                 index.unique,
                 &info.index_collations(index),
