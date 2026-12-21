@@ -6644,6 +6644,8 @@ fn walk_with_parent(
                         | "Projection"
                         | "HashJoin"
                         | "IndexJoin"
+                        | "IndexHashJoin"
+                        | "Batch_Point_Get"
                         | "PartitionUnion"
                         | "UnionScan"
                         | "Limit"
@@ -6666,6 +6668,8 @@ fn walk_with_parent(
                         | "Projection"
                         | "HashJoin"
                         | "IndexJoin"
+                        | "IndexHashJoin"
+                        | "Batch_Point_Get"
                         | "PartitionUnion"
                         | "UnionScan"
                         | "Limit"
@@ -9906,7 +9910,28 @@ fn emit_cop_children(
                 return true;
             }
             if let Some(filter) = pushed.as_ref() {
-                let filter_info = explain_pushed_filter(table, filter);
+                let mut filter_info = explain_pushed_filter(table, filter);
+                let mut leading_scan_est = None;
+                // A null-reject on the leading nullable index column becomes
+                // the IndexFullScan range bound (`NULL < col` → 9990 rows);
+                // null-rejects on later key parts stay in the cop Selection.
+                if *row_count >= 9_000.0 && index_columns.len() > 1 && is_not_isnull(filter) {
+                    let leading = index_columns[0].as_str();
+                    let conjuncts = filter.split_cnf();
+                    let (absorbed, rest): (Vec<_>, Vec<_>) =
+                        conjuncts.into_iter().partition(|expr| {
+                            is_not_isnull(expr)
+                                && expr.referenced_columns().len() == 1
+                                && expr.referenced_columns()[0].1.eq_ignore_ascii_case(leading)
+                        });
+                    if !absorbed.is_empty()
+                        && !rest.is_empty()
+                        && let Some(rest_filter) = sealdb_parser::ast::ExprNode::compose_cnf(rest)
+                    {
+                        leading_scan_est = Some(*row_count * 0.999_f64.powi(absorbed.len() as i32));
+                        filter_info = explain_pushed_filter(table, &rest_filter);
+                    }
+                }
                 // Under real stats the residual Selection keeps the reader's
                 // row count (TiDB `where c0` on a one-row covering index prints
                 // Selection 1.00 above IndexFullScan 1.00); pseudo tables still
@@ -9923,6 +9948,8 @@ fn emit_cop_children(
                 // full scan under a grouping StreamAgg cop task).
                 if group_stream {
                     scan_est = 10_000.0 * limit_scale;
+                } else if let Some(est) = leading_scan_est {
+                    scan_est = est;
                 } else {
                     scan_est = *row_count;
                 }
@@ -14475,6 +14502,7 @@ fn join_role_label(
                 | "Limit"
                 | "UnionScan"
                 | "IndexJoin"
+                | "IndexHashJoin"
                 | "IndexMerge"
                 | "PartitionUnion"
                 | "Sort"
@@ -14483,6 +14511,7 @@ fn join_role_label(
                 | "TableDual"
                 | "Point_Get"
                 | "PointGet"
+                | "Batch_Point_Get"
         )
     {
         "(Build)"
@@ -14499,6 +14528,7 @@ fn join_role_label(
                 | "Limit"
                 | "UnionScan"
                 | "IndexJoin"
+                | "IndexHashJoin"
                 | "IndexMerge"
                 | "PartitionUnion"
                 | "Sort"

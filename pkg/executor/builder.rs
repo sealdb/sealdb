@@ -695,6 +695,7 @@ impl ExecutorBuilder {
                 partition_names,
                 desc,
                 consumed,
+                handles,
                 ..
             } => {
                 let select = stmt
@@ -764,9 +765,23 @@ impl ExecutorBuilder {
                         .collect::<Option<Vec<_>>>()
                         .ok_or_else(|| Error::unsupported("batch point get key values"))?
                 } else if tuple_columns.is_empty() {
-                    selection
+                    let values = selection
                         .and_then(|expr| expr.in_const_on(column))
-                        .ok_or_else(|| Error::unsupported("batch point get without IN list"))?
+                        .or_else(|| {
+                            // Join-side condition derivation pushes a
+                            // necessary `pk IN (...)` into the side access
+                            // path without keeping it in the original WHERE
+                            // (e.g. an OR over both join sides). Recover the
+                            // handle batch from the plan's deduped handles.
+                            (!handles.is_empty()).then(|| {
+                                handles
+                                    .iter()
+                                    .map(|handle| sealdb_types::Datum::I64(*handle))
+                                    .collect()
+                            })
+                        })
+                        .ok_or_else(|| Error::unsupported("batch point get without IN list"))?;
+                    values
                         .into_iter()
                         .map(|value| key_values(&[(column.clone(), value)]))
                         .collect::<Option<Vec<_>>>()

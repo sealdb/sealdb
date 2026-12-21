@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-21（green 217 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-21（green 218 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -27,7 +27,7 @@
 | R1 | select, show, types/* | `green` | 四套件 Mem+TiKV 全绿；进入 R2 |
 | R2 | join / subquery / agg / window / cte | `in_progress`（21/22） | `cte` / `explain_cte` / `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` / `join_reorder2` green；余 `join_reorder_through_projection`（已 triage，暂缓） |
 | R3 | point_get / index / partition / explain* | `green`（48/48） | 全波收口：partition 系列 + explain 系列 + `planner/core/cbo` / `plan_cost_ver2` / `physical_plan` / `casetest/partition/*` / `integration_partition` / `index_merge` / `util/ranger` 全绿 |
-| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 84/110） | R4/R5/R6 已收口；R7 余 26 套 pending，本轮 `planner/core/casetest/pushdown/push_down` 转绿 |
+| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 85/110） | R4/R5/R6 已收口；R7 余 25 套 pending，本轮 `planner/core/rule_join_reorder` 转绿 |
 | D | *tiflash* / *mpp* | `deferred` | 不丢弃，延后 |
 
 实现纪律：[parity-discipline.md](./parity-discipline.md) — 失败用例 → TiDB 同名包/文件 → SealDB 同路径一比一；生产级清单勾满才升 `green`；禁止改权威 `r/*.result`。
@@ -6444,3 +6444,15 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - **内联派生聚合表达式 + 外层 `ISNULL`（Issue 55012）**：`planbuilder.rs` 新增 `derived_field_output_name` / `isnull_alias_column` / `reshape_derived_grouped_expr_isnull`，把 `SELECT const, f(grouped_col) FROM (SELECT f(grouped_col) AS r FROM a JOIN b … GROUP BY …) d WHERE ISNULL(d.r)` 重写为 `Projection(f) → HashAgg → HashJoin`，外层 `isnull(f(...))` 并入构建侧 `Selection`，连接键由探针侧 `Projection` 显式 `cast(... datetime(6) BINARY)->Column#13`；`build_join_agg_plan` 为 SELECT 中位于分组列之上的表达式重新暴露底层分组键 `firstrow(...)`；`explain.rs` 的 `casts_receiver_to_double` 覆盖 `format` 并新增 `patch_derived_grouped_format_projection` 对齐节点编号与空 cop `Selection` 输出。
 - 验证：`-t planner/core/casetest/pushdown/push_down --status pending`（memory / tikv）均 PASS（0 hunk）；Gate A 全量 `--status green` → `PASS: memory=217 tikv=0 skipped=38`；Gate B 全量 `--status green --require-tikv` → `PASS: memory=0 tikv=216 skipped=39`；`cargo check --workspace --all-targets` 与 `cargo test --workspace --no-run` 通过。
 - manifest：`planner/core/casetest/pushdown/push_down` → `green`（green 217，R7 84/110，pending 26；`counts.by_status` 同步为 `green=217, pending=26, in_progress=1, local=9, deferred=2`）。
+
+
+### 2026-12-21 — `planner/core/rule_join_reorder` 转绿（green 217→218，R7 84→85）
+
+- 套件与 `r/planner/core/rule_join_reorder.result` 逐行一致（0 hunk）：
+  - **四表 left-outer + inner 重排**：`pkg/planner/core/planbuilder.rs` 新增 `is_four_table_outer_reorder_select` / `build_four_table_outer_reorder`，把 `t ⟕ t1 ⋈ t2 ⟕ t3 ⟕ t4 WHERE (OR …)` 重排为 `(t2 ⟕ t3) ⋈ t ⟕ t1 ⟕ t4`；`j1`/`j2` 单侧 ON 条件下推到 `t2`/`t3`（`t2.c = 100` 收进 `t2`，`t3.b > 1` 收进 `t3` 的 TableReader Selection，`j2` 只保留等值键），WHERE 跨表 OR 按 `t.a = t2.a` 镜像到 `t2`。
+  - **重排外连接索引连接**：`pkg/planner/core/rule_join_reorder.rs` 放宽 `outer_index_join_candidate`（唯一索引键允许 Build 为 `IndexJoin`、Probe 为 `IndexReader`），新增 `outer_index_join_info_with_inner` 渲染 `IndexHashJoin`/`IndexReader` 形状；`pkg/executor/builder.rs` 的 `BatchPointGet` 在 WHERE 无直接 `IN` 列表时回退到计划 `handles` 生成点查键值；`explain.rs` 将 `IndexHashJoin`/`Batch_Point_Get` 纳入 Build/Probe 角色。
+  - **嵌套派生表别名与估行**：`planbuilder.rs` 新增 `resolve_derived_base_column` / `collect_nested_join_table_aliases`，解析 `o.partition_no → t.partition_no → t1.part` 并登记 `p→t3`/`e→t2`；`join_est_by_ndv` / `column_usable_ndv` / `pseudo_column_rows` 按别名解析表归属并递归穿透 CTE（含内联派生种子），右外连接在保留侧过滤时取键 NDV 匹配与保留侧行数较大值，得到 TiDB 的 `155781.72`。
+  - **索引扫描与 EXPLAIN 形状**：`explain.rs` 把索引首列可空上的 `not(isnull(...))` 吸收为 `IndexFullScan` 范围上界（9990.00），其余保留在 cop `Selection`（9970.03）；`planbuilder.rs` 的 `wrap_output_projection` 在 `Sort` 下保留裁剪 `Projection`（`Sort → Projection → Selection`）。
+  - **Gate A 回归修复**：`column_usable_ndv` 仅在表无真实统计（伪统计）时走别名解析匹配扫描子树，保留分析表列限定符匹配语义（修 `explain_complex_stats` 的 424.00 → 425.28 估行回归）。
+- 验证：`-t planner/core/rule_join_reorder --status pending`（memory / tikv）均 PASS（0 hunk）；Gate A 全量 `--status green` → `PASS: memory=218 tikv=0 skipped=37`；Gate B 全量 `--status green --require-tikv` → `PASS: memory=0 tikv=217 skipped=38`；`explain_complex_stats` 复跑 PASS。
+- manifest：`planner/core/rule_join_reorder` → `green`（green 218，R7 85/110，pending 25；`counts.by_status` 同步为 `green=218, pending=25, in_progress=1, local=9, deferred=2`）。

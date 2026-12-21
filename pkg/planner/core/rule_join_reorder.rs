@@ -175,8 +175,15 @@ pub fn outer_index_join_candidate(
     // Step 1 keeps to a plain `LEFT JOIN` whose probe side is still a base-table
     // scan. A `RIGHT JOIN` needs the operand mirror `SwapJoinSides` performs
     // first, and a probe side that is already an index reader / point get is
-    // the `INL_JOIN` hint path's job.
-    if tp != JoinType::LeftOuter || !is_single_table_side(build) || !is_probe_table_scan(probe) {
+    // the `INL_JOIN` hint path's job. A reordered outer join whose build side
+    // is itself an inner index join may seek a unique secondary index on the
+    // probe side (cover scan `IndexReader`).
+    let build_ok = is_single_table_side(build)
+        || (key == OuterIndexJoinKey::UniqueIndex
+            && matches!(build, PhysicalPlan::IndexJoin { .. }));
+    let probe_ok = is_probe_table_scan(probe)
+        || (key == OuterIndexJoinKey::UniqueIndex && is_index_reader(probe));
+    if tp != JoinType::LeftOuter || !build_ok || !probe_ok {
         return None;
     }
     if !(build_rows.is_finite() && build_rows >= 1.0)
@@ -255,6 +262,34 @@ pub fn outer_index_join_info(
     other_cond: &[String],
     index_hash: bool,
 ) -> String {
+    outer_index_join_info_with_inner(
+        schema,
+        "left outer join",
+        "TableReader",
+        outer_table,
+        inner_table,
+        outer_keys,
+        inner_keys,
+        other_cond,
+        index_hash,
+    )
+}
+
+/// General index-join ExplainInfo: the join kind (`left outer join` / `inner
+/// join`) and the probe operator (`TableReader` / `IndexReader`) vary between
+/// clustered-handle probes, unique-index probes and inner index hash joins.
+#[allow(clippy::too_many_arguments)]
+pub fn outer_index_join_info_with_inner(
+    schema: &str,
+    join_kind: &str,
+    inner_kind: &str,
+    outer_table: &str,
+    inner_table: &str,
+    outer_keys: &[&str],
+    inner_keys: &[&str],
+    other_cond: &[String],
+    index_hash: bool,
+) -> String {
     let outer = outer_keys
         .iter()
         .map(|key| format!("{schema}.{outer_table}.{key}"))
@@ -272,7 +307,7 @@ pub fn outer_index_join_info(
         .collect::<Vec<_>>();
     equal.sort();
     let mut info = format!(
-        "left outer join, inner:TableReader, outer key:{outer}, inner key:{inner}, equal cond:{}",
+        "{join_kind}, inner:{inner_kind}, outer key:{outer}, inner key:{inner}, equal cond:{}",
         equal.join(", ")
     );
     if !other_cond.is_empty() {
