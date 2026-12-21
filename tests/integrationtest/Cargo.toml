@@ -24,4 +24,5 @@ sealdb-kv.workspace = true
 sealdb-parser.workspace = true
 sealdb-privilege.workspace = true
 sealdb-session.workspace = true
+sealdb-statistics.workspace = true
 sealdb-store.workspace = true

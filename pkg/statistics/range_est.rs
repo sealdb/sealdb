@@ -50,6 +50,61 @@ pub struct StatsRange {
     pub high: Option<(Datum, bool)>,
 }
 
+/// One key column of an index when estimating a composite index range
+/// (TiDB `expression.Column` + `model.IndexColumn` in `expBackoffEstimation`).
+#[derive(Clone, Debug)]
+pub struct IndexKeyColumn {
+    pub column: String,
+    pub field_type: FieldType,
+    /// Prefix length in characters for a `col(N)` index part.
+    pub prefix_len: Option<usize>,
+}
+
+/// A composite index range in TiDB `ranger.Range` shape: `low` / `high`
+/// carry the pinned key parts (`bool` = inclusive) and `low_open` / `high_open`
+/// mark a `MinNotNull` / `MaxValue` sentinel after the pinned prefix (TiDB
+/// `extendBound`).
+#[derive(Clone, Debug)]
+pub struct IndexKeyRange {
+    pub low: Vec<(Datum, bool)>,
+    pub high: Vec<(Datum, bool)>,
+    pub low_open: bool,
+    pub high_open: bool,
+}
+
+#[derive(Clone, Debug)]
+enum RangeBound {
+    MinNotNull,
+    Value(Datum),
+    MaxValue,
+}
+
+impl RangeBound {
+    fn rank(&self) -> u8 {
+        match self {
+            RangeBound::MinNotNull => 1,
+            RangeBound::Value(Datum::Null) => 0,
+            RangeBound::Value(_) => 2,
+            RangeBound::MaxValue => 3,
+        }
+    }
+
+    fn compare(&self, other: &RangeBound) -> std::cmp::Ordering {
+        let (a, b) = (self.rank(), other.rank());
+        if a != b {
+            return a.cmp(&b);
+        }
+        match (self, other) {
+            (RangeBound::Value(x), RangeBound::Value(y)) => x.compare(y),
+            _ => std::cmp::Ordering::Equal,
+        }
+    }
+
+    fn is_null(&self) -> bool {
+        matches!(self, RangeBound::Value(Datum::Null))
+    }
+}
+
 impl StatsRange {
     pub fn point(value: Datum) -> Self {
         Self {
@@ -544,6 +599,19 @@ impl IndexStats {
         }
         0.0
     }
+
+    /// TiDB `Histogram.LocateBucket` bucket index for an encoded key.
+    fn locate_bucket(&self, value: &[u8]) -> usize {
+        let Some(hist) = &self.histogram else {
+            return 0;
+        };
+        for (i, bucket) in hist.buckets.iter().enumerate() {
+            if bucket.upper.as_slice() >= value {
+                return i;
+            }
+        }
+        hist.buckets.len().saturating_sub(1)
+    }
 }
 
 impl ColumnStats {
@@ -561,66 +629,145 @@ impl ColumnStats {
         field_type: Option<&FieldType>,
     ) -> Option<f64> {
         let hist = self.histogram.as_ref()?;
+        let v2 = self.stats_ver >= 2;
+        let topn_total = if v2 {
+            self.topn
+                .as_ref()
+                .map(|t| t.items.iter().map(|(_, c)| *c as f64).sum::<f64>())
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let hist_notnull = hist.not_null_count();
+        let notnull = hist_notnull + topn_total;
+        let null_count = self.null_count as f64;
+        let total = notnull + null_count;
+        if matches!(
+            (&range.low, &range.high),
+            (Some((Datum::Null, true)), Some((Datum::Null, true)))
+        ) {
+            let mut count = null_count.clamp(0.0, total);
+            if total > 0.0 && realtime > 0.0 {
+                count *= realtime / total;
+            }
+            return Some(count.clamp(0.0, realtime.max(count)));
+        }
         if hist.buckets.is_empty() {
             // TopN-only statistics (`BuildHistAndTopN` skips bucket building
             // when the TopN holds every distinct value): the range estimate is
             // `TopN.BetweenCount`, clamped like TiDB
-            // (`GetColumnRowCount` keeps at least one row).
+            // (`GetColumnRowCount` keeps at least one row). Version-1 analysis
+            // still stores all distinct rows in TopN, so its total rows come
+            // from TopN rather than the empty histogram.
+            let topn_count = self
+                .topn
+                .as_ref()
+                .map(|t| t.items.iter().map(|(_, c)| *c as f64).sum::<f64>())
+                .unwrap_or(0.0);
+            let topn_total_rows = hist_notnull + topn_count + null_count;
             let count = self.topn_range_row_count(
                 range.low.as_ref().map(|(d, inc)| (d, *inc)),
                 range.high.as_ref().map(|(d, inc)| (d, *inc)),
             );
+            let mut count = count.clamp(0.0, topn_total_rows);
+            if topn_total_rows > 0.0 && realtime > 0.0 {
+                count *= realtime / topn_total_rows;
+            }
             return Some(count.clamp(1.0, realtime.max(1.0)));
         }
-        let notnull = hist.not_null_count();
-        let equal = |value: &Datum| -> f64 {
-            if let Some(count) = self.eq_from_topn(value) {
-                return count;
-            }
-            // TiDB `equalRowCountOnColumn`: stats version 1 sizes an equality
-            // from the CM sketch (`QueryValue`) before it ever looks at a
-            // bucket, so `bm = 0` reports the sketch's 994 rows instead of the
-            // histogram's 489-value prefix count.
-            if let Some(sketch) = &self.cm_sketch
-                && let Some(count) = sketch_point_count(sketch, field_type, value)
-            {
-                return count;
-            }
-            hist.equal_row_count(kind, value).unwrap_or(0.0)
-        };
-        let mut count: f64 = match (&range.low, &range.high) {
-            (None, None) => notnull,
-            (None, Some((high, high_inc))) => {
-                let mut count = hist.less_row_count(kind, high);
-                if *high_inc {
-                    count += equal(high);
+        if !v2 {
+            let notnull = hist_notnull;
+            let equal = |value: &Datum| -> f64 {
+                if let Some(count) = self.eq_from_topn(value) {
+                    return count;
                 }
-                count
-            }
-            (Some((low, low_inc)), None) => {
-                let mut count = notnull - hist.less_row_count(kind, low);
-                if !*low_inc {
-                    count -= equal(low);
+                // TiDB `equalRowCountOnColumn`: stats version 1 sizes an equality
+                // from the CM sketch (`QueryValue`) before it ever looks at a
+                // bucket, so `bm = 0` reports the sketch's 994 rows instead of the
+                // histogram's 489-value prefix count.
+                if let Some(sketch) = &self.cm_sketch
+                    && let Some(count) = sketch_point_count(sketch, field_type, value)
+                {
+                    return count;
                 }
-                count
-            }
-            (Some((low, low_inc)), Some((high, high_inc))) => {
-                if low.compare(high) == std::cmp::Ordering::Equal && *low_inc && *high_inc {
-                    equal(low)
-                } else {
-                    let mut count = hist.between_row_count(kind, low, high);
-                    if !*low_inc {
-                        count -= equal(low);
-                    }
+                hist.equal_row_count(kind, value).unwrap_or(0.0)
+            };
+            let mut count: f64 = match (&range.low, &range.high) {
+                (None, None) => notnull,
+                (None, Some((high, high_inc))) => {
+                    let mut count = hist.less_row_count(kind, high);
                     if *high_inc {
                         count += equal(high);
                     }
                     count
                 }
+                (Some((low, low_inc)), None) => {
+                    let mut count = notnull - hist.less_row_count(kind, low);
+                    if !*low_inc {
+                        count -= equal(low);
+                    }
+                    count
+                }
+                (Some((low, low_inc)), Some((high, high_inc))) => {
+                    if low.compare(high) == std::cmp::Ordering::Equal && *low_inc && *high_inc {
+                        equal(low)
+                    } else {
+                        let mut count = hist.between_row_count(kind, low, high);
+                        if !*low_inc {
+                            count -= equal(low);
+                        }
+                        if *high_inc {
+                            count += equal(high);
+                        }
+                        count
+                    }
+                }
+            };
+            count = count.clamp(0.0, notnull + self.null_count as f64);
+            let total = notnull + self.null_count as f64;
+            if total > 0.0 && realtime > 0.0 {
+                count *= realtime / total;
+            }
+            return Some(count.clamp(0.0, realtime.max(count)));
+        }
+        // Version-2 histograms hold the TopN rows out of their bucket counts;
+        // TiDB adds `TopN.BetweenCount` back on top of the histogram range.
+        let hist_equal =
+            |value: &Datum| -> f64 { hist.equal_row_count(kind, value).unwrap_or(0.0) };
+        let point = |value: &Datum| -> f64 {
+            self.eq_from_topn(value)
+                .unwrap_or_else(|| hist_equal(value))
+        };
+        let mut count: f64 = match (&range.low, &range.high) {
+            (None, None) => hist_notnull + topn_total,
+            (None, Some((high, high_inc))) => {
+                let hist_part = hist.less_row_count(kind, high)
+                    + if *high_inc { hist_equal(high) } else { 0.0 };
+                hist_part + self.topn_range_row_count(None, Some((high, *high_inc)))
+            }
+            (Some((low, low_inc)), None) => {
+                let hist_part = hist_notnull
+                    - hist.less_row_count(kind, low)
+                    - if !*low_inc { hist_equal(low) } else { 0.0 };
+                hist_part + self.topn_range_row_count(Some((low, *low_inc)), None)
+            }
+            (Some((low, low_inc)), Some((high, high_inc))) => {
+                if low.compare(high) == std::cmp::Ordering::Equal && *low_inc && *high_inc {
+                    point(low)
+                } else {
+                    let mut hist_part = hist.between_row_count(kind, low, high);
+                    if !*low_inc {
+                        hist_part -= hist_equal(low);
+                    }
+                    if *high_inc {
+                        hist_part += hist_equal(high);
+                    }
+                    hist_part.max(0.0)
+                        + self.topn_range_row_count(Some((low, *low_inc)), Some((high, *high_inc)))
+                }
             }
         };
-        count = count.clamp(0.0, notnull + self.null_count as f64);
-        let total = notnull + self.null_count as f64;
+        count = count.clamp(0.0, total);
         if total > 0.0 && realtime > 0.0 {
             count *= realtime / total;
         }
@@ -786,7 +933,11 @@ impl Table {
                     // an exclusive low starts after the value (`PrefixNext`),
                     // an inclusive high ends after it.
                     let start_key = match low {
-                        None => None,
+                        // TiDB ranger starts a non-null range at `MinNotNull`
+                        // (encoded as the bare bytes flag `0x01`), not at
+                        // `-inf`: composite index histograms store NULL keys
+                        // under `0x00`, which must stay outside `col < x`.
+                        None => Some(vec![0x01]),
                         Some((value, inc)) => {
                             let key = encode_index_key(field_type, value)?;
                             Some(if *inc { key } else { prefix_next(&key) })
@@ -890,11 +1041,224 @@ impl Table {
         }
     }
 
+    /// Row count estimate for a composite index range set, mirroring TiDB
+    /// `getIndexRowCountForStatsV2` (including `expBackoffEstimation` over the
+    /// per-column statistics and the multi-column histogram upper bound).
+    pub fn index_key_ranges_estimate(
+        &self,
+        index: &str,
+        parts: &[IndexKeyColumn],
+        ranges: &[IndexKeyRange],
+        unique: bool,
+    ) -> Option<f64> {
+        let idx = self.index(index)?;
+        let hist = idx.histogram.as_ref()?;
+        if hist.buckets.is_empty() && idx.topn.is_empty() {
+            return None;
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let realtime = self.count as f64;
+        let total = idx.total_row_count();
+        let increase = if total > 0.0 { realtime / total } else { 1.0 };
+        let mut total_count = 0.0_f64;
+
+        for range in ranges {
+            let n = (range.low.len() + usize::from(range.low_open))
+                .max(range.high.len() + usize::from(range.high_open));
+            if n == 0 {
+                continue;
+            }
+            let low_bounds: Vec<RangeBound> = (0..n)
+                .map(|i| match range.low.get(i) {
+                    Some((d, _)) => RangeBound::Value(d.clone()),
+                    None => RangeBound::MinNotNull,
+                })
+                .collect();
+            let high_bounds: Vec<RangeBound> = (0..n)
+                .map(|i| match range.high.get(i) {
+                    Some((d, _)) => RangeBound::Value(d.clone()),
+                    None => RangeBound::MaxValue,
+                })
+                .collect();
+            let low_exclude = !range.low_open && range.low.last().is_some_and(|(_, inc)| !*inc);
+            let high_exclude = !range.high_open && range.high.last().is_some_and(|(_, inc)| !*inc);
+            let mut lb = Vec::new();
+            let mut rb = Vec::new();
+            for i in 0..n {
+                let part = parts.get(i)?;
+                lb.extend_from_slice(&encode_range_bound(part, &low_bounds[i])?);
+                rb.extend_from_slice(&encode_range_bound(part, &high_bounds[i])?);
+            }
+            let full_len = n == parts.len();
+            if lb == rb {
+                // Case 1: a point range.
+                if low_exclude || high_exclude {
+                    continue;
+                }
+                if full_len {
+                    if unique {
+                        if !low_bounds.iter().all(RangeBound::is_null) {
+                            total_count += 1.0;
+                        } else {
+                            total_count = idx.null_count as f64;
+                        }
+                        continue;
+                    }
+                    if low_bounds.iter().all(RangeBound::is_null) && n == 1 {
+                        total_count = idx.null_count as f64;
+                        continue;
+                    }
+                    let point = match idx.topn_lookup(&lb) {
+                        Some(count) => count,
+                        None => idx.point_row_count(&lb),
+                    };
+                    total_count += point * increase;
+                    continue;
+                }
+            }
+
+            // Case 2: an interval [low, high).
+            let mut l = lb;
+            let mut r = rb;
+            if low_exclude {
+                l = prefix_next(&l);
+            }
+            if !high_exclude {
+                r = prefix_next(&r);
+            }
+            let mut count = 0.0_f64;
+            let low_is_null = l.as_slice() == [0x00];
+            if parts.len() == 1 && low_is_null {
+                count += idx.null_count as f64;
+            }
+            let ordinal = (0..n)
+                .find(|&i| low_bounds[i].compare(&high_bounds[i]) != std::cmp::Ordering::Equal)
+                .unwrap_or(n);
+            let mut exp_backoff_success = false;
+            if ordinal > 0 && idx.stats_ver >= 2 {
+                let mut sels: Vec<f64> = Vec::new();
+                for i in 0..n {
+                    let Some(part) = parts.get(i) else {
+                        continue;
+                    };
+                    let low = match &low_bounds[i] {
+                        RangeBound::MinNotNull => None,
+                        RangeBound::MaxValue => None,
+                        RangeBound::Value(d) => Some((d.clone(), !(i == n - 1 && low_exclude))),
+                    };
+                    let high = match &high_bounds[i] {
+                        RangeBound::MaxValue => None,
+                        RangeBound::MinNotNull => None,
+                        RangeBound::Value(d) => Some((d.clone(), !(i == n - 1 && high_exclude))),
+                    };
+                    let sr = StatsRange { low, high };
+                    let kind = kind_of(&part.field_type);
+                    if let Some(count) = self.column_range_estimate_typed(
+                        &part.column,
+                        kind,
+                        std::slice::from_ref(&sr),
+                        Some(&part.field_type),
+                    ) {
+                        sels.push(count / realtime);
+                    }
+                }
+                sels.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let lsel = sels.len();
+                if lsel > 0 {
+                    exp_backoff_success = true;
+                    let sel = if lsel == 1 {
+                        sels[0]
+                    } else {
+                        let hist_ndv = if idx.ndv > 0 {
+                            idx.ndv as f64
+                        } else {
+                            realtime
+                        };
+                        let mut low_bound = 1.0 / hist_ndv.min(realtime).max(1.0);
+                        if lsel < parts.len() {
+                            low_bound /= 0.9;
+                        }
+                        let (mut min_col, mut mult) = (
+                            sels[0].min(sels[1]).min(low_bound),
+                            sels[0] * sels[1].sqrt(),
+                        );
+                        if lsel == 2 {
+                            min_col.max(mult)
+                        } else {
+                            for (k, &s) in sels.iter().enumerate().take(4).skip(2) {
+                                min_col = min_col.min(s);
+                                let exp = 1.0 / (1u32 << k) as f64;
+                                mult *= s.powf(exp);
+                            }
+                            min_col.max(mult)
+                        }
+                    };
+                    let mut exp_backoff_count = sel * total;
+                    if !hist.buckets.is_empty() {
+                        let lower_bkt = idx.locate_bucket(&l);
+                        let upper_bkt = idx.locate_bucket(&r);
+                        let pre_count = if lower_bkt > 0 {
+                            hist.buckets[lower_bkt - 1].count as f64
+                        } else {
+                            0.0
+                        };
+                        let upper_cnt = hist.buckets[upper_bkt].count as f64;
+                        let mut upper_limit = upper_cnt - pre_count;
+                        upper_limit += idx.topn_between(Some(&l), Some(&r));
+                        if exp_backoff_count > upper_limit {
+                            exp_backoff_count = upper_limit;
+                        }
+                    }
+                    count += exp_backoff_count;
+                }
+            }
+            if !exp_backoff_success {
+                // TiDB `indexBetweenRowCount` over `[l, r)` in encoded key
+                // order: the histogram delta plus the TopN rows inside it.
+                let between = (idx.less_row_count(&r) - idx.less_row_count(&l)).max(0.0)
+                    + idx.topn_between(Some(&l), Some(&r));
+                count += between;
+            }
+            count *= increase;
+            total_count += count;
+        }
+        if idx.stats_ver >= 2 && realtime >= 1.0 {
+            Some(total_count.clamp(1.0_f64.min(realtime), realtime))
+        } else {
+            Some(total_count.min(total.max(0.0)).min(realtime))
+        }
+    }
+
     pub fn index(&self, name: &str) -> Option<&IndexStats> {
         self.indices
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, s)| s)
+    }
+}
+
+/// Encode one composite key bound to its index-key bytes.
+fn encode_range_bound(part: &IndexKeyColumn, bound: &RangeBound) -> Option<Vec<u8>> {
+    match bound {
+        RangeBound::MinNotNull => Some(vec![0x01]),
+        RangeBound::MaxValue => Some(vec![0xfa]),
+        RangeBound::Value(value) => {
+            let mut value = value.clone();
+            if let (Some(len), Datum::Bytes(bytes)) = (part.prefix_len, &value) {
+                let text = String::from_utf8_lossy(bytes);
+                let prefix: String = text.chars().take(len).collect();
+                value = Datum::Bytes(prefix.into_bytes());
+            }
+            if let Datum::Bytes(bytes) = &value {
+                let mode = sealdb_util::collate::CollateMode::from_name(&part.field_type.collate);
+                if let Some(key) = sealdb_util::collate::key_bytes(mode, bytes) {
+                    value = Datum::Bytes(key);
+                }
+            }
+            encode_index_key(&part.field_type, &value)
+        }
     }
 }
 
@@ -1115,7 +1479,7 @@ pub fn encode_index_key(ft: &FieldType, value: &Datum) -> Option<Vec<u8>> {
                 Some(key) => return Some(key),
                 None => {
                     out.push(0x01);
-                    out.extend_from_slice(b);
+                    sealdb_util::codec::encode_bytes(&mut out, b);
                 }
             }
         }
@@ -1150,4 +1514,53 @@ pub fn prefix_next(key: &[u8]) -> Vec<u8> {
         out.pop();
     }
     vec![0xff]
+}
+
+#[cfg(test)]
+mod composite_tests {
+    use super::*;
+    use crate::json::table_from_tidb_json;
+
+    fn load(path: &str) -> Table {
+        let raw = std::fs::read_to_string(format!(
+            "{}/../../tests/integrationtest/{path}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("stats json");
+        table_from_tidb_json(&raw).expect("parse").2
+    }
+
+    #[test]
+    fn test_keyword_composite_range() {
+        let table = load("s/imdbload_stats/keyword.json");
+        let parts = vec![
+            IndexKeyColumn {
+                column: "phonetic_code".into(),
+                field_type: FieldType::new_string(),
+                prefix_len: None,
+            },
+            IndexKeyColumn {
+                column: "keyword".into(),
+                field_type: FieldType::new_string(),
+                prefix_len: Some(20),
+            },
+        ];
+        let ranges = vec![IndexKeyRange {
+            low: vec![
+                (Datum::Bytes(b"R1652".to_vec()), true),
+                (Datum::Bytes(b"ecg-monitor".to_vec()), false),
+            ],
+            high: vec![
+                (Datum::Bytes(b"R1652".to_vec()), true),
+                (Datum::Bytes(b"killers".to_vec()), false),
+            ],
+            low_open: false,
+            high_open: false,
+        }];
+        let rows = table
+            .index_key_ranges_estimate("itest", &parts, &ranges, false)
+            .unwrap();
+        assert!((rows - 901.0).abs() < 1.0, "rows = {rows}");
+    }
+
 }

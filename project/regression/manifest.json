@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 218,
+      "green": 219,
       "in_progress": 1,
       "local": 9,
-      "pending": 25
+      "pending": 24
     },
     "by_wave": {
       "D": 2,
@@ -1556,7 +1556,7 @@
     {
       "name": "imdbload",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/imdbload.test",
       "result": "r/imdbload.result",
       "has_result": true,

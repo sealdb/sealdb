@@ -276,6 +276,9 @@ pub struct ColumnStats {
     /// from the sketch (`QueryValue`), not from the histogram's bucket
     /// `repeats`, so the encoded-key lookup has to keep the grid.
     pub cm_sketch: Option<crate::cmsketch::CmSketch>,
+    /// TiDB `Statistics.StatsVer`. Version 2 keeps TopN rows out of the
+    /// histogram bucket counts, so range estimates add the TopN rows back.
+    pub stats_ver: u64,
 }
 
 impl ColumnStats {

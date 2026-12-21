@@ -13,10 +13,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tikv_client::{
-    Key, KvPair, Snapshot, Transaction as TikvTxn, TransactionClient, TransactionOptions,
+    Config as TikvConfig, Key, KvPair, Snapshot, Transaction as TikvTxn, TransactionClient,
+    TransactionOptions,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// `tikv-client` defaults its gRPC decoding limit to 4MB, while TiDB allows
+/// much larger responses (e.g. domain meta scans carrying serialized stats).
+const GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 const SCAN_LIMIT: u32 = 1024;
 
 pub struct TikvStorage {
@@ -36,8 +40,14 @@ impl TikvStorage {
             .build()
             .map_err(|e| Error::new(ERR_UNKNOWN_ERROR, format!("tokio runtime: {e}")))?;
         let pd = pd_endpoints.to_vec();
+        let config = TikvConfig::default()
+            .with_grpc_max_decoding_message_size(GRPC_MAX_DECODING_MESSAGE_SIZE);
         let client = match rt.block_on(async {
-            tokio::time::timeout(CONNECT_TIMEOUT, TransactionClient::new(pd)).await
+            tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                TransactionClient::new_with_config(pd, config),
+            )
+            .await
         }) {
             Ok(Ok(client)) => client,
             Ok(Err(err)) => return Err(map_tikv_err(err)),

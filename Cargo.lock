@@ -2172,6 +2172,7 @@ dependencies = [
  "sealdb-parser",
  "sealdb-privilege",
  "sealdb-session",
+ "sealdb-statistics",
  "sealdb-store",
  "serde",
  "serde_json",
@@ -2325,6 +2326,7 @@ dependencies = [
  "sealdb-errno",
  "sealdb-parser",
  "sealdb-types",
+ "sealdb-util",
  "serde",
  "serde_json",
 ]

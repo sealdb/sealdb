@@ -842,6 +842,9 @@ fn collect_column_stats(
                 ci,
                 correlation,
                 cm_sketch: None,
+                // ANALYZE builds the histogram over every row (TopN is a
+                // subset), so version-1 accounting applies.
+                stats_ver: 0,
             },
         ));
     }

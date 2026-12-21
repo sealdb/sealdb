@@ -249,6 +249,19 @@ impl Handle {
         self.dropped.lock().expect("stats lock").remove(&key);
     }
 
+    /// Drop every stats entry belonging to `db` (`DROP DATABASE`).
+    pub fn delete_database(&self, db: &str) {
+        let db = db.to_ascii_lowercase();
+        self.inner
+            .lock()
+            .expect("stats lock")
+            .retain(|(schema, _), _| schema != &db);
+        self.dropped
+            .lock()
+            .expect("stats lock")
+            .retain(|(schema, _), _| schema != &db);
+    }
+
     /// TiDB `DROP STATS` soft delete: zero the histogram metadata but keep the
     /// `stats_meta` / `stats_histograms` rows, and drop buckets + TopN. The
     /// planner falls back to pseudo statistics because `table()` skips these.
@@ -492,6 +505,7 @@ fn persist_column(name: &str, col: &ColumnStats) -> PersistColumn {
         value_counts: col.value_counts.clone(),
         tot_col_size: col.tot_col_size,
         part_tot_col_size: col.part_tot_col_size.clone(),
+        stats_ver: col.stats_ver,
     }
 }
 
@@ -522,6 +536,7 @@ fn load_column(c: PersistColumn) -> (String, ColumnStats) {
             ci: false,
             correlation: c.correlation,
             cm_sketch: None,
+            stats_ver: c.stats_ver,
         },
     )
 }
@@ -577,6 +592,8 @@ struct PersistColumn {
     tot_col_size: u64,
     #[serde(default)]
     part_tot_col_size: Vec<(i64, u64)>,
+    #[serde(default)]
+    stats_ver: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -623,5 +640,18 @@ mod locked_stats_tests {
         handle.lock_stats(&[1, 2, 3]);
         handle.forget_locks(&[2, 3]);
         assert_eq!(handle.locked_ids(), vec![1]);
+    }
+
+    #[test]
+    fn delete_database_drops_live_and_soft_deleted_stats() {
+        let handle = Handle::new();
+        handle.update("db1", "t1", Table::default());
+        handle.update("db1", "t2", Table::default());
+        handle.soft_delete("db1", "t2");
+        handle.update("db2", "t3", Table::default());
+        handle.delete_database("Db1");
+        assert!(handle.table("db1", "t1").is_none());
+        assert!(handle.raw_table("db1", "t2").is_none());
+        assert!(handle.table("db2", "t3").is_some());
     }
 }

@@ -1363,6 +1363,10 @@ fn reset_tikv_schemas(storage: Arc<dyn sealdb_kv::Storage>) -> Result<()> {
     {
         let mut txn = storage.begin()?;
         txn.delete(sealdb_privilege::PRIVILEGE_STORAGE_KEY)?;
+        // Each suite starts on a fresh TiDB instance, which has no table
+        // statistics. Clearing the persisted stats blob also drops stale rows
+        // from earlier runs whose schemas no longer exist in the catalog.
+        txn.delete(sealdb_statistics::STATS_STORAGE_KEY)?;
         txn.commit()?;
     }
     let session = new_session(storage);

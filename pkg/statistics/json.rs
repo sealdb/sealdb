@@ -5,7 +5,8 @@
 //! * index bounds as base64 of `codec.EncodeKey` bytes,
 //! * `count` / `modify_count` / `version` at the table level.
 use crate::table::{
-    ColumnStats, Histogram, HistogramBucket, IndexBucket, IndexHistogram, IndexStats, Table,
+    ColumnStats, Histogram, HistogramBucket, IndexBucket, IndexHistogram, IndexStats, Table, TopN,
+    datum_key,
 };
 use sealdb_errno::{ERR_UNKNOWN_ERROR, Error, Result};
 use serde_json::Value;
@@ -61,6 +62,7 @@ pub fn table_from_tidb_json(raw: &str) -> Result<(String, String, Table)> {
 
 fn column_from_json(col: &Value) -> Result<ColumnStats> {
     let null_count = col.get("null_count").and_then(Value::as_u64).unwrap_or(0);
+    let stats_ver = col.get("stats_ver").and_then(Value::as_u64).unwrap_or(0);
     let (histogram, ndv) = match col.get("histogram") {
         Some(hist) => {
             let mut buckets = Vec::new();
@@ -80,11 +82,12 @@ fn column_from_json(col: &Value) -> Result<ColumnStats> {
         }
         None => (None, 0),
     };
+    let topn = column_topn_from_json(col, stats_ver)?;
     Ok(ColumnStats {
         ndv,
         null_count,
         histogram,
-        topn: None,
+        topn,
         value_counts: None,
         // `LOAD STATS` carries TiDB's `mysql.stats_histograms` columns, where
         // only the row-count and histogram matter to the planner.
@@ -96,7 +99,37 @@ fn column_from_json(col: &Value) -> Result<ColumnStats> {
         // sized by `CMSketch.QueryValue` on the encoded key, so the grid has to
         // survive the load (`st where bm = 0` → 994, not the bucket repeats).
         cm_sketch: cm_sketch_from_json(col),
+        stats_ver,
     })
+}
+
+/// TiDB `GETJSONColumn` stores version-2 column TopN keys as base64 of the
+/// `codec.EncodeKey` bytes (`bytesFlag` + padded bytes, or `intFlag` + signed
+/// 64-bit). Decode them back into the `datum_key` form the estimator compares
+/// against query constants.
+fn column_topn_from_json(col: &Value, stats_ver: u64) -> Result<Option<TopN>> {
+    if stats_ver < 2 {
+        return Ok(None);
+    }
+    let Some(items) = col
+        .get("cm_sketch")
+        .and_then(|c| c.get("top_n"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Ok(encoded) = bound_bytes(item, "data") else {
+            continue;
+        };
+        let Ok((_, datum)) = sealdb_util::codec::decode_one(&encoded) else {
+            continue;
+        };
+        let count = item.get("count").and_then(Value::as_u64).unwrap_or(0);
+        out.push((datum_key(&datum), count));
+    }
+    Ok((!out.is_empty()).then_some(TopN { items: out }))
 }
 
 /// TiDB `DecodeCMSketch` over a stats-JSON entry's `cm_sketch` (row counters

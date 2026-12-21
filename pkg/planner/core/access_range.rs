@@ -338,15 +338,6 @@ fn point_prefix_len(range: &pseudo::KeyRange) -> usize {
         .count()
 }
 
-/// Width of a range that is one key point (`[1 2,1 2]`), else `None`.
-fn point_width(range: &pseudo::KeyRange) -> Option<usize> {
-    (!range.low_open
-        && !range.high_open
-        && range.low.len() == range.high.len()
-        && point_prefix_len(range) == range.low.len())
-    .then_some(range.low.len())
-}
-
 /// Column a point conjunct (`col = c`, `col IN (…)`, `col IS NULL`) pins.
 fn point_conjunct_column(conjunct: &ExprNode) -> Option<String> {
     if let Some(name) = pseudo::is_null_column(conjunct) {
@@ -419,7 +410,14 @@ fn dnf_key_ranges(
         input.extend(arm_conjuncts.iter().cloned());
         let access = conjunction_key_ranges(info, index, &input, false)?;
         for range in &access.ranges {
-            widths.push(point_width(range)?);
+            // A DNF arm pins at least one leading key part to a value; later
+            // key parts may carry ordinary interval bounds (`(a = 1 and b < 2)
+            // or (a = 3 and b < 4)`).
+            let width = point_prefix_len(range);
+            if width == 0 {
+                return None;
+            }
+            widths.push(width);
         }
         exact &= arm_conjuncts.iter().all(|c| is_consumed(&access, c));
         arm_points.push(access);
@@ -472,9 +470,10 @@ fn dnf_key_ranges(
             }
         }
     }
-    // TiDB sorts the DNF ranges by their key (`Range.StartValue`), so the
-    // EXPLAIN text lists them in key order regardless of the arm order.
-    ranges.sort_by(compare_key_ranges);
+    // TiDB `detachDNFCondAndBuildRangeForIndex` unions the arm ranges with
+    // `UnionRanges(…, mergeConsecutive=true)`: overlap/adjacency collapses into
+    // one interval, and the EXPLAIN text lists them in key order.
+    let ranges = merge_overlapping_ranges(ranges);
     let mut consumed: Vec<ExprNode> = others
         .iter()
         .filter(|c| arm_accesses.iter().all(|access| is_consumed(access, c)))
@@ -743,6 +742,106 @@ fn conjunction_key_ranges(
     })
 }
 
+#[derive(Clone)]
+enum RangeToken {
+    NegInf,
+    Value(Datum),
+    PosInf,
+}
+
+fn cmp_range_token(a: &RangeToken, b: &RangeToken) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (RangeToken::NegInf, RangeToken::NegInf) | (RangeToken::PosInf, RangeToken::PosInf) => {
+            Ordering::Equal
+        }
+        (RangeToken::NegInf, _) | (_, RangeToken::PosInf) => Ordering::Less,
+        (RangeToken::PosInf, _) | (_, RangeToken::NegInf) => Ordering::Greater,
+        (RangeToken::Value(a), RangeToken::Value(b)) => a.compare(b),
+    }
+}
+
+fn cmp_range_tokens(a: &[RangeToken], b: &[RangeToken]) -> std::cmp::Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = cmp_range_token(x, y);
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn range_low_tokens(range: &pseudo::KeyRange) -> Vec<RangeToken> {
+    let mut out: Vec<RangeToken> = range
+        .low
+        .iter()
+        .map(|(value, _)| RangeToken::Value(value.clone()))
+        .collect();
+    if range.low.is_empty() || range.low_open {
+        out.push(RangeToken::NegInf);
+    } else if range.low.last().is_some_and(|(_, inc)| !*inc) {
+        out.push(RangeToken::PosInf);
+    }
+    out
+}
+
+fn range_high_tokens(range: &pseudo::KeyRange) -> Vec<RangeToken> {
+    let mut out: Vec<RangeToken> = range
+        .high
+        .iter()
+        .map(|(value, _)| RangeToken::Value(value.clone()))
+        .collect();
+    if range.high.is_empty() || range.high_open {
+        out.push(RangeToken::PosInf);
+    } else if range.high.last().is_some_and(|(_, inc)| *inc) {
+        out.push(RangeToken::PosInf);
+    }
+    out
+}
+
+/// Whether any two DNF ranges overlap. A same-index DNF scan seeks every arm
+/// independently, so overlapping intervals would emit the same row twice.
+pub fn key_ranges_overlap(ranges: &[pseudo::KeyRange]) -> bool {
+    for (i, a) in ranges.iter().enumerate() {
+        let a_high = range_high_tokens(a);
+        let a_low = range_low_tokens(a);
+        for b in ranges.iter().skip(i + 1) {
+            let b_low = range_low_tokens(b);
+            let b_high = range_high_tokens(b);
+            let a_before_b = cmp_range_tokens(&a_high, &b_low) == std::cmp::Ordering::Less;
+            let b_before_a = cmp_range_tokens(&b_high, &a_low) == std::cmp::Ordering::Less;
+            if !a_before_b && !b_before_a {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// TiDB ranger `UnionRanges` for DNF arms: sort the interval union and merge
+/// overlapping ranges so a range scan does not revisit the same key.
+fn merge_overlapping_ranges(mut ranges: Vec<pseudo::KeyRange>) -> Vec<pseudo::KeyRange> {
+    ranges.sort_by(|a, b| cmp_range_tokens(&range_low_tokens(a), &range_low_tokens(b)));
+    let mut merged: Vec<pseudo::KeyRange> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut() {
+            let last_high = range_high_tokens(last);
+            let next_low = range_low_tokens(&range);
+            if cmp_range_tokens(&last_high, &next_low) != std::cmp::Ordering::Less {
+                let next_high = range_high_tokens(&range);
+                if cmp_range_tokens(&next_high, &last_high) == std::cmp::Ordering::Greater {
+                    last.high = range.high;
+                    last.high_open = range.high_open;
+                }
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    merged.sort_by(compare_key_ranges);
+    merged
+}
+
 /// Key order TiDB sorts ranger ranges in (`Range.StartValue`).
 fn compare_key_ranges(a: &pseudo::KeyRange, b: &pseudo::KeyRange) -> std::cmp::Ordering {
     for ((left, _), (right, _)) in a.low.iter().zip(b.low.iter()) {
@@ -950,6 +1049,51 @@ pub fn index_access_range(
         }
         _ => None,
     };
+    // TiDB sizes a composite-index range over the full encoded key tuples:
+    // version-2 statistics apply per-column exponential backoff and cap the
+    // result with the multi-column histogram delta (`getIndexRowCountForStatsV2`).
+    let composite_range_rows = if index_column_count > 1
+        && !key_ranges.is_empty()
+        && key_ranges.iter().all(|range| {
+            range.low.len() <= index_column_count && range.high.len() <= index_column_count
+        }) {
+        table_stats.and_then(|stats| {
+            let idx_stats = stats.index(index.name.o())?;
+            if idx_stats.stats_ver < 2 {
+                return None;
+            }
+            let key_parts: Vec<sealdb_statistics::range_est::IndexKeyColumn> = parts
+                .iter()
+                .take(index_column_count)
+                .zip(index.columns.iter())
+                .map(|(part, col)| sealdb_statistics::range_est::IndexKeyColumn {
+                    column: part.column.clone(),
+                    field_type: part.field_type.clone(),
+                    prefix_len: (col.length >= 0).then_some(col.length as usize),
+                })
+                .collect();
+            if key_parts.len() != index_column_count {
+                return None;
+            }
+            let stat_key_ranges: Vec<sealdb_statistics::range_est::IndexKeyRange> = key_ranges
+                .iter()
+                .map(|range| sealdb_statistics::range_est::IndexKeyRange {
+                    low: range.low.clone(),
+                    high: range.high.clone(),
+                    low_open: range.low_open,
+                    high_open: range.high_open,
+                })
+                .collect();
+            stats.index_key_ranges_estimate(
+                index.name.o(),
+                &key_parts,
+                &stat_key_ranges,
+                index.unique,
+            )
+        })
+    } else {
+        None
+    };
     // TiDB sizes the scan from the index statistics (`IndexStats.lessRowCount`
     // on the encoded keys); `stats:pseudo` disappears once the histogram exists.
     let stat_ranges: Vec<sealdb_statistics::range_est::StatsRange> = ranges
@@ -974,12 +1118,14 @@ pub fn index_access_range(
                 let has_real = table_stats.is_some_and(|s| s.version > 0 && s.count > 0);
                 (rows.max(0.0), !has_real)
             }
-            None => match table_stats.and_then(|stats| {
-                stats
-                    .index_range_estimate(index.name.o(), &column_info.field_type, &stat_ranges)
-                    .map(|rows| rows.max(0.0))
+            None => match composite_range_rows.or_else(|| {
+                table_stats.and_then(|stats| {
+                    stats
+                        .index_range_estimate(index.name.o(), &column_info.field_type, &stat_ranges)
+                        .map(|rows| rows.max(0.0))
+                })
             }) {
-                Some(rows) => (rows, false),
+                Some(rows) => (rows.max(0.0), false),
                 // ANALYZE fills column histograms only, so a plain index range falls
                 // back to its key column's histogram (TiDB's index stats mirror it).
                 None => match table_stats.and_then(|stats| {

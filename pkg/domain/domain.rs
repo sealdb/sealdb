@@ -1269,6 +1269,13 @@ impl Domain {
                 }
             }
         }
+        let drop_database = match stmt {
+            Statement::DropDatabase(drop) => {
+                self.stats.delete_database(&drop.name);
+                true
+            }
+            _ => false,
+        };
         inner.infoschema = InfoSchema::from_meta(&inner.meta)?;
         let rewritten = inner.jobs.last().and_then(|job| {
             let part = inner
@@ -1286,6 +1293,14 @@ impl Domain {
             inner.defer_persist = false;
         } else {
             inner.defer_persist = true;
+        }
+        drop(inner);
+        if persist && drop_database {
+            // Persist the stats shrinkage now: the single `mstats` blob is
+            // rewritten on the next ANALYZE/LOAD STATS, and stale entries for a
+            // dropped schema would otherwise keep inflating it (eventually past
+            // TiKV's raft entry limit).
+            self.persist_stats()?;
         }
         Ok(())
     }
