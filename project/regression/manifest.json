@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 221,
+      "green": 222,
       "in_progress": 1,
       "local": 9,
-      "pending": 22
+      "pending": 21
     },
     "by_wave": {
       "D": 2,
@@ -2016,7 +2016,7 @@
     {
       "name": "planner/core/indexmerge_path",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/indexmerge_path.test",
       "result": "r/planner/core/indexmerge_path.result",
       "has_result": true,

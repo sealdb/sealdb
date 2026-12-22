@@ -9749,7 +9749,8 @@ fn eval_between(expr: &BetweenExpr, schema: &[String], row: &[Datum]) -> Result<
                         sealdb_types::time::TimeType::Date => {
                             sealdb_types::time::parse_date_literal(&text)
                         }
-                        _ => sealdb_types::time::parse_datetime_literal(&text),
+                        _ => sealdb_types::time::parse_datetime_literal(&text)
+                            .or_else(|_| sealdb_types::time::parse_datetime_lenient(&text)),
                     };
                     Ok(Datum::Time(parsed?))
                 }

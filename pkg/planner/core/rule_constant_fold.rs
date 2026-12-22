@@ -480,6 +480,14 @@ fn try_eval(expr: &ExprNode) -> Option<ExprNode> {
     if matches!(expr, ExprNode::Value(_)) {
         return None;
     }
+    // TiDB keeps a constant `JSON_ARRAY(...)` in the predicate so the JSON
+    // arguments are still visible to downstream type handling (`cast(…, json
+    // BINARY)` inside `JSON_OVERLAPS` / `JSON_CONTAINS`).
+    if let ExprNode::Func(func) = expr
+        && func.name.eq_ignore_ascii_case("json_array")
+    {
+        return None;
+    }
     eval_expr(expr).ok().map(value)
 }
 
@@ -1404,11 +1412,23 @@ fn replace_column_with_const(
             }
             Some(ExprNode::Between(rebuilt))
         }
-        ExprNode::Like(like) => replace_column_with_const(&like.expr, columns).map(|inner| {
-            let mut rebuilt = like.clone();
-            rebuilt.expr = Box::new(inner);
-            ExprNode::Like(rebuilt)
-        }),
+        ExprNode::Like(like) => {
+            // TiDB's `ColumnSubstitute` refuses to replace a column with a
+            // constant inside `LIKE` when the column carries a non-binary
+            // collation (the pattern literal's connection collation differs),
+            // so `b = 'x' AND b LIKE '%y%'` keeps the LIKE for ranger/index
+            // filters instead of folding to false (TableDual).
+            if let ExprNode::Column(col) = like.expr.as_ref()
+                && find(col).is_some_and(|(_, _, _, collation)| collation.is_some())
+            {
+                return None;
+            }
+            replace_column_with_const(&like.expr, columns).map(|inner| {
+                let mut rebuilt = like.clone();
+                rebuilt.expr = Box::new(inner);
+                ExprNode::Like(rebuilt)
+            })
+        }
         ExprNode::Case(case) => {
             let mut changed = false;
             let operand = case

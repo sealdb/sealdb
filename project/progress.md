@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-22（green 221 套件；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-22（green 222 套件；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -27,7 +27,7 @@
 | R1 | select, show, types/* | `green` | 四套件 Mem+TiKV 全绿；进入 R2 |
 | R2 | join / subquery / agg / window / cte | `in_progress`（21/22） | `cte` / `explain_cte` / `agg_predicate_pushdown` / `topn_pushdown` / `window_function` / `null_rejected` / `subquery` / `naaj` / `executor/window` / `executor/cte` / `executor/union_scan` / `index_join` / `explain_union_scan` / `executor/jointest/join` / `join_reorder2` green；余 `join_reorder_through_projection`（已 triage，暂缓） |
 | R3 | point_get / index / partition / explain* | `green`（48/48） | 全波收口：partition 系列 + explain 系列 + `planner/core/cbo` / `plan_cost_ver2` / `physical_plan` / `casetest/partition/*` / `integration_partition` / `index_merge` / `util/ranger` 全绿 |
-| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 88/110） | R4/R5/R6 已收口；R7 余 22 套 pending，本轮 `planner/core/range_scan_for_like` 转绿 |
+| R4–R7 | plan_cache / session / ddl / CBO | `green`（R4 13/13, R5 12/12, R6 35/35, R7 89/110） | R4/R5/R6 已收口；R7 余 21 套 pending，本轮 `planner/core/indexmerge_path` 转绿 |
 | D | *tiflash* / *mpp* | `deferred` | 不丢弃，延后 |
 
 实现纪律：[parity-discipline.md](./parity-discipline.md) — 失败用例 → TiDB 同名包/文件 → SealDB 同路径一比一；生产级清单勾满才升 `green`；禁止改权威 `r/*.result`。
@@ -6488,3 +6488,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - **构建**：清理本轮新增代码 clippy 告警（`bool::then` → `then_some`、collate 表 `as_chunks`），`cargo fmt --all --check` 通过。
 - 验证：`-t planner/core/range_scan_for_like`（memory / tikv）均 PASS（0 hunk）；Gate A 全量 `--status green` → `PASS: memory=221 tikv=0 skipped=34`；Gate B 全量 `--status green --require-tikv` → `PASS: memory=0 tikv=220 skipped=35`。
 - manifest：`planner/core/range_scan_for_like` → `green`（green 221，R7 88/110，pending 22；`counts.by_status` 同步为 `green=221, pending=22, in_progress=1, local=9, deferred=2`）。
+
+### 2026-12-22 — `planner/core/indexmerge_path` 转绿（green 221→222，R7 88→89）
+
+- 套件与 `r/planner/core/indexmerge_path.result` 逐行一致（0 hunk）：
+  - **MVIndex 交集与空范围**：`planbuilder.rs` 的 `mv_index_merge_plan` / `mv_cnf_intersection_plan` 选取含 JSON 条件的 DNF 分组；主键范围交集为空时生成 `TableFullScan 0.00` 空分支并保留 `stats:pseudo`；新增 `mv_is_json_func` / `mv_dnf_selectivity` / `mv_root_selection_est` 对齐 MV 索引与根 Selection 选择率。
+  - **MVIndex 臂与残余**：MVIndex 普通索引分支补 residual Selection 与选择率、调整索引分支顺序；后缀索引过滤条件标记已消费避免 Probe Selection 重复；`expr_covered_columns` / `having_json_double_cast` 对齐覆盖列与 HAVING JSON 双 CAST 形状；聚合消除仅在 EXPLAIN 阶段应用以保持实际执行输出列与表头正确。
+  - **类型与常量折叠**：`evaluator.rs` 的 `eval_between` 放宽仅日期时间字面量解析并修正 residual 类型转换；`rule_constant_fold.rs` 保留 `JSON_ARRAY` 参与类型强转、保留 collation 敏感 `LIKE` 的列替换；`rule_predicate_push_down.rs` 补 `Op::Not` 包裹 `BetweenExpr` 的齐次折叠；`pseudo.rs` 对全 JSON 函数 DNF 跳过列范围独立性缩减。
+  - **IndexMerge 臂 Limit/TopN**：`index_merge_plan` 仅在整体无序且 union 估行大于 LIMIT（`expected < rowid_est`）时向臂下沉 `Limit(Build)` / `TopN(Build)`；否则清空 `keep_order` 作为普通无序 `IndexRangeScan(Build)`，修复 `planner/core/casetest/physicalplantest/physical_plan` Gate A 回归。
+  - **构建**：清理未使用辅助函数与编译警告。
+- 验证：`-t planner/core/indexmerge_path`（memory / tikv）均 PASS（0 hunk）；Gate A 全量 `--status green` → `PASS: memory=221 tikv=0 skipped=34`；Gate B 全量 `--status green --require-tikv` → `PASS: memory=0 tikv=220 skipped=35`（转绿前基线，0 回归）。
+- manifest：`planner/core/indexmerge_path` → `green`（green 222，R7 89/110，pending 21；`counts.by_status` 同步为 `green=222, pending=21, in_progress=1, local=9, deferred=2`）。

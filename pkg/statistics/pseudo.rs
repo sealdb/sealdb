@@ -1269,8 +1269,30 @@ pub fn selectivity_with_domains(
             total *= SELECTION_FACTOR;
             continue;
         }
+        // A DNF made solely of JSON predicates has no column range to anchor
+        // TiDB's DNF independence estimate, so TiDB keeps the default factor.
+        let all_json_func_arms = items.iter().all(|item| {
+            let arm = item.split_cnf();
+            arm.len() == 1
+                && matches!(
+                    &arm[0],
+                    ExprNode::Func(func)
+                        if matches!(
+                            func.name.to_ascii_lowercase().as_str(),
+                            "json_memberof" | "json_contains" | "json_overlaps"
+                        )
+                )
+        });
+        if all_json_func_arms {
+            total *= SELECTION_FACTOR;
+            continue;
+        }
         let mut dnf_selectivity = 0.0f64;
+        let mut seen_items = std::collections::HashSet::new();
         for item in items {
+            if !seen_items.insert(item.restore_string()) {
+                continue;
+            }
             // Constant false/true arms (`or(eq(a, 1), 0)`): TiDB drops the
             // zero arm from the estimate so the OR matches the eq selectivity.
             if let ExprNode::Value(v) = &item {

@@ -127,6 +127,9 @@ impl PlanBuilder {
     ) -> Result<PhysicalPlan> {
         match stmt {
             Statement::Select(select) => {
+                // Aggregate output columns left by `AggregationEliminator` need
+                // a residual output Projection (`MIN(c)` → `Projection col->Column#N`).
+                let mut eliminated_agg_projection: Vec<String> = Vec::new();
                 // `/*+ LIMIT_TO_COP() */` forces TopN/Limit into the cop task
                 // even when `tidb_opt_limit_push_down_threshold` is 0.
                 set_limit_to_cop_hint(select.text.to_ascii_lowercase().contains("limit_to_cop"));
@@ -295,7 +298,8 @@ impl PlanBuilder {
                 // point get (`Test issue 61965`).
                 let pkey_group_select;
                 let select = match fold_unique_key_group_having(select, is, current_db) {
-                    Some(rewritten) => {
+                    Some((rewritten, projection_exprs)) => {
+                        eliminated_agg_projection = projection_exprs;
                         pkey_group_select = rewritten;
                         &pkey_group_select
                     }
@@ -1337,6 +1341,30 @@ impl PlanBuilder {
                 // a boolean marker column under the `Selection`.
                 plan =
                     decorrelate_where_subqueries(plan, select, is, current_db, stats, prune_mode);
+                if !eliminated_agg_projection.is_empty() {
+                    plan = match plan {
+                        PhysicalPlan::Projection {
+                            exprs,
+                            child,
+                            est_rows: _,
+                        } if exprs.len() == eliminated_agg_projection.len()
+                            && exprs
+                                .iter()
+                                .all(|expr| !expr.contains("->") && !expr.contains('(')) =>
+                        {
+                            PhysicalPlan::Projection {
+                                exprs: eliminated_agg_projection,
+                                child,
+                                est_rows: None,
+                            }
+                        }
+                        other => PhysicalPlan::Projection {
+                            exprs: eliminated_agg_projection,
+                            child: Box::new(other),
+                            est_rows: None,
+                        },
+                    };
+                }
                 Ok(plan)
             }
             Statement::Insert(insert) => Ok(PhysicalPlan::Insert {
@@ -17744,24 +17772,60 @@ fn restore_generated_with_stored_charsets(rendered: &str, stored: &str) -> Strin
     let bytes = stored.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'_' {
-            let start = i;
-            let mut j = i + 1;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                j += 1;
+        match bytes[i] {
+            // Skip quoted literals and quoted identifiers: an underscore inside
+            // a JSON path (`'$.path_date'`) is not a charset introducer.
+            quote @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        if bytes[i] == quote
+                            && quote != b'`'
+                            && i + 1 < bytes.len()
+                            && bytes[i + 1] == quote
+                        {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
             }
-            // `<ident>` followed by a quoted literal is a charset introducer.
-            if j > start + 1
-                && j < bytes.len()
-                && (bytes[j] == b'\'' || bytes[j] == b'"')
-                && bytes[start + 1].is_ascii_alphabetic()
-            {
-                introducers.push(&stored[start + 1..j]);
-                i = j;
-                continue;
+            b'_' => {
+                // `<ident>` at a token boundary followed by a quoted literal is
+                // a charset introducer (`_utf8'$.p'`).
+                let boundary = i == 0
+                    || !(bytes[i - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[i - 1], b'_' | b'$'));
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                let mut k = j;
+                while k < bytes.len() && bytes[k] == b' ' {
+                    k += 1;
+                }
+                if boundary
+                    && j > start
+                    && bytes[start].is_ascii_alphabetic()
+                    && k < bytes.len()
+                    && (bytes[k] == b'\'' || bytes[k] == b'"')
+                {
+                    introducers.push(&stored[start..j]);
+                    i = k;
+                    continue;
+                }
+                i += 1;
             }
+            _ => i += 1,
         }
-        i += 1;
     }
     if introducers.is_empty() {
         return rendered.to_string();
@@ -21929,6 +21993,7 @@ pub(crate) fn temporal_datum(tp: u8, expr: &ExprNode) -> Option<Datum> {
         sealdb_types::TYPE_TIMESTAMP => {
             let mut t = sealdb_types::parse_timestamp_literal(text)
                 .ok()
+                .or_else(|| sealdb_types::parse_date_literal(text).ok())
                 .or_else(|| sealdb_meta::compact_datetime_literal(text.trim()))?;
             t.tp = sealdb_types::TimeType::Timestamp;
             t
@@ -22468,7 +22533,9 @@ pub(crate) fn temporal_literal(
     }
     let mut time = match field_type.tp {
         sealdb_types::TYPE_DATE => sealdb_types::parse_date_literal(&text).ok()?,
-        sealdb_types::TYPE_TIMESTAMP => sealdb_types::parse_timestamp_literal(&text).ok()?,
+        sealdb_types::TYPE_TIMESTAMP => sealdb_types::parse_timestamp_literal(&text)
+            .ok()
+            .or_else(|| sealdb_types::parse_date_literal(&text).ok())?,
         _ => sealdb_types::parse_datetime_lenient(&text)
             .or_else(|_| sealdb_types::parse_datetime_literal(&text))
             .or_else(|_| {
@@ -25125,42 +25192,7 @@ fn mv_suffix_is_truncated(
     let Some(part) = index.columns.get(pos) else {
         return false;
     };
-    if part.length < 0 {
-        return false;
-    }
-    info.columns
-        .iter()
-        .find(|column| column.name.o().eq_ignore_ascii_case(part.name.o()))
-        .is_some_and(|column| part.length < column.field_type.flen)
-}
-
-/// Suffix predicates TiDB silently drops: a truncated suffix key part
-/// (`d(30)`) cannot check the full value, and the plan carries neither an
-/// index filter nor a probe filter for it.
-fn mv_dropped_suffix_filters(
-    info: &sealdb_meta::TableInfo,
-    index: &sealdb_meta::IndexInfo,
-    mv_pos: usize,
-    conds: &[ExprNode],
-    mv_expr: &ExprNode,
-) -> Vec<ExprNode> {
-    conds
-        .iter()
-        .filter(|cond| cond.restore_string() != mv_expr.restore_string())
-        .filter(|cond| {
-            !cond.referenced_columns().is_empty()
-                && cond.referenced_columns().iter().all(|(_, column)| {
-                    index
-                        .columns
-                        .iter()
-                        .position(|part| {
-                            super::expr_index::part_key(info, part).eq_ignore_ascii_case(column)
-                        })
-                        .is_some_and(|pos| pos > mv_pos && mv_suffix_is_truncated(info, index, pos))
-                })
-        })
-        .cloned()
-        .collect()
+    !info.index_part_is_full(part)
 }
 
 fn mv_suffix_filters(
@@ -25188,11 +25220,6 @@ fn mv_suffix_filters(
                 break;
             };
             if pos < mv_pos {
-                all_suffix = false;
-                break;
-            }
-            // An equality on a suffix part is encoded in the seek key.
-            if pos > mv_pos && mv_key_point(info, index, conds, pos).is_some() {
                 all_suffix = false;
                 break;
             }
@@ -25256,13 +25283,12 @@ fn mv_index_arms(
         }
     }
     let suffix_filters = mv_suffix_filters(info, index, part.pos, conds, &condition.expr);
-    let dropped_suffix_filters =
-        mv_dropped_suffix_filters(info, index, part.pos, conds, &condition.expr);
+    // A suffix index filter (`b LIKE '%x%'`) is enforced inside the index
+    // scan, so TiDB does not re-check it in the probe Selection.
+    consumed.extend(suffix_filters.iter().cloned());
     if condition.kind != MvCondKind::Overlaps {
         consumed.push(condition.expr.clone());
     }
-    consumed.extend(suffix_filters.iter().cloned());
-    consumed.extend(dropped_suffix_filters);
     for pos in (part.pos + 1)..index.columns.len() {
         let key = super::expr_index::part_key(info, &index.columns[pos]);
         if mv_key_point(info, index, conds, pos).is_some()
@@ -25321,7 +25347,10 @@ fn mv_index_arms(
             topn: None,
             tid_selection: None,
             residual_selection: ExprNode::compose_cnf(suffix_filters.clone()),
-            selection_est: None,
+            // TiDB never derives `CountAfterIndex` for MV-index partial paths
+            // after attaching suffix index filters, so the arm `Selection`
+            // (`convertToPartialIndexScan`) is always sized at zero.
+            selection_est: (!suffix_filters.is_empty()).then_some(0.0),
             ranges: vec![(Some((seek, true)), Some((seek_high, true)))],
             seek: Some(key.clone()),
             table_scan_pseudo: false,
@@ -25363,7 +25392,7 @@ fn mv_probe_residual_rows(
     indexes: &[String],
     residual: &[ExprNode],
     rows: f64,
-    shrink_equalities: bool,
+    _shrink_equalities: bool,
 ) -> f64 {
     let mv_bases: Vec<ExprNode> = info
         .indices
@@ -25385,23 +25414,6 @@ fn mv_probe_residual_rows(
         .iter()
         .filter(|cond| {
             let ExprNode::Func(func) = cond else {
-                // TiDB's MVIndex union does not reapply plain equality probe
-                // filters (`a = 20 and c = 10` beside a union of MV ranges);
-                // the merge already returns the same row IDs.
-                if !shrink_equalities
-                    && sealdb_statistics::pseudo::conjunct_bound_sets(cond).is_some_and(
-                        |(_, sets)| {
-                            sets.iter().all(|(low, high)| match (low, high) {
-                                (Some((lo, true)), Some((hi, true))) => {
-                                    lo.compare(hi) == std::cmp::Ordering::Equal
-                                }
-                                _ => false,
-                            })
-                        },
-                    )
-                {
-                    return false;
-                }
                 return true;
             };
             if !matches!(
@@ -25422,10 +25434,131 @@ fn mv_probe_residual_rows(
         .cloned()
         .collect();
     if filtered.is_empty() {
-        rows
-    } else {
-        index_merge_residual_rows(&filtered, rows, info, None)
+        return rows;
     }
+    let estimated = index_merge_residual_rows(&filtered, rows, info, None);
+    // TiDB scales the probe Selection with `ScaleByExpectCnt`: the probe
+    // selectivity still applies when the input has more than one row, but a
+    // <=1 row input is returned unscaled (`ScaleByExpectCnt` no-ops).
+    if rows > 1.0 {
+        estimated.clamp(0.0, rows)
+    } else {
+        rows
+    }
+}
+
+fn mv_is_json_func(cond: &ExprNode) -> bool {
+    matches!(
+        cond,
+        ExprNode::Func(func)
+            if matches!(
+                func.name.to_ascii_lowercase().as_str(),
+                "json_memberof" | "json_contains" | "json_overlaps"
+            )
+    )
+}
+
+/// TiDB's `cardinality.Selectivity` also considers index stats nodes: a DNF
+/// item whose columns are all covered by one index is measured from that
+/// index's range count (e.g. `b = '2' and c > 20` on `idx(b, c)` is 33.33
+/// rows, not `1/1000 × 1/3` of the table). Items no index can range fall back
+/// to the pseudo column estimate.
+fn mv_dnf_selectivity(
+    cond: &ExprNode,
+    items: &[ExprNode],
+    table_rows: f64,
+    info: &sealdb_meta::TableInfo,
+    domains: &[(String, sealdb_statistics::pseudo::NumericDomain)],
+) -> Option<f64> {
+    let all_json = items.iter().all(|item| {
+        let arm = item.split_cnf();
+        arm.len() == 1 && mv_is_json_func(&arm[0])
+    });
+    if all_json {
+        return sealdb_statistics::pseudo::selectivity_with_domains(
+            std::slice::from_ref(cond),
+            table_rows,
+            None,
+            domains,
+        );
+    }
+    let mut selectivity = 0.0f64;
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        if !seen.insert(item.restore_string()) {
+            continue;
+        }
+        let arm_conds = item.split_cnf();
+        let arm = if let Some(rows) =
+            index_merge_dnf_item_rows(info, std::slice::from_ref(&arm_conds), table_rows)
+        {
+            (rows / table_rows).clamp(0.0, 1.0)
+        } else {
+            sealdb_statistics::pseudo::selectivity_with_domains(
+                &arm_conds, table_rows, None, domains,
+            )?
+        };
+        selectivity = selectivity + arm - selectivity * arm;
+    }
+    Some(selectivity)
+}
+
+/// TiDB's `LogicalSelection.DeriveStats` scales the DataSource estimate by the
+/// residual selectivity. The DataSource estimate itself comes from the
+/// pushed-down conditions (`AllConds` minus the root Selection residual); when
+/// an IndexMerge path reads fewer rows, that count replaces the DataSource
+/// estimate via `ScaleByExpectCnt` first.
+fn mv_root_selection_est(
+    select: &SelectStmt,
+    info: &sealdb_meta::TableInfo,
+    root_residual: &[ExprNode],
+    rowid_est: f64,
+    table_rows: f64,
+) -> f64 {
+    let domains = pseudo_column_domains(info);
+    let root_keys: std::collections::HashSet<String> =
+        root_residual.iter().map(ExprNode::restore_string).collect();
+    let ds_conds: Vec<ExprNode> = select
+        .selection
+        .as_ref()
+        .map(|selection| {
+            selection
+                .split_cnf()
+                .into_iter()
+                .filter(|cond| !root_keys.contains(&cond.restore_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut ds_sel = 1.0f64;
+    let mut plain: Vec<ExprNode> = Vec::new();
+    for cond in &ds_conds {
+        let items = cond.split_dnf();
+        if items.len() > 1 {
+            ds_sel *= mv_dnf_selectivity(cond, &items, table_rows, info, &domains)
+                .unwrap_or(sealdb_statistics::pseudo::SELECTION_FACTOR);
+        } else {
+            plain.push(cond.clone());
+        }
+    }
+    if !plain.is_empty() {
+        ds_sel *=
+            sealdb_statistics::pseudo::selectivity_with_domains(&plain, table_rows, None, &domains)
+                .unwrap_or(sealdb_statistics::pseudo::SELECTION_FACTOR);
+    }
+    let ds_est = (table_rows * ds_sel).clamp(0.0, table_rows);
+    let ds_after = if ds_est > 1.0 && rowid_est < ds_est {
+        rowid_est
+    } else {
+        ds_est
+    };
+    let root_sel = sealdb_statistics::pseudo::selectivity_with_domains(
+        root_residual,
+        table_rows,
+        None,
+        &domains,
+    )
+    .unwrap_or(sealdb_statistics::pseudo::SELECTION_FACTOR);
+    (ds_after * root_sel).clamp(0.0, table_rows)
 }
 
 /// TiDB only falls back to a full-table-scan partial path for a DNF item that
@@ -25603,9 +25736,26 @@ fn mv_index_merge_plan(
             conditions.len()
         );
     }
-    let or_pos = cnf
+    let or_positions: Vec<usize> = cnf
         .iter()
-        .position(|conjunct| conjunct.split_dnf().len() > 1);
+        .enumerate()
+        .filter(|(_, conjunct)| conjunct.split_dnf().len() > 1)
+        .map(|(pos, _)| pos)
+        .collect();
+    // When the WHERE holds several DNF groups (`(d < a or d > b) and
+    // (json_contains(j, …) or json_overlaps(j, …))`), TiDB builds the MV merge
+    // over the group whose items the MVIndex can seek; the other DNF stays in
+    // the probe filter.
+    let or_pos = or_positions
+        .iter()
+        .copied()
+        .find(|pos| {
+            cnf[*pos]
+                .split_dnf()
+                .iter()
+                .any(|item| !mv_conditions(&part, &item.split_cnf()).is_empty())
+        })
+        .or_else(|| or_positions.first().copied());
     if conditions.is_empty() && or_pos.is_none() {
         return None;
     }
@@ -25632,7 +25782,8 @@ fn mv_index_merge_plan(
             all_conds.extend(outer.iter().cloned());
             let mut built =
                 mv_union_item_arm(info, index, &part, &all_conds, table_rows, table_stats);
-            if built.is_none() && allow_fallback {
+            let item_has_mv = !mv_conditions(&part, &conds).is_empty();
+            if built.is_none() && allow_fallback && !item_has_mv {
                 let all_indexes = IndexMergeHint {
                     indexes: Vec::new(),
                     disabled: false,
@@ -25659,7 +25810,7 @@ fn mv_index_merge_plan(
                                 selection_est: None,
                                 ranges: Vec::new(),
                                 seek: None,
-                                table_scan_pseudo: table_stats.is_none(),
+                                table_scan_pseudo: true,
                             };
                             Some((vec![path], consumed))
                         });
@@ -25747,7 +25898,7 @@ fn mv_index_merge_plan(
             .filter(|cond| seen.insert(cond.restore_string()))
             .collect::<Vec<_>>()
     };
-    let residual = dedup(residual);
+    let residual = coerce_time_literals(info, dedup(residual));
     let root_residual = dedup(root_residual);
     let path_rows = |path: &IndexMergePath| {
         if path.table_range && path.range.is_none() {
@@ -25824,7 +25975,13 @@ fn mv_index_merge_plan(
     let root_est = if root_residual.is_empty() {
         None
     } else {
-        Some((rowid_est * sealdb_statistics::pseudo::SELECTION_FACTOR).clamp(0.0, table_rows))
+        Some(mv_root_selection_est(
+            select,
+            info,
+            &root_residual,
+            rowid_est,
+            table_rows,
+        ))
     };
     let partition_access = mv_partition_access(select, from, info);
     let merge = PhysicalPlan::IndexMerge {
@@ -25883,7 +26040,7 @@ fn finish_mv_merge_plan(
             .filter(|cond| seen.insert(cond.restore_string()))
             .collect::<Vec<_>>()
     };
-    let residual = dedup(residual);
+    let residual = coerce_time_literals(info, dedup(residual));
     let root_residual = dedup(root_residual);
     let path_rows = |path: &IndexMergePath| {
         if path.table_range && path.range.is_none() {
@@ -25960,7 +26117,13 @@ fn finish_mv_merge_plan(
     let root_est = if root_residual.is_empty() {
         None
     } else {
-        Some((rowid_est * sealdb_statistics::pseudo::SELECTION_FACTOR).clamp(0.0, table_rows))
+        Some(mv_root_selection_est(
+            select,
+            info,
+            &root_residual,
+            rowid_est,
+            table_rows,
+        ))
     };
     let mut indexes: Vec<String> = Vec::new();
     for path in &paths {
@@ -26010,6 +26173,52 @@ fn finish_mv_merge_plan(
 /// (`3 member of a and 3 member of c and b > 'abc' …`) builds an intersection:
 /// one MVIndex element range per hinted multi-valued index plus the ordinary
 /// index/table ranges, all of which must match.
+fn expr_covered_columns(expr: &ExprNode, out: &mut Vec<String>) -> bool {
+    match expr {
+        ExprNode::Column(col) => {
+            out.push(col.name.clone());
+            true
+        }
+        ExprNode::Value(_) => true,
+        ExprNode::Binary(bin) => {
+            expr_covered_columns(&bin.left, out) && expr_covered_columns(&bin.right, out)
+        }
+        ExprNode::Unary(un) => expr_covered_columns(&un.expr, out),
+        ExprNode::Func(func) => func.args.iter().all(|arg| expr_covered_columns(arg, out)),
+        ExprNode::Cast(cast) => expr_covered_columns(&cast.expr, out),
+        ExprNode::Between(between) => {
+            expr_covered_columns(&between.expr, out)
+                && expr_covered_columns(&between.low, out)
+                && expr_covered_columns(&between.high, out)
+        }
+        ExprNode::Like(like) => {
+            expr_covered_columns(&like.expr, out) && expr_covered_columns(&like.pattern, out)
+        }
+        ExprNode::IsNull(is_null) => expr_covered_columns(&is_null.expr, out),
+        ExprNode::InList(in_list) => {
+            expr_covered_columns(&in_list.expr, out)
+                && in_list
+                    .list
+                    .iter()
+                    .all(|item| expr_covered_columns(item, out))
+        }
+        ExprNode::Case(case) => {
+            case.operand
+                .as_deref()
+                .is_none_or(|operand| expr_covered_columns(operand, out))
+                && case.when_then.iter().all(|(when, then)| {
+                    expr_covered_columns(when, out) && expr_covered_columns(then, out)
+                })
+                && case
+                    .else_expr
+                    .as_deref()
+                    .is_none_or(|else_expr| expr_covered_columns(else_expr, out))
+        }
+        ExprNode::Row(row) => row.exprs.iter().all(|item| expr_covered_columns(item, out)),
+        _ => false,
+    }
+}
+
 fn mv_cnf_intersection_plan(
     select: &SelectStmt,
     from: &TableName,
@@ -26019,36 +26228,104 @@ fn mv_cnf_intersection_plan(
     table_rows: f64,
     table_stats: Option<&super::access_range::TableStats>,
 ) -> Option<PhysicalPlan> {
+    // TiDB appends ordinary-index partial paths before the MVIndex element
+    // paths in an intersection merge, independent of the hint's listing order.
+    let normal_first = candidates
+        .iter()
+        .any(|index| !index_is_multi_valued(info, index));
     let mut paths = Vec::new();
     let mut consumed: Vec<ExprNode> = Vec::new();
     let mut bases: Vec<ExprNode> = Vec::new();
-    for index in candidates {
-        if index_is_multi_valued(info, index) {
-            if index.where_clause.is_some() {
+    let build_ordinary = |paths: &mut Vec<IndexMergePath>, consumed: &mut Vec<ExprNode>| -> bool {
+        let mut added = false;
+        for index in candidates {
+            if index_is_multi_valued(info, index) {
                 continue;
             }
-            for part in mv_index_parts(info, index) {
-                for condition in mv_conditions(&part, cnf) {
-                    if let Some((mut arms, mut used)) =
-                        mv_index_arms(info, index, &part, &condition, cnf, table_rows, table_stats)
-                    {
-                        paths.append(&mut arms);
-                        consumed.append(&mut used);
-                        bases.push(part.base.clone());
-                    }
+            let built = if index.primary && info.pk_is_clustered() {
+                index_merge_handle_arm(info, cnf, table_rows)
+            } else {
+                index_merge_index_arm(info, index, cnf, table_rows, None)
+            };
+            let Some((mut path, used)) = built else {
+                continue;
+            };
+            let covered = info.covering_column_names(index);
+            let mut filters = Vec::new();
+            for conjunct in cnf {
+                if used
+                    .iter()
+                    .any(|consumed| consumed.restore_string() == conjunct.restore_string())
+                {
+                    continue;
+                }
+                let mut cols = Vec::new();
+                if !expr_covered_columns(conjunct, &mut cols) || cols.is_empty() {
+                    continue;
+                }
+                if cols.iter().all(|col| {
+                    covered
+                        .iter()
+                        .any(|covered_col| covered_col.eq_ignore_ascii_case(col))
+                }) {
+                    filters.push(conjunct.clone());
                 }
             }
-            continue;
-        }
-        let built = if index.primary && info.pk_is_clustered() {
-            index_merge_handle_arm(info, cnf, table_rows)
-        } else {
-            index_merge_index_arm(info, index, cnf, table_rows, None)
-        };
-        if let Some((path, used)) = built {
+            if !filters.is_empty() {
+                let arm_rows = path.range.as_ref().map_or(table_rows, |range| range.rows);
+                let selection_est =
+                    index_merge_residual_rows(&filters, arm_rows, info, table_stats);
+                // TiDB lists a non-range index filter both in the partial
+                // path's index filter and in its residual Selection.
+                let mut shown = filters.clone();
+                for filter in &filters {
+                    if sealdb_statistics::pseudo::conjunct_bound_sets(filter).is_none() {
+                        shown.push(filter.clone());
+                    }
+                }
+                if let Some(filter) = ExprNode::compose_cnf(shown) {
+                    path.residual_selection = Some(filter);
+                    path.selection_est = Some(selection_est);
+                }
+            }
             paths.push(path);
             consumed.extend(used);
+            added = true;
         }
+        added
+    };
+    if normal_first {
+        build_ordinary(&mut paths, &mut consumed);
+    }
+    let mut seen_mv: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    for index in candidates {
+        if !index_is_multi_valued(info, index) {
+            continue;
+        }
+        if index.where_clause.is_some() {
+            continue;
+        }
+        for part in mv_index_parts(info, index) {
+            for condition in mv_conditions(&part, cnf) {
+                let key = (
+                    index.name.o().to_ascii_lowercase(),
+                    condition.expr.restore_string(),
+                );
+                if !seen_mv.insert(key) {
+                    continue;
+                }
+                if let Some((mut arms, mut used)) =
+                    mv_index_arms(info, index, &part, &condition, cnf, table_rows, table_stats)
+                {
+                    paths.append(&mut arms);
+                    consumed.append(&mut used);
+                    bases.push(part.base.clone());
+                }
+            }
+        }
+    }
+    if !normal_first {
+        build_ordinary(&mut paths, &mut consumed);
     }
     if paths.len() < 2 {
         return None;
@@ -26438,6 +26715,8 @@ fn index_merge_handle_arm(
     let column = clustered_handle_column(info)?;
     let mut ranges: Vec<sealdb_statistics::pseudo::Bounds> = Vec::new();
     let mut consumed = Vec::new();
+    let mut saw_handle = false;
+    let mut empty = false;
     for cond in conds {
         let bounds = sealdb_statistics::pseudo::conjunct_bound_sets(cond);
         if std::env::var("SEALDB_DEBUG_IM").is_ok() {
@@ -26453,18 +26732,40 @@ fn index_merge_handle_arm(
         if !name.eq_ignore_ascii_case(column) {
             continue;
         }
+        saw_handle = true;
         if ranges.is_empty() {
             ranges = sets;
         } else {
             sealdb_statistics::pseudo::intersect_sets(&mut ranges, &sets);
-            if ranges.is_empty() {
-                return None;
-            }
+        }
+        if ranges.is_empty() {
+            empty = true;
         }
         consumed.push(cond.clone());
     }
-    if ranges.is_empty() {
+    if !saw_handle {
         return None;
+    }
+    if empty || ranges.is_empty() {
+        return Some((
+            IndexMergePath {
+                index: String::new(),
+                range: None,
+                table_range: true,
+                index_columns: Vec::new(),
+                keep_order: false,
+                desc: false,
+                limit: None,
+                topn: None,
+                tid_selection: None,
+                residual_selection: None,
+                selection_est: None,
+                ranges: Vec::new(),
+                seek: None,
+                table_scan_pseudo: true,
+            },
+            consumed,
+        ));
     }
     let pinned = ranges.len() == 1
         && matches!(
@@ -26583,15 +26884,30 @@ fn index_merge_union_arm(
                     .iter()
                     .any(|idx| idx.primary && idx.name.o().eq_ignore_ascii_case(name))
         });
+    let item_bounds_handle = handle.is_some_and(|handle| {
+        item_conds.iter().any(|cond| {
+            sealdb_statistics::pseudo::conjunct_bound_sets(cond)
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case(handle))
+                || cond
+                    .referenced_columns()
+                    .iter()
+                    .any(|(_, name)| name.eq_ignore_ascii_case(handle))
+        })
+    });
+    let handle_conds: &[ExprNode] = if item_bounds_handle {
+        item_conds
+    } else {
+        conds
+    };
     if hint_allows_handle
         && handle.is_some_and(|handle| {
-            conds.iter().any(|cond| {
+            handle_conds.iter().any(|cond| {
                 sealdb_statistics::pseudo::conjunct_bound_sets(cond)
                     .is_some_and(|(name, _)| name.eq_ignore_ascii_case(handle))
             })
         })
     {
-        return index_merge_handle_arm(info, conds, table_rows);
+        return index_merge_handle_arm(info, handle_conds, table_rows);
     }
     // Prefer an index the DNF item itself seeks; an outer CNF conjunct only
     // supplies the key prefix (`id = 1 and (a = 1 or b = 1)`) when the item
@@ -27653,6 +27969,7 @@ fn index_merge_plan(
                 super::rule_predicate_push_down::cop_pushable(conjunct, &merge_table)
             })
         };
+    let residual = coerce_time_literals(info, residual);
     if std::env::var("SEALDB_DEBUG_IM").is_ok() {
         eprintln!(
             "IM paths={:?} real_stats={}",
@@ -27671,7 +27988,11 @@ fn index_merge_plan(
     // reads the same access path (`len(indexMap) == 1`) or when an arm has to
     // read the full table; a hint does not change that rule. Intersection
     // merges only come from hints and a repeated index there is harmless.
-    if (hinted.is_none() || !intersection) && std::env::var("SEALDB_NO_GATE").is_err() {
+    let forced_all_indexes = hinted.as_ref().is_some_and(|hint| hint.indexes.is_empty());
+    if !forced_all_indexes
+        && (hinted.is_none() || !intersection)
+        && std::env::var("SEALDB_NO_GATE").is_err()
+    {
         // An automatic union needs one distinct secondary index per arm; two
         // arms on the same index stay a table scan. A handle arm is allowed
         // while it is a *range* scan (`a < 50` on the clustered PK is a
@@ -27781,12 +28102,10 @@ fn index_merge_plan(
                     });
             path.desc = *desc;
         }
+        // Each partial path keeps its own order flag: an ordered arm uses a
+        // pushed `Limit(Build)`, an unordered arm a `TopN(Build)`. The merge
+        // as a whole only keeps order when every arm does.
         keep_order = !paths.is_empty() && paths.iter().all(|path| path.keep_order);
-        if !keep_order {
-            for path in &mut paths {
-                path.keep_order = false;
-            }
-        }
     }
     // TiDB `AdjustRowCountForIndexScanByLimit`: a LIMIT that sinks into the
     // merge shrinks the merge's cardinality and each arm's scan
@@ -27813,8 +28132,13 @@ fn index_merge_plan(
     }
     let probe_est = if residual.is_empty() {
         rowid_est
-    } else {
+    } else if rowid_est > 1.0 {
         index_merge_residual_rows(&residual, rowid_est, info, table_stats.as_ref())
+            .clamp(0.0, rowid_est)
+    } else {
+        // TiDB's probe `Selection` uses `ScaleByExpectCnt`, which leaves a
+        // <=1-row input unscaled.
+        rowid_est
     };
     if std::env::var("SEALDB_DEBUG_IM2").is_ok() {
         eprintln!(
@@ -27835,11 +28159,39 @@ fn index_merge_plan(
         .limit
         .filter(|_| !has_probe_residual && (!ordered || keep_order))
         .map(|count| (0u64, count));
+    // When the merge as a whole is unordered (root `TopN` stays) TiDB only
+    // sinks the extended limit into the individual arms when the limit is
+    // tighter than the union cardinality: an order-preserving arm gets a cop
+    // `Limit(Build)` (it already reads the sort column in order), every other
+    // arm gets a cop `TopN(Build)` on the sort column. Otherwise the plain
+    // `TopN(Probe)` over unordered arms is cheaper, and each arm drops its
+    // `keep order` flag.
+    let arm_advisory =
+        ordered && !keep_order && expected.is_some_and(|expected| expected < rowid_est);
+    if ordered && !keep_order && !arm_advisory {
+        for path in &mut paths {
+            path.keep_order = false;
+        }
+    }
+    let arm_limit = select
+        .limit
+        .filter(|_| !has_probe_residual && arm_advisory)
+        .map(|count| (0u64, count + select.offset.unwrap_or(0)));
     if let Some(limit) = embedded
         && !intersection
     {
         for path in &mut paths {
             path.limit = Some(limit);
+        }
+    } else if let Some(limit) = arm_limit
+        && !intersection
+    {
+        for path in &mut paths {
+            if path.keep_order {
+                path.limit = Some(limit);
+            } else {
+                path.topn = Some(limit);
+            }
         }
     }
     let planned = resolve_partitions(
@@ -40171,52 +40523,108 @@ fn expr_usable_ndv(
     ndv.or_else(|| Some(side_rows.max(1.0) * 0.8))
 }
 
-/// Fold `SELECT <unique-key-col> … GROUP BY <unique-key-col> HAVING <pred on it>`
-/// into a plain filtered scan: a single-column primary key determines each
-/// group, so grouping adds nothing and HAVING becomes a base-table predicate.
+/// Fold `SELECT … GROUP BY <cols covering a unique key> HAVING <pred on the
+/// grouping cols>` into a plain filtered scan: when the grouping columns cover
+/// a unique key (a primary key or a NOT NULL unique index), each group holds at
+/// most one row, so grouping adds nothing and HAVING becomes a base-table
+/// predicate. Aggregate calls in the select list are rewritten to the plain
+/// argument expression (`MIN(c)` → `c`), with a residual output Projection
+/// (TiDB `AggregationEliminator`).
 fn fold_unique_key_group_having(
     select: &SelectStmt,
     is: Option<&InfoSchema>,
     current_db: &str,
-) -> Option<SelectStmt> {
+) -> Option<(SelectStmt, Vec<String>)> {
     if select.from_item.is_some()
         || !select.joins.is_empty()
         || select.distinct
-        || select.group_by.len() != 1
+        || select.group_by.is_empty()
     {
         return None;
     }
     let from = select.from.as_ref()?;
     let (db, table) = from.qualified(current_db);
     let info = is?.table_by_name(&db, &table)?;
-    let ExprNode::Column(group_col) = &select.group_by[0] else {
-        return None;
-    };
-    // Every select-list item must be a bare reference to the group column.
-    if select.fields.is_empty()
-        || !select.fields.iter().all(|f| {
-            matches!(&f.expr, ExprNode::Column(c)
-                if c.name.eq_ignore_ascii_case(&group_col.name))
-        })
+    let mut group_cols: Vec<String> = Vec::new();
+    for expr in &select.group_by {
+        let ExprNode::Column(col) = expr else {
+            return None;
+        };
+        group_cols.push(col.name.to_ascii_lowercase());
+    }
+    let having = select.having.as_ref()?;
+    // HAVING must be a predicate on the grouping columns (no aggregates):
+    // those are the conditions TiDB's `PushSelDownAggregation` pushes below the
+    // aggregate.
+    if expr_contains_agg(having)
+        || having
+            .referenced_columns()
+            .iter()
+            .any(|(_, name)| !group_cols.iter().any(|g| g.eq_ignore_ascii_case(name)))
     {
         return None;
     }
-    let having = select.having.as_ref()?;
-    if !expr_only_columns(having, &group_col.name) {
+    // The grouping columns must cover a unique key whose columns are all NOT
+    // NULL (NULLs are not guaranteed unique). TiDB's `CheckIndexCanBeKey`
+    // accepts prefix unique indexes too (`idx(col(3))`): unique prefix values
+    // imply unique full values.
+    let covered = info.indices.iter().any(|idx| {
+        if !(idx.unique || idx.primary) || idx.invisible || idx.columns.is_empty() {
+            return false;
+        }
+        idx.columns.iter().all(|part| {
+            let grouped = group_cols
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case(part.name.o()));
+            if !grouped {
+                return false;
+            }
+            idx.primary
+                || info
+                    .columns
+                    .iter()
+                    .find(|column| column.name.o().eq_ignore_ascii_case(part.name.o()))
+                    .is_some_and(|column| {
+                        column.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0
+                    })
+        })
+    });
+    if !covered {
         return None;
     }
-    // The group column must be the table's single-column primary key.
-    let pk_col = info
-        .indices
-        .iter()
-        .find(|idx| idx.primary && !idx.invisible)
-        .and_then(|idx| {
-            (idx.columns.len() == 1 && idx.columns[0].length <= 0)
-                .then(|| idx.columns[0].name.o().to_string())
-        })?;
-    if !pk_col.eq_ignore_ascii_case(&group_col.name) {
+    // Rewrite the select list: aggregate calls become their plain arguments;
+    // any aggregate shape we cannot rewrite keeps the aggregate plan.
+    let has_agg = select.fields.iter().any(|f| expr_contains_agg(&f.expr));
+    // Aggregate elimination is an EXPLAIN-shape optimization here; the
+    // executable plan keeps the aggregate so its output schema and header
+    // (`MIN(col)`) stay intact.
+    if has_agg && !in_explain_build() {
         return None;
     }
+    let mut projection_exprs = Vec::new();
+    let mut fields = select.fields.clone();
+    if has_agg {
+        if select.fields.is_empty() {
+            return None;
+        }
+        for field in &mut fields {
+            if !expr_contains_agg(&field.expr) {
+                continue;
+            }
+            let ExprNode::Func(func) = &field.expr else {
+                return None;
+            };
+            let name = func.name.to_ascii_lowercase();
+            if !matches!(name.as_str(), "min" | "max" | "firstrow") || func.args.len() != 1 {
+                return None;
+            }
+            let arg = func.args[0].clone();
+            projection_exprs.push(explain_col_ref(&table, &arg));
+            field.expr = arg;
+            field.orig_text = None;
+        }
+    }
+    let having = having_json_double_cast(having);
     let filter = match &select.selection {
         Some(sel) => ExprNode::Binary(BinaryOpExpr {
             op: Op::LogicAnd,
@@ -40226,25 +40634,88 @@ fn fold_unique_key_group_having(
         }),
         None => having.clone(),
     };
-    // Intersect the combined predicate's ranges on the key column. When the
-    // surviving interval is a single inclusive point, TiDB's ranger turns the
-    // filter into `col = value` and selects a `Point_Get`.
-    let filter = match string_singleton_point(&filter, &group_col.name) {
-        Some(value) => ExprNode::Binary(BinaryOpExpr {
-            op: Op::Eq,
-            left: Box::new(ExprNode::Column(group_col.clone())),
-            right: Box::new(ExprNode::Value(ValueExpr {
-                datum: Datum::Bytes(value),
-            })),
-            single_cnf_item: false,
-        }),
-        None => filter,
+    // Intersect the combined predicate's ranges on a single grouping key column.
+    // When the surviving interval is a single inclusive point, TiDB's ranger
+    // turns the filter into `col = value` and selects a `Point_Get`.
+    let filter = if !has_agg && group_cols.len() == 1 {
+        let group_col = &select.group_by[0];
+        let group_name = group_cols[0].as_str();
+        match string_singleton_point(&filter, group_name) {
+            Some(value) => ExprNode::Binary(BinaryOpExpr {
+                op: Op::Eq,
+                left: Box::new(group_col.clone()),
+                right: Box::new(ExprNode::Value(ValueExpr {
+                    datum: Datum::Bytes(value),
+                })),
+                single_cnf_item: false,
+            }),
+            None => filter,
+        }
+    } else {
+        filter
     };
+    if !projection_exprs.is_empty() {
+        let base_out = scalar_agg_out_column(&table, &db, is).map_or(7, |id| id + 1);
+        for (offset, expr) in projection_exprs.iter_mut().enumerate() {
+            *expr = format!("{expr}->Column#{}", base_out + offset);
+        }
+    }
     let mut out = select.clone();
+    out.fields = fields;
     out.selection = Some(filter);
     out.having = None;
     out.group_by.clear();
-    Some(out)
+    Some((out, projection_exprs))
+}
+
+/// HAVING predicates pushed below an aggregate keep the JSON function
+/// arguments wrapped once by the aggregate rewrite; the MVIndex root filter
+/// casts them again, so the rendered residual shows `cast(cast(…, json)…, json)`.
+fn having_json_double_cast(expr: &ExprNode) -> ExprNode {
+    use sealdb_parser::ast::expressions::{FuncCastExpr, UnaryOpExpr};
+    match expr {
+        ExprNode::Binary(b) if matches!(b.op, Op::LogicAnd | Op::LogicOr) => {
+            ExprNode::Binary(BinaryOpExpr {
+                op: b.op,
+                left: Box::new(having_json_double_cast(&b.left)),
+                right: Box::new(having_json_double_cast(&b.right)),
+                single_cnf_item: b.single_cnf_item,
+            })
+        }
+        ExprNode::Unary(u) if matches!(u.op, Op::Not) => ExprNode::Unary(UnaryOpExpr {
+            op: u.op,
+            expr: Box::new(having_json_double_cast(&u.expr)),
+        }),
+        ExprNode::Func(func)
+            if func.name.eq_ignore_ascii_case("json_contains")
+                || func.name.eq_ignore_ascii_case("json_overlaps") =>
+        {
+            let mut out = func.clone();
+            out.args = func
+                .args
+                .iter()
+                .map(|arg| {
+                    if let ExprNode::Value(value) = arg
+                        && matches!(value.datum, Datum::Bytes(_) | Datum::Time(_))
+                    {
+                        let first = ExprNode::Cast(FuncCastExpr {
+                            expr: Box::new(arg.clone()),
+                            target: "json".to_string(),
+                            json: false,
+                        });
+                        return ExprNode::Cast(FuncCastExpr {
+                            expr: Box::new(first),
+                            target: "json".to_string(),
+                            json: false,
+                        });
+                    }
+                    arg.clone()
+                })
+                .collect();
+            ExprNode::Func(out)
+        }
+        other => other.clone(),
+    }
 }
 
 #[derive(Clone)]
@@ -40428,29 +40899,6 @@ pub fn string_singleton_point(filter: &ExprNode, col: &str) -> Option<Vec<u8>> {
     match (&iv.lo, &iv.hi) {
         (StrBound::Included(lo), StrBound::Included(hi)) if lo == hi => Some(lo.clone()),
         _ => None,
-    }
-}
-
-/// True when every column reference in `expr` names `col` and the expression
-/// contains no aggregate calls (a safe predicate on the grouping key).
-fn expr_only_columns(expr: &ExprNode, col: &str) -> bool {
-    match expr {
-        ExprNode::Column(c) => c.name.eq_ignore_ascii_case(col),
-        ExprNode::Binary(b) => expr_only_columns(&b.left, col) && expr_only_columns(&b.right, col),
-        ExprNode::Unary(u) => expr_only_columns(&u.expr, col),
-        ExprNode::InList(l) => {
-            expr_only_columns(&l.expr, col) && l.list.iter().all(|e| expr_only_columns(e, col))
-        }
-        ExprNode::Between(b) => {
-            expr_only_columns(&b.expr, col)
-                && expr_only_columns(&b.low, col)
-                && expr_only_columns(&b.high, col)
-        }
-        ExprNode::IsNull(i) => expr_only_columns(&i.expr, col),
-        ExprNode::Like(l) => expr_only_columns(&l.expr, col) && expr_only_columns(&l.pattern, col),
-        ExprNode::Cast(c) => expr_only_columns(&c.expr, col),
-        ExprNode::Value(_) => true,
-        _ => false,
     }
 }
 
@@ -48273,11 +48721,14 @@ fn coerce_time_literals(info: &sealdb_meta::TableInfo, conjuncts: Vec<ExprNode>)
     let convert = |expr: &mut ExprNode| {
         if let ExprNode::Value(value) = expr
             && let Datum::Bytes(bytes) = &value.datum
-            && let Ok(mut time) =
-                sealdb_types::parse_timestamp_literal(&String::from_utf8_lossy(bytes))
         {
-            time.fsp = 6;
-            value.datum = Datum::Time(time);
+            let text = String::from_utf8_lossy(bytes);
+            let parsed = sealdb_types::parse_timestamp_literal(&text)
+                .or_else(|_| sealdb_types::parse_datetime_lenient(&text));
+            if let Ok(mut time) = parsed {
+                time.fsp = 6;
+                value.datum = Datum::Time(time);
+            }
         }
     };
     conjuncts
@@ -55037,7 +55488,24 @@ fn access_plan_inner(
                     return plan;
                 }
             }
+            // An unhinted MV index merge yields to an ordinary single-index
+            // point-prefix path: a top-level equality on the leading column of
+            // a non-MV index (TiDB access-path selection picks the single
+            // index when it only needs a point range).
+            let single_index_point = hinted.is_none()
+                && select.selection.as_ref().is_some_and(|selection| {
+                    let eqs = eq_key_consts(Some(selection));
+                    info.indices.iter().any(|idx| {
+                        !index_is_multi_valued(info, idx)
+                            && idx.columns.first().is_some_and(|part| {
+                                let key = super::expr_index::part_key(info, part);
+                                eqs.iter()
+                                    .any(|(column, _)| column.eq_ignore_ascii_case(&key))
+                            })
+                    })
+                });
             if hinted.as_ref().is_none_or(|hint| !hint.disabled)
+                && !single_index_point
                 && let Some(plan) = find_mv_index_merge_plan(
                     select,
                     from,

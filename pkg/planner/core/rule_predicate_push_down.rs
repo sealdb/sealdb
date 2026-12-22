@@ -2340,6 +2340,21 @@ pub(crate) fn fold_homogeneous_between(
                 single_cnf_item: false,
             }))
         }
+        E::Unary(u) if u.op == Op::Not => {
+            let E::Between(b) = u.expr.as_ref() else {
+                return None;
+            };
+            if b.not {
+                return None;
+            }
+            let negated = E::Between(sealdb_parser::ast::expressions::BetweenExpr {
+                expr: b.expr.clone(),
+                low: b.low.clone(),
+                high: b.high.clone(),
+                not: true,
+            });
+            fold_homogeneous_between(&negated, info)
+        }
         E::Binary(b) if matches!(b.op, Op::LogicAnd | Op::LogicOr) => {
             let left = fold_homogeneous_between(&b.left, info);
             let right = fold_homogeneous_between(&b.right, info);
