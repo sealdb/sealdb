@@ -460,6 +460,10 @@ fn row_key(
                 out.push(1);
                 out.extend(v.to_le_bytes());
             }
+            sealdb_types::Datum::Bool(v) => {
+                out.push(1);
+                out.extend(i64::from(*v).to_le_bytes());
+            }
             sealdb_types::Datum::Year(v) => {
                 out.push(1);
                 out.extend(v.to_le_bytes());

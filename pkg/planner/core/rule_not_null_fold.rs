@@ -175,10 +175,32 @@ fn rewrite_isnull(
     }))
 }
 
+/// `isnull(<not null col>)` written as a function call: the parser uses
+/// `ExprNode::Func` for the parenthesised form, while TiDB folds it to `0`.
+fn rewrite_isnull_call(func: &FuncCallExpr, cols: &Columns<'_>) -> Option<ExprNode> {
+    if !func.name.eq_ignore_ascii_case("isnull") || func.args.len() != 1 || func.distinct {
+        return None;
+    }
+    let ExprNode::Column(col) = &func.args[0] else {
+        return None;
+    };
+    let info = cols.column(col)?;
+    if info.field_type.flag & NOT_NULL_FLAG == 0 {
+        return None;
+    }
+    Some(ExprNode::Value(ValueExpr {
+        datum: Datum::I64(0),
+    }))
+}
+
 fn rewrite(expr: &ExprNode, cols: &Columns<'_>, changed: &mut bool) -> ExprNode {
     match expr {
         ExprNode::Func(f) => {
             if let Some(rewritten) = rewrite_ifnull(f, cols) {
+                *changed = true;
+                return rewritten;
+            }
+            if let Some(rewritten) = rewrite_isnull_call(f, cols) {
                 *changed = true;
                 return rewritten;
             }

@@ -148,6 +148,17 @@ pub(crate) fn write_index_keys(
     values: &[Datum],
     physical_id: i64,
 ) -> Result<()> {
+    write_index_keys_with_defer(txn, info, handle, values, physical_id, false)
+}
+
+pub(crate) fn write_index_keys_with_defer(
+    txn: &mut dyn Transaction,
+    info: &TableInfo,
+    handle: i64,
+    values: &[Datum],
+    physical_id: i64,
+    defer_unique: bool,
+) -> Result<()> {
     for index in &info.indices {
         // A clustered integer PRIMARY KEY is the row handle: TiDB stores no
         // separate index entry for it (`pk_is_handle`).
@@ -174,7 +185,7 @@ pub(crate) fn write_index_keys(
             if !written.insert(key.as_bytes().to_vec()) {
                 continue;
             }
-            if index.unique && txn.get(key.as_bytes())?.is_some() {
+            if index.unique && !defer_unique && txn.get(key.as_bytes())?.is_some() {
                 let value = entry
                     .iter()
                     .map(crate::insert::duplicate_part_text)

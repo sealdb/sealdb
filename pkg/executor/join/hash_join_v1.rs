@@ -520,6 +520,7 @@ fn probe_anti_not_in(
                 Datum::I64(n) => *n != 0,
                 Datum::U64(n) => *n != 0,
                 Datum::F64(f) => *f != 0.0,
+                Datum::Bool(b) => *b,
                 Datum::Bytes(b) => !b.is_empty(),
                 _ => false,
             };
@@ -1074,6 +1075,7 @@ fn row_passes_on(row: &[Datum], schema: &[String], on: &ExprNode) -> Result<bool
     Ok(match v {
         Datum::I64(n) => n != 0,
         Datum::U64(n) => n != 0,
+        Datum::Bool(b) => b,
         Datum::Bytes(b) => !b.is_empty(),
         _ => false,
     })

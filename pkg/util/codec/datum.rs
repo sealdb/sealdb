@@ -26,6 +26,10 @@ pub fn encode_value(buf: &mut Vec<u8>, value: &Datum) {
             buf.push(INT_FLAG);
             encode_int(buf, *v);
         }
+        Datum::Bool(v) => {
+            buf.push(INT_FLAG);
+            encode_int(buf, i64::from(*v));
+        }
         Datum::U64(v) => {
             buf.push(UINT_FLAG);
             encode_uint(buf, *v);

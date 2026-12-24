@@ -7,7 +7,17 @@ use sealdb_types::Datum;
 
 pub fn virtual_rows(table: &str, is: &InfoSchema) -> Result<(Vec<String>, Vec<Vec<Datum>>)> {
     match table.to_ascii_lowercase().as_str() {
-        "schemata" => Ok(schemata(is)),
+        "schemata" => Ok(schemata(is, None)),
+        "session_variables" => Ok(variable_rows(crate::infoschema::thread_session_variables())),
+        "global_variables" => Ok(variable_rows(crate::infoschema::thread_global_variables())),
+        "metrics_tables" => Ok(metrics_tables()),
+        "user_privileges" => Ok(empty(&[
+            "GRANTEE",
+            "TABLE_CATALOG",
+            "PRIVILEGE_TYPE",
+            "IS_GRANTABLE",
+        ])),
+        "profiling" => Ok(profiling()),
         "tables" => Ok(tables(is)),
         "columns" => Ok(columns(is)),
         "statistics" => Ok(statistics(is)),
@@ -433,9 +443,22 @@ fn ddl_jobs() -> (Vec<String>, Vec<Vec<Datum>>) {
                 Datum::I64(0),
                 Datum::I64(0),
                 Datum::I64(0),
-                Datum::Null,
-                Datum::Null,
-                Datum::Null,
+                Datum::Time(sealdb_types::Time::from_unix_secs(
+                    job.start_time.unwrap_or(0),
+                    sealdb_types::TimeType::Datetime,
+                )),
+                job.start_time.map_or(Datum::Null, |t| {
+                    Datum::Time(sealdb_types::Time::from_unix_secs(
+                        t,
+                        sealdb_types::TimeType::Datetime,
+                    ))
+                }),
+                job.end_time.map_or(Datum::Null, |t| {
+                    Datum::Time(sealdb_types::Time::from_unix_secs(
+                        t,
+                        sealdb_types::TimeType::Datetime,
+                    ))
+                }),
                 bytes(&job.state),
                 bytes(if job.query.is_empty() {
                     &job.job_type
@@ -448,16 +471,26 @@ fn ddl_jobs() -> (Vec<String>, Vec<Vec<Datum>>) {
     (schema, rows)
 }
 
-fn schemata(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
+pub fn schemata(
+    is: &InfoSchema,
+    visible: Option<&std::collections::HashSet<String>>,
+) -> (Vec<String>, Vec<Vec<Datum>>) {
     let schema = vec![
         "CATALOG_NAME".to_string(),
         "SCHEMA_NAME".to_string(),
         "DEFAULT_CHARACTER_SET_NAME".to_string(),
         "DEFAULT_COLLATION_NAME".to_string(),
+        "SQL_PATH".to_string(),
+        "TIDB_PLACEMENT_POLICY_NAME".to_string(),
     ];
-    let mut rows = vec![schema_row("information_schema")];
+    let mut rows = vec![schema_row("INFORMATION_SCHEMA")];
     for db in is.all_schemas() {
         if db.name.l() == "information_schema" {
+            continue;
+        }
+        if let Some(visible) = visible
+            && !visible.contains(&db.name.l().to_ascii_lowercase())
+        {
             continue;
         }
         rows.push(schema_row(db.name.o()));
@@ -471,7 +504,41 @@ fn schema_row(name: &str) -> Vec<Datum> {
         bytes(name),
         bytes("utf8mb4"),
         bytes("utf8mb4_bin"),
+        Datum::Null,
+        Datum::Null,
     ]
+}
+
+fn variable_rows(rows: Vec<(String, String)>) -> (Vec<String>, Vec<Vec<Datum>>) {
+    let schema = vec!["VARIABLE_NAME".to_string(), "VARIABLE_VALUE".to_string()];
+    let rows = rows
+        .into_iter()
+        .map(|(name, value)| vec![bytes(&name), bytes(&value)])
+        .collect();
+    (schema, rows)
+}
+
+fn metrics_tables() -> (Vec<String>, Vec<Vec<Datum>>) {
+    let schema = vec![
+        "TABLE_NAME".to_string(),
+        "PROMQL".to_string(),
+        "LABELS".to_string(),
+        "QUANTILE".to_string(),
+        "COMMENT".to_string(),
+    ];
+    let rows = crate::metric_tables::METRIC_TABLE_DEFS
+        .iter()
+        .map(|(name, promql, labels, quantile, comment)| {
+            vec![
+                bytes(name),
+                bytes(promql),
+                bytes(labels),
+                Datum::F64(*quantile),
+                bytes(comment),
+            ]
+        })
+        .collect();
+    (schema, rows)
 }
 
 /// TiDB `autoid.InformationSchemaDBID` (`SystemSchemaIDFlag | 1`).
@@ -707,11 +774,14 @@ fn tables(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
         } else {
             "BASE TABLE"
         };
-        let create_options = if table.partition.is_some() {
-            "partitioned"
-        } else {
-            ""
-        };
+        let mut options = Vec::new();
+        if table.partition.is_some() {
+            options.push("partitioned");
+        }
+        if table.cached_table {
+            options.push("cached=on");
+        }
+        let create_options = options.join(",");
         let table_stats = is.stats().and_then(|h| h.table(db, table.name.o()));
         let (row_count, avg_row_length, data_length, index_length) =
             estimate_row_lengths(table, table_stats.as_ref());
@@ -739,7 +809,7 @@ fn tables(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
                 &table.collate
             }),
             Datum::Null,
-            bytes(create_options),
+            bytes(&create_options),
             bytes(&table.comment),
             tidb_table_id,
             sharding_info(table, db),
@@ -818,7 +888,21 @@ fn columns(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
                 "NO"
             };
             let default = match &col.default_expr {
-                Some(expr) => Datum::Bytes(default_display(expr).into_bytes()),
+                Some(expr) => {
+                    let mut text = default_display(expr);
+                    // A literal TIMESTAMP default is stored as a UTC instant;
+                    // `COLUMN_DEFAULT` reports its wall clock in the session
+                    // time zone, matching TiDB.
+                    if ft.tp == sealdb_types::TYPE_TIMESTAMP
+                        && !col.default_is_expr
+                        && let Some(origin) = col.origin_default_expr.as_deref()
+                        && let Ok(time) = sealdb_types::parse_datetime_literal(origin.trim())
+                        && let Ok(local) = sealdb_expression::utc_to_session_local(time)
+                    {
+                        text = local.to_string();
+                    }
+                    Datum::Bytes(text.into_bytes())
+                }
                 None => Datum::Null,
             };
             let mut extra = String::new();
@@ -886,6 +970,12 @@ fn columns(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
 /// stores literal defaults as values, expression defaults bare).
 fn default_display(text: &str) -> String {
     let t = text.trim();
+    if t.len() > 3
+        && (t.starts_with("b'") || t.starts_with("B'"))
+        && t.ends_with('\'')
+    {
+        return format!("b'{}'", &t[2..t.len() - 1]);
+    }
     let unquote = |q: char| t.len() >= 2 && t.starts_with(q) && t.ends_with(q);
     if unquote('\'') {
         return t[1..t.len() - 1].replace("''", "'");
@@ -1099,7 +1189,11 @@ fn statistics(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
                     // TiDB reports the index histogram's row count (0 when the
                     // table has never been analyzed) rather than NULL.
                     Datum::I64(0),
-                    Datum::Null,
+                    if col.length > 0 {
+                        Datum::I64(col.length as i64)
+                    } else {
+                        Datum::Null
+                    },
                     Datum::Null,
                     bytes("YES"),
                     bytes("BTREE"),
@@ -1222,7 +1316,11 @@ fn tidb_indexes(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
                     bytes(idx.name.o()),
                     Datum::I64((seq + 1) as i64),
                     column_name,
-                    Datum::Null,
+                    if col.length > 0 {
+                        Datum::I64(col.length as i64)
+                    } else {
+                        Datum::Null
+                    },
                     bytes(""),
                     expression,
                     // TiDB `IndexInfo.ID`: an integer row handle has none (0).
@@ -1231,7 +1329,9 @@ fn tidb_indexes(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
                     bytes(if clustered { "YES" } else { "NO" }),
                     // TiDB `IndexInfo.Global`: only a `GLOBAL` index reports 1.
                     Datum::I64(if idx.global { 1 } else { 0 }),
-                    Datum::Null,
+                    idx.where_clause
+                        .as_ref()
+                        .map_or(Datum::Null, |predicate| bytes(predicate)),
                 ]);
             }
         }
@@ -1256,8 +1356,40 @@ fn key_column_usage(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
     ];
     let mut rows = Vec::new();
     for_each_table(is, |db, table| {
+        // TiDB `table.PKIsHandle`: an integer PRIMARY KEY is the row handle and
+        // is not in `TableInfo.Indices`; KCU reports it with position 1.
+        if table.pk_is_handle
+            && let Some(pk) = table.indices.iter().find(|idx| idx.primary)
+            && let Some(col) = pk.columns.first()
+        {
+            rows.push(vec![
+                bytes("def"),
+                bytes(db),
+                bytes(constraint_name(pk)),
+                bytes("def"),
+                bytes(db),
+                bytes(table.name.o()),
+                bytes(col.name.o()),
+                Datum::I64(1),
+                Datum::I64(1),
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+            ]);
+        }
         for idx in table.indices.iter().filter(|idx| idx.unique || idx.primary) {
+            if table.pk_is_handle && idx.primary {
+                continue;
+            }
             for (seq, col) in idx.columns.iter().enumerate() {
+                if table
+                    .columns
+                    .iter()
+                    .find(|c| c.name.l() == col.name.l())
+                    .is_some_and(|c| c.hidden)
+                {
+                    continue;
+                }
                 rows.push(vec![
                     bytes("def"),
                     bytes(db),
@@ -1267,9 +1399,10 @@ fn key_column_usage(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
                     bytes(table.name.o()),
                     bytes(col.name.o()),
                     Datum::I64((seq + 1) as i64),
-                    // TiDB fills the position inside the referenced unique key
-                    // for every key column, the primary key included.
-                    Datum::I64((seq + 1) as i64),
+                    // TiDB leaves POSITION_IN_UNIQUE_CONSTRAINT NULL for
+                    // unique/primary key columns (only handle PK and FK
+                    // references report 1).
+                    Datum::Null,
                     Datum::Null,
                     Datum::Null,
                     Datum::Null,
@@ -1292,7 +1425,6 @@ fn key_column_usage(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
             };
             for (seq, col) in fk.cols.iter().enumerate() {
                 let ref_col = pk_cols.get(seq).map(|c| c.as_str()).unwrap_or_default();
-                let position = Datum::I64((seq + 1) as i64);
                 rows.push(vec![
                     bytes("def"),
                     bytes(db),
@@ -1301,8 +1433,8 @@ fn key_column_usage(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
                     bytes(db),
                     bytes(table.name.o()),
                     bytes(col),
-                    position.clone(),
-                    position,
+                    Datum::I64((seq + 1) as i64),
+                    Datum::I64(1),
                     bytes(ref_schema),
                     bytes(&fk.ref_table),
                     bytes(ref_col),
@@ -1670,6 +1802,11 @@ fn data_and_index_length(
     }
     let mut index_length = 0u64;
     for index in &info.indices {
+        // TiDB `BuildTableInfo` omits a clustered integer handle primary key
+        // from `TableInfo.Indices`; SealDB keeps it there for introspection.
+        if index.primary && info.pk_is_handle {
+            continue;
+        }
         if partitioned {
             // TiDB: GLOBAL indexes are charged once at table level, the rest
             // per partition.
@@ -1681,7 +1818,9 @@ fn data_and_index_length(
             }
         }
         for part in &index.columns {
-            if let Some(pos) = info
+            if part.length > 0 {
+                index_length += row_count.saturating_mul(part.length as u64);
+            } else if let Some(pos) = info
                 .columns
                 .iter()
                 .position(|c| c.name.o().eq_ignore_ascii_case(part.name.o()))
@@ -1816,6 +1955,96 @@ pub fn variables_info(current: &dyn Fn(&str) -> Option<String>) -> (Vec<String>,
             None,
             "NO",
         ),
+        (
+            "tidb_enable_async_commit",
+            "SESSION,GLOBAL",
+            "OFF",
+            None,
+            None,
+            None,
+            "NO",
+        ),
+        (
+            "tidb_enable_1pc",
+            "SESSION,GLOBAL",
+            "OFF",
+            None,
+            None,
+            None,
+            "NO",
+        ),
+        (
+            "tidb_mem_oom_action",
+            "GLOBAL",
+            "CANCEL",
+            None,
+            None,
+            Some("CANCEL,LOG"),
+            "NO",
+        ),
+        (
+            "tidb_enable_auto_analyze",
+            "SESSION,GLOBAL",
+            "ON",
+            None,
+            None,
+            None,
+            "NO",
+        ),
+        (
+            "tidb_row_format_version",
+            "SESSION,GLOBAL",
+            "1",
+            Some("1"),
+            Some("2"),
+            None,
+            "NO",
+        ),
+        (
+            "tidb_txn_assertion_level",
+            "SESSION,GLOBAL",
+            "OFF",
+            None,
+            None,
+            Some("OFF,FAST,STRICT"),
+            "NO",
+        ),
+        (
+            "tidb_enable_mutation_checker",
+            "SESSION,GLOBAL",
+            "OFF",
+            None,
+            None,
+            None,
+            "NO",
+        ),
+        (
+            "tidb_pessimistic_txn_fair_locking",
+            "SESSION,GLOBAL",
+            "OFF",
+            None,
+            None,
+            None,
+            "NO",
+        ),
+        (
+            "authentication_ldap_sasl_bind_root_pwd",
+            "GLOBAL",
+            "",
+            None,
+            None,
+            None,
+            "NO",
+        ),
+        (
+            "authentication_ldap_simple_bind_root_pwd",
+            "GLOBAL",
+            "",
+            None,
+            None,
+            None,
+            "NO",
+        ),
     ];
     let schema = vec![
         "VARIABLE_NAME".to_string(),
@@ -1830,7 +2059,15 @@ pub fn variables_info(current: &dyn Fn(&str) -> Option<String>) -> (Vec<String>,
     let rows = VARIABLES
         .iter()
         .map(|(name, scope, default, min, max, possible, noop)| {
-            let value = current(name).unwrap_or_else(|| (*default).to_string());
+            let mut value = current(name).unwrap_or_else(|| (*default).to_string());
+            if matches!(
+                *name,
+                "authentication_ldap_sasl_bind_root_pwd"
+                    | "authentication_ldap_simple_bind_root_pwd"
+            ) && !value.is_empty()
+            {
+                value = "******".to_string();
+            }
             vec![
                 bytes(name),
                 bytes(scope),
@@ -1932,11 +2169,14 @@ fn sequences(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
         "TABLE_CATALOG".to_string(),
         "SEQUENCE_SCHEMA".to_string(),
         "SEQUENCE_NAME".to_string(),
-        "START".to_string(),
-        "MIN_VALUE".to_string(),
-        "MAX_VALUE".to_string(),
-        "INCREMENT".to_string(),
+        "CACHE".to_string(),
+        "CACHE_VALUE".to_string(),
         "CYCLE".to_string(),
+        "INCREMENT".to_string(),
+        "MAX_VALUE".to_string(),
+        "MIN_VALUE".to_string(),
+        "START".to_string(),
+        "COMMENT".to_string(),
     ];
     let mut rows = Vec::new();
     for_each_table(is, |db, table| {
@@ -1947,11 +2187,14 @@ fn sequences(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
             bytes("def"),
             bytes(db),
             bytes(table.name.o()),
-            Datum::I64(seq.start),
-            Datum::I64(seq.min_value),
-            Datum::I64(seq.max_value),
+            Datum::I64(if seq.cache { 1 } else { 0 }),
+            Datum::I64(seq.cache_value),
+            Datum::I64(if seq.cycle { 1 } else { 0 }),
             Datum::I64(seq.increment),
-            bytes(if seq.cycle { "YES" } else { "NO" }),
+            Datum::I64(seq.max_value),
+            Datum::I64(seq.min_value),
+            Datum::I64(seq.start),
+            bytes(&seq.comment),
         ]);
     });
     (schema, rows)
@@ -2003,6 +2246,52 @@ fn views(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
 
 fn empty(cols: &[&str]) -> (Vec<String>, Vec<Vec<Datum>>) {
     (cols.iter().map(|c| (*c).to_string()).collect(), Vec::new())
+}
+
+/// `information_schema.PROFILING`: TiDB `setDataForPseudoProfiling` emits one
+/// all-zero row whenever the session `profiling` variable is ON.
+fn profiling() -> (Vec<String>, Vec<Vec<Datum>>) {
+    let columns = vec![
+        "QUERY_ID",
+        "SEQ",
+        "STATE",
+        "DURATION",
+        "CPU_USER",
+        "CPU_SYSTEM",
+        "CONTEXT_VOLUNTARY",
+        "CONTEXT_INVOLUNTARY",
+        "BLOCK_OPS_IN",
+        "BLOCK_OPS_OUT",
+        "MESSAGES_SENT",
+        "MESSAGES_RECEIVED",
+        "PAGE_FAULTS_MAJOR",
+        "PAGE_FAULTS_MINOR",
+        "SWAPS",
+        "SOURCE_FUNCTION",
+        "SOURCE_FILE",
+        "SOURCE_LINE",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let mut rows = Vec::new();
+    if crate::infoschema::thread_profiling() {
+        let mut row = Vec::with_capacity(18);
+        row.push(Datum::I64(0));
+        row.push(Datum::I64(0));
+        row.push(bytes(""));
+        for _ in 0..3 {
+            row.push(Datum::Decimal(sealdb_types::MyDecimal::from_i64(0)));
+        }
+        for _ in 0..9 {
+            row.push(Datum::I64(0));
+        }
+        row.push(bytes(""));
+        row.push(bytes(""));
+        row.push(Datum::I64(0));
+        rows.push(row);
+    }
+    (columns, rows)
 }
 
 /// `information_schema.ATTRIBUTES`: TiDB placement attributes of tables and

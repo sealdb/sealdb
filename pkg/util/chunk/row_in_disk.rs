@@ -127,6 +127,10 @@ fn encode_row(w: &mut impl Write, row: &[Datum]) -> Result<()> {
 fn encode_datum(w: &mut impl Write, value: &Datum) -> Result<()> {
     match value {
         Datum::Null => w.write_all(&[TAG_NULL]).map_err(io_err),
+        Datum::Bool(v) => {
+            w.write_all(&[TAG_I64]).map_err(io_err)?;
+            w.write_all(&i64::from(*v).to_le_bytes()).map_err(io_err)
+        }
         Datum::I64(v) => {
             w.write_all(&[TAG_I64]).map_err(io_err)?;
             w.write_all(&v.to_le_bytes()).map_err(io_err)

@@ -1,7 +1,10 @@
 use sealdb_errno::{
     ERR_AMBIGUOUS_COLUMN, ERR_BAD_FIELD, ERR_CANNOT_CONVERT_STRING, ERR_DATA_OUT_OF_RANGE,
-    ERR_DIVISION_BY_ZERO, ERR_NO_DB, ERR_TIMESTAMP_IN_DST_TRANSITION, ERR_TOO_BIG_PRECISION,
-    ERR_TRUNCATED_WRONG_VALUE, ERR_UNKNOWN_ERROR, ERR_UNKNOWN_FUNCTION, Error, Result,
+    ERR_DIVISION_BY_ZERO, ERR_INVALID_JSON_CHARSET, ERR_INVALID_JSON_ONE_OR_ALL,
+    ERR_INVALID_JSON_PATH, ERR_INVALID_JSON_PATH_ARRAY_RANGE, ERR_INVALID_JSON_PATH_IN_CONTEXT,
+    ERR_INVALID_JSON_SCHEMA, ERR_JSON_DOCUMENT_NULL_KEY, ERR_JSON_DOCUMENT_TOO_DEEP, ERR_NO_DB,
+    ERR_TIMESTAMP_IN_DST_TRANSITION, ERR_TOO_BIG_PRECISION, ERR_TRUNCATED_WRONG_VALUE,
+    ERR_UNKNOWN_ERROR, ERR_UNKNOWN_FUNCTION, Error, Result,
 };
 use sealdb_meta::TableInfo;
 use sealdb_parser::ast::expressions::{
@@ -32,6 +35,8 @@ struct ResultColumn {
     charset: String,
     /// `JSON` columns are always treated as utf8 by the text protocol.
     json: bool,
+    /// TiDB/MySQL field type code (`FieldType.Tp`).
+    tp: u8,
 }
 
 thread_local! {
@@ -768,6 +773,30 @@ fn is_binary_cast_expr(expr: &ExprNode) -> bool {
     matches!(expr, ExprNode::Cast(cast) if sealdb_parser::ast::expressions::is_binary_cast_target(&cast.target))
 }
 
+/// Compare two operands when either expression yields a JSON document, using
+/// TiDB's JSON ordering and converting a SQL scalar operand into JSON.
+fn compare_json_operands(
+    left_expr: &ExprNode,
+    left: &Datum,
+    right_expr: &ExprNode,
+    right: &Datum,
+) -> Option<std::cmp::Ordering> {
+    if !expr_is_json(left_expr) && !expr_is_json(right_expr) {
+        return None;
+    }
+    let lv = if expr_is_json(left_expr) {
+        serde_json::from_slice::<serde_json::Value>(&left.as_bytes()).ok()?
+    } else {
+        datum_to_json_for_expr(left_expr, left)
+    };
+    let rv = if expr_is_json(right_expr) {
+        serde_json::from_slice::<serde_json::Value>(&right.as_bytes()).ok()?
+    } else {
+        datum_to_json_for_expr(right_expr, right)
+    };
+    Some(compare_json_values(&lv, &rv))
+}
+
 /// Comparison with collation resolution.
 ///
 /// A binary-charset cast (`col = cast('ABC' AS BINARY)`) makes the comparison
@@ -781,6 +810,13 @@ fn compare_for_op(
     _schema: &[String],
     _row: &[Datum],
 ) -> Result<std::cmp::Ordering> {
+    // TiDB compares JSON operands with `CompareBinaryJSON` (MySQL's JSON
+    // ordering), not with the bytes of their serialized form: `{"k": 3.0}`
+    // equals `{"k": 3}`, and an object sorts before an array. A JSON operand
+    // compared with a SQL scalar converts the scalar into its JSON value.
+    if let Some(ord) = compare_json_operands(&expr.left, left, &expr.right, right) {
+        return Ok(ord);
+    }
     if (is_binary_cast_expr(&expr.left) || is_binary_cast_expr(&expr.right))
         && let (Some(lb), Some(rb)) = (string_like_bytes(left), string_like_bytes(right))
     {
@@ -827,28 +863,24 @@ fn compare_for_op(
             }
         }
     }
-    // TiDB compares two JSON documents with `CompareBinaryJSON` (MySQL's JSON
-    // ordering), not with the bytes of their serialized form: `{"k": 3.0}`
-    // equals `{"k": 3}`, and an object sorts before an array.
-    if expr_is_json(&expr.left)
-        && expr_is_json(&expr.right)
-        && let (Some(lv), Some(rv)) = (json_operand_value(left), json_operand_value(right))
-    {
-        return Ok(compare_json_values(&lv, &rv));
-    }
     compare_datums_for_op(left, right, op)
 }
 
 /// Whether `expr` yields a JSON document: a `cast(… AS JSON)` or a
 /// JSON-returning builtin. Comparisons between two such operands follow MySQL's
 /// JSON ordering.
-fn expr_is_json(expr: &ExprNode) -> bool {
+pub fn expr_is_json(expr: &ExprNode) -> bool {
     match expr {
         ExprNode::Cast(cast) => cast.target.eq_ignore_ascii_case("json"),
+        ExprNode::Column(col) => base_column_name(&col.name).is_some_and(|base| {
+            COLUMN_INFO.with(|map| map.borrow().get(&base).is_some_and(|c| c.json))
+        }),
         ExprNode::Func(func) => matches!(
             func.name.to_ascii_uppercase().as_str(),
             "JSON_OBJECT"
+                | "JSON_OBJECTAGG"
                 | "JSON_ARRAY"
+                | "JSON_ARRAYAGG"
                 | "JSON_EXTRACT"
                 | "JSON_SET"
                 | "JSON_INSERT"
@@ -1827,7 +1859,9 @@ fn eval_binary(expr: &BinaryOpExpr, schema: &[String], row: &[Datum]) -> Result<
                 // Signed BIGINT result (also under NO_UNSIGNED_SUBTRACTION).
                 // Use i128 so U64 magnitudes stay positive — wrapping U64→i64
                 // wrongly makes CAST(-1 UNSIGNED)-MAX == i64::MIN (in range).
-                if matches!(left, Datum::F64(_)) || matches!(right, Datum::F64(_)) {
+                if matches!(left, Datum::F64(_) | Datum::Bytes(_))
+                    || matches!(right, Datum::F64(_) | Datum::Bytes(_))
+                {
                     num_bin(&left, &right, |a, b| Ok(a - b), |a, b| Ok(a - b))
                 } else {
                     let li = datum_as_i128(&left)?;
@@ -2180,6 +2214,11 @@ thread_local! {
     /// `SET timestamp = <secs>`: freezes `NOW()`/`CURRENT_TIMESTAMP` (and
     /// implicit defaults) for the session, matching MySQL's test hook.
     static SESSION_TIMESTAMP: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+    /// Statement-start clock: `CURRENT_TIMESTAMP`/`NOW()` read the same instant
+    /// throughout one statement (e.g. `SET c1 = CURRENT_TIMESTAMP, c2 = SLEEP(2)`
+    /// with a `CURRENT_TIMESTAMP` column default still yields equal values).
+    static STATEMENT_TIMESTAMP: std::cell::Cell<Option<(i64, u32)>> =
+        const { std::cell::Cell::new(None) };
     /// Value returned by `LAST_INSERT_ID()` for the session.
     static LAST_INSERT_ID: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     /// Value returned by `ROW_COUNT()`: rows changed by the previous statement
@@ -2293,8 +2332,26 @@ pub fn set_session_timestamp(secs: Option<i64>) {
     SESSION_TIMESTAMP.with(|cell| cell.set(secs));
 }
 
+/// Run `f` with the statement-start wall clock frozen so `NOW()` /
+/// `CURRENT_TIMESTAMP` evaluate identically across the statement.
+pub fn with_statement_now<T>(f: impl FnOnce() -> T) -> T {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() as i64, d.subsec_micros()))
+        .unwrap_or((0, 0));
+    STATEMENT_TIMESTAMP.with(|cell| {
+        let prev = cell.replace(Some(now));
+        let out = f();
+        cell.set(prev);
+        out
+    })
+}
+
 fn unix_now_secs() -> i64 {
     if let Some(secs) = SESSION_TIMESTAMP.with(std::cell::Cell::get) {
+        return secs;
+    }
+    if let Some((secs, _)) = STATEMENT_TIMESTAMP.with(std::cell::Cell::get) {
         return secs;
     }
     std::time::SystemTime::now()
@@ -2305,6 +2362,20 @@ fn unix_now_secs() -> i64 {
 
 /// `(seconds, microseconds)` since the Unix epoch.
 fn unix_now_parts() -> (i64, u32) {
+    if let Some(secs) = SESSION_TIMESTAMP.with(std::cell::Cell::get) {
+        return (secs, 0);
+    }
+    if let Some(now) = STATEMENT_TIMESTAMP.with(std::cell::Cell::get) {
+        return now;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() as i64, d.subsec_micros()))
+        .unwrap_or((0, 0))
+}
+
+/// Wall clock for `SYSDATE()`, which ignores the statement-start freeze.
+fn wall_now_parts() -> (i64, u32) {
     if let Some(secs) = SESSION_TIMESTAMP.with(std::cell::Cell::get) {
         return (secs, 0);
     }
@@ -2651,7 +2722,11 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
         // `SYSDATE()` is the wall clock at statement execution (TiDB
         // `builtinSysDateWithoutFspSig`), typed as `DATETIME` like `NOW()`.
         "NOW" | "SYSDATE" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" => {
-            let (secs, micro) = unix_now_parts();
+            let (secs, micro) = if func.name.eq_ignore_ascii_case("SYSDATE") {
+                wall_now_parts()
+            } else {
+                unix_now_parts()
+            };
             let mut now = Time::from_unix_secs(secs, TimeType::Timestamp);
             now.fsp = now_fsp(&func.args);
             if now.fsp > 0 {
@@ -2934,9 +3009,15 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             if left.is_null() || right.is_null() {
                 return Ok(Datum::Null);
             }
-            let left = coerce_cmp_datum(&func.args[2], left, target.as_deref())?;
-            let right = coerce_cmp_datum(&func.args[3], right, target.as_deref())?;
-            let ord = compare_under(mode, &left, &right)?;
+            let ord = if let Some(ord) =
+                compare_json_operands(&func.args[2], &left, &func.args[3], &right)
+            {
+                ord
+            } else {
+                let left = coerce_cmp_datum(&func.args[2], left, target.as_deref())?;
+                let right = coerce_cmp_datum(&func.args[3], right, target.as_deref())?;
+                compare_under(mode, &left, &right)?
+            };
             use std::cmp::Ordering;
             let matched = match op.as_str() {
                 "=" => ord == Ordering::Equal,
@@ -3398,6 +3479,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 ),
                 // Integers: uppercase hex, negatives as two's complement u64.
                 Datum::I64(i) => format!("{:X}", *i as u64),
+                Datum::Bool(b) => format!("{:X}", i64::from(*b) as u64),
                 Datum::Year(y) => format!("{:X}", *y as u64),
                 Datum::U64(u) => format!("{u:X}"),
                 Datum::F64(f) => format!("{:X}", (*f as i64) as u64),
@@ -4092,6 +4174,11 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
         "JSON_LENGTH" => eval_json_length(func, schema, row),
         "JSON_PRETTY" => eval_json_pretty(func, schema, row),
         "JSON_UNQUOTE" => eval_json_unquote(func, schema, row),
+        "JSON_VALID" => eval_json_valid(func, schema, row),
+        "JSON_CONTAINS_PATH" => eval_json_contains_path(func, schema, row),
+        "JSON_ARRAY_INSERT" => eval_json_array_insert(func, schema, row),
+        "JSON_STORAGE_FREE" => eval_json_storage_free(func, schema, row),
+        "JSON_SCHEMA_VALID" => eval_json_schema_valid(func, schema, row),
         "TIMESTAMPADD" => eval_timestamp_add(func, schema, row),
         "TIMESTAMPDIFF" => eval_timestamp_diff(func, schema, row),
         "TIMEDIFF" => eval_time_diff(func, schema, row),
@@ -4945,25 +5032,21 @@ fn eval_json_extract(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> R
     if doc.is_null() {
         return Ok(Datum::Null);
     }
-    let doc_bytes = doc.as_bytes();
-    let parsed: serde_json::Value = serde_json::from_slice(&doc_bytes).map_err(|_| {
-        Error::new(
-            sealdb_errno::ERR_INVALID_JSON_TEXT_IN_PARAM,
-            format!(
-                "Invalid JSON text in argument 1 to function {}: \"{}\".",
-                func.name.to_ascii_lowercase(),
-                String::from_utf8_lossy(&doc_bytes)
-            ),
-        )
-    })?;
+    let parsed = json_document(func, &func.args[0], &doc, 1)?;
     for arg in &func.args[1..] {
         let path = eval_expr_with_row(arg, schema, row)?;
         if path.is_null() {
             continue;
         }
         let path = String::from_utf8_lossy(&path.as_bytes()).to_string();
-        if let Some(value) = json_path_get(&parsed, &path) {
-            return Ok(json_scalar_datum(value));
+        if parse_json_read_path(&path).is_none() {
+            eprintln!("DEBUG JSON path invalid: {path:?} doc={:?} arg={:?}", doc, func.args[0]);
+        }
+        let parts = parse_json_read_path(&path).ok_or_else(json_path_invalid_error)?;
+        if let Some(value) = eval_read_path_parts(&parsed, &parts) {
+            // A JSON null at an existing path is the JSON null document, not
+            // SQL NULL; only a missing path (or SQL NULL input) yields NULL.
+            return Ok(json_serialize_datum(&value));
         }
     }
     Ok(Datum::Null)
@@ -4975,7 +5058,7 @@ fn eval_json_extract(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> R
 fn eval_json_contains(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.len() < 2 || func.args.len() > 3 {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             "Incorrect parameter count in the call to native function 'json_contains'",
         ));
     }
@@ -4984,19 +5067,30 @@ fn eval_json_contains(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
     if target.is_null() || candidate.is_null() {
         return Ok(Datum::Null);
     }
-    let mut target = json_arg_value(&target);
+    let mut target = json_document(func, &func.args[0], &target, 1)?;
+    let candidate = json_document(func, &func.args[1], &candidate, 2)?;
     if func.args.len() == 3 {
         let path = eval_expr_with_row(&func.args[2], schema, row)?;
         if path.is_null() {
             return Ok(Datum::Null);
         }
         let path = String::from_utf8_lossy(&path.as_bytes()).to_string();
-        match json_path_get(&target, &path) {
-            Some(found) => target = found.clone(),
-            None => return Ok(Datum::I64(0)),
+        let parts = parse_json_read_path(&path).ok_or_else(json_path_invalid_error)?;
+        if parts.iter().any(|part| {
+            matches!(
+                part,
+                ReadPathPart::KeyWildcard
+                    | ReadPathPart::ArrayWildcard
+                    | ReadPathPart::Range(_, _)
+            )
+        }) {
+            return Err(json_path_wildcard_error());
+        }
+        match eval_read_path_parts(&target, &parts) {
+            Some(found) => target = found,
+            None => return Ok(Datum::Null),
         }
     }
-    let candidate = json_arg_value(&candidate);
     Ok(Datum::I64(i64::from(json_contains_value(
         &target, &candidate,
     ))))
@@ -5007,7 +5101,7 @@ fn eval_json_contains(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
 fn eval_json_overlaps(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.len() != 2 {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             "Incorrect parameter count in the call to native function 'json_overlaps'",
         ));
     }
@@ -5016,32 +5110,30 @@ fn eval_json_overlaps(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
     if left.is_null() || right.is_null() {
         return Ok(Datum::Null);
     }
-    Ok(Datum::I64(i64::from(json_overlaps_value(
-        &json_arg_value(&left),
-        &json_arg_value(&right),
-    ))))
+    let left = json_document(func, &func.args[0], &left, 1)?;
+    let right = json_document(func, &func.args[1], &right, 2)?;
+    Ok(Datum::I64(i64::from(json_overlaps_value(&left, &right))))
 }
 
 /// MySQL `JSON_MEMBEROF(needle, array)`: is `needle` an element of `array`?
 fn eval_json_memberof(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.len() != 2 {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             "Incorrect parameter count in the call to native function 'json_memberof'",
         ));
     }
-    let needle = eval_expr_with_row(&func.args[0], schema, row)?;
-    let array = eval_expr_with_row(&func.args[1], schema, row)?;
-    if needle.is_null() || array.is_null() {
+    let array_datum = eval_expr_with_row(&func.args[1], schema, row)?;
+    if array_datum.is_null() {
         return Ok(Datum::Null);
     }
-    let array = json_arg_value(&array);
+    let array = json_document(func, &func.args[1], &array_datum, 2)?;
     // `'1' MEMBER OF (…)`: the rewrite wraps the needle in
     // `cast('1' as json)`, which keeps a SQL string literal a JSON *string*.
     // Parsing it as a JSON document would turn it into the number 1 and match
     // a numeric array element.
-    let needle = match (&func.args[0], &needle) {
-        (ExprNode::Cast(cast), Datum::Bytes(bytes))
+    let needle = match &func.args[0] {
+        ExprNode::Cast(cast)
             if cast.target.eq_ignore_ascii_case("json")
                 && matches!(
                     cast.expr.as_ref(),
@@ -5050,13 +5142,23 @@ fn eval_json_memberof(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
                     })
                 ) =>
         {
-            serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
+            if let ExprNode::Value(ValueExpr { datum }) = cast.expr.as_ref() {
+                serde_json::Value::String(String::from_utf8_lossy(&datum.as_bytes()).into_owned())
+            } else {
+                unreachable!()
+            }
         }
-        _ => json_arg_value(&needle),
+        _ => {
+            let needle_datum = eval_expr_with_row(&func.args[0], schema, row)?;
+            if needle_datum.is_null() {
+                return Ok(Datum::Null);
+            }
+            json_value_from_expr(&func.args[0], &needle_datum)
+        }
     };
     let found = match &array {
         serde_json::Value::Array(items) => items.iter().any(|item| json_value_eq(item, &needle)),
-        _ => false,
+        item => json_value_eq(item, &needle),
     };
     Ok(Datum::I64(i64::from(found)))
 }
@@ -5068,6 +5170,7 @@ pub fn json_arg_value(datum: &Datum) -> serde_json::Value {
     match datum {
         Datum::Null => serde_json::Value::Null,
         Datum::I64(v) => serde_json::Value::from(*v),
+        Datum::Bool(v) => serde_json::Value::Bool(*v),
         Datum::U64(v) => serde_json::Value::from(*v),
         Datum::F64(v) => serde_json::Number::from_f64(*v)
             .map(serde_json::Value::Number)
@@ -5084,9 +5187,239 @@ pub fn json_arg_value(datum: &Datum) -> serde_json::Value {
                 Err(_) => serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned()),
             }
         }
-        Datum::Time(t) => serde_json::Value::String(t.to_string()),
+        Datum::Time(t) => serde_json::Value::String(time_to_json_text(t)),
         Datum::Enum(e) => serde_json::Value::String(String::from_utf8_lossy(&e.label).into_owned()),
     }
+}
+
+/// Opaque JSON string text for a binary datum (`base64:typeNN:<base64>`).
+fn json_opaque_string(type_code: u8, bytes: &[u8]) -> String {
+    format!("base64:type{type_code}:{}", base64_encode(bytes))
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// TiDB/MySQL JSON serialization of a temporal value: every TIME/DATETIME/
+/// TIMESTAMP carries six fractional digits; DATE has no time part.
+fn time_to_json_text(t: &Time) -> String {
+    match t.tp {
+        sealdb_types::TimeType::Date => t.to_string(),
+        _ => {
+            let mut copy = *t;
+            if copy.tp == sealdb_types::TimeType::Timestamp
+                && let Ok(local) = utc_to_session_local(copy)
+            {
+                copy = local;
+            }
+            copy.fsp = 6;
+            copy.to_string()
+        }
+    }
+}
+
+/// Column type code used when TiDB encodes a binary value as opaque JSON.
+fn column_type_code(name: &str) -> Option<u8> {
+    let base = base_column_name(name)?;
+    let info = COLUMN_INFO.with(|map| map.borrow().get(&base).cloned())?;
+    Some(info.tp)
+}
+
+/// Type code for an expression whose value TiDB turns into an opaque base64
+/// JSON string rather than text.
+fn expr_binary_json_type_code(expr: &ExprNode) -> Option<u8> {
+    match expr {
+        ExprNode::Column(col) => {
+            let base = base_column_name(&col.name)?;
+            let info = COLUMN_INFO.with(|map| map.borrow().get(&base).cloned())?;
+            let is_binary_string = info.charset == "binary"
+                && matches!(
+                    info.tp,
+                    sealdb_types::field_type::TYPE_STRING
+                        | sealdb_types::field_type::TYPE_VAR_STRING
+                        | sealdb_types::field_type::TYPE_VARCHAR
+                        | sealdb_types::field_type::TYPE_BLOB
+                        | sealdb_types::field_type::TYPE_TINY_BLOB
+                        | sealdb_types::field_type::TYPE_MEDIUM_BLOB
+                        | sealdb_types::field_type::TYPE_LONG_BLOB
+                );
+            if is_binary_string {
+                // TiDB reports VARCHAR/VARBINARY as type 15, while SealDB stores
+                // both as TYPE_VAR_STRING (253).
+                Some(if info.tp == sealdb_types::field_type::TYPE_VAR_STRING {
+                    sealdb_types::field_type::TYPE_VARCHAR
+                } else {
+                    info.tp
+                })
+            } else if info.tp == 16 {
+                // BIT column
+                Some(16)
+            } else {
+                None
+            }
+        }
+        ExprNode::Value(v) if matches!(v.datum, Datum::Bit(_)) => Some(253),
+        ExprNode::Cast(c) => {
+            let target = c.target.trim().to_ascii_uppercase();
+            if target == "BINARY" || target.starts_with("BINARY(") {
+                Some(254)
+            } else {
+                None
+            }
+        }
+        ExprNode::Func(f)
+            if f.name.eq_ignore_ascii_case("__convert_using")
+                || f.name.eq_ignore_ascii_case("CHAR") =>
+        {
+            if expr_charset_of(expr).as_deref() == Some("binary") {
+                Some(254)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Convert a SQL value to its JSON value as `JSON_ARRAY` / `JSON_OBJECT` /
+/// `JSON_SET` and JSON aggregates do, preserving binary opaque strings and
+/// temporal formatting.
+pub fn json_value_from_expr(expr: &ExprNode, datum: &Datum) -> serde_json::Value {
+    if datum.is_null() {
+        return serde_json::Value::Null;
+    }
+    if expr_is_json(expr) {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&datum.as_bytes()) {
+            return value;
+        }
+    }
+    if let Some(code) = expr_binary_json_type_code(expr) {
+        let bytes = match datum {
+            Datum::Bytes(b) | Datum::Bit(b) => b.clone(),
+            other => other.as_bytes(),
+        };
+        return serde_json::Value::String(json_opaque_string(code, &bytes));
+    }
+    match datum {
+        Datum::Null => serde_json::Value::Null,
+        Datum::I64(v) => serde_json::Value::from(*v),
+        Datum::Bool(v) => serde_json::Value::Bool(*v),
+        Datum::U64(v) => serde_json::Value::from(*v),
+        Datum::F64(v) => serde_json::Number::from_f64(*v)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        Datum::Year(v) => serde_json::Value::from(*v),
+        Datum::Decimal(d) => {
+            let text = d.to_string();
+            serde_json::from_str::<serde_json::Value>(&text)
+                .unwrap_or(serde_json::Value::String(text))
+        }
+        Datum::Time(t) => serde_json::Value::String(time_to_json_text(t)),
+        Datum::Enum(e) => serde_json::Value::String(String::from_utf8_lossy(&e.label).into_owned()),
+        Datum::Bytes(b) | Datum::Bit(b) => {
+            // A bit literal not caught above still encodes as an opaque string.
+            if matches!(datum, Datum::Bit(_)) {
+                serde_json::Value::String(json_opaque_string(253, b))
+            } else {
+                serde_json::Value::String(String::from_utf8_lossy(b).into_owned())
+            }
+        }
+    }
+}
+
+pub fn datum_to_json_for_expr(expr: &ExprNode, datum: &Datum) -> serde_json::Value {
+    json_value_from_expr(expr, datum)
+}
+
+/// Serialize a JSON value the way TiDB prints binary JSON: canonical separators.
+fn serialize_json(value: &serde_json::Value) -> Vec<u8> {
+    let compact = serde_json::to_vec(value).unwrap_or_else(|_| b"null".to_vec());
+    sealdb_types::datum::canonical_json_text(&compact).unwrap_or(compact)
+}
+
+/// Maximum nesting of JSON containers (objects/arrays); TiDB rejects deeper
+/// documents with error 3157.
+pub fn json_container_depth(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Object(map) => {
+            1 + map.values().map(json_container_depth).max().unwrap_or(0)
+        }
+        serde_json::Value::Array(items) => {
+            1 + items.iter().map(json_container_depth).max().unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+fn ensure_json_depth(value: &serde_json::Value) -> Result<()> {
+    if json_container_depth(value) > 100 {
+        return Err(Error::new(
+            ERR_JSON_DOCUMENT_TOO_DEEP,
+            "The JSON document exceeds the maximum depth.",
+        ));
+    }
+    Ok(())
+}
+
+/// Scan JSON text before parsing: serde_json has a lower recursion limit and
+/// would report a generic syntax error for very deep documents TiDB calls 3157.
+fn check_json_text_depth(bytes: &[u8]) -> Result<()> {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape = false;
+    for &b in bytes {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > 100 {
+                    return Err(Error::new(
+                        ERR_JSON_DOCUMENT_TOO_DEEP,
+                        "The JSON document exceeds the maximum depth.",
+                    ));
+                }
+            }
+            b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub fn json_serialize_datum(value: &serde_json::Value) -> Datum {
+    Datum::Bytes(serialize_json(value))
 }
 
 /// JSON equality with MySQL's numeric coercion (`1` matches `1.0`).
@@ -5104,8 +5437,8 @@ fn json_contains_value(target: &serde_json::Value, candidate: &serde_json::Value
         serde_json::Value::Array(items) => match candidate {
             serde_json::Value::Array(candidates) => candidates
                 .iter()
-                .all(|candidate| items.iter().any(|item| json_value_eq(item, candidate))),
-            candidate => items.iter().any(|item| json_value_eq(item, candidate)),
+                .all(|candidate| items.iter().any(|item| json_contains_value(item, candidate))),
+            candidate => items.iter().any(|item| json_contains_value(item, candidate)),
         },
         serde_json::Value::Object(target) => match candidate {
             serde_json::Value::Object(candidates) => candidates.iter().all(|(key, value)| {
@@ -5124,33 +5457,21 @@ fn json_overlaps_value(left: &serde_json::Value, right: &serde_json::Value) -> b
         (serde_json::Value::Array(a), serde_json::Value::Array(b)) => a
             .iter()
             .any(|item| b.iter().any(|other| json_value_eq(item, other))),
+        (serde_json::Value::Array(_), _) => match left {
+            serde_json::Value::Array(items) => items.iter().any(|item| json_overlaps_value(item, right)),
+            _ => false,
+        },
+        (_, serde_json::Value::Array(_)) => match right {
+            serde_json::Value::Array(items) => items.iter().any(|item| json_overlaps_value(left, item)),
+            _ => false,
+        },
         (serde_json::Value::Object(a), serde_json::Value::Object(b)) => {
             a.iter().any(|(key, value)| {
                 b.get(key)
-                    .is_some_and(|other| json_contains_value(value, other))
+                    .is_some_and(|other| json_value_eq(value, other))
             })
         }
         _ => json_value_eq(left, right),
-    }
-}
-
-/// MySQL `JSON_UNQUOTE(json_val)`: strips the quotes from a JSON string and
-/// leaves every other document unchanged.
-fn eval_json_unquote(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
-    if func.args.len() != 1 {
-        return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
-            "JSON_UNQUOTE requires 1 argument",
-        ));
-    }
-    let value = eval_expr_with_row(&func.args[0], schema, row)?;
-    if value.is_null() {
-        return Ok(Datum::Null);
-    }
-    let bytes = value.as_bytes();
-    match serde_json::from_slice::<serde_json::Value>(&bytes) {
-        Ok(serde_json::Value::String(s)) => Ok(Datum::Bytes(s.into_bytes())),
-        _ => Ok(value),
     }
 }
 
@@ -5174,7 +5495,7 @@ fn eval_json_modify(
 ) -> Result<Datum> {
     if func.args.len() < 3 || func.args.len().is_multiple_of(2) {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             format!(
                 "Incorrect parameter count in the call to native function '{}'",
                 func.name.to_ascii_lowercase()
@@ -5185,17 +5506,7 @@ fn eval_json_modify(
     if doc.is_null() {
         return Ok(Datum::Null);
     }
-    let doc_bytes = doc.as_bytes();
-    let mut parsed: serde_json::Value = serde_json::from_slice(&doc_bytes).map_err(|_| {
-        Error::new(
-            sealdb_errno::ERR_INVALID_JSON_TEXT_IN_PARAM,
-            format!(
-                "Invalid JSON text in argument 1 to function {}: \"{}\".",
-                func.name.to_ascii_lowercase(),
-                String::from_utf8_lossy(&doc_bytes)
-            ),
-        )
-    })?;
+    let mut parsed = json_document(func, &func.args[0], &doc, 1)?;
     for pair in func.args[1..].chunks(2) {
         let path = eval_expr_with_row(&pair[0], schema, row)?;
         let value = eval_expr_with_row(&pair[1], schema, row)?;
@@ -5203,52 +5514,110 @@ fn eval_json_modify(
             return Ok(Datum::Null);
         }
         let path = String::from_utf8_lossy(&path.as_bytes()).to_string();
-        let exists = json_path_get(&parsed, &path).is_some();
+        let parts = parse_write_path_parts(&path, true)?;
+        let exists = eval_read_path_parts(&parsed, &[]).is_some()
+            && if parts.is_empty() {
+                true
+            } else {
+                let read_parts: Vec<ReadPathPart> = parts
+                    .iter()
+                    .map(|part| match part {
+                        JsonPathPart::Key(key) => ReadPathPart::Key(key.clone()),
+                        JsonPathPart::Index(idx) => ReadPathPart::Index(*idx as i64),
+                    })
+                    .collect();
+                eval_read_path_parts(&parsed, &read_parts).is_some()
+            };
+        let new_value = json_value_from_expr(&pair[1], &value);
         match mode {
-            JsonModify::Set => json_path_set(&mut parsed, &path, datum_to_json(&value)),
+            JsonModify::Set => json_path_set_parts(&mut parsed, &parts, new_value),
             JsonModify::Insert => {
                 if !exists {
-                    json_path_set(&mut parsed, &path, datum_to_json(&value));
+                    json_path_set_parts(&mut parsed, &parts, new_value);
                 }
             }
             JsonModify::Replace => {
                 if exists {
-                    json_path_set(&mut parsed, &path, datum_to_json(&value));
+                    json_path_set_parts(&mut parsed, &parts, new_value);
                 }
             }
         }
+        ensure_json_depth(&parsed)?;
     }
-    Ok(Datum::Bytes(
-        serde_json::to_vec(&parsed).unwrap_or_else(|_| b"null".to_vec()),
-    ))
+    Ok(Datum::Bytes(serialize_json(&parsed)))
 }
 
-/// Parse a JSON-document argument, reporting 3140 on malformed text.
-fn json_document(func: &FuncCallExpr, datum: &Datum, position: usize) -> Result<serde_json::Value> {
-    let bytes = datum.as_bytes();
-    serde_json::from_slice(&bytes).map_err(|_| {
-        Error::new(
-            sealdb_errno::ERR_INVALID_JSON_TEXT_IN_PARAM,
+/// JSON function name as TiDB spells it in argument-type diagnostics.
+fn json_function_display_name(func: &FuncCallExpr) -> String {
+    match func.name.to_ascii_uppercase().as_str() {
+        "JSON_MEMBEROF" | "JSON_MEMBER_OF" => "member of".to_string(),
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+/// Validate that `datum` is acceptable where TiDB expects a JSON string or
+/// JSON-typed value (errors 3146 / 3144).
+pub fn check_json_document_arg(
+    func_name: &str,
+    expr: &ExprNode,
+    datum: &Datum,
+    position: usize,
+) -> Result<()> {
+    if datum.is_null() {
+        return Ok(());
+    }
+    match datum {
+        Datum::Bytes(_) => {
+            if expr_charset_of(expr).as_deref() == Some("binary") {
+                return Err(Error::new(
+                    ERR_INVALID_JSON_CHARSET,
+                    "Cannot create a JSON value from a string with CHARACTER SET 'binary'.",
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(Error::new(
+            sealdb_errno::ERR_INVALID_DATA_TYPE_FOR_CAST_AS_ARRAY,
             format!(
-                "Invalid JSON text in argument {position} to function {}: \"{}\".",
-                func.name.to_ascii_lowercase(),
-                String::from_utf8_lossy(&bytes)
+                "Invalid data type for JSON data in argument {position} to function {func_name}; a JSON string or JSON type is required."
             ),
+        )),
+    }
+}
+
+/// Parse a JSON-document argument, reporting 3140 on malformed text. TiDB
+/// parses function arguments through `ParseBinaryJSONFromString`, which maps
+/// an empty document and any other malformed text to those two messages.
+fn json_document(
+    func: &FuncCallExpr,
+    expr: &ExprNode,
+    datum: &Datum,
+    position: usize,
+) -> Result<serde_json::Value> {
+    check_json_document_arg(&json_function_display_name(func), expr, datum, position)?;
+    let bytes = datum.as_bytes();
+    if bytes.is_empty() {
+        return Err(Error::new(
+            sealdb_errno::ERR_INVALID_JSON_TEXT,
+            "Invalid JSON text: The document is empty.",
+        ));
+    }
+    check_json_text_depth(&bytes)?;
+    let value = serde_json::from_slice(&bytes).map_err(|_| {
+        Error::new(
+            sealdb_errno::ERR_INVALID_JSON_TEXT,
+            "Invalid JSON text: The document root must not be followed by other values.",
         )
-    })
+    })?;
+    ensure_json_depth(&value)?;
+    Ok(value)
 }
 
 /// A value argument of `JSON_ARRAY` / `JSON_OBJECT`: a JSON column keeps its
 /// document, every other value is the matching JSON scalar (a SQL string
 /// literal stays a JSON string).
 fn json_value_arg(expr: &sealdb_parser::ast::ExprNode, datum: &Datum) -> serde_json::Value {
-    match expr {
-        sealdb_parser::ast::ExprNode::Column(_) => json_arg_value(datum),
-        sealdb_parser::ast::ExprNode::Cast(cast) if cast.target.eq_ignore_ascii_case("json") => {
-            json_arg_value(datum)
-        }
-        _ => datum_to_json(datum),
-    }
+    json_value_from_expr(expr, datum)
 }
 
 /// MySQL `JSON_TYPE(json_val)`: OBJECT / ARRAY / BOOLEAN / INTEGER / DOUBLE /
@@ -5256,7 +5625,7 @@ fn json_value_arg(expr: &sealdb_parser::ast::ExprNode, datum: &Datum) -> serde_j
 fn eval_json_type(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.len() != 1 {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             "Incorrect parameter count in the call to native function 'json_type'",
         ));
     }
@@ -5264,8 +5633,19 @@ fn eval_json_type(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Resu
     if value.is_null() {
         return Ok(Datum::Null);
     }
-    let parsed = json_document(func, &value, 1)?;
-    let name = match &parsed {
+    let parsed = json_document(func, &func.args[0], &value, 1)?;
+    let name = if matches!(
+        &func.args[0],
+        ExprNode::Cast(cast)
+            if cast.target.eq_ignore_ascii_case("json")
+                && matches!(
+                    cast.expr.as_ref(),
+                    ExprNode::Cast(inner) if inner.target.eq_ignore_ascii_case("year")
+                )
+    ) {
+        "UNSIGNED INTEGER"
+    } else {
+        match &parsed {
         serde_json::Value::Null => "NULL",
         serde_json::Value::Bool(_) => "BOOLEAN",
         serde_json::Value::Number(number) => {
@@ -5278,6 +5658,7 @@ fn eval_json_type(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Resu
         serde_json::Value::String(_) => "STRING",
         serde_json::Value::Array(_) => "ARRAY",
         serde_json::Value::Object(_) => "OBJECT",
+        }
     };
     Ok(Datum::Bytes(name.as_bytes().to_vec()))
 }
@@ -5286,7 +5667,7 @@ fn eval_json_type(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Resu
 fn eval_json_quote(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.len() != 1 {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             "Incorrect parameter count in the call to native function 'json_quote'",
         ));
     }
@@ -5294,10 +5675,49 @@ fn eval_json_quote(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Res
     if value.is_null() {
         return Ok(Datum::Null);
     }
+    let string_like = matches!(value, Datum::Bytes(_) | Datum::Bit(_));
+    if !string_like || expr_is_json(&func.args[0]) {
+        return Err(Error::new(
+            3064,
+            "Incorrect type for argument 1 in function json_quote.",
+        ));
+    }
     let text = String::from_utf8_lossy(&value.as_bytes()).into_owned();
     Ok(Datum::Bytes(
         serde_json::to_vec(&serde_json::Value::String(text)).unwrap_or_else(|_| b"\"\"".to_vec()),
     ))
+}
+
+/// MySQL `JSON_UNQUOTE(json_val)`: strips the quotes from a JSON string and
+/// leaves every other document unchanged.
+fn eval_json_unquote(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    if func.args.len() != 1 {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+            "Incorrect parameter count in the call to native function 'json_unquote'",
+        ));
+    }
+    let value = eval_expr_with_row(&func.args[0], schema, row)?;
+    if value.is_null() {
+        return Ok(Datum::Null);
+    }
+    if !matches!(value, Datum::Bytes(_) | Datum::Bit(_)) {
+        if expr_is_json(&func.args[0]) {
+            return Ok(value);
+        }
+        return Err(Error::new(
+            3064,
+            "Incorrect type for argument 1 in function json_unquote.",
+        ));
+    }
+    let bytes = value.as_bytes();
+    if bytes.first() == Some(&b'"')
+        && bytes.last() == Some(&b'"')
+        && let Ok(serde_json::Value::String(s)) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    {
+        return Ok(Datum::Bytes(s.into_bytes()));
+    }
+    Ok(value)
 }
 
 /// MySQL `JSON_ARRAY(val, …)`.
@@ -5311,16 +5731,50 @@ fn eval_json_array(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Res
             json_value_arg(arg, &value)
         });
     }
-    Ok(Datum::Bytes(
-        serde_json::to_vec(&serde_json::Value::Array(items)).unwrap_or_else(|_| b"[]".to_vec()),
-    ))
+    let array = serde_json::Value::Array(items);
+    ensure_json_depth(&array)?;
+    Ok(Datum::Bytes(serialize_json(&array)))
+}
+
+/// Key text for `JSON_OBJECT` / `JSON_OBJECTAGG`, enforcing TiDB's NULL-key
+/// and binary-charset diagnostics.
+pub fn json_object_key_from_expr(
+    func_name: &str,
+    expr: &ExprNode,
+    datum: &Datum,
+) -> Result<String> {
+    if datum.is_null() {
+        return Err(Error::new(
+            ERR_JSON_DOCUMENT_NULL_KEY,
+            "JSON documents may not contain NULL member names.",
+        ));
+    }
+    if matches!(datum, Datum::Bytes(_) | Datum::Bit(_))
+        && expr_charset_of(expr).as_deref() == Some("binary")
+    {
+        return Err(Error::new(
+            ERR_INVALID_JSON_CHARSET,
+            "Cannot create a JSON value from a string with CHARACTER SET 'binary'.",
+        ));
+    }
+    let _ = func_name;
+    if let Datum::Time(t) = datum {
+        let mut copy = *t;
+        if copy.tp == sealdb_types::TimeType::Timestamp
+            && let Ok(local) = utc_to_session_local(copy)
+        {
+            copy = local;
+        }
+        return Ok(copy.to_string());
+    }
+    Ok(String::from_utf8_lossy(&datum.as_bytes()).into_owned())
 }
 
 /// MySQL `JSON_OBJECT(key, val, …)`.
 fn eval_json_object(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if !func.args.len().is_multiple_of(2) {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             "Incorrect parameter count in the call to native function 'json_object'",
         ));
     }
@@ -5328,13 +5782,7 @@ fn eval_json_object(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Re
     for pair in func.args.chunks(2) {
         let key = eval_expr_with_row(&pair[0], schema, row)?;
         let value = eval_expr_with_row(&pair[1], schema, row)?;
-        if key.is_null() {
-            return Err(Error::new(
-                sealdb_errno::ERR_INVALID_JSON_TEXT_IN_PARAM,
-                "JSON documents may not contain NULL member names",
-            ));
-        }
-        let key = String::from_utf8_lossy(&key.as_bytes()).into_owned();
+        let key = json_object_key_from_expr("json_object", &pair[0], &key)?;
         map.insert(
             key,
             if value.is_null() {
@@ -5344,9 +5792,9 @@ fn eval_json_object(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Re
             },
         );
     }
-    Ok(Datum::Bytes(
-        serde_json::to_vec(&serde_json::Value::Object(map)).unwrap_or_else(|_| b"{}".to_vec()),
-    ))
+    let object = serde_json::Value::Object(map);
+    ensure_json_depth(&object)?;
+    Ok(Datum::Bytes(serialize_json(&object)))
 }
 
 /// MySQL `JSON_MERGE_PRESERVE` (arrays concatenate) and `JSON_MERGE_PATCH`
@@ -5359,20 +5807,33 @@ fn eval_json_merge(
 ) -> Result<Datum> {
     if func.args.len() < 2 {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             format!(
                 "Incorrect parameter count in the call to native function '{}'",
                 func.name.to_ascii_lowercase()
             ),
         ));
     }
+    let mut values = Vec::with_capacity(func.args.len());
+    for arg in &func.args {
+        values.push(eval_expr_with_row(arg, schema, row)?);
+    }
+    for (position, (arg, value)) in func.args.iter().zip(values.iter()).enumerate() {
+        if !value.is_null() {
+            check_json_document_arg(
+                &json_function_display_name(func),
+                arg,
+                value,
+                position + 1,
+            )?;
+        }
+    }
     let mut merged: Option<serde_json::Value> = None;
-    for (position, arg) in func.args.iter().enumerate() {
-        let value = eval_expr_with_row(arg, schema, row)?;
+    for (position, (arg, value)) in func.args.iter().zip(values.iter()).enumerate() {
         if value.is_null() {
             return Ok(Datum::Null);
         }
-        let doc = json_document(func, &value, position + 1)?;
+        let doc = json_document(func, arg, value, position + 1)?;
         merged = Some(match merged {
             None => doc,
             Some(current) => {
@@ -5384,10 +5845,9 @@ fn eval_json_merge(
             }
         });
     }
-    Ok(Datum::Bytes(
-        serde_json::to_vec(&merged.unwrap_or(serde_json::Value::Null))
-            .unwrap_or_else(|_| b"null".to_vec()),
-    ))
+    Ok(Datum::Bytes(serialize_json(
+        &merged.unwrap_or(serde_json::Value::Null),
+    )))
 }
 
 fn json_merge_preserve_value(
@@ -5442,7 +5902,7 @@ fn json_merge_patch_value(left: serde_json::Value, right: serde_json::Value) -> 
 fn eval_json_remove(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.len() < 2 {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             "Incorrect parameter count in the call to native function 'json_remove'",
         ));
     }
@@ -5450,25 +5910,21 @@ fn eval_json_remove(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Re
     if value.is_null() {
         return Ok(Datum::Null);
     }
-    let mut parsed = json_document(func, &value, 1)?;
+    let mut parsed = json_document(func, &func.args[0], &value, 1)?;
     for arg in &func.args[1..] {
         let path = eval_expr_with_row(arg, schema, row)?;
         if path.is_null() {
             return Ok(Datum::Null);
         }
         let path = String::from_utf8_lossy(&path.as_bytes()).into_owned();
-        json_path_remove(&mut parsed, &path);
+        let parts = parse_write_path_parts(&path, false)?;
+        json_path_remove(&mut parsed, &parts);
     }
-    Ok(Datum::Bytes(
-        serde_json::to_vec(&parsed).unwrap_or_else(|_| b"null".to_vec()),
-    ))
+    Ok(Datum::Bytes(serialize_json(&parsed)))
 }
 
 /// Remove the value a path addresses; a missing path is a no-op.
-fn json_path_remove(value: &mut serde_json::Value, path: &str) {
-    let Some(parts) = parse_json_path(path) else {
-        return;
-    };
+fn json_path_remove(value: &mut serde_json::Value, parts: &[JsonPathPart]) {
     let Some((last, parents)) = parts.split_last() else {
         return;
     };
@@ -5488,7 +5944,6 @@ fn json_path_remove(value: &mut serde_json::Value, path: &str) {
                     None => return,
                 }
             }
-            JsonPathPart::Invalid => return,
         }
     }
     match last {
@@ -5504,7 +5959,6 @@ fn json_path_remove(value: &mut serde_json::Value, path: &str) {
                 items.remove(*idx);
             }
         }
-        JsonPathPart::Invalid => {}
     }
 }
 
@@ -5512,7 +5966,7 @@ fn json_path_remove(value: &mut serde_json::Value, path: &str) {
 fn eval_json_array_append(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.len() < 3 || func.args.len().is_multiple_of(2) {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             "Incorrect parameter count in the call to native function 'json_array_append'",
         ));
     }
@@ -5520,7 +5974,7 @@ fn eval_json_array_append(func: &FuncCallExpr, schema: &[String], row: &[Datum])
     if value.is_null() {
         return Ok(Datum::Null);
     }
-    let mut parsed = json_document(func, &value, 1)?;
+    let mut parsed = json_document(func, &func.args[0], &value, 1)?;
     for pair in func.args[1..].chunks(2) {
         let path = eval_expr_with_row(&pair[0], schema, row)?;
         let appended = eval_expr_with_row(&pair[1], schema, row)?;
@@ -5528,8 +5982,10 @@ fn eval_json_array_append(func: &FuncCallExpr, schema: &[String], row: &[Datum])
             return Ok(Datum::Null);
         }
         let path = String::from_utf8_lossy(&path.as_bytes()).into_owned();
-        let new = datum_to_json(&appended);
-        if let Some(existing) = json_path_get_mut(&mut parsed, &path) {
+        let parts = parse_write_path_parts(&path, true)?;
+        let new = json_value_from_expr(&pair[1], &appended);
+        let target = json_path_get_mut_parts(&mut parsed, &parts);
+        if let Some(existing) = target {
             match existing {
                 serde_json::Value::Array(items) => items.push(new),
                 other => {
@@ -5538,37 +5994,73 @@ fn eval_json_array_append(func: &FuncCallExpr, schema: &[String], row: &[Datum])
                 }
             }
         }
+        ensure_json_depth(&parsed)?;
     }
-    Ok(Datum::Bytes(
-        serde_json::to_vec(&parsed).unwrap_or_else(|_| b"null".to_vec()),
-    ))
+    Ok(Datum::Bytes(serialize_json(&parsed)))
 }
 
-/// Mutable counterpart of `json_path_get`.
-fn json_path_get_mut<'a>(
+fn json_path_get_mut_parts<'a>(
     value: &'a mut serde_json::Value,
-    path: &str,
+    parts: &[JsonPathPart],
 ) -> Option<&'a mut serde_json::Value> {
-    let parts = parse_json_path(path)?;
     let mut current = value;
     for part in parts {
         current = match part {
-            JsonPathPart::Key(key) => current.get_mut(&key)?,
+            JsonPathPart::Key(key) => current.get_mut(key)?,
             JsonPathPart::Index(idx) => match current {
-                serde_json::Value::Array(items) => items.get_mut(idx)?,
+                serde_json::Value::Array(items) => items.get_mut(*idx)?,
                 _ => return None,
             },
-            JsonPathPart::Invalid => return None,
         };
     }
     Some(current)
+}
+
+/// MySQL `JSON_ARRAY_INSERT(doc, path, val[, path, val]…)`.
+fn eval_json_array_insert(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    if func.args.len() < 3 || func.args.len().is_multiple_of(2) {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+            "Incorrect parameter count in the call to native function 'json_array_insert'",
+        ));
+    }
+    let value = eval_expr_with_row(&func.args[0], schema, row)?;
+    if value.is_null() {
+        return Ok(Datum::Null);
+    }
+    let mut parsed = json_document(func, &func.args[0], &value, 1)?;
+    for pair in func.args[1..].chunks(2) {
+        let path = eval_expr_with_row(&pair[0], schema, row)?;
+        let inserted = eval_expr_with_row(&pair[1], schema, row)?;
+        if path.is_null() {
+            return Ok(Datum::Null);
+        }
+        let path = String::from_utf8_lossy(&path.as_bytes()).into_owned();
+        let parts = parse_write_path_parts(&path, true)?;
+        let Some((last, parents)) = parts.split_last() else {
+            return Err(json_path_invalid_error());
+        };
+        let JsonPathPart::Index(idx) = last else {
+            continue;
+        };
+        if let Some(parent) = json_path_get_mut_parts(&mut parsed, parents)
+            && let serde_json::Value::Array(items) = parent
+        {
+            if *idx <= items.len() {
+                let new = json_value_from_expr(&pair[1], &inserted);
+                items.insert(*idx, new);
+            }
+        }
+        ensure_json_depth(&parsed)?;
+    }
+    Ok(Datum::Bytes(serialize_json(&parsed)))
 }
 
 /// MySQL `JSON_SEARCH(doc, one_or_all, search_str[, escape[, path…]])`.
 fn eval_json_search(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.len() < 3 {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             "Incorrect parameter count in the call to native function 'json_search'",
         ));
     }
@@ -5576,13 +6068,23 @@ fn eval_json_search(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Re
     if value.is_null() {
         return Ok(Datum::Null);
     }
+    let parsed_doc = json_document(func, &func.args[0], &value, 1)?;
     let mode = eval_expr_with_row(&func.args[1], schema, row)?;
     let needle = eval_expr_with_row(&func.args[2], schema, row)?;
     if mode.is_null() || needle.is_null() {
         return Ok(Datum::Null);
     }
     let mode = String::from_utf8_lossy(&mode.as_bytes()).to_ascii_lowercase();
-    let one = mode == "one";
+    let one = if mode == "one" {
+        true
+    } else if mode == "all" {
+        false
+    } else {
+        return Err(Error::new(
+            ERR_INVALID_JSON_ONE_OR_ALL,
+            "The oneOrAll argument to json_search may take these values: 'one' or 'all'.",
+        ));
+    };
     let needle = String::from_utf8_lossy(&needle.as_bytes()).into_owned();
     let mut escape = '\\';
     let mut path_start = 3;
@@ -5602,12 +6104,13 @@ fn eval_json_search(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Re
                 return Ok(Datum::Null);
             }
             let path = String::from_utf8_lossy(&path.as_bytes()).into_owned();
-            if let Some(found) = json_path_get(&json_arg_value(&value), &path) {
-                roots.push((path, found.clone()));
+            let parts = parse_json_read_path(&path).ok_or_else(json_path_invalid_error)?;
+            if let Some(found) = eval_read_path_parts(&parsed_doc, &parts) {
+                roots.push((path, found));
             }
         }
     } else {
-        roots.push(("$".to_string(), json_arg_value(&value)));
+        roots.push(("$".to_string(), parsed_doc));
     }
     let mut matches = Vec::new();
     for (root, doc) in &roots {
@@ -5681,11 +6184,291 @@ fn json_search_match(text: &str, pattern: &str, escape: char) -> bool {
     go(&text, &pattern, escape)
 }
 
+/// MySQL `JSON_VALID(val)`.
+fn eval_json_valid(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    if func.args.len() != 1 {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+            "Incorrect parameter count in the call to native function 'json_valid'",
+        ));
+    }
+    let value = eval_expr_with_row(&func.args[0], schema, row)?;
+    if value.is_null() {
+        return Ok(Datum::Null);
+    }
+    let valid = match &value {
+        Datum::Bytes(bytes) => serde_json::from_slice::<serde_json::Value>(bytes).is_ok(),
+        _ => false,
+    };
+    Ok(Datum::I64(i64::from(valid)))
+}
+
+/// MySQL `JSON_CONTAINS_PATH(doc, one_or_all, path…)`.
+fn eval_json_contains_path(
+    func: &FuncCallExpr,
+    schema: &[String],
+    row: &[Datum],
+) -> Result<Datum> {
+    if func.args.len() < 3 {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+            "Incorrect parameter count in the call to native function 'json_contains_path'",
+        ));
+    }
+    let value = eval_expr_with_row(&func.args[0], schema, row)?;
+    if value.is_null() {
+        return Ok(Datum::Null);
+    }
+    let parsed = json_document(func, &func.args[0], &value, 1)?;
+    let mode = eval_expr_with_row(&func.args[1], schema, row)?;
+    if mode.is_null() {
+        return Ok(Datum::Null);
+    }
+    let mode = String::from_utf8_lossy(&mode.as_bytes()).to_ascii_lowercase();
+    let one = if mode == "one" {
+        true
+    } else if mode == "all" {
+        false
+    } else {
+        return Err(Error::new(
+            ERR_INVALID_JSON_ONE_OR_ALL,
+            "The oneOrAll argument to json_contains_path may take these values: 'one' or 'all'.",
+        ));
+    };
+    let mut found = Vec::new();
+    for arg in &func.args[2..] {
+        let path = eval_expr_with_row(arg, schema, row)?;
+        if path.is_null() {
+            return Ok(Datum::Null);
+        }
+        let path = String::from_utf8_lossy(&path.as_bytes()).into_owned();
+        let parts = parse_json_read_path(&path).ok_or_else(json_path_invalid_error)?;
+        found.push(json_path_exists(&parsed, &parts));
+    }
+    let result = if one {
+        found.iter().any(|v| *v)
+    } else {
+        found.iter().all(|v| *v)
+    };
+    Ok(Datum::I64(i64::from(result)))
+}
+
+/// MySQL `JSON_STORAGE_FREE(doc)`.
+fn eval_json_storage_free(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    if func.args.len() != 1 {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+            "Incorrect parameter count in the call to native function 'json_storage_free'",
+        ));
+    }
+    let value = eval_expr_with_row(&func.args[0], schema, row)?;
+    if value.is_null() {
+        return Ok(Datum::Null);
+    }
+    let _ = json_document(func, &func.args[0], &value, 1)?;
+    Ok(Datum::I64(0))
+}
+
+fn json_schema_parse_arg(
+    func: &FuncCallExpr,
+    expr: &ExprNode,
+    datum: &Datum,
+    position: usize,
+) -> Result<serde_json::Value> {
+    check_json_document_arg("json_schema_valid", expr, datum, position)?;
+    let bytes = datum.as_bytes();
+    if bytes.is_empty() {
+        return Err(Error::new(
+            sealdb_errno::ERR_INVALID_JSON_TEXT_IN_PARAM,
+            format!(
+                "Invalid JSON text in argument {position} to function json_schema_valid: \"The document is empty.\" at position 0."
+            ),
+        ));
+    }
+    check_json_text_depth(&bytes)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+        Error::new(
+            sealdb_errno::ERR_INVALID_JSON_TEXT_IN_PARAM,
+            format!(
+                "Invalid JSON text in argument {position} to function json_schema_valid: \"Invalid JSON text.\" at position 0."
+            ),
+        )
+    })?;
+    ensure_json_depth(&value)?;
+    Ok(value)
+}
+
+fn json_schema_check_exclusive_minimum(value: &serde_json::Value) -> Result<()> {
+    let serde_json::Value::Object(map) = value else {
+        return Ok(());
+    };
+    if let Some(serde_json::Value::Object(props)) = map.get("properties") {
+        for prop_schema in props.values() {
+            if let serde_json::Value::Object(prop) = prop_schema
+                && let Some(exclusive) = prop.get("exclusiveMinimum")
+                && exclusive.is_boolean()
+            {
+                return Err(Error::new(
+                    ERR_INVALID_JSON_SCHEMA,
+                    "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling properties from json: error unmarshaling exclusiveMinimum from json: json: cannot unmarshal bool into Go value of type jsonschema.ExclusiveMinimum is required.",
+                ));
+            }
+            json_schema_check_exclusive_minimum(prop_schema)?;
+        }
+    }
+    for key in ["items", "additionalProperties", "not"] {
+        if let Some(child) = map.get(key) {
+            json_schema_check_exclusive_minimum(child)?;
+        }
+    }
+    Ok(())
+}
+
+fn json_schema_type_matches(tp: &str, doc: &serde_json::Value) -> bool {
+    match tp {
+        "object" => doc.is_object(),
+        "array" => doc.is_array(),
+        "string" => doc.is_string(),
+        "boolean" => doc.is_boolean(),
+        "null" => doc.is_null(),
+        "number" => doc.is_number(),
+        "integer" => doc.is_i64() || doc.is_u64() || doc.as_f64().is_some_and(|f| f.fract() == 0.0),
+        _ => true,
+    }
+}
+
+fn json_schema_matches(schema: &serde_json::Value, doc: &serde_json::Value) -> bool {
+    match schema {
+        serde_json::Value::Bool(flag) => *flag,
+        serde_json::Value::Object(map) => {
+            if let Some(tp) = map.get("type") {
+                let ok = match tp {
+                    serde_json::Value::String(name) => json_schema_type_matches(name, doc),
+                    serde_json::Value::Array(names) => names.iter().any(|name| {
+                        name.as_str()
+                            .is_some_and(|name| json_schema_type_matches(name, doc))
+                    }),
+                    _ => true,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            if let Some(required) = map.get("required").and_then(|v| v.as_array())
+                && let serde_json::Value::Object(obj) = doc
+            {
+                for key in required {
+                    if let Some(key) = key.as_str()
+                        && !obj.contains_key(key)
+                    {
+                        return false;
+                    }
+                }
+            }
+            if let Some(serde_json::Value::Object(props)) = map.get("properties")
+                && let serde_json::Value::Object(obj) = doc
+            {
+                for (key, prop_schema) in props {
+                    if let Some(value) = obj.get(key)
+                        && !json_schema_matches(prop_schema, value)
+                    {
+                        return false;
+                    }
+                }
+            }
+            if let Some(items) = map.get("items")
+                && let serde_json::Value::Array(arr) = doc
+            {
+                match items {
+                    serde_json::Value::Array(schemas) => {
+                        for (value, schema) in arr.iter().zip(schemas) {
+                            if !json_schema_matches(schema, value) {
+                                return false;
+                            }
+                        }
+                    }
+                    other => {
+                        for value in arr {
+                            if !json_schema_matches(other, value) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(minimum) = map.get("minimum").and_then(|v| v.as_f64())
+                && let Some(value) = doc.as_f64()
+                && value < minimum
+            {
+                return false;
+            }
+            if let Some(maximum) = map.get("maximum").and_then(|v| v.as_f64())
+                && let Some(value) = doc.as_f64()
+                && value > maximum
+            {
+                return false;
+            }
+            if let Some(exclusive) = map.get("exclusiveMinimum").and_then(|v| v.as_f64())
+                && let Some(value) = doc.as_f64()
+                && value <= exclusive
+            {
+                return false;
+            }
+            if let Some(pattern) = map.get("pattern").and_then(|v| v.as_str())
+                && let Some(text) = doc.as_str()
+                && let Ok(re) = regex::Regex::new(pattern)
+                && !re.is_match(text)
+            {
+                return false;
+            }
+            if let Some(serde_json::Value::Array(enums)) = map.get("enum")
+                && !enums.iter().any(|item| json_value_eq(item, doc))
+            {
+                return false;
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// MySQL `JSON_SCHEMA_VALID(schema, doc)`.
+fn eval_json_schema_valid(
+    func: &FuncCallExpr,
+    schema: &[String],
+    row: &[Datum],
+) -> Result<Datum> {
+    if func.args.len() != 2 {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+            "Incorrect parameter count in the call to native function 'json_schema_valid'",
+        ));
+    }
+    let schema_datum = eval_expr_with_row(&func.args[0], schema, row)?;
+    if schema_datum.is_null() {
+        return Ok(Datum::Null);
+    }
+    let schema_value = json_schema_parse_arg(func, &func.args[0], &schema_datum, 1)?;
+    if !schema_value.is_object() {
+        return Err(Error::new(
+            ERR_INVALID_JSON_SCHEMA,
+            "Invalid JSON type in argument 1 to function json_schema_valid; an object is required.",
+        ));
+    }
+    json_schema_check_exclusive_minimum(&schema_value)?;
+    let doc_datum = eval_expr_with_row(&func.args[1], schema, row)?;
+    if doc_datum.is_null() {
+        return Ok(Datum::Null);
+    }
+    let doc = json_schema_parse_arg(func, &func.args[1], &doc_datum, 2)?;
+    Ok(Datum::I64(i64::from(json_schema_matches(&schema_value, &doc))))
+}
+
 /// MySQL `JSON_KEYS(doc[, path])`.
 fn eval_json_keys(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.is_empty() || func.args.len() > 2 {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             "Incorrect parameter count in the call to native function 'json_keys'",
         ));
     }
@@ -5693,15 +6476,16 @@ fn eval_json_keys(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Resu
     if value.is_null() {
         return Ok(Datum::Null);
     }
-    let mut parsed = json_arg_value(&value);
+    let mut parsed = json_document(func, &func.args[0], &value, 1)?;
     if func.args.len() == 2 {
         let path = eval_expr_with_row(&func.args[1], schema, row)?;
         if path.is_null() {
             return Ok(Datum::Null);
         }
         let path = String::from_utf8_lossy(&path.as_bytes()).into_owned();
-        match json_path_get(&parsed, &path) {
-            Some(found) => parsed = found.clone(),
+        let parts = parse_json_read_path(&path).ok_or_else(json_path_invalid_error)?;
+        match eval_read_path_parts(&parsed, &parts) {
+            Some(found) => parsed = found,
             None => return Ok(Datum::Null),
         }
     }
@@ -5712,16 +6496,14 @@ fn eval_json_keys(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Resu
         .keys()
         .map(|key| serde_json::Value::String(key.clone()))
         .collect();
-    Ok(Datum::Bytes(
-        serde_json::to_vec(&serde_json::Value::Array(keys)).unwrap_or_else(|_| b"[]".to_vec()),
-    ))
+    Ok(Datum::Bytes(serialize_json(&serde_json::Value::Array(keys))))
 }
 
 /// MySQL `JSON_STORAGE_SIZE(doc)`.
 fn eval_json_storage_size(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.len() != 1 {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             "Incorrect parameter count in the call to native function 'json_storage_size'",
         ));
     }
@@ -5729,7 +6511,7 @@ fn eval_json_storage_size(func: &FuncCallExpr, schema: &[String], row: &[Datum])
     if value.is_null() {
         return Ok(Datum::Null);
     }
-    let parsed = json_document(func, &value, 1)?;
+    let parsed = json_document(func, &func.args[0], &value, 1)?;
     let size = serde_json::to_vec(&parsed)
         .map(|bytes| bytes.len())
         .unwrap_or(0);
@@ -5740,7 +6522,7 @@ fn eval_json_storage_size(func: &FuncCallExpr, schema: &[String], row: &[Datum])
 fn eval_json_depth(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.len() != 1 {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             "Incorrect parameter count in the call to native function 'json_depth'",
         ));
     }
@@ -5748,7 +6530,7 @@ fn eval_json_depth(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Res
     if value.is_null() {
         return Ok(Datum::Null);
     }
-    let parsed = json_document(func, &value, 1)?;
+    let parsed = json_document(func, &func.args[0], &value, 1)?;
     Ok(Datum::I64(i64::from(json_depth_of(&parsed))))
 }
 
@@ -5764,7 +6546,7 @@ fn json_depth_of(value: &serde_json::Value) -> u32 {
 fn eval_json_length(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.is_empty() || func.args.len() > 2 {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             "Incorrect parameter count in the call to native function 'json_length'",
         ));
     }
@@ -5772,15 +6554,16 @@ fn eval_json_length(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Re
     if value.is_null() {
         return Ok(Datum::Null);
     }
-    let mut parsed = json_arg_value(&value);
+    let mut parsed = json_document(func, &func.args[0], &value, 1)?;
     if func.args.len() == 2 {
         let path = eval_expr_with_row(&func.args[1], schema, row)?;
         if path.is_null() {
             return Ok(Datum::Null);
         }
         let path = String::from_utf8_lossy(&path.as_bytes()).into_owned();
-        match json_path_get(&parsed, &path) {
-            Some(found) => parsed = found.clone(),
+        let parts = parse_json_read_path(&path).ok_or_else(json_path_invalid_error)?;
+        match eval_read_path_parts(&parsed, &parts) {
+            Some(found) => parsed = found,
             None => return Ok(Datum::Null),
         }
     }
@@ -5796,7 +6579,7 @@ fn eval_json_length(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Re
 fn eval_json_pretty(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.len() != 1 {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             "Incorrect parameter count in the call to native function 'json_pretty'",
         ));
     }
@@ -5804,7 +6587,7 @@ fn eval_json_pretty(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Re
     if value.is_null() {
         return Ok(Datum::Null);
     }
-    let parsed = json_document(func, &value, 1)?;
+    let parsed = json_document(func, &func.args[0], &value, 1)?;
     let text = serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| "null".to_string());
     Ok(Datum::Bytes(text.into_bytes()))
 }
@@ -5814,6 +6597,7 @@ fn datum_to_json(datum: &Datum) -> serde_json::Value {
     match datum {
         Datum::Null => serde_json::Value::Null,
         Datum::I64(v) => serde_json::Value::from(*v),
+        Datum::Bool(v) => serde_json::Value::Bool(*v),
         Datum::U64(v) => serde_json::Value::from(*v),
         Datum::F64(v) => serde_json::Number::from_f64(*v)
             .map(serde_json::Value::Number)
@@ -5822,55 +6606,167 @@ fn datum_to_json(datum: &Datum) -> serde_json::Value {
     }
 }
 
-/// One `JSON_SET` path component.
+#[derive(Clone, Debug, PartialEq)]
+enum ReadPathPart {
+    Key(String),
+    KeyWildcard,
+    Index(i64),
+    Last(i64),
+    ArrayWildcard,
+    Range(PathBound, PathBound),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PathBound {
+    Index(i64),
+    Last(i64),
+}
+
+#[derive(Clone, Debug)]
 enum JsonPathPart {
     Key(String),
     Index(usize),
-    /// `[*]` / `.*`: only valid for reads, rejected by `JSON_SET`.
-    Invalid,
 }
 
-fn parse_json_path(path: &str) -> Option<Vec<JsonPathPart>> {
-    let rest = path.trim().strip_prefix('$')?;
+fn json_path_invalid_error() -> Error {
+    Error::new(
+        ERR_INVALID_JSON_PATH,
+        "Invalid JSON path expression. The error is around character position 1.",
+    )
+}
+
+fn json_path_wildcard_error() -> Error {
+    Error::new(
+        ERR_INVALID_JSON_PATH_ARRAY_RANGE,
+        "In this situation, path expressions may not contain the * and ** tokens or an array range.",
+    )
+}
+
+fn parse_json_path_bound(text: &str) -> Option<PathBound> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "last" {
+        return Some(PathBound::Last(0));
+    }
+    if lower.starts_with("last") {
+        let rest: String = lower[4..].chars().filter(|c| !c.is_whitespace()).collect();
+        if rest.is_empty() {
+            return Some(PathBound::Last(0));
+        }
+        if let Ok(offset) = rest.parse::<i64>() {
+            return Some(PathBound::Last(offset));
+        }
+        return None;
+    }
+    let idx = trimmed.parse::<i64>().ok()?;
+    (idx >= 0).then_some(PathBound::Index(idx))
+}
+
+fn parse_json_read_path(path: &str) -> Option<Vec<ReadPathPart>> {
+    let chars: Vec<char> = path.trim().chars().collect();
+    let mut i = 0usize;
+    let skip_ws = |i: &mut usize| {
+        while *i < chars.len() && chars[*i].is_whitespace() {
+            *i += 1;
+        }
+    };
+    if chars.get(i) != Some(&'$') {
+        return None;
+    }
+    i += 1;
     let mut parts = Vec::new();
-    let mut chars = rest.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
+    loop {
+        skip_ws(&mut i);
+        if i >= chars.len() {
+            break;
+        }
+        match chars[i] {
             '.' => {
-                if chars.peek() == Some(&'*') {
-                    chars.next();
-                    parts.push(JsonPathPart::Invalid);
+                i += 1;
+                skip_ws(&mut i);
+                if i >= chars.len() {
+                    return None;
+                }
+                if chars[i] == '*' {
+                    i += 1;
+                    parts.push(ReadPathPart::KeyWildcard);
                     continue;
                 }
-                let mut key = String::new();
-                while let Some(&c) = chars.peek() {
-                    if c == '.' || c == '[' {
-                        break;
+                let key = if chars[i] == '"' {
+                    i += 1;
+                    let mut raw = String::from("\"");
+                    let mut closed = false;
+                    while i < chars.len() {
+                        let c = chars[i];
+                        if c == '\\' {
+                            i += 1;
+                            if i >= chars.len() {
+                                return None;
+                            }
+                            raw.push('\\');
+                            raw.push(chars[i]);
+                            i += 1;
+                            continue;
+                        }
+                        raw.push(c);
+                        i += 1;
+                        if c == '"' {
+                            closed = true;
+                            break;
+                        }
                     }
-                    key.push(c);
-                    chars.next();
-                }
-                if key.is_empty() {
-                    return None;
-                }
-                parts.push(JsonPathPart::Key(key));
+                    if !closed {
+                        return None;
+                    }
+                    match serde_json::from_str::<String>(&raw) {
+                        Ok(key) => key,
+                        Err(_) => return None,
+                    }
+                } else {
+                    let mut key = String::new();
+                    while i < chars.len()
+                        && !matches!(chars[i], '.' | '[' | ' ' | '\t' | '\n' | '\r')
+                    {
+                        key.push(chars[i]);
+                        i += 1;
+                    }
+                    if key.is_empty() {
+                        return None;
+                    }
+                    key
+                };
+                parts.push(ReadPathPart::Key(key));
             }
             '[' => {
-                let mut num = String::new();
-                while let Some(&c) = chars.peek() {
-                    if c == ']' {
-                        break;
-                    }
-                    num.push(c);
-                    chars.next();
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i] != ']' {
+                    i += 1;
                 }
-                if chars.next() != Some(']') {
+                if i >= chars.len() {
                     return None;
                 }
-                match num.trim() {
-                    "*" => parts.push(JsonPathPart::Invalid),
-                    other => parts.push(JsonPathPart::Index(other.parse().ok()?)),
+                let content: String = chars[start..i].iter().collect();
+                let content = content.trim();
+                if content.is_empty() {
+                    return None;
                 }
+                if content == "*" {
+                    parts.push(ReadPathPart::ArrayWildcard);
+                } else if let Some(pos) = content.to_ascii_lowercase().find(" to ") {
+                    let left = content[..pos].trim();
+                    let right = content[pos + 4..].trim();
+                    parts.push(ReadPathPart::Range(
+                        parse_json_path_bound(left)?,
+                        parse_json_path_bound(right)?,
+                    ));
+                } else {
+                    match parse_json_path_bound(content)? {
+                        PathBound::Index(idx) => parts.push(ReadPathPart::Index(idx)),
+                        PathBound::Last(off) => parts.push(ReadPathPart::Last(off)),
+                    }
+                }
+                i += 1;
             }
             _ => return None,
         }
@@ -5878,11 +6774,151 @@ fn parse_json_path(path: &str) -> Option<Vec<JsonPathPart>> {
     Some(parts)
 }
 
+fn parse_json_path(path: &str) -> Option<Vec<JsonPathPart>> {
+    let parts = parse_json_read_path(path)?;
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            ReadPathPart::Key(key) => out.push(JsonPathPart::Key(key)),
+            ReadPathPart::Index(idx) if idx >= 0 => out.push(JsonPathPart::Index(idx as usize)),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Parse a path for a mutating JSON function, enforcing TiDB's error codes.
+fn parse_write_path_parts(path: &str, allow_root: bool) -> Result<Vec<JsonPathPart>> {
+    let parts = parse_json_read_path(path).ok_or_else(json_path_invalid_error)?;
+    if parts.iter().any(|part| {
+        matches!(
+            part,
+            ReadPathPart::KeyWildcard | ReadPathPart::ArrayWildcard | ReadPathPart::Range(_, _)
+        )
+    }) {
+        return Err(json_path_wildcard_error());
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            ReadPathPart::Key(key) => out.push(JsonPathPart::Key(key)),
+            ReadPathPart::Index(idx) if idx >= 0 => out.push(JsonPathPart::Index(idx as usize)),
+            _ => return Err(json_path_invalid_error()),
+        }
+    }
+    if out.is_empty() && !allow_root {
+        return Err(Error::new(
+            ERR_INVALID_JSON_PATH_IN_CONTEXT,
+            "The path expression '$' is not allowed in this context.",
+        ));
+    }
+    Ok(out)
+}
+
+fn resolve_path_bound(bound: PathBound, len: usize) -> Option<i64> {
+    match bound {
+        PathBound::Index(idx) => Some(idx),
+        PathBound::Last(off) => Some(len as i64 - 1 + off),
+    }
+}
+
+fn eval_read_path_parts(value: &serde_json::Value, parts: &[ReadPathPart]) -> Option<serde_json::Value> {
+    let mut current = vec![value.clone()];
+    for part in parts {
+        let mut next = Vec::new();
+        for item in &current {
+            match part {
+                ReadPathPart::Key(key) => {
+                    if let Some(child) = item.get(key) {
+                        next.push(child.clone());
+                    }
+                }
+                ReadPathPart::KeyWildcard => match item {
+                    serde_json::Value::Object(map) => {
+                        next.extend(map.values().cloned());
+                    }
+                    serde_json::Value::Array(items) => {
+                        next.extend(items.iter().cloned());
+                    }
+                    _ => {}
+                },
+                ReadPathPart::ArrayWildcard => {
+                    if let serde_json::Value::Array(items) = item {
+                        next.extend(items.iter().cloned());
+                    }
+                }
+                ReadPathPart::Index(idx) => {
+                    if *idx >= 0 {
+                        match item {
+                            serde_json::Value::Array(items) => {
+                                if let Some(child) = items.get(*idx as usize) {
+                                    next.push(child.clone());
+                                }
+                            }
+                            // MySQL/TiDB treat a scalar/object indexed at 0 as
+                            // a one-element array containing itself.
+                            other if *idx == 0 => next.push(other.clone()),
+                            _ => {}
+                        }
+                    }
+                }
+                ReadPathPart::Last(off) => {
+                    if let serde_json::Value::Array(items) = item {
+                        let idx = items.len() as i64 - 1 + off;
+                        if idx >= 0
+                            && let Some(child) = items.get(idx as usize)
+                        {
+                            next.push(child.clone());
+                        }
+                    }
+                }
+                ReadPathPart::Range(start_bound, end_bound) => {
+                    if let serde_json::Value::Array(items) = item {
+                        let len = items.len();
+                        let Some(start) = resolve_path_bound(*start_bound, len) else {
+                            continue;
+                        };
+                        let Some(mut end) = resolve_path_bound(*end_bound, len) else {
+                            continue;
+                        };
+                        if start < 0 || end < 0 || start > end || start as usize >= len {
+                            continue;
+                        }
+                        end = end.min(len as i64 - 1);
+                        if start > end {
+                            continue;
+                        }
+                        next.push(serde_json::Value::Array(
+                            items[start as usize..=end as usize].to_vec(),
+                        ));
+                    }
+                }
+            }
+        }
+        current = next;
+        if current.is_empty() {
+            return None;
+        }
+    }
+    if current.len() == 1 {
+        Some(current.remove(0))
+    } else {
+        Some(serde_json::Value::Array(current))
+    }
+}
+
+/// Resolve a MySQL JSON path (`$.a.b`, `$[0]`, `$.a[1].b`) against a document.
+fn json_path_get(value: &serde_json::Value, path: &str) -> Option<serde_json::Value> {
+    let parts = parse_json_read_path(path)?;
+    eval_read_path_parts(value, &parts)
+}
+
+fn json_path_exists(value: &serde_json::Value, parts: &[ReadPathPart]) -> bool {
+    eval_read_path_parts(value, parts).is_some()
+}
+
 /// Apply `new` at `parts` inside `value`, materialising missing containers.
-fn json_path_set(value: &mut serde_json::Value, path: &str, new: serde_json::Value) {
-    let Some(parts) = parse_json_path(path) else {
-        return;
-    };
+fn json_path_set_parts(value: &mut serde_json::Value, parts: &[JsonPathPart], new: serde_json::Value) {
     fn set_at(target: &mut serde_json::Value, parts: &[JsonPathPart], new: serde_json::Value) {
         let Some((head, tail)) = parts.split_first() else {
             *target = new;
@@ -5890,17 +6926,16 @@ fn json_path_set(value: &mut serde_json::Value, path: &str, new: serde_json::Val
         };
         match head {
             JsonPathPart::Key(key) => {
-                let slot = match target {
-                    serde_json::Value::Object(map) => map.entry(key.clone()),
-                    other => {
-                        *other = serde_json::Value::Object(serde_json::Map::new());
-                        let serde_json::Value::Object(map) = other else {
-                            return;
-                        };
-                        map.entry(key.clone())
-                    }
+                if !matches!(target, serde_json::Value::Object(_) | serde_json::Value::Null) {
+                    return;
+                }
+                if matches!(target, serde_json::Value::Null) {
+                    *target = serde_json::Value::Object(serde_json::Map::new());
+                }
+                let serde_json::Value::Object(map) = target else {
+                    return;
                 };
-                let child = slot.or_insert(serde_json::Value::Null);
+                let child = map.entry(key.clone()).or_insert(serde_json::Value::Null);
                 set_at(child, tail, new);
             }
             JsonPathPart::Index(idx) => {
@@ -5912,50 +6947,9 @@ fn json_path_set(value: &mut serde_json::Value, path: &str, new: serde_json::Val
                 }
                 set_at(&mut items[*idx], tail, new);
             }
-            JsonPathPart::Invalid => {}
         }
     }
-    set_at(value, &parts, new);
-}
-
-/// Resolve a MySQL JSON path (`$.a.b`, `$[0]`, `$.a[1].b`) against a document.
-fn json_path_get<'a>(value: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
-    let mut rest = path.trim();
-    if let Some(stripped) = rest.strip_prefix('$') {
-        rest = stripped;
-    }
-    let mut current = value;
-    let mut chars = rest.char_indices().peekable();
-    while let Some((_, ch)) = chars.next() {
-        if ch == '.' {
-            let start = chars.peek().map(|(i, _)| *i)?;
-            let mut end = start;
-            for (i, c) in chars.by_ref() {
-                if c == '.' || c == '[' {
-                    end = i;
-                    break;
-                }
-                end = i + c.len_utf8();
-            }
-            let key = &rest[start..end];
-            current = current.get(key)?;
-        } else if ch == '[' {
-            let start = chars.peek().map(|(i, _)| *i)?;
-            let mut end = start;
-            for (i, c) in chars.by_ref() {
-                if c == ']' {
-                    end = i;
-                    break;
-                }
-                end = i + c.len_utf8();
-            }
-            let index: usize = rest[start..end].parse().ok()?;
-            current = current.get(index)?;
-        } else {
-            return None;
-        }
-    }
-    Some(current)
+    set_at(value, parts, new);
 }
 
 /// Coerce a JSON value to the closest `Datum` scalar.
@@ -6051,6 +7045,7 @@ pub fn note_column_charsets_from_table(info: &TableInfo) {
                     ResultColumn {
                         charset: col.field_type.charset.to_ascii_lowercase(),
                         json: col.field_type.tp == sealdb_types::field_type::TYPE_JSON,
+                        tp: col.field_type.tp,
                     },
                 );
             }
@@ -7584,7 +8579,28 @@ fn parse_str_to_date(input: &str, format: &str, lenient: bool) -> Option<Datum> 
             }
             continue;
         }
-        match chars.next()? {
+        let spec = chars.next()?;
+        // Once the input is exhausted, trailing time specifiers still type the
+        // result as DATETIME with zero time (`str_to_date('20190101',
+        // '%Y%m%d%H%i%s')`), and stale trailing format text is ignored
+        // (`%Y%m%d%!` still yields the date).
+        if i >= bytes.len() && (has_date || has_time) {
+            match spec {
+                'H' | 'k' | 'h' | 'I' | 'l' | 'i' | 's' | 'S' | 'T' | 'r' => {
+                    has_time = true;
+                    continue;
+                }
+                'f' => {
+                    has_time = true;
+                    fsp = 6;
+                    continue;
+                }
+                'p' => continue,
+                'Y' | 'y' | 'm' | 'c' | 'd' | 'e' | 'j' | 'M' | 'b' | 'W' | 'a' | '%' => {}
+                _ => continue,
+            }
+        }
+        match spec {
             'Y' => {
                 year = digits!(4) as u16;
                 has_date = true;
@@ -7719,7 +8735,7 @@ fn parse_str_to_date(input: &str, format: &str, lenient: bool) -> Option<Datum> 
 fn eval_date_format(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.len() != 2 {
         return Err(Error::new(
-            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             "Incorrect parameter count in the call to native function 'date_format'",
         ));
     }
@@ -10159,11 +11175,76 @@ fn decimal_prefix(text: &str) -> (String, bool) {
 fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     let value = eval_expr_with_row(&cast.expr, schema, row)?;
     let target = cast.target.to_ascii_uppercase();
+    if target == "JSON" {
+        if value.is_null() {
+            return Ok(Datum::Null);
+        }
+        if let Some(code) = expr_binary_json_type_code(&cast.expr) {
+            let bytes = match &value {
+                Datum::Bytes(b) | Datum::Bit(b) => b.clone(),
+                other => other.as_bytes(),
+            };
+            return Ok(json_serialize_datum(&serde_json::Value::String(
+                json_opaque_string(code, &bytes),
+            )));
+        }
+        let parsed = match &value {
+            Datum::Bytes(bytes) => {
+                if expr_is_json(&cast.expr) {
+                    serde_json::from_slice::<serde_json::Value>(bytes).map_err(|_| {
+                        Error::new(
+                            sealdb_errno::ERR_INVALID_JSON_TEXT,
+                            "Invalid JSON text: The document root must not be followed by other values.",
+                        )
+                    })?
+                } else {
+                    if bytes.is_empty() {
+                        return Err(Error::new(
+                            sealdb_errno::ERR_INVALID_JSON_TEXT,
+                            "Invalid JSON text: The document is empty.",
+                        ));
+                    }
+                    serde_json::from_slice::<serde_json::Value>(bytes).map_err(|_| {
+                        Error::new(
+                            sealdb_errno::ERR_INVALID_JSON_TEXT,
+                            "Invalid JSON text: The document root must not be followed by other values.",
+                        )
+                    })?
+                }
+            }
+            _ => json_value_from_expr(&cast.expr, &value),
+        };
+        return Ok(json_serialize_datum(&parsed));
+    }
     if matches!(
         target.as_str(),
         "SIGNED" | "SIGNED INTEGER" | "UNSIGNED" | "UNSIGNED INTEGER"
     ) && let Datum::Bytes(bytes) = &value
     {
+        if expr_is_json(&cast.expr) {
+            // JSON values carry their serialized form: unquote JSON strings
+            // before parsing, and mirror TiDB's uint64 wrap for signed results.
+            let parsed_json = serde_json::from_slice::<serde_json::Value>(bytes).ok();
+            let raw = match &parsed_json {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+                None => String::from_utf8_lossy(bytes).into_owned(),
+            };
+            let (prefix, truncated) = integer_prefix(&raw);
+            if truncated {
+                push_warning(
+                    ERR_TRUNCATED_WRONG_VALUE,
+                    format!(
+                        "Truncated incorrect INTEGER value: '{}'",
+                        String::from_utf8_lossy(bytes)
+                    ),
+                );
+            }
+            if target.starts_with("UNSIGNED") {
+                return Ok(Datum::U64(prefix as u64));
+            }
+            return Ok(Datum::I64(prefix as u64 as i64));
+        }
         let text = String::from_utf8_lossy(bytes);
         let trimmed = text.trim();
         let (prefix, mut truncated) = integer_prefix(&text);
@@ -10429,9 +11510,24 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
     if ft.tp == sealdb_types::TYPE_DOUBLE
         && let Datum::Bytes(bytes) = &value
     {
-        return Ok(Datum::F64(sealdb_types::datum::mysql_numeric_prefix(
-            &String::from_utf8_lossy(bytes),
-        )));
+        let text = String::from_utf8_lossy(bytes);
+        let parsed = sealdb_types::datum::mysql_numeric_prefix(&text);
+        // Emit the MySQL 1292 truncation warning when trailing non-space text
+        // remains after the numeric prefix.
+        let trimmed = text.trim();
+        if parsed == 0.0
+            && trimmed.bytes().next().is_some_and(|b| !b.is_ascii_digit() && b != b'-' && b != b'+' && b != b'.')
+            || parsed.to_string() != trimmed
+                && !trimmed
+                    .get(parsed.to_string().len()..)
+                    .is_some_and(|rest| rest.trim().is_empty())
+        {
+            push_warning(
+                ERR_TRUNCATED_WRONG_VALUE,
+                format!("Truncated incorrect FLOAT value: '{text}'"),
+            );
+        }
+        return Ok(Datum::F64(parsed));
     }
     // A numeric literal/column that does not form a valid temporal value
     // (`cast(1311.1 as datetime)`) is NULL; TiDB's constant fold drops the
@@ -10507,6 +11603,32 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
             }
             Err(err) => Err(err),
         };
+    }
+    // A DECIMAL target that cannot hold the value's integer digits reports
+    // 1690 under strict DML (TiDB `MyDecimal.Round` overflow); outside strict
+    // mode the cast clamps to all nines with a warning.
+    if ft.tp == sealdb_types::field_type::TYPE_NEW_DECIMAL && ft.flen > 0 {
+        let scale = ft.decimal.max(0);
+        let allowed = (ft.flen - scale).max(0);
+        let text = match &value {
+            Datum::Null => String::new(),
+            Datum::I64(v) => v.to_string(),
+            Datum::U64(v) => v.to_string(),
+            Datum::F64(v) => format!("{v}"),
+            Datum::Decimal(d) => d.to_string(),
+            Datum::Bool(v) => i64::from(*v).to_string(),
+            other => String::from_utf8_lossy(&other.as_bytes()).trim().to_string(),
+        };
+        let unsigned = text.trim_start_matches(['-', '+']);
+        let int_part = unsigned.split(['.', 'e', 'E']).next().unwrap_or("");
+        let digits = int_part.trim_start_matches('0').len() as i32;
+        if !text.is_empty() && digits > allowed {
+            let msg = format!("DECIMAL value is out of range in '({}, {})'", ft.flen, scale);
+            if strict_dml() {
+                return Err(Error::new(ERR_DATA_OUT_OF_RANGE, msg));
+            }
+            push_warning(ERR_DATA_OUT_OF_RANGE, msg);
+        }
     }
     value.cast(&ft)
 }
@@ -10968,17 +12090,13 @@ pub fn truthy(d: &Datum) -> Option<bool> {
     if d.is_null() {
         return None;
     }
-    match d {
-        Datum::I64(v) => Some(*v != 0),
-        Datum::U64(v) => Some(*v != 0),
-        Datum::F64(v) => Some(*v != 0.0),
-        Datum::Bytes(b) => Some(!b.is_empty()),
-        _ => Some(d.as_i64().ok().is_some_and(|v| v != 0)),
-    }
+    // MySQL boolean context converts a string to its leading numeric value
+    // (`'i'` → 0, so `NOT 'i'` is true).
+    Some(d.as_f64().map(|v| v != 0.0).unwrap_or(false))
 }
 
 fn bool_datum(v: bool) -> Datum {
-    Datum::I64(i64::from(v))
+    Datum::Bool(v)
 }
 
 #[cfg(test)]

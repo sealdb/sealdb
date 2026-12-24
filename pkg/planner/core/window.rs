@@ -767,6 +767,16 @@ fn maybe_index_for_window(
             });
         return (child, keeps_order);
     }
+    // A clustered table scan yields handle order, so when the window keys are
+    // a prefix of the clustered handle the table scan already supplies them
+    // (no Sort and no covering secondary index needed).
+    if handle_orders_window(info, keys) {
+        let mut ordered_child = child.clone();
+        if let PhysicalPlan::TableReader { keep_order, .. } = &mut ordered_child {
+            *keep_order = true;
+        }
+        return (ordered_child, true);
+    }
     // PRIMARY first: it leads both the covering and the ordered choice on the
     // clustered-index suites. An ordered index only wins when it also covers
     // every column the window (and its parent) reads, otherwise the read
@@ -810,6 +820,59 @@ fn is_real_filter(expr: &ExprNode) -> bool {
             ..
         })
     )
+}
+
+/// True when the table's clustered handle leading columns equal the window
+/// keys, so a full table scan already emits rows in the required order.
+pub(crate) fn select_window_handle_ordered(
+    select: &SelectStmt,
+    info: &sealdb_meta::model::TableInfo,
+) -> bool {
+    let Some(window) = select
+        .fields
+        .iter()
+        .map(|f| extract_window_outer(&f.expr))
+        .find_map(|(w, _)| w)
+    else {
+        return false;
+    };
+    let mut keys: Vec<String> = Vec::new();
+    for expr in window
+        .spec
+        .partition_by
+        .iter()
+        .chain(window.spec.order_by.iter().map(|item| &item.expr))
+    {
+        for (_, name) in expr.referenced_columns() {
+            let name = name.to_string();
+            if !keys.iter().any(|have| have.eq_ignore_ascii_case(&name)) {
+                keys.push(name);
+            }
+        }
+    }
+    handle_orders_window(info, &keys)
+}
+
+fn handle_orders_window(info: &sealdb_meta::model::TableInfo, keys: &[String]) -> bool {
+    if keys.is_empty() || !info.pk_is_clustered() {
+        return false;
+    }
+    if !info.common_handle
+        && let Some(handle) = info.handle_column()
+        && handle.field_type.is_unsigned()
+    {
+        return false;
+    }
+    let Some(pk) = info.indices.iter().find(|idx| idx.primary) else {
+        return false;
+    };
+    if keys.len() > pk.columns.len() {
+        return false;
+    }
+    keys.iter().enumerate().all(|(i, key)| {
+        let column = key.rsplit('.').next().unwrap_or(key);
+        pk.columns[i].name.o().eq_ignore_ascii_case(column)
+    })
 }
 
 /// True when the index's leading columns are exactly the window keys in order

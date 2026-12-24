@@ -91,6 +91,7 @@ fn key_bytes(
         sealdb_types::Datum::Bytes(v) => string_key(v, mode),
         sealdb_types::Datum::Enum(e) => string_key(&e.label, mode),
         sealdb_types::Datum::I64(v) => Some(v.to_string().into_bytes()),
+        sealdb_types::Datum::Bool(v) => Some(v.to_string().into_bytes()),
         sealdb_types::Datum::U64(v) => Some(v.to_string().into_bytes()),
         sealdb_types::Datum::Year(v) => Some(v.to_string().into_bytes()),
         sealdb_types::Datum::F64(v) => Some(sealdb_types::shortest_f64(*v).into_bytes()),

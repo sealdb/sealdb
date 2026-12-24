@@ -78,11 +78,66 @@ pub struct DdlJobInfo {
     pub schema_state: String,
     pub state: String,
     pub query: String,
+    pub start_time: Option<i64>,
+    pub end_time: Option<i64>,
 }
 
 thread_local! {
     /// DDL jobs visible to the statement currently executing on this thread.
     static THREAD_DDL_JOBS: RefCell<Vec<DdlJobInfo>> = const { RefCell::new(Vec::new()) };
+    /// Whether `profiling` is ON for the statement executing on this thread.
+    static THREAD_PROFILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `SESSION_VARIABLES` / `GLOBAL_VARIABLES` rows published by the session
+    /// executing on this thread (TiDB reads the live session sysvar table).
+    static THREAD_SESSION_VARIABLES: RefCell<Vec<(String, String)>> =
+        const { RefCell::new(Vec::new()) };
+    static THREAD_GLOBAL_VARIABLES: RefCell<Vec<(String, String)>> =
+        const { RefCell::new(Vec::new()) };
+    /// Explicit session override of `default_collation_for_utf8mb4`.
+    static THREAD_UTF8MB4_DEFAULT_COLLATION: RefCell<Option<String>> =
+        const { RefCell::new(None) };
+}
+
+pub fn set_thread_utf8mb4_default_collation(value: Option<String>) {
+    THREAD_UTF8MB4_DEFAULT_COLLATION.with(|slot| *slot.borrow_mut() = value);
+}
+
+pub fn thread_utf8mb4_default_collation() -> Option<String> {
+    THREAD_UTF8MB4_DEFAULT_COLLATION.with(|slot| slot.borrow().clone())
+}
+
+/// Publish the executing session's sysvar rows for
+/// `SESSION_VARIABLES` / `GLOBAL_VARIABLES` (and `mysql.global_variables`).
+pub fn set_thread_variables(session: Vec<(String, String)>, global: Vec<(String, String)>) {
+    THREAD_SESSION_VARIABLES.with(|slot| *slot.borrow_mut() = session);
+    THREAD_GLOBAL_VARIABLES.with(|slot| *slot.borrow_mut() = global);
+}
+
+pub fn clear_thread_variables() {
+    THREAD_SESSION_VARIABLES.with(|slot| slot.borrow_mut().clear());
+    THREAD_GLOBAL_VARIABLES.with(|slot| slot.borrow_mut().clear());
+}
+
+pub fn thread_session_variables() -> Vec<(String, String)> {
+    THREAD_SESSION_VARIABLES.with(|slot| slot.borrow().clone())
+}
+
+pub fn thread_global_variables() -> Vec<(String, String)> {
+    THREAD_GLOBAL_VARIABLES.with(|slot| slot.borrow().clone())
+}
+
+/// Publish the executing session's `profiling` sysvar value for
+/// `information_schema.profiling`.
+pub fn set_thread_profiling(on: bool) {
+    THREAD_PROFILING.with(|slot| slot.set(on));
+}
+
+pub fn clear_thread_profiling() {
+    THREAD_PROFILING.with(|slot| slot.set(false));
+}
+
+pub fn thread_profiling() -> bool {
+    THREAD_PROFILING.with(|slot| slot.get())
 }
 
 /// Publish the domain's DDL jobs for `information_schema.ddl_jobs`.

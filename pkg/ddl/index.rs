@@ -55,6 +55,7 @@ pub fn create_index(
             where_clause: stmt.where_clause.clone(),
             fulltext: false,
             anonymous: false,
+            hypo: stmt.hypo,
         },
         stmt.if_not_exists,
         current_db,
@@ -248,7 +249,8 @@ pub fn add_index(
         .with_global(index.global)
         .with_invisible(index.invisible)
         .with_where_clause(index.where_clause.clone())
-        .with_comment(index.comment.clone());
+        .with_comment(index.comment.clone())
+        .with_hypo(index.hypo);
     // Push then validate so 8264 sees the new UNIQUE on a partitioned table.
     if built.unique || built.primary {
         info.indices.push(built.clone());
@@ -277,6 +279,9 @@ pub fn add_index(
         }
         meta.update_table(db_id, &info)?;
         meta.gen_schema_version()?;
+    }
+    if built.hypo {
+        sealdb_meta::remember_hypo_index(&schema, &name, &built);
     }
     Ok(())
 }
@@ -448,6 +453,9 @@ pub fn remove_index(
     }
     meta.update_table(db_id, &info)?;
     meta.gen_schema_version()?;
+    if removed.hypo {
+        sealdb_meta::forget_hypo_index(&schema, &name, removed.name.o());
+    }
     Ok(())
 }
 

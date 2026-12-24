@@ -1,4 +1,4 @@
-use crate::index::{index_applies, write_index_keys};
+use crate::index::{index_applies, write_index_keys_with_defer};
 use crate::internal::exec::Executor;
 use crate::join::apply::SubqueryEvalCtx;
 use crate::table_reader::scan_table;
@@ -59,6 +59,28 @@ thread_local! {
     /// The session's `tidb_tmp_table_max_size` while the statement runs
     /// (`None` outside a session). Only temporary-table writes consult it.
     static TMP_TABLE_MAX_SIZE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// `tidb_constraint_check_in_place = 0` in an explicit optimistic txn:
+    /// duplicate inserts are written and reported when the txn commits.
+    static DEFER_UNIQUE_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Publish whether unique-constraint checks are deferred to commit for the
+/// duration of `f` (restored even if `f` unwinds).
+pub fn with_defer_unique_check<R>(defer: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEFER_UNIQUE_CHECK.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = DEFER_UNIQUE_CHECK.with(std::cell::Cell::get);
+    DEFER_UNIQUE_CHECK.with(|cell| cell.set(defer));
+    let _restore = Restore(previous);
+    f()
+}
+
+fn defer_unique_check() -> bool {
+    DEFER_UNIQUE_CHECK.with(std::cell::Cell::get)
 }
 
 /// Publish `tidb_tmp_table_max_size` for the duration of `f`. The previous
@@ -186,12 +208,12 @@ impl InsertExec {
                     affected += 1;
                     continue;
                 }
-                duplicates += 1;
                 let unchanged = conflicts.len() == 1 && existing[conflicts[0]].values == values;
                 if unchanged {
                     affected += 1;
                     continue;
                 }
+                duplicates += 1;
                 let conflict_rows: Vec<crate::table_reader::ScannedRow> =
                     conflicts.iter().map(|&idx| existing[idx].clone()).collect();
                 // Parent-side RESTRICT check for every row REPLACE deletes.
@@ -333,6 +355,63 @@ impl Executor for InsertExec {
                     &row[..extra_start.min(row.len())]
                 };
                 let rowid = rowid_override(&self.stmt.columns, base)?;
+                // INSERT ... SELECT supplies explicit expressions for its
+                // target columns; writing a generated column is never allowed
+                // unless the target list omits it (TiDB 3105).
+                if self.stmt.columns.is_empty() {
+                    if let Some(col) = info
+                        .columns
+                        .iter()
+                        .filter(|c| !c.hidden)
+                        .nth(base.len().saturating_sub(1))
+                        .filter(|c| c.generated_expr.is_some() && base.len() == info.columns.iter().filter(|c| !c.hidden).count())
+                    {
+                        return Err(Error::new(
+                            ERR_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN,
+                            format!(
+                                "The value specified for generated column '{}' in table '{}' is not allowed.",
+                                col.name.o(),
+                                info.name.o()
+                            ),
+                        ));
+                    }
+                    for (idx, col) in info.columns.iter().filter(|c| !c.hidden).enumerate() {
+                        if idx < base.len() && col.generated_expr.is_some() {
+                            return Err(Error::new(
+                                ERR_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN,
+                                format!(
+                                    "The value specified for generated column '{}' in table '{}' is not allowed.",
+                                    col.name.o(),
+                                    info.name.o()
+                                ),
+                            ));
+                        }
+                    }
+                } else if let Some(name) = self
+                    .stmt
+                    .columns
+                    .iter()
+                    .find(|name| {
+                        info.columns
+                            .iter()
+                            .find(|c| c.name.o().eq_ignore_ascii_case(name))
+                            .is_some_and(|c| c.generated_expr.is_some())
+                    })
+                {
+                    let col = info
+                        .columns
+                        .iter()
+                        .find(|c| c.name.o().eq_ignore_ascii_case(name))
+                        .unwrap();
+                    return Err(Error::new(
+                        ERR_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN,
+                        format!(
+                            "The value specified for generated column '{}' in table '{}' is not allowed.",
+                            col.name.o(),
+                            info.name.o()
+                        ),
+                    ));
+                }
                 let previous = INSERT_SELECT_SOURCE.with(|flag| flag.replace(true));
                 let mapped = map_insert_row(info, &self.stmt.columns, base, &[], &[], i + 1);
                 INSERT_SELECT_SOURCE.with(|flag| flag.set(previous));
@@ -410,6 +489,7 @@ impl Executor for InsertExec {
         }
         if self.stmt.on_duplicate.is_empty() {
             let ignore = self.stmt.ignore;
+            let defer = defer_unique_check();
             // Unique secondary indexes need the same pre-write check TiDB does
             // for every insert row (the KV layer only guards the PK handle).
             // Tables without unique secondary indexes (and non-temporary
@@ -475,7 +555,11 @@ impl Executor for InsertExec {
                             sealdb_expression::note_warning(e.code, e.message);
                             continue;
                         }
-                        return Err(e);
+                        if defer {
+                            self.txn.record_deferred_unique_error(e);
+                        } else {
+                            return Err(e);
+                        }
                     }
                     if let Some(limit) = temp_limit
                         && temp_size > limit
@@ -497,8 +581,11 @@ impl Executor for InsertExec {
                     if crate::update::apply_fk_outcome(violation, ignore)? {
                         continue;
                     }
-                    match write_row(txn, &self.domain, info, values, *rowid) {
-                        Ok((handle, physical_id)) => {
+                    match write_row_with_defer(txn, &self.domain, info, values, *rowid, defer) {
+                        Ok((handle, physical_id, deferred_err)) => {
+                            if let Some(err) = deferred_err {
+                                self.txn.record_deferred_unique_error(err);
+                            }
                             if let Some(id) = generated_id {
                                 record_last_insert_id(*id);
                             }
@@ -579,11 +666,11 @@ impl Executor for InsertExec {
         ) in pending.into_iter().enumerate()
         {
             match find_conflict(info, &planned, None, &values) {
-                Some((idx, _)) => {
+                Some((idx, conflict_idx)) => {
                     let extra = extra_rows.get(row_no).map_or(&[][..], Vec::as_slice);
                     let old = planned[idx].values.clone();
                     let mut merged = old.clone();
-                    apply_on_duplicate_assignments(
+                    let effective = apply_on_duplicate_assignments(
                         info,
                         &self.stmt.on_duplicate,
                         &names,
@@ -594,6 +681,19 @@ impl Executor for InsertExec {
                         &mut merged,
                         &mut odku_subquery,
                     )?;
+                    if !effective {
+                        // Assignments that only drop a generated column's
+                        // self-DEFAULT leave nothing to update; TiDB reports
+                        // the original duplicate key error.
+                        if self.stmt.ignore {
+                            sealdb_expression::note_warning(
+                                sealdb_errno::ERR_DUP_ENTRY,
+                                duplicate_error(info, conflict_idx, &values).message,
+                            );
+                            continue;
+                        }
+                        return Err(duplicate_error(info, conflict_idx, &values));
+                    }
                     fill_generated_columns(info, &mut merged)?;
                     // `ON DUPLICATE KEY UPDATE col = NULL` on a NOT NULL
                     // column is 1048 even when sql_mode is non-strict;
@@ -792,6 +892,26 @@ fn validate_on_duplicate(
             ));
         }
         validate_odku_expr(&item.expr, table_name, &target, scope)?;
+        if let Some(col) = info
+            .columns
+            .iter()
+            .find(|c| c.name.o().eq_ignore_ascii_case(&item.column))
+            && col.generated_expr.is_some()
+        {
+            let self_default = is_default_keyword(&item.expr)
+                || default_column_arg(&item.expr)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(col.name.o()));
+            if !self_default {
+                return Err(Error::new(
+                    ERR_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN,
+                    format!(
+                        "The value specified for generated column '{}' in table '{}' is not allowed.",
+                        col.name.o(),
+                        info.name.o()
+                    ),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -803,6 +923,9 @@ fn validate_odku_expr(
     scope: &[(String, String)],
 ) -> Result<()> {
     match expr {
+        // Bare `DEFAULT` is the generated/base column self-default keyword,
+        // resolved by the executor, not a column reference.
+        _ if is_default_keyword(expr) => {}
         ExprNode::Column(col) => {
             if let Some(qualifier) = col.table.as_deref() {
                 let matches_target = qualifier.eq_ignore_ascii_case(target_name)
@@ -930,7 +1053,7 @@ fn apply_on_duplicate_assignments(
     extra_values: &[Datum],
     merged: &mut [Datum],
     subquery: &mut SubqueryEvalCtx,
-) -> Result<()> {
+) -> Result<bool> {
     let table_name = info.name.o();
     let mut schema: Vec<String> = target_names
         .iter()
@@ -941,6 +1064,7 @@ fn apply_on_duplicate_assignments(
         schema.push(format!("{alias}.{column}"));
         row.push(extra_values.get(i).cloned().unwrap_or(Datum::Null));
     }
+    let mut effective = false;
     for item in list {
         let idx = target_names
             .iter()
@@ -951,7 +1075,35 @@ fn apply_on_duplicate_assignments(
                     format!("Unknown column '{}' in 'field list'", item.column),
                 )
             })?;
+        let target_col = info.columns.get(idx);
+        if let Some(col) = target_col
+            && col.generated_expr.is_some()
+        {
+            let self_default = is_default_keyword(&item.expr)
+                || default_column_arg(&item.expr)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(col.name.o()));
+            if !self_default {
+                return Err(Error::new(
+                    ERR_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN,
+                    format!(
+                        "The value specified for generated column '{}' in table '{}' is not allowed.",
+                        col.name.o(),
+                        info.name.o()
+                    ),
+                ));
+            }
+            continue;
+        }
         let mut expr = item.expr.clone();
+        if is_default_keyword(&expr) {
+            let value = match target_col {
+                Some(col) => column_default_raw_value(col)?,
+                None => Datum::Null,
+            };
+            expr = ExprNode::Value(ValueExpr { datum: value });
+        } else {
+            replace_default_exprs(&mut expr, info)?;
+        }
         substitute_values(&mut expr, target_names, inserted);
         let value = subquery.eval(&expr, &schema, &row)?;
         // The assignment lands in `merged` as the expression's datum; storage
@@ -964,6 +1116,85 @@ fn apply_on_duplicate_assignments(
         if let Some(slot) = merged.get_mut(idx) {
             *slot = value;
         }
+        effective = true;
+    }
+    Ok(effective)
+}
+
+/// Replace `DEFAULT(col)` calls inside an expression with the referenced
+/// column's default datum (NULL for a generated column).
+fn replace_default_exprs(
+    expr: &mut ExprNode,
+    info: &sealdb_meta::TableInfo,
+) -> Result<()> {
+    if let Some(name) = default_column_arg(expr) {
+        let col = info
+            .columns
+            .iter()
+            .find(|c| c.name.o().eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                Error::new(
+                    ERR_BAD_FIELD,
+                    format!("Unknown column '{name}' in 'field list'"),
+                )
+            })?;
+        *expr = ExprNode::Value(ValueExpr {
+            datum: column_default_raw_value(col)?,
+        });
+        return Ok(());
+    }
+    match expr {
+        ExprNode::Func(f) => {
+            for arg in &mut f.args {
+                replace_default_exprs(arg, info)?;
+            }
+        }
+        ExprNode::Binary(b) => {
+            replace_default_exprs(&mut b.left, info)?;
+            replace_default_exprs(&mut b.right, info)?;
+        }
+        ExprNode::Unary(u) => replace_default_exprs(&mut u.expr, info)?,
+        ExprNode::Cast(c) => replace_default_exprs(&mut c.expr, info)?,
+        ExprNode::InList(i) => {
+            replace_default_exprs(&mut i.expr, info)?;
+            for item in &mut i.list {
+                replace_default_exprs(item, info)?;
+            }
+        }
+        ExprNode::Between(b) => {
+            replace_default_exprs(&mut b.expr, info)?;
+            replace_default_exprs(&mut b.low, info)?;
+            replace_default_exprs(&mut b.high, info)?;
+        }
+        ExprNode::Like(l) => {
+            replace_default_exprs(&mut l.expr, info)?;
+            replace_default_exprs(&mut l.pattern, info)?;
+        }
+        ExprNode::IsNull(i) => replace_default_exprs(&mut i.expr, info)?,
+        ExprNode::Case(c) => {
+            if let Some(operand) = &mut c.operand {
+                replace_default_exprs(operand, info)?;
+            }
+            for (when, then) in &mut c.when_then {
+                replace_default_exprs(when, info)?;
+                replace_default_exprs(then, info)?;
+            }
+            if let Some(otherwise) = &mut c.else_expr {
+                replace_default_exprs(otherwise, info)?;
+            }
+        }
+        ExprNode::Row(r) => {
+            for item in &mut r.exprs {
+                replace_default_exprs(item, info)?;
+            }
+        }
+        ExprNode::Value(_)
+        | ExprNode::Column(_)
+        | ExprNode::Exists(_)
+        | ExprNode::InSubquery(_)
+        | ExprNode::ScalarSubquery(_)
+        | ExprNode::QuantifiedCmp(_)
+        | ExprNode::Window(_) => {}
     }
     Ok(())
 }
@@ -1059,14 +1290,36 @@ fn eval_insert_row(
     // assignment (`ConvertTo`) rules instead of a literal insert cast.
     let mut from_default = Vec::with_capacity(row.len());
     let mut deferred_warnings = Vec::new();
+    // TiDB evaluates INSERT ... VALUES/SET expressions left to right against
+    // the target row being built: references to target columns read the
+    // column's default (or the value assigned by an earlier assignment).
+    let schema: Vec<String> = info
+        .columns
+        .iter()
+        .map(|c| format!("{}.{}", info.name.o(), c.name.o()))
+        .collect();
+    let mut state: Vec<Datum> = info
+        .columns
+        .iter()
+        .map(reference_default_value)
+        .collect::<Result<Vec<_>>>()?;
     for (i, expr) in row.iter().enumerate() {
+        let target = column_at(info, columns, i);
+        // `DEFAULT(generated_col)` is forbidden in a row value unless the
+        // assigned column is that same generated column (TiDB 3105).
+        validate_generated_default_refs(expr, target, info)?;
         // `DEFAULT` in VALUES: use the column default (NULL when none). A
         // generated column recomputes its value below.
         if is_default_keyword(expr) {
-            let value = match column_at(info, columns, i) {
+            let value = match target {
                 Some(col) => column_default_raw_value(col)?,
                 None => Datum::Null,
             };
+            if let Some(col) = target {
+                if let Some(slot) = state.get_mut(col.offset as usize) {
+                    *slot = value.clone();
+                }
+            }
             values.push(value);
             binary_values.push(false);
             from_default.push(true);
@@ -1074,17 +1327,17 @@ fn eval_insert_row(
         }
         // Writing a generated column is only legal via bare `DEFAULT` or
         // `DEFAULT(itself)` (TiDB 3105); any other expression is refused.
-        if let Some(target) = column_at(info, columns, i)
-            && target.generated_expr.is_some()
+        if let Some(col) = target
+            && col.generated_expr.is_some()
         {
             let allowed = default_column_arg(expr)
-                .is_some_and(|name| name.eq_ignore_ascii_case(target.name.o()));
+                .is_some_and(|name| name.eq_ignore_ascii_case(col.name.o()));
             if !allowed {
                 return Err(Error::new(
                     ERR_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN,
                     format!(
                         "The value specified for generated column '{}' in table '{}' is not allowed.",
-                        target.name.o(),
+                        col.name.o(),
                         info.name.o()
                     ),
                 ));
@@ -1103,7 +1356,13 @@ fn eval_insert_row(
                         format!("Unknown column '{name}' in 'field list'"),
                     )
                 })?;
-            values.push(column_default_raw_value(col)?);
+            let value = column_default_raw_value(col)?;
+            if let Some(target) = target
+                && let Some(slot) = state.get_mut(target.offset as usize)
+            {
+                *slot = value.clone();
+            }
+            values.push(value);
             binary_values.push(false);
             from_default.push(true);
             continue;
@@ -1114,7 +1373,14 @@ fn eval_insert_row(
         let start = sealdb_expression::warnings_len();
         // Drop a marker left over from planning-time constant folding.
         let _ = sealdb_expression::take_binary_value();
-        let value = subquery.eval(expr, &[], &[])?;
+        let mut eval_expr = expr.clone();
+        replace_default_exprs(&mut eval_expr, info)?;
+        let value = subquery.eval(&eval_expr, &schema, &state)?;
+        if let Some(target) = target
+            && let Some(slot) = state.get_mut(target.offset as usize)
+        {
+            *slot = value.clone();
+        }
         let binary_value =
             sealdb_expression::take_binary_value() || matches!(&value, Datum::Bit(_));
         // TiDB binary literals (`0x…` / `x'…'`) are strings in a character
@@ -1152,6 +1418,127 @@ fn eval_insert_row(
     Ok((mapped, rowid))
 }
 
+/// Default value TiDB exposes when an INSERT row expression references a
+/// target-table column: the explicit default when present, otherwise NULL for
+/// nullable columns and the type's implicit zero for NOT NULL/auto columns.
+fn reference_default_value(col: &sealdb_meta::ColumnInfo) -> Result<Datum> {
+    if col.default_expr.is_some() || col.origin_default_expr.is_some() {
+        let raw = column_default_raw_value(col)?;
+        if raw.is_null() {
+            return Ok(raw);
+        }
+        // Target-column references see the typed column value: an ENUM
+        // default `'a'` must carry its numeric index so `a + 1` yields `'b'`.
+        return cast_inserted_value(&raw, col, false, true);
+    }
+    if col.generated_expr.is_some() {
+        if col.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG == 0 {
+            return Ok(Datum::Null);
+        }
+        return Ok(reference_implicit_zero(&col.field_type));
+    }
+    if col.auto_increment
+        || col.auto_random.is_some()
+        || col.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0
+    {
+        return Ok(reference_implicit_zero(&col.field_type));
+    }
+    Ok(Datum::Null)
+}
+
+fn reference_implicit_zero(ft: &FieldType) -> Datum {
+    if ft.tp == sealdb_types::field_type::TYPE_JSON {
+        // JSON's implicit default is the JSON null document, not SQL NULL.
+        return Datum::Bytes(b"null".to_vec());
+    }
+    implicit_zero(ft)
+}
+
+/// Reject `DEFAULT(generated_col)` (other than a generated column's own
+/// `DEFAULT(self)`) anywhere in an INSERT row expression (TiDB 3105).
+fn validate_generated_default_refs(
+    expr: &ExprNode,
+    target: Option<&sealdb_meta::ColumnInfo>,
+    info: &sealdb_meta::TableInfo,
+) -> Result<()> {
+    if let Some(name) = default_column_arg(expr)
+        && let Some(source) = info
+            .columns
+            .iter()
+            .find(|c| c.name.o().eq_ignore_ascii_case(name))
+        && source.generated_expr.is_some()
+        && !target.is_some_and(|t| {
+            t.generated_expr.is_some() && t.name.o().eq_ignore_ascii_case(source.name.o())
+        })
+    {
+        let reported = target
+            .map(|t| t.name.o().to_string())
+            .unwrap_or_else(|| source.name.o().to_string());
+        return Err(Error::new(
+            ERR_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN,
+            format!(
+                "The value specified for generated column '{}' in table '{}' is not allowed.",
+                reported,
+                info.name.o()
+            ),
+        ));
+    }
+    match expr {
+        ExprNode::Func(f) => {
+            for arg in &f.args {
+                validate_generated_default_refs(arg, target, info)?;
+            }
+        }
+        ExprNode::Binary(b) => {
+            validate_generated_default_refs(&b.left, target, info)?;
+            validate_generated_default_refs(&b.right, target, info)?;
+        }
+        ExprNode::Unary(u) => validate_generated_default_refs(&u.expr, target, info)?,
+        ExprNode::Cast(c) => validate_generated_default_refs(&c.expr, target, info)?,
+        ExprNode::InList(i) => {
+            validate_generated_default_refs(&i.expr, target, info)?;
+            for item in &i.list {
+                validate_generated_default_refs(item, target, info)?;
+            }
+        }
+        ExprNode::Between(b) => {
+            validate_generated_default_refs(&b.expr, target, info)?;
+            validate_generated_default_refs(&b.low, target, info)?;
+            validate_generated_default_refs(&b.high, target, info)?;
+        }
+        ExprNode::Like(l) => {
+            validate_generated_default_refs(&l.expr, target, info)?;
+            validate_generated_default_refs(&l.pattern, target, info)?;
+        }
+        ExprNode::IsNull(i) => validate_generated_default_refs(&i.expr, target, info)?,
+        ExprNode::Case(c) => {
+            if let Some(operand) = &c.operand {
+                validate_generated_default_refs(operand, target, info)?;
+            }
+            for (when, then) in &c.when_then {
+                validate_generated_default_refs(when, target, info)?;
+                validate_generated_default_refs(then, target, info)?;
+            }
+            if let Some(otherwise) = &c.else_expr {
+                validate_generated_default_refs(otherwise, target, info)?;
+            }
+        }
+        ExprNode::Row(r) => {
+            for item in &r.exprs {
+                validate_generated_default_refs(item, target, info)?;
+            }
+        }
+        ExprNode::Value(_)
+        | ExprNode::Column(_)
+        | ExprNode::Exists(_)
+        | ExprNode::InSubquery(_)
+        | ExprNode::ScalarSubquery(_)
+        | ExprNode::QuantifiedCmp(_)
+        | ExprNode::Window(_) => {}
+    }
+    Ok(())
+}
+
 /// Column at VALUES position `i`, honouring an explicit column list.
 fn column_at<'a>(
     info: &'a sealdb_meta::TableInfo,
@@ -1159,7 +1546,7 @@ fn column_at<'a>(
     i: usize,
 ) -> Option<&'a sealdb_meta::ColumnInfo> {
     if columns.is_empty() {
-        return info.columns.get(i);
+        return info.columns.iter().filter(|c| !c.hidden).nth(i);
     }
     let name = columns.get(i)?;
     info.columns
@@ -1347,15 +1734,33 @@ fn column_default_raw_value(col: &sealdb_meta::ColumnInfo) -> Result<Datum> {
         let not_null =
             col.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0 || col.no_default;
         if not_null
-            && strict_sql_mode()
             && !col.auto_increment
             && col.auto_random.is_none()
             && col.generated_expr.is_none()
         {
-            return Err(Error::new(
-                ERR_FIELD_NOT_DEFAULT,
-                format!("Field '{}' doesn't have a default value", col.name.o()),
-            ));
+            // MySQL/TiDB implicit defaults: the first member for ENUM and the
+            // empty string for SET; other NOT NULL columns have no default.
+            if col.field_type.tp == TYPE_ENUM
+                && let Some(first) = col
+                    .field_type
+                    .elems
+                    .as_deref()
+                    .and_then(|elems| elems.first())
+            {
+                return Ok(Datum::Enum(EnumValue::new(
+                    first.clone().into_bytes(),
+                    1,
+                )));
+            }
+            if col.field_type.tp == TYPE_SET {
+                return Ok(Datum::Enum(EnumValue::new(Vec::new(), 0)));
+            }
+            if strict_sql_mode() {
+                return Err(Error::new(
+                    ERR_FIELD_NOT_DEFAULT,
+                    format!("Field '{}' doesn't have a default value", col.name.o()),
+                ));
+            }
         }
         return Ok(Datum::Null);
     };
@@ -2629,7 +3034,13 @@ fn invalid_numeric_text(
             ))));
         }
         sealdb_expression::note_warning(sealdb_errno::ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD, msg);
-        return Ok(Some(Ok(implicit_zero(&ft))));
+        // Outside strict mode TiDB keeps the leading numeric prefix of the
+        // invalid text (`'1,9999.00'` → `1.00`); with none it stores zero.
+        let prefix = decimal_numeric_prefix(text);
+        let value = sealdb_types::MyDecimal::parse(prefix)
+            .unwrap_or_else(|_| sealdb_types::MyDecimal::from_i64(0))
+            .with_frac(ft.decimal);
+        return Ok(Some(Ok(Datum::Decimal(value))));
     }
     if has_numeric_prefix(text) {
         return Ok(None);
@@ -2648,6 +3059,35 @@ fn invalid_numeric_text(
     }
     sealdb_expression::note_warning(sealdb_errno::ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD, msg);
     Ok(Some(Ok(implicit_zero(&ft))))
+}
+
+/// Leading valid decimal spelling (`'1,9999.00'` → `"1"`); empty when the
+/// text has no numeric prefix.
+fn decimal_numeric_prefix(text: &str) -> &str {
+    let s = text.trim();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if matches!(bytes.first(), Some(b'+') | Some(b'-')) {
+        i = 1;
+    }
+    let start_digits = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'.') {
+        let dot = i;
+        i += 1;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == dot + 1 {
+            i = dot;
+        }
+    }
+    if i == start_digits {
+        return "";
+    }
+    &s[..i]
 }
 
 fn checked_int(v: i128, col: &sealdb_meta::ColumnInfo) -> Result<Datum> {
@@ -3231,6 +3671,22 @@ fn write_row(
     values: &[Datum],
     explicit_rowid: Option<i64>,
 ) -> Result<(i64, i64)> {
+    let (handle, physical_id, deferred) =
+        write_row_with_defer(txn, domain, info, values, explicit_rowid, false)?;
+    if let Some(err) = deferred {
+        return Err(err);
+    }
+    Ok((handle, physical_id))
+}
+
+fn write_row_with_defer(
+    txn: &mut dyn sealdb_kv::Transaction,
+    domain: &Domain,
+    info: &sealdb_meta::TableInfo,
+    values: &[Datum],
+    explicit_rowid: Option<i64>,
+    defer_unique: bool,
+) -> Result<(i64, i64, Option<Error>)> {
     let col_ids: Vec<_> = info.columns.iter().map(|c| c.id).collect();
     // Integer primary-key handle only when `pk_is_handle`; otherwise allocate
     // a unique _tidb_rowid (TiDB heap table). The handle is the PRIMARY KEY
@@ -3281,22 +3737,28 @@ fn write_row(
     };
     let physical_id = locate_partition_for_row(info, values)?;
     let key = encode_row_key_with_handle(physical_id, handle);
+    let mut deferred_err = None;
     if info.indices.iter().any(|idx| idx.primary) && txn.get(key.as_bytes())?.is_some() {
         let value = pk_offset
             .and_then(|off| values.get(off))
             .map(duplicate_part_text)
             .unwrap_or_default();
-        return Err(Error::new(
+        let err = Error::new(
             ERR_DUP_ENTRY,
             format!(
                 "Duplicate entry '{value}' for key '{}.PRIMARY'",
                 info.name.o()
             ),
-        ));
+        );
+        if defer_unique {
+            deferred_err = Some(err);
+        } else {
+            return Err(err);
+        }
     }
     txn.set(key.as_bytes(), &encode_row(&col_ids, values))?;
-    write_index_keys(txn, info, handle, values, physical_id)?;
-    Ok((handle, physical_id))
+    write_index_keys_with_defer(txn, info, handle, values, physical_id, defer_unique)?;
+    Ok((handle, physical_id, deferred_err))
 }
 
 /// Error text for one index part. TiDB renders a prefix part from the raw
@@ -3548,6 +4010,7 @@ pub(crate) fn unique_index_token(
         return None;
     }
     let mut token = String::new();
+    let modes = info.index_collations(index);
     for (n, col) in index.columns.iter().enumerate() {
         let value = values.get(col.offset as usize)?;
         let value = indexed_part_value(col, value);
@@ -3557,7 +4020,13 @@ pub(crate) fn unique_index_token(
         if n > 0 {
             token.push('\u{1f}');
         }
-        token.push_str(&format!("{value:?}"));
+        match (value, modes.get(n).copied().flatten()) {
+            (Datum::Bytes(bytes), Some(mode)) => {
+                let key = sealdb_util::collate::key_bytes(mode, &bytes).unwrap_or(bytes);
+                token.push_str(&format!("{key:?}"));
+            }
+            (value, _) => token.push_str(&format!("{value:?}")),
+        }
     }
     Some(token)
 }
@@ -3574,8 +4043,9 @@ pub(crate) fn index_conflict(
         if !index.unique {
             continue;
         }
+        let modes = info.index_collations(index);
         let mut all_eq = true;
-        for col in &index.columns {
+        for (n, col) in index.columns.iter().enumerate() {
             let av = a
                 .get(col.offset as usize)
                 .map(|value| indexed_part_value(col, value));
@@ -3598,7 +4068,27 @@ pub(crate) fn index_conflict(
                 continue;
             }
             match (av, bv) {
-                (Some(av), Some(bv)) if !av.is_null() && !bv.is_null() && av == bv => {}
+                (Some(av), Some(bv)) if !av.is_null() && !bv.is_null() => {
+                    let mode = modes.get(n).copied().flatten();
+                    let equal = match mode {
+                        Some(mode) => {
+                            let av = sealdb_tablecodec::encode_index_values_collated(
+                                std::slice::from_ref(&av),
+                                &[Some(mode)],
+                            );
+                            let bv = sealdb_tablecodec::encode_index_values_collated(
+                                std::slice::from_ref(&bv),
+                                &[Some(mode)],
+                            );
+                            av == bv
+                        }
+                        None => av == bv,
+                    };
+                    if !equal {
+                        all_eq = false;
+                        break;
+                    }
+                }
                 _ => {
                     all_eq = false;
                     break;

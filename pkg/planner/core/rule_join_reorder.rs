@@ -94,9 +94,10 @@ pub fn reorder_hash_join_with_row_sizes(
     let swap = if (swap_cost - keep_cost).abs() <= f64::EPSILON {
         // A covering `IndexReader` is the cheaper probe side; TiDB probes the
         // expression-index scan and builds the table scan.
+        let has_eq = join_on_has_equality(&on);
         match (is_index_reader(&left), is_index_reader(&right)) {
-            (false, true) => true,
-            (true, false) => false,
+            (false, true) if has_eq => true,
+            (true, false) if has_eq => false,
             _ => left_rows + f64::EPSILON < right_rows,
         }
     } else {
@@ -122,6 +123,19 @@ pub fn reorder_hash_join_with_row_sizes(
             right_table,
             on,
         }
+    }
+}
+
+
+fn join_on_has_equality(on: &sealdb_parser::ast::ExprNode) -> bool {
+    use sealdb_parser::ast::expressions::ExprNode;
+    match on {
+        ExprNode::Binary(b) => {
+            b.op == sealdb_parser::opcode::Op::Eq || join_on_has_equality(&b.left) || join_on_has_equality(&b.right)
+        }
+        ExprNode::Unary(u) => join_on_has_equality(&u.expr),
+        ExprNode::Cast(c) => join_on_has_equality(&c.expr),
+        _ => false,
     }
 }
 

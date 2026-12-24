@@ -109,6 +109,37 @@ const FUNCS: &[FuncMeta] = &[
     meta("RPAD", FuncCategory::String, 3, 3, true),
     meta("ELT", FuncCategory::String, 2, -1, true),
     meta("STRCMP", FuncCategory::String, 2, 2, true),
+    // JSON (TiDB `pkg/expression/builtin.go` `funcs` entries)
+    meta("JSON_TYPE", FuncCategory::Json, 1, 1, true),
+    meta("JSON_EXTRACT", FuncCategory::Json, 2, -1, true),
+    meta("JSON_EXTRACT_SCALAR", FuncCategory::Json, 2, -1, true),
+    meta("JSON_UNQUOTE", FuncCategory::Json, 1, 1, true),
+    meta("JSON_SET", FuncCategory::Json, 3, -1, true),
+    meta("JSON_INSERT", FuncCategory::Json, 3, -1, true),
+    meta("JSON_REPLACE", FuncCategory::Json, 3, -1, true),
+    meta("JSON_REMOVE", FuncCategory::Json, 2, -1, true),
+    meta("JSON_MERGE", FuncCategory::Json, 2, -1, true),
+    meta("JSON_MERGE_PATCH", FuncCategory::Json, 2, -1, true),
+    meta("JSON_MERGE_PRESERVE", FuncCategory::Json, 2, -1, true),
+    meta("JSON_OBJECT", FuncCategory::Json, 0, -1, true),
+    meta("JSON_ARRAY", FuncCategory::Json, 0, -1, true),
+    meta("JSON_MEMBEROF", FuncCategory::Json, 2, 2, true),
+    meta("JSON_MEMBER_OF", FuncCategory::Json, 2, 2, true),
+    meta("JSON_CONTAINS", FuncCategory::Json, 2, 3, true),
+    meta("JSON_OVERLAPS", FuncCategory::Json, 2, 2, true),
+    meta("JSON_CONTAINS_PATH", FuncCategory::Json, 3, -1, true),
+    meta("JSON_VALID", FuncCategory::Json, 1, 1, true),
+    meta("JSON_ARRAY_APPEND", FuncCategory::Json, 3, -1, true),
+    meta("JSON_ARRAY_INSERT", FuncCategory::Json, 3, -1, true),
+    meta("JSON_PRETTY", FuncCategory::Json, 1, 1, true),
+    meta("JSON_QUOTE", FuncCategory::Json, 1, 1, true),
+    meta("JSON_SCHEMA_VALID", FuncCategory::Json, 2, 2, true),
+    meta("JSON_SEARCH", FuncCategory::Json, 3, -1, true),
+    meta("JSON_STORAGE_FREE", FuncCategory::Json, 1, 1, true),
+    meta("JSON_STORAGE_SIZE", FuncCategory::Json, 1, 1, true),
+    meta("JSON_DEPTH", FuncCategory::Json, 1, 1, true),
+    meta("JSON_KEYS", FuncCategory::Json, 1, 2, true),
+    meta("JSON_LENGTH", FuncCategory::Json, 1, 2, true),
     // info
     meta("DATABASE", FuncCategory::Info, 0, 0, true),
     meta("SCHEMA", FuncCategory::Info, 0, 0, true),
@@ -159,6 +190,20 @@ pub fn check_arg_count(name: &str, argc: usize) -> Result<(), (i8, i8)> {
     let too_few = argc < meta.min_args as usize;
     let too_many = meta.max_args >= 0 && argc > meta.max_args as usize;
     if too_few || too_many {
+        return Err((meta.min_args, meta.max_args));
+    }
+    // TiDB's JSON function classes additionally enforce argument parity in
+    // `getFunction`: `JSON_SET`/`JSON_INSERT`/`JSON_REPLACE` take path/value
+    // pairs after the document and `JSON_OBJECT` takes key/value pairs.
+    let upper = name.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "JSON_SET" | "JSON_INSERT" | "JSON_REPLACE"
+    ) && argc % 2 == 0
+    {
+        return Err((meta.min_args, meta.max_args));
+    }
+    if upper == "JSON_OBJECT" && argc % 2 == 1 {
         return Err((meta.min_args, meta.max_args));
     }
     Ok(())

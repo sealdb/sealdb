@@ -111,6 +111,22 @@ pub const ERR_UNKNOWN_FUNCTION: i32 = 1305;
 pub const ERR_INVALID_JSON_TEXT: i32 = 3140;
 /// TiDB `ErrInvalidJSONTextInParam`: malformed JSON passed to a function (3141).
 pub const ERR_INVALID_JSON_TEXT_IN_PARAM: i32 = 3141;
+/// TiDB `ErrInvalidJSONPath`: malformed JSON path (3143).
+pub const ERR_INVALID_JSON_PATH: i32 = 3143;
+/// TiDB `ErrInvalidJSONCharset`: binary string passed where JSON text is required (3144).
+pub const ERR_INVALID_JSON_CHARSET: i32 = 3144;
+/// TiDB `ErrInvalidJSONPathArrayRange` / wildcard in unsupported context (3149).
+pub const ERR_INVALID_JSON_PATH_ARRAY_RANGE: i32 = 3149;
+/// TiDB `ErrJSONDocumentNullKey`: NULL member name (3158).
+pub const ERR_JSON_DOCUMENT_NULL_KEY: i32 = 3158;
+/// TiDB `ErrJSONDocumentTooDeep`: document exceeds maximum depth (3157).
+pub const ERR_JSON_DOCUMENT_TOO_DEEP: i32 = 3157;
+/// TiDB `ErrInvalidJSONPathInContext`: path '$' not allowed (3153).
+pub const ERR_INVALID_JSON_PATH_IN_CONTEXT: i32 = 3153;
+/// TiDB `ErrInvalidJSONOneOrAll`: oneOrAll argument must be one/all (3154).
+pub const ERR_INVALID_JSON_ONE_OR_ALL: i32 = 3154;
+/// TiDB `ErrInvalidJSONSchema`: invalid schema for JSON_SCHEMA_VALID (3853).
+pub const ERR_INVALID_JSON_SCHEMA: i32 = 3853;
 /// TiDB `ErrInvalidDataTypeForCastAsArray`: `CAST` to an `ARRAY` of a non-JSON
 /// argument (3146).
 pub const ERR_INVALID_DATA_TYPE_FOR_CAST_AS_ARRAY: i32 = 3146;

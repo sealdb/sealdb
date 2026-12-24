@@ -316,7 +316,9 @@ impl Executor for ShowExec {
                     };
                     self.rows = vec![vec![
                         Datum::Bytes(name.as_bytes().to_vec()),
-                        Datum::Bytes(render_create_table(info, next_auto_id).into_bytes()),
+                        Datum::Bytes(
+                            render_create_table(info, next_auto_id, &schema).into_bytes(),
+                        ),
                     ]];
                 }
             }
@@ -486,6 +488,55 @@ impl Executor for ShowExec {
                     .as_ref()
                     .ok_or_else(|| Error::new(ERR_NO_SUCH_TABLE, "missing table name"))?;
                 let (schema, name) = resolve_table(table, &self.current_db)?;
+                if schema.eq_ignore_ascii_case("performance_schema")
+                    && name.eq_ignore_ascii_case("events_statements_summary_by_digest")
+                {
+                    self.schema = vec![
+                        "Table".to_string(),
+                        "Non_unique".to_string(),
+                        "Key_name".to_string(),
+                        "Seq_in_index".to_string(),
+                        "Column_name".to_string(),
+                        "Collation".to_string(),
+                        "Cardinality".to_string(),
+                        "Sub_part".to_string(),
+                        "Packed".to_string(),
+                        "Null".to_string(),
+                        "Index_type".to_string(),
+                        "Comment".to_string(),
+                        "Index_comment".to_string(),
+                        "Visible".to_string(),
+                        "Expression".to_string(),
+                        "Clustered".to_string(),
+                        "Global".to_string(),
+                    ];
+                    self.rows = ["SCHEMA_NAME", "DIGEST"]
+                        .iter()
+                        .enumerate()
+                        .map(|(seq, col)| {
+                            vec![
+                                Datum::Bytes(b"events_statements_summary_by_digest".to_vec()),
+                                Datum::Bytes(b"0".to_vec()),
+                                Datum::Bytes(b"SCHEMA_NAME".to_vec()),
+                                Datum::I64((seq + 1) as i64),
+                                Datum::Bytes(col.as_bytes().to_vec()),
+                                Datum::Bytes(b"A".to_vec()),
+                                Datum::I64(0),
+                                Datum::Null,
+                                Datum::Null,
+                                Datum::Bytes(b"YES".to_vec()),
+                                Datum::Bytes(b"BTREE".to_vec()),
+                                Datum::Bytes(Vec::new()),
+                                Datum::Bytes(Vec::new()),
+                                Datum::Bytes(b"YES".to_vec()),
+                                Datum::Null,
+                                Datum::Bytes(b"NO".to_vec()),
+                                Datum::Bytes(b"NO".to_vec()),
+                            ]
+                        })
+                        .collect();
+                    return Ok(());
+                }
                 let info = is.table_by_name(&schema, &name).ok_or_else(|| {
                     Error::new(
                         ERR_NO_SUCH_TABLE,
@@ -511,6 +562,39 @@ impl Executor for ShowExec {
                     "Clustered".to_string(),
                     "Global".to_string(),
                 ];
+                // TiDB `fetchShowIndex`: a table-level
+                // SELECT/INSERT/UPDATE/REFERENCES grant or any column-level
+                // grant allows listing indexes; otherwise fail with 1142.
+                let mgr = self.domain.privilege();
+                let user = sealdb_privilege::thread_user();
+                let roles = sealdb_privilege::thread_active_roles();
+                let privs = PrivilegeType::INSERT
+                    .union(PrivilegeType::SELECT)
+                    .union(PrivilegeType::UPDATE)
+                    .union(PrivilegeType::REFERENCES);
+                if let Some(user) = &user {
+                    let pass_tbl =
+                        mgr.request_verification_with_roles(user, &roles, &schema, &name, privs);
+                    let pass_col = pass_tbl
+                        || info.columns.iter().filter(|col| !col.hidden).any(|col| {
+                            mgr.request_column_verification_with_roles(
+                                user,
+                                &roles,
+                                &schema,
+                                &name,
+                                col.name.o(),
+                                privs,
+                            )
+                        });
+                    if !pass_col {
+                        return Err(sealdb_privilege::Manager::access_denied(
+                            &schema,
+                            &name,
+                            PrivilegeType::SELECT,
+                            user,
+                        ));
+                    }
+                }
                 const NOT_NULL_FLAG: u32 = 1;
                 let clustered_pk = info.pk_is_clustered();
                 self.rows = info
@@ -569,6 +653,8 @@ impl Executor for ShowExec {
             }
             ShowStmtKind::Charset => {
                 let (_, rows) = sealdb_infoschema::tables::virtual_rows("character_sets", &is)?;
+                let utf8mb4_default =
+                    sealdb_infoschema::infoschema::thread_utf8mb4_default_collation();
                 self.schema = vec![
                     "Charset".to_string(),
                     "Description".to_string(),
@@ -577,7 +663,12 @@ impl Executor for ShowExec {
                 ];
                 self.rows = rows
                     .into_iter()
-                    .map(|row| {
+                    .map(|mut row| -> Vec<Datum> {
+                        if let Some(coll) = utf8mb4_default.as_deref()
+                            && datum_text(&row[0]).eq_ignore_ascii_case("utf8mb4")
+                        {
+                            row[1] = Datum::Bytes(coll.as_bytes().to_vec());
+                        }
                         vec![
                             row[0].clone(),
                             row[2].clone(),
@@ -585,10 +676,13 @@ impl Executor for ShowExec {
                             row[3].clone(),
                         ]
                     })
+                    .filter(|row| show_like_ok(&datum_text(&row[0]), self.stmt.pattern.as_deref()))
                     .collect();
             }
             ShowStmtKind::Collation => {
                 let (_, rows) = sealdb_infoschema::tables::virtual_rows("collations", &is)?;
+                let utf8mb4_default =
+                    sealdb_infoschema::infoschema::thread_utf8mb4_default_collation();
                 self.schema = vec![
                     "Collation".to_string(),
                     "Charset".to_string(),
@@ -600,7 +694,125 @@ impl Executor for ShowExec {
                 ];
                 self.rows = rows
                     .into_iter()
-                    .map(|row| row.into_iter().collect())
+                    .map(|mut row| -> Vec<Datum> {
+                        if let Some(coll) = utf8mb4_default.as_deref()
+                            && datum_text(&row[1]).eq_ignore_ascii_case("utf8mb4")
+                        {
+                            let is_default = datum_text(&row[0]).eq_ignore_ascii_case(coll);
+                            row[3] = Datum::Bytes(if is_default {
+                                b"Yes".to_vec()
+                            } else {
+                                Vec::new()
+                            });
+                        }
+                        row.into_iter().collect()
+                    })
+                    .filter(|row| show_like_ok(&datum_text(&row[0]), self.stmt.pattern.as_deref()))
+                    .collect();
+            }
+            ShowStmtKind::OpenTables => {
+                self.schema = vec![
+                    "Database".to_string(),
+                    "Table".to_string(),
+                    "In_use".to_string(),
+                    "Name_locked".to_string(),
+                ];
+                self.rows = Vec::new();
+            }
+            ShowStmtKind::Errors => {
+                self.schema = vec![
+                    "Level".to_string(),
+                    "Code".to_string(),
+                    "Message".to_string(),
+                ];
+                self.rows = Vec::new();
+            }
+            ShowStmtKind::Builtins => {
+                self.schema = vec!["Supported_builtin_functions".to_string()];
+                self.rows = BUILTIN_FUNCTIONS
+                    .iter()
+                    .map(|name| vec![Datum::Bytes(name.as_bytes().to_vec())])
+                    .collect();
+            }
+            ShowStmtKind::TableStatus => {
+                let db = self
+                    .stmt
+                    .db_name
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.current_db.clone());
+                if db.is_empty() {
+                    return Err(Error::new(ERR_NO_DB, "No database selected"));
+                }
+                if is.schema_by_name(&db).is_none() {
+                    return Err(Error::new(ERR_BAD_DB, format!("Unknown database '{db}'")));
+                }
+                self.schema = vec![
+                    "Name".to_string(),
+                    "Engine".to_string(),
+                    "Version".to_string(),
+                    "Row_format".to_string(),
+                    "Rows".to_string(),
+                    "Avg_row_length".to_string(),
+                    "Data_length".to_string(),
+                    "Max_data_length".to_string(),
+                    "Index_length".to_string(),
+                    "Data_free".to_string(),
+                    "Auto_increment".to_string(),
+                    "Create_time".to_string(),
+                    "Update_time".to_string(),
+                    "Check_time".to_string(),
+                    "Collation".to_string(),
+                    "Checksum".to_string(),
+                    "Create_options".to_string(),
+                    "Comment".to_string(),
+                ];
+                self.rows = is
+                    .schema_tables(&db)
+                    .into_iter()
+                    .filter(|t| show_like_ok(t.name.o(), self.stmt.pattern.as_deref()))
+                    .map(|t| {
+                        let auto_increment = if t.columns.iter().any(|c| c.auto_increment) {
+                            let next = self.domain.peek_auto_id(t.id);
+                            if next > 0 {
+                                Datum::I64(next as i64 + 1)
+                            } else {
+                                Datum::Null
+                            }
+                        } else {
+                            Datum::Null
+                        };
+                        let create_options = if t.partition.is_some() {
+                            "partitioned"
+                        } else {
+                            ""
+                        };
+                        let collate = if t.collate.is_empty() {
+                            "utf8mb4_bin"
+                        } else {
+                            t.collate.as_str()
+                        };
+                        vec![
+                            Datum::Bytes(t.name.o().as_bytes().to_vec()),
+                            Datum::Bytes(b"InnoDB".to_vec()),
+                            Datum::I64(10),
+                            Datum::Bytes(b"Compact".to_vec()),
+                            Datum::I64(0),
+                            Datum::I64(0),
+                            Datum::I64(0),
+                            Datum::I64(0),
+                            Datum::I64(0),
+                            Datum::I64(0),
+                            auto_increment,
+                            Datum::I64(1),
+                            Datum::Null,
+                            Datum::Null,
+                            Datum::Bytes(collate.as_bytes().to_vec()),
+                            Datum::Bytes(Vec::new()),
+                            Datum::Bytes(create_options.as_bytes().to_vec()),
+                            Datum::Bytes(t.comment.as_bytes().to_vec()),
+                        ]
+                    })
                     .collect();
             }
             ShowStmtKind::DdlJobs => {
@@ -1114,7 +1326,59 @@ fn render_create_system_view(table: &str) -> Option<String> {
     Some(out)
 }
 
-fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>) -> String {
+/// TiDB `SHOW CREATE TABLE` prints a literal default with
+/// `format.OutputFormat`, which escapes `\0`, `'`, `\n`, `\r` and `\` again.
+/// The stored default keeps the SQL literal spelling, so decode it to the
+/// runtime value first, then re-escape it the way TiDB does.
+fn format_show_literal_default(literal: &str) -> String {
+    let raw = literal.trim();
+    let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
+        return raw.to_string();
+    };
+    let mut value = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some('0') => value.push('\0'),
+                Some('b') => value.push('\x08'),
+                Some('n') => value.push('\n'),
+                Some('r') => value.push('\r'),
+                Some('t') => value.push('\t'),
+                Some('Z') => value.push('\x1a'),
+                Some('\\') => value.push('\\'),
+                Some('\'') => value.push('\''),
+                Some('"') => value.push('"'),
+                Some(other) => {
+                    value.push('\\');
+                    value.push(other);
+                }
+                None => value.push('\\'),
+            },
+            '\'' if chars.peek() == Some(&'\'') => {
+                chars.next();
+                value.push('\'');
+            }
+            other => value.push(other),
+        }
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        match ch {
+            '\0' => out.push_str("\\0"),
+            '\'' => out.push_str("''"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\\' => out.push_str("\\\\"),
+            other => out.push(other),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>, schema: &str) -> String {
     // MySQL NotNullFlag — omit DEFAULT NULL when set.
     const NOT_NULL_FLAG: u32 = 1;
     let mut cols: Vec<String> = info
@@ -1127,7 +1391,13 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>) -> String {
             // the table default. An equal collation still prints when it is not
             // the charset's default collation (TiDB `GetDefaultCollation`).
             let ft = &col.field_type;
-            if ft.is_character_type() && ft.charset != "binary" {
+            if ft.is_character_type()
+                && (ft.charset != "binary"
+                    || matches!(
+                        ft.tp,
+                        sealdb_types::field_type::TYPE_ENUM | sealdb_types::field_type::TYPE_SET
+                    ))
+            {
                 if !ft.charset.is_empty() && !ft.charset.eq_ignore_ascii_case(&info.charset) {
                     line.push_str(&format!(" CHARACTER SET {}", ft.charset));
                     if !ft.collate.is_empty() {
@@ -1153,6 +1423,12 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>) -> String {
                         "VIRTUAL"
                     }
                 ));
+                if col.field_type.flag & NOT_NULL_FLAG != 0 {
+                    line.push_str(" NOT NULL");
+                }
+                if let Some(comment) = &col.comment {
+                    line.push_str(&format!(" COMMENT '{}'", comment.replace('\'', "''")));
+                }
                 return line;
             }
             if col.field_type.flag & NOT_NULL_FLAG != 0 {
@@ -1166,12 +1442,25 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>) -> String {
                 if !(default.eq_ignore_ascii_case("null")
                     && col.field_type.flag & NOT_NULL_FLAG != 0)
                 {
-                    // A function-call default prints parenthesized: TiDB stores
-                    // the bare body and wraps it in `DEFAULT (…)`.
-                    if col.default_is_expr && !default.trim_start().starts_with('(') {
-                        line.push_str(&format!(" DEFAULT ({default})"));
+                    if default.eq_ignore_ascii_case("CURRENT_DATE") {
+                        line.push_str(" DEFAULT (CURRENT_DATE)");
                     } else {
-                        line.push_str(&format!(" DEFAULT {default}"));
+                        let rendered = qualify_sequence_default(default, schema);
+                        // A function-call default prints parenthesized: TiDB stores
+                        // the bare body and wraps it in `DEFAULT (…)`.
+                        if col.default_is_expr && !rendered.trim_start().starts_with('(') {
+                            line.push_str(&format!(" DEFAULT ({rendered})"));
+                        } else {
+                            // TiDB prints a literal default through
+                            // `format.OutputFormat`: the value is quoted and
+                            // backslashes / quotes are escaped again.
+                            let rendered = if rendered.trim_start().starts_with('\'') {
+                                format_show_literal_default(&rendered)
+                            } else {
+                                rendered
+                            };
+                            line.push_str(&format!(" DEFAULT {rendered}"));
+                        }
                     }
                 }
             } else if col.field_type.flag & NOT_NULL_FLAG == 0 && !col.no_default {
@@ -1184,6 +1473,18 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>) -> String {
             }
             if let Some(on_update) = &col.on_update_expr {
                 line.push_str(&format!(" ON UPDATE {on_update}"));
+            }
+            if let Some(bits) = col.auto_random {
+                match col.auto_random_range {
+                    Some(range) if range != 0 && range != 64 => {
+                        line.push_str(&format!(
+                            " /*T![auto_rand] AUTO_RANDOM({bits}, {range}) */"
+                        ));
+                    }
+                    _ => {
+                        line.push_str(&format!(" /*T![auto_rand] AUTO_RANDOM({bits}) */"));
+                    }
+                }
             }
             if let Some(comment) = &col.comment {
                 line.push_str(&format!(" COMMENT '{}'", comment.replace('\'', "''")));
@@ -1289,8 +1590,9 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>) -> String {
         } else {
             format!(" COMMENT '{}'", idx.comment.replace('\'', "''"))
         };
+        let hypo = if idx.hypo { " /* HYPO INDEX */" } else { "" };
         key_lines.push(format!(
-            "  {key} `{}` ({parts}){global}{predicate}{comment}",
+            "  {key} `{}` ({parts}){global}{predicate}{comment}{hypo}",
             idx.name.o()
         ));
     }
@@ -1313,6 +1615,8 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>) -> String {
             " ON DELETE CASCADE"
         } else if fk.on_delete_set_null {
             " ON DELETE SET NULL"
+        } else if fk.on_delete_restrict {
+            " ON DELETE RESTRICT"
         } else {
             ""
         };
@@ -1320,6 +1624,8 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>) -> String {
             " ON UPDATE CASCADE"
         } else if fk.on_update_set_null {
             " ON UPDATE SET NULL"
+        } else if fk.on_update_restrict {
+            " ON UPDATE RESTRICT"
         } else {
             ""
         };
@@ -1350,8 +1656,13 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>) -> String {
             check.name, check.expr
         ));
     }
+    let table_charset = if info.collate.is_empty() || info.collate.eq_ignore_ascii_case("binary") {
+        format!("DEFAULT CHARSET={}", info.charset)
+    } else {
+        format!("DEFAULT CHARSET={} COLLATE={}", info.charset, info.collate)
+    };
     let mut out = format!(
-        "CREATE {}TABLE `{}` (\n{}\n) ENGINE=InnoDB DEFAULT CHARSET={} COLLATE={}",
+        "CREATE {}TABLE `{}` (\n{}\n) ENGINE=InnoDB {}",
         if info.temporary {
             if info.on_commit_delete_rows {
                 "GLOBAL TEMPORARY "
@@ -1363,8 +1674,7 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>) -> String {
         },
         info.name.o(),
         cols.join(",\n"),
-        info.charset,
-        info.collate
+        table_charset
     );
     // TiDB prints `AUTO_INCREMENT=<next id>` once the allocator handed out at
     // least one value (a fresh table omits the option).
@@ -1375,6 +1685,13 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>) -> String {
     }
     if let Some(cache) = info.auto_id_cache {
         out.push_str(&format!(" /*T![auto_id_cache] AUTO_ID_CACHE={cache} */"));
+    }
+    if let Some(base) = info.auto_random_base
+        && base > 1
+    {
+        out.push_str(&format!(
+            " /*T![auto_rand_base] AUTO_RANDOM_BASE={base} */"
+        ));
     }
     if !info.comment.is_empty() {
         out.push_str(&format!(" COMMENT='{}'", info.comment.replace('\'', "''")));
@@ -1522,7 +1839,12 @@ fn render_partition_clause(part: &sealdb_meta::PartitionInfo) -> String {
                 format_list_in_values(&def.in_values, part.range_columns)
             ));
         } else {
-            let lt = def.less_than.to_vec().join(",");
+            let lt = def
+                .less_than
+                .iter()
+                .map(|v| hex_if_non_print(v))
+                .collect::<Vec<_>>()
+                .join(",");
             piece.push_str(&format!(" VALUES LESS THAN ({lt})"));
         }
         if !def.comment.is_empty() {
@@ -1534,6 +1856,49 @@ fn render_partition_clause(part: &sealdb_meta::PartitionInfo) -> String {
         defs.push(piece);
     }
     format!("PARTITION BY {key}\n({})", defs.join(",\n "))
+}
+
+/// TiDB `hexIfNonPrint`: partition bounds containing characters that cannot be
+/// represented with a simple MySQL escape are printed as `0x…` hex literals.
+fn hex_if_non_print(value: &str) -> String {
+    if value.chars().all(|c| !c.is_control()) {
+        return value.to_string();
+    }
+    let mut escaped = String::with_capacity(value.len());
+    let mut printable = true;
+    for c in value.chars() {
+        match c {
+            '\0' => escaped.push_str("\\0"),
+            '\x07' => escaped.push_str("\\b"),
+            '\t' => escaped.push_str("\\t"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\x1a' => escaped.push_str("\\Z"),
+            other if !other.is_control() => escaped.push(other),
+            _ => {
+                printable = false;
+                break;
+            }
+        }
+    }
+    if printable {
+        return escaped;
+    }
+    let inner = if value.len() >= 2
+        && value.starts_with('\'')
+        && value.ends_with('\'')
+    {
+        value[1..value.len() - 1]
+            .replace("\\\\", "\\")
+            .replace("''", "'")
+    } else {
+        value.to_string()
+    };
+    let mut out = String::from("0x");
+    for b in inner.as_bytes() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 fn format_list_in_values(entries: &[sealdb_meta::ListInEntry], list_columns: bool) -> String {
@@ -1806,6 +2171,354 @@ fn stats_histogram_row(
         Datum::I64(cms_mem),
     ]
 }
+
+fn datum_text(value: &Datum) -> String {
+    match value {
+        Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        Datum::I64(number) => number.to_string(),
+        Datum::U64(number) => number.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// TiDB qualifies a bare sequence name in a `nextval(seq)` default with the
+/// table's schema in `SHOW CREATE TABLE` (`nextval(`db`.`seq`)`).
+fn qualify_sequence_default(default: &str, schema: &str) -> String {
+    if schema.is_empty() {
+        return default.to_string();
+    }
+    let lower = default.to_ascii_lowercase();
+    let Some(pos) = lower.find("nextval") else {
+        return default.to_string();
+    };
+    let after_name = pos + "nextval".len();
+    let rest = &default[after_name..];
+    let trimmed = rest.trim_start();
+    if !trimmed.starts_with('(') {
+        return default.to_string();
+    }
+    let Some(close_rel) = trimmed.find(')') else {
+        return default.to_string();
+    };
+    let inner = trimmed[1..close_rel].trim();
+    if inner.is_empty() || inner.contains('.') {
+        return default.to_string();
+    }
+    let name = inner.trim_matches(|c| c == '`' || c == '"');
+    let mut out = String::with_capacity(default.len() + schema.len() + 4);
+    out.push_str(&default[..pos]);
+    out.push_str("nextval(");
+    out.push_str(&format!("`{schema}`.`{name}`"));
+    out.push(')');
+    out.push_str(&trimmed[close_rel + 1..]);
+    out
+}
+
+const BUILTIN_FUNCTIONS: &[&str] = &[
+    "abs",
+    "acos",
+    "adddate",
+    "addtime",
+    "aes_decrypt",
+    "aes_encrypt",
+    "and",
+    "any_value",
+    "ascii",
+    "asin",
+    "atan",
+    "atan2",
+    "benchmark",
+    "bin",
+    "bin_to_uuid",
+    "bit_count",
+    "bit_length",
+    "bitand",
+    "bitneg",
+    "bitor",
+    "bitxor",
+    "case",
+    "ceil",
+    "ceiling",
+    "char_func",
+    "char_length",
+    "character_length",
+    "charset",
+    "coalesce",
+    "coercibility",
+    "collation",
+    "compress",
+    "concat",
+    "concat_ws",
+    "connection_id",
+    "conv",
+    "convert",
+    "convert_tz",
+    "cos",
+    "cot",
+    "crc32",
+    "curdate",
+    "current_date",
+    "current_resource_group",
+    "current_role",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "curtime",
+    "database",
+    "date",
+    "date_add",
+    "date_format",
+    "date_sub",
+    "datediff",
+    "day",
+    "dayname",
+    "dayofmonth",
+    "dayofweek",
+    "dayofyear",
+    "decode",
+    "default_func",
+    "degrees",
+    "des_decrypt",
+    "des_encrypt",
+    "div",
+    "elt",
+    "encode",
+    "encrypt",
+    "eq",
+    "exp",
+    "export_set",
+    "extract",
+    "field",
+    "find_in_set",
+    "floor",
+    "format",
+    "format_bytes",
+    "format_nano_time",
+    "found_rows",
+    "from_base64",
+    "from_days",
+    "from_unixtime",
+    "ge",
+    "get_format",
+    "get_lock",
+    "getparam",
+    "greatest",
+    "grouping",
+    "gt",
+    "hex",
+    "hour",
+    "if",
+    "ifnull",
+    "ilike",
+    "in",
+    "inet6_aton",
+    "inet6_ntoa",
+    "inet_aton",
+    "inet_ntoa",
+    "insert_func",
+    "instr",
+    "intdiv",
+    "interval",
+    "is_free_lock",
+    "is_ipv4",
+    "is_ipv4_compat",
+    "is_ipv4_mapped",
+    "is_ipv6",
+    "is_used_lock",
+    "is_uuid",
+    "isfalse",
+    "isnull",
+    "istrue",
+    "json_array",
+    "json_array_append",
+    "json_array_insert",
+    "json_contains",
+    "json_contains_path",
+    "json_depth",
+    "json_extract",
+    "json_insert",
+    "json_keys",
+    "json_length",
+    "json_memberof",
+    "json_merge",
+    "json_merge_patch",
+    "json_merge_preserve",
+    "json_object",
+    "json_overlaps",
+    "json_pretty",
+    "json_quote",
+    "json_remove",
+    "json_replace",
+    "json_schema_valid",
+    "json_search",
+    "json_set",
+    "json_storage_free",
+    "json_storage_size",
+    "json_type",
+    "json_unquote",
+    "json_valid",
+    "last_day",
+    "last_insert_id",
+    "lastval",
+    "lcase",
+    "le",
+    "least",
+    "left",
+    "leftshift",
+    "length",
+    "like",
+    "ln",
+    "load_file",
+    "localtime",
+    "localtimestamp",
+    "locate",
+    "log",
+    "log10",
+    "log2",
+    "lower",
+    "lpad",
+    "lt",
+    "ltrim",
+    "make_set",
+    "makedate",
+    "maketime",
+    "master_pos_wait",
+    "md5",
+    "microsecond",
+    "mid",
+    "minus",
+    "minute",
+    "mod",
+    "month",
+    "monthname",
+    "mul",
+    "name_const",
+    "ne",
+    "nextval",
+    "not",
+    "now",
+    "nulleq",
+    "oct",
+    "octet_length",
+    "old_password",
+    "or",
+    "ord",
+    "password_func",
+    "period_add",
+    "period_diff",
+    "pi",
+    "plus",
+    "position",
+    "pow",
+    "power",
+    "quarter",
+    "quote",
+    "radians",
+    "rand",
+    "random_bytes",
+    "regexp",
+    "regexp_instr",
+    "regexp_like",
+    "regexp_replace",
+    "regexp_substr",
+    "release_all_locks",
+    "release_lock",
+    "repeat",
+    "replace",
+    "reverse",
+    "right",
+    "rightshift",
+    "round",
+    "row_count",
+    "rpad",
+    "rtrim",
+    "schema",
+    "sec_to_time",
+    "second",
+    "session_user",
+    "setval",
+    "setvar",
+    "sha",
+    "sha1",
+    "sha2",
+    "sign",
+    "sin",
+    "sleep",
+    "sm3",
+    "space",
+    "sqrt",
+    "str_to_date",
+    "strcmp",
+    "subdate",
+    "substr",
+    "substring",
+    "substring_index",
+    "subtime",
+    "sysdate",
+    "system_user",
+    "tan",
+    "tidb_bounded_staleness",
+    "tidb_current_tso",
+    "tidb_decode_binary_plan",
+    "tidb_decode_key",
+    "tidb_decode_plan",
+    "tidb_decode_sql_digests",
+    "tidb_encode_index_key",
+    "tidb_encode_record_key",
+    "tidb_encode_sql_digest",
+    "tidb_is_ddl_owner",
+    "tidb_mvcc_info",
+    "tidb_parse_tso",
+    "tidb_parse_tso_logical",
+    "tidb_row_checksum",
+    "tidb_shard",
+    "tidb_version",
+    "time",
+    "time_format",
+    "time_to_sec",
+    "timediff",
+    "timestamp",
+    "timestampadd",
+    "timestampdiff",
+    "to_base64",
+    "to_days",
+    "to_seconds",
+    "translate",
+    "trim",
+    "truncate",
+    "ucase",
+    "unaryminus",
+    "uncompress",
+    "uncompressed_length",
+    "unhex",
+    "unix_timestamp",
+    "upper",
+    "user",
+    "utc_date",
+    "utc_time",
+    "utc_timestamp",
+    "uuid",
+    "uuid_short",
+    "uuid_to_bin",
+    "validate_password_strength",
+    "vec_as_text",
+    "vec_cosine_distance",
+    "vec_dims",
+    "vec_from_text",
+    "vec_l1_distance",
+    "vec_l2_distance",
+    "vec_l2_norm",
+    "vec_negative_inner_product",
+    "version",
+    "vitess_hash",
+    "week",
+    "weekday",
+    "weekofyear",
+    "weight_string",
+    "xor",
+    "year",
+    "yearweek",
+];
 
 fn show_like_ok(name: &str, pattern: Option<&str>) -> bool {
     match pattern {

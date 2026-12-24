@@ -2153,6 +2153,7 @@ name = "sealdb-infoschema"
 version = "0.1.0"
 dependencies = [
  "sealdb-errno",
+ "sealdb-expression",
  "sealdb-meta",
  "sealdb-statistics",
  "sealdb-types",

@@ -459,8 +459,34 @@ impl ExecutorBuilder {
                     "schema_privileges" | "table_privileges" | "column_privileges"
                 ) {
                     privilege_information_rows(&domain, &table)
+                } else if table.eq_ignore_ascii_case("user_privileges") {
+                    user_privileges_rows(&domain)
+                } else if table.eq_ignore_ascii_case("schemata") {
+                    let is = domain.infoschema();
+                    let visible = match (
+                        sealdb_privilege::thread_user(),
+                        sealdb_privilege::thread_active_roles(),
+                    ) {
+                        (Some(user), roles) => domain
+                            .privilege()
+                            .visible_databases(&user, &roles),
+                        (None, _) => None,
+                    };
+                    sealdb_infoschema::tables::schemata(&is, visible.as_ref())
+                } else if matches!(
+                    table.to_ascii_lowercase().as_str(),
+                    "key_column_usage" | "table_constraints"
+                ) {
+                    let (columns, rows) =
+                        sealdb_infoschema::tables::virtual_rows(table, &domain.infoschema())?;
+                    let rows = filter_session_constraints(&domain, &columns, rows);
+                    (columns, rows)
                 } else if table.eq_ignore_ascii_case("variables_info") {
                     sealdb_infoschema::tables::variables_info(&|name| domain.global_override(name))
+                } else if table.eq_ignore_ascii_case("global_variables")
+                    || table.eq_ignore_ascii_case("session_variables")
+                {
+                    sealdb_infoschema::tables::virtual_rows(table, &domain.infoschema())?
                 } else if table.eq_ignore_ascii_case("statements_summary")
                     || table.eq_ignore_ascii_case("statements_summary_history")
                 {
@@ -575,6 +601,14 @@ impl ExecutorBuilder {
                         )
                     }
                 });
+                let order_by = if range_scan
+                    .as_ref()
+                    .is_some_and(|range| range.keep_order && range_text_has_multiple(&range.text))
+                {
+                    select.order_by.clone()
+                } else {
+                    Vec::new()
+                };
                 Ok(Box::new(
                     IndexLookUpExecutor::new(
                         domain,
@@ -591,7 +625,8 @@ impl ExecutorBuilder {
                         keep_order,
                         Self::select_references_tidb_rowid(select),
                     )
-                    .with_index_fetch_limit(index_fetch),
+                    .with_index_fetch_limit(index_fetch)
+                    .with_order_by(order_by),
                 ))
             }
             PhysicalPlan::IndexReader {
@@ -618,21 +653,32 @@ impl ExecutorBuilder {
                 let lookup_filter = keep_order_filter(pushed).or_else(|| {
                     keep_order_residual_filter(pushed.as_ref(), select, &domain, current_db, &from)
                 });
-                Ok(Box::new(IndexLookUpExecutor::new(
-                    domain,
-                    from,
-                    index.clone(),
-                    access,
-                    current_db.to_string(),
-                    txn,
-                    select_row_lock(select),
-                    select_lock_wait(select),
-                    partitions.clone(),
-                    lookup_filter,
-                    true,
-                    keep_order,
-                    Self::select_references_tidb_rowid(select),
-                )))
+                let order_by = if range_scan
+                    .as_ref()
+                    .is_some_and(|range| range.keep_order && range_text_has_multiple(&range.text))
+                {
+                    select.order_by.clone()
+                } else {
+                    Vec::new()
+                };
+                Ok(Box::new(
+                    IndexLookUpExecutor::new(
+                        domain,
+                        from,
+                        index.clone(),
+                        access,
+                        current_db.to_string(),
+                        txn,
+                        select_row_lock(select),
+                        select_lock_wait(select),
+                        partitions.clone(),
+                        lookup_filter,
+                        true,
+                        keep_order,
+                        Self::select_references_tidb_rowid(select),
+                    )
+                    .with_order_by(order_by),
+                ))
             }
             PhysicalPlan::IndexMerge {
                 partitions,
@@ -660,7 +706,7 @@ impl ExecutorBuilder {
                     select_row_lock(select),
                     select_lock_wait(select),
                     partitions.clone(),
-                    pushed.clone(),
+                    pushed.as_ref().filter(|p| !is_explain_marker(p)).cloned(),
                     select.selection.clone(),
                     probe_selection.clone(),
                     paths.clone(),
@@ -859,6 +905,8 @@ impl ExecutorBuilder {
                 table,
                 partitions,
                 pushed,
+                range_scan,
+                keep_order,
                 ..
             } => {
                 let from = resolve_reader_table(stmt, table)?;
@@ -873,26 +921,54 @@ impl ExecutorBuilder {
                 // `Selection` so mixed-column predicates compare under the
                 // collation TiDB resolved for the statement.
                 let pushed = match stmt.as_select() {
-                    Some(select) => match pushed.as_ref() {
-                        Some(filter) => {
-                            let scope = CollationScope::for_select(&domain, select, current_db);
-                            Some(fold_collation(filter.clone(), &scope)?)
+                    Some(select) => {
+                        let filter = keep_order_filter(pushed).or_else(|| {
+                            keep_order_residual_filter(
+                                pushed.as_ref(),
+                                select,
+                                &domain,
+                                current_db,
+                                &from,
+                            )
+                        });
+                        match filter {
+                            Some(filter) => {
+                                let scope = CollationScope::for_select(&domain, select, current_db);
+                                Some(fold_collation(filter, &scope)?)
+                            }
+                            None => None,
                         }
-                        None => None,
-                    },
-                    None => pushed.clone(),
+                    }
+                    None => keep_order_filter(pushed),
                 };
-                Ok(Box::new(TableReaderExec::new(
-                    domain,
-                    from,
-                    current_db.to_string(),
-                    txn,
-                    stmt_row_lock(stmt),
-                    stmt_lock_wait(stmt),
-                    partitions.clone(),
-                    pushed,
-                    with_rowid,
-                )))
+                let order_by = stmt
+                    .as_select()
+                    .map(|select| {
+                        if *keep_order
+                            && range_scan
+                                .as_ref()
+                                .is_some_and(|range| range_text_has_multiple(range))
+                        {
+                            select.order_by.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .unwrap_or_default();
+                Ok(Box::new(
+                    TableReaderExec::new(
+                        domain,
+                        from,
+                        current_db.to_string(),
+                        txn,
+                        stmt_row_lock(stmt),
+                        stmt_lock_wait(stmt),
+                        partitions.clone(),
+                        pushed,
+                        with_rowid,
+                    )
+                    .with_order_by(order_by),
+                ))
             }
             PhysicalPlan::PartitionUnion { children } => {
                 let mut iter = children.iter();
@@ -1529,6 +1605,7 @@ impl ExecutorBuilder {
                 format,
                 analyze,
                 child,
+                exec_child,
             } => {
                 let inner = match stmt {
                     Statement::Explain(explain) => explain.stmt.as_ref(),
@@ -1536,8 +1613,9 @@ impl ExecutorBuilder {
                 };
                 let hint_text = explain_hint_text(inner);
                 if *analyze {
+                    let exec_plan = exec_child.as_deref().unwrap_or(child);
                     let child_exec = Self::build(
-                        child,
+                        exec_plan,
                         inner,
                         Arc::clone(&domain),
                         current_db,
@@ -2157,6 +2235,7 @@ fn order_by_from_plan_info(by_info: &str) -> Option<Vec<ByItem>> {
                 name: name.to_string(),
             }),
             desc,
+            reorder: false,
         });
     }
     if out.is_empty() { None } else { Some(out) }
@@ -2635,6 +2714,10 @@ fn index_reader_table(
 
 /// TiDB `keep order` markers replace the pushed filter when the index read
 /// already yields the query's `ORDER BY` order (`keep order:true`).
+fn range_text_has_multiple(text: &str) -> bool {
+    text.contains("], [") || text.contains("], (") || text.contains("), [") || text.contains("), (")
+}
+
 fn keep_order_pushed(pushed: Option<&ExprNode>) -> bool {
     let Some(ExprNode::Value(value)) = pushed else {
         return false;
@@ -2647,10 +2730,33 @@ fn keep_order_pushed(pushed: Option<&ExprNode>) -> bool {
     }
 }
 
+/// EXPLAIN-only markers stored in a reader's `pushed` filter slot. They carry
+/// formatting facts for EXPLAIN (cop TopN/Projection/Limit, keep-order flags,
+/// range text) and are never predicates.
+fn is_explain_marker(expr: &ExprNode) -> bool {
+    let Some(text) = pushed_marker_text(Some(expr)) else {
+        return false;
+    };
+    const PREFIXES: &[&str] = &[
+        "KEEP_ORDER",
+        "COP_LIMIT",
+        "COP_PROJ",
+        "RANGE_SEL|",
+        "FILTER_EST|",
+        "PARTIAL_SEL|",
+        "TID_SEL|",
+        "MINMAX_SEL|",
+        "MINMAX_TOPN|",
+        "TOPN_PUSH|",
+    ];
+    PREFIXES.iter().any(|prefix| text.starts_with(prefix))
+}
+
 /// The marker is EXPLAIN-only bookkeeping, never a row filter.
 fn keep_order_filter(pushed: &Option<ExprNode>) -> Option<ExprNode> {
     if keep_order_pushed(pushed.as_ref())
         || sealdb_planner::core::explain::cop_limit_pushed(pushed.as_ref()).is_some()
+        || pushed.as_ref().is_some_and(is_explain_marker)
     {
         None
     } else {
@@ -5084,6 +5190,7 @@ fn expr_between_kind(expr: &ExprNode, scope: &CollationScope) -> Result<Option<B
             | sealdb_types::Datum::Bit(_)
             | sealdb_types::Datum::Enum(_) => BetweenKind::String,
             sealdb_types::Datum::I64(_)
+            | sealdb_types::Datum::Bool(_)
             | sealdb_types::Datum::U64(_)
             | sealdb_types::Datum::Year(_) => BetweenKind::Int,
             sealdb_types::Datum::F64(_) => BetweenKind::Real,
@@ -6158,6 +6265,7 @@ fn tidb_projection_field_name(expr: &ExprNode, orig_text: Option<&str>) -> Strin
             }
             sealdb_types::Datum::Null => "NULL".into(),
             sealdb_types::Datum::I64(_)
+            | sealdb_types::Datum::Bool(_)
             | sealdb_types::Datum::Year(_)
             | sealdb_types::Datum::U64(_)
             | sealdb_types::Datum::F64(_)
@@ -6237,6 +6345,7 @@ fn tidb_expr_display_name_inner(expr: &ExprNode, keep_table_qual: bool) -> Strin
         }
         ExprNode::Value(v) => match &v.datum {
             sealdb_types::Datum::I64(n) => n.to_string(),
+            sealdb_types::Datum::Bool(b) => b.to_string(),
             sealdb_types::Datum::Year(n) => n.to_string(),
             sealdb_types::Datum::U64(n) => n.to_string(),
             sealdb_types::Datum::F64(n) => n.to_string(),
@@ -6981,6 +7090,111 @@ fn privilege_information_rows(
         rows.push(record);
     }
     (columns, rows)
+}
+
+/// `information_schema.USER_PRIVILEGES`: TiDB `MySQLPrivilege.UserPrivilegesTable`.
+/// Every account's global static privileges (or a single `USAGE` row when it
+/// holds none) plus its dynamic grants. Accounts other than the caller are
+/// only visible with `SELECT` on `mysql.*`.
+fn user_privileges_rows(domain: &Domain) -> (Vec<String>, Vec<Vec<sealdb_types::Datum>>) {
+    use sealdb_parser::ast::PrivilegeType;
+    use sealdb_types::Datum;
+    let columns: Vec<String> = ["GRANTEE", "TABLE_CATALOG", "PRIVILEGE_TYPE", "IS_GRANTABLE"]
+        .iter()
+        .map(|column| column.to_string())
+        .collect();
+    let mgr = domain.privilege();
+    let caller = sealdb_privilege::thread_user();
+    let roles = sealdb_privilege::thread_active_roles();
+    let show_all = caller.as_ref().is_none_or(|user| {
+        mgr.request_verification_with_roles(user, &roles, "mysql", "", PrivilegeType::SELECT)
+    });
+    let mut rows = Vec::new();
+    for row in mgr.user_rows() {
+        if !show_all
+            && caller
+                .as_ref()
+                .is_none_or(|caller| caller.username != row.user)
+        {
+            continue;
+        }
+        let grantee = format!("'{}'@'{}'", row.user, row.host);
+        let grantable = if row.with_grant { "YES" } else { "NO" };
+        let mut emitted = false;
+        for (name, bit) in PrivilegeType::DISPLAY_ORDER {
+            if row.global_privs.contains(bit) {
+                emitted = true;
+                rows.push(vec![
+                    Datum::Bytes(grantee.as_bytes().to_vec()),
+                    Datum::Bytes(b"def".to_vec()),
+                    Datum::Bytes(name.as_bytes().to_vec()),
+                    Datum::Bytes(grantable.as_bytes().to_vec()),
+                ]);
+            }
+        }
+        if !emitted {
+            rows.push(vec![
+                Datum::Bytes(grantee.as_bytes().to_vec()),
+                Datum::Bytes(b"def".to_vec()),
+                Datum::Bytes(b"USAGE".to_vec()),
+                Datum::Bytes(b"NO".to_vec()),
+            ]);
+        }
+    }
+    for row in mgr.global_grant_rows() {
+        if !show_all
+            && caller
+                .as_ref()
+                .is_none_or(|caller| caller.username != row.user)
+        {
+            continue;
+        }
+        let grantee = format!("'{}'@'{}'", row.user, row.host);
+        rows.push(vec![
+            Datum::Bytes(grantee.into_bytes()),
+            Datum::Bytes(b"def".to_vec()),
+            Datum::Bytes(row.privilege.into_bytes()),
+            Datum::Bytes(if row.with_grant {
+                b"YES".to_vec()
+            } else {
+                b"NO".to_vec()
+            }),
+        ]);
+    }
+    (columns, rows)
+}
+
+/// TiDB hides `KEY_COLUMN_USAGE` / `TABLE_CONSTRAINTS` rows for tables the
+/// caller holds no privilege on (`RequestVerification(..., AllPrivMask)`).
+fn filter_session_constraints(
+    domain: &Domain,
+    columns: &[String],
+    rows: Vec<Vec<sealdb_types::Datum>>,
+) -> Vec<Vec<sealdb_types::Datum>> {
+    let Some(user) = sealdb_privilege::thread_user() else {
+        return rows;
+    };
+    let roles = sealdb_privilege::thread_active_roles();
+    let mgr = domain.privilege();
+    let find = |name: &str| {
+        columns
+            .iter()
+            .position(|column| column.eq_ignore_ascii_case(name))
+    };
+    let (Some(schema_i), Some(table_i)) = (find("TABLE_SCHEMA"), find("TABLE_NAME")) else {
+        return rows;
+    };
+    let text = |datum: &sealdb_types::Datum| match datum {
+        sealdb_types::Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        _ => String::new(),
+    };
+    rows.into_iter()
+        .filter(|row| {
+            let schema = text(&row[schema_i]);
+            let table = text(&row[table_i]);
+            mgr.request_any_table_verification_with_roles(&user, &roles, &schema, &table)
+        })
+        .collect()
 }
 
 /// TiDB `setDataForColumnsWithOneTable`: `information_schema.columns` only

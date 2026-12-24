@@ -284,6 +284,31 @@ fn coerce_list_literal(
             }
             Ok(ListLiteral::String(s.clone()))
         }
+        AstListLiteral::Expr(raw) => {
+            let expr = sealdb_parser::sqlparser_bridge::lower::parse_expr(raw)?;
+            let datum = sealdb_expression::eval_expr_with_row(&expr, &[], &[])?;
+            Ok(match datum {
+                sealdb_types::Datum::Null => ListLiteral::Null,
+                sealdb_types::Datum::I64(v) => ListLiteral::Number(v.to_string()),
+                sealdb_types::Datum::U64(v) => ListLiteral::Number(v.to_string()),
+                sealdb_types::Datum::Year(v) => ListLiteral::Number(v.to_string()),
+                sealdb_types::Datum::Decimal(d) => ListLiteral::Number(d.to_string()),
+                sealdb_types::Datum::F64(v) => ListLiteral::Number(format!("{v}")),
+                sealdb_types::Datum::Bool(v) => {
+                    ListLiteral::Number(if v { "1" } else { "0" }.to_string())
+                }
+                sealdb_types::Datum::Bytes(b) => {
+                    ListLiteral::String(String::from_utf8_lossy(&b).into_owned())
+                }
+                sealdb_types::Datum::Enum(e) => {
+                    ListLiteral::String(String::from_utf8_lossy(&e.label).into_owned())
+                }
+                sealdb_types::Datum::Time(t) => ListLiteral::String(t.to_string()),
+                sealdb_types::Datum::Bit(b) => {
+                    ListLiteral::String(String::from_utf8_lossy(&b).into_owned())
+                }
+            })
+        }
     }
 }
 
@@ -333,6 +358,7 @@ fn check_list_columns_type(
         let unsigned = col.field_type.flag & 32 != 0;
         match lit {
             AstListLiteral::Null => {}
+            AstListLiteral::Expr(_) => {}
             AstListLiteral::Number(n) => {
                 if is_string_tp(tp) {
                     if flen > 0 && n.len() as i32 > flen {

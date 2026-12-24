@@ -10,7 +10,7 @@
 
 use crate::create_table::build_table_info;
 use sealdb_errno::{Error, Result};
-use sealdb_meta::{DBInfo, Mutator};
+use sealdb_meta::{DBInfo, Mutator, ViewInfo};
 use sealdb_parser::ast::Statement;
 use sealdb_parser::parser::Parser;
 
@@ -256,6 +256,60 @@ const SYSTEM_TABLES: &[&str] = &[
         PRIMARY KEY (id),\n\
         KEY task_key (namespace, task_key)\n\
     )",
+    // TiDB `mysql.stats_meta`: per-table statistics metadata. SealDB serves
+    // reads through the virtual table, but bootstrap keeps the TiDB shape so
+    // KEY_COLUMN_USAGE / TABLE_CONSTRAINTS expose its clustered PRIMARY KEY.
+    "CREATE TABLE stats_meta (\n\
+        version BIGINT UNSIGNED NOT NULL,\n\
+        table_id BIGINT NOT NULL,\n\
+        modify_count BIGINT NOT NULL DEFAULT 0,\n\
+        count BIGINT UNSIGNED NOT NULL DEFAULT 0,\n\
+        snapshot BIGINT UNSIGNED NOT NULL DEFAULT 0,\n\
+        last_stats_histograms_version BIGINT UNSIGNED DEFAULT NULL,\n\
+        PRIMARY KEY (table_id) CLUSTERED,\n\
+        INDEX idx_ver(version)\n\
+    )",
+    // TiDB `mysql.gc_delete_range`: pending DeleteRange jobs.
+    "CREATE TABLE gc_delete_range (\n\
+        job_id BIGINT NOT NULL COMMENT 'the DDL job ID',\n\
+        element_id BIGINT NOT NULL COMMENT 'the schema element ID',\n\
+        start_key VARCHAR(255) NOT NULL COMMENT 'encoded in hex',\n\
+        end_key VARCHAR(255) NOT NULL COMMENT 'encoded in hex',\n\
+        ts BIGINT NOT NULL COMMENT 'timestamp in uint64',\n\
+        UNIQUE KEY delete_range_index (job_id, element_id)\n\
+    )",
+    // TiDB `mysql.gc_delete_range_done`: finished DeleteRange jobs.
+    "CREATE TABLE gc_delete_range_done (\n\
+        job_id BIGINT NOT NULL COMMENT 'the DDL job ID',\n\
+        element_id BIGINT NOT NULL COMMENT 'the schema element ID',\n\
+        start_key VARCHAR(255) NOT NULL COMMENT 'encoded in hex',\n\
+        end_key VARCHAR(255) NOT NULL COMMENT 'encoded in hex',\n\
+        ts BIGINT NOT NULL COMMENT 'timestamp in uint64',\n\
+        UNIQUE KEY delete_range_done_index (job_id, element_id)\n\
+    )",
+];
+
+/// TiDB bootstrap system views: `(schema, name, columns DDL, select text)`.
+const SYSTEM_VIEWS: &[(&str, &str, &str, &str)] = &[
+    (
+        "mysql",
+        "tidb_mdl_view",
+        "CREATE TABLE tidb_mdl_view (\n\
+            job_id BIGINT, db_name VARCHAR(64), table_name VARCHAR(64),\n\
+            query TEXT, session_id BIGINT UNSIGNED, start_time DATETIME,\n\
+            SQL_DIGESTS VARCHAR(4096)\n\
+        )",
+        "SELECT tidb_mdl_info.job_id, JSON_UNQUOTE(JSON_EXTRACT(CAST(CAST(job_meta AS CHAR) AS JSON), '$.schema_name')) AS db_name, JSON_UNQUOTE(JSON_EXTRACT(CAST(CAST(job_meta AS CHAR) AS JSON), '$.table_name')) AS table_name, JSON_UNQUOTE(JSON_EXTRACT(CAST(CAST(job_meta AS CHAR) AS JSON), '$.query')) AS query, session_id, cluster_tidb_trx.start_time, tidb_decode_sql_digests(all_sql_digests, 4096) AS SQL_DIGESTS FROM mysql.tidb_ddl_job, mysql.tidb_mdl_info, information_schema.cluster_tidb_trx WHERE tidb_ddl_job.job_id=tidb_mdl_info.job_id AND CONCAT(',', tidb_mdl_info.table_ids, ',') REGEXP CONCAT(',(', REPLACE(cluster_tidb_trx.related_table_ids, ',', '|'), '),') != 0",
+    ),
+    (
+        "sys",
+        "schema_unused_indexes",
+        "CREATE TABLE schema_unused_indexes (\n\
+            object_schema VARCHAR(64), object_name VARCHAR(64),\n\
+            index_name VARCHAR(64)\n\
+        )",
+        "SELECT table_schema AS object_schema, table_name AS object_name, index_name FROM information_schema.cluster_tidb_index_usage WHERE table_schema NOT IN ('sys', 'mysql', 'INFORMATION_SCHEMA', 'PERFORMANCE_SCHEMA') AND index_name != 'PRIMARY' GROUP BY table_schema, table_name, index_name HAVING sum(last_access_time) IS NULL",
+    ),
 ];
 
 /// Create the `mysql` schema and its system tables when the cluster has no
@@ -311,6 +365,56 @@ pub fn bootstrap_system_tables(meta: &mut Mutator) -> Result<bool> {
             continue;
         }
         meta.create_table_or_view(db_id, &info)?;
+        created = true;
+    }
+    let sys_db_id = {
+        let dbs = meta.list_databases()?;
+        match dbs
+            .iter()
+            .find(|db| db.name.l().eq_ignore_ascii_case("sys"))
+        {
+            Some(db) => db.id,
+            None => {
+                let sys_db_id = meta.gen_global_id()?;
+                let db = DBInfo::new(sys_db_id, "sys");
+                meta.create_database(&db)?;
+                created = true;
+                sys_db_id
+            }
+        }
+    };
+    let sys_existing: Vec<String> = meta
+        .list_tables(sys_db_id)?
+        .into_iter()
+        .map(|table| table.name.l().to_ascii_lowercase())
+        .collect();
+    for (schema, name, ddl, select_stmt) in SYSTEM_VIEWS {
+        let target_db = if *schema == "mysql" { db_id } else { sys_db_id };
+        let existing_tables = if *schema == "mysql" {
+            &existing
+        } else {
+            &sys_existing
+        };
+        if existing_tables
+            .iter()
+            .any(|table| table.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        let Statement::CreateTable(create) = parser.parse_one_stmt(ddl)? else {
+            return Err(Error::unsupported("system view DDL is not CREATE TABLE"));
+        };
+        let table_id = meta.gen_global_id()?;
+        let mut info = build_table_info(&create, table_id)?;
+        info.view = Some(ViewInfo {
+            algorithm: "UNDEFINED".to_string(),
+            definer: String::new(),
+            security: "INVOKER".to_string(),
+            select_stmt: (*select_stmt).to_string(),
+            check_option: "NONE".to_string(),
+            cols: Vec::new(),
+        });
+        meta.create_table_or_view(target_db, &info)?;
         created = true;
     }
     if created {

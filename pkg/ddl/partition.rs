@@ -3327,12 +3327,59 @@ fn validate_range_columns_bounds(
                 }
             } else if is_string {
                 // Unquoted decimal numbers are wrong for string RANGE COLUMNS;
-                // hex (`0x20`) is accepted then fails increasing-order (1493).
+                // hex (`0x20`) is accepted then fails increasing-order (1493),
+                // unless the bytes cannot be decoded in the column's charset
+                // (e.g. `0xff` for an ASCII column).
                 if !quoted && !hex && (numeric || bound.parse::<i64>().is_ok()) {
                     return Err(Error::new(
                         1654,
                         "Partition column values of incorrect type",
                     ));
+                }
+                let charset = col.field_type.charset.to_ascii_lowercase();
+                if quoted {
+                    let raw = &bound.as_bytes()[1..bound.len() - 1];
+                    let valid_charset = if charset == "ascii" {
+                        raw.iter().all(|b| *b <= 0x7f)
+                    } else if charset.starts_with("utf8") {
+                        std::str::from_utf8(raw).is_ok()
+                    } else {
+                        true
+                    };
+                    if !valid_charset {
+                        return Err(Error::new(
+                            1654,
+                            "Partition column values of incorrect type",
+                        ));
+                    }
+                }
+                if hex {
+                    let digits = &bound[2..];
+                    let mut bytes = Vec::with_capacity(digits.len() / 2);
+                    let padded = if digits.len() % 2 == 1 {
+                        format!("0{digits}")
+                    } else {
+                        digits.to_string()
+                    };
+                    for pair in padded.as_bytes().chunks(2) {
+                        let pair = std::str::from_utf8(pair).unwrap_or("");
+                        if let Ok(b) = u8::from_str_radix(pair, 16) {
+                            bytes.push(b);
+                        }
+                    }
+                    let valid_charset = if charset == "ascii" {
+                        bytes.iter().all(|b| *b <= 0x7f)
+                    } else if charset.starts_with("utf8") {
+                        std::str::from_utf8(&bytes).is_ok()
+                    } else {
+                        true
+                    };
+                    if !valid_charset {
+                        return Err(Error::new(
+                            1654,
+                            "Partition column values of incorrect type",
+                        ));
+                    }
                 }
             }
         }

@@ -31,6 +31,12 @@ impl TxnManager {
         self.explicit
     }
 
+    /// Whether deferred unique-constraint checks apply: explicit optimistic
+    /// transaction (`tidb_constraint_check_in_place = 0`).
+    pub fn is_explicit_optimistic(&self) -> bool {
+        self.explicit && !self.pessimistic
+    }
+
     /// The open transaction handle, if a transaction is in progress.
     pub fn handle(&self) -> Option<Arc<TxnHandle>> {
         self.handle.clone()
@@ -107,7 +113,12 @@ impl TxnManager {
 
     pub fn commit(&mut self) -> Result<()> {
         let result = if let Some(handle) = self.handle.take() {
-            handle.with_txn(|txn| txn.commit())
+            if let Some(err) = handle.take_deferred_unique_error() {
+                let _ = handle.with_txn(|txn| txn.rollback());
+                Err(err)
+            } else {
+                handle.with_txn(|txn| txn.commit())
+            }
         } else {
             Ok(())
         };

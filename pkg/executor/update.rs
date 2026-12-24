@@ -330,6 +330,7 @@ impl UpdateExec {
             let list = bind_outer_assignments(
                 &assignments,
                 &info,
+                self.stmt.table.name.as_str(),
                 &col_names,
                 &scanned.values,
                 &self.domain,
@@ -1995,26 +1996,59 @@ fn validate_update_uniqueness_fast(
             buckets.entry((*idx, token.clone())).or_default().push(i);
         }
     }
-    // Snapshot rows replaced by this statement are not conflicts; every
-    // other existing row's unique tokens are potential conflicts.
-    let updated_keys: HashSet<(i64, i64)> = plans
+    // Rows not touched by this statement keep their old unique keys for the
+    // whole statement. Updated rows are applied in order, so at row i the
+    // old versions of later planned rows (j > i) still exist and conflict,
+    // even when the final state would be unique (`id = id + 1`).
+    let updated_rows: HashMap<(i64, i64), usize> = plans
         .iter()
-        .map(|(scanned, _)| (scanned.physical_id, scanned.handle))
+        .enumerate()
+        .map(|(i, (scanned, _))| ((scanned.physical_id, scanned.handle), i))
         .collect();
     let mut snapshot_keys: HashSet<(usize, String)> = HashSet::new();
+    let mut old_plan_buckets: HashMap<(usize, String), Vec<usize>> = HashMap::new();
     for row in snapshot {
-        if updated_keys.contains(&(row.physical_id, row.handle)) {
-            continue;
-        }
+        let plan_idx = updated_rows.get(&(row.physical_id, row.handle)).copied();
         for &idx in &unique_indices {
             if let Some(token) =
                 crate::insert::unique_index_token(info, &info.indices[idx], &row.values)
             {
-                snapshot_keys.insert((idx, token));
+                match plan_idx {
+                    Some(plan_idx) => old_plan_buckets
+                        .entry((idx, token))
+                        .or_default()
+                        .push(plan_idx),
+                    None => {
+                        snapshot_keys.insert((idx, token));
+                    }
+                }
             }
         }
     }
+    for bucket in old_plan_buckets.values_mut() {
+        bucket.sort_unstable();
+    }
     for i in 0..plans.len() {
+        if !keep[i] {
+            continue;
+        }
+        // A later row has not been updated yet, so its old unique key is still
+        // present when row i is written.
+        for (idx, token) in &plan_tokens[i] {
+            let Some(rows) = old_plan_buckets.get(&(*idx, token.clone())) else {
+                continue;
+            };
+            let start = rows.partition_point(|&row| row <= i);
+            if start < rows.len() {
+                if ignore {
+                    let err = crate::insert::duplicate_error(info, *idx, &plans[i].1);
+                    sealdb_expression::note_warning(err.code, err.message);
+                    keep[i] = false;
+                    break;
+                }
+                return Err(crate::insert::duplicate_error(info, *idx, &plans[i].1));
+            }
+        }
         if !keep[i] {
             continue;
         }
@@ -2504,6 +2538,7 @@ pub(crate) fn apply_row_updates(
 fn bind_outer_assignments(
     list: &[Assignment],
     info: &TableInfo,
+    outer_table: &str,
     col_names: &[String],
     values: &[Datum],
     domain: &Arc<Domain>,
@@ -2516,7 +2551,8 @@ fn bind_outer_assignments(
             out.push(item.clone());
             continue;
         }
-        let bound = bind_outer_refs(&item.expr, info.name.o(), col_names, values, &[]);
+        let _ = info;
+        let bound = bind_outer_refs(&item.expr, outer_table, col_names, values, &[]);
         let expr = pre_evaluate_dml_predicate(&bound, domain, current_db, txn)?;
         out.push(Assignment {
             table: item.table.clone(),
@@ -2746,7 +2782,7 @@ fn bind_outer_query(
         query
             .join_tables()
             .into_iter()
-            .map(|t| t.resolve_name().to_string()),
+            .flat_map(|t| [t.name.clone(), t.resolve_name().to_string()]),
     );
     let mut q = query.clone();
     for field in &mut q.fields {

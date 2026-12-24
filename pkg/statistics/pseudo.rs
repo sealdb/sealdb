@@ -425,6 +425,11 @@ pub fn conjunct_bound_sets(expr: &ExprNode) -> Option<(String, Vec<Bounds>)> {
 
 /// Bounds of `NOT <comparison>` (TiDB ranger negation).
 fn negated_bound_sets(expr: &ExprNode) -> Option<(String, Vec<Bounds>)> {
+    // TiDB's ranger does not derive a range for the negation of a null-safe
+    // equality (`NOT (a <=> v)`); the predicate keeps the default 0.8 factor.
+    if matches!(expr, ExprNode::Binary(bin) if bin.op == Op::NullSafeEq) {
+        return None;
+    }
     if let Some((column, op, value)) = expr.cmp_key_const() {
         let flipped = match op {
             Op::Lt => Op::Ge,
@@ -1249,10 +1254,13 @@ pub fn selectivity_with_domains(
     }
     for (column, ranges) in &per_column {
         let is_handle = handle.is_some_and(|name| name.eq_ignore_ascii_case(column));
+        let is_unsigned = domain_for(domains, column).is_some_and(|domain| domain.min == 0);
         let rows: f64 = ranges
             .iter()
             .map(|bounds| {
-                if is_handle {
+                if is_handle && !is_unsigned {
+                    signed_handle_range_rows(table_rows, bounds.0.as_ref(), bounds.1.as_ref())
+                } else if is_handle {
                     handle_range_rows(table_rows, bounds.0.as_ref(), bounds.1.as_ref())
                 } else {
                     column_range_rows(table_rows, bounds.0.as_ref(), bounds.1.as_ref())
@@ -1472,6 +1480,26 @@ pub fn not_isnull_column(expr: &ExprNode) -> Option<String> {
         return None;
     };
     Some(column.name.clone())
+}
+
+/// TiDB `getPseudoRowCountBySignedIntRanges`: a signed integer handle is
+/// unique and bounded ranges are estimated from their numeric width
+/// (`a BETWEEN 50 AND 150` on 10000 rows → 100), while a point pins one row.
+fn signed_handle_range_rows(
+    table_rows: f64,
+    low: Option<&(Datum, bool)>,
+    high: Option<&(Datum, bool)>,
+) -> f64 {
+    let rows = match (low, high) {
+        (Some((low, _)), Some((high, _))) if low.compare(high) != Ordering::Equal => {
+            match (datum_as_i128(low), datum_as_i128(high)) {
+                (Some(low), Some(high)) if high > low => (high - low) as f64,
+                _ => table_rows / PSEUDO_BETWEEN_RATE,
+            }
+        }
+        _ => handle_range_rows(table_rows, low, high),
+    };
+    rows.min(table_rows)
 }
 
 /// TiDB `getPseudoRowCountBySignedIntRanges`: a row handle is unique, so an

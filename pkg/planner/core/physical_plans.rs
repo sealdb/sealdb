@@ -506,6 +506,11 @@ pub enum PhysicalPlan {
         #[serde(default)]
         analyze: bool,
         child: Box<PhysicalPlan>,
+        /// Executable plan for `EXPLAIN ANALYZE` when `child` is an
+        /// EXPLAIN-only shape (for example an `IndexJoin` hint plan). The
+        /// printed plan stays `child`; execution runs this generic plan.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exec_child: Option<Box<PhysicalPlan>>,
     },
     Apply {
         /// Build / outer child.
@@ -816,6 +821,7 @@ impl PhysicalPlan {
                 format,
                 analyze,
                 child,
+                ..
             } => {
                 let tag = if *analyze { "Analyze" } else { "" };
                 format!("Explain{tag}_{format:?} -> {}", child.explain())

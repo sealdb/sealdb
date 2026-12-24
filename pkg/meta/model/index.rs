@@ -1,6 +1,8 @@
 use super::job::{STATE_PUBLIC, SchemaState};
 use sealdb_parser::model::CIStr;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexColumn {
@@ -56,6 +58,9 @@ pub struct IndexInfo {
     /// `information_schema.statistics.INDEX_COMMENT` and `SHOW CREATE TABLE`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comment: String,
+    /// TiDB hypothetical index (`CREATE INDEX … TYPE HYPO`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hypo: bool,
 }
 
 impl IndexInfo {
@@ -77,6 +82,7 @@ impl IndexInfo {
             invisible: false,
             where_clause: None,
             comment: String::new(),
+            hypo: false,
         }
     }
 
@@ -109,4 +115,47 @@ impl IndexInfo {
         self.comment = comment.unwrap_or_default();
         self
     }
+
+    /// TiDB hypothetical index option.
+    pub fn with_hypo(mut self, hypo: bool) -> Self {
+        self.hypo = hypo;
+        self
+    }
+}
+
+type HypoIndexRegistry = HashMap<(String, String), HashMap<String, IndexInfo>>;
+
+fn hypo_index_registry() -> &'static Mutex<HypoIndexRegistry> {
+    static REGISTRY: OnceLock<Mutex<HypoIndexRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// TiDB keeps hypothetical indexes in session variables keyed by schema/table
+/// name, not in the table metadata, so they survive `DROP TABLE` followed by a
+/// `CREATE TABLE` with the same name.
+pub fn remember_hypo_index(schema: &str, table: &str, index: &IndexInfo) {
+    if let Ok(mut map) = hypo_index_registry().lock() {
+        map.entry((schema.to_lowercase(), table.to_lowercase()))
+            .or_default()
+            .insert(index.name.o().to_lowercase(), index.clone());
+    }
+}
+
+pub fn forget_hypo_index(schema: &str, table: &str, index: &str) {
+    if let Ok(mut map) = hypo_index_registry().lock() {
+        if let Some(entry) = map.get_mut(&(schema.to_lowercase(), table.to_lowercase())) {
+            entry.remove(&index.to_lowercase());
+        }
+    }
+}
+
+pub fn registered_hypo_indexes(schema: &str, table: &str) -> Vec<IndexInfo> {
+    hypo_index_registry()
+        .lock()
+        .ok()
+        .and_then(|map| {
+            map.get(&(schema.to_lowercase(), table.to_lowercase()))
+                .map(|entry| entry.values().cloned().collect())
+        })
+        .unwrap_or_default()
 }

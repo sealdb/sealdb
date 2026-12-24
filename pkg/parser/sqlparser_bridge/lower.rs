@@ -57,6 +57,12 @@ thread_local! {
     /// out-of-range value reports 1105 instead of a parse error.
     static PENDING_AUTO_ID_CACHE: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// TiDB `AUTO_RANDOM_BASE` table option.
+    static PENDING_AUTO_RANDOM_BASE: std::cell::Cell<Option<i64>> =
+        const { std::cell::Cell::new(None) };
+    /// Database named by `SHOW OPEN TABLES [FROM|IN db]`.
+    static PENDING_SHOW_OPEN_TABLES: std::cell::RefCell<Option<Option<String>>> =
+        const { std::cell::RefCell::new(None) };
     /// TiDB partial-index predicates (`UNIQUE KEY idx (c) WHERE b > 2`):
     /// `strip_tidb_create_table_options` drops the predicate from the SQL text
     /// sqlparser sees and records it here, keyed by index name.
@@ -192,8 +198,17 @@ fn take_partial_index_predicate(name: &str) -> Option<String> {
         let pos = pending
             .iter()
             .position(|(index, _)| index.eq_ignore_ascii_case(name))?;
-        Some(pending.remove(pos).1)
+        Some(partial_index_predicate_text(&pending.remove(pos).1))
     })
+}
+
+/// TiDB stores a partial-index predicate as an expression and restores it
+/// with back-quoted column names (and `_utf8mb4` string introducers), so keep
+/// that canonical text in `IndexInfo.WhereClause`.
+fn partial_index_predicate_text(raw: &str) -> String {
+    parse_expr(raw)
+        .map(|expr| expr.restore_string_generated())
+        .unwrap_or_else(|_| raw.trim().to_string())
 }
 
 /// Column options such as `AUTO_INCREMENT` survive as dialect-specific tokens;
@@ -208,11 +223,12 @@ fn column_options_set_auto_increment(options: &[sqlparser::ast::ColumnOption]) -
 }
 
 /// Take the TiDB table options seen by the last option-stripping pass.
-fn take_tidb_table_options() -> (Option<u32>, Option<u32>, Option<String>) {
+fn take_tidb_table_options() -> (Option<u32>, Option<u32>, Option<String>, Option<i64>) {
     (
         PENDING_SHARD_ROW_ID_BITS.with(|cell| cell.replace(None)),
         PENDING_PRE_SPLIT_REGIONS.with(|cell| cell.replace(None)),
         PENDING_AUTO_ID_CACHE.with(|cell| cell.borrow_mut().take()),
+        PENDING_AUTO_RANDOM_BASE.with(|cell| cell.replace(None)),
     )
 }
 use sealdb_errno::{
@@ -268,6 +284,11 @@ fn tidb_parse_error(sql: &str, e: &sqlparser::parser::ParserError) -> Error {
     // `DROP FOREIGN KEY if exists …`: sqlparser accepts `if` as the constraint
     // name and trips over `exists`, while TiDB rejects the keyword `if` it
     // cannot use as a name.
+    if text.contains("an object type after CREATE")
+        && let Some(offset) = parser_error_offset(sql, &text)
+    {
+        return tidb_syntax_error_at(sql, offset);
+    }
     if let Some(found) = parser_error_found_token(&text)
         && found.eq_ignore_ascii_case("exists")
         && let Some(offset) = parser_error_offset(sql, &text)
@@ -592,6 +613,8 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_comment_double_quotes(&rewritten);
     // MySQL `ALTER TABLE t COMMENT = '…'` (no sqlparser grammar).
     let rewritten = rewrite_alter_table_comment(&rewritten);
+    // TiDB hypothetical index / hypothetical TiFlash replica DDL.
+    let rewritten = rewrite_hypo_ddl(&rewritten);
     // MySQL `CAST(x AS CHAR CHARSET cs)`: no such clause in sqlparser's CAST.
     let rewritten = rewrite_mysql_cast_charset(&rewritten);
     // `ALTER INDEX name [IN]VISIBLE` must precede option stripping below, which
@@ -602,6 +625,7 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_alter_drop_key(&rewritten);
     // `DROP GLOBAL TEMPORARY TABLE` → `DROP TEMPORARY TABLE` + GLOBAL marker.
     let rewritten = rewrite_drop_global_temporary(&rewritten);
+    let rewritten = expand_tidb_auto_random_comments(&rewritten);
     let rewritten = rewrite_auto_random_option(&rewritten);
     let rewritten = rewrite_primary_key_nonclustered(&rewritten);
     // TiDB `CREATE TABLE (... PRIMARY KEY (c) CLUSTERED) pre_split_regions=2`:
@@ -609,6 +633,8 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     PENDING_SHARD_ROW_ID_BITS.with(|cell| cell.set(None));
     PENDING_PRE_SPLIT_REGIONS.with(|cell| cell.set(None));
     PENDING_AUTO_ID_CACHE.with(|cell| *cell.borrow_mut() = None);
+    PENDING_AUTO_RANDOM_BASE.with(|cell| cell.set(None));
+    PENDING_SHOW_OPEN_TABLES.with(|cell| *cell.borrow_mut() = None);
     PENDING_PARTIAL_INDEX_PREDICATES.with(|cell| cell.borrow_mut().clear());
     PENDING_GROUP_BY_ORDER.with(|cell| cell.set(false));
     PENDING_SHOW_NEXT_ROW_ID.with(|cell| *cell.borrow_mut() = None);
@@ -627,6 +653,9 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     // sqlparser rejects `((SELECT…) UNION ALL (SELECT…)) alias`; unwrap arm parens
     // before paren-from (which would otherwise strip the outer derived parens).
     let rewritten = rewrite_mysql_union_derived_parens(&rewritten);
+    // Extract TiDB `TTL = expr` before the composite-interval rewrite below so
+    // the stored TTL expression keeps its original unit spelling.
+    let (rewritten, ttls, create_affinities) = extract_create_table_ttl(&rewritten)?;
     // sqlparser rejects `INTERVAL '2:30' MINUTE_SECOND`; rewrite for parse and
     // recover TiDB ExplainInfo in frame lowering.
     let rewritten = rewrite_mysql_interval_minute_second(&rewritten);
@@ -654,6 +683,10 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_show_warnings(&rewritten);
     let rewritten = rewrite_show_stats_topn(&rewritten);
     let rewritten = rewrite_show_stats_histograms(&rewritten);
+    let rewritten = rewrite_show_open_tables(&rewritten);
+    let rewritten = rewrite_show_errors(&rewritten);
+    let rewritten = rewrite_show_builtins(&rewritten);
+    let rewritten = rewrite_show_table_status(&rewritten);
     let rewritten = rewrite_show_next_row_id(&rewritten);
     // MySQL/TiDB `DROP TABLES …` (plural object keyword).
     let rewritten = rewrite_drop_tables(&rewritten);
@@ -665,7 +698,6 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_group_by_order(&rewritten);
     let (rewritten, materialize_hints) = rewrite_cte_materialized(&rewritten);
     let (rewritten, prepares) = extract_prepare_from(&rewritten);
-    let (rewritten, ttls, create_affinities) = extract_create_table_ttl(&rewritten)?;
     let (rewritten, create_checks) = extract_create_table_checks(&rewritten)?;
     let (rewritten, create_placement) = extract_create_table_placement(&rewritten)?;
     // TiDB `CREATE DATABASE ... PLACEMENT POLICY <p>` (no sqlparser grammar).
@@ -766,6 +798,10 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
             decode_show_next_row_id(show);
             decode_show_stats_topn(show);
             decode_show_stats_histograms(show);
+            decode_show_open_tables(show);
+            decode_show_errors(show);
+            decode_show_builtins(show);
+            decode_show_table_status(show);
         }
         if let Statement::CreateTable(create) = &mut lowered {
             create.ttl = ttls.next().flatten();
@@ -1109,6 +1145,7 @@ pub fn hint_warnings(text: &str) -> Vec<(i32, String)> {
     const UNSUPPORTED: i32 = 8061;
     const INDEX_MERGE_JOIN_DEPRECATED: i32 = 1815;
     let mut out = Vec::new();
+    let mut nth_plan_params: Vec<i64> = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i + 2 < bytes.len() {
@@ -1127,6 +1164,18 @@ pub fn hint_warnings(text: &str) -> Vec<(i32, String)> {
                     .to_string(),
             ));
         } else {
+            let lower_inner = inner.to_ascii_lowercase();
+            let mut nth_base = 0usize;
+            while let Some(pos) = lower_inner[nth_base..].find("nth_plan(") {
+                let open = nth_base + pos + "nth_plan(".len();
+                let Some(end) = inner[open..].find(')') else {
+                    break;
+                };
+                if let Ok(parsed) = inner[open..open + end].trim().parse::<i64>() {
+                    nth_plan_params.push(parsed);
+                }
+                nth_base = open + end + 1;
+            }
             for (name, has_args) in hint_items_in_block(inner) {
                 if !KNOWN_HINT_NAMES
                     .iter()
@@ -1149,6 +1198,15 @@ pub fn hint_warnings(text: &str) -> Vec<(i32, String)> {
             }
         }
         i = close + 2;
+    }
+    if nth_plan_params.len() > 1 {
+        let last = nth_plan_params.last().copied().unwrap_or_default();
+        out.push((
+            1105,
+            format!(
+                "NTH_PLAN() is defined more than once, only the last definition takes effect: NTH_PLAN({last})"
+            ),
+        ));
     }
     out
 }
@@ -1280,7 +1338,10 @@ fn capture_select_projections_after_as(sql: &str) -> Option<Vec<String>> {
             break;
         }
         if keyword_at(bytes, i, "AS") {
-            let after = skip_ws_and_comments(bytes, i + "AS".len());
+            let mut after = skip_ws_and_comments(bytes, i + "AS".len());
+            if after < bytes.len() && bytes[after] == b'(' {
+                after = skip_ws_and_comments(bytes, after + 1);
+            }
             if keyword_at(bytes, after, "SELECT") || keyword_at(bytes, after, "WITH") {
                 return capture_select_projections(&sql[after..]);
             }
@@ -1830,26 +1891,26 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
             var_scope: ShowVarScope::Session,
             filter: show_where_filter(show_options)?,
         })),
-        SqlStatement::ShowCharset(_) => Ok(Statement::Show(ShowStmt {
+        SqlStatement::ShowCharset(show) => Ok(Statement::Show(ShowStmt {
             kind: ShowStmtKind::Charset,
             db_name: None,
             table: None,
             user: None,
             using_roles: Vec::new(),
             full: false,
-            pattern: None,
+            pattern: show_filter_like_pattern(show.filter.as_ref()),
             column: None,
             var_scope: ShowVarScope::Session,
             filter: None,
         })),
-        SqlStatement::ShowCollation { .. } => Ok(Statement::Show(ShowStmt {
+        SqlStatement::ShowCollation { filter } => Ok(Statement::Show(ShowStmt {
             kind: ShowStmtKind::Collation,
             db_name: None,
             table: None,
             user: None,
             using_roles: Vec::new(),
             full: false,
-            pattern: None,
+            pattern: show_filter_like_pattern(filter.as_ref()),
             column: None,
             var_scope: ShowVarScope::Session,
             filter: None,
@@ -2178,6 +2239,10 @@ const SHOW_CREATE_DB_SCHEMA: &str = "__sealdb_db__";
 const SHOW_INDEX_SCHEMA: &str = "__sealdb_index__";
 const SHOW_DDL_JOBS_SCHEMA: &str = "__sealdb_ddl_jobs__";
 const SHOW_BINDINGS_SCHEMA: &str = "__sealdb_bindings__";
+const SHOW_OPEN_TABLES_SCHEMA: &str = "__sealdb_open_tables__";
+const SHOW_ERRORS_SCHEMA: &str = "__sealdb_errors__";
+const SHOW_BUILTINS_SCHEMA: &str = "__sealdb_builtins__";
+const SHOW_TABLE_STATUS_SCHEMA: &str = "__sealdb_table_status__";
 const SHOW_WARNINGS_SCHEMA: &str = "__sealdb_warnings__";
 const SHOW_STATS_TOPN_SCHEMA: &str = "__sealdb_stats_topn__";
 /// Marker schema for `SHOW TABLE <tbl> NEXT_ROW_ID` (rewritten to SHOW TABLES).
@@ -2990,6 +3055,91 @@ fn hex_member_bytes(hex: &str) -> Option<String> {
 /// `ALTER TABLE t COMMENT [=] '<text>'`: MySQL's grammar has no sqlparser
 /// equivalent, so rewrite it to the `SET (…)` form and recover the text in the
 /// lowering step.
+/// TiDB `TYPE HYPO` index DDL and `SET HYPO TIFLASH REPLICA` are not in
+/// sqlparser's grammar. Carry the flags through internal markers:
+/// `CREATE INDEX … TYPE HYPO` appends an index COMMENT marker recovered by
+/// `index_def_hypo`; `DROP HYPO INDEX` drops the `HYPO` keyword; and
+/// `ALTER TABLE … SET HYPO TIFLASH REPLICA n` becomes the `SET (...)` marker
+/// recovered in `lower_alter_table_spec`.
+fn rewrite_hypo_ddl(sql: &str) -> String {
+    let trimmed = sql.trim();
+    let body = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
+    if body.len() >= 11 && body[..11].eq_ignore_ascii_case("alter table") {
+        let rest = body[11..].trim_start();
+        let Some((table, after_table)) = split_table_token(rest) else {
+            return sql.to_string();
+        };
+        let tail = after_table.trim();
+        let bytes = tail.as_bytes();
+        let mut pos = skip_ws(bytes, 0);
+        for kw in ["SET", "HYPO", "TIFLASH", "REPLICA"] {
+            if !keyword_at(bytes, pos, kw) {
+                return sql.to_string();
+            }
+            pos = skip_ws(bytes, pos + kw.len());
+        }
+        let num_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == num_start || skip_ws(bytes, pos) != bytes.len() {
+            return sql.to_string();
+        }
+        let count: u8 = match tail[num_start..pos].parse() {
+            Ok(v) => v,
+            Err(_) => return sql.to_string(),
+        };
+        return format!("ALTER TABLE {table} SET (sealdb_hypo_tiflash_replica = {count})");
+    }
+    if body.len() >= 5 && body[..5].eq_ignore_ascii_case("drop ") {
+        let bytes = body.as_bytes();
+        let after_drop = skip_ws(bytes, "DROP".len());
+        if keyword_at(bytes, after_drop, "HYPO") {
+            let hypo_start = after_drop;
+            let after_hypo = skip_ws(bytes, hypo_start + "HYPO".len());
+            if keyword_at(bytes, after_hypo, "INDEX") {
+                return format!("{}{}", &body[..hypo_start], &body[after_hypo..]);
+            }
+        }
+        return sql.to_string();
+    }
+    if body.len() >= 6 && body[..6].eq_ignore_ascii_case("create") {
+        let lower = body.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        // Find `type` followed by `hypo` as standalone words.
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find("type") {
+            let at = from + rel;
+            from = at + 4;
+            let prev_ok = at == 0 || !is_ident_char(bytes[at - 1]);
+            let after_type = skip_ws(bytes, at + 4);
+            let next_ok = !bytes.get(at + 4).is_some_and(|b| is_ident_char(*b));
+            if !(prev_ok && next_ok && keyword_at(bytes, after_type, "HYPO")) {
+                continue;
+            }
+            let after_hypo = skip_ws(bytes, after_type + 4);
+            if bytes.get(after_type + 4).is_some_and(|b| is_ident_char(*b)) {
+                continue;
+            }
+            if !(lower.starts_with("create index")
+                || lower.starts_with("create unique index")
+                || lower.starts_with("create fulltext index")
+                || lower.starts_with("create spatial index"))
+            {
+                continue;
+            }
+            let mut rewritten = format!("{}{}", &body[..at], &body[after_hypo..]);
+            rewritten = rewritten.trim_end().to_string();
+            rewritten.push_str(" COMMENT '");
+            rewritten.push_str(HYPO_INDEX_MARKER);
+            rewritten.push('\'');
+            return rewritten;
+        }
+        return sql.to_string();
+    }
+    sql.to_string()
+}
+
 fn rewrite_alter_table_comment(sql: &str) -> String {
     let body = sql.trim();
     let body = body.strip_suffix(';').unwrap_or(body);
@@ -3698,6 +3848,60 @@ const CLUSTERED_MARKER: &str = "__sealdb_clustered__";
 const AUTO_RANDOM_MARKER_PREFIX: &str = "__sealdb_auto_random_";
 /// TiDB default shard bits for a bare `AUTO_RANDOM`.
 const DEFAULT_AUTO_RANDOM_SHARD_BITS: u32 = 5;
+
+/// Expand TiDB `/*T![auto_rand] AUTO_RANDOM … */` column options into bare
+/// `AUTO_RANDOM` syntax so the option rewrite below sees them.
+fn expand_tidb_auto_random_comments(sql: &str) -> String {
+    const PREFIX: &str = "/*T![auto_rand]";
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\'' | b'"' | b'`') {
+            let q = bytes[i];
+            out.push(q as char);
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == q {
+                    out.push(q as char);
+                    i += 1;
+                    break;
+                }
+                let ch = sql[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            if sql[i..]
+                .get(..PREFIX.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX))
+                && let Some(rel_end) = sql[i + PREFIX.len()..].find("*/")
+            {
+                let end = i + PREFIX.len() + rel_end;
+                let body = sql[i + PREFIX.len()..end].trim();
+                out.push(' ');
+                out.push_str(body);
+                out.push(' ');
+                i = end + 2;
+                continue;
+            }
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
 
 /// Rewrite TiDB `AUTO_RANDOM[(shard_bits[, range_bits])]` column options into
 /// `COMMENT '__sealdb_auto_random_<shard_bits>__'`. The range bits only bound
@@ -4644,6 +4848,170 @@ fn decode_show_stats_histograms(show: &mut ShowStmt) {
             .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_STATS_HISTOGRAMS_SCHEMA))
     {
         show.kind = ShowStmtKind::StatsHistograms;
+        show.db_name = None;
+    }
+}
+
+/// sqlparser has no `SHOW OPEN TABLES [FROM|IN db]`; rewrite to
+/// `SHOW TABLES FROM <marker>` and remember the optional database.
+fn rewrite_show_open_tables(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut i = 0;
+    while i < bytes.len() {
+        if keyword_at(bytes, i, "SHOW") {
+            let after_show = skip_ws(bytes, i + "SHOW".len());
+            if keyword_at(bytes, after_show, "OPEN") {
+                let after_open = skip_ws(bytes, after_show + "OPEN".len());
+                if keyword_at(bytes, after_open, "TABLES") {
+                    let mut end = after_open + "TABLES".len();
+                    let after = skip_ws(bytes, end);
+                    let mut db = None;
+                    let after_kw = if keyword_at(bytes, after, "FROM") {
+                        Some(after + "FROM".len())
+                    } else if keyword_at(bytes, after, "IN") {
+                        Some(after + "IN".len())
+                    } else {
+                        None
+                    };
+                    if let Some(after_kw) = after_kw {
+                        let (name, after_name) =
+                            read_quoted_or_ident(bytes, skip_ws(bytes, after_kw));
+                        if !name.is_empty() {
+                            db = Some(name);
+                            end = after_name;
+                        }
+                    }
+                    PENDING_SHOW_OPEN_TABLES.with(|cell| *cell.borrow_mut() = Some(db));
+                    out.push_str("SHOW TABLES FROM `");
+                    out.push_str(SHOW_OPEN_TABLES_SCHEMA);
+                    out.push('`');
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_show_open_tables(show: &mut ShowStmt) {
+    if show.kind == ShowStmtKind::Tables
+        && show
+            .db_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_OPEN_TABLES_SCHEMA))
+    {
+        show.kind = ShowStmtKind::OpenTables;
+        show.db_name =
+            PENDING_SHOW_OPEN_TABLES.with(|cell| cell.borrow_mut().take().flatten());
+    }
+}
+
+fn rewrite_show_errors(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 24);
+    let mut i = 0;
+    while i < bytes.len() {
+        if keyword_at(bytes, i, "SHOW") {
+            let after_show = skip_ws(bytes, i + "SHOW".len());
+            if keyword_at(bytes, after_show, "ERRORS") {
+                out.push_str("SHOW TABLES FROM `");
+                out.push_str(SHOW_ERRORS_SCHEMA);
+                out.push('`');
+                i = after_show + "ERRORS".len();
+                continue;
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_show_errors(show: &mut ShowStmt) {
+    if show.kind == ShowStmtKind::Tables
+        && show
+            .db_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_ERRORS_SCHEMA))
+    {
+        show.kind = ShowStmtKind::Errors;
+        show.db_name = None;
+    }
+}
+
+fn rewrite_show_builtins(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 24);
+    let mut i = 0;
+    while i < bytes.len() {
+        if keyword_at(bytes, i, "SHOW") {
+            let after_show = skip_ws(bytes, i + "SHOW".len());
+            if keyword_at(bytes, after_show, "BUILTINS") {
+                out.push_str("SHOW TABLES FROM `");
+                out.push_str(SHOW_BUILTINS_SCHEMA);
+                out.push('`');
+                i = after_show + "BUILTINS".len();
+                continue;
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_show_builtins(show: &mut ShowStmt) {
+    if show.kind == ShowStmtKind::Tables
+        && show
+            .db_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_BUILTINS_SCHEMA))
+    {
+        show.kind = ShowStmtKind::Builtins;
+        show.db_name = None;
+    }
+}
+
+fn rewrite_show_table_status(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut i = 0;
+    while i < bytes.len() {
+        if keyword_at(bytes, i, "SHOW") {
+            let after_show = skip_ws(bytes, i + "SHOW".len());
+            if keyword_at(bytes, after_show, "TABLE") {
+                let after_table = skip_ws(bytes, after_show + "TABLE".len());
+                if keyword_at(bytes, after_table, "STATUS") {
+                    out.push_str("SHOW TABLES FROM `");
+                    out.push_str(SHOW_TABLE_STATUS_SCHEMA);
+                    out.push('`');
+                    i = after_table + "STATUS".len();
+                    continue;
+                }
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_show_table_status(show: &mut ShowStmt) {
+    if show.kind == ShowStmtKind::Tables
+        && show
+            .db_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_TABLE_STATUS_SCHEMA))
+    {
+        show.kind = ShowStmtKind::TableStatus;
         show.db_name = None;
     }
 }
@@ -6381,6 +6749,9 @@ const GLOBAL_INDEX_MARKER: &str = "sealdb_global_index";
 
 const INVISIBLE_INDEX_MARKER: &str = "sealdb_invisible_index";
 
+/// Marker comment for TiDB hypothetical indexes (`CREATE INDEX … TYPE HYPO`).
+const HYPO_INDEX_MARKER: &str = "sealdb_hypo_index";
+
 /// True when the index options carry [`GLOBAL_INDEX_MARKER`].
 fn index_def_global(options: &[sqlparser::ast::IndexOption]) -> bool {
     options.iter().any(|option| {
@@ -6401,12 +6772,24 @@ fn index_def_invisible(options: &[sqlparser::ast::IndexOption]) -> bool {
     })
 }
 
+/// True when the index options carry [`HYPO_INDEX_MARKER`].
+fn index_def_hypo(options: &[sqlparser::ast::IndexOption]) -> bool {
+    options.iter().any(|option| {
+        matches!(
+            option,
+            sqlparser::ast::IndexOption::Comment(comment) if comment == HYPO_INDEX_MARKER
+        )
+    })
+}
+
 /// A real `COMMENT '<text>'` index option (the marker comments above are not
 /// user-visible comments).
 fn index_def_comment(options: &[sqlparser::ast::IndexOption]) -> Option<String> {
     options.iter().find_map(|option| match option {
         sqlparser::ast::IndexOption::Comment(comment)
-            if comment != GLOBAL_INDEX_MARKER && comment != INVISIBLE_INDEX_MARKER =>
+            if comment != GLOBAL_INDEX_MARKER
+                && comment != INVISIBLE_INDEX_MARKER
+                && comment != HYPO_INDEX_MARKER =>
         {
             Some(comment.clone())
         }
@@ -6681,7 +7064,12 @@ fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
         return Ok(sql.to_string());
     };
     const GLOBAL: [&str; 2] = ["nonclustered", "clustered"];
-    const OPTIONS: [&str; 3] = ["pre_split_regions", "shard_row_id_bits", "auto_id_cache"];
+    const OPTIONS: [&str; 4] = [
+        "pre_split_regions",
+        "shard_row_id_bits",
+        "auto_id_cache",
+        "auto_random_base",
+    ];
 
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len());
@@ -6918,6 +7306,14 @@ fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
                                 PENDING_AUTO_ID_CACHE.with(|cell| {
                                     *cell.borrow_mut() = Some(raw);
                                 });
+                                out.push(' ');
+                                i = j;
+                                continue;
+                            }
+                            if word == "auto_random_base" && partial_ok {
+                                let raw = String::from_utf8_lossy(&bytes[num_start..j]);
+                                let value = raw.parse::<i64>().unwrap_or(0);
+                                PENDING_AUTO_RANDOM_BASE.with(|cell| cell.set(Some(value)));
                                 out.push(' ');
                                 i = j;
                                 continue;
@@ -14242,22 +14638,43 @@ fn scan_ttl_expr_end(bytes: &[u8], start: usize) -> usize {
 
 fn normalize_ttl_expr(raw: &str) -> String {
     // `created_time + interval 1 hour` → `` `created_time` + INTERVAL 1 HOUR ``
+    let units = [
+        "INTERVAL",
+        "YEAR_MONTH",
+        "DAY_HOUR",
+        "DAY_MINUTE",
+        "DAY_SECOND",
+        "HOUR_MINUTE",
+        "HOUR_SECOND",
+        "MINUTE_SECOND",
+        "MICROSECOND",
+        "HOUR",
+        "DAY",
+        "MINUTE",
+        "SECOND",
+        "WEEK",
+        "MONTH",
+        "QUARTER",
+        "YEAR",
+        "+",
+    ];
     let mut parts = Vec::new();
     for tok in raw.split_whitespace() {
         let upper = tok.to_ascii_uppercase();
-        if upper == "INTERVAL"
-            || upper == "HOUR"
-            || upper == "DAY"
-            || upper == "MINUTE"
-            || upper == "SECOND"
-            || upper == "WEEK"
-            || upper == "MONTH"
-            || upper == "YEAR"
-            || upper == "+"
-        {
+        if units.contains(&upper.as_str()) {
             parts.push(upper);
-        } else if tok.chars().all(|c| c.is_ascii_digit()) {
+        } else if !tok.is_empty()
+            && tok.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && tok.chars().any(|c| c.is_ascii_digit())
+        {
             parts.push(tok.to_string());
+        } else if tok.len() >= 2
+            && let Some(quote) = tok.chars().next()
+            && (quote == '\'' || quote == '"')
+            && tok.ends_with(quote)
+        {
+            let inner = &tok[1..tok.len() - quote.len_utf8()];
+            parts.push(format!("_utf8mb4'{inner}'"));
         } else {
             let bare = tok.trim_matches('`');
             parts.push(format!("`{bare}`"));
@@ -14813,6 +15230,18 @@ fn parse_list_literal(v: &str, sql: &[u8], v_abs: usize) -> Result<ListLiteral> 
     };
     if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
         return Ok(ListLiteral::Number(v.to_string()));
+    }
+    // A constant function expression (`to_seconds('…')`) is evaluated when the
+    // partition definition is built.
+    if let Some(head) = v.split('(').next()
+        && v.contains('(')
+        && !head.trim().is_empty()
+        && head
+            .trim()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    {
+        return Ok(ListLiteral::Expr(v.to_string()));
     }
     // A bare keyword (`MAXVALUE`) is lexed as a token: TiDB's `near` snippet
     // starts at the token while the column points at its last byte.
@@ -16540,6 +16969,9 @@ fn lower_query_stmt(query: &Query) -> Result<Statement> {
             attach_dml_with(&mut lowered, with)?;
             Ok(lowered)
         }
+        // TiDB's `((VALUES ROW ()) ORDER BY 1)` resolves VALUES as a derived
+        // table with an empty name and reports it as unknown (1051).
+        SetExpr::Values(_) => Err(Error::new(sealdb_errno::ERR_BAD_TABLE, "Unknown table ''")),
         other => Err(Error::new(
             ERR_UNSUPPORTED,
             format!("query body {:?} is not available in this phase", other),
@@ -17200,6 +17632,16 @@ fn merge_with_ctes(
 }
 
 /// Dummy `ON 1` for CROSS JOIN / comma join, which have no real join predicate.
+/// Placeholder `ON` condition for a join without an explicit condition
+/// (`true` from sqlparser or the `1` synthesized by the lowering pass).
+fn is_true_placeholder(expr: &ExprNode) -> bool {
+    matches!(
+        expr,
+        ExprNode::Value(v)
+            if matches!(v.datum, Datum::I64(1) | Datum::U64(1) | Datum::Bool(true))
+    )
+}
+
 fn true_expr() -> ExprNode {
     ExprNode::Value(ValueExpr {
         datum: Datum::I64(1),
@@ -17638,6 +18080,13 @@ fn lower_table_with_joins(
     Ok((left, out, ctes))
 }
 
+fn show_filter_like_pattern(filter: Option<&ShowStatementFilter>) -> Option<String> {
+    match filter {
+        Some(ShowStatementFilter::Like(p)) | Some(ShowStatementFilter::ILike(p)) => Some(p.clone()),
+        _ => None,
+    }
+}
+
 fn show_like_pattern(opts: &ShowStatementOptions) -> Option<String> {
     match &opts.filter_position {
         Some(
@@ -18031,6 +18480,7 @@ fn lower_order_by(order_by: Option<&sqlparser::ast::OrderBy>) -> Result<Vec<ByIt
                 Ok(ByItem {
                     expr: lower_expr(&item.expr)?,
                     desc: matches!(item.options.sort, Some(OrderBySort::Desc)),
+                    reorder: false,
                 })
             })
             .collect(),
@@ -18176,7 +18626,7 @@ fn lower_update_tables(table: &TableWithJoins) -> Result<UpdateTables> {
                 }
                 collect(left, names, conds)?;
                 collect(right, names, conds)?;
-                if !matches!(on, ExprNode::Value(v) if v.datum == Datum::I64(1)) {
+                if !is_true_placeholder(on) {
                     conds.push(on.clone());
                 }
                 Ok(())
@@ -18247,7 +18697,7 @@ fn lower_delete_join_chain(table: &TableWithJoins) -> Result<(TableName, Option<
                 using_cols,
                 natural,
             } => {
-                let is_true = matches!(on, ExprNode::Value(v) if v.datum == Datum::I64(1));
+                let is_true = is_true_placeholder(on);
                 if !is_true
                     || !using_cols.is_empty()
                     || *natural
@@ -19891,10 +20341,10 @@ fn lower_generated_column(
                 generation_expr_mode,
                 Some(sqlparser::ast::GeneratedExpressionMode::Stored)
             );
-            return Ok(Some(GeneratedColumn {
-                expr: lower_expr(expr)?.restore_string_generated(),
-                stored,
-            }));
+            let rendered = lower_expr(expr)?.restore_string_generated();
+            let source = format!("{expr}");
+            let expr = replay_generated_charset_introducers(&rendered, &source);
+            return Ok(Some(GeneratedColumn { expr, stored }));
         }
     }
     Ok(None)
@@ -19916,10 +20366,10 @@ fn lower_column_option_generated(
                 generation_expr_mode,
                 Some(sqlparser::ast::GeneratedExpressionMode::Stored)
             );
-            return Ok(Some(GeneratedColumn {
-                expr: lower_expr(expr)?.restore_string_generated(),
-                stored,
-            }));
+            let rendered = lower_expr(expr)?.restore_string_generated();
+            let source = format!("{expr}");
+            let expr = replay_generated_charset_introducers(&rendered, &source);
+            return Ok(Some(GeneratedColumn { expr, stored }));
         }
     }
     Ok(None)
@@ -20113,6 +20563,7 @@ fn lower_create_table(create: &CreateTable) -> Result<Statement> {
                 where_clause: None,
                 fulltext: false,
                 anonymous: true,
+                hypo: false,
             });
         }
     }
@@ -20137,6 +20588,7 @@ fn lower_create_table(create: &CreateTable) -> Result<Statement> {
             where_clause: None,
             fulltext: false,
             anonymous: false,
+            hypo: false,
         };
         if col_pk_nonclustered {
             indices.push(index);
@@ -20154,7 +20606,8 @@ fn lower_create_table(create: &CreateTable) -> Result<Statement> {
             | sqlparser::ast::CommentDef::WithoutEq(text) => text.clone(),
         })
     });
-    let (shard_row_id_bits, pre_split_regions, auto_id_cache) = take_tidb_table_options();
+    let (shard_row_id_bits, pre_split_regions, auto_id_cache, auto_random_base) =
+        take_tidb_table_options();
     let auto_increment = lower_table_auto_increment(&create.table_options);
     Ok(Statement::CreateTable(CreateTableStmt {
         if_not_exists: create.if_not_exists,
@@ -20178,6 +20631,7 @@ fn lower_create_table(create: &CreateTable) -> Result<Statement> {
         shard_row_id_bits,
         pre_split_regions,
         auto_id_cache,
+        auto_random_base,
         auto_increment,
         checks: Vec::new(),
         placement_policy: None,
@@ -20450,6 +20904,10 @@ fn lower_foreign_key_constraint(
             fk.on_update,
             Some(sqlparser::ast::ReferentialAction::SetDefault)
         ),
+        on_update_restrict: matches!(
+            fk.on_update,
+            Some(sqlparser::ast::ReferentialAction::Restrict)
+        ),
         on_delete_set_null: matches!(
             fk.on_delete,
             Some(sqlparser::ast::ReferentialAction::SetNull)
@@ -20457,6 +20915,10 @@ fn lower_foreign_key_constraint(
         on_delete_set_default: matches!(
             fk.on_delete,
             Some(sqlparser::ast::ReferentialAction::SetDefault)
+        ),
+        on_delete_restrict: matches!(
+            fk.on_delete,
+            Some(sqlparser::ast::ReferentialAction::Restrict)
         ),
     })
 }
@@ -20650,6 +21112,70 @@ fn lower_interval_parts(iv: &Interval) -> Result<(ExprNode, String)> {
     Ok((value, unit))
 }
 
+/// Operators that bind tighter than sqlparser's generic `->`/`->>`
+/// precedence (PostgreSQL `PgOther`, 21) but looser than MySQL's JSON arrow
+/// operators. Used to re-associate `col->'$.a' + 1` into
+/// `(col->'$.a') + 1`.
+fn arrow_lifts_higher(op: &BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::Plus
+            | BinaryOperator::Minus
+            | BinaryOperator::Multiply
+            | BinaryOperator::Divide
+            | BinaryOperator::Modulo
+            | BinaryOperator::StringConcat
+            | BinaryOperator::DuckIntegerDivide
+            | BinaryOperator::MyIntegerDivide
+            | BinaryOperator::BitwiseAnd
+            | BinaryOperator::BitwiseXor
+            | BinaryOperator::BitwiseOr
+            | BinaryOperator::PGBitwiseShiftLeft
+            | BinaryOperator::PGBitwiseShiftRight
+            | BinaryOperator::PGBitwiseXor
+            | BinaryOperator::Arrow
+            | BinaryOperator::LongArrow
+    )
+}
+
+/// Attach `left op right` to the leftmost operand of `right` when `right` is
+/// a higher-precedence binary chain, yielding `(left op head) tail...`.
+fn attach_json_arrow(left: Expr, op: BinaryOperator, right: Expr) -> Expr {
+    match right {
+        Expr::BinaryOp {
+            left: right_left,
+            op: right_op,
+            right: right_right,
+        } if arrow_lifts_higher(&right_op) => Expr::BinaryOp {
+            left: Box::new(attach_json_arrow(left, op, *right_left)),
+            op: right_op,
+            right: right_right,
+        },
+        other => Expr::BinaryOp {
+            left: Box::new(left),
+            op,
+            right: Box::new(other),
+        },
+    }
+}
+
+fn fix_json_arrow_precedence(
+    left: &Expr,
+    op: &BinaryOperator,
+    right: &Expr,
+) -> Option<Expr> {
+    if !matches!(op, BinaryOperator::Arrow | BinaryOperator::LongArrow) {
+        return None;
+    }
+    let Expr::BinaryOp { op: right_op, .. } = right else {
+        return None;
+    };
+    if !arrow_lifts_higher(right_op) {
+        return None;
+    }
+    Some(attach_json_arrow(left.clone(), op.clone(), right.clone()))
+}
+
 fn is_comparison_operator(op: &BinaryOperator) -> bool {
     matches!(
         op,
@@ -20767,6 +21293,14 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             // path)` returning JSON, `doc ->> path` additionally unquotes to a
             // string.
             if matches!(op, BinaryOperator::Arrow | BinaryOperator::LongArrow) {
+                // sqlparser binds `->` looser than `+`/`*` (PostgreSQL's
+                // generic operator precedence), so `col->'$.a' + 1` arrives
+                // as `col -> ('$.a' + 1)`. MySQL binds `->` tighter than
+                // arithmetic; rebuild the tree with the arrow attached to the
+                // leftmost operand of the trailing operation.
+                if let Some(fixed) = fix_json_arrow_precedence(left, op, right) {
+                    return lower_expr(&fixed);
+                }
                 let extract = ExprNode::Func(FuncCallExpr {
                     name: "json_extract".to_string(),
                     args: vec![lower_expr(left)?, lower_expr(right)?],
@@ -21745,6 +22279,7 @@ fn lower_order_by_exprs(items: &[OrderByExpr]) -> Result<Vec<ByItem>> {
             Ok(ByItem {
                 expr: lower_expr(&item.expr)?,
                 desc: matches!(item.options.sort, Some(OrderBySort::Desc)),
+                reorder: false,
             })
         })
         .collect()
@@ -21806,7 +22341,7 @@ fn lower_value(value: &Value) -> Result<Datum> {
         Value::SingleQuotedByteStringLiteral(bits) | Value::DoubleQuotedByteStringLiteral(bits) => {
             Ok(Datum::Bit(bit_literal_bytes(bits)?))
         }
-        Value::Boolean(b) => Ok(Datum::I64(i64::from(*b))),
+        Value::Boolean(b) => Ok(Datum::Bool(*b)),
         // MySQL `N'…'` / `n'…'` national string literal: TiDB decodes it as a
         // plain string literal (`utf8mb3`, converted to the connection charset).
         Value::NationalStringLiteral(s) => Ok(Datum::Bytes(s.as_bytes().to_vec())),
@@ -21993,7 +22528,11 @@ fn lower_create_index(create: &sqlparser::ast::CreateIndex) -> Result<Statement>
         comment: index_def_comment(&create.index_options),
         global: index_def_global(&create.index_options),
         invisible: index_def_invisible(&create.index_options),
-        where_clause: create.predicate.as_ref().map(|expr| expr.to_string()),
+        where_clause: create
+            .predicate
+            .as_ref()
+            .map(|expr| partial_index_predicate_text(&expr.to_string())),
+        hypo: index_def_hypo(&create.index_options),
     }))
 }
 
@@ -22299,6 +22838,26 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                 let SqlOption::KeyValue { key, value } = opt else {
                     continue;
                 };
+                if key
+                    .value
+                    .eq_ignore_ascii_case("sealdb_hypo_tiflash_replica")
+                {
+                    let text = match value {
+                        sqlparser::ast::Expr::Value(v) => match &v.value {
+                            sqlparser::ast::Value::SingleQuotedString(s)
+                            | sqlparser::ast::Value::DoubleQuotedString(s) => s.clone(),
+                            other => other.to_string(),
+                        },
+                        other => other.to_string().trim_matches(['\'', '"']).to_string(),
+                    };
+                    let count: u8 = text.trim().parse().map_err(|_| {
+                        Error::new(
+                            ERR_PARSE_ERROR,
+                            format!("Invalid hypo tiflash replica '{text}'"),
+                        )
+                    })?;
+                    return Ok(AlterTableSpec::HypoTiFlashReplica(count));
+                }
                 if key.value.eq_ignore_ascii_case("sealdb_table_comment") {
                     let text = match value {
                         sqlparser::ast::Expr::Value(v) => match &v.value {
@@ -22374,6 +22933,7 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                     where_clause,
                     fulltext: false,
                     anonymous: idx.name.is_none(),
+                    hypo: false,
                 }))
             }
             TableConstraint::Unique(idx) => Ok(AlterTableSpec::AddIndex(lower_unique_index(idx)?)),
@@ -22412,6 +22972,7 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                     where_clause: None,
                     fulltext: true,
                     anonymous: idx.opt_index_name.is_none(),
+                    hypo: false,
                 }))
             }
             other => Err(Error::unsupported(format!("ALTER TABLE ADD {other}"))),
@@ -22462,6 +23023,7 @@ fn lower_table_indices(constraints: &[TableConstraint]) -> Result<Vec<IndexDef>>
                     where_clause,
                     fulltext: false,
                     anonymous: idx.name.is_none(),
+                    hypo: false,
                 });
             }
             TableConstraint::Unique(idx) => {
@@ -22505,6 +23067,7 @@ fn lower_table_indices(constraints: &[TableConstraint]) -> Result<Vec<IndexDef>>
                     where_clause: None,
                     fulltext: true,
                     anonymous: idx.opt_index_name.is_none(),
+                    hypo: false,
                 });
             }
             other => {
@@ -22587,6 +23150,7 @@ fn lower_unique_index(idx: &sqlparser::ast::UniqueConstraint) -> Result<IndexDef
         where_clause,
         fulltext: false,
         anonymous: idx.index_name.is_none() && idx.name.is_none(),
+        hypo: false,
     })
 }
 
@@ -22662,6 +23226,7 @@ fn lower_primary_key(idx: &sqlparser::ast::PrimaryKeyConstraint) -> Result<Index
         where_clause: take_partial_index_predicate("PRIMARY"),
         fulltext: false,
         anonymous: false,
+        hypo: false,
     })
 }
 
@@ -22813,6 +23378,62 @@ fn apply_charset_introducers(rendered: &str, source: &str) -> String {
         last = *start;
     }
     out.push_str(&rendered[last..]);
+    out
+}
+
+/// Replay source charset introducers on a generated-column expression, whose
+/// restore already prefixes string literals with `_utf8mb4`.
+fn replay_generated_charset_introducers(rendered: &str, source: &str) -> String {
+    let introducers = source_charset_introducers(source);
+    if introducers.is_empty() {
+        return rendered.to_string();
+    }
+    let mut out = String::with_capacity(rendered.len());
+    let bytes = rendered.as_bytes();
+    let mut idx = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'_' && rendered[i..].starts_with("_utf8mb4'") {
+            if idx < introducers.len() {
+                out.push('_');
+                out.push_str(&introducers[idx]);
+                idx += 1;
+            } else {
+                out.push_str("_utf8mb4");
+            }
+            i += "_utf8mb4".len();
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            if idx < introducers.len() {
+                out.push('_');
+                out.push_str(&introducers[idx]);
+                idx += 1;
+            }
+            out.push('\'');
+            i += 1;
+            while i < bytes.len() {
+                let b = bytes[i];
+                out.push(b as char);
+                i += 1;
+                if b == b'\\' && i < bytes.len() {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                } else if b == b'\'' {
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        out.push('\'');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let ch = rendered[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
     out
 }
 

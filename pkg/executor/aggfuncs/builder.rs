@@ -1,4 +1,4 @@
-use super::aggfuncs::AggFunc;
+use super::aggfuncs::{AggFunc, JsonArrayAgg, JsonObjectAgg};
 use super::func_avg::Avg;
 use super::func_bit::{BitAgg, BitKind};
 use super::func_count::Count;
@@ -45,6 +45,15 @@ pub fn build_agg_func(func: &FuncCallExpr, collations: &[CollateMode]) -> Result
             statistical_variance(func, VarianceKind::Pop, Report::Stddev)
         }
         "STDDEV_SAMP" => statistical_variance(func, VarianceKind::Samp, Report::Stddev),
+        "JSON_ARRAYAGG" => {
+            let arg = func.args.first().cloned().unwrap_or(ExprNode::Value(ValueExpr { datum: Datum::Null }));
+            Box::new(JsonArrayAgg::new(arg))
+        }
+        "JSON_OBJECTAGG" => {
+            let key = func.args.first().cloned().unwrap_or(ExprNode::Value(ValueExpr { datum: Datum::Null }));
+            let value = func.args.get(1).cloned().unwrap_or(ExprNode::Value(ValueExpr { datum: Datum::Null }));
+            Box::new(JsonObjectAgg::new(key, value))
+        }
         other => {
             return Err(Error::new(
                 ERR_UNKNOWN_FUNCTION,

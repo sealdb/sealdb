@@ -680,6 +680,24 @@ pub fn alter_table(
             AlterTableSpec::AlterIndexVisibility { name, invisible } => {
                 alter_index_visibility(meta, &snapshot, stmt, name, *invisible, current_db)?
             }
+            AlterTableSpec::HypoTiFlashReplica(count) => {
+                let (schema, table) = resolve_name(&stmt.table, current_db)?;
+                let db = snapshot.schema_by_name(&schema).ok_or_else(|| {
+                    Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'"))
+                })?;
+                let mut info = snapshot
+                    .table_by_name(&schema, &table)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::new(
+                            ERR_NO_SUCH_TABLE,
+                            format!("Table '{schema}.{table}' doesn't exist"),
+                        )
+                    })?;
+                info.hypo_tiflash_replica = *count;
+                meta.update_table(db.id, &info)?;
+                meta.gen_schema_version()?;
+            }
             // ALGORITHM/LOCK and storage table options are accepted and
             // ignored; SealDB DDL is in-place and engine-independent.
             AlterTableSpec::Algorithm(_) | AlterTableSpec::Lock(_) => {}
@@ -4171,6 +4189,7 @@ fn integer_digit_count(value: &sealdb_types::Datum) -> Option<u32> {
 fn year_source_value(value: &sealdb_types::Datum, old_tp: u8) -> Option<i128> {
     match value {
         sealdb_types::Datum::I64(v) => Some(*v as i128),
+        sealdb_types::Datum::Bool(v) => Some(i128::from(*v)),
         sealdb_types::Datum::Year(v) => Some(*v as i128),
         sealdb_types::Datum::U64(v) => Some(*v as i128),
         sealdb_types::Datum::F64(v) => Some(v.round() as i128),
@@ -4341,6 +4360,7 @@ fn integer_overflow_text(
 ) -> Option<String> {
     let fits = |n: i128| n >= min && n <= max;
     match value {
+        sealdb_types::Datum::Bool(_) => None,
         sealdb_types::Datum::Decimal(d) => {
             let text = d.to_string();
             // TiDB converts a negative decimal to an unsigned target before
@@ -4470,6 +4490,7 @@ fn datum_text(value: &sealdb_types::Datum) -> String {
     match value {
         sealdb_types::Datum::Null => "NULL".to_string(),
         sealdb_types::Datum::I64(v) => v.to_string(),
+        sealdb_types::Datum::Bool(v) => v.to_string(),
         sealdb_types::Datum::Year(v) => v.to_string(),
         sealdb_types::Datum::U64(v) => v.to_string(),
         sealdb_types::Datum::F64(v) => sealdb_types::Datum::F64(*v).display(),

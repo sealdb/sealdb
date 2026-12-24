@@ -426,6 +426,9 @@ pub struct IndexDef {
     /// de-duplicates such names against the table (`e` → `e_2`) instead of
     /// reporting a duplicate key name.
     pub anonymous: bool,
+    /// TiDB hypothetical index (`CREATE INDEX … TYPE HYPO`): only exists in
+    /// metadata for plan experiments and is not maintained by DML.
+    pub hypo: bool,
 }
 
 /// `FOREIGN KEY (a, b) REFERENCES t (c, d) ON UPDATE … ON DELETE …`.
@@ -449,8 +452,10 @@ pub struct ForeignKeyDef {
     /// keeps its execution path in the two flags above.
     pub on_update_set_null: bool,
     pub on_update_set_default: bool,
+    pub on_update_restrict: bool,
     pub on_delete_set_null: bool,
     pub on_delete_set_default: bool,
+    pub on_delete_restrict: bool,
 }
 
 impl IndexDef {
@@ -493,6 +498,9 @@ impl IndexDef {
         if self.global {
             ctx.write_str(" /*T![global_index] GLOBAL */");
         }
+        if self.hypo {
+            ctx.write_str(" /* HYPO INDEX */");
+        }
         if let Some(predicate) = &self.where_clause {
             ctx.write_str(" WHERE ");
             ctx.write_str(predicate);
@@ -522,6 +530,9 @@ pub enum ListLiteral {
     Number(String),
     /// Unescaped string / date-like literal content.
     String(String),
+    /// Constant expression (e.g. `to_seconds('2020-09-28 17:03:38')`) evaluated
+    /// when the partition definition is built.
+    Expr(String),
 }
 
 /// One `VALUES IN` entry: `DEFAULT` or a value row (length 1 for plain LIST).
@@ -741,6 +752,8 @@ pub struct CreateTableStmt {
     /// TiDB `AUTO_ID_CACHE [=] n` table option, kept as raw digits so an
     /// out-of-range value reports 1105 instead of a parse error.
     pub auto_id_cache: Option<String>,
+    /// TiDB `AUTO_RANDOM_BASE [=] n` table option.
+    pub auto_random_base: Option<i64>,
     /// TiDB `AUTO_INCREMENT = n` table option: the first auto id, kept as raw
     /// digits so an out-of-range value is rejected instead of wrapping.
     pub auto_increment: Option<String>,
@@ -1036,6 +1049,8 @@ pub struct CreateIndexStmt {
     pub invisible: bool,
     /// TiDB partial index predicate (`... WHERE <predicate>`).
     pub where_clause: Option<String>,
+    /// TiDB hypothetical index (`CREATE INDEX … TYPE HYPO`).
+    pub hypo: bool,
 }
 
 impl CreateIndexStmt {
@@ -1074,6 +1089,9 @@ impl CreateIndexStmt {
         ctx.write_str(")");
         if self.global {
             ctx.write_str(" /*T![global_index] GLOBAL */");
+        }
+        if self.hypo {
+            ctx.write_str(" /* HYPO INDEX */");
         }
         if let Some(predicate) = &self.where_clause {
             ctx.write_str(" WHERE ");
@@ -1329,6 +1347,9 @@ pub enum AlterTableSpec {
     },
     /// `ALTER TABLE t COMMENT [=] '<text>'` (TiDB `AlterTableComment`).
     TableComment(String),
+    /// `ALTER TABLE t SET HYPO TIFLASH REPLICA <n>`: hypothetical TiFlash
+    /// replica count used for plan experiments.
+    HypoTiFlashReplica(u8),
 }
 
 impl AlterTableSpec {
@@ -1833,6 +1854,9 @@ impl AlterTableSpec {
                 if fk.on_update_set_default {
                     ctx.write_str(" ON UPDATE SET DEFAULT");
                 }
+                if fk.on_update_restrict {
+                    ctx.write_str(" ON UPDATE RESTRICT");
+                }
                 if fk.on_delete_cascade {
                     ctx.write_str(" ON DELETE CASCADE");
                 }
@@ -1841,6 +1865,9 @@ impl AlterTableSpec {
                 }
                 if fk.on_delete_set_default {
                     ctx.write_str(" ON DELETE SET DEFAULT");
+                }
+                if fk.on_delete_restrict {
+                    ctx.write_str(" ON DELETE RESTRICT");
                 }
                 Ok(())
             }
@@ -1887,6 +1914,11 @@ impl AlterTableSpec {
                 ctx.write_str("COMMENT = '");
                 ctx.write_str(&comment.replace('\'', "''"));
                 ctx.write_str("'");
+                Ok(())
+            }
+            AlterTableSpec::HypoTiFlashReplica(n) => {
+                ctx.write_str("SET HYPO TIFLASH REPLICA ");
+                ctx.write_str(&n.to_string());
                 Ok(())
             }
             AlterTableSpec::ConvertCharset { charset, collate } => {
@@ -1957,6 +1989,7 @@ fn write_list_in_values(ctx: &mut RestoreCtx, entries: &[ListInEntry]) {
                     match lit {
                         ListLiteral::Null => ctx.write_str("NULL"),
                         ListLiteral::Number(n) => ctx.write_str(n),
+                        ListLiteral::Expr(e) => ctx.write_str(e),
                         ListLiteral::String(s) => {
                             ctx.write_str("'");
                             ctx.write_str(&s.replace('\'', "''"));

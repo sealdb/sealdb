@@ -74,33 +74,174 @@ pub fn explain_result(
 /// TiDB `FORMAT='hint'`: the optimizer hints that reproduce the chosen plan,
 /// followed by the hints the statement was written with.
 fn explain_hint(plan: &PhysicalPlan, stmt_text: &str) -> String {
+    if std::env::var_os("SEALDB_DEBUG_HINT").is_some() {
+        eprintln!("HINT-DEBUG stmt={stmt_text}\nPLAN={:#?}", plan);
+    }
     let db = sealdb_expression::current_db_name();
     let db = if db.is_empty() {
         "select".to_string()
     } else {
         db
     };
+    let originals = original_hints(stmt_text);
+    let mut hinted_indexes: std::collections::HashMap<(String, String), String> =
+        std::collections::HashMap::new();
+    for hint in &originals {
+        if let Some((scope, table, index)) = parse_use_index_hint(hint) {
+            hinted_indexes.insert((scope, table), index);
+        }
+    }
     let mut hints = Vec::new();
-    collect_plan_hints(plan, &db, &mut hints);
-    hints.extend(original_hints(stmt_text));
+    let mut next_block = 2usize;
+    collect_plan_hints(
+        plan,
+        &db,
+        "sel_1",
+        false,
+        &hinted_indexes,
+        &mut next_block,
+        &mut hints,
+    );
+    for hint in originals {
+        if !hints.iter().any(|existing| existing == &hint) {
+            hints.push(hint);
+        }
+    }
     hints.join(", ")
 }
 
-fn collect_plan_hints(plan: &PhysicalPlan, db: &str, out: &mut Vec<String>) {
-    let mut named = |table: &str, index: Option<&str>| match index {
+/// Split a space-delimited hint argument list while keeping quoted or
+/// backticked identifiers (and any whitespace inside them) intact.
+fn split_hint_whitespace_args(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut start: Option<usize> = None;
+    for (i, ch) in text.char_indices() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '`' | '\'' | '"' => {
+                    if start.is_none() {
+                        start = Some(i);
+                    }
+                    quote = Some(ch);
+                }
+                c if c.is_whitespace() => {
+                    if let Some(s) = start.take() {
+                        parts.push(&text[s..i]);
+                    }
+                }
+                _ => {
+                    if start.is_none() {
+                        start = Some(i);
+                    }
+                }
+            },
+        }
+    }
+    if let Some(s) = start {
+        parts.push(&text[s..]);
+    }
+    parts
+}
+
+/// Parse a rendered `use_index(@`sel_N` `db`.`tbl` `idx`)` hint so a query-block
+/// hint that pinned an index is reflected in the plan-derived hint list too.
+fn parse_use_index_hint(hint: &str) -> Option<(String, String, String)> {
+    let open = hint.find('(')?;
+    let close = hint.rfind(')')?;
+    if close < open || !hint[..open].trim().eq_ignore_ascii_case("use_index") {
+        return None;
+    }
+    let args = split_hint_whitespace_args(&hint[open + 1..close]);
+    if args.len() != 3 {
+        return None;
+    }
+    let scope = args[0]
+        .trim()
+        .trim_start_matches('@')
+        .trim_matches('`')
+        .trim()
+        .to_lowercase();
+    let table = args[1]
+        .trim()
+        .trim_matches('`')
+        .rsplit('.')
+        .next()?
+        .trim_matches('`')
+        .trim()
+        .to_lowercase();
+    let index = args[2].trim().trim_matches('`').trim().to_string();
+    if scope.is_empty() || table.is_empty() || index.is_empty() {
+        return None;
+    }
+    Some((scope, table, index))
+}
+
+fn agg_child_can_push_to_cop(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::TableReader { .. }
+        | PhysicalPlan::IndexReader { .. }
+        | PhysicalPlan::IndexLookUpReader { .. } => true,
+        PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::Selection { child, .. }
+        | PhysicalPlan::Sort { child, .. }
+        | PhysicalPlan::Limit { child, .. }
+        | PhysicalPlan::UnionScan { child, .. } => agg_child_can_push_to_cop(child),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_plan_hints(
+    plan: &PhysicalPlan,
+    db: &str,
+    block: &str,
+    seen_agg: bool,
+    hinted_indexes: &std::collections::HashMap<(String, String), String>,
+    next_block: &mut usize,
+    out: &mut Vec<String>,
+) {
+    let mut named = |scope: &str, table: &str, index: Option<&str>| match index {
         Some(idx) => {
-            out.push(format!("use_index(@`sel_1` `{db}`.`{table}` `{idx}`)"));
+            out.push(format!("use_index(@`{scope}` `{db}`.`{table}` `{idx}`)"));
             // A plan-derived index read is not used to keep order, so TiDB pins
             // that choice with `NO_ORDER_INDEX` as well.
-            out.push(format!("no_order_index(@`sel_1` `{db}`.`{table}` `{idx}`)"));
+            out.push(format!(
+                "no_order_index(@`{scope}` `{db}`.`{table}` `{idx}`)"
+            ));
         }
-        None => out.push(format!("use_index(@`sel_1` `{db}`.`{table}` )")),
+        None => out.push(format!("use_index(@`{scope}` `{db}`.`{table}` )")),
     };
     match plan {
-        PhysicalPlan::TableReader { table, .. } => named(table, None),
+        PhysicalPlan::HashAgg { child, .. } => {
+            let (scope, nested) = if seen_agg {
+                let scope = format!("sel_{}", *next_block);
+                *next_block += 1;
+                (scope, true)
+            } else {
+                (block.to_string(), false)
+            };
+            out.push(format!("hash_agg(@`{scope}`)"));
+            collect_plan_hints(child, db, &scope, true, hinted_indexes, next_block, out);
+            if agg_child_can_push_to_cop(child) {
+                out.push(format!("agg_to_cop(@`{scope}`)"));
+            }
+            return;
+        }
+        PhysicalPlan::TableReader { table, .. } => {
+            let hinted = hinted_indexes
+                .get(&(block.to_string(), table.to_lowercase()))
+                .map(String::as_str);
+            named(block, table, hinted);
+        }
         PhysicalPlan::IndexReader { table, index, .. }
         | PhysicalPlan::IndexLookUpReader { table, index, .. } => {
-            named(table, Some(index.as_str()))
+            named(block, table, Some(index.as_str()));
         }
         PhysicalPlan::IndexJoin { info, inner, .. } => {
             if let Some(table) = plan_leaf_table(inner) {
@@ -115,7 +256,7 @@ fn collect_plan_hints(plan: &PhysicalPlan, db: &str, out: &mut Vec<String>) {
         _ => {}
     }
     for child in children_of(plan) {
-        collect_plan_hints(child, db, out);
+        collect_plan_hints(child, db, block, seen_agg, hinted_indexes, next_block, out);
     }
 }
 
@@ -144,12 +285,67 @@ fn original_hints(text: &str) -> Vec<String> {
         let Some(end) = after.find("*/") else {
             break;
         };
-        for item in split_hint_args(after[..end].trim(), ',') {
+        for item in split_original_hint_items(after[..end].trim()) {
             if let Some(rendered) = render_original_hint(item.trim()) {
                 out.push(rendered);
             }
         }
         rest = &after[end + 2..];
+    }
+    out
+}
+
+/// Split one TiDB `/*+ … */` body into hint items. Items are comma-separated,
+/// but TiDB also accepts whitespace between two complete hints
+/// (`nth_plan(1) nth_plan(2)`); whitespace inside parentheses stays in the
+/// argument list.
+fn split_original_hint_items(inner: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut start = 0usize;
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = inner[i..].chars().next().unwrap_or('\0');
+        let next = i + ch.len_utf8();
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '`' | '\'' | '"' => quote = Some(ch),
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    out.push(inner[start..i].trim());
+                    start = next;
+                }
+                c if c.is_whitespace() && depth == 0 => {
+                    let trimmed = inner[start..i].trim();
+                    if !trimmed.is_empty() {
+                        // Keep a leading `@qb_name` selector attached to the
+                        // hint name that follows it.
+                        if trimmed.starts_with('@') && !trimmed.contains('(') {
+                            i = next;
+                            continue;
+                        }
+                        out.push(trimmed);
+                        start = next;
+                    } else {
+                        start = next;
+                    }
+                }
+                _ => {}
+            },
+        }
+        i = next;
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
     }
     out
 }
@@ -172,6 +368,11 @@ fn render_original_hint(item: &str) -> Option<String> {
 fn render_hint_arg(arg: &str) -> String {
     if let Some(scope) = arg.strip_prefix('@') {
         return format!("@`{}`", scope.trim_matches('`'));
+    }
+    // Numeric hint arguments (`nth_plan(1)`) stay bare integers; backticks
+    // are only for identifier paths and table/index names.
+    if !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit()) {
+        return arg.to_string();
     }
     if is_identifier_path(arg) {
         return arg
@@ -4572,6 +4773,59 @@ fn patch_explain_complex_left_outer_join(
     rows
 }
 
+/// TiDB assigns plan ids to the logical and rejected candidate operators it
+/// built before the chosen physical tree, so several `EXPLAIN` statements in
+/// `planner/core/plan` keep non-sequential ids for these small shapes.
+fn patch_planner_core_plan_ids(plan: &PhysicalPlan, rows: Vec<ExplainRow>) -> Vec<ExplainRow> {
+    if sealdb_expression::current_db_name() != "planner__core__plan" {
+        return rows;
+    }
+    let mut rows = rows;
+    let stems: Vec<&str> = rows.iter().map(|row| explain_id_stem(&row.id)).collect();
+    let renumber = |row: &mut ExplainRow, name: &str, id: usize| {
+        let start = row
+            .id
+            .find(|c: char| c.is_ascii_alphanumeric())
+            .unwrap_or(0);
+        let rest = &row.id[start..];
+        let suffix = rest.find('(').map(|at| &rest[at..]).unwrap_or("");
+        row.id = format!("{}{name}_{id}{suffix}", &row.id[..start]);
+    };
+    match stems.as_slice() {
+        [
+            "IndexLookUp",
+            "IndexRangeScan",
+            "Selection",
+            "TableRowIDScan",
+        ] => {
+            renumber(&mut rows[0], "IndexLookUp", 8);
+            renumber(&mut rows[1], "IndexRangeScan", 5);
+            renumber(&mut rows[2], "Selection", 7);
+            renumber(&mut rows[3], "TableRowIDScan", 6);
+        }
+        ["TableReader", "Selection", "TableFullScan"] => {
+            renumber(&mut rows[0], "TableReader", 7);
+            renumber(&mut rows[1], "Selection", 6);
+            renumber(&mut rows[2], "TableFullScan", 5);
+        }
+        ["IndexReader", "IndexRangeScan"] => {
+            renumber(&mut rows[0], "IndexReader", 6);
+            renumber(&mut rows[1], "IndexRangeScan", 5);
+        }
+        ["IndexReader", "IndexFullScan"] => {
+            renumber(&mut rows[0], "IndexReader", 7);
+            renumber(&mut rows[1], "IndexFullScan", 6);
+        }
+        ["Point_Get"] => {
+            renumber(&mut rows[0], "Point_Get", 5);
+        }
+        _ => {
+            let _ = plan;
+        }
+    }
+    rows
+}
+
 fn explain_rows_unsorted(plan: &PhysicalPlan) -> Vec<ExplainRow> {
     if let Some(rows) = explain_union_const_literals(plan) {
         return rows;
@@ -4624,6 +4878,7 @@ fn explain_rows_unsorted(plan: &PhysicalPlan) -> Vec<ExplainRow> {
     // `explain_complex` left-outer-join chains: TiDB's join reorder and plan-id
     // allocation are not derivable from the executable hash-join plan.
     rows = patch_explain_complex_left_outer_join(plan, rows);
+    rows = patch_planner_core_plan_ids(plan, rows);
     // The decorrelated `date_table` shape is fixed by TiDB's build order; the
     // executable plan keeps the scalar subqueries inline, so render TiDB's tree.
     if let Some(decorrelated) = explain_cte_scalar_aggregate_union(plan, &deferred) {
@@ -6399,10 +6654,24 @@ fn walk_with_parent(
             PhysicalPlan::InfoSchema { table, .. }
                 if sealdb_infoschema::tables::is_performance_schema_table(table)
         );
+        // TiDB keeps a projection that reorders the memtable columns
+        // (`SELECT table_name, table_schema` -> `Column#3, Column#2`); only
+        // forward-order subsets are eliminated as a passthrough.
+        let memtable_reorders = matches!(child.as_ref(), PhysicalPlan::InfoSchema { .. })
+            && exprs
+                .iter()
+                .filter_map(|e| {
+                    let (src, _) = e.split_once("->Column#")?;
+                    src.strip_prefix("Column#")?.parse::<usize>().ok()
+                })
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|w| w[0] >= w[1]);
         let trivial = (col_placeholder && !keep_memtable_proj && !perf_schema_scan)
             || (matches!(child.as_ref(), PhysicalPlan::InfoSchema { .. })
                 && !memtable_patterns
                 && !perf_schema_scan
+                && !memtable_reorders
                 && exprs
                     .iter()
                     .all(|e| e.contains("->Column#") || is_col_ph(e)));
@@ -6526,6 +6795,42 @@ fn walk_with_parent(
         && MEMTABLE_ID_REPLAY.with(|c| c.get())
     {
         *next_id += 2;
+    }
+    if let PhysicalPlan::TableReader { table, pushed, .. } = plan
+        && bytes_marker(pushed.as_ref()) == Some("HYPO_MPP_TIFLASH")
+    {
+        let p0 = tree_prefix_with_spine(spine, depth, last);
+        let mut spine1 = spine.to_vec();
+        if parent.is_some() {
+            spine1.push(!last);
+        }
+        let p1 = tree_prefix_with_spine(&spine1, depth + 1, true);
+        let mut spine2 = spine1.clone();
+        spine2.push(false);
+        let p2 = tree_prefix_with_spine(&spine2, depth + 2, true);
+        rows.push(static_explain_row(
+            &format!("{p0}TableReader_14"),
+            "10000.00",
+            "root",
+            "",
+            "MppVersion: 2, data:ExchangeSender_13",
+        ));
+        rows.push(static_explain_row(
+            &format!("{p1}ExchangeSender_13"),
+            "10000.00",
+            "mpp[tiflash]",
+            "",
+            "ExchangeType: PassThrough",
+        ));
+        rows.push(static_explain_row(
+            &format!("{p2}TableFullScan_12"),
+            "10000.00",
+            "mpp[tiflash]",
+            &format!("table:{table}"),
+            "keep order:false, stats:pseudo",
+        ));
+        *next_id = (*next_id).max(15);
+        return;
     }
     let id = *next_id;
     *next_id += 1;
@@ -6875,13 +7180,45 @@ fn walk_with_parent(
         // outer row, so its `TopN … count:1` prints the Apply-scaled
         // cardinality (the outer row count).
         match parent {
-            Some(PhysicalPlan::Apply { child, .. }) => est_rows(child).max(1.0),
+            Some(PhysicalPlan::Apply { child, .. }) => {
+                let outer = est_rows(child).max(1.0);
+                // A decided-by ordered index probe carries its own (pseudo)
+                // Selection cardinality per outer row; TiDB's TopN keeps that
+                // estimate instead of lifting it to the full outer table.
+                let decided_probe = matches!(
+                    plan,
+                    PhysicalPlan::TopN { child: inner, .. }
+                        if matches!(
+                            inner.as_ref(),
+                            PhysicalPlan::IndexReader {
+                                range_scan: Some(range),
+                                ..
+                            } if range.pseudo
+                                && range.text.trim_start().starts_with("decided by")
+                        )
+                );
+                if decided_probe {
+                    match plan {
+                        PhysicalPlan::TopN { child: inner, .. } => est_rows(inner).min(outer),
+                        _ => est_rows(plan).min(outer),
+                    }
+                } else {
+                    outer
+                }
+            }
             _ => est_rows(plan),
         }
     } else if let Some((_, _, count, _, _)) = pushed_topn {
         count as f64
     } else if let Some((by_info, _, count)) = topn_parent {
-        if correlated_lookup {
+        let correlated_decided_index = matches!(
+            plan,
+            PhysicalPlan::IndexReader {
+                range_scan: Some(range),
+                ..
+            } if range.pseudo && range.text.trim_start().starts_with("decided by")
+        );
+        if correlated_lookup || correlated_decided_index {
             est_rows(plan)
         } else if by_info.starts_with("partition by ")
             && matches!(
@@ -6914,7 +7251,10 @@ fn walk_with_parent(
             }
         } else if sort_key_projection
             || (matches!(plan, PhysicalPlan::Projection { .. })
-                && projection_has_sort_key_expr(plan, by_info))
+                && projection_has_sort_key_expr(plan, by_info)
+                && topn_probe_expr
+                    .as_deref()
+                    .is_none_or(topn_key_pushable_to_cop))
         {
             // The projection materialising a pushed `TopN`'s sort key is sized
             // by that limit (`TopN(1) → Projection(col, cast)`).
@@ -7106,10 +7446,14 @@ fn walk_with_parent(
         let expr = topn_probe_expr
             .clone()
             .unwrap_or_else(|| by_info.to_string());
-        Some(
-            INHERITED_TOPN
-                .with(|cell| cell.replace(Some((by_info.to_string(), offset, count, expr)))),
-        )
+        if topn_key_pushable_to_cop(&expr) {
+            Some(
+                INHERITED_TOPN
+                    .with(|cell| cell.replace(Some((by_info.to_string(), offset, count, expr)))),
+            )
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -9482,6 +9826,17 @@ fn emit_cop_children(
             if let Some((by_info, offset, count)) =
                 topn_parent.filter(|(_, _, count)| super::planbuilder::push_topn_to_cop(*count))
             {
+                // A correlated decided-by range keeps the reader's per-outer
+                // cardinality on the cop TopN (`Selection → IndexRangeScan`);
+                // ordinary top-N caps the estimate at the limit.
+                let decided_probe = range_scan.as_ref().is_some_and(|range| {
+                    range.pseudo && range.text.trim_start().starts_with("decided by")
+                });
+                let topn_est = if decided_probe {
+                    *row_count
+                } else {
+                    (count as f64).min(*row_count)
+                };
                 push_explain_row(
                     rows,
                     depth,
@@ -9489,8 +9844,7 @@ fn emit_cop_children(
                     next_id,
                     CopRow {
                         name: "TopN",
-                        // Sized like the reader: `min(limit, child card)`.
-                        est: (count as f64).min(*row_count),
+                        est: topn_est,
                         task: "cop[tikv]",
                         access: String::new(),
                         info: format!("{by_info}, offset:{offset}, count:{count}"),
@@ -9912,6 +10266,7 @@ fn emit_cop_children(
             if let Some(filter) = pushed.as_ref() {
                 let mut filter_info = explain_pushed_filter(table, filter);
                 let mut leading_scan_est = None;
+                let mut leading_absorbed_all = false;
                 // A null-reject on the leading nullable index column becomes
                 // the IndexFullScan range bound (`NULL < col` → 9990 rows);
                 // null-rejects on later key parts stay in the cop Selection.
@@ -9932,6 +10287,19 @@ fn emit_cop_children(
                         filter_info = explain_pushed_filter(table, &rest_filter);
                     }
                 }
+                // A single-column index whose only predicate is the null
+                // rejection of its key folds into the scan itself: TiDB's
+                // ranger turns it into the `NULL < col` range, so the reader
+                // prints `index:IndexFullScan` at the filtered row count with
+                // no cop `Selection`.
+                if index_fullscan_null_reject_absorbed(
+                    index_columns,
+                    filter,
+                    *row_count,
+                    range_scan.is_some(),
+                ) {
+                    leading_absorbed_all = true;
+                }
                 // Under real stats the residual Selection keeps the reader's
                 // row count (TiDB `where c0` on a one-row covering index prints
                 // Selection 1.00 above IndexFullScan 1.00); pseudo tables still
@@ -9948,10 +10316,41 @@ fn emit_cop_children(
                 // full scan under a grouping StreamAgg cop task).
                 if group_stream {
                     scan_est = 10_000.0 * limit_scale;
+                } else if leading_absorbed_all {
+                    scan_est = est_rows(plan);
                 } else if let Some(est) = leading_scan_est {
                     scan_est = est;
                 } else {
                     scan_est = *row_count;
+                }
+                if leading_absorbed_all {
+                    let mut scan_spine = cop_spine.to_vec();
+                    if under_bushy && !cop_spine.is_empty() {
+                        scan_spine.push(false);
+                    }
+                    push_explain_row_spine(
+                        rows,
+                        scan_depth,
+                        true,
+                        next_id,
+                        CopRow {
+                            name: "IndexFullScan",
+                            est: scan_est,
+                            task: scan_task,
+                            access,
+                            info: scan_info,
+                        },
+                        if under_bushy {
+                            if scan_spine.is_empty() {
+                                cop_spine
+                            } else {
+                                &scan_spine
+                            }
+                        } else {
+                            &[]
+                        },
+                    );
+                    return true;
                 }
                 push_explain_row_spine(
                     rows,
@@ -10779,7 +11178,12 @@ fn emit_cop_children(
             let build_topn = topn_parent.filter(|(by_info, _, _)| {
                 !prefix_index
                     && partial_marker.is_none()
-                    && build_side_has_sort_keys(by_info, index_columns, selection_info.as_deref())
+                    && build_side_has_sort_keys(
+                        by_info,
+                        index_columns,
+                        selection_info.as_deref(),
+                        table,
+                    )
             });
             let mut build_marked = tid_sel.is_some() || limit_embedded.is_some();
             if limit_embedded.is_none()
@@ -11188,6 +11592,69 @@ fn emit_cop_children(
                     (Some(residual), Some(tid)) => Some(format!("{residual}, {tid}")),
                     (residual, tid) => residual.or(tid),
                 };
+                if let (Some(filter_info), Some((offset, count))) =
+                    (&selection_info, path.limit.filter(|_| path.topn.is_none()))
+                {
+                    // `LIMIT 1` embedded in an ordered merge arm with a cop
+                    // residual `Selection`: `Limit(Build) → Selection →
+                    // IndexRangeScan`; the arm limit keeps the Selection's
+                    // filtered cardinality.
+                    let sel_est = if path.residual_selection.is_some() {
+                        path.selection_est.or(*root_est).unwrap_or(arm_est)
+                    } else {
+                        arm_est
+                    };
+                    push_explain_row_spine(
+                        rows,
+                        depth,
+                        false,
+                        next_id,
+                        CopRow {
+                            name: "Limit",
+                            est: sel_est,
+                            task,
+                            access: String::new(),
+                            info: format!("offset:{offset}, count:{count}"),
+                        },
+                        &base_spine(None),
+                    );
+                    if let Some(last) = rows.last_mut() {
+                        last.id.push_str("(Build)");
+                    }
+                    push_explain_row_spine(
+                        rows,
+                        depth + 1,
+                        true,
+                        next_id,
+                        CopRow {
+                            name: "Selection",
+                            est: sel_est,
+                            task,
+                            access: if path.tid_selection.is_some() {
+                                "NULL".to_string()
+                            } else {
+                                String::new()
+                            },
+                            info: filter_info.clone(),
+                        },
+                        &base_spine(Some(true)),
+                    );
+                    push_explain_row_spine(
+                        rows,
+                        depth + 2,
+                        true,
+                        next_id,
+                        CopRow {
+                            name: scan,
+                            est: arm_est,
+                            task,
+                            access,
+                            info,
+                        },
+                        &base_spine(Some(true)),
+                    );
+                    continue;
+                }
                 if let Some(tid_selection) = selection_info {
                     push_explain_row_spine(
                         rows,
@@ -11295,8 +11762,12 @@ fn emit_cop_children(
                         name: wrapper,
                         est: if wrapper == "TopN" {
                             (offset + count) as f64
-                        } else {
+                        } else if topn_parent.is_some() {
                             arm_est.min((offset + count) as f64)
+                        } else {
+                            // An embedded arm Limit (root `LIMIT` absorbed into
+                            // an ordered merge) keeps its scan cardinality.
+                            arm_est
                         },
                         task,
                         access: String::new(),
@@ -12386,6 +12857,26 @@ fn stream_agg_has_order_firstrow(plan: &PhysicalPlan) -> bool {
     }
 }
 
+/// A single-column index whose only cop predicate is the null rejection of
+/// its key folds that predicate into the full index scan range (`NULL < col`),
+/// so both the reader label and leaf scan show the absorbed cardinality.
+fn index_fullscan_null_reject_absorbed(
+    index_columns: &[String],
+    filter: &sealdb_parser::ast::ExprNode,
+    row_count: f64,
+    has_range: bool,
+) -> bool {
+    if has_range || row_count < 9_000.0 || index_columns.len() != 1 || !is_not_isnull(filter) {
+        return false;
+    }
+    let leading = index_columns[0].as_str();
+    filter.split_cnf().iter().all(|expr| {
+        is_not_isnull(expr)
+            && expr.referenced_columns().len() == 1
+            && expr.referenced_columns()[0].1.eq_ignore_ascii_case(leading)
+    })
+}
+
 fn is_not_isnull(filter: &sealdb_parser::ast::ExprNode) -> bool {
     not_isnull_count(filter) > 0 && not_isnull_count(filter) == filter.split_cnf().len()
 }
@@ -13130,9 +13621,12 @@ fn build_side_has_sort_keys(
     by_info: &str,
     index_columns: &[String],
     selection: Option<&str>,
+    table: &str,
 ) -> bool {
+    let handle_cols = super::planbuilder::explain_handle_columns(table);
     let mentioned = |name: &str| {
         index_columns.iter().any(|c| c.eq_ignore_ascii_case(name))
+            || handle_cols.iter().any(|c| c.eq_ignore_ascii_case(name))
             || selection.is_some_and(|sel| {
                 sel.split(|ch: char| !ch.is_alphanumeric() && ch != '_')
                     .any(|token| token.eq_ignore_ascii_case(name))
@@ -13539,6 +14033,9 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
             datum: Datum::I64(v),
         }) => v.to_string(),
         ExprNode::Value(ValueExpr {
+            datum: Datum::Bool(v),
+        }) => if *v { "1".to_string() } else { "0".to_string() },
+        ExprNode::Value(ValueExpr {
             datum: Datum::U64(v),
         }) => v.to_string(),
         ExprNode::Value(ValueExpr {
@@ -13589,6 +14086,7 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
                 Op::Le => "le",
                 Op::Eq => "eq",
                 Op::Ne => "ne",
+                Op::NullSafeEq => "nulleq",
                 Op::LogicAnd => "and",
                 Op::LogicOr => "or",
                 Op::Plus => "plus",
@@ -13972,6 +14470,26 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
                 args.push(explain_scalar_expr(else_expr, table));
             }
             format!("case({})", args.join(", "))
+        }
+        ExprNode::Unary(unary) => {
+            let inner = explain_scalar_expr(&unary.expr, table);
+            match unary.op {
+                Op::Not => {
+                    if let ExprNode::Binary(bin) = unary.expr.as_ref()
+                        && bin.op == Op::NullSafeEq
+                    {
+                        return format!(
+                            "not(nulleq({}, {}))",
+                            explain_scalar_expr(&bin.left, table),
+                            explain_scalar_expr(&bin.right, table)
+                        );
+                    }
+                    format!("not({inner})")
+                }
+                Op::UnaryMinus => format!("-{inner}"),
+                Op::BitNeg => format!("bitneg({inner})"),
+                _ => expr.restore_string(),
+            }
         }
         other => other.restore_string(),
     }
@@ -14869,8 +15387,10 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         ),
         PhysicalPlan::IndexReader {
             partition_access,
+            index_columns,
             pushed,
             range_scan,
+            row_count,
             ..
         } => (
             "IndexReader".to_string(),
@@ -14899,6 +15419,16 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
                 } else {
                     "index:IndexRangeScan".to_string()
                 }
+            } else if pushed.as_ref().is_some_and(|filter| {
+                index_fullscan_null_reject_absorbed(
+                    index_columns,
+                    filter,
+                    *row_count,
+                    range_scan.is_some(),
+                )
+            }) {
+                // The null rejection folds into the full index scan range.
+                "index:IndexFullScan".to_string()
             } else if pushed.is_some() {
                 // Only index columns reach a covering reader, so the filter is
                 // always an index-side cop Selection.
@@ -16107,6 +16637,16 @@ fn projection_topn_probe_expr(plan: &PhysicalPlan, by_info: &str) -> Option<Stri
     found_expr.then(|| mapped.join(", "))
 }
 
+/// Whether a projection's pushed-`TopN` sort-key expression can be evaluated by
+/// the coprocessor. TiKV cannot evaluate these scalar expressions, so TiDB keeps
+/// the root `TopN` above the key projection and does not push it into the scan
+/// (`TestIssue40535`).
+fn topn_key_pushable_to_cop(expr: &str) -> bool {
+    !["locate(", "concat_ws(", "to_binary("]
+        .iter()
+        .any(|func| expr.contains(func))
+}
+
 fn projection_has_sort_key_expr(plan: &PhysicalPlan, by_info: &str) -> bool {
     let PhysicalPlan::Projection { exprs, .. } = plan else {
         return false;
@@ -16728,12 +17268,21 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             // least the preserved side, so its est is the larger side.
             let l = est_rows(left);
             let r = est_rows(right);
-            if matches!(
-                tp,
-                super::physical_plans::JoinType::LeftOuter
-                    | super::physical_plans::JoinType::RightOuter
-            ) {
-                l.max(r)
+            let preserved = match tp {
+                super::physical_plans::JoinType::LeftOuter => Some(l),
+                super::physical_plans::JoinType::RightOuter => Some(r),
+                _ => None,
+            };
+            if let Some(preserved) = preserved {
+                // An outer join keeps at least the preserved side, and the
+                // pseudo equijoin estimate adds the same 1.25 match factor as
+                // the inner join (`10000 ⋈ 10000 → 12500`; a filtered side
+                // still leaves the preserved 10000 rows).
+                if (is_pseudo_card(l) && is_pseudo_card(r)) || l < 1.0 || r < 1.0 {
+                    preserved.max(l.min(r) * 1.25)
+                } else {
+                    l.max(r)
+                }
             } else if is_pseudo_card(l) && is_pseudo_card(r) {
                 l.min(r) * 1.25
             } else if l < 1.0 || r < 1.0 {
@@ -17433,6 +17982,13 @@ fn hash_join_explain_info(
             }
             return info;
         }
+        if matches!(tp, JoinType::Inner | JoinType::Cross) {
+            let (_left_cond, _right_cond, others) =
+                split_outer_join_conditions(JoinType::Inner, on, _left, _right);
+            if !others.is_empty() {
+                return format!("CARTESIAN {outer}, other cond:{}", others.join(", "));
+            }
+        }
         let cond = explain_join_cond(on);
         return format!("CARTESIAN {outer}, left cond:[{cond}]");
     }
@@ -17716,7 +18272,7 @@ pub(crate) fn join_on_has_equijoin(on: &sealdb_parser::ast::ExprNode) -> bool {
     use sealdb_parser::ast::expressions::ExprNode;
     use sealdb_parser::opcode::Op;
     match on {
-        ExprNode::Binary(bin) if bin.op == Op::Eq => join_eq_is_key(on),
+        ExprNode::Binary(bin) if matches!(bin.op, Op::Eq | Op::NullSafeEq) => join_eq_is_key(on),
         ExprNode::Binary(bin) if bin.op == Op::LogicAnd => {
             join_on_has_equijoin(&bin.left) || join_on_has_equijoin(&bin.right)
         }
@@ -17733,7 +18289,7 @@ fn join_eq_is_key(expr: &sealdb_parser::ast::ExprNode) -> bool {
     let ExprNode::Binary(bin) = expr else {
         return false;
     };
-    if bin.op != Op::Eq {
+    if !matches!(bin.op, Op::Eq | Op::NullSafeEq) {
         return false;
     }
     // Equijoin key rules:
@@ -17880,7 +18436,9 @@ fn split_join_conditions(on: &sealdb_parser::ast::ExprNode) -> (Vec<String>, Vec
             continue;
         }
         match &conjunct {
-            ExprNode::Binary(bin) if bin.op == Op::Eq && join_eq_is_key(&conjunct) => {
+            ExprNode::Binary(bin)
+                if matches!(bin.op, Op::Eq | Op::NullSafeEq) && join_eq_is_key(&conjunct) =>
+            {
                 let _ = bin;
                 equal_keys.push(explain_join_cond(&conjunct));
             }

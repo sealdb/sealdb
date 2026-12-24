@@ -1452,7 +1452,7 @@ fn compare_bound(value: &Datum, bound: &str, ci: bool) -> Option<Ordering> {
             let b = bound.parse::<f64>().ok()?;
             (*v as f64).partial_cmp(&b)
         }
-        Datum::I64(_) | Datum::Year(_) => {
+        Datum::I64(_) | Datum::Bool(_) | Datum::Year(_) => {
             let v = datum_i64(value)?;
             if let Ok(b) = bound.parse::<i64>() {
                 return Some(v.cmp(&b));

@@ -380,6 +380,10 @@ pub struct SelectStmt {
 pub struct ByItem {
     pub expr: ExprNode,
     pub desc: bool,
+    /// Synthesized by `ResultReorder` (`tidb_enable_ordered_result_mode`): the
+    /// key completes/injects the stable output order rather than an explicit
+    /// user `ORDER BY`.
+    pub reorder: bool,
 }
 
 impl SelectStmt {

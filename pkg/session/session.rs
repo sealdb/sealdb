@@ -92,6 +92,22 @@ impl Drop for DdlJobsGuard {
     }
 }
 
+struct ProfilingGuard;
+
+impl Drop for ProfilingGuard {
+    fn drop(&mut self) {
+        sealdb_infoschema::infoschema::clear_thread_profiling();
+    }
+}
+
+struct SysVarsGuard;
+
+impl Drop for SysVarsGuard {
+    fn drop(&mut self) {
+        sealdb_infoschema::infoschema::clear_thread_variables();
+    }
+}
+
 impl Drop for TempTablesGuard {
     fn drop(&mut self) {
         sealdb_infoschema::infoschema::clear_thread_temp_tables();
@@ -336,6 +352,8 @@ pub struct Session {
     plan_cache_warnings: Mutex<Vec<(i32, String)>>,
     /// Last statement warnings for `SHOW WARNINGS`.
     last_warnings: Mutex<Vec<(i32, String)>>,
+    /// Last statement error (`SHOW ERRORS`).
+    last_error: Mutex<Option<(i32, String)>>,
     /// TiDB `last_plan_from_binding`: whether the last statement's plan came
     /// from a `CREATE BINDING` rewrite.
     last_plan_from_binding: Mutex<bool>,
@@ -465,6 +483,7 @@ impl Session {
             plan_cache_stmts: Mutex::new(HashSet::new()),
             plan_cache_warnings: Mutex::new(Vec::new()),
             last_warnings: Mutex::new(Vec::new()),
+            last_error: Mutex::new(None),
             last_plan_from_binding: Mutex::new(false),
             last_sql_use_alloc: Mutex::new(false),
             binding_note: Mutex::new(None),
@@ -621,7 +640,14 @@ impl Session {
             let parsed =
                 sealdb_parser::with_client_charset(&client_charset, || self.parser.parse_sql(sql));
             sealdb_parser::set_high_not_precedence(false);
-            parsed?
+            match parsed {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    *self.last_error.lock().expect("session last_error lock") =
+                        Some((error.code, error.message.clone()));
+                    return Err(error);
+                }
+            }
         };
         // TiDB `GROUP BY expr ASC|DESC` is a noop: the bridge drops the ordering
         // keyword for sqlparser and reports that the statement used it.
@@ -759,6 +785,8 @@ impl Session {
                             &summary_tables,
                         );
                     }
+                    *self.last_error.lock().expect("session last_error lock") =
+                        Some((error.code, error.message.clone()));
                     return Err(error);
                 }
             };
@@ -1502,20 +1530,40 @@ impl Session {
     /// Publish the domain's DDL jobs for `information_schema.ddl_jobs` on this
     /// thread (the scans materialize eagerly while the statement runs).
     fn publish_ddl_jobs(&self) {
-        let jobs = self
-            .domain
-            .ddl_jobs()
-            .into_iter()
-            .map(|job| sealdb_infoschema::infoschema::DdlJobInfo {
+        let mgr = self.domain.privilege();
+        let caller = sealdb_privilege::thread_user();
+        let roles = sealdb_privilege::thread_active_roles();
+        let mut jobs = Vec::new();
+        for job in self.domain.ddl_jobs() {
+            if let Some(user) = caller.as_ref()
+                && !mgr.request_any_table_verification_with_roles(
+                    user,
+                    &roles,
+                    &job.schema_name,
+                    &job.table_name,
+                )
+            {
+                continue;
+            }
+            let base = sealdb_infoschema::infoschema::DdlJobInfo {
                 id: job.id,
-                db_name: job.schema_name,
-                table_name: job.table_name,
-                job_type: job.tp,
+                db_name: job.schema_name.clone(),
+                table_name: job.table_name.clone(),
+                job_type: job.tp.clone(),
                 schema_state: job.schema_state.as_str().to_string(),
                 state: job.state.as_str().to_string(),
-                query: job.query,
-            })
-            .collect();
+                query: job.query.clone(),
+                start_time: job.start_time,
+                end_time: job.end_time,
+            };
+            jobs.push(base.clone());
+            for subjob in &job.subjobs {
+                jobs.push(sealdb_infoschema::infoschema::DdlJobInfo {
+                    job_type: format!("{} /* subjob */", subjob.tp),
+                    ..base.clone()
+                });
+            }
+        }
         sealdb_infoschema::infoschema::set_thread_ddl_jobs(jobs);
     }
 
@@ -1643,7 +1691,7 @@ impl Session {
     }
 
     fn execute_one(&self, stmt: &Statement) -> Result<QueryResult> {
-        let result = self.execute_one_inner(stmt)?;
+        let result = sealdb_expression::with_statement_now(|| self.execute_one_inner(stmt))?;
         // `EXECUTE` reports the prepared statement's own row count (the inner
         // `execute_one` already recorded it); every other statement records
         // its own. TiDB reports `-1` after a result-set statement.
@@ -3456,12 +3504,19 @@ impl Session {
             drop(mdl_guard);
             return Ok(show_variables_result(self, show));
         }
+        if let Statement::Show(show) = stmt
+            && show.kind == sealdb_parser::ast::ShowStmtKind::Errors
+        {
+            drop(mdl_guard);
+            return Ok(show_errors_result(self));
+        }
         // TiDB resolves an unqualified name against the query block's tables
         // before only_full_group_by is checked (`Column 'a' in field list is
         // ambiguous` wins over 1055).
         validate_statement_ambiguous_columns(stmt, &is, &current_db)?;
         check_group_by_ambiguity(stmt)?;
         check_window_func_arguments(stmt)?;
+        validate_statement_func_arg_counts(stmt)?;
         check_only_full_group_by(self, stmt, &is)?;
         check_collate_on_enum_set(stmt, &current_db, &is)?;
         if let Some(result) = system_var_result(self, stmt)? {
@@ -3487,6 +3542,34 @@ impl Session {
         let _process_guard = ProcessInfoGuard;
         self.publish_ddl_jobs();
         let _ddl_jobs_guard = DdlJobsGuard;
+        let profiling_on = read_session_sysvar(self, "profiling")
+            .is_some_and(|v| set_value_is_on(&v));
+        sealdb_infoschema::infoschema::set_thread_profiling(profiling_on);
+        let _profiling_guard = ProfilingGuard;
+        let session_vars: Vec<(String, String)> = SHOW_VARIABLE_DEFAULTS
+            .iter()
+            .filter_map(|(name, _, _)| {
+                resolve_show_variable(self, name, false).map(|value| ((*name).to_string(), value))
+            })
+            .collect();
+        let global_vars: Vec<(String, String)> = SHOW_VARIABLE_DEFAULTS
+            .iter()
+            .filter_map(|(name, _, _)| {
+                resolve_show_variable(self, name, true).map(|value| ((*name).to_string(), value))
+            })
+            .collect();
+        sealdb_infoschema::infoschema::set_thread_variables(session_vars, global_vars);
+        let utf8mb4_default = self
+            .sysvar_overrides
+            .lock()
+            .expect("session sysvar overrides lock")
+            .get("default_collation_for_utf8mb4")
+            .cloned()
+            .filter(|value| {
+                !value.is_empty() && !value.eq_ignore_ascii_case("DEFAULT")
+            });
+        sealdb_infoschema::infoschema::set_thread_utf8mb4_default_collation(utf8mb4_default);
+        let _sysvars_guard = SysVarsGuard;
         let stats = self.domain.stats();
         let schema_ver = is.schema_meta_version();
         // Prepared EXECUTE may override with the unbound `?` template key.
@@ -4070,19 +4153,26 @@ impl Session {
                 .check_mb4_value_in_utf8
                 .lock()
                 .expect("session check mb4 lock");
+            let build_time_zone = self
+                .time_zone
+                .lock()
+                .expect("session time_zone lock")
+                .clone();
             sealdb_expression::with_charset_checks(
                 build_skip_utf8,
                 build_skip_ascii,
                 build_check_mb4,
                 || {
                     sealdb_expression::with_strict_dml(build_strict, || {
-                        ExecutorBuilder::build(
-                            &plan,
-                            stmt,
-                            Arc::clone(&self.domain),
-                            &current_db,
-                            txn,
-                        )
+                        sealdb_expression::with_time_zone(build_time_zone, || {
+                            ExecutorBuilder::build(
+                                &plan,
+                                stmt,
+                                Arc::clone(&self.domain),
+                                &current_db,
+                                txn,
+                            )
+                        })
                     })
                 },
             )?
@@ -4148,6 +4238,24 @@ impl Session {
             .lock()
             .expect("session auto increment offset lock");
         let tmp_table_limit = self.tmp_table_max_size();
+        let constraint_check_in_place = self
+            .sysvar_overrides
+            .lock()
+            .expect("session sysvar overrides lock")
+            .get("tidb_constraint_check_in_place")
+            .map(|value| {
+                !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false"
+                )
+            })
+            .unwrap_or(true);
+        let defer_unique_check = !constraint_check_in_place
+            && self
+                .txn
+                .lock()
+                .expect("session txn lock")
+                .is_explicit_optimistic();
         let plan_cache_warnings = std::mem::take(
             &mut *self
                 .plan_cache_warnings
@@ -4259,7 +4367,9 @@ impl Session {
         };
         let mut result =
             sealdb_expression::with_charset_checks(skip_utf8, skip_ascii, check_mb4, || {
-                sealdb_planner::with_foreign_key_checks(foreign_key_checks, run_exec)
+                sealdb_planner::with_foreign_key_checks(foreign_key_checks, || {
+                sealdb_executor::insert::with_defer_unique_check(defer_unique_check, run_exec)
+            })
             });
         if let Some(txn) = &statement_savepoint {
             if result.is_err() {
@@ -8408,6 +8518,35 @@ fn show_warnings_result(session: &Session) -> QueryResult {
     }
 }
 
+/// `SHOW ERRORS`: the last statement error recorded on this session.
+fn show_errors_result(session: &Session) -> QueryResult {
+    let error = session
+        .last_error
+        .lock()
+        .expect("session last_error lock")
+        .clone();
+    QueryResult {
+        columns: vec![
+            "Level".to_string(),
+            "Code".to_string(),
+            "Message".to_string(),
+        ],
+        rows: error
+            .into_iter()
+            .map(|(code, message)| {
+                vec![
+                    sealdb_types::Datum::Bytes(b"Error".to_vec()),
+                    sealdb_types::Datum::I64(code as i64),
+                    sealdb_types::Datum::Bytes(message.into_bytes()),
+                ]
+            })
+            .collect(),
+        warnings: Vec::new(),
+        affected_rows: 0,
+        info: String::new(),
+    }
+}
+
 /// MySQL-style OPTIMIZE/REPAIR TABLE status rows: Table, Op, Msg_type, Msg_text.
 fn table_status_result(op: &str, tables: &[TableName], current_db: &str) -> QueryResult {
     let columns = vec![
@@ -10596,6 +10735,260 @@ fn resolve_agg_bare_columns(select: &mut SelectStmt) -> bool {
 /// and `NTILE(n)` / `NTH_VALUE(expr, n)` need a constant `n` that is neither
 /// `0` nor NULL-invalid (`NULL` itself is allowed). A failing argument is
 /// Error 1210 "Incorrect arguments to <fn>".
+/// TiDB validates native builtin parameter counts while building the
+/// expression tree, so an invalid call fails even when no row is read (e.g.
+/// `UPDATE empty SET doc = JSON_SET(doc)`). Mirror `check_arg_count` over the
+/// statement's expressions before the plan is executed.
+fn validate_statement_func_arg_counts(stmt: &Statement) -> Result<()> {
+    match stmt {
+        Statement::Select(select) => validate_select_func_arg_counts(select),
+        Statement::SetOpr(set) => validate_setopr_func_arg_counts(set),
+        Statement::Explain(explain) => validate_statement_func_arg_counts(&explain.stmt),
+        Statement::Insert(insert) => {
+            if let Some(with) = &insert.with {
+                validate_with_func_arg_counts(with)?;
+            }
+            for row in &insert.rows {
+                for expr in row {
+                    validate_expr_func_arg_counts(expr)?;
+                }
+            }
+            if let Some(select) = &insert.select {
+                validate_select_func_arg_counts(select)?;
+            }
+            if let Some(set) = &insert.select_set {
+                validate_setopr_func_arg_counts(set)?;
+            }
+            for assignment in &insert.on_duplicate {
+                validate_expr_func_arg_counts(&assignment.expr)?;
+            }
+            Ok(())
+        }
+        Statement::Update(update) => {
+            if let Some(with) = &update.with {
+                validate_with_func_arg_counts(with)?;
+            }
+            for assignment in &update.list {
+                validate_expr_func_arg_counts(&assignment.expr)?;
+            }
+            if let Some(selection) = &update.selection {
+                validate_expr_func_arg_counts(selection)?;
+            }
+            if let Some(join) = &update.join {
+                validate_expr_func_arg_counts(&join.on)?;
+            }
+            for join in &update.additional_joins {
+                validate_expr_func_arg_counts(&join.on)?;
+            }
+            for item in &update.order_by {
+                validate_expr_func_arg_counts(&item.expr)?;
+            }
+            if let Some(cond) = &update.check_option_where {
+                validate_expr_func_arg_counts(cond)?;
+            }
+            Ok(())
+        }
+        Statement::Delete(delete) => {
+            if let Some(with) = &delete.with {
+                validate_with_func_arg_counts(with)?;
+            }
+            if let Some(selection) = &delete.selection {
+                validate_expr_func_arg_counts(selection)?;
+            }
+            if let Some(join) = &delete.join {
+                validate_expr_func_arg_counts(&join.on)?;
+            }
+            for join in &delete.additional_joins {
+                validate_expr_func_arg_counts(&join.on)?;
+            }
+            for item in &delete.order_by {
+                validate_expr_func_arg_counts(&item.expr)?;
+            }
+            Ok(())
+        }
+        Statement::Do(do_stmt) => {
+            for expr in &do_stmt.exprs {
+                validate_expr_func_arg_counts(expr)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_with_func_arg_counts(with: &WithClause) -> Result<()> {
+    for cte in &with.ctes {
+        validate_select_func_arg_counts(&cte.query)?;
+        if let Some((_, rec)) = &cte.recursive {
+            validate_select_func_arg_counts(rec)?;
+        }
+        for (_, arm) in &cte.set_rest {
+            validate_select_func_arg_counts(arm)?;
+        }
+        for (_, rec) in &cte.recursive_rest {
+            validate_select_func_arg_counts(rec)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_setopr_func_arg_counts(set: &SetOprStmt) -> Result<()> {
+    if let Some(with) = &set.with {
+        validate_with_func_arg_counts(with)?;
+    }
+    validate_select_func_arg_counts(&set.first)?;
+    for (_, arm) in &set.rest {
+        validate_select_func_arg_counts(arm)?;
+    }
+    for item in &set.order_by {
+        validate_expr_func_arg_counts(&item.expr)?;
+    }
+    Ok(())
+}
+
+fn validate_select_func_arg_counts(select: &SelectStmt) -> Result<()> {
+    if let Some(with) = &select.with {
+        validate_with_func_arg_counts(with)?;
+    }
+    for field in &select.fields {
+        validate_expr_func_arg_counts(&field.expr)?;
+    }
+    if let Some(selection) = &select.selection {
+        validate_expr_func_arg_counts(selection)?;
+    }
+    for expr in &select.group_by {
+        validate_expr_func_arg_counts(expr)?;
+    }
+    if let Some(having) = &select.having {
+        validate_expr_func_arg_counts(having)?;
+    }
+    for item in &select.order_by {
+        validate_expr_func_arg_counts(&item.expr)?;
+    }
+    for join in &select.joins {
+        validate_expr_func_arg_counts(&join.on)?;
+    }
+    if let Some(item) = &select.from_item {
+        validate_from_item_func_arg_counts(item)?;
+    }
+    Ok(())
+}
+
+fn validate_from_item_func_arg_counts(item: &sealdb_parser::ast::FromItem) -> Result<()> {
+    match item {
+        sealdb_parser::ast::FromItem::Table(_) => Ok(()),
+        sealdb_parser::ast::FromItem::Join { left, right, on, .. } => {
+            validate_from_item_func_arg_counts(left)?;
+            validate_from_item_func_arg_counts(right)?;
+            validate_expr_func_arg_counts(on)
+        }
+    }
+}
+
+fn validate_expr_func_arg_counts(expr: &ExprNode) -> Result<()> {
+    match expr {
+        ExprNode::Value(_) | ExprNode::Column(_) => Ok(()),
+        ExprNode::Func(func) => {
+            if sealdb_expression::check_arg_count(&func.name, func.args.len()).is_err() {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+                    format!(
+                        "Incorrect parameter count in the call to native function '{}'",
+                        func.name.to_ascii_lowercase()
+                    ),
+                ));
+            }
+            for arg in &func.args {
+                validate_expr_func_arg_counts(arg)?;
+            }
+            for (key, _) in &func.order_by {
+                validate_expr_func_arg_counts(key)?;
+            }
+            Ok(())
+        }
+        ExprNode::Binary(binary) => {
+            validate_expr_func_arg_counts(&binary.left)?;
+            validate_expr_func_arg_counts(&binary.right)
+        }
+        ExprNode::Unary(unary) => validate_expr_func_arg_counts(&unary.expr),
+        ExprNode::Cast(cast) => validate_expr_func_arg_counts(&cast.expr),
+        ExprNode::IsNull(is_null) => validate_expr_func_arg_counts(&is_null.expr),
+        ExprNode::InList(list) => {
+            validate_expr_func_arg_counts(&list.expr)?;
+            for item in &list.list {
+                validate_expr_func_arg_counts(item)?;
+            }
+            Ok(())
+        }
+        ExprNode::Between(between) => {
+            validate_expr_func_arg_counts(&between.expr)?;
+            validate_expr_func_arg_counts(&between.low)?;
+            validate_expr_func_arg_counts(&between.high)
+        }
+        ExprNode::Like(like) => {
+            validate_expr_func_arg_counts(&like.expr)?;
+            validate_expr_func_arg_counts(&like.pattern)
+        }
+        ExprNode::Case(case) => {
+            if let Some(operand) = &case.operand {
+                validate_expr_func_arg_counts(operand)?;
+            }
+            for (when_expr, then_expr) in &case.when_then {
+                validate_expr_func_arg_counts(when_expr)?;
+                validate_expr_func_arg_counts(then_expr)?;
+            }
+            if let Some(else_expr) = &case.else_expr {
+                validate_expr_func_arg_counts(else_expr)?;
+            }
+            Ok(())
+        }
+        ExprNode::Row(row) => {
+            for item in &row.exprs {
+                validate_expr_func_arg_counts(item)?;
+            }
+            Ok(())
+        }
+        ExprNode::Exists(exists) => {
+            for select in exists.query.selects() {
+                validate_select_func_arg_counts(select)?;
+            }
+            Ok(())
+        }
+        ExprNode::ScalarSubquery(subquery) => {
+            for select in subquery.query.selects() {
+                validate_select_func_arg_counts(select)?;
+            }
+            Ok(())
+        }
+        ExprNode::InSubquery(subquery) => {
+            validate_expr_func_arg_counts(&subquery.expr)?;
+            for select in subquery.query.selects() {
+                validate_select_func_arg_counts(select)?;
+            }
+            Ok(())
+        }
+        ExprNode::QuantifiedCmp(cmp) => {
+            validate_expr_func_arg_counts(&cmp.expr)?;
+            for select in cmp.query.selects() {
+                validate_select_func_arg_counts(select)?;
+            }
+            Ok(())
+        }
+        ExprNode::Window(window) => {
+            for arg in &window.args {
+                validate_expr_func_arg_counts(arg)?;
+            }
+            for expr in &window.spec.partition_by {
+                validate_expr_func_arg_counts(expr)?;
+            }
+            for item in &window.spec.order_by {
+                validate_expr_func_arg_counts(&item.expr)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 fn check_window_func_arguments(stmt: &Statement) -> Result<()> {
     let select = match stmt {
         Statement::Select(s) => s,
@@ -16286,7 +16679,11 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                 session.domain.set_shard_allocate_step(step);
             }
             "tidb_enable_auto_analyze" => {
-                let on = matches!(value.to_ascii_lowercase().as_str(), "1" | "on" | "true");
+                let on = if value.eq_ignore_ascii_case("DEFAULT") {
+                    true
+                } else {
+                    matches!(value.to_ascii_lowercase().as_str(), "1" | "on" | "true")
+                };
                 *session
                     .enable_auto_analyze
                     .lock()
@@ -17461,7 +17858,11 @@ fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i
                 .set_global_sql_mode(expand_sql_mode_alias(&value));
         }
         "tidb_enable_auto_analyze" => {
-            let on = matches!(value.to_ascii_lowercase().as_str(), "1" | "on" | "true");
+            let on = if value.eq_ignore_ascii_case("DEFAULT") {
+                true
+            } else {
+                matches!(value.to_ascii_lowercase().as_str(), "1" | "on" | "true")
+            };
             session.domain.set_global_enable_auto_analyze(on);
         }
         "tidb_enable_check_constraint" => {
@@ -17583,7 +17984,38 @@ fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i
         }
         // System-wide memory OOM policy; SealDB tracks per session, so accept
         // the assignment without persisting a domain-wide default.
-        "tidb_mem_oom_action" | "tidb_enable_tmp_storage_on_oom" => {}
+        "tidb_enable_tmp_storage_on_oom" => {}
+        "tidb_enable_async_commit"
+        | "tidb_enable_1pc"
+        | "tidb_row_format_version"
+        | "tidb_mem_oom_action"
+        | "tidb_txn_assertion_level"
+        | "tidb_enable_mutation_checker"
+        | "tidb_pessimistic_txn_fair_locking"
+        | "tidb_retry_limit" => {
+            let is_flag = matches!(
+                name,
+                "tidb_enable_async_commit"
+                    | "tidb_enable_1pc"
+                    | "tidb_enable_mutation_checker"
+                    | "tidb_pessimistic_txn_fair_locking"
+            );
+            let normalized = if value.eq_ignore_ascii_case("DEFAULT") {
+                SHOW_VARIABLE_DEFAULTS
+                    .iter()
+                    .find_map(|(var, default, _)| (*var == name).then_some((*default).to_string()))
+                    .unwrap_or_else(|| value.to_string())
+            } else if is_flag {
+                let on = parse_sysvar_flag(name, value)?;
+                if on { "ON" } else { "OFF" }.to_string()
+            } else {
+                value.to_string()
+            };
+            session
+                .domain
+                .set_global_override(name, Some(normalized));
+            return Ok(warnings);
+        }
         "tidb_mem_quota_query" => {}
         "auto_increment_increment" | "auto_increment_offset" => {}
         // TiDB scheduler/cache knobs with no observable effect here.
@@ -18247,6 +18679,7 @@ fn system_var_result(session: &Session, stmt: &Statement) -> Result<Option<Query
 fn literal_field_name(datum: &sealdb_types::Datum) -> String {
     match datum {
         sealdb_types::Datum::I64(n) => n.to_string(),
+        sealdb_types::Datum::Bool(b) => if *b { "1" } else { "0" }.into(),
         sealdb_types::Datum::Year(n) => n.to_string(),
         sealdb_types::Datum::U64(n) => n.to_string(),
         sealdb_types::Datum::F64(n) => n.to_string(),
@@ -19737,6 +20170,7 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
     ("password_reuse_interval", "0", VarKind::Text),
     ("query_cache_size", "1048576", VarKind::Text),
     ("query_cache_type", "OFF", VarKind::Text),
+    ("profiling", "OFF", VarKind::Flag),
     (
         "sql_mode",
         "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION",
@@ -19757,8 +20191,17 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
     ("tidb_enable_fast_table_check", "ON", VarKind::Flag),
     ("tidb_batch_pending_tiflash_count", "6", VarKind::Text),
     ("tidb_capture_plan_baselines", "OFF", VarKind::Flag),
+    ("tidb_constraint_check_in_place", "ON", VarKind::Flag),
     ("tidb_cost_model_version", "2", VarKind::Text),
     ("tidb_enable_auto_analyze", "ON", VarKind::Flag),
+    ("tidb_retry_limit", "10", VarKind::Text),
+    ("tidb_row_format_version", "1", VarKind::Text),
+    ("tidb_enable_async_commit", "OFF", VarKind::Flag),
+    ("tidb_enable_1pc", "OFF", VarKind::Flag),
+    ("tidb_mem_oom_action", "CANCEL", VarKind::Text),
+    ("tidb_txn_assertion_level", "OFF", VarKind::Text),
+    ("tidb_enable_mutation_checker", "OFF", VarKind::Flag),
+    ("tidb_pessimistic_txn_fair_locking", "OFF", VarKind::Flag),
     (
         "tidb_enable_auto_increment_in_generated",
         "OFF",
@@ -20231,7 +20674,24 @@ fn record_sysvar_override(session: &Session, name: &str, value: &str) {
 
 /// Current value of a known system variable in `scope`, or `None` when the
 /// variable is unknown (so `SHOW VARIABLES LIKE` can select nothing).
+/// Password-like sysvars whose non-empty value is masked as `******`.
+fn is_masked_show_variable(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authentication_ldap_sasl_bind_root_pwd" | "authentication_ldap_simple_bind_root_pwd"
+    )
+}
+
 fn resolve_show_variable(session: &Session, name: &str, global: bool) -> Option<String> {
+    let value = resolve_show_variable_raw(session, name, global)?;
+    if is_masked_show_variable(name) && !value.is_empty() {
+        Some("******".to_string())
+    } else {
+        Some(value)
+    }
+}
+
+fn resolve_show_variable_raw(session: &Session, name: &str, global: bool) -> Option<String> {
     // Typed getters expose `1`/`0` for `@@name`; `SHOW VARIABLES` spells flag
     // variables `ON`/`OFF` (TiDB `SysVar.Visibility`).
     let normalize = |value: String| {

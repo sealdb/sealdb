@@ -319,6 +319,9 @@ pub struct TableInfo {
     /// `SHOW CREATE TABLE` and `information_schema.tables.TABLE_COMMENT`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comment: String,
+    /// TiDB hypothetical TiFlash replica count (`SET HYPO TIFLASH REPLICA n`).
+    #[serde(default)]
+    pub hypo_tiflash_replica: u8,
 }
 
 /// One `CHECK` constraint captured at CREATE TABLE time.
@@ -378,7 +381,11 @@ pub struct ForeignKeyInfo {
     #[serde(default)]
     pub on_update_set_null: bool,
     #[serde(default)]
+    pub on_update_restrict: bool,
+    #[serde(default)]
     pub on_delete_set_null: bool,
+    #[serde(default)]
+    pub on_delete_restrict: bool,
     /// Created while `tidb_enable_foreign_key` was OFF; rendered with the
     /// `/* FOREIGN KEY INVALID */` marker and not enforced.
     #[serde(default)]
@@ -419,6 +426,7 @@ impl TableInfo {
             checks: Vec::new(),
             placement_policy: None,
             comment: String::new(),
+            hypo_tiflash_replica: 0,
         }
     }
 

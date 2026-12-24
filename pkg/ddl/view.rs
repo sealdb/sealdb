@@ -600,6 +600,7 @@ pub fn create_view(
         shard_row_id_bits: None,
         pre_split_regions: None,
         auto_id_cache: None,
+        auto_random_base: None,
         auto_increment: None,
         refer_table: None,
         select: None,

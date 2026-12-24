@@ -51,8 +51,8 @@ pub use evaluator::{
     with_allow_auto_random_explicit_insert, with_allow_write_row_id, with_ambiguous_take_first,
     with_block_encryption_mode, with_charset_checks, with_collation, with_collation_ci,
     with_current_db, with_default_expr_eval, with_div_by_zero_mode, with_index_dst_double,
-    with_insert_value_eval, with_sql_mode, with_strict_dml, with_strict_double_type_check,
-    with_strict_not_null_check, with_time_zone, with_user_vars,
+    with_insert_value_eval, with_sql_mode, with_statement_now, with_strict_dml,
+    with_strict_double_type_check, with_strict_not_null_check, with_time_zone, with_user_vars,
 };
 pub use funcs::{FuncCategory, FuncMeta, builtin_list, check_arg_count, implemented_names, lookup};
 pub use sealdb_util::collate::CollateMode;

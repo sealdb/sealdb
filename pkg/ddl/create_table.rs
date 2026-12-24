@@ -1204,7 +1204,7 @@ fn unquoted_default(field_type: &FieldType, trimmed: &str) -> Option<String> {
     match field_type.eval_type() {
         EvalType::Int => {
             if literal.is_integer {
-                Some(literal.text.to_string())
+                Some(format!("'{}'", literal.text))
             } else {
                 round_integer_literal(literal.text).map(|v| format!("'{v}'"))
             }
@@ -2101,11 +2101,25 @@ pub fn build_table_info_with_defaults(
     if let Some(regions) = stmt.pre_split_regions {
         info.pre_split_regions = regions as u8;
     }
+    // TiDB clamps PRE_SPLIT_REGIONS to the sharding bits (`SHARD_ROW_ID_BITS`,
+    // else the AUTO_RANDOM column's shard bits).
+    let sharding_bits = if info.shard_row_id_bits > 0 {
+        info.shard_row_id_bits
+    } else {
+        info.columns
+            .iter()
+            .find_map(|col| col.auto_random)
+            .unwrap_or(0) as u8
+    };
+    if info.pre_split_regions > sharding_bits {
+        info.pre_split_regions = sharding_bits;
+    }
     // TiDB `AUTO_ID_CACHE`: the value must fit int64 (1105 otherwise, reported
     // with the whole DDL as a plain unknown error).
     if let Some(raw) = &stmt.auto_id_cache {
         info.auto_id_cache = Some(parse_auto_id_cache(raw)?);
     }
+    info.auto_random_base = stmt.auto_random_base;
     // TiDB `AUTO_INCREMENT = n`: the first id the table hands out. TiDB stores
     // it as `TableInfo.AutoIncID`; negativity is 1064.
     if let Some(raw) = &stmt.auto_increment {
@@ -2268,7 +2282,8 @@ pub fn build_table_info_with_defaults(
                 .with_global(index.global)
                 .with_invisible(index.invisible)
                 .with_where_clause(index.where_clause.clone())
-                .with_comment(index.comment.clone()),
+                .with_comment(index.comment.clone())
+                .with_hypo(index.hypo),
         );
         info.max_idx_id = info.max_idx_id.max(idx_id);
         for c in &mut info.columns {
@@ -3038,7 +3053,9 @@ pub(crate) fn add_foreign_key(
         on_update_cascade: fk.on_update_cascade,
         on_delete_cascade: fk.on_delete_cascade,
         on_update_set_null: fk.on_update_set_null,
+        on_update_restrict: fk.on_update_restrict,
         on_delete_set_null: fk.on_delete_set_null,
+        on_delete_restrict: fk.on_delete_restrict,
         invalid: !sealdb_meta::foreign_key_enabled(),
     });
     Ok(())
@@ -3161,14 +3178,14 @@ pub(crate) fn columns_from_select(
 /// One `FROM` / `JOIN` source: a physical table or a CTE in scope.
 struct SelectSource {
     table: String,
-    columns: Vec<(String, String)>,
+    columns: Vec<(String, String, bool)>,
 }
 
 fn columns_from_select_scoped(
     is: &InfoSchema,
     select: &SelectStmt,
     current_db: &str,
-    outer_scope: &HashMap<String, Vec<(String, String)>>,
+    outer_scope: &HashMap<String, Vec<(String, String, bool)>>,
 ) -> Result<Vec<ColumnDef>> {
     let mut scope = outer_scope.clone();
     // CTE bodies see only preceding sibling CTEs; their output names/types are
@@ -3191,7 +3208,7 @@ fn columns_from_select_scoped(
             scope.insert(
                 cte.name.to_ascii_lowercase(),
                 cols.into_iter()
-                    .map(|col| (col.name, col.type_name))
+                    .map(|col| (col.name, col.type_name, col.not_null))
                     .collect(),
             );
         }
@@ -3205,8 +3222,8 @@ fn columns_from_select_scoped(
                 return Err(Error::unsupported("CREATE TABLE AS SELECT * without FROM"));
             }
             for source in &sources {
-                for (name, type_name) in &source.columns {
-                    push_select_column(&mut cols, name, type_name.clone(), false)?;
+                for (name, type_name, not_null) in &source.columns {
+                    push_select_column(&mut cols, name, type_name.clone(), *not_null)?;
                 }
             }
             continue;
@@ -3222,18 +3239,19 @@ fn columns_from_select_scoped(
                 .ok_or_else(|| {
                     Error::new(ERR_NO_SUCH_TABLE, format!("Table '{hint}' doesn't exist"))
                 })?;
-            for (name, type_name) in &source.columns {
-                push_select_column(&mut cols, name, type_name.clone(), false)?;
+            for (name, type_name, not_null) in &source.columns {
+                push_select_column(&mut cols, name, type_name.clone(), *not_null)?;
             }
             continue;
         }
         let name = select_field_name(field, i);
-        let type_name = type_name_from_expr(&field.expr, &sources, &using_coalesced)?;
+        let (type_name, not_null) =
+            type_name_from_expr(&field.expr, &sources, &using_coalesced)?;
         push_select_column(
             &mut cols,
             &name,
             type_name,
-            expr_is_not_null_constant(&field.expr),
+            not_null || expr_is_not_null_constant(&field.expr),
         )?;
     }
     if cols.is_empty() {
@@ -3294,7 +3312,7 @@ fn select_sources(
     is: &InfoSchema,
     select: &SelectStmt,
     current_db: &str,
-    scope: &HashMap<String, Vec<(String, String)>>,
+    scope: &HashMap<String, Vec<(String, String, bool)>>,
 ) -> Result<Vec<SelectSource>> {
     let mut sources = Vec::new();
     for table in select.join_tables() {
@@ -3317,7 +3335,13 @@ fn select_sources(
             columns: info
                 .columns
                 .iter()
-                .map(|col| (col.name.o().to_string(), col.field_type.type_name()))
+                .map(|col| {
+                    (
+                        col.name.o().to_string(),
+                        col.field_type.type_name(),
+                        col.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0,
+                    )
+                })
                 .collect(),
         });
     }
@@ -3355,16 +3379,24 @@ fn type_name_from_expr(
     expr: &ExprNode,
     sources: &[SelectSource],
     using_coalesced: &std::collections::HashSet<(String, String)>,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     match expr {
-        ExprNode::Column(col) => Ok(lookup_select_column(col, sources, using_coalesced)?),
-        ExprNode::Cast(cast) => Ok(cast_view_type_name(&cast.target)),
-        ExprNode::Value(ValueExpr { datum }) => Ok(type_name_from_datum(datum).to_string()),
-        ExprNode::Func(func) if func.name.eq_ignore_ascii_case("COUNT") => Ok("bigint".to_string()),
-        ExprNode::Func(func) if func.name.eq_ignore_ascii_case("SUM") => Ok("decimal".to_string()),
-        ExprNode::Func(func) if func.name.eq_ignore_ascii_case("AVG") => Ok("double".to_string()),
-        ExprNode::Window(_) => Ok("bigint".to_string()),
-        _ => Ok("varchar".to_string()),
+        ExprNode::Column(col) => lookup_select_column(col, sources, using_coalesced),
+        ExprNode::Cast(cast) => Ok((cast_view_type_name(&cast.target), false)),
+        ExprNode::Value(ValueExpr { datum }) => {
+            Ok((type_name_from_datum(datum).to_string(), false))
+        }
+        ExprNode::Func(func) if func.name.eq_ignore_ascii_case("COUNT") => {
+            Ok(("bigint".to_string(), false))
+        }
+        ExprNode::Func(func) if func.name.eq_ignore_ascii_case("SUM") => {
+            Ok(("decimal".to_string(), false))
+        }
+        ExprNode::Func(func) if func.name.eq_ignore_ascii_case("AVG") => {
+            Ok(("double".to_string(), false))
+        }
+        ExprNode::Window(_) => Ok(("bigint".to_string(), false)),
+        _ => Ok(("varchar".to_string(), false)),
     }
 }
 
@@ -3385,7 +3417,7 @@ fn lookup_select_column(
     col: &ColumnNameExpr,
     sources: &[SelectSource],
     using_coalesced: &std::collections::HashSet<(String, String)>,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let hinted = col.table.as_deref();
     let mut found = None;
     for source in sources {
@@ -3394,10 +3426,10 @@ fn lookup_select_column(
         {
             continue;
         }
-        if let Some((_, type_name)) = source
+        if let Some((_, type_name, not_null)) = source
             .columns
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&col.name))
+            .find(|(name, _, _)| name.eq_ignore_ascii_case(&col.name))
         {
             if found.is_some()
                 && hinted.is_none()
@@ -3411,7 +3443,7 @@ fn lookup_select_column(
                     format!("Column '{0}' in field list is ambiguous", col.name),
                 ));
             }
-            found = Some(type_name.clone());
+            found = Some((type_name.clone(), *not_null));
         }
     }
     found.ok_or_else(|| {
@@ -3474,11 +3506,11 @@ fn coalesced_join_columns(
                     let Some(rs) = source_columns(sources, r) else {
                         continue;
                     };
-                    for (name, _) in &rs.columns {
+                    for (name, _, _) in &rs.columns {
                         if ls
                             .columns
                             .iter()
-                            .any(|(ln, _)| ln.eq_ignore_ascii_case(name))
+                            .any(|(ln, _, _)| ln.eq_ignore_ascii_case(name))
                         {
                             merged.insert((r.clone(), name.to_ascii_lowercase()));
                         }
@@ -3506,12 +3538,12 @@ fn coalesced_join_columns(
                 let matching: Vec<String> = rs
                     .columns
                     .iter()
-                    .filter(|(name, _)| {
+                    .filter(|(name, _, _)| {
                         ls.columns
                             .iter()
-                            .any(|(ln, _)| ln.eq_ignore_ascii_case(name))
+                            .any(|(ln, _, _)| ln.eq_ignore_ascii_case(name))
                     })
-                    .map(|(name, _)| name.to_ascii_lowercase())
+                    .map(|(name, _, _)| name.to_ascii_lowercase())
                     .collect();
                 for col in matching {
                     merged.insert((right.clone(), col));
@@ -3526,12 +3558,15 @@ fn type_name_from_datum(datum: &Datum) -> &'static str {
     match datum {
         // TiDB types integer literals as `bigint` (constant fold keeps the
         // longlong type in CTAS / view column metadata).
-        Datum::I64(_) | Datum::Year(_) | Datum::U64(_) => "bigint",
+        Datum::I64(_) | Datum::Bool(_) | Datum::Year(_) | Datum::U64(_) => "bigint",
         Datum::Bit(_) => "int",
         Datum::F64(_) => "double",
         Datum::Decimal(_) => "decimal",
         Datum::Time(_) => "datetime",
-        Datum::Bytes(_) | Datum::Null | Datum::Enum(_) => "varchar",
+        // TiDB types a bare NULL select item as `binary(0)` (varchar(0) with
+        // the binary charset in MySQL's column metadata).
+        Datum::Null => "binary(0)",
+        Datum::Bytes(_) | Datum::Enum(_) => "varchar",
     }
 }
 

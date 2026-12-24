@@ -24,7 +24,7 @@ pub fn create_table(
         .schema_by_name(&schema)
         .ok_or_else(|| Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'")))?;
     let table_id = meta.gen_global_id()?;
-    let info = if let Some(refer) = &stmt.refer_table {
+    let mut info = if let Some(refer) = &stmt.refer_table {
         let (ref_schema, ref_table) = resolve_name(refer, current_db)?;
         let refer_info = is.table_by_name(&ref_schema, &ref_table).ok_or_else(|| {
             Error::new(
@@ -93,6 +93,61 @@ pub fn create_table(
         crate::create_table::validate_fk_referenced_columns(is, &schema, &info)?;
         info
     };
+    // TiDB stores hypothetical indexes in the session (keyed by schema/table
+    // name), so they remain visible after the table is dropped and recreated.
+    for stored in sealdb_meta::registered_hypo_indexes(&schema, &table) {
+        if info
+            .indices
+            .iter()
+            .any(|idx| idx.name.o().eq_ignore_ascii_case(stored.name.o()))
+        {
+            continue;
+        }
+        let mut columns = Vec::with_capacity(stored.columns.len());
+        let mut all_present = true;
+        for part in &stored.columns {
+            if let Some(col) = info
+                .columns
+                .iter()
+                .find(|col| col.name.o().eq_ignore_ascii_case(part.name.o()))
+            {
+                columns.push(sealdb_meta::IndexColumn {
+                    name: part.name.clone(),
+                    offset: col.offset,
+                    length: part.length,
+                });
+            } else {
+                all_present = false;
+                break;
+            }
+        }
+        if !all_present || columns.is_empty() {
+            continue;
+        }
+        let idx_id = if stored.primary && info.pk_is_handle {
+            0
+        } else {
+            info.max_idx_id + 1
+        };
+        let index = sealdb_meta::IndexInfo::new(
+            idx_id,
+            stored.name.o().to_string(),
+            info.name.o().to_string(),
+            columns,
+        )
+        .with_flags(stored.unique, stored.primary)
+        .with_global(stored.global)
+        .with_invisible(stored.invisible)
+        .with_where_clause(stored.where_clause.clone())
+        .with_comment(if stored.comment.is_empty() {
+            None
+        } else {
+            Some(stored.comment.clone())
+        })
+        .with_hypo(true);
+        info.max_idx_id = info.max_idx_id.max(idx_id);
+        info.indices.push(index);
+    }
     // TiDB `checkGlobalIndexes`: a GLOBAL index only makes sense on a
     // partitioned table (8200).
     if info.partition.is_none() && info.indices.iter().any(|idx| idx.global) {

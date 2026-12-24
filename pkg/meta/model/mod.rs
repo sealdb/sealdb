@@ -8,7 +8,9 @@ pub mod table;
 
 pub use column::ColumnInfo;
 pub use db::DBInfo;
-pub use index::{IndexColumn, IndexInfo};
+pub use index::{
+    IndexColumn, IndexInfo, forget_hypo_index, registered_hypo_indexes, remember_hypo_index,
+};
 pub use job::{
     Job, JobState, STATE_DELETE_ONLY, STATE_DELETE_REORGANIZATION, STATE_NONE, STATE_PUBLIC,
     STATE_WRITE_ONLY, STATE_WRITE_REORGANIZATION, SchemaState,

@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 222,
+      "green": 229,
       "in_progress": 1,
       "local": 9,
-      "pending": 21
+      "pending": 14
     },
     "by_wave": {
       "D": 2,
@@ -790,7 +790,7 @@
     {
       "name": "executor/infoschema_reader",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/executor/infoschema_reader.test",
       "result": "r/executor/infoschema_reader.result",
       "has_result": true,
@@ -1000,7 +1000,7 @@
     {
       "name": "executor/show",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/executor/show.test",
       "result": "r/executor/show.result",
       "has_result": true,
@@ -1080,7 +1080,7 @@
     {
       "name": "executor/write",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/executor/write.test",
       "result": "r/executor/write.result",
       "has_result": true,
@@ -1316,7 +1316,7 @@
     {
       "name": "expression/json",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/expression/json.test",
       "result": "r/expression/json.result",
       "has_result": true,
@@ -1946,7 +1946,7 @@
     {
       "name": "planner/core/casetest/rule/rule_result_reorder",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/casetest/rule/rule_result_reorder.test",
       "result": "r/planner/core/casetest/rule/rule_result_reorder.result",
       "has_result": true,
@@ -1986,7 +1986,7 @@
     {
       "name": "planner/core/grouped_ranges_order_by",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/grouped_ranges_order_by.test",
       "result": "r/planner/core/grouped_ranges_order_by.result",
       "has_result": true,
@@ -2126,7 +2126,7 @@
     {
       "name": "planner/core/plan",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/plan.test",
       "result": "r/planner/core/plan.result",
       "has_result": true,

@@ -1210,6 +1210,12 @@ impl Domain {
         let id = inner.jobs.last().map(|job| job.id + 1).unwrap_or(1);
         let mut job = Job::from_stmt(id, stmt, current_db);
         job.query = sealdb_ddl::query_text().unwrap_or_default();
+        job.start_time = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+        );
         inner.jobs.push(job);
         let result = execute_ddl(
             &mut inner.meta,
@@ -1225,6 +1231,12 @@ impl Domain {
             } else {
                 JobState::Cancelled
             };
+            job.end_time = Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
+            );
         }
         result?;
         // `ALTER TABLE … AUTO_INCREMENT = n` rebases the allocator: drop the

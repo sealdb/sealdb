@@ -130,6 +130,7 @@ mod tests {
                 name: "id".to_string(),
             }),
             desc: false,
+            reorder: false,
         }]
     }
 

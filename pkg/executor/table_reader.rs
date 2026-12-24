@@ -8,7 +8,7 @@ use sealdb_domain::Domain;
 use sealdb_errno::{ERR_NO_DB, ERR_NO_SUCH_TABLE, Error, Result};
 use sealdb_kv::{LockWait, RowLock, TxnHandle};
 use sealdb_meta::TableInfo;
-use sealdb_parser::ast::{ExprNode, TableName};
+use sealdb_parser::ast::{ByItem, ExprNode, TableName};
 use sealdb_tablecodec::{
     decode_handle_from_row_key, decode_row, encode_index_values, encode_row_key,
     gen_table_record_prefix, next_prefix,
@@ -28,6 +28,9 @@ pub struct TableReaderExec {
     pushed: Option<ExprNode>,
     /// Project TiDB's `_tidb_rowid` (the heap table handle) as an extra column.
     with_rowid: bool,
+    /// ORDER BY items for a multi-range keep-order scan that must merge the
+    /// range groups in the query's requested order.
+    order_by: Vec<ByItem>,
     schema: Vec<String>,
     rows: Vec<Vec<Datum>>,
     emitted: bool,
@@ -56,10 +59,16 @@ impl TableReaderExec {
             partitions,
             pushed,
             with_rowid,
+            order_by: Vec::new(),
             schema: Vec::new(),
             rows: Vec::new(),
             emitted: false,
         }
+    }
+
+    pub fn with_order_by(mut self, order_by: Vec<ByItem>) -> Self {
+        self.order_by = order_by;
+        self
     }
 }
 
@@ -147,6 +156,14 @@ impl Executor for TableReaderExec {
             self.pushed.as_ref(),
             Some(&info),
         )?;
+        if !self.order_by.is_empty() {
+            crate::sortexec::sort::sort_rows_by(
+                &mut self.rows,
+                &self.order_by,
+                &self.schema,
+                |row: &Vec<Datum>| row.as_slice(),
+            );
+        }
         // `EXPLAIN ANALYZE` reports the rows a `TableFullScan` read from
         // storage, which is not the row count that reaches its parent.
         // Record under the SQL alias as well: a self join scans one table under

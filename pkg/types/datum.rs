@@ -7,6 +7,10 @@ use sealdb_errno::{ERR_DATA_OUT_OF_RANGE, ERR_TRUNCATED_WRONG_VALUE, Error, Resu
 pub enum Datum {
     Null,
     I64(i64),
+    /// SQL boolean result (`TRUE`/`FALSE`) or a boolean literal. Kept apart
+    /// from `I64` so JSON conversion emits `true`/`false`; numeric/string
+    /// operations see it as 1/0.
+    Bool(bool),
     U64(u64),
     F64(f64),
     Bytes(Vec<u8>),
@@ -226,7 +230,12 @@ pub fn mysql_numeric_prefix(text: &str) -> f64 {
 fn is_numeric_datum(datum: &Datum) -> bool {
     matches!(
         datum,
-        Datum::I64(_) | Datum::U64(_) | Datum::F64(_) | Datum::Year(_) | Datum::Decimal(_)
+        Datum::I64(_)
+            | Datum::Bool(_)
+            | Datum::U64(_)
+            | Datum::F64(_)
+            | Datum::Year(_)
+            | Datum::Decimal(_)
     )
 }
 
@@ -239,6 +248,7 @@ impl Datum {
         match self {
             Datum::Null => Ok(0),
             Datum::I64(v) => Ok(*v),
+            Datum::Bool(v) => Ok(i64::from(*v)),
             Datum::Year(v) => Ok(*v),
             Datum::U64(v) if *v <= i64::MAX as u64 => Ok(*v as i64),
             Datum::U64(_) => Err(Error::new(
@@ -267,6 +277,7 @@ impl Datum {
         match self {
             Datum::Null => Ok(0.0),
             Datum::I64(v) => Ok(*v as f64),
+            Datum::Bool(v) => Ok(if *v { 1.0 } else { 0.0 }),
             Datum::Year(v) => Ok(*v as f64),
             Datum::U64(v) => Ok(*v as f64),
             Datum::F64(v) => Ok(*v),
@@ -287,6 +298,7 @@ impl Datum {
         match self {
             Datum::Null => Vec::new(),
             Datum::I64(v) => v.to_string().into_bytes(),
+            Datum::Bool(v) => if *v { b"1".to_vec() } else { b"0".to_vec() },
             Datum::Year(v) => v.to_string().into_bytes(),
             Datum::U64(v) => v.to_string().into_bytes(),
             Datum::F64(v) => format_float(*v).into_bytes(),
@@ -309,16 +321,44 @@ impl Datum {
         if other.is_null() {
             return Ordering::Greater;
         }
-        // YEAR compares as its integer value (`y = 2001`, `y + 1`); the
-        // four-digit padding is display-only.
-        if matches!(self, Datum::Year(_)) || matches!(other, Datum::Year(_)) {
+        // Boolean literals/results compare as 1/0.
+        if matches!(self, Datum::Bool(_)) || matches!(other, Datum::Bool(_)) {
             let a = match self {
-                Datum::Year(v) => Datum::I64(*v),
+                Datum::Bool(v) => Datum::I64(i64::from(*v)),
                 other => other.clone(),
             };
             let b = match other {
-                Datum::Year(v) => Datum::I64(*v),
+                Datum::Bool(v) => Datum::I64(i64::from(*v)),
                 other => other.clone(),
+            };
+            return a.compare(&b);
+        }
+        // YEAR compares as its integer value (`y = 2001`, `y + 1`); the
+        // four-digit padding is display-only. A two-digit integer compared
+        // with a YEAR column takes MySQL's window (`y = 1` matches 2001),
+        // matching TiDB `types.AdjustYear`.
+        if matches!(self, Datum::Year(_)) || matches!(other, Datum::Year(_)) {
+            let adjust = |v: &Datum| -> Datum {
+                let n = match v {
+                    Datum::I64(v) => Some(*v),
+                    Datum::U64(v) => i64::try_from(*v).ok(),
+                    Datum::F64(v) => Some(*v as i64),
+                    Datum::Decimal(d) => d.to_i64().ok(),
+                    _ => None,
+                };
+                match n {
+                    Some(n @ 0..=69) => Datum::I64(n + 2000),
+                    Some(n @ 70..=99) => Datum::I64(n + 1900),
+                    _ => v.clone(),
+                }
+            };
+            let a = match self {
+                Datum::Year(v) => Datum::I64(*v),
+                other => adjust(other),
+            };
+            let b = match other {
+                Datum::Year(v) => Datum::I64(*v),
+                other => adjust(other),
             };
             return a.compare(&b);
         }
@@ -419,7 +459,9 @@ impl Datum {
 
     pub fn eval_type(&self) -> EvalType {
         match self {
-            Datum::Null | Datum::I64(_) | Datum::U64(_) | Datum::Year(_) => EvalType::Int,
+            Datum::Null | Datum::I64(_) | Datum::Bool(_) | Datum::U64(_) | Datum::Year(_) => {
+                EvalType::Int
+            }
             Datum::F64(_) => EvalType::Real,
             Datum::Bytes(_) => EvalType::String,
             Datum::Bit(_) => EvalType::Int,
@@ -898,6 +940,7 @@ impl Datum {
         match self {
             Datum::Null => "NULL".to_string(),
             Datum::I64(v) => v.to_string(),
+            Datum::Bool(v) => if *v { "1".to_string() } else { "0".to_string() },
             // TiDB `DumpTextRow`: only the zero year prints `0000`; every
             // other year keeps its plain integer spelling (`2001`).
             Datum::Year(0) => "0000".to_string(),
@@ -915,6 +958,7 @@ impl Datum {
     pub fn typed_json(&self) -> serde_json::Value {
         match self {
             Datum::Null => serde_json::Value::Null,
+            Datum::Bool(v) => serde_json::json!({"type": "bool", "value": v}),
             Datum::I64(v) => serde_json::json!({"type": "int", "value": v}),
             Datum::Year(v) => serde_json::json!({"type": "int", "value": v}),
             Datum::U64(v) => serde_json::json!({"type": "uint", "value": v}),
@@ -1201,6 +1245,23 @@ fn normalize_json_numbers(bytes: &[u8]) -> Vec<u8> {
 
 /// The stored text of one JSON number token.
 fn json_number_text(token: &str) -> String {
+    // TiDB stores scientific-notation numbers in canonical lowercase form
+    // (`1E17` → `1e17`) rather than expanding them to plain digits.
+    if token.contains(['e', 'E'])
+        && let Some((mantissa, exponent)) = token.to_ascii_lowercase().split_once('e')
+    {
+        let exponent = exponent.strip_prefix('+').unwrap_or(exponent);
+        let exponent = exponent
+            .parse::<i32>()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|_| exponent.to_string());
+        let mantissa = if mantissa.contains('.') {
+            mantissa.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            mantissa
+        };
+        return format!("{mantissa}e{exponent}");
+    }
     let plain = !token.contains(['e', 'E']);
     // An integer keeps its literal form (int64/uint64 JSON kind).
     if plain && !token.contains('.') {
@@ -1246,6 +1307,7 @@ fn bit_bytes_for(value: &Datum, flen: i32) -> Vec<u8> {
     let mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
     let bits = match value {
         Datum::U64(v) => *v,
+        Datum::Bool(v) => u64::from(*v),
         Datum::I64(v) => *v as u64,
         Datum::Year(v) => *v as u64,
         Datum::F64(v) => *v as u64,

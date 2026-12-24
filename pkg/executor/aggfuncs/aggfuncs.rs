@@ -1,4 +1,6 @@
-use sealdb_errno::Result;
+use sealdb_errno::{ERR_JSON_DOCUMENT_NULL_KEY, Error, Result};
+use sealdb_expression::evaluator::{json_object_key_from_expr, json_serialize_datum, json_value_from_expr};
+use sealdb_parser::ast::expressions::ExprNode;
 use sealdb_types::Datum;
 use sealdb_util::collate::{CollateMode, key_bytes};
 use std::collections::HashSet;
@@ -74,5 +76,81 @@ pub fn is_agg_name(name: &str) -> bool {
             | "STDDEV"
             | "STDDEV_POP"
             | "STDDEV_SAMP"
+            | "JSON_ARRAYAGG"
+            | "JSON_OBJECTAGG"
     )
+}
+
+/// `JSON_ARRAYAGG(expr)`: collects each row value as a JSON array element.
+pub struct JsonArrayAgg {
+    arg: ExprNode,
+    items: Vec<serde_json::Value>,
+}
+
+impl JsonArrayAgg {
+    pub fn new(arg: ExprNode) -> Self {
+        Self {
+            arg,
+            items: Vec::new(),
+        }
+    }
+}
+
+impl AggFunc for JsonArrayAgg {
+    fn update(&mut self, value: Option<&Datum>) -> Result<()> {
+        let datum = value.cloned().unwrap_or(Datum::Null);
+        self.items
+            .push(json_value_from_expr(&self.arg, &datum));
+        Ok(())
+    }
+
+    fn finalize(&self) -> Result<Datum> {
+        Ok(json_serialize_datum(&serde_json::Value::Array(
+            self.items.clone(),
+        )))
+    }
+}
+
+/// `JSON_OBJECTAGG(key, value)`: builds a JSON object from row pairs.
+pub struct JsonObjectAgg {
+    key_expr: ExprNode,
+    value_expr: ExprNode,
+    map: serde_json::Map<String, serde_json::Value>,
+}
+
+impl JsonObjectAgg {
+    pub fn new(key_expr: ExprNode, value_expr: ExprNode) -> Self {
+        Self {
+            key_expr,
+            value_expr,
+            map: serde_json::Map::new(),
+        }
+    }
+}
+
+impl AggFunc for JsonObjectAgg {
+    fn update(&mut self, _value: Option<&Datum>) -> Result<()> {
+        Ok(())
+    }
+
+    fn update_row(&mut self, values: &[Datum]) -> Result<()> {
+        let key_datum = values.first().cloned().unwrap_or(Datum::Null);
+        let value_datum = values.get(1).cloned().unwrap_or(Datum::Null);
+        if key_datum.is_null() {
+            return Err(Error::new(
+                ERR_JSON_DOCUMENT_NULL_KEY,
+                "JSON documents may not contain NULL member names.",
+            ));
+        }
+        let key = json_object_key_from_expr("json_objectagg", &self.key_expr, &key_datum)?;
+        let value = json_value_from_expr(&self.value_expr, &value_datum);
+        self.map.insert(key, value);
+        Ok(())
+    }
+
+    fn finalize(&self) -> Result<Datum> {
+        Ok(json_serialize_datum(&serde_json::Value::Object(
+            self.map.clone(),
+        )))
+    }
 }

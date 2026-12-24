@@ -863,6 +863,14 @@ pub enum ShowStmtKind {
     NextRowId,
     /// `SHOW [GLOBAL|SESSION] VARIABLES [LIKE …|WHERE …]`
     Variables,
+    /// `SHOW OPEN TABLES [FROM|IN db]`
+    OpenTables,
+    /// `SHOW ERRORS`
+    Errors,
+    /// `SHOW BUILTINS`
+    Builtins,
+    /// `SHOW TABLE STATUS [LIKE …]`
+    TableStatus,
 }
 
 /// `SHOW … VARIABLES` scope; TiDB's `SHOW VARIABLES` defaults to the session.
@@ -988,6 +996,10 @@ impl ShowStmt {
             ShowStmtKind::StatsTopN => ctx.write_str("SHOW STATS_TOPN"),
             ShowStmtKind::StatsHistograms => ctx.write_str("SHOW STATS_HISTOGRAMS"),
             ShowStmtKind::Warnings => ctx.write_str("SHOW WARNINGS"),
+            ShowStmtKind::OpenTables => ctx.write_str("SHOW OPEN TABLES"),
+            ShowStmtKind::Errors => ctx.write_str("SHOW ERRORS"),
+            ShowStmtKind::Builtins => ctx.write_str("SHOW BUILTINS"),
+            ShowStmtKind::TableStatus => ctx.write_str("SHOW TABLE STATUS"),
             ShowStmtKind::NextRowId => ctx.write_str("SHOW TABLE NEXT_ROW_ID"),
             ShowStmtKind::Variables => {
                 ctx.write_str("SHOW ");

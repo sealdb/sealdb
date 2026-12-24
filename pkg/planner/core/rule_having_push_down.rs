@@ -93,11 +93,15 @@ pub fn apply_having_push_down(
             est_rows: None,
         };
     }
-    // A single aggregate in the select list already is the plan's output, so
-    // TiDB has no projection to add (`select count(*) cnt … having cnt > 100`).
-    let bare_single_agg = select.fields.len() == 1
-        && matches!(&select.fields[0].expr, ExprNode::Func(f) if is_agg_name(&f.name));
-    if residual_supported && has_residual && !bare_single_agg {
+    // When every select item is already an aggregate output, TiDB has no
+    // projection to add (`select count(*) cnt … having cnt > 100`, or
+    // `select min(a), max(b), sum(c) … having max(b) < 20`).
+    let all_agg_outputs = !select.fields.is_empty()
+        && select
+            .fields
+            .iter()
+            .all(|f| matches!(&f.expr, ExprNode::Func(f) if is_agg_name(&f.name)));
+    if residual_supported && has_residual && !all_agg_outputs {
         wrap_having_output_projection(plan, select, current_db)
     } else {
         plan
@@ -325,16 +329,18 @@ fn pushable_sel(pushable: &[ExprNode]) -> f64 {
 /// (`sum`/`avg` over an integer column), so the argument cannot be partially
 /// aggregated in cop and the whole aggregate stays at the root.
 fn agg_needs_arg_cast(select: &SelectStmt) -> bool {
-    select.fields.iter().any(|field| {
-        let ExprNode::Func(func) = &field.expr else {
-            return false;
-        };
-        if !is_agg_name(&func.name) {
-            return false;
-        }
-        matches!(func.name.to_ascii_lowercase().as_str(), "sum" | "avg")
-            && matches!(func.args.first(), Some(ExprNode::Column(_)))
-    })
+    let mut aggs = select.fields.iter().filter_map(|field| match &field.expr {
+        ExprNode::Func(func) if is_agg_name(&func.name) => Some(func),
+        _ => None,
+    });
+    let Some(func) = aggs.next() else {
+        return false;
+    };
+    if aggs.next().is_some() {
+        return false;
+    }
+    matches!(func.name.to_ascii_lowercase().as_str(), "sum" | "avg")
+        && matches!(func.args.first(), Some(ExprNode::Column(_)))
 }
 
 fn cmp_selectivity(op: Op) -> f64 {
@@ -616,7 +622,7 @@ fn expr_has_agg(expr: &ExprNode) -> bool {
 fn is_agg_name(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
-        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
     )
 }
 

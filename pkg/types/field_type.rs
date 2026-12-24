@@ -121,8 +121,8 @@ impl FieldType {
                     } else {
                         "varbinary"
                     };
-                    return if self.flen > 0 {
-                        format!("{name}({})", self.flen)
+                    return if self.flen > 0 || self.tp == TYPE_STRING {
+                        format!("{name}({})", self.flen.max(0))
                     } else {
                         name.to_string()
                     };

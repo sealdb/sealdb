@@ -1541,7 +1541,7 @@ fn push_into(
                                     on_keys.push(key);
                                     tp = JoinType::Inner;
                                 }
-                            } else if matches!(tp, JoinType::Inner)
+                            } else if matches!(tp, JoinType::Inner | JoinType::Cross)
                                 && references_both_join_sides(
                                     &expr,
                                     &left_map,

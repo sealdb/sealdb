@@ -224,6 +224,7 @@ fn datum_scalar(kind: HistValueKind, value: &Datum) -> Option<Bound> {
     match (kind, value) {
         (_, Datum::Null) => None,
         (HistValueKind::Number, Datum::I64(v)) => Some(Bound::Int(*v as i128)),
+        (HistValueKind::Number, Datum::Bool(v)) => Some(Bound::Int(i128::from(*v))),
         (HistValueKind::Number, Datum::Year(v)) => Some(Bound::Int(*v as i128)),
         (HistValueKind::Number, Datum::U64(v)) => Some(Bound::Int(*v as i128)),
         (HistValueKind::Number, Datum::F64(v)) => Some(Bound::Num(*v)),
@@ -1380,6 +1381,11 @@ pub fn encode_index_key(ft: &FieldType, value: &Datum) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     match value {
         Datum::Null => out.push(0x00),
+        Datum::Bool(v) => {
+            let v = i64::from(*v);
+            out.push(0x03);
+            out.extend_from_slice(&((v as u64) ^ 0x8000_0000_0000_0000).to_be_bytes());
+        }
         Datum::I64(v) => {
             // `codec.EncodeKey` writes the marker of the value's *kind*: a
             // literal compared against an UNSIGNED index column is converted

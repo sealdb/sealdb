@@ -9,7 +9,7 @@ use sealdb_domain::Domain;
 use sealdb_errno::{ERR_NO_DB, ERR_NO_SUCH_TABLE, Error, Result};
 use sealdb_kv::{Key, LockWait, RowLock, TxnHandle};
 use sealdb_meta::{IndexInfo, TableInfo};
-use sealdb_parser::ast::{ExprNode, TableName};
+use sealdb_parser::ast::{ByItem, ExprNode, TableName};
 use sealdb_tablecodec::{
     decode_handle_from_index_key, decode_handle_from_row_key, decode_index_key_values, decode_row,
     encode_index_seek_key, encode_index_seek_prefix_collated, encode_row_key_with_handle,
@@ -52,6 +52,9 @@ pub struct IndexLookUpExecutor {
     /// The read must return rows in index-key order (`keep order:true`), so the
     /// probe keeps the Build side's handle order instead of batching.
     keep_order: bool,
+    /// ORDER BY items for a multi-range keep-order scan that must merge the
+    /// range groups into the query's requested row order.
+    order_by: Vec<ByItem>,
     /// The read walks one ordered index whose keys live in *different*
     /// partition subtrees (a GLOBAL index read across partitions), so the rows
     /// are merged back into index-key order instead of partition order.
@@ -97,6 +100,7 @@ impl IndexLookUpExecutor {
             pushed,
             covering,
             keep_order,
+            order_by: Vec::new(),
             merge_order: false,
             with_rowid,
             index_fetch_limit: None,
@@ -109,6 +113,11 @@ impl IndexLookUpExecutor {
     /// Cap the index-side scan to `fetch` keys (TiDB LocalIndexLookUp Limit).
     pub fn with_index_fetch_limit(mut self, fetch: Option<u64>) -> Self {
         self.index_fetch_limit = fetch;
+        self
+    }
+
+    pub fn with_order_by(mut self, order_by: Vec<ByItem>) -> Self {
+        self.order_by = order_by;
         self
     }
 
@@ -418,6 +427,14 @@ impl Executor for IndexLookUpExecutor {
                 Some(&info),
             )
         })?;
+        if !self.order_by.is_empty() {
+            crate::sortexec::sort::sort_rows_by(
+                &mut self.rows,
+                &self.order_by,
+                &self.schema,
+                |row: &Vec<Datum>| row.as_slice(),
+            );
+        }
         if expose_rowid {
             self.schema.push("\u{1}_tidb_rowid".to_string());
         }

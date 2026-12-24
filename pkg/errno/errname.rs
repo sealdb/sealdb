@@ -63,6 +63,14 @@ pub fn name_of(code: i32) -> &'static str {
         errcode::ERR_TOO_LONG_KEY => "ErrTooLongKey",
         errcode::ERR_FIELD_NOT_DEFAULT => "ErrNoDefaultForField",
         errcode::ERR_INVALID_JSON_TEXT_IN_PARAM => "ErrInvalidJSONTextInParam",
+        errcode::ERR_INVALID_JSON_PATH => "ErrInvalidJSONPath",
+        errcode::ERR_INVALID_JSON_CHARSET => "ErrInvalidJSONCharset",
+        errcode::ERR_INVALID_JSON_PATH_ARRAY_RANGE => "ErrInvalidJSONPathArrayRange",
+        errcode::ERR_JSON_DOCUMENT_NULL_KEY => "ErrJSONDocumentNullKey",
+        errcode::ERR_JSON_DOCUMENT_TOO_DEEP => "ErrJSONDocumentTooDeep",
+        errcode::ERR_INVALID_JSON_PATH_IN_CONTEXT => "ErrInvalidJSONPathInContext",
+        errcode::ERR_INVALID_JSON_ONE_OR_ALL => "ErrInvalidJSONOneOrAll",
+        errcode::ERR_INVALID_JSON_SCHEMA => "ErrInvalidJSONSchema",
         errcode::ERR_WRONG_ARGUMENTS => "ErrWrongArguments",
         errcode::ERR_VAR_CANT_BE_READ => "ErrVarCantBeRead",
         errcode::ERR_WRONG_TYPE_FOR_VAR => "ErrWrongTypeForVar",
@@ -285,13 +293,23 @@ pub fn sqlstate_of(code: i32) -> &'static str {
         errcode::ERR_DATETIME_FUNCTION_OVERFLOW => "22008",
         errcode::ERR_INVALID_JSON_TEXT
         | errcode::ERR_INVALID_JSON_TEXT_IN_PARAM
+        | errcode::ERR_INVALID_JSON_CHARSET
+        | errcode::ERR_JSON_DOCUMENT_NULL_KEY
+        | errcode::ERR_JSON_DOCUMENT_TOO_DEEP
+        | errcode::ERR_INVALID_JSON_SCHEMA
         | errcode::ERR_INVALID_DATA_TYPE_FOR_CAST_AS_ARRAY => "22032",
         errcode::ERR_INVALID_JSON_VALUE_FOR_CAST => "22018",
         errcode::ERR_SUBQUERY_NO_1_ROW => "21000",
         errcode::ERR_OPERAND_COLUMNS => "21000",
         errcode::ERR_WRONG_NUMBER_OF_COLUMNS_IN_SELECT => "21000",
         errcode::ERR_WRONG_VALUE_COUNT | errcode::ERR_WRONG_VALUE_COUNT_ON_ROW => "21S01",
-        errcode::ERR_UNSUPPORTED | errcode::ERR_UNKNOWN_FUNCTION | errcode::ERR_SYNTAX => "42000",
+        errcode::ERR_UNSUPPORTED
+        | errcode::ERR_UNKNOWN_FUNCTION
+        | errcode::ERR_SYNTAX
+        | errcode::ERR_INVALID_JSON_PATH
+        | errcode::ERR_INVALID_JSON_PATH_ARRAY_RANGE
+        | errcode::ERR_INVALID_JSON_PATH_IN_CONTEXT
+        | errcode::ERR_INVALID_JSON_ONE_OR_ALL => "42000",
         errcode::ERR_WRONG_TYPE_FOR_VAR => "42000",
         // Wrong value for a system variable (1231) reports 42000.
         1231 => "42000",

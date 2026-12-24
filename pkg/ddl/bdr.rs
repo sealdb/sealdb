@@ -151,7 +151,9 @@ fn alter_spec_denied(
         AlterTableSpec::AddCheck { .. }
         | AlterTableSpec::AlterCheck { .. }
         | AlterTableSpec::DropCheck { .. } => true,
-        AlterTableSpec::Attributes { .. } | AlterTableSpec::PartitionPlacementPolicy { .. } => true,
+        AlterTableSpec::Attributes { .. }
+        | AlterTableSpec::PartitionPlacementPolicy { .. }
+        | AlterTableSpec::HypoTiFlashReplica(_) => true,
     }
 }
 

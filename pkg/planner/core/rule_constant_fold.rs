@@ -365,10 +365,64 @@ fn fold_children(
             }
             rebuilt
         }
-        ExprNode::Unary(u) => ExprNode::Unary(ast::UnaryOpExpr {
-            op: u.op,
-            expr: Box::new(fold(&u.expr, changed, collapse_conflicts, ctx)),
-        }),
+        ExprNode::Unary(u) => {
+            let inner = fold(&u.expr, changed, collapse_conflicts, ctx);
+            if matches!(
+                u.op,
+                sealdb_parser::opcode::Op::Not | sealdb_parser::opcode::Op::Not2
+            ) {
+                // Push NOT through a boolean AND/OR when one operand is a
+                // constant (`not(and('4', x))` → `or(0, not(x))`), matching
+                // TiDB's predicate simplification. Both-nonconstant shapes
+                // keep their `not(and(...))` form.
+                if let ExprNode::Binary(bin) = &inner
+                    && matches!(
+                        bin.op,
+                        sealdb_parser::opcode::Op::LogicAnd | sealdb_parser::opcode::Op::LogicOr
+                    )
+                    && (is_constant(&bin.left) || is_constant(&bin.right))
+                {
+                    let push = |side: &ExprNode, changed: &mut bool| {
+                        let negated = ExprNode::Unary(ast::UnaryOpExpr {
+                            op: u.op,
+                            expr: Box::new(side.clone()),
+                        });
+                        fold_constants_opts(&negated, collapse_conflicts, ctx).unwrap_or(negated)
+                    };
+                    let left = push(&bin.left, changed);
+                    let right = push(&bin.right, changed);
+                    let op = if bin.op == sealdb_parser::opcode::Op::LogicAnd {
+                        sealdb_parser::opcode::Op::LogicOr
+                    } else {
+                        sealdb_parser::opcode::Op::LogicAnd
+                    };
+                    *changed = true;
+                    let rebuilt = ExprNode::Binary(ast::BinaryOpExpr {
+                        left: Box::new(left),
+                        op,
+                        right: Box::new(right),
+                        single_cnf_item: false,
+                    });
+                    return fold_constants_opts(&rebuilt, collapse_conflicts, ctx)
+                        .unwrap_or(rebuilt);
+                }
+                // A constant operand under NOT folds with MySQL truthiness
+                // (`not('4')` → 0).
+                if let Some(datum) = as_const(&inner) {
+                    *changed = true;
+                    return ExprNode::Value(ValueExpr {
+                        datum: match truthy(datum) {
+                            Some(v) => Datum::I64(i64::from(!v)),
+                            None => Datum::Null,
+                        },
+                    });
+                }
+            }
+            ExprNode::Unary(ast::UnaryOpExpr {
+                op: u.op,
+                expr: Box::new(inner),
+            })
+        }
         ExprNode::Func(f) => ExprNode::Func(ast::FuncCallExpr {
             name: f.name.clone(),
             args: f
@@ -1474,6 +1528,77 @@ fn replace_column_with_const(
     }
 }
 
+/// Expression-index key texts (`concat(a, b)`) for the tables in scope.
+fn indexed_expression_keys(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Vec<String> {
+    let Some(is) = is else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for table in select.join_tables() {
+        let (db, name) = table.qualified(current_db);
+        let Some(info) = is.table_by_name(&db, &name) else {
+            continue;
+        };
+        for index in &info.indices {
+            for part in &index.columns {
+                if let Some(expr) = super::expr_index::part_expr(info, part) {
+                    let key = expr.expr_key();
+                    if !keys.iter().any(|have| have == &key) {
+                        keys.push(key);
+                    }
+                }
+            }
+        }
+    }
+    keys
+}
+
+fn expr_contains_key(expr: &ExprNode, keys: &[String]) -> bool {
+    let key = expr.expr_key();
+    if keys.iter().any(|candidate| *candidate == key) {
+        return true;
+    }
+    match expr {
+        ExprNode::Binary(bin) => {
+            expr_contains_key(&bin.left, keys) || expr_contains_key(&bin.right, keys)
+        }
+        ExprNode::Unary(unary) => expr_contains_key(&unary.expr, keys),
+        ExprNode::Func(func) => func.args.iter().any(|arg| expr_contains_key(arg, keys)),
+        ExprNode::Cast(cast) => expr_contains_key(&cast.expr, keys),
+        ExprNode::InList(list) => {
+            expr_contains_key(&list.expr, keys)
+                || list.list.iter().any(|item| expr_contains_key(item, keys))
+        }
+        ExprNode::Between(between) => {
+            expr_contains_key(&between.expr, keys)
+                || expr_contains_key(&between.low, keys)
+                || expr_contains_key(&between.high, keys)
+        }
+        ExprNode::Like(like) => {
+            expr_contains_key(&like.expr, keys) || expr_contains_key(&like.pattern, keys)
+        }
+        ExprNode::IsNull(is_null) => expr_contains_key(&is_null.expr, keys),
+        ExprNode::Case(case) => {
+            case.operand
+                .as_ref()
+                .is_some_and(|e| expr_contains_key(e, keys))
+                || case
+                    .when_then
+                    .iter()
+                    .any(|(w, t)| expr_contains_key(w, keys) || expr_contains_key(t, keys))
+                || case
+                    .else_expr
+                    .as_ref()
+                    .is_some_and(|e| expr_contains_key(e, keys))
+        }
+        _ => false,
+    }
+}
+
 /// Apply TiDB `PredicateSimplification` to a CNF conjunct list. Returns
 /// `Some(conjuncts)` when anything changed.
 fn simplify_predicates(
@@ -1529,6 +1654,7 @@ fn simplify_predicates(
     // TiDB `PropagateConstant`: `col = const` elsewhere in the same block
     // substitutes the column, letting IN-lists and contradicting ranges fold.
     if propagate && !columns.is_empty() {
+        let indexed_exprs = indexed_expression_keys(select, is, current_db);
         let mut out = Vec::with_capacity(preds.len());
         for pred in preds {
             // The equality that introduced the constant stays as written.
@@ -1537,6 +1663,13 @@ fn simplify_predicates(
                 continue;
             }
             if pred.has_subquery() {
+                out.push(pred);
+                continue;
+            }
+            // TiDB's ranger still needs the expression key's original columns:
+            // substituting `a = 'x'` into `concat(a, b)` would hide the
+            // expression-index match (`concat(a, b) LIKE ...`).
+            if !indexed_exprs.is_empty() && expr_contains_key(&pred, &indexed_exprs) {
                 out.push(pred);
                 continue;
             }
