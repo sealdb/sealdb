@@ -920,7 +920,316 @@ fn eval_scalar_subquery(
         .unwrap_or(Datum::Null))
 }
 
+/// TiDB encodes a correlated column referenced inside a pushed-down inner
+/// filter as a coprocessor constant. `types.Datum` has no JSON constant kind,
+/// so a non-null cor­related JSON column in a pushed `IS NULL` filter makes
+/// `ExpressionsToPBList` fail with ErrInternal 1815. Mirror that failure
+/// instead of silently evaluating the predicate locally.
+fn validate_pushed_correlated_json(
+    query: &ResultSetNode,
+    ctx: &ApplyCtx,
+    outer_tables: &[String],
+    outer_cols: &[String],
+) -> Result<()> {
+    match query {
+        ResultSetNode::Select(select) => {
+            validate_select_correlated_json(select, ctx, outer_tables, outer_cols)
+        }
+        ResultSetNode::SetOpr(set) => {
+            validate_select_correlated_json(&set.first, ctx, outer_tables, outer_cols)?;
+            for (_, select) in &set.rest {
+                validate_select_correlated_json(select, ctx, outer_tables, outer_cols)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_select_correlated_json(
+    select: &SelectStmt,
+    ctx: &ApplyCtx,
+    outer_tables: &[String],
+    outer_cols: &[String],
+) -> Result<()> {
+    let mut inner_tables: Vec<String> = Vec::new();
+    for t in select.join_tables() {
+        let mut push = |name: &str| {
+            if !inner_tables.iter().any(|n: &String| n.eq_ignore_ascii_case(name)) {
+                inner_tables.push(name.to_string());
+            }
+        };
+        push(&t.name);
+        let cte_name = t.resolve_name();
+        if t.physical.is_none()
+            && (select
+                .with
+                .as_ref()
+                .is_some_and(|with| with.find(cte_name).is_some()))
+        {
+            push(cte_name);
+        }
+    }
+    let mut inner_cols = inner_columns(select, ctx, &HashMap::new());
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            inner_cols.extend(cte_output_names(cte));
+        }
+    }
+    let scope = ValidateScope {
+        inner_tables: &inner_tables,
+        inner_cols: &inner_cols,
+        outer_tables,
+        outer_cols,
+    };
+    if let Some(selection) = &select.selection {
+        validate_expr_correlated_json(selection, ctx, &scope)?;
+    }
+    if let Some(having) = &select.having {
+        validate_expr_correlated_json(having, ctx, &scope)?;
+    }
+    for field in &select.fields {
+        validate_expr_correlated_json(&field.expr, ctx, &scope)?;
+    }
+    for item in &select.order_by {
+        validate_expr_correlated_json(&item.expr, ctx, &scope)?;
+    }
+    for expr in &select.group_by {
+        validate_expr_correlated_json(expr, ctx, &scope)?;
+    }
+    Ok(())
+}
+
+struct ValidateScope<'a> {
+    inner_tables: &'a [String],
+    inner_cols: &'a [String],
+    outer_tables: &'a [String],
+    outer_cols: &'a [String],
+}
+
+fn validate_expr_correlated_json(
+    expr: &ExprNode,
+    ctx: &ApplyCtx,
+    scope: &ValidateScope<'_>,
+) -> Result<()> {
+    let nested_scope = |scope: &ValidateScope<'_>| -> (Vec<String>, Vec<String>) {
+        let mut tables = scope.inner_tables.to_vec();
+        tables.extend(scope.outer_tables.iter().cloned());
+        let mut cols = scope.inner_cols.to_vec();
+        cols.extend(scope.outer_cols.iter().cloned());
+        (tables, cols)
+    };
+    match expr {
+        ExprNode::IsNull(is_null) => {
+            if let ExprNode::Column(col) = is_null.expr.as_ref() {
+                validate_correlated_json_isnull(col, ctx, scope)?;
+            }
+            validate_expr_correlated_json(&is_null.expr, ctx, scope)?;
+        }
+        ExprNode::Binary(bin) => {
+            validate_expr_correlated_json(&bin.left, ctx, scope)?;
+            validate_expr_correlated_json(&bin.right, ctx, scope)?;
+        }
+        ExprNode::Unary(unary) => validate_expr_correlated_json(&unary.expr, ctx, scope)?,
+        ExprNode::Func(func) => {
+            if func.name.eq_ignore_ascii_case("isnull")
+                && let Some(ExprNode::Column(col)) = func.args.first()
+            {
+                validate_correlated_json_isnull(col, ctx, scope)?;
+            }
+            for arg in &func.args {
+                validate_expr_correlated_json(arg, ctx, scope)?;
+            }
+        }
+        ExprNode::Cast(cast) => validate_expr_correlated_json(&cast.expr, ctx, scope)?,
+        ExprNode::InList(list) => {
+            validate_expr_correlated_json(&list.expr, ctx, scope)?;
+            for item in &list.list {
+                validate_expr_correlated_json(item, ctx, scope)?;
+            }
+        }
+        ExprNode::Between(between) => {
+            validate_expr_correlated_json(&between.expr, ctx, scope)?;
+            validate_expr_correlated_json(&between.low, ctx, scope)?;
+            validate_expr_correlated_json(&between.high, ctx, scope)?;
+        }
+        ExprNode::Like(like) => {
+            validate_expr_correlated_json(&like.expr, ctx, scope)?;
+            validate_expr_correlated_json(&like.pattern, ctx, scope)?;
+        }
+        ExprNode::Case(case) => {
+            if let Some(operand) = &case.operand {
+                validate_expr_correlated_json(operand, ctx, scope)?;
+            }
+            for (when, then) in &case.when_then {
+                validate_expr_correlated_json(when, ctx, scope)?;
+                validate_expr_correlated_json(then, ctx, scope)?;
+            }
+            if let Some(else_expr) = &case.else_expr {
+                validate_expr_correlated_json(else_expr, ctx, scope)?;
+            }
+        }
+        ExprNode::Row(row) => {
+            for item in &row.exprs {
+                validate_expr_correlated_json(item, ctx, scope)?;
+            }
+        }
+        ExprNode::Exists(exists) => {
+            let (tables, cols) = nested_scope(scope);
+            validate_pushed_correlated_json(&exists.query, ctx, &tables, &cols)?;
+        }
+        ExprNode::InSubquery(sub) => {
+            validate_expr_correlated_json(&sub.expr, ctx, scope)?;
+            let (tables, cols) = nested_scope(scope);
+            validate_pushed_correlated_json(&sub.query, ctx, &tables, &cols)?;
+        }
+        ExprNode::QuantifiedCmp(cmp) => {
+            validate_expr_correlated_json(&cmp.expr, ctx, scope)?;
+            let (tables, cols) = nested_scope(scope);
+            validate_pushed_correlated_json(&cmp.query, ctx, &tables, &cols)?;
+        }
+        ExprNode::ScalarSubquery(sub) => {
+            let (tables, cols) = nested_scope(scope);
+            validate_pushed_correlated_json(&sub.query, ctx, &tables, &cols)?;
+        }
+        ExprNode::Window(window) => {
+            for arg in &window.args {
+                validate_expr_correlated_json(arg, ctx, scope)?;
+            }
+        }
+        ExprNode::Value(_) | ExprNode::Column(_) => {}
+    }
+    Ok(())
+}
+
+fn validate_correlated_json_isnull(
+    col: &ColumnNameExpr,
+    ctx: &ApplyCtx,
+    scope: &ValidateScope<'_>,
+) -> Result<()> {
+    let is_local = column_is_inner(col, scope.inner_tables, scope.inner_cols);
+    let is_intermediate = column_is_enclosing(
+        col,
+        &ApplyCtx {
+            domain: Arc::clone(&ctx.domain),
+            current_db: ctx.current_db.clone(),
+            txn: Arc::clone(&ctx.txn),
+            outer_table: ctx.outer_table.clone(),
+            outer_with: ctx.outer_with.clone(),
+            outer_schema: ctx.outer_schema.clone(),
+            outer_row: ctx.outer_row.clone(),
+            enclosing_tables: scope.outer_tables.to_vec(),
+            enclosing_cols: scope.outer_cols.to_vec(),
+        },
+    );
+    if !is_local
+        && !is_intermediate
+        && let Some(datum) = lookup_outer(col, ctx)
+        && !datum.is_null()
+        && outer_column_is_json(col, ctx)
+    {
+        let qualified = qualified_outer_column(col, ctx);
+        return Err(Error::new(
+            1815,
+            format!(
+                "expression isnull(cast({qualified}, var_string(4294967295))) cannot be pushed down"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn bare_outer_name(name: &str) -> String {
+    let clean = name.replace('`', "");
+    clean
+        .strip_prefix('\u{1}')
+        .unwrap_or(clean.as_str())
+        .to_string()
+}
+
+fn qualified_outer_column(col: &ColumnNameExpr, ctx: &ApplyCtx) -> String {
+    let matches = |name: &str| -> Option<String> {
+        let bare = bare_outer_name(name);
+        let parts: Vec<&str> = bare.split('.').collect();
+        let tail = parts.last().copied().unwrap_or("");
+        if !tail.eq_ignore_ascii_case(&col.name) {
+            return None;
+        }
+        if let Some(table) = &col.table {
+            if parts.len() < 2 || !parts[parts.len() - 2].eq_ignore_ascii_case(table) {
+                return None;
+            }
+        }
+        Some(match parts.len() {
+            2 => format!("{}.{}", ctx.current_db, bare),
+            _ => bare,
+        })
+    };
+    ctx.outer_schema
+        .iter()
+        .find_map(|name| matches(name))
+        .unwrap_or_else(|| match &col.table {
+            Some(table) => format!("{}.{}.{}", ctx.current_db, table, col.name),
+            None => format!("{}.{}", ctx.current_db, col.name),
+        })
+}
+
+fn col_outer_table<'a>(col: &'a ColumnNameExpr, ctx: &'a ApplyCtx) -> Option<&'a str> {
+    if let Some(table) = col.table.as_deref() {
+        return Some(table);
+    }
+    if let Some(table) = ctx.outer_table.as_deref() {
+        return Some(table);
+    }
+    None
+}
+
+fn outer_column_is_json(col: &ColumnNameExpr, ctx: &ApplyCtx) -> bool {
+    let Some(schema_name) = ctx
+        .outer_schema
+        .iter()
+        .find(|name| {
+            let bare = bare_outer_name(name);
+            let parts: Vec<&str> = bare.split('.').collect();
+            let tail = parts.last().copied().unwrap_or("");
+            if !tail.eq_ignore_ascii_case(&col.name) {
+                return false;
+            }
+            match &col.table {
+                Some(table) => {
+                    parts.len() < 2 || parts[parts.len() - 2].eq_ignore_ascii_case(table)
+                }
+                None => true,
+            }
+        })
+        .map(|name| bare_outer_name(name))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = schema_name.split('.').collect();
+    let (db, table, column) = match parts.as_slice() {
+        [db, table, col] => (*db, *table, *col),
+        [table, col] => (ctx.current_db.as_str(), *table, *col),
+        [col_name] => {
+            let Some(table) = col_outer_table(col, ctx) else {
+                return false;
+            };
+            (ctx.current_db.as_str(), table, *col_name)
+        }
+        _ => return false,
+    };
+    ctx.domain
+        .infoschema()
+        .table_by_name(db, table)
+        .and_then(|info| {
+            info.columns
+                .iter()
+                .find(|c| c.name.o().eq_ignore_ascii_case(column))
+        })
+        .is_some_and(|c| c.field_type.tp == sealdb_types::field_type::TYPE_JSON)
+}
+
 fn bind_result_set(query: &ResultSetNode, ctx: &ApplyCtx) -> Result<ResultSetNode> {
+    validate_pushed_correlated_json(query, ctx, &[], &[])?;
     match query {
         ResultSetNode::Select(select) => Ok(ResultSetNode::Select(bind_select(select, ctx)?)),
         ResultSetNode::SetOpr(set) => {

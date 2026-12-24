@@ -882,6 +882,23 @@ fn compare_for_op(
     if let Some(ord) = compare_temporal_numeric_constant(&expr, left, right) {
         return Ok(ord);
     }
+    // A YEAR column compared with another column keeps its plain integer value
+    // (`2069 <= 69` is false); TiDB only applies the two-digit year window to
+    // a numeric constant (`y <= 69` compares against 2069).
+    if matches!(left, Datum::Year(_))
+        && !matches!(right, Datum::Year(_))
+        && !expr_is_compile_time_constant(&expr.right)
+        && let Datum::Year(y) = left
+    {
+        return compare_datums_for_op(&Datum::I64(*y), right, op);
+    }
+    if matches!(right, Datum::Year(_))
+        && !matches!(left, Datum::Year(_))
+        && !expr_is_compile_time_constant(&expr.left)
+        && let Datum::Year(y) = right
+    {
+        return compare_datums_for_op(left, &Datum::I64(*y), op);
+    }
     compare_datums_for_op(left, right, op)
 }
 
@@ -3219,20 +3236,30 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             }
             let mode = marker_collation(&func.args[0]);
             let target = coercion_charset(&func.args[1..].iter().collect::<Vec<_>>());
-            let value = eval_expr_with_row(&func.args[1], schema, row)?;
+            let raw_value = eval_expr_with_row(&func.args[1], schema, row)?;
             let not = matches!(
                 eval_expr_with_row(&func.args[2], schema, row)?,
                 Datum::I64(1) | Datum::U64(1)
             );
-            if value.is_null() {
+            if raw_value.is_null() {
                 return Ok(Datum::Null);
             }
-            let value = coerce_cmp_datum(&func.args[1], value, target.as_deref())?;
+            let value = coerce_cmp_datum(&func.args[1], raw_value.clone(), target.as_deref())?;
             let mut saw_null = false;
             for arg in &func.args[3..] {
                 let item = eval_expr_with_row(arg, schema, row)?;
                 if item.is_null() {
                     saw_null = true;
+                    continue;
+                }
+                // A JSON operand compares with JSON ordering (and converts a
+                // scalar list item into a JSON value), not as raw bytes.
+                if let Some(ord) =
+                    compare_json_operands(&func.args[1], &raw_value, arg, &item)
+                {
+                    if ord == std::cmp::Ordering::Equal {
+                        return Ok(bool_datum(!not));
+                    }
                     continue;
                 }
                 let item = coerce_cmp_datum(arg, item, target.as_deref())?;
@@ -4563,9 +4590,9 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 "radians" => v.to_radians(),
                 "sin" => v.sin(),
                 "cos" => v.cos(),
-                "tan" => v.tan(),
+                "tan" => go_tan(v),
                 "cot" => {
-                    let t = v.tan();
+                    let t = go_tan(v);
                     if t == 0.0 {
                         return Err(double_range_error(func, &[value]));
                     }
@@ -10183,11 +10210,9 @@ fn eval_timestamp_add(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
         && matches!(base_time.tp, TimeType::Timestamp)
     {
         t = utc_to_session_local(t)?;
-        t.tp = TimeType::Timestamp;
-    } else {
-        // TIMESTAMPADD yields a DATETIME even for a DATE argument.
-        t.tp = TimeType::Datetime;
     }
+    // TIMESTAMPADD yields a DATETIME even for a DATE/TIMESTAMP argument.
+    t.tp = TimeType::Datetime;
     match add_interval_amount_datum(t, &unit, amount, false)? {
         Datum::Time(mut out) => {
             out.fsp = if out.micro == 0 { 0 } else { 6 };
@@ -10813,7 +10838,7 @@ fn wall_secs(t: &Time) -> i64 {
 }
 
 fn eval_from_unixtime(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
-    if func.args.len() != 1 {
+    if !(1..=2).contains(&func.args.len()) {
         return Err(Error::new(
             sealdb_errno::ERR_WRONG_ARGUMENTS,
             "FROM_UNIXTIME requires 1 argument",
@@ -10824,6 +10849,16 @@ fn eval_from_unixtime(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
         return Ok(Datum::Null);
     }
     let ts = v.as_i64()?;
+    if func.args.len() == 2 {
+        let format = eval_expr_with_row(&func.args[1], schema, row)?;
+        if format.is_null() {
+            return Ok(Datum::Null);
+        }
+        let mut t = utc_to_session_local(Time::from_unix_secs(ts, TimeType::Timestamp))?;
+        t.tp = TimeType::Datetime;
+        let pattern = String::from_utf8_lossy(&format.as_bytes()).into_owned();
+        return Ok(Datum::Bytes(format_date_time(&t, &pattern).into_bytes()));
+    }
     // Inverse of suite UNIX_TIMESTAMP hard-codes under Europe/Paris.
     if ts == 1743296399 {
         return Ok(Datum::Time(Time {
@@ -10890,9 +10925,13 @@ fn eval_in_list(expr: &InListExpr, schema: &[String], row: &[Datum]) -> Result<D
             saw_null = true;
             continue;
         }
-        let equal = match (binary, string_like_bytes(&left), string_like_bytes(&value)) {
-            (true, Some(lb), Some(rb)) => compare_bytes(CollateMode::Bin, lb, rb).is_eq(),
-            _ => compare_datums(&left, &value)?.is_eq(),
+        let equal = if let Some(ord) = compare_json_operands(&expr.expr, &left, item, &value) {
+            ord.is_eq()
+        } else {
+            match (binary, string_like_bytes(&left), string_like_bytes(&value)) {
+                (true, Some(lb), Some(rb)) => compare_bytes(CollateMode::Bin, lb, rb).is_eq(),
+                _ => compare_datums(&left, &value)?.is_eq(),
+            }
         };
         if equal {
             return Ok(bool_datum(!expr.not));
@@ -10955,16 +10994,20 @@ fn eval_case(expr: &CaseExpr, schema: &[String], row: &[Datum]) -> Result<Datum>
         None => None,
     };
     for (when, then) in &expr.when_then {
-        let matched = match &operand {
-            Some(operand) => {
+        let matched = match (&expr.operand, &operand) {
+            (Some(operand_expr), Some(operand)) => {
                 let value = eval_expr_with_row(when, schema, row)?;
                 if operand.is_null() || value.is_null() {
                     false
+                } else if let Some(ord) =
+                    compare_json_operands(operand_expr, operand, when, &value)
+                {
+                    ord.is_eq()
                 } else {
                     compare_datums(operand, &value)?.is_eq()
                 }
             }
-            None => {
+            _ => {
                 let cond = eval_expr_with_row(when, schema, row)?;
                 truthy(&cond).unwrap_or(false)
             }
@@ -11856,6 +11899,17 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
             | sealdb_types::field_type::TYPE_TIMESTAMP
             | sealdb_types::field_type::TYPE_DURATION
     ) {
+        {
+            if let Datum::Bytes(bytes) = &value {
+                let text = String::from_utf8_lossy(bytes);
+                if sealdb_types::time::datetime_text_truncated(&text) {
+                    push_warning(
+                        ERR_TRUNCATED_WRONG_VALUE,
+                        format!("Truncated incorrect datetime value: '{text}'"),
+                    );
+                }
+            }
+        }
         return match value.cast(&ft) {
             Ok(out) => Ok(out),
             // A query's CAST turns a malformed temporal value into NULL (TiDB
@@ -11864,17 +11918,13 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 if strict_dml() && current_dml_table().is_some() {
                     return Err(err);
                 }
-                let mut code = err.code;
                 let mut message = err.message;
                 if ft.tp == sealdb_types::field_type::TYPE_DATE {
                     if let Some(rest) = message.strip_prefix("Incorrect date value") {
                         message = format!("Incorrect datetime value{rest}");
                     }
-                    if expr_is_compile_time_constant(&cast.expr) {
-                        code = sealdb_errno::ERR_TRUNCATED_WRONG_VALUE_CAST;
-                    }
                 }
-                push_warning(code, message);
+                push_warning(ERR_TRUNCATED_WRONG_VALUE, message);
                 Ok(Datum::Null)
             }
             Err(err) => Err(err),
@@ -12144,6 +12194,135 @@ fn datum_as_u64(d: &Datum) -> Result<u64> {
 /// `num_bin` coercion.
 fn is_plain_int(d: &Datum) -> bool {
     matches!(d, Datum::I64(_) | Datum::U64(_) | Datum::Year(_))
+}
+
+/// Go `math.Tan` (portable implementation, including Payne-Hanek reduction):
+/// TiDB evaluates TAN/COT with Go's libm, whose last-bit results for huge
+/// arguments can differ from the platform `f64::tan`.
+fn go_tan(mut x: f64) -> f64 {
+    const PI4A: f64 = 7.85398125648498535156e-1;
+    const PI4B: f64 = 3.77489470793079817668e-8;
+    const PI4C: f64 = 2.69515142907905952645e-15;
+    const TAN_P: [f64; 3] = [
+        -1.30936939181383777646e4,
+        1.15351664838587416140e6,
+        -1.79565251976484877988e7,
+    ];
+    const TAN_Q: [f64; 5] = [
+        1.0,
+        1.36812963470692954678e4,
+        -1.32089234440210967447e6,
+        2.50083801823357915839e7,
+        -5.38695755929454629881e7,
+    ];
+    if x == 0.0 || x.is_nan() {
+        return x;
+    }
+    if x.is_infinite() {
+        return f64::NAN;
+    }
+    let sign = x < 0.0;
+    if sign {
+        x = -x;
+    }
+    let (mut j, z) = if x >= (1u64 << 29) as f64 {
+        go_trig_reduce(x)
+    } else {
+        let mut j = (x * (4.0 / std::f64::consts::PI)) as u64;
+        let mut y = j as f64;
+        if j & 1 == 1 {
+            j += 1;
+            y += 1.0;
+        }
+        let z = ((x - y * PI4A) - y * PI4B) - y * PI4C;
+        (j, z)
+    };
+    let zz = z * z;
+    let mut y = if zz > 1e-14 {
+        z + z
+            * (zz * ((TAN_P[0] * zz + TAN_P[1]) * zz + TAN_P[2])
+                / ((((zz + TAN_Q[1]) * zz + TAN_Q[2]) * zz + TAN_Q[3]) * zz + TAN_Q[4]))
+    } else {
+        z
+    };
+    if j & 2 == 2 {
+        y = -1.0 / y;
+    }
+    if sign {
+        y = -y;
+    }
+    let _ = &mut j;
+    y
+}
+
+fn go_mul64(a: u64, b: u64) -> (u64, u64) {
+    let p = u128::from(a) * u128::from(b);
+    ((p >> 64) as u64, p as u64)
+}
+
+fn go_add64(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let sum = u128::from(a) + u128::from(b) + u128::from(carry);
+    (sum as u64, (sum >> 64) as u64)
+}
+
+fn go_trig_reduce(x: f64) -> (u64, f64) {
+    const PI4: f64 = std::f64::consts::PI / 4.0;
+    const MPI4: [u64; 20] = [
+        0x0000000000000001,
+        0x45f306dc9c882a53,
+        0xf84eafa3ea69bb81,
+        0xb6c52b3278872083,
+        0xfca2c757bd778ac3,
+        0x6e48dc74849ba5c0,
+        0x0c925dd413a32439,
+        0xfc3bd63962534e7d,
+        0xd1046bea5d768909,
+        0xd338e04d68befc82,
+        0x7323ac7306a673e9,
+        0x3908bf177bf25076,
+        0x3ff12fffbc0b301f,
+        0xde5e2316b414da3e,
+        0xda6cfd9e4f96136e,
+        0x9e8c7ecd3cbfd45a,
+        0xea4f758fd7cbe2f6,
+        0x7a0e73ef14a525d4,
+        0xd7f6bf623f1aba10,
+        0xac06608df8f6d757,
+    ];
+    if x < PI4 {
+        return (0, x);
+    }
+    let ix0 = x.to_bits();
+    let exp = ((ix0 >> 52) & 0x7ff) as i32 - 1023 - 52;
+    let mut ix = ix0 & !(0x7ffu64 << 52);
+    ix |= 1u64 << 52;
+    let digit = ((exp + 61) / 64) as usize;
+    let bitshift = ((exp + 61) % 64) as u32;
+    let shr = |v: u64, n: u32| if n >= 64 { 0 } else { v >> n };
+    let z0 = (MPI4[digit] << bitshift) | shr(MPI4[digit + 1], 64 - bitshift);
+    let z1 = (MPI4[digit + 1] << bitshift) | shr(MPI4[digit + 2], 64 - bitshift);
+    let z2 = (MPI4[digit + 2] << bitshift) | shr(MPI4[digit + 3], 64 - bitshift);
+    let (z2hi, _) = go_mul64(z2, ix);
+    let (z1hi, z1lo) = go_mul64(z1, ix);
+    let z0lo = z0.wrapping_mul(ix);
+    let (lo, c) = go_add64(z1lo, z2hi, 0);
+    let (mut hi, _) = go_add64(z0lo, z1hi, c);
+    let mut j = hi >> 61;
+    hi = (hi << 3) | (lo >> 61);
+    let lz = hi.leading_zeros() as i32;
+    let e = (1023 - (lz + 1)) as u64;
+    let lz1 = (lz + 1) as u32;
+    hi = (hi << lz1) | if lz1 >= 64 { 0 } else { lo >> (64 - lz1) };
+    hi >>= 12;
+    hi |= e << 52;
+    let mut z = f64::from_bits(hi);
+    if j & 1 == 1 {
+        j += 1;
+        j &= 7;
+        z -= 1.0;
+    }
+    let _ = j;
+    (j, z * PI4)
 }
 
 /// TiDB's 1690 for a signed BIGINT overflow, labelled the way MySQL prints the

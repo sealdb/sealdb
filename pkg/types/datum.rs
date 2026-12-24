@@ -299,6 +299,7 @@ impl Datum {
             Datum::Null => Vec::new(),
             Datum::I64(v) => v.to_string().into_bytes(),
             Datum::Bool(v) => if *v { b"1".to_vec() } else { b"0".to_vec() },
+            Datum::Year(0) => b"0000".to_vec(),
             Datum::Year(v) => v.to_string().into_bytes(),
             Datum::U64(v) => v.to_string().into_bytes(),
             Datum::F64(v) => format_float(*v).into_bytes(),
@@ -388,10 +389,25 @@ impl Datum {
             // (`0x39 = '9'` is true, `x'4D7953514C' = 'MySQL'` is true).
             (Datum::Bit(a), Datum::Bytes(b)) => a.cmp(b),
             (Datum::Bytes(a), Datum::Bit(b)) => a.cmp(b),
-            // TiDB `compareBinaryLiteral` for a numeric opposite operand
-            // converts the BIT value to an integer and compares as `float64`,
-            // which keeps negatives ordered correctly (`a > -1` holds for
-            // every `bit(1)` value).
+            // TiDB `compareBinaryLiteral` converts the BIT value to an integer
+            // when comparing with a numeric operand. Keep integer comparisons
+            // exact (`bigint unsigned` values above 2^53 must not collapse).
+            (Datum::Bit(a), Datum::I64(b)) => {
+                if *b < 0 {
+                    Ordering::Greater
+                } else {
+                    bit_as_u128(a).cmp(&(*b as u128))
+                }
+            }
+            (Datum::I64(a), Datum::Bit(b)) => {
+                if *a < 0 {
+                    Ordering::Less
+                } else {
+                    (*a as u128).cmp(&bit_as_u128(b))
+                }
+            }
+            (Datum::Bit(a), Datum::U64(b)) => bit_as_u128(a).cmp(&u128::from(*b)),
+            (Datum::U64(a), Datum::Bit(b)) => u128::from(*a).cmp(&bit_as_u128(b)),
             (Datum::Bit(a), other) if is_numeric_datum(other) => (bit_as_u128(a) as f64)
                 .partial_cmp(&other.as_f64().unwrap_or(0.0))
                 .unwrap_or(Ordering::Equal),
@@ -737,6 +753,10 @@ impl Datum {
                         // YYMMDDH); a numeric value of the same digits reads
                         // as `YYYYMMDD` (`1121212` → 0112-12-12).
                         crate::time::datetime_from_numeric_string(text, tp)
+                    }).or_else(|| {
+                        (ft.tp == crate::field_type::TYPE_DURATION)
+                            .then(|| crate::time::duration_from_signed_numeric(s.trim()))
+                            .flatten()
                     });
                     let mut t = if let Some(t) = numeric {
                         t

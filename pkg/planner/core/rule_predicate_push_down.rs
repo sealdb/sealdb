@@ -2330,9 +2330,15 @@ pub(crate) fn fold_homogeneous_between(
             };
             let b = &b;
             let kind = between_operand_kind(&b.expr, info);
+            let is_bit_literal = |e: &ExprNode| {
+                matches!(
+                    e.unwrap_utf8mb4_literal(),
+                    E::Value(v) if matches!(v.datum, Datum::Bit(_))
+                )
+            };
             if kind.is_none()
-                || kind != between_operand_kind(&b.low, info)
-                || kind != between_operand_kind(&b.high, info)
+                || !between_bound_kind_matches(&b.low, info, kind, is_bit_literal)
+                || !between_bound_kind_matches(&b.high, info, kind, is_bit_literal)
             {
                 return None;
             }
@@ -2439,6 +2445,17 @@ fn coerce_temporal_bounds(
         }
     };
     Some((coerce(low)?, coerce(high)?))
+}
+
+fn between_bound_kind_matches(
+    expr: &ExprNode,
+    info: Option<&sealdb_meta::model::table::TableInfo>,
+    kind: Option<sealdb_statistics::HistValueKind>,
+    is_bit_literal: impl Fn(&ExprNode) -> bool,
+) -> bool {
+    let bound_kind = between_operand_kind(expr, info);
+    bound_kind == kind
+        || (kind == Some(sealdb_statistics::HistValueKind::Number) && is_bit_literal(expr))
 }
 
 fn between_operand_kind(

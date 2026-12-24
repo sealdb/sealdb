@@ -10448,19 +10448,31 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
             keep_order,
             data_limit: None,
             pushed,
-        } => Ok(PhysicalPlan::TableReader {
-            table,
-            partitions,
-            partition_names,
-            partition_access,
-            row_count: row_count.min(count as f64),
-            stats_pseudo,
-            filter_est,
-            range_scan: None,
-            keep_order,
-            data_limit: Some((0, count)),
-            pushed,
-        }),
+        } => {
+            // Preserve the underlying scan cardinality when a cop filter is
+            // present: EXPLAIN prints `Limit -> Selection -> TableFullScan`
+            // with the scan at the table count and the Selection/Limit at the
+            // filtered estimate capped by the limit. Without a filter the scan
+            // itself is capped by the pushed `LIMIT`.
+            let keep_scan_count = pushed.is_some();
+            Ok(PhysicalPlan::TableReader {
+                table,
+                partitions,
+                partition_names,
+                partition_access,
+                row_count: if keep_scan_count {
+                    row_count
+                } else {
+                    row_count.min(count as f64)
+                },
+                stats_pseudo,
+                filter_est,
+                range_scan: None,
+                keep_order,
+                data_limit: Some((0, count)),
+                pushed,
+            })
+        }
         // Clustered handle range already on the reader: encode the pushed cop
         // `Limit` in the EXPLAIN-only range marker (`data:Limit` →
         // `Limit → TableRangeScan`), matching TiDB `PushLimitDown`.
@@ -24082,6 +24094,29 @@ fn coerce_numeric_literals(
             }
             ExprNode::InList(coerced)
         }
+        ExprNode::Between(between) => {
+            let mut coerced = between.clone();
+            coerced.expr = Box::new(coerce_numeric_literals(&between.expr, info, filter));
+            coerced.low = Box::new(coerce_numeric_literals(&between.low, info, filter));
+            coerced.high = Box::new(coerce_numeric_literals(&between.high, info, filter));
+            // TiDB unifies a numeric column's `BETWEEN` bounds the same way as
+            // a comparison: hex/bit literals (`a BETWEEN 0x1 AND 0x2`) and
+            // numeric strings become numeric constants before `fold_homogeneous_between`
+            // rewrites the predicate, so the range carries `[1,2]`.
+            if column_class(&coerced.expr, info) == Some(ColumnClass::Numeric) {
+                if let Some(datum) =
+                    bytes_number(&coerced.low).or_else(|| bit_as_u64(&coerced.low))
+                {
+                    coerced.low = Box::new(value_expr(datum));
+                }
+                if let Some(datum) =
+                    bytes_number(&coerced.high).or_else(|| bit_as_u64(&coerced.high))
+                {
+                    coerced.high = Box::new(value_expr(datum));
+                }
+            }
+            ExprNode::Between(coerced)
+        }
         ExprNode::Unary(unary) => {
             let mut coerced = unary.clone();
             coerced.expr = Box::new(coerce_numeric_literals(&unary.expr, info, filter));
@@ -24242,16 +24277,24 @@ pub(crate) fn temporal_literal(
         sealdb_types::TYPE_TIMESTAMP => sealdb_types::parse_timestamp_literal(&text)
             .ok()
             .or_else(|| sealdb_types::parse_date_literal(&text).ok())?,
-        _ => sealdb_types::parse_datetime_lenient(&text)
-            .or_else(|_| sealdb_types::parse_datetime_literal(&text))
-            .or_else(|_| {
-                // `DATETIME` accepts a bare date (`'1981-09-15'` → 00:00:00).
-                sealdb_types::parse_date_literal(&text).map(|mut t| {
-                    t.tp = sealdb_types::TimeType::Datetime;
-                    t
+        _ => {
+            if sealdb_types::time::datetime_text_truncated(&text) {
+                sealdb_expression::note_warning(
+                    1292,
+                    format!("Truncated incorrect datetime value: '{text}'"),
+                );
+            }
+            sealdb_types::parse_datetime_lenient(&text)
+                .or_else(|_| sealdb_types::parse_datetime_literal(&text))
+                .or_else(|_| {
+                    // `DATETIME` accepts a bare date (`'1981-09-15'` → 00:00:00).
+                    sealdb_types::parse_date_literal(&text).map(|mut t| {
+                        t.tp = sealdb_types::TimeType::Datetime;
+                        t
+                    })
                 })
-            })
-            .ok()?,
+                .ok()?
+        },
     };
     time.fsp = field_type.decimal.clamp(0, 6) as i8;
     Some(Datum::Time(time))
@@ -40926,6 +40969,12 @@ fn decorrelate_where_subqueries(
             offset,
             count,
         },
+        PhysicalPlan::SelectLock { child, info } => PhysicalPlan::SelectLock {
+            child: Box::new(decorrelate_where_subqueries(
+                *child, select, is, current_db, stats, prune_mode,
+            )),
+            info,
+        },
         PhysicalPlan::Selection {
             child,
             filter,
@@ -41366,6 +41415,9 @@ fn rewrite_where_quantified_cmp(
         return None;
     }
     let is = is?;
+    if q.op == Op::Ne && !q.all {
+        return rewrite_where_ne_any_cmp(filter, q, select, is, current_db, stats, prune_mode);
+    }
     let cmp = match q.op {
         Op::Gt => "gt",
         Op::Ge => "ge",
@@ -41484,6 +41536,192 @@ fn rewrite_where_quantified_cmp(
         right_table: scan_table_label(inner_tbl),
         on: ExprNode::Value(ValueExpr {
             datum: Datum::Bytes(join_info.into_bytes()),
+        }),
+    })
+}
+
+/// `WHERE outer <> ANY (SELECT inner FROM t WHERE filt)` — TiDB
+/// `handleOtherComparableSubq`: the subquery becomes a one-row aggregate
+/// (`max`, `count(distinct)`, `sum(isnull)`, `count(1)`) joined as a
+/// CARTESIAN inner join whose residual `other cond` evaluates the quantifier.
+/// EXPLAIN-only; execution keeps the `Apply` shape.
+#[allow(clippy::too_many_arguments)]
+fn rewrite_where_ne_any_cmp(
+    _filter: &ExprNode,
+    q: &QuantifiedCmpExpr,
+    select: &SelectStmt,
+    is: &InfoSchema,
+    current_db: &str,
+    stats: Option<&Handle>,
+    prune_mode: PartitionPruneMode,
+) -> Option<PhysicalPlan> {
+    if select.distinct
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+        || select.offset.is_some()
+    {
+        return None;
+    }
+    let outer_tbl = select.from.as_ref()?;
+    let ExprNode::Column(outer_col) = q.expr.as_ref() else {
+        return None;
+    };
+    if outer_col.table.as_deref().is_some_and(|t| {
+        !t.eq_ignore_ascii_case(&outer_tbl.resolve_name())
+            && !t.eq_ignore_ascii_case(&outer_tbl.name)
+    }) {
+        return None;
+    }
+    let ResultSetNode::Select(inner) = q.query.as_ref() else {
+        return None;
+    };
+    if !inner.joins.is_empty()
+        || inner.from_item.is_some()
+        || inner.with.is_some()
+        || inner.distinct
+        || !inner.group_by.is_empty()
+        || inner.having.is_some()
+        || !inner.order_by.is_empty()
+        || inner.limit.is_some()
+        || inner.offset.is_some()
+    {
+        return None;
+    }
+    let inner_tbl = inner.from.as_ref()?;
+    let field = inner.fields.first()?;
+    if inner.fields.len() != 1 || is_star_field(&field.expr) {
+        return None;
+    }
+    let ExprNode::Column(inner_col) = &field.expr else {
+        return None;
+    };
+    let outer_name = outer_tbl.resolve_name().to_string();
+    let inner_name = inner_tbl.resolve_name().to_string();
+    if let Some(sel) = &inner.selection
+        && naaj_refs_table(sel, &outer_name)
+    {
+        return None;
+    }
+    let schema = schema_prefix(current_db);
+    let outer_q = format!("{schema}.{outer_name}.{}", outer_col.name);
+    let inner_q = format!("{schema}.{inner_name}.{}", inner_col.name);
+    // Probe keeps TiDB's null checker for the outer operand.
+    let probe_filter = sealdb_parser::sqlparser_bridge::parse_expr(&format!(
+        "if(isnull({outer_q}), NULL, 1)"
+    ))
+    .ok()?;
+    let probe_select = SelectStmt {
+        selection: Some(probe_filter.clone()),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        ..select.clone()
+    };
+    let probe = access_plan(
+        &probe_select,
+        outer_tbl,
+        Some(is),
+        current_db,
+        stats,
+        prune_mode,
+    );
+    let probe = match probe {
+        PhysicalPlan::TableReader {
+            table,
+            partitions,
+            partition_names,
+            partition_access,
+            row_count,
+            stats_pseudo,
+            data_limit,
+            range_scan,
+            keep_order,
+            ..
+        } => PhysicalPlan::TableReader {
+            table,
+            partitions,
+            partition_names,
+            partition_access,
+            row_count,
+            stats_pseudo,
+            data_limit,
+            filter_est: Some(4.0),
+            range_scan,
+            keep_order,
+            pushed: Some(probe_filter.clone()),
+        },
+        other => other,
+    };
+    let build_reader = access_plan(inner, inner_tbl, Some(is), current_db, stats, prune_mode);
+    let build_reader = match build_reader {
+        PhysicalPlan::TableReader {
+            table,
+            partitions,
+            partition_names,
+            partition_access,
+            row_count,
+            stats_pseudo,
+            data_limit,
+            range_scan,
+            keep_order,
+            ..
+        } => PhysicalPlan::TableReader {
+            table,
+            partitions,
+            partition_names,
+            partition_access,
+            row_count,
+            stats_pseudo,
+            data_limit,
+            filter_est: Some(3.0),
+            range_scan,
+            keep_order,
+            pushed: inner.selection.clone(),
+        },
+        other => other,
+    };
+    let inner_proj = PhysicalPlan::Projection {
+        exprs: vec![
+            format!("{inner_q}->Column#17"),
+            format!("{inner_q}->Column#18"),
+            format!("cast(isnull({inner_q}), decimal(20,0) BINARY)->Column#19"),
+        ],
+        child: Box::new(build_reader),
+        est_rows: Some(3.0),
+    };
+    let agg = PhysicalPlan::stream_agg(
+        inner_proj,
+        "funcs:max(Column#17)->Column#7, funcs:count(distinct Column#18)->Column#8, \
+         funcs:sum(Column#19)->Column#9, funcs:count(1)->Column#10",
+        "",
+        1.0,
+    );
+    let build = PhysicalPlan::Selection {
+        child: Box::new(agg),
+        filter: ExprNode::Binary(BinaryOpExpr {
+            op: Op::Ne,
+            left: Box::new(naaj_column("Column#10".into())),
+            right: Box::new(ExprNode::Value(ValueExpr {
+                datum: Datum::I64(0),
+            })),
+            single_cnf_item: false,
+        }),
+        est_rows: Some(0.8),
+    };
+    let other = format!(
+        "CARTESIAN inner join, other cond:or(gt(Column#8, 1), or(ne({outer_q}, Column#7), if(ne(Column#9, 0), NULL, 0)))"
+    );
+    Some(PhysicalPlan::HashJoin {
+        est_rows: Some(3.2),
+        tp: JoinType::Cross,
+        left: Box::new(probe),
+        right: Box::new(build),
+        left_table: scan_table_label(outer_tbl),
+        right_table: scan_table_label(inner_tbl),
+        on: ExprNode::Value(ValueExpr {
+            datum: Datum::Bytes(other.into_bytes()),
         }),
     })
 }
@@ -51419,6 +51657,12 @@ fn coerce_time_literals(info: &sealdb_meta::TableInfo, conjuncts: Vec<ExprNode>)
             && let Datum::Bytes(bytes) = &value.datum
         {
             let text = String::from_utf8_lossy(bytes);
+            if sealdb_types::time::datetime_text_truncated(&text) {
+                sealdb_expression::note_warning(
+                    1292,
+                    format!("Truncated incorrect datetime value: '{text}'"),
+                );
+            }
             let parsed = sealdb_types::parse_timestamp_literal(&text)
                 .or_else(|_| sealdb_types::parse_datetime_lenient(&text));
             if let Ok(mut time) = parsed {

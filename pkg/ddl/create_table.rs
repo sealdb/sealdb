@@ -278,6 +278,101 @@ pub(crate) fn validate_generated_expr(col_name: &str, expr: &str) -> Result<()> 
     Ok(())
 }
 
+/// Validate JSON-function arguments whose first parameter is a typed column:
+/// TiDB requires a JSON or string column (`JSON_EXTRACT(int_col, ...)` → 3146).
+pub(crate) fn validate_generated_json_args(
+    expr: &ExprNode,
+    columns: &[sealdb_meta::ColumnInfo],
+) -> Result<()> {
+    match expr {
+        ExprNode::Func(func) => {
+            let upper = func.name.to_ascii_uppercase();
+            if matches!(
+                upper.as_str(),
+                "JSON_EXTRACT"
+                    | "JSON_EXTRACT_SCALAR"
+                    | "JSON_TYPE"
+                    | "JSON_LENGTH"
+                    | "JSON_KEYS"
+                    | "JSON_DEPTH"
+                    | "JSON_CONTAINS"
+                    | "JSON_CONTAINS_PATH"
+                    | "JSON_VALID"
+            ) && let Some(ExprNode::Column(col)) = func.args.first()
+            {
+                let name = col.name.rsplit('.').next().unwrap_or(&col.name);
+                if let Some(column) = columns
+                    .iter()
+                    .find(|c| c.name.o().eq_ignore_ascii_case(name))
+                    && !matches!(
+                        column.field_type.tp,
+                        sealdb_types::field_type::TYPE_JSON
+                            | sealdb_types::field_type::TYPE_STRING
+                            | sealdb_types::field_type::TYPE_VAR_STRING
+                            | sealdb_types::field_type::TYPE_VARCHAR
+                            | sealdb_types::field_type::TYPE_BLOB
+                            | sealdb_types::field_type::TYPE_TINY_BLOB
+                            | sealdb_types::field_type::TYPE_MEDIUM_BLOB
+                            | sealdb_types::field_type::TYPE_LONG_BLOB
+                    )
+                {
+                    return Err(Error::new(
+                        sealdb_errno::ERR_INVALID_DATA_TYPE_FOR_CAST_AS_ARRAY,
+                        format!(
+                            "Invalid data type for JSON data in argument 1 to function {}; a JSON string or JSON type is required.",
+                            func.name.to_ascii_lowercase()
+                        ),
+                    ));
+                }
+            }
+            for arg in &func.args {
+                validate_generated_json_args(arg, columns)?;
+            }
+        }
+        ExprNode::Binary(b) => {
+            validate_generated_json_args(&b.left, columns)?;
+            validate_generated_json_args(&b.right, columns)?;
+        }
+        ExprNode::Unary(u) => validate_generated_json_args(&u.expr, columns)?,
+        ExprNode::Cast(c) => validate_generated_json_args(&c.expr, columns)?,
+        ExprNode::IsNull(i) => validate_generated_json_args(&i.expr, columns)?,
+        ExprNode::InList(i) => {
+            validate_generated_json_args(&i.expr, columns)?;
+            for item in &i.list {
+                validate_generated_json_args(item, columns)?;
+            }
+        }
+        ExprNode::Between(b) => {
+            validate_generated_json_args(&b.expr, columns)?;
+            validate_generated_json_args(&b.low, columns)?;
+            validate_generated_json_args(&b.high, columns)?;
+        }
+        ExprNode::Like(l) => {
+            validate_generated_json_args(&l.expr, columns)?;
+            validate_generated_json_args(&l.pattern, columns)?;
+        }
+        ExprNode::Case(c) => {
+            if let Some(o) = &c.operand {
+                validate_generated_json_args(o, columns)?;
+            }
+            for (w, t) in &c.when_then {
+                validate_generated_json_args(w, columns)?;
+                validate_generated_json_args(t, columns)?;
+            }
+            if let Some(e) = &c.else_expr {
+                validate_generated_json_args(e, columns)?;
+            }
+        }
+        ExprNode::Row(r) => {
+            for item in &r.exprs {
+                validate_generated_json_args(item, columns)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Walk `expr` and validate every builtin call's parameter count (1582).
 fn check_builtin_arg_counts(expr: &ExprNode) -> Result<()> {
     match expr {

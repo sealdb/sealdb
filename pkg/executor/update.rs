@@ -678,8 +678,10 @@ impl UpdateExec {
             .zip(&rowid_sides)
             .flat_map(|((table, cols), rowid)| {
                 cols.iter()
-                    .map(|c| format!("{}.{}", table.name, c))
-                    .chain(rowid.then(|| format!("{}._tidb_rowid", table.name)))
+                    .map(|c| qualified_column_label(table, c))
+                    .chain(
+                        rowid.then(|| qualified_column_label(table, "_tidb_rowid")),
+                    )
                     .collect::<Vec<_>>()
             })
             .collect();
@@ -971,22 +973,30 @@ pub(crate) fn table_matches(target: &TableName, source: &TableName, current_db: 
 /// Concatenate `t.col` names so join filters and SET exprs can resolve both sides.
 /// A schema-qualified table keeps its database in the label (`db.t.col`), so a
 /// join across two databases can tell same-named tables apart.
+pub(crate) fn qualified_column_label(
+    table: &sealdb_parser::ast::TableName,
+    column: &str,
+) -> String {
+    match table.schema.as_deref().filter(|schema| !schema.is_empty()) {
+        Some(schema) => format!("{schema}.{}.{column}", table.name),
+        None => format!("{}.{column}", table.name),
+    }
+}
+
 pub(crate) fn joined_schema(
     left_table: &sealdb_parser::ast::TableName,
     left_names: &[String],
     right_table: &sealdb_parser::ast::TableName,
     right_names: &[String],
 ) -> Vec<String> {
-    fn label(table: &sealdb_parser::ast::TableName, column: &str) -> String {
-        match table.schema.as_deref().filter(|schema| !schema.is_empty()) {
-            Some(schema) => format!("{schema}.{}.{column}", table.name),
-            None => format!("{}.{column}", table.name),
-        }
-    }
     left_names
         .iter()
-        .map(|c| label(left_table, c))
-        .chain(right_names.iter().map(|c| label(right_table, c)))
+        .map(|c| qualified_column_label(left_table, c))
+        .chain(
+            right_names
+                .iter()
+                .map(|c| qualified_column_label(right_table, c)),
+        )
         .collect()
 }
 

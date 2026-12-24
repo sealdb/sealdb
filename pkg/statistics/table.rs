@@ -404,9 +404,11 @@ fn key_order(
     lower: Option<&(String, bool)>,
     upper: Option<&(String, bool)>,
 ) -> KeyOrder {
-    let numeric = raw.iter().all(|(k, _)| k.parse::<i64>().is_ok())
-        && lower.is_none_or(|(k, _)| k.parse::<i64>().is_ok())
-        && upper.is_none_or(|(k, _)| k.parse::<i64>().is_ok());
+    // Unsigned `bigint` bounds go above `i64::MAX`; parse as `i128` so their
+    // decimal keys stay in numeric order instead of falling back to lexicographic.
+    let numeric = raw.iter().all(|(k, _)| k.parse::<i128>().is_ok())
+        && lower.is_none_or(|(k, _)| k.parse::<i128>().is_ok())
+        && upper.is_none_or(|(k, _)| k.parse::<i128>().is_ok());
     if numeric {
         return KeyOrder::Int;
     }
@@ -417,8 +419,8 @@ fn key_order(
 fn compare_keys(order: KeyOrder, left: &str, right: &str) -> Ordering {
     match order {
         KeyOrder::Int => left
-            .parse::<i64>()
-            .map(|l| (l, right.parse::<i64>()))
+            .parse::<i128>()
+            .map(|l| (l, right.parse::<i128>()))
             .ok()
             .and_then(|(l, r)| r.ok().map(|r| l.cmp(&r)))
             .unwrap_or_else(|| left.as_bytes().cmp(right.as_bytes())),

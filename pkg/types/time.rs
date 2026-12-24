@@ -396,6 +396,44 @@ pub fn duration_from_numeric(int_digits: &str) -> Option<Time> {
     })
 }
 
+/// Signed all-digit duration string (`'-790822912'`): TiDB parses it as a
+/// numeric duration and clamps an out-of-range hour to `±838:59:59`.
+pub fn duration_from_signed_numeric(s: &str) -> Option<Time> {
+    let trimmed = s.trim();
+    let (negative, digits) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let take = |from: usize, to: usize| -> u64 {
+        digits[from..to].parse::<u64>().unwrap_or(0)
+    };
+    let n = digits.len();
+    let second = if n >= 2 { take(n - 2, n) } else { take(0, n) };
+    let minute = if n >= 4 { take(n - 4, n - 2) } else { 0 };
+    let hour = if n > 4 { take(0, n - 4) } else { 0 };
+    let (hour, minute, second) = if hour > 838 || minute >= 60 || second >= 60 {
+        (838, 59, 59)
+    } else {
+        (hour, minute, second)
+    };
+    let nonzero = hour != 0 || minute != 0 || second != 0;
+    Some(Time {
+        year: 0,
+        month: 0,
+        day: 0,
+        hour: hour as u16,
+        minute: minute as u8,
+        second: second as u8,
+        micro: 0,
+        fsp: 0,
+        neg: negative && nonzero,
+        tp: TimeType::Time,
+    })
+}
+
 /// TiDB `matchDuration` (`types.ParseDuration`): `[-] [D ]HH[:MM[:SS]][.frac]`,
 /// also accepting the compact `HHMMSS` digits. The fraction is rounded to six
 /// digits; `None` covers both unparsable text and an out-of-range hour.
@@ -1029,7 +1067,36 @@ pub fn parse_timestamp_literal(s: &str) -> Result<Time> {
 /// non-digit as the date/time separator (`2020-10-22-16`, `2020.10-22:16`,
 /// `2020-10-22T16.31.15`). A trailing `Z`/`±HH[:MM]` is reported separately by
 /// [`parse_datetime_with_zone`].
+/// Whether a datetime string carries more fields than DATE/DATETIME use
+/// (`'2020-05-13 00:00:00 00:00:00'`, `'2020-10-22 10:31-10:12'`); TiDB parses
+/// the first six groups and reports 1292 `Truncated incorrect datetime value`.
+pub fn datetime_text_truncated(s: &str) -> bool {
+    // Separator before each digit run (the first run has `'\0'`).
+    let mut seps: Vec<char> = Vec::new();
+    let mut last_sep = '\0';
+    let mut in_group = false;
+    for c in s.trim().chars() {
+        if c.is_ascii_digit() {
+            if !in_group {
+                seps.push(last_sep);
+                in_group = true;
+            }
+        } else {
+            last_sep = c;
+            in_group = false;
+        }
+    }
+    if seps.len() <= 6 {
+        return false;
+    }
+    !(seps.len() == 7 && *seps.last().unwrap_or(&'\0') == '.')
+}
+
 pub fn parse_datetime_lenient(s: &str) -> Result<Time> {
+    parse_datetime_lenient_with_truncation(s).map(|(t, _)| t)
+}
+
+pub fn parse_datetime_lenient_with_truncation(s: &str) -> Result<(Time, bool)> {
     let s_trim = s.trim();
     // Digit runs in order, remembering the separator before each run ('.' is
     // the only candidate for a fractional-seconds marker).
@@ -1053,6 +1120,10 @@ pub fn parse_datetime_lenient(s: &str) -> Result<Time> {
     let mut frac = String::new();
     if groups.len() >= 7 && groups.last().is_some_and(|(_, sep)| *sep == '.') {
         frac = groups.pop().map(|(digits, _)| digits).unwrap_or_default();
+    }
+    let truncated = groups.len() > 6;
+    if truncated {
+        groups.truncate(6);
     }
     if !(3..=6).contains(&groups.len()) {
         return Err(incorrect("datetime", s));
@@ -1102,18 +1173,21 @@ pub fn parse_datetime_lenient(s: &str) -> Result<Time> {
     if (!valid_ymd(year, month, day) && !zero_date) || hour > 23 || minute > 59 {
         return Err(incorrect("datetime", s));
     }
-    Ok(Time {
-        year,
-        month,
-        day,
-        hour: hour as u16,
-        minute: minute as u8,
-        second: second as u8,
-        micro,
-        fsp,
-        neg: false,
-        tp: TimeType::Datetime,
-    })
+    Ok((
+        Time {
+            year,
+            month,
+            day,
+            hour: hour as u16,
+            minute: minute as u8,
+            second: second as u8,
+            micro,
+            fsp,
+            neg: false,
+            tp: TimeType::Datetime,
+        },
+        truncated,
+    ))
 }
 
 /// Parse the leading datetime of `s`, dropping trailing junk after a complete

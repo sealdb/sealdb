@@ -4289,6 +4289,11 @@ impl Session {
                 .lock()
                 .expect("session plan cache warnings lock"),
         );
+        // Optimizer / executor-build diagnostics (e.g. 1292 for a temporal
+        // literal coerced while planning) are raised before the per-query
+        // buffer reset below. Keep them so they survive that reset and are
+        // reported alongside execution-time warnings.
+        let planner_warnings = sealdb_expression::take_warnings();
         let run_exec = || {
             sealdb_executor::insert::with_auto_increment(
                 auto_increment_increment,
@@ -4398,6 +4403,24 @@ impl Session {
                 sealdb_executor::insert::with_defer_unique_check(defer_unique_check, run_exec)
             })
             });
+        if let Ok(qr) = &mut result
+            && !planner_warnings.is_empty()
+        {
+            // Report optimizer warnings ahead of execution-time warnings, but
+            // do not duplicate a diagnostic the executor already re-emitted
+            // (e.g. a temporal literal coerced both while planning and when
+            // the predicate runs).
+            let cache_len = plan_cache_warnings.len().min(qr.warnings.len());
+            let mut merged = Vec::with_capacity(planner_warnings.len() + qr.warnings.len());
+            merged.extend(qr.warnings[..cache_len].iter().cloned());
+            for warning in &planner_warnings {
+                if !merged.contains(warning) && !qr.warnings.contains(warning) {
+                    merged.push(warning.clone());
+                }
+            }
+            merged.extend(qr.warnings[cache_len..].iter().cloned());
+            qr.warnings = merged;
+        }
         if let Some(txn) = &statement_savepoint {
             if result.is_err() {
                 let _ = txn.with_txn(|txn| txn.rollback_to(STATEMENT_SAVEPOINT));

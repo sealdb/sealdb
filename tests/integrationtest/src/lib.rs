@@ -302,6 +302,47 @@ fn env_flag(name: &str) -> bool {
     )
 }
 
+/// Whether a source line terminates a SQL statement: a `;` outside string
+/// literals followed only by whitespace and/or a `#`/`--` comment. Goldens
+/// echo the trailing comment (`explain ...;  # expected ...`) while still
+/// running the statement on its own line.
+fn statement_completed(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut last_semi: Option<usize> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q != b'`' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                // A doubled quote is an escaped quote inside the literal.
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b';' => last_semi = Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(pos) = last_semi else {
+        return false;
+    };
+    let rest = line[pos + 1..].trim();
+    rest.is_empty() || rest.starts_with('#') || rest.starts_with("--")
+}
+
 pub fn parse_test(src: &str) -> Result<Vec<Step>> {
     let mut steps = Vec::new();
     let mut buf = String::new();
@@ -443,7 +484,7 @@ pub fn parse_test(src: &str) -> Result<Vec<Step>> {
         // TiDB mysql-tester strips leading whitespace on each SQL line in
         // result files (CREATE TABLE columns appear flush-left).
         buf.push_str(trimmed);
-        if trimmed.ends_with(';') {
+        if statement_completed(trimmed) {
             // A standalone `;` is an empty statement: mysql-tester skips it
             // (no echo, no server round-trip), so do not execute `;`.
             if buf.trim().trim_matches(';').trim().is_empty() {

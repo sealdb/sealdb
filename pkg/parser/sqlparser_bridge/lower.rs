@@ -760,6 +760,57 @@ fn rewrite_tablesample(sql: &str) -> String {
     out
 }
 
+/// Insert the default single-space trim pattern for `TRIM([dir] FROM str)`.
+fn rewrite_trim_missing_pattern(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\'' | b'"' | b'`') {
+            let quote = bytes[i];
+            out.push(quote as char);
+            i += 1;
+            while i < bytes.len() {
+                out.push(bytes[i] as char);
+                if bytes[i] == b'\\' && quote != b'`' && i + 1 < bytes.len() {
+                    i += 1;
+                    out.push(bytes[i] as char);
+                } else if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if keyword_at(bytes, i, "TRIM") {
+            let mut j = skip_ws(bytes, i + 4);
+            if j < bytes.len() && bytes[j] == b'(' {
+                let open = j;
+                j = skip_ws(bytes, j + 1);
+                let mut after_dir = j;
+                for dir in ["LEADING", "TRAILING", "BOTH"] {
+                    if keyword_at(bytes, j, dir) {
+                        after_dir = skip_ws(bytes, j + dir.len());
+                        break;
+                    }
+                }
+                if keyword_at(bytes, after_dir, "FROM") {
+                    out.push_str(&sql[i..after_dir]);
+                    out.push_str("' ' ");
+                    i = after_dir;
+                    continue;
+                }
+                let _ = open;
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     // TiDB decodes identifiers and string literals from `character_set_client`
     // into UTF-8 before lowering (`convert2System` / `convert2Connection`). The
@@ -972,6 +1023,10 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_member_of(&rewritten);
     // TiDB `TABLESAMPLE REGIONS()` has no sqlparser grammar.
     let rewritten = rewrite_tablesample(&rewritten);
+    // `TRIM([BOTH|LEADING|TRAILING] FROM str)` omits the trim pattern;
+    // sqlparser treats `FROM` as the start of the expression. Spell the
+    // default single-space pattern explicitly.
+    let rewritten = rewrite_trim_missing_pattern(&rewritten);
     let rewritten = rewrite_index_hint_for(&rewritten);
     let rewritten = rewrite_backslash_null(&rewritten);
     let stmts =
@@ -19900,7 +19955,7 @@ fn assignment_column(name: &ObjectName) -> Result<(Option<String>, String)> {
     match parts.as_slice() {
         [column] => Ok((None, column.clone())),
         [table, column] => Ok((Some(table.clone()), column.clone())),
-        [_, table, column] => Ok((Some(table.clone()), column.clone())),
+        [schema, table, column] => Ok((Some(format!("{schema}.{table}")), column.clone())),
         _ => Err(Error::unsupported(format!("UPDATE column {name}"))),
     }
 }

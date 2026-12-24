@@ -229,9 +229,13 @@ fn datum_scalar(kind: HistValueKind, value: &Datum) -> Option<Bound> {
         (HistValueKind::Number, Datum::U64(v)) => Some(Bound::Int(*v as i128)),
         (HistValueKind::Number, Datum::F64(v)) => Some(Bound::Num(*v)),
         (HistValueKind::Number, Datum::Decimal(d)) => d.to_f64().ok().map(Bound::Num),
-        (HistValueKind::Number, Datum::Bytes(b) | Datum::Bit(b)) => {
+        (HistValueKind::Number, Datum::Bytes(b)) => {
             number_scalar(&String::from_utf8_lossy(b))
         }
+        (HistValueKind::Number, Datum::Bit(b)) => Some(Bound::Int(
+            b.iter()
+                .fold(0u128, |acc, byte| (acc << 8) | u128::from(*byte)) as i128,
+        )),
         (HistValueKind::Number, Datum::Time(t)) => Some(Bound::Num(time_scalar(t))),
         (HistValueKind::Number, Datum::Enum(e)) => Some(Bound::Num(e.number as f64)),
         (HistValueKind::Time, Datum::Time(t)) => Some(Bound::Num(time_scalar(t))),

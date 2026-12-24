@@ -219,6 +219,19 @@ fn resolve_having_aliases(
             out.pattern = Box::new(recurse(&l.pattern));
             ExprNode::Like(out)
         }
+        // The outer operand names a HAVING/select alias; the subquery body
+        // resolves the alias as a correlated outer reference (not as an
+        // expression inlined into the inner block).
+        ExprNode::QuantifiedCmp(q) => {
+            let mut out = q.clone();
+            out.expr = Box::new(recurse(&q.expr));
+            ExprNode::QuantifiedCmp(out)
+        }
+        ExprNode::InSubquery(i) => {
+            let mut out = i.clone();
+            out.expr = Box::new(recurse(&i.expr));
+            ExprNode::InSubquery(out)
+        }
         other => other.clone(),
     }
 }
@@ -1165,6 +1178,14 @@ fn rewrite_expr(expr: ExprNode, outputs: &[(String, u32)], cursor: &mut [usize])
                 .map(|a| rewrite_expr(a, outputs, cursor))
                 .collect();
             ExprNode::Func(f)
+        }
+        ExprNode::QuantifiedCmp(mut q) => {
+            q.expr = Box::new(rewrite_expr(*q.expr, outputs, cursor));
+            ExprNode::QuantifiedCmp(q)
+        }
+        ExprNode::InSubquery(mut i) => {
+            i.expr = Box::new(rewrite_expr(*i.expr, outputs, cursor));
+            ExprNode::InSubquery(i)
         }
         other => other,
     }

@@ -183,7 +183,12 @@ impl ExecutorBuilder {
                 {
                     return Ok(child_exec);
                 }
-                let injected_markers = injected_sort_markers(exprs);
+                // Only markers beyond the SELECT-list fields are injected
+                // ORDER BY keys; a computed field itself may carry a
+                // `expr->Column#N` label in the plan text.
+                let injected_markers = injected_sort_markers(
+                    &exprs[select.fields.len().min(exprs.len())..],
+                );
                 let (mut exprs, mut names) = {
                     // The planner rewrote a virtual generated column's body in
                     // the SELECT list (`a+1` → `c`) so a covering index that
@@ -1726,6 +1731,15 @@ impl ExecutorBuilder {
                         hint_text,
                     )))
                 } else {
+                    // Non-analyze EXPLAIN still compiles the child plan (and,
+                    // for nested subqueries, its expressions) against the
+                    // per-query memory tracker: TiDB's plan builder allocates
+                    // expression/plan structures whose footprint scales with
+                    // the plan. Charge the serialized plan size so a tiny
+                    // `tidb_mem_quota_query` cancels complex EXPLAINs (8175)
+                    // while trivial plans fit.
+                    let plan_mem = format!("{:?}", child).len() as u64;
+                    sealdb_expression::consume_query_mem(plan_mem)?;
                     Ok(Box::new(ExplainExec::new(
                         *format,
                         child.as_ref().clone(),

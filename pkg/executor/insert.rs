@@ -1403,6 +1403,28 @@ fn eval_insert_row(
         let mut eval_expr = expr.clone();
         replace_default_exprs(&mut eval_expr, info)?;
         let value = subquery.eval_without_outer_row(&eval_expr, &schema, &state)?;
+        let value = if sealdb_expression::evaluator::expr_is_json(expr)
+            && target.is_some_and(|col| {
+                !matches!(
+                    col.field_type.tp,
+                    TYPE_STRING
+                        | TYPE_VAR_STRING
+                        | TYPE_VARCHAR
+                        | TYPE_BLOB
+                        | TYPE_TINY_BLOB
+                        | TYPE_MEDIUM_BLOB
+                        | TYPE_LONG_BLOB
+                        | sealdb_types::field_type::TYPE_JSON
+                )
+            })
+            && let Datum::Bytes(bytes) = &value
+            && let Ok(serde_json::Value::String(text)) =
+                serde_json::from_slice::<serde_json::Value>(bytes)
+        {
+            Datum::Bytes(text.into_bytes())
+        } else {
+            value
+        };
         if let Some(target) = target
             && let Some(slot) = state.get_mut(target.offset as usize)
         {
@@ -3332,6 +3354,16 @@ fn checked_int(v: i128, col: &sealdb_meta::ColumnInfo) -> Result<Datum> {
             ERR_DATA_OUT_OF_RANGE,
             format!("constant {v} overflows {}", numeric_type_name(ft.tp)),
         );
+    } else if col.auto_increment
+        && INSERT_SELECT_SOURCE.with(std::cell::Cell::get)
+        && col.field_type.tp == TYPE_LONG
+    {
+        // TiDB reports an overflowing `INSERT ... SELECT` into an
+        // `AUTO_INCREMENT` column with the unformatted 1690 format string.
+        sealdb_expression::note_warning(
+            ERR_DATA_OUT_OF_RANGE,
+            "%s value is out of range in '%s'",
+        );
     } else {
         sealdb_expression::note_warning(ERR_WARN_DATA_OUT_OF_RANGE, msg);
     }
@@ -3848,14 +3880,10 @@ fn next_row_handle(domain: &Domain, info: &sealdb_meta::TableInfo) -> Result<i64
         // changes every `tidb_shard_allocate_step` rows of a batch.
         domain.next_sharded_handle(info.id, info.shard_row_id_bits)
     } else if info.columns.iter().any(|c| c.auto_increment) {
-        // `AUTO_ID_CACHE=1` gives every column its own allocator, so the
-        // hidden rowid advances sequentially instead of sharing the
-        // `AUTO_INCREMENT` column's strided counter.
-        let next = if info.auto_id_cache == Some(1) {
-            domain.next_row_id_point(info.id)?
-        } else {
-            domain.next_auto_id_with_cache(info.id, step, 1, 1)?
-        };
+        // An `AUTO_INCREMENT` table keeps a dedicated hidden-rowid allocator:
+        // sharing the auto-column chunk would let the two allocators overwrite
+        // each other's cached batch and skip ids.
+        let next = domain.next_row_id_point(info.id)?;
         i64::try_from(next).map_err(|_| {
             Error::new(
                 ERR_AUTOINC_READ_FAILED,
@@ -3918,11 +3946,7 @@ fn write_row_with_defer(
             // An `AUTO_INCREMENT` table shares one allocator between the column
             // and `_tidb_rowid`, so the explicit handle raises that counter.
             if info.columns.iter().any(|c| c.auto_increment) {
-                if info.auto_id_cache == Some(1) {
-                    domain.bump_row_id_point(info.id, i128::from(bump))?;
-                } else {
-                    domain.bump_auto_id(info.id, i128::from(bump))?;
-                }
+                domain.bump_row_id_point(info.id, i128::from(bump))?;
             } else {
                 domain.bump_handle(info.id, bump)?;
             }
