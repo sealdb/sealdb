@@ -1295,6 +1295,50 @@ fn push_into(
             child: Box::new(push_into(*child, conjuncts, is, current_db)),
             est_rows: None,
         },
+        // A filter above a Sort (MergeJoin input sorts are built before the
+        // WHERE pushdown) belongs below it, where the reader can absorb it as
+        // a coprocessor filter.
+        PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
+            by_info,
+            child: Box::new(push_into(*child, conjuncts, is, current_db)),
+        },
+        PhysicalPlan::ShuffleReceiver { child } => match push_into(*child, conjuncts, is, current_db) {
+            PhysicalPlan::Selection {
+                child,
+                filter,
+                est_rows,
+            } => PhysicalPlan::Selection {
+                child: Box::new(PhysicalPlan::ShuffleReceiver { child }),
+                filter,
+                est_rows,
+            },
+            other => PhysicalPlan::ShuffleReceiver {
+                child: Box::new(other),
+            },
+        },
+        // Predicate pushdown sees a Shuffle-wrapped MergeJoin when
+        // `tidb_merge_join_concurrency > 1`. Push into the join and keep any
+        // residual Selection above the Shuffle (TiDB `Selection → Shuffle →
+        // MergeJoin`).
+        PhysicalPlan::Shuffle { info, child }
+            if matches!(child.as_ref(), PhysicalPlan::MergeJoin { .. }) =>
+        {
+            match push_into(*child, conjuncts, is, current_db) {
+                PhysicalPlan::Selection {
+                    child,
+                    filter,
+                    est_rows,
+                } => PhysicalPlan::Selection {
+                    child: Box::new(PhysicalPlan::Shuffle { info, child }),
+                    filter,
+                    est_rows,
+                },
+                other => PhysicalPlan::Shuffle {
+                    info,
+                    child: Box::new(other),
+                },
+            }
+        }
         // The star-order projection only restores column order; filters still
         // belong to the join below it.
         PhysicalPlan::StarOrderProjection { exprs, child } => PhysicalPlan::StarOrderProjection {
@@ -2040,13 +2084,13 @@ fn push_into(
                 on,
             }
         }
-        // Inner merge join: the join key already enforces its equality, so a
-        // WHERE copy of that key leaves no `Selection` (TiDB `PredicatePushDown`
-        // folds it into the key). Single-side conjuncts descend when the side is
-        // a base table; everything else stays above the join.
+        // MergeJoin predicate pushdown: join keys fold WHERE copies; inner
+        // joins push single-side filters; outer joins simplify to inner on a
+        // null-rejecting null-supplying predicate and mirror WHERE predicates
+        // across the join key (`PropagateConstant`).
         PhysicalPlan::MergeJoin {
             est_rows: _,
-            tp: JoinType::Inner,
+            mut tp,
             left,
             right,
             left_table,
@@ -2056,50 +2100,242 @@ fn push_into(
             info,
             on,
         } => {
+            let outer_tp = tp;
+            let mut left_tables = std::collections::HashSet::new();
+            left_tables.insert(left_table.to_ascii_lowercase());
+            collect_join_tables(&left, &mut left_tables);
+            let mut right_tables = std::collections::HashSet::new();
+            right_tables.insert(right_table.to_ascii_lowercase());
+            collect_join_tables(&right, &mut right_tables);
+            let left_cols = table_columns_of(is, current_db, &left_tables);
+            let right_cols = table_columns_of(is, current_db, &right_tables);
+            let left_map = column_owners(&left_tables, is, current_db);
+            let right_map = column_owners(&right_tables, is, current_db);
             let key_items: Vec<String> = on
                 .split_cnf_all()
                 .iter()
                 .map(|item| item.restore_string())
                 .collect();
-            let left_cols = table_columns(is, current_db, &left_table);
-            let right_cols = table_columns(is, current_db, &right_table);
             let left_single = is_single_table_subtree(&left);
             let right_single = is_single_table_subtree(&right);
             let mut left_preds = Vec::new();
             let mut right_preds = Vec::new();
             let mut residual = Vec::new();
+            let mut null_supplying = Vec::new();
             for expr in conjuncts {
-                if key_items.iter().any(|key| *key == expr.restore_string()) {
+                if matches!(tp, JoinType::Inner | JoinType::Cross)
+                    && key_items.iter().any(|key| *key == expr.restore_string())
+                {
                     continue;
                 }
-                match classify(
+                match classify_subtree(
                     &expr,
-                    &left_table,
-                    &right_table,
+                    &left_tables,
+                    &right_tables,
                     &left_cols,
                     &right_cols,
-                    JoinType::Inner,
+                    tp,
                 ) {
                     Side::Left if left_single => left_preds.push(expr),
                     Side::Right if right_single => right_preds.push(expr),
-                    _ => residual.push(expr),
+                    Side::NullSupplying => null_supplying.push(expr),
+                    Side::Left | Side::Right | Side::Residual => residual.push(expr),
                 }
             }
-            wrap_residual(
-                PhysicalPlan::MergeJoin {
-                    est_rows: None,
-                    tp: JoinType::Inner,
-                    left: Box::new(push_into(*left, left_preds, is, current_db)),
-                    right: Box::new(push_into(*right, right_preds, is, current_db)),
-                    left_table,
-                    right_table,
-                    left_key,
-                    right_key,
-                    info,
-                    on,
-                },
-                residual,
-            )
+            // A null-rejecting predicate on the null-supplying side turns the
+            // outer join into an inner join and can descend into that side.
+            let mut simplified_supply = Vec::new();
+            if matches!(outer_tp, JoinType::LeftOuter | JoinType::RightOuter) {
+                let left_nulls = matches!(outer_tp, JoinType::RightOuter);
+                for expr in std::mem::take(&mut null_supplying) {
+                    if null_rejecting(&expr) {
+                        tp = JoinType::Inner;
+                        if left_nulls {
+                            left_preds.push(expr.clone());
+                        } else {
+                            right_preds.push(expr.clone());
+                        }
+                        simplified_supply.push(expr);
+                    } else {
+                        residual.push(expr);
+                    }
+                }
+            } else if !null_supplying.is_empty() {
+                residual.extend(std::mem::take(&mut null_supplying));
+            }
+            // Equijoin key pairs `(preserved_owner, preserved_col,
+            // supplying_owner, supplying_col)`.
+            let mut outer_pairs: Vec<(String, String, String, String)> = Vec::new();
+            if matches!(outer_tp, JoinType::LeftOuter | JoinType::RightOuter) {
+                for key in on.split_cnf_all() {
+                    let ExprNode::Binary(bin) = &key else {
+                        continue;
+                    };
+                    if bin.op != Op::Eq {
+                        continue;
+                    }
+                    let (ExprNode::Column(a), ExprNode::Column(b)) =
+                        (bin.left.as_ref(), bin.right.as_ref())
+                    else {
+                        continue;
+                    };
+                    let a_left = owner_of(a.table.as_deref(), &a.name, &left_map, &left_tables);
+                    let b_right = owner_of(b.table.as_deref(), &b.name, &right_map, &right_tables);
+                    let a_right = owner_of(a.table.as_deref(), &a.name, &right_map, &right_tables);
+                    let b_left = owner_of(b.table.as_deref(), &b.name, &left_map, &left_tables);
+                    if matches!(outer_tp, JoinType::LeftOuter) {
+                        if let (Some(l), Some(r)) = (a_left.as_ref(), b_right.as_ref()) {
+                            outer_pairs.push((l.clone(), a.name.clone(), r.clone(), b.name.clone()));
+                        }
+                        if let (Some(l), Some(r)) = (b_left.as_ref(), a_right.as_ref()) {
+                            outer_pairs.push((l.clone(), b.name.clone(), r.clone(), a.name.clone()));
+                        }
+                    } else {
+                        if let (Some(l), Some(r)) = (a_left.as_ref(), b_right.as_ref()) {
+                            outer_pairs.push((r.clone(), b.name.clone(), l.clone(), a.name.clone()));
+                        }
+                        if let (Some(l), Some(r)) = (b_left.as_ref(), a_right.as_ref()) {
+                            outer_pairs.push((r.clone(), a.name.clone(), l.clone(), b.name.clone()));
+                        }
+                    }
+                }
+            }
+            let target_left = matches!(outer_tp, JoinType::RightOuter);
+            if matches!(outer_tp, JoinType::LeftOuter | JoinType::RightOuter) {
+                // Residual WHERE predicates that only reference the
+                // null-supplying side after substituting the preserved join
+                // key column can be pushed into that input.
+                for expr in &residual {
+                    for (pres_owner, pres_col, supply_owner, supply_col) in &outer_pairs {
+                        let Some(mirrored) = mirror_outer_join_predicate(
+                            expr,
+                            pres_owner,
+                            pres_col,
+                            supply_owner,
+                            supply_col,
+                        ) else {
+                            continue;
+                        };
+                        let target = resolve_conjunct_side(
+                            &mirrored,
+                            &left_map,
+                            &right_map,
+                            &left_tables,
+                            &right_tables,
+                        );
+                        let goes_left = matches!(target, Some(Side::Left));
+                        let goes_right = matches!(target, Some(Side::Right));
+                        if (goes_left && target_left) || (goes_right && !target_left) {
+                            let text = mirrored.restore_string();
+                            let dest = if target_left {
+                                &mut left_preds
+                            } else {
+                                &mut right_preds
+                            };
+                            if !dest.iter().any(|p| p.restore_string() == text) {
+                                dest.push(mirrored);
+                            }
+                        }
+                    }
+                }
+                // A null-supplying predicate that simplified the join to
+                // inner also mirrors back to the preserved side; the preserved
+                // key needs `not(isnull(key))` once the join is inner.
+                if matches!(tp, JoinType::Inner) {
+                    use sealdb_parser::ast::expressions::{
+                        ColumnNameExpr as Col, IsNullExpr as IsNull, UnaryOpExpr as Unary,
+                    };
+                    for expr in &simplified_supply {
+                        for (pres_owner, pres_col, supply_owner, supply_col) in &outer_pairs {
+                            let Some(mirrored) = mirror_outer_join_predicate(
+                                expr,
+                                supply_owner,
+                                supply_col,
+                                pres_owner,
+                                pres_col,
+                            ) else {
+                                continue;
+                            };
+                            let target = resolve_conjunct_side(
+                                &mirrored,
+                                &left_map,
+                                &right_map,
+                                &left_tables,
+                                &right_tables,
+                            );
+                            let goes_left = matches!(target, Some(Side::Left));
+                            let goes_right = matches!(target, Some(Side::Right));
+                            if !((goes_left && !target_left) || (goes_right && target_left)) {
+                                continue;
+                            }
+                            let dest = if goes_left {
+                                &mut left_preds
+                            } else {
+                                &mut right_preds
+                            };
+                            let not_null = ExprNode::Unary(Unary {
+                                op: Op::Not,
+                                expr: Box::new(ExprNode::IsNull(IsNull {
+                                    expr: Box::new(ExprNode::Column(Col {
+                                        schema: None,
+                                        table: Some(pres_owner.clone()),
+                                        name: pres_col.clone(),
+                                    })),
+                                    not: false,
+                                })),
+                            });
+                            let nullable = statement_table_info(is, current_db, pres_owner)
+                                .and_then(|ti| {
+                                    ti.columns
+                                        .iter()
+                                        .find(|c| {
+                                            c.name.o().eq_ignore_ascii_case(pres_col)
+                                        })
+                                        .map(|c| {
+                                            c.field_type.flag
+                                                & sealdb_types::field_type::NOT_NULL_FLAG
+                                                == 0
+                                        })
+                                })
+                                .unwrap_or(true);
+                            if nullable
+                                && !dest.iter().any(|p| {
+                                    p.restore_string() == not_null.restore_string()
+                                })
+                            {
+                                dest.push(not_null);
+                            }
+                            let text = mirrored.restore_string();
+                            if !dest.iter().any(|p| p.restore_string() == text) {
+                                dest.push(mirrored);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut new_info = info;
+            if tp != outer_tp && matches!(tp, JoinType::Inner) {
+                if let Some(text) = new_info.as_mut() {
+                    if text.starts_with("left outer join") {
+                        *text = text.replacen("left outer join", "inner join", 1);
+                    } else if text.starts_with("right outer join") {
+                        *text = text.replacen("right outer join", "inner join", 1);
+                    }
+                }
+            }
+            let plan = PhysicalPlan::MergeJoin {
+                est_rows: None,
+                tp,
+                left: Box::new(push_into(*left, left_preds, is, current_db)),
+                right: Box::new(push_into(*right, right_preds, is, current_db)),
+                left_table,
+                right_table,
+                left_key,
+                right_key,
+                info: new_info,
+                on,
+            };
+            wrap_residual(plan, residual)
         }
         other => wrap_residual(other, conjuncts),
     }

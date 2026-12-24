@@ -2620,6 +2620,17 @@ fn cast_for_column_impl(v: &Datum, col: &sealdb_meta::ColumnInfo, binary: bool) 
     {
         return Ok(Datum::Time(t));
     }
+    // TiDB/MySQL compares a float assignment against the signed BIGINT upper
+    // bound after converting it to float64: `2^63` rounds to the same float as
+    // `math.MaxInt64`, so it passes the range check and `int64(2^63)` wraps to
+    // `i64::MIN` (e.g. `INSERT ... VALUES (POW(2, 63))`).
+    if is_integer_type(col.field_type.tp)
+        && col.field_type.tp == TYPE_LONG_LONG
+        && !col.field_type.is_unsigned()
+        && matches!(v, Datum::F64(f) if *f == 9_223_372_036_854_775_808.0)
+    {
+        return Ok(Datum::I64(i64::MIN));
+    }
     if is_integer_type(col.field_type.tp)
         && !v.is_null()
         && let Some(n) = raw_int_assignment(v)

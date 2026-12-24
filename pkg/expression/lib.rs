@@ -26,7 +26,7 @@ pub use memquota::{
 };
 
 pub use evaluator::{
-    DEFAULT_WINDOW_CONCURRENCY, DivByZeroMode, NOTE_WARNING_BASE, agg_order_by_param,
+    DEFAULT_MERGE_JOIN_CONCURRENCY, DEFAULT_WINDOW_CONCURRENCY, DivByZeroMode, NOTE_WARNING_BASE, agg_order_by_param,
     allow_auto_increment_in_generated, allow_auto_random_explicit_insert, allow_write_row_id,
     block_encryption_mode, check_mb4_value, clear_binary_columns, clear_column_charsets,
     clear_float_columns, clear_warnings, client_charset_bytes, collation_ci, collation_mode,
@@ -35,14 +35,14 @@ pub use evaluator::{
     current_user_identity, datum_sql_cmp, datum_sql_eq, default_utf8mb4_collation,
     encode_result_data, encode_result_meta, eval_expr, eval_expr_with_row, eval_filter,
     eval_where_text, format_timestamp_display, locate_partition_for_row, mem_table_like,
-    mem_table_regexp, note_binary_column, note_binary_columns_from_table, note_binary_value,
+    mem_table_regexp, merge_join_concurrency, note_binary_column, note_binary_columns_from_table, note_binary_value,
     note_column_charsets_from_table, note_float_column, note_float_columns_from_table,
     note_message, note_select_float_outputs, note_warning, session_collation,
     session_local_time_exists, session_local_to_utc, session_local_to_utc_gap_shift,
     set_agg_order_by_param, set_block_encryption_mode, set_client_charset, set_current_dml_table,
     set_current_resource_group, set_current_role, set_current_user_identity,
     set_default_utf8mb4_collation, set_default_week_format, set_last_insert_id,
-    set_results_charset, set_row_count, set_session_collation, set_session_timestamp,
+    set_merge_join_concurrency, set_results_charset, set_row_count, set_session_collation, set_session_timestamp,
     set_window_concurrency, shift_time_minutes, skip_ascii_check, skip_utf8_check, sql_mode_flag,
     strict_double_type_check, strict_not_null_check, take_binary_value, take_warnings,
     take_warnings_from, time_to_unix_millis, truthy, utc_to_session_local,

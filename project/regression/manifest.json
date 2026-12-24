@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 231,
+      "green": 232,
       "in_progress": 1,
       "local": 9,
-      "pending": 12
+      "pending": 11
     },
     "by_wave": {
       "D": 2,
@@ -860,7 +860,7 @@
     {
       "name": "executor/merge_join",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/executor/merge_join.test",
       "result": "r/executor/merge_join.result",
       "has_result": true,

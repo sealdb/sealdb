@@ -7681,6 +7681,7 @@ fn walk_with_parent(
                         | PhysicalPlan::RowProjection { .. }
                         | PhysicalPlan::Selection { .. }
                         | PhysicalPlan::Sort { .. }
+                        | PhysicalPlan::ShuffleReceiver { .. }
                         | PhysicalPlan::HashAgg { .. }
                         | PhysicalPlan::StreamAgg { .. }
                         | PhysicalPlan::UnionScan { .. }
@@ -7690,7 +7691,11 @@ fn walk_with_parent(
                         | PhysicalPlan::TopN { .. }
                 )
             ));
-    let under_merge_join = matches!(parent, Some(PhysicalPlan::MergeJoin { .. }));
+    let under_merge_join = matches!(
+        parent,
+        Some(PhysicalPlan::MergeJoin { left_key, right_key, .. })
+            if !left_key.is_empty() || !right_key.is_empty()
+    );
     let under_index_join = matches!(parent, Some(PhysicalPlan::IndexJoin { .. }));
     // TiDB's reader info names its cop child by `ExplainID()`
     // (`data:TableFullScan_17`), so patch the reader row with the id of the
@@ -15298,6 +15303,7 @@ fn join_role_label(
         && matches!(
             name,
             "HashJoin"
+                | "MergeJoin"
                 | "TableReader"
                 | "StreamAgg"
                 | "HashAgg"
@@ -15325,6 +15331,7 @@ fn join_role_label(
         && matches!(
             name,
             "HashJoin"
+                | "MergeJoin"
                 | "TableReader"
                 | "StreamAgg"
                 | "Projection"
@@ -16664,7 +16671,52 @@ pub(crate) fn filter_selectivity(filter: &sealdb_parser::ast::ExprNode) -> Optio
     filter_selectivity_with_domains(filter, &[])
 }
 
-/// Like [`filter_selectivity`], but drops point-equality arms whose constant
+/// Recursively fold boolean constants through AND/OR:
+/// `or(eq(a, 1), 0)` → `eq(a, 1)`, `and(x, false)` → false, `or(x, true)` → true.
+fn fold_bool_constants(expr: sealdb_parser::ast::expressions::ExprNode) -> sealdb_parser::ast::expressions::ExprNode {
+    use sealdb_parser::ast::expressions::ExprNode;
+    use sealdb_parser::opcode::Op;
+    let truthy = |datum: &sealdb_types::Datum| match datum {
+        sealdb_types::Datum::Bool(v) => *v,
+        sealdb_types::Datum::I64(v) => *v != 0,
+        sealdb_types::Datum::U64(v) => *v != 0,
+        sealdb_types::Datum::F64(v) => *v != 0.0,
+        sealdb_types::Datum::Bytes(bytes) => bytes.iter().any(|b| *b != 0),
+        sealdb_types::Datum::Null => false,
+        _ => true,
+    };
+    match expr {
+        ExprNode::Binary(bin)
+            if matches!(bin.op, Op::LogicAnd | Op::LogicOr) =>
+        {
+            let left = fold_bool_constants((*bin.left).clone());
+            let right = fold_bool_constants((*bin.right).clone());
+            let left_const = left.const_datum();
+            let right_const = right.const_datum();
+            if let Some(datum) = left_const.as_ref() {
+                let truth = truthy(datum);
+                if bin.op == Op::LogicAnd {
+                    return if truth { right } else { left };
+                }
+                return if truth { left } else { right };
+            }
+            if let Some(datum) = right_const {
+                let truth = truthy(&datum);
+                if bin.op == Op::LogicAnd {
+                    return if truth { left } else { right };
+                }
+                return if truth { right } else { left };
+            }
+            let mut out = bin;
+            out.left = Box::new(left);
+            out.right = Box::new(right);
+            ExprNode::Binary(out)
+        }
+        other => other,
+    }
+}
+
+/// Like [`filter_selectivity`], but drops point-equality arms whose constant/// Like [`filter_selectivity`], but drops point-equality arms whose constant
 /// falls outside the column's numeric domain (TiDB ranger discards overflowed
 /// `IN` list values on integer columns).
 pub(crate) fn filter_selectivity_with_domains(
@@ -16677,12 +16729,53 @@ pub(crate) fn filter_selectivity_with_domains(
     if has_not_between(filter) {
         return Some(1.0 - 1.0 / 3.0 - 0.001);
     }
+    let folded = fold_bool_constants(filter.clone());
+    let filter = &folded;
     let raw_arms = filter.split_dnf();
-    let arms: Vec<sealdb_parser::ast::expressions::ExprNode> = raw_arms
-        .iter()
-        .filter(|arm| !arm_out_of_domain(arm, domains))
-        .cloned()
-        .collect();
+    // Fold constant boolean DNF arms and conjuncts: `or(eq(a, 1), false)`
+    // collapses to the equality arm, `or(eq(a,1), x) ∧ 0` collapses to false,
+    // and a true arm covers the whole OR.
+    let truthy_datum = |datum: &sealdb_types::Datum| match datum {
+        sealdb_types::Datum::Bool(v) => *v,
+        sealdb_types::Datum::I64(v) => *v != 0,
+        sealdb_types::Datum::U64(v) => *v != 0,
+        sealdb_types::Datum::F64(v) => *v != 0.0,
+        sealdb_types::Datum::Bytes(bytes) => bytes.iter().any(|b| *b != 0),
+        sealdb_types::Datum::Null => false,
+        _ => true,
+    };
+    let mut arms: Vec<sealdb_parser::ast::expressions::ExprNode> = Vec::new();
+    let mut saw_true_arm = false;
+    for arm in &raw_arms {
+        let mut kept = Vec::new();
+        let mut arm_false = false;
+        for conjunct in arm.split_cnf() {
+            if let Some(datum) = conjunct.const_datum() {
+                if truthy_datum(&datum) {
+                    continue;
+                }
+                arm_false = true;
+                break;
+            }
+            kept.push(conjunct);
+        }
+        if arm_false {
+            continue;
+        }
+        if kept.is_empty() {
+            saw_true_arm = true;
+            continue;
+        }
+        let arm = sealdb_parser::ast::expressions::ExprNode::compose_cnf(kept)
+            .unwrap_or_else(|| arm.clone());
+        if arm_out_of_domain(&arm, domains) {
+            continue;
+        }
+        arms.push(arm);
+    }
+    if saw_true_arm {
+        return Some(1.0);
+    }
     if arms.is_empty() {
         return Some(0.0);
     }
@@ -16841,7 +16934,27 @@ fn conjunct_list_selectivity(conjuncts: &[sealdb_parser::ast::ExprNode]) -> Opti
         return Some(0.0);
     }
     let mut sel = 1.0;
+    let skip_null_reject = conjuncts.len() > 1;
     for conjunct in conjuncts {
+        if skip_null_reject
+            && (matches!(
+                conjunct,
+                sealdb_parser::ast::expressions::ExprNode::IsNull(inner) if inner.not
+            ) || matches!(
+                conjunct,
+                sealdb_parser::ast::expressions::ExprNode::Unary(unary)
+                    if unary.op == sealdb_parser::opcode::Op::Not
+                        && matches!(
+                            unary.expr.as_ref(),
+                            sealdb_parser::ast::expressions::ExprNode::IsNull(inner)
+                                if !inner.not
+                        )
+            ))
+        {
+            // A `col IS NOT NULL` conjunct over a column that also has a
+            // range/equality predicate is redundant with the ranger bound.
+            continue;
+        }
         sel *= conjunct_selectivity(conjunct)?;
     }
     Some(sel)
@@ -17102,6 +17215,15 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             } else if is_equality_filter(filter) {
                 let base = est_rows(child);
                 if base >= 10_000.0 { 10.0 } else { 1.0 }
+            } else if matches!(
+                child.as_ref(),
+                PhysicalPlan::MergeJoin { .. }
+                    | PhysicalPlan::HashJoin { .. }
+                    | PhysicalPlan::Shuffle { .. }
+            ) {
+                // A Selection above a join has no single-table column
+                // statistics; TiDB keeps the generic 0.8 selectionFactor.
+                est_rows(child) * 0.8
             } else if let Some(est) = pseudo_range_est(&filter.split_cnf(), est_rows(child)) {
                 est
             } else if let Some(est) = dnf_range_est(&filter.split_cnf(), est_rows(child)) {
@@ -17524,7 +17646,12 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             ..
         } => *est,
         PhysicalPlan::MergeJoin {
-            left, right, tp, ..
+            left,
+            right,
+            tp,
+            left_key,
+            right_key,
+            ..
         } => {
             // Recursive CTEFullScan side dominates (TiDB MergeJoin est = 8001).
             let cte_side = [left.as_ref(), right.as_ref()].into_iter().find_map(|p| {
@@ -17543,6 +17670,27 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             });
             if let Some(cte_est) = cte_side {
                 return cte_est;
+            }
+            // Left outer semi / anti joins emit one row per surviving probe row.
+            if matches!(
+                tp,
+                super::physical_plans::JoinType::Semi | super::physical_plans::JoinType::Anti
+            ) {
+                return est_rows(left);
+            }
+            // Keyless merge join (`join on true`, or a semi join whose only
+            // conditions are `other cond`) is a Cartesian product.
+            if left_key.is_empty() && right_key.is_empty() {
+                let l = est_rows(left);
+                let r = est_rows(right);
+                if matches!(
+                    tp,
+                    super::physical_plans::JoinType::LeftOuter
+                        | super::physical_plans::JoinType::RightOuter
+                ) {
+                    return l.max(r);
+                }
+                return l * r;
             }
             // TiDB unanalyzed MergeJoin est ≈ min(side)*1.25 (null-reject
             // 9990 → 12487.50; both 10000 → 12500). An outer join keeps at

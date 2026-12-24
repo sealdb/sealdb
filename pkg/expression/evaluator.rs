@@ -496,6 +496,8 @@ thread_local! {
     static CURRENT_RESOURCE_GROUP: RefCell<Option<String>> = const { RefCell::new(None) };
     /// TiDB `tidb_window_concurrency` (default 5; suite sets 1 / 4).
     static WINDOW_CONCURRENCY: Cell<u64> = const { Cell::new(DEFAULT_WINDOW_CONCURRENCY) };
+    /// TiDB `tidb_merge_join_concurrency` (default 1; suite sets 4).
+    static MERGE_JOIN_CONCURRENCY: Cell<u64> = const { Cell::new(DEFAULT_MERGE_JOIN_CONCURRENCY) };
 }
 
 /// TiDB `tidb_window_concurrency` default.
@@ -507,6 +509,17 @@ pub fn set_window_concurrency(n: u64) {
 
 pub fn window_concurrency() -> u64 {
     WINDOW_CONCURRENCY.with(|c| c.get())
+}
+
+/// TiDB `tidb_merge_join_concurrency` default.
+pub const DEFAULT_MERGE_JOIN_CONCURRENCY: u64 = 1;
+
+pub fn set_merge_join_concurrency(n: u64) {
+    MERGE_JOIN_CONCURRENCY.with(|c| c.set(n.max(1)));
+}
+
+pub fn merge_join_concurrency() -> u64 {
+    MERGE_JOIN_CONCURRENCY.with(|c| c.get())
 }
 
 pub fn with_current_db<T>(db: impl Into<String>, f: impl FnOnce() -> T) -> T {

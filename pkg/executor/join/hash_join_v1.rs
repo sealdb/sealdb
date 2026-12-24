@@ -1356,6 +1356,14 @@ fn key_text(value: &Datum) -> String {
         // `int 0` with `decimal(4,2) 0.00` must match.
         Datum::I64(v) => format!("num:{v}"),
         Datum::U64(v) => format!("num:{v}"),
+        // BIT compares numerically with integer/decimal keys, so join it by
+        // the big-endian unsigned value rather than its raw byte debug form.
+        Datum::Bit(bytes) => {
+            let n = bytes
+                .iter()
+                .fold(0u128, |acc, byte| (acc << 8) | u128::from(*byte));
+            format!("num:{n}")
+        }
         // YEAR compares (and joins) as its integer value.
         Datum::Year(v) => format!("num:{v}"),
         Datum::F64(v) if v.is_finite() && v.fract() == 0.0 && v.abs() < 9.0e18 => {

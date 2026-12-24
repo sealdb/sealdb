@@ -287,6 +287,8 @@ pub struct Session {
     auto_analyze_ratio: Mutex<f64>,
     /// TiDB `tidb_window_concurrency` (default 5).
     window_concurrency: Mutex<u64>,
+    /// TiDB `tidb_merge_join_concurrency` (default 1).
+    merge_join_concurrency: Mutex<u64>,
     /// TiDB `autocommit` (default ON).
     autocommit: Mutex<bool>,
     /// TiDB `allow_auto_random_explicit_insert` (default OFF).
@@ -448,6 +450,9 @@ impl Session {
             enable_auto_analyze: Mutex::new(globals.enable_auto_analyze),
             auto_analyze_ratio: Mutex::new(0.5),
             window_concurrency: Mutex::new(sealdb_expression::DEFAULT_WINDOW_CONCURRENCY),
+            merge_join_concurrency: Mutex::new(
+                sealdb_expression::DEFAULT_MERGE_JOIN_CONCURRENCY,
+            ),
             autocommit: Mutex::new(true),
             allow_auto_random_explicit_insert: Mutex::new(false),
             auto_increment_increment: Mutex::new(1),
@@ -1783,6 +1788,12 @@ impl Session {
                 .window_concurrency
                 .lock()
                 .expect("session window_concurrency lock"),
+        );
+        sealdb_expression::set_merge_join_concurrency(
+            *self
+                .merge_join_concurrency
+                .lock()
+                .expect("session merge_join_concurrency lock"),
         );
         // String literals take `collation_connection` (TiDB
         // `ctx.GetCharsetInfo()`) when collations are derived.
@@ -17104,6 +17115,19 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                     .lock()
                     .expect("session window_concurrency lock") = n.max(1);
             }
+            "tidb_merge_join_concurrency" => {
+                let n: u64 = if value.eq_ignore_ascii_case("default") {
+                    sealdb_expression::DEFAULT_MERGE_JOIN_CONCURRENCY
+                } else {
+                    value
+                        .parse()
+                        .unwrap_or(sealdb_expression::DEFAULT_MERGE_JOIN_CONCURRENCY)
+                };
+                *session
+                    .merge_join_concurrency
+                    .lock()
+                    .expect("session merge_join_concurrency lock") = n.max(1);
+            }
             "tidb_enable_window_function" => {}
             // `AggregationPushDownSolver` gate (TiDB default OFF).
             "tidb_opt_agg_push_down" => {
@@ -20131,6 +20155,11 @@ fn read_session_sysvar_typed(session: &Session, name: &str) -> Option<String> {
             .lock()
             .expect("session window_concurrency lock")
             .to_string(),
+        "tidb_merge_join_concurrency" => session
+            .merge_join_concurrency
+            .lock()
+            .expect("session merge_join_concurrency lock")
+            .to_string(),
         "tidb_enable_window_function" => "1".into(),
         "tidb_enable_non_prepared_plan_cache" => {
             if *session
@@ -20370,6 +20399,7 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
     ("tidb_sysdate_is_now", "OFF", VarKind::Flag),
     ("tidb_use_plan_baselines", "ON", VarKind::Flag),
     ("tidb_window_concurrency", "5", VarKind::Text),
+    ("tidb_merge_join_concurrency", "1", VarKind::Text),
     ("transaction_isolation", "REPEATABLE-READ", VarKind::Text),
     ("tx_isolation", "REPEATABLE-READ", VarKind::Text),
     ("wait_timeout", "28800", VarKind::Text),

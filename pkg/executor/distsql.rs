@@ -1105,6 +1105,23 @@ fn rehydrate_index_datum(info: &TableInfo, offset: usize, value: Datum) -> Resul
         return Ok(value);
     };
     match value {
+        // Unsigned integer index keys reuse the signed codec tag; the raw
+        // bits must be reinterpreted through the column's signedness so a
+        // covering read returns the original UNSIGNED value (e.g. BIGINT
+        // UNSIGNED `2^63` must not decode as the negative signed value).
+        Datum::I64(v)
+            if col.field_type.is_unsigned()
+                && matches!(
+                    col.field_type.tp,
+                    sealdb_types::TYPE_TINY
+                        | sealdb_types::TYPE_SHORT
+                        | sealdb_types::TYPE_INT24
+                        | sealdb_types::TYPE_LONG
+                        | sealdb_types::TYPE_LONG_LONG
+                ) =>
+        {
+            Ok(Datum::U64(v as u64))
+        }
         Datum::Bytes(b) if col.field_type.tp == sealdb_types::TYPE_TIMESTAMP => {
             let s = String::from_utf8_lossy(&b);
             let mut t = sealdb_types::parse_timestamp_literal(&s)?;

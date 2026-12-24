@@ -935,8 +935,7 @@ impl PlanBuilder {
                         );
                     }
                     let merge_orders = nominal_merge_desc.is_some()
-                        || (matches!(plan, PhysicalPlan::MergeJoin { .. })
-                            && order_by_covered_by_merge_join(select, &plan));
+                        || order_by_covered_by_merge_join(select, &plan, is, current_db);
                     // `ORDER BY` the row handle reads the table in handle order:
                     // TiDB drops the Sort and marks the scan `keep order:true`.
                     // A handle *range* scan keeps handle order too, so a range
@@ -1048,6 +1047,10 @@ impl PlanBuilder {
                         && point_order.is_none();
                     let join_ordinal_sort = need_sort
                         && !select.joins.is_empty()
+                        && !matches!(
+                            plan,
+                            PhysicalPlan::MergeJoin { .. } | PhysicalPlan::Shuffle { .. }
+                        )
                         && select.order_by.iter().all(|item| {
                             matches!(
                                 &item.expr,
@@ -4176,16 +4179,39 @@ impl PlanBuilder {
         prune_mode: PartitionPruneMode,
     ) -> Result<PhysicalPlan> {
         let first = &select.joins[0];
-        let left = self.join_side(select, &first.left, is, current_db, stats, prune_mode)?;
-        let right = self.join_side(select, &first.right, is, current_db, stats, prune_mode)?;
+        let mut left = self.join_side(select, &first.left, is, current_db, stats, prune_mode)?;
+        let mut right = self.join_side(select, &first.right, is, current_db, stats, prune_mode)?;
         // A comma join (`FROM t1, t2 WHERE t1.id = t2.id`) keeps the equality
         // in WHERE; TiDB folds it into the join. Predicate pushdown does that
         // for HashJoin only, so fold it here before deriving keys and the
         // null-reject filters.
-        let (first_on, first_tp) = comma_join_effective_on(select, first);
+        let (mut first_on, first_tp) = comma_join_effective_on(select, first);
+        if matches!(first_tp, JoinType::LeftOuter | JoinType::RightOuter) {
+            let (l, r, on, empty_inner) = apply_outer_join_on(
+                select,
+                left,
+                right,
+                &first.left,
+                &first.right,
+                first_on,
+                first_tp,
+                is,
+                current_db,
+            );
+            left = l;
+            right = r;
+            first_on = on;
+            if empty_inner {
+                if matches!(first_tp, JoinType::RightOuter) {
+                    left = PhysicalPlan::TableDual { row_count: 0 };
+                } else {
+                    right = PhysicalPlan::TableDual { row_count: 0 };
+                }
+            }
+        }
         // children_of lists right(Build) then left(Probe). Keep SQL order so a
         // CTE on the right becomes Build (TiDB CTE MERGE_JOIN goldens).
-        let (left_key, right_key) = merge_join_key_labels_for(
+        let keys = merge_join_key_labels_opt(
             select,
             current_db,
             &first.left,
@@ -4194,45 +4220,54 @@ impl PlanBuilder {
             &first.using_cols,
             is,
         );
-        let left = prepare_merge_join_side(
-            left,
-            select,
-            &first.left,
-            &first_on,
-            &left_key,
-            is,
-            current_db,
-            // The preserved side of an outer join keeps NULL keys (they never
-            // match); on an inner join both sides supply NULLs, so both get
-            // `not(isnull(key))`.
-            matches!(
-                first_tp,
-                JoinType::RightOuter | JoinType::Inner | JoinType::Cross
-            ),
-        );
-        let mut right = prepare_merge_join_side(
-            right,
-            select,
-            &first.right,
-            &first_on,
-            &right_key,
-            is,
-            current_db,
-            !matches!(first_tp, JoinType::LeftOuter),
-        );
-        if matches!(map_join_type(first.tp), JoinType::LeftOuter)
-            && let Some(range) = outer_join_inner_range(&first.left, &first.right, &first.on)
-        {
-            right = push_inner_range_scan(right, &range);
-        }
-        let info = merge_join_info(
-            first.tp,
-            &first.left.name,
-            &first.right.name,
-            &left_key,
-            &right_key,
-            &first_on,
-        );
+        let has_key = keys.is_some();
+        let (left_key, right_key) = keys.unwrap_or_default();
+        let left = if has_key {
+            prepare_merge_join_side(
+                left,
+                select,
+                &first.left,
+                &first_on,
+                &left_key,
+                is,
+                current_db,
+                // The preserved side of an outer join keeps NULL keys (they never
+                // match); on an inner join both sides supply NULLs, so both get
+                // `not(isnull(key))`.
+                matches!(
+                    first_tp,
+                    JoinType::RightOuter | JoinType::Inner | JoinType::Cross
+                ),
+            )
+        } else {
+            left
+        };
+        let right = if has_key {
+            prepare_merge_join_side(
+                right,
+                select,
+                &first.right,
+                &first_on,
+                &right_key,
+                is,
+                current_db,
+                matches!(first_tp, JoinType::LeftOuter | JoinType::Inner | JoinType::Cross),
+            )
+        } else {
+            right
+        };
+        let info = if has_key {
+            merge_join_info(
+                first.tp,
+                &first.left.name,
+                &first.right.name,
+                &left_key,
+                &right_key,
+                &first_on,
+            )
+        } else {
+            Some("inner join".to_string())
+        };
         let mut plan = PhysicalPlan::MergeJoin {
             est_rows: None,
             left: Box::new(left),
@@ -4245,42 +4280,95 @@ impl PlanBuilder {
             info,
             on: first_on,
         };
-        for join in select.joins.iter().skip(1) {
+        for (idx, join) in select.joins.iter().enumerate().skip(1) {
             let mut right =
                 self.join_side(select, &join.right, is, current_db, stats, prune_mode)?;
-            let (left_key, right_key) = merge_join_key_labels_for(
+            let mut prior_tables: Vec<&TableName> = Vec::new();
+            prior_tables.push(&first.left);
+            prior_tables.push(&first.right);
+            for prior in select.joins.iter().take(idx).skip(1) {
+                prior_tables.push(&prior.right);
+            }
+            let keys = merge_join_key_labels_chained(
                 select,
                 current_db,
+                &prior_tables,
                 &join.left,
                 &join.right,
                 &join.on,
                 &join.using_cols,
                 is,
             );
+            let has_key = keys.is_some();
+            let (left_key, right_key) = keys.unwrap_or_default();
             let tp = map_join_type(join.tp);
-            right = prepare_merge_join_side(
-                right,
-                select,
-                &join.right,
-                &join.on,
-                &right_key,
-                is,
-                current_db,
-                !matches!(tp, JoinType::LeftOuter),
-            );
+            // A later inner join whose ON rejects the null-supplied side of a
+            // previous outer join (e.g. `t1 RIGHT JOIN t2 ON ... JOIN t3 ON
+            // t1.c1 = t3.c1`) turns that outer join into an inner join.
+            if matches!(tp, JoinType::Inner)
+                && let PhysicalPlan::MergeJoin {
+                    tp: prev_tp @ (JoinType::LeftOuter | JoinType::RightOuter),
+                    left: prev_left,
+                    right: prev_right,
+                    info: prev_info,
+                    ..
+                } = &mut plan
+            {
+                let null_side = if matches!(*prev_tp, JoinType::RightOuter) {
+                    prev_left.as_ref()
+                } else {
+                    prev_right.as_ref()
+                };
+                let mut null_tables = Vec::new();
+                plan_table_names(null_side, &mut null_tables);
+                let references_null = join.on.referenced_columns().iter().any(|(qual, _)| {
+                    let Some(qual) = qual else { return false };
+                    null_tables
+                        .iter()
+                        .any(|t| qual.eq_ignore_ascii_case(t))
+                });
+                if references_null {
+                    *prev_tp = JoinType::Inner;
+                    if let Some(text) = prev_info.as_mut() {
+                        if text.starts_with("left outer join") {
+                            *text = text.replacen("left outer join", "inner join", 1);
+                        } else if text.starts_with("right outer join") {
+                            *text = text.replacen("right outer join", "inner join", 1);
+                        }
+                    }
+                }
+            }
+            right = if has_key {
+                prepare_merge_join_side(
+                    right,
+                    select,
+                    &join.right,
+                    &join.on,
+                    &right_key,
+                    is,
+                    current_db,
+                    matches!(tp, JoinType::LeftOuter | JoinType::Inner | JoinType::Cross),
+                )
+            } else {
+                right
+            };
             if matches!(map_join_type(join.tp), JoinType::LeftOuter)
                 && let Some(range) = outer_join_inner_range(&join.left, &join.right, &join.on)
             {
                 right = push_inner_range_scan(right, &range);
             }
-            let info = merge_join_info(
-                join.tp,
-                &join.left.name,
-                &join.right.name,
-                &left_key,
-                &right_key,
-                &join.on,
-            );
+            let info = if has_key {
+                merge_join_info(
+                    join.tp,
+                    &join.left.name,
+                    &join.right.name,
+                    &left_key,
+                    &right_key,
+                    &join.on,
+                )
+            } else {
+                Some("inner join".to_string())
+            };
             plan = PhysicalPlan::MergeJoin {
                 est_rows: None,
                 left: Box::new(plan),
@@ -4294,7 +4382,92 @@ impl PlanBuilder {
                 on: join.on.clone(),
             };
         }
-        Ok(plan)
+        Ok(Self::wrap_merge_join_shuffle(plan))
+    }
+
+    /// TiDB `optimizeByShuffle4MergeJoin`: with `tidb_merge_join_concurrency`
+    /// above 1 a MergeJoin over sorted inputs is executed through a Shuffle
+    /// exchange (receiver placed between each Sort and its input).
+    fn wrap_merge_join_shuffle(plan: PhysicalPlan) -> PhysicalPlan {
+        let concurrency = sealdb_expression::merge_join_concurrency();
+        if concurrency <= 1 {
+            return plan;
+        }
+        let PhysicalPlan::MergeJoin {
+            est_rows,
+            tp,
+            left,
+            right,
+            left_table,
+            right_table,
+            left_key,
+            right_key,
+            info,
+            on,
+        } = plan
+        else {
+            return plan;
+        };
+        let left_sorted = matches!(left.as_ref(), PhysicalPlan::Sort { .. });
+        let right_sorted = matches!(right.as_ref(), PhysicalPlan::Sort { .. });
+        if !left_sorted && !right_sorted {
+            return PhysicalPlan::MergeJoin {
+                est_rows,
+                tp,
+                left,
+                right,
+                left_table,
+                right_table,
+                left_key,
+                right_key,
+                info,
+                on,
+            };
+        }
+        fn source(plan: &PhysicalPlan) -> &'static str {
+            match plan {
+                PhysicalPlan::Sort { child, .. }
+                | PhysicalPlan::ShuffleReceiver { child }
+                | PhysicalPlan::Limit { child, .. }
+                | PhysicalPlan::TopN { child, .. } => source(child),
+                PhysicalPlan::Projection { .. } => "Projection",
+                PhysicalPlan::IndexReader { .. }
+                | PhysicalPlan::IndexLookUpReader { .. }
+                | PhysicalPlan::IndexMerge { .. } => "IndexReader",
+                _ => "TableReader",
+            }
+        }
+        fn receiver_side(plan: PhysicalPlan) -> PhysicalPlan {
+            match plan {
+                PhysicalPlan::Sort { by_info, child } => PhysicalPlan::Sort {
+                    by_info,
+                    child: Box::new(PhysicalPlan::ShuffleReceiver { child }),
+                },
+                other => PhysicalPlan::ShuffleReceiver {
+                    child: Box::new(other),
+                },
+            }
+        }
+        let data_sources = format!("{} {}", source(&right), source(&left));
+        let left = receiver_side(*left);
+        let right = receiver_side(*right);
+        PhysicalPlan::Shuffle {
+            info: format!(
+                "execution info: concurrency:{concurrency}, data sources:[{data_sources}]"
+            ),
+            child: Box::new(PhysicalPlan::MergeJoin {
+                est_rows,
+                tp,
+                left: Box::new(left),
+                right: Box::new(right),
+                left_table,
+                right_table,
+                left_key,
+                right_key,
+                info,
+                on,
+            }),
+        }
     }
 
     /// An equijoin whose WHERE has `indexed_col != NULL` is unsatisfiable:
@@ -7915,6 +8088,85 @@ fn merge_join_key_pair(
     merge_join_key_pairs(left, right, on).into_iter().next()
 }
 
+/// Resolve the join key labels for a chained join whose left subtree spans
+/// several tables. The ON columns may reference any prior table, not only the
+/// immediately preceding `join.left`.
+#[allow(clippy::too_many_arguments)]
+fn merge_join_key_labels_chained(
+    select: &SelectStmt,
+    current_db: &str,
+    prior_tables: &[&TableName],
+    immediate_left: &TableName,
+    right: &TableName,
+    on: &ExprNode,
+    using_cols: &[String],
+    is: Option<&InfoSchema>,
+) -> Option<(String, String)> {
+    let schema = if current_db.is_empty() {
+        "select"
+    } else {
+        current_db
+    };
+    let right_phys = merge_join_orig_table(select, right);
+    if let Some(col) = using_cols.first() {
+        let left_phys = merge_join_orig_table(select, immediate_left);
+        return Some((
+            format!("{schema}.{left_phys}.{col}"),
+            format!("{schema}.{right_phys}.{col}"),
+        ));
+    }
+    let belongs_right = |c: &ColumnNameExpr| {
+        c.table.as_deref().is_some_and(|t| {
+            t.eq_ignore_ascii_case(&right.name) || t.eq_ignore_ascii_case(right.resolve_name())
+        })
+    };
+    let resolve_left_phys = |c: &ColumnNameExpr| -> Option<String> {
+        let qual = c.table.as_deref()?;
+        for table in prior_tables {
+            if qual.eq_ignore_ascii_case(&table.name)
+                || qual.eq_ignore_ascii_case(table.resolve_name())
+            {
+                return Some(merge_join_orig_table(select, table));
+            }
+        }
+        None
+    };
+    // First try qualified column pairs across the accumulated left subtree.
+    for conjunct in on.split_cnf_all() {
+        let ExprNode::Binary(bin) = &conjunct else {
+            continue;
+        };
+        if bin.op != Op::Eq {
+            continue;
+        }
+        let (ExprNode::Column(a), ExprNode::Column(b)) = (bin.left.as_ref(), bin.right.as_ref())
+        else {
+            continue;
+        };
+        if belongs_right(b) && let Some(left_phys) = resolve_left_phys(a) {
+            return Some((
+                format!("{schema}.{left_phys}.{}", a.name),
+                format!("{schema}.{right_phys}.{}", b.name),
+            ));
+        }
+        if belongs_right(a) && let Some(left_phys) = resolve_left_phys(b) {
+            return Some((
+                format!("{schema}.{left_phys}.{}", b.name),
+                format!("{schema}.{right_phys}.{}", a.name),
+            ));
+        }
+    }
+    merge_join_key_labels_opt(
+        select,
+        current_db,
+        immediate_left,
+        right,
+        on,
+        using_cols,
+        is,
+    )
+}
+
 fn merge_join_key_labels_for(
     select: &SelectStmt,
     current_db: &str,
@@ -7931,25 +8183,42 @@ fn merge_join_key_labels_for(
     } else {
         current_db
     };
+    merge_join_key_labels_opt(select, current_db, left, right, on, using_cols, is).unwrap_or((
+        format!("{schema}.{left_phys}.id"),
+        format!("{schema}.{right_phys}.id"),
+    ))
+}
+
+fn merge_join_key_labels_opt(
+    select: &SelectStmt,
+    current_db: &str,
+    left: &TableName,
+    right: &TableName,
+    on: &ExprNode,
+    using_cols: &[String],
+    is: Option<&InfoSchema>,
+) -> Option<(String, String)> {
+    let left_phys = merge_join_orig_table(select, left);
+    let right_phys = merge_join_orig_table(select, right);
+    let schema = if current_db.is_empty() {
+        "select"
+    } else {
+        current_db
+    };
     if let Some(col) = using_cols.first() {
-        return (
+        return Some((
             format!("{schema}.{left_phys}.{col}"),
             format!("{schema}.{right_phys}.{col}"),
-        );
+        ));
     }
     // ON may carry extra conjuncts (`t1.a = t2.a AND t1.a != 3`), so scan
     // every `AND` leaf for the cross-side key equality.
-    if let Some((l, r)) = merge_join_key_pair_preferred(left, right, on, is, current_db, &left_phys)
-    {
-        return (
+    merge_join_key_pair_preferred(left, right, on, is, current_db, &left_phys).map(|(l, r)| {
+        (
             format!("{schema}.{left_phys}.{l}"),
             format!("{schema}.{right_phys}.{r}"),
-        );
-    }
-    (
-        format!("{schema}.{left_phys}.id"),
-        format!("{schema}.{right_phys}.id"),
-    )
+        )
+    })
 }
 
 /// TiDB folds the WHERE equality of a comma join (`FROM a, b WHERE a.k =
@@ -9392,27 +9661,89 @@ fn set_data_limit(plan: PhysicalPlan) -> PhysicalPlan {
 
 /// TiDB: MergeJoin already orders by join keys; skip outer Sort when ORDER BY
 /// is ordinals or those same columns (`ORDER BY 1, 2` on equijoin output).
-fn order_by_covered_by_merge_join(select: &SelectStmt, plan: &PhysicalPlan) -> bool {
+fn order_by_covered_by_merge_join(
+    select: &SelectStmt,
+    plan: &PhysicalPlan,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> bool {
+    let merge = match plan {
+        PhysicalPlan::MergeJoin { .. } => plan,
+        PhysicalPlan::Shuffle { child, .. } if matches!(child.as_ref(), PhysicalPlan::MergeJoin { .. }) => {
+            child.as_ref()
+        }
+        _ => return false,
+    };
     let PhysicalPlan::MergeJoin {
         left_key,
         right_key,
+        tp,
         ..
-    } = plan
+    } = merge
     else {
         return false;
     };
+    if left_key.is_empty() && right_key.is_empty() {
+        return false;
+    }
     if select.order_by.is_empty() {
         return false;
     }
     if select.order_by.iter().any(|item| item.reorder) {
         return false;
     }
+    let output_refs = select_output_columns_extended(select, current_db, is, 0)
+        .map(|(_, references, _)| references)
+        .unwrap_or_default();
+    // An outer join keeps the preserved side ordered by its join key; the
+    // null-supplying side's key carries NULL padding and is not globally sorted.
+    let (left_allowed, right_allowed) = match tp {
+        JoinType::LeftOuter => (true, false),
+        JoinType::RightOuter => (false, true),
+        _ => (true, true),
+    };
+    let key_matches = |label: &str, table: Option<&str>| {
+        let matches = |key: &str| {
+            if key.is_empty() {
+                return false;
+            }
+            if let Some(table) = table {
+                let qualified = format!("{table}.{label}");
+                key.eq_ignore_ascii_case(&qualified)
+                    || key
+                        .len()
+                        .checked_sub(qualified.len() + 1)
+                        .and_then(|i| key.get(i..))
+                        .is_some_and(|suffix| {
+                            suffix.starts_with('.')
+                                && suffix[1..].eq_ignore_ascii_case(&qualified)
+                        })
+            } else {
+                key.eq_ignore_ascii_case(label)
+                    || key
+                        .len()
+                        .checked_sub(label.len() + 1)
+                        .and_then(|i| key.get(i..))
+                        .is_some_and(|suffix| {
+                            suffix.starts_with('.')
+                                && suffix[1..].eq_ignore_ascii_case(label)
+                        })
+            }
+        };
+        (left_allowed && matches(left_key)) || (right_allowed && matches(right_key))
+    };
     select.order_by.iter().all(|item| match &item.expr {
-        ExprNode::Value(v) => matches!(v.datum, Datum::I64(_) | Datum::U64(_)),
-        ExprNode::Column(c) => {
-            let name = c.name.as_str();
-            left_key.ends_with(&format!(".{name}")) || right_key.ends_with(&format!(".{name}"))
+        ExprNode::Value(v) => {
+            let ordinal = match v.datum {
+                Datum::I64(n) if n > 0 => Some(n as usize),
+                Datum::U64(n) if n > 0 => Some(n as usize),
+                _ => None,
+            };
+            ordinal
+                .and_then(|n| output_refs.get(n - 1))
+                .is_some_and(|reference| key_matches(reference, None))
         }
+        ExprNode::Column(c) => key_matches(&c.name, c.table.as_deref()),
         _ => false,
     })
 }
@@ -42477,6 +42808,10 @@ fn fill_join_est_rows(
             offset,
             count,
         },
+        PhysicalPlan::Shuffle { info, child } => PhysicalPlan::Shuffle {
+            info,
+            child: Box::new(fill_join_est_rows(*child, is, current_db, stats, aliases)),
+        },
         PhysicalPlan::UnionScan {
             info,
             est_rows,
@@ -46786,9 +47121,51 @@ fn in_subquery_select_plan(
     let outer = select.from.as_ref()?;
     let inner = inner_sel.from.as_ref()?;
     // Correlated IN has a WHERE referencing the outer table.
-    let _ = inner_sel.selection.as_ref()?;
+    let inner_selection = inner_sel.selection.as_ref()?;
     let probe = access_plan(select, outer, is, current_db, stats, prune_mode);
     let build = access_plan(inner_sel, inner, is, current_db, stats, prune_mode);
+    // Under `TIDB_SMJ` TiDB plans the correlated IN as a left outer semi
+    // MergeJoin whose conditions are `outer = inner AND <inner WHERE>`.
+    if in_explain_build()
+        && select_has_merge_join_hint(select)
+        && let ExprNode::InSubquery(sub) = &select.fields[0].expr
+        && let ExprNode::Column(outer_col) = sub.expr.as_ref()
+        && let Some(ExprNode::Column(inner_col)) = inner_sel.fields.first().map(|f| &f.expr)
+    {
+        let eq = ExprNode::Binary(BinaryOpExpr {
+            op: Op::Eq,
+            left: Box::new(ExprNode::Column(ColumnNameExpr {
+                schema: None,
+                table: Some(outer.name.clone()),
+                name: outer_col.name.clone(),
+            })),
+            right: Box::new(ExprNode::Column(ColumnNameExpr {
+                schema: None,
+                table: Some(inner.name.clone()),
+                name: inner_col.name.clone(),
+            })),
+            single_cnf_item: false,
+        });
+        let on = ExprNode::compose_cnf(vec![eq, inner_selection.clone()])?;
+        let conds: Vec<String> = on
+            .split_cnf_all()
+            .iter()
+            .map(super::rule_semi_join::explain_semi_pred)
+            .collect();
+        let info = format!("left outer semi join, other cond:{}", conds.join(", "));
+        return Some(PhysicalPlan::MergeJoin {
+            est_rows: None,
+            tp: JoinType::Semi,
+            left: Box::new(probe),
+            right: Box::new(build),
+            left_table: scan_table_label(outer),
+            right_table: scan_table_label(inner),
+            left_key: String::new(),
+            right_key: String::new(),
+            info: Some(info),
+            on,
+        });
+    }
     let (info, left, right) = classify_in_semi(outer, inner, inner_sel, probe, build)?;
     Some(PhysicalPlan::HashJoin {
         est_rows: None,
