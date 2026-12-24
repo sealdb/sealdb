@@ -147,6 +147,7 @@ pub fn eval_named_cte(
         distinct: false,
         lock: SelectLock::None,
         lock_wait: SelectLockWait::Block,
+        lock_of: Vec::new(),
         with: Some(with.clone()),
         text: String::new(),
         synthesized: false,

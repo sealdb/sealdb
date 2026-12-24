@@ -354,6 +354,16 @@ impl Executor for InsertExec {
                 } else {
                     &row[..extra_start.min(row.len())]
                 };
+                // A row-width mismatch is reported before any generated-column
+                // write restriction (TiDB reports 1136 first).
+                let expected = if self.stmt.columns.is_empty() {
+                    info.columns.iter().filter(|c| !c.hidden).count()
+                } else {
+                    self.stmt.columns.len()
+                };
+                if base.len() != expected {
+                    return Err(wrong_value_count_on_row(i + 1));
+                }
                 let rowid = rowid_override(&self.stmt.columns, base)?;
                 // INSERT ... SELECT supplies explicit expressions for its
                 // target columns; writing a generated column is never allowed
@@ -481,6 +491,13 @@ impl Executor for InsertExec {
             pending =
                 filter_target_partitions(info, &self.stmt.partitions, pending, self.stmt.ignore)?;
         }
+        // TiDB charges the buffered INSERT/REPLACE rows against
+        // `tidb_mem_quota_query` before writing (error 8175).
+        let insert_mem: u64 = pending
+            .iter()
+            .map(|row| sealdb_expression::row_mem_size(&row.values) + 64)
+            .sum();
+        sealdb_expression::consume_query_mem(insert_mem)?;
         let batched = self.stmt.rows.len() > 1
             || self.stmt.select.is_some()
             || self.stmt.select_set.is_some();
@@ -1114,6 +1131,9 @@ fn apply_on_duplicate_assignments(
             None => value,
         };
         if let Some(slot) = merged.get_mut(idx) {
+            *slot = value.clone();
+        }
+        if let Some(slot) = row.get_mut(idx) {
             *slot = value;
         }
         effective = true;
@@ -1304,6 +1324,13 @@ fn eval_insert_row(
         .map(reference_default_value)
         .collect::<Result<Vec<_>>>()?;
     for (i, expr) in row.iter().enumerate() {
+        // TiDB rejects nested subqueries inside INSERT VALUES/SET expressions.
+        if expr_has_complex_subquery(expr) {
+            return Err(Error::new(
+                ERR_UNKNOWN_ERROR,
+                "Insert's SET operation or VALUES_LIST doesn't support complex subqueries now",
+            ));
+        }
         let target = column_at(info, columns, i);
         // `DEFAULT(generated_col)` is forbidden in a row value unless the
         // assigned column is that same generated column (TiDB 3105).
@@ -1375,7 +1402,7 @@ fn eval_insert_row(
         let _ = sealdb_expression::take_binary_value();
         let mut eval_expr = expr.clone();
         replace_default_exprs(&mut eval_expr, info)?;
-        let value = subquery.eval(&eval_expr, &schema, &state)?;
+        let value = subquery.eval_without_outer_row(&eval_expr, &schema, &state)?;
         if let Some(target) = target
             && let Some(slot) = state.get_mut(target.offset as usize)
         {
@@ -1416,6 +1443,78 @@ fn eval_insert_row(
         sealdb_expression::note_warning(code, message);
     }
     Ok((mapped, rowid))
+}
+
+/// Whether an INSERT row expression contains a subquery nested inside another
+/// subquery (TiDB rejects those with 1105).
+fn expr_has_complex_subquery(expr: &ExprNode) -> bool {
+    use sealdb_parser::ast::dml::{ResultSetNode, SelectStmt};
+    fn query_has_nested(query: &ResultSetNode) -> bool {
+        fn select_has(select: &SelectStmt) -> bool {
+            select.fields.iter().any(|f| f.expr.has_subquery())
+                || select
+                    .selection
+                    .as_ref()
+                    .is_some_and(|e| e.has_subquery())
+                || select.having.as_ref().is_some_and(|e| e.has_subquery())
+                || select.group_by.iter().any(|e| e.has_subquery())
+                || select.order_by.iter().any(|i| i.expr.has_subquery())
+        }
+        match query {
+            ResultSetNode::Select(select) => select_has(select),
+            ResultSetNode::SetOpr(set) => {
+                select_has(&set.first)
+                    || set.rest.iter().any(|(_, select)| select_has(select))
+            }
+        }
+    }
+    match expr {
+        ExprNode::Exists(e) => query_has_nested(&e.query),
+        ExprNode::InSubquery(s) => {
+            expr_has_complex_subquery(&s.expr) || query_has_nested(&s.query)
+        }
+        ExprNode::ScalarSubquery(s) => query_has_nested(&s.query),
+        ExprNode::QuantifiedCmp(c) => {
+            expr_has_complex_subquery(&c.expr) || query_has_nested(&c.query)
+        }
+        ExprNode::Binary(b) => {
+            expr_has_complex_subquery(&b.left) || expr_has_complex_subquery(&b.right)
+        }
+        ExprNode::Unary(u) => expr_has_complex_subquery(&u.expr),
+        ExprNode::Func(f) => f.args.iter().any(expr_has_complex_subquery),
+        ExprNode::Cast(c) => expr_has_complex_subquery(&c.expr),
+        ExprNode::InList(i) => {
+            expr_has_complex_subquery(&i.expr) || i.list.iter().any(expr_has_complex_subquery)
+        }
+        ExprNode::Between(b) => {
+            expr_has_complex_subquery(&b.expr)
+                || expr_has_complex_subquery(&b.low)
+                || expr_has_complex_subquery(&b.high)
+        }
+        ExprNode::Like(l) => {
+            expr_has_complex_subquery(&l.expr) || expr_has_complex_subquery(&l.pattern)
+        }
+        ExprNode::IsNull(i) => expr_has_complex_subquery(&i.expr),
+        ExprNode::Case(c) => {
+            c.operand.as_ref().is_some_and(|e| expr_has_complex_subquery(e))
+                || c.when_then.iter().any(|(w, t)| {
+                    expr_has_complex_subquery(w) || expr_has_complex_subquery(t)
+                })
+                || c.else_expr
+                    .as_ref()
+                    .is_some_and(|e| expr_has_complex_subquery(e))
+        }
+        ExprNode::Window(w) => {
+            w.args.iter().any(expr_has_complex_subquery)
+                || w.spec.partition_by.iter().any(expr_has_complex_subquery)
+                || w.spec
+                    .order_by
+                    .iter()
+                    .any(|i| expr_has_complex_subquery(&i.expr))
+        }
+        ExprNode::Row(r) => r.exprs.iter().any(expr_has_complex_subquery),
+        ExprNode::Value(_) | ExprNode::Column(_) => false,
+    }
 }
 
 /// Default value TiDB exposes when an INSERT row expression references a
@@ -1627,11 +1726,7 @@ fn enforce_not_null_columns(
     multi_row: bool,
 ) -> Result<()> {
     for col in &info.columns {
-        if col.hidden
-            || col.auto_increment
-            || col.auto_random.is_some()
-            || col.generated_expr.is_some()
-        {
+        if col.hidden || col.auto_increment || col.auto_random.is_some() {
             continue;
         }
         if col.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG == 0 {
@@ -1755,12 +1850,12 @@ fn column_default_raw_value(col: &sealdb_meta::ColumnInfo) -> Result<Datum> {
             if col.field_type.tp == TYPE_SET {
                 return Ok(Datum::Enum(EnumValue::new(Vec::new(), 0)));
             }
+            let msg = format!("Field '{}' doesn't have a default value", col.name.o());
             if strict_sql_mode() {
-                return Err(Error::new(
-                    ERR_FIELD_NOT_DEFAULT,
-                    format!("Field '{}' doesn't have a default value", col.name.o()),
-                ));
+                return Err(Error::new(ERR_FIELD_NOT_DEFAULT, msg));
             }
+            sealdb_expression::note_warning(ERR_FIELD_NOT_DEFAULT, msg);
+            return Ok(implicit_zero(&col.field_type));
         }
         return Ok(Datum::Null);
     };
@@ -1956,7 +2051,13 @@ fn filter_target_partitions(
     ignore: bool,
 ) -> Result<Vec<PendingRow>> {
     if info.partition.is_none() {
-        return Ok(pending);
+        if names.is_empty() {
+            return Ok(pending);
+        }
+        return Err(Error::new(
+            1747,
+            "PARTITION () clause on non partitioned table",
+        ));
     }
     let targets = target_partition_ids(info, names)?;
     let mut kept = Vec::with_capacity(pending.len());
@@ -2220,6 +2321,29 @@ pub(crate) fn fill_generated_columns(
                 }
                 _ => value,
             };
+            // `JSON_EXTRACT` yields a serialized JSON scalar (`"3"`); casting
+            // it into a numeric/enum/decimal generated column strips the JSON
+            // string quotes first.
+            let value = if sealdb_expression::evaluator::expr_is_json(&expr)
+                && !matches!(
+                    col.field_type.tp,
+                    TYPE_STRING
+                        | TYPE_VAR_STRING
+                        | TYPE_VARCHAR
+                        | TYPE_BLOB
+                        | TYPE_TINY_BLOB
+                        | TYPE_MEDIUM_BLOB
+                        | TYPE_LONG_BLOB
+                        | sealdb_types::field_type::TYPE_JSON
+                )
+                && let Datum::Bytes(bytes) = &value
+                && let Ok(serde_json::Value::String(text)) =
+                    serde_json::from_slice::<serde_json::Value>(bytes)
+            {
+                Datum::Bytes(text.into_bytes())
+            } else {
+                value
+            };
             values[offset] = cast_for_column(&value, col)?;
         }
         Ok(())
@@ -2324,6 +2448,27 @@ fn cast_for_column_impl(v: &Datum, col: &sealdb_meta::ColumnInfo, binary: bool) 
         t = sealdb_types::time::round_to_fsp(t, col.field_type.decimal.clamp(0, 6) as i8);
         return Ok(Datum::Time(t));
     }
+    // A binary literal written to a GBK character column is GBK-encoded raw
+    // bytes; decode it into SealDB's internal UTF-8 form before validating.
+    let transcoded_gbk;
+    let v = if binary
+        && col.field_type.is_character_type()
+        && col.field_type.charset.eq_ignore_ascii_case("gbk")
+        && let Datum::Bytes(bytes) = v
+        && std::str::from_utf8(bytes).is_err()
+    {
+        let decoded = sealdb_parser::charset::encoding_gbk::decode(bytes);
+        if sealdb_parser::charset::encoding_gbk::encode(&decoded) == *bytes
+            && !decoded.contains('?')
+        {
+            transcoded_gbk = Datum::Bytes(decoded.into_bytes());
+            &transcoded_gbk
+        } else {
+            v
+        }
+    } else {
+        v
+    };
     // A character value the column charset cannot represent: strict mode fails
     // with 1366 `Incorrect string value`, otherwise the unconvertible
     // characters are stored as `?` with the same warning. Generated columns
@@ -2481,30 +2626,40 @@ fn cast_for_column_impl(v: &Datum, col: &sealdb_meta::ColumnInfo, binary: bool) 
     }
     // BIT(M): a numeric assignment must fit in M bits. `BIT(64)` reinterprets a
     // negative value as unsigned (`-1` is all ones), narrower widths reject it
-    // and any value above 2^M-1 with 1406.
-    if col.field_type.tp == TYPE_BIT
-        && let Some(n) = bit_assignment_number(v)
-    {
+    // and any value above 2^M-1 with 1406. Strings are read as big-endian bytes
+    // (`'a'` is 0x61), matching TiDB `convertToMysqlBit`.
+    if col.field_type.tp == TYPE_BIT {
         let m = col.field_type.flen.clamp(1, 64);
-        if m < 64 {
-            let limit = (1i128 << m) - 1;
-            if n < 0 || n > limit {
+        match check_bit_assignment(v, m) {
+            BitAssignment::Ok => {}
+            BitAssignment::TooLong => {
                 let msg = format!("Data too long for column '{}' at row 1", col.name.o());
                 if strict_sql_mode() {
                     return Err(Error::new(ERR_DATA_TOO_LONG, msg));
                 }
                 sealdb_expression::note_warning(ERR_DATA_TOO_LONG, msg);
             }
-        } else if n > i128::from(u64::MAX) {
-            let msg = format!(
-                "Out of range value for column '{}' at row {}",
-                col.name.o(),
-                cast_row_no()
-            );
-            if strict_sql_mode() {
-                return Err(Error::new(ERR_WARN_DATA_OUT_OF_RANGE, msg));
+            BitAssignment::WrongValue(shown) => {
+                let msg = format!(
+                    "Incorrect bit value: '{shown}' for column '{}' at row 1",
+                    col.name.o()
+                );
+                if strict_sql_mode() {
+                    return Err(Error::new(ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD, msg));
+                }
+                sealdb_expression::note_warning(ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD, msg);
             }
-            sealdb_expression::note_warning(ERR_WARN_DATA_OUT_OF_RANGE, msg);
+            BitAssignment::OutOfRange => {
+                let msg = format!(
+                    "Out of range value for column '{}' at row {}",
+                    col.name.o(),
+                    cast_row_no()
+                );
+                if strict_sql_mode() {
+                    return Err(Error::new(ERR_WARN_DATA_OUT_OF_RANGE, msg));
+                }
+                sealdb_expression::note_warning(ERR_WARN_DATA_OUT_OF_RANGE, msg);
+            }
         }
     }
     let mut out = match v.cast(&col.field_type) {
@@ -2877,30 +3032,75 @@ fn raw_int_assignment(d: &Datum) -> Option<i128> {
     }
 }
 
-/// Exact integer value of an assignment to a `BIT(M)` column. Strings must be
-/// fully numeric (`'9'`); a binary literal keeps its byte semantics instead.
-fn bit_assignment_number(d: &Datum) -> Option<i128> {
+enum BitAssignment {
+    Ok,
+    TooLong,
+    WrongValue(String),
+    OutOfRange,
+}
+
+fn bit_numeric_assignment(n: i128, m: i32) -> BitAssignment {
+    if m < 64 {
+        let limit = (1i128 << m) - 1;
+        if n < 0 || n > limit {
+            BitAssignment::TooLong
+        } else {
+            BitAssignment::Ok
+        }
+    } else if n > i128::from(u64::MAX) {
+        BitAssignment::OutOfRange
+    } else {
+        BitAssignment::Ok
+    }
+}
+
+fn bit_bytes_assignment(bytes: &[u8], m: i32) -> BitAssignment {
+    let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+    let trimmed = &bytes[start..];
+    if trimmed.len() > 8 {
+        return if m >= 64 {
+            BitAssignment::WrongValue(String::from_utf8_lossy(bytes).into_owned())
+        } else {
+            BitAssignment::TooLong
+        };
+    }
+    let mut value: u64 = 0;
+    for &byte in trimmed {
+        value = (value << 8) | u64::from(byte);
+    }
+    if m < 64 && value > ((1u64 << m) - 1) {
+        BitAssignment::TooLong
+    } else {
+        BitAssignment::Ok
+    }
+}
+
+/// Validate an assignment to a `BIT(M)` column. Strings (and binary literals)
+/// are interpreted as big-endian bytes; numeric datums as their value.
+fn check_bit_assignment(d: &Datum, m: i32) -> BitAssignment {
     match d {
-        Datum::I64(v) => Some(i128::from(*v)),
-        Datum::U64(v) => Some(i128::from(*v)),
-        Datum::Year(v) => Some(i128::from(*v)),
-        Datum::F64(v) if v.is_finite() => Some(v.trunc() as i128),
-        Datum::Decimal(d) => d
-            .to_string()
-            .parse::<i128>()
-            .ok()
-            .or_else(|| d.to_f64().ok().map(|v| v.trunc() as i128)),
-        Datum::Bytes(b) => {
-            let text = String::from_utf8_lossy(b);
-            let text = text.trim();
-            let digits = text.strip_prefix('-').unwrap_or(text);
-            if !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()) {
-                text.parse::<i128>().ok()
-            } else {
-                None
+        Datum::I64(v) => bit_numeric_assignment(i128::from(*v), m),
+        Datum::U64(v) => bit_numeric_assignment(i128::from(*v), m),
+        Datum::Year(v) => bit_numeric_assignment(i128::from(*v), m),
+        Datum::Bool(v) => bit_numeric_assignment(i128::from(u64::from(*v)), m),
+        Datum::F64(v) if v.is_finite() => {
+            bit_numeric_assignment(v.trunc() as i128, m)
+        }
+        Datum::Decimal(d) => {
+            let n = d
+                .to_string()
+                .parse::<i128>()
+                .ok()
+                .or_else(|| d.to_f64().ok().map(|v| v.trunc() as i128));
+            match n {
+                Some(n) => bit_numeric_assignment(n, m),
+                None => BitAssignment::Ok,
             }
         }
-        _ => None,
+        Datum::Bytes(b) => bit_bytes_assignment(b, m),
+        Datum::Bit(b) => bit_bytes_assignment(b, m),
+        Datum::Enum(e) => bit_numeric_assignment(i128::from(e.number), m),
+        _ => BitAssignment::Ok,
     }
 }
 
@@ -3310,11 +3510,14 @@ fn cast_enum_set(v: &Datum, ft: &FieldType, col: &str) -> Result<Datum> {
         return invalid_enum_set_value(v, col, Datum::Enum(EnumValue::new(Vec::new(), 0)));
     }
 
-    // SET: numeric value is the bitmask; strings are comma-separated members.
+    // SET: numeric value is the bitmask; numeric strings are read as a bitmask
+    // too (`'1'` selects member 1), other strings are comma-separated members.
     let mut bits: u64 = 0;
-    if !matches!(v, Datum::Bytes(_) | Datum::Bit(_))
-        && let Some(n) = numeric_form(v)
-    {
+    let numeric_value = match v {
+        Datum::Bit(_) => None,
+        _ => numeric_form(v),
+    };
+    if let Some(n) = numeric_value {
         bits = if n <= 0.0 { 0 } else { n.round() as u64 };
     } else {
         let s = String::from_utf8_lossy(&v.as_bytes()).into_owned();
@@ -3509,7 +3712,7 @@ fn render_duplicate_bytes(bytes: &[u8]) -> String {
     }
     // `gbk` columns store GBK bytes; a round-trip decode identifies them.
     let decoded = sealdb_parser::charset::encoding_gbk::decode(bytes);
-    if sealdb_parser::charset::encoding_gbk::encode(&decoded) == bytes
+    if sealdb_parser::charset::encoding_gbk::encode(&decoded) == *bytes
         && !decoded.contains('?')
         && !decoded.chars().any(char::is_control)
     {

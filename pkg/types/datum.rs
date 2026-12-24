@@ -1291,6 +1291,70 @@ fn json_number_text(token: &str) -> String {
     }
 }
 
+/// Canonical exact decimal spelling of a numeric token (`2010.000` → `2010`),
+/// so cross-type hash and DISTINCT keys compare JSON numbers by value.
+pub fn canonical_number_key(token: &str) -> Option<String> {
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let (negative, rest) = if let Some(rest) = token.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = token.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, token)
+    };
+    let (mantissa, exp) = match rest.find(['e', 'E']) {
+        Some(pos) => {
+            let exp = rest[pos + 1..].parse::<i32>().ok()?;
+            (&rest[..pos], exp)
+        }
+        None => (rest, 0),
+    };
+    if mantissa.is_empty() {
+        return None;
+    }
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((int_part, frac_part)) => (int_part, frac_part),
+        None => (mantissa, ""),
+    };
+    if int_part.is_empty()
+        && frac_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        || mantissa.bytes().filter(|b| *b == b'.').count() > 1
+    {
+        return None;
+    }
+    let mut digits = format!("{int_part}{frac_part}");
+    let mut scale = frac_part.len() as i32 - exp;
+    let trimmed = digits.trim_start_matches('0').to_string();
+    if trimmed.is_empty() {
+        return Some("0".to_string());
+    }
+    digits = trimmed;
+    while digits.ends_with('0') {
+        digits.pop();
+        scale -= 1;
+    }
+    let body = if scale <= 0 {
+        let zeros = usize::try_from(-scale).ok()?;
+        format!("{digits}{}", "0".repeat(zeros))
+    } else if digits.len() as i32 > scale {
+        let split = digits.len() - scale as usize;
+        format!("{}.{}", &digits[..split], &digits[split..])
+    } else {
+        let zeros = scale as usize - digits.len();
+        format!("0.{}{digits}", "0".repeat(zeros))
+    };
+    Some(if negative {
+        format!("-{body}")
+    } else {
+        body
+    })
+}
+
 fn bit_as_u64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
 }

@@ -152,6 +152,11 @@ impl Executor for DeleteExec {
         if let Some(limit) = self.stmt.limit {
             matched.truncate(limit as usize);
         }
+        let delete_mem: u64 = matched
+            .iter()
+            .map(|row| sealdb_expression::row_mem_size(&row.values) + 64)
+            .sum();
+        sealdb_expression::consume_query_mem(delete_mem)?;
         let conflicts = self.fk_delete_conflicts(&info, &matched)?;
         if !conflicts.is_empty() {
             if !self.stmt.ignore {
@@ -318,6 +323,12 @@ impl DeleteExec {
         for message in conflict_messages {
             sealdb_expression::note_warning(ERR_ROW_IS_REFERENCED_2, message);
         }
+        let delete_mem: u64 = left_scanned
+            .values()
+            .chain(right_scanned.values())
+            .map(|row| sealdb_expression::row_mem_size(&row.values) + 64)
+            .sum();
+        sealdb_expression::consume_query_mem(delete_mem)?;
         let affected = self.txn.with_txn(|txn| {
             let mut affected = 0u64;
             if let Some(left) = &left_info {
@@ -455,6 +466,16 @@ impl DeleteExec {
                 break;
             }
         }
+        let mut delete_mem: u64 = 0;
+        for side in 0..tables.len() {
+            if !delete_side[side] {
+                continue;
+            }
+            for &index in &delete_rows[side] {
+                delete_mem += sealdb_expression::row_mem_size(&rows[side][index].values) + 64;
+            }
+        }
+        sealdb_expression::consume_query_mem(delete_mem)?;
         let affected = self.txn.with_txn(|txn| {
             let mut affected = 0u64;
             for side in 0..tables.len() {

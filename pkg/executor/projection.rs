@@ -124,17 +124,19 @@ impl Executor for ProjectionExec {
         let mut chunk = Chunk::new(self.exprs.len(), input.num_rows());
         for i in 0..input.num_rows() {
             let row = input.get_row(i);
-            let projected = if let Some(subquery) = &mut self.subquery {
-                self.exprs
-                    .iter()
-                    .map(|expr| subquery.eval(expr, schema, &row))
-                    .collect::<Result<Vec<_>>>()?
-            } else {
-                self.exprs
-                    .iter()
-                    .map(|expr| eval_expr_with_row(expr, schema, &row))
-                    .collect::<Result<Vec<_>>>()?
-            };
+            let projected = sealdb_expression::with_field_list_column_context(|| {
+                if let Some(subquery) = &mut self.subquery {
+                    self.exprs
+                        .iter()
+                        .map(|expr| subquery.eval(expr, schema, &row))
+                        .collect::<Result<Vec<_>>>()
+                } else {
+                    self.exprs
+                        .iter()
+                        .map(|expr| eval_expr_with_row(expr, schema, &row))
+                        .collect::<Result<Vec<_>>>()
+                }
+            })?;
             chunk.append_row(projected);
         }
         Ok(Some(chunk))

@@ -1,5 +1,5 @@
 use sealdb_config::Config;
-use sealdb_domain::{Domain, SchemaSnap};
+use sealdb_domain::{DEFAULT_SQL_MODE, Domain, SchemaSnap};
 use sealdb_errno::{ERR_BAD_FIELD, ERR_NO_DB, ERR_NO_SUCH_TABLE, ERR_UNKNOWN_ERROR, Error, Result};
 use sealdb_executor::{DDLExec, ExecutorBuilder, QueryResult};
 use sealdb_infoschema::InfoSchema;
@@ -629,6 +629,7 @@ impl Session {
             // `IN` / `LIKE`; sqlparser always binds it looser, so the lowering
             // needs the session mode.
             sealdb_parser::set_high_not_precedence(sql_mode_has(&mode, "HIGH_NOT_PRECEDENCE"));
+            sealdb_parser::set_oracle_mode(sql_mode_has(&mode, "ORACLE"));
             // TiDB decodes the statement text from `character_set_client`
             // before lowering, so identifiers and string literals arrive as
             // UTF-8 (`convert2System` / `convert2Connection`).
@@ -640,6 +641,7 @@ impl Session {
             let parsed =
                 sealdb_parser::with_client_charset(&client_charset, || self.parser.parse_sql(sql));
             sealdb_parser::set_high_not_precedence(false);
+            sealdb_parser::set_oracle_mode(false);
             match parsed {
                 Ok(parsed) => parsed,
                 Err(error) => {
@@ -2338,6 +2340,7 @@ impl Session {
                             distinct: false,
                             lock: Default::default(),
                             lock_wait: Default::default(),
+                            lock_of: Default::default(),
                             with: None,
                             text: String::new(),
                             synthesized: false,
@@ -3054,16 +3057,22 @@ impl Session {
                 self.apply_pending_schema(true)?;
                 let schema_ver = self.domain.infoschema().schema_meta_version();
                 let mut txn = self.txn.lock().expect("session txn lock");
-                if commit.chain {
-                    txn.chain(self.domain.as_ref(), schema_ver, true)?;
+                let commit_result = if commit.chain {
+                    txn.chain(self.domain.as_ref(), schema_ver, true)
                 } else {
-                    txn.commit()?;
-                }
+                    txn.commit()
+                };
                 drop(txn);
                 self.sysvar_overrides
                     .lock()
                     .expect("session sysvar overrides lock")
                     .remove("__sealdb_stale_txn");
+                // A failed COMMIT still ends the transaction: release session
+                // metadata locks before returning the write-conflict error.
+                if let Err(err) = commit_result {
+                    self.domain.mdl_unlock_session(self.session_id);
+                    return Err(err);
+                }
                 self.wipe_temp_tables_on_commit()?;
                 // A global temporary table's auto id is transaction-scoped in
                 // TiDB: committing rewinds the allocator to its `AUTO_INCREMENT`
@@ -3445,7 +3454,7 @@ impl Session {
         // BIT column constants are normalized to the column's big-endian width
         // (`id in ('0')` on `bit(64)` compares as numeric 0, not the byte
         // `0x30`), so point gets and residuals agree before execution.
-        sealdb_planner::normalize_bit_constants(&mut expanded, Some(&is), &current_db);
+        sealdb_planner::normalize_bit_constants(&mut expanded, Some(&is), &current_db)?;
         // String-vs-number comparisons get a `double` cast on the column before
         // planning (and execution) so point gets and residuals agree.
         sealdb_planner::normalize_comparison_literals(&mut expanded, Some(&is), &current_db);
@@ -3726,6 +3735,16 @@ impl Session {
             read_session_sysvar(self, "tidb_opt_limit_push_down_threshold")
                 .and_then(|value| value.trim().parse::<u64>().ok())
                 .unwrap_or(100),
+        );
+        sealdb_planner::set_track_aggregate_memory_usage(
+            read_session_sysvar(self, "tidb_track_aggregate_memory_usage")
+                .map(|value| {
+                    !matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "0" | "off" | "false" | "no"
+                    )
+                })
+                .unwrap_or(true),
         );
         // TiDB 8.5 `tidb_opt_partial_ordered_index_for_topn`: only `COST`
         // enables prefix-index partial order for ORDER BY … LIMIT.
@@ -4172,6 +4191,14 @@ impl Session {
                                 &current_db,
                                 txn,
                             )
+                            .map(|exec| {
+                                ExecutorBuilder::recast_set_opr_names(
+                                    exec,
+                                    stmt,
+                                    &self.domain,
+                                    &current_db,
+                                )
+                            })
                         })
                     })
                 },
@@ -5366,12 +5393,19 @@ impl Session {
             | Statement::Kill(_)
             | Statement::Binlog(_)
             | Statement::Change(_)
-            | Statement::AlterInstance(_)
-            | Statement::CleanupTableLock(_) => {
+            | Statement::AlterInstance(_) => {
                 if !mgr.request_verification_with_roles(&user, &roles, "", "", PrivilegeType::ALL) {
                     return Err(access_denied("", "", PrivilegeType::ALL, &user));
                 }
             }
+            Statement::CleanupTableLock(cleanup) if !cleanup.tables.is_empty() => {
+                if !mgr.request_verification_with_roles(&user, &roles, "", "", PrivilegeType::ALL) {
+                    return Err(access_denied("", "", PrivilegeType::ALL, &user));
+                }
+            }
+            // `UNLOCK TABLES` only releases the session's own locks and needs
+            // no privilege (nor a selected database).
+            Statement::CleanupTableLock(_) => {}
             Statement::CreatePlacementPolicy(_)
             | Statement::DropPlacementPolicy(_)
             | Statement::AlterPlacementPolicy(_) => {
@@ -5525,14 +5559,34 @@ impl Session {
             }
             Statement::LockTables(lock) => {
                 for item in &lock.table_locks {
-                    require(
-                        &mgr,
+                    let (db, name) = item.table.qualified(&current_db);
+                    // TiDB checks LOCK TABLES at database scope (1044) before
+                    // the per-table SELECT requirement (1142).
+                    if !mgr.request_verification_with_roles(
                         &user,
                         &roles,
-                        &item.table,
-                        &current_db,
+                        &db,
+                        "",
+                        PrivilegeType::LOCK_TABLES,
+                    ) {
+                        return Err(sealdb_privilege::Manager::access_denied_command(
+                            &db,
+                            "",
+                            "LOCK TABLES",
+                            &user,
+                        ));
+                    }
+                    if !mgr.request_verification_with_roles(
+                        &user,
+                        &roles,
+                        &db,
+                        &name,
                         PrivilegeType::SELECT,
-                    )?;
+                    ) {
+                        return Err(sealdb_privilege::Manager::access_denied_command(
+                            &db, &name, "SELECT", &user,
+                        ));
+                    }
                 }
             }
             Statement::OptimizeTable(optimize) => {
@@ -17853,9 +17907,12 @@ fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i
             }
         }
         "sql_mode" => {
-            session
-                .domain
-                .set_global_sql_mode(expand_sql_mode_alias(&value));
+            let mode = if value.eq_ignore_ascii_case("DEFAULT") {
+                DEFAULT_SQL_MODE.to_string()
+            } else {
+                expand_sql_mode_alias(&value)
+            };
+            session.domain.set_global_sql_mode(mode);
         }
         "tidb_enable_auto_analyze" => {
             let on = if value.eq_ignore_ascii_case("DEFAULT") {
@@ -17989,6 +18046,7 @@ fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i
         | "tidb_enable_1pc"
         | "tidb_row_format_version"
         | "tidb_mem_oom_action"
+        | "tidb_txn_mode"
         | "tidb_txn_assertion_level"
         | "tidb_enable_mutation_checker"
         | "tidb_pessimistic_txn_fair_locking"
@@ -18535,7 +18593,22 @@ fn system_var_result(session: &Session, stmt: &Statement) -> Result<Option<Query
                         {
                             return text.to_string();
                         }
-                        literal_field_name(&v.datum)
+                        if let sealdb_types::Datum::Bytes(_) = &v.datum {
+                            // TiDB trims leading non-graphic chars from a
+                            // string literal's column name, and adjacent
+                            // literals (`'a' ' ' 'string'`) are named from
+                            // the first literal.
+                            let text = field
+                                .orig_text
+                                .as_deref()
+                                .and_then(sealdb_parser::sqlparser_bridge::first_string_literal_value)
+                                .unwrap_or_else(|| {
+                                    literal_field_name(&v.datum)
+                                });
+                            trim_literal_leading_non_graphic(&text)
+                        } else {
+                            literal_field_name(&v.datum)
+                        }
                     });
                 // Bare DECIMAL literals wider than DECIMAL(65) saturate to the
                 // largest decimal with warning 1292. The column label keeps the
@@ -18674,6 +18747,20 @@ fn system_var_result(session: &Session, stmt: &Statement) -> Result<Option<Query
         affected_rows: 0,
         info: String::new(),
     }))
+}
+
+/// TiDB drops a leading control/whitespace run from a string literal's column
+/// name but keeps the rest, including non-ASCII text.
+fn trim_literal_leading_non_graphic(text: &str) -> String {
+    let is_graphic = |c: char| {
+        (c as u32 > 0x20 && (c as u32) <= 0x7e && !c.is_ascii_whitespace())
+            || ((c as u32) > 0x7f && !c.is_control())
+    };
+    let start = text
+        .char_indices()
+        .find(|(_, c)| is_graphic(*c))
+        .map_or(text.len(), |(i, _)| i);
+    text[start..].to_string()
 }
 
 fn literal_field_name(datum: &sealdb_types::Datum) -> String {
@@ -19704,6 +19791,9 @@ fn read_session_sysvar(session: &Session, name: &str) -> Option<String> {
     {
         return Some(value.clone());
     }
+    if name.eq_ignore_ascii_case("tidb_track_aggregate_memory_usage") {
+        return Some("ON".to_string());
+    }
     // A global-only variable reports the live global value; a session-scope
     // variable keeps the global default this session saw when it started
     // (`SET GLOBAL` only changes the default of later connections, TiDB
@@ -20198,6 +20288,7 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
     ("tidb_row_format_version", "1", VarKind::Text),
     ("tidb_enable_async_commit", "OFF", VarKind::Flag),
     ("tidb_enable_1pc", "OFF", VarKind::Flag),
+    ("tidb_txn_mode", "optimistic", VarKind::Text),
     ("tidb_mem_oom_action", "CANCEL", VarKind::Text),
     ("tidb_txn_assertion_level", "OFF", VarKind::Text),
     ("tidb_enable_mutation_checker", "OFF", VarKind::Flag),
@@ -20655,9 +20746,10 @@ fn with_restricted_sql<T>(f: impl FnOnce() -> T) -> T {
 
 /// Record a successful `SET <name> = <value>` for `SHOW VARIABLES` / `@@name`.
 fn record_sysvar_override(session: &Session, name: &str, value: &str) {
-    let Some(kind) = show_variable_kind(name) else {
+    let kind = show_variable_kind(name);
+    if kind.is_none() && !name.eq_ignore_ascii_case("tidb_track_aggregate_memory_usage") {
         return;
-    };
+    }
     let mut overrides = session
         .sysvar_overrides
         .lock()
@@ -20665,10 +20757,11 @@ fn record_sysvar_override(session: &Session, name: &str, value: &str) {
     if value.eq_ignore_ascii_case("DEFAULT") {
         overrides.remove(&name.to_ascii_lowercase());
     } else {
-        overrides.insert(
-            name.to_ascii_lowercase(),
-            normalize_show_variable_value(kind, value),
-        );
+        let normalized = match kind {
+            Some(kind) => normalize_show_variable_value(kind, value),
+            None => value.to_ascii_uppercase(),
+        };
+        overrides.insert(name.to_ascii_lowercase(), normalized);
     }
 }
 
@@ -20876,11 +20969,17 @@ fn parse_show_bindings(sql: &str) -> Option<ShowBindingsRequest> {
                 equals: None,
             });
         } else {
-            let at = lower.find(" = ")?;
+            let (at, rhs) = match lower.find(" = ") {
+                Some(at) => (at, at + 3),
+                None => {
+                    let at = lower.find('=')?;
+                    (at, at + 1)
+                }
+            };
             filters.push(BindingFilter {
                 column: condition[..at].trim().to_string(),
                 like: None,
-                equals: Some(unquote_sql_string(condition[at + 3..].trim())?),
+                equals: Some(unquote_sql_string(condition[rhs..].trim())?),
             });
         }
     }
@@ -21361,7 +21460,12 @@ fn restore_qualified(stmt: &Statement, db: &str) -> String {
 /// TiDB `BindInfo.BindSQL`: the `USING` statement restored with `db` qualified,
 /// keeping the optimizer hints of the original text.
 fn binding_display_sql(stmt: &Statement, db: &str, raw: &str) -> String {
-    let restored = restore_qualified(stmt, db);
+    let mut restored = restore_qualified(stmt, db);
+    if raw.to_ascii_lowercase().contains("use index for join")
+        && let Some(at) = restored.find(" USE INDEX (")
+    {
+        restored.insert_str(at + " USE INDEX".len(), " FOR JOIN");
+    }
     match normalized_hint_comment(raw) {
         Some(hints) => insert_after_leading_keyword(&restored, &hints),
         None => restored,

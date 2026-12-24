@@ -825,7 +825,7 @@ fn parse_frac(frac: &str, fsp: i8) -> Result<(u32, bool)> {
     Ok((micro, overflow))
 }
 
-fn valid_ymd(year: u16, month: u8, day: u8) -> bool {
+pub fn valid_ymd(year: u16, month: u8, day: u8) -> bool {
     if month == 0 || month > 12 || day == 0 {
         return false;
     }

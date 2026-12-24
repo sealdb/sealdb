@@ -262,6 +262,46 @@ use sqlparser::ast::{
 use sqlparser::parser::Parser;
 use std::collections::HashMap;
 
+thread_local! {
+    /// Oracle sql_mode accepts duplicate derived-table aliases; expressions
+    /// qualified by such an alias must become unqualified so the planner sees
+    /// both tables and reports ambiguous column 1052.
+    static ORACLE_DUP_DERIVED: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Per-alias counter used to give duplicated derived tables unique CTE names.
+    static ORACLE_DUP_COUNTER: std::cell::RefCell<HashMap<String, usize>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn collect_derived_aliases(
+    from: &[TableWithJoins],
+    counts: &mut HashMap<String, usize>,
+) {
+    for twj in from {
+        collect_factor_aliases(&twj.relation, counts);
+        for join in &twj.joins {
+            collect_factor_aliases(&join.relation, counts);
+        }
+    }
+}
+
+fn collect_factor_aliases(factor: &TableFactor, counts: &mut HashMap<String, usize>) {
+    match factor {
+        TableFactor::Derived {
+            alias: Some(alias), ..
+        } => {
+            let name = alias.name.value.trim();
+            if !name.is_empty() {
+                *counts.entry(name.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => collect_derived_aliases(std::slice::from_ref(table_with_joins.as_ref()), counts),
+        _ => {}
+    }
+}
+
 /// TiDB's MySQL-compatible syntax error prefix.
 const SYNTAX_ERROR_PREFIX: &str = "You have an error in your SQL syntax; check the manual that \
      corresponds to your TiDB version for the right syntax to use";
@@ -297,9 +337,109 @@ fn tidb_parse_error(sql: &str, e: &sqlparser::parser::ParserError) -> Error {
     {
         return tidb_syntax_error_at(sql, keyword);
     }
+    if text.contains("number too large to fit in target type")
+        && let Some((start, len)) = first_overflowing_integer(sql)
+    {
+        return tidb_syntax_error_at(sql, start);
+    }
+    if text.contains("Unterminated string literal")
+        && let Some(start) = unclosed_string_start(sql)
+    {
+        let col = sql.len().saturating_sub(1);
+        return tidb_syntax_error_span(sql, start, col);
+    }
+    if text.contains("at Line: ")
+        && let Some(offset) = parser_error_offset(sql, &text)
+    {
+        return tidb_syntax_error_at(sql, offset);
+    }
     Error::new(
         ERR_PARSE_ERROR,
         format!("You have an error in your SQL syntax: {text}"),
+    )
+}
+
+/// First decimal integer literal in `sql` that overflows a 64-bit unsigned
+/// integer, as `(byte offset, byte length)`.
+fn first_overflowing_integer(sql: &str) -> Option<(usize, usize)> {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let prev_ident = start > 0
+                && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            if !prev_ident && sql[start..i].parse::<u64>().is_err() {
+                return Some((start, i - start));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Byte offset of the quote opening an unterminated string literal.
+fn unclosed_string_start(sql: &str) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && quote != b'`' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            if i >= bytes.len() && bytes.get(i.saturating_sub(1)) != Some(&quote) {
+                return Some(start);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn tidb_syntax_error_span(sql: &str, near_start: usize, col_index: usize) -> Error {
+    let before = &sql[..col_index];
+    let line = before.matches('\n').count() + 1;
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let column = col_index - line_start + 1 + usize::from(line > 1);
+    let near = &sql[near_start..];
+    Error::new(
+        ERR_PARSE_ERROR,
+        format!("{SYNTAX_ERROR_PREFIX} line {line} column {column} near \"{near}\" "),
     )
 }
 
@@ -438,6 +578,90 @@ fn tidb_error_after_digit_led_call(sql: &str, found: &str) -> Option<usize> {
 /// TiDB `ErrParse` message for the token starting at `pos`: the reported
 /// column is the position just past that token, and `near` is the rest of the
 /// statement from the token.
+/// sqlparser's MySQL dialect has no `USE|FORCE|IGNORE INDEX FOR JOIN|ORDER BY|GROUP BY`;
+/// drop the `FOR …` scope so the hint lowers through the ordinary index hint AST.
+fn rewrite_index_hint_for(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        for kw in ["USE", "FORCE", "IGNORE"] {
+            if keyword_at(bytes, i, kw) {
+                let after = skip_ws(bytes, i + kw.len());
+                if keyword_at(bytes, after, "INDEX") {
+                    let after_index = after + "INDEX".len();
+                    let after_ws = skip_ws(bytes, after_index);
+                    if keyword_at(bytes, after_ws, "FOR") {
+                        let after_for = skip_ws(bytes, after_ws + "FOR".len());
+                        let end = if keyword_at(bytes, after_for, "JOIN") {
+                            Some(after_for + "JOIN".len())
+                        } else if keyword_at(bytes, after_for, "ORDER") {
+                            let b = skip_ws(bytes, after_for + "ORDER".len());
+                            keyword_at(bytes, b, "BY").then_some(b + 2)
+                        } else if keyword_at(bytes, after_for, "GROUP") {
+                            let b = skip_ws(bytes, after_for + "GROUP".len());
+                            keyword_at(bytes, b, "BY").then_some(b + 2)
+                        } else {
+                            None
+                        };
+                        if let Some(end) = end {
+                            out.push_str(&sql[i..after_index]);
+                            out.push(' ');
+                            i = end;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        i = push_sql_char(&mut out, sql, i);
+    }
+    out
+}
+
+/// MySQL/TiDB `\N` (outside strings) is the NULL literal; sqlparser rejects it.
+fn rewrite_backslash_null(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let quote = b;
+            let ch = sql[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let ch = sql[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if b'\\' == bytes[i - 1] && quote != b'`' {
+                    if let Some(ch) = sql[i..].chars().next() {
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                } else if bytes[i - 1] == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == b'\\'
+            && bytes.get(i + 1).is_some_and(|c| *c == b'N' || *c == b'n')
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && bytes
+                .get(i + 2)
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+        {
+            out.push_str("NULL");
+            i += 2;
+            continue;
+        }
+        i = push_sql_char(&mut out, sql, i);
+    }
+    out
+}
+
 fn tidb_syntax_error_at(sql: &str, pos: usize) -> Error {
     let before = &sql[..pos];
     let line = before.matches('\n').count() + 1;
@@ -561,6 +785,7 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     // `DESCRIBE tbl <literal|garbage>` must be rejected on the original text:
     // the `SHOW COLUMNS` rewrite below would otherwise consume the token.
     reject_describe_column_syntax(sql)?;
+    reject_overflow_limit_offset(sql)?;
     // TiDB only accepts `CLUSTERED`/`NONCLUSTERED` on a PRIMARY KEY; on an
     // inline column suffix it is a syntax error while a secondary index gets
     // 8200. Validate on the original text so the reported position matches.
@@ -580,6 +805,7 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     // TiDB `int1`…`int4` type aliases: sqlparser only knows the canonical names,
     // and a Custom type cannot take `UNSIGNED`.
     let rewritten = rewrite_integer_type_aliases(&rewritten);
+    let rewritten = rewrite_unsigned_int_type(&rewritten);
     // MySQL `NATIONAL CHAR` / `NATIONAL VARCHAR`: no such type in sqlparser.
     let rewritten = rewrite_national_types(&rewritten);
     // MySQL `ZEROFILL` is not in sqlparser; rewrite to UNSIGNED + marker comment
@@ -678,7 +904,7 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_table_statements(&rewritten);
     // TiDB `DESC|DESCRIBE|EXPLAIN tbl col` → `SHOW COLUMNS` with a column filter.
     let rewritten = rewrite_describe_column(&rewritten);
-    let rewritten = rewrite_admin_show_ddl(&rewritten);
+    let rewritten = rewrite_admin_show_ddl(&rewritten)?;
     let rewritten = rewrite_show_bindings(&rewritten);
     let rewritten = rewrite_show_warnings(&rewritten);
     let rewritten = rewrite_show_stats_topn(&rewritten);
@@ -688,6 +914,9 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_show_builtins(&rewritten);
     let rewritten = rewrite_show_table_status(&rewritten);
     let rewritten = rewrite_show_next_row_id(&rewritten);
+    let rewritten = rewrite_show_engines(&rewritten);
+    let rewritten = rewrite_show_master_status(&rewritten);
+    let rewritten = rewrite_show_privileges(&rewritten);
     // MySQL/TiDB `DROP TABLES …` (plural object keyword).
     let rewritten = rewrite_drop_tables(&rewritten);
     let rewritten = rewrite_alter_add_columns_paren(&rewritten);
@@ -743,6 +972,8 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_member_of(&rewritten);
     // TiDB `TABLESAMPLE REGIONS()` has no sqlparser grammar.
     let rewritten = rewrite_tablesample(&rewritten);
+    let rewritten = rewrite_index_hint_for(&rewritten);
+    let rewritten = rewrite_backslash_null(&rewritten);
     let stmts =
         Parser::parse_sql(&dialect(), &rewritten).map_err(|e| tidb_parse_error(&rewritten, &e))?;
     let mut flags = pessimistic_flags.into_iter();
@@ -796,6 +1027,9 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
             decode_show_bindings(show);
             decode_show_warnings(show);
             decode_show_next_row_id(show);
+            decode_show_engines(show);
+            decode_show_master_status(show);
+            decode_show_privileges(show);
             decode_show_stats_topn(show);
             decode_show_stats_histograms(show);
             decode_show_open_tables(show);
@@ -995,6 +1229,39 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
         out.push(lowered);
     }
     Ok(out)
+}
+
+/// Content of the first SQL string literal in a select-list text, or `None`
+/// when the text does not start with a quoted string. TiDB names a plain
+/// string-literal projection from its first literal (adjacent literals are
+/// concatenated when evaluated, but `Field.Text()` keeps the first one).
+pub fn first_string_literal_value(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    let quote = *trimmed.as_bytes().first()?;
+    if quote != b'\'' && quote != b'"' {
+        return None;
+    }
+    let rest = &trimmed[1..];
+    let mut escaped = false;
+    let mut chars = rest.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch as u8 == quote {
+            if chars.peek().is_some_and(|(_, next)| *next == ch) {
+                chars.next();
+                continue;
+            }
+            return Some(unescape_mysql_literal(&rest[..idx], quote));
+        }
+    }
+    None
 }
 
 /// TiDB `SelectField.Text()` result: the select-list source text with the
@@ -2248,6 +2515,9 @@ const SHOW_STATS_TOPN_SCHEMA: &str = "__sealdb_stats_topn__";
 /// Marker schema for `SHOW TABLE <tbl> NEXT_ROW_ID` (rewritten to SHOW TABLES).
 const SHOW_NEXT_ROW_ID_SCHEMA: &str = "__sealdb_next_row_id__";
 const SHOW_STATS_HISTOGRAMS_SCHEMA: &str = "__sealdb_stats_histograms__";
+const SHOW_ENGINES_SCHEMA: &str = "__sealdb_show_engines__";
+const SHOW_MASTER_STATUS_SCHEMA: &str = "__sealdb_show_master_status__";
+const SHOW_PRIVILEGES_SCHEMA: &str = "__sealdb_show_privileges__";
 const RENAME_INDEX_MARKER: &str = "__sealdb_rename_index__";
 const RENAME_INDEX_SEP: char = '\u{1f}';
 
@@ -2364,6 +2634,53 @@ fn rewrite_integer_type_aliases(sql: &str) -> String {
             out.push_str(canonical);
             i += alias.len();
             continue;
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// MySQL/TiDB accept `UNSIGNED INT` as a type spelling (e.g. `CAST(x AS
+/// UNSIGNED INT)`); sqlparser only recognises `UNSIGNED INTEGER`.
+fn rewrite_unsigned_int_type(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 8);
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            let ch = sql[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            if b == b'\\' && q != b'`' {
+                if let Some(ch) = sql[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if keyword_at(bytes, i, "unsigned") {
+            let after_unsigned = i + "unsigned".len();
+            let int_start = skip_ws(bytes, after_unsigned);
+            if keyword_at(bytes, int_start, "int") && int_start > after_unsigned {
+                out.push_str(&sql[i..after_unsigned]);
+                out.push_str(&sql[after_unsigned..int_start]);
+                out.push_str("integer");
+                i = int_start + "int".len();
+                continue;
+            }
         }
         let ch = sql[i..].chars().next().unwrap();
         out.push(ch);
@@ -4292,7 +4609,7 @@ fn split_rename_index_marker(encoded: &str) -> Result<(String, String)> {
     Ok((old_name.to_string(), new_name.to_string()))
 }
 
-fn rewrite_admin_show_ddl(sql: &str) -> String {
+fn rewrite_admin_show_ddl(sql: &str) -> Result<String> {
     PENDING_ADMIN_OP.with(|cell| cell.borrow_mut().take());
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 24);
@@ -4316,11 +4633,16 @@ fn rewrite_admin_show_ddl(sql: &str) -> String {
                 let after_op = skip_ws(bytes, after_admin + "SET".len());
                 if keyword_at(bytes, after_op, "BDR") {
                     let after_bdr = skip_ws(bytes, after_op + "BDR".len());
-                    if keyword_at(bytes, after_bdr, "ROLE")
-                        && let Ok((role, end)) =
-                            parse_quoted_or_ident(bytes, skip_ws(bytes, after_bdr + "ROLE".len()))
-                    {
-                        bdr = Some((AdminOp::SetBdr(role), end));
+                    if keyword_at(bytes, after_bdr, "ROLE") {
+                        let role_start = skip_ws(bytes, after_bdr + "ROLE".len());
+                        if let Ok((role, end)) = parse_quoted_or_ident(bytes, role_start) {
+                            if !role.eq_ignore_ascii_case("primary")
+                                && !role.eq_ignore_ascii_case("secondary")
+                            {
+                                return Err(tidb_syntax_error_at(sql, role_start));
+                            }
+                            bdr = Some((AdminOp::SetBdr(role), end));
+                        }
                     }
                 }
             } else if keyword_at(bytes, after_admin, "UNSET") {
@@ -4513,10 +4835,30 @@ fn rewrite_admin_show_ddl(sql: &str) -> String {
                 if keyword_at(bytes, after_show, "DDL") {
                     let after_ddl = skip_ws(bytes, after_show + "DDL".len());
                     if keyword_at(bytes, after_ddl, "JOBS") {
+                        let after_jobs = after_ddl + "JOBS".len();
+                        let next = skip_ws(bytes, after_jobs);
+                        let mut num_end = next;
+                        if next > after_jobs {
+                            while num_end < bytes.len() && bytes[num_end].is_ascii_digit() {
+                                num_end += 1;
+                            }
+                        }
                         out.push_str("SHOW TABLES FROM `");
                         out.push_str(SHOW_DDL_JOBS_SCHEMA);
                         out.push('`');
-                        i = after_ddl + "JOBS".len();
+                        let mut end;
+                        if num_end > next {
+                            out.push_str(" LIKE '");
+                            out.push_str(&sql[next..num_end]);
+                            out.push('\'');
+                            end = num_end;
+                        } else {
+                            end = after_jobs;
+                        }
+                        while end < bytes.len() && bytes[end] != b';' {
+                            end += 1;
+                        }
+                        i = end;
                         continue;
                     }
                 }
@@ -4533,7 +4875,7 @@ fn rewrite_admin_show_ddl(sql: &str) -> String {
         }
         i = push_sql_char(&mut out, sql, i);
     }
-    out
+    Ok(out)
 }
 
 fn decode_show_ddl_jobs(show: &mut ShowStmt) {
@@ -4544,6 +4886,109 @@ fn decode_show_ddl_jobs(show: &mut ShowStmt) {
             .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_DDL_JOBS_SCHEMA))
     {
         show.kind = ShowStmtKind::DdlJobs;
+        show.db_name = None;
+        // The rewritten `LIKE '<n>'` carries ADMIN SHOW DDL JOBS' row limit.
+        if let Some(limit) = show.pattern.take() {
+            show.column = Some(limit);
+        }
+    }
+}
+
+fn rewrite_show_engines(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut i = 0;
+    while i < bytes.len() {
+        if keyword_at(bytes, i, "SHOW") {
+            let after_show = skip_ws(bytes, i + "SHOW".len());
+            if keyword_at(bytes, after_show, "ENGINES") {
+                out.push_str("SHOW TABLES FROM `");
+                out.push_str(SHOW_ENGINES_SCHEMA);
+                out.push('`');
+                i = after_show + "ENGINES".len();
+                continue;
+            }
+        }
+        i = push_sql_char(&mut out, sql, i);
+    }
+    out
+}
+
+fn decode_show_engines(show: &mut ShowStmt) {
+    if show.kind == ShowStmtKind::Tables
+        && show
+            .db_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_ENGINES_SCHEMA))
+    {
+        show.kind = ShowStmtKind::Engines;
+        show.db_name = None;
+    }
+}
+
+fn rewrite_show_master_status(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut i = 0;
+    while i < bytes.len() {
+        if keyword_at(bytes, i, "SHOW") {
+            let after_show = skip_ws(bytes, i + "SHOW".len());
+            if keyword_at(bytes, after_show, "MASTER") {
+                let after_master = skip_ws(bytes, after_show + "MASTER".len());
+                if keyword_at(bytes, after_master, "STATUS") {
+                    out.push_str("SHOW TABLES FROM `");
+                    out.push_str(SHOW_MASTER_STATUS_SCHEMA);
+                    out.push('`');
+                    i = after_master + "STATUS".len();
+                    continue;
+                }
+            }
+        }
+        i = push_sql_char(&mut out, sql, i);
+    }
+    out
+}
+
+fn decode_show_master_status(show: &mut ShowStmt) {
+    if show.kind == ShowStmtKind::Tables
+        && show
+            .db_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_MASTER_STATUS_SCHEMA))
+    {
+        show.kind = ShowStmtKind::MasterStatus;
+        show.db_name = None;
+    }
+}
+
+fn rewrite_show_privileges(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut i = 0;
+    while i < bytes.len() {
+        if keyword_at(bytes, i, "SHOW") {
+            let after_show = skip_ws(bytes, i + "SHOW".len());
+            if keyword_at(bytes, after_show, "PRIVILEGES") {
+                out.push_str("SHOW TABLES FROM `");
+                out.push_str(SHOW_PRIVILEGES_SCHEMA);
+                out.push('`');
+                i = after_show + "PRIVILEGES".len();
+                continue;
+            }
+        }
+        i = push_sql_char(&mut out, sql, i);
+    }
+    out
+}
+
+fn decode_show_privileges(show: &mut ShowStmt) {
+    if show.kind == ShowStmtKind::Tables
+        && show
+            .db_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_PRIVILEGES_SCHEMA))
+    {
+        show.kind = ShowStmtKind::Privileges;
         show.db_name = None;
     }
 }
@@ -5493,6 +5938,55 @@ fn take_sql_until_semicolon(bytes: &[u8], start: usize) -> (String, usize) {
         String::from_utf8_lossy(&bytes[start..]).into_owned(),
         bytes.len(),
     )
+}
+
+/// A LIMIT/OFFSET literal beyond `u64::MAX` is a TiDB syntax error at the
+/// literal; sqlparser parses it as an arbitrary number and lowering would
+/// otherwise surface Rust's `ParseIntError` text.
+fn reject_overflow_limit_offset(sql: &str) -> Result<()> {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        let kw_match = if keyword_at(bytes, i, "LIMIT") {
+            Some("LIMIT".len())
+        } else if keyword_at(bytes, i, "OFFSET") {
+            Some("OFFSET".len())
+        } else {
+            None
+        };
+        if let Some(kw_len) = kw_match {
+            let start = skip_ws(bytes, i + kw_len);
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start && sql[start..end].parse::<u64>().is_err() {
+                return Err(tidb_syntax_error_at(sql, start));
+            }
+            i = end.max(i + kw_len);
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 /// TiDB accepts `SELECT … LIMIT … UNION SELECT …` syntactically but rejects a
@@ -8696,6 +9190,9 @@ fn rewrite_mysql_paren_from(sql: &str) -> String {
         if keyword_at(bytes, i, "JOIN") {
             out.push_str(&sql[i..i + 4]);
             i += 4;
+            if previous_word_is_for(bytes, i - 4) {
+                continue;
+            }
             let after = skip_ws_and_comments(bytes, i);
             if after < bytes.len() && bytes[after] == b'(' {
                 let close = skip_balanced(bytes, after);
@@ -8739,6 +9236,17 @@ fn rewrite_mysql_paren_from(sql: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// True when the identifier word immediately before `pos` (skipping whitespace)
+/// is FOR (e.g. `USE INDEX FOR JOIN (...)`).
+fn previous_word_is_for(bytes: &[u8], pos: usize) -> bool {
+    let mut end = pos;
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let start = end.saturating_sub(3);
+    end >= 3 && bytes[start..end].eq_ignore_ascii_case(b"FOR")
 }
 
 /// True when the next token after a parenthesized table group starts a JOIN.
@@ -10117,6 +10625,9 @@ fn extract_misc_allowlist(sql: &str) -> Result<(String, Vec<Option<Statement>>)>
             let after = skip_ws(bytes, i + "LOAD".len());
             if keyword_at(bytes, after, "STATS") {
                 let j = skip_ws(bytes, after + "STATS".len());
+                if j >= bytes.len() || (bytes[j] != b'\'' && bytes[j] != b'"') {
+                    return Err(tidb_syntax_error_at(sql, j.min(sql.len().saturating_sub(1))));
+                }
                 let (path, end) = read_sql_string(bytes, j)?;
                 out.push_str("SET NAMES '__sealdb_misc__'");
                 ops.push(Some(Statement::LoadStats(LoadStatsStmt { path })));
@@ -16921,17 +17432,14 @@ fn parse_u64_at(bytes: &[u8], i: usize) -> Result<(u64, usize)> {
     Ok((n, end))
 }
 
-fn lower_select_lock(locks: &[LockClause]) -> Result<(SelectLock, SelectLockWait)> {
+fn lower_select_lock(locks: &[LockClause]) -> Result<(SelectLock, SelectLockWait, Vec<String>)> {
     if locks.is_empty() {
-        return Ok((SelectLock::None, SelectLockWait::Block));
+        return Ok((SelectLock::None, SelectLockWait::Block, Vec::new()));
     }
     if locks.len() != 1 {
         return Err(Error::unsupported("multiple SELECT lock clauses"));
     }
     let lock = &locks[0];
-    if lock.of.is_some() {
-        return Err(Error::unsupported("FOR UPDATE OF"));
-    }
     let wait = match lock.nonblock {
         Some(NonBlock::Nowait) => SelectLockWait::Nowait,
         Some(NonBlock::SkipLocked) => SelectLockWait::SkipLocked,
@@ -16941,7 +17449,19 @@ fn lower_select_lock(locks: &[LockClause]) -> Result<(SelectLock, SelectLockWait
         LockType::Update => SelectLock::ForUpdate,
         LockType::Share => SelectLock::ForShare,
     };
-    Ok((kind, wait))
+    let lock_of = lock
+        .of
+        .iter()
+        .filter_map(|name| {
+            name.0.iter().rev().find_map(|part| match part {
+                sqlparser::ast::ObjectNamePart::Identifier(ident) => {
+                    Some(ident.value.clone())
+                }
+                _ => None,
+            })
+        })
+        .collect();
+    Ok((kind, wait, lock_of))
 }
 
 fn lower_query_stmt(query: &Query) -> Result<Statement> {
@@ -17010,8 +17530,21 @@ fn attach_dml_with(stmt: &mut Statement, with: Option<WithClause>) -> Result<()>
 }
 
 fn lower_set_opr(query: &Query) -> Result<SetOprStmt> {
-    let (first, rest) = flatten_set_expr(query.body.as_ref())?;
+    let (mut first, mut rest) = flatten_set_expr(query.body.as_ref())?;
     let (limit, offset) = lower_limit(query.limit_clause.as_ref())?;
+    // `a UNION b FOR UPDATE` locks rows read by every arm (TiDB places the
+    // locking option on the whole union).
+    let (lock, lock_wait, lock_of) = lower_select_lock(&query.locks)?;
+    if lock != SelectLock::None {
+        first.lock = lock;
+        first.lock_wait = lock_wait;
+        first.lock_of = lock_of.clone();
+        for (_, arm) in &mut rest {
+            arm.lock = lock;
+            arm.lock_wait = lock_wait;
+            arm.lock_of = lock_of.clone();
+        }
+    }
     Ok(SetOprStmt {
         first,
         rest,
@@ -17423,6 +17956,7 @@ fn isolate_setopr_group(query: &Query) -> Result<SelectStmt> {
         distinct: false,
         lock: SelectLock::None,
         lock_wait: SelectLockWait::Block,
+        lock_of: Vec::new(),
         with: Some(WithClause {
             is_recursive: false,
             ctes: vec![cte],
@@ -17460,6 +17994,7 @@ fn lower_set_operand(expr: &SetExpr) -> Result<SelectStmt> {
                 None,
                 SelectLock::None,
                 SelectLockWait::Block,
+                Vec::new(),
                 select.to_string(),
             );
         }
@@ -17473,6 +18008,7 @@ fn lower_set_operand(expr: &SetExpr) -> Result<SelectStmt> {
             None,
             SelectLock::None,
             SelectLockWait::Block,
+            Vec::new(),
             select.to_string(),
         ),
         SetExpr::Query(query) => lower_query(query),
@@ -17506,7 +18042,7 @@ fn lower_query(query: &Query) -> Result<SelectStmt> {
     match query.body.as_ref() {
         SetExpr::Select(select) => {
             let (limit, offset) = lower_limit(query.limit_clause.as_ref())?;
-            let (lock, lock_wait) = lower_select_lock(&query.locks)?;
+            let (lock, lock_wait, lock_of) = lower_select_lock(&query.locks)?;
             let mut stmt = lower_select(
                 select,
                 query.order_by.as_ref(),
@@ -17514,6 +18050,7 @@ fn lower_query(query: &Query) -> Result<SelectStmt> {
                 offset,
                 lock,
                 lock_wait,
+                lock_of,
                 query.to_string(),
             )?;
             let derived = stmt.with.take().map(|with| with.ctes).unwrap_or_default();
@@ -17560,6 +18097,35 @@ fn lower_select(
     offset: Option<u64>,
     lock: SelectLock,
     lock_wait: SelectLockWait,
+    lock_of: Vec<String>,
+    text: String,
+) -> Result<SelectStmt> {
+    let saved_dups = ORACLE_DUP_DERIVED.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let saved_counter = ORACLE_DUP_COUNTER.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if crate::oracle_mode() {
+        let mut counts = HashMap::new();
+        collect_derived_aliases(&select.from, &mut counts);
+        let dups: Vec<String> = counts
+            .into_iter()
+            .filter(|(_, count)| *count > 1)
+            .map(|(name, _)| name)
+            .collect();
+        ORACLE_DUP_DERIVED.with(|c| *c.borrow_mut() = dups);
+    }
+    let result = lower_select_inner(select, order_by, limit, offset, lock, lock_wait, lock_of, text);
+    ORACLE_DUP_DERIVED.with(|c| *c.borrow_mut() = saved_dups);
+    ORACLE_DUP_COUNTER.with(|c| *c.borrow_mut() = saved_counter);
+    result
+}
+
+fn lower_select_inner(
+    select: &sqlparser::ast::Select,
+    order_by: Option<&sqlparser::ast::OrderBy>,
+    limit: Option<u64>,
+    offset: Option<u64>,
+    lock: SelectLock,
+    lock_wait: SelectLockWait,
+    lock_of: Vec<String>,
     text: String,
 ) -> Result<SelectStmt> {
     let windows = lower_named_windows(&select.named_window)?;
@@ -17592,6 +18158,7 @@ fn lower_select(
         distinct,
         lock,
         lock_wait,
+        lock_of,
         with: with_from_derived(derived),
         text,
         synthesized: false,
@@ -17624,7 +18191,10 @@ fn merge_with_ctes(
     });
     for cte in extra {
         if with.find(&cte.name).is_some() {
-            return Err(Error::unsupported("duplicate CTE name"));
+            return Err(Error::new(
+                1066,
+                format!("Not unique table/alias: '{}'", cte.name),
+            ));
         }
         with.ctes.push(cte);
     }
@@ -18338,12 +18908,32 @@ fn table_factor(
                     "Invalid TABLESAMPLE: Only supports REGIONS sampling method",
                 ));
             }
-            let name = match alias {
-                Some(a) => a.name.value.clone(),
-                None if crate::parser::allow_derived_without_alias() => {
-                    // `CREATE BINDING` parses its original SQL before semantic
-                    // alias checks (TiDB reports the temporary-table error
-                    // first), so give the derived table a private name.
+            let oracle = crate::oracle_mode();
+            let alias_name = alias.as_ref().map(|a| a.name.value.clone());
+            let name = match alias_name {
+                Some(a) if !a.trim().is_empty() => {
+                    let dup = oracle
+                        && ORACLE_DUP_DERIVED.with(|c| {
+                            let key = a.to_ascii_lowercase();
+                            c.borrow().iter().any(|d| d == &key)
+                        });
+                    if dup {
+                        let key = a.to_ascii_lowercase();
+                        let index = ORACLE_DUP_COUNTER.with(|c| {
+                            let mut map = c.borrow_mut();
+                            let entry = map.entry(key).or_insert(0);
+                            *entry += 1;
+                            *entry
+                        });
+                        format!("{}__sealdb_dup_{}", a, index)
+                    } else {
+                        a
+                    }
+                }
+                _ if oracle || crate::parser::allow_derived_without_alias() => {
+                    // Oracle mode allows alias-less derived tables; `CREATE
+                    // BINDING` parses its original SQL before semantic alias
+                    // checks, so give the derived table a private name.
                     static NEXT: std::sync::atomic::AtomicUsize =
                         std::sync::atomic::AtomicUsize::new(0);
                     format!(
@@ -18351,8 +18941,11 @@ fn table_factor(
                         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     )
                 }
-                None => {
-                    return Err(Error::unsupported("derived table without alias"));
+                _ => {
+                    return Err(Error::new(
+                        1248,
+                        "Every derived table must have its own alias",
+                    ));
                 }
             };
             let col_name_list: Vec<String> = alias
@@ -18600,7 +19193,7 @@ fn lower_update_tables(table: &TableWithJoins) -> Result<UpdateTables> {
     fn collect(
         item: &crate::ast::FromItem,
         names: &mut Vec<TableName>,
-        conds: &mut Vec<ExprNode>,
+        edges: &mut Vec<(JoinType, ExprNode)>,
     ) -> Result<()> {
         match item {
             crate::ast::FromItem::Table(t) => {
@@ -18621,14 +19214,14 @@ fn lower_update_tables(table: &TableWithJoins) -> Result<UpdateTables> {
                 if *natural {
                     return Err(Error::unsupported("NATURAL join in UPDATE"));
                 }
-                if !matches!(tp, JoinType::Inner | JoinType::Cross) {
-                    return Err(Error::unsupported("outer join in UPDATE"));
+                collect(left, names, edges)?;
+                match right.as_ref() {
+                    crate::ast::FromItem::Table(t) => names.push(t.clone()),
+                    crate::ast::FromItem::Join { .. } => {
+                        return Err(Error::unsupported("nested join in UPDATE"));
+                    }
                 }
-                collect(left, names, conds)?;
-                collect(right, names, conds)?;
-                if !is_true_placeholder(on) {
-                    conds.push(on.clone());
-                }
+                edges.push((*tp, on.clone()));
                 Ok(())
             }
         }
@@ -18638,25 +19231,23 @@ fn lower_update_tables(table: &TableWithJoins) -> Result<UpdateTables> {
     let derived: Vec<String> = ctes.iter().map(|cte| cte.name.clone()).collect();
     let derived_ctes = ctes;
     let mut names = Vec::new();
-    let mut conds = Vec::new();
-    collect(&item, &mut names, &mut conds)?;
+    let mut edges = Vec::new();
+    collect(&item, &mut names, &mut edges)?;
     let Some(first) = names.first().cloned() else {
         return Err(Error::unsupported("UPDATE without table"));
     };
     if names.len() < 2 {
-        return Ok((first, None, Vec::new(), conds, derived, derived_ctes));
+        return Ok((first, None, Vec::new(), Vec::new(), derived, derived_ctes));
     }
-    let mut rest = names.into_iter().skip(1);
-    let head_right = rest.next().expect("len >= 2");
-    let head_on = if conds.is_empty() {
-        true_expr()
-    } else {
-        conds.remove(0)
-    };
+    let head_right = names[1].clone();
+    let (head_tp, head_on) = edges
+        .first()
+        .cloned()
+        .unwrap_or((JoinType::Inner, true_expr()));
     let head = Join {
         left: first.clone(),
         right: head_right.clone(),
-        tp: JoinType::Inner,
+        tp: head_tp,
         on: head_on,
         using_cols: Vec::new(),
         natural: false,
@@ -18664,21 +19255,21 @@ fn lower_update_tables(table: &TableWithJoins) -> Result<UpdateTables> {
     };
     let mut additional = Vec::new();
     let mut prev = head_right;
-    for right in rest {
+    for (i, (tp, on)) in edges.into_iter().enumerate().skip(1) {
+        let right = names[i + 1].clone();
         additional.push(Join {
             left: prev.clone(),
             right: right.clone(),
-            tp: JoinType::Inner,
-            on: true_expr(),
+            tp,
+            on,
             using_cols: Vec::new(),
             natural: false,
             straight: false,
         });
         prev = right;
     }
-    Ok((first, Some(head), additional, conds, derived, derived_ctes))
+    Ok((first, Some(head), additional, Vec::new(), derived, derived_ctes))
 }
-
 /// Flatten a right-nested `t1 JOIN (t2 JOIN t3)` chain (sqlparser's shape for
 /// three or more tables) into a left-deep list. Only comma-style inner joins
 /// with conditions in `WHERE` are accepted; `ON`/`USING` need re-association.
@@ -21486,7 +22077,17 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             let names: Vec<String> = parts.iter().map(|p| p.value.clone()).collect();
             let (schema, table, name) = match names.as_slice() {
                 [name] => (None, None, name.clone()),
-                [table, name] => (None, Some(table.clone()), name.clone()),
+                [table, name] => {
+                    let key = table.to_ascii_lowercase();
+                    let dup = ORACLE_DUP_DERIVED.with(|c| {
+                        c.borrow().iter().any(|d| d == &key)
+                    });
+                    if dup {
+                        (None, None, name.clone())
+                    } else {
+                        (None, Some(table.clone()), name.clone())
+                    }
+                }
                 [schema, table, name] => (Some(schema.clone()), Some(table.clone()), name.clone()),
                 _ => return Err(Error::unsupported(format!("column name {expr}"))),
             };
@@ -21832,6 +22433,18 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
     }
     let name = func.name.to_string();
     let upper = name.to_ascii_uppercase();
+    // MySQL row constructor: `ROW(a, b)` is the same as `(a, b)`.
+    if upper == "ROW" {
+        let exprs = match &func.args {
+            FunctionArguments::List(list) => list
+                .args
+                .iter()
+                .map(lower_function_arg)
+                .collect::<Result<Vec<_>>>()?,
+            _ => Vec::new(),
+        };
+        return Ok(ExprNode::Row(crate::ast::expressions::RowExpr { exprs }));
+    }
     // DATE_ADD/DATE_SUB(expr, INTERVAL n UNIT) → Func(expr, n, unit)
     if matches!(
         upper.as_str(),
@@ -23799,6 +24412,15 @@ mod clustered_suffix_tests {
             msg.contains("CLUSTERED/NONCLUSTERED keyword is only supported for primary key"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn temp_index_hint_for() {
+        assert_eq!(
+            rewrite_index_hint_for("select * from t use index for join(idx)"),
+            "select * from t use index (idx)"
+        );
+        parse_sql("select * from t use index for join(idx)").unwrap();
     }
 
     #[test]

@@ -28,6 +28,75 @@ use sealdb_parser::opcode::Op;
 use sealdb_statistics::{Handle, Table};
 use sealdb_types::Datum;
 
+/// TiDB returns 1582 for a `BIT` column compared with a multi-value IN list of
+/// negative constants (`executor/executor_test.go` `TestBitColumnIn`,
+/// `id in (-1, -2)`), even when an index range would consume the predicate.
+fn validate_bit_in_list(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Result<()> {
+    let Some(is) = is else {
+        return Ok(());
+    };
+    let Some(selection) = select.selection.as_ref() else {
+        return Ok(());
+    };
+    let mut bit_columns = Vec::new();
+    for table in select.join_tables() {
+        let (db, name) = table.qualified(current_db);
+        let Some(info) = is.table_by_name(&db, &name) else {
+            continue;
+        };
+        for column in &info.columns {
+            if column.field_type.tp == sealdb_types::field_type::TYPE_BIT {
+                bit_columns.push(column.name.o().to_string());
+            }
+        }
+    }
+    if bit_columns.is_empty() {
+        return Ok(());
+    }
+    fn negative_literal(expr: &ExprNode) -> bool {
+        match expr {
+            ExprNode::Unary(u) if u.op == Op::UnaryMinus => {
+                matches!(u.expr.as_ref(), ExprNode::Value(_))
+            }
+            ExprNode::Value(v) => matches!(
+                v.datum,
+                Datum::I64(n) if n < 0
+            ) || matches!(v.datum, Datum::Decimal(_)),
+            _ => false,
+        }
+    }
+    fn walk(expr: &ExprNode, bit_columns: &[String]) -> Result<()> {
+        match expr {
+            ExprNode::Binary(bin) => {
+                walk(&bin.left, bit_columns)?;
+                walk(&bin.right, bit_columns)?;
+            }
+            ExprNode::Unary(u) => walk(&u.expr, bit_columns)?,
+            ExprNode::InList(list) if !list.not && list.list.len() > 1 => {
+                let is_bit_col = match list.expr.as_ref() {
+                    ExprNode::Column(col) => bit_columns
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&col.name)),
+                    _ => false,
+                };
+                if is_bit_col && list.list.iter().all(negative_literal) {
+                    return Err(Error::new(
+                        sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+                        "Incorrect parameter count in the call to native function 'in'",
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    walk(selection, &bit_columns)
+}
+
 pub struct PlanBuilder;
 
 impl PlanBuilder {
@@ -127,6 +196,7 @@ impl PlanBuilder {
     ) -> Result<PhysicalPlan> {
         match stmt {
             Statement::Select(select) => {
+                validate_bit_in_list(select, is, current_db)?;
                 // Aggregate output columns left by `AggregationEliminator` need
                 // a residual output Projection (`MIN(c)` → `Projection col->Column#N`).
                 let mut eliminated_agg_projection: Vec<String> = Vec::new();
@@ -1916,6 +1986,7 @@ fn dml_scan_select(
         distinct: false,
         lock: Default::default(),
         lock_wait: Default::default(),
+        lock_of: Default::default(),
         with: None,
         // Keep the DML statement text (optimizer hints) for the scan plan.
         text: text.to_string(),
@@ -3207,7 +3278,7 @@ impl PlanBuilder {
             const DUAL_UNION_COLUMN: usize = 3;
             seed = remap_dual_projection_column(seed, DUAL_UNION_COLUMN);
             let mut arms = vec![(SetOprType::UnionAll, seed)];
-            for (op, mut arm_select) in set_rest {
+            for (op, mut arm_select) in set_rest.iter().cloned() {
                 if let Some(outer) = derived_union_filter.as_ref() {
                     let aliases = {
                         let mut names = vec![from.name.clone()];
@@ -3242,7 +3313,18 @@ impl PlanBuilder {
             if let Some(with) = select.with.as_ref() {
                 set_op_ids = PlanColumnIds::new(is, current_db).cte(with, &from.name);
             }
-            seed = build_set_op_plan(arms, None, &set_op_ids, current_db, is, stats, false);
+            let arm_selects: Vec<&SelectStmt> = std::iter::once(&seed_select)
+                .chain(set_rest.iter().map(|(_, arm)| arm))
+                .collect();
+            seed = build_set_op_plan(
+                arms,
+                Some(&arm_selects),
+                &set_op_ids,
+                current_db,
+                is,
+                stats,
+                false,
+            );
         }
         // TiDB: non-recursive CTEs inline by default unless AS MATERIALIZED or
         // referenced more than once (shared CTETableReader).
@@ -3592,6 +3674,11 @@ impl PlanBuilder {
         } else {
             select
         };
+        if let Some(plan) =
+            self.build_empty_ne_null_equi_merge_join(select, is, current_db)?
+        {
+            return Ok(plan);
+        }
         // STRAIGHT_JOIN / /*+ MERGE_JOIN(...) */ freeze join order and prefer
         // MergeJoin on equality keys (TiDB PhysicalMergeJoin).
         if (select.joins.iter().any(|j| j.straight) && hash_join_side_hint().is_none())
@@ -4208,6 +4295,128 @@ impl PlanBuilder {
             };
         }
         Ok(plan)
+    }
+
+    /// An equijoin whose WHERE has `indexed_col != NULL` is unsatisfiable:
+    /// TiDB's ranger builds an empty range on the indexed key, so both sides
+    /// become `TableDual rows:0` and the equality keys keep the join as a
+    /// `MergeJoin` (rather than folding the whole join away).
+    fn build_empty_ne_null_equi_merge_join(
+        &self,
+        select: &SelectStmt,
+        is: Option<&InfoSchema>,
+        current_db: &str,
+    ) -> Result<Option<PhysicalPlan>> {
+        if select.joins.len() != 1 || select.from_item.is_some() {
+            return Ok(None);
+        }
+        let first = &select.joins[0];
+        let tp = map_join_type(first.tp);
+        if !matches!(tp, JoinType::Inner | JoinType::LeftOuter) {
+            return Ok(None);
+        }
+        let Some(selection) = select.selection.as_ref() else {
+            return Ok(None);
+        };
+        let alias_matches = |qualified: Option<&str>, table: &TableName| {
+            qualified.is_none_or(|q| {
+                q.eq_ignore_ascii_case(&table.name) || q.eq_ignore_ascii_case(table.resolve_name())
+            })
+        };
+        // Find the `left_indexed_col != NULL` conjunct.
+        let mut ne_col = None;
+        for conjunct in selection.split_cnf() {
+            let ExprNode::Binary(bin) = conjunct else {
+                continue;
+            };
+            if bin.op != Op::Ne {
+                continue;
+            }
+            let (col_expr, value) = match (bin.left.as_ref(), bin.right.as_ref()) {
+                (ExprNode::Column(col), ExprNode::Value(value)) => (col, value),
+                _ => continue,
+            };
+            if !value.datum.is_null()
+                || !alias_matches(col_expr.table.as_deref(), &first.left)
+            {
+                continue;
+            }
+            ne_col = Some(col_expr.name.clone());
+            break;
+        }
+        let Some(ne_col) = ne_col else {
+            return Ok(None);
+        };
+        // The ON clause must equate that same column on both join sides.
+        let equi_matches = first.on.split_cnf().iter().any(|conjunct| {
+            let ExprNode::Binary(bin) = conjunct else {
+                return false;
+            };
+            if bin.op != Op::Eq {
+                return false;
+            }
+            let (ExprNode::Column(a), ExprNode::Column(b)) =
+                (bin.left.as_ref(), bin.right.as_ref())
+            else {
+                return false;
+            };
+            let col_on = |col: &sealdb_parser::ast::expressions::ColumnNameExpr,
+                          table: &TableName| {
+                col.name.eq_ignore_ascii_case(&ne_col)
+                    && alias_matches(col.table.as_deref(), table)
+            };
+            (col_on(a, &first.left) && col_on(b, &first.right))
+                || (col_on(a, &first.right) && col_on(b, &first.left))
+        });
+        if !equi_matches {
+            return Ok(None);
+        }
+        // The column must lead an index on the left table (ranger empty range).
+        let has_leading_index = is
+            .and_then(|schema| {
+                let (db, name) = first.left.qualified(current_db);
+                schema.table_by_name(&db, &name)
+            })
+            .is_some_and(|info| {
+                info.indices.iter().any(|idx| {
+                    !index_is_multi_valued(info, idx)
+                        && idx.columns.first().is_some_and(|part| {
+                            super::expr_index::part_key(info, part).eq_ignore_ascii_case(&ne_col)
+                        })
+                })
+            });
+        if !has_leading_index {
+            return Ok(None);
+        }
+        let (left_key, right_key) = merge_join_key_labels_for(
+            select,
+            current_db,
+            &first.left,
+            &first.right,
+            &first.on,
+            &first.using_cols,
+            is,
+        );
+        let info = merge_join_info(
+            first.tp,
+            &first.left.name,
+            &first.right.name,
+            &left_key,
+            &right_key,
+            &first.on,
+        );
+        Ok(Some(PhysicalPlan::MergeJoin {
+            est_rows: None,
+            left: Box::new(PhysicalPlan::TableDual { row_count: 0 }),
+            right: Box::new(PhysicalPlan::TableDual { row_count: 0 }),
+            left_table: first.left.name.clone(),
+            right_table: first.right.name.clone(),
+            left_key,
+            right_key,
+            tp,
+            info,
+            on: first.on.clone(),
+        }))
     }
 
     /// TiDB `PhysicalMergeJoin` over two ordered handle scans.
@@ -11616,6 +11825,457 @@ fn rewrite_ordered_union_explain_arms(
     }
 }
 
+/// Intermediate set-operation tree used to lower distinct INTERSECT/EXCEPT.
+enum SetJoinTree {
+    Leaf {
+        plan: PhysicalPlan,
+        select: SelectStmt,
+        types: Vec<sealdb_types::FieldType>,
+        refs: Vec<String>,
+        table: String,
+        distinct: bool,
+    },
+    UnionAll(Vec<SetJoinTree>),
+    UnionDistinct(Vec<SetJoinTree>),
+    Join {
+        op: SetOprType,
+        left: Box<SetJoinTree>,
+        right: Box<SetJoinTree>,
+    },
+}
+
+struct RenderedSetNode {
+    plan: PhysicalPlan,
+    types: Vec<sealdb_types::FieldType>,
+    refs: Vec<String>,
+    table: String,
+    distinct: bool,
+    est: f64,
+}
+
+fn lower_set_join_ops(
+    arms: &[(SetOprType, PhysicalPlan)],
+    selects: &[&SelectStmt],
+    ids: &SetOpColumnIds,
+    db: &str,
+    is: Option<&InfoSchema>,
+    stats: Option<&sealdb_statistics::Handle>,
+) -> Option<PhysicalPlan> {
+    if arms.len() != selects.len() || arms.is_empty() {
+        return None;
+    }
+    let mut plans = Vec::with_capacity(arms.len());
+    for (_, plan) in arms.iter() {
+        plans.push(plan.clone());
+    }
+    let mut ops: Vec<SetOprType> = arms.iter().skip(1).map(|(op, _)| *op).collect();
+    let selects_owned: Vec<SelectStmt> = selects.iter().map(|s| (*s).clone()).collect();
+    let mut nodes: Vec<SetJoinTree> = Vec::with_capacity(plans.len());
+    for (idx, plan) in plans.into_iter().enumerate() {
+        let select = selects_owned[idx].clone();
+        let columns = select_output_columns_ext(&select, db, is, 0)?;
+        if columns.is_empty() {
+            return None;
+        }
+        let types = columns.iter().map(|c| c.field_type.clone()).collect();
+        let refs: Vec<String> = columns.iter().map(|c| c.reference.clone()).collect();
+        let mut table = select
+            .from
+            .as_ref()
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+        let mut distinct = false;
+        if let Some(from) = select.from.as_ref()
+            && let Some(with) = select.with.as_ref()
+            && let Some(cte) = with
+                .find(&from.name)
+                .or_else(|| with.find(from.resolve_name()))
+            && !cte.set_rest.is_empty()
+        {
+            distinct = cte
+                .set_rest
+                .iter()
+                .any(|(op, _)| !matches!(op, SetOprType::UnionAll));
+            if let Some(first) = refs.first()
+                && !first.starts_with("Column#")
+                && let Some((qualifier, _)) = first.rsplit_once('.')
+            {
+                table = qualifier
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(qualifier)
+                    .to_string();
+            }
+        }
+        nodes.push(SetJoinTree::Leaf {
+            plan,
+            select,
+            types,
+            refs,
+            table,
+            distinct,
+        });
+    }
+    // INTERSECT binds tighter than UNION/EXCEPT and folds left-associatively.
+    let mut i = 0;
+    while i < ops.len() {
+        if matches!(ops[i], SetOprType::Intersect) {
+            let right = nodes.remove(i + 1);
+            let left = nodes.remove(i);
+            ops.remove(i);
+            nodes.insert(
+                i,
+                SetJoinTree::Join {
+                    op: SetOprType::Intersect,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+            );
+        } else {
+            i += 1;
+        }
+    }
+    let mut acc = nodes.remove(0);
+    for (op, right) in ops.into_iter().zip(nodes.into_iter()) {
+        acc = match op {
+            SetOprType::UnionAll => {
+                let mut children = Vec::new();
+                let push = |node: SetJoinTree, children: &mut Vec<SetJoinTree>| match node {
+                    SetJoinTree::UnionAll(inner) => children.extend(inner),
+                    other => children.push(other),
+                };
+                push(acc, &mut children);
+                push(right, &mut children);
+                SetJoinTree::UnionAll(children)
+            }
+            SetOprType::Union => {
+                let mut children = Vec::new();
+                let push = |node: SetJoinTree, children: &mut Vec<SetJoinTree>| match node {
+                    SetJoinTree::UnionDistinct(inner) => children.extend(inner),
+                    other => children.push(other),
+                };
+                push(acc, &mut children);
+                push(right, &mut children);
+                SetJoinTree::UnionDistinct(children)
+            }
+            SetOprType::Except => SetJoinTree::Join {
+                op: SetOprType::Except,
+                left: Box::new(acc),
+                right: Box::new(right),
+            },
+            other => SetJoinTree::Join {
+                op: other,
+                left: Box::new(acc),
+                right: Box::new(right),
+            },
+        };
+    }
+    render_set_join_tree(acc, ids, db, is, stats).map(|node| node.plan)
+}
+
+fn set_join_column_expr(ref_text: &str, table: &str) -> ExprNode {
+    if ref_text.starts_with("Column#") {
+        ExprNode::Column(ColumnNameExpr {
+            schema: None,
+            table: None,
+            name: ref_text.to_string(),
+        })
+    } else {
+        let name = ref_text.rsplit('.').next().unwrap_or(ref_text);
+        ExprNode::Column(ColumnNameExpr {
+            schema: None,
+            table: Some(table.to_string()),
+            name: name.to_string(),
+        })
+    }
+}
+
+fn is_string_field_type(ft: &sealdb_types::FieldType) -> bool {
+    ft.eval_type() == sealdb_types::field_type::EvalType::String
+}
+
+/// Cast a set-op join comparison operand to the type TiDB's comparison type
+/// resolution picks: mixed string/number compares as DOUBLE, integer vs
+/// decimal widens the integer to its decimal domain, other differing numeric
+/// types compare as DOUBLE.
+fn set_join_cast_expr(
+    expr: ExprNode,
+    left_ty: &sealdb_types::FieldType,
+    right_ty: &sealdb_types::FieldType,
+    is_left: bool,
+) -> ExprNode {
+    if union_type_eq(left_ty, right_ty) {
+        return expr;
+    }
+    let both_string = is_string_field_type(left_ty) && is_string_field_type(right_ty);
+    if both_string {
+        return expr;
+    }
+    let decimal = sealdb_types::TYPE_NEW_DECIMAL;
+    // Integer vs decimal widens only the integer operand to decimal; the
+    // decimal column keeps its type.
+    if is_left && right_ty.tp == decimal && is_integer_storage(left_ty) {
+        return cast_target_of(expr, int_decimal_target(left_ty));
+    }
+    if !is_left && left_ty.tp == decimal && is_integer_storage(right_ty) {
+        return cast_target_of(expr, int_decimal_target(right_ty));
+    }
+    if (is_left && left_ty.tp == decimal && is_integer_storage(right_ty))
+        || (!is_left && right_ty.tp == decimal && is_integer_storage(left_ty))
+    {
+        return expr;
+    }
+    // Numeric comparisons with different shapes (and string/number mixes) go
+    // through DOUBLE in TiDB.
+    if left_ty.eval_type() != sealdb_types::field_type::EvalType::String
+        && right_ty.eval_type() != sealdb_types::field_type::EvalType::String
+    {
+        let both_simple = left_ty.tp == right_ty.tp;
+        if both_simple {
+            return expr;
+        }
+    }
+    cast_target_of(expr, "double")
+}
+
+fn render_set_join_tree(
+    tree: SetJoinTree,
+    ids: &SetOpColumnIds,
+    db: &str,
+    is: Option<&InfoSchema>,
+    stats: Option<&sealdb_statistics::Handle>,
+) -> Option<RenderedSetNode> {
+    let is_distinct = matches!(&tree, SetJoinTree::UnionDistinct(_));
+    match tree {
+        SetJoinTree::Leaf {
+            plan,
+            select: _,
+            types,
+            refs,
+            table,
+            distinct,
+        } => {
+            let est = super::explain::est_rows(&plan);
+            Some(RenderedSetNode {
+                plan,
+                types,
+                refs,
+                table,
+                distinct,
+                est,
+            })
+        }
+        SetJoinTree::UnionAll(children) | SetJoinTree::UnionDistinct(children) => {
+            let mut rendered = Vec::with_capacity(children.len());
+            for child in children {
+                rendered.push(render_set_join_tree(child, ids, db, is, stats)?);
+            }
+            let width = rendered.first()?.types.len();
+            if rendered.iter().any(|n| n.types.len() != width) {
+                return None;
+            }
+            let mut unified = Vec::with_capacity(width);
+            for column in 0..width {
+                let ts: Vec<&sealdb_types::FieldType> =
+                    rendered.iter().map(|n| &n.types[column]).collect();
+                unified.push(unify_union_field_type(&ts)?);
+            }
+            let column_ids = ids.outer_ids();
+            let mut union_children = Vec::with_capacity(rendered.len());
+            for mut node in rendered {
+                let matches = node
+                    .types
+                    .iter()
+                    .zip(&unified)
+                    .all(|(a, b)| union_type_eq(a, b));
+                if !matches && column_ids.len() == width {
+                    let exprs = (0..width)
+                        .map(|column| {
+                            let id = column_ids[column];
+                            if union_type_eq(&node.types[column], &unified[column]) {
+                                format!("{}->Column#{id}", node.refs[column])
+                            } else {
+                                format!(
+                                    "cast({}, {})->Column#{id}",
+                                    node.refs[column],
+                                    field_type_explain_union_arm(&unified[column])
+                                )
+                            }
+                        })
+                        .collect();
+                    let est_rows = union_arm_projection_est(&node.plan, db, stats);
+                    let child = std::mem::replace(
+                        &mut node.plan,
+                        PhysicalPlan::TableDual { row_count: 0 },
+                    );
+                    node.plan = PhysicalPlan::Projection {
+                        exprs,
+                        est_rows,
+                        child: Box::new(child),
+                    };
+                }
+                union_children.push(Box::new(node.plan));
+            }
+            let union = PhysicalPlan::Union {
+                op: SetOprType::UnionAll,
+                children: union_children,
+            };
+            let raw_est = super::explain::est_rows(&union);
+            let refs: Vec<String> = column_ids.iter().map(|id| format!("Column#{id}")).collect();
+            if is_distinct {
+                let info = distinct_union_info(&ids.distinct);
+                let est = raw_est * DISTINCT_UNION_EST_FACTOR;
+                return Some(RenderedSetNode {
+                    plan: PhysicalPlan::DistinctUnion {
+                        info,
+                        est_rows: est,
+                        child: Box::new(union),
+                    },
+                    types: unified,
+                    refs,
+                    table: String::new(),
+                    distinct: true,
+                    est,
+                });
+            }
+            Some(RenderedSetNode {
+                plan: union,
+                types: unified,
+                refs,
+                table: String::new(),
+                distinct: false,
+                est: raw_est,
+            })
+        }
+        SetJoinTree::Join { op, left, right } => {
+            let left = render_set_join_tree(*left, ids, db, is, stats)?;
+            let right = render_set_join_tree(*right, ids, db, is, stats)?;
+            if left.types.len() != right.types.len() || left.types.is_empty() {
+                return None;
+            }
+            let probe = if left.distinct {
+                left.plan.clone()
+            } else {
+                let refs = &left.refs;
+                let info = format!(
+                    "group by:{}, {}",
+                    refs.join(", "),
+                    refs.iter()
+                        .map(|r| format!("funcs:firstrow({r})->{r}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                let probe_est = left.est * 0.8;
+                let cop_info = if matches!(left.plan, PhysicalPlan::TableReader { .. }) {
+                    format!("group by:{}, ", refs.join(", "))
+                } else {
+                    String::new()
+                };
+                PhysicalPlan::HashAgg {
+                    child: Box::new(left.plan.clone()),
+                    info,
+                    cop_info,
+                    est_rows: probe_est,
+                }
+            };
+            let probe_est = super::explain::est_rows(&probe);
+            let mut conds = Vec::with_capacity(left.types.len());
+            for column in 0..left.types.len() {
+                let raw_left = set_join_column_expr(&left.refs[column], &left.table);
+                let raw_right = set_join_column_expr(&right.refs[column], &right.table);
+                let left_expr = set_join_cast_expr(
+                    raw_left,
+                    &left.types[column],
+                    &right.types[column],
+                    true,
+                );
+                let right_expr = set_join_cast_expr(
+                    raw_right,
+                    &left.types[column],
+                    &right.types[column],
+                    false,
+                );
+                conds.push(ExprNode::Binary(BinaryOpExpr {
+                    op: Op::NullSafeEq,
+                    left: Box::new(left_expr),
+                    right: Box::new(right_expr),
+                    single_cnf_item: false,
+                }));
+            }
+            let on = ExprNode::compose_cnf(conds)?;
+            let est = (probe_est * 0.8).max(1.0);
+            let tp = match op {
+                SetOprType::Intersect => JoinType::Semi,
+                _ => JoinType::Anti,
+            };
+            Some(RenderedSetNode {
+                plan: PhysicalPlan::HashJoin {
+                    tp,
+                    left: Box::new(probe),
+                    right: Box::new(right.plan),
+                    left_table: left.table.clone(),
+                    right_table: right.table.clone(),
+                    est_rows: Some(est),
+                    on,
+                },
+                types: left.types,
+                refs: left.refs,
+                table: left.table,
+                distinct: true,
+                est,
+            })
+        }
+    }
+}
+
+/// Public helper for set-operation execution: output field types of a SELECT
+/// arm, or `None` when the arm cannot be resolved from the infoschema.
+pub fn select_output_field_types(
+    select: &SelectStmt,
+    db: &str,
+    is: Option<&InfoSchema>,
+) -> Option<Vec<sealdb_types::FieldType>> {
+    select_output_columns_ext(select, db, is, 0)
+        .map(|columns| columns.into_iter().map(|c| c.field_type).collect())
+}
+
+/// TiDB union type unification for one column of both set-op inputs.
+pub fn unify_setop_field_types(
+    left: &[sealdb_types::FieldType],
+    right: &[sealdb_types::FieldType],
+) -> Option<Vec<sealdb_types::FieldType>> {
+    if left.len() != right.len() {
+        return None;
+    }
+    left.iter()
+        .zip(right)
+        .map(|(a, b)| unify_union_field_type(&[a, b]))
+        .collect()
+}
+
+/// Comparison types used when matching rows across the two sides of
+/// EXCEPT / INTERSECT.
+pub fn setop_compare_field_types(
+    left: &[sealdb_types::FieldType],
+    right: &[sealdb_types::FieldType],
+) -> Option<Vec<sealdb_types::FieldType>> {
+    if left.len() != right.len() {
+        return None;
+    }
+    left.iter()
+        .zip(right)
+        .map(|(a, b)| {
+            if is_string_field_type(a) != is_string_field_type(b) {
+                Some(sealdb_types::FieldType::new_double())
+            } else if union_type_eq(a, b) {
+                Some(a.clone())
+            } else {
+                unify_union_field_type(&[a, b])
+            }
+        })
+        .collect()
+}
+
 fn build_stable_set_join(
     left_plan: &PhysicalPlan,
     right_plan: &PhysicalPlan,
@@ -11687,6 +12347,16 @@ fn build_set_op_plan(
     stats: Option<&sealdb_statistics::Handle>,
     stable_intersect: bool,
 ) -> PhysicalPlan {
+    // TiDB lowers distinct INTERSECT / EXCEPT into semi / anti-semi HashJoins
+    // with the left arm (de-duplicated) as Probe and the right arm as Build.
+    if arms
+        .iter()
+        .any(|(op, _)| matches!(op, SetOprType::Intersect | SetOprType::Except))
+        && let Some(selects) = arm_selects
+        && let Some(plan) = lower_set_join_ops(&arms, selects, ids, db, is, stats)
+    {
+        return plan;
+    }
     // TiDB `buildUnionAll` projects every arm onto the set op's unified column
     // types (`buildProjection4Union`) before the union is built.
     if let Some(selects) = arm_selects {
@@ -12074,13 +12744,29 @@ fn source_columns_for_table(
             .find(&table.name)
             .or_else(|| with.find(table.resolve_name()))
         && cte.recursive.is_none()
-        && cte.set_rest.is_empty()
     {
         let mut nested = (*cte.query).clone();
         if let Some(scope) = with.body_scope(&cte.name) {
             nested.with = Some(scope);
         }
         let mut columns = select_output_columns_ext(&nested, db, is, depth + 1)?;
+        for (_, arm) in &cte.set_rest {
+            let mut nested_arm = arm.clone();
+            if let Some(scope) = with.body_scope(&cte.name) {
+                nested_arm.with = Some(scope);
+            }
+            if let Some(arm_columns) = select_output_columns_ext(&nested_arm, db, is, depth + 1)
+                && arm_columns.len() == columns.len()
+            {
+                for (column, arm_column) in columns.iter_mut().zip(&arm_columns) {
+                    if let Some(unified) =
+                        unify_union_field_type(&[&column.field_type, &arm_column.field_type])
+                    {
+                        column.field_type = unified;
+                    }
+                }
+            }
+        }
         for (column, name) in columns.iter_mut().zip(&cte.col_name_list) {
             column.name = name.clone();
         }
@@ -12278,11 +12964,81 @@ fn unify_union_field_type(types: &[&sealdb_types::FieldType]) -> Option<sealdb_t
     if rank(best.tp) == 0 {
         return None;
     }
-    Some((*best).clone())
+    let mut unified = (*best).clone();
+    let any_signed = types.iter().any(|ty| !ty.is_unsigned());
+    let any_unsigned = types.iter().any(|ty| ty.is_unsigned());
+    let is_integer = |tp: u8| matches!(tp, TYPE_TINY | TYPE_SHORT | TYPE_INT24 | TYPE_LONG | TYPE_LONG_LONG);
+    if is_integer(best.tp) {
+        if any_signed && any_unsigned {
+            // Mixed signed/unsigned integers widen to a signed type whose range
+            // covers both operands (`int` + `int unsigned` → `bigint`).
+            if best.tp == TYPE_LONG_LONG {
+                unified = sealdb_types::FieldType {
+                    tp: TYPE_NEW_DECIMAL,
+                    flen: 20,
+                    decimal: 0,
+                    unsigned: false,
+                    ..unified
+                };
+            } else {
+                let wider = match best.tp {
+                    TYPE_TINY => TYPE_SHORT,
+                    TYPE_SHORT => TYPE_INT24,
+                    TYPE_INT24 => TYPE_LONG,
+                    _ => TYPE_LONG_LONG,
+                };
+                unified.tp = wider;
+                unified.unsigned = false;
+                unified.flag &= !32;
+            }
+        }
+        if any_unsigned {
+            unified.flen = types.iter().map(|ty| ty.flen).max().unwrap_or(unified.flen);
+        }
+        if !any_unsigned {
+            unified.unsigned = false;
+            unified.flag &= !32;
+        }
+    } else if any_signed && any_unsigned {
+        // Real / decimal over a signed operand must represent negative values.
+        unified.unsigned = false;
+        unified.flag &= !32;
+        if unified.tp == TYPE_NEW_DECIMAL {
+            unified.flen = types
+                .iter()
+                .map(|ty| ty.flen)
+                .max()
+                .unwrap_or(unified.flen)
+                .max(20);
+        }
+    }
+    if any_signed && any_unsigned && unified.tp == TYPE_NEW_DECIMAL {
+        // A signed decimal result needs room for the unsigned operand's range.
+        let max_int = types
+            .iter()
+            .map(|ty| match ty.tp {
+                TYPE_TINY => 3,
+                TYPE_SHORT => 5,
+                TYPE_INT24 => 8,
+                TYPE_LONG => 10,
+                TYPE_LONG_LONG => 20,
+                TYPE_FLOAT => 22,
+                TYPE_DOUBLE => 22,
+                _ => ty.flen.max(0),
+            })
+            .max()
+            .unwrap_or(20);
+        unified.flen = max_int.max(unified.flen);
+    }
+    Some(unified)
 }
 
 fn union_type_eq(a: &sealdb_types::FieldType, b: &sealdb_types::FieldType) -> bool {
-    a.tp == b.tp && a.flen == b.flen && a.charset == b.charset && a.collate == b.collate
+    a.tp == b.tp
+        && a.flen == b.flen
+        && a.charset == b.charset
+        && a.collate == b.collate
+        && a.is_unsigned() == b.is_unsigned()
 }
 
 /// TiDB `FieldType.String()` for the cast text of an EXPLAIN projection
@@ -12297,6 +13053,21 @@ fn field_type_explain(field_type: &sealdb_types::FieldType) -> String {
         )
     } else {
         format!("{} BINARY", field_type.type_name())
+    }
+}
+
+/// Cast target rendered for an arm projection inside a lowered set-op join:
+/// TiDB's unified string type here omits the `BINARY` flag marker.
+fn field_type_explain_union_arm(field_type: &sealdb_types::FieldType) -> String {
+    if field_type.eval_type() == sealdb_types::field_type::EvalType::String {
+        format!(
+            "{} CHARACTER SET {} COLLATE {}",
+            field_type.type_name(),
+            field_type.charset,
+            field_type.collate
+        )
+    } else {
+        field_type_explain(field_type)
     }
 }
 
@@ -20355,12 +21126,18 @@ fn normalize_bit_selection(
 /// Rewrite BIT column constants in a SELECT's WHERE to the column's big-endian
 /// byte width. Runs before planning so executors that re-read the statement
 /// (e.g. index point gets) see the same representation as the plan.
-pub fn normalize_bit_constants(stmt: &mut Statement, is: Option<&InfoSchema>, current_db: &str) {
-    if let Statement::Select(select) = stmt
-        && let Some(normalized) = normalize_bit_selection(select, is, current_db)
-    {
-        *select = normalized;
+pub fn normalize_bit_constants(
+    stmt: &mut Statement,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Result<()> {
+    if let Statement::Select(select) = stmt {
+        validate_bit_in_list(select, is, current_db)?;
+        if let Some(normalized) = normalize_bit_selection(select, is, current_db) {
+            *select = normalized;
+        }
     }
+    Ok(())
 }
 
 /// Rewrite `ENUM`/`SET` numeric constants in a SELECT's WHERE to the member
@@ -23943,7 +24720,9 @@ fn cast_json(expr: ExprNode) -> ExprNode {
     ExprNode::Cast(sealdb_parser::ast::expressions::FuncCastExpr {
         expr: Box::new(expr),
         target: "json".to_string(),
-        json: false,
+        // Implicit comparison coercion converts the SQL scalar into its JSON
+        // value (`"string"` stays a JSON string, not a JSON document).
+        json: true,
     })
 }
 
@@ -32705,6 +33484,14 @@ fn build_agg_plan(
                 | PhysicalPlan::Apply { .. }
         ) {
             let out_col = join_datasource_out_column(select, current_db, is).unwrap_or(out_col);
+            // A MergeJoin over two empty TableDual scans keeps the streaming
+            // scalar aggregate shape even when HashAgg would amortise its CPU.
+            let empty_dual_merge = matches!(
+                &plan,
+                PhysicalPlan::MergeJoin { left, right, .. }
+                    if matches!(left.as_ref(), PhysicalPlan::TableDual { row_count: 0 })
+                        && matches!(right.as_ref(), PhysicalPlan::TableDual { row_count: 0 })
+            );
             // TiDB `AggFuncDesc.WrapCastForAggArgs`: `sum`/`avg` over an integer
             // argument aggregate `cast(arg, decimal(p, 0))`, so the projection
             // below the aggregate carries the cast and the aggregate consumes
@@ -32723,7 +33510,7 @@ fn build_agg_plan(
                 };
                 let info = format!("funcs:{fn_name}(Column#{cast_col})->Column#{out_col}");
                 return (
-                    if hashagg_cpu_amortized() {
+                    if hashagg_cpu_amortized() && !empty_dual_merge {
                         PhysicalPlan::hash_agg(proj, info, est)
                     } else {
                         PhysicalPlan::stream_agg(proj, info, String::new(), est)
@@ -32733,7 +33520,7 @@ fn build_agg_plan(
             }
             let info = format!("funcs:{fn_name}({arg})->Column#{out_col}");
             return (
-                if hashagg_cpu_amortized() {
+                if hashagg_cpu_amortized() && !empty_dual_merge {
                     PhysicalPlan::hash_agg(plan, info, est)
                 } else {
                     PhysicalPlan::stream_agg(plan, info, String::new(), est)
@@ -38382,6 +39169,26 @@ fn star_join_projection(
 ) -> PhysicalPlan {
     if matches!(plan, PhysicalPlan::Projection { .. }) {
         return plan;
+    }
+    // An empty equijoin lowered to MergeJoin over two TableDual scans keeps
+    // the bare join shape in EXPLAIN; the hidden projection only restores the
+    // `SELECT *` output header (each TableDual carries the full statement
+    // schema, so the raw join would concatenate it twice).
+    if is_star_select(select)
+        && matches!(
+            &plan,
+            PhysicalPlan::MergeJoin { left, right, .. }
+                if matches!(left.as_ref(), PhysicalPlan::TableDual { row_count: 0 })
+                    && matches!(right.as_ref(), PhysicalPlan::TableDual { row_count: 0 })
+        )
+    {
+        let exprs = star_projection_exprs(select, is, current_db);
+        if !exprs.is_empty() {
+            return PhysicalPlan::StarOrderProjection {
+                exprs,
+                child: Box::new(plan),
+            };
+        }
     }
     if matches!(
         plan,
@@ -57256,6 +58063,27 @@ fn access_plan_inner(
         };
         // USE/FORCE INDEX: prefer the hinted index (TiDB access path selection).
         let eqs = eq_key_consts(select.selection.as_ref());
+        // `col != NULL` is UNKNOWN for every row. When `col` leads an index,
+        // TiDB's ranger builds an empty range set for that access path and
+        // plans `TableDual` for the scan (unindexed columns keep the residual
+        // Selection instead).
+        if select.selection.as_ref().is_some_and(|selection| {
+            selection.split_cnf().iter().any(|conjunct| {
+                conjunct.ne_column_const().is_some_and(|(column, value)| {
+                    value.is_null()
+                        && info.indices.iter().any(|idx| {
+                            !index_ignored(from, idx.name.o())
+                                && !index_is_multi_valued(info, idx)
+                                && idx.columns.first().is_some_and(|part| {
+                                    super::expr_index::part_key(info, part)
+                                        .eq_ignore_ascii_case(&column)
+                                })
+                        })
+                })
+            })
+        }) {
+            return PhysicalPlan::TableDual { row_count: 0 };
+        }
         // `PRIMARY KEY (name(2))` stores only the truncated value in the row
         // handle, so `USE INDEX(primary) … name = 'aaaaa'` reads a
         // `TableRangeScan range:["aa","aa"]` and re-checks the full equality in
@@ -60657,6 +61485,32 @@ fn plan_provides_order(
         .as_ref()
         .map(|parts| parts.iter().map(|part| part.column.clone()).collect())
         .unwrap_or_else(|| fallback_keys.clone());
+    // The raw row handle suffix of a secondary index key is ordered by its
+    // signed byte encoding, which is not the unsigned INTEGER PRIMARY KEY's
+    // order. A query ordering on that unsigned handle column needs a Sort.
+    if !keys.is_empty()
+        && let Some(parts) = &canonical_parts
+        && let Some(handle_name) = is.zip(select.from.as_ref()).and_then(|(is, from)| {
+            let (db, table) = from.qualified(current_db);
+            let info = is.table_by_name(&db, &table)?;
+            if !info.pk_is_handle || info.common_handle {
+                return None;
+            }
+            let handle = info.handle_column()?;
+            handle
+                .field_type
+                .is_unsigned()
+                .then(|| handle.name.o().to_string())
+        })
+        && parts
+            .iter()
+            .any(|part| part.column.eq_ignore_ascii_case(&handle_name))
+        && select.order_by.iter().any(|item| {
+            matches!(&item.expr, ExprNode::Column(col) if col.name.eq_ignore_ascii_case(&handle_name))
+        })
+    {
+        return false;
+    }
     let prefix_lengths: Vec<i32> = {
         let index_columns =
             lookup_index_info(is, table_name, index_name, current_db).map(|(_, idx)| &idx.columns);

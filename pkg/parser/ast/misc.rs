@@ -871,6 +871,12 @@ pub enum ShowStmtKind {
     Builtins,
     /// `SHOW TABLE STATUS [LIKE …]`
     TableStatus,
+    /// `SHOW ENGINES`
+    Engines,
+    /// `SHOW MASTER STATUS`
+    MasterStatus,
+    /// `SHOW PRIVILEGES`
+    Privileges,
 }
 
 /// `SHOW … VARIABLES` scope; TiDB's `SHOW VARIABLES` defaults to the session.
@@ -1000,6 +1006,9 @@ impl ShowStmt {
             ShowStmtKind::Errors => ctx.write_str("SHOW ERRORS"),
             ShowStmtKind::Builtins => ctx.write_str("SHOW BUILTINS"),
             ShowStmtKind::TableStatus => ctx.write_str("SHOW TABLE STATUS"),
+            ShowStmtKind::Engines => ctx.write_str("SHOW ENGINES"),
+            ShowStmtKind::MasterStatus => ctx.write_str("SHOW MASTER STATUS"),
+            ShowStmtKind::Privileges => ctx.write_str("SHOW PRIVILEGES"),
             ShowStmtKind::NextRowId => ctx.write_str("SHOW TABLE NEXT_ROW_ID"),
             ShowStmtKind::Variables => {
                 ctx.write_str("SHOW ");

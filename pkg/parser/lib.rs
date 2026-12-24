@@ -18,4 +18,5 @@ pub use parser::with_preserve_in_list;
 pub use parser::{Parser, parse_to_oracle_json};
 pub use parser::{ansi_quotes, set_ansi_quotes};
 pub use parser::{high_not_precedence, set_high_not_precedence};
+pub use parser::{oracle_mode, set_oracle_mode};
 pub use sqlparser_bridge::lower::INTO_OUTFILE_MARKER;

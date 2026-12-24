@@ -30,7 +30,10 @@ use sealdb_parser::ast::expressions::{
 use sealdb_parser::ast::{
     ByItem, ResultSetNode, SelectLock, SelectLockWait, SelectStmt, SetOprStmt, Statement, TableName,
 };
-use sealdb_planner::{JoinType, PhysicalPlan, PlanBuilder};
+use sealdb_planner::{
+    JoinType, PhysicalPlan, PlanBuilder, select_output_field_types, unify_setop_field_types,
+};
+use sealdb_types::FieldType;
 use sealdb_util::collate::CollateMode;
 use std::sync::Arc;
 
@@ -44,6 +47,10 @@ impl ExecutorBuilder {
         current_db: &str,
         txn: Arc<TxnHandle>,
     ) -> Result<Box<dyn Executor>> {
+        // TiDB accounts executor compilation against the per-query memory
+        // tracker: a tiny `tidb_mem_quota_query` cancels even a plan whose
+        // tables are empty (TestCompileOutOfMemoryQuota).
+        sealdb_expression::consume_query_mem(64)?;
         match plan {
             PhysicalPlan::DDL { .. } => Ok(Box::new(DDLExec::new(
                 domain,
@@ -57,9 +64,27 @@ impl ExecutorBuilder {
                 // A Projection re-emits only the SELECT list, so ORDER BY-only
                 // aggregate outputs could not survive it: cancel the request.
                 let order_columns_wanted = ORDER_COLUMNS_WANTED.replace(false);
-                let select = stmt
-                    .as_select()
-                    .ok_or_else(|| Error::unsupported("projection without select"))?;
+                let Some(select) = stmt.as_select() else {
+                    let child_exec = Self::build(
+                        child,
+                        stmt,
+                        Arc::clone(&domain),
+                        current_db,
+                        Arc::clone(&txn),
+                    )?;
+                    let mut fields = Vec::with_capacity(exprs.len());
+                    let mut names = Vec::with_capacity(exprs.len());
+                    for expr in exprs {
+                        let (src, name) = match expr.rsplit_once("->") {
+                            Some((src, name)) => (src.trim(), name.trim()),
+                            None => (expr.trim(), expr.trim()),
+                        };
+                        let sql = plan_expr_to_sql(src);
+                        fields.push(sealdb_parser::sqlparser_bridge::parse_expr(&sql)?);
+                        names.push(name.to_string());
+                    }
+                    return Ok(Box::new(ProjectionExec::new(fields, names, child_exec)));
+                };
                 // Child schema is empty until open(); resolve FROM columns via infoschema
                 // for star expansion (`SELECT *, 1 FROM t` → c1, c2, 1).
                 let from_cols = select_from_column_names(select, &domain, current_db);
@@ -158,7 +183,8 @@ impl ExecutorBuilder {
                 {
                     return Ok(child_exec);
                 }
-                let (exprs, names) = {
+                let injected_markers = injected_sort_markers(exprs);
+                let (mut exprs, mut names) = {
                     // The planner rewrote a virtual generated column's body in
                     // the SELECT list (`a+1` → `c`) so a covering index that
                     // stores `c` can answer the query without the base columns.
@@ -178,6 +204,22 @@ impl ExecutorBuilder {
                         });
                     expand_projection_fields(substituted.as_ref().unwrap_or(select), &from_cols)
                 };
+                if !injected_markers.is_empty() {
+                    let mut extras = Vec::new();
+                    for item in &select.order_by {
+                        if let Some(resolved) = order_by_alias_scalar_expr(select, &item.expr) {
+                            extras.push(resolved.clone());
+                        } else if !matches!(item.expr, ExprNode::Column(_)) {
+                            extras.push(item.expr.clone());
+                        }
+                    }
+                    if extras.len() == injected_markers.len() {
+                        for (extra, marker) in extras.into_iter().zip(injected_markers) {
+                            exprs.push(extra);
+                            names.push(marker);
+                        }
+                    }
+                }
                 if std::env::var("SEALDB_DEBUG_PROJ").is_ok() {
                     eprintln!(
                         "PROJDBG [{}] from_cols={from_cols:?} names={names:?}",
@@ -243,15 +285,21 @@ impl ExecutorBuilder {
                     .ok_or_else(|| Error::unsupported("sort without ORDER BY"))?;
                 remap_injected_sort_keys(child, stmt, &mut by);
                 let collations = order_by_collations(&domain, stmt, current_db, &by);
+                let json_keys = order_by_json_keys(&domain, stmt, current_db, &by);
                 let built = build_with_order_columns(child, stmt, domain, current_db, txn)?;
                 remap_ambiguous_alias_keys(child, stmt, built.schema(), &mut by);
+                if is_window_plan(child)
+                    && let Some(select) = stmt.as_select()
+                {
+                    rewrite_window_order_keys(select, built.schema(), &mut by);
+                }
                 if std::env::var("SEALDB_DEBUG_SORT").is_ok() {
                     eprintln!(
                         "SORTDBG by_info={by_info:?} by={by:?} order_by={:?}",
                         stmt.as_select().map(|s| &s.order_by)
                     );
                 }
-                let sort = SortExec::with_collations(by, collations, built);
+                let sort = SortExec::with_collations_and_json(by, collations, json_keys, built);
                 Ok(trim_order_columns(Box::new(sort)))
             }
             PhysicalPlan::TopN {
@@ -268,6 +316,7 @@ impl ExecutorBuilder {
                     .ok_or_else(|| Error::unsupported("topn without ORDER BY"))?;
                 remap_injected_sort_keys(child, stmt, &mut by);
                 let collations = order_by_collations(&domain, stmt, current_db, &by);
+                let json_keys = order_by_json_keys(&domain, stmt, current_db, &by);
                 // A `MIN`/`MAX` elimination pushes `TopN(1)` below a scalar
                 // aggregate, where the statement itself carries no `LIMIT`; the
                 // plan node's own count/offset drive the top-n then.
@@ -280,7 +329,9 @@ impl ExecutorBuilder {
                 };
                 let built = build_with_order_columns(child, stmt, domain, current_db, txn)?;
                 remap_ambiguous_alias_keys(child, stmt, built.schema(), &mut by);
-                let topn = TopNExec::with_collations(by, collations, limit, offset, built);
+                let topn = TopNExec::with_collations_and_json(
+                    by, collations, json_keys, limit, offset, built,
+                );
                 Ok(trim_order_columns(Box::new(topn)))
             }
             PhysicalPlan::Limit {
@@ -604,11 +655,14 @@ impl ExecutorBuilder {
                 let order_by = if range_scan
                     .as_ref()
                     .is_some_and(|range| range.keep_order && range_text_has_multiple(&range.text))
+                    || (keep_order
+                        && select.order_by.iter().any(|item| item.desc))
                 {
                     select.order_by.clone()
                 } else {
                     Vec::new()
                 };
+                let row_lock = select_row_lock_for_table(select, &from);
                 Ok(Box::new(
                     IndexLookUpExecutor::new(
                         domain,
@@ -617,7 +671,7 @@ impl ExecutorBuilder {
                         access,
                         current_db.to_string(),
                         txn,
-                        select_row_lock(select),
+                        row_lock,
                         select_lock_wait(select),
                         partitions.clone(),
                         lookup_filter,
@@ -656,11 +710,14 @@ impl ExecutorBuilder {
                 let order_by = if range_scan
                     .as_ref()
                     .is_some_and(|range| range.keep_order && range_text_has_multiple(&range.text))
+                    || (keep_order
+                        && select.order_by.iter().any(|item| item.desc))
                 {
                     select.order_by.clone()
                 } else {
                     Vec::new()
                 };
+                let row_lock = select_row_lock_for_table(select, &from);
                 Ok(Box::new(
                     IndexLookUpExecutor::new(
                         domain,
@@ -669,7 +726,7 @@ impl ExecutorBuilder {
                         access,
                         current_db.to_string(),
                         txn,
-                        select_row_lock(select),
+                        row_lock,
                         select_lock_wait(select),
                         partitions.clone(),
                         lookup_filter,
@@ -698,12 +755,13 @@ impl ExecutorBuilder {
                     .from
                     .clone()
                     .ok_or_else(|| Error::unsupported("index merge without FROM"))?;
+                let row_lock = select_row_lock_for_table(select, &from);
                 Ok(Box::new(IndexMergeExecutor::new(
                     domain,
                     from,
                     current_db.to_string(),
                     txn,
-                    select_row_lock(select),
+                    row_lock,
                     select_lock_wait(select),
                     partitions.clone(),
                     pushed.as_ref().filter(|p| !is_explain_marker(p)).cloned(),
@@ -749,6 +807,7 @@ impl ExecutorBuilder {
                 let lookup = index.as_ref().and_then(|index_name| {
                     index_lookup_values(&domain, current_db, &from, index_name, select)
                 });
+                let row_lock = select_row_lock_for_table(select, &from);
                 Ok(Box::new(PointGetExec::new(
                     domain,
                     from,
@@ -758,7 +817,7 @@ impl ExecutorBuilder {
                     partition_names.clone(),
                     current_db.to_string(),
                     txn,
-                    select_row_lock(select),
+                    row_lock,
                     select_lock_wait(select),
                     Self::select_references_tidb_rowid(select),
                 )))
@@ -888,6 +947,7 @@ impl ExecutorBuilder {
                         .ok_or_else(|| Error::unsupported("batch point get key values"))?
                 };
                 let _ = index_columns;
+                let row_lock = select_row_lock_for_table(select, &from);
                 Ok(Box::new(BatchPointGetExec::new(
                     domain,
                     from,
@@ -896,7 +956,7 @@ impl ExecutorBuilder {
                     partition_names.clone(),
                     current_db.to_string(),
                     txn,
-                    select_row_lock(select),
+                    row_lock,
                     select_lock_wait(select),
                     *desc,
                 )))
@@ -945,9 +1005,10 @@ impl ExecutorBuilder {
                     .as_select()
                     .map(|select| {
                         if *keep_order
-                            && range_scan
+                            && (range_scan
                                 .as_ref()
                                 .is_some_and(|range| range_text_has_multiple(range))
+                                || select.order_by.iter().any(|item| item.desc))
                         {
                             select.order_by.clone()
                         } else {
@@ -955,13 +1016,30 @@ impl ExecutorBuilder {
                         }
                     })
                     .unwrap_or_default();
+                // An un-pushed subquery filter sits above the reader (e.g.
+                // `WHERE EXISTS (...)`): the outer rows that survive it are only
+                // known after Apply, so locking every scanned row would record
+                // rows the query never touches. TiDB takes these locks above
+                // the filter; skip scan-level locking for this shape.
+                let subquery_filter_above = pushed.is_none()
+                    && stmt.as_select().is_some_and(|select| {
+                        select
+                            .selection
+                            .as_ref()
+                            .is_some_and(|expr| expr.has_subquery())
+                    });
+                let row_lock = if subquery_filter_above {
+                    RowLock::None
+                } else {
+                    stmt_row_lock_for_table(stmt, &from)
+                };
                 Ok(Box::new(
                     TableReaderExec::new(
                         domain,
                         from,
                         current_db.to_string(),
                         txn,
-                        stmt_row_lock(stmt),
+                        row_lock,
                         stmt_lock_wait(stmt),
                         partitions.clone(),
                         pushed,
@@ -1009,9 +1087,28 @@ impl ExecutorBuilder {
                 Ok(Box::new(TableDualExec::new(*row_count, schema)))
             }
             PhysicalPlan::HashAgg { child, info, .. } => {
-                let select = stmt
-                    .as_select()
-                    .ok_or_else(|| Error::unsupported("hash agg without select"))?;
+                let Some(select) = stmt.as_select() else {
+                    // Set operations (`INTERSECT` / `EXCEPT`) lower to a
+                    // `HashAgg(group by …, firstrow(…))` dedup over the set
+                    // operands, not a SELECT statement. Execute it from the
+                    // aggregate plan info.
+                    let built = Self::build(
+                        child,
+                        stmt,
+                        Arc::clone(&domain),
+                        current_db,
+                        Arc::clone(&txn),
+                    )?;
+                    if let Some(dedup) = dedup_from_agg_info(info) {
+                        return Ok(Box::new(DistinctExec::new(
+                            dedup.keys,
+                            dedup.fields,
+                            dedup.names,
+                            built,
+                        )));
+                    }
+                    return Err(Error::unsupported("hash agg without select"));
+                };
                 // Static `PartitionUnion` aggregate pushdown renders a partial
                 // HashAgg inside every arm for EXPLAIN. Execution has no partial
                 // aggregate state, so feed the union's raw per-partition scans
@@ -1328,44 +1425,39 @@ impl ExecutorBuilder {
             PhysicalPlan::DistinctUnion { child, .. } => {
                 Self::build(child, stmt, domain, current_db, txn)
             }
-            PhysicalPlan::Union { .. } => {
-                let set = match stmt {
-                    Statement::SetOpr(s) => s,
-                    _ => return Err(Error::unsupported("union without set opr")),
-                };
-                let mut first = set.first.clone();
-                if first.with.is_none() {
-                    first.with = set.with.clone();
-                }
-                let mut arms: Vec<(sealdb_parser::ast::SetOprType, Box<dyn Executor>)> =
-                    Vec::with_capacity(set.rest.len() + 1);
-                arms.push((
-                    sealdb_parser::ast::SetOprType::UnionAll,
-                    Self::build_select_arm(
-                        &first,
+            PhysicalPlan::Union { op, children } => {
+                let matches_stmt = matches!(
+                    stmt,
+                    Statement::SetOpr(set) if children.len() == set.rest.len() + 1
+                );
+                if matches_stmt
+                    && let Statement::SetOpr(set) = stmt
+                {
+                    Self::build_set_op_exec(set, domain, current_db, txn)
+                } else {
+                    let mut iter = children.iter();
+                    let first = iter.next().ok_or_else(|| {
+                        Error::unsupported("union without children")
+                    })?;
+                    let mut exec = Self::build(
+                        first,
+                        stmt,
                         Arc::clone(&domain),
                         current_db,
                         Arc::clone(&txn),
-                    )?,
-                ));
-                for (op, select) in &set.rest {
-                    let mut select = select.clone();
-                    if select.with.is_none() {
-                        select.with = set.with.clone();
-                    }
-                    arms.push((
-                        *op,
-                        Self::build_select_arm(
-                            &select,
+                    )?;
+                    for child in iter {
+                        let right = Self::build(
+                            child,
+                            stmt,
                             Arc::clone(&domain),
                             current_db,
                             Arc::clone(&txn),
-                        )?,
-                    ));
+                        )?;
+                        exec = Box::new(UnionExec::new(exec, right, *op));
+                    }
+                    Ok(exec)
                 }
-                // Match planner precedence: INTERSECT binds tighter than
-                // UNION/EXCEPT (`a UNION ALL b INTERSECT c`).
-                Ok(fold_mixed_set_execs(arms))
             }
             PhysicalPlan::Apply {
                 child,
@@ -1465,9 +1557,15 @@ impl ExecutorBuilder {
                 inline,
                 ..
             } => {
-                let with = stmt
-                    .with_clause()
-                    .ok_or_else(|| Error::unsupported("CTE without WITH"))?;
+                let owned_with;
+                let with = match stmt.with_clause() {
+                    Some(with) => with,
+                    None => {
+                        owned_with = find_with_clause_for_cte(stmt, name)
+                            .ok_or_else(|| Error::unsupported("CTE without WITH"))?;
+                        &owned_with
+                    }
+                };
                 let first = with.seed_select(name)?;
                 // TiDB: same-name nested WITH keeps recursive working-table names
                 // as the seed output (not outer col_name_list) → errno 1054.
@@ -1820,6 +1918,43 @@ impl ExecutorBuilder {
         ))
     }
 
+    fn build_set_op_exec(
+        set: &sealdb_parser::ast::SetOprStmt,
+        domain: Arc<Domain>,
+        current_db: &str,
+        txn: Arc<TxnHandle>,
+    ) -> Result<Box<dyn Executor>> {
+        let infoschema = domain.infoschema();
+        let mut first = set.first.clone();
+        if first.with.is_none() {
+            first.with = set.with.clone();
+        }
+        let mut selects: Vec<(sealdb_parser::ast::SetOprType, SelectStmt)> =
+            vec![(sealdb_parser::ast::SetOprType::UnionAll, first)];
+        for (op, select) in &set.rest {
+            let mut select = select.clone();
+            if select.with.is_none() {
+                select.with = set.with.clone();
+            }
+            selects.push((*op, select));
+        }
+        let mut arms = Vec::with_capacity(selects.len());
+        for (op, select) in &selects {
+            let types = select_output_field_types(select, current_db, Some(&infoschema));
+            arms.push((
+                *op,
+                Self::build_select_arm(
+                    select,
+                    Arc::clone(&domain),
+                    current_db,
+                    Arc::clone(&txn),
+                )?,
+                types,
+            ));
+        }
+        Ok(fold_mixed_set_execs(arms))
+    }
+
     fn build_set_opr_arm(
         set: &sealdb_parser::ast::SetOprStmt,
         domain: Arc<Domain>,
@@ -1882,17 +2017,22 @@ pub(crate) fn with_txn_dirty_tables<T>(txn: &TxnHandle, f: impl FnOnce() -> T) -
 /// Fold set-op arms with TiDB precedence: reduce `INTERSECT` first, then
 /// left-fold `UNION`/`EXCEPT`.
 fn fold_mixed_set_execs(
-    arms: Vec<(sealdb_parser::ast::SetOprType, Box<dyn Executor>)>,
+    arms: Vec<(
+        sealdb_parser::ast::SetOprType,
+        Box<dyn Executor>,
+        Option<Vec<FieldType>>,
+    )>,
 ) -> Box<dyn Executor> {
     use sealdb_parser::ast::SetOprType;
-    let mut plans: Vec<Box<dyn Executor>> = Vec::with_capacity(arms.len());
+    let mut plans: Vec<(Box<dyn Executor>, Option<Vec<FieldType>>)> =
+        Vec::with_capacity(arms.len());
     let mut ops: Vec<SetOprType> = Vec::with_capacity(arms.len().saturating_sub(1));
-    for (i, (op, plan)) in arms.into_iter().enumerate() {
+    for (i, (op, plan, types)) in arms.into_iter().enumerate() {
         if i == 0 {
-            plans.push(plan);
+            plans.push((plan, types));
         } else {
             ops.push(op);
-            plans.push(plan);
+            plans.push((plan, types));
         }
     }
     while let Some(i) = ops
@@ -1900,16 +2040,48 @@ fn fold_mixed_set_execs(
         .position(|op| matches!(op, SetOprType::Intersect | SetOprType::IntersectAll))
     {
         let op = ops.remove(i);
-        let right = plans.remove(i + 1);
-        let left = plans.remove(i);
-        plans.insert(i, Box::new(UnionExec::new(left, right, op)));
+        let (right, right_types) = plans.remove(i + 1);
+        let (left, left_types) = plans.remove(i);
+        let combined_types = combine_set_op_types(op, &left_types, &right_types);
+        let mut exec = UnionExec::new(left, right, op);
+        if let (Some(lt), Some(rt)) = (&left_types, &right_types) {
+            exec = exec.with_field_types(Some(lt.clone()), Some(rt.clone()));
+        }
+        plans.insert(i, (Box::new(exec), combined_types));
     }
     let mut iter = plans.into_iter();
-    let mut exec = iter.next().expect("set op arm");
-    for (op, right) in ops.into_iter().zip(iter) {
-        exec = Box::new(UnionExec::new(exec, right, op));
+    let (mut exec, mut exec_types) = iter.next().expect("set op arm");
+    for (op, (right, right_types)) in ops.into_iter().zip(iter) {
+        if std::env::var_os("SEALDB_DBG_SETOP").is_some() {
+            eprintln!("SETOP fold op={op:?}");
+        }
+        let combined_types = combine_set_op_types(op, &exec_types, &right_types);
+        let mut union = UnionExec::new(exec, right, op);
+        if let (Some(lt), Some(rt)) = (&exec_types, &right_types) {
+            union = union.with_field_types(Some(lt.clone()), Some(rt.clone()));
+        }
+        exec = Box::new(union);
+        exec_types = combined_types;
     }
     exec
+}
+
+fn combine_set_op_types(
+    op: sealdb_parser::ast::SetOprType,
+    left: &Option<Vec<FieldType>>,
+    right: &Option<Vec<FieldType>>,
+) -> Option<Vec<FieldType>> {
+    use sealdb_parser::ast::SetOprType;
+    let (Some(left), Some(right)) = (left, right) else {
+        return None;
+    };
+    match op {
+        SetOprType::Union | SetOprType::UnionAll => unify_setop_field_types(left, right),
+        SetOprType::Intersect
+        | SetOprType::IntersectAll
+        | SetOprType::Except
+        | SetOprType::ExceptAll => Some(left.clone()),
+    }
 }
 
 // Re-open ExecutorBuilder inherent impl for the remaining helpers.
@@ -1921,6 +2093,26 @@ impl ExecutorBuilder {
         let domain = Arc::new(Domain::new());
         let txn = Arc::new(TxnHandle::new(domain.begin()?));
         Self::build(plan, &Statement::Select(select.clone()), domain, "", txn)
+    }
+
+    /// TiDB labels a set operation's result columns from its first arm's
+    /// select list. Rewritten EXCEPT/INTERSECT plans keep internal `Column#N`
+    /// names at their root, so expose the first arm's user-visible labels.
+    pub fn recast_set_opr_names(
+        exec: Box<dyn Executor>,
+        stmt: &Statement,
+        domain: &Domain,
+        current_db: &str,
+    ) -> Box<dyn Executor> {
+        let Statement::SetOpr(set) = stmt else {
+            return exec;
+        };
+        let from_cols = select_from_column_names(&set.first, domain, current_db);
+        let (_, names) = expand_projection_fields(&set.first, &from_cols);
+        if names.is_empty() {
+            return exec;
+        }
+        Box::new(ProjectionExec::passthrough(names, exec))
     }
 
     pub fn run(mut exec: Box<dyn Executor>) -> Result<QueryResult> {
@@ -2167,6 +2359,32 @@ fn stmt_order_by(stmt: &Statement) -> Option<Vec<ByItem>> {
 
 /// Per-key collations for ORDER BY / TopN: prefer the column's FieldType
 /// collation (e.g. table `utf8mb4_general_ci`) over the connection default.
+fn order_by_json_keys(
+    domain: &Domain,
+    stmt: &Statement,
+    current_db: &str,
+    by: &[ByItem],
+) -> Vec<bool> {
+    let select = stmt.as_select();
+    let is = domain.infoschema();
+    let info = select.and_then(|s| s.from.as_ref()).and_then(|from| {
+        let (db, table) = from.qualified(current_db);
+        is.table_by_name(&db, &table)
+    });
+    by.iter()
+        .map(|item| match &item.expr {
+            ExprNode::Column(col) => info
+                .and_then(|info| {
+                    info.columns
+                        .iter()
+                        .find(|c| c.name.o().eq_ignore_ascii_case(&col.name))
+                })
+                .is_some_and(|c| c.field_type.tp == sealdb_types::TYPE_JSON),
+            _ => false,
+        })
+        .collect()
+}
+
 fn order_by_collations(
     domain: &Domain,
     stmt: &Statement,
@@ -2253,22 +2471,90 @@ fn stmt_limit(stmt: &Statement) -> Option<(Option<u64>, u64)> {
     }
 }
 
-fn resolve_reader_table(stmt: &Statement, table: &str) -> Result<sealdb_parser::ast::TableName> {
-    let select = stmt
-        .as_select()
-        .ok_or_else(|| Error::unsupported("table reader without FROM"))?;
-    if let Some(found) = find_table_in_select(select, table) {
-        return Ok(found);
+/// Locate the `WITH` clause defining `name` anywhere in `stmt`, including
+/// synthetic CTEs attached to parenthesized set-operation arms.
+fn find_with_clause_for_cte(stmt: &Statement, name: &str) -> Option<sealdb_parser::ast::WithClause> {
+    fn in_select(select: &SelectStmt, name: &str) -> Option<sealdb_parser::ast::WithClause> {
+        if let Some(with) = &select.with {
+            if with.find(name).is_some() {
+                return Some(with.clone());
+            }
+            for cte in &with.ctes {
+                if let Some(found) = in_select(&cte.query, name) {
+                    return Some(found);
+                }
+                for (_, arm) in &cte.set_rest {
+                    if let Some(found) = in_select(arm, name) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
     }
-    // Decorrelated EXISTS/IN over `WITH cte AS (SELECT … FROM t2 …)` keeps a
-    // TableReader for `t2` that is not the outer FROM. Never fall back to the
-    // outer table — that scanned t1 on both HashJoin sides (false EXISTS hits).
-    if select
-        .from
-        .as_ref()
-        .is_some_and(|from| from.name.eq_ignore_ascii_case(table))
-    {
-        return Ok(select.from.clone().unwrap());
+    match stmt {
+        Statement::Select(select) => in_select(select, name),
+        Statement::SetOpr(set) => {
+            if let Some(with) = &set.with
+                && with.find(name).is_some()
+            {
+                return Some(with.clone());
+            }
+            if let Some(found) = in_select(&set.first, name) {
+                return Some(found);
+            }
+            set.rest.iter().find_map(|(_, arm)| in_select(arm, name))
+        }
+        Statement::Explain(explain) => find_with_clause_for_cte(&explain.stmt, name),
+        _ => None,
+    }
+}
+
+fn resolve_reader_table(stmt: &Statement, table: &str) -> Result<sealdb_parser::ast::TableName> {
+    match stmt {
+        Statement::Select(select) => {
+            if let Some(found) = find_table_in_select(select, table) {
+                return Ok(found);
+            }
+            // Decorrelated EXISTS/IN over `WITH cte AS (SELECT … FROM t2 …)` keeps a
+            // TableReader for `t2` that is not the outer FROM. Never fall back to the
+            // outer table — that scanned t1 on both HashJoin sides (false EXISTS hits).
+            if select
+                .from
+                .as_ref()
+                .is_some_and(|from| from.name.eq_ignore_ascii_case(table))
+            {
+                return Ok(select.from.clone().unwrap());
+            }
+        }
+        Statement::SetOpr(set) => {
+            if let Some(found) = find_table_in_select(&set.first, table) {
+                return Ok(found);
+            }
+            for (_, arm) in &set.rest {
+                if let Some(found) = find_table_in_select(arm, table) {
+                    return Ok(found);
+                }
+            }
+            if let Some(with) = &set.with {
+                for cte in &with.ctes {
+                    if let Some(found) = find_table_in_select(cte.query.as_ref(), table) {
+                        return Ok(found);
+                    }
+                    if let Some((_, rec)) = &cte.recursive
+                        && let Some(found) = find_table_in_select(rec, table)
+                    {
+                        return Ok(found);
+                    }
+                    for (_, arm) in &cte.set_rest {
+                        if let Some(found) = find_table_in_select(arm, table) {
+                            return Ok(found);
+                        }
+                    }
+                }
+            }
+        }
+        _ => return Err(Error::unsupported("table reader without FROM")),
     }
     Ok(TableName::new(None, table.to_string()))
 }
@@ -2993,9 +3279,22 @@ fn select_row_lock(select: &SelectStmt) -> RowLock {
     }
 }
 
-fn stmt_row_lock(stmt: &Statement) -> RowLock {
+fn select_row_lock_for_table(select: &SelectStmt, table: &TableName) -> RowLock {
+    if !select.lock_of.is_empty() {
+        let named = select.lock_of.iter().any(|target| {
+            target.eq_ignore_ascii_case(&table.name)
+                || target.eq_ignore_ascii_case(table.resolve_name())
+        });
+        if !named {
+            return RowLock::None;
+        }
+    }
+    select_row_lock(select)
+}
+
+fn stmt_row_lock_for_table(stmt: &Statement, table: &TableName) -> RowLock {
     stmt.as_select()
-        .map(select_row_lock)
+        .map(|select| select_row_lock_for_table(select, table))
         .unwrap_or(RowLock::None)
 }
 
@@ -3112,6 +3411,106 @@ fn is_star_expr(expr: &ExprNode) -> bool {
         expr,
         ExprNode::Value(v) if matches!(&v.datum, sealdb_types::Datum::Bytes(b) if b == b"*")
     )
+}
+
+/// `ORDER BY 1 + SUM(i) OVER w` sorts a window plan whose output already
+/// carries the window value as a computed column. The sort runs above
+/// `WindowExec`, so a bare window expression cannot be evaluated there
+/// (window functions are only evaluated inside `WindowExec`); bind it to the
+/// matching SELECT output column instead.
+fn rewrite_window_order_keys(
+    select: &sealdb_parser::ast::SelectStmt,
+    output_schema: &[String],
+    by: &mut [sealdb_parser::ast::ByItem],
+) {
+    fn same_window(a: &sealdb_parser::ast::expressions::WindowFuncExpr, b: &sealdb_parser::ast::expressions::WindowFuncExpr) -> bool {
+        a.name.eq_ignore_ascii_case(&b.name)
+            && a.args.len() == b.args.len()
+            && a.args
+                .iter()
+                .zip(&b.args)
+                .all(|(x, y)| x.restore_string().eq_ignore_ascii_case(&y.restore_string()))
+            && (a.window_ref.is_none()
+                || b.window_ref.is_none()
+                || a.window_ref
+                    .as_deref()
+                    .unwrap()
+                    .eq_ignore_ascii_case(b.window_ref.as_deref().unwrap()))
+            && (a.spec.partition_by.is_empty()
+                || b.spec.partition_by.is_empty()
+                || a.spec.partition_by.len() == b.spec.partition_by.len())
+            && (a.spec.order_by.is_empty()
+                || b.spec.order_by.is_empty()
+                || a.spec.order_by.len() == b.spec.order_by.len())
+    }
+    fn rewrite(
+        expr: &sealdb_parser::ast::expressions::ExprNode,
+        select: &sealdb_parser::ast::SelectStmt,
+        output_schema: &[String],
+    ) -> sealdb_parser::ast::expressions::ExprNode {
+        use sealdb_parser::ast::expressions::{ColumnNameExpr, ExprNode};
+        match expr {
+            ExprNode::Window(window) => {
+                for (idx, field) in select.fields.iter().enumerate() {
+                    if let ExprNode::Window(selected) = &field.expr
+                        && same_window(selected, window)
+                        && let Some(name) = output_schema.get(idx)
+                    {
+                        return ExprNode::Column(ColumnNameExpr {
+                            schema: None,
+                            table: None,
+                            name: name.clone(),
+                        });
+                    }
+                }
+                expr.clone()
+            }
+            ExprNode::Binary(bin) => ExprNode::Binary(
+                sealdb_parser::ast::expressions::BinaryOpExpr {
+                    op: bin.op,
+                    left: Box::new(rewrite(&bin.left, select, output_schema)),
+                    right: Box::new(rewrite(&bin.right, select, output_schema)),
+                    single_cnf_item: bin.single_cnf_item,
+                },
+            ),
+            ExprNode::Unary(unary) => ExprNode::Unary(
+                sealdb_parser::ast::expressions::UnaryOpExpr {
+                    op: unary.op,
+                    expr: Box::new(rewrite(&unary.expr, select, output_schema)),
+                },
+            ),
+            ExprNode::Func(func) => ExprNode::Func(
+                sealdb_parser::ast::expressions::FuncCallExpr {
+                    name: func.name.clone(),
+                    args: func
+                        .args
+                        .iter()
+                        .map(|arg| rewrite(arg, select, output_schema))
+                        .collect(),
+                    distinct: func.distinct,
+                    order_by: func.order_by.clone(),
+                    separator: func.separator.clone(),
+                },
+            ),
+            ExprNode::Cast(cast) => ExprNode::Cast(
+                sealdb_parser::ast::expressions::FuncCastExpr {
+                    expr: Box::new(rewrite(&cast.expr, select, output_schema)),
+                    target: cast.target.clone(),
+                    json: cast.json,
+                },
+            ),
+            ExprNode::IsNull(is_null) => ExprNode::IsNull(
+                sealdb_parser::ast::expressions::IsNullExpr {
+                    expr: Box::new(rewrite(&is_null.expr, select, output_schema)),
+                    not: is_null.not,
+                },
+            ),
+            other => other.clone(),
+        }
+    }
+    for item in by.iter_mut() {
+        item.expr = rewrite(&item.expr, select, output_schema);
+    }
 }
 
 /// True when the plan's top executor is a `Window` (optionally under shuffle).
@@ -3270,6 +3669,48 @@ fn remap_ambiguous_alias_keys(
 /// ordinal they are computed at: the Sort reads the Projection output, whose
 /// names are the raw expression bytes (bit literals do not round-trip through
 /// `restore_string`), so name-based key resolution cannot find them.
+fn injected_sort_markers(exprs: &[String]) -> Vec<String> {
+    if exprs.is_empty() || exprs.iter().all(|expr| expr.contains("->Column#")) {
+        return Vec::new();
+    }
+    exprs
+        .iter()
+        .filter_map(|expr| {
+            let (_, marker) = expr.rsplit_once("->")?;
+            let marker = marker.trim();
+            let digits = marker.strip_prefix("Column#")?;
+            (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
+                .then(|| marker.to_string())
+        })
+        .collect()
+}
+
+/// Same rule as the planner's InjectProjBelowSort: a bare ORDER BY name that
+/// aliases a computed SELECT-list expression is materialized in the injected
+/// projection.
+fn order_by_alias_scalar_expr<'a>(
+    select: &'a SelectStmt,
+    expr: &ExprNode,
+) -> Option<&'a ExprNode> {
+    let ExprNode::Column(col) = expr else {
+        return None;
+    };
+    let field = select.fields.iter().find(|field| {
+        let name = field
+            .as_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(field.orig_text.as_deref());
+        name.is_some_and(|name| name.eq_ignore_ascii_case(&col.name))
+    })?;
+    match &field.expr {
+        ExprNode::Func(_) | ExprNode::Binary(_) | ExprNode::Unary(_) | ExprNode::Cast(_) => {
+            Some(&field.expr)
+        }
+        _ => None,
+    }
+}
+
 fn remap_injected_sort_keys(child: &PhysicalPlan, stmt: &Statement, by: &mut [ByItem]) {
     let PhysicalPlan::Projection { exprs, .. } = child else {
         return;
@@ -3292,19 +3733,41 @@ fn remap_injected_sort_keys(child: &PhysicalPlan, stmt: &Statement, by: &mut [By
     }) {
         return;
     }
-    for item in by {
+    let markers = injected_sort_markers(exprs);
+    let aligned = by.len() == select.order_by.len() && !markers.is_empty();
+    let mut marker_idx = 0usize;
+    for (idx, item) in by.iter_mut().enumerate() {
         if matches!(item.expr, ExprNode::Column(_) | ExprNode::Value(_)) {
+            if aligned {
+                let src = &select.order_by[idx].expr;
+                let injected = !matches!(src, ExprNode::Column(_))
+                    || order_by_alias_scalar_expr(select, src).is_some();
+                if injected {
+                    marker_idx += 1;
+                }
+            }
             continue;
         }
         let text = item.expr.restore_string();
-        if let Some(pos) = select
+        let matched_field = select
             .fields
             .iter()
-            .position(|field| field.expr.restore_string().eq_ignore_ascii_case(&text))
-        {
+            .position(|field| field.expr.restore_string().eq_ignore_ascii_case(&text));
+        if let Some(pos) = matched_field {
             item.expr = ExprNode::Value(ValueExpr {
                 datum: sealdb_types::Datum::U64(pos as u64 + 1),
             });
+        } else if aligned
+            && let Some(marker) = markers.get(marker_idx)
+        {
+            item.expr = ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+                schema: None,
+                table: None,
+                name: marker.clone(),
+            });
+        }
+        if aligned {
+            marker_idx += 1;
         }
     }
 }
@@ -5647,9 +6110,15 @@ fn fold_derived_sequence_projection(
     if columns.is_empty() {
         return Ok(None);
     }
-    let with = stmt
-        .with_clause()
-        .ok_or_else(|| Error::unsupported("CTE without WITH"))?;
+    let owned_with;
+    let with = match stmt.with_clause() {
+        Some(with) => with,
+        None => {
+            owned_with = find_with_clause_for_cte(stmt, name)
+                .ok_or_else(|| Error::unsupported("CTE without WITH"))?;
+            &owned_with
+        }
+    };
     let seed_select = with.seed_select(name)?;
     // The body's SELECT-list expressions, computed the same way the nested
     // `Projection` executor would build them.
@@ -6259,8 +6728,11 @@ fn tidb_projection_field_name(expr: &ExprNode, orig_text: Option<&str>) -> Strin
                 trim_literal_leading_non_graphic(&s)
             }
             sealdb_types::Datum::Bytes(b) => {
-                // String literal: content with leading non-graph trimmed (TiDB #3686/#3994).
-                let s = String::from_utf8_lossy(b);
+                // String literal: content with leading non-graphic trimmed (TiDB #3686/#3994).
+                // Adjacent literals (`'a' ' ' 'string'`) are named from the first one.
+                let s = orig_text
+                    .and_then(sealdb_parser::sqlparser_bridge::first_string_literal_value)
+                    .unwrap_or_else(|| String::from_utf8_lossy(b).into_owned());
                 trim_literal_leading_non_graphic(&s)
             }
             sealdb_types::Datum::Null => "NULL".into(),
@@ -6376,6 +6848,25 @@ fn tidb_expr_display_name_inner(expr: &ExprNode, keep_table_qual: bool) -> Strin
                 op,
                 tidb_expr_display_name_inner(&b.right, true)
             )
+        }
+        ExprNode::Func(func) => {
+            let mut out = func.name.to_ascii_lowercase();
+            out.push('(');
+            if func.distinct {
+                out.push_str("distinct ");
+            }
+            if func.name.eq_ignore_ascii_case("COUNT") && func.args.is_empty() {
+                out.push('*');
+            } else {
+                for (i, arg) in func.args.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&tidb_expr_display_name_inner(arg, true));
+                }
+            }
+            out.push(')');
+            out
         }
         other if other.has_subquery() => other.restore_string(),
         other => other.restore_string(),
@@ -7277,4 +7768,162 @@ fn explain_hint_text(stmt: &Statement) -> String {
         Statement::Explain(explain) => explain_hint_text(&explain.stmt),
         _ => String::new(),
     }
+}
+
+/// Convert a planner-rendered expression string (`cast(expr, type)` and
+/// `Column#N` markers) into SQL that `parse_expr` accepts.
+fn plan_expr_to_sql(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let q = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    if i + 1 < bytes.len() && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if src[i..].starts_with("cast")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                if let Some(close) = closing_paren(bytes, j) {
+                    let inner = &src[j + 1..close];
+                    if let Some(comma) = top_level_comma(inner) {
+                        let value = &inner[..comma];
+                        let ty = clean_plan_cast_type(&inner[comma + 1..]);
+                        out.push_str("cast(");
+                        out.push_str(&plan_expr_to_sql(value));
+                        out.push_str(" as ");
+                        out.push_str(&ty);
+                        out.push(')');
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if src[i..].starts_with("Column#") {
+            let mut j = i + "Column#".len();
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + "Column#".len() {
+                out.push('`');
+                out.push_str(&src[i..j]);
+                out.push('`');
+                i = j;
+                continue;
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn closing_paren(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        if i + 1 < bytes.len() && bytes[i + 1] == q {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn top_level_comma(inner: &str) -> Option<usize> {
+    let bytes = inner.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        if i + 1 < bytes.len() && bytes[i + 1] == q {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b',' if depth == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn clean_plan_cast_type(ty: &str) -> String {
+    let mut ty = ty.trim().to_string();
+    for marker in [" CHARACTER SET ", " CHARSET ", " COLLATE "] {
+        if let Some(pos) = ty.to_ascii_uppercase().find(marker) {
+            ty.truncate(pos);
+        }
+    }
+    if ty.to_ascii_uppercase().ends_with(" BINARY") {
+        ty.truncate(ty.len() - " BINARY".len());
+    }
+    ty
 }

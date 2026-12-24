@@ -263,6 +263,7 @@ pub fn sqlstate_of(code: i32) -> &'static str {
         errcode::ERR_UNSUPPORTED_DDL_OPERATION => "HY000",
         errcode::ERR_COLUMN_HAS_EXPRESSION_INDEX_DEPENDENT => "HY000",
         errcode::ERR_PARSE_ERROR => "42000",
+        errcode::ERR_NONUNIQ_TABLE | errcode::ERR_DERIVED_MUST_HAVE_ALIAS => "42000",
         errcode::ERR_NO_SUCH_TABLE | errcode::ERR_UNKNOWN_TABLE => "42S02",
         errcode::ERR_BAD_FIELD => "42S22",
         errcode::ERR_WRONG_FIELD_WITH_GROUP => "42000",

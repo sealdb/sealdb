@@ -358,7 +358,7 @@ impl Executor for DistinctExec {
     fn open(&mut self) -> Result<()> {
         self.child.open()?;
         self.schema = self.child.schema().to_vec();
-        let idxs: Vec<usize> = self
+        let mut idxs: Vec<usize> = self
             .keys
             .iter()
             .filter_map(|key| {
@@ -370,6 +370,15 @@ impl Executor for DistinctExec {
                 })
             })
             .collect();
+        // A set-op join de-duplicates its left subtree with plan column ids
+        // (`Column#7`) while the union child still carries the first arm's
+        // source column names (`a`). Bind the synthetic ids positionally.
+        let synthetic_positional = idxs.is_empty()
+            && self.schema.len() == self.keys.len()
+            && self.keys.iter().all(|key| key.starts_with("Column#"));
+        if synthetic_positional {
+            idxs = (0..self.schema.len()).collect();
+        }
         // `SELECT DISTINCT a, b` outputs only the select list (TiDB HashAgg
         // group keys), not the whole child row.
         let project = !self.fields.is_empty() && !self.names.is_empty();
@@ -381,7 +390,7 @@ impl Executor for DistinctExec {
             let child_schema = self.child.schema().to_vec();
             for i in 0..chunk.num_rows() {
                 let row = chunk.get_row(i);
-                let out = if project {
+                let out = if project && !synthetic_positional {
                     if let Some(subquery) = &mut self.subquery {
                         self.fields
                             .iter()
@@ -398,7 +407,7 @@ impl Executor for DistinctExec {
                 } else {
                     row.clone()
                 };
-                let key = if project || idxs.is_empty() {
+                let key = if (project && !synthetic_positional) || idxs.is_empty() {
                     row_key(&out, &(0..out.len()).collect::<Vec<_>>(), &self.collations)
                 } else {
                     row_key(&out, &idxs, &self.collations)

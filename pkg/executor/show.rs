@@ -29,6 +29,21 @@ impl ShowExec {
         }
     }
 
+    fn count_table_rows(&self, table: &TableInfo) -> i64 {
+        let Ok(mut txn) = self.domain.storage().begin() else {
+            return 0;
+        };
+        let mut rows = 0i64;
+        for physical_id in table.physical_ids() {
+            let start = sealdb_tablecodec::gen_table_record_prefix(physical_id);
+            let end = sealdb_tablecodec::next_prefix(start.as_bytes());
+            if let Ok(pairs) = txn.scan(start.as_bytes(), &end) {
+                rows += pairs.len() as i64;
+            }
+        }
+        rows
+    }
+
     /// `SHOW COLUMNS|TABLES … WHERE <cond>`: TiDB builds the SHOW result rows
     /// and then filters them, comparing strings under the result's
     /// case-insensitive collation.
@@ -224,10 +239,27 @@ impl Executor for ShowExec {
                 }
                 let info = is.schema_by_name(&db).expect("checked above");
                 self.schema = vec!["Database".to_string(), "Create Database".to_string()];
-                let create = format!(
-                    "CREATE DATABASE `{db}` DEFAULT CHARACTER SET {} COLLATE {}",
-                    info.charset, info.collate
-                );
+                let default_collate = match info.charset.as_str() {
+                    "utf8mb4" => "utf8mb4_bin",
+                    "utf8mb3" | "utf8" => "utf8_bin",
+                    "ascii" => "ascii_bin",
+                    "latin1" => "latin1_bin",
+                    "gbk" => "gbk_chinese_ci",
+                    _ => "",
+                };
+                let create = if info.charset.is_empty() {
+                    format!("CREATE DATABASE `{db}`")
+                } else if !info.collate.is_empty() && info.collate != default_collate {
+                    format!(
+                        "CREATE DATABASE `{db}` /*!40100 DEFAULT CHARACTER SET {} COLLATE {} */",
+                        info.charset, info.collate
+                    )
+                } else {
+                    format!(
+                        "CREATE DATABASE `{db}` /*!40100 DEFAULT CHARACTER SET {} */",
+                        info.charset
+                    )
+                };
                 self.rows = vec![vec![
                     Datum::Bytes(db.as_bytes().to_vec()),
                     Datum::Bytes(create.into_bytes()),
@@ -816,26 +848,61 @@ impl Executor for ShowExec {
                     .collect();
             }
             ShowStmtKind::DdlJobs => {
-                self.schema = vec![
-                    "JOB_ID".to_string(),
-                    "DB_NAME".to_string(),
-                    "TABLE_NAME".to_string(),
-                    "JOB_TYPE".to_string(),
-                    "STATE".to_string(),
-                    "SCHEMA_STATE".to_string(),
-                ];
-                self.rows = self
-                    .domain
-                    .ddl_jobs()
+                self.schema = [
+                    "JOB_ID",
+                    "DB_NAME",
+                    "TABLE_NAME",
+                    "JOB_TYPE",
+                    "SCHEMA_STATE",
+                    "SCHEMA_ID",
+                    "TABLE_ID",
+                    "ROW_COUNT",
+                    "CREATE_TIME",
+                    "START_TIME",
+                    "END_TIME",
+                    "STATE",
+                    "COMMENTS",
+                ]
+                .iter()
+                .map(|column| column.to_string())
+                .collect();
+                let limit = self
+                    .stmt
+                    .column
+                    .as_deref()
+                    .and_then(|value| value.parse::<usize>().ok());
+                let mut jobs = self.domain.ddl_jobs();
+                if let Some(limit) = limit {
+                    jobs.truncate(limit);
+                }
+                self.rows = jobs
                     .into_iter()
                     .map(|job| {
+                        let schema_id = is
+                            .schema_by_name(&job.schema_name)
+                            .map(|schema| schema.id)
+                            .unwrap_or(0);
+                        let table_info = is.table_by_name(&job.schema_name, &job.table_name);
+                        let table_id = table_info.as_ref().map(|table| table.id).unwrap_or(0);
+                        let row_count = table_info
+                            .as_ref()
+                            .map(|table| self.count_table_rows(table))
+                            .unwrap_or(0);
+                        let create_time = job.create_time.or(job.start_time).unwrap_or(0);
                         vec![
                             Datum::I64(job.id),
                             Datum::Bytes(job.schema_name.into_bytes()),
                             Datum::Bytes(job.table_name.into_bytes()),
                             Datum::Bytes(job.tp.into_bytes()),
-                            Datum::Bytes(job.state.as_str().as_bytes().to_vec()),
                             Datum::Bytes(job.schema_state.as_str().as_bytes().to_vec()),
+                            Datum::I64(schema_id),
+                            Datum::I64(table_id),
+                            Datum::I64(row_count),
+                            Datum::I64(create_time),
+                            Datum::U64(job.start_time.unwrap_or(0) as u64),
+                            Datum::U64(job.end_time.unwrap_or(0) as u64),
+                            Datum::Bytes(job.state.as_str().as_bytes().to_vec()),
+                            Datum::Bytes(job.query.into_bytes()),
                         ]
                     })
                     .collect();
@@ -1083,6 +1150,64 @@ impl Executor for ShowExec {
                 }
                 self.rows = rows;
                 self.apply_where_filter()?;
+            }
+            ShowStmtKind::Engines => {
+                self.schema = [
+                    "Engine",
+                    "Support",
+                    "Comment",
+                    "Transactions",
+                    "XA",
+                    "Savepoints",
+                ]
+                .iter()
+                .map(|column| column.to_string())
+                .collect();
+                self.rows = vec![vec![
+                    Datum::Bytes(b"InnoDB".to_vec()),
+                    Datum::Bytes(b"DEFAULT".to_vec()),
+                    Datum::Bytes(
+                        b"Supports transactions, row-level locking, and foreign keys".to_vec(),
+                    ),
+                    Datum::Bytes(b"YES".to_vec()),
+                    Datum::Bytes(b"YES".to_vec()),
+                    Datum::Bytes(b"YES".to_vec()),
+                ]];
+            }
+            ShowStmtKind::MasterStatus => {
+                self.schema = [
+                    "File",
+                    "Position",
+                    "Binlog_Do_DB",
+                    "Binlog_Ignore_DB",
+                    "Executed_Gtid_Set",
+                ]
+                .iter()
+                .map(|column| column.to_string())
+                .collect();
+                self.rows = vec![vec![
+                    Datum::Bytes(b"tidb-binlog".to_vec()),
+                    Datum::I64(0),
+                    Datum::Bytes(Vec::new()),
+                    Datum::Bytes(Vec::new()),
+                    Datum::Bytes(Vec::new()),
+                ]];
+            }
+            ShowStmtKind::Privileges => {
+                self.schema = ["Privilege", "Context", "Comment"]
+                    .iter()
+                    .map(|column| column.to_string())
+                    .collect();
+                self.rows = SHOW_PRIVILEGES
+                    .iter()
+                    .map(|(privilege, context, comment)| {
+                        vec![
+                            Datum::Bytes(privilege.as_bytes().to_vec()),
+                            Datum::Bytes(context.as_bytes().to_vec()),
+                            Datum::Bytes(comment.as_bytes().to_vec()),
+                        ]
+                    })
+                    .collect();
             }
             ShowStmtKind::Warnings => {
                 self.schema = vec![
@@ -2612,3 +2737,57 @@ fn lower_index_expr_keywords(expr: &str) -> String {
     }
     out
 }
+
+
+const SHOW_PRIVILEGES: &[(&str, &str, &str)] = &[
+    ("Alter", "Tables", "To alter the table"),
+    ("Alter routine", "Functions,Procedures", "To alter or drop stored functions/procedures"),
+    ("Config", "Server Admin", "To use SHOW CONFIG and SET CONFIG statements"),
+    ("Create", "Databases,Tables,Indexes", "To create new databases and tables"),
+    ("Create routine", "Databases", "To use CREATE FUNCTION/PROCEDURE"),
+    ("Create role", "Server Admin", "To create new roles"),
+    ("Create temporary tables", "Databases", "To use CREATE TEMPORARY TABLE"),
+    ("Create view", "Tables", "To create new views"),
+    ("Create user", "Server Admin", "To create new users"),
+    ("Delete", "Tables", "To delete existing rows"),
+    ("Drop", "Databases,Tables", "To drop databases, tables, and views"),
+    ("Drop role", "Server Admin", "To drop roles"),
+    ("Event", "Server Admin", "To create, alter, drop and execute events"),
+    ("Execute", "Functions,Procedures", "To execute stored routines"),
+    ("File", "File access on server", "To read and write files on the server"),
+    ("Grant option", "Databases,Tables,Functions,Procedures", "To give to other users those privileges you possess"),
+    ("Index", "Tables", "To create or drop indexes"),
+    ("Insert", "Tables", "To insert data into tables"),
+    ("Lock tables", "Databases", "To use LOCK TABLES (together with SELECT privilege)"),
+    ("Process", "Server Admin", "To view the plain text of currently executing queries"),
+    ("Proxy", "Server Admin", "To make proxy user possible"),
+    ("References", "Databases,Tables", "To have references on tables"),
+    ("Reload", "Server Admin", "To reload or refresh tables, logs and privileges"),
+    ("Replication client", "Server Admin", "To ask where the slave or master servers are"),
+    ("Replication slave", "Server Admin", "To read binary log events from the master"),
+    ("Select", "Tables", "To retrieve rows from table"),
+    ("Show databases", "Server Admin", "To see all databases with SHOW DATABASES"),
+    ("Show view", "Tables", "To see views with SHOW CREATE VIEW"),
+    ("Shutdown", "Server Admin", "To shut down the server"),
+    ("Super", "Server Admin", "To use KILL thread, SET GLOBAL, CHANGE MASTER, etc."),
+    ("Trigger", "Tables", "To use triggers"),
+    ("Create tablespace", "Server Admin", "To create/alter/drop tablespaces"),
+    ("Update", "Tables", "To update existing rows"),
+    ("Usage", "Server Admin", "No privileges - allow connect only"),
+    ("BACKUP_ADMIN", "Server Admin", ""),
+    ("RESTORE_ADMIN", "Server Admin", ""),
+    ("SYSTEM_USER", "Server Admin", ""),
+    ("SYSTEM_VARIABLES_ADMIN", "Server Admin", ""),
+    ("ROLE_ADMIN", "Server Admin", ""),
+    ("CONNECTION_ADMIN", "Server Admin", ""),
+    ("PLACEMENT_ADMIN", "Server Admin", ""),
+    ("DASHBOARD_CLIENT", "Server Admin", ""),
+    ("RESTRICTED_TABLES_ADMIN", "Server Admin", ""),
+    ("RESTRICTED_STATUS_ADMIN", "Server Admin", ""),
+    ("RESTRICTED_VARIABLES_ADMIN", "Server Admin", ""),
+    ("RESTRICTED_USER_ADMIN", "Server Admin", ""),
+    ("RESTRICTED_CONNECTION_ADMIN", "Server Admin", ""),
+    ("RESTRICTED_REPLICA_WRITER_ADMIN", "Server Admin", ""),
+    ("RESOURCE_GROUP_ADMIN", "Server Admin", ""),
+    ("RESOURCE_GROUP_USER", "Server Admin", ""),
+];

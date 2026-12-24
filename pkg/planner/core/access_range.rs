@@ -666,6 +666,18 @@ fn conjunction_key_ranges(
         } else {
             None
         };
+        // The trailing handle of a non-unique index is stored as the raw
+        // signed byte encoding even when the INTEGER PRIMARY KEY column is
+        // unsigned; seeking it with an unsigned bound (or ordering by it) does
+        // not match its encoded order. Stop the key prefix before the handle and
+        // keep its predicate as a residual filter.
+        if pos == index.columns.len()
+            && info.pk_is_handle
+            && !info.common_handle
+            && part.field_type.is_unsigned()
+        {
+            break;
+        }
         let mut part_high_prefix = false;
         // A prefix part reached through an inequality whose bounds collapse to
         // one truncated prefix value cannot seek later key parts: the original

@@ -7,6 +7,7 @@ use sealdb_errno::{ERR_UNKNOWN_ERROR, ERR_WRONG_NUMBER_OF_COLUMNS_IN_SELECT, Err
 use sealdb_expression::{collation_mode, with_collation};
 use sealdb_parser::ast::SetOprType;
 use sealdb_types::Datum;
+use sealdb_types::field_type::FieldType;
 use sealdb_util::chunk::Chunk;
 use std::collections::{HashMap, HashSet};
 use std::thread;
@@ -18,6 +19,8 @@ pub struct UnionExec {
     schema: Vec<String>,
     rows: Vec<Vec<Datum>>,
     emitted: bool,
+    left_types: Option<Vec<FieldType>>,
+    right_types: Option<Vec<FieldType>>,
 }
 
 impl UnionExec {
@@ -29,7 +32,19 @@ impl UnionExec {
             schema: Vec::new(),
             rows: Vec::new(),
             emitted: false,
+            left_types: None,
+            right_types: None,
         }
+    }
+
+    pub fn with_field_types(
+        mut self,
+        left_types: Option<Vec<FieldType>>,
+        right_types: Option<Vec<FieldType>>,
+    ) -> Self {
+        self.left_types = left_types;
+        self.right_types = right_types;
+        self
     }
 }
 
@@ -51,7 +66,12 @@ impl Executor for UnionExec {
                 return Err(column_mismatch());
             }
         }
-        self.rows = apply_set_op(self.op, left.rows, right.rows);
+        self.rows = match (self.left_types.as_ref(), self.right_types.as_ref()) {
+            (Some(lt), Some(rt)) if lt.len() == width && rt.len() == width => {
+                apply_set_op_typed(self.op, left.rows, right.rows, lt, rt)?
+            }
+            _ => apply_set_op(self.op, left.rows, right.rows),
+        };
         Ok(())
     }
 
@@ -162,6 +182,116 @@ fn apply_set_op(op: SetOprType, left: Vec<Vec<Datum>>, right: Vec<Vec<Datum>>) -
         SetOprType::ExceptAll => except_all(left, right),
         SetOprType::Intersect => intersect_distinct(left, right),
         SetOprType::IntersectAll => intersect_all(left, right),
+    }
+}
+
+fn cast_rows_to(
+    rows: Vec<Vec<Datum>>,
+    from: &[FieldType],
+    to: &[FieldType],
+) -> Result<Vec<Vec<Datum>>> {
+    let mut out = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        for column in 0..row.len().min(from.len()).min(to.len()) {
+            if from[column] != to[column] {
+                row[column] = row[column].cast(&to[column])?;
+            }
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+fn apply_set_op_typed(
+    op: SetOprType,
+    left: Vec<Vec<Datum>>,
+    right: Vec<Vec<Datum>>,
+    left_types: &[FieldType],
+    right_types: &[FieldType],
+) -> Result<Vec<Vec<Datum>>> {
+    match op {
+        SetOprType::UnionAll | SetOprType::Union => {
+            let Some(unified) = sealdb_planner::unify_setop_field_types(left_types, right_types)
+            else {
+                return Ok(apply_set_op(op, left, right));
+            };
+            let left = cast_rows_to(left, left_types, &unified)?;
+            let right = cast_rows_to(right, right_types, &unified)?;
+            Ok(apply_set_op(op, left, right))
+        }
+        SetOprType::Except
+        | SetOprType::ExceptAll
+        | SetOprType::Intersect
+        | SetOprType::IntersectAll => {
+            let Some(compare_types) =
+                sealdb_planner::setop_compare_field_types(left_types, right_types)
+            else {
+                return Ok(apply_set_op(op, left, right));
+            };
+            let left_keys: Vec<Vec<String>> = cast_rows_to(left.clone(), left_types, &compare_types)?
+                .iter()
+                .map(|row| row_key(row))
+                .collect();
+            let right_keys: Vec<Vec<String>> = cast_rows_to(right, right_types, &compare_types)?
+                .iter()
+                .map(|row| row_key(row))
+                .collect();
+            match op {
+                SetOprType::Except => {
+                    let banned: HashSet<&Vec<String>> = right_keys.iter().collect();
+                    let mut seen = HashSet::new();
+                    let mut out = Vec::new();
+                    for (row, key) in left.into_iter().zip(left_keys) {
+                        if !banned.contains(&key) && seen.insert(key) {
+                            out.push(row);
+                        }
+                    }
+                    Ok(out)
+                }
+                SetOprType::Intersect => {
+                    let allowed: HashSet<&Vec<String>> = right_keys.iter().collect();
+                    let mut seen = HashSet::new();
+                    let mut out = Vec::new();
+                    for (row, key) in left.into_iter().zip(left_keys) {
+                        if allowed.contains(&key) && seen.insert(key) {
+                            out.push(row);
+                        }
+                    }
+                    Ok(out)
+                }
+                SetOprType::ExceptAll => {
+                    let mut counts: HashMap<Vec<String>, usize> = HashMap::new();
+                    for key in &right_keys {
+                        *counts.entry(key.clone()).or_insert(0) += 1;
+                    }
+                    let mut out = Vec::new();
+                    for (row, key) in left.into_iter().zip(left_keys) {
+                        match counts.get_mut(&key) {
+                            Some(n) if *n > 0 => *n -= 1,
+                            _ => out.push(row),
+                        }
+                    }
+                    Ok(out)
+                }
+                SetOprType::IntersectAll => {
+                    let mut counts: HashMap<Vec<String>, usize> = HashMap::new();
+                    for key in &right_keys {
+                        *counts.entry(key.clone()).or_insert(0) += 1;
+                    }
+                    let mut out = Vec::new();
+                    for (row, key) in left.into_iter().zip(left_keys) {
+                        if let Some(n) = counts.get_mut(&key)
+                            && *n > 0
+                        {
+                            *n -= 1;
+                            out.push(row);
+                        }
+                    }
+                    Ok(out)
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 }
 

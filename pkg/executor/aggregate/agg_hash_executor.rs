@@ -796,14 +796,10 @@ pub(crate) fn select_field_schema_name(field: &sealdb_parser::ast::SelectField) 
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| match &field.expr {
             ExprNode::Column(col) => col.name.clone(),
-            // A literal's name is its unquoted value (`SELECT 'p0'` → `p0`),
-            // not the source text `'p0'`.
-            ExprNode::Value(_) => crate::builder::field_output_name(field),
-            _ => field
-                .orig_text
-                .as_deref()
-                .map(sealdb_parser::sqlparser_bridge::trim_field_comment)
-                .unwrap_or_else(|| restore_expr(&field.expr)),
+            // Literals and expressions use TiDB's projection field naming
+            // (orig_text when captured, otherwise bare identifiers without
+            // backticks — e.g. set-operation arms).
+            _ => crate::builder::field_output_name(field),
         })
 }
 

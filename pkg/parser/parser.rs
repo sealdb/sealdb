@@ -35,6 +35,20 @@ pub fn high_not_precedence() -> bool {
 }
 
 thread_local! {
+    /// TiDB `sql_mode = 'ORACLE'`: derived tables may omit their alias and
+    /// duplicate table aliases are accepted (ambiguous columns report 1052).
+    static ORACLE_MODE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn set_oracle_mode(on: bool) {
+    ORACLE_MODE.with(|flag| flag.set(on));
+}
+
+pub fn oracle_mode() -> bool {
+    ORACLE_MODE.with(Cell::get)
+}
+
+thread_local! {
     /// Binding-grammar parse: TiDB accepts a derived table without an alias in
     /// `CREATE [GLOBAL] BINDING` original SQL and reports temporary-table or
     /// alias errors later. Off for ordinary statements (alias required).

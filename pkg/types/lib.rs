@@ -7,7 +7,7 @@ pub mod time;
 
 pub use datum::Datum;
 pub use datum::EnumValue;
-pub use datum::{ci_fold_str, shortest_f64};
+pub use datum::{canonical_number_key, ci_fold_str, shortest_f64};
 pub use field_type::{
     EvalType, FieldType, NOT_NULL_FLAG, TYPE_BIT, TYPE_BLOB, TYPE_DATE, TYPE_DATETIME,
     TYPE_DECIMAL, TYPE_DOUBLE, TYPE_DURATION, TYPE_ENUM, TYPE_FLOAT, TYPE_INT24, TYPE_JSON,

@@ -89,6 +89,7 @@ impl MemStorage {
             writes: BTreeMap::new(),
             deletes: HashSet::new(),
             locked: HashSet::new(),
+            for_update: HashSet::new(),
             savepoints: Vec::new(),
             pessimistic,
         }))
@@ -115,6 +116,7 @@ impl MemStorage {
             writes: BTreeMap::new(),
             deletes: HashSet::new(),
             locked: HashSet::new(),
+            for_update: HashSet::new(),
             savepoints: Vec::new(),
             pessimistic: false,
         }))
@@ -141,6 +143,7 @@ impl MemStorage {
             writes: BTreeMap::new(),
             deletes: HashSet::new(),
             locked: HashSet::new(),
+            for_update: HashSet::new(),
             savepoints: Vec::new(),
             pessimistic: false,
         }))
@@ -177,6 +180,7 @@ struct Savepoint {
     writes: BTreeMap<Vec<u8>, Vec<u8>>,
     deletes: HashSet<Vec<u8>>,
     locked: HashSet<Vec<u8>>,
+    for_update: HashSet<Vec<u8>>,
 }
 
 /// In-memory optimistic/pessimistic Repeatable Read.
@@ -196,6 +200,9 @@ struct MemTransaction {
     writes: BTreeMap<Vec<u8>, Vec<u8>>,
     deletes: HashSet<Vec<u8>>,
     locked: HashSet<Vec<u8>>,
+    /// Keys read under `FOR UPDATE` in an optimistic transaction; commit
+    /// verifies none of them changed since `start_ts` (errno 9007).
+    for_update: HashSet<Vec<u8>>,
     savepoints: Vec<Savepoint>,
     pessimistic: bool,
 }
@@ -564,6 +571,10 @@ impl Transaction for MemTransaction {
         if lock == RowLock::None {
             return self.get(key);
         }
+        if !self.pessimistic {
+            self.for_update.insert(key.to_vec());
+            return self.get(key);
+        }
         if !self.lock_key(key, lock == RowLock::Exclusive, wait)? {
             return Ok(None);
         }
@@ -580,6 +591,12 @@ impl Transaction for MemTransaction {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         match lock {
             RowLock::None => self.scan(start, end),
+            RowLock::Exclusive if !self.pessimistic => {
+                let rows = self.scan(start, end)?;
+                self.for_update.extend(rows.iter().map(|(key, _)| key.clone()));
+                Ok(rows)
+            }
+            RowLock::Share if !self.pessimistic => self.scan(start, end),
             RowLock::Exclusive => self.scan_with_lock(start, end, true, wait),
             RowLock::Share => self.scan_with_lock(start, end, false, wait),
         }
@@ -595,7 +612,12 @@ impl Transaction for MemTransaction {
 
     fn commit(&mut self) -> Result<()> {
         let mut store = self.store.lock().expect("mem kv");
-        for key in self.writes.keys().chain(self.deletes.iter()) {
+        for key in self
+            .writes
+            .keys()
+            .chain(self.deletes.iter())
+            .chain(self.for_update.iter())
+        {
             if self.locked.contains(key) {
                 continue;
             }
@@ -636,6 +658,7 @@ impl Transaction for MemTransaction {
     fn rollback(&mut self) -> Result<()> {
         self.writes.clear();
         self.deletes.clear();
+        self.for_update.clear();
         self.savepoints.clear();
         self.release_locks();
         Ok(())
@@ -651,6 +674,7 @@ impl Transaction for MemTransaction {
             writes: self.writes.clone(),
             deletes: self.deletes.clone(),
             locked: self.locked.clone(),
+            for_update: self.for_update.clone(),
         });
         Ok(())
     }
@@ -671,6 +695,7 @@ impl Transaction for MemTransaction {
         let sp = &self.savepoints[idx];
         self.writes = sp.writes.clone();
         self.deletes = sp.deletes.clone();
+        self.for_update = sp.for_update.clone();
         let keep = sp.locked.clone();
         let extra: Vec<_> = self.locked.difference(&keep).cloned().collect();
         {

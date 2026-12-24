@@ -2007,6 +2007,39 @@ fn push_into(
                 residual,
             )
         }
+        // An empty MergeJoin (both inputs are `TableDual rows:0`, e.g. an
+        // indexed `col != NULL`) has no rows to filter: the `NULL` comparison
+        // already rejected everything, so no residual Selection survives.
+        PhysicalPlan::MergeJoin {
+            est_rows,
+            tp,
+            left,
+            right,
+            left_table,
+            right_table,
+            left_key,
+            right_key,
+            info,
+            on,
+        } if matches!(left.as_ref(), PhysicalPlan::TableDual { row_count: 0 })
+            && matches!(right.as_ref(), PhysicalPlan::TableDual { row_count: 0 })
+            && conjuncts
+                .iter()
+                .all(|c| c.ne_column_const().is_some_and(|(_, value)| value.is_null())) =>
+        {
+            PhysicalPlan::MergeJoin {
+                est_rows,
+                tp,
+                left,
+                right,
+                left_table,
+                right_table,
+                left_key,
+                right_key,
+                info,
+                on,
+            }
+        }
         // Inner merge join: the join key already enforces its equality, so a
         // WHERE copy of that key leaves no `Selection` (TiDB `PredicatePushDown`
         // folds it into the key). Single-side conjuncts descend when the side is

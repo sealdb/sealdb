@@ -319,6 +319,11 @@ impl UpdateExec {
             matched.truncate(limit as usize);
         }
         let matched_count = matched.len() as u64;
+        let update_mem: u64 = matched
+            .iter()
+            .map(|row| sealdb_expression::row_mem_size(&row.values) + 64)
+            .sum();
+        sealdb_expression::consume_query_mem(update_mem)?;
         // Compute every row's new values first, so uniqueness / partition
         // errors abort the statement before any write (TiDB statement atomicity).
         let mut plans: Vec<(crate::table_reader::ScannedRow, Vec<Datum>)> =
@@ -386,6 +391,13 @@ impl UpdateExec {
                     ERR_VIEW_CHECK_FAILED,
                     format!("CHECK OPTION failed '{view}'"),
                 ));
+            }
+            // An explicit `PARTITION (p…)` clause rejects a row that lands
+            // elsewhere before uniqueness conflicts are considered.
+            if !targets.is_empty()
+                && !check_partition_target(&info, &new_values, &targets, self.stmt.ignore)?
+            {
+                continue;
             }
             plans.push((scanned, new_values));
         }
@@ -562,6 +574,11 @@ impl UpdateExec {
                 record_join_row(&mut merged, info, scanned, &values);
             }
         }
+        let update_mem: u64 = merged
+            .values()
+            .map(|(_, base, _)| sealdb_expression::row_mem_size(base) + 64)
+            .sum();
+        sealdb_expression::consume_query_mem(update_mem)?;
         let mut matched = 0u64;
         let mut changed = 0u64;
         self.txn.with_txn(|txn| {
@@ -590,6 +607,16 @@ impl UpdateExec {
                 crate::insert::fill_generated_columns(info, &mut values)?;
                 reject_null_not_null(info, &mut values, ignore)?;
                 if enforce_check_constraints(info, &values, ignore)? {
+                    continue;
+                }
+                let targets = if left_info.as_ref().is_some_and(|i| i.id == table_id) {
+                    resolve_partition_ids(info, &join.left.partition_names)?
+                } else {
+                    resolve_partition_ids(info, &join.right.partition_names)?
+                };
+                if !targets.is_empty()
+                    && !check_partition_target(info, &values, &targets, ignore)?
+                {
                     continue;
                 }
                 if values != scanned.values {
@@ -674,90 +701,135 @@ impl UpdateExec {
         type ChainRow = (ScannedRow, Vec<Datum>, Vec<(usize, Datum)>);
         let mut merged: HashMap<(i64, i64, i64), ChainRow> = HashMap::new();
         let ignore = self.stmt.ignore;
-        if rows.iter().any(Vec::is_empty) {
-            return Ok(());
-        }
-        let mut indices = vec![0usize; sides];
-        loop {
-            let mut joined = Vec::with_capacity(width);
-            for (side, &index) in indices.iter().enumerate() {
-                let row = &rows[side][index];
-                joined.extend(row.values.iter().cloned());
-                if rowid_sides[side] {
-                    joined.push(Datum::I64(row.handle));
+        // Incrementally build left-deep join combinations, preserving unmatched
+        // rows for outer joins (NULL-padded on the missing side) and tracking
+        // which base rows actually contributed.
+        type Combo = (Vec<Option<usize>>, Vec<Datum>);
+        let mut combos: Vec<Combo> = rows[0]
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let mut values = row.values.clone();
+                if rowid_sides[0] {
+                    values.push(Datum::I64(row.handle));
                 }
-            }
-            let mut matched = true;
-            for factor in &factors {
-                if !matches!(&factor.on, ExprNode::Value(v) if v.datum == Datum::I64(1))
-                    && !eval_filter(&factor.on, &schema, &joined)?
-                {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched
-                && let Some(selection) = &self.stmt.selection
-                && !eval_filter(selection, &schema, &joined)?
-            {
-                matched = false;
-            }
-            if matched {
-                // Overrides are grouped per alias: TiDB applies each alias's
-                // rewritten row in join order, so a later alias wins when two
-                // aliases assign the same column.
-                let mut per_side: Vec<Vec<(usize, Datum)>> = vec![Vec::new(); sides];
-                for item in &assignments {
-                    let idx = find_schema_index(&schema, item.table.as_deref(), &item.column)?;
-                    let Some((side, slot)) = offsets
-                        .iter()
-                        .enumerate()
-                        .find(|(i, start)| {
-                            idx >= **start
-                                && idx < **start + names[*i].len() + usize::from(rowid_sides[*i])
-                        })
-                        .map(|(i, start)| (i, idx - start))
-                    else {
-                        continue;
-                    };
-                    let Some(info) = infos[side].as_ref() else {
-                        continue;
-                    };
-                    let Some(col) = info.columns.get(slot) else {
-                        continue;
-                    };
-                    let value = eval_expr_with_row(&item.expr, &schema, &joined)?;
-                    let value = crate::insert::cast_for_column(&value, col)?;
-                    per_side[side].push((slot, value));
-                }
-                for (side, overrides) in per_side.into_iter().enumerate() {
-                    if overrides.is_empty() {
+                values.resize(width, Datum::Null);
+                (vec![Some(i)], values)
+            })
+            .collect();
+        for side in 1..sides {
+            let factor = &factors[side - 1];
+            let start = offsets[side];
+            let rowid_offset = start + names[side].len();
+            let end = rowid_offset + usize::from(rowid_sides[side]);
+            let mut next: Vec<Combo> = Vec::new();
+            let mut matched_right = vec![false; rows[side].len()];
+            for (indices, base_row) in &combos {
+                let mut any_match = false;
+                for (right_i, row) in rows[side].iter().enumerate() {
+                    let mut candidate = base_row.clone();
+                    for (k, value) in row.values.iter().enumerate() {
+                        candidate[start + k] = value.clone();
+                    }
+                    if rowid_sides[side] {
+                        candidate[rowid_offset] = Datum::I64(row.handle);
+                    }
+                    let on_true =
+                        matches!(&factor.on, ExprNode::Value(v) if v.datum == Datum::I64(1));
+                    if !on_true && !eval_filter(&factor.on, &schema, &candidate)? {
                         continue;
                     }
-                    let Some(info) = infos[side].as_ref() else {
+                    let mut new_indices = indices.clone();
+                    new_indices.push(Some(right_i));
+                    next.push((new_indices, candidate));
+                    matched_right[right_i] = true;
+                    any_match = true;
+                }
+                if factor.tp == JoinType::LeftOuter && !any_match {
+                    let mut candidate = base_row.clone();
+                    for slot in start..end {
+                        candidate[slot] = Datum::Null;
+                    }
+                    let mut new_indices = indices.clone();
+                    new_indices.push(None);
+                    next.push((new_indices, candidate));
+                }
+            }
+            if factor.tp == JoinType::RightOuter {
+                for (right_i, row) in rows[side].iter().enumerate() {
+                    if matched_right[right_i] {
                         continue;
-                    };
-                    let scanned = &rows[side][indices[side]];
-                    let key = (info.id, scanned.physical_id, scanned.handle);
-                    let entry = merged
-                        .entry(key)
-                        .or_insert_with(|| (scanned.clone(), scanned.values.clone(), Vec::new()));
-                    entry.2.extend(overrides);
+                    }
+                    let mut candidate = vec![Datum::Null; width];
+                    for (k, value) in row.values.iter().enumerate() {
+                        candidate[start + k] = value.clone();
+                    }
+                    if rowid_sides[side] {
+                        candidate[rowid_offset] = Datum::I64(row.handle);
+                    }
+                    let mut new_indices = vec![None; side];
+                    new_indices.push(Some(right_i));
+                    next.push((new_indices, candidate));
                 }
             }
-            let mut carry = true;
-            for (side, index) in indices.iter_mut().enumerate() {
-                *index += 1;
-                if *index < rows[side].len() {
-                    carry = false;
-                    break;
-                }
-                *index = 0;
+            combos = next;
+        }
+        for (indices, joined) in combos {
+            if let Some(selection) = &self.stmt.selection
+                && !eval_filter(selection, &schema, &joined)?
+            {
+                continue;
             }
-            if carry {
-                break;
+            // Overrides are grouped per alias: TiDB applies each alias's
+            // rewritten row in join order, so a later alias wins when two
+            // aliases assign the same column.
+            let mut per_side: Vec<Vec<(usize, Datum)>> = vec![Vec::new(); sides];
+            for item in &assignments {
+                let idx = find_schema_index(&schema, item.table.as_deref(), &item.column)?;
+                let Some((side, slot)) = offsets
+                    .iter()
+                    .enumerate()
+                    .find(|(i, start)| {
+                        idx >= **start
+                            && idx < **start + names[*i].len() + usize::from(rowid_sides[*i])
+                    })
+                    .map(|(i, start)| (i, idx - start))
+                else {
+                    continue;
+                };
+                let Some(info) = infos[side].as_ref() else {
+                    continue;
+                };
+                let Some(col) = info.columns.get(slot) else {
+                    continue;
+                };
+                let value = eval_expr_with_row(&item.expr, &schema, &joined)?;
+                let value = crate::insert::cast_for_column(&value, col)?;
+                per_side[side].push((slot, value));
+            }
+            for (side, overrides) in per_side.into_iter().enumerate() {
+                if overrides.is_empty() {
+                    continue;
+                }
+                let Some(info) = infos[side].as_ref() else {
+                    continue;
+                };
+                let Some(Some(row_i)) = indices.get(side).copied() else {
+                    continue;
+                };
+                let scanned = &rows[side][row_i];
+                let key = (info.id, scanned.physical_id, scanned.handle);
+                let entry = merged
+                    .entry(key)
+                    .or_insert_with(|| (scanned.clone(), scanned.values.clone(), Vec::new()));
+                entry.2.extend(overrides);
             }
         }
+        let update_mem: u64 = merged
+            .values()
+            .map(|(_, base, _)| sealdb_expression::row_mem_size(base) + 64)
+            .sum();
+        sealdb_expression::consume_query_mem(update_mem)?;
         let mut matched = 0u64;
         let mut changed = 0u64;
         self.txn.with_txn(|txn| {
@@ -781,6 +853,22 @@ impl UpdateExec {
                 crate::insert::fill_generated_columns(&info, &mut values)?;
                 reject_null_not_null(&info, &mut values, ignore)?;
                 if enforce_check_constraints(&info, &values, ignore)? {
+                    continue;
+                }
+                let partition_names = chain_tables
+                    .iter()
+                    .zip(infos.iter())
+                    .find_map(|(table, side_info)| {
+                        side_info
+                            .as_ref()
+                            .is_some_and(|side_info| side_info.id == table_id)
+                            .then_some(table.partition_names.as_slice())
+                    })
+                    .unwrap_or(&[]);
+                let targets = resolve_partition_ids(&info, partition_names)?;
+                if !targets.is_empty()
+                    && !check_partition_target(&info, &values, &targets, ignore)?
+                {
                     continue;
                 }
                 if values != scanned.values {
@@ -826,13 +914,12 @@ pub(crate) fn scan_dml_side(
     }
     let info = load_table(domain, current_db, table)?;
     let names = col_names(&info);
-    let rows = scan_table(
-        txn,
-        &info,
-        lock,
-        LockWait::Block,
-        &sealdb_planner::core::prune_partitions(&info, None),
-    )?;
+    let targets = resolve_partition_ids(&info, &table.partition_names)?;
+    let mut physical = sealdb_planner::core::prune_partitions(&info, None);
+    if !targets.is_empty() {
+        physical.retain(|id| targets.contains(id));
+    }
+    let rows = scan_table(txn, &info, lock, LockWait::Block, &physical)?;
     Ok((names, rows, Some(info)))
 }
 
@@ -1834,12 +1921,8 @@ pub(crate) fn resolve_partition_ids(info: &TableInfo, names: &[String]) -> Resul
     }
     let Some(part) = info.partition.as_ref() else {
         return Err(Error::new(
-            ERR_UNKNOWN_PARTITION,
-            format!(
-                "Unknown partition '{}' in table '{}'",
-                names[0],
-                info.name.o()
-            ),
+            1747,
+            "PARTITION () clause on non partitioned table",
         ));
     };
     let mut ids = Vec::with_capacity(names.len());

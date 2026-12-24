@@ -202,6 +202,9 @@ impl Executor for IndexLookUpExecutor {
             info.physical_ids()
         };
         let expose_rowid = self.with_rowid && !info.pk_is_handle;
+        if expose_rowid {
+            self.schema.push("\u{1}_tidb_rowid".to_string());
+        }
         // TiDB's `TableRowIDScan` probe batches the row ids the Build side
         // produced into one `BatchGet`, which TiKV answers in key order. An
         // unordered lookup therefore returns rows in handle order even when
@@ -275,6 +278,7 @@ impl Executor for IndexLookUpExecutor {
                             index.id,
                             access,
                             &info.index_collations(&index),
+                            index_raw_handle_offset(&info, &index),
                         );
                         if start.as_bytes() >= end.as_slice() {
                             continue;
@@ -337,13 +341,12 @@ impl Executor for IndexLookUpExecutor {
                                         continue;
                                     };
                                     let row = decode_lookup_row(&info, &raw, expose_rowid, handle);
-                                    let schema: Vec<String> = info
-                                        .columns
-                                        .iter()
-                                        .map(|c| c.name.o().to_string())
-                                        .collect();
-                                    let filtered =
-                                        filter_rows(vec![row], &schema, Some(filter), Some(&info))?;
+                                    let filtered = filter_rows(
+                                        vec![row],
+                                        &self.schema,
+                                        Some(filter),
+                                        Some(&info),
+                                    )?;
                                     if filtered.is_empty() {
                                         continue;
                                     }
@@ -434,9 +437,6 @@ impl Executor for IndexLookUpExecutor {
                 &self.schema,
                 |row: &Vec<Datum>| row.as_slice(),
             );
-        }
-        if expose_rowid {
-            self.schema.push("\u{1}_tidb_rowid".to_string());
         }
         Ok(())
     }
@@ -563,6 +563,9 @@ impl Executor for IndexMergeExecutor {
             info.physical_ids()
         };
         let expose_rowid = self.with_rowid && !info.pk_is_handle;
+        if expose_rowid {
+            self.schema.push("\u{1}_tidb_rowid".to_string());
+        }
         // A clustered-PK arm scans the table rows themselves, so the whole
         // table is the row-ID superset; the WHERE filter below prunes it to the
         // merge's exact result.
@@ -680,6 +683,10 @@ impl Executor for IndexMergeExecutor {
                                     .unwrap_or(Datum::Null)
                             })
                             .collect();
+                        let mut row = row;
+                        if expose_rowid {
+                            row.push(Datum::I64(handle));
+                        }
                         if let Some(filter) = path.residual_selection.as_ref()
                             && filter_rows(
                                 vec![row.clone()],
@@ -692,10 +699,6 @@ impl Executor for IndexMergeExecutor {
                             continue;
                         }
                         if seen.insert((physical_id, handle)) {
-                            let mut row = row;
-                            if expose_rowid {
-                                row.push(Datum::I64(handle));
-                            }
                             arm_rows.push(row);
                         }
                     }
@@ -727,9 +730,6 @@ impl Executor for IndexMergeExecutor {
                 Some(&filter),
                 Some(&info),
             )?;
-        }
-        if expose_rowid {
-            self.schema.push("\u{1}_tidb_rowid".to_string());
         }
         // An arm-ordered merge (`keep order:true`) yields the ORDER BY order;
         // a DESC order sorts the merged result backwards.
@@ -840,11 +840,62 @@ fn merge_access_arms(
     Ok(arms)
 }
 
+/// Position of the raw row handle suffix in an index key, when the planner's
+/// range includes it as a trailing key part.
+///
+/// Secondary index keys store index columns as typed datums followed by the
+/// raw 8-byte `encode_int(handle)` suffix, while `index_key_parts` models that
+/// suffix as the integer handle column. Encoding the bound datum with the
+/// index-column codec would add a type tag and produce a key that misses every
+/// stored entry (`WHERE a = 1 AND pk <= 3`).
+fn index_raw_handle_offset(info: &TableInfo, index: &IndexInfo) -> Option<usize> {
+    let parts = sealdb_planner::core::access_range::index_key_parts(info, index)?;
+    let extra = parts.get(index.columns.len())?;
+    if extra.column.eq_ignore_ascii_case("_tidb_rowid") && !info.common_handle {
+        return Some(index.columns.len());
+    }
+    if info.pk_is_handle
+        && !info.common_handle
+        && info
+            .handle_column()
+            .is_some_and(|h| h.name.o().eq_ignore_ascii_case(&extra.column))
+    {
+        return Some(index.columns.len());
+    }
+    None
+}
+
+fn encode_index_bound(
+    physical_id: i64,
+    index_id: i64,
+    values: &[Datum],
+    modes: &[Option<sealdb_util::collate::CollateMode>],
+    handle_offset: Option<usize>,
+) -> Key {
+    let Some(offset) = handle_offset.filter(|&offset| values.len() > offset) else {
+        return encode_index_seek_prefix_collated(physical_id, index_id, values, modes);
+    };
+    let mut prefix = sealdb_tablecodec::encode_index_values_collated(
+        &values[..offset],
+        &modes[..offset.min(modes.len())],
+    );
+    if let Some(handle) = values[offset..].first().and_then(|v| v.as_i64().ok()) {
+        sealdb_util::codec::encode_int(&mut prefix, handle);
+    } else {
+        prefix.extend_from_slice(&sealdb_tablecodec::encode_index_values_collated(
+            &values[offset..],
+            &modes[offset.min(modes.len())..],
+        ));
+    }
+    encode_index_seek_key(physical_id, index_id, &prefix)
+}
+
 fn scan_bounds(
     physical_id: i64,
     index_id: i64,
     access: &IndexAccess,
     modes: &[Option<sealdb_util::collate::CollateMode>],
+    handle_offset: Option<usize>,
 ) -> (Key, Vec<u8>) {
     match access {
         IndexAccess::Equal(values) => {
@@ -862,7 +913,8 @@ fn scan_bounds(
             let start = if low.is_empty() {
                 encode_index_seek_key(physical_id, index_id, &[])
             } else {
-                let prefix = encode_index_seek_prefix_collated(physical_id, index_id, low, modes);
+                let prefix =
+                    encode_index_bound(physical_id, index_id, low, modes, handle_offset);
                 if *low_inclusive {
                     prefix
                 } else {
@@ -902,7 +954,8 @@ fn scan_bounds(
                     .as_bytes()
                     .to_vec()
             } else {
-                let prefix = encode_index_seek_prefix_collated(physical_id, index_id, high, modes);
+                let prefix =
+                    encode_index_bound(physical_id, index_id, high, modes, handle_offset);
                 if *high_inclusive {
                     next_prefix(prefix.as_bytes())
                 } else {
@@ -930,7 +983,13 @@ fn collect_bounds(
     let modes = info.index_collations(&index);
     for access in bounds {
         for physical_id in physical {
-            let (start, end) = scan_bounds(*physical_id, index.id, access, &modes);
+            let (start, end) = scan_bounds(
+                *physical_id,
+                index.id,
+                access,
+                &modes,
+                index_raw_handle_offset(info, &index),
+            );
             if start.as_bytes() >= end.as_slice() {
                 continue;
             }
@@ -957,6 +1016,14 @@ fn index_handle(index: &IndexInfo, key: &[u8], value: &[u8]) -> Result<i64> {
 }
 
 /// Decode one probe-side row from its stored value.
+fn handle_column_datum(ft: &sealdb_types::FieldType, handle: i64) -> Datum {
+    if ft.is_unsigned() {
+        Datum::U64(handle as u64)
+    } else {
+        Datum::I64(handle)
+    }
+}
+
 fn decode_lookup_row(info: &TableInfo, raw: &[u8], expose_rowid: bool, handle: i64) -> Vec<Datum> {
     let decoded = decode_row(raw, &info.col_field_types());
     let mut row: Vec<Datum> = info
@@ -1001,7 +1068,7 @@ fn covering_row(
         // do not clobber with the artificial/common handle.
         && matches!(slot, Datum::Null)
     {
-        *slot = Datum::I64(handle);
+        *slot = handle_column_datum(&handle_col.field_type, handle);
     }
     Ok(row)
 }

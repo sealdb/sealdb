@@ -16,7 +16,7 @@ use sealdb_kv::TxnHandle;
 use sealdb_parser::ast::expressions::{
     BetweenExpr, BinaryOpExpr, CaseExpr, ColumnNameExpr, ExistsExpr, ExprNode, FuncCallExpr,
     FuncCastExpr, InListExpr, InSubqueryExpr, IsNullExpr, PatternLikeExpr, QuantifiedCmpExpr,
-    ScalarSubqueryExpr, UnaryOpExpr, ValueExpr,
+    RowExpr, ScalarSubqueryExpr, UnaryOpExpr, ValueExpr,
 };
 use sealdb_parser::ast::{
     CommonTableExpression, ResultSetNode, SelectField, SelectStmt, SetOprStmt, Statement,
@@ -501,6 +501,34 @@ impl SubqueryEvalCtx {
         let rewritten = materialize(expr, &ctx, &mut self.cache)?;
         eval_expr_with_row(&rewritten, schema, row)
     }
+
+    /// Like `eval`, but subqueries do not see the target row as an outer scope.
+    /// TiDB does not expose INSERT target columns to a nested scalar subquery
+    /// (`INSERT INTO t VALUES ((SELECT not b))` is 1054), while bare expressions
+    /// still evaluate against the target row.
+    pub(crate) fn eval_without_outer_row(
+        &mut self,
+        expr: &ExprNode,
+        schema: &[String],
+        row: &[Datum],
+    ) -> Result<Datum> {
+        if !expr.has_subquery() {
+            return eval_expr_with_row(expr, schema, row);
+        }
+        let ctx = ApplyCtx {
+            domain: Arc::clone(&self.domain),
+            current_db: self.current_db.clone(),
+            txn: Arc::clone(&self.txn),
+            outer_table: self.outer_table.clone(),
+            outer_with: None,
+            outer_schema: Vec::new(),
+            outer_row: Vec::new(),
+            enclosing_tables: Vec::new(),
+            enclosing_cols: Vec::new(),
+        };
+        let rewritten = materialize(expr, &ctx, &mut self.cache)?;
+        eval_expr_with_row(&rewritten, schema, row)
+    }
 }
 
 fn materialize(
@@ -521,12 +549,35 @@ fn materialize(
         ExprNode::QuantifiedCmp(cmp) => Ok(ExprNode::Value(ValueExpr {
             datum: eval_quantified_cmp(cmp, ctx, cache)?,
         })),
-        ExprNode::Binary(bin) => Ok(ExprNode::Binary(BinaryOpExpr {
-            op: bin.op,
-            left: Box::new(materialize(&bin.left, ctx, cache)?),
-            right: Box::new(materialize(&bin.right, ctx, cache)?),
-            single_cnf_item: false,
-        })),
+        ExprNode::Binary(bin) => {
+            // A row comparison against a scalar subquery compares the full
+            // subquery row: `(a, b) = (SELECT x, y …)` / `ROW(1, 1) > (SELECT …)`.
+            let row_compare = matches!(bin.left.as_ref(), ExprNode::Row(_))
+                || matches!(bin.right.as_ref(), ExprNode::Row(_));
+            let materialize_operand = |expr: &ExprNode,
+                                       ctx: &ApplyCtx,
+                                       cache: &mut HashMap<String, QueryResult>|
+             -> Result<ExprNode> {
+                if row_compare && matches!(expr, ExprNode::ScalarSubquery(_)) {
+                    let values = eval_row_operand(expr, ctx, cache)?;
+                    return Ok(ExprNode::Row(RowExpr {
+                        exprs: values
+                            .into_iter()
+                            .map(|datum| {
+                                ExprNode::Value(ValueExpr { datum })
+                            })
+                            .collect(),
+                    }));
+                }
+                materialize(expr, ctx, cache)
+            };
+            Ok(ExprNode::Binary(BinaryOpExpr {
+                op: bin.op,
+                left: Box::new(materialize_operand(&bin.left, ctx, cache)?),
+                right: Box::new(materialize_operand(&bin.right, ctx, cache)?),
+                single_cnf_item: false,
+            }))
+        }
         ExprNode::Unary(unary) => Ok(ExprNode::Unary(UnaryOpExpr {
             op: unary.op,
             expr: Box::new(materialize(&unary.expr, ctx, cache)?),
@@ -1190,6 +1241,13 @@ fn bind_expr(
                 &sub.query,
                 &nested_ctx(ctx, inner_tables, inner_cols),
             )),
+        }),
+        ExprNode::Row(row) => ExprNode::Row(RowExpr {
+            exprs: row
+                .exprs
+                .iter()
+                .map(|item| bind_expr(item, ctx, inner_tables, inner_cols))
+                .collect(),
         }),
         other => other.clone(),
     }

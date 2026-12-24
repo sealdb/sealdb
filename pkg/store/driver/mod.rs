@@ -8,7 +8,7 @@ use sealdb_errno::{
     ERR_LOCK_DEADLOCK, ERR_LOCK_NOWAIT, ERR_LOCK_WAIT_TIMEOUT, ERR_UNKNOWN_ERROR,
     ERR_UNKNOWN_FUNCTION, Error, Result,
 };
-use sealdb_kv::{Storage, Transaction};
+use sealdb_kv::{LockWait, RowLock, Storage, Transaction};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -233,6 +233,23 @@ struct TikvTransaction {
 impl TikvTransaction {
     fn take_txn(&mut self) -> Result<TikvTxn> {
         self.inner.take().ok_or_else(finished_txn)
+    }
+
+    fn get_for_update_wait(&mut self, key: &[u8], wait: LockWait) -> Result<Option<Vec<u8>>> {
+        if let Some(overlay) = self.overlay_get(key) {
+            // Still take the pessimistic lock on the live key.
+            let key_owned = key.to_vec();
+            let mut txn = self.take_txn()?;
+            let out = self.rt.block_on(txn.get_for_update(key_owned));
+            self.put_txn(txn);
+            out.map_err(|err| map_tikv_err_wait(err, wait))?;
+            return Ok(overlay);
+        }
+        let key = key.to_vec();
+        let mut txn = self.take_txn()?;
+        let out = self.rt.block_on(txn.get_for_update(key));
+        self.put_txn(txn);
+        out.map_err(|err| map_tikv_err_wait(err, wait))
     }
 
     fn put_txn(&mut self, txn: TikvTxn) {
@@ -525,26 +542,39 @@ impl Transaction for TikvTransaction {
     }
 
     fn get_for_update(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some(overlay) = self.overlay_get(key) {
-            // Still take the pessimistic lock on the live key.
-            let key_owned = key.to_vec();
-            let mut txn = self.take_txn()?;
-            let _ = self.rt.block_on(txn.get_for_update(key_owned));
-            self.put_txn(txn);
-            return Ok(overlay);
+        self.get_for_update_wait(key, LockWait::Block)
+    }
+
+    fn get_locked(
+        &mut self,
+        key: &[u8],
+        lock: RowLock,
+        wait: LockWait,
+    ) -> Result<Option<Vec<u8>>> {
+        match lock {
+            RowLock::None => self.get(key),
+            RowLock::Share | RowLock::Exclusive => self.get_for_update_wait(key, wait),
         }
-        let key = key.to_vec();
-        let mut txn = self.take_txn()?;
-        let out = self.rt.block_on(txn.get_for_update(key));
-        self.put_txn(txn);
-        out.map_err(map_tikv_err)
     }
 
     fn scan_for_update(&mut self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.scan_locked(start, end, RowLock::Exclusive, LockWait::Block)
+    }
+
+    fn scan_locked(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        lock: RowLock,
+        wait: LockWait,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        if lock == RowLock::None {
+            return self.scan(start, end);
+        }
         let pairs = self.scan_pairs(start, end)?;
         let mut locked = Vec::with_capacity(pairs.len());
         for (key, _) in pairs {
-            if let Some(value) = self.get_for_update(&key)? {
+            if let Some(value) = self.get_for_update_wait(&key, wait)? {
                 locked.push((key, value));
             }
         }
@@ -680,6 +710,23 @@ fn successor(key: &[u8]) -> Vec<u8> {
 
 fn finished_txn() -> Error {
     Error::new(ERR_UNKNOWN_ERROR, "transaction already finished")
+}
+
+fn map_tikv_err_wait(err: tikv_client::Error, wait: LockWait) -> Error {
+    if wait == LockWait::Nowait {
+        let lower = err.to_string().to_ascii_lowercase();
+        if lower.contains("pessimisticlock")
+            || lower.contains("resolvelock")
+            || lower.contains("locked")
+            || lower.contains("nowait")
+        {
+            return Error::new(
+                ERR_LOCK_NOWAIT,
+                "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.",
+            );
+        }
+    }
+    map_tikv_err(err)
 }
 
 fn map_tikv_err(err: tikv_client::Error) -> Error {

@@ -222,7 +222,12 @@ impl ExprNode {
             ExprNode::Unary(u) => format!("{}{}", u.op.restore(), u.expr.text()),
             ExprNode::Binary(b) => {
                 if matches!(b.op, Op::LogicAnd | Op::LogicOr | Op::LogicXor | Op::IntDiv) {
-                    format!("{} {} {}", b.left.text(), b.op.restore(), b.right.text())
+                    format!(
+                        "{} {} {}",
+                        b.left.text(),
+                        b.op.restore().to_ascii_lowercase(),
+                        b.right.text()
+                    )
                 } else {
                     format!("{}{}{}", b.left.text(), b.op.restore(), b.right.text())
                 }
@@ -1873,7 +1878,11 @@ impl WindowFuncExpr {
         if self.ignore_nulls {
             out.push_str(" ignore nulls");
         }
-        out.push_str(" over(");
+        if self.spec.partition_by.is_empty() && self.spec.order_by.is_empty() {
+            out.push_str(" over(");
+        } else {
+            out.push_str(" over (");
+        }
         out.push_str(&self.spec.field_text());
         out.push(')');
         out

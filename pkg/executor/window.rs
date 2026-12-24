@@ -756,12 +756,6 @@ fn field_schema_name(field: &sealdb_parser::ast::SelectField) -> String {
     }
     match &field.expr {
         ExprNode::Column(col) => col.name.clone(),
-        _ => restore_expr(&field.expr),
+        _ => crate::builder::field_output_name(field),
     }
-}
-
-fn restore_expr(expr: &ExprNode) -> String {
-    let mut ctx = RestoreCtx::new();
-    let _ = expr.restore(&mut ctx);
-    ctx.into_string()
 }

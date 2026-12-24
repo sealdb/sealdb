@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 229,
+      "green": 230,
       "in_progress": 1,
       "local": 9,
-      "pending": 14
+      "pending": 13
     },
     "by_wave": {
       "D": 2,
@@ -650,7 +650,7 @@
     {
       "name": "executor/executor",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/executor/executor.test",
       "result": "r/executor/executor.result",
       "has_result": true,

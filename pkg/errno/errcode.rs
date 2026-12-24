@@ -12,6 +12,10 @@ pub const ERR_AS_OF: i32 = 8135;
 /// MySQL `ER_BAD_TABLE_ERROR`: `DROP TABLE` naming a VIEW (1051).
 pub const ERR_BAD_TABLE: i32 = 1051;
 pub const ERR_PARSE_ERROR: i32 = 1064;
+/// MySQL `ER_NONUNIQ_TABLE` (1066): duplicate table/alias in a FROM clause.
+pub const ERR_NONUNIQ_TABLE: i32 = 1066;
+/// MySQL `ER_DERIVED_MUST_HAVE_ALIAS` (1248): derived table without alias.
+pub const ERR_DERIVED_MUST_HAVE_ALIAS: i32 = 1248;
 /// MySQL `ER_ILLEGAL_VALUE_FOR_TYPE`: a numeric literal that overflows the
 /// double range (`Illegal double '…' value found during parsing`), 1367.
 pub const ERR_ILLEGAL_VALUE_FOR_TYPE: i32 = 1367;
@@ -71,6 +75,11 @@ pub const ERR_DUP_ENTRY: i32 = 1062;
 pub const ERR_RECORD_FILE_FULL: i32 = 1114;
 pub const ERR_DATA_OUT_OF_RANGE: i32 = 1690;
 pub const ERR_TRUNCATED_WRONG_VALUE: i32 = 1292;
+/// MySQL `ER_WRONG_VALUE_FOR_TYPE` (1411): `STR_TO_DATE` rejects a value under
+/// `NO_ZERO_DATE`.
+pub const ERR_WRONG_VALUE_FOR_TYPE: i32 = 1411;
+/// TiDB's constant-folded `CAST(<literal> AS DATE)` invalid-date warning.
+pub const ERR_TRUNCATED_WRONG_VALUE_CAST: i32 = 8034;
 /// MySQL `ER_DUPLICATED_VALUE_IN_TYPE`: duplicate member in ENUM/SET (1291).
 pub const ERR_DUPLICATED_VALUE_IN_TYPE: i32 = 1291;
 /// TiDB `ErrTableOptionUnionUnsupported`: MERGE `UNION=(...)` table option.

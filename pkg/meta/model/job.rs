@@ -74,6 +74,14 @@ pub struct Job {
     pub tp: String,
     pub schema_name: String,
     pub table_name: String,
+    #[serde(default)]
+    pub schema_id: i64,
+    #[serde(default)]
+    pub table_id: i64,
+    #[serde(default)]
+    pub row_count: i64,
+    #[serde(default)]
+    pub create_time: Option<i64>,
     pub state: JobState,
     pub schema_state: SchemaState,
     #[serde(default)]
@@ -203,6 +211,10 @@ impl Job {
             tp: tp.to_string(),
             schema_name,
             table_name,
+            schema_id: 0,
+            table_id: 0,
+            row_count: 0,
+            create_time: None,
             state: JobState::Running,
             schema_state: STATE_PUBLIC,
             query: String::new(),

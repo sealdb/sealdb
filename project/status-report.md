@@ -1269,7 +1269,7 @@ manifest：`expression/json` → `green`（green 226，R7 93/110，R7 pending 17
 | 14 | `executor/ddl` | green | 100% | ✓ | 1 |
 | 15 | `executor/delete` | green | 100% | ✓ | ✓ |
 | 16 | `executor/distsql` | green | 100% | ✓ | ✓ |
-| 17 | `executor/executor` | pending | 0% | ✓ | — |
+| 17 | `executor/executor` | green | 100% | ✓ | Mem+TiKV |
 | 18 | `executor/executor_txn` | green | 100% | ✓ | Mem+TiKV |
 | 19 | `executor/expand` | green | 100% | ✓ | ✓ |
 | 20 | `executor/foreign_key` | green | 100% | ✓ | ✓ |
@@ -1476,3 +1476,10 @@ manifest：`expression/json` → `green`（green 226，R7 93/110，R7 pending 17
 - **本轮收口**：①`IN (SELECT b FROM t2)` 下推为 `MergeJoin`（Build：`StreamAgg → IndexReader(index:StreamAgg) → StreamAgg → IndexFullScan(t2,b)` 保序；Probe：`TableReader` 保序）；②外连接 `t1.*` 在有序结果模式下不被 `eliminate_outer_join` 消除，保留 `MergeJoin` 12500 估行且 ResultReorder 仅按保留侧列排序；③单列索引唯一谓词为 `not(isnull(col))` 时吸收进 `IndexFullScan`（`index:IndexFullScan` / 9990.00，无 cop Selection）；④有符号整型聚簇句柄有界范围按数值宽度估行（`a >= 50 and a <= 150` → 100.00），无符号句柄与单边/点范围口径保持不变。
 - **验证**：`./tests/integrationtest/run-tests.sh -s memory --status pending -t planner/core/casetest/rule/rule_result_reorder` → `PASS: memory=1`（0 diff）。
 - **manifest**：`planner/core/casetest/rule/rule_result_reorder` → `green`（green 229，R7 96/110，R7 pending 14）。
+
+## 附：`executor/executor` 转绿记录
+
+- **范围**：执行器综合回归（集合运算、聚合/窗口输出名、`SELECT … FOR UPDATE` 锁语义、权限、`EXPLAIN ANALYZE` 与系统变量、TiKV 悲观锁等待策略）。
+- **本轮收口**：①`TableReaderExec` 在顶层存在未下推子查询过滤（如 `EXISTS`）时不再扫描即加锁，避免 `FOR UPDATE` 锁住最终被过滤的行引发并发写冲突；②空表列表 `UNLOCK TABLES` 不要求库/表权限；③`EXPLAIN ANALYZE` 按 `tidb_track_aggregate_memory_usage` 输出聚合内存/磁盘列，并规范化计划 ID 与集合运算计划列编号；④函数表达式投影/集合运算输出名统一不反引号、无多余空格（`elt(2,t2.a,t2.a)`、`hex(v)`）；⑤TiKV `TikvTransaction` 将 `LockWait::Nowait` 透传到 `get_locked`/`scan_locked`，把 TiKV 悲观锁冲突（`ResolveLockError`）映射为 3572；⑥清理本地调试测试文件与清单临时项。
+- **验证**：`./tests/integrationtest/run-tests.sh -s both -t executor/executor --status pending -k` → `PASS: memory=1 tikv=1 skipped=254`（Mem + TiKV 双引擎 0 diff）。
+- **manifest**：`executor/executor` → `green`（green 230，pending 13，R7 97/110）。

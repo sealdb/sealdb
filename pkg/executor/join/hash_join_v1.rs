@@ -143,7 +143,14 @@ impl Executor for HashJoinV1Exec {
             let on = strip_not_in_marker(self.join.on.clone());
             let mut pair_schema = left_schema.clone();
             pair_schema.extend(right_schema.iter().cloned());
-            self.rows = probe_anti_not_in(&left_rows, &right_rows, &pair_schema, &on)?;
+            self.rows = probe_anti_not_in(
+                &left_rows,
+                &right_rows,
+                &left_schema,
+                &right_schema,
+                &pair_schema,
+                &on,
+            )?;
             return Ok(());
         }
         // CROSS JOIN / non-equality ON (e.g. `ON (sub.col)` truthiness) →
@@ -505,6 +512,8 @@ fn keep_marker(expr: &ExprNode) -> Option<ExprNode> {
 fn probe_anti_not_in(
     left_rows: &[Vec<Datum>],
     right_rows: &[Vec<Datum>],
+    left_schema: &[String],
+    right_schema: &[String],
     pair_schema: &[String],
     on: &ExprNode,
 ) -> Result<Vec<Vec<Datum>>> {
@@ -514,7 +523,15 @@ fn probe_anti_not_in(
         for right in right_rows {
             let mut row = left.clone();
             row.extend(right.iter().cloned());
-            let v = eval_expr_with_row(on, pair_schema, &row)?;
+            let v = eval_not_in_pair(
+                on,
+                left_schema,
+                right_schema,
+                left,
+                right,
+                pair_schema,
+                &row,
+            )?;
             let trueish = match &v {
                 Datum::Null => true,
                 Datum::I64(n) => *n != 0,
@@ -534,6 +551,82 @@ fn probe_anti_not_in(
         }
     }
     Ok(out)
+}
+
+/// Evaluate the `NOT IN` ON condition for one candidate pair. Outer and inner
+/// queries often reuse the same table alias (`t`), so both sides of the
+/// rewritten equality carry the same qualifier and the concatenated pair
+/// schema duplicates `t.a`; bind each side against its own schema instead.
+fn eval_not_in_pair(
+    expr: &ExprNode,
+    left_schema: &[String],
+    right_schema: &[String],
+    left: &[Datum],
+    right: &[Datum],
+    pair_schema: &[String],
+    pair_row: &[Datum],
+) -> Result<Datum> {
+    match expr {
+        ExprNode::Binary(bin) if bin.op == Op::LogicAnd => {
+            let lv = eval_not_in_pair(
+                &bin.left,
+                left_schema,
+                right_schema,
+                left,
+                right,
+                pair_schema,
+                pair_row,
+            )?;
+            let rv = eval_not_in_pair(
+                &bin.right,
+                left_schema,
+                right_schema,
+                left,
+                right,
+                pair_schema,
+                pair_row,
+            )?;
+            let truth = |v: &Datum| -> Option<bool> {
+                match v {
+                    Datum::Null => None,
+                    Datum::I64(n) => Some(*n != 0),
+                    Datum::U64(n) => Some(*n != 0),
+                    Datum::F64(f) => Some(*f != 0.0),
+                    Datum::Bool(b) => Some(*b),
+                    Datum::Bytes(b) => Some(!b.is_empty()),
+                    _ => Some(false),
+                }
+            };
+            return Ok(match (truth(&lv), truth(&rv)) {
+                (Some(false), _) | (_, Some(false)) => Datum::I64(0),
+                (Some(true), Some(true)) => Datum::I64(1),
+                _ => Datum::Null,
+            });
+        }
+        ExprNode::Binary(bin) if matches!(bin.op, Op::Eq | Op::NullSafeEq) => {
+            let eval_left = eval_expr_with_row(&bin.left, left_schema, left);
+            let eval_right = eval_expr_with_row(&bin.right, right_schema, right);
+            let (lv, rv) = match (eval_left, eval_right) {
+                (Ok(lv), Ok(rv)) => (lv, rv),
+                _ => {
+                    let lv = eval_expr_with_row(&bin.left, right_schema, right)?;
+                    let rv = eval_expr_with_row(&bin.right, left_schema, left)?;
+                    (rv, lv)
+                }
+            };
+            if lv.is_null() || rv.is_null() {
+                return Ok(Datum::Null);
+            }
+            let eq_expr = ExprNode::Binary(BinaryOpExpr {
+                op: Op::Eq,
+                left: Box::new(ExprNode::Value(ValueExpr { datum: lv })),
+                right: Box::new(ExprNode::Value(ValueExpr { datum: rv })),
+                single_cnf_item: false,
+            });
+            return eval_expr_with_row(&eq_expr, pair_schema, pair_row);
+        }
+        other => eval_expr_with_row(other, pair_schema, pair_row),
+    }
 }
 
 /// Emit a left row when no right row shares the join key (NOT EXISTS).
@@ -915,7 +1008,7 @@ fn split_join_eq_by_schema(
     let ExprNode::Binary(bin) = on else {
         return Err(Error::unsupported("JOIN ON must be equality"));
     };
-    if bin.op != Op::Eq {
+    if !matches!(bin.op, Op::Eq | Op::NullSafeEq) {
         return Err(Error::unsupported("JOIN ON must be equality"));
     }
     match (
@@ -1103,7 +1196,7 @@ fn split_join_eq(
     let ExprNode::Binary(bin) = on else {
         return Err(Error::unsupported("JOIN ON must be equality"));
     };
-    if bin.op != Op::Eq {
+    if !matches!(bin.op, Op::Eq | Op::NullSafeEq) {
         return Err(Error::unsupported("JOIN ON must be equality"));
     }
     // Self semi-join (`select * from t where a in (select b from t)`): both
@@ -1247,6 +1340,9 @@ fn key_text(value: &Datum) -> String {
         Datum::Time(t) => time_key_text(*t),
         Datum::Bytes(b) => {
             if let Ok(s) = std::str::from_utf8(b) {
+                if let Some(number) = sealdb_types::canonical_number_key(s) {
+                    return format!("num:{number}");
+                }
                 if let Ok(t) = sealdb_types::time::parse_timestamp_literal(s) {
                     return time_key_text(t);
                 }

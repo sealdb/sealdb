@@ -16,7 +16,9 @@ use sealdb_parser::sqlparser_bridge::parse_expr;
 use sealdb_types::Datum;
 use sealdb_types::MyDecimal;
 use sealdb_types::field_type::FieldType;
-use sealdb_types::time::{Time, TimeType, parse_datetime_lenient, parse_timestamp_literal};
+use sealdb_types::time::{
+    Time, TimeType, parse_datetime_lenient, parse_timestamp_literal, valid_ymd,
+};
 use sealdb_util::collate::{CollateMode, compare_bytes, key_bytes, key_bytes_no_trim};
 use std::cell::{Cell, RefCell};
 // `TzOffset::fix()` comes from the `Offset` trait (chrono-tz offsets).
@@ -381,6 +383,20 @@ thread_local! {
     /// Statement error context: strict DML turns numeric overflow into 1690
     /// instead of clamping with a 1292 warning (TiDB `errctx`).
     static STRICT_DML: Cell<bool> = const { Cell::new(false) };
+    /// TiDB error location (`errctx`) for an unbound column reference: a
+    /// SELECT-list / VALUES expression reports `field list`, a predicate keeps
+    /// the default `where clause`.
+    static COLUMN_ERROR_CONTEXT: Cell<&'static str> = const { Cell::new("where clause") };
+}
+
+pub fn with_field_list_column_context<T>(f: impl FnOnce() -> T) -> T {
+    COLUMN_ERROR_CONTEXT.with(|cell| {
+        let prev = cell.get();
+        cell.set("field list");
+        let out = f();
+        cell.set(prev);
+        out
+    })
 }
 
 thread_local! {
@@ -863,10 +879,89 @@ fn compare_for_op(
             }
         }
     }
+    if let Some(ord) = compare_temporal_numeric_constant(&expr, left, right) {
+        return Ok(ord);
+    }
     compare_datums_for_op(left, right, op)
 }
 
+/// A temporal *column* compared with a numeric constant: when the constant
+/// spells a valid date/datetime (`a = 20230809` on a DATETIME column), TiDB
+/// converts it to the temporal type and compares as datetime. An invalid one
+/// (`20231310`) stays numeric (the datetime column's `YYYYMMDDHHMMSS` value).
+/// Two constants (`cast('…' as datetime) > 20230809`) always compare numerically.
+fn compare_temporal_numeric_constant(
+    expr: &BinaryOpExpr,
+    left: &Datum,
+    right: &Datum,
+) -> Option<std::cmp::Ordering> {
+    let try_one = |temporal_expr: &ExprNode,
+                   temporal: &Datum,
+                   numeric_expr: &ExprNode,
+                   numeric: &Datum,
+                   temporal_on_right: bool|
+     -> Option<std::cmp::Ordering> {
+        if expr_is_compile_time_constant(temporal_expr)
+            || !expr_is_compile_time_constant(numeric_expr)
+        {
+            return None;
+        }
+        let Datum::Time(t) = temporal else {
+            return None;
+        };
+        let parsed = numeric_constant_time(numeric)?;
+        let mut t = *t;
+        if t.tp == TimeType::Timestamp {
+            t = utc_to_session_local(t).ok()?;
+            t.tp = TimeType::Datetime;
+        }
+        let ord = t.cmp(&parsed);
+        Some(if temporal_on_right { ord.reverse() } else { ord })
+    };
+    try_one(&expr.left, left, &expr.right, right, false)
+        .or_else(|| try_one(&expr.right, right, &expr.left, left, true))
+}
+
+/// Whether a comparison operand is a compile-time constant (literals, unary
+/// signs, arithmetic on constants, and casts of constants). `const_datum`
+/// intentionally leaves temporal casts alone for range building; comparison
+/// coercion still treats them as folded constants.
+fn expr_is_compile_time_constant(expr: &ExprNode) -> bool {
+    if expr.const_datum().is_some() {
+        return true;
+    }
+    match expr {
+        ExprNode::Cast(cast) => expr_is_compile_time_constant(&cast.expr),
+        ExprNode::Unary(unary) => expr_is_compile_time_constant(&unary.expr),
+        _ => false,
+    }
+}
+
+fn numeric_constant_time(d: &Datum) -> Option<Time> {
+    if !matches!(d, Datum::I64(_) | Datum::U64(_) | Datum::Decimal(_) | Datum::F64(_)) {
+        return None;
+    }
+    let n = match d {
+        Datum::I64(v) => *v,
+        Datum::U64(v) => i64::try_from(*v).ok()?,
+        Datum::Decimal(d) => d.to_i64().ok()?,
+        Datum::F64(v) => {
+            if !v.is_finite() || v.fract() != 0.0 {
+                return None;
+            }
+            *v as i64
+        }
+        _ => return None,
+    };
+    let t = time_from_yyyymmdd(n)?;
+    if !valid_ymd(t.year, t.month, t.day) || t.hour > 23 || t.minute > 59 || t.second > 59 {
+        return None;
+    }
+    Some(t)
+}
+
 /// Whether `expr` yields a JSON document: a `cast(… AS JSON)` or a
+
 /// JSON-returning builtin. Comparisons between two such operands follow MySQL's
 /// JSON ordering.
 pub fn expr_is_json(expr: &ExprNode) -> bool {
@@ -918,7 +1013,7 @@ fn json_type_precedence(value: &serde_json::Value) -> i32 {
 /// TiDB `CompareBinaryJSON`: types first (MySQL's JSON precedence), then the
 /// value inside one type. `3.0` and `3` share the numeric precedence and
 /// compare numerically; objects compare element count, then keys, then values.
-fn compare_json_values(left: &serde_json::Value, right: &serde_json::Value) -> std::cmp::Ordering {
+pub fn compare_json_values(left: &serde_json::Value, right: &serde_json::Value) -> std::cmp::Ordering {
     use serde_json::Value as Json;
     let (left_precedence, right_precedence) =
         (json_type_precedence(left), json_type_precedence(right));
@@ -1383,7 +1478,7 @@ pub fn with_insert_value_eval<T>(f: impl FnOnce() -> T) -> T {
         }
     }
     let _restore = Restore(INSERT_VALUE_EVAL.with(|flag| flag.replace(true)));
-    f()
+    with_field_list_column_context(f)
 }
 
 /// Marks evaluation of a column's `DEFAULT (expr)` body.
@@ -1694,17 +1789,43 @@ fn resolve_column(col: &ColumnNameExpr, schema: &[String], row: &[Datum]) -> Res
             found = Some(i);
         }
     }
+    // A planner-rewritten physical column label (`db.table.column`) carries no
+    // alias, so a reference qualified with the subquery/table alias (`t.c`)
+    // cannot match its table part. Fall back to the bare column name when the
+    // schema label is database-qualified and the match is unambiguous.
+    if found.is_none() && col.table.is_some() {
+        let mut fallback = None;
+        for (i, name) in schema.iter().enumerate() {
+            let (table, bare) = split_qualified(name);
+            let db_qualified = table.is_some_and(|t| t.contains('.'));
+            if db_qualified && bare.eq_ignore_ascii_case(&col.name) {
+                if fallback.is_some() {
+                    fallback = None;
+                    break;
+                }
+                fallback = Some(i);
+            }
+        }
+        found = fallback;
+    }
     let idx = found.ok_or_else(|| {
         if std::env::var("SEALDB_DEBUG_COL").is_ok() {
             eprintln!("DEBUG unbound column {:?} schema={schema:?}", col);
             eprintln!("{}", std::backtrace::Backtrace::force_capture());
         }
+        let display = match &col.table {
+            Some(table) => format!("{table}.{}", col.name),
+            None => col.name.clone(),
+        };
         Error::new(
             ERR_BAD_FIELD,
             if default_expr_eval() {
-                format!("Unknown column '{}' in 'expression'", col.name)
+                format!("Unknown column '{display}' in 'expression'")
             } else {
-                format!("Unknown column '{}' in 'where clause'", col.name)
+                format!(
+                    "Unknown column '{display}' in '{}'",
+                    COLUMN_ERROR_CONTEXT.with(Cell::get)
+                )
             },
         )
     })?;
@@ -1964,16 +2085,18 @@ fn eval_binary(expr: &BinaryOpExpr, schema: &[String], row: &[Datum]) -> Result<
         }
         Op::IntDiv => {
             // MySQL `DIV`: integer division truncating toward zero; both
-            // operands are cast to integers first, `x DIV 0` is NULL.
+            // operands are cast to integers first. Division by zero follows the
+            // statement's ERROR_FOR_DIVISION_BY_ZERO mode (NULL + warning or
+            // 1365 under strict DML).
             if is_zero_divisor(&right)? {
-                return Ok(Datum::Null);
+                return div_by_zero();
             }
             let li = datum_as_i128(&left)?;
             let ri = datum_as_i128(&right)?;
             // The divisor truncates to an integer here: `x DIV 0.4` is still a
             // division by zero, not a panic.
             if ri == 0 {
-                return Ok(Datum::Null);
+                return div_by_zero();
             }
             Ok(Datum::I64((li / ri) as i64))
         }
@@ -4254,7 +4377,12 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
         "SECOND" => eval_date_part(func, schema, row, |t| i64::from(t.second)),
         "WEEKDAY" => eval_date_part(func, schema, row, weekday_of),
         // TiDB `DAYOFWEEK`: Sunday = 1 .. Saturday = 7.
-        "DAYOFWEEK" => eval_date_part(func, schema, row, |t| (weekday_of(t) + 1).rem_euclid(7) + 1),
+        "DAYOFWEEK" => eval_day_of_week_or_year(func, schema, row, |t| {
+            (weekday_of(t) + 1).rem_euclid(7) + 1
+        }),
+        "DAYOFYEAR" => eval_day_of_week_or_year(func, schema, row, |t| {
+            days_from_civil(t.year, t.month, t.day) - days_from_civil(t.year, 1, 1) + 1
+        }),
         "DAYNAME" | "MONTHNAME" => eval_temporal_name(func, schema, row),
         "WEEK" => eval_week(func, schema, row),
         // MySQL `TO_DAYS`: days since year 0 (1970-01-01 == 719528).
@@ -8077,6 +8205,9 @@ fn datum_as_time(d: &Datum) -> Result<Time> {
         // `19000101001843.456789` → 1900-01-01 00:18:43.456789.
         other => {
             let n = other.as_i64()?;
+            if n == 0 {
+                return Ok(Time::new(0, 0, 0, 0, 0, 0));
+            }
             let mut t = time_from_yyyymmdd(n).ok_or_else(|| {
                 Error::new(
                     sealdb_errno::ERR_TRUNCATED_WRONG_VALUE,
@@ -8466,14 +8597,19 @@ fn eval_str_to_date(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Re
     // invalid temporal result to 1292 under `NO_ZERO_DATE`; a plain query
     // yields NULL, and outside `NO_ZERO_DATE` the default stays NULL too
     // (`2024-…` zero parts are accepted).
-    if default_expr_eval()
-        && sql_mode_flag("NO_ZERO_DATE")
+    if sql_mode_flag("NO_ZERO_DATE")
         && let Some(Datum::Time(t)) = parse_str_to_date(&input, &format, true)
     {
-        return Err(Error::new(
-            sealdb_errno::ERR_TRUNCATED_WRONG_VALUE,
-            format!("Incorrect datetime value: '{t}'"),
-        ));
+        if default_expr_eval() {
+            return Err(Error::new(
+                sealdb_errno::ERR_TRUNCATED_WRONG_VALUE,
+                format!("Incorrect datetime value: '{t}'"),
+            ));
+        }
+        push_warning(
+            sealdb_errno::ERR_WRONG_VALUE_FOR_TYPE,
+            format!("Incorrect datetime value: '{input}' for function str_to_date"),
+        );
     }
     Ok(Datum::Null)
 }
@@ -8527,6 +8663,7 @@ fn parse_str_to_date(input: &str, format: &str, lenient: bool) -> Option<Datum> 
     let mut has_date = false;
     let mut has_time = false;
     let mut pm = false;
+    let mut meridiem = false;
     // Best-effort value for the 1292 message: year 0 is the zero datetime,
     // a two-digit year is widened (`%Y` accepts 1-4 digits).
     let partial = |mut year: u16,
@@ -8570,12 +8707,22 @@ fn parse_str_to_date(input: &str, format: &str, lenient: bool) -> Option<Datum> 
     let mut chars = format.chars();
     while let Some(c) = chars.next() {
         if c != '%' {
-            if c.is_whitespace() {
+            let literal = if c == '\\' {
+                match chars.next() {
+                    Some(escaped) => escaped,
+                    None => return partial(year, month, day, hour, minute, second, micro, fsp),
+                }
+            } else {
+                c
+            };
+            if literal.is_whitespace() {
                 while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                     i += 1;
                 }
-            } else if i < bytes.len() && bytes[i] == c as u8 {
+            } else if i < bytes.len() && bytes[i] == literal as u8 {
                 i += 1;
+            } else if i < bytes.len() {
+                return partial(year, month, day, hour, minute, second, micro, fsp);
             }
             continue;
         }
@@ -8602,7 +8749,17 @@ fn parse_str_to_date(input: &str, format: &str, lenient: bool) -> Option<Datum> 
         }
         match spec {
             'Y' => {
-                year = digits!(4) as u16;
+                let start = i;
+                let v = digits!(4) as u16;
+                // A one- or two-digit year under `%Y` follows the same
+                // 0-69 → 2000-2069 / 70-99 → 1970-1999 window as `%y`;
+                // three- and four-digit values keep their literal year.
+                let width = i - start;
+                year = if width <= 2 {
+                    if v < 70 { 2000 + v } else { 1900 + v }
+                } else {
+                    v
+                };
                 has_date = true;
             }
             'y' => {
@@ -8642,8 +8799,10 @@ fn parse_str_to_date(input: &str, format: &str, lenient: bool) -> Option<Datum> 
                 let rest = input[i..].to_ascii_uppercase();
                 if rest.starts_with("PM") {
                     pm = true;
+                    meridiem = true;
                     i += 2;
                 } else if rest.starts_with("AM") {
+                    meridiem = true;
                     i += 2;
                 } else {
                     return None;
@@ -8692,8 +8851,10 @@ fn parse_str_to_date(input: &str, format: &str, lenient: bool) -> Option<Datum> 
                 let rest = input[i..].to_ascii_uppercase();
                 if rest.starts_with("PM") {
                     pm = true;
+                    meridiem = true;
                     i += 2;
                 } else if rest.starts_with("AM") {
+                    meridiem = true;
                     i += 2;
                 }
                 has_time = true;
@@ -8709,13 +8870,17 @@ fn parse_str_to_date(input: &str, format: &str, lenient: bool) -> Option<Datum> 
     if !has_date && !has_time {
         return None;
     }
-    if pm && hour < 12 {
-        hour += 12;
+    if meridiem {
+        if pm && hour < 12 {
+            hour += 12;
+        } else if !pm && hour == 12 {
+            hour = 0;
+        }
     }
     if month > 12 || day > 31 || hour > 23 || minute > 59 || second > 59 {
         return partial(year, month, day, hour, minute, second, micro, fsp);
     }
-    if has_date && sql_mode_flag("NO_ZERO_DATE") && (month == 0 || day == 0) {
+    if has_date && sql_mode_flag("NO_ZERO_DATE") && (year == 0 || month == 0 || day == 0) {
         return partial(year, month, day, hour, minute, second, micro, fsp);
     }
     let tp = match (has_date, has_time) {
@@ -8890,6 +9055,9 @@ fn eval_extract(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result
     if value.is_null() {
         return Ok(Datum::Null);
     }
+    if zero_date_literal_warning(&value) {
+        return Ok(Datum::Null);
+    }
     // A value that is neither a valid datetime nor a valid duration yields
     // NULL (TiDB reports 1292 as a warning only).
     let Some(t) = extract_temporal(&value) else {
@@ -8995,10 +9163,75 @@ fn eval_date_part(
     if value.is_null() {
         return Ok(Datum::Null);
     }
+    if zero_date_literal_warning(&value) {
+        return Ok(Datum::Null);
+    }
     let mut t = datum_as_time(&value)?;
     // TIMESTAMP storage is UTC; extract from the session-local wall clock.
     if matches!(t.tp, TimeType::Timestamp) {
         t = utc_to_session_local(t)?;
+    }
+    Ok(Datum::I64(part(&t)))
+}
+
+/// A zero-date string literal (`"0000-00-00"`) is rejected as a warning and
+/// yields NULL in the temporal builtins, unlike a stored zero `DATETIME`.
+fn zero_date_literal_warning(value: &Datum) -> bool {
+    let Datum::Bytes(bytes) = value else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("0000-00-00") else {
+        return false;
+    };
+    let all_zero_time = rest.trim().is_empty()
+        || rest.starts_with(' ')
+            && rest
+                .trim()
+                .chars()
+                .all(|c| matches!(c, '0' | ':' | '.'));
+    if !all_zero_time {
+        return false;
+    }
+    push_warning(
+        ERR_TRUNCATED_WRONG_VALUE,
+        "Incorrect datetime value: '0000-00-00 00:00:00.000000'".to_string(),
+    );
+    true
+}
+
+/// `DAYOFWEEK` / `DAYOFYEAR` treat a zero date (stored or numeric 0) as an
+/// invalid datetime: warn 1292 and return NULL.
+fn eval_day_of_week_or_year(
+    func: &FuncCallExpr,
+    schema: &[String],
+    row: &[Datum],
+    part: impl Fn(&Time) -> i64,
+) -> Result<Datum> {
+    if func.args.len() != 1 {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            format!("{} requires 1 argument", func.name),
+        ));
+    }
+    let value = eval_expr_with_row(&func.args[0], schema, row)?;
+    if value.is_null() {
+        return Ok(Datum::Null);
+    }
+    if zero_date_literal_warning(&value) {
+        return Ok(Datum::Null);
+    }
+    let mut t = datum_as_time(&value)?;
+    if matches!(t.tp, TimeType::Timestamp) {
+        t = utc_to_session_local(t)?;
+    }
+    if t.year == 0 && t.month == 0 && t.day == 0 {
+        push_warning(
+            ERR_TRUNCATED_WRONG_VALUE,
+            format!("Incorrect datetime value: '{t}'"),
+        );
+        return Ok(Datum::Null);
     }
     Ok(Datum::I64(part(&t)))
 }
@@ -9902,6 +10135,17 @@ fn eval_date_add_sub(
         }
         Err(err) => return Err(err),
     };
+    if matches!(base, Datum::Bytes(_))
+        && sql_mode_flag("NO_ZERO_DATE")
+        && (t.year == 0 || t.month == 0 || t.day == 0)
+    {
+        let text = String::from_utf8_lossy(&base.as_bytes()).into_owned();
+        push_warning(
+            sealdb_errno::ERR_TRUNCATED_WRONG_VALUE,
+            format!("Incorrect datetime value: '{text}'"),
+        );
+        return Ok(Datum::Null);
+    }
     if let Datum::Time(base_time) = &base {
         // Only a TIMESTAMP column is stored in UTC; DATE and DATETIME columns
         // are wall clocks and must not shift with the session time zone.
@@ -10621,6 +10865,23 @@ fn eval_in_list(expr: &InListExpr, schema: &[String], row: &[Datum]) -> Result<D
     }
     // `col IN (cast('a' AS BINARY), …)`: the whole list compares byte-wise,
     // like TiDB's binary collation, instead of under the column's `*_ci`.
+    // TiDB lowers a multi-value `BIT IN (negative, …)` list to an `in`
+    // function call and fails with 1582 (executor/executor_test.go
+    // TestBitColumnIn, `id in (-1, -2)`).
+    if matches!(left, Datum::Bit(_))
+        && expr.list.len() > 1
+        && expr.list.iter().all(|item| match item {
+            ExprNode::Unary(u) if u.op == Op::UnaryMinus => {
+                matches!(u.expr.as_ref(), ExprNode::Value(_))
+            }
+            _ => false,
+        })
+    {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+            "Incorrect parameter count in the call to native function 'in'",
+        ));
+    }
     let binary = is_binary_cast_expr(&expr.expr) || expr.list.iter().any(is_binary_cast_expr);
     let mut saw_null = false;
     for item in &expr.list {
@@ -11179,6 +11440,11 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
         if value.is_null() {
             return Ok(Datum::Null);
         }
+        if cast.json {
+            return Ok(json_serialize_datum(&json_value_from_expr(
+                &cast.expr, &value,
+            )));
+        }
         if let Some(code) = expr_binary_json_type_code(&cast.expr) {
             let bytes = match &value {
                 Datum::Bytes(b) | Datum::Bit(b) => b.clone(),
@@ -11598,7 +11864,17 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 if strict_dml() && current_dml_table().is_some() {
                     return Err(err);
                 }
-                push_warning(err.code, err.message);
+                let mut code = err.code;
+                let mut message = err.message;
+                if ft.tp == sealdb_types::field_type::TYPE_DATE {
+                    if let Some(rest) = message.strip_prefix("Incorrect date value") {
+                        message = format!("Incorrect datetime value{rest}");
+                    }
+                    if expr_is_compile_time_constant(&cast.expr) {
+                        code = sealdb_errno::ERR_TRUNCATED_WRONG_VALUE_CAST;
+                    }
+                }
+                push_warning(code, message);
                 Ok(Datum::Null)
             }
             Err(err) => Err(err),

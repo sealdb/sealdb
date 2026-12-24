@@ -13,7 +13,12 @@ use sealdb_util::collate::CollateMode;
 
 pub fn build_agg_func(func: &FuncCallExpr, collations: &[CollateMode]) -> Result<Box<dyn AggFunc>> {
     let mut agg: Box<dyn AggFunc> = match func.name.to_ascii_uppercase().as_str() {
-        "COUNT" if func.distinct => Box::new(Count::distinct()),
+        "COUNT" if func.distinct => {
+            let count = Count::distinct();
+            let json = func.args.len() == 1
+                && sealdb_expression::evaluator::expr_is_json(&func.args[0]);
+            Box::new(if json { count.with_json_distinct() } else { count })
+        }
         "COUNT" => Box::new(Count::new(func.args.is_empty())),
         "GROUP_CONCAT" => Box::new(
             GroupConcat::new(func.distinct)

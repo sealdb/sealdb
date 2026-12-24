@@ -35,7 +35,7 @@ pub use blacklist::{
     PlannerBlacklist, expr_contains_blacklisted_pushdown, expr_node_pushdown_disabled,
     expr_pushdown_disabled, normalize_expr_name, opt_rule_disabled, with_planner_blacklist,
 };
-pub use explain::{plan_cache_shape, plan_contains_apply};
+pub use explain::{plan_cache_shape, plan_contains_apply, set_track_aggregate_memory_usage};
 pub use foreign_key::{foreign_key_checks, with_foreign_key_checks};
 pub use natural_join::{expand_natural_joins, stmt_has_natural_join};
 pub use physical_plans::{DdlKind, JoinType, PhysicalPlan};
@@ -52,7 +52,8 @@ pub use planbuilder::{
     merged_star_visible_columns, normalize_bit_constants, normalize_comparison_literals,
     normalize_control_literals, normalize_enum_constants, push_topn_to_cop,
     set_join_reorder_through_sel, set_limit_push_down_threshold, set_limit_to_cop_hint,
-    set_opt_fix_control_52869, set_opt_partial_ordered_index_for_topn,
+    select_output_field_types, set_opt_fix_control_52869, set_opt_partial_ordered_index_for_topn,
+    setop_compare_field_types, unify_setop_field_types,
     take_index_lookup_pushdown_warnings, using_dropped_columns, with_agg_push_down,
     with_cost_model_version, with_derive_topn, with_dirty_tables, with_distsql_scan_concurrency,
     with_explicit_txn, with_force_inline_cte, with_hashagg_concurrency,

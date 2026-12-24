@@ -13,21 +13,45 @@ use std::cell::RefCell;
 thread_local! {
     /// Per-`ORDER BY` key collations (column FieldType), scoped around a sort.
     static ORDER_COLLATIONS: RefCell<Vec<CollateMode>> = const { RefCell::new(Vec::new()) };
+    /// Per-`ORDER BY` key JSON flags (MySQL JSON type precedence ordering).
+    static ORDER_JSON_KEYS: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Run `f` with per-key ORDER BY collations visible to `compare_rows`.
 pub fn with_order_collations<T>(modes: Vec<CollateMode>, f: impl FnOnce() -> T) -> T {
+    with_order_specs(modes, Vec::new(), f)
+}
+
+/// Run `f` with per-key ORDER BY collations and JSON-type flags visible.
+pub fn with_order_specs<T>(
+    modes: Vec<CollateMode>,
+    json_keys: Vec<bool>,
+    f: impl FnOnce() -> T,
+) -> T {
     ORDER_COLLATIONS.with(|cell| {
         let prev = cell.replace(modes);
-        let out = f();
-        *cell.borrow_mut() = prev;
-        out
+        ORDER_JSON_KEYS.with(|jcell| {
+            let prev_json = jcell.replace(json_keys);
+            let out = f();
+            *jcell.borrow_mut() = prev_json;
+            *cell.borrow_mut() = prev;
+            out
+        })
     })
 }
 
 /// Snapshot of the current per-key ORDER BY collations (for worker threads).
 pub fn order_collations_snapshot() -> Vec<CollateMode> {
     ORDER_COLLATIONS.with(|cell| cell.borrow().clone())
+}
+
+/// Snapshot of the current per-key ORDER BY JSON flags (for worker threads).
+pub fn order_json_keys_snapshot() -> Vec<bool> {
+    ORDER_JSON_KEYS.with(|cell| cell.borrow().clone())
+}
+
+fn order_key_is_json(idx: usize) -> bool {
+    ORDER_JSON_KEYS.with(|cell| cell.borrow().get(idx).copied().unwrap_or(false))
 }
 
 fn order_key_collation(idx: usize) -> CollateMode {
@@ -43,6 +67,8 @@ pub struct SortExec {
     by: Vec<ByItem>,
     /// Collation of each `ORDER BY` key (column collation when applicable).
     collations: Vec<CollateMode>,
+    /// Whether each `ORDER BY` key is a JSON column/expression.
+    json_keys: Vec<bool>,
     child: Box<dyn Executor>,
     mem_limit: usize,
     spilled: bool,
@@ -62,6 +88,17 @@ impl SortExec {
         Self::with_mem_limit(by, collations, child, mem_row_limit())
     }
 
+    pub fn with_collations_and_json(
+        by: Vec<ByItem>,
+        collations: Vec<CollateMode>,
+        json_keys: Vec<bool>,
+        child: Box<dyn Executor>,
+    ) -> Self {
+        let mut exec = Self::with_mem_limit(by, collations, child, mem_row_limit());
+        exec.json_keys = json_keys;
+        exec
+    }
+
     pub fn with_mem_limit(
         by: Vec<ByItem>,
         collations: Vec<CollateMode>,
@@ -71,6 +108,7 @@ impl SortExec {
         Self {
             by,
             collations,
+            json_keys: Vec::new(),
             child,
             mem_limit,
             spilled: false,
@@ -97,10 +135,11 @@ impl Executor for SortExec {
         self.emitted = true;
         let schema = self.child.schema().to_vec();
         let collations = self.collations.clone();
+        let json_keys = self.json_keys.clone();
         if std::env::var("SEALDB_DEBUG_SORT").is_ok() {
             eprintln!("SORTDBG open schema={schema:?} by={:?}", self.by);
         }
-        with_order_collations(collations, || {
+        with_order_specs(collations, json_keys, || {
             let mut buf = Vec::new();
             let mut runs: Vec<DataInDiskByRows> = Vec::new();
             while let Some(chunk) = self.child.next()? {
@@ -217,11 +256,20 @@ pub(crate) fn compare_rows(
         let lv = eval_order_key(&item.expr, schema, left);
         let rv = eval_order_key(&item.expr, schema, right);
         let ord = if matches!((&lv, &rv), (Datum::Bytes(_), Datum::Bytes(_))) {
-            sealdb_util::collate::compare_bytes(
-                order_key_collation(idx),
-                &lv.as_bytes(),
-                &rv.as_bytes(),
-            )
+            if order_key_is_json(idx)
+                && let (Ok(lj), Ok(rj)) = (
+                    serde_json::from_slice::<serde_json::Value>(&lv.as_bytes()),
+                    serde_json::from_slice::<serde_json::Value>(&rv.as_bytes()),
+                )
+            {
+                sealdb_expression::compare_json_values(&lj, &rj)
+            } else {
+                sealdb_util::collate::compare_bytes(
+                    order_key_collation(idx),
+                    &lv.as_bytes(),
+                    &rv.as_bytes(),
+                )
+            }
         } else {
             lv.compare(&rv)
         };

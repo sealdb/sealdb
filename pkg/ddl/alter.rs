@@ -3457,6 +3457,19 @@ fn convert_column_value(
     col_name: &str,
     reorg_warnings: &mut Vec<(i32, String)>,
 ) -> Result<sealdb_types::Datum> {
+    // An ENUM row stores the member ordinal; the invalid ordinal 0 (written by
+    // non-strict inserts of an unknown/empty label) stays 0 across a reorg
+    // instead of being re-mapped through its empty label text.
+    if old_ft.tp == sealdb_types::field_type::TYPE_ENUM
+        && ft.tp == sealdb_types::field_type::TYPE_ENUM
+        && let sealdb_types::Datum::Enum(enum_value) = value
+        && enum_value.number == 0
+    {
+        return Ok(sealdb_types::Datum::Enum(sealdb_types::EnumValue {
+            label: Vec::new(),
+            number: 0,
+        }));
+    }
     // A JSON source contributes its scalar form: a string is unquoted and a
     // number keeps its text (a boolean/object/array/`null` keeps the raw text
     // so the target's own error reports it).

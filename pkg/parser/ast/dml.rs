@@ -369,6 +369,8 @@ pub struct SelectStmt {
     pub distinct: bool,
     pub lock: SelectLock,
     pub lock_wait: SelectLockWait,
+    /// `FOR UPDATE OF t` / `FOR SHARE OF t`: lock only these table aliases.
+    pub lock_of: Vec<String>,
     pub with: Option<WithClause>,
     pub text: String,
     /// Synthesized planner scan for an `UPDATE` / `DELETE` child (its `text`

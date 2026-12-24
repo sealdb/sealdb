@@ -2,7 +2,7 @@ use crate::mdl::MdlTable;
 use crate::schema_checker;
 use sealdb_bindinfo::SessionBindingHandle;
 use sealdb_ddl::execute_ddl;
-use sealdb_errno::{ERR_LOCK_WAIT_TIMEOUT, ERR_UNKNOWN_ERROR, Error, Result};
+use sealdb_errno::{ERR_TABLE_LOCKED, ERR_UNKNOWN_ERROR, Error, Result};
 use sealdb_infoschema::InfoSchema;
 use sealdb_kv::{MemStorage, Storage};
 use sealdb_meta::{Job, JobState, Mutator, SequenceInfo, TableInfo};
@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// TiDB 8.5 default `sql_mode`.
+pub const DEFAULT_SQL_MODE: &str = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION";
 
 /// Domain-default system variables for `SET GLOBAL` / `@@GLOBAL.*` (MVB).
 /// New sessions copy these into session-local state at construction.
@@ -43,8 +46,7 @@ impl Default for GlobalSysVars {
     fn default() -> Self {
         Self {
             // TiDB 8.5 default: the MySQL 5.7 compatibility set TiDB ships with.
-            sql_mode: "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION"
-                .to_string(),
+            sql_mode: DEFAULT_SQL_MODE.to_string(),
             enable_auto_analyze: true,
             character_set_connection: "utf8mb4".to_string(),
             partition_prune_mode: "dynamic".to_string(),
@@ -469,15 +471,15 @@ impl Domain {
         // MySQL: LOCK TABLES releases previous locks for this session first.
         table.unlock_session(session_id);
         for (key, _write) in locks {
-            if let Some((holder, _)) = table.held.get(key)
+            if let Some((holder, write)) = table.held.get(key)
                 && *holder != session_id
             {
-                // MVB: any cross-session hold conflicts (MySQL allows multi-READ;
-                // SealDB serializes LOCK TABLES holders for simplicity).
+                let mode = if *write { "WRITE" } else { "READ" };
+                let name = key.rsplit('.').next().unwrap_or(key);
                 return Err(Error::new(
-                    ERR_LOCK_WAIT_TIMEOUT,
+                    ERR_TABLE_LOCKED,
                     format!(
-                        "Lock wait timeout exceeded; try restarting transaction (LOCK TABLES on {key})"
+                        "Table '{name}' was locked in {mode} by server: localhost session: {holder}"
                     ),
                 ));
             }

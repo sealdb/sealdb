@@ -809,6 +809,81 @@ fn is_zero_temporal_default(field_type: &FieldType, default: &str) -> bool {
     }
 }
 
+/// Parse `YYYY-MM-DD[ hh:mm:ss]` components from a default literal.
+fn temporal_default_date_parts(default: &str) -> Option<(u16, u16, u16)> {
+    let text = default.trim();
+    let text = text
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .unwrap_or(text)
+        .trim();
+    let date = text.split([' ', 'T']).next()?;
+    let mut parts = date.split('-');
+    let year = parts.next()?;
+    let month = parts.next()?;
+    let day = parts.next()?;
+    if parts.next().is_some()
+        || year.is_empty()
+        || month.is_empty()
+        || day.is_empty()
+        || !year.bytes().all(|b| b.is_ascii_digit())
+        || !month.bytes().all(|b| b.is_ascii_digit())
+        || !day.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((year.parse().ok()?, month.parse().ok()?, day.parse().ok()?))
+}
+
+fn days_in_month(year: u16, month: u16) -> u16 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+/// TiDB `checkColumnDefaultValue` for temporal literals: under strict mode
+/// `NO_ZERO_IN_DATE` rejects partial zero dates, and invalid calendar dates
+/// (e.g. `2999-02-30`) are 1067 unless `ALLOW_INVALID_DATES` is set.
+fn is_invalid_temporal_default(field_type: &FieldType, default: &str) -> bool {
+    if !matches!(field_type.tp, TYPE_DATE | TYPE_DATETIME | TYPE_TIMESTAMP) {
+        return false;
+    }
+    let strict = sealdb_expression::sql_mode_flag("STRICT_TRANS_TABLES")
+        || sealdb_expression::sql_mode_flag("STRICT_ALL_TABLES");
+    if !strict {
+        return false;
+    }
+    let Some((year, month, day)) = temporal_default_date_parts(default) else {
+        return false;
+    };
+    if sealdb_expression::sql_mode_flag("NO_ZERO_DATE") && year == 0 && month == 0 && day == 0 {
+        return true;
+    }
+    if sealdb_expression::sql_mode_flag("NO_ZERO_IN_DATE")
+        && (month == 0 || day == 0)
+    {
+        return true;
+    }
+    if month > 12 || day > 31 {
+        return true;
+    }
+    if month == 0 || day == 0 {
+        return false;
+    }
+    if day > days_in_month(year, month)
+        && !sealdb_expression::sql_mode_flag("ALLOW_INVALID_DATES")
+    {
+        return true;
+    }
+    false
+}
+
 fn is_decimal_type(field_type: &FieldType) -> bool {
     matches!(field_type.tp, TYPE_NEW_DECIMAL | TYPE_DECIMAL)
 }
@@ -929,6 +1004,15 @@ pub(crate) fn validate_sequence_default_type(name: &str, field_type: &FieldType)
     ))
 }
 
+/// `ALLOW_INVALID_DATES` accepts a calendar-invalid day that still has a
+/// syntactically valid month/day (`2999-02-30 00:00:00`).
+fn allow_invalid_calendar_default(text: &str) -> bool {
+    sealdb_expression::sql_mode_flag("ALLOW_INVALID_DATES")
+        && temporal_default_date_parts(text).is_some_and(|(_, month, day)| {
+            (1..=12).contains(&month) && (1..=31).contains(&day)
+        })
+}
+
 /// TiDB `validate_default_literal` for a column definition, aware of sequence
 /// expression defaults (which are not literals at all).
 pub(crate) fn validate_default_literal(
@@ -947,7 +1031,9 @@ pub(crate) fn validate_default_literal(
     }
     // TiDB `checkColumnDefaultValue`: in strict mode with `NO_ZERO_DATE`, a
     // DATE/DATETIME/TIMESTAMP default that evaluates to the zero time is 1067.
-    if is_zero_temporal_default(field_type, trimmed) {
+    if is_zero_temporal_default(field_type, trimmed)
+        || is_invalid_temporal_default(field_type, trimmed)
+    {
         return Err(Error::new(
             ERR_INVALID_DEFAULT,
             format!("Invalid default value for '{name}'"),
@@ -1051,8 +1137,12 @@ pub(crate) fn validate_default_literal(
             TYPE_DATE => {
                 sealdb_types::parse_date_literal(text).is_ok()
                     || sealdb_types::parse_datetime_literal(text).is_ok()
+                    || allow_invalid_calendar_default(text)
             }
-            TYPE_DATETIME | TYPE_TIMESTAMP => parse_datetime_default_literal(text).is_some(),
+            TYPE_DATETIME | TYPE_TIMESTAMP => {
+                parse_datetime_default_literal(text).is_some()
+                    || allow_invalid_calendar_default(text)
+            }
             TYPE_DURATION => {
                 normalize_duration_default(text, field_type.decimal.clamp(0, 6)).is_some()
             }

@@ -30,7 +30,7 @@ pub use evaluator::{
     allow_auto_increment_in_generated, allow_auto_random_explicit_insert, allow_write_row_id,
     block_encryption_mode, check_mb4_value, clear_binary_columns, clear_column_charsets,
     clear_float_columns, clear_warnings, client_charset_bytes, collation_ci, collation_mode,
-    column_base_is_binary, column_base_is_float, compare_under, connection_charset_bytes,
+    column_base_is_binary, column_base_is_float, compare_under, compare_json_values, connection_charset_bytes,
     current_db_name, current_last_insert_id, current_resource_group, current_role_identity,
     current_user_identity, datum_sql_cmp, datum_sql_eq, default_utf8mb4_collation,
     encode_result_data, encode_result_meta, eval_expr, eval_expr_with_row, eval_filter,
@@ -50,7 +50,8 @@ pub use evaluator::{
     window_concurrency, with_allow_auto_increment_in_generated,
     with_allow_auto_random_explicit_insert, with_allow_write_row_id, with_ambiguous_take_first,
     with_block_encryption_mode, with_charset_checks, with_collation, with_collation_ci,
-    with_current_db, with_default_expr_eval, with_div_by_zero_mode, with_index_dst_double,
+    with_current_db, with_default_expr_eval, with_div_by_zero_mode, with_field_list_column_context,
+    with_index_dst_double,
     with_insert_value_eval, with_sql_mode, with_statement_now, with_strict_dml,
     with_strict_double_type_check, with_strict_not_null_check, with_time_zone, with_user_vars,
 };

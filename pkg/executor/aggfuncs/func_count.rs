@@ -11,6 +11,7 @@ pub struct Count {
     distinct: bool,
     seen: HashSet<Vec<u8>>,
     collations: Vec<CollateMode>,
+    json_distinct: bool,
 }
 
 impl Count {
@@ -21,6 +22,7 @@ impl Count {
             distinct: false,
             seen: HashSet::new(),
             collations: Vec::new(),
+            json_distinct: false,
         }
     }
 
@@ -31,7 +33,45 @@ impl Count {
             distinct: true,
             seen: HashSet::new(),
             collations: Vec::new(),
+            json_distinct: false,
         }
+    }
+
+    pub fn with_json_distinct(mut self) -> Self {
+        self.json_distinct = true;
+        self
+    }
+
+    fn distinct_row_key(&self, values: &[Datum]) -> Option<Vec<u8>> {
+        if !self.json_distinct {
+            return distinct_key(values, &self.collations);
+        }
+        let mut key = Vec::new();
+        for value in values {
+            match value {
+                Datum::Null => return None,
+                Datum::Bytes(bytes) => {
+                    if let Ok(text) = std::str::from_utf8(bytes)
+                        && let Some(number) = sealdb_types::canonical_number_key(text)
+                    {
+                        key.push(b'n');
+                        key.extend_from_slice(&(number.len() as u64).to_le_bytes());
+                        key.extend_from_slice(number.as_bytes());
+                    } else {
+                        key.push(b's');
+                        key.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                        key.extend_from_slice(bytes);
+                    }
+                }
+                other => {
+                    let text = format!("{other:?}");
+                    key.push(b'o');
+                    key.extend_from_slice(&(text.len() as u64).to_le_bytes());
+                    key.extend_from_slice(text.as_bytes());
+                }
+            }
+        }
+        Some(key)
     }
 }
 
@@ -48,7 +88,7 @@ impl AggFunc for Count {
             return Ok(());
         }
         if self.distinct {
-            if let Some(key) = distinct_key(std::slice::from_ref(v), &self.collations)
+            if let Some(key) = self.distinct_row_key(std::slice::from_ref(v))
                 && self.seen.insert(key)
             {
                 self.count += 1;
@@ -76,7 +116,7 @@ impl AggFunc for Count {
             }
             return Ok(());
         }
-        if let Some(key) = distinct_key(values, &self.collations)
+        if let Some(key) = self.distinct_row_key(values)
             && self.seen.insert(key)
         {
             self.count += 1;

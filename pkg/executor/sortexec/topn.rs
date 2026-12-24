@@ -1,7 +1,7 @@
 // TopN heap + spill (TiDB pkg/executor/sortexec/topn.go).
 // Completeness wave / not this feature: parallel TopN workers.
 use crate::internal::exec::Executor;
-use crate::sortexec::sort::{compare_rows, with_order_collations};
+use crate::sortexec::sort::{compare_rows, with_order_specs};
 use crate::sortexec::sort_spill::{merge_runs_n, spill_sorted_run};
 use sealdb_errno::Result;
 use sealdb_parser::ast::ByItem;
@@ -15,6 +15,7 @@ use std::sync::Arc;
 pub struct TopNExec {
     by: Vec<ByItem>,
     collations: Vec<CollateMode>,
+    json_keys: Vec<bool>,
     limit: u64,
     offset: u64,
     child: Box<dyn Executor>,
@@ -38,6 +39,19 @@ impl TopNExec {
         Self::with_mem_limit(by, collations, limit, offset, child, mem_row_limit())
     }
 
+    pub fn with_collations_and_json(
+        by: Vec<ByItem>,
+        collations: Vec<CollateMode>,
+        json_keys: Vec<bool>,
+        limit: u64,
+        offset: u64,
+        child: Box<dyn Executor>,
+    ) -> Self {
+        let mut exec = Self::with_mem_limit(by, collations, limit, offset, child, mem_row_limit());
+        exec.json_keys = json_keys;
+        exec
+    }
+
     pub fn with_mem_limit(
         by: Vec<ByItem>,
         collations: Vec<CollateMode>,
@@ -49,6 +63,7 @@ impl TopNExec {
         Self {
             by,
             collations,
+            json_keys: Vec::new(),
             limit,
             offset,
             child,
@@ -85,7 +100,8 @@ impl Executor for TopNExec {
         let schema = self.child.schema().to_vec();
         let keep = self.keep();
         let collations = self.collations.clone();
-        with_order_collations(collations, || {
+        let json_keys = self.json_keys.clone();
+        with_order_specs(collations, json_keys, || {
             let rows = if keep <= self.mem_limit {
                 heap_topn(&mut *self.child, &self.by, &schema, keep)?
             } else {
