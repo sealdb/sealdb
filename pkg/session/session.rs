@@ -1563,6 +1563,25 @@ impl Session {
     /// Publish the `information_schema.processlist` row for the statement about
     /// to run on this thread.
     fn publish_process_info(&self, current_db: &str, stmt: &Statement, resource_group: &str) {
+        let stmt_sql = self
+            .current_stmt_sql
+            .lock()
+            .expect("session current stmt sql lock")
+            .clone();
+        let info = if stmt_sql.trim().is_empty() {
+            restore_sql(stmt)
+        } else {
+            stmt_sql
+                .trim()
+                .trim_end_matches(';')
+                .trim_end()
+                .to_string()
+        };
+        let state = if *self.autocommit.lock().expect("session autocommit lock") {
+            "autocommit".to_string()
+        } else {
+            String::new()
+        };
         sealdb_infoschema::infoschema::set_thread_process(
             sealdb_infoschema::infoschema::ProcessInfo {
                 id: self.session_id,
@@ -1571,8 +1590,8 @@ impl Session {
                 db: current_db.to_string(),
                 command: "Query".to_string(),
                 time: 0,
-                state: String::new(),
-                info: restore_sql(stmt),
+                state,
+                info,
                 resource_group: resource_group.to_string(),
             },
         );

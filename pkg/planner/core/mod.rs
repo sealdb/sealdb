@@ -3,6 +3,7 @@ pub mod apply;
 pub mod blacklist;
 pub mod cte;
 pub mod explain;
+pub mod explain_cascades_integration;
 pub mod explain_join_reorder2;
 pub mod explain_planner_issue;
 pub mod explain_physical_plan;

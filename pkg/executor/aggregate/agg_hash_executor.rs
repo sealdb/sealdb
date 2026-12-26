@@ -15,7 +15,7 @@ use sealdb_parser::format::RestoreCtx;
 use sealdb_types::Datum;
 use sealdb_util::chunk::{Chunk, DataInDiskByRows, mem_row_limit};
 use sealdb_util::collate::{CollateMode, key_bytes};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 // `Const` carries a `Datum`; boxing it would slow the hot per-row path.
 #[allow(clippy::large_enum_variant)]
@@ -524,7 +524,11 @@ impl HashAggExec {
         rows: Vec<Vec<Datum>>,
         emit_empty_scalar: bool,
     ) -> Result<()> {
-        let mut groups: BTreeMap<String, GroupState> = BTreeMap::new();
+        // TiDB's HashAgg emits groups in first-seen (insertion) order, which
+        // matters for unsorted `GROUP BY` goldens (e.g. nullable keys over an
+        // index scan vs a table scan).
+        let mut groups: Vec<GroupState> = Vec::new();
+        let mut group_index: HashMap<String, usize> = HashMap::new();
         let group_by = self.group_by.clone();
         let any_exprs = self.any_exprs.clone();
         let agg_inputs = self.agg_inputs.clone();
@@ -560,28 +564,28 @@ impl HashAggExec {
                         encode_group_key(&keys, &self.group_collations)
                     )
                 };
-                if !groups.contains_key(&map_key) {
+                let idx = if let Some(&idx) = group_index.get(&map_key) {
+                    idx
+                } else {
                     let any_vals = any_exprs
                         .iter()
                         .map(|expr| self.eval(expr, input_schema, &row))
                         .collect::<Result<Vec<_>>>()?;
-                    groups.insert(
-                        map_key.clone(),
-                        GroupState {
-                            keys,
-                            any_vals,
-                            aggs: self
-                                .agg_specs
-                                .iter()
-                                .zip(agg_collations.iter())
-                                .map(|(spec, collations)| build_agg_func(spec, collations))
-                                .collect::<Result<Vec<_>>>()?,
-                        },
-                    );
-                }
-                let group = groups
-                    .get_mut(&map_key)
-                    .expect("group just inserted or already present");
+                    let idx = groups.len();
+                    groups.push(GroupState {
+                        keys,
+                        any_vals,
+                        aggs: self
+                            .agg_specs
+                            .iter()
+                            .zip(agg_collations.iter())
+                            .map(|(spec, collations)| build_agg_func(spec, collations))
+                            .collect::<Result<Vec<_>>>()?,
+                    });
+                    group_index.insert(map_key, idx);
+                    idx
+                };
+                let group = &mut groups[idx];
                 for (values, agg) in inputs.iter().zip(group.aggs.iter_mut()) {
                     agg.update_row(values)?;
                 }
@@ -599,7 +603,7 @@ impl HashAggExec {
             }
             return Ok(());
         }
-        for group in groups.into_values() {
+        for group in groups {
             let GroupState {
                 keys,
                 any_vals,

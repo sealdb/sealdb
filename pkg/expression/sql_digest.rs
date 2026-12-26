@@ -94,10 +94,10 @@ pub fn normalize(sql: &str) -> String {
                     // Function name: TiDB restores it unquoted.
                     parts.push(word.to_ascii_lowercase());
                 } else {
-                    parts.push(format!("`{word}`"));
+                    parts.push(format!("`{}`", word.to_ascii_lowercase()));
                 }
             }
-            Token::QuotedName(name) => parts.push(format!("`{name}`")),
+            Token::QuotedName(name) => parts.push(format!("`{}`", name.to_ascii_lowercase())),
             Token::Variable(var) => parts.push(var.to_ascii_lowercase()),
             Token::Literal => parts.push("?".to_string()),
             Token::Punct(punct) => parts.push(punct.clone()),
@@ -365,6 +365,7 @@ fn is_keyword(word: &str) -> bool {
         "start",
         "table",
         "then",
+        "time",
         "to",
         "transaction",
         "true",
@@ -372,6 +373,7 @@ fn is_keyword(word: &str) -> bool {
         "unique",
         "update",
         "use",
+        "user",
         "using",
         "values",
         "view",

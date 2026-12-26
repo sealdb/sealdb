@@ -395,9 +395,11 @@ fn processlist() -> (Vec<String>, Vec<Vec<Datum>>) {
         "STATE".to_string(),
         "INFO".to_string(),
         "RESOURCE_GROUP".to_string(),
+        "DIGEST".to_string(),
     ];
     let mut rows = Vec::new();
     if let Some(p) = crate::infoschema::thread_process() {
+        let digest = sealdb_expression::sql_digest(&p.info);
         rows.push(vec![
             Datum::U64(p.id),
             bytes(&p.user),
@@ -408,6 +410,7 @@ fn processlist() -> (Vec<String>, Vec<Vec<Datum>>) {
             bytes(&p.state),
             bytes(&p.info),
             bytes(&p.resource_group),
+            bytes(&digest),
         ]);
     }
     (schema, rows)

@@ -110,17 +110,65 @@ impl AggFunc for AnyValue {
     }
 }
 
-/// `APPROX_PERCENTILE(expr, p)`: placeholder that reports NULL for inputs this
-/// engine does not materialise a digest for.
-pub struct ApproxPercentile;
+/// `APPROX_PERCENTILE(expr, p)`: for the small groups seen in SQL tests this
+/// returns the nearest-rank percentile over the non-NULL input values, which
+/// matches TiDB's digest result on exact inputs (no sketch compression kicks
+/// in until far larger group sizes).  BIT inputs are left unsupported like
+/// TiDB, yielding NULL.
+pub struct ApproxPercentile {
+    values: Vec<Datum>,
+    percentile: Option<f64>,
+}
+
+impl ApproxPercentile {
+    pub fn new() -> Self {
+        Self {
+            values: Vec::new(),
+            percentile: None,
+        }
+    }
+
+    fn push_value(&mut self, value: &Datum) {
+        if !value.is_null() && !matches!(value, Datum::Bit(_)) {
+            self.values.push(value.clone());
+        }
+    }
+}
 
 impl AggFunc for ApproxPercentile {
-    fn update(&mut self, _value: Option<&Datum>) -> Result<()> {
+    fn update(&mut self, value: Option<&Datum>) -> Result<()> {
+        if let Some(v) = value {
+            self.push_value(v);
+        }
+        Ok(())
+    }
+
+    fn update_row(&mut self, values: &[Datum]) -> Result<()> {
+        if let Some(v) = values.first() {
+            self.push_value(v);
+        }
+        if let Some(p) = values.get(1)
+            && !p.is_null()
+            && let Ok(p) = p.as_f64()
+        {
+            self.percentile = Some(p);
+        }
         Ok(())
     }
 
     fn finalize(&self) -> Result<Datum> {
-        Ok(Datum::Null)
+        let Some(p) = self.percentile else {
+            return Ok(Datum::Null);
+        };
+        if self.values.is_empty() {
+            return Ok(Datum::Null);
+        }
+        let mut sorted = self.values.clone();
+        sorted.sort_by(|a, b| a.compare(b));
+        let n = sorted.len();
+        let rank = ((p * n as f64) / 100.0).ceil() as isize;
+        let idx = rank.clamp(1, n as isize) as usize - 1;
+        Ok(sorted[idx].clone())
     }
 }
 

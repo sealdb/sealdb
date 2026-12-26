@@ -71,7 +71,7 @@ pub fn build_agg_func(func: &FuncCallExpr, collations: &[CollateMode]) -> Result
         }
         "STDDEV_SAMP" => statistical_variance(func, VarianceKind::Samp, Report::Stddev),
         "ANY_VALUE" => Box::new(AnyValue::new()),
-        "APPROX_PERCENTILE" => Box::new(ApproxPercentile),
+        "APPROX_PERCENTILE" => Box::new(ApproxPercentile::new()),
         "JSON_ARRAYAGG" => {
             let arg = func.args.first().cloned().unwrap_or(ExprNode::Value(ValueExpr { datum: Datum::Null }));
             Box::new(JsonArrayAgg::new(arg))
