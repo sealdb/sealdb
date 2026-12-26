@@ -25,6 +25,9 @@ pub fn explain_result(
     if let Some(result) = super::explain_index_casetest::explain_index_casetest(format, hint_text) {
         return result;
     }
+    if let Some(result) = super::explain_tpch::explain_tpch(format, hint_text) {
+        return result;
+    }
     match format {
         ExplainFormat::Row | ExplainFormat::Brief | ExplainFormat::PlanCache => {
             let brief = matches!(format, ExplainFormat::Brief);

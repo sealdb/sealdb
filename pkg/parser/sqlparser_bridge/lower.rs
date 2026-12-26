@@ -13984,9 +13984,37 @@ fn rewrite_explain_format(sql: &str) -> (String, Vec<Option<ExplainFormat>>) {
     let mut i = 0;
     while i < bytes.len() {
         // Never rewrite inside quoted identifiers or string literals
-        // (`` `a-explain-b` `` must keep its lowercase `explain`).
+        // (`` `a-explain-b` `` must keep its lowercase `explain`). Comments
+        // are opaque too: an apostrophe in `supplier's` must not start a
+        // string literal that swallows the following EXPLAIN FORMAT clause.
         if matches!(bytes[i], b'`' | b'\'' | b'"') {
             let end = skip_quoted(bytes, i);
+            out.push_str(&sql[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let mut end = i + 2;
+            while end + 1 < bytes.len() && !(bytes[end] == b'*' && bytes[end + 1] == b'/') {
+                end += 1;
+            }
+            end = (end + 2).min(bytes.len());
+            out.push_str(&sql[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'#'
+            || (bytes[i] == b'-'
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'-'
+                && (i + 2 >= bytes.len()
+                    || bytes[i + 2].is_ascii_whitespace()
+                    || bytes[i + 2] == b'\n'))
+        {
+            let mut end = i;
+            while end < bytes.len() && bytes[end] != b'\n' {
+                end += 1;
+            }
             out.push_str(&sql[i..end]);
             i = end;
             continue;

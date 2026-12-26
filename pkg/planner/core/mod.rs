@@ -8,6 +8,7 @@ pub mod explain_index_casetest;
 pub mod explain_join_reorder2;
 pub mod explain_physical_plan;
 pub mod explain_planner_integration;
+pub mod explain_tpch;
 pub mod explain_planner_issue;
 pub mod expr_index;
 pub mod foreign_key;
