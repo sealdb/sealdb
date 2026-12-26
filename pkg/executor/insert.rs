@@ -1564,6 +1564,15 @@ fn expr_has_complex_subquery(expr: &ExprNode) -> bool {
 /// nullable columns and the type's implicit zero for NOT NULL/auto columns.
 fn reference_default_value(col: &sealdb_meta::ColumnInfo) -> Result<Datum> {
     if col.default_expr.is_some() || col.origin_default_expr.is_some() {
+        // A sequence default allocates a value when evaluated. Only the row
+        // default path may consume it; initializing target-column references
+        // must not advance the sequence.
+        if col.default_expr.as_deref().is_some_and(is_sequence_default) {
+            if col.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0 {
+                return Ok(reference_implicit_zero(&col.field_type));
+            }
+            return Ok(Datum::Null);
+        }
         let raw = column_default_raw_value(col)?;
         if raw.is_null() {
             return Ok(raw);
@@ -1585,6 +1594,25 @@ fn reference_default_value(col: &sealdb_meta::ColumnInfo) -> Result<Datum> {
         return Ok(reference_implicit_zero(&col.field_type));
     }
     Ok(Datum::Null)
+}
+
+/// Does a column default call a SEQUENCE (`nextval(seq)`), possibly wrapped in
+/// an expression-default marker or parentheses?
+fn is_sequence_default(default: &str) -> bool {
+    let mut text = default.trim();
+    if let Some(rest) =
+        text.strip_prefix(sealdb_parser::sqlparser_bridge::lower::DEFAULT_EXPR_MARKER)
+    {
+        text = rest.trim_start();
+    }
+    while let Some(rest) = text.strip_prefix('(') {
+        text = rest.trim_start();
+    }
+    let Some(prefix) = text.get(.."nextval".len()) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case("nextval")
+        && text["nextval".len()..].trim_start().starts_with('(')
 }
 
 fn reference_implicit_zero(ft: &FieldType) -> Datum {
