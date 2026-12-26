@@ -13845,6 +13845,10 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
                             format!("BIGINT UNSIGNED value is out of range in '{trimmed}'"),
                         ));
                     }
+                    push_warning(
+                        ERR_TRUNCATED_WRONG_VALUE,
+                        format!("Truncated incorrect INTEGER value: '{trimmed}'"),
+                    );
                     return Ok(Datum::U64(u64::MAX));
                 }
                 return Ok(Datum::U64(mag as u64));
