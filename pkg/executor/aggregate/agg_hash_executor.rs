@@ -723,8 +723,24 @@ impl HashAggExec {
                         row.push(keys.get(idx).cloned().unwrap_or(Datum::Null));
                     }
                     for (idx, spec) in self.agg_specs.iter().enumerate() {
-                        schema.push(restore_expr(&ExprNode::Func(spec.clone())));
-                        row.push(finals.get(idx).cloned().unwrap_or(Datum::Null));
+                        let name = restore_expr(&ExprNode::Func(spec.clone()));
+                        let value = finals.get(idx).cloned().unwrap_or(Datum::Null);
+                        schema.push(name.clone());
+                        row.push(value.clone());
+                        // `GROUP_CONCAT` arguments are qualified with their
+                        // source table for warning labels, while a nested
+                        // aggregate rewritten out of a SELECT expression still
+                        // carries the unqualified spelling. Register that form
+                        // too so `upper(group_concat(distinct value))` binds.
+                        let bare = bare_agg_restore(spec);
+                        if !bare.eq_ignore_ascii_case(&name)
+                            && !schema[..schema.len() - 1]
+                                .iter()
+                                .any(|n| n.eq_ignore_ascii_case(&bare))
+                        {
+                            schema.push(bare);
+                            row.push(value);
+                        }
                     }
                     eval_expr_with_row(expr, &schema, &row)?
                 }
@@ -747,9 +763,17 @@ impl HashAggExec {
         }
         for (idx, spec) in self.agg_specs.iter().enumerate() {
             let name = restore_expr(&ExprNode::Func(spec.clone()));
+            let value = finals.get(idx).cloned().unwrap_or(Datum::Null);
             if !eval_schema.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
-                eval_schema.push(name);
-                eval_row.push(finals.get(idx).cloned().unwrap_or(Datum::Null));
+                eval_schema.push(name.clone());
+                eval_row.push(value.clone());
+            }
+            let bare = bare_agg_restore(spec);
+            if !bare.eq_ignore_ascii_case(&name)
+                && !eval_schema.iter().any(|c| c.eq_ignore_ascii_case(&bare))
+            {
+                eval_schema.push(bare);
+                eval_row.push(value);
             }
         }
         for (i, expr) in deferred {
@@ -833,6 +857,17 @@ fn collect_aggs(expr: &ExprNode) -> Vec<FuncCallExpr> {
     let mut out = Vec::new();
     walk_aggs(expr, &mut out);
     out
+}
+
+/// Restore an aggregate call as written without the source-table qualifier
+/// that the aggregate executor adds to a single-table `GROUP_CONCAT` argument.
+fn bare_agg_restore(spec: &FuncCallExpr) -> String {
+    let mut bare = spec.clone();
+    if let Some(ExprNode::Column(col)) = bare.args.first_mut() {
+        col.schema = None;
+        col.table = None;
+    }
+    restore_expr(&ExprNode::Func(bare))
 }
 
 fn walk_aggs(expr: &ExprNode, out: &mut Vec<FuncCallExpr>) {

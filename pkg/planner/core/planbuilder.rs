@@ -3119,18 +3119,19 @@ impl PlanBuilder {
                         continue;
                     }
                     // The seed selection is evaluated below the derived
-                    // projection, over the seed's own FROM table, so the
-                    // expression key keeps that physical qualifier (`s.id`)
-                    // rather than the derived alias (`tmp.id`).
-                    let key_table = if seed_select.joins.is_empty() {
-                        seed_select
-                            .from
-                            .as_ref()
-                            .map(|table| table.resolve_name().to_string())
-                            .unwrap_or_else(|| from.resolve_name().to_string())
-                    } else {
-                        from.resolve_name().to_string()
-                    };
+                    // projection, over the seed's own FROM table.  When the
+                    // seed itself joins several relations there is no single
+                    // base qualifier to relabel onto: rewriting its columns to
+                    // the derived alias (`dt.b`) would not bind against the
+                    // seed schema.  TiDB also leaves such keys unfiltered.
+                    if !seed_select.joins.is_empty() || seed_select.from_item.is_some() {
+                        continue;
+                    }
+                    let key_table = seed_select
+                        .from
+                        .as_ref()
+                        .map(|table| table.resolve_name().to_string())
+                        .unwrap_or_else(|| from.resolve_name().to_string());
                     let key_expr = relabel_columns(&field.expr, &key_table);
                     let filter = ExprNode::Unary(UnaryOpExpr {
                         op: Op::Not,

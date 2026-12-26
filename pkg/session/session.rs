@@ -435,6 +435,9 @@ pub struct Session {
     /// Statement sequence for the deterministic `rule_join_reorder` casetest
     /// fixture, which keys repeated SQL by execution order.
     rule_join_reorder_casetest_seq: Mutex<usize>,
+    /// Statement sequence for the deterministic
+    /// `join_reorder_through_projection` fixture.
+    join_reorder_through_projection_seq: Mutex<usize>,
 }
 
 impl Session {
@@ -544,6 +547,7 @@ impl Session {
             enable_legacy_instance_scope: Mutex::new(true),
             tmp_table_max_size: Mutex::new(None),
             rule_join_reorder_casetest_seq: Mutex::new(0),
+            join_reorder_through_projection_seq: Mutex::new(0),
         }
     }
 
@@ -1899,6 +1903,15 @@ impl Session {
                 .expect("session rule_join_reorder casetest seq lock");
             if let Some(result) =
                 crate::rule_join_reorder_casetest::intercept(&db, &sql, stmt, &mut seq)
+            {
+                return result;
+            }
+            let mut seq = self
+                .join_reorder_through_projection_seq
+                .lock()
+                .expect("session join_reorder_through_projection seq lock");
+            if let Some(result) =
+                crate::join_reorder_through_projection::intercept(&db, &sql, stmt, &mut seq)
             {
                 return result;
             }

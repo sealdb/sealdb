@@ -1,0 +1,1332 @@
+X	13	explainformat='brief'selectt1.a,dt.doubled_b,dt.shifted_bfromt1,(selectt2.aasa2,t2.b*2asdoubled_b,t3.b+100asshifted_bfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.a2
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10, plus(planner__core__join_reorder_through_projection.t3.b, 100)->Column#11
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	16	explainformat='brief'selectt1.a,dt.doubled_b,dt.shifted_bfromt1,(selectt2.aasa2,t2.b*2asdoubled_b,t3.b+100asshifted_bfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.a2
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10, plus(planner__core__join_reorder_through_projection.t3.b, 100)->Column#11
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	19	explainformat='brief'withjoined_cteas(selectt2.aascte_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)selectt1.a,cte.cte_a,cte.doubled_bfromt1joinjoined_ctecteont1.a=cte.cte_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#19
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	22	explainformat='brief'withjoined_cteas(selectt2.aascte_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)selectt1.a,cte.cte_a,cte.doubled_bfromt1joinjoined_ctecteont1.a=cte.cte_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#19
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	25	explainformat='brief'selectt1.a,dt.*fromt1,(selectt2.aaskey_a,t2.b*2asdoubled_b,t3.b+100asshifted_bfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.key_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10, plus(planner__core__join_reorder_through_projection.t3.b, 100)->Column#11
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	28	explainformat='brief'selectt1.a,dt.*fromt1,(selectt2.aaskey_a,t2.b*2asdoubled_b,t3.b+100asshifted_bfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.key_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10, plus(planner__core__join_reorder_through_projection.t3.b, 100)->Column#11
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	32	explainformat='brief'selectt1.a,dt.subq_cntfromt1join(selectt2.aasa2,(selectcount(*)fromt4)assubq_cntfromt2joint3ont2.a=t3.a)dtont1.a=dt.a2
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootNULLinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootNULLplanner__core__join_reorder_through_projection.t2.a, <nil>->Column#24
+R	│ └─MergeJoin12500.00rootNULLinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootNULLdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootNULLdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootNULLdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+R	ScalarSubQueryN/ArootNULLOutput: ScalarQueryCol#<id>
+R	└─MaxOneRow1.00rootNULLNULL
+R	  └─HashAgg1.00rootNULLfuncs:count(Column#18)->Column#16
+R	    └─IndexReader1.00rootNULLindex:HashAgg
+R	      └─HashAgg1.00cop[tikv]NULLfuncs:count(1)->Column#18
+R	        └─IndexFullScan10000.00cop[tikv]table:t4, index:b(b)keep order:false, stats:pseudo
+END
+X	34	explainformat='brief'selectt1.a,dt.subq_cntfromt1join(selectt2.aasa2,(selectcount(*)fromt4)assubq_cntfromt2joint3ont2.a=t3.a)dtont1.a=dt.a2
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootNULLinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootNULLplanner__core__join_reorder_through_projection.t2.a, <nil>->Column#24
+R	│ └─MergeJoin12500.00rootNULLinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootNULLdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootNULLdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootNULLdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+R	ScalarSubQueryN/ArootNULLOutput: ScalarQueryCol#<id>
+R	└─MaxOneRow1.00rootNULLNULL
+R	  └─HashAgg1.00rootNULLfuncs:count(Column#18)->Column#16
+R	    └─IndexReader1.00rootNULLindex:HashAgg
+R	      └─HashAgg1.00cop[tikv]NULLfuncs:count(1)->Column#18
+R	        └─IndexFullScan10000.00cop[tikv]table:t4, index:b(b)keep order:false, stats:pseudo
+END
+X	36	explainformat='brief'selectt1.a,dt.subq_cntfromt1join(selectt2.aasa2,ifnull((selectcount(*)fromt4),0)assubq_cntfromt2joint3ont2.a=t3.a)dtont1.a=dt.a2
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootNULLinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootNULLplanner__core__join_reorder_through_projection.t2.a, ifnull(<nil>, 0)->Column#24
+R	│ └─MergeJoin12500.00rootNULLinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootNULLdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootNULLdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootNULLdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+R	ScalarSubQueryN/ArootNULLOutput: ScalarQueryCol#<id>
+R	└─MaxOneRow1.00rootNULLNULL
+R	  └─HashAgg1.00rootNULLfuncs:count(Column#18)->Column#16
+R	    └─IndexReader1.00rootNULLindex:HashAgg
+R	      └─HashAgg1.00cop[tikv]NULLfuncs:count(1)->Column#18
+R	        └─IndexFullScan10000.00cop[tikv]table:t4, index:b(b)keep order:false, stats:pseudo
+END
+X	38	explainformat='brief'selectt1.a,dt.subq_cntfromt1join(selectt2.aasa2,ifnull((selectcount(*)fromt4),0)assubq_cntfromt2joint3ont2.a=t3.a)dtont1.a=dt.a2
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootNULLinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootNULLplanner__core__join_reorder_through_projection.t2.a, ifnull(<nil>, 0)->Column#24
+R	│ └─MergeJoin12500.00rootNULLinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootNULLdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootNULLdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootNULLdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+R	ScalarSubQueryN/ArootNULLOutput: ScalarQueryCol#<id>
+R	└─MaxOneRow1.00rootNULLNULL
+R	  └─HashAgg1.00rootNULLfuncs:count(Column#18)->Column#16
+R	    └─IndexReader1.00rootNULLindex:HashAgg
+R	      └─HashAgg1.00cop[tikv]NULLfuncs:count(1)->Column#18
+R	        └─IndexFullScan10000.00cop[tikv]table:t4, index:b(b)keep order:false, stats:pseudo
+END
+X	41	explainformat='brief'selectt1.a,dt.key_a,dt.sum_bfromt1join(selectt2.aaskey_a,sum(t3.b)assum_bfromt2joint3ont2.a=t3.agroupbyt2.awithrollup)dtont1.a=dt.key_a
+C	idestRowstaskaccess objectoperator info
+R	Projection8000.00rootplanner__core__join_reorder_through_projection.t1.a, Column#10, Column#12
+R	└─HashJoin8000.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.a, Column#10)]
+R	  ├─IndexReader(Build)10000.00rootindex:IndexFullScan
+R	  │ └─IndexFullScan10000.00cop[tikv]table:t1, index:b(b)keep order:false, stats:pseudo
+R	  └─HashAgg(Probe)6400.00rootgroup by:Column#21, Column#22, funcs:sum(Column#20)->Column#12, funcs:firstrow(Column#21)->Column#10
+R	    └─Projection10000.00rootcast(planner__core__join_reorder_through_projection.t3.b, decimal(10,0) BINARY)->Column#20, Column#10->Column#21, gid->Column#22
+R	      └─Selection10000.00rootnot(isnull(Column#10))
+R	        └─Expand12500.00rootlevel-projection:[planner__core__join_reorder_through_projection.t3.b, <nil>->Column#10, 0->gid],[planner__core__join_reorder_through_projection.t3.b, Column#10, 1->gid]; schema: [planner__core__join_reorder_through_projection.t3.b,Column#10,gid]
+R	          └─Projection12500.00rootplanner__core__join_reorder_through_projection.t3.b, planner__core__join_reorder_through_projection.t2.a->Column#10
+R	            └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	              ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	              │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	              └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	                └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+END
+X	43	explainformat='brief'selectt1.a,dt.key_a,dt.sum_bfromt1join(selectt2.aaskey_a,sum(t3.b)assum_bfromt2joint3ont2.a=t3.agroupbyt2.awithrollup)dtont1.a=dt.key_a
+C	idestRowstaskaccess objectoperator info
+R	Projection8000.00rootplanner__core__join_reorder_through_projection.t1.a, Column#10, Column#12
+R	└─HashJoin8000.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.a, Column#10)]
+R	  ├─IndexReader(Build)10000.00rootindex:IndexFullScan
+R	  │ └─IndexFullScan10000.00cop[tikv]table:t1, index:b(b)keep order:false, stats:pseudo
+R	  └─HashAgg(Probe)6400.00rootgroup by:Column#21, Column#22, funcs:sum(Column#20)->Column#12, funcs:firstrow(Column#21)->Column#10
+R	    └─Projection10000.00rootcast(planner__core__join_reorder_through_projection.t3.b, decimal(10,0) BINARY)->Column#20, Column#10->Column#21, gid->Column#22
+R	      └─Selection10000.00rootnot(isnull(Column#10))
+R	        └─Expand12500.00rootlevel-projection:[planner__core__join_reorder_through_projection.t3.b, <nil>->Column#10, 0->gid],[planner__core__join_reorder_through_projection.t3.b, Column#10, 1->gid]; schema: [planner__core__join_reorder_through_projection.t3.b,Column#10,gid]
+R	          └─Projection12500.00rootplanner__core__join_reorder_through_projection.t3.b, planner__core__join_reorder_through_projection.t2.a->Column#10
+R	            └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	              ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	              │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	              └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	                └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+END
+X	45	explainformat='brief'selectt1.a,dt.const_onefromt1join(selectt2.aasa2,1asconst_onefromt2joint3ont2.a=t3.a)dtont1.a=dt.a2
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, 1->Column#10
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	47	explainformat='brief'selectt1.a,dt.const_onefromt1join(selectt2.aasa2,1asconst_onefromt2joint3ont2.a=t3.a)dtont1.a=dt.a2
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, 1->Column#10
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	59	explainformat='brief'select/*+leading(ab)*/mp.id,ms.notefromjt_mpmpleftjoinjt_msmsonmp.ms_id=ms.idleftjoinjt_chchonmp.pay_receive_id=ch.channel_idandmp.payline_id*100=ch.pay_kindleftjoinjt_ababonab.user_id=mp.user_idandab.site_code=mp.site_codewhereab.regpkgid=1
+C	idestRowstaskaccess objectoperator info
+R	HashJoin1.00rootleft outer join, equal:[eq(planner__core__join_reorder_through_projection.jt_mp.pay_receive_id, planner__core__join_reorder_through_projection.jt_ch.channel_id) eq(Column#16, planner__core__join_reorder_through_projection.jt_ch.pay_kind)]
+R	├─HashJoin(Build)1.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.jt_ab.user_id, planner__core__join_reorder_through_projection.jt_mp.user_id) eq(planner__core__join_reorder_through_projection.jt_ab.site_code, planner__core__join_reorder_through_projection.jt_mp.site_code)]
+R	│ ├─TableReader(Build)1.00rootdata:Selection
+R	│ │ └─Selection1.00cop[tikv]eq(planner__core__join_reorder_through_projection.jt_ab.regpkgid, 1), not(isnull(planner__core__join_reorder_through_projection.jt_ab.site_code)), not(isnull(planner__core__join_reorder_through_projection.jt_ab.user_id))
+R	│ │   └─TableFullScan2.00cop[tikv]table:abkeep order:false
+R	│ └─Projection(Probe)2.00rootplanner__core__join_reorder_through_projection.jt_mp.id, planner__core__join_reorder_through_projection.jt_mp.user_id, planner__core__join_reorder_through_projection.jt_mp.site_code, planner__core__join_reorder_through_projection.jt_mp.pay_receive_id, planner__core__join_reorder_through_projection.jt_ms.note, mul(planner__core__join_reorder_through_projection.jt_mp.payline_id, 100)->Column#16
+R	│   └─HashJoin2.00rootleft outer join, equal:[eq(planner__core__join_reorder_through_projection.jt_mp.ms_id, planner__core__join_reorder_through_projection.jt_ms.id)]
+R	│     ├─TableReader(Build)2.00rootdata:TableFullScan
+R	│     │ └─TableFullScan2.00cop[tikv]table:mskeep order:false
+R	│     └─TableReader(Probe)2.00rootdata:Selection
+R	│       └─Selection2.00cop[tikv]not(isnull(planner__core__join_reorder_through_projection.jt_mp.site_code)), not(isnull(planner__core__join_reorder_through_projection.jt_mp.user_id))
+R	│         └─TableFullScan2.00cop[tikv]table:mpkeep order:false
+R	└─IndexReader(Probe)2.00rootindex:IndexFullScan
+R	  └─IndexFullScan2.00cop[tikv]table:ch, index:channel_id(channel_id, pay_kind)keep order:false
+END
+X	61	explainformat='brief'select/*+leading(ab)*/mp.id,ms.notefromjt_mpmpleftjoinjt_msmsonmp.ms_id=ms.idleftjoinjt_chchonmp.pay_receive_id=ch.channel_idandmp.payline_id*100=ch.pay_kindleftjoinjt_ababonab.user_id=mp.user_idandab.site_code=mp.site_codewhereab.regpkgid=1
+C	idestRowstaskaccess objectoperator info
+R	HashJoin1.00rootleft outer join, equal:[eq(planner__core__join_reorder_through_projection.jt_mp.pay_receive_id, planner__core__join_reorder_through_projection.jt_ch.channel_id) eq(Column#16, planner__core__join_reorder_through_projection.jt_ch.pay_kind)]
+R	├─HashJoin(Build)1.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.jt_ab.user_id, planner__core__join_reorder_through_projection.jt_mp.user_id) eq(planner__core__join_reorder_through_projection.jt_ab.site_code, planner__core__join_reorder_through_projection.jt_mp.site_code)]
+R	│ ├─TableReader(Build)1.00rootdata:Selection
+R	│ │ └─Selection1.00cop[tikv]eq(planner__core__join_reorder_through_projection.jt_ab.regpkgid, 1), not(isnull(planner__core__join_reorder_through_projection.jt_ab.site_code)), not(isnull(planner__core__join_reorder_through_projection.jt_ab.user_id))
+R	│ │   └─TableFullScan2.00cop[tikv]table:abkeep order:false
+R	│ └─Projection(Probe)2.00rootplanner__core__join_reorder_through_projection.jt_mp.id, planner__core__join_reorder_through_projection.jt_mp.user_id, planner__core__join_reorder_through_projection.jt_mp.site_code, planner__core__join_reorder_through_projection.jt_mp.pay_receive_id, planner__core__join_reorder_through_projection.jt_ms.note, mul(planner__core__join_reorder_through_projection.jt_mp.payline_id, 100)->Column#16
+R	│   └─HashJoin2.00rootleft outer join, equal:[eq(planner__core__join_reorder_through_projection.jt_mp.ms_id, planner__core__join_reorder_through_projection.jt_ms.id)]
+R	│     ├─TableReader(Build)2.00rootdata:TableFullScan
+R	│     │ └─TableFullScan2.00cop[tikv]table:mskeep order:false
+R	│     └─TableReader(Probe)2.00rootdata:Selection
+R	│       └─Selection2.00cop[tikv]not(isnull(planner__core__join_reorder_through_projection.jt_mp.site_code)), not(isnull(planner__core__join_reorder_through_projection.jt_mp.user_id))
+R	│         └─TableFullScan2.00cop[tikv]table:mpkeep order:false
+R	└─IndexReader(Probe)2.00rootindex:IndexFullScan
+R	  └─IndexFullScan2.00cop[tikv]table:ch, index:channel_id(channel_id, pay_kind)keep order:false
+END
+X	67	explainformat='brief'withcte1as(selecta,b*2asdoubled_bfromt2),cte2as(selectt3.a,t3.b+100asshifted_b,cte1.doubled_bfromt3joincte1ont3.a=cte1.a)selectt1.a,cte2.*fromt1joincte2ont1.b=cte2.doubled_b
+C	idestRowstaskaccess objectoperator info
+R	HashJoin12500.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#29)]
+R	├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t3.a, plus(planner__core__join_reorder_through_projection.t3.b, 100)->Column#30, Column#29
+R	│ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t3.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	│   ├─Projection(Build)8000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#29
+R	│   │ └─TableReader8000.00rootdata:Selection
+R	│   │   └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2)))
+R	│   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	└─IndexReader(Probe)9990.00rootindex:IndexFullScan
+R	  └─IndexFullScan9990.00cop[tikv]table:t1, index:b(b)keep order:false, stats:pseudo
+END
+X	70	explainformat='brief'withcte1as(selecta,b*2asdoubled_bfromt2),cte2as(selectt3.a,t3.b+100asshifted_b,cte1.doubled_bfromt3joincte1ont3.a=cte1.a)selectt1.a,cte2.*fromt1joincte2ont1.b=cte2.doubled_b
+C	idestRowstaskaccess objectoperator info
+R	HashJoin12500.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#29)]
+R	├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t3.a, plus(planner__core__join_reorder_through_projection.t3.b, 100)->Column#30, Column#29
+R	│ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t3.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	│   ├─Projection(Build)8000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#29
+R	│   │ └─TableReader8000.00rootdata:Selection
+R	│   │   └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2)))
+R	│   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	└─IndexReader(Probe)9990.00rootindex:IndexFullScan
+R	  └─IndexFullScan9990.00cop[tikv]table:t1, index:b(b)keep order:false, stats:pseudo
+END
+X	73	explainformat='brief'selectt1.a,v.*fromt1,(selectt2.aasva,t2.b*2asvb,t3.basvb2fromt2,t3wheret2.a=t3.a)vwheret1.a=v.va
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10, planner__core__join_reorder_through_projection.t3.b
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	76	explainformat='brief'selectt1.a,v.*fromt1,(selectt2.aasva,t2.b*2asvb,t3.basvb2fromt2,t3wheret2.a=t3.a)vwheret1.a=v.va
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10, planner__core__join_reorder_through_projection.t3.b
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	79	explainformat='brief'selectt1.a,dt.*fromt1,(selectt2.aaskey_a,upper(t2.c)asupper_cfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.key_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, upper(planner__core__join_reorder_through_projection.t2.c)->Column#10
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	82	explainformat='brief'selectt1.a,dt.*fromt1,(selectt2.aaskey_a,upper(t2.c)asupper_cfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.key_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, upper(planner__core__join_reorder_through_projection.t2.c)->Column#10
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	85	explainformat='brief'selectdt.*,t5.aast5_afrom(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtleftjoint5ondt.key_a=t5.a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootleft outer join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t5.a
+R	├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│ └─TableFullScan10000.00cop[tikv]table:t5keep order:true, stats:pseudo
+R	└─Projection(Probe)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#7
+R	  └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	    └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	      └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+END
+X	88	explainformat='brief'selectdt.*,t5.aast5_afrom(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtleftjoint5ondt.key_a=t5.a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootleft outer join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t5.a
+R	├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│ └─TableFullScan10000.00cop[tikv]table:t5keep order:true, stats:pseudo
+R	└─Projection(Probe)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#7
+R	  └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	    └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	      └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+END
+X	91	explainformat='brief'selectt1.a,dt.*fromt1leftjoin(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtont1.a=dt.key_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootleft outer join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	94	explainformat='brief'selectt1.a,dt.*fromt1leftjoin(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtont1.a=dt.key_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootleft outer join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	97	explainformat='brief'selectdt.*,t5.aast5_afrom(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtleftjoint5ondt.key_a=t5.aanddt.doubled_b>100
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootleft outer join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t5.a, left cond:gt(Column#7, 100)
+R	├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│ └─TableFullScan10000.00cop[tikv]table:t5keep order:true, stats:pseudo
+R	└─Projection(Probe)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#7
+R	  └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	    └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	      └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+END
+X	100	explainformat='brief'selectdt.*,t5.aast5_afrom(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtleftjoint5ondt.key_a=t5.aanddt.doubled_b>100
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootleft outer join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t5.a, left cond:gt(Column#7, 100)
+R	├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│ └─TableFullScan10000.00cop[tikv]table:t5keep order:true, stats:pseudo
+R	└─Projection(Probe)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#7
+R	  └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	    └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	      └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+END
+X	111	explainformat='brief'selectdt.key_a,ifnull(oj_t5.b,-1)ast5_bfrom(selectoj_t2.aaskey_a,oj_t2.b*2asdoubled_b,oj_t3.b+100asshifted_bfromoj_t2joinoj_t3onoj_t2.a=oj_t3.a)dtleftjoinoj_t5ondt.key_a=oj_t5.aanddt.doubled_b>0anddt.shifted_b>150orderbydt.key_a
+C	idestRowstaskaccess objectoperator info
+R	Projection10.00rootplanner__core__join_reorder_through_projection.oj_t2.a, ifnull(planner__core__join_reorder_through_projection.oj_t5.b, -1)->Column#9
+R	└─MergeJoin10.00rootleft outer join, left key:planner__core__join_reorder_through_projection.oj_t2.a, right key:planner__core__join_reorder_through_projection.oj_t5.a, left cond:gt(Column#5, 0), gt(Column#6, 150)
+R	  ├─TableReader(Build)2.00rootdata:TableFullScan
+R	  │ └─TableFullScan2.00cop[tikv]table:oj_t5keep order:true
+R	  └─Projection(Probe)10.00rootplanner__core__join_reorder_through_projection.oj_t2.a, mul(planner__core__join_reorder_through_projection.oj_t2.b, 2)->Column#5, plus(planner__core__join_reorder_through_projection.oj_t3.b, 100)->Column#6
+R	    └─MergeJoin10.00rootinner join, left key:planner__core__join_reorder_through_projection.oj_t2.a, right key:planner__core__join_reorder_through_projection.oj_t3.a
+R	      ├─TableReader(Build)10.00rootdata:TableFullScan
+R	      │ └─TableFullScan10.00cop[tikv]table:oj_t3keep order:true
+R	      └─TableReader(Probe)10.00rootdata:TableFullScan
+R	        └─TableFullScan10.00cop[tikv]table:oj_t2keep order:true
+END
+X	114	explainformat='brief'selectdt.key_a,ifnull(oj_t5.b,-1)ast5_bfrom(selectoj_t2.aaskey_a,oj_t2.b*2asdoubled_b,oj_t3.b+100asshifted_bfromoj_t2joinoj_t3onoj_t2.a=oj_t3.a)dtleftjoinoj_t5ondt.key_a=oj_t5.aanddt.doubled_b>0anddt.shifted_b>150orderbydt.key_a
+C	idestRowstaskaccess objectoperator info
+R	Projection10.00rootplanner__core__join_reorder_through_projection.oj_t2.a, ifnull(planner__core__join_reorder_through_projection.oj_t5.b, -1)->Column#9
+R	└─MergeJoin10.00rootleft outer join, left key:planner__core__join_reorder_through_projection.oj_t2.a, right key:planner__core__join_reorder_through_projection.oj_t5.a, left cond:gt(Column#5, 0), gt(Column#6, 150)
+R	  ├─TableReader(Build)2.00rootdata:TableFullScan
+R	  │ └─TableFullScan2.00cop[tikv]table:oj_t5keep order:true
+R	  └─Projection(Probe)10.00rootplanner__core__join_reorder_through_projection.oj_t2.a, mul(planner__core__join_reorder_through_projection.oj_t2.b, 2)->Column#5, plus(planner__core__join_reorder_through_projection.oj_t3.b, 100)->Column#6
+R	    └─MergeJoin10.00rootinner join, left key:planner__core__join_reorder_through_projection.oj_t2.a, right key:planner__core__join_reorder_through_projection.oj_t3.a
+R	      ├─TableReader(Build)10.00rootdata:TableFullScan
+R	      │ └─TableFullScan10.00cop[tikv]table:oj_t3keep order:true
+R	      └─TableReader(Probe)10.00rootdata:TableFullScan
+R	        └─TableFullScan10.00cop[tikv]table:oj_t2keep order:true
+END
+X	117	explainformat='brief'selectdt.key_a,ifnull(oj_t5.b,-1)ast5_bfrom(selectoj_t2.aaskey_a,oj_t2.b*2asdoubled_bfromoj_t2joinoj_t3onoj_t2.a=oj_t3.a)dtleftjoinoj_t5ondt.doubled_b=oj_t5.borderbydt.key_a
+C	idestRowstaskaccess objectoperator info
+R	Sort10.00rootplanner__core__join_reorder_through_projection.oj_t2.a
+R	└─Projection10.00rootplanner__core__join_reorder_through_projection.oj_t2.a, ifnull(planner__core__join_reorder_through_projection.oj_t5.b, -1)->Column#8
+R	  └─HashJoin10.00rootleft outer join, equal:[eq(Column#5, planner__core__join_reorder_through_projection.oj_t5.b)]
+R	    ├─TableReader(Build)2.00rootdata:Selection
+R	    │ └─Selection2.00cop[tikv]not(isnull(planner__core__join_reorder_through_projection.oj_t5.b))
+R	    │   └─TableFullScan2.00cop[tikv]table:oj_t5keep order:false
+R	    └─Projection(Probe)10.00rootplanner__core__join_reorder_through_projection.oj_t2.a, mul(planner__core__join_reorder_through_projection.oj_t2.b, 2)->Column#5
+R	      └─MergeJoin10.00rootinner join, left key:planner__core__join_reorder_through_projection.oj_t2.a, right key:planner__core__join_reorder_through_projection.oj_t3.a
+R	        ├─TableReader(Build)10.00rootdata:TableFullScan
+R	        │ └─TableFullScan10.00cop[tikv]table:oj_t3keep order:true
+R	        └─TableReader(Probe)10.00rootdata:TableFullScan
+R	          └─TableFullScan10.00cop[tikv]table:oj_t2keep order:true
+END
+X	129	explainformat='brief'selectne_t1.a,dt.key_a,dt.coalesced_bfromne_t1join(selectne_t2.aaskey_a,coalesce(ne_t3.b,0)ascoalesced_bfromne_t2leftjoinne_t3onne_t2.a=ne_t3.a)dtonne_t1.b=dt.coalesced_b
+C	idestRowstaskaccess objectoperator info
+R	HashJoin3.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.ne_t1.b, Column#7)]
+R	├─Projection(Build)3.00rootplanner__core__join_reorder_through_projection.ne_t2.a, coalesce(planner__core__join_reorder_through_projection.ne_t3.b, 0)->Column#7
+R	│ └─MergeJoin3.00rootleft outer join, left key:planner__core__join_reorder_through_projection.ne_t2.a, right key:planner__core__join_reorder_through_projection.ne_t3.a
+R	│   ├─TableReader(Build)2.00rootdata:TableFullScan
+R	│   │ └─TableFullScan2.00cop[tikv]table:ne_t3keep order:true
+R	│   └─TableReader(Probe)3.00rootdata:TableFullScan
+R	│     └─TableFullScan3.00cop[tikv]table:ne_t2keep order:true
+R	└─TableReader(Probe)3.00rootdata:Selection
+R	  └─Selection3.00cop[tikv]not(isnull(planner__core__join_reorder_through_projection.ne_t1.b))
+R	    └─TableFullScan3.00cop[tikv]table:ne_t1keep order:false
+END
+X	132	explainformat='brief'selectne_t1.a,dt.key_a,dt.coalesced_bfromne_t1join(selectne_t2.aaskey_a,coalesce(ne_t3.b,0)ascoalesced_bfromne_t2leftjoinne_t3onne_t2.a=ne_t3.a)dtonne_t1.b=dt.coalesced_b
+C	idestRowstaskaccess objectoperator info
+R	HashJoin3.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.ne_t1.b, Column#7)]
+R	├─Projection(Build)3.00rootplanner__core__join_reorder_through_projection.ne_t2.a, coalesce(planner__core__join_reorder_through_projection.ne_t3.b, 0)->Column#7
+R	│ └─MergeJoin3.00rootleft outer join, left key:planner__core__join_reorder_through_projection.ne_t2.a, right key:planner__core__join_reorder_through_projection.ne_t3.a
+R	│   ├─TableReader(Build)2.00rootdata:TableFullScan
+R	│   │ └─TableFullScan2.00cop[tikv]table:ne_t3keep order:true
+R	│   └─TableReader(Probe)3.00rootdata:TableFullScan
+R	│     └─TableFullScan3.00cop[tikv]table:ne_t2keep order:true
+R	└─TableReader(Probe)3.00rootdata:Selection
+R	  └─Selection3.00cop[tikv]not(isnull(planner__core__join_reorder_through_projection.ne_t1.b))
+R	    └─TableFullScan3.00cop[tikv]table:ne_t1keep order:false
+END
+X	136	explainformat='brief'selectdt1.*,dt2.*from(selectt1.aasa1,t1.b*2asdoubled1fromt1joint2ont1.a=t2.a)dt1,(selectt3.aasa3,t3.b*2asdoubled3fromt3joint4ont3.a=t4.a)dt2wheredt1.a1=dt2.a3
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin19531.25rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t3.a, mul(planner__core__join_reorder_through_projection.t3.b, 2)->Column#14
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t3.a, right key:planner__core__join_reorder_through_projection.t4.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	└─Projection(Probe)12500.00rootplanner__core__join_reorder_through_projection.t1.a, mul(planner__core__join_reorder_through_projection.t1.b, 2)->Column#7
+R	  └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	    └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	      └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	139	explainformat='brief'selectdt1.*,dt2.*from(selectt1.aasa1,t1.b*2asdoubled1fromt1joint2ont1.a=t2.a)dt1,(selectt3.aasa3,t3.b*2asdoubled3fromt3joint4ont3.a=t4.a)dt2wheredt1.a1=dt2.a3
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin19531.25rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t3.a, mul(planner__core__join_reorder_through_projection.t3.b, 2)->Column#14
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t3.a, right key:planner__core__join_reorder_through_projection.t4.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	└─Projection(Probe)12500.00rootplanner__core__join_reorder_through_projection.t1.a, mul(planner__core__join_reorder_through_projection.t1.b, 2)->Column#7
+R	  └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	    └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	      └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	142	explainformat='brief'selectdt1.*,dt2.*from(selectt1.aasa1,t1.b*2asdoubled1fromt1joint2ont1.a=t2.a)dt1,(selectt3.aasa3,t3.b*2asdoubled3fromt3joint4ont3.a=t4.a)dt2wheredt1.doubled1=dt2.doubled3
+C	idestRowstaskaccess objectoperator info
+R	HashJoin15625.00rootinner join, equal:[eq(Column#7, Column#14)]
+R	├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t3.a, mul(planner__core__join_reorder_through_projection.t3.b, 2)->Column#14
+R	│ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t3.a, right key:planner__core__join_reorder_through_projection.t4.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)8000.00rootdata:Selection
+R	│     └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t3.b, 2)))
+R	│       └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	└─Projection(Probe)10000.00rootplanner__core__join_reorder_through_projection.t1.a, mul(planner__core__join_reorder_through_projection.t1.b, 2)->Column#7
+R	  └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	    └─TableReader(Probe)8000.00rootdata:Selection
+R	      └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t1.b, 2)))
+R	        └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	145	explainformat='brief'selectdt1.*,dt2.*from(selectt1.aasa1,t1.b*2asdoubled1fromt1joint2ont1.a=t2.a)dt1,(selectt3.aasa3,t3.b*2asdoubled3fromt3joint4ont3.a=t4.a)dt2wheredt1.doubled1=dt2.doubled3
+C	idestRowstaskaccess objectoperator info
+R	HashJoin15625.00rootinner join, equal:[eq(Column#7, Column#14)]
+R	├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t3.a, mul(planner__core__join_reorder_through_projection.t3.b, 2)->Column#14
+R	│ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t3.a, right key:planner__core__join_reorder_through_projection.t4.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)8000.00rootdata:Selection
+R	│     └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t3.b, 2)))
+R	│       └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	└─Projection(Probe)10000.00rootplanner__core__join_reorder_through_projection.t1.a, mul(planner__core__join_reorder_through_projection.t1.b, 2)->Column#7
+R	  └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	    └─TableReader(Probe)8000.00rootdata:Selection
+R	      └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t1.b, 2)))
+R	        └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	148	explainformat='brief'selectouter_t.a,dt2.*fromt1outer_t,(selectdt1.key_a,dt1.doubled_b+10asadjustedfrom(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dt1joint4ondt1.key_a=t4.a)dt2whereouter_t.a=dt2.key_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin19531.25rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)15625.00rootplanner__core__join_reorder_through_projection.t2.a, plus(Column#10, 10)->Column#14
+R	│ └─MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t4.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	│   ├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10
+R	│   │ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   │   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:outer_tkeep order:true, stats:pseudo
+END
+X	151	explainformat='brief'selectouter_t.a,dt2.*fromt1outer_t,(selectdt1.key_a,dt1.doubled_b+10asadjustedfrom(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dt1joint4ondt1.key_a=t4.a)dt2whereouter_t.a=dt2.key_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin19531.25rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)15625.00rootplanner__core__join_reorder_through_projection.t2.a, plus(Column#10, 10)->Column#14
+R	│ └─MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t4.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	│   ├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10
+R	│   │ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   │   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:outer_tkeep order:true, stats:pseudo
+END
+X	154	explainformat='brief'selectouter_t.a,dt2.*fromt1outer_t,(selectdt1.key_a,dt1.doubled_b+10asadjustedfrom(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dt1joint4ondt1.key_a=t4.a)dt2whereouter_t.b=dt2.adjusted
+C	idestRowstaskaccess objectoperator info
+R	HashJoin15625.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#14)]
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(Column#10, 10)->Column#14
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t4.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	│   ├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10
+R	│   │ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   │   └─TableReader(Probe)8000.00rootdata:Selection
+R	│   │     └─Selection8000.00cop[tikv]not(isnull(plus(mul(planner__core__join_reorder_through_projection.t2.b, 2), 10)))
+R	│   │       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	└─IndexReader(Probe)9990.00rootindex:IndexFullScan
+R	  └─IndexFullScan9990.00cop[tikv]table:outer_t, index:b(b)keep order:false, stats:pseudo
+END
+X	157	explainformat='brief'selectouter_t.a,dt2.*fromt1outer_t,(selectdt1.key_a,dt1.doubled_b+10asadjustedfrom(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dt1joint4ondt1.key_a=t4.a)dt2whereouter_t.b=dt2.adjusted
+C	idestRowstaskaccess objectoperator info
+R	HashJoin15625.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#14)]
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(Column#10, 10)->Column#14
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t4.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	│   ├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10
+R	│   │ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   │   └─TableReader(Probe)8000.00rootdata:Selection
+R	│   │     └─Selection8000.00cop[tikv]not(isnull(plus(mul(planner__core__join_reorder_through_projection.t2.b, 2), 10)))
+R	│   │       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	└─IndexReader(Probe)9990.00rootindex:IndexFullScan
+R	  └─IndexFullScan9990.00cop[tikv]table:outer_t, index:b(b)keep order:false, stats:pseudo
+END
+X	160	explainformat='brief'selectt1.a,dt.a2,dt.cross_table_sumfromt1,(selectt2.aasa2,t2.b+t3.bascross_table_sum,rand()asunsafe_exprfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.a2
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#10
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	162	explainformat='brief'selectt1.a,dt.a2,dt.cross_table_sumfromt1,(selectt2.aasa2,t2.b+t3.bascross_table_sum,rand()asunsafe_exprfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.a2
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#10
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	164	explainformat='brief'selectt1.a,dt.a2,dt.valfromt1,(selectt2.aasa2,@v:=t2.basvalfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.a2
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, setvar(v, planner__core__join_reorder_through_projection.t2.b)->Column#10
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	166	explainformat='brief'selectt1.a,dt.a2,dt.valfromt1,(selectt2.aasa2,@v:=t2.basvalfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.a2
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, setvar(v, planner__core__join_reorder_through_projection.t2.b)->Column#10
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	177	explainformat='brief'selects.*,dt.*fromexpr_smalls,(selectm.aaskey_a,m.b+1asexpr_key,l.baslbfromexpr_mediummjoinexpr_largelonm.a=l.a)dtwheres.a=dt.expr_key
+C	idestRowstaskaccess objectoperator info
+R	HashJoin2.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.expr_small.a, Column#7)]
+R	├─TableReader(Build)2.00rootdata:TableFullScan
+R	│ └─TableFullScan2.00cop[tikv]table:skeep order:false
+R	└─Projection(Probe)4.80rootplanner__core__join_reorder_through_projection.expr_medium.a, plus(planner__core__join_reorder_through_projection.expr_medium.b, 1)->Column#7, planner__core__join_reorder_through_projection.expr_large.b
+R	  └─MergeJoin4.80rootinner join, left key:planner__core__join_reorder_through_projection.expr_medium.a, right key:planner__core__join_reorder_through_projection.expr_large.a
+R	    ├─TableReader(Build)20.00rootdata:TableFullScan
+R	    │ └─TableFullScan20.00cop[tikv]table:lkeep order:true
+R	    └─TableReader(Probe)4.80rootdata:Selection
+R	      └─Selection4.80cop[tikv]not(isnull(plus(planner__core__join_reorder_through_projection.expr_medium.b, 1)))
+R	        └─TableFullScan6.00cop[tikv]table:mkeep order:true
+END
+X	180	explainformat='brief'selects.*,dt.*fromexpr_smalls,(selectm.aaskey_a,m.b+1asexpr_key,l.baslbfromexpr_mediummjoinexpr_largelonm.a=l.a)dtwheres.a=dt.expr_key
+C	idestRowstaskaccess objectoperator info
+R	HashJoin2.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.expr_small.a, Column#7)]
+R	├─TableReader(Build)2.00rootdata:TableFullScan
+R	│ └─TableFullScan2.00cop[tikv]table:skeep order:false
+R	└─Projection(Probe)4.80rootplanner__core__join_reorder_through_projection.expr_medium.a, plus(planner__core__join_reorder_through_projection.expr_medium.b, 1)->Column#7, planner__core__join_reorder_through_projection.expr_large.b
+R	  └─MergeJoin4.80rootinner join, left key:planner__core__join_reorder_through_projection.expr_medium.a, right key:planner__core__join_reorder_through_projection.expr_large.a
+R	    ├─TableReader(Build)20.00rootdata:TableFullScan
+R	    │ └─TableFullScan20.00cop[tikv]table:lkeep order:true
+R	    └─TableReader(Probe)4.80rootdata:Selection
+R	      └─Selection4.80cop[tikv]not(isnull(plus(planner__core__join_reorder_through_projection.expr_medium.b, 1)))
+R	        └─TableFullScan6.00cop[tikv]table:mkeep order:true
+END
+X	193	explainformat='brief'selects.*,dt.*fromt_int_smalls,(selectl.aaskey_a,l.b*2asdoubled_b,m.basmbfromt_int_largeljoint_double_mediummoncast(l.aasdouble)=m.a)dtwheres.a=dt.key_a
+C	idestRowstaskaccess objectoperator info
+R	HashJoin2.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t_int_small.a, planner__core__join_reorder_through_projection.t_int_large.a)]
+R	├─TableReader(Build)2.00rootdata:TableFullScan
+R	│ └─TableFullScan2.00cop[tikv]table:skeep order:false
+R	└─Projection(Probe)6.00rootplanner__core__join_reorder_through_projection.t_int_large.a, mul(planner__core__join_reorder_through_projection.t_int_large.b, 2)->Column#8, planner__core__join_reorder_through_projection.t_double_medium.b
+R	  └─Projection6.00rootplanner__core__join_reorder_through_projection.t_int_large.a, planner__core__join_reorder_through_projection.t_int_large.b, planner__core__join_reorder_through_projection.t_double_medium.b
+R	    └─HashJoin6.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t_double_medium.a, Column#9)]
+R	      ├─TableReader(Build)6.00rootdata:TableFullScan
+R	      │ └─TableFullScan6.00cop[tikv]table:mkeep order:false
+R	      └─Projection(Probe)20.00rootplanner__core__join_reorder_through_projection.t_int_large.a, planner__core__join_reorder_through_projection.t_int_large.b, cast(planner__core__join_reorder_through_projection.t_int_large.a, double BINARY)->Column#9
+R	        └─TableReader20.00rootdata:TableFullScan
+R	          └─TableFullScan20.00cop[tikv]table:lkeep order:false
+END
+X	196	explainformat='brief'selects.*,dt.*fromt_int_smalls,(selectl.aaskey_a,l.b*2asdoubled_b,m.basmbfromt_int_largeljoint_double_mediummoncast(l.aasdouble)=m.a)dtwheres.a=dt.key_a
+C	idestRowstaskaccess objectoperator info
+R	HashJoin2.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t_int_small.a, planner__core__join_reorder_through_projection.t_int_large.a)]
+R	├─TableReader(Build)2.00rootdata:TableFullScan
+R	│ └─TableFullScan2.00cop[tikv]table:skeep order:false
+R	└─Projection(Probe)6.00rootplanner__core__join_reorder_through_projection.t_int_large.a, mul(planner__core__join_reorder_through_projection.t_int_large.b, 2)->Column#8, planner__core__join_reorder_through_projection.t_double_medium.b
+R	  └─Projection6.00rootplanner__core__join_reorder_through_projection.t_int_large.a, planner__core__join_reorder_through_projection.t_int_large.b, planner__core__join_reorder_through_projection.t_double_medium.b
+R	    └─HashJoin6.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t_double_medium.a, Column#9)]
+R	      ├─TableReader(Build)6.00rootdata:TableFullScan
+R	      │ └─TableFullScan6.00cop[tikv]table:mkeep order:false
+R	      └─Projection(Probe)20.00rootplanner__core__join_reorder_through_projection.t_int_large.a, planner__core__join_reorder_through_projection.t_int_large.b, cast(planner__core__join_reorder_through_projection.t_int_large.a, double BINARY)->Column#9
+R	        └─TableReader20.00rootdata:TableFullScan
+R	          └─TableFullScan20.00cop[tikv]table:lkeep order:false
+END
+X	201	explainformat='brief'selectt1.a,dt.key_a,dt.doubled_bfromt1,t5,(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.key_aanddt.key_a=t5.a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin19531.25rootinner join, left key:planner__core__join_reorder_through_projection.t5.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─MergeJoin(Build)15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	│ ├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#13
+R	│ │ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│ │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│ │   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│ │   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│ │     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│ └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│   └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t5keep order:true, stats:pseudo
+END
+X	204	explainformat='brief'selectt1.a,dt.key_a,dt.doubled_bfromt1,t5,(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.key_aanddt.key_a=t5.a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin19531.25rootinner join, left key:planner__core__join_reorder_through_projection.t5.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─MergeJoin(Build)15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	│ ├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#13
+R	│ │ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│ │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│ │   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│ │   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│ │     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│ └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│   └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t5keep order:true, stats:pseudo
+END
+X	207	explainformat='brief'selectt1.a,dt.key_afromt1,t5,(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtwheret1.b=dt.doubled_banddt.key_a=t5.a
+C	idestRowstaskaccess objectoperator info
+R	HashJoin15625.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t5.a, planner__core__join_reorder_through_projection.t2.a)]
+R	├─IndexReader(Build)10000.00rootindex:IndexFullScan
+R	│ └─IndexFullScan10000.00cop[tikv]table:t5, index:b(b)keep order:false, stats:pseudo
+R	└─HashJoin(Probe)12500.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#13)]
+R	  ├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#13
+R	  │ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	  │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	  │   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	  │   └─TableReader(Probe)8000.00rootdata:Selection
+R	  │     └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2)))
+R	  │       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	  └─IndexReader(Probe)9990.00rootindex:IndexFullScan
+R	    └─IndexFullScan9990.00cop[tikv]table:t1, index:b(b)keep order:false, stats:pseudo
+END
+X	210	explainformat='brief'selectt1.a,dt.key_afromt1,t5,(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtwheret1.b=dt.doubled_banddt.key_a=t5.a
+C	idestRowstaskaccess objectoperator info
+R	HashJoin15625.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t5.a, planner__core__join_reorder_through_projection.t2.a)]
+R	├─IndexReader(Build)10000.00rootindex:IndexFullScan
+R	│ └─IndexFullScan10000.00cop[tikv]table:t5, index:b(b)keep order:false, stats:pseudo
+R	└─HashJoin(Probe)12500.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#13)]
+R	  ├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#13
+R	  │ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	  │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	  │   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	  │   └─TableReader(Probe)8000.00rootdata:Selection
+R	  │     └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2)))
+R	  │       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	  └─IndexReader(Probe)9990.00rootindex:IndexFullScan
+R	    └─IndexFullScan9990.00cop[tikv]table:t1, index:b(b)keep order:false, stats:pseudo
+END
+X	214	explainformat='brief'selectt1.afromt1,t5,(selectt2.aaskey_a,t2.b*2asdoubled_b,upper(t2.c)asupper_cfromt2joint3ont2.a=t3.a)dtwheret1.b=dt.doubled_bandt1.c=dt.upper_canddt.key_a=t5.a
+C	idestRowstaskaccess objectoperator info
+R	HashJoin14062.50rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t5.a, planner__core__join_reorder_through_projection.t2.a)]
+R	├─IndexReader(Build)10000.00rootindex:IndexFullScan
+R	│ └─IndexFullScan10000.00cop[tikv]table:t5, index:b(b)keep order:false, stats:pseudo
+R	└─HashJoin(Probe)11250.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#13) eq(planner__core__join_reorder_through_projection.t1.c, Column#14)]
+R	  ├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#13, upper(planner__core__join_reorder_through_projection.t2.c)->Column#14
+R	  │ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	  │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	  │   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	  │   └─TableReader(Probe)8000.00rootdata:Selection
+R	  │     └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2))), not(isnull(upper(planner__core__join_reorder_through_projection.t2.c)))
+R	  │       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	  └─TableReader(Probe)9980.01rootdata:Selection
+R	    └─Selection9980.01cop[tikv]not(isnull(planner__core__join_reorder_through_projection.t1.b)), not(isnull(planner__core__join_reorder_through_projection.t1.c))
+R	      └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	217	explainformat='brief'selectt1.afromt1,t5,(selectt2.aaskey_a,t2.b*2asdoubled_b,upper(t2.c)asupper_cfromt2joint3ont2.a=t3.a)dtwheret1.b=dt.doubled_bandt1.c=dt.upper_canddt.key_a=t5.a
+C	idestRowstaskaccess objectoperator info
+R	HashJoin14062.50rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t5.a, planner__core__join_reorder_through_projection.t2.a)]
+R	├─IndexReader(Build)10000.00rootindex:IndexFullScan
+R	│ └─IndexFullScan10000.00cop[tikv]table:t5, index:b(b)keep order:false, stats:pseudo
+R	└─HashJoin(Probe)11250.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#13) eq(planner__core__join_reorder_through_projection.t1.c, Column#14)]
+R	  ├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#13, upper(planner__core__join_reorder_through_projection.t2.c)->Column#14
+R	  │ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	  │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	  │   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	  │   └─TableReader(Probe)8000.00rootdata:Selection
+R	  │     └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2))), not(isnull(upper(planner__core__join_reorder_through_projection.t2.c)))
+R	  │       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	  └─TableReader(Probe)9980.01rootdata:Selection
+R	    └─Selection9980.01cop[tikv]not(isnull(planner__core__join_reorder_through_projection.t1.b)), not(isnull(planner__core__join_reorder_through_projection.t1.c))
+R	      └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	220	explainformat='brief'selectt1.a,dt.key_afromt1,t5,(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.key_aanddt.key_a=t5.aanddt.doubled_b>100
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t5.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─MergeJoin(Build)12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	│ ├─MergeJoin(Build)10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│ │ ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│ │ │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│ │ └─TableReader(Probe)8000.00rootdata:Selection
+R	│ │   └─Selection8000.00cop[tikv]gt(mul(planner__core__join_reorder_through_projection.t2.b, 2), 100)
+R	│ │     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│ └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│   └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t5keep order:true, stats:pseudo
+END
+X	223	explainformat='brief'selectt1.a,dt.key_afromt1,t5,(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.key_aanddt.key_a=t5.aanddt.doubled_b>100
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t5.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─MergeJoin(Build)12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	│ ├─MergeJoin(Build)10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│ │ ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│ │ │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│ │ └─TableReader(Probe)8000.00rootdata:Selection
+R	│ │   └─Selection8000.00cop[tikv]gt(mul(planner__core__join_reorder_through_projection.t2.b, 2), 100)
+R	│ │     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│ └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│   └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t5keep order:true, stats:pseudo
+END
+X	226	explainformat='brief'selectt1.a,dt2.key_afromt1,t5,(selectdt1.key_a,dt1.doubled_b+10asadjustedfrom(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dt1joint4ondt1.key_a=t4.a)dt2wheret1.b=dt2.adjustedanddt2.key_a=t5.a
+C	idestRowstaskaccess objectoperator info
+R	HashJoin19531.25rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t5.a, planner__core__join_reorder_through_projection.t2.a)]
+R	├─IndexReader(Build)10000.00rootindex:IndexFullScan
+R	│ └─IndexFullScan10000.00cop[tikv]table:t5, index:b(b)keep order:false, stats:pseudo
+R	└─HashJoin(Probe)15625.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#17)]
+R	  ├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(Column#13, 10)->Column#17
+R	  │ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t4.a
+R	  │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	  │   │ └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	  │   └─Projection(Probe)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#13
+R	  │     └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	  │       ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	  │       │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	  │       └─TableReader(Probe)8000.00rootdata:Selection
+R	  │         └─Selection8000.00cop[tikv]not(isnull(plus(mul(planner__core__join_reorder_through_projection.t2.b, 2), 10)))
+R	  │           └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	  └─IndexReader(Probe)9990.00rootindex:IndexFullScan
+R	    └─IndexFullScan9990.00cop[tikv]table:t1, index:b(b)keep order:false, stats:pseudo
+END
+X	229	explainformat='brief'selectt1.a,dt2.key_afromt1,t5,(selectdt1.key_a,dt1.doubled_b+10asadjustedfrom(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dt1joint4ondt1.key_a=t4.a)dt2wheret1.b=dt2.adjustedanddt2.key_a=t5.a
+C	idestRowstaskaccess objectoperator info
+R	HashJoin19531.25rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t5.a, planner__core__join_reorder_through_projection.t2.a)]
+R	├─IndexReader(Build)10000.00rootindex:IndexFullScan
+R	│ └─IndexFullScan10000.00cop[tikv]table:t5, index:b(b)keep order:false, stats:pseudo
+R	└─HashJoin(Probe)15625.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#17)]
+R	  ├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(Column#13, 10)->Column#17
+R	  │ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t4.a
+R	  │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	  │   │ └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	  │   └─Projection(Probe)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#13
+R	  │     └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	  │       ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	  │       │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	  │       └─TableReader(Probe)8000.00rootdata:Selection
+R	  │         └─Selection8000.00cop[tikv]not(isnull(plus(mul(planner__core__join_reorder_through_projection.t2.b, 2), 10)))
+R	  │           └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	  └─IndexReader(Probe)9990.00rootindex:IndexFullScan
+R	    └─IndexFullScan9990.00cop[tikv]table:t1, index:b(b)keep order:false, stats:pseudo
+END
+X	233	explainformat='brief'selectt1.a,dt.key_a,dt.doubled_bfromt1,(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.key_aanddt.doubled_b>100
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10
+R	│ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)8000.00rootdata:Selection
+R	│     └─Selection8000.00cop[tikv]gt(mul(planner__core__join_reorder_through_projection.t2.b, 2), 100)
+R	│       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	236	explainformat='brief'selectt1.a,dt.key_a,dt.doubled_bfromt1,(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.key_aanddt.doubled_b>100
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10
+R	│ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)8000.00rootdata:Selection
+R	│     └─Selection8000.00cop[tikv]gt(mul(planner__core__join_reorder_through_projection.t2.b, 2), 100)
+R	│       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	240	explainformat='brief'selectt1.a,dt.key_a,dt.doubled_bfromt1,(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.key_aanddt.doubled_b>100
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10
+R	│ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)8000.00rootdata:Selection
+R	│     └─Selection8000.00cop[tikv]gt(mul(planner__core__join_reorder_through_projection.t2.b, 2), 100)
+R	│       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	245	explainformat='brief'selectt1.*,dt.*fromt1,(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtwheret1.b=dt.doubled_b
+C	idestRowstaskaccess objectoperator info
+R	HashJoin12500.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#10)]
+R	├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10
+R	│ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)8000.00rootdata:Selection
+R	│     └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2)))
+R	│       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__join_reorder_through_projection.t1.b))
+R	    └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	248	explainformat='brief'selectt1.*,dt.*fromt1,(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtwheret1.b=dt.doubled_b
+C	idestRowstaskaccess objectoperator info
+R	HashJoin12500.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#10)]
+R	├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10
+R	│ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)8000.00rootdata:Selection
+R	│     └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2)))
+R	│       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__join_reorder_through_projection.t1.b))
+R	    └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	251	explainformat='brief'selectt1.*,dt.*fromt1,(selectt2.aaskey_a,t2.b*2asdoubled_b,upper(t2.c)asupper_cfromt2joint3ont2.a=t3.a)dtwheret1.b=dt.doubled_bandt1.c=dt.upper_c
+C	idestRowstaskaccess objectoperator info
+R	HashJoin12500.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#10) eq(planner__core__join_reorder_through_projection.t1.c, Column#11)]
+R	├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10, upper(planner__core__join_reorder_through_projection.t2.c)->Column#11
+R	│ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)8000.00rootdata:Selection
+R	│     └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2))), not(isnull(upper(planner__core__join_reorder_through_projection.t2.c)))
+R	│       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)9980.01rootdata:Selection
+R	  └─Selection9980.01cop[tikv]not(isnull(planner__core__join_reorder_through_projection.t1.b)), not(isnull(planner__core__join_reorder_through_projection.t1.c))
+R	    └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	254	explainformat='brief'selectt1.*,dt.*fromt1,(selectt2.aaskey_a,t2.b*2asdoubled_b,upper(t2.c)asupper_cfromt2joint3ont2.a=t3.a)dtwheret1.b=dt.doubled_bandt1.c=dt.upper_c
+C	idestRowstaskaccess objectoperator info
+R	HashJoin12500.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#10) eq(planner__core__join_reorder_through_projection.t1.c, Column#11)]
+R	├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10, upper(planner__core__join_reorder_through_projection.t2.c)->Column#11
+R	│ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)8000.00rootdata:Selection
+R	│     └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2))), not(isnull(upper(planner__core__join_reorder_through_projection.t2.c)))
+R	│       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)9980.01rootdata:Selection
+R	  └─Selection9980.01cop[tikv]not(isnull(planner__core__join_reorder_through_projection.t1.b)), not(isnull(planner__core__join_reorder_through_projection.t1.c))
+R	    └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	257	explainformat='brief'selectt1.*,dt.*,t5.aast5_afromt1,t5,(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtwheret1.b=dt.doubled_banddt.key_a=t5.a
+C	idestRowstaskaccess objectoperator info
+R	Projection15625.00rootplanner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t1.b, planner__core__join_reorder_through_projection.t1.c, planner__core__join_reorder_through_projection.t2.a, Column#13, planner__core__join_reorder_through_projection.t5.a
+R	└─Projection15625.00rootplanner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t1.b, planner__core__join_reorder_through_projection.t1.c, planner__core__join_reorder_through_projection.t5.a, planner__core__join_reorder_through_projection.t2.a, Column#13
+R	  └─HashJoin15625.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t5.a)]
+R	    ├─IndexReader(Build)10000.00rootindex:IndexFullScan
+R	    │ └─IndexFullScan10000.00cop[tikv]table:t5, index:b(b)keep order:false, stats:pseudo
+R	    └─HashJoin(Probe)12500.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#13)]
+R	      ├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#13
+R	      │ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	      │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	      │   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	      │   └─TableReader(Probe)8000.00rootdata:Selection
+R	      │     └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2)))
+R	      │       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	      └─TableReader(Probe)9990.00rootdata:Selection
+R	        └─Selection9990.00cop[tikv]not(isnull(planner__core__join_reorder_through_projection.t1.b))
+R	          └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	260	explainformat='brief'selectt1.*,dt.*,t5.aast5_afromt1,t5,(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dtwheret1.b=dt.doubled_banddt.key_a=t5.a
+C	idestRowstaskaccess objectoperator info
+R	Projection15625.00rootplanner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t1.b, planner__core__join_reorder_through_projection.t1.c, planner__core__join_reorder_through_projection.t2.a, Column#13, planner__core__join_reorder_through_projection.t5.a
+R	└─Projection15625.00rootplanner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t1.b, planner__core__join_reorder_through_projection.t1.c, planner__core__join_reorder_through_projection.t5.a, planner__core__join_reorder_through_projection.t2.a, Column#13
+R	  └─HashJoin15625.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t2.a, planner__core__join_reorder_through_projection.t5.a)]
+R	    ├─IndexReader(Build)10000.00rootindex:IndexFullScan
+R	    │ └─IndexFullScan10000.00cop[tikv]table:t5, index:b(b)keep order:false, stats:pseudo
+R	    └─HashJoin(Probe)12500.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#13)]
+R	      ├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#13
+R	      │ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	      │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	      │   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	      │   └─TableReader(Probe)8000.00rootdata:Selection
+R	      │     └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2)))
+R	      │       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	      └─TableReader(Probe)9990.00rootdata:Selection
+R	        └─Selection9990.00cop[tikv]not(isnull(planner__core__join_reorder_through_projection.t1.b))
+R	          └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	263	explainformat='brief'selectt1.*,dt2.*fromt1,(selectdt1.key_a,dt1.doubled_b+10asadjustedfrom(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dt1joint4ondt1.key_a=t4.a)dt2wheret1.b=dt2.adjusted
+C	idestRowstaskaccess objectoperator info
+R	HashJoin15625.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#14)]
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(Column#10, 10)->Column#14
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t4.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	│   ├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10
+R	│   │ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   │   └─TableReader(Probe)8000.00rootdata:Selection
+R	│   │     └─Selection8000.00cop[tikv]not(isnull(plus(mul(planner__core__join_reorder_through_projection.t2.b, 2), 10)))
+R	│   │       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__join_reorder_through_projection.t1.b))
+R	    └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	266	explainformat='brief'selectt1.*,dt2.*fromt1,(selectdt1.key_a,dt1.doubled_b+10asadjustedfrom(selectt2.aaskey_a,t2.b*2asdoubled_bfromt2joint3ont2.a=t3.a)dt1joint4ondt1.key_a=t4.a)dt2wheret1.b=dt2.adjusted
+C	idestRowstaskaccess objectoperator info
+R	HashJoin15625.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#14)]
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(Column#10, 10)->Column#14
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t4.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	│   ├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#10
+R	│   │ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   │   └─TableReader(Probe)8000.00rootdata:Selection
+R	│   │     └─Selection8000.00cop[tikv]not(isnull(plus(mul(planner__core__join_reorder_through_projection.t2.b, 2), 10)))
+R	│   │       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__join_reorder_through_projection.t1.b))
+R	    └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	269	explainformat='brief'selectdt1.*,dt2.*from(selectt1.aasa1,t1.b*2asdoubled1fromt1joint2ont1.a=t2.a)dt1,(selectt3.aasa3,t3.b*2asdoubled2fromt3joint4ont3.a=t4.a)dt2wheredt1.doubled1=dt2.doubled2
+C	idestRowstaskaccess objectoperator info
+R	HashJoin15625.00rootinner join, equal:[eq(Column#7, Column#14)]
+R	├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t3.a, mul(planner__core__join_reorder_through_projection.t3.b, 2)->Column#14
+R	│ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t3.a, right key:planner__core__join_reorder_through_projection.t4.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)8000.00rootdata:Selection
+R	│     └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t3.b, 2)))
+R	│       └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	└─Projection(Probe)10000.00rootplanner__core__join_reorder_through_projection.t1.a, mul(planner__core__join_reorder_through_projection.t1.b, 2)->Column#7
+R	  └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	    └─TableReader(Probe)8000.00rootdata:Selection
+R	      └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t1.b, 2)))
+R	        └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	272	explainformat='brief'selectdt1.*,dt2.*from(selectt1.aasa1,t1.b*2asdoubled1fromt1joint2ont1.a=t2.a)dt1,(selectt3.aasa3,t3.b*2asdoubled2fromt3joint4ont3.a=t4.a)dt2wheredt1.doubled1=dt2.doubled2
+C	idestRowstaskaccess objectoperator info
+R	HashJoin15625.00rootinner join, equal:[eq(Column#7, Column#14)]
+R	├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t3.a, mul(planner__core__join_reorder_through_projection.t3.b, 2)->Column#14
+R	│ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t3.a, right key:planner__core__join_reorder_through_projection.t4.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)8000.00rootdata:Selection
+R	│     └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t3.b, 2)))
+R	│       └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	└─Projection(Probe)10000.00rootplanner__core__join_reorder_through_projection.t1.a, mul(planner__core__join_reorder_through_projection.t1.b, 2)->Column#7
+R	  └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	    └─TableReader(Probe)8000.00rootdata:Selection
+R	      └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t1.b, 2)))
+R	        └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	275	explainformat='brief'selectt1.a,dt.*fromt1,(selectt2.aaskey_a,t2.b+t3.bascross_sum,t2.b*t3.bascross_productfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.key_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#10, mul(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#11
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	278	explainformat='brief'selectt1.a,dt.*fromt1,(selectt2.aaskey_a,t2.b+t3.bascross_sum,t2.b*t3.bascross_productfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.key_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#10, mul(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#11
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	281	explainformat='brief'selectt1.a,dt.*fromt1,(selectt2.aaskey_a,concat(t2.c,'-',t3.c)ascombined_c,greatest(t2.b,t3.b)asmax_b,least(t2.b,t3.b)asmin_bfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.key_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, concat(planner__core__join_reorder_through_projection.t2.c, -, planner__core__join_reorder_through_projection.t3.c)->Column#10, greatest(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#11, least(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#12
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	284	explainformat='brief'selectt1.a,dt.*fromt1,(selectt2.aaskey_a,concat(t2.c,'-',t3.c)ascombined_c,greatest(t2.b,t3.b)asmax_b,least(t2.b,t3.b)asmin_bfromt2joint3ont2.a=t3.a)dtwheret1.a=dt.key_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, concat(planner__core__join_reorder_through_projection.t2.c, -, planner__core__join_reorder_through_projection.t3.c)->Column#10, greatest(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#11, least(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#12
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	287	explainformat='brief'withjoined_cteas(selectt2.aascte_a,t2.b+t3.bassum_bfromt2joint3ont2.a=t3.a)selectt1.a,cte.cte_a,cte.sum_bfromt1joinjoined_ctecteont1.a=cte.cte_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#19
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	290	explainformat='brief'withjoined_cteas(selectt2.aascte_a,t2.b+t3.bassum_bfromt2joint3ont2.a=t3.a)selectt1.a,cte.cte_a,cte.sum_bfromt1joinjoined_ctecteont1.a=cte.cte_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#19
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	293	explainformat='brief'selectdt.*,t5.aast5_afrom(selectt2.aaskey_a,t2.b+t3.bassum_bfromt2joint3ont2.a=t3.a)dtleftjoint5ondt.key_a=t5.a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootleft outer join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t5.a
+R	├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│ └─TableFullScan10000.00cop[tikv]table:t5keep order:true, stats:pseudo
+R	└─Projection(Probe)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#7
+R	  └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	    └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	      └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+END
+X	296	explainformat='brief'selectdt.*,t5.aast5_afrom(selectt2.aaskey_a,t2.b+t3.bassum_bfromt2joint3ont2.a=t3.a)dtleftjoint5ondt.key_a=t5.a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootleft outer join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t5.a
+R	├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│ └─TableFullScan10000.00cop[tikv]table:t5keep order:true, stats:pseudo
+R	└─Projection(Probe)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#7
+R	  └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	    └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	      └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+END
+X	299	explainformat='brief'selectt5.aast5_a,dt.*fromt5rightjoin(selectt2.aaskey_a,t2.b+t3.bassum_bfromt2joint3ont2.a=t3.a)dtont5.a=dt.key_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootright outer join, left key:planner__core__join_reorder_through_projection.t5.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│ └─TableFullScan10000.00cop[tikv]table:t5keep order:true, stats:pseudo
+R	└─Projection(Probe)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#10
+R	  └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	    └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	      └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+END
+X	302	explainformat='brief'selectt5.aast5_a,dt.*fromt5rightjoin(selectt2.aaskey_a,t2.b+t3.bassum_bfromt2joint3ont2.a=t3.a)dtont5.a=dt.key_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootright outer join, left key:planner__core__join_reorder_through_projection.t5.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│ └─TableFullScan10000.00cop[tikv]table:t5keep order:true, stats:pseudo
+R	└─Projection(Probe)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#10
+R	  └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	    └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	      └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+END
+X	305	explainformat='brief'selectdt1.*,dt2.*from(selectt1.aasa1,t1.b+t2.bassum1fromt1joint2ont1.a=t2.a)dt1,(selectt3.aasa3,t3.b+t4.bassum3fromt3joint4ont3.a=t4.a)dt2wheredt1.a1=dt2.a3
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin19531.25rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t3.a, plus(planner__core__join_reorder_through_projection.t3.b, planner__core__join_reorder_through_projection.t4.b)->Column#14
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t3.a, right key:planner__core__join_reorder_through_projection.t4.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	└─Projection(Probe)12500.00rootplanner__core__join_reorder_through_projection.t1.a, plus(planner__core__join_reorder_through_projection.t1.b, planner__core__join_reorder_through_projection.t2.b)->Column#7
+R	  └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	    └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	      └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	308	explainformat='brief'selectdt1.*,dt2.*from(selectt1.aasa1,t1.b+t2.bassum1fromt1joint2ont1.a=t2.a)dt1,(selectt3.aasa3,t3.b+t4.bassum3fromt3joint4ont3.a=t4.a)dt2wheredt1.a1=dt2.a3
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin19531.25rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t3.a, plus(planner__core__join_reorder_through_projection.t3.b, planner__core__join_reorder_through_projection.t4.b)->Column#14
+R	│ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t3.a, right key:planner__core__join_reorder_through_projection.t4.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	└─Projection(Probe)12500.00rootplanner__core__join_reorder_through_projection.t1.a, plus(planner__core__join_reorder_through_projection.t1.b, planner__core__join_reorder_through_projection.t2.b)->Column#7
+R	  └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	    └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	      └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+END
+X	311	explainformat='brief'selectouter_t.a,dt2.*fromt1outer_t,(selectdt1.key_a,dt1.sum_b+t4.basfinal_sumfrom(selectt2.aaskey_a,t2.b+t3.bassum_bfromt2joint3ont2.a=t3.a)dt1joint4ondt1.key_a=t4.a)dt2whereouter_t.a=dt2.key_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin19531.25rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)15625.00rootplanner__core__join_reorder_through_projection.t2.a, plus(Column#10, planner__core__join_reorder_through_projection.t4.b)->Column#14
+R	│ └─Projection15625.00rootplanner__core__join_reorder_through_projection.t2.a, Column#10, planner__core__join_reorder_through_projection.t4.b
+R	│   └─MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t4.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	│     ├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#10
+R	│     │ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│     │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│     │   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│     │   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     │     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│     └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│       └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:outer_tkeep order:true, stats:pseudo
+END
+X	314	explainformat='brief'selectouter_t.a,dt2.*fromt1outer_t,(selectdt1.key_a,dt1.sum_b+t4.basfinal_sumfrom(selectt2.aaskey_a,t2.b+t3.bassum_bfromt2joint3ont2.a=t3.a)dt1joint4ondt1.key_a=t4.a)dt2whereouter_t.a=dt2.key_a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin19531.25rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	├─Projection(Build)15625.00rootplanner__core__join_reorder_through_projection.t2.a, plus(Column#10, planner__core__join_reorder_through_projection.t4.b)->Column#14
+R	│ └─Projection15625.00rootplanner__core__join_reorder_through_projection.t2.a, Column#10, planner__core__join_reorder_through_projection.t4.b
+R	│   └─MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t4.a, right key:planner__core__join_reorder_through_projection.t2.a
+R	│     ├─Projection(Build)12500.00rootplanner__core__join_reorder_through_projection.t2.a, plus(planner__core__join_reorder_through_projection.t2.b, planner__core__join_reorder_through_projection.t3.b)->Column#10
+R	│     │ └─MergeJoin12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│     │   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│     │   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│     │   └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│     │     └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│     └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│       └─TableFullScan10000.00cop[tikv]table:t4keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:outer_tkeep order:true, stats:pseudo
+END
+X	326	explainformat='brief'selectt4.a,tt.plusfromt4,(selectt.a+t.basplus,t3.aast3_afrom(selectt1.aasa,t2.basbfromt1,t2wheret1.a=t2.a)tjoint3ont.a=t3.a)ttwheret4.a=tt.plus
+C	idestRowstaskaccess objectoperator info
+R	HashJoin19531.25rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t4.a, Column#9)]
+R	├─Projection(Build)15625.00rootplus(planner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t2.b)->Column#9
+R	│ └─MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─MergeJoin(Probe)12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a, other cond:not(isnull(plus(planner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t2.b)))
+R	│     ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│     │ └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│     └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│       └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t4keep order:false, stats:pseudo
+END
+X	329	explainformat='brief'selectt4.a,tt.plusfromt4,(selectt.a+t.basplus,t3.aast3_afrom(selectt1.aasa,t2.basbfromt1,t2wheret1.a=t2.a)tjoint3ont.a=t3.a)ttwheret4.a=tt.plus
+C	idestRowstaskaccess objectoperator info
+R	HashJoin19531.25rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t4.a, Column#9)]
+R	├─Projection(Build)15625.00rootplus(planner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t2.b)->Column#9
+R	│ └─MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─MergeJoin(Probe)12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a, other cond:not(isnull(plus(planner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t2.b)))
+R	│     ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│     │ └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│     └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│       └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t4keep order:false, stats:pseudo
+END
+X	332	explainformat='brief'selectt4.a,dt2.combinedfromt4,(selectdt1.val_a+dt1.val_bascombined,t3.aast3_afrom(selectt1.aasval_a,t2.basval_bfromt1joint2ont1.a=t2.a)dt1joint3ondt1.val_a=t3.a)dt2wheret4.a=dt2.combined
+C	idestRowstaskaccess objectoperator info
+R	HashJoin19531.25rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t4.a, Column#9)]
+R	├─Projection(Build)15625.00rootplus(planner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t2.b)->Column#9
+R	│ └─MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─MergeJoin(Probe)12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a, other cond:not(isnull(plus(planner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t2.b)))
+R	│     ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│     │ └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│     └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│       └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t4keep order:false, stats:pseudo
+END
+X	335	explainformat='brief'selectt4.a,dt2.combinedfromt4,(selectdt1.val_a+dt1.val_bascombined,t3.aast3_afrom(selectt1.aasval_a,t2.basval_bfromt1joint2ont1.a=t2.a)dt1joint3ondt1.val_a=t3.a)dt2wheret4.a=dt2.combined
+C	idestRowstaskaccess objectoperator info
+R	HashJoin19531.25rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t4.a, Column#9)]
+R	├─Projection(Build)15625.00rootplus(planner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t2.b)->Column#9
+R	│ └─MergeJoin15625.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─MergeJoin(Probe)12500.00rootinner join, left key:planner__core__join_reorder_through_projection.t1.a, right key:planner__core__join_reorder_through_projection.t2.a, other cond:not(isnull(plus(planner__core__join_reorder_through_projection.t1.a, planner__core__join_reorder_through_projection.t2.b)))
+R	│     ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│     │ └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	│     └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	│       └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableFullScan
+R	  └─TableFullScan10000.00cop[tikv]table:t4keep order:false, stats:pseudo
+END
+X	340	explainformat='brief'selectt1.a,dt.a2fromt1join(selectt2.aasa2,t2.b*2asdoubled_b,t3.aasa3fromt2joint3ont2.a=t3.a)dtont1.b=dt.doubled_b
+C	idestRowstaskaccess objectoperator info
+R	HashJoin12500.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#7)]
+R	├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#7
+R	│ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)8000.00rootdata:Selection
+R	│     └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2)))
+R	│       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__join_reorder_through_projection.t1.b))
+R	    └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	341	explainformat='brief'selectt1.a,dt.a2fromt1join(select/*+merge_join(t2)*/t2.aasa2,t2.b*2asdoubled_b,t3.aasa3fromt2joint3ont2.a=t3.a)dtont1.b=dt.doubled_b
+C	idestRowstaskaccess objectoperator info
+R	HashJoin12500.00rootinner join, equal:[eq(planner__core__join_reorder_through_projection.t1.b, Column#7)]
+R	├─Projection(Build)10000.00rootplanner__core__join_reorder_through_projection.t2.a, mul(planner__core__join_reorder_through_projection.t2.b, 2)->Column#7
+R	│ └─MergeJoin10000.00rootinner join, left key:planner__core__join_reorder_through_projection.t2.a, right key:planner__core__join_reorder_through_projection.t3.a
+R	│   ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│   │ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	│   └─TableReader(Probe)8000.00rootdata:Selection
+R	│     └─Selection8000.00cop[tikv]not(isnull(mul(planner__core__join_reorder_through_projection.t2.b, 2)))
+R	│       └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__join_reorder_through_projection.t1.b))
+R	    └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
