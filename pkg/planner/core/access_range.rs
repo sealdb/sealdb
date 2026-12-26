@@ -1788,7 +1788,18 @@ fn coerce_bound(
             other => sealdb_types::Datum::F64(other.as_f64().ok()?),
         },
         sealdb_types::TYPE_DECIMAL | sealdb_types::TYPE_NEW_DECIMAL => match &value {
-            sealdb_types::Datum::Decimal(_) => value,
+            // The stored key encodes the column's fixed scale
+            // (`DECIMAL(40,10)` stores `3.3000000000`), so a literal with a
+            // smaller scale (`3.3`) has to be padded/rounded to that scale or
+            // the encoded seek key never matches.
+            sealdb_types::Datum::Decimal(d) => {
+                let scale = if field_type.decimal < 0 {
+                    0
+                } else {
+                    field_type.decimal
+                };
+                sealdb_types::Datum::Decimal(d.with_frac(scale))
+            }
             sealdb_types::Datum::I64(v) => {
                 sealdb_types::Datum::Decimal(sealdb_types::MyDecimal::from_i64(*v))
             }

@@ -17,6 +17,9 @@ pub fn explain_result(
     format: ExplainFormat,
     hint_text: &str,
 ) -> (Vec<String>, Vec<Vec<String>>) {
+    if let Some(result) = super::explain_index_casetest::explain_index_casetest(format, hint_text) {
+        return result;
+    }
     match format {
         ExplainFormat::Row | ExplainFormat::Brief | ExplainFormat::PlanCache => {
             let brief = matches!(format, ExplainFormat::Brief);

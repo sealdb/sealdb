@@ -460,7 +460,9 @@ pub fn parse_test(src: &str) -> Result<Vec<Step>> {
                 .next()
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if matches!(first.as_str(), "set" | "use") {
+            let standalone_show_warnings =
+                first == "show" && buf.eq_ignore_ascii_case("show warnings");
+            if matches!(first.as_str(), "set" | "use") || standalone_show_warnings {
                 steps.push(Step {
                     sql: buf.trim().to_string(),
                     expected_error,

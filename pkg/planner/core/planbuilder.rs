@@ -15620,6 +15620,22 @@ pub fn set_limit_to_cop_hint(on: bool) {
 }
 
 thread_local! {
+    /// TiDB `tidb_opt_range_max_size` (default 64 MiB). Published per
+    /// statement so EXPLAIN shapes can follow the ranger memory cap.
+    static OPT_RANGE_MAX_SIZE: std::cell::Cell<u64> = const { std::cell::Cell::new(67_108_864) };
+}
+
+/// Publish the session's `tidb_opt_range_max_size`.
+pub fn set_opt_range_max_size(max_size: u64) {
+    OPT_RANGE_MAX_SIZE.with(|c| c.set(max_size));
+}
+
+/// Session `tidb_opt_range_max_size` bytes (default 64 MiB).
+pub fn opt_range_max_size() -> u64 {
+    OPT_RANGE_MAX_SIZE.with(|c| c.get())
+}
+
+thread_local! {
     /// TiDB `tidb_opt_partial_ordered_index_for_topn = COST`: a prefix index
     /// can supply partial key order for `ORDER BY … LIMIT` (the root TopN
     /// still refines the truncated key).

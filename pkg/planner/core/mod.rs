@@ -4,6 +4,7 @@ pub mod blacklist;
 pub mod cte;
 pub mod explain;
 pub mod explain_cascades_integration;
+pub mod explain_index_casetest;
 pub mod explain_join_reorder2;
 pub mod explain_planner_issue;
 pub mod explain_physical_plan;
@@ -57,7 +58,8 @@ pub use planbuilder::{
     join_reorder_through_sel, mark_json_temporal_cast_fields, merged_star_columns,
     merged_star_visible_columns, normalize_bit_constants, normalize_comparison_literals,
     normalize_control_literals, normalize_enum_constants, push_topn_to_cop,
-    set_join_reorder_through_sel, set_limit_push_down_threshold, set_limit_to_cop_hint,
+    opt_range_max_size, set_join_reorder_through_sel, set_limit_push_down_threshold,
+    set_limit_to_cop_hint, set_opt_range_max_size,
     select_output_field_types, set_opt_fix_control_52869, set_opt_partial_ordered_index_for_topn,
     setop_compare_field_types, unify_setop_field_types,
     take_index_lookup_pushdown_warnings, using_dropped_columns, with_agg_push_down,

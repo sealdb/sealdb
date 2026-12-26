@@ -21,7 +21,7 @@ pub use core::{
     plan_memory_usage,
     push_topn_to_cop, set_join_reorder_through_sel, set_limit_push_down_threshold,
     select_output_field_types, set_default_string_match_selectivity,
-    set_limit_to_cop_hint, set_opt_fix_control_52869,
+    set_limit_to_cop_hint, set_opt_fix_control_52869, set_opt_range_max_size,
     set_opt_partial_ordered_index_for_topn, setop_compare_field_types,
     set_track_aggregate_memory_usage,
     stmt_has_natural_join, take_index_lookup_pushdown_warnings, unify_setop_field_types,

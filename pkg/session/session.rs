@@ -3859,6 +3859,11 @@ impl Session {
             read_session_sysvar(self, "tidb_opt_partial_ordered_index_for_topn")
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case("COST")),
         );
+        sealdb_planner::set_opt_range_max_size(
+            read_session_sysvar(self, "tidb_opt_range_max_size")
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .unwrap_or(67_108_864),
+        );
         sealdb_planner::core::access_range::set_regard_null_as_point(
             read_session_sysvar(self, "tidb_regard_null_as_point")
                 .map(|value| {
