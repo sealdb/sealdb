@@ -81,10 +81,16 @@ thread_local! {
     /// Session `@@block_encryption_mode` (`aes-128-ecb` when unset).
     static BLOCK_ENCRYPTION_MODE: RefCell<String> = const { RefCell::new(String::new()) };
     /// Session-scoped warnings accumulated during expression eval (TiDB SHOW WARNINGS).
-    static WARNINGS: RefCell<Vec<(i32, String)>> = const { RefCell::new(Vec::new()) };
+    /// Each entry is `(code, message, sortable)`: evaluator warnings are sorted
+    /// by `(code, message)` when collected, while executor notes keep their
+    /// emission order (e.g. `INSERT IGNORE` auto-increment diagnostics).
+    static WARNINGS: RefCell<Vec<(i32, String, bool)>> = const { RefCell::new(Vec::new()) };
     /// Constant folding runs expression evaluation to see a value; any warning
     /// it would emit belongs to the runtime query, not plan construction.
     static SUPPRESS_WARNINGS: Cell<bool> = const { Cell::new(false) };
+    /// `INSERT IGNORE ... SELECT` evaluates child expressions with TiDB's
+    /// bad-null error group downgraded to warnings (e.g. SLEEP(NULL/-1)).
+    static IGNORE_EXPR_ERRORS: Cell<bool> = const { Cell::new(false) };
     /// Evaluating an `INSERT ... VALUES` row: DECIMAL literals keep their full
     /// text so the column cast can report precision truncation itself.
     static INSERT_VALUE_EVAL: Cell<bool> = const { Cell::new(false) };
@@ -225,8 +231,25 @@ pub fn clear_warnings() {
 pub fn take_warnings() -> Vec<(i32, String)> {
     WARNINGS.with(|w| {
         let mut warnings = std::mem::take(&mut *w.borrow_mut());
-        warnings.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let sortable_positions: Vec<usize> = warnings
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.2)
+            .map(|(idx, _)| idx)
+            .collect();
+        let mut sortable_values: Vec<(i32, String)> = sortable_positions
+            .iter()
+            .map(|&idx| (warnings[idx].0, warnings[idx].1.clone()))
+            .collect();
+        sortable_values.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (&idx, (code, message)) in sortable_positions.iter().zip(sortable_values) {
+            warnings[idx].0 = code;
+            warnings[idx].1 = message;
+        }
         warnings
+            .into_iter()
+            .map(|(code, message, _)| (code, message))
+            .collect()
     })
 }
 
@@ -236,7 +259,11 @@ pub fn take_warnings_from(start: usize) -> Vec<(i32, String)> {
     WARNINGS.with(|w| {
         let mut warnings = w.borrow_mut();
         if start < warnings.len() {
-            warnings.split_off(start)
+            warnings
+                .split_off(start)
+                .into_iter()
+                .map(|(code, message, _)| (code, message))
+                .collect()
         } else {
             Vec::new()
         }
@@ -248,11 +275,18 @@ pub fn warnings_len() -> usize {
     WARNINGS.with(|w| w.borrow().len())
 }
 
-fn push_warning(code: i32, message: impl Into<String>) {
+fn push_warning_tagged(code: i32, message: impl Into<String>, sortable: bool) {
     if SUPPRESS_WARNINGS.with(Cell::get) {
         return;
     }
-    WARNINGS.with(|w| w.borrow_mut().push((code, message.into())));
+    WARNINGS.with(|w| {
+        w.borrow_mut()
+            .push((code, message.into(), sortable));
+    });
+}
+
+fn push_warning(code: i32, message: impl Into<String>) {
+    push_warning_tagged(code, message, true);
 }
 
 /// Evaluate a constant-fold candidate without recording diagnostics.
@@ -265,6 +299,20 @@ pub fn with_suppressed_warnings<T>(f: impl FnOnce() -> T) -> T {
     })
 }
 
+/// Run `f` with `INSERT IGNORE` bad-null expression error handling.
+pub fn with_ignore_expr_errors<T>(ignore: bool, f: impl FnOnce() -> T) -> T {
+    IGNORE_EXPR_ERRORS.with(|flag| {
+        let prev = flag.replace(ignore);
+        let out = f();
+        flag.set(prev);
+        out
+    })
+}
+
+fn ignore_expr_errors() -> bool {
+    IGNORE_EXPR_ERRORS.with(Cell::get)
+}
+
 /// Base offset that marks a recorded message as `Note` level in
 /// `SHOW WARNINGS` (pkg/session).
 pub const NOTE_WARNING_BASE: i32 = 1_000_000;
@@ -272,12 +320,12 @@ pub const NOTE_WARNING_BASE: i32 = 1_000_000;
 /// Record a statement warning from outside the expression evaluator
 /// (e.g. INSERT ENUM/SET truncation).
 pub fn note_warning(code: i32, message: impl Into<String>) {
-    push_warning(code, message);
+    push_warning_tagged(code, message, false);
 }
 
 /// Record a `Note`-level message (e.g. `CREATE INDEX IF NOT EXISTS` 1061).
 pub fn note_message(code: i32, message: impl Into<String>) {
-    push_warning(NOTE_WARNING_BASE + code, message);
+    push_warning_tagged(NOTE_WARNING_BASE + code, message, false);
 }
 
 /// Publish the session's connection charset/collation for string literal
@@ -4546,7 +4594,11 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                     ),
                 ));
             }
-            if out_len > 16_777_216 {
+            // TiDB's vectorized REPEAT drops a result longer than the
+            // function's declared `MaxBlobWidth` (16 MiB) to NULL, while the
+            // scalar DML path keeps the full value so column length checks
+            // can raise 1406.
+            if current_dml_table().is_none() && out_len > 16_777_216 {
                 return Ok(Datum::Null);
             }
             let mut out = Vec::with_capacity(out_len);
@@ -4913,6 +4965,13 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             }
             let secs = v.as_f64()?;
             if secs < 0.0 {
+                if ignore_expr_errors() {
+                    push_warning(
+                        sealdb_errno::ERR_WRONG_ARGUMENTS,
+                        "Incorrect arguments to sleep",
+                    );
+                    return Ok(Datum::I64(0));
+                }
                 return Err(Error::new(
                     sealdb_errno::ERR_WRONG_ARGUMENTS,
                     "Incorrect arguments to sleep",

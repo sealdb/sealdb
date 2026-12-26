@@ -324,19 +324,21 @@ impl InsertExec {
         validate_on_duplicate(info, &self.stmt, &self.source_scope)?;
         let mut extra_start = usize::MAX;
         let source_rows = if let Some(select) = &mut self.select {
-            select.open()?;
-            extra_start = select
-                .schema()
-                .len()
-                .saturating_sub(self.source_extra.len());
-            let mut rows = Vec::new();
-            while let Some(chunk) = select.next()? {
-                for i in 0..chunk.num_rows() {
-                    rows.push(chunk.get_row(i));
+            sealdb_expression::with_ignore_expr_errors(self.stmt.ignore, || -> Result<Vec<Vec<Datum>>> {
+                select.open()?;
+                extra_start = select
+                    .schema()
+                    .len()
+                    .saturating_sub(self.source_extra.len());
+                let mut rows = Vec::new();
+                while let Some(chunk) = select.next()? {
+                    for i in 0..chunk.num_rows() {
+                        rows.push(chunk.get_row(i));
+                    }
                 }
-            }
-            select.close()?;
-            rows
+                select.close()?;
+                Ok(rows)
+            })?
         } else {
             Vec::new()
         };

@@ -525,7 +525,23 @@ fn duration_from_datetime_text(s: &str) -> Option<Time> {
         if (whole.len() == 12 || whole.len() == 14)
             && whole.bytes().all(|b| b.is_ascii_digit())
         {
-            datetime_from_numeric_string(whole, TimeType::Datetime)
+            let mut dt = datetime_from_numeric_string(whole, TimeType::Datetime)?;
+            if let Some((_, frac)) = s.split_once('.') {
+                let digits: String = frac
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .take(6)
+                    .collect();
+                if !digits.is_empty() {
+                    let fsp = digits.len() as i8;
+                    let padded = format!("{digits:0<6}");
+                    if let Ok(micro) = padded.parse::<u32>() {
+                        dt.micro = micro;
+                        dt.fsp = fsp;
+                    }
+                }
+            }
+            Some(dt)
         } else {
             None
         }

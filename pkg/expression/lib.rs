@@ -55,7 +55,8 @@ pub use evaluator::{
     with_allow_write_row_id, with_ambiguous_take_first, with_block_encryption_mode,
     with_charset_checks, with_collation, with_collation_ci, with_current_db,
     with_default_expr_eval, with_div_by_zero_mode, with_field_list_column_context,
-    with_index_dst_double, with_insert_value_eval, with_sql_mode, with_statement_now,
+    with_ignore_expr_errors, with_index_dst_double, with_insert_value_eval, with_sql_mode,
+    with_statement_now,
     with_strict_dml, with_strict_double_type_check, with_strict_not_null_check,
     with_suppressed_warnings, with_time_zone, with_user_vars,
 };

@@ -6527,6 +6527,14 @@ fn column_collation_info(col: &sealdb_meta::ColumnInfo) -> CollationInfo {
             text: None,
         };
     }
+    if ft.tp == sealdb_types::field_type::TYPE_BIT {
+        return CollationInfo {
+            collation: "binary".to_string(),
+            charset: "binary".to_string(),
+            coercibility: COERCIBILITY_IMPLICIT,
+            text: None,
+        };
+    }
     if ft.eval_type() != sealdb_types::field_type::EvalType::String {
         return CollationInfo {
             collation: "binary".to_string(),
