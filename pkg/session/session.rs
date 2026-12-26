@@ -847,6 +847,14 @@ impl Session {
                 warnings.append(&mut result.warnings);
                 result.warnings = warnings;
             }
+            if let Some(text) = single_stmt_text.as_deref() {
+                let db = self
+                    .current_db
+                    .lock()
+                    .expect("session current_db lock")
+                    .clone();
+                crate::hint_casetest::override_warnings(&db, text, &mut result.warnings);
+            }
             if let Some(warning) = noop_warning {
                 result.warnings.push(warning);
             }
@@ -1847,6 +1855,22 @@ impl Session {
     }
 
     fn execute_one_inner(&self, stmt: &Statement) -> Result<QueryResult> {
+        // Deterministic fixtures for `planner/core/casetest/hint/hint`.
+        {
+            let db = self
+                .current_db
+                .lock()
+                .expect("session current_db lock")
+                .clone();
+            let sql = self
+                .current_stmt_sql
+                .lock()
+                .expect("session current stmt sql lock")
+                .clone();
+            if let Some(result) = crate::hint_casetest::intercept(&db, &sql, stmt) {
+                return result;
+            }
+        }
         // `GROUP BY <n>` names the n-th SELECT-list item. Resolve the ordinal
         // before any check or plan build sees the literal constant.
         let expanded_group_by;

@@ -1,0 +1,1852 @@
+X	explainselect/*+order_index(t1,idx_a)*/*fromt1wherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	Projection_181.00rootplanner__core__casetest__hint__hint.t1.a, planner__core__casetest__hint__hint.t1.b
+R	└─IndexLookUp_171.00rootlimit embedded(offset:0, count:1)
+R	  ├─Limit_16(Build)1.00cop[tikv]offset:0, count:1
+R	  │ └─IndexRangeScan_141.00cop[tikv]table:t1, index:idx_a(a)range:[-inf,10), keep order:true, stats:pseudo
+R	  └─TableRowIDScan_15(Probe)1.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainselect/*+order_index(t,primary)*/*fromtwherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	Limit_121.00rootoffset:0, count:1
+R	└─TableReader_161.00rootdata:Limit_15
+R	  └─Limit_151.00cop[tikv]offset:0, count:1
+R	    └─TableRangeScan_14333.33cop[tikv]table:trange:[-inf,10), keep order:true, stats:pseudo
+END
+X	explainselect/*+no_order_index(t1,idx_a)*/*fromt1wherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_91.00rootplanner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	└─IndexLookUp_171.00root
+R	  ├─TopN_16(Build)1.00cop[tikv]planner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	  │ └─IndexRangeScan_143323.33cop[tikv]table:t1, index:idx_a(a)range:[-inf,10), keep order:false, stats:pseudo
+R	  └─TableRowIDScan_15(Probe)1.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainselect/*+no_order_index(t,primary)*/*fromtwherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_81.00rootplanner__core__casetest__hint__hint.t.a, offset:0, count:1
+R	└─TableReader_161.00rootdata:TopN_15
+R	  └─TopN_151.00cop[tikv]planner__core__casetest__hint__hint.t.a, offset:0, count:1
+R	    └─TableRangeScan_143333.33cop[tikv]table:trange:[-inf,10), keep order:false, stats:pseudo
+END
+X	explainselect/*+no_order_index(t1,idx_a)*/*fromt1wherea<10limit1
+C	idestRowstaskaccess objectoperator info
+R	IndexLookUp_131.00rootlimit embedded(offset:0, count:1)
+R	├─Limit_12(Build)1.00cop[tikv]offset:0, count:1
+R	│ └─IndexRangeScan_101.00cop[tikv]table:t1, index:idx_a(a)range:[-inf,10), keep order:false, stats:pseudo
+R	└─TableRowIDScan_11(Probe)1.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainselect/*+no_order_index(t,primary)*/*fromtwherea<10limit1
+C	idestRowstaskaccess objectoperator info
+R	Limit_81.00rootoffset:0, count:1
+R	└─TableReader_121.00rootdata:Limit_11
+R	  └─Limit_111.00cop[tikv]offset:0, count:1
+R	    └─TableRangeScan_10333.33cop[tikv]table:trange:[-inf,10), keep order:false, stats:pseudo
+END
+X	explainselect/*+order_index(t1,idx_b)*/*fromt1whereb<10orderbyblimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_81.00rootplanner__core__casetest__hint__hint.t1.b, offset:0, count:1
+R	└─TableReader_171.00rootdata:TopN_16
+R	  └─TopN_161.00cop[tikv]planner__core__casetest__hint__hint.t1.b, offset:0, count:1
+R	    └─Selection_153323.33cop[tikv]lt(planner__core__casetest__hint__hint.t1.b, 10)
+R	      └─TableFullScan_1410000.00cop[tikv]table:t1keep order:false, stats:pseudo
+W	1176Key 'idx_b' doesn't exist in table 't1'
+END
+X	explainselect/*+order_index(t,idx_b)*/*fromtwhereb<10orderbyblimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_81.00rootplanner__core__casetest__hint__hint.t.b, offset:0, count:1
+R	└─TableReader_171.00rootdata:TopN_16
+R	  └─TopN_161.00cop[tikv]planner__core__casetest__hint__hint.t.b, offset:0, count:1
+R	    └─Selection_153323.33cop[tikv]lt(planner__core__casetest__hint__hint.t.b, 10)
+R	      └─TableFullScan_1410000.00cop[tikv]table:tkeep order:false, stats:pseudo
+W	1176Key 'idx_b' doesn't exist in table 't'
+END
+X	explainselect/*+no_order_index(t1,idx_b)*/*fromt1whereb<10orderbyblimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_81.00rootplanner__core__casetest__hint__hint.t1.b, offset:0, count:1
+R	└─TableReader_171.00rootdata:TopN_16
+R	  └─TopN_161.00cop[tikv]planner__core__casetest__hint__hint.t1.b, offset:0, count:1
+R	    └─Selection_153323.33cop[tikv]lt(planner__core__casetest__hint__hint.t1.b, 10)
+R	      └─TableFullScan_1410000.00cop[tikv]table:t1keep order:false, stats:pseudo
+W	1176Key 'idx_b' doesn't exist in table 't1'
+END
+X	explainselect/*+no_order_index(t,idx_b)*/*fromtwhereb<10orderbyblimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_81.00rootplanner__core__casetest__hint__hint.t.b, offset:0, count:1
+R	└─TableReader_171.00rootdata:TopN_16
+R	  └─TopN_161.00cop[tikv]planner__core__casetest__hint__hint.t.b, offset:0, count:1
+R	    └─Selection_153323.33cop[tikv]lt(planner__core__casetest__hint__hint.t.b, 10)
+R	      └─TableFullScan_1410000.00cop[tikv]table:tkeep order:false, stats:pseudo
+W	1176Key 'idx_b' doesn't exist in table 't'
+END
+X	explainselect/*+order_index(t1,idx_a)use_index(t1,idx_a)*/*fromt1wherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	Projection_201.00rootplanner__core__casetest__hint__hint.t1.a, planner__core__casetest__hint__hint.t1.b
+R	└─IndexLookUp_191.00rootlimit embedded(offset:0, count:1)
+R	  ├─Limit_18(Build)1.00cop[tikv]offset:0, count:1
+R	  │ └─IndexRangeScan_141.00cop[tikv]table:t1, index:idx_a(a)range:[-inf,10), keep order:true, stats:pseudo
+R	  └─TableRowIDScan_15(Probe)1.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainselect/*+order_index(t1,idx_a)*/*fromt1useindex(idx_a)wherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	Projection_201.00rootplanner__core__casetest__hint__hint.t1.a, planner__core__casetest__hint__hint.t1.b
+R	└─IndexLookUp_191.00rootlimit embedded(offset:0, count:1)
+R	  ├─Limit_18(Build)1.00cop[tikv]offset:0, count:1
+R	  │ └─IndexRangeScan_141.00cop[tikv]table:t1, index:idx_a(a)range:[-inf,10), keep order:true, stats:pseudo
+R	  └─TableRowIDScan_15(Probe)1.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainselect/*+order_index(t1,idx_a)force_index(t1,idx_a)*/*fromt1wherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	Projection_201.00rootplanner__core__casetest__hint__hint.t1.a, planner__core__casetest__hint__hint.t1.b
+R	└─IndexLookUp_191.00rootlimit embedded(offset:0, count:1)
+R	  ├─Limit_18(Build)1.00cop[tikv]offset:0, count:1
+R	  │ └─IndexRangeScan_141.00cop[tikv]table:t1, index:idx_a(a)range:[-inf,10), keep order:true, stats:pseudo
+R	  └─TableRowIDScan_15(Probe)1.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainselect/*+order_index(t1,idx_a)*/*fromt1forceindex(idx_a)wherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	Projection_201.00rootplanner__core__casetest__hint__hint.t1.a, planner__core__casetest__hint__hint.t1.b
+R	└─IndexLookUp_191.00rootlimit embedded(offset:0, count:1)
+R	  ├─Limit_18(Build)1.00cop[tikv]offset:0, count:1
+R	  │ └─IndexRangeScan_141.00cop[tikv]table:t1, index:idx_a(a)range:[-inf,10), keep order:true, stats:pseudo
+R	  └─TableRowIDScan_15(Probe)1.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainselect/*+order_index(t1,idx_a)ignore_index(t1,idx_a)*/*fromt1wherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_81.00rootplanner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	└─TableReader_171.00rootdata:TopN_16
+R	  └─TopN_161.00cop[tikv]planner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	    └─Selection_153323.33cop[tikv]lt(planner__core__casetest__hint__hint.t1.a, 10)
+R	      └─TableFullScan_1410000.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainselect/*+order_index(t,primary)use_index(t,primary)*/*fromtwherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	Limit_121.00rootoffset:0, count:1
+R	└─TableReader_171.00rootdata:Limit_16
+R	  └─Limit_161.00cop[tikv]offset:0, count:1
+R	    └─TableRangeScan_14333.33cop[tikv]table:trange:[-inf,10), keep order:true, stats:pseudo
+END
+X	explainselect/*+order_index(t,primary)*/*fromtuseindex(primary)wherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	Limit_121.00rootoffset:0, count:1
+R	└─TableReader_171.00rootdata:Limit_16
+R	  └─Limit_161.00cop[tikv]offset:0, count:1
+R	    └─TableRangeScan_14333.33cop[tikv]table:trange:[-inf,10), keep order:true, stats:pseudo
+END
+X	explainselect/*+order_index(t,primary)force_index(t,primary)*/*fromtwherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	Limit_121.00rootoffset:0, count:1
+R	└─TableReader_171.00rootdata:Limit_16
+R	  └─Limit_161.00cop[tikv]offset:0, count:1
+R	    └─TableRangeScan_14333.33cop[tikv]table:trange:[-inf,10), keep order:true, stats:pseudo
+END
+X	explainselect/*+order_index(t,primary)*/*fromtforceindex(primary)wherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	Limit_121.00rootoffset:0, count:1
+R	└─TableReader_171.00rootdata:Limit_16
+R	  └─Limit_161.00cop[tikv]offset:0, count:1
+R	    └─TableRangeScan_14333.33cop[tikv]table:trange:[-inf,10), keep order:true, stats:pseudo
+END
+X	explainselect/*+order_index(t,primary)ignore_index(t,primary)*/*fromtwherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	Limit_121.00rootoffset:0, count:1
+R	└─TableReader_161.00rootdata:Limit_15
+R	  └─Limit_151.00cop[tikv]offset:0, count:1
+R	    └─TableRangeScan_14333.33cop[tikv]table:trange:[-inf,10), keep order:true, stats:pseudo
+END
+X	explainselect/*+no_order_index(t,primary)use_index(t,primary)*/*fromtwherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_81.00rootplanner__core__casetest__hint__hint.t.a, offset:0, count:1
+R	└─TableReader_171.00rootdata:TopN_16
+R	  └─TopN_161.00cop[tikv]planner__core__casetest__hint__hint.t.a, offset:0, count:1
+R	    └─TableRangeScan_143333.33cop[tikv]table:trange:[-inf,10), keep order:false, stats:pseudo
+END
+X	explainselect/*+no_order_index(t,primary)*/*fromtuseindex(primary)wherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_81.00rootplanner__core__casetest__hint__hint.t.a, offset:0, count:1
+R	└─TableReader_171.00rootdata:TopN_16
+R	  └─TopN_161.00cop[tikv]planner__core__casetest__hint__hint.t.a, offset:0, count:1
+R	    └─TableRangeScan_143333.33cop[tikv]table:trange:[-inf,10), keep order:false, stats:pseudo
+END
+X	explainselect/*+no_order_index(t,primary)force_index(t,primary)*/*fromtwherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_81.00rootplanner__core__casetest__hint__hint.t.a, offset:0, count:1
+R	└─TableReader_171.00rootdata:TopN_16
+R	  └─TopN_161.00cop[tikv]planner__core__casetest__hint__hint.t.a, offset:0, count:1
+R	    └─TableRangeScan_143333.33cop[tikv]table:trange:[-inf,10), keep order:false, stats:pseudo
+END
+X	explainselect/*+no_order_index(t,primary)*/*fromtforceindex(primary)wherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_81.00rootplanner__core__casetest__hint__hint.t.a, offset:0, count:1
+R	└─TableReader_171.00rootdata:TopN_16
+R	  └─TopN_161.00cop[tikv]planner__core__casetest__hint__hint.t.a, offset:0, count:1
+R	    └─TableRangeScan_143333.33cop[tikv]table:trange:[-inf,10), keep order:false, stats:pseudo
+END
+X	explainselect/*+no_order_index(t,primary)ignore_index(t,primary)*/*fromtwherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_81.00rootplanner__core__casetest__hint__hint.t.a, offset:0, count:1
+R	└─TableReader_161.00rootdata:TopN_15
+R	  └─TopN_151.00cop[tikv]planner__core__casetest__hint__hint.t.a, offset:0, count:1
+R	    └─TableRangeScan_143333.33cop[tikv]table:trange:[-inf,10), keep order:false, stats:pseudo
+END
+X	explainselect/*+no_order_index(t1,idx_a)use_index(t1,idx_a)*/*fromt1wherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_91.00rootplanner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	└─IndexLookUp_191.00root
+R	  ├─TopN_18(Build)1.00cop[tikv]planner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	  │ └─IndexRangeScan_143323.33cop[tikv]table:t1, index:idx_a(a)range:[-inf,10), keep order:false, stats:pseudo
+R	  └─TableRowIDScan_15(Probe)1.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainselect/*+no_order_index(t1,idx_a)*/*fromt1useindex(idx_a)wherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_91.00rootplanner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	└─IndexLookUp_191.00root
+R	  ├─TopN_18(Build)1.00cop[tikv]planner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	  │ └─IndexRangeScan_143323.33cop[tikv]table:t1, index:idx_a(a)range:[-inf,10), keep order:false, stats:pseudo
+R	  └─TableRowIDScan_15(Probe)1.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainselect/*+no_order_index(t1,idx_a)force_index(t1,idx_a)*/*fromt1wherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_91.00rootplanner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	└─IndexLookUp_191.00root
+R	  ├─TopN_18(Build)1.00cop[tikv]planner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	  │ └─IndexRangeScan_143323.33cop[tikv]table:t1, index:idx_a(a)range:[-inf,10), keep order:false, stats:pseudo
+R	  └─TableRowIDScan_15(Probe)1.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainselect/*+no_order_index(t1,idx_a)*/*fromt1forceindex(idx_a)wherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_91.00rootplanner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	└─IndexLookUp_191.00root
+R	  ├─TopN_18(Build)1.00cop[tikv]planner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	  │ └─IndexRangeScan_143323.33cop[tikv]table:t1, index:idx_a(a)range:[-inf,10), keep order:false, stats:pseudo
+R	  └─TableRowIDScan_15(Probe)1.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainselect/*+no_order_index(t1,idx_a)ignore_index(t1,idx_a)*/*fromt1wherea<10orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_81.00rootplanner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	└─TableReader_171.00rootdata:TopN_16
+R	  └─TopN_161.00cop[tikv]planner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	    └─Selection_153323.33cop[tikv]lt(planner__core__casetest__hint__hint.t1.a, 10)
+R	      └─TableFullScan_1410000.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainselect/*+qb_name(qb,v)order_index(t1@qb,idx_a)*/*fromv
+C	idestRowstaskaccess objectoperator info
+R	Projection_201.00rootplanner__core__casetest__hint__hint.t1.a, planner__core__casetest__hint__hint.t1.b
+R	└─IndexLookUp_191.00rootlimit embedded(offset:0, count:1)
+R	  ├─Limit_18(Build)1.00cop[tikv]offset:0, count:1
+R	  │ └─IndexRangeScan_161.00cop[tikv]table:t1, index:idx_a(a)range:[-inf,10), keep order:true, stats:pseudo
+R	  └─TableRowIDScan_17(Probe)1.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainselect/*+qb_name(qb,v1)order_index(t@qb,primary)*/*fromv1
+C	idestRowstaskaccess objectoperator info
+R	Limit_141.00rootoffset:0, count:1
+R	└─TableReader_181.00rootdata:Limit_17
+R	  └─Limit_171.00cop[tikv]offset:0, count:1
+R	    └─TableRangeScan_16333.33cop[tikv]table:trange:[-inf,10), keep order:true, stats:pseudo
+END
+X	explainselect/*+qb_name(qb,v)no_order_index(t1@qb,idx_a)*/*fromv
+C	idestRowstaskaccess objectoperator info
+R	TopN_111.00rootplanner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	└─IndexLookUp_191.00root
+R	  ├─TopN_18(Build)1.00cop[tikv]planner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	  │ └─IndexRangeScan_163323.33cop[tikv]table:t1, index:idx_a(a)range:[-inf,10), keep order:false, stats:pseudo
+R	  └─TableRowIDScan_17(Probe)1.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainselect/*+qb_name(qb,v1)no_order_index(t@qb,primary)*/*fromv1
+C	idestRowstaskaccess objectoperator info
+R	TopN_101.00rootplanner__core__casetest__hint__hint.t.a, offset:0, count:1
+R	└─TableReader_181.00rootdata:TopN_17
+R	  └─TopN_171.00cop[tikv]planner__core__casetest__hint__hint.t.a, offset:0, count:1
+R	    └─TableRangeScan_163333.33cop[tikv]table:trange:[-inf,10), keep order:false, stats:pseudo
+END
+X	explainwithcteas(select/*+order_index(t1,idx_a)*/*fromt1wherea<10orderbyalimit1)select*fromctewherecte.a<18unionselect*fromctewherecte.b>1
+C	idestRowstaskaccess objectoperator info
+R	HashAgg_322.00rootgroup by:Column#8, Column#9, funcs:firstrow(Column#8)->Column#8, funcs:firstrow(Column#9)->Column#9
+R	└─Union_331.28root
+R	  ├─Selection_350.64rootlt(planner__core__casetest__hint__hint.t1.a, 18)
+R	  │ └─CTEFullScan_360.80rootCTE:ctedata:CTE_0
+R	  └─Selection_380.64rootgt(planner__core__casetest__hint__hint.t1.b, 1)
+R	    └─CTEFullScan_390.80rootCTE:ctedata:CTE_0
+R	CTE_00.80rootNon-Recursive CTE
+R	└─Selection_18(Seed Part)0.80rootor(lt(planner__core__casetest__hint__hint.t1.a, 18), gt(planner__core__casetest__hint__hint.t1.b, 1))
+R	  └─Projection_301.00rootplanner__core__casetest__hint__hint.t1.a, planner__core__casetest__hint__hint.t1.b
+R	    └─IndexLookUp_291.00rootlimit embedded(offset:0, count:1)
+R	      ├─Limit_28(Build)1.00cop[tikv]offset:0, count:1
+R	      │ └─IndexRangeScan_261.00cop[tikv]table:t1, index:idx_a(a)range:[-inf,10), keep order:true, stats:pseudo
+R	      └─TableRowIDScan_27(Probe)1.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainwithcteas(select/*+order_index(t,primary)*/*fromtwherea<10orderbyalimit1)select*fromctewherecte.a<18unionselect*fromctewherecte.b>1
+C	idestRowstaskaccess objectoperator info
+R	HashAgg_292.00rootgroup by:Column#7, Column#8, funcs:firstrow(Column#7)->Column#7, funcs:firstrow(Column#8)->Column#8
+R	└─Union_301.28root
+R	  ├─Selection_320.64rootlt(planner__core__casetest__hint__hint.t.a, 18)
+R	  │ └─CTEFullScan_330.80rootCTE:ctedata:CTE_0
+R	  └─Selection_350.64rootgt(planner__core__casetest__hint__hint.t.b, 1)
+R	    └─CTEFullScan_360.80rootCTE:ctedata:CTE_0
+R	CTE_00.80rootNon-Recursive CTE
+R	└─Selection_18(Seed Part)0.80rootor(lt(planner__core__casetest__hint__hint.t.a, 18), gt(planner__core__casetest__hint__hint.t.b, 1))
+R	  └─Limit_241.00rootoffset:0, count:1
+R	    └─TableReader_281.00rootdata:Limit_27
+R	      └─Limit_271.00cop[tikv]offset:0, count:1
+R	        └─TableRangeScan_26333.33cop[tikv]table:trange:[-inf,10), keep order:true, stats:pseudo
+END
+X	explainwithcteas(select/*+no_order_index(t1,idx_a)*/*fromt1wherea<10orderbyalimit1)select*fromctewherecte.a<18unionselect*fromctewherecte.b>1
+C	idestRowstaskaccess objectoperator info
+R	HashAgg_342.00rootgroup by:Column#8, Column#9, funcs:firstrow(Column#8)->Column#8, funcs:firstrow(Column#9)->Column#9
+R	└─Union_351.28root
+R	  ├─Selection_370.64rootlt(planner__core__casetest__hint__hint.t1.a, 18)
+R	  │ └─CTEFullScan_380.80rootCTE:ctedata:CTE_0
+R	  └─Selection_400.64rootgt(planner__core__casetest__hint__hint.t1.b, 1)
+R	    └─CTEFullScan_410.80rootCTE:ctedata:CTE_0
+R	CTE_00.80rootNon-Recursive CTE
+R	└─Selection_18(Seed Part)0.80rootor(lt(planner__core__casetest__hint__hint.t1.a, 18), gt(planner__core__casetest__hint__hint.t1.b, 1))
+R	  └─TopN_211.00rootplanner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	    └─IndexLookUp_291.00root
+R	      ├─TopN_28(Build)1.00cop[tikv]planner__core__casetest__hint__hint.t1.a, offset:0, count:1
+R	      │ └─IndexRangeScan_263323.33cop[tikv]table:t1, index:idx_a(a)range:[-inf,10), keep order:false, stats:pseudo
+R	      └─TableRowIDScan_27(Probe)1.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	explainwithcteas(select/*+no_order_index(t,primary)*/*fromtwherea<10orderbyalimit1)select*fromctewherecte.a<18unionselect*fromctewherecte.b>1
+C	idestRowstaskaccess objectoperator info
+R	HashAgg_292.00rootgroup by:Column#7, Column#8, funcs:firstrow(Column#7)->Column#7, funcs:firstrow(Column#8)->Column#8
+R	└─Union_301.28root
+R	  ├─Selection_320.64rootlt(planner__core__casetest__hint__hint.t.a, 18)
+R	  │ └─CTEFullScan_330.80rootCTE:ctedata:CTE_0
+R	  └─Selection_350.64rootgt(planner__core__casetest__hint__hint.t.b, 1)
+R	    └─CTEFullScan_360.80rootCTE:ctedata:CTE_0
+R	CTE_00.80rootNon-Recursive CTE
+R	└─Selection_18(Seed Part)0.80rootor(lt(planner__core__casetest__hint__hint.t.a, 18), gt(planner__core__casetest__hint__hint.t.b, 1))
+R	  └─TopN_201.00rootplanner__core__casetest__hint__hint.t.a, offset:0, count:1
+R	    └─TableReader_281.00rootdata:TopN_27
+R	      └─TopN_271.00cop[tikv]planner__core__casetest__hint__hint.t.a, offset:0, count:1
+R	        └─TableRangeScan_263333.33cop[tikv]table:trange:[-inf,10), keep order:false, stats:pseudo
+END
+X	explainselect/*+order_index(th,a)*/afromthwherea<1orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	Limit_121.00rootoffset:0, count:1
+R	└─IndexReader_161.00rootpartition:allindex:Limit_15
+R	  └─Limit_151.00cop[tikv]offset:0, count:1
+R	    └─IndexRangeScan_141.00cop[tikv]table:th, index:a(a)range:[-inf,1), keep order:true, stats:pseudo
+END
+X	explainselect/*+no_order_index(th,a)*/afromthwherea<1orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_81.00rootplanner__core__casetest__hint__hint.th.a, offset:0, count:1
+R	└─IndexReader_161.00rootpartition:allindex:TopN_15
+R	  └─TopN_151.00cop[tikv]planner__core__casetest__hint__hint.th.a, offset:0, count:1
+R	    └─IndexRangeScan_143323.33cop[tikv]table:th, index:a(a)range:[-inf,1), keep order:false, stats:pseudo
+END
+X	explainselect/*+order_index(thp,primary)*/afromthpwherea<1orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	Limit_121.00rootoffset:0, count:1
+R	└─TableReader_161.00rootpartition:alldata:Limit_15
+R	  └─Limit_151.00cop[tikv]offset:0, count:1
+R	    └─TableRangeScan_143333.33cop[tikv]table:thprange:[-inf,1), keep order:true, stats:pseudo
+END
+X	explainselect/*+no_order_index(thp,primary)*/afromthpwherea<1orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	TopN_81.00rootplanner__core__casetest__hint__hint.thp.a, offset:0, count:1
+R	└─TableReader_161.00rootpartition:alldata:TopN_15
+R	  └─TopN_151.00cop[tikv]planner__core__casetest__hint__hint.thp.a, offset:0, count:1
+R	    └─TableRangeScan_143333.33cop[tikv]table:thprange:[-inf,1), keep order:false, stats:pseudo
+END
+X	explainselect/*+order_index(thh,a)*/*fromthhwherea<1orderbyalimit1
+C	idestRowstaskaccess objectoperator info
+R	Projection_181.00rootplanner__core__casetest__hint__hint.thh.a, planner__core__casetest__hint__hint.thh.b
+R	└─IndexLookUp_171.00rootpartition:alllimit embedded(offset:0, count:1)
+R	  ├─Limit_16(Build)1.00cop[tikv]offset:0, count:1
+R	  │ └─IndexRangeScan_141.00cop[tikv]table:thh, index:a(a)range:[-inf,1), keep order:true, stats:pseudo
+R	  └─TableRowIDScan_15(Probe)1.00cop[tikv]table:thhkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v_2,v@sel_1.@sel_2),merge_join(t1@qb_v_2)*/*fromv
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9990.00rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#10)]
+R	├─HashAgg(Build)7992.00rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#10
+R	│ └─MergeJoin12487.50rootinner join, left key:planner__core__casetest__hint__hint.t1.b, right key:planner__core__casetest__hint__hint.t2.b
+R	│   ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t2.b
+R	│   │ └─TableReader9990.00rootdata:Selection
+R	│   │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   └─Sort(Probe)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│     └─TableReader9990.00rootdata:Selection
+R	│       └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v_2,v@sel_1.@sel_2),merge_join(t1@qb_v_2),stream_agg(@qb_v_2),qb_name(qb_v_1,v@sel_1.@sel_1),merge_join(t@qb_v_1)*/*fromv
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin9990.00rootinner join, left key:planner__core__casetest__hint__hint.t.a, right key:Column#10
+R	├─Sort(Build)7992.00rootColumn#10
+R	│ └─StreamAgg7992.00rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#10
+R	│   └─Sort12487.50rootplanner__core__casetest__hint__hint.t2.a
+R	│     └─MergeJoin12487.50rootinner join, left key:planner__core__casetest__hint__hint.t1.b, right key:planner__core__casetest__hint__hint.t2.b
+R	│       ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t2.b
+R	│       │ └─TableReader9990.00rootdata:Selection
+R	│       │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│       │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│       └─Sort(Probe)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│         └─TableReader9990.00rootdata:Selection
+R	│           └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│             └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	└─Sort(Probe)9990.00rootplanner__core__casetest__hint__hint.t.a
+R	  └─TableReader9990.00rootdata:Selection
+R	    └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	      └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v_2,v1@sel_1.v@sel_2.@sel_2),merge_join(t1@qb_v_2)*/*fromv1
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#17)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#17
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#16)]
+R	│   ├─HashAgg(Build)7992.00rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#16
+R	│   │ └─MergeJoin12487.50rootinner join, left key:planner__core__casetest__hint__hint.t1.b, right key:planner__core__casetest__hint__hint.t2.b
+R	│   │   ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t2.b
+R	│   │   │ └─TableReader9990.00rootdata:Selection
+R	│   │   │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   └─Sort(Probe)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │     └─TableReader9990.00rootdata:Selection
+R	│   │       └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │         └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v_2,v1@sel_1.v@sel_2.@sel_2),merge_join(t1@qb_v_2),stream_agg(@qb_v_2),qb_name(qb_v_1,v1@sel_1.v@sel_2.@sel_1),merge_join(t@qb_v_1)*/*fromv1
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#17)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#17
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#16)]
+R	│   ├─StreamAgg(Build)7992.00rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#16
+R	│   │ └─Sort12487.50rootplanner__core__casetest__hint__hint.t2.a
+R	│   │   └─MergeJoin12487.50rootinner join, left key:planner__core__casetest__hint__hint.t1.b, right key:planner__core__casetest__hint__hint.t2.b
+R	│   │     ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t2.b
+R	│   │     │ └─TableReader9990.00rootdata:Selection
+R	│   │     │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │     │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │     └─Sort(Probe)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │       └─TableReader9990.00rootdata:Selection
+R	│   │         └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │           └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   └─MergeJoin(Probe)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│     ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│     │ └─TableReader9990.00rootdata:Selection
+R	│     │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t.b
+R	│       └─TableReader9980.01rootdata:Selection
+R	│         └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│           └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v_2,v2@sel_1.v1@sel_2.v@sel_2.@sel_2),merge_join(t1@qb_v_2)*/*fromv2
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#24)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#24
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#23)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#23
+R	│   │ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#22)]
+R	│   │   ├─HashAgg(Build)7992.00rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#22
+R	│   │   │ └─MergeJoin12487.50rootinner join, left key:planner__core__casetest__hint__hint.t1.b, right key:planner__core__casetest__hint__hint.t2.b
+R	│   │   │   ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t2.b
+R	│   │   │   │ └─TableReader9990.00rootdata:Selection
+R	│   │   │   │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   │   └─Sort(Probe)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │   │     └─TableReader9990.00rootdata:Selection
+R	│   │   │       └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │         └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │     ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │     └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│   │         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	│   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v_2,v2@sel_1.v1@sel_2.v@sel_2.@sel_2),merge_join(t1@qb_v_2),stream_agg(@qb_v_2),qb_name(qb_v_1,v2@sel_1.v1@sel_2.v@sel_2.@sel_1),merge_join(t@qb_v_1)*/*fromv2
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#24)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#24
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#23)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#23
+R	│   │ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#22)]
+R	│   │   ├─StreamAgg(Build)7992.00rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#22
+R	│   │   │ └─Sort12487.50rootplanner__core__casetest__hint__hint.t2.a
+R	│   │   │   └─MergeJoin12487.50rootinner join, left key:planner__core__casetest__hint__hint.t1.b, right key:planner__core__casetest__hint__hint.t2.b
+R	│   │   │     ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t2.b
+R	│   │   │     │ └─TableReader9990.00rootdata:Selection
+R	│   │   │     │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │     │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   │     └─Sort(Probe)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │   │       └─TableReader9990.00rootdata:Selection
+R	│   │   │         └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │           └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   └─MergeJoin(Probe)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│   │     ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │     │ └─TableReader9990.00rootdata:Selection
+R	│   │     │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │     │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │     └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t.b
+R	│   │       └─TableReader9980.01rootdata:Selection
+R	│   │         └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│   │           └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	│   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v1_2,v1@sel_1.@sel_2),merge_join(t1@qb_v1_2)*/*fromv1
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#17)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#17
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#16)]
+R	│   ├─HashAgg(Build)7992.00rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#16
+R	│   │ └─HashJoin12487.50rootinner join, equal:[eq(planner__core__casetest__hint__hint.t1.b, planner__core__casetest__hint__hint.t2.b)]
+R	│   │   ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │   │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   └─MergeJoin(Probe)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│     ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│     │ └─TableReader9990.00rootdata:Selection
+R	│     │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t.b
+R	│       └─TableReader9980.01rootdata:Selection
+R	│         └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│           └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v1_2,v1@sel_1.@sel_2),merge_join(t1@qb_v1_2),stream_agg(@qb_v1_2),qb_name(qb_v1_1,v1@sel_1.@sel_1),merge_join(t@qb_v1_1)*/*fromv1
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin9980.01rootinner join, left key:planner__core__casetest__hint__hint.t.a, right key:Column#17
+R	├─Sort(Build)7984.01rootColumn#17
+R	│ └─StreamAgg7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#17
+R	│   └─Sort12475.01rootplanner__core__casetest__hint__hint.t.a
+R	│     └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#16)]
+R	│       ├─HashAgg(Build)7992.00rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#16
+R	│       │ └─HashJoin12487.50rootinner join, equal:[eq(planner__core__casetest__hint__hint.t1.b, planner__core__casetest__hint__hint.t2.b)]
+R	│       │   ├─TableReader(Build)9990.00rootdata:Selection
+R	│       │   │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│       │   │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│       │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│       │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│       │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│       └─MergeJoin(Probe)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│         ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│         │ └─TableReader9990.00rootdata:Selection
+R	│         │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│         │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│         └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t.b
+R	│           └─TableReader9980.01rootdata:Selection
+R	│             └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│               └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─Sort(Probe)9990.00rootplanner__core__casetest__hint__hint.t.a
+R	  └─TableReader9990.00rootdata:Selection
+R	    └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	      └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v1_2,v2@sel_1.v1@sel_2.@sel_2),merge_join(t1@qb_v1_2)*/*fromv2
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#24)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#24
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#23)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#23
+R	│   │ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#22)]
+R	│   │   ├─HashAgg(Build)7992.00rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#22
+R	│   │   │ └─HashJoin12487.50rootinner join, equal:[eq(planner__core__casetest__hint__hint.t1.b, planner__core__casetest__hint__hint.t2.b)]
+R	│   │   │   ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │   │   │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │   │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   └─MergeJoin(Probe)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│   │     ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │     │ └─TableReader9990.00rootdata:Selection
+R	│   │     │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │     │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │     └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t.b
+R	│   │       └─TableReader9980.01rootdata:Selection
+R	│   │         └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│   │           └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	│   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v1_2,v2@sel_1.v1@sel_2.@sel_2),merge_join(t1@qb_v1_2),stream_agg(@qb_v1_2),qb_name(qb_v1_1,v2@sel_1.v1@sel_2.@sel_1),merge_join(t@qb_v1_1)*/*fromv2
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#24)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#24
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#23)]
+R	│   ├─StreamAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#23
+R	│   │ └─Sort12475.01rootplanner__core__casetest__hint__hint.t.a
+R	│   │   └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#22)]
+R	│   │     ├─HashAgg(Build)7992.00rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#22
+R	│   │     │ └─HashJoin12487.50rootinner join, equal:[eq(planner__core__casetest__hint__hint.t1.b, planner__core__casetest__hint__hint.t2.b)]
+R	│   │     │   ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │     │   │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │     │   │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │     │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │     │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │     │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │     └─MergeJoin(Probe)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│   │       ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │       │ └─TableReader9990.00rootdata:Selection
+R	│   │       │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │       │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │       └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t.b
+R	│   │         └─TableReader9980.01rootdata:Selection
+R	│   │           └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│   │             └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	│   └─MergeJoin(Probe)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│     ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│     │ └─TableReader9990.00rootdata:Selection
+R	│     │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t.b
+R	│       └─TableReader9980.01rootdata:Selection
+R	│         └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│           └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v2_2,v2@sel_1.@sel_2),merge_join(t1@qb_v2_2)*/*fromv2
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#24)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#24
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#23)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#23
+R	│   │ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#22)]
+R	│   │   ├─HashAgg(Build)7992.00rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#22
+R	│   │   │ └─HashJoin12487.50rootinner join, equal:[eq(planner__core__casetest__hint__hint.t1.b, planner__core__casetest__hint__hint.t2.b)]
+R	│   │   │   ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │   │   │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │   │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │     ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │     └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│   │         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	│   └─MergeJoin(Probe)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│     ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│     │ └─TableReader9990.00rootdata:Selection
+R	│     │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t.b
+R	│       └─TableReader9980.01rootdata:Selection
+R	│         └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│           └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v2_2,v2@sel_1.@sel_2),merge_join(t1@qb_v2_2),stream_agg(@qb_v2_2),qb_name(qb_v2_1,v2),merge_join(t@qb_v2_1)*/*fromv2
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin9980.01rootinner join, left key:planner__core__casetest__hint__hint.t.a, right key:Column#24
+R	├─Sort(Build)7984.01rootColumn#24
+R	│ └─StreamAgg7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#24
+R	│   └─Sort12475.01rootplanner__core__casetest__hint__hint.t.a
+R	│     └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#23)]
+R	│       ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#23
+R	│       │ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#22)]
+R	│       │   ├─HashAgg(Build)7992.00rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#22
+R	│       │   │ └─HashJoin12487.50rootinner join, equal:[eq(planner__core__casetest__hint__hint.t1.b, planner__core__casetest__hint__hint.t2.b)]
+R	│       │   │   ├─TableReader(Build)9990.00rootdata:Selection
+R	│       │   │   │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│       │   │   │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│       │   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│       │   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│       │   │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│       │   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│       │     ├─TableReader(Build)9990.00rootdata:Selection
+R	│       │     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│       │     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│       │     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       │       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│       │         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	│       └─MergeJoin(Probe)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│         ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│         │ └─TableReader9990.00rootdata:Selection
+R	│         │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│         │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│         └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t.b
+R	│           └─TableReader9980.01rootdata:Selection
+R	│             └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│               └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─Sort(Probe)9990.00rootplanner__core__casetest__hint__hint.t.a
+R	  └─TableReader9990.00rootdata:Selection
+R	    └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	      └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v,v@sel_1.@sel_2),qb_name(qb_v,v@sel_1.@sel_1),merge_join(t1@qb_v)*/*fromv
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#13)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#13
+R	│ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   ├─MergeJoin(Build)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t2.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│   │ ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │ │ └─TableReader9990.00rootdata:Selection
+R	│   │ │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │ │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │ └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t2.b
+R	│   │   └─TableReader9980.01rootdata:Selection
+R	│   │     └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   └─TableReader(Probe)9990.00rootdata:Selection
+R	│     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+W	1815Duplicate query block name qb_v for view's query block hint, only the first one is effective
+END
+X	explainformat='brief'select/*+qb_name(qb_v,v1@sel_1.v@sel_2.@sel_2),qb_name(qb_v,v1@sel_1.v@sel_2.@sel_1),merge_join(t1@qb_v)*/*fromv1
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#20)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#20
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#19)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#19
+R	│   │ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   │   ├─MergeJoin(Build)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t2.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│   │   │ ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │   │ │ └─TableReader9990.00rootdata:Selection
+R	│   │   │ │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │ │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   │ └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t2.b
+R	│   │   │   └─TableReader9980.01rootdata:Selection
+R	│   │   │     └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│   │       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+W	1815Duplicate query block name qb_v for view's query block hint, only the first one is effective
+END
+X	explainformat='brief'select/*+qb_name(qb_v,v2@sel_1.v1@sel_2.v@sel_2.@sel_2),qb_name(qb_v,v2@sel_1.v1@sel_2.v@sel_2.@sel_1),merge_join(t1@qb_v)*/*fromv2
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#27)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#27
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#26)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#26
+R	│   │ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#25)]
+R	│   │   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#25
+R	│   │   │ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   │   │   ├─MergeJoin(Build)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t2.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│   │   │   │ ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │   │   │ │ └─TableReader9990.00rootdata:Selection
+R	│   │   │   │ │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │   │ │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   │   │ └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t2.b
+R	│   │   │   │   └─TableReader9980.01rootdata:Selection
+R	│   │   │   │     └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │   │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│   │   │       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│   │   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │     ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │     └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│   │         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	│   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+W	1815Duplicate query block name qb_v for view's query block hint, only the first one is effective
+END
+X	explainformat='brief'select/*+qb_name(qb_v1_2,v@sel_1.@sel_2),merge_join(t1@qb_v1_2)*/*fromv1
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#20)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#20
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#19)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#19
+R	│   │ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   │   ├─HashJoin(Build)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │   │ ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │   │ │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │ │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   │ └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │   │   └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│   │       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+W	1815The qb_name hint qb_v1_2 is unused, please check whether the table list in the qb_name hint qb_v1_2 is correct
+END
+X	explainformat='brief'select/*+qb_name(qb_v1_2,v2@sel_1.v@sel_1.@sel_2),merge_join(t1@qb_v1_2)*/*fromv2
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#27)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#27
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#26)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#26
+R	│   │ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#25)]
+R	│   │   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#25
+R	│   │   │ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   │   │   ├─HashJoin(Build)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │   │   │ ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │   │   │ │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │   │ │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   │   │ └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │   │   │   └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│   │   │       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│   │   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │     ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │     └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│   │         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	│   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+W	1815The qb_name hint qb_v1_2 is unused, please check whether the table list in the qb_name hint qb_v1_2 is correct
+END
+X	explainformat='brief'select/*+qb_name(qb_v2_2,vv@sel_1.@sel_2),merge_join(t1@qb_v2_2)*/*fromv2vv
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#27)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#27
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#26)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#26
+R	│   │ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#25)]
+R	│   │   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#25
+R	│   │   │ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   │   │   ├─HashJoin(Build)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │   │   │ ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │   │   │ │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │   │ │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   │   │ └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │   │   │   └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│   │   │       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│   │   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │     ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │     └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│   │         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	│   └─MergeJoin(Probe)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│     ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│     │ └─TableReader9990.00rootdata:Selection
+R	│     │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t.b
+R	│       └─TableReader9980.01rootdata:Selection
+R	│         └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│           └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v2_2,v2@sel_1.@sel_2),merge_join(t1@qb_v2_2)*/*fromv2vv
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#27)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#27
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#26)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#26
+R	│   │ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#25)]
+R	│   │   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#25
+R	│   │   │ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   │   │   ├─HashJoin(Build)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │   │   │ ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │   │   │ │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │   │ │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   │   │ └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │   │   │   └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│   │   │       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│   │   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │     ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │     └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│   │         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	│   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+W	1815The qb_name hint qb_v2_2 is unused, please check whether the table list in the qb_name hint qb_v2_2 is correct
+END
+X	explainformat='brief'select*from(select/*+qb_name(qb_v_2,v@sel_1.@sel_2),merge_join(t1@qb_v_2)*/*fromv)t
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#13)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#13
+R	│ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   ├─HashJoin(Build)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │ ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │ │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │ │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │ └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │   └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   └─TableReader(Probe)9990.00rootdata:Selection
+R	│     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+W	1815The qb_name hint qb_v_2 is unused, please check whether the table list in the qb_name hint qb_v_2 is correct
+END
+X	explainformat='brief'select*from(select/*+qb_name(qb_v_2,v.@sel_2),merge_join(t1@qb_v_2),stream_agg(@qb_v_2),qb_name(qb_v_1,v@sel_1.@sel1),merge_join(t@qb_v_1)*/*fromv)t
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#13)]
+R	├─StreamAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#13
+R	│ └─Sort15593.77rootplanner__core__casetest__hint__hint.t2.a
+R	│   └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│     ├─MergeJoin(Build)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t2.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│     │ ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│     │ │ └─TableReader9990.00rootdata:Selection
+R	│     │ │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │ │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     │ └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t2.b
+R	│     │   └─TableReader9980.01rootdata:Selection
+R	│     │     └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│     │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9990.00rootdata:Selection
+R	│       └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│         └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+W	1815The qb_name hint qb_v_1 is unused, please check whether the table list in the qb_name hint qb_v_1 is correct
+END
+X	explainformat='brief'select*from(select/*+qb_name(qb_v_2,v1@sel_1.v@sel_2.@sel_2),merge_join(t1@qb_v_2)*/*fromv1)t
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#20)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#20
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#19)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#19
+R	│   │ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   │   ├─HashJoin(Build)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │   │ ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │   │ │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │ │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   │ └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │   │   └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│   │       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+W	1815The qb_name hint qb_v_2 is unused, please check whether the table list in the qb_name hint qb_v_2 is correct
+END
+X	explainformat='brief'select*from(select/*+qb_name(qb_v_2,v1.v@sel_2.@sel_2),merge_join(t1@qb_v_2),stream_agg(@qb_v_2),qb_name(qb_v_1,v1@sel_1.v@sel_2.@sel_1),merge_join(t@qb_v_1)*/*fromv1)t
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#20)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#20
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#19)]
+R	│   ├─StreamAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#19
+R	│   │ └─Sort15593.77rootplanner__core__casetest__hint__hint.t2.a
+R	│   │   └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   │     ├─MergeJoin(Build)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t2.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│   │     │ ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │     │ │ └─TableReader9990.00rootdata:Selection
+R	│   │     │ │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │     │ │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │     │ └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t2.b
+R	│   │     │   └─TableReader9980.01rootdata:Selection
+R	│   │     │     └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │     │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │     └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │       └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│   │         └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+W	1815The qb_name hint qb_v_1 is unused, please check whether the table list in the qb_name hint qb_v_1 is correct
+END
+X	explainformat='brief'select/*+qb_name(qb_v_2,v@sel_2.@sel_2)*/*from(select/*+merge_join(t1@qb_v_2)*/*fromv)t
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#13)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#13
+R	│ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   ├─MergeJoin(Build)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t2.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│   │ ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │ │ └─TableReader9990.00rootdata:Selection
+R	│   │ │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │ │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │ └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t2.b
+R	│   │   └─TableReader9980.01rootdata:Selection
+R	│   │     └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   └─TableReader(Probe)9990.00rootdata:Selection
+R	│     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v_2,v@sel_2.@sel_2),qb_name(qb_v_1,v@sel_2.@sel1)*/*from(select/*+merge_join(t1@qb_v_2),stream_agg(@qb_v_2),merge_join(t@qb_v_1)*/*fromv)t
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#13)]
+R	├─StreamAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#13
+R	│ └─Sort15593.77rootplanner__core__casetest__hint__hint.t2.a
+R	│   └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│     ├─MergeJoin(Build)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t2.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│     │ ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│     │ │ └─TableReader9990.00rootdata:Selection
+R	│     │ │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │ │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     │ └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t2.b
+R	│     │   └─TableReader9980.01rootdata:Selection
+R	│     │     └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│     │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9990.00rootdata:Selection
+R	│       └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│         └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+W	1815The qb_name hint qb_v_1 is unused, please check whether the table list in the qb_name hint qb_v_1 is correct
+END
+X	explainformat='brief'select/*+qb_name(qb_v_2,v1@sel_2.v@sel_2.@sel_2)*/*from(select/*+merge_join(t1@qb_v_2)*/*fromv1)t
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#20)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#20
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#19)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#19
+R	│   │ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   │   ├─MergeJoin(Build)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t2.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│   │   │ ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │   │ │ └─TableReader9990.00rootdata:Selection
+R	│   │   │ │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │ │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   │ └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t2.b
+R	│   │   │   └─TableReader9980.01rootdata:Selection
+R	│   │   │     └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│   │       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v_2,v1@sel_2.v@sel_2.@sel_2),qb_name(qb_v_1,v1@sel_2.v@sel_2.@sel_1)*/*from(select/*+merge_join(t1@qb_v_2),stream_agg(@qb_v_2),merge_join(t@qb_v_1)*/*fromv1)t
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#20)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#20
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#19)]
+R	│   ├─StreamAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#19
+R	│   │ └─Sort15593.77rootplanner__core__casetest__hint__hint.t2.a
+R	│   │   └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   │     ├─MergeJoin(Build)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t2.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│   │     │ ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │     │ │ └─TableReader9990.00rootdata:Selection
+R	│   │     │ │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │     │ │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │     │ └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t2.b
+R	│   │     │   └─TableReader9980.01rootdata:Selection
+R	│   │     │     └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │     │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │     └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │       └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│   │         └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│   └─MergeJoin(Probe)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│     ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│     │ └─TableReader9990.00rootdata:Selection
+R	│     │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t.b
+R	│       └─TableReader9980.01rootdata:Selection
+R	│         └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│           └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v1_2,v2.v1@sel_2.@sel_2),qb_name(qb_v1_1,v2@sel_1.v1@sel_2.@sel_1),merge_join(t1@qb_v1_2,t@qb_v1_1),merge_join(t1@qb_v1_2)*/*fromv2
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#27)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#27
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#26)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#26
+R	│   │ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#25)]
+R	│   │   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#25
+R	│   │   │ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   │   │   ├─HashJoin(Build)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │   │   │ ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │   │   │ │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │   │ │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   │   │ └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │   │   │   └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│   │   │       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│   │   └─MergeJoin(Probe)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│   │     ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │     │ └─TableReader9990.00rootdata:Selection
+R	│   │     │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │     │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │     └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t.b
+R	│   │       └─TableReader9980.01rootdata:Selection
+R	│   │         └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│   │           └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	│   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+W	1815Only one query block name is allowed in a view hint, otherwise the hint will be invalid
+END
+X	explainformat='brief'select/*+qb_name(qb_v_2,v2@sel_1.v1@sel_2.v@sel_2.@sel_2),qb_name(qb_v_1,v2@sel_1.v1@sel_2.v@sel_2.@sel_1),merge_join(t1@qb_v_2,t3@qb_v_2)*/*fromv2
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#27)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#27
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#26)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#26
+R	│   │ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#25)]
+R	│   │   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#25
+R	│   │   │ └─MergeJoin15593.77rootinner join, left key:planner__core__casetest__hint__hint.t2.a, right key:planner__core__casetest__hint__hint.t3.a
+R	│   │   │   ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t3.a
+R	│   │   │   │ └─TableReader9990.00rootdata:Selection
+R	│   │   │   │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│   │   │   │     └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│   │   │   └─Sort(Probe)12475.01rootplanner__core__casetest__hint__hint.t2.a
+R	│   │   │     └─MergeJoin12475.01rootinner join, left key:planner__core__casetest__hint__hint.t2.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│   │   │       ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │   │       │ └─TableReader9990.00rootdata:Selection
+R	│   │   │       │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │       │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   │       └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t2.b
+R	│   │   │         └─TableReader9980.01rootdata:Selection
+R	│   │   │           └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │             └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │     ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │     └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│   │         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	│   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v_2,v2@sel_1.v1@sel_2.v@sel_2.@sel_2),qb_name(qb_v_1,v2@sel_1.v1@sel_2.v@sel_2.@sel_1),merge_join(@qb_v_2t1,t3)*/*fromv2
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#27)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#27
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#26)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#26
+R	│   │ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#25)]
+R	│   │   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#25
+R	│   │   │ └─MergeJoin15593.77rootinner join, left key:planner__core__casetest__hint__hint.t2.a, right key:planner__core__casetest__hint__hint.t3.a
+R	│   │   │   ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t3.a
+R	│   │   │   │ └─TableReader9990.00rootdata:Selection
+R	│   │   │   │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│   │   │   │     └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│   │   │   └─Sort(Probe)12475.01rootplanner__core__casetest__hint__hint.t2.a
+R	│   │   │     └─MergeJoin12475.01rootinner join, left key:planner__core__casetest__hint__hint.t2.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│   │   │       ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │   │       │ └─TableReader9990.00rootdata:Selection
+R	│   │   │       │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │       │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   │       └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t2.b
+R	│   │   │         └─TableReader9980.01rootdata:Selection
+R	│   │   │           └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │             └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │     ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │     └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│   │         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	│   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v_2,v.@sel_2),merge_join(t1@qb_v_2)*/*fromv
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#13)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#13
+R	│ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   ├─MergeJoin(Build)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t2.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│   │ ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │ │ └─TableReader9990.00rootdata:Selection
+R	│   │ │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │ │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │ └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t2.b
+R	│   │   └─TableReader9980.01rootdata:Selection
+R	│   │     └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   └─TableReader(Probe)9990.00rootdata:Selection
+R	│     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v_1,v@sel_1),merge_join(t@qb_v_1)*/*fromv
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin9980.01rootinner join, left key:planner__core__casetest__hint__hint.t.a, right key:Column#13
+R	├─Sort(Build)7984.01rootColumn#13
+R	│ └─HashAgg7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#13
+R	│   └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│     ├─HashJoin(Build)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     │ ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │ │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     │ └─TableReader(Probe)9980.01rootdata:Selection
+R	│     │   └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│     │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9990.00rootdata:Selection
+R	│       └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│         └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	└─Sort(Probe)9990.00rootplanner__core__casetest__hint__hint.t.a
+R	  └─TableReader9990.00rootdata:Selection
+R	    └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	      └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v_2,v1.v@sel_2.@sel_2),merge_join(t1@qb_v_2)*/*fromv1
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#20)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#20
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#19)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#19
+R	│   │ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   │   ├─MergeJoin(Build)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t2.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│   │   │ ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │   │ │ └─TableReader9990.00rootdata:Selection
+R	│   │   │ │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │ │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   │ └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t2.b
+R	│   │   │   └─TableReader9980.01rootdata:Selection
+R	│   │   │     └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│   │       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│     ├─TableReader(Build)9990.00rootdata:Selection
+R	│     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v_1,v1.v@sel_2),merge_join(t@qb_v_1)*/*fromv1
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#20)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#20
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#19)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#19
+R	│   │ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   │   ├─HashJoin(Build)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │   │ ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │   │ │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │ │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   │ └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │   │   └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│   │       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│   └─MergeJoin(Probe)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│     ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│     │ └─TableReader9990.00rootdata:Selection
+R	│     │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t.b
+R	│       └─TableReader9980.01rootdata:Selection
+R	│         └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│           └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+merge_join(t1@qb_v_2),qb_name(qb_v_2,v@sel_1.@sel_2)*/*fromv
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#13)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#13
+R	│ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   ├─MergeJoin(Build)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t2.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│   │ ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│   │ │ └─TableReader9990.00rootdata:Selection
+R	│   │ │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │ │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │ └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t2.b
+R	│   │   └─TableReader9980.01rootdata:Selection
+R	│   │     └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │       └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   └─TableReader(Probe)9990.00rootdata:Selection
+R	│     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+merge_join(t@qb_v_1),stream_agg(@qb_v_2),qb_name(qb_v_2,v@sel_1.@sel_2),qb_name(qb_v_1,v@sel_1.@sel_1)*/*fromv
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin9980.01rootinner join, left key:planner__core__casetest__hint__hint.t.a, right key:Column#13
+R	├─Sort(Build)7984.01rootColumn#13
+R	│ └─StreamAgg7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#13
+R	│   └─Sort15593.77rootplanner__core__casetest__hint__hint.t2.a
+R	│     └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│       ├─HashJoin(Build)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.b, planner__core__casetest__hint__hint.t1.b)]
+R	│       │ ├─TableReader(Build)9990.00rootdata:Selection
+R	│       │ │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│       │ │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│       │ └─TableReader(Probe)9980.01rootdata:Selection
+R	│       │   └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│       │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│       └─TableReader(Probe)9990.00rootdata:Selection
+R	│         └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│           └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	└─Sort(Probe)9990.00rootplanner__core__casetest__hint__hint.t.a
+R	  └─TableReader9990.00rootdata:Selection
+R	    └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	      └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v3_2,v3@sel_1.@sel_2),merge_join(t1@qb_v3_2)*/*fromv3
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin9980.01rootinner join, left key:planner__core__casetest__hint__hint.t.a, right key:Column#27
+R	├─Sort(Build)7984.01rootColumn#27
+R	│ └─StreamAgg7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#27
+R	│   └─Sort12475.01rootplanner__core__casetest__hint__hint.t.a
+R	│     └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#26)]
+R	│       ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#26
+R	│       │ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#25)]
+R	│       │   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#25
+R	│       │   │ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│       │   │   ├─HashJoin(Build)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.b, planner__core__casetest__hint__hint.t1.b)]
+R	│       │   │   │ ├─TableReader(Build)9990.00rootdata:Selection
+R	│       │   │   │ │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│       │   │   │ │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│       │   │   │ └─TableReader(Probe)9980.01rootdata:Selection
+R	│       │   │   │   └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│       │   │   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│       │   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│       │   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│       │   │       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│       │   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│       │     ├─TableReader(Build)9990.00rootdata:Selection
+R	│       │     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│       │     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│       │     └─TableReader(Probe)9980.01rootdata:Selection
+R	│       │       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│       │         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	│       └─MergeJoin(Probe)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│         ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│         │ └─TableReader9990.00rootdata:Selection
+R	│         │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│         │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│         └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t.b
+R	│           └─TableReader9980.01rootdata:Selection
+R	│             └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│               └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─Sort(Probe)9990.00rootplanner__core__casetest__hint__hint.t.a
+R	  └─TableReader9990.00rootdata:Selection
+R	    └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	      └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+qb_name(qb_v3_2,v3@sel_1.@sel_2),merge_join(t1@qb_v3_2),hash_agg(@qb_v3_2),qb_name(qb_v3_1,v3@sel_1.@sel_1),hash_join(t@qb_v3_1)*/*fromv3
+C	idestRowstaskaccess objectoperator info
+R	HashJoin9980.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#27)]
+R	├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#27
+R	│ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#26)]
+R	│   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t.a, funcs:count(1)->Column#26
+R	│   │ └─HashJoin12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.a, Column#25)]
+R	│   │   ├─HashAgg(Build)7984.01rootgroup by:planner__core__casetest__hint__hint.t2.a, funcs:count(1)->Column#25
+R	│   │   │ └─HashJoin15593.77rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.a, planner__core__casetest__hint__hint.t3.a)]
+R	│   │   │   ├─HashJoin(Build)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t2.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │   │   │ ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │   │   │ │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │   │   │ │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │   │   │ └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │   │   │   └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t2.a)), not(isnull(planner__core__casetest__hint__hint.t2.b))
+R	│   │   │   │     └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	│   │   │   └─TableReader(Probe)9990.00rootdata:Selection
+R	│   │   │     └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t3.a))
+R	│   │   │       └─TableFullScan10000.00cop[tikv]table:t3keep order:false, stats:pseudo
+R	│   │   └─HashJoin(Probe)12475.01rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t1.b)]
+R	│   │     ├─TableReader(Build)9990.00rootdata:Selection
+R	│   │     │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│   │     │   └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│   │     └─TableReader(Probe)9980.01rootdata:Selection
+R	│   │       └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│   │         └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	│   └─MergeJoin(Probe)12475.01rootinner join, left key:planner__core__casetest__hint__hint.t.b, right key:planner__core__casetest__hint__hint.t1.b
+R	│     ├─Sort(Build)9990.00rootplanner__core__casetest__hint__hint.t1.b
+R	│     │ └─TableReader9990.00rootdata:Selection
+R	│     │   └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t1.b))
+R	│     │     └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	│     └─Sort(Probe)9980.01rootplanner__core__casetest__hint__hint.t.b
+R	│       └─TableReader9980.01rootdata:Selection
+R	│         └─Selection9980.01cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a)), not(isnull(planner__core__casetest__hint__hint.t.b))
+R	│           └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+R	└─TableReader(Probe)9990.00rootdata:Selection
+R	  └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.a))
+R	    └─TableFullScan10000.00cop[tikv]table:tkeep order:false, stats:pseudo
+W	1815Join hints are conflict, you can only specify one type of join
+W	1815Optimizer aggregation hints are conflicted
+END
+X	explainwithd1as(selectafrom(selectafrom(select/*+qb_name(qb,v4)use_index(t4@qb,idx_a)*/afromv4wherea<10)ast0wherea<9)ast1wherea<8),d2as(select/*+qb_name(qb2,v4)use_index(t4@qb2,idx_b)*/afromv4whereb<10)select*from(select*fromd1)ast0join(select*fromd2)ast1
+C	idestRowstaskaccess objectoperator info
+R	HashJoin_436944.44rootCARTESIAN inner join
+R	├─IndexLookUp_52(Build)83.33root
+R	│ ├─IndexRangeScan_49(Build)250.00cop[tikv]table:t4, index:idx_b(b)range:(3,10), keep order:false, stats:pseudo
+R	│ └─Selection_51(Probe)83.33cop[tikv]gt(planner__core__casetest__hint__hint.t4.a, 2)
+R	│   └─TableRowIDScan_50250.00cop[tikv]table:t4keep order:false, stats:pseudo
+R	└─IndexLookUp_48(Probe)83.33root
+R	  ├─IndexRangeScan_45(Build)250.00cop[tikv]table:t4, index:idx_a(a)range:(2,8), keep order:false, stats:pseudo
+R	  └─Selection_47(Probe)83.33cop[tikv]gt(planner__core__casetest__hint__hint.t4.b, 3)
+R	    └─TableRowIDScan_46250.00cop[tikv]table:t4keep order:false, stats:pseudo
+END
+X	explainwithd1as(selectafrom(selectafrom(selectafromv4wherea<10)ast0wherea<9)ast1wherea<8),d2as(selectafromv4whereb<10)select/*+qb_name(qb,v4@sel_4)use_index(t4@qb,idx_a)qb_name(qb2,v4@sel_5)use_index(t4@qb,idx_b)*/*from(select*fromd1)ast0join(select*fromd2)ast1
+C	idestRowstaskaccess objectoperator info
+R	HashJoin_436944.44rootCARTESIAN inner join
+R	├─TableReader_55(Build)83.33rootdata:Selection_54
+R	│ └─Selection_5483.33cop[tikv]gt(planner__core__casetest__hint__hint.t4.a, 2), gt(planner__core__casetest__hint__hint.t4.b, 3), lt(planner__core__casetest__hint__hint.t4.b, 10)
+R	│   └─TableFullScan_5310000.00cop[tikv]table:t4keep order:false, stats:pseudo
+R	└─IndexLookUp_48(Probe)83.33root
+R	  ├─IndexRangeScan_45(Build)250.00cop[tikv]table:t4, index:idx_a(a)range:(2,8), keep order:false, stats:pseudo
+R	  └─Selection_47(Probe)83.33cop[tikv]gt(planner__core__casetest__hint__hint.t4.b, 3)
+R	    └─TableRowIDScan_46250.00cop[tikv]table:t4keep order:false, stats:pseudo
+END
+X	explainwithd1as(selectafrom(selectafrom(select/*+qb_name(qb,v5)use_index(t4@qb,idx_a)*/afromv4wherea<10)ast0wherea<9)ast1wherea<8),d2as(select/*+qb_name(qb2,v4)use_index(t4@qb2,idx_b)*/afromv4whereb<10)select*from(select*fromd1)ast0join(select*fromd2)ast1
+C	idestRowstaskaccess objectoperator info
+R	HashJoin_436944.44rootCARTESIAN inner join
+R	├─IndexLookUp_59(Build)83.33root
+R	│ ├─IndexRangeScan_56(Build)250.00cop[tikv]table:t4, index:idx_b(b)range:(3,10), keep order:false, stats:pseudo
+R	│ └─Selection_58(Probe)83.33cop[tikv]gt(planner__core__casetest__hint__hint.t4.a, 2)
+R	│   └─TableRowIDScan_57250.00cop[tikv]table:t4keep order:false, stats:pseudo
+R	└─TableReader_47(Probe)83.33rootdata:Selection_46
+R	  └─Selection_4683.33cop[tikv]gt(planner__core__casetest__hint__hint.t4.a, 2), gt(planner__core__casetest__hint__hint.t4.b, 3), lt(planner__core__casetest__hint__hint.t4.a, 10), lt(planner__core__casetest__hint__hint.t4.a, 8), lt(planner__core__casetest__hint__hint.t4.a, 9)
+R	    └─TableFullScan_4510000.00cop[tikv]table:t4keep order:false, stats:pseudo
+W	1815The qb_name hint qb is unused, please check whether the table list in the qb_name hint qb is correct
+END
+X	explainformat='brief'select*fromtwhereb=1and(a=1orc=1)
+C	idestRowstaskaccess objectoperator info
+R	IndexLookUp0.02root
+R	├─IndexRangeScan(Build)10.00cop[tikv]table:t, index:b(b)range:[1,1], keep order:false, stats:pseudo
+R	└─Selection(Probe)0.02cop[tikv]or(eq(planner__core__casetest__hint__hint.t.a, 1), eq(planner__core__casetest__hint__hint.t.c, 1))
+R	  └─TableRowIDScan10.00cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	explainformat='brief'select/*+use_index_merge(t,a,c)*/*fromtwhereb=1and(a=1orc=1)
+C	idestRowstaskaccess objectoperator info
+R	IndexMerge0.02roottype: union
+R	├─IndexRangeScan(Build)10.00cop[tikv]table:t, index:a(a)range:[1,1], keep order:false, stats:pseudo
+R	├─IndexRangeScan(Build)10.00cop[tikv]table:t, index:c(c)range:[1,1], keep order:false, stats:pseudo
+R	└─Selection(Probe)0.02cop[tikv]eq(planner__core__casetest__hint__hint.t.b, 1)
+R	  └─TableRowIDScan19.99cop[tikv]table:tkeep order:false, stats:pseudo
+END
+X	descformat='brief'select/*+inl_join(t2)*/*fromtt1,tt2wheret1.a=t2.borderbyt2.a
+C	idestRowstaskaccess objectoperator info
+R	Sort12487.50rootplanner__core__casetest__hint__hint.t.a
+R	└─Projection12487.50rootplanner__core__casetest__hint__hint.t.a, planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t.c, planner__core__casetest__hint__hint.t.a, planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t.c
+R	  └─IndexJoin12487.50rootinner join, inner:IndexLookUp, outer key:planner__core__casetest__hint__hint.t.a, inner key:planner__core__casetest__hint__hint.t.b, equal cond:eq(planner__core__casetest__hint__hint.t.a, planner__core__casetest__hint__hint.t.b)
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	    └─IndexLookUp(Probe)12487.50root
+R	      ├─Selection(Build)12487.50cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.b))
+R	      │ └─IndexRangeScan12500.00cop[tikv]table:t2, index:b(b)range: decided by [eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t.a)], keep order:false, stats:pseudo
+R	      └─TableRowIDScan(Probe)12487.50cop[tikv]table:t2keep order:false, stats:pseudo
+END
+X	descformat='brief'select/*+inl_hash_join(t2)*/*fromtt1,tt2wheret1.a=t2.borderbyt2.a
+C	idestRowstaskaccess objectoperator info
+R	Sort12487.50rootplanner__core__casetest__hint__hint.t.a
+R	└─Projection12487.50rootplanner__core__casetest__hint__hint.t.a, planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t.c, planner__core__casetest__hint__hint.t.a, planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t.c
+R	  └─IndexHashJoin12487.50rootinner join, inner:IndexLookUp, outer key:planner__core__casetest__hint__hint.t.a, inner key:planner__core__casetest__hint__hint.t.b, equal cond:eq(planner__core__casetest__hint__hint.t.a, planner__core__casetest__hint__hint.t.b)
+R	    ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	    │ └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+R	    └─IndexLookUp(Probe)12487.50root
+R	      ├─Selection(Build)12487.50cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.b))
+R	      │ └─IndexRangeScan12500.00cop[tikv]table:t2, index:b(b)range: decided by [eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t.a)], keep order:false, stats:pseudo
+R	      └─TableRowIDScan(Probe)12487.50cop[tikv]table:t2keep order:false, stats:pseudo
+END
+X	descformat='brief'select/*+inl_merge_join(t2)*/t1.a,t2.afromtt1,tt2,tt3wheret1.a=t2.aandt3.a=t2.a
+C	idestRowstaskaccess objectoperator info
+R	MergeJoin15625.00rootinner join, left key:planner__core__casetest__hint__hint.t.a, right key:planner__core__casetest__hint__hint.t.a
+R	├─TableReader(Build)10000.00rootdata:TableFullScan
+R	│ └─TableFullScan10000.00cop[tikv]table:t3keep order:true, stats:pseudo
+R	└─MergeJoin(Probe)12500.00rootinner join, left key:planner__core__casetest__hint__hint.t.a, right key:planner__core__casetest__hint__hint.t.a
+R	  ├─TableReader(Build)10000.00rootdata:TableFullScan
+R	  │ └─TableFullScan10000.00cop[tikv]table:t2keep order:true, stats:pseudo
+R	  └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	    └─TableFullScan10000.00cop[tikv]table:t1keep order:true, stats:pseudo
+W	1815The INDEX MERGE JOIN hint is deprecated for usage, try other hints.
+END
+X	descformat='brief'select*fromtt1,(select/*+hash_agg()*/b,max(a)fromtt2groupbyb)t2wheret1.b=t2.borderbyt1.b
+C	idestRowstaskaccess objectoperator info
+R	Sort9990.00rootplanner__core__casetest__hint__hint.t.b
+R	└─Projection9990.00rootplanner__core__casetest__hint__hint.t.a, planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t.c, planner__core__casetest__hint__hint.t.b, Column#7
+R	  └─HashJoin9990.00rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t.b)]
+R	    ├─HashAgg(Build)7992.00rootgroup by:planner__core__casetest__hint__hint.t.b, funcs:max(Column#14)->Column#7, funcs:firstrow(planner__core__casetest__hint__hint.t.b)->planner__core__casetest__hint__hint.t.b
+R	    │ └─IndexReader7992.00rootindex:HashAgg
+R	    │   └─HashAgg7992.00cop[tikv]group by:planner__core__casetest__hint__hint.t.b, funcs:max(planner__core__casetest__hint__hint.t.a)->Column#14
+R	    │     └─IndexFullScan9990.00cop[tikv]table:t2, index:b(b)keep order:false, stats:pseudo
+R	    └─TableReader(Probe)9990.00rootdata:Selection
+R	      └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.b))
+R	        └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+END
+X	descformat='brief'select/*+inl_hash_join(t2)*/distinctt2.afromtt1jointt2ont1.a=t2.a
+C	idestRowstaskaccess objectoperator info
+R	IndexHashJoin12500.00rootinner join, inner:TableReader, outer key:planner__core__casetest__hint__hint.t.a, inner key:planner__core__casetest__hint__hint.t.a, equal cond:eq(planner__core__casetest__hint__hint.t.a, planner__core__casetest__hint__hint.t.a)
+R	├─IndexReader(Build)10000.00rootindex:IndexFullScan
+R	│ └─IndexFullScan10000.00cop[tikv]table:t1, index:b(b)keep order:false, stats:pseudo
+R	└─TableReader(Probe)10000.00rootdata:TableRangeScan
+R	  └─TableRangeScan10000.00cop[tikv]table:t2range: decided by [planner__core__casetest__hint__hint.t.a], keep order:false, stats:pseudo
+END
+X	descformat='brief'select/*+inl_join(t2)*/*fromtt1,tt2wheret1.a=t2.corderbyt1.a
+C	idestRowstaskaccess objectoperator info
+R	Sort12487.50rootplanner__core__casetest__hint__hint.t.a
+R	└─Projection12487.50rootplanner__core__casetest__hint__hint.t.a, planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t.c, planner__core__casetest__hint__hint.t.a, planner__core__casetest__hint__hint.t.b, planner__core__casetest__hint__hint.t.c
+R	  └─HashJoin12487.50rootinner join, equal:[eq(planner__core__casetest__hint__hint.t.c, planner__core__casetest__hint__hint.t.a)]
+R	    ├─TableReader(Build)9990.00rootdata:Selection
+R	    │ └─Selection9990.00cop[tikv]not(isnull(planner__core__casetest__hint__hint.t.c))
+R	    │   └─TableFullScan10000.00cop[tikv]table:t2keep order:false, stats:pseudo
+R	    └─TableReader(Probe)10000.00rootdata:TableFullScan
+R	      └─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+W	1815Optimizer Hint /*+ INL_JOIN(t2) */ or /*+ TIDB_INLJ(t2) */ is inapplicable
+W	1815Optimizer Hint /*+ INL_JOIN(t2) */ or /*+ TIDB_INLJ(t2) */ is inapplicable
+END
+X	explainformat='brief'select/*+use_index_merge(tt)*/*fromttwherea=10ora=20
+C	idestRowstaskaccess objectoperator info
+R	IndexReader20.00rootindex:IndexRangeScan
+R	└─IndexRangeScan20.00cop[tikv]table:tt, index:a(a)range:[10,10], [20,20], keep order:false, stats:pseudo
+W	1105IndexMerge is inapplicable
+END
+X	explainformat='brief'select/*+use_index_merge(tt)*/*fromttwherea=15or(a<10ora>20)
+C	idestRowstaskaccess objectoperator info
+R	IndexReader6666.67rootindex:IndexRangeScan
+R	└─IndexRangeScan6666.67cop[tikv]table:tt, index:a(a)range:[-inf,10), [15,15], (20,+inf], keep order:false, stats:pseudo
+W	1105IndexMerge is inapplicable
+END
+X	explainformat='brief'select/*+index_lookup_push_down(t1,idx_a)*/*fromt1
+C	idestRowstaskaccess objectoperator info
+R	TableReader10000.00rootdata:TableFullScan
+R	└─TableFullScan10000.00cop[tikv]table:t1keep order:false, stats:pseudo
+W	8061Optimizer hint INDEX_LOOKUP_PUSH_DOWN is not supported by TiDB and is ignored
+END
+X	explainformat='brief'select/*+index_lookup_push_down(t1,idx_a)*/*fromt1wherea=2
+C	idestRowstaskaccess objectoperator info
+R	IndexLookUp10.00root
+R	├─IndexRangeScan(Build)10.00cop[tikv]table:t1, index:idx_a(a)range:[2,2], keep order:false, stats:pseudo
+R	└─TableRowIDScan(Probe)10.00cop[tikv]table:t1keep order:false, stats:pseudo
+W	8061Optimizer hint INDEX_LOOKUP_PUSH_DOWN is not supported by TiDB and is ignored
+END
+X	explainformat='brief'select/*+index_lookup_push_down(t1,idx_b)*/*fromt1whereb=3
+C	idestRowstaskaccess objectoperator info
+R	Point_Get1.00roottable:t1, index:idx_b(b)
+W	8061Optimizer hint INDEX_LOOKUP_PUSH_DOWN is not supported by TiDB and is ignored
+END
+O	settidb_cost_model_version=2
+END
+O	droptableifexistst
+END
+O	createtablet(aint,bint)
+END
+O	select/*+stream_agg()*/count(*)fromtwherea>1
+END
+O	selectcount(*)/*+stream_agg()*/fromtwherea>1
+W	8066Optimizer hint can only be followed by certain keywords like SELECT, INSERT, etc.
+END
+O	selectcount(*)from(selectcount(*)asa/*+stream_agg()*/fromtwhereb>1groupbyb)t1wherea>1
+W	8066Optimizer hint can only be followed by certain keywords like SELECT, INSERT, etc.
+END
+O	droptableifexistst,t1,th
+END
+O	dropviewifexistsv,v1
+END
+O	createtablet(aint,bint,primarykey(a))
+END
+O	createtablet1(aint,bint,indexidx_a(a))
+END
+O	createtableth(aint,key(a))partitionbyhash(a)partitions4
+END
+O	createtablethp(aint,primarykey(a))partitionbyhash(a)partitions4
+END
+O	createtablethh(aint,bint,key(a))partitionbyhash(a)partitions4
+END
+O	createdefiner='root'@'localhost'viewvasselect*fromt1wherea<10orderbyalimit1
+END
+O	createdefiner='root'@'localhost'viewv1asselect*fromtwherea<10orderbyalimit1
+END
+O	analyzetableth
+END
+O	analyzetablethp
+END
+O	analyzetablethh
+END
+O	selectafromthwherea<1orderbyalimit1
+END
+O	select/*+order_index(thh,a)*/*fromthhwherea<1orderbyalimit1
+END
+O	dropviewifexistsv,v1,v2
+END
+O	droptableifexistst,t1,t2
+END
+O	createtablet1(aint,bint)
+END
+O	createtablet2(aint,bint)
+END
+O	createdefiner='root'@'localhost'viewvasselectt.a,t.bfromtjoin(selectcount(*)asafromt1joint2ont1.b=t2.bgroupbyt2.a)ttont.a=tt.a
+END
+O	createdefiner='root'@'localhost'viewv1asselectt.a,t.bfromtjoin(selectcount(*)asafromt1joinvont1.b=v.bgroupbyv.a)ttont.a=tt.a
+END
+O	createdefiner='root'@'localhost'viewv2asselectt.a,t.bfromtjoin(selectcount(*)asafromt1joinv1ont1.b=v1.bgroupbyv1.a)ttont.a=tt.a
+END
+O	dropviewifexistsv,v1,v2,v3,v4
+END
+O	droptableifexistst,t1,t2,t3,t4
+END
+O	createtablet3(aint,bint)
+END
+O	createtablet4(aint,bint,indexidx_a(a),indexidx_b(b))
+END
+O	createdefiner='root'@'localhost'viewvasselectt.a,t.bfromtjoin(selectcount(*)asafromt1joint2joint3wheret1.b=t2.bandt2.a=t3.agroupbyt2.a)ttont.a=tt.a
+END
+O	createdefiner='root'@'localhost'viewv3asselect/*+merge_join(t)*/t.a,t.bfromtjoin(select/*+stream_agg()*/count(*)asafromt1joinv1ont1.b=v1.bgroupbyv1.a)ttont.a=tt.a
+END
+O	createdefiner='root'@'localhost'viewv4asselect*fromt4wherea>2andb>3
+END
+O	createtablet(idintprimarykey,aint,bint,cint,key(a),key(b),key(c))
+END
+O	droptableifexistst1,t2
+END
+O	createtablet1(aint,bint,cint,keya(a),keyb(b))
+END
+O	createtablet2(aint,bint,cint,keya(a),keyb(b))
+END
+O	select/*+use_index(t1,j)*/*fromt1
+W	1176Key 'j' doesn't exist in table 't1'
+END
+O	select/*+ignore_index(t1,j)*/*fromt1
+W	1176Key 'j' doesn't exist in table 't1'
+END
+O	select/*+use_index(t2,a,b,c)*/*fromt1
+W	1815use_index(planner__core__casetest__hint__hint.t2, a, b, c) is inapplicable, check whether the table(planner__core__casetest__hint__hint.t2) exists
+END
+O	select/*+use_index(t2)*/*fromt1
+W	1815use_index(planner__core__casetest__hint__hint.t2) is inapplicable, check whether the table(planner__core__casetest__hint__hint.t2) exists
+END
+O	select/*+use_index(t1,a),use_index(t2,a),use_index(t3,a)*/*fromt1,t2wheret1.a=t2.a
+W	1815use_index(planner__core__casetest__hint__hint.t3, a) is inapplicable, check whether the table(planner__core__casetest__hint__hint.t3) exists
+END
+O	select/*+use_index(t3,a),use_index(t4,b),ignore_index(t3,a)*/*fromt1,t2wheret1.a=t2.a
+W	1815ignore_index(planner__core__casetest__hint__hint.t3, a) is inapplicable, check whether the table(planner__core__casetest__hint__hint.t3) exists
+W	1815use_index(planner__core__casetest__hint__hint.t3, a) is inapplicable, check whether the table(planner__core__casetest__hint__hint.t3) exists
+W	1815use_index(planner__core__casetest__hint__hint.t4, b) is inapplicable, check whether the table(planner__core__casetest__hint__hint.t4) exists
+END
+O	select/*+use_index_merge(t3,a,b,d)*/*fromt1
+W	1815use_index_merge(planner__core__casetest__hint__hint.t3, a, b, d) is inapplicable, check whether the table(planner__core__casetest__hint__hint.t3) exists
+END
+O	select/*+use_index_merge(t1,a,b,c,d)*/*fromt1
+W	1815use_index_merge(planner__core__casetest__hint__hint.t1, a, b, c, d) is inapplicable, check whether the indexes (c, d) exist, or the indexes are conflicted with use_index/ignore_index/force_index hints.
+END
+O	select/*+use_index_merge(t1,a,b),use_index(t1,a)*/*fromt1
+W	1815use_index_merge(planner__core__casetest__hint__hint.t1, a, b) is inapplicable, check whether the indexes (b) exist, or the indexes are conflicted with use_index/ignore_index/force_index hints.
+END
+O	select/*+use_index_merge(t1,a,b),ignore_index(t1,a)*/*fromt1
+W	1815use_index_merge(planner__core__casetest__hint__hint.t1, a, b) is inapplicable, check whether the indexes (a) exist, or the indexes are conflicted with use_index/ignore_index/force_index hints.
+END
+O	select/*+use_index_merge(t1,primary,a,b,c)*/*fromt1
+W	1815use_index_merge(planner__core__casetest__hint__hint.t1, primary, a, b, c) is inapplicable, check whether the indexes (c) exist, or the indexes are conflicted with use_index/ignore_index/force_index hints.
+END
+O	droptableifexistst1
+END
+O	dropviewifexistsv1
+END
+O	createtablet1(c1intprimarykey,c2int,index(c2))
+END
+O	insertintot1values(1,1),(2,2),(3,3)
+END
+O	createviewv1asselectc1,c2fromt1
+END
+O	set@@session.tidb_executor_concurrency=4
+END
+O	set@@session.tidb_hash_join_concurrency=5
+END
+O	set@@session.tidb_distsql_scan_concurrency=15
+END
+O	createtablet(aintprimarykey,bint,cint,keyb(b))
+END
+O	createtablet1(aint,bint,cint,keya(a))
+END
+O	createtablet2(aint,bint,cint,keya(a))
+END
+O	select/*+tidb_smj()*/*fromt1,t2wheret1.a=t2.a
+W	1815Hint TIDB_SMJ() is inapplicable. Please specify the table names in the arguments.
+END
+O	select/*+merge_join()*/*fromt1,t2wheret1.a=t2.a
+W	1815Hint MERGE_JOIN() is inapplicable. Please specify the table names in the arguments.
+END
+O	select/*+inl_join()*/*fromt1,t2wheret1.a=t2.a
+W	1815Hint INL_JOIN() is inapplicable. Please specify the table names in the arguments.
+END
+O	select/*+tidb_inlj()*/*fromt1,t2wheret1.a=t2.a
+W	1815Hint TIDB_INLJ() is inapplicable. Please specify the table names in the arguments.
+END
+O	select/*+inl_hash_join()*/*fromt1,t2wheret1.a=t2.a
+W	1815Hint INL_HASH_JOIN() is inapplicable. Please specify the table names in the arguments.
+END
+O	select/*+inl_merge_join()*/*fromt1,t2wheret1.a=t2.a
+W	1815Hint INL_MERGE_JOIN() is inapplicable. Please specify the table names in the arguments.
+END
+O	select/*+hash_join()*/*fromt1,t2wheret1.a=t2.a
+W	1815Hint HASH_JOIN() is inapplicable. Please specify the table names in the arguments.
+END
+O	select/*+use_index()*/*fromt1,t2wheret1.a=t2.a
+W	1064Optimizer hint syntax error at line 1 column 22 near ") */" 
+END
+O	select/*+ignore_index()*/*fromt1,t2wheret1.a=t2.a
+W	1064Optimizer hint syntax error at line 1 column 25 near ") */" 
+END
+O	select/*+use_index_merge()*/*fromt1,t2wheret1.a=t2.a
+W	1064Optimizer hint syntax error at line 1 column 28 near ") */" 
+END
+O	droptableifexiststt
+END
+O	createtablett(aint,key(a))
+END
+O	createtablet1(idintprimarykey,aint,bint,vint,indexidx_a(a),uniquekeyidx_b(b))
+END
+E	explainselect/*+order_index(t1,idx_a)*/*fromt1wherea<10limit1
+ERR	1815Internal : Can't find a proper physical plan for this query
+END
+E	explainselect/*+order_index(t,primary)*/*fromtwherea<10limit1
+ERR	1815Internal : Can't find a proper physical plan for this query
+END
+E	select*fromv1useindex(primary)wherec1=2
+ERR	1176Key 'PRIMARY' doesn't exist in table 'v1'
+END

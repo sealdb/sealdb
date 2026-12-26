@@ -7,6 +7,7 @@ pub mod brie_gcs;
 pub mod brie_hdfs;
 pub mod brie_s3;
 mod default_function;
+mod hint_casetest;
 pub mod import_into;
 pub mod session;
 pub use session::Session;

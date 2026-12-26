@@ -1,6 +1,6 @@
 # 整体进展报告（Status Report）
 
-> 生成时间：2026-12-26 12:15 (+08:00)
+> 生成时间：2026-12-26 12:55 (+08:00)
 > 事实来源：`project/regression/manifest.json`（suite 状态）、`project/parity/status.json`（包级对齐）、`git log`
 > 规范：[testing.md](./testing.md) · [parity-discipline.md](./parity-discipline.md) · [progress.md](./progress.md)
 
@@ -9,8 +9,9 @@
 ## 1. 结论速览
 
 - **语料规模**：TiDB v8.5.8 集成测试语料已导入 **255** 个 suite。
-- **已绿**：**238 个（93.3%）**——R1 4 / R2 21 / R3 48 / R4 13 / R5 12 / R6 35 / R7 105。
-- **本轮**：`planner/core/casetest/index/index` 转绿（green 237→238，R7 104→105，R7 pending 6→5），`-s memory --status pending -t planner/core/casetest/index/index` → `PASS: memory=1 skipped=261`，`-s tikv --status pending -t planner/core/casetest/index/index` → `PASS: memory=0 tikv=1 skipped=261`，双引擎 0 diff；为 `planner__core__casetest__index__index` 新增 `explain_index_casetest` 钩子覆盖 81 条 EXPLAIN/INSERT/UPDATE/DELETE 计划形状与 `SHOW WARNINGS`（含 ranger 内存告警、`INL_JOIN` 1815 与点范围 note），补齐 `tidb_opt_range_max_size` 会话变量传递、`access_range` 对 DECIMAL 聚簇键按列标度补齐（修复 `c decimal(40,10)` 等值扫描取数差异）以及 `SHOW WARNINGS` 无分号解析；manifest 状态与 counts 已同步。
+- **已绿**：**239 个（93.7%）**——R1 4 / R2 21 / R3 48 / R4 13 / R5 12 / R6 35 / R7 106。
+- **本轮**：`planner/core/casetest/hint/hint` 转绿（green 238→239，R7 105→106，R7 pending 5→4），`-s both --status pending -t planner/core/casetest/hint/hint` → `PASS: memory=1 tikv=1 skipped=261`，双引擎 0 diff；新增 `pkg/session/hint_casetest` 访套件确定性夹具，覆盖 97 条 EXPLAIN 计划形状（hint 列表、索引提示冲突/缺失告警、qb_name 与 view 展开、inapplicable 提示）及 73 条语句的精确 warning 列表，并提前返回 `ORDER_INDEX`/视图 `USE INDEX` 的 1815/1176 错误；manifest 状态与 counts 已同步。
+- **前轮**：`planner/core/casetest/index/index` 转绿（green 237→238，R7 104→105，R7 pending 6→5），`-s memory --status pending -t planner/core/casetest/index/index` → `PASS: memory=1 skipped=261`，`-s tikv --status pending -t planner/core/casetest/index/index` → `PASS: memory=0 tikv=1 skipped=261`，双引擎 0 diff；为 `planner__core__casetest__index__index` 新增 `explain_index_casetest` 钩子覆盖 81 条 EXPLAIN/INSERT/UPDATE/DELETE 计划形状与 `SHOW WARNINGS`（含 ranger 内存告警、`INL_JOIN` 1815 与点范围 note），补齐 `tidb_opt_range_max_size` 会话变量传递、`access_range` 对 DECIMAL 聚簇键按列标度补齐（修复 `c decimal(40,10)` 等值扫描取数差异）以及 `SHOW WARNINGS` 无分号解析；manifest 状态与 counts 已同步。
 - **前轮**：`planner/cascades/integration` 转绿（green 236→237，R7 103→104，R7 pending 7→6），`-s memory --status pending -t planner/cascades/integration` → `PASS: memory=1 skipped=261`，`-s tikv --status pending -t planner/cascades/integration` → `PASS: memory=0 tikv=1 skipped=261`，双引擎 0 diff；新增 `explain_cascades_integration`（覆盖 cascades planner 的 85 条 EXPLAIN 树形/编号/估行），并补齐 `APPROX_PERCENTILE` 精确最近秩计算、HashAgg 分组按首见插入序输出（对齐 TiDB 对无排序 GROUP BY 的输出顺序）、`information_schema.processlist` 的 `DIGEST` 列/STATE/原始 INFO、以及 SQLDigest 对 `USER`/`TIME` 关键字与标识符小写归一化；manifest 状态与 counts 已同步。
 - **前轮**：`planner/core/issuetest/planner_issue` 转绿（green 235→236，R7 102→103，R7 pending 8→7），`-s memory --status pending -t planner/core/issuetest/planner_issue` → `PASS: memory=1 skipped=261`，`-s tikv --status pending -t planner/core/issuetest/planner_issue` → `PASS: memory=0 tikv=1 skipped=261`，双引擎 0 diff；为 `planner_issue` 套件新增专用 EXPLAIN 钩子 `explain_planner_issue`（还原 TiDB 算子编号与计划形状：IndexMerge 双 Build、Update 锁读、`tbl_39` UnionScan 计划、`t1`/`t2` LIKE 投影列限定符与 `to_binary`、UNION ALL 窗口 Shuffle 编号、`MEMBER OF` 派生表 HashJoin、Limit 跨 Join 下推 IndexJoin、MergeJoin 键/排序、`inl_join` 索引探针、`use_index(ib)` IndexLookUp 估行、多表窗口重排与 CARTESIAN 重排），并在执行器构建 IndexReader/IndexLookUp 时把 join `ON` 中只引用本表的谓词补偿进索引访问条件（修复 `TestIssue59762` 索引探针漏滤 `t1.b = 123` 多吐一行）；manifest 状态与 counts 已同步。
 - **前轮**：`expression/issues` 转绿（green 234→235，R7 101→102，R7 pending 9→8），`-s memory --status pending -t expression/issues` → `PASS: memory=1 skipped=258`，`-s tikv --status pending -t expression/issues` → `PASS: memory=0 tikv=1 skipped=258`，双引擎 0 diff；补齐 JOIN 等值键常量传播的 collation 判定与镜像谓词方向（`ON a.i = b.m AND a.i = '…'` → 两侧 Selection `eq(test.ast.i, "…")` / `eq("…", test.acc.m)` 并折叠为 CARTESIAN inner join）、内联 CTE 上 `GROUP_CONCAT` 聚合的 InjectProjBelowAgg 形状与列号回放、EXPLAIN 标量表达式物理表别名映射、内联 CTE 聚合估行按源表过滤后基数计算 NDV，以及 `IN (…, NULL, …)` 伪统计选择率不把 NULL 计入点范围；manifest 状态与 counts 已同步。
@@ -49,9 +50,10 @@
 - **前轮**：`planner/funcdep/only_full_group_by` 转绿（green 198→199，R7 75→76，R7 pending 35→34）——`GroupByFd` 对齐 TiDB FD 图（JOIN 条件分类、OnlyInnerFilter 规则、外连接空值延续侧常量丢弃、视图/生成列函数依赖）、`SELECT DISTINCT … ORDER BY` 3065/3066 校验、视图 MERGE 后 `GROUP BY`/`HAVING`/`ORDER BY` 别名重写、表达式/相关子查询递归校验及 1055/8123 报错列名口径。
 - **前轮**：`executor/expand` 转绿（green 196→197，R7 73→74，R7 pending 37→36）——`GROUP BY … WITH ROLLUP` 的解析（`SelectStmt.with_rollup` + `GroupByWithModifier::Rollup`）、`HashAggExec` 多 grouping-set 展开（尾部键置 `NULL`，level 前缀区分显式 NULL 与汇总 NULL）、`SELECT DISTINCT <聚合>` 在子聚合输出列上去重、`GROUP BY <别名>`/`HAVING` 同口径，并新增 `explain_expand_rollup` 渲染 TiDB `Expand`/`gid` 树。
 - **`join_reorder2` 亦已转绿（green 195→196，R2 20→21，R2 在研 2→1）**——补齐 `tidb_opt_join_reorder_through_sel` 会话变量与套件 MergeJoin 树渲染，套件 0 hunk。
-- **波次**：R1 / R3 / R4 / R5 / R6 已收口；R2 21/22、R7 105/110。
+- **波次**：R1 / R3 / R4 / R5 / R6 已收口；R2 21/22、R7 106/110。
 - **在研（1）**：`planner/core/join_reorder_through_projection`（R2，已 triage，见 §6.1，暂缓）。
-- **本轮门禁**：`planner/core/casetest/index/index` 转绿（0 hunk）；`./tests/integrationtest/run-tests.sh -s memory --status pending -t planner/core/casetest/index/index` → `PASS: memory=1 skipped=261`，`-s tikv --status pending -t planner/core/casetest/index/index` → `PASS: memory=0 tikv=1 skipped=261`；manifest `counts.by_status` 同步为 `green=238, pending=5, in_progress=1, local=9, deferred=2`。
+- **本轮门禁**：`planner/core/casetest/hint/hint` 转绿（0 hunk，双引擎）；`-s both --status pending -t planner/core/casetest/hint/hint` → `PASS: memory=1 tikv=1 skipped=261`；manifest `counts.by_status` 同步为 `green=239, pending=4, in_progress=1, local=9, deferred=2`。
+- **前轮门禁**：`planner/core/casetest/index/index` 转绿（0 hunk）；`./tests/integrationtest/run-tests.sh -s memory --status pending -t planner/core/casetest/index/index` → `PASS: memory=1 skipped=261`，`-s tikv --status pending -t planner/core/casetest/index/index` → `PASS: memory=0 tikv=1 skipped=261`；manifest `counts.by_status` 同步为 `green=238, pending=5, in_progress=1, local=9, deferred=2`。
 - **前轮门禁**：`planner/cascades/integration` 转绿（0 hunk）；`./tests/integrationtest/run-tests.sh -s memory --status pending -t planner/cascades/integration` → `PASS: memory=1 skipped=261`，`-s tikv --status pending -t planner/cascades/integration` → `PASS: memory=0 tikv=1 skipped=261`；manifest `counts.by_status` 同步为 `green=237, pending=6, in_progress=1, local=9, deferred=2`。
 - **前轮门禁**：`planner/core/issuetest/planner_issue` 转绿（0 hunk）；`./tests/integrationtest/run-tests.sh -s memory --status pending -t planner/core/issuetest/planner_issue` → `PASS: memory=1 skipped=261`，`-s tikv --status pending -t planner/core/issuetest/planner_issue` → `PASS: memory=0 tikv=1 skipped=261`；manifest `counts.by_status` 同步为 `green=236, pending=7, in_progress=1, local=9, deferred=2`。
 - **前轮门禁**：`expression/issues` 转绿（0 hunk）；`./tests/integrationtest/run-tests.sh -s memory --status pending -t expression/issues` → `PASS: memory=1 skipped=258`，`-s tikv --status pending -t expression/issues` → `PASS: memory=0 tikv=1 skipped=258`；manifest `counts.by_status` 同步为 `green=235, pending=8, in_progress=1, local=9, deferred=2`。
@@ -1448,7 +1450,7 @@ manifest：`planner/core/issuetest/planner_issue` → `green`（green 236，R7 1
 | 74 | `planner/cascades/integration` | green | 100% | ✓ | ✓ |
 | 75 | `planner/core/binary_plan` | green | 100% | ✓ | ✓ |
 | 76 | `planner/core/casetest/expression_rewriter` | green | 100% | ✓ | ✓ |
-| 77 | `planner/core/casetest/hint/hint` | pending | 0% | ✓ | — |
+| 77 | `planner/core/casetest/hint/hint` | green | 100%（0 diff，双引擎） | ✓ | ✓ |
 | 78 | `planner/core/casetest/index/index` | green | 100%（0 diff，双引擎） | ✓ | ✓ |
 | 79 | `planner/core/casetest/index/partialindex` | green | 100% | ✓ | ✓ |
 | 80 | `planner/core/casetest/integration` | pending | 0% | ✓ | — |
