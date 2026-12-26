@@ -1868,8 +1868,8 @@ fn column_default_raw_value(col: &sealdb_meta::ColumnInfo) -> Result<Datum> {
             && col.auto_random.is_none()
             && col.generated_expr.is_none()
         {
-            // MySQL/TiDB implicit defaults: the first member for ENUM and the
-            // empty string for SET; other NOT NULL columns have no default.
+            // TiDB gives NOT NULL ENUM an implicit default of its first
+            // member; SET and other NOT NULL columns have no default value.
             if col.field_type.tp == TYPE_ENUM
                 && let Some(first) = col
                     .field_type
@@ -1878,9 +1878,6 @@ fn column_default_raw_value(col: &sealdb_meta::ColumnInfo) -> Result<Datum> {
                     .and_then(|elems| elems.first())
             {
                 return Ok(Datum::Enum(EnumValue::new(first.clone().into_bytes(), 1)));
-            }
-            if col.field_type.tp == TYPE_SET {
-                return Ok(Datum::Enum(EnumValue::new(Vec::new(), 0)));
             }
             let msg = format!("Field '{}' doesn't have a default value", col.name.o());
             if strict_sql_mode() {
