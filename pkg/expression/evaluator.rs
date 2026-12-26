@@ -8119,8 +8119,13 @@ pub fn note_json_column(name: &str) {
     }
 }
 
-/// Register a DOUBLE/FLOAT output label's declared decimal scale.
+/// Register a DOUBLE/FLOAT output label's declared decimal scale. Negative
+/// values mean `DECIMAL_UNSPECIFIED_PREC` (plain DOUBLE/FLOAT), which keeps
+/// the shortest exact float rendering.
 pub fn note_float_decimal_output(label: &str, decimal: i32) {
+    if decimal < 0 {
+        return;
+    }
     let base = label
         .rsplit('.')
         .next()
@@ -14213,17 +14218,13 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
             | sealdb_types::field_type::TYPE_TIMESTAMP
             | sealdb_types::field_type::TYPE_DURATION
     ) {
-        {
-            if let Datum::Bytes(bytes) = &value {
+        let truncated_text = match &value {
+            Datum::Bytes(bytes) => {
                 let text = String::from_utf8_lossy(bytes);
-                if sealdb_types::time::datetime_text_truncated(&text) {
-                    push_warning(
-                        ERR_TRUNCATED_WRONG_VALUE,
-                        format!("Truncated incorrect datetime value: '{text}'"),
-                    );
-                }
+                sealdb_types::time::datetime_text_truncated(&text).then(|| text.into_owned())
             }
-        }
+            _ => None,
+        };
         // `CAST(<TIME> AS DATETIME)` anchors the clock on the session's current
         // date (TiDB `castTimeAsDatetime`), not `0000-00-00`.
         let value = if let Datum::Time(t) = &value
@@ -14245,7 +14246,18 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
             value
         };
         return match value.cast(&ft) {
-            Ok(out) => Ok(out),
+            Ok(out) => {
+                // Trailing fields past the clock only truncate a value that
+                // still parses; a malformed value reports one "Incorrect
+                // datetime value" warning below instead.
+                if let Some(text) = truncated_text {
+                    push_warning(
+                        ERR_TRUNCATED_WRONG_VALUE,
+                        format!("Truncated incorrect datetime value: '{text}'"),
+                    );
+                }
+                Ok(out)
+            }
             // A query's CAST turns a malformed temporal value into NULL (TiDB
             // `ec.HandleError`); a strict DML assignment keeps the error.
             Err(err) if err.code == ERR_TRUNCATED_WRONG_VALUE => {
@@ -14258,7 +14270,19 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
                         message = format!("Incorrect datetime value{rest}");
                     }
                 }
-                push_warning(ERR_TRUNCATED_WRONG_VALUE, message);
+                let code = if expr_is_compile_time_constant(&cast.expr)
+                    && matches!(
+                        ft.tp,
+                        sealdb_types::field_type::TYPE_DATE
+                            | sealdb_types::field_type::TYPE_DATETIME
+                            | sealdb_types::field_type::TYPE_TIMESTAMP
+                    )
+                {
+                    sealdb_errno::ERR_TRUNCATED_WRONG_VALUE_CAST
+                } else {
+                    ERR_TRUNCATED_WRONG_VALUE
+                };
+                push_warning(code, message);
                 Ok(Datum::Null)
             }
             Err(err) => Err(err),

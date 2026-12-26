@@ -101,7 +101,9 @@ fn note_setop_float_outputs(
         types = unified;
     }
     for (label, ft) in labels.iter().zip(&types) {
-        if matches!(ft.tp, sealdb_types::TYPE_DOUBLE | sealdb_types::TYPE_FLOAT) {
+        if matches!(ft.tp, sealdb_types::TYPE_DOUBLE | sealdb_types::TYPE_FLOAT)
+            && ft.decimal >= 0
+        {
             sealdb_expression::note_float_decimal_output(label, ft.decimal);
         }
     }

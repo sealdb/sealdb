@@ -13561,11 +13561,29 @@ pub fn unify_union_field_type(types: &[&sealdb_types::FieldType]) -> Option<seal
             .filter(|ty| ty.eval_type() == sealdb_types::field_type::EvalType::String)
             .map(|ty| ty.flen)
             .collect();
-        unified.flen = if string_lens.iter().any(|&len| len <= 0) {
+        let mut unified_len = if string_lens.iter().any(|&len| len <= 0) {
             -1
         } else {
             string_lens.into_iter().max().unwrap_or(string.flen)
         };
+        if unified_len > 0 {
+            // Mixing a string arm with a numeric arm renders the number as
+            // text: the widened VARCHAR covers the widest numeric display
+            // (`int`, `varchar(20)`, `decimal(30,10)` → `varchar(30)`).
+            for ty in types.iter().filter(|ty| {
+                matches!(
+                    ty.eval_type(),
+                    sealdb_types::field_type::EvalType::Int
+                        | sealdb_types::field_type::EvalType::Real
+                        | sealdb_types::field_type::EvalType::Decimal
+                )
+            }) {
+                if ty.flen > unified_len {
+                    unified_len = ty.flen;
+                }
+            }
+        }
+        unified.flen = unified_len;
         return Some(unified);
     }
     use sealdb_types::{

@@ -4220,11 +4220,9 @@ fn is_explain_only_filter(filter: &ExprNode) -> bool {
 fn is_scalar_over_agg(expr: &sealdb_parser::ast::expressions::ExprNode) -> bool {
     use sealdb_parser::ast::expressions::ExprNode;
     match expr {
-        ExprNode::Func(func) if !crate::aggfuncs::is_agg_name(&func.name) => {
-            !func.args.is_empty()
-                && func.args.iter().all(|arg| {
-                    matches!(arg, ExprNode::Func(inner) if crate::aggfuncs::is_agg_name(&inner.name))
-                })
+        ExprNode::Func(func) if crate::aggfuncs::is_agg_name(&func.name) => true,
+        ExprNode::Func(func) => {
+            !func.args.is_empty() && func.args.iter().all(is_scalar_over_agg)
         }
         ExprNode::Cast(cast) => is_scalar_over_agg(&cast.expr),
         _ => false,
@@ -4248,7 +4246,10 @@ fn is_agg_rename_projection(select: &sealdb_parser::ast::SelectStmt) -> bool {
         && select.fields.iter().all(|field| match &field.expr {
             ExprNode::Column(_) => true,
             ExprNode::Func(f) if crate::aggfuncs::is_agg_name(&f.name) => true,
-            other => matches_group(&other.restore_string(), field.as_name.as_deref()),
+            other => {
+                is_scalar_over_agg(other)
+                    || matches_group(&other.restore_string(), field.as_name.as_deref())
+            }
         })
 }
 

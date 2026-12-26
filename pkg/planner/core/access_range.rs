@@ -1748,6 +1748,36 @@ fn compare_member(member: &Datum, bound: &Datum) -> std::cmp::Ordering {
     }
 }
 
+/// Narrow a numeric bound to the integer key that can be stored in an integer
+/// column. A fractional lower bound rounds up and a fractional upper bound
+/// rounds down; either becomes inclusive because no stored key lies in the
+/// fractional gap.
+fn coerce_integer_bound(
+    numeric: f64,
+    inclusive: bool,
+    is_low: bool,
+) -> Option<(sealdb_types::Datum, bool)> {
+    if numeric.is_nan() {
+        return None;
+    }
+    if numeric.is_infinite() {
+        return None;
+    }
+    let rounded = if is_low {
+        numeric.ceil()
+    } else {
+        numeric.floor()
+    };
+    let inclusive = inclusive || rounded != numeric;
+    if rounded >= i64::MIN as f64 && rounded <= i64::MAX as f64 {
+        Some((sealdb_types::Datum::I64(rounded as i64), inclusive))
+    } else if rounded >= 0.0 && rounded <= u64::MAX as f64 {
+        Some((sealdb_types::Datum::U64(rounded as u64), inclusive))
+    } else {
+        None
+    }
+}
+
 fn coerce_bound(
     field_type: &sealdb_types::FieldType,
     bound: Option<(sealdb_types::Datum, bool)>,
@@ -1818,6 +1848,10 @@ fn coerce_bound(
             _ => value,
         },
         // Integer key parts: `x'd6'` is the number 214 in a numeric context.
+        // A non-integer bound (`a >= 2.1`, `a < '5.5'`) must be narrowed to
+        // the integer key that can actually be stored: the lower side rounds
+        // up (`>= 2.1` seeks `>= 3`), the upper side rounds down (`< 5.1`
+        // seeks `<= 5`), and a fractional bound becomes inclusive.
         sealdb_types::TYPE_TINY
         | sealdb_types::TYPE_SHORT
         | sealdb_types::TYPE_INT24
@@ -1827,6 +1861,20 @@ fn coerce_bound(
             sealdb_types::Datum::Bit(bytes) => sealdb_types::Datum::U64(
                 bytes.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b)),
             ),
+            sealdb_types::Datum::F64(_) | sealdb_types::Datum::Decimal(_) => {
+                let numeric = value.as_f64().ok()?;
+                return coerce_integer_bound(numeric, inclusive, is_low);
+            }
+            sealdb_types::Datum::Bytes(bytes)
+                if matches!(
+                    field_type.eval_type(),
+                    sealdb_types::field_type::EvalType::Int
+                ) =>
+            {
+                let text = std::str::from_utf8(bytes).ok()?;
+                let numeric = sealdb_types::datum::mysql_numeric_prefix(text);
+                return coerce_integer_bound(numeric, inclusive, is_low);
+            }
             _ => value,
         },
         _ => value,
