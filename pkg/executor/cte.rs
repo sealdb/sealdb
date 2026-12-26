@@ -432,7 +432,9 @@ fn iterate_recursive(
         let mut step = Vec::new();
         for (arm_op, rec) in arms {
             let next = with_working_cte(name, schema.clone(), working.clone(), || {
-                run_select(rec, domain, current_db, txn)
+                sealdb_planner::with_recursive_cte_scope(name, working.len() as f64, || {
+                    run_select(rec, domain, current_db, txn)
+                })
             })?;
             if let Some(row) = next.rows.first()
                 && row.len() != schema.len()

@@ -25213,11 +25213,29 @@ fn validate_select_where_columns(
             for (_, arm) in &cte.set_rest {
                 validate_select_where_columns(arm, &scopes, is, current_db)?;
             }
+            // A recursive arm may reference the CTE's own output columns even
+            // when the CTE name shadows a base table of the same name.
+            let cte_columns = if !cte.col_name_list.is_empty() {
+                Some(cte.col_name_list.clone())
+            } else {
+                cte_static_columns(cte, is, current_db)
+            };
+            let mut rec_scopes = scopes.clone();
+            if let Some(columns) = cte_columns
+                && !columns.is_empty()
+            {
+                rec_scopes.push(
+                    columns
+                        .into_iter()
+                        .map(|name| name.to_ascii_lowercase())
+                        .collect(),
+                );
+            }
             if let Some((_, arm)) = &cte.recursive {
-                validate_select_where_columns(arm, &scopes, is, current_db)?;
+                validate_select_where_columns(arm, &rec_scopes, is, current_db)?;
             }
             for (_, arm) in &cte.recursive_rest {
-                validate_select_where_columns(arm, &scopes, is, current_db)?;
+                validate_select_where_columns(arm, &rec_scopes, is, current_db)?;
             }
         }
     }

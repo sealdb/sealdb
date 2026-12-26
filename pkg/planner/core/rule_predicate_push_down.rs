@@ -2544,7 +2544,10 @@ fn between_needs_collation_aggregation(
                 .iter()
                 .find(|col| col.name.o().eq_ignore_ascii_case(&name))
             else {
-                continue;
+                // The predicate references a column from another table (or a
+                // derived source): this table's metadata cannot decide the
+                // shared BETWEEN collation, so keep the node for the executor.
+                return true;
             };
             let ft = &col.field_type;
             if ft.eval_type() != sealdb_types::field_type::EvalType::String {

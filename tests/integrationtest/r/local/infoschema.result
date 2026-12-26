@@ -13,7 +13,7 @@ SCHEMA_NAME
 itest
 SHOW CREATE DATABASE itest;
 Database	Create Database
-itest	CREATE DATABASE `itest` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+itest	CREATE DATABASE `itest` /*!40100 DEFAULT CHARACTER SET utf8mb4 */
 SHOW CREATE TABLE itest.t;
 Table	Create Table
 t	CREATE TABLE `t` (
@@ -42,6 +42,8 @@ COLLATION_NAME
 utf8mb4_bin
 SELECT TABLE_NAME FROM information_schema.views;
 TABLE_NAME
+tidb_mdl_view
+schema_unused_indexes
 CREATE TABLE itest.p (id INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (MAXVALUE));
 SELECT PARTITION_NAME FROM information_schema.partitions WHERE TABLE_SCHEMA = 'itest' AND TABLE_NAME = 'p' ORDER BY PARTITION_NAME;
 PARTITION_NAME

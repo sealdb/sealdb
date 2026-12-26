@@ -70,6 +70,6 @@ pub use planbuilder::{
     with_hashagg_concurrency, with_index_join_double_read_penalty_rate,
     with_index_lookup_concurrency, with_index_lookup_pushdown_policy,
     with_inl_join_inner_multi_pattern, with_insubq_to_join_and_agg, with_opt_fix_control_52869,
-    with_stable_result_mode,
+    with_recursive_cte_scope, with_stable_result_mode,
 };
 pub use rule_partition_processor::{PartitionPruneMode, prune_partitions};

@@ -5361,9 +5361,16 @@ fn rewrite_table_statements(sql: &str) -> String {
                 .rsplit(|c: char| !c.is_ascii_alphabetic() && c != '_')
                 .next()
                 .unwrap_or("");
-            let prev_is_query_kw = ["AS", "UNION", "ALL", "WITH"]
+            let stmt_bytes = out
+                .rfind(';')
+                .map(|p| out[p + 1..].trim_start())
+                .unwrap_or_else(|| out.trim_start())
+                .as_bytes();
+            let in_alter_stmt = keyword_at(stmt_bytes, 0, "ALTER");
+            let prev_is_query_kw = ["AS", "UNION", "ALL"]
                 .iter()
-                .any(|kw| prev_word.eq_ignore_ascii_case(kw));
+                .any(|kw| prev_word.eq_ignore_ascii_case(kw))
+                || (prev_word.eq_ignore_ascii_case("WITH") && !in_alter_stmt);
             let after = skip_ws(bytes, i + "TABLE".len());
             let next_ok = after < bytes.len()
                 && (bytes[after].is_ascii_alphanumeric()
@@ -8141,11 +8148,14 @@ fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
                     out.push(' ');
                     continue;
                 }
-                // `AUTO_ID_CACHE` / `SHARD_ROW_ID_BITS` on ALTER TABLE stay in the
-                // text: the generic option parser (`parse_alter_table_options`)
-                // reads them.
-                let keep_for_alter =
-                    !partial_ok && matches!(word.as_str(), "auto_id_cache" | "shard_row_id_bits");
+                // `AUTO_ID_CACHE` / `SHARD_ROW_ID_BITS` / `AUTO_RANDOM_BASE` on
+                // ALTER TABLE stay in the text: the generic option parser
+                // (`parse_alter_table_options`) reads them.
+                let keep_for_alter = !partial_ok
+                    && matches!(
+                        word.as_str(),
+                        "auto_id_cache" | "shard_row_id_bits" | "auto_random_base"
+                    );
                 if OPTIONS.contains(&word.as_str()) && !keep_for_alter {
                     // `name [=] digits` table option (TiDB accepts both).
                     let mut j = i;

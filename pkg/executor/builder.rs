@@ -5195,8 +5195,12 @@ fn wrap_join_keys(expr: ExprNode, scope: &CollationScope) -> Result<ExprNode> {
                     binary.left = Box::new(wrap(*binary.left));
                     binary.right = Box::new(wrap(*binary.right));
                 }
+                return Ok(ExprNode::Binary(binary));
             }
-            Ok(ExprNode::Binary(binary))
+            // Residual join predicates are evaluated by the join executor
+            // directly, so they need the same per-expression collation rewrite
+            // as root filter expressions (e.g. `BETWEEN` over mixed columns).
+            fold_collation(ExprNode::Binary(binary), scope)
         }
         ExprNode::Func(mut func) => {
             func.args = func
@@ -5206,7 +5210,7 @@ fn wrap_join_keys(expr: ExprNode, scope: &CollationScope) -> Result<ExprNode> {
                 .collect::<Result<Vec<_>>>()?;
             Ok(ExprNode::Func(func))
         }
-        other => Ok(other),
+        other => fold_collation(other, scope),
     }
 }
 

@@ -124,6 +124,11 @@ fn validate_simple_where_columns(
     let Some(table) = select.from.as_ref() else {
         return Ok(());
     };
+    // Inside a recursive CTE arm the self-reference is the working table, not
+    // a same-named base table: resolve it against the CTE output schema.
+    if recursive_cte_seed_rows(&table.resolve_name()).is_some() {
+        return Ok(());
+    }
     let Some(selection) = select.selection.as_ref() else {
         return Ok(());
     };
@@ -13310,7 +13315,6 @@ fn source_columns_for_table(
         && let Some(cte) = with
             .find(&table.name)
             .or_else(|| with.find(table.resolve_name()))
-        && cte.recursive.is_none()
     {
         let mut nested = (*cte.query).clone();
         if let Some(scope) = with.body_scope(&cte.name) {
@@ -16659,6 +16663,19 @@ fn recursive_cte_seed_rows(name: &str) -> Option<f64> {
             .as_ref()
             .and_then(|(cte, rows)| cte.eq_ignore_ascii_case(name).then_some(*rows))
     })
+}
+
+/// Mark `name` as the active recursive working table while planning a
+/// recursive arm at execution time, so a self-reference resolves to the CTE
+/// even when a base table shares its name.
+pub fn with_recursive_cte_scope<T>(name: &str, rows: f64, f: impl FnOnce() -> T) -> T {
+    let saved = RECURSIVE_CTE_SEED_ROWS.with(|cell| {
+        cell.borrow_mut()
+            .replace((name.to_string(), rows))
+    });
+    let out = f();
+    RECURSIVE_CTE_SEED_ROWS.with(|cell| *cell.borrow_mut() = saved);
+    out
 }
 
 /// Whether `select` references the CTE `name` in its FROM (recursive arm
@@ -26524,7 +26541,9 @@ fn clustered_range_rows(
     // `GetRowCountByIndexRanges` over the PRIMARY index ranges. For a composite
     // common handle the ranges pin several key parts (`[1 1,1 8]`), so size the
     // full encoded key tuple instead of only the leading column.
-    let base_rows = if pk.columns.len() > 1 {
+    let base_rows = if pk.columns.len() > 1
+        && pk.columns.iter().all(|part| part.length < 0)
+    {
         let conjuncts = selection.split_cnf();
         super::access_range::index_access_range(info, pk, &conjuncts, realtime, Some(&table_stats))
             .map(|access| access.range.rows)
@@ -59834,6 +59853,18 @@ fn access_plan_inner(
     // A join side plans with its own predicates only: TiDB splits WHERE per
     // table before access path selection, so `t2`'s row IN list must not pick
     // `t1`'s access path.
+    // A recursive CTE self-reference (including one that shadows a base table
+    // of the same name) reads the working table, not the physical table.
+    if let Some(rows) = recursive_cte_seed_rows(&from.name) {
+        return PhysicalPlan::table_reader_parts(
+            from.name.clone(),
+            Vec::new(),
+            Vec::new(),
+            "",
+            rows.max(1.0),
+            true,
+        );
+    }
     let side_access = side_access_select(select, from);
     let derived_point = side_access.as_ref().is_some_and(|(_, point)| *point);
     let side_select = side_access.map(|(side, _)| side);
@@ -61195,16 +61226,6 @@ fn access_plan_inner(
     // Unknown physical table (CTE / recursive working set): always TableReader
     // so execute-time `lookup_cte_rows` can resolve. PointGet here would 1146
     // on `FROM cte WHERE col = const` in recursive arms (TiDB cte suite).
-    if let Some(rows) = recursive_cte_seed_rows(&from.name) {
-        return PhysicalPlan::table_reader_parts(
-            from.name.clone(),
-            Vec::new(),
-            Vec::new(),
-            "",
-            rows.max(1.0),
-            true,
-        );
-    }
     PhysicalPlan::table_reader(from.name.clone(), Vec::new())
 }
 
