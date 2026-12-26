@@ -4357,6 +4357,11 @@ impl Session {
         // MySQL statement atomicity: a failed statement inside an explicit
         // transaction only rolls back its own writes.
         let mut statement_savepoint = None;
+        // TiDB allocates a fresh memory tracker per query, before executor
+        // compilation and execution. Resetting only inside `run_exec` left a
+        // failed statement's usage in place while the next plan was built, so a
+        // later simple query could fail with stale 8175.
+        sealdb_expression::reset_query_mem_usage();
         let exec = if matches!(&plan, PhysicalPlan::DDL { .. }) {
             Box::new(DDLExec::new(
                 Arc::clone(&self.domain),
@@ -4570,8 +4575,6 @@ impl Session {
                                                                     sealdb_expression::clear_binary_columns();
                                                                     sealdb_expression::clear_float_columns();
                                                                     sealdb_expression::clear_column_charsets();
-                                                                    // TiDB allocates a fresh memory tracker per query.
-                                                                    sealdb_expression::reset_query_mem_usage();
                                                                     self.probe_plan_cache(
                                                                         source_stmt,
                                                                         &is,
