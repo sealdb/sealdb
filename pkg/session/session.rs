@@ -12444,7 +12444,7 @@ fn check_select_only_full_group_by(
             if is_select_ordinal(&item.expr) {
                 continue;
             }
-            let order_expr = resolve_select_alias_expr(&item.expr, select);
+            let order_expr = resolve_select_alias_expr(&item.expr, select, &fd, true);
             let Some(offender) = fd.field_violation(&order_expr, select) else {
                 continue;
             };
@@ -12925,8 +12925,10 @@ impl<'a> GroupByFd<'a> {
             });
             return;
         }
-        // Derived table: record its output column names so an unqualified
-        // reference attributes to the derived alias (`t3.v2` in 1055 text).
+        // Derived table: record its directly projected column names so an
+        // unqualified reference attributes to the derived alias. Expression
+        // columns have no base-table owner (`SELECT b+c FROM (SELECT b,
+        // b+rand() AS c …) t GROUP BY b` is 1055 with `column ''`).
         if let Some(with) = &select.with
             && let Some(cte) = with
                 .ctes
@@ -12938,20 +12940,17 @@ impl<'a> GroupByFd<'a> {
                 .fields
                 .iter()
                 .filter_map(|field| {
-                    field
-                        .as_name
-                        .clone()
-                        .filter(|n| !n.is_empty())
-                        .or_else(|| match &field.expr {
-                            ExprNode::Column(col) => Some(col.name.clone()),
-                            _ => field
-                                .expr
-                                .name()
-                                .is_empty()
-                                .then_some(None)?
-                                .or_else(|| Some(field.expr.name().to_string())),
-                        })
-                        .map(|n| n.to_ascii_lowercase())
+                    let ExprNode::Column(col) = &field.expr else {
+                        return None;
+                    };
+                    Some(
+                        field
+                            .as_name
+                            .clone()
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| col.name.clone())
+                            .to_ascii_lowercase(),
+                    )
                 })
                 .collect();
             self.tables.push(GroupByFdTable {
@@ -13241,26 +13240,23 @@ impl<'a> GroupByFd<'a> {
                     }
             })
         };
-        let output_name = |field: &sealdb_parser::ast::SelectField| -> String {
+        // A view's explicit column list renames the projection: the outer
+        // reference `v(c0)` may not match the select-list alias in the body.
+        let output_name = |index: usize, field: &sealdb_parser::ast::SelectField| -> String {
+            if let Some(col) = view.cols.get(index) {
+                return col.o().to_ascii_lowercase();
+            }
             match &field.as_name {
                 Some(name) if !name.is_empty() => name.to_ascii_lowercase(),
                 _ => field.expr.name().to_ascii_lowercase(),
             }
         };
-        let mut group_exprs = Vec::new();
-        for field in &view_select.fields {
-            if outer_determined(&output_name(field)) {
-                group_exprs.push(field.expr.clone());
-            }
-        }
-        if group_exprs.is_empty() {
-            return false;
-        }
-        let internal = GroupByFd::build(&view_select, &group_exprs, &self.current_db, self.is);
         let target = view_select
             .fields
             .iter()
-            .find(|field| output_name(field).eq_ignore_ascii_case(&key.name));
+            .enumerate()
+            .find(|(index, field)| output_name(*index, field).eq_ignore_ascii_case(&key.name))
+            .map(|(_, field)| field);
         let Some(target) = target else {
             return false;
         };
@@ -13269,6 +13265,16 @@ impl<'a> GroupByFd<'a> {
         if cols.is_empty() {
             return true;
         }
+        let mut group_exprs = Vec::new();
+        for (index, field) in view_select.fields.iter().enumerate() {
+            if outer_determined(&output_name(index, field)) {
+                group_exprs.push(field.expr.clone());
+            }
+        }
+        if group_exprs.is_empty() {
+            return false;
+        }
+        let internal = GroupByFd::build(&view_select, &group_exprs, &self.current_db, self.is);
         cols.iter().all(|col| {
             internal
                 .resolve_column(col, &view_select)
@@ -13845,11 +13851,21 @@ fn nonaggregated_column_alias_message(position: usize, alias: &str) -> String {
     )
 }
 
-/// Resolve bare ORDER BY names that match SELECT output aliases, recursing
-/// through enclosing expressions (`ORDER BY z+1` with `sum(v1) AS z`).
-fn resolve_select_alias_expr(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
+/// Resolve ORDER BY names that match SELECT output aliases, recursing through
+/// enclosing expressions (`ORDER BY z+1` with `sum(v1) AS z`). Inside an
+/// expression a name that is also an input column keeps its input-column
+/// meaning (`ORDER BY floor(c1) …` with a `… AS c1` alias).
+fn resolve_select_alias_expr(
+    expr: &ExprNode,
+    select: &SelectStmt,
+    fd: &GroupByFd<'_>,
+    top_level: bool,
+) -> ExprNode {
     match expr {
         ExprNode::Column(col) if col.table.is_none() => {
+            if !top_level && fd.resolve_column(col, select).is_some() {
+                return expr.clone();
+            }
             for field in &select.fields {
                 if field
                     .as_name
@@ -13863,18 +13879,18 @@ fn resolve_select_alias_expr(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
         }
         ExprNode::Binary(bin) => ExprNode::Binary(sealdb_parser::ast::expressions::BinaryOpExpr {
             op: bin.op,
-            left: Box::new(resolve_select_alias_expr(&bin.left, select)),
-            right: Box::new(resolve_select_alias_expr(&bin.right, select)),
+            left: Box::new(resolve_select_alias_expr(&bin.left, select, fd, false)),
+            right: Box::new(resolve_select_alias_expr(&bin.right, select, fd, false)),
             single_cnf_item: false,
         }),
         ExprNode::Unary(unary) => {
             ExprNode::Unary(sealdb_parser::ast::expressions::UnaryOpExpr {
                 op: unary.op,
-                expr: Box::new(resolve_select_alias_expr(&unary.expr, select)),
+                expr: Box::new(resolve_select_alias_expr(&unary.expr, select, fd, false)),
             })
         }
         ExprNode::Cast(cast) => ExprNode::Cast(sealdb_parser::ast::expressions::FuncCastExpr {
-            expr: Box::new(resolve_select_alias_expr(&cast.expr, select)),
+            expr: Box::new(resolve_select_alias_expr(&cast.expr, select, fd, false)),
             target: cast.target.clone(),
             json: cast.json,
         }),
@@ -13883,7 +13899,7 @@ fn resolve_select_alias_expr(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
             args: func
                 .args
                 .iter()
-                .map(|arg| resolve_select_alias_expr(arg, select))
+                .map(|arg| resolve_select_alias_expr(arg, select, fd, false))
                 .collect(),
             distinct: func.distinct,
             order_by: Vec::new(),
@@ -13893,21 +13909,21 @@ fn resolve_select_alias_expr(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
             operand: case
                 .operand
                 .as_ref()
-                .map(|e| Box::new(resolve_select_alias_expr(e, select))),
+                .map(|e| Box::new(resolve_select_alias_expr(e, select, fd, false))),
             when_then: case
                 .when_then
                 .iter()
                 .map(|(w, t)| {
                     (
-                        resolve_select_alias_expr(w, select),
-                        resolve_select_alias_expr(t, select),
+                        resolve_select_alias_expr(w, select, fd, false),
+                        resolve_select_alias_expr(t, select, fd, false),
                     )
                 })
                 .collect(),
             else_expr: case
                 .else_expr
                 .as_ref()
-                .map(|e| Box::new(resolve_select_alias_expr(e, select))),
+                .map(|e| Box::new(resolve_select_alias_expr(e, select, fd, false))),
         }),
         other => other.clone(),
     }
