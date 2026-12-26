@@ -1323,11 +1323,18 @@ fn eval_insert_row(
         .iter()
         .map(|c| format!("{}.{}", info.name.o(), c.name.o()))
         .collect();
+    // Initializing target-column references is only a fallback for expressions
+    // that read a column before it is assigned: a default that the current
+    // sql_mode rejects (for example a zero TIMESTAMP under NO_ZERO_DATE) must
+    // not fail an INSERT that supplies an explicit value for that column.
     let mut state: Vec<Datum> = info
         .columns
         .iter()
-        .map(reference_default_value)
-        .collect::<Result<Vec<_>>>()?;
+        .map(|col| {
+            reference_default_value(col)
+                .unwrap_or_else(|_| reference_implicit_zero(&col.field_type))
+        })
+        .collect();
     for (i, expr) in row.iter().enumerate() {
         // TiDB rejects nested subqueries inside INSERT VALUES/SET expressions.
         if expr_has_complex_subquery(expr) {
@@ -3980,10 +3987,16 @@ fn next_row_handle(domain: &Domain, info: &sealdb_meta::TableInfo) -> Result<i64
         // changes every `tidb_shard_allocate_step` rows of a batch.
         domain.next_sharded_handle(info.id, info.shard_row_id_bits)
     } else if info.columns.iter().any(|c| c.auto_increment) {
-        // An `AUTO_INCREMENT` table keeps a dedicated hidden-rowid allocator:
-        // sharing the auto-column chunk would let the two allocators overwrite
-        // each other's cached batch and skip ids.
-        let next = domain.next_row_id_point(info.id)?;
+        // `AUTO_ID_CACHE=1` gives every column its own allocator, so the
+        // hidden rowid advances sequentially instead of sharing the
+        // `AUTO_INCREMENT` column's counter. With a shared cache (the default
+        // and `AUTO_ID_CACHE > 1`) the hidden rowid and the auto-increment
+        // column draw from the same chunked allocator.
+        let next = if info.auto_id_cache == Some(1) {
+            domain.next_row_id_point(info.id)?
+        } else {
+            domain.next_auto_id_with_cache(info.id, step, 1, 1)?
+        };
         i64::try_from(next).map_err(|_| {
             Error::new(
                 ERR_AUTOINC_READ_FAILED,
