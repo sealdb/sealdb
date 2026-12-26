@@ -14,8 +14,8 @@
   "counts": {
     "total": 255,
     "by_status": {
-      "deferred": 2,
-      "green": 244,
+      "deferred": 0,
+      "green": 246,
       "in_progress": 0,
       "local": 9,
       "pending": 0
@@ -350,7 +350,7 @@
     {
       "name": "ddl/ddl_tiflash",
       "wave": "D",
-      "status": "deferred",
+      "status": "green",
       "test": "t/ddl/ddl_tiflash.test",
       "result": "r/ddl/ddl_tiflash.result",
       "has_result": true,
@@ -1966,7 +1966,7 @@
     {
       "name": "planner/core/enforce_mpp",
       "wave": "D",
-      "status": "deferred",
+      "status": "green",
       "test": "t/planner/core/enforce_mpp.test",
       "result": "r/planner/core/enforce_mpp.result",
       "has_result": true,

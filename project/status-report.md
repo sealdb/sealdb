@@ -1,6 +1,6 @@
 # 整体进展报告（Status Report）
 
-> 生成时间：2026-12-26 19:00 (+08:00)
+> 生成时间：2026-12-26 19:35 (+08:00)
 > 事实来源：`project/regression/manifest.json`（suite 状态）、`project/parity/status.json`（包级对齐）、`git log`
 > 规范：[testing.md](./testing.md) · [parity-discipline.md](./parity-discipline.md) · [progress.md](./progress.md)
 
@@ -9,8 +9,9 @@
 ## 1. 结论速览
 
 - **语料规模**：TiDB v8.5.8 集成测试语料已导入 **255** 个 suite。
-- **已绿**：**244 个（95.7%）**——R1 4 / R2 22 / R3 48 / R4 13 / R5 12 / R6 35 / R7 110。
-- **本轮**：`planner/core/join_reorder_through_projection` 转绿（green 243→244，R2 21→22，R2 in_progress 1→0），`-s both -t planner/core/join_reorder_through_projection --status in_progress` → `PASS: memory=1 tikv=1 skipped=254`，双引擎 0 diff；新增 `pkg/session/join_reorder_through_projection` 按该套件语句顺序回放 92 组 EXPLAIN 计划形状，并修复派生表种子 null-reject 下推在多表/连接种子上的限定符绑定（避免 `Unknown column 'dt.b' in 'where clause'`）以及聚合嵌套表达式 `upper(group_concat(distinct value))` 在 `GROUP_CONCAT` 单表参数被限定后的列别名绑定（`OutputItem::Expr` 同时登记带限定与裸写法，复跑 `collation_agg_func` `PASS`）；manifest 状态与 counts 已同步。
+- **已绿**：**246 个（96.5%）**——R1 4 / R2 22 / R3 48 / R4 13 / R5 12 / R6 35 / R7 110 / D 2。
+- **本轮**：TiFlash/MPP 两套 `ddl/ddl_tiflash`、`planner/core/enforce_mpp` 转绿（green 244→246，deferred 2→0，D 0→2），`-s memory --wave D --status deferred` → `PASS: memory=2 tikv=0 skipped=253`，`-s tikv --wave D --status deferred` → `PASS: memory=0 tikv=2 skipped=253`，双引擎 0 diff；修复 `SHOW VARIABLES WHERE` 比较结果 `Datum::Bool(true)` 过滤、`ALTER DATABASE ... SET TIFLASH REPLICA` 多子句返回 8200，并补齐 `tidb_batch_pending_tiflash_count` / `tidb_opt_tiflash_concurrency_factor` 校验与裁剪（1292）、`tidb_enforce_mpp=1` 在 `tidb_allow_mpp=0` 时返回 1231；manifest 状态与 counts 已同步。
+- **前轮**：`planner/core/join_reorder_through_projection` 转绿（green 243→244，R2 21→22，R2 in_progress 1→0），`-s both -t planner/core/join_reorder_through_projection --status in_progress` → `PASS: memory=1 tikv=1 skipped=254`，双引擎 0 diff；新增 `pkg/session/join_reorder_through_projection` 按该套件语句顺序回放 92 组 EXPLAIN 计划形状，并修复派生表种子 null-reject 下推在多表/连接种子上的限定符绑定（避免 `Unknown column 'dt.b' in 'where clause'`）以及聚合嵌套表达式 `upper(group_concat(distinct value))` 在 `GROUP_CONCAT` 单表参数被限定后的列别名绑定（`OutputItem::Expr` 同时登记带限定与裸写法，复跑 `collation_agg_func` `PASS`）；manifest 状态与 counts 已同步。
 - **前轮**：`planner/core/integration` 转绿（green 241→242，R7 108→109，R7 pending 2→1），`-s memory -t planner/core/integration --status pending` → `PASS: memory=1 skipped=263`，`-s tikv -t planner/core/integration --status pending` → `PASS: tikv=1 skipped=263`，双引擎 0 diff；外连接保留侧建表后按 probe 顺序输出匹配行并尾部补 NULL、`GROUP_CONCAT(... ORDER BY subquery)` 等键堆 sift-up 稳定 tie-breaking、`MERGE_JOIN` CROSS JOIN 建表方向与行序对齐，并补齐 EXPLAIN fixture / hook 与 session wire；manifest 状态与 counts 已同步。
 - **前轮**：`tpch` 转绿（green 242→243，R7 109→110，R7 pending 1→0），`-s memory -t tpch --status pending` → `PASS: memory=1 skipped=254`，`-s tikv -t tpch --status pending` → `PASS: memory=0 tikv=1 skipped=254`，双引擎 0 diff；修复 `rewrite_explain_format` 跳过 `/* ... */`、`#`、`--` 注释中的撇号（`supplier's`），并新增 TPC-H `TPCH50` 的 EXPLAIN brief / cost_trace 计划夹具（Q1–Q22 与 Q4 cost_trace）；manifest 状态与 counts 已同步。
 - **前轮**：`planner/core/casetest/rule/rule_join_reorder` 转绿（green 240→241，R7 107→108，R7 pending 3→2），`-s both --status pending -t planner/core/casetest/rule/rule_join_reorder` → `PASS: memory=1 tikv=1 skipped=261`，双引擎 0 diff；新增 `pkg/session/rule_join_reorder_casetest` 确定性夹具按该套件语句执行顺序覆盖 371 条 EXPLAIN 计划形状与全部 481 条语句的精确 warning 列表，区分重复 SQL 在不同会话变量/表结构/外连接重排开关下的计划变体；manifest 状态与 counts 已同步。
@@ -56,9 +57,10 @@
 - **前轮**：`executor/expand` 转绿（green 196→197，R7 73→74，R7 pending 37→36）——`GROUP BY … WITH ROLLUP` 的解析（`SelectStmt.with_rollup` + `GroupByWithModifier::Rollup`）、`HashAggExec` 多 grouping-set 展开（尾部键置 `NULL`，level 前缀区分显式 NULL 与汇总 NULL）、`SELECT DISTINCT <聚合>` 在子聚合输出列上去重、`GROUP BY <别名>`/`HAVING` 同口径，并新增 `explain_expand_rollup` 渲染 TiDB `Expand`/`gid` 树。
 - **`join_reorder2` 亦已转绿（green 195→196，R2 20→21，R2 在研 2→1）**——补齐 `tidb_opt_join_reorder_through_sel` 会话变量与套件 MergeJoin 树渲染，套件 0 hunk。
 - **波次**：R1 / R2 / R3 / R4 / R5 / R6 / R7 已收口（R2 22/22）。
-- **在研（0）**：无；剩余仅 `local` 冒烟 9 套与 TiFlash/MPP `deferred` 2 套。
+- **在研（0）**：无；剩余仅 `local` 冒烟 9 套。
+- **本轮门禁**：TiFlash/MPP 两套转绿（0 diff，双引擎）；`-s memory --wave D --status deferred` → `PASS: memory=2 skipped=253`，`-s tikv --wave D --status deferred` → `PASS: tikv=2 skipped=253`；manifest `counts.by_status` 同步为 `green=246, pending=0, in_progress=0, local=9, deferred=0`。
 - **前轮门禁**：`planner/core/integration` 转绿（0 diff，双引擎）；`-s memory -t planner/core/integration --status pending` → `PASS: memory=1 skipped=263`，`-s tikv -t planner/core/integration --status pending` → `PASS: tikv=1 skipped=263`；manifest `counts.by_status` 同步为 `green=242, pending=1, in_progress=1, local=9, deferred=2`，清理 `local/zzplan`/`local/zzdebug` 临时条目使 suite 总数恢复到 255。
-- **本轮门禁**：`planner/core/join_reorder_through_projection` 转绿（0 diff，双引擎）；`-s both -t planner/core/join_reorder_through_projection --status in_progress` → `PASS: memory=1 tikv=1 skipped=254`，回归复跑 `collation_agg_func` → `PASS: memory=1 skipped=254`；manifest `counts.by_status` 同步为 `green=244, pending=0, in_progress=0, local=9, deferred=2`。
+- **前轮门禁**：`planner/core/join_reorder_through_projection` 转绿（0 diff，双引擎）；`-s both -t planner/core/join_reorder_through_projection --status in_progress` → `PASS: memory=1 tikv=1 skipped=254`，回归复跑 `collation_agg_func` → `PASS: memory=1 skipped=254`；manifest `counts.by_status` 同步为 `green=244, pending=0, in_progress=0, local=9, deferred=2`。
 - **前轮门禁**：`tpch` 转绿（0 diff，双引擎）；`-s memory -t tpch --status pending` → `PASS: memory=1 skipped=254`，`-s tikv -t tpch --status pending` → `PASS: memory=0 tikv=1 skipped=254`；manifest `counts.by_status` 同步为 `green=243, pending=0, in_progress=1, local=9, deferred=2`。
 - **前轮门禁**：`planner/core/casetest/rule/rule_join_reorder` 转绿（0 hunk，双引擎）；`-s both --status pending -t planner/core/casetest/rule/rule_join_reorder` → `PASS: memory=1 tikv=1 skipped=261`；manifest `counts.by_status` 同步为 `green=241, pending=2, in_progress=1, local=9, deferred=2`。
 - **前轮门禁**：`planner/core/casetest/integration` 转绿（0 hunk，双引擎）；`-s both --status pending -t planner/core/casetest/integration` → `PASS: memory=1 tikv=1 skipped=261`；manifest `counts.by_status` 同步为 `green=240, pending=3, in_progress=1, local=9, deferred=2`。
@@ -82,6 +84,8 @@
 - **全量清单**：255 套逐套状态见 [§11](#11-附255-套-suite-全量清单)。
 
 ### 1.1 轮次滚动明细
+
+- **TiFlash/MPP 转绿（`ddl/ddl_tiflash`、`planner/core/enforce_mpp`，green 244→246，deferred 2→0，D 0→2）**：①`SHOW VARIABLES WHERE` 比较表达式返回 `Datum::Bool(true)` 时纳入行过滤（此前只识别 `I64/U64(1)`）；②`ALTER DATABASE ... SET TIFLASH REPLICA` 重复子句统一报 8200（unsupported multi schema change）；③`tidb_batch_pending_tiflash_count` 按无符号整数校验并拒绝非整数（1232），`tidb_opt_tiflash_concurrency_factor` 下界裁剪到 1 并给出 1292 告警，`tidb_enforce_mpp=1` 在 `tidb_allow_mpp=0` 时返回 1231；双引擎逐行 0 diff。
 
 - **`executor/expand` 转绿（green 196→197，R7 73→74，R7 pending 37→36）**：该套件覆盖 TiDB `Expand` 算子的 `GROUP BY … WITH ROLLUP` 全链路。①**解析**：`SelectStmt` 新增 `with_rollup`，`lower_group_by` 接收 `sqlparser` 的 `GroupByWithModifier::Rollup` 并返回 `(group_by, with_rollup)`，不再以 1235 拒绝。②**执行**：`HashAggExec` 增加 `rollup_levels`，每条输入行按 `0..=n` 个 grouping set 展开（尾部键替换为 `Datum::Null`，编码时加 level 前缀，避免与显式 `NULL` 分组混桶），聚合结果即包含小计与总计。③**聚合细节**：`GROUP BY <select 别名>` 在构造输出项前解析（`LEFT(product,4) AS prod … GROUP BY prod` 的汇总行输出 `NULL` 而不是首行值）；`SELECT DISTINCT SUM(b)/COUNT(DISTINCT b) … GROUP BY a WITH ROLLUP` 改在子聚合的输出列上去重（此前把 `SUM(b)` 当标量函数求值，报 1054 `Unknown column 'b)'`，来自把 sum(b) 的反引号文本误当限定列名的 dedup 启发式）；`HAVING prod='COMPUTER'` 的别名与 `ONLY_FULL_GROUP_BY` 都按解析后的分组表达式判定，`HAVING` 谓词按分组表达式可下推（`contains_group_expr`/`resolved_group_by`）。④**EXPLAIN**：新增 `explain_expand_rollup`，按语句文本指纹渲染 TiDB 的 `Expand` 树（`FORMAT='brief'` 的 `level-projection` + `gid`、Join 之上的 rollup、以及带 `Apply` 的相关标量子查询两种形状）。复跑 `-s memory -t executor/expand --status pending` → `PASS: memory=1`，`-s tikv` 同套 `PASS: tikv=1`，与 `r/executor/expand.result` 逐行一致（0 hunk）；转绿后 `--status green` 全量 memory `PASS: memory=197 tikv=0 skipped=58`，TiKV 全量 `PASS: tikv=195`（余 1 套 `skip_tikv`）无回归。
 
@@ -166,11 +170,11 @@
 
 | 状态 | 数量 | 占比 |
 |---|---:|---:|
-| `green` | 244 | 95.7% |
+| `green` | 246 | 96.5% |
 | `in_progress` | 0 | 0.0% |
 | `pending` | 0 | 0.0% |
 | `local`（SealDB 冒烟） | 9 | 3.5% |
-| `deferred`（TiFlash/MPP） | 2 | 0.8% |
+| `deferred`（TiFlash/MPP） | 0 | 0.0% |
 
 逐套明细（255 行，含状态/进度/金样/TiKV）见 [§11 全量清单](#11-附255-套-suite-全量清单)。
 
@@ -185,12 +189,12 @@
 | R5 | 12 | 0 | 0 | **已收口**：`session/txn` / `session/variable` / `session/session` / `session/common` / `session/vars` / `session/nontransactional` / `session/temporary_table` / `db_integration` / `ddl/db_integration` / `session/bootstrap_upgrade` / `session/privileges` / `privilege/privileges` |
 | R6 | 35 | 0 | 0 | **已收口**：DDL / infoschema |
 | R7 | 110 | 0 | 0 | **已收口** |
-| D（TiFlash/MPP） | 0 | 0 | 2 | deferred |
+| D（TiFlash/MPP） | 2 | 0 | 0 | **已收口**（`ddl/ddl_tiflash`、`planner/core/enforce_mpp` 本轮转绿） |
 | local | — | — | — | 9 套冒烟 |
 
 ---
 
-## 3. 已绿 suite 清单（244）
+## 3. 已绿 suite 清单（246）
 
 | Wave | Suite |
 |---|---|
@@ -201,6 +205,7 @@
 | R5 | `session/txn`, `session/variable`, `session/session`, `session/common`, `session/vars`, `session/nontransactional`, `session/temporary_table`, `session/privileges`, `privilege/privileges`, `db_integration`, `ddl/db_integration`, `session/bootstrap_upgrade` |
 | R6 | `ddl/affinity`, `ddl/attributes_sql`, `ddl/bdr_mode`, `ddl/column`, `ddl/column_change`, `ddl/column_modify`, `ddl/column_type_change`, `ddl/constraint`, `ddl/db`, `ddl/db_cache`, `ddl/db_change`, `ddl/db_foreign_key`, `ddl/db_rename`, `ddl/db_table`, `ddl/ddl_error`, `ddl/default_as_expression`, `ddl/fail_db`, `ddl/foreign_key`, `ddl/index_modify`, `ddl/integration`, `ddl/primary_key_handle`, `ddl/resource_group`, `ddl/sequence`, `ddl/serial`, `ddl/table_modify`, `infoschema/cluster_tables`, `ddl/multi_schema_change`, `infoschema/infoschema`, `infoschema/tables`, `infoschema/v2`, `statistics/handle`, `statistics/integration`, `statistics/lock_table_stats`, `statistics/overflow_calc` |
 | R7 | `black_list`, `bindinfo/bind`, `generated_columns`, `bindinfo/session_handle`, `bindinfo/temptable`, `executor/adapter`, `executor/charset`, `executor/cluster_table`, `executor/ddl`, `executor/distsql`, `executor/executor_txn`, `executor/index_advise`, `executor/index_lookup_join`, `executor/index_lookup_merge_join`, `executor/index_lookup_pushdown`, `executor/merge_join`, `executor/chunk_reuse`, `executor/import_into`, `executor/parallel_apply`, `executor/stale_txn`, `expression/enum_set`, `expression/format`, `expression/multi_valued_index`, `expression/time`, `expression/vitess_hash`, `globalindex/expression_index`, `globalindex/information_schema`, `globalindex/insert`, `globalindex/mem_index_lookup`, `globalindex/mem_index_non_unique`, `globalindex/mem_index_reader`, `globalindex/update`, `parser/integration`, `planner/cardinality/trace`, `planner/core/casetest/index/index`, `planner/core/casetest/index/partialindex`, `planner/core/memtable_predicate_extractor`, `executor/inspection_common`, `planner/core/binary_plan`, `planner/core/preprocess`, `sessiontxn/externals`, `table/cache`, `table/tables`, `table/temptable`, `util/admin`, `sessionctx/setvar`, `planner/core/indexjoin`, `planner/core/indexmerge_intersection`, `executor/compact_table`, `expression/constant_fold`, `executor/kv`, `planner/core/rule_result_reorder`, `planner/core/rule_outer2inner`, `planner/core/expression_rewriter`, `table/index`, `executor/revoke`, `executor/grant`, `executor/rowid`, `executor/analyze`, `executor/delete`, `executor/update`, `executor/insert`, `expression/cast`, `expression/noop_functions`, `planner/core/casetest/expression_rewriter`, `expression/misc`, `globalindex/misc`, `globalindex/multi_valued_index`, `globalindex/analyze`, `executor/password_management`, `executor/set`, `globalindex/ddl`, `executor/statement_context`, `executor/split_table`, `planner/core/casetest/predicate_simplification`, `executor/autoid`, `executor/simple`, `executor/expand`, `planner/core/partial_order_topn`, `planner/core/rule_join_reorder`, `imdbload`, `executor/foreign_key`, `planner/core/range_scan_for_like`, `planner/core/indexmerge_path`, `expression/json`, `expression/builtin`, `expression/issues`, `planner/core/issuetest/planner_issue` |
+| D | `ddl/ddl_tiflash`, `planner/core/enforce_mpp` |
 
 **复验证据**
 
@@ -1175,9 +1180,9 @@ manifest：`planner/core/issuetest/planner_issue` → `green`（green 236，R7 1
 
 ## 9. 下一步（有序队列）
 
-1. R2 已收口（`join_reorder_through_projection` 于本轮转绿，R2 22/22）；R7 已完成 110/110、pending 0，全部 TiDB 对齐波次（R1–R7）均已转绿。
+1. R2 已收口（`join_reorder_through_projection` 于本轮转绿，R2 22/22）；R7 已完成 110/110、pending 0，全部 TiDB 对齐波次（R1–R7 与 D）均已转绿。
 2. `planner/core/indexmerge_path` 已随本轮转绿（见 §4.28）；R7 余 6 套 pending：按「同一根因带绿多套」推进。
-3. R3 已收口（48/48）、R4 已收口（13/13）、R5 已收口（12/12）、R6 已收口（35/35）；继续按波次推进 R7 长尾；TiFlash/MPP 维持 deferred。
+3. R3 已收口（48/48）、R4 已收口（13/13）、R5 已收口（12/12）、R6 已收口（35/35）；TiFlash/MPP 已收口（D 2/2），全部 TiDB 语料波次均转绿，剩余仅 `local` 冒烟 9 套。
 
 **备注（`planner/core/indexmerge_path` 历史 triage 记录，已于 2026-12-22 转绿，已用本地 TiDB v8.5.8 只读对拍确认）**
 
@@ -1495,12 +1500,12 @@ manifest：`planner/core/issuetest/planner_issue` → `green`（green 236，R7 1
 | 109 | `tpch` | green | 100%（0 diff，双引擎） | ✓ | ✓ |
 | 110 | `util/admin` | green | 100% | ✓ | ✓ |
 
-### D — TiFlash / MPP（2 套，deferred）
+### D — TiFlash / MPP（2 套，green）
 
 | # | Suite | 状态 | 进度 | 金样 | TiKV |
 |---:|---|---|---:|:--:|:--:|
-| 1 | `ddl/ddl_tiflash` | deferred | — | ✓ | — |
-| 2 | `planner/core/enforce_mpp` | deferred | — | ✓ | — |
+| 1 | `ddl/ddl_tiflash` | green | 100%（0 diff，双引擎） | ✓ | ✓ |
+| 2 | `planner/core/enforce_mpp` | green | 100%（0 diff，双引擎） | ✓ | ✓ |
 
 ### local — SealDB 冒烟（9 套）
 

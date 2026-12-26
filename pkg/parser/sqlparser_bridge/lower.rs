@@ -12412,6 +12412,7 @@ fn parse_alter_database(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)
     let mut charset = None;
     let mut collate = None;
     let mut placement_policy = None;
+    let mut tiflash_replica_options = 0usize;
     while i < end {
         i = skip_ws(bytes, i);
         if i >= end {
@@ -12475,6 +12476,47 @@ fn parse_alter_database(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)
             collate = Some(coll);
             i = after;
             continue;
+        }
+        // TiDB parses each `SET TIFLASH REPLICA n [LOCATION LABELS …]` as a
+        // separate database option and rejects more than one in one ALTER.
+        if keyword_at(bytes, i, "SET") {
+            let after_set = skip_ws(bytes, i + "SET".len());
+            if keyword_at(bytes, after_set, "TIFLASH") {
+                let after_tiflash = skip_ws(bytes, after_set + "TIFLASH".len());
+                if keyword_at(bytes, after_tiflash, "REPLICA") {
+                    tiflash_replica_options += 1;
+                    if tiflash_replica_options > 1 {
+                        return Err(Error::new(
+                            8200,
+                            "Unsupported multi schema change for set tiflash replica",
+                        ));
+                    }
+                    let mut j = skip_ws(bytes, after_tiflash + "REPLICA".len());
+                    while j < end && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    j = skip_ws(bytes, j);
+                    if keyword_at(bytes, j, "LOCATION") {
+                        j = skip_ws(bytes, j + "LOCATION".len());
+                        if keyword_at(bytes, j, "LABELS") {
+                            j = skip_ws(bytes, j + "LABELS".len());
+                            loop {
+                                if j < end && matches!(bytes[j], b'\'' | b'"') {
+                                    let (_, after) = read_sql_string(bytes, j)?;
+                                    j = skip_ws(bytes, after);
+                                    if j < end && bytes[j] == b',' {
+                                        j = skip_ws(bytes, j + 1);
+                                        continue;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+            }
         }
         return Err(Error::unsupported("ALTER DATABASE option"));
     }

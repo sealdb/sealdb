@@ -18242,6 +18242,36 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                     ));
                 }
             }
+            "tidb_batch_pending_tiflash_count" => {
+                if !value.eq_ignore_ascii_case("DEFAULT") {
+                    let (clamped, mut clamp_warnings) =
+                        clamp_sysvar_int(&name, &value, 0, u32::MAX as i128)?;
+                    warnings.append(&mut clamp_warnings);
+                    record_value = clamped.to_string();
+                }
+            }
+            "tidb_opt_tiflash_concurrency_factor" => {
+                if !value.eq_ignore_ascii_case("DEFAULT") {
+                    let (clamped, mut clamp_warnings) =
+                        clamp_sysvar_float(&name, &value, 1.0, u64::MAX as f64)?;
+                    warnings.append(&mut clamp_warnings);
+                    record_value = render_sysvar_float(clamped);
+                }
+            }
+            "tidb_enforce_mpp" => {
+                if !value.eq_ignore_ascii_case("DEFAULT")
+                    && parse_sysvar_flag("tidb_enforce_mpp", &value)?
+                {
+                    let allow_mpp = resolve_show_variable(session, "tidb_allow_mpp", false)
+                        .is_some_and(|v| set_value_is_on(&v));
+                    if !allow_mpp {
+                        return Err(sealdb_errno::Error::new(
+                            1231,
+                            "Variable 'tidb_enforce_mpp' can't be set to the value of '1' but tidb_allow_mpp is 0, please activate tidb_allow_mpp at first.'",
+                        ));
+                    }
+                }
+            }
             "tidb_enable_external_ts_read" => {
                 *session
                     .enable_external_ts_read
@@ -19564,6 +19594,33 @@ fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i
                 parsed
             };
             sealdb_expression::stmt_summary::set_max_count(max);
+            return Ok(warnings);
+        }
+        // Unsigned integer sysvar: reject non-integer operands with 1232.
+        "tidb_batch_pending_tiflash_count" => {
+            if value.eq_ignore_ascii_case("DEFAULT") {
+                session.domain.set_global_override(name, None);
+            } else {
+                let (clamped, mut clamp_warnings) =
+                    clamp_sysvar_int(name, value, 0, u32::MAX as i128)?;
+                warnings.append(&mut clamp_warnings);
+                session
+                    .domain
+                    .set_global_override(name, Some(clamped.to_string()));
+            }
+            return Ok(warnings);
+        }
+        "tidb_opt_tiflash_concurrency_factor" => {
+            if value.eq_ignore_ascii_case("DEFAULT") {
+                session.domain.set_global_override(name, None);
+            } else {
+                let (clamped, mut clamp_warnings) =
+                    clamp_sysvar_float(name, value, 1.0, u64::MAX as f64)?;
+                warnings.append(&mut clamp_warnings);
+                session
+                    .domain
+                    .set_global_override(name, Some(render_sysvar_float(clamped)));
+            }
             return Ok(warnings);
         }
         // Memory-usage alarm knobs: validate/clamp like TiDB's sysvar types and
@@ -22945,7 +23002,9 @@ fn show_variables_result(session: &Session, stmt: &sealdb_parser::ast::ShowStmt)
                 let expr = subst_show_variable_columns(condition, name, value);
                 matches!(
                     sealdb_expression::eval_expr(&expr),
-                    Ok(sealdb_types::Datum::I64(1)) | Ok(sealdb_types::Datum::U64(1))
+                    Ok(sealdb_types::Datum::Bool(true))
+                        | Ok(sealdb_types::Datum::I64(1))
+                        | Ok(sealdb_types::Datum::U64(1))
                 )
             });
         }
