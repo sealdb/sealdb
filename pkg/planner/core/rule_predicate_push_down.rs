@@ -17,6 +17,21 @@ pub fn predicate_push_down(
     is: Option<&InfoSchema>,
     current_db: &str,
 ) -> PhysicalPlan {
+    predicate_push_down_with_aliases(plan, filter, is, current_db, &[])
+}
+
+/// `(alias-or-name, physical table name)` pairs for the query being planned.
+pub type QueryAliases = [(String, String)];
+
+/// Like [`predicate_push_down`], with the query's alias → physical-table map so
+/// column types are read from the aliased table rather than a same-named one.
+pub fn predicate_push_down_with_aliases(
+    plan: PhysicalPlan,
+    filter: &ExprNode,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    aliases: &QueryAliases,
+) -> PhysicalPlan {
     // TiDB `mysql.opt_rule_blacklist('predicate_push_down')`: the rule never
     // runs, so the filter stays a root `Selection` and the scan below it keeps
     // the table's full row count. `buildSelection` sizes that `Selection` with
@@ -41,7 +56,16 @@ pub fn predicate_push_down(
             }
         };
     }
-    push_into(plan, filter.split_cnf(), is, current_db)
+    push_into(plan, filter.split_cnf(), is, current_db, aliases)
+}
+
+/// Resolve a table qualifier/alias to its physical table name.
+fn aliased_table<'a>(table: &'a str, aliases: &'a QueryAliases) -> &'a str {
+    aliases
+        .iter()
+        .find(|(alias, _)| alias.eq_ignore_ascii_case(table))
+        .map(|(_, physical)| physical.as_str())
+        .unwrap_or(table)
 }
 
 pub fn eq_column_consts(selection: Option<&ExprNode>) -> Vec<(String, Datum)> {
@@ -80,6 +104,7 @@ fn push_into(
     conjuncts: Vec<ExprNode>,
     is: Option<&InfoSchema>,
     current_db: &str,
+    aliases: &QueryAliases,
 ) -> PhysicalPlan {
     if conjuncts.is_empty() {
         return plan;
@@ -220,6 +245,26 @@ fn push_into(
             // estimate from the accumulated cop filters.
             let mut filter_est = filter_est;
             let mut range_scan = range_scan;
+            // A pseudo full scan that receives a pure clustered-handle
+            // predicate (e.g. an outer-join ON bound mirrored onto the
+            // null-supplying side) gets the handle range TiDB's ranger would
+            // have built at access time.
+            if stats_pseudo
+                && range_scan.is_none()
+                && pushed.is_none()
+                && let Some(info) = table_info.as_ref()
+                && let Some(filters) = ExprNode::compose_cnf(pushable.clone())
+                && let Some((range, est)) = super::planbuilder::derived_clustered_handle_range(
+                    info,
+                    &filters,
+                    row_count.abs().max(1.0),
+                )
+            {
+                range_scan = Some(range);
+                if est.is_some() {
+                    filter_est = est;
+                }
+            }
             if let Some(raw) = range_scan.as_deref() {
                 // A marker with an access-time `SEL:` already describes its
                 // residual filter; leave it alone. Any other marker (a bare
@@ -415,7 +460,7 @@ fn push_into(
         PhysicalPlan::PartitionUnion { children } => PhysicalPlan::PartitionUnion {
             children: children
                 .into_iter()
-                .map(|c| push_into(c, conjuncts.clone(), is, current_db))
+                .map(|c| push_into(c, conjuncts.clone(), is, current_db, aliases))
                 .collect(),
         },
         // TiDB builds `PhysicalUnionScan` after predicate pushdown, so the
@@ -456,7 +501,7 @@ fn push_into(
                     }
                 }
             }
-            let child = push_into(*child, conjuncts, is, current_db);
+            let child = push_into(*child, conjuncts, is, current_db, aliases);
             let est_rows = super::explain::est_rows(&child);
             PhysicalPlan::UnionScan {
                 info,
@@ -1292,7 +1337,7 @@ fn push_into(
         }
         PhysicalPlan::Projection { exprs, child, .. } => PhysicalPlan::Projection {
             exprs,
-            child: Box::new(push_into(*child, conjuncts, is, current_db)),
+            child: Box::new(push_into(*child, conjuncts, is, current_db, aliases)),
             est_rows: None,
         },
         // A filter above a Sort (MergeJoin input sorts are built before the
@@ -1300,10 +1345,10 @@ fn push_into(
         // a coprocessor filter.
         PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
             by_info,
-            child: Box::new(push_into(*child, conjuncts, is, current_db)),
+            child: Box::new(push_into(*child, conjuncts, is, current_db, aliases)),
         },
         PhysicalPlan::ShuffleReceiver { child } => {
-            match push_into(*child, conjuncts, is, current_db) {
+            match push_into(*child, conjuncts, is, current_db, aliases) {
                 PhysicalPlan::Selection {
                     child,
                     filter,
@@ -1325,7 +1370,7 @@ fn push_into(
         PhysicalPlan::Shuffle { info, child }
             if matches!(child.as_ref(), PhysicalPlan::MergeJoin { .. }) =>
         {
-            match push_into(*child, conjuncts, is, current_db) {
+            match push_into(*child, conjuncts, is, current_db, aliases) {
                 PhysicalPlan::Selection {
                     child,
                     filter,
@@ -1345,7 +1390,7 @@ fn push_into(
         // belong to the join below it.
         PhysicalPlan::StarOrderProjection { exprs, child } => PhysicalPlan::StarOrderProjection {
             exprs,
-            child: Box::new(push_into(*child, conjuncts, is, current_db)),
+            child: Box::new(push_into(*child, conjuncts, is, current_db, aliases)),
         },
         PhysicalPlan::Distinct {
             keys,
@@ -1356,7 +1401,7 @@ fn push_into(
             keys,
             fields,
             names,
-            child: Box::new(push_into(*child, conjuncts, is, current_db)),
+            child: Box::new(push_into(*child, conjuncts, is, current_db, aliases)),
         },
         PhysicalPlan::HashJoin {
             est_rows: _,
@@ -1377,8 +1422,8 @@ fn push_into(
             let mut right_tables = std::collections::HashSet::new();
             right_tables.insert(right_table.to_ascii_lowercase());
             collect_join_tables(&right, &mut right_tables);
-            let left_cols = table_columns_of(is, current_db, &left_tables);
-            let right_cols = table_columns_of(is, current_db, &right_tables);
+            let left_cols = table_columns_of(is, current_db, &left_tables, aliases);
+            let right_cols = table_columns_of(is, current_db, &right_tables, aliases);
             let left_nulls = matches!(tp, JoinType::RightOuter);
             let mut left_preds = Vec::new();
             let mut right_preds = Vec::new();
@@ -1447,8 +1492,8 @@ fn push_into(
             // null-supplying side's unmatched rows never survive the join, so
             // the copy can filter that inner input before probing.
             if matches!(tp, JoinType::LeftOuter | JoinType::RightOuter) && !residual.is_empty() {
-                let left_map = column_owners(&left_tables, is, current_db);
-                let right_map = column_owners(&right_tables, is, current_db);
+                let left_map = column_owners(&left_tables, is, current_db, aliases);
+                let right_map = column_owners(&right_tables, is, current_db, aliases);
                 let mut derived: Vec<(bool, ExprNode)> = Vec::new();
                 for key in on.split_cnf() {
                     let ExprNode::Binary(bin) = &key else {
@@ -1537,8 +1582,8 @@ fn push_into(
             let mut tp = tp;
             let mut on = on;
             if matches!(tp, JoinType::Inner | JoinType::Cross) {
-                let left_map = column_owners(&left_tables, is, current_db);
-                let right_map = column_owners(&right_tables, is, current_db);
+                let left_map = column_owners(&left_tables, is, current_db, aliases);
+                let right_map = column_owners(&right_tables, is, current_db, aliases);
                 // `ON code = id` (no qualifier): bind each column to the input
                 // that owns it so the equality is recognized as the hash key.
                 if let Some(qualified) =
@@ -1579,7 +1624,7 @@ fn push_into(
                                 // residual `Selection` applies MySQL coercion
                                 // (`int = bit`): only promote a type-identical
                                 // key, else the join would drop matching rows.
-                                if !same_join_key_type(&key, is, current_db) {
+                                if !same_join_key_type(&key, is, current_db, aliases) {
                                     keep.push(key);
                                 } else {
                                     // CROSS JOIN's placeholder `ON TRUE` gives
@@ -1794,8 +1839,8 @@ fn push_into(
                 PhysicalPlan::HashJoin {
                     est_rows: None,
                     tp,
-                    left: Box::new(push_into(*left, left_preds, is, current_db)),
-                    right: Box::new(push_into(*right, right_preds, is, current_db)),
+                    left: Box::new(push_into(*left, left_preds, is, current_db, aliases)),
+                    right: Box::new(push_into(*right, right_preds, is, current_db, aliases)),
                     left_table,
                     right_table,
                     on,
@@ -1842,7 +1887,7 @@ fn push_into(
                     name,
                     alias,
                     columns,
-                    seed: Box::new(push_into(*seed, conjuncts, is, current_db)),
+                    seed: Box::new(push_into(*seed, conjuncts, is, current_db, aliases)),
                     recursive_plan,
                     inline,
                     recursive,
@@ -1892,7 +1937,7 @@ fn push_into(
                     _ => residual.push(conjunct),
                 }
             }
-            let seed = Box::new(push_into(*seed, onto_seed, is, current_db));
+            let seed = Box::new(push_into(*seed, onto_seed, is, current_db, aliases));
             wrap_residual(
                 PhysicalPlan::CTE {
                     name,
@@ -2113,10 +2158,10 @@ fn push_into(
             let mut right_tables = std::collections::HashSet::new();
             right_tables.insert(right_table.to_ascii_lowercase());
             collect_join_tables(&right, &mut right_tables);
-            let left_cols = table_columns_of(is, current_db, &left_tables);
-            let right_cols = table_columns_of(is, current_db, &right_tables);
-            let left_map = column_owners(&left_tables, is, current_db);
-            let right_map = column_owners(&right_tables, is, current_db);
+            let left_cols = table_columns_of(is, current_db, &left_tables, aliases);
+            let right_cols = table_columns_of(is, current_db, &right_tables, aliases);
+            let left_map = column_owners(&left_tables, is, current_db, aliases);
+            let right_map = column_owners(&right_tables, is, current_db, aliases);
             let key_items: Vec<String> = on
                 .split_cnf_all()
                 .iter()
@@ -2350,8 +2395,8 @@ fn push_into(
             let plan = PhysicalPlan::MergeJoin {
                 est_rows: None,
                 tp,
-                left: Box::new(push_into(*left, left_preds, is, current_db)),
-                right: Box::new(push_into(*right, right_preds, is, current_db)),
+                left: Box::new(push_into(*left, left_preds, is, current_db, aliases)),
+                right: Box::new(push_into(*right, right_preds, is, current_db, aliases)),
                 left_table,
                 right_table,
                 left_key,
@@ -3720,10 +3765,16 @@ fn classify_subtree(
     }
 }
 
-fn table_columns(is: Option<&InfoSchema>, current_db: &str, table: &str) -> Vec<String> {
+fn table_columns(
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    table: &str,
+    aliases: &QueryAliases,
+) -> Vec<String> {
     let Some(is) = is else {
         return Vec::new();
     };
+    let table = aliased_table(table, aliases);
     statement_table_info(Some(is), current_db, table)
         .or_else(|| {
             is.all_schemas()
@@ -3744,10 +3795,11 @@ fn table_columns_of(
     is: Option<&InfoSchema>,
     current_db: &str,
     tables: &std::collections::HashSet<String>,
+    aliases: &QueryAliases,
 ) -> Vec<String> {
     let mut out = Vec::new();
     for table in tables {
-        for column in table_columns(is, current_db, table) {
+        for column in table_columns(is, current_db, table, aliases) {
             if !out
                 .iter()
                 .any(|known: &String| known.eq_ignore_ascii_case(&column))
@@ -3812,10 +3864,11 @@ fn column_owners(
     tables: &std::collections::HashSet<String>,
     is: Option<&InfoSchema>,
     current_db: &str,
+    aliases: &QueryAliases,
 ) -> std::collections::HashMap<String, Vec<String>> {
     let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     for table in tables {
-        for col in table_columns(is, current_db, table) {
+        for col in table_columns(is, current_db, table, aliases) {
             map.entry(col.to_ascii_lowercase())
                 .or_default()
                 .push(table.clone());
@@ -3876,7 +3929,12 @@ fn expr_owned_by_side(
 /// A cross-table equality can only replace the join filter when both columns
 /// have the same declared type. Unknown columns (aliases, derived sides) keep
 /// the historical behaviour and are promoted.
-fn same_join_key_type(key: &ExprNode, is: Option<&InfoSchema>, current_db: &str) -> bool {
+fn same_join_key_type(
+    key: &ExprNode,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    aliases: &QueryAliases,
+) -> bool {
     use sealdb_parser::opcode::Op;
     let ExprNode::Binary(bin) = key else {
         return true;
@@ -3894,6 +3952,7 @@ fn same_join_key_type(key: &ExprNode, is: Option<&InfoSchema>, current_db: &str)
             Some((db, table)) => (db.to_string(), table.to_string()),
             None => (current_db.to_string(), table.to_string()),
         };
+        let table = aliased_table(&table, aliases).to_string();
         let info = is?.table_by_name(&db, &table)?;
         info.columns
             .iter()

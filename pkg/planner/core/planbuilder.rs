@@ -891,7 +891,13 @@ impl PlanBuilder {
                 if let Some(filter) = &select.selection {
                     if !is_four_table_outer_reorder_select(select) {
                         if !absorbed_union_filter {
-                            plan = predicate_push_down(plan, filter, is, current_db);
+                            plan = super::rule_predicate_push_down::predicate_push_down_with_aliases(
+                                plan,
+                                filter,
+                                is,
+                                current_db,
+                                &query_alias_map(select),
+                            );
                         }
                         // Cross joins promote their WHERE equijoin to the join
                         // key here, so the null rejection (`not(isnull(key))`)
@@ -6566,7 +6572,10 @@ fn inner_join_expr_null_reject(
             (bin.left.as_ref(), bin.right.as_ref()),
             (bin.right.as_ref(), bin.left.as_ref()),
         ] {
-            if matches!(expr, ExprNode::Column(_)) {
+            // Row comparisons are evaluated as a tuple predicate (`(a,b)=(c,d)`);
+            // `not(isnull((a,b)))` would evaluate the row constructor as a scalar
+            // and raise error 1241.
+            if matches!(expr, ExprNode::Column(_) | ExprNode::Row(_)) {
                 continue;
             }
             let columns = expr.referenced_columns();
@@ -61324,6 +61333,35 @@ fn handle_scan_range_residual(
         return None;
     }
     Some((sealdb_statistics::pseudo::ranges_text(&ranges), residual))
+}
+
+/// Predicates derived after a `TableReader` was built (outer-join ON pushdown,
+/// mirrored join-key filters) still belong in the clustered handle access path.
+/// When the caller's reader is a pseudo full scan and the derived filters are
+/// pure handle bounds (including `<>` splitting into two ranges), report the
+/// `TableRangeScan` marker text and its pseudo cardinality.
+pub(crate) fn derived_clustered_handle_range(
+    info: &sealdb_meta::TableInfo,
+    selection: &ExprNode,
+    total_rows: f64,
+) -> Option<(String, Option<f64>)> {
+    if !info.pk_is_handle {
+        return None;
+    }
+    let handle = info.handle_column()?;
+    let (range, residual) = handle_scan_range_residual(selection, handle)?;
+    if !residual.is_empty() {
+        return None;
+    }
+    let access = access_conjuncts(selection, handle);
+    let est = sealdb_statistics::pseudo::selectivity_with_domains(
+        &access,
+        total_rows,
+        Some(handle.name.o()),
+        &pseudo_column_domains(info),
+    )
+    .map(|sel| sel * total_rows);
+    Some((range, est))
 }
 
 /// Access path for `_tidb_rowid`, the row handle of a heap table (TiDB

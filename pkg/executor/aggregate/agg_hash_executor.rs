@@ -620,7 +620,7 @@ impl HashAggExec {
                     .zip(self.agg_collations.iter())
                     .map(|(spec, collations)| build_agg_func(spec, collations))
                     .collect::<Result<Vec<_>>>()?;
-                self.push_group(&[], &[], &[], &mut aggs)?;
+                self.push_group(&[], &[], &[], &mut aggs, true)?;
             }
             return Ok(());
         }
@@ -631,7 +631,7 @@ impl HashAggExec {
                 any_vals,
                 mut aggs,
             } = group;
-            self.push_group(&keys, &first_keys, &any_vals, &mut aggs)?;
+            self.push_group(&keys, &first_keys, &any_vals, &mut aggs, false)?;
         }
         Ok(())
     }
@@ -642,8 +642,9 @@ impl HashAggExec {
         first_keys: &[Datum],
         any_vals: &[Datum],
         aggs: &mut [Box<dyn crate::aggfuncs::AggFunc>],
+        empty_input: bool,
     ) -> Result<()> {
-        let full = self.finish_row(keys, first_keys, any_vals, aggs)?;
+        let full = self.finish_row(keys, first_keys, any_vals, aggs, empty_input)?;
         if let Some(having) = self.having.clone() {
             // HAVING may reference a group-by column (or an equivalent grouped
             // expression) that the select list does not project, e.g.
@@ -688,6 +689,7 @@ impl HashAggExec {
         first_keys: &[Datum],
         any_vals: &[Datum],
         aggs: &mut [Box<dyn crate::aggfuncs::AggFunc>],
+        empty_input: bool,
     ) -> Result<Vec<Datum>> {
         let finals: Vec<Datum> = aggs
             .iter_mut()
@@ -794,6 +796,24 @@ impl HashAggExec {
             }
         }
         for (i, expr) in deferred {
+            // A scalar aggregate over zero input rows still emits its one
+            // aggregate row, but a correlated select-list subquery has no outer
+            // row to evaluate against: MySQL/TiDB report NULL instead of
+            // re-running the subquery with NULL outer references.
+            if empty_input
+                && self
+                    .subquery
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.references_outer(&expr))
+            {
+                if i < out_row.len() {
+                    out_row[i] = Datum::Null;
+                }
+                if i < eval_row.len() {
+                    eval_row[i] = Datum::Null;
+                }
+                continue;
+            }
             let value = match self.subquery.as_mut() {
                 Some(ctx) => ctx.eval(&expr, &eval_schema, &eval_row)?,
                 None => eval_expr_with_row(&expr, &eval_schema, &eval_row)?,

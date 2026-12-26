@@ -1274,17 +1274,28 @@ fn filter_rows_by_on(
 
 /// Evaluate a (non-equality) join `ON` predicate against one joined row.
 fn row_passes_on(row: &[Datum], schema: &[String], on: &ExprNode) -> Result<bool> {
-    let v = eval_expr_with_row(on, schema, row)?;
-    if v.is_null() {
-        return Ok(false);
+    // Top-level `Datum::Bytes` conjuncts are EXPLAIN-only join info markers
+    // (e.g. `CARTESIAN semi join, other cond:…`), not predicates: evaluate the
+    // real conjuncts only so an untyped Bytes marker cannot make `AND` NULL.
+    let mut conjuncts = Vec::new();
+    on_conjuncts(on, &mut conjuncts);
+    for conjunct in conjuncts {
+        let v = eval_expr_with_row(conjunct, schema, row)?;
+        if v.is_null() {
+            return Ok(false);
+        }
+        let passed = match v {
+            Datum::I64(n) => n != 0,
+            Datum::U64(n) => n != 0,
+            Datum::Bool(b) => b,
+            Datum::Bytes(b) => !b.is_empty(),
+            _ => false,
+        };
+        if !passed {
+            return Ok(false);
+        }
     }
-    Ok(match v {
-        Datum::I64(n) => n != 0,
-        Datum::U64(n) => n != 0,
-        Datum::Bool(b) => b,
-        Datum::Bytes(b) => !b.is_empty(),
-        _ => false,
-    })
+    Ok(true)
 }
 
 /// `JOIN ... ON TRUE` is a comma/cross join (string-rewritten UPDATE joins).

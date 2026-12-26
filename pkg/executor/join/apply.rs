@@ -502,6 +502,21 @@ impl SubqueryEvalCtx {
         eval_expr_with_row(&rewritten, schema, row)
     }
 
+    /// True when `expr` contains a subquery that qualifies a column with this
+    /// context's outer table (i.e. it is correlated to the enclosing row).
+    pub(crate) fn references_outer(&self, expr: &ExprNode) -> bool {
+        let Some(outer) = self.outer_table.as_deref() else {
+            return false;
+        };
+        let mut columns = Vec::new();
+        expr.collect_columns(&mut columns);
+        columns.iter().any(|(table, _)| {
+            table
+                .as_deref()
+                .is_some_and(|table| table.eq_ignore_ascii_case(outer))
+        })
+    }
+
     /// Like `eval`, but subqueries do not see the target row as an outer scope.
     /// TiDB does not expose INSERT target columns to a nested scalar subquery
     /// (`INSERT INTO t VALUES ((SELECT not b))` is 1054), while bare expressions
