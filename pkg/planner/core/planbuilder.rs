@@ -24992,23 +24992,27 @@ fn coerce_numeric_literals(
                 }
                 _ => {}
             }
-            // TiDB folds duplicate constant IN-list members to one entry.
-            let mut seen: Vec<String> = Vec::with_capacity(coerced.list.len());
-            coerced.list.retain(|item| {
-                if item.const_datum().is_none() {
-                    return true;
-                }
-                let key = match item.const_datum() {
-                    Some(datum) => format!("{datum:?}"),
-                    None => item.restore_string(),
-                };
-                if seen.contains(&key) {
-                    false
-                } else {
-                    seen.push(key);
-                    true
-                }
-            });
+            // TiDB folds duplicate constant IN-list members to one entry, but
+            // keeps the source list length for BatchPointGet `n_keys` on a
+            // unique / primary key (`IN (1,1,11)` → estRows 3.00).
+            if !in_list_on_unique_key(&coerced, info) {
+                let mut seen: Vec<String> = Vec::with_capacity(coerced.list.len());
+                coerced.list.retain(|item| {
+                    if item.const_datum().is_none() {
+                        return true;
+                    }
+                    let key = match item.const_datum() {
+                        Some(datum) => format!("{datum:?}"),
+                        None => item.restore_string(),
+                    };
+                    if seen.contains(&key) {
+                        false
+                    } else {
+                        seen.push(key);
+                        true
+                    }
+                });
+            }
             // `(str_col, int_col) IN ((0, 1), …)`: a string position whose
             // constants are numbers reads through `cast(col, double)`, which
             // also rules out a composite point get on that position.
