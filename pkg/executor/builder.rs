@@ -3361,12 +3361,24 @@ fn is_explain_marker(expr: &ExprNode) -> bool {
 fn keep_order_filter(pushed: &Option<ExprNode>) -> Option<ExprNode> {
     if keep_order_pushed(pushed.as_ref())
         || sealdb_planner::core::explain::cop_limit_pushed(pushed.as_ref()).is_some()
-        || pushed.as_ref().is_some_and(is_explain_marker)
     {
-        None
-    } else {
-        pushed.clone()
+        return None;
     }
+    let pushed = pushed.as_ref()?;
+    if is_explain_marker(pushed) {
+        return None;
+    }
+    // A later push-down pass can AND a real predicate with an existing marker;
+    // keep the evaluable conjuncts and drop the EXPLAIN-only one.
+    let conjuncts = pushed.split_cnf();
+    if conjuncts.iter().any(is_explain_marker) {
+        let remaining: Vec<ExprNode> = conjuncts
+            .into_iter()
+            .filter(|conjunct| !is_explain_marker(conjunct))
+            .collect();
+        return ExprNode::compose_cnf(remaining);
+    }
+    Some(pushed.clone())
 }
 
 /// Raw marker text carried by an EXPLAIN-only `pushed` value.
