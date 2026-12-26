@@ -32192,12 +32192,9 @@ fn eliminate_outer_join(
     let is = is?;
     // `select *` reads the inner side too; a bushy FROM item plans separately.
     // A qualified `t1.*` likewise keeps the join in TiDB (the star is widened
-    // after outer-join elimination), so keep both star spellings.
-    if select.from_item.is_some()
-        || select.joins.len() != 1
-        || is_star_select(select)
-        || single_table_star_owner(select).is_some()
-    {
+    // after outer-join elimination); an inlined derived outer side is the one
+    // exception, handled by `outer_derived_star` below.
+    if select.from_item.is_some() || select.joins.len() != 1 || is_star_select(select) {
         return None;
     }
     let from = select.from.as_ref()?;
@@ -32294,6 +32291,9 @@ fn eliminate_outer_join(
                     })
         )
     });
+    if single_table_star_owner(select).is_some() && !outer_derived_star {
+        return None;
+    }
     if !unique_on_keys && !outer_derived_star {
         return None;
     }
