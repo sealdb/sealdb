@@ -1302,20 +1302,22 @@ fn push_into(
             by_info,
             child: Box::new(push_into(*child, conjuncts, is, current_db)),
         },
-        PhysicalPlan::ShuffleReceiver { child } => match push_into(*child, conjuncts, is, current_db) {
-            PhysicalPlan::Selection {
-                child,
-                filter,
-                est_rows,
-            } => PhysicalPlan::Selection {
-                child: Box::new(PhysicalPlan::ShuffleReceiver { child }),
-                filter,
-                est_rows,
-            },
-            other => PhysicalPlan::ShuffleReceiver {
-                child: Box::new(other),
-            },
-        },
+        PhysicalPlan::ShuffleReceiver { child } => {
+            match push_into(*child, conjuncts, is, current_db) {
+                PhysicalPlan::Selection {
+                    child,
+                    filter,
+                    est_rows,
+                } => PhysicalPlan::Selection {
+                    child: Box::new(PhysicalPlan::ShuffleReceiver { child }),
+                    filter,
+                    est_rows,
+                },
+                other => PhysicalPlan::ShuffleReceiver {
+                    child: Box::new(other),
+                },
+            }
+        }
         // Predicate pushdown sees a Shuffle-wrapped MergeJoin when
         // `tidb_merge_join_concurrency > 1`. Push into the join and keep any
         // residual Selection above the Shuffle (TiDB `Selection → Shuffle →
@@ -1850,15 +1852,16 @@ fn push_into(
             }
             let seed_table = seed_scan_table(&seed);
             let flat_seed = seed_table.as_deref().is_some_and(|table| {
-                is.and_then(|is| is.table_by_name(current_db, table))
-                    .is_some_and(|info| {
-                        !columns.is_empty()
-                            && columns.iter().all(|name| {
-                                info.columns
-                                    .iter()
-                                    .any(|column| column.name.o().eq_ignore_ascii_case(name))
-                            })
-                    })
+                seed_is_direct_scan_columns(&seed)
+                    && is.and_then(|is| is.table_by_name(current_db, table))
+                        .is_some_and(|info| {
+                            !columns.is_empty()
+                                && columns.iter().all(|name| {
+                                    info.columns
+                                        .iter()
+                                        .any(|column| column.name.o().eq_ignore_ascii_case(name))
+                                })
+                        })
             });
             let mut onto_seed: Vec<ExprNode> = Vec::new();
             let mut residual: Vec<ExprNode> = Vec::new();
@@ -2069,9 +2072,10 @@ fn push_into(
             on,
         } if matches!(left.as_ref(), PhysicalPlan::TableDual { row_count: 0 })
             && matches!(right.as_ref(), PhysicalPlan::TableDual { row_count: 0 })
-            && conjuncts
-                .iter()
-                .all(|c| c.ne_column_const().is_some_and(|(_, value)| value.is_null())) =>
+            && conjuncts.iter().all(|c| {
+                c.ne_column_const()
+                    .is_some_and(|(_, value)| value.is_null())
+            }) =>
         {
             PhysicalPlan::MergeJoin {
                 est_rows,
@@ -2187,17 +2191,37 @@ fn push_into(
                     let b_left = owner_of(b.table.as_deref(), &b.name, &left_map, &left_tables);
                     if matches!(outer_tp, JoinType::LeftOuter) {
                         if let (Some(l), Some(r)) = (a_left.as_ref(), b_right.as_ref()) {
-                            outer_pairs.push((l.clone(), a.name.clone(), r.clone(), b.name.clone()));
+                            outer_pairs.push((
+                                l.clone(),
+                                a.name.clone(),
+                                r.clone(),
+                                b.name.clone(),
+                            ));
                         }
                         if let (Some(l), Some(r)) = (b_left.as_ref(), a_right.as_ref()) {
-                            outer_pairs.push((l.clone(), b.name.clone(), r.clone(), a.name.clone()));
+                            outer_pairs.push((
+                                l.clone(),
+                                b.name.clone(),
+                                r.clone(),
+                                a.name.clone(),
+                            ));
                         }
                     } else {
                         if let (Some(l), Some(r)) = (a_left.as_ref(), b_right.as_ref()) {
-                            outer_pairs.push((r.clone(), b.name.clone(), l.clone(), a.name.clone()));
+                            outer_pairs.push((
+                                r.clone(),
+                                b.name.clone(),
+                                l.clone(),
+                                a.name.clone(),
+                            ));
                         }
                         if let (Some(l), Some(r)) = (b_left.as_ref(), a_right.as_ref()) {
-                            outer_pairs.push((r.clone(), a.name.clone(), l.clone(), b.name.clone()));
+                            outer_pairs.push((
+                                r.clone(),
+                                a.name.clone(),
+                                l.clone(),
+                                b.name.clone(),
+                            ));
                         }
                     }
                 }
@@ -2290,9 +2314,7 @@ fn push_into(
                                 .and_then(|ti| {
                                     ti.columns
                                         .iter()
-                                        .find(|c| {
-                                            c.name.o().eq_ignore_ascii_case(pres_col)
-                                        })
+                                        .find(|c| c.name.o().eq_ignore_ascii_case(pres_col))
                                         .map(|c| {
                                             c.field_type.flag
                                                 & sealdb_types::field_type::NOT_NULL_FLAG
@@ -2301,9 +2323,9 @@ fn push_into(
                                 })
                                 .unwrap_or(true);
                             if nullable
-                                && !dest.iter().any(|p| {
-                                    p.restore_string() == not_null.restore_string()
-                                })
+                                && !dest
+                                    .iter()
+                                    .any(|p| p.restore_string() == not_null.restore_string())
                             {
                                 dest.push(not_null);
                             }
@@ -3012,6 +3034,31 @@ fn merge_memtable_pushed_parts(existing: &str, new_parts: &[String]) -> String {
 
 /// Base table a single-scan plan reads, looking through the wrappers a CTE seed
 /// can carry (`Projection`, `Selection`, `Limit`, `Sort`).
+/// Whether a seed's projection (if any) only passes through plain columns.
+/// A computed output (`SELECT NULL`) must not be shadowed by a same-named
+/// base table column when pushing a consumer predicate into the seed.
+fn seed_is_direct_scan_columns(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Projection { exprs, child, .. } => {
+            exprs.iter().all(|expr| {
+                !expr.is_empty()
+                    && expr
+                        .chars()
+                        .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '$'))
+            }) && seed_is_direct_scan_columns(child)
+        }
+        PhysicalPlan::Selection { child, .. }
+        | PhysicalPlan::Sort { child, .. }
+        | PhysicalPlan::Limit { child, .. }
+        | PhysicalPlan::Distinct { child, .. }
+        | PhysicalPlan::UnionScan { child, .. } => seed_is_direct_scan_columns(child),
+        PhysicalPlan::TableReader { .. }
+        | PhysicalPlan::IndexReader { .. }
+        | PhysicalPlan::IndexLookUpReader { .. } => true,
+        _ => false,
+    }
+}
+
 fn seed_scan_table(plan: &PhysicalPlan) -> Option<String> {
     match plan {
         PhysicalPlan::TableReader { table, .. }
@@ -4893,8 +4940,7 @@ fn derive_equal_cond_preds(
                 let Some(alias) = alias_for(right_map, to, right_table, right_single) else {
                     continue;
                 };
-                if !equal_mirror_collation_allowed(is, current_db, left_table, from, &alias, to)
-                {
+                if !equal_mirror_collation_allowed(is, current_db, left_table, from, &alias, to) {
                     continue;
                 }
                 if let Some(d) = replace(p, from, to, &alias) {
@@ -4914,8 +4960,7 @@ fn derive_equal_cond_preds(
                 let Some(alias) = alias_for(left_map, to, left_table, left_single) else {
                     continue;
                 };
-                if !equal_mirror_collation_allowed(is, current_db, right_table, from, &alias, to)
-                {
+                if !equal_mirror_collation_allowed(is, current_db, right_table, from, &alias, to) {
                     continue;
                 }
                 if let Some(d) = replace(p, from, to, &alias) {

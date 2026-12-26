@@ -228,10 +228,11 @@ fn apply_set_op_typed(
             else {
                 return Ok(apply_set_op(op, left, right));
             };
-            let left_keys: Vec<Vec<String>> = cast_rows_to(left.clone(), left_types, &compare_types)?
-                .iter()
-                .map(|row| row_key(row))
-                .collect();
+            let left_keys: Vec<Vec<String>> =
+                cast_rows_to(left.clone(), left_types, &compare_types)?
+                    .iter()
+                    .map(|row| row_key(row))
+                    .collect();
             let right_keys: Vec<Vec<String>> = cast_rows_to(right, right_types, &compare_types)?
                 .iter()
                 .map(|row| row_key(row))

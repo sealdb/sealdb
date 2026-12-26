@@ -749,11 +749,19 @@ fn bit_literal_bits(text: &str) -> Option<&str> {
 
 /// TiDB `types.CheckDisplayWidth`: `BIT(n)` only allows `1 <= n <= 64`.
 pub(crate) fn validate_display_width(name: &str, field_type: &FieldType) -> Result<()> {
-    if field_type.tp == TYPE_BIT && (field_type.flen < 1 || field_type.flen > 64) {
-        return Err(Error::new(
-            ERR_TOO_BIG_DISPLAYWIDTH,
-            format!("Display width out of range for column '{name}' (max = 64)"),
-        ));
+    if field_type.tp == TYPE_BIT {
+        if field_type.flen < 1 {
+            return Err(Error::new(
+                3013,
+                format!("Invalid size for column '{name}'."),
+            ));
+        }
+        if field_type.flen > 64 {
+            return Err(Error::new(
+                ERR_TOO_BIG_DISPLAYWIDTH,
+                format!("Display width out of range for column '{name}' (max = 64)"),
+            ));
+        }
     }
     Ok(())
 }
@@ -960,9 +968,7 @@ fn is_invalid_temporal_default(field_type: &FieldType, default: &str) -> bool {
     if sealdb_expression::sql_mode_flag("NO_ZERO_DATE") && year == 0 && month == 0 && day == 0 {
         return true;
     }
-    if sealdb_expression::sql_mode_flag("NO_ZERO_IN_DATE")
-        && (month == 0 || day == 0)
-    {
+    if sealdb_expression::sql_mode_flag("NO_ZERO_IN_DATE") && (month == 0 || day == 0) {
         return true;
     }
     if month > 12 || day > 31 {
@@ -971,8 +977,7 @@ fn is_invalid_temporal_default(field_type: &FieldType, default: &str) -> bool {
     if month == 0 || day == 0 {
         return false;
     }
-    if day > days_in_month(year, month)
-        && !sealdb_expression::sql_mode_flag("ALLOW_INVALID_DATES")
+    if day > days_in_month(year, month) && !sealdb_expression::sql_mode_flag("ALLOW_INVALID_DATES")
     {
         return true;
     }
@@ -1103,9 +1108,8 @@ pub(crate) fn validate_sequence_default_type(name: &str, field_type: &FieldType)
 /// syntactically valid month/day (`2999-02-30 00:00:00`).
 fn allow_invalid_calendar_default(text: &str) -> bool {
     sealdb_expression::sql_mode_flag("ALLOW_INVALID_DATES")
-        && temporal_default_date_parts(text).is_some_and(|(_, month, day)| {
-            (1..=12).contains(&month) && (1..=31).contains(&day)
-        })
+        && temporal_default_date_parts(text)
+            .is_some_and(|(_, month, day)| (1..=12).contains(&month) && (1..=31).contains(&day))
 }
 
 /// TiDB `validate_default_literal` for a column definition, aware of sequence
@@ -3431,8 +3435,7 @@ fn columns_from_select_scoped(
             continue;
         }
         let name = select_field_name(field, i);
-        let (type_name, not_null) =
-            type_name_from_expr(&field.expr, &sources, &using_coalesced)?;
+        let (type_name, not_null) = type_name_from_expr(&field.expr, &sources, &using_coalesced)?;
         push_select_column(
             &mut cols,
             &name,

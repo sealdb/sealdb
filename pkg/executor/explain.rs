@@ -72,7 +72,14 @@ impl Executor for ExplainExec {
             child.close()?;
             let scan_stats = take_scan_stats();
             let elapsed = start.elapsed();
-            explain_analyze_result(&self.plan, self.format, act_rows, &scan_stats, elapsed)
+            explain_analyze_result(
+                &self.plan,
+                self.format,
+                act_rows,
+                &scan_stats,
+                elapsed,
+                &self.hint_text,
+            )
         } else {
             explain_result(&self.plan, self.format, &self.hint_text)
         };

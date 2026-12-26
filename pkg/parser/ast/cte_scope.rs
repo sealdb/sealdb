@@ -44,7 +44,12 @@ pub fn inherit_cte_scope_in_select(select: &mut SelectStmt) {
 /// Scope visible to nested SELECTs: real CTE definitions only.
 fn inherited_cte_scope(with: Option<&WithClause>) -> Option<WithClause> {
     let with = with?;
-    let ctes: Vec<_> = with.ctes.iter().filter(|cte| !cte.derived).cloned().collect();
+    let ctes: Vec<_> = with
+        .ctes
+        .iter()
+        .filter(|cte| !cte.derived)
+        .cloned()
+        .collect();
     if ctes.is_empty() {
         return None;
     }

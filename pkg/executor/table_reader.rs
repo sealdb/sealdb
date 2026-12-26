@@ -93,6 +93,7 @@ impl Executor for TableReaderExec {
                 format!("Table '{schema}.{name}' doesn't exist"),
             )
         })?;
+        check_isolation_read_engine(&schema, &name)?;
         sealdb_expression::note_binary_columns_from_table(&info);
         sealdb_expression::note_float_columns_from_table(&info);
         sealdb_expression::note_column_charsets_from_table(&info);
@@ -432,4 +433,36 @@ pub(crate) fn decode_scanned_rows(
             })
         })
         .collect()
+}
+
+/// TiDB rejects scanning a normal stored table when the session's
+/// `tidb_isolation_read_engines` has no engine capable of serving it (only
+/// TiKV is valid for ordinary tables in this build). System schemas are
+/// satisfied by TiDB itself and remain readable.
+pub(crate) fn check_isolation_read_engine(schema: &str, table: &str) -> Result<()> {
+    if matches!(
+        schema.to_ascii_lowercase().as_str(),
+        "mysql" | "information_schema" | "performance_schema" | "metrics_schema" | "sys"
+    ) {
+        return Ok(());
+    }
+    let Some(value) = sealdb_infoschema::infoschema::thread_session_variables()
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("tidb_isolation_read_engines"))
+        .map(|(_, value)| value)
+    else {
+        return Ok(());
+    };
+    let has_tikv = value
+        .split(',')
+        .any(|engine| engine.trim().eq_ignore_ascii_case("tikv"));
+    if !has_tikv {
+        return Err(Error::new(
+            1815,
+            format!(
+                "Internal : No access path for table '{table}' is found with 'tidb_isolation_read_engines' = '{value}', valid values can be 'tikv'."
+            ),
+        ));
+    }
+    Ok(())
 }

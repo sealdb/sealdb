@@ -1084,28 +1084,32 @@ fn run_step(session: &Session, step: &Step) -> Result<String> {
                 for (code, msg) in &qr.warnings {
                     // Codes >= 1_000_000 are TiDB notes (e.g. `Using the
                     // bindSQL: …`); negative codes mark errors.
-                    if *code >= 1_000_000 {
-                        lines.push(format!("Note\t{}\t{msg}", code - 1_000_000));
+                    let mut line = if *code >= 1_000_000 {
+                        format!("Note\t{}\t{msg}", code - 1_000_000)
                     } else if *code < 0 {
-                        lines.push(format!("Error\t{}\t{msg}", -code));
+                        format!("Error\t{}\t{msg}", -code)
                     } else {
-                        lines.push(format!("Warning\t{code}\t{msg}"));
+                        format!("Warning\t{code}\t{msg}")
+                    };
+                    for (re, replacement) in &step.replace_regex {
+                        line = re.replace_all(&line, replacement.as_str()).into_owned();
                     }
+                    lines.push(line);
                 }
             }
             if step.show_info {
-                lines.push(format!("affected rows: {}", qr.affected_rows));
-                lines.push(format!("info: {}", qr.info));
-            }
-            let mut out = lines.join("\n");
-            // The echoed SQL / warnings are not cells: keep TiDB's text pass
-            // for them only.
-            if !step.replace_regex.is_empty() && (step.show_warnings || step.show_info) {
+                let mut line = format!("affected rows: {}", qr.affected_rows);
                 for (re, replacement) in &step.replace_regex {
-                    out = re.replace_all(&out, replacement.as_str()).into_owned();
+                    line = re.replace_all(&line, replacement.as_str()).into_owned();
                 }
+                lines.push(line);
+                let mut line = format!("info: {}", qr.info);
+                for (re, replacement) in &step.replace_regex {
+                    line = re.replace_all(&line, replacement.as_str()).into_owned();
+                }
+                lines.push(line);
             }
-            Ok(out)
+            Ok(lines.join("\n"))
         }
         (Ok(_), Some(code)) => {
             if std::env::var_os("SEALDB_ITEST_LENIENT_ERRORS").is_some() {
@@ -1138,14 +1142,11 @@ fn run_step(session: &Session, step: &Step) -> Result<String> {
             }
         }
         (Err(err), _) => {
-            let mut out = format!(
-                "{}\nError {} ({}): {}",
-                step.sql, err.code, err.sqlstate, err.message
-            );
+            let mut msg = format!("Error {} ({}): {}", err.code, err.sqlstate, err.message);
             for (re, replacement) in &step.replace_regex {
-                out = re.replace_all(&out, replacement.as_str()).into_owned();
+                msg = re.replace_all(&msg, replacement.as_str()).into_owned();
             }
-            Ok(out)
+            Ok(format!("{}\n{}", step.sql, msg))
         }
     }
 }

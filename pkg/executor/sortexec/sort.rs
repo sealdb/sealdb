@@ -187,6 +187,10 @@ impl Executor for SortExec {
     fn schema(&self) -> &[String] {
         self.child.schema()
     }
+
+    fn retarget_table_dual_schema(&mut self, schema: &[String]) -> bool {
+        self.child.retarget_table_dual_schema(schema)
+    }
 }
 
 fn eval_order_key(expr: &sealdb_parser::ast::ExprNode, schema: &[String], row: &[Datum]) -> Datum {

@@ -441,10 +441,7 @@ fn negated_bound_sets(expr: &ExprNode) -> Option<(String, Vec<Bounds>)> {
         let above = (Some((value, false)), None);
         return Some((column, vec![below, above]));
     }
-    if let Some((column, op, value)) = expr
-        .column_cmp_const()
-        .or_else(|| expr.cmp_key_const())
-    {
+    if let Some((column, op, value)) = expr.column_cmp_const().or_else(|| expr.cmp_key_const()) {
         let flipped = match op {
             Op::Lt => Op::Ge,
             Op::Le => Op::Gt,

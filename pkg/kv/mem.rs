@@ -593,7 +593,8 @@ impl Transaction for MemTransaction {
             RowLock::None => self.scan(start, end),
             RowLock::Exclusive if !self.pessimistic => {
                 let rows = self.scan(start, end)?;
-                self.for_update.extend(rows.iter().map(|(key, _)| key.clone()));
+                self.for_update
+                    .extend(rows.iter().map(|(key, _)| key.clone()));
                 Ok(rows)
             }
             RowLock::Share if !self.pessimistic => self.scan(start, end),

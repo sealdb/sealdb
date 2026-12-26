@@ -8,7 +8,7 @@
 
 use sealdb_errno::{ERR_AMBIGUOUS_COLUMN, Error, Result};
 use sealdb_parser::ast::ddl::TableName;
-use sealdb_parser::ast::dml::{CommonTableExpression, Join, SelectStmt};
+use sealdb_parser::ast::dml::{CommonTableExpression, Join, SelectStmt, UpdateStmt};
 use sealdb_parser::ast::expressions::ValueExpr;
 use sealdb_parser::ast::expressions::{BinaryOpExpr, ColumnNameExpr, ExprNode};
 use sealdb_parser::ast::{FromItem, Statement};
@@ -26,6 +26,11 @@ pub fn stmt_has_natural_join(stmt: &Statement) -> bool {
         // EXPLAIN [ANALYZE] plans an inner statement; expand it too so the
         // reported plan matches the executed one.
         Statement::Explain(explain) => stmt_has_natural_join(&explain.stmt),
+        Statement::Update(update) => update
+            .join
+            .iter()
+            .chain(update.additional_joins.iter())
+            .any(|join| join.natural),
         _ => false,
     }
 }
@@ -74,8 +79,43 @@ pub fn expand_natural_joins(
             explain.stmt = Box::new(expand_natural_joins(&explain.stmt, is, current_db)?);
             Ok(Statement::Explain(explain))
         }
+        Statement::Update(update) => {
+            let mut update = update.clone();
+            expand_update_natural(&mut update, is, current_db)?;
+            Ok(Statement::Update(update))
+        }
         _ => Ok(stmt.clone()),
     }
+}
+
+fn expand_update_natural(
+    update: &mut UpdateStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Result<()> {
+    let ctes: Vec<CommonTableExpression> = update
+        .with
+        .as_ref()
+        .map(|with| with.ctes.clone())
+        .unwrap_or_default();
+    let mut left_cols = table_side_columns(&update.table, &ctes, is, current_db);
+    for join in update
+        .join
+        .iter_mut()
+        .chain(update.additional_joins.iter_mut())
+    {
+        let right_cols = table_side_columns(&join.right, &ctes, is, current_db);
+        if join.natural
+            && let (Some(left), Some(right)) = (left_cols.clone(), right_cols.clone())
+        {
+            let (cols, on_expr) = resolve_natural(left, right)?;
+            join.using_cols = cols;
+            join.on = on_expr;
+            join.natural = false;
+        }
+        left_cols = merge_side_columns(left_cols, right_cols, &join.using_cols);
+    }
+    Ok(())
 }
 
 fn expand_select(select: &mut SelectStmt, is: Option<&InfoSchema>, current_db: &str) -> Result<()> {

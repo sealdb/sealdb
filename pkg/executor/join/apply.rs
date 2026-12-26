@@ -563,9 +563,7 @@ fn materialize(
                     return Ok(ExprNode::Row(RowExpr {
                         exprs: values
                             .into_iter()
-                            .map(|datum| {
-                                ExprNode::Value(ValueExpr { datum })
-                            })
+                            .map(|datum| ExprNode::Value(ValueExpr { datum }))
                             .collect(),
                     }));
                 }
@@ -909,7 +907,10 @@ fn eval_scalar_subquery(
         eprintln!(
             "SUBQ outer_schema={:?} outer_row={:?} bound={:?}",
             ctx.outer_schema,
-            ctx.outer_row.iter().map(|d| d.display()).collect::<Vec<_>>(),
+            ctx.outer_row
+                .iter()
+                .map(|d| d.display())
+                .collect::<Vec<_>>(),
             restore_result_set(&inner)
         );
     }
@@ -972,7 +973,10 @@ fn validate_select_correlated_json(
     let mut inner_tables: Vec<String> = Vec::new();
     for t in select.join_tables() {
         let mut push = |name: &str| {
-            if !inner_tables.iter().any(|n: &String| n.eq_ignore_ascii_case(name)) {
+            if !inner_tables
+                .iter()
+                .any(|n: &String| n.eq_ignore_ascii_case(name))
+            {
                 inner_tables.push(name.to_string());
             }
         };
@@ -1431,17 +1435,18 @@ fn cte_output_names(cte: &CommonTableExpression) -> Vec<String> {
     names
 }
 
-fn cte_columns_with(
-    cte: &CommonTableExpression,
-    with: &WithClause,
-    ctx: &ApplyCtx,
-) -> Vec<String> {
+fn cte_columns_with(cte: &CommonTableExpression, with: &WithClause, ctx: &ApplyCtx) -> Vec<String> {
     if !cte.col_name_list.is_empty() {
         return cte.col_name_list.clone();
     }
     let mut query = (*cte.query).clone();
     query.with = with.body_scope(&cte.name);
-    if query.with.is_none() && !with.ctes.iter().all(|c| c.name.eq_ignore_ascii_case(&cte.name)) {
+    if query.with.is_none()
+        && !with
+            .ctes
+            .iter()
+            .all(|c| c.name.eq_ignore_ascii_case(&cte.name))
+    {
         query.with = Some(with.clone());
     }
     crate::builder::query_output_column_names(&query, &ctx.domain, &ctx.current_db)

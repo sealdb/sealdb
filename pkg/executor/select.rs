@@ -54,6 +54,11 @@ impl Executor for TableDualExec {
     fn schema(&self) -> &[String] {
         &self.schema
     }
+
+    fn retarget_table_dual_schema(&mut self, schema: &[String]) -> bool {
+        self.schema = schema.to_vec();
+        true
+    }
 }
 
 pub struct MemTableExec {
@@ -238,6 +243,10 @@ impl Executor for SelectionExec {
     fn schema(&self) -> &[String] {
         self.child.schema()
     }
+
+    fn retarget_table_dual_schema(&mut self, schema: &[String]) -> bool {
+        self.child.retarget_table_dual_schema(schema)
+    }
 }
 
 pub struct LimitExec {
@@ -305,6 +314,10 @@ impl Executor for LimitExec {
 
     fn schema(&self) -> &[String] {
         self.child.schema()
+    }
+
+    fn retarget_table_dual_schema(&mut self, schema: &[String]) -> bool {
+        self.child.retarget_table_dual_schema(schema)
     }
 }
 

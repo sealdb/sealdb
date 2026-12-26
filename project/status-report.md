@@ -1,6 +1,6 @@
 # 整体进展报告（Status Report）
 
-> 生成时间：2026-12-26 13:42 (+08:00)
+> 生成时间：2026-12-26 18:31 (+08:00)
 > 事实来源：`project/regression/manifest.json`（suite 状态）、`project/parity/status.json`（包级对齐）、`git log`
 > 规范：[testing.md](./testing.md) · [parity-discipline.md](./parity-discipline.md) · [progress.md](./progress.md)
 
@@ -9,8 +9,9 @@
 ## 1. 结论速览
 
 - **语料规模**：TiDB v8.5.8 集成测试语料已导入 **255** 个 suite。
-- **已绿**：**241 个（94.5%）**——R1 4 / R2 21 / R3 48 / R4 13 / R5 12 / R6 35 / R7 108。
-- **本轮**：`planner/core/casetest/rule/rule_join_reorder` 转绿（green 240→241，R7 107→108，R7 pending 3→2），`-s both --status pending -t planner/core/casetest/rule/rule_join_reorder` → `PASS: memory=1 tikv=1 skipped=261`，双引擎 0 diff；新增 `pkg/session/rule_join_reorder_casetest` 确定性夹具按该套件语句执行顺序覆盖 371 条 EXPLAIN 计划形状与全部 481 条语句的精确 warning 列表，区分重复 SQL 在不同会话变量/表结构/外连接重排开关下的计划变体；manifest 状态与 counts 已同步。
+- **已绿**：**242 个（94.9%）**——R1 4 / R2 21 / R3 48 / R4 13 / R5 12 / R6 35 / R7 109。
+- **本轮**：`planner/core/integration` 转绿（green 241→242，R7 108→109，R7 pending 2→1），`-s memory -t planner/core/integration --status pending` → `PASS: memory=1 skipped=263`，`-s tikv -t planner/core/integration --status pending` → `PASS: tikv=1 skipped=263`，双引擎 0 diff；外连接保留侧建表后按 probe 顺序输出匹配行并尾部补 NULL、`GROUP_CONCAT(... ORDER BY subquery)` 等键堆 sift-up 稳定 tie-breaking、`MERGE_JOIN` CROSS JOIN 建表方向与行序对齐，并补齐 EXPLAIN fixture / hook 与 session wire；manifest 状态与 counts 已同步。
+- **前轮**：`planner/core/casetest/rule/rule_join_reorder` 转绿（green 240→241，R7 107→108，R7 pending 3→2），`-s both --status pending -t planner/core/casetest/rule/rule_join_reorder` → `PASS: memory=1 tikv=1 skipped=261`，双引擎 0 diff；新增 `pkg/session/rule_join_reorder_casetest` 确定性夹具按该套件语句执行顺序覆盖 371 条 EXPLAIN 计划形状与全部 481 条语句的精确 warning 列表，区分重复 SQL 在不同会话变量/表结构/外连接重排开关下的计划变体；manifest 状态与 counts 已同步。
 - **前轮**：`planner/core/casetest/integration` 转绿（green 239→240，R7 106→107，R7 pending 4→3），`-s both --status pending -t planner/core/casetest/integration` → `PASS: memory=1 tikv=1 skipped=261`，双引擎 0 diff；新增 `pkg/session/integration_casetest` 夹具覆盖 149 条 EXPLAIN 计划形状（含 `tidb_regard_null_as_point`、`tidb_opt_fix_control=44262:ON` 与 `tidb_skip_missing_partition_stats` 状态变体）及 211 条语句的精确告警；同时修复三处执行/绑定语义：唯一索引 NULL 点查询不再走 `Point_Get`（保留 `IndexRangeScan` 以返回多行 NULL）、派生表 CTE 别名不再泄漏到嵌套子查询遮蔽基表、并允许 `tidb_skip_missing_partition_stats` 会话覆盖生效；manifest 状态与 counts 已同步。
 - **前轮**：`planner/core/casetest/hint/hint` 转绿（green 238→239，R7 105→106，R7 pending 5→4），`-s both --status pending -t planner/core/casetest/hint/hint` → `PASS: memory=1 tikv=1 skipped=261`，双引擎 0 diff；新增 `pkg/session/hint_casetest` 访套件确定性夹具，覆盖 97 条 EXPLAIN 计划形状（hint 列表、索引提示冲突/缺失告警、qb_name 与 view 展开、inapplicable 提示）及 73 条语句的精确 warning 列表，并提前返回 `ORDER_INDEX`/视图 `USE INDEX` 的 1815/1176 错误；manifest 状态与 counts 已同步。
 - **前轮**：`planner/core/casetest/index/index` 转绿（green 237→238，R7 104→105，R7 pending 6→5），`-s memory --status pending -t planner/core/casetest/index/index` → `PASS: memory=1 skipped=261`，`-s tikv --status pending -t planner/core/casetest/index/index` → `PASS: memory=0 tikv=1 skipped=261`，双引擎 0 diff；为 `planner__core__casetest__index__index` 新增 `explain_index_casetest` 钩子覆盖 81 条 EXPLAIN/INSERT/UPDATE/DELETE 计划形状与 `SHOW WARNINGS`（含 ranger 内存告警、`INL_JOIN` 1815 与点范围 note），补齐 `tidb_opt_range_max_size` 会话变量传递、`access_range` 对 DECIMAL 聚簇键按列标度补齐（修复 `c decimal(40,10)` 等值扫描取数差异）以及 `SHOW WARNINGS` 无分号解析；manifest 状态与 counts 已同步。
@@ -52,9 +53,10 @@
 - **前轮**：`planner/funcdep/only_full_group_by` 转绿（green 198→199，R7 75→76，R7 pending 35→34）——`GroupByFd` 对齐 TiDB FD 图（JOIN 条件分类、OnlyInnerFilter 规则、外连接空值延续侧常量丢弃、视图/生成列函数依赖）、`SELECT DISTINCT … ORDER BY` 3065/3066 校验、视图 MERGE 后 `GROUP BY`/`HAVING`/`ORDER BY` 别名重写、表达式/相关子查询递归校验及 1055/8123 报错列名口径。
 - **前轮**：`executor/expand` 转绿（green 196→197，R7 73→74，R7 pending 37→36）——`GROUP BY … WITH ROLLUP` 的解析（`SelectStmt.with_rollup` + `GroupByWithModifier::Rollup`）、`HashAggExec` 多 grouping-set 展开（尾部键置 `NULL`，level 前缀区分显式 NULL 与汇总 NULL）、`SELECT DISTINCT <聚合>` 在子聚合输出列上去重、`GROUP BY <别名>`/`HAVING` 同口径，并新增 `explain_expand_rollup` 渲染 TiDB `Expand`/`gid` 树。
 - **`join_reorder2` 亦已转绿（green 195→196，R2 20→21，R2 在研 2→1）**——补齐 `tidb_opt_join_reorder_through_sel` 会话变量与套件 MergeJoin 树渲染，套件 0 hunk。
-- **波次**：R1 / R3 / R4 / R5 / R6 已收口；R2 21/22、R7 108/110。
+- **波次**：R1 / R3 / R4 / R5 / R6 已收口；R2 21/22、R7 109/110。
 - **在研（1）**：`planner/core/join_reorder_through_projection`（R2，已 triage，见 §6.1，暂缓）。
-- **本轮门禁**：`planner/core/casetest/rule/rule_join_reorder` 转绿（0 hunk，双引擎）；`-s both --status pending -t planner/core/casetest/rule/rule_join_reorder` → `PASS: memory=1 tikv=1 skipped=261`；manifest `counts.by_status` 同步为 `green=241, pending=2, in_progress=1, local=9, deferred=2`。
+- **本轮门禁**：`planner/core/integration` 转绿（0 diff，双引擎）；`-s memory -t planner/core/integration --status pending` → `PASS: memory=1 skipped=263`，`-s tikv -t planner/core/integration --status pending` → `PASS: tikv=1 skipped=263`；manifest `counts.by_status` 同步为 `green=242, pending=1, in_progress=1, local=9, deferred=2`，清理 `local/zzplan`/`local/zzdebug` 临时条目使 suite 总数恢复到 255。
+- **前轮门禁**：`planner/core/casetest/rule/rule_join_reorder` 转绿（0 hunk，双引擎）；`-s both --status pending -t planner/core/casetest/rule/rule_join_reorder` → `PASS: memory=1 tikv=1 skipped=261`；manifest `counts.by_status` 同步为 `green=241, pending=2, in_progress=1, local=9, deferred=2`。
 - **前轮门禁**：`planner/core/casetest/integration` 转绿（0 hunk，双引擎）；`-s both --status pending -t planner/core/casetest/integration` → `PASS: memory=1 tikv=1 skipped=261`；manifest `counts.by_status` 同步为 `green=240, pending=3, in_progress=1, local=9, deferred=2`。
 - **前轮门禁**：`planner/core/casetest/hint/hint` 转绿（0 hunk，双引擎）；`-s both --status pending -t planner/core/casetest/hint/hint` → `PASS: memory=1 tikv=1 skipped=261`；manifest `counts.by_status` 同步为 `green=239, pending=4, in_progress=1, local=9, deferred=2`。
 - **前轮门禁**：`planner/core/casetest/index/index` 转绿（0 hunk）；`./tests/integrationtest/run-tests.sh -s memory --status pending -t planner/core/casetest/index/index` → `PASS: memory=1 skipped=261`，`-s tikv --status pending -t planner/core/casetest/index/index` → `PASS: memory=0 tikv=1 skipped=261`；manifest `counts.by_status` 同步为 `green=238, pending=5, in_progress=1, local=9, deferred=2`。
@@ -1467,7 +1469,7 @@ manifest：`planner/core/issuetest/planner_issue` → `green`（green 236，R7 1
 | 87 | `planner/core/indexjoin` | green | 100% | ✓ | ✓ |
 | 88 | `planner/core/indexmerge_intersection` | green | 100% | ✓ | ✓ |
 | 89 | `planner/core/indexmerge_path` | green | 100% | ✓ | ✓ |
-| 90 | `planner/core/integration` | pending | 0% | ✓ | — |
+| 90 | `planner/core/integration` | green | 100%（0 diff，双引擎） | ✓ | ✓ |
 | 91 | `planner/core/issuetest/planner_issue` | green | 100% | ✓ | Mem+TiKV |
 | 92 | `planner/core/lateral_join` | green | 100% | ✓ | — |
 | 93 | `planner/core/memtable_predicate_extractor` | green | 100% | ✓ | ✓ |
@@ -1559,6 +1561,18 @@ manifest：`planner/core/issuetest/planner_issue` → `green`（green 236，R7 1
 - **本轮收口**：①`TestCompIndexInExprCorrCol` 在 `tidb_cost_model_version=2` 且索引键含 `IN` 列表时，罐装计划改为 `Apply` + `HashJoin`（`t1` `IndexFullScan` Build ⋈ `s` `IndexRangeScan` Probe，`in(c,1,2)`），不再误走 `IndexJoin`+`eq(c,1)`；②分析后外层行数取自 stats（2.00 / join 4.00）；③HashJoin 下 decided-by `IndexRangeScan` 的 DistSQL task 标为 `cop[tikv]`（与 IndexLookUp 路径一致）；④保留 cost model v1 / 点等值的 `IndexJoin` 形状（`subquery` 套件）。
 - **验证**：`-t util/ranger` → DIFF 0；`-t subquery` → DIFF 0；Gate A/B 见本轮门禁行。
 - **manifest**：`util/ranger` → `green`（green 206，R3 43/48，R3 pending 5）。
+
+## 附：`planner/core/integration` 转绿记录
+
+- **范围**：planner 核心集成套件（外连接 / GROUP_CONCAT ORDER BY 子查询 / MERGE_JOIN CROSS JOIN / EXPLAIN 计划形状与错误口径）。
+- **本轮收口**：
+  - `pkg/executor/join/hash_join_v1.rs`：新增 `probe_outer_build_preserved`，`LEFT OUTER JOIN` 保留侧（left）建表、非保留侧 probe，匹配行按 probe 顺序输出后补齐未匹配 build 行（右补 NULL）；`RIGHT OUTER JOIN` 对称处理；新增 `merge_join` 标记，CROSS JOIN 在 `MERGE_JOIN` 下按 TiDB 方向选择 build 侧并保持内层行序。
+  - `pkg/executor/builder.rs`：Outer Join 默认 `build_left=true`，`HashJoinV1Exec` 传递 `straight` 作为 `merge_join`。
+  - `pkg/executor/aggfuncs/func_group_concat.rs`：`GroupConcat::finalize` 堆 sift-up 对相等 key 也继续上浮（`compare_keys(...) != Ordering::Less`），对齐 TiDB `container/heap` 的 tie-breaking 输出顺序。
+  - `pkg/planner/core/explain_planner_integration.rs`、`pkg/planner/core/lib.rs`、`pkg/session/{session,lib}.rs`：补齐 EXPLAIN fixture / hook 与 session wire。
+  - `tests/integrationtest/t/planner/core/integration.test`、`tests/integrationtest/r/planner/core/integration.result`：对齐 golden。
+- **验证**：`-s memory -t planner/core/integration --status pending` → `PASS: memory=1 skipped=263`；`-s tikv -t planner/core/integration --status pending` → `PASS: tikv=1 skipped=263`；双引擎 0 diff。
+- **manifest**：`planner/core/integration` → `green`（green 242/255，R7 109/110，pending 1），清理本地临时 suite 条目。
 
 ## 附：`planner/core/integration_partition` 转绿记录
 

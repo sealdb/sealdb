@@ -141,7 +141,10 @@ impl ExprNode {
             | ExprNode::QuantifiedCmp(_) => true,
             ExprNode::Binary(b) => b.left.has_subquery() || b.right.has_subquery(),
             ExprNode::Unary(u) => u.expr.has_subquery(),
-            ExprNode::Func(f) => f.args.iter().any(Self::has_subquery),
+            ExprNode::Func(f) => {
+                f.args.iter().any(Self::has_subquery)
+                    || f.order_by.iter().any(|(expr, _)| expr.has_subquery())
+            }
             ExprNode::Cast(c) => c.expr.has_subquery(),
             ExprNode::InList(i) => i.expr.has_subquery() || i.list.iter().any(Self::has_subquery),
             ExprNode::Between(b) => {
@@ -221,7 +224,13 @@ impl ExprNode {
                 Datum::Bit(b) => format!("'{}'", String::from_utf8_lossy(b)),
                 Datum::Enum(e) => format!("'{}'", String::from_utf8_lossy(&e.label)),
                 Datum::I64(n) => n.to_string(),
-                Datum::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+                Datum::Bool(b) => {
+                    if *b {
+                        "true".to_string()
+                    } else {
+                        "false".to_string()
+                    }
+                }
                 Datum::Year(n) => n.to_string(),
                 Datum::U64(n) => n.to_string(),
                 Datum::F64(f) => {
@@ -268,7 +277,11 @@ impl ExprNode {
                 out
             }
             ExprNode::Cast(c) => {
-                format!("cast({} as {})", c.expr.text(), c.target.to_ascii_lowercase())
+                format!(
+                    "cast({} as {})",
+                    c.expr.text(),
+                    c.target.to_ascii_lowercase()
+                )
             }
             // TiDB `field.Text()` for window exprs is lowercase
             // (`first_value(a) over(rows between 1 preceding and 1 following)`).
@@ -294,7 +307,13 @@ impl ExprNode {
                 Datum::Bit(b) => String::from_utf8_lossy(b).into_owned(),
                 Datum::Enum(e) => String::from_utf8_lossy(&e.label).into_owned(),
                 Datum::I64(n) => n.to_string(),
-                Datum::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+                Datum::Bool(b) => {
+                    if *b {
+                        "true".to_string()
+                    } else {
+                        "false".to_string()
+                    }
+                }
                 Datum::Year(n) => n.to_string(),
                 Datum::U64(n) => n.to_string(),
                 Datum::F64(f) => {
@@ -1074,7 +1093,13 @@ impl ValueExpr {
         ctx.write_str(&match &self.datum {
             Datum::Null => "NULL".to_string(),
             Datum::I64(v) => v.to_string(),
-            Datum::Bool(v) => if *v { "true".to_string() } else { "false".to_string() },
+            Datum::Bool(v) => {
+                if *v {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                }
+            }
             Datum::Year(v) => v.to_string(),
             Datum::U64(v) => v.to_string(),
             Datum::F64(v) => {

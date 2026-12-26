@@ -561,7 +561,16 @@ pub fn create_view(
             ),
         ));
     }
-    let mut cols = columns_from_select(is, &schema_select, current_db)?;
+    // Explicit view column names rename the projection before duplicate-name
+    // validation: `CREATE VIEW v(c0, c1) AS SELECT t.a, t.a FROM t` has
+    // duplicate inner aliases that become distinct view columns.
+    let mut renamed_select = schema_select.clone();
+    if !stmt.cols.is_empty() && renamed_select.fields.len() == stmt.cols.len() {
+        for (field, name) in renamed_select.fields.iter_mut().zip(stmt.cols.iter()) {
+            field.as_name = Some(name.clone());
+        }
+    }
+    let mut cols = columns_from_select(is, &renamed_select, current_db)?;
     if let Some(set) = &stmt.select_set {
         // Every UNION arm must resolve like a standalone query so a missing
         // table anywhere in the set operation reports 1146.

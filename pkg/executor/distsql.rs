@@ -274,8 +274,9 @@ impl Executor for IndexLookUpExecutor {
                     let mut part_fetched = 0u64;
                     for access in &self.access {
                         let (start, end) = scan_bounds(
+                            &info,
+                            &index,
                             physical_id,
-                            index.id,
                             access,
                             &info.index_collations(&index),
                             index_raw_handle_offset(&info, &index),
@@ -394,18 +395,41 @@ impl Executor for IndexLookUpExecutor {
                     rows.extend(keyed.into_iter().map(|(_, row)| row));
                 }
                 if probe_batched {
-                    // Key order is the storage order: table id, then the row handle.
-                    pending.sort_unstable();
-                    if per_partition_cap {
-                        if let Some(cap) = fetch_cap {
-                            pending.truncate(cap as usize);
+                    if info.common_handle {
+                        // A clustered common handle is ordered by the PRIMARY
+                        // KEY values under their collation, not by our internal
+                        // heap row id.
+                        let mut fetched: Vec<(Vec<u8>, Vec<Datum>)> = Vec::new();
+                        for (physical_id, handle) in pending {
+                            let row_key = encode_row_key_with_handle(physical_id, handle);
+                            let raw = txn.get_locked(row_key.as_bytes(), self.lock, self.wait)?;
+                            if let Some(raw) = raw {
+                                let row = decode_lookup_row(&info, &raw, expose_rowid, handle);
+                                let key = common_handle_key(&info, &row).unwrap_or_default();
+                                fetched.push((key, row));
+                            }
                         }
-                    }
-                    for (physical_id, handle) in pending {
-                        let row_key = encode_row_key_with_handle(physical_id, handle);
-                        let raw = txn.get_locked(row_key.as_bytes(), self.lock, self.wait)?;
-                        if let Some(raw) = raw {
-                            rows.push(decode_lookup_row(&info, &raw, expose_rowid, handle));
+                        fetched.sort_by(|a, b| a.0.cmp(&b.0));
+                        if per_partition_cap {
+                            if let Some(cap) = fetch_cap {
+                                fetched.truncate(cap as usize);
+                            }
+                        }
+                        rows.extend(fetched.into_iter().map(|(_, row)| row));
+                    } else {
+                        // Key order is the storage order: table id, then the row handle.
+                        pending.sort_unstable();
+                        if per_partition_cap {
+                            if let Some(cap) = fetch_cap {
+                                pending.truncate(cap as usize);
+                            }
+                        }
+                        for (physical_id, handle) in pending {
+                            let row_key = encode_row_key_with_handle(physical_id, handle);
+                            let raw = txn.get_locked(row_key.as_bytes(), self.lock, self.wait)?;
+                            if let Some(raw) = raw {
+                                rows.push(decode_lookup_row(&info, &raw, expose_rowid, handle));
+                            }
                         }
                     }
                 }
@@ -890,16 +914,46 @@ fn encode_index_bound(
     encode_index_seek_key(physical_id, index_id, &prefix)
 }
 
+/// TiDB common-handle key ordering: the encoded PRIMARY KEY values under the
+/// key columns' collations (the same bytes a clustered row key stores).
+fn common_handle_key(info: &TableInfo, row: &[Datum]) -> Option<Vec<u8>> {
+    if !info.common_handle {
+        return None;
+    }
+    let pk = info.indices.iter().find(|idx| idx.primary)?;
+    let values: Vec<Datum> = pk
+        .columns
+        .iter()
+        .map(|part| {
+            row.get(part.offset as usize)
+                .cloned()
+                .unwrap_or(Datum::Null)
+        })
+        .collect();
+    let values = info.index_key_values(pk, &values);
+    Some(sealdb_tablecodec::encode_index_values_collated(
+        &values,
+        &info.index_collations(pk),
+    ))
+}
+
+fn truncate_index_bound(info: &TableInfo, index: &IndexInfo, values: &[Datum]) -> Vec<Datum> {
+    info.index_prefix_values(index, values)
+}
+
 fn scan_bounds(
+    info: &TableInfo,
+    index: &IndexInfo,
     physical_id: i64,
-    index_id: i64,
     access: &IndexAccess,
     modes: &[Option<sealdb_util::collate::CollateMode>],
     handle_offset: Option<usize>,
 ) -> (Key, Vec<u8>) {
+    let index_id = index.id;
     match access {
         IndexAccess::Equal(values) => {
-            let start = encode_index_seek_prefix_collated(physical_id, index_id, values, modes);
+            let values = truncate_index_bound(info, index, values);
+            let start = encode_index_seek_prefix_collated(physical_id, index_id, &values, modes);
             let end = next_prefix(start.as_bytes());
             (start, end)
         }
@@ -910,11 +964,11 @@ fn scan_bounds(
             high_inclusive,
             high_prefix,
         } => {
+            let low = truncate_index_bound(info, index, low);
             let start = if low.is_empty() {
                 encode_index_seek_key(physical_id, index_id, &[])
             } else {
-                let prefix =
-                    encode_index_bound(physical_id, index_id, low, modes, handle_offset);
+                let prefix = encode_index_bound(physical_id, index_id, &low, modes, handle_offset);
                 if *low_inclusive {
                     prefix
                 } else {
@@ -954,8 +1008,8 @@ fn scan_bounds(
                     .as_bytes()
                     .to_vec()
             } else {
-                let prefix =
-                    encode_index_bound(physical_id, index_id, high, modes, handle_offset);
+                let high = truncate_index_bound(info, index, high);
+                let prefix = encode_index_bound(physical_id, index_id, &high, modes, handle_offset);
                 if *high_inclusive {
                     next_prefix(prefix.as_bytes())
                 } else {
@@ -984,8 +1038,9 @@ fn collect_bounds(
     for access in bounds {
         for physical_id in physical {
             let (start, end) = scan_bounds(
+                info,
+                &index,
                 *physical_id,
-                index.id,
                 access,
                 &modes,
                 index_raw_handle_offset(info, &index),

@@ -3,7 +3,7 @@
 /// WITH GRANT OPTION.
 use crate::internal::exec::Executor;
 use sealdb_domain::Domain;
-use sealdb_errno::Result;
+use sealdb_errno::{ERR_NO_DB, Result};
 use sealdb_expression::eval_expr;
 use sealdb_parser::ast::{FlushStmtType, Statement, UserIdentity};
 use sealdb_util::chunk::Chunk;
@@ -31,12 +31,27 @@ impl GrantExec {
     /// TiDB resolves an unqualified table in `GRANT`/`REVOKE` against the
     /// session database before recording the grant (`ON t` → `ON db.t`).
     fn qualify_level(&self, level: &mut sealdb_parser::ast::GrantLevel) {
-        if level.level == sealdb_parser::ast::GrantLevelType::Table
-            && level.db_name.is_empty()
+        if matches!(
+            level.level,
+            sealdb_parser::ast::GrantLevelType::Table | sealdb_parser::ast::GrantLevelType::DB
+        ) && level.db_name.is_empty()
             && !self.current_db.is_empty()
         {
             level.db_name = self.current_db.clone();
         }
+    }
+
+    /// TiDB requires a selected database for table- and database-level
+    /// `GRANT`/`REVOKE` when the object has no explicit schema qualifier.
+    fn require_selected_db(&self, level: &sealdb_parser::ast::GrantLevel) -> Result<()> {
+        use sealdb_parser::ast::GrantLevelType;
+        if matches!(level.level, GrantLevelType::Table | GrantLevelType::DB)
+            && level.db_name.is_empty()
+            && self.current_db.is_empty()
+        {
+            return Err(sealdb_errno::Error::new(ERR_NO_DB, "No database selected"));
+        }
+        Ok(())
     }
 
     /// `CURRENT_USER()` lowers to an empty identity; resolve it against the
@@ -191,6 +206,7 @@ impl Executor for GrantExec {
         match &self.stmt {
             Statement::Grant(grant) => {
                 let mut grant = grant.clone();
+                self.require_selected_db(&grant.level)?;
                 self.qualify_level(&mut grant.level);
                 self.resolve_current_user(&mut grant.users);
                 self.validate_grant(&grant)?;
@@ -199,6 +215,7 @@ impl Executor for GrantExec {
             }
             Statement::Revoke(revoke) => {
                 let mut revoke = revoke.clone();
+                self.require_selected_db(&revoke.level)?;
                 self.qualify_level(&mut revoke.level);
                 self.resolve_current_user(&mut revoke.users);
                 Self::warn_unknown_dynamic_privs(&revoke.dynamic_privs);

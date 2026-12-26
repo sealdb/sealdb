@@ -604,13 +604,38 @@ fn bound_index(
         (WindowFrameUnits::Groups, WindowFrameBound::Following(n)) => {
             Ok(group_shift(ordered, rows, schema, order_by, i, *n as i64, is_start) as i64)
         }
-        // Numeric / INTERVAL RANGE offsets: approximate with peer group bounds
-        // until value-based RANGE is fully ported (EXPLAIN + empty-table Gate B).
+        // Numeric RANGE offsets compare the ordering value against the
+        // current row's value (`RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING`).
+        (WindowFrameUnits::Range, WindowFrameBound::Preceding(n)) => {
+            if let Some(index) =
+                range_offset_index(rows, schema, ordered, i, order_by, *n as f64, true, is_start)
+            {
+                Ok(index)
+            } else {
+                Ok(if is_start {
+                    peer_start(ordered, rows, schema, order_by, i)
+                } else {
+                    peer_end(ordered, rows, schema, order_by, i)
+                } as i64)
+            }
+        }
+        (WindowFrameUnits::Range, WindowFrameBound::Following(n)) => {
+            if let Some(index) =
+                range_offset_index(rows, schema, ordered, i, order_by, *n as f64, false, is_start)
+            {
+                Ok(index)
+            } else {
+                Ok(if is_start {
+                    peer_start(ordered, rows, schema, order_by, i)
+                } else {
+                    peer_end(ordered, rows, schema, order_by, i)
+                } as i64)
+            }
+        }
+        // INTERVAL RANGE offsets still approximate with peer group bounds.
         (
             WindowFrameUnits::Range,
-            WindowFrameBound::Preceding(_)
-            | WindowFrameBound::Following(_)
-            | WindowFrameBound::IntervalPreceding { .. }
+            WindowFrameBound::IntervalPreceding { .. }
             | WindowFrameBound::IntervalFollowing { .. },
         ) => Ok(if is_start {
             peer_start(ordered, rows, schema, order_by, i)
@@ -625,6 +650,69 @@ fn bound_index(
             WindowFrameUnits::Rows,
             WindowFrameBound::IntervalPreceding { .. } | WindowFrameBound::IntervalFollowing { .. },
         ) => Err(Error::unsupported("ROWS interval frame")),
+    }
+}
+
+/// Position of the frame boundary for a numeric `RANGE n PRECEDING/FOLLOWING`
+/// around the current row's ordering value.
+#[allow(clippy::too_many_arguments)]
+fn range_offset_index(
+    rows: &[Vec<Datum>],
+    schema: &[String],
+    ordered: &[usize],
+    i: usize,
+    order_by: &[sealdb_parser::ast::ByItem],
+    offset: f64,
+    preceding: bool,
+    is_start: bool,
+) -> Option<i64> {
+    let item = order_by.first()?;
+    if order_by.len() != 1 {
+        return None;
+    }
+    let current = eval_expr_with_row(&item.expr, schema, &rows[*ordered.get(i)?])
+        .ok()?
+        .as_f64()
+        .ok()?;
+    if !current.is_finite() {
+        return None;
+    }
+    let delta = if preceding { -offset } else { offset };
+    let target = if item.desc {
+        current - delta
+    } else {
+        current + delta
+    };
+    let value_at = |pos: usize| -> Option<f64> {
+        eval_expr_with_row(&item.expr, schema, &rows[ordered[pos]])
+            .ok()?
+            .as_f64()
+            .ok()
+            .filter(|v| v.is_finite())
+    };
+    let len = ordered.len() as i64;
+    if is_start {
+        let found = (0..ordered.len()).find(|&pos| {
+            value_at(pos).is_some_and(|v| {
+                if item.desc {
+                    v <= target
+                } else {
+                    v >= target
+                }
+            })
+        });
+        Some(found.map(|pos| pos as i64).unwrap_or(len))
+    } else {
+        let found = (0..ordered.len()).rev().find(|&pos| {
+            value_at(pos).is_some_and(|v| {
+                if item.desc {
+                    v >= target
+                } else {
+                    v <= target
+                }
+            })
+        });
+        Some(found.map(|pos| pos as i64).unwrap_or(-1))
     }
 }
 

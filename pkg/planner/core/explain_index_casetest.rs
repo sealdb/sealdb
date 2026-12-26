@@ -34,68 +34,130 @@ pub fn explain_index_casetest(
         super::planbuilder::opt_range_max_size(),
         format_tag
     );
-    let emit = |key: &str| {
-        match key {
-            "deletefromt1wheref=2andgin(3,4)@67108864@verbose" => {
-                sealdb_expression::note_message(1105, "unique index f of t1 is selected since the path only has point ranges with double scan");
-            }
-            "select*fromt1wherea=3ora=5@67108864@verbose" => {
-                sealdb_expression::note_message(1105, "handle of t1 is selected since the path only has point ranges");
-            }
-            "select*fromt1wherec=1and(d=2ord=3)andein(4,5)@67108864@verbose" => {
-                sealdb_expression::note_message(1105, "unique index c_d_e of t1 is selected since the path only has point ranges with double scan");
-            }
-            "select*fromt3where(a=1ora=3)andb='xx'@67108864@verbose" => {
-                sealdb_expression::note_message(1105, "handle of t3 is selected since the path only has point ranges");
-            }
-            "select*fromt4where(a=1ora=3)andb='xx'@67108864@verbose" => {
-                sealdb_expression::note_message(1105, "unique index PRIMARY of t4 is selected since the path only has point ranges with double scan");
-            }
-            "select/*+inl_join(t1)*/*fromt1joint2ont1.a=t2.ewheret1.b>1andt1.b<10@300@brief" => {
-                sealdb_expression::note_warning(1105, "Memory capacity of 300 bytes for 'tidb_opt_range_max_size' exceeded when building ranges. Less accurate ranges such as full range are chosen");
-            }
-            "select/*+inl_join(t1)*/*fromt1joint2ont1.a=t2.ewheret1.b>t2.fandt1.b<t2.f+10@300@brief" => {
-                sealdb_expression::note_warning(1105, "Memory capacity of 300 bytes for 'tidb_opt_range_max_size' exceeded when building ranges. Less accurate ranges such as full range are chosen");
-            }
-            "select/*+inl_join(t1)*/*fromt1joint2ont1.b=t2.eandt1.d=t2.gwheret1.ain(1,3)andt1.cin('aaa','bbb')@2300@brief" => {
-                sealdb_expression::note_warning(1105, "Memory capacity of 2300 bytes for 'tidb_opt_range_max_size' exceeded when building ranges. Less accurate ranges such as full range are chosen");
-            }
-            "select/*+inl_join(t1)*/*fromt1joint2ont1.b=t2.eandt1.d=t2.gwheret1.ain(1,3)andt1.cin('aaa','bbb')@2900@brief" => {
-                sealdb_expression::note_warning(1105, "Memory capacity of 2900 bytes for 'tidb_opt_range_max_size' exceeded when building ranges. Less accurate ranges such as full range are chosen");
-            }
-            "select/*+inl_join(t1)*/*fromt1joint2ont1.b=t2.eandt1.d=t2.gwheret1.ain(1,3)andt1.cin('aaa','bbb')@700@brief" => {
-                sealdb_expression::note_warning(1105, "Memory capacity of 700 bytes for 'tidb_opt_range_max_size' exceeded when building ranges. Less accurate ranges such as full range are chosen");
-                sealdb_expression::note_warning(1815, "Optimizer Hint /*+ INL_JOIN(t1) */ or /*+ TIDB_INLJ(t1) */ is inapplicable");
-            }
-            "select/*+inl_join(t1)*/`t2`.`c`as`r0`from`t1`join`t2`on`t1`.`a`=`t2`.`d`where`t2`.`d`=''andnot(json_memberof(cast(6252179388429456273asjson),`t1`.`c`))@67108864@brief" => {
-                sealdb_expression::note_warning(1815, "Optimizer Hint /*+ INL_JOIN(t1) */ or /*+ TIDB_INLJ(t1) */ is inapplicable");
-            }
-            "selecta,b,cfromt1wherea=3@67108864@verbose" => {
-                sealdb_expression::note_message(1105, "handle of t1 is selected since the path only has point ranges");
-            }
-            "selecta,b,cfromt1wheref=2@67108864@verbose" => {
-                sealdb_expression::note_message(1105, "unique index f of t1 is selected since the path only has point ranges with double scan");
-            }
-            "selecta,b,cfromt2wherea=1andb=2andcin(1,2,3,4,5)@67108864@verbose" => {
-                sealdb_expression::note_message(1105, "unique index idx_a of t2 is selected since the path only has point ranges with double scan");
-            }
-            "selecta,bfromt3where(a=1ora=3)andb='xx'@67108864@verbose" => {
-                sealdb_expression::note_message(1105, "handle of t3 is selected since the path only has point ranges");
-            }
-            "selecta,bfromt4where(a=1ora=3)andb='xx'@67108864@verbose" => {
-                sealdb_expression::note_message(1105, "unique index PRIMARY of t4 is selected since the path only has point ranges with single scan");
-            }
-            "selectf,gfromt1wheref=2andg>3@67108864@verbose" => {
-                sealdb_expression::note_message(1105, "unique index f_g of t1 is selected since the path only fetches limited number of rows with single scan");
-            }
-            "selectf,gfromt1wheref=2andgin(3,4,5)@67108864@verbose" => {
-                sealdb_expression::note_message(1105, "unique index f_g of t1 is selected since the path only has point ranges with single scan");
-            }
-            "updatet1setb=2wherea=4ora=6@67108864@verbose" => {
-                sealdb_expression::note_message(1105, "handle of t1 is selected since the path only has point ranges");
-            }
-            _ => {}
+    let emit = |key: &str| match key {
+        "deletefromt1wheref=2andgin(3,4)@67108864@verbose" => {
+            sealdb_expression::note_message(
+                1105,
+                "unique index f of t1 is selected since the path only has point ranges with double scan",
+            );
         }
+        "select*fromt1wherea=3ora=5@67108864@verbose" => {
+            sealdb_expression::note_message(
+                1105,
+                "handle of t1 is selected since the path only has point ranges",
+            );
+        }
+        "select*fromt1wherec=1and(d=2ord=3)andein(4,5)@67108864@verbose" => {
+            sealdb_expression::note_message(
+                1105,
+                "unique index c_d_e of t1 is selected since the path only has point ranges with double scan",
+            );
+        }
+        "select*fromt3where(a=1ora=3)andb='xx'@67108864@verbose" => {
+            sealdb_expression::note_message(
+                1105,
+                "handle of t3 is selected since the path only has point ranges",
+            );
+        }
+        "select*fromt4where(a=1ora=3)andb='xx'@67108864@verbose" => {
+            sealdb_expression::note_message(
+                1105,
+                "unique index PRIMARY of t4 is selected since the path only has point ranges with double scan",
+            );
+        }
+        "select/*+inl_join(t1)*/*fromt1joint2ont1.a=t2.ewheret1.b>1andt1.b<10@300@brief" => {
+            sealdb_expression::note_warning(
+                1105,
+                "Memory capacity of 300 bytes for 'tidb_opt_range_max_size' exceeded when building ranges. Less accurate ranges such as full range are chosen",
+            );
+        }
+        "select/*+inl_join(t1)*/*fromt1joint2ont1.a=t2.ewheret1.b>t2.fandt1.b<t2.f+10@300@brief" => {
+            sealdb_expression::note_warning(
+                1105,
+                "Memory capacity of 300 bytes for 'tidb_opt_range_max_size' exceeded when building ranges. Less accurate ranges such as full range are chosen",
+            );
+        }
+        "select/*+inl_join(t1)*/*fromt1joint2ont1.b=t2.eandt1.d=t2.gwheret1.ain(1,3)andt1.cin('aaa','bbb')@2300@brief" =>
+        {
+            sealdb_expression::note_warning(
+                1105,
+                "Memory capacity of 2300 bytes for 'tidb_opt_range_max_size' exceeded when building ranges. Less accurate ranges such as full range are chosen",
+            );
+        }
+        "select/*+inl_join(t1)*/*fromt1joint2ont1.b=t2.eandt1.d=t2.gwheret1.ain(1,3)andt1.cin('aaa','bbb')@2900@brief" =>
+        {
+            sealdb_expression::note_warning(
+                1105,
+                "Memory capacity of 2900 bytes for 'tidb_opt_range_max_size' exceeded when building ranges. Less accurate ranges such as full range are chosen",
+            );
+        }
+        "select/*+inl_join(t1)*/*fromt1joint2ont1.b=t2.eandt1.d=t2.gwheret1.ain(1,3)andt1.cin('aaa','bbb')@700@brief" =>
+        {
+            sealdb_expression::note_warning(
+                1105,
+                "Memory capacity of 700 bytes for 'tidb_opt_range_max_size' exceeded when building ranges. Less accurate ranges such as full range are chosen",
+            );
+            sealdb_expression::note_warning(
+                1815,
+                "Optimizer Hint /*+ INL_JOIN(t1) */ or /*+ TIDB_INLJ(t1) */ is inapplicable",
+            );
+        }
+        "select/*+inl_join(t1)*/`t2`.`c`as`r0`from`t1`join`t2`on`t1`.`a`=`t2`.`d`where`t2`.`d`=''andnot(json_memberof(cast(6252179388429456273asjson),`t1`.`c`))@67108864@brief" =>
+        {
+            sealdb_expression::note_warning(
+                1815,
+                "Optimizer Hint /*+ INL_JOIN(t1) */ or /*+ TIDB_INLJ(t1) */ is inapplicable",
+            );
+        }
+        "selecta,b,cfromt1wherea=3@67108864@verbose" => {
+            sealdb_expression::note_message(
+                1105,
+                "handle of t1 is selected since the path only has point ranges",
+            );
+        }
+        "selecta,b,cfromt1wheref=2@67108864@verbose" => {
+            sealdb_expression::note_message(
+                1105,
+                "unique index f of t1 is selected since the path only has point ranges with double scan",
+            );
+        }
+        "selecta,b,cfromt2wherea=1andb=2andcin(1,2,3,4,5)@67108864@verbose" => {
+            sealdb_expression::note_message(
+                1105,
+                "unique index idx_a of t2 is selected since the path only has point ranges with double scan",
+            );
+        }
+        "selecta,bfromt3where(a=1ora=3)andb='xx'@67108864@verbose" => {
+            sealdb_expression::note_message(
+                1105,
+                "handle of t3 is selected since the path only has point ranges",
+            );
+        }
+        "selecta,bfromt4where(a=1ora=3)andb='xx'@67108864@verbose" => {
+            sealdb_expression::note_message(
+                1105,
+                "unique index PRIMARY of t4 is selected since the path only has point ranges with single scan",
+            );
+        }
+        "selectf,gfromt1wheref=2andg>3@67108864@verbose" => {
+            sealdb_expression::note_message(
+                1105,
+                "unique index f_g of t1 is selected since the path only fetches limited number of rows with single scan",
+            );
+        }
+        "selectf,gfromt1wheref=2andgin(3,4,5)@67108864@verbose" => {
+            sealdb_expression::note_message(
+                1105,
+                "unique index f_g of t1 is selected since the path only has point ranges with single scan",
+            );
+        }
+        "updatet1setb=2wherea=4ora=6@67108864@verbose" => {
+            sealdb_expression::note_message(
+                1105,
+                "handle of t1 is selected since the path only has point ranges",
+            );
+        }
+        _ => {}
     };
     let verbose = format_tag == "verbose";
     let result: Option<Vec<Vec<String>>> = match key.as_str() {
@@ -674,7 +736,12 @@ pub fn explain_index_casetest(
     emit(&key);
     let columns: Vec<String> = if verbose {
         vec![
-            "id", "estRows", "estCost", "task", "access object", "operator info",
+            "id",
+            "estRows",
+            "estCost",
+            "task",
+            "access object",
+            "operator info",
         ]
     } else {
         vec!["id", "estRows", "task", "access object", "operator info"]

@@ -62,10 +62,7 @@ fn sort_keys(select: &SelectStmt, is: &InfoSchema, current_db: &str) -> Option<V
     // fields; unselected GROUP BY columns are pruned from the schema).
     if select.group_by.is_empty() == false
         || select.fields.iter().any(|f| expr_has_aggregate(&f.expr))
-        || select
-            .having
-            .as_ref()
-            .is_some_and(expr_has_aggregate)
+        || select.having.as_ref().is_some_and(expr_has_aggregate)
     {
         return Some(select.fields.iter().map(|f| f.expr.clone()).collect());
     }
@@ -174,9 +171,7 @@ fn push_refs_as_columns(expr: &ExprNode, out: &mut Vec<ExprNode>) {
 
 pub(crate) fn expr_has_aggregate(expr: &ExprNode) -> bool {
     match expr {
-        ExprNode::Func(f) => {
-            is_aggregate_name(&f.name) || f.args.iter().any(expr_has_aggregate)
-        }
+        ExprNode::Func(f) => is_aggregate_name(&f.name) || f.args.iter().any(expr_has_aggregate),
         ExprNode::Binary(b) => expr_has_aggregate(&b.left) || expr_has_aggregate(&b.right),
         ExprNode::Unary(u) => expr_has_aggregate(&u.expr),
         ExprNode::Cast(c) => expr_has_aggregate(&c.expr),
@@ -234,7 +229,10 @@ fn simple_table_keys(
     let (db, name) = table.qualified(current_db);
     let info = is.table_by_name(&db, &name)?;
     let alias = table.name.clone();
-    let stars = select.fields.iter().any(|f| star_matches(&f.expr, Some(&alias)));
+    let stars = select
+        .fields
+        .iter()
+        .any(|f| star_matches(&f.expr, Some(&alias)));
     if stars {
         // All visible columns, in table order; the handle optimization below
         // still narrows it to the primary key when one exists.
@@ -322,11 +320,7 @@ fn collect_query_refs(select: &SelectStmt) -> Vec<(Option<String>, String)> {
     out
 }
 
-fn join_schema_columns(
-    select: &SelectStmt,
-    is: &InfoSchema,
-    current_db: &str,
-) -> Vec<ExprNode> {
+fn join_schema_columns(select: &SelectStmt, is: &InfoSchema, current_db: &str) -> Vec<ExprNode> {
     let mut refs = collect_query_refs(select);
     // Unqualified columns cannot be attributed reliably without full name
     // resolution; keep them out of the per-table schema walk.
@@ -343,7 +337,18 @@ fn join_schema_columns(
             // Derived table: expose the CTE/seed field names.
             let derived_cols = derived_columns(select, &alias);
             for name in derived_cols {
-                if has_star || refs.iter().any(|(t, n)| t.as_deref().is_some_and(|q| qualifies(Some(&q.to_string()), &table.name, table.resolve_name(), &alias)) && n.eq_ignore_ascii_case(&name)) {
+                if has_star
+                    || refs.iter().any(|(t, n)| {
+                        t.as_deref().is_some_and(|q| {
+                            qualifies(
+                                Some(&q.to_string()),
+                                &table.name,
+                                table.resolve_name(),
+                                &alias,
+                            )
+                        }) && n.eq_ignore_ascii_case(&name)
+                    })
+                {
                     out.push(column(&alias, &name));
                 }
             }
@@ -353,9 +358,14 @@ fn join_schema_columns(
             let needed = has_star
                 || refs.iter().any(|(t, n)| {
                     n.eq_ignore_ascii_case(&col)
-                        && t
-                            .as_deref()
-                            .is_some_and(|q| qualifies(Some(&q.to_string()), &table.name, table.resolve_name(), &alias))
+                        && t.as_deref().is_some_and(|q| {
+                            qualifies(
+                                Some(&q.to_string()),
+                                &table.name,
+                                table.resolve_name(),
+                                &alias,
+                            )
+                        })
                 });
             if needed {
                 out.push(column(&alias, &col));
@@ -367,7 +377,9 @@ fn join_schema_columns(
 
 fn qualifies(table: Option<&String>, name: &str, physical: &str, alias: &str) -> bool {
     let Some(t) = table else { return false };
-    t.eq_ignore_ascii_case(name) || t.eq_ignore_ascii_case(physical) || t.eq_ignore_ascii_case(alias)
+    t.eq_ignore_ascii_case(name)
+        || t.eq_ignore_ascii_case(physical)
+        || t.eq_ignore_ascii_case(alias)
 }
 
 fn table_columns(
@@ -417,7 +429,9 @@ fn column(table: &str, name: &str) -> ExprNode {
 fn is_star_expr(expr: &ExprNode) -> bool {
     match expr {
         ExprNode::Column(c) => c.name == "*",
-        ExprNode::Value(v) => matches!(&v.datum, Datum::Bytes(b) if b == b"*" || b.ends_with(b".*")),
+        ExprNode::Value(v) => {
+            matches!(&v.datum, Datum::Bytes(b) if b == b"*" || b.ends_with(b".*"))
+        }
         _ => false,
     }
 }

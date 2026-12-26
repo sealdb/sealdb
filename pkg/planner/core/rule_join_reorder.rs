@@ -126,12 +126,13 @@ pub fn reorder_hash_join_with_row_sizes(
     }
 }
 
-
 fn join_on_has_equality(on: &sealdb_parser::ast::ExprNode) -> bool {
     use sealdb_parser::ast::expressions::ExprNode;
     match on {
         ExprNode::Binary(b) => {
-            b.op == sealdb_parser::opcode::Op::Eq || join_on_has_equality(&b.left) || join_on_has_equality(&b.right)
+            b.op == sealdb_parser::opcode::Op::Eq
+                || join_on_has_equality(&b.left)
+                || join_on_has_equality(&b.right)
         }
         ExprNode::Unary(u) => join_on_has_equality(&u.expr),
         ExprNode::Cast(c) => join_on_has_equality(&c.expr),

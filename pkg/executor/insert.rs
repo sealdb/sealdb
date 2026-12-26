@@ -374,7 +374,10 @@ impl InsertExec {
                         .iter()
                         .filter(|c| !c.hidden)
                         .nth(base.len().saturating_sub(1))
-                        .filter(|c| c.generated_expr.is_some() && base.len() == info.columns.iter().filter(|c| !c.hidden).count())
+                        .filter(|c| {
+                            c.generated_expr.is_some()
+                                && base.len() == info.columns.iter().filter(|c| !c.hidden).count()
+                        })
                     {
                         return Err(Error::new(
                             ERR_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN,
@@ -397,17 +400,12 @@ impl InsertExec {
                             ));
                         }
                     }
-                } else if let Some(name) = self
-                    .stmt
-                    .columns
-                    .iter()
-                    .find(|name| {
-                        info.columns
-                            .iter()
-                            .find(|c| c.name.o().eq_ignore_ascii_case(name))
-                            .is_some_and(|c| c.generated_expr.is_some())
-                    })
-                {
+                } else if let Some(name) = self.stmt.columns.iter().find(|name| {
+                    info.columns
+                        .iter()
+                        .find(|c| c.name.o().eq_ignore_ascii_case(name))
+                        .is_some_and(|c| c.generated_expr.is_some())
+                }) {
                     let col = info
                         .columns
                         .iter()
@@ -1153,10 +1151,7 @@ fn apply_on_duplicate_assignments(
 
 /// Replace `DEFAULT(col)` calls inside an expression with the referenced
 /// column's default datum (NULL for a generated column).
-fn replace_default_exprs(
-    expr: &mut ExprNode,
-    info: &sealdb_meta::TableInfo,
-) -> Result<()> {
+fn replace_default_exprs(expr: &mut ExprNode, info: &sealdb_meta::TableInfo) -> Result<()> {
     if let Some(name) = default_column_arg(expr) {
         let col = info
             .columns
@@ -1496,10 +1491,7 @@ fn expr_has_complex_subquery(expr: &ExprNode) -> bool {
     fn query_has_nested(query: &ResultSetNode) -> bool {
         fn select_has(select: &SelectStmt) -> bool {
             select.fields.iter().any(|f| f.expr.has_subquery())
-                || select
-                    .selection
-                    .as_ref()
-                    .is_some_and(|e| e.has_subquery())
+                || select.selection.as_ref().is_some_and(|e| e.has_subquery())
                 || select.having.as_ref().is_some_and(|e| e.has_subquery())
                 || select.group_by.iter().any(|e| e.has_subquery())
                 || select.order_by.iter().any(|i| i.expr.has_subquery())
@@ -1507,16 +1499,13 @@ fn expr_has_complex_subquery(expr: &ExprNode) -> bool {
         match query {
             ResultSetNode::Select(select) => select_has(select),
             ResultSetNode::SetOpr(set) => {
-                select_has(&set.first)
-                    || set.rest.iter().any(|(_, select)| select_has(select))
+                select_has(&set.first) || set.rest.iter().any(|(_, select)| select_has(select))
             }
         }
     }
     match expr {
         ExprNode::Exists(e) => query_has_nested(&e.query),
-        ExprNode::InSubquery(s) => {
-            expr_has_complex_subquery(&s.expr) || query_has_nested(&s.query)
-        }
+        ExprNode::InSubquery(s) => expr_has_complex_subquery(&s.expr) || query_has_nested(&s.query),
         ExprNode::ScalarSubquery(s) => query_has_nested(&s.query),
         ExprNode::QuantifiedCmp(c) => {
             expr_has_complex_subquery(&c.expr) || query_has_nested(&c.query)
@@ -1540,10 +1529,12 @@ fn expr_has_complex_subquery(expr: &ExprNode) -> bool {
         }
         ExprNode::IsNull(i) => expr_has_complex_subquery(&i.expr),
         ExprNode::Case(c) => {
-            c.operand.as_ref().is_some_and(|e| expr_has_complex_subquery(e))
-                || c.when_then.iter().any(|(w, t)| {
-                    expr_has_complex_subquery(w) || expr_has_complex_subquery(t)
-                })
+            c.operand
+                .as_ref()
+                .is_some_and(|e| expr_has_complex_subquery(e))
+                || c.when_then
+                    .iter()
+                    .any(|(w, t)| expr_has_complex_subquery(w) || expr_has_complex_subquery(t))
                 || c.else_expr
                     .as_ref()
                     .is_some_and(|e| expr_has_complex_subquery(e))
@@ -1886,10 +1877,7 @@ fn column_default_raw_value(col: &sealdb_meta::ColumnInfo) -> Result<Datum> {
                     .as_deref()
                     .and_then(|elems| elems.first())
             {
-                return Ok(Datum::Enum(EnumValue::new(
-                    first.clone().into_bytes(),
-                    1,
-                )));
+                return Ok(Datum::Enum(EnumValue::new(first.clone().into_bytes(), 1)));
             }
             if col.field_type.tp == TYPE_SET {
                 return Ok(Datum::Enum(EnumValue::new(Vec::new(), 0)));
@@ -2701,11 +2689,7 @@ fn cast_for_column_impl(v: &Datum, col: &sealdb_meta::ColumnInfo, binary: bool) 
                 // Non-strict overflow saturates to the widest value the column
                 // can hold (`BIT(16)` → 0xFFFF), not the low-order bits.
                 let width = ((m as usize).div_ceil(8)).clamp(1, 8);
-                let max = if m >= 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << m) - 1
-                };
+                let max = if m >= 64 { u64::MAX } else { (1u64 << m) - 1 };
                 return Ok(Datum::Bit(max.to_be_bytes()[8 - width..].to_vec()));
             }
             BitAssignment::WrongValue(shown) => {
@@ -3178,9 +3162,7 @@ fn check_bit_assignment(d: &Datum, m: i32) -> BitAssignment {
         Datum::U64(v) => bit_numeric_assignment(i128::from(*v), m),
         Datum::Year(v) => bit_numeric_assignment(i128::from(*v), m),
         Datum::Bool(v) => bit_numeric_assignment(i128::from(u64::from(*v)), m),
-        Datum::F64(v) if v.is_finite() => {
-            bit_numeric_assignment(v.trunc() as i128, m)
-        }
+        Datum::F64(v) if v.is_finite() => bit_numeric_assignment(v.trunc() as i128, m),
         Datum::Decimal(d) => {
             let n = d
                 .to_string()
@@ -3433,10 +3415,7 @@ fn checked_int(v: i128, col: &sealdb_meta::ColumnInfo) -> Result<Datum> {
     {
         // TiDB reports an overflowing `INSERT ... SELECT` into an
         // `AUTO_INCREMENT` column with the unformatted 1690 format string.
-        sealdb_expression::note_warning(
-            ERR_DATA_OUT_OF_RANGE,
-            "%s value is out of range in '%s'",
-        );
+        sealdb_expression::note_warning(ERR_DATA_OUT_OF_RANGE, "%s value is out of range in '%s'");
     } else {
         sealdb_expression::note_warning(ERR_WARN_DATA_OUT_OF_RANGE, msg);
     }
@@ -3632,11 +3611,7 @@ fn cast_enum_set(v: &Datum, ft: &FieldType, col: &str) -> Result<Datum> {
             // `ON DUPLICATE KEY UPDATE` re-casts the inserted row) reports the
             // truncation warning again, like a fresh invalid value.
             if matches!(v, Datum::Enum(e) if e.number == 0) {
-                return invalid_enum_set_value(
-                    v,
-                    col,
-                    Datum::Enum(EnumValue::new(Vec::new(), 0)),
-                );
+                return invalid_enum_set_value(v, col, Datum::Enum(EnumValue::new(Vec::new(), 0)));
             }
             return Ok(Datum::Enum(EnumValue::new(Vec::new(), 0)));
         }

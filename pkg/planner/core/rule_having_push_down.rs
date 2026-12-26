@@ -635,8 +635,15 @@ fn expr_has_agg(expr: &ExprNode) -> bool {
 fn is_agg_name(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
-        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
-            | "ANY_VALUE" | "APPROX_PERCENTILE"
+        "COUNT"
+            | "SUM"
+            | "AVG"
+            | "MIN"
+            | "MAX"
+            | "JSON_ARRAYAGG"
+            | "JSON_OBJECTAGG"
+            | "ANY_VALUE"
+            | "APPROX_PERCENTILE"
     )
 }
 
@@ -820,10 +827,12 @@ fn push_through_agg(
             cop_info,
             est_rows,
             child,
+            pushed_partial,
         } => PhysicalPlan::HashAgg {
             info,
             cop_info,
             est_rows,
+            pushed_partial,
             child: Box::new(predicate_push_down(*child, filter, is, current_db)),
         },
         PhysicalPlan::StreamAgg {
@@ -890,6 +899,7 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan) -> PhysicalPlan {
             cop_info,
             est_rows,
             child,
+            pushed_partial,
         } => {
             let child = refresh_having_agg_est(*child);
             let est_rows = agg_over_join_est(&info, &child).unwrap_or(est_rows);
@@ -897,6 +907,7 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan) -> PhysicalPlan {
                 info,
                 cop_info,
                 est_rows,
+                pushed_partial,
                 child: Box::new(child),
             }
         }
@@ -963,6 +974,7 @@ fn set_agg_est(plan: PhysicalPlan, est: f64) -> PhysicalPlan {
             info,
             cop_info,
             child,
+            pushed_partial,
             ..
         } => {
             let est = agg_over_join_est(&info, &child).unwrap_or(est);
@@ -971,6 +983,7 @@ fn set_agg_est(plan: PhysicalPlan, est: f64) -> PhysicalPlan {
                 cop_info,
                 est_rows: est,
                 child,
+                pushed_partial,
             }
         }
         PhysicalPlan::StreamAgg {
@@ -1013,10 +1026,12 @@ fn set_reader_filtered_est(plan: PhysicalPlan, below_est: f64) -> PhysicalPlan {
             cop_info,
             est_rows,
             child,
+            pushed_partial,
         } => PhysicalPlan::HashAgg {
             info,
             cop_info,
             est_rows,
+            pushed_partial,
             child: Box::new(set_reader_filtered_est(*child, below_est)),
         },
         PhysicalPlan::Projection { exprs, child, .. } => PhysicalPlan::Projection {

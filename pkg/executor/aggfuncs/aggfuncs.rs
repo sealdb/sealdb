@@ -1,5 +1,7 @@
 use sealdb_errno::{ERR_JSON_DOCUMENT_NULL_KEY, Error, Result};
-use sealdb_expression::evaluator::{json_object_key_from_expr, json_serialize_datum, json_value_from_expr};
+use sealdb_expression::evaluator::{
+    json_object_key_from_expr, json_serialize_datum, json_value_from_expr,
+};
 use sealdb_parser::ast::expressions::ExprNode;
 use sealdb_types::Datum;
 use sealdb_util::collate::{CollateMode, key_bytes};
@@ -190,8 +192,7 @@ impl JsonArrayAgg {
 impl AggFunc for JsonArrayAgg {
     fn update(&mut self, value: Option<&Datum>) -> Result<()> {
         let datum = value.cloned().unwrap_or(Datum::Null);
-        self.items
-            .push(json_value_from_expr(&self.arg, &datum));
+        self.items.push(json_value_from_expr(&self.arg, &datum));
         Ok(())
     }
 

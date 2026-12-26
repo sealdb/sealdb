@@ -616,8 +616,7 @@ impl UpdateExec {
                 } else {
                     resolve_partition_ids(info, &join.right.partition_names)?
                 };
-                if !targets.is_empty()
-                    && !check_partition_target(info, &values, &targets, ignore)?
+                if !targets.is_empty() && !check_partition_target(info, &values, &targets, ignore)?
                 {
                     continue;
                 }
@@ -681,9 +680,7 @@ impl UpdateExec {
             .flat_map(|((table, cols), rowid)| {
                 cols.iter()
                     .map(|c| qualified_column_label(table, c))
-                    .chain(
-                        rowid.then(|| qualified_column_label(table, "_tidb_rowid")),
-                    )
+                    .chain(rowid.then(|| qualified_column_label(table, "_tidb_rowid")))
                     .collect::<Vec<_>>()
             })
             .collect();
@@ -870,8 +867,7 @@ impl UpdateExec {
                     })
                     .unwrap_or(&[]);
                 let targets = resolve_partition_ids(&info, partition_names)?;
-                if !targets.is_empty()
-                    && !check_partition_target(&info, &values, &targets, ignore)?
+                if !targets.is_empty() && !check_partition_target(&info, &values, &targets, ignore)?
                 {
                     continue;
                 }
@@ -901,6 +897,7 @@ pub(crate) fn scan_dml_side(
     lock: RowLock,
 ) -> Result<(Vec<String>, Vec<ScannedRow>, Option<TableInfo>)> {
     if let Some(with) = with
+        && table.schema.as_deref().is_none_or(str::is_empty)
         && with.find(&table.name).is_some()
     {
         let out = eval_named_cte(&table.name, with, domain, current_db, txn)?;
@@ -966,8 +963,18 @@ pub(crate) fn dml_row_lock(txn: &TxnHandle) -> Result<RowLock> {
 /// An aliased factor is only addressable by its alias (`DELETE t1 FROM t1 AS a`
 /// is an unknown table in TiDB).
 pub(crate) fn table_matches(target: &TableName, source: &TableName, current_db: &str) -> bool {
+    // An aliased table factor is addressable in a multi-table DELETE only by
+    // its alias, and the alias cannot be schema-qualified.
+    if source.physical.is_some() {
+        return target.schema.as_deref().map_or(true, str::is_empty)
+            && target.name.eq_ignore_ascii_case(&source.name);
+    }
     let (target_schema, target_name) = target.qualified(current_db);
-    let source_schema = source.schema.as_deref().unwrap_or(current_db);
+    let source_schema = source
+        .schema
+        .as_deref()
+        .filter(|schema| !schema.is_empty())
+        .unwrap_or(current_db);
     source_schema.eq_ignore_ascii_case(&target_schema)
         && source.name.eq_ignore_ascii_case(&target_name)
 }
@@ -1657,13 +1664,23 @@ fn reject_derived_assignments(
 ) -> Result<()> {
     for item in assignments {
         let idx = find_schema_index(schema, item.table.as_deref(), &item.column)?;
-        let Some((alias, _, _)) = tables
+        let owner = tables
             .iter()
-            .find(|(_, info, offset)| idx >= *offset && idx < *offset + info.columns.len())
-        else {
-            continue;
+            .find(|(_, info, offset)| idx >= *offset && idx < *offset + info.columns.len());
+        let target = match owner {
+            Some((alias, info, _)) => info.is_view().then(|| (*alias).to_string()),
+            // Derived/CTE sides have no TableInfo entry, so recover the arm
+            // alias from the qualified schema label (`t.a`).
+            None => schema.get(idx).and_then(|label| {
+                let qualifier = label.rsplit_once('.').map(|(q, _)| q)?;
+                let short = qualifier.rsplit('.').next().unwrap_or(qualifier);
+                derived
+                    .iter()
+                    .find(|name| name.eq_ignore_ascii_case(short))
+                    .cloned()
+            }),
         };
-        if derived.iter().any(|name| name.eq_ignore_ascii_case(alias)) {
+        if let Some(alias) = target {
             return Err(Error::new(
                 ERR_NON_UPDATABLE_TABLE,
                 format!("The target table {alias} of the UPDATE is not updatable"),
@@ -1831,6 +1848,9 @@ fn find_default_column<'a>(
 ) -> Result<&'a ColumnInfo> {
     if let Some(table) = table
         && !table.eq_ignore_ascii_case(info.name.o())
+        && !table
+            .rsplit_once('.')
+            .is_some_and(|(_, bare)| bare.eq_ignore_ascii_case(info.name.o()))
     {
         return Err(Error::new(
             ERR_BAD_FIELD,
@@ -2201,7 +2221,18 @@ pub(crate) fn enforce_truncating_comparisons(
         return Ok(());
     };
     let mut messages = Vec::new();
-    collect_truncating(info, filter, &mut messages);
+    if matches!(
+        filter,
+        sealdb_parser::ast::ExprNode::Value(_)
+            | sealdb_parser::ast::ExprNode::Func(_)
+            | sealdb_parser::ast::ExprNode::Cast(_)
+    ) {
+        if let Some(message) = standalone_truthiness_truncation(filter) {
+            messages.push(message);
+        }
+    } else {
+        collect_truncating(info, filter, &mut messages);
+    }
     // TiDB only reports the 1292 in strict DML: a non-strict session compares
     // the truncated value silently (`update sc set a = 4 where a > '1x'`).
     if !ignore
@@ -2256,6 +2287,32 @@ fn collect_truncating(
             }
         }
         _ => {}
+    }
+}
+
+/// A standalone string predicate is coerced to DOUBLE for its truth value;
+/// strict DML rejects any non-null result that is not a number (1292),
+/// including `from_base64('')` (empty string) but not `from_base64('xx')`
+/// (NULL).
+fn standalone_truthiness_truncation(expr: &sealdb_parser::ast::ExprNode) -> Option<String> {
+    let evaluated = if let sealdb_parser::ast::ExprNode::Value(value) = expr {
+        Some(value.datum.clone())
+    } else {
+        sealdb_expression::eval_expr(expr).ok()
+    }?;
+    if evaluated.is_null() {
+        return None;
+    }
+    match &evaluated {
+        Datum::Bytes(bytes) | Datum::Bit(bytes) => {
+            let text = String::from_utf8_lossy(bytes);
+            if text.trim().parse::<f64>().is_err() {
+                Some(format!("Truncated incorrect DOUBLE value: '{text}'"))
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 

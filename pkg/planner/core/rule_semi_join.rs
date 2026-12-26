@@ -109,11 +109,13 @@ pub fn rewrite_semi_join_ctx(
             info,
             cop_info,
             est_rows,
+            pushed_partial,
         } => PhysicalPlan::HashAgg {
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
             info,
             cop_info,
             est_rows,
+            pushed_partial,
         },
         PhysicalPlan::StreamAgg {
             child,
@@ -269,13 +271,8 @@ fn rewrite_apply(
                 // the null-aware semantics and are not emitted on either side.
                 if spec.tp == JoinType::Anti
                     && spec.on.split_cnf().iter().any(is_not_in_marker)
-                    && let Some(naaj) = null_aware_anti_from_spec(
-                        plan.clone(),
-                        &spec,
-                        &left_table,
-                        is,
-                        current_db,
-                    )
+                    && let Some(naaj) =
+                        null_aware_anti_from_spec(plan.clone(), &spec, &left_table, is, current_db)
                 {
                     plan = naaj;
                     continue;
@@ -434,7 +431,9 @@ fn null_aware_anti_from_spec(
         if is_not_in_marker(&part)
             || matches!(
                 &part,
-                ExprNode::Value(ValueExpr { datum: Datum::Bytes(_) })
+                ExprNode::Value(ValueExpr {
+                    datum: Datum::Bytes(_)
+                })
             )
         {
             continue;
@@ -445,10 +444,10 @@ fn null_aware_anti_from_spec(
             && col_table(&bin.left).is_some()
             && col_table(&bin.right).is_some()
         {
-            let left_is_inner = col_table(&bin.left)
-                .is_some_and(|t| t.eq_ignore_ascii_case(&spec.right_table));
-            let right_is_inner = col_table(&bin.right)
-                .is_some_and(|t| t.eq_ignore_ascii_case(&spec.right_table));
+            let left_is_inner =
+                col_table(&bin.left).is_some_and(|t| t.eq_ignore_ascii_case(&spec.right_table));
+            let right_is_inner =
+                col_table(&bin.right).is_some_and(|t| t.eq_ignore_ascii_case(&spec.right_table));
             if left_is_inner != right_is_inner {
                 as_key = Some(if left_is_inner {
                     (bin.right.as_ref().clone(), bin.left.as_ref().clone())
@@ -473,10 +472,7 @@ fn null_aware_anti_from_spec(
             Some((&spec.right_table, &spec.right_physical)),
         ));
     }
-    let mut info = format!(
-        "Null-aware anti semi join, equal:[{}]",
-        eqs.join(" ")
-    );
+    let mut info = format!("Null-aware anti semi join, equal:[{}]", eqs.join(" "));
     if !residual.is_empty() {
         info.push_str(", other cond:");
         info.push_str(
@@ -554,12 +550,12 @@ fn null_aware_covering_build(
     if needed.is_empty() {
         return None;
     }
-    let info = is.table_by_name(current_db, &spec_physical_table(table).unwrap_or_else(|| table.clone()))?;
+    let info = is.table_by_name(
+        current_db,
+        &spec_physical_table(table).unwrap_or_else(|| table.clone()),
+    )?;
     let index = info.indices.iter().find(|idx| {
-        !idx.primary
-            && !idx.invisible
-            && !idx.columns.is_empty()
-            && info.index_covers(idx, &needed)
+        !idx.primary && !idx.invisible && !idx.columns.is_empty() && info.index_covers(idx, &needed)
     })?;
     Some(PhysicalPlan::IndexReader {
         table: table.clone(),
@@ -781,10 +777,12 @@ fn natural_index_merge_spec_join(
         .columns
         .iter()
         .find(|col| col.name.o().eq_ignore_ascii_case(&right_col))?;
-    let not_null =
-        right_column.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0;
+    let not_null = right_column.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0;
     let table_stats = stats
-        .and_then(|h| h.table(current_db, &right_phys).or_else(|| h.table(current_db, &right_alias)))
+        .and_then(|h| {
+            h.table(current_db, &right_phys)
+                .or_else(|| h.table(current_db, &right_alias))
+        })
         .filter(super::plan_cost::has_real_stats);
     let (scan_rows, agg_rows) = match table_stats {
         Some(t) => {
@@ -792,7 +790,8 @@ fn natural_index_merge_spec_join(
             let scan_rows = if not_null {
                 count
             } else {
-                t.column_not_null_count(&right_col).map_or(count, |nn| nn as f64)
+                t.column_not_null_count(&right_col)
+                    .map_or(count, |nn| nn as f64)
             };
             let agg_rows = t
                 .column_ndv(&right_col)
@@ -835,9 +834,7 @@ fn natural_index_merge_spec_join(
         name: right_col.clone(),
     });
     let qual = explain_semi_col(&col, Some((&right_alias, &right_phys)));
-    let info = format!(
-        "group by:{qual}, funcs:firstrow({qual})->{qual}"
-    );
+    let info = format!("group by:{qual}, funcs:firstrow({qual})->{qual}");
     let cop_info = format!("group by:{qual}, ");
     let right = PhysicalPlan::stream_agg(reader, info, cop_info, agg_rows);
     let left_q = format!("{current_db}.{left_phys}.{left_key}");
@@ -1692,8 +1689,15 @@ fn expr_has_agg(expr: &ExprNode) -> bool {
 fn is_agg_name(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
-        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
-            | "ANY_VALUE" | "APPROX_PERCENTILE"
+        "COUNT"
+            | "SUM"
+            | "AVG"
+            | "MIN"
+            | "MAX"
+            | "JSON_ARRAYAGG"
+            | "JSON_OBJECTAGG"
+            | "ANY_VALUE"
+            | "APPROX_PERCENTILE"
     )
 }
 
@@ -2523,7 +2527,10 @@ fn from_in(
     }
     equal_keys.push(equal.clone());
     let cond_exprs = equal_keys.clone();
-    let cond_exprs = cond_exprs.into_iter().chain(residual.iter().cloned()).collect::<Vec<_>>();
+    let cond_exprs = cond_exprs
+        .into_iter()
+        .chain(residual.iter().cloned())
+        .collect::<Vec<_>>();
     let (right_nulls, left_nulls) = if not {
         (None, None)
     } else {
@@ -3212,8 +3219,7 @@ fn split_semi_pred(selection: &ExprNode, inner: &str) -> Option<(ExprNode, Optio
             // lists even when the subquery wrote `t2.c = t1.c`.
             let item = match item {
                 ExprNode::Binary(mut bin)
-                    if col_table(&bin.left)
-                        .is_some_and(|t| t.eq_ignore_ascii_case(inner))
+                    if col_table(&bin.left).is_some_and(|t| t.eq_ignore_ascii_case(inner))
                         && col_table(&bin.right)
                             .is_some_and(|t| !t.eq_ignore_ascii_case(inner)) =>
                 {
@@ -3434,11 +3440,13 @@ pub fn rewrite_semi_join_agg(
             info,
             cop_info,
             est_rows,
+            pushed_partial,
         } => PhysicalPlan::HashAgg {
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
             info,
             cop_info,
             est_rows,
+            pushed_partial,
         },
         PhysicalPlan::IndexJoin {
             info,

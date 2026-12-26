@@ -142,6 +142,7 @@ pub fn eval_named_cte(
         with_rollup: false,
         having: None,
         order_by: Vec::new(),
+        named_windows: Vec::new(),
         limit: None,
         offset: None,
         distinct: false,

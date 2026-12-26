@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 241,
+      "green": 242,
       "in_progress": 1,
       "local": 9,
-      "pending": 2
+      "pending": 1
     },
     "by_wave": {
       "D": 2,
@@ -2026,7 +2026,7 @@
     {
       "name": "planner/core/integration",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/integration.test",
       "result": "r/planner/core/integration.result",
       "has_result": true,
@@ -2592,16 +2592,6 @@
       "has_result": true,
       "skip_tikv": true,
       "owner_hint": "local"
-    },
-    {
-      "name": "local/zzdebug",
-      "wave": "local",
-      "status": "local",
-      "test": "t/local/zzdebug.test",
-      "result": "r/local/zzdebug.result",
-      "has_result": true,
-      "skip_tikv": false,
-      "owner_hint": "debug"
     }
   ]
 }

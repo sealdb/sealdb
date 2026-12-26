@@ -193,7 +193,9 @@ impl AggFunc for GroupConcat {
                 let mut i = heap.len() - 1;
                 while i > 0 {
                     let parent = (i - 1) / 2;
-                    if self.compare_keys(&heap[i].0, &heap[parent].0) != Ordering::Greater {
+                    // TiDB's heap sifts equal keys up too; those swaps decide
+                    // the order equal-key rows come back in after sorting.
+                    if self.compare_keys(&heap[i].0, &heap[parent].0) == Ordering::Less {
                         break;
                     }
                     heap.swap(i, parent);

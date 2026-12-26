@@ -62,10 +62,12 @@ fn validate_bit_in_list(
             ExprNode::Unary(u) if u.op == Op::UnaryMinus => {
                 matches!(u.expr.as_ref(), ExprNode::Value(_))
             }
-            ExprNode::Value(v) => matches!(
-                v.datum,
-                Datum::I64(n) if n < 0
-            ) || matches!(v.datum, Datum::Decimal(_)),
+            ExprNode::Value(v) => {
+                matches!(
+                    v.datum,
+                    Datum::I64(n) if n < 0
+                ) || matches!(v.datum, Datum::Decimal(_))
+            }
             _ => false,
         }
     }
@@ -101,6 +103,59 @@ fn validate_bit_in_list(
 /// the FROM clause. TiDB raises `Unknown table '<name>' in locking clause`
 /// (1109) when a target is missing, and emits a warning when the base table
 /// name is used for an aliased table.
+/// Resolve unqualified column names in a single-table `WHERE` clause before
+/// constant folding can discard the predicate (`WHERE 0 AND c = 10`), which
+/// would otherwise hide `Unknown column 'c' in 'where clause'` (1054).
+fn validate_simple_where_columns(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Result<()> {
+    let Some(is) = is else {
+        return Ok(());
+    };
+    if select.with.is_some()
+        || select.from_item.is_some()
+        || !select.joins.is_empty()
+        || select.selection.as_ref().is_some_and(|s| s.has_subquery())
+    {
+        return Ok(());
+    }
+    let Some(table) = select.from.as_ref() else {
+        return Ok(());
+    };
+    let Some(selection) = select.selection.as_ref() else {
+        return Ok(());
+    };
+    let schema = table
+        .schema
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(current_db);
+    let Some(info) = is.table_by_name(schema, table.resolve_name()) else {
+        return Ok(());
+    };
+    for (qualifier, name) in selection.referenced_columns() {
+        if qualifier.is_some() {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("_tidb_rowid") {
+            continue;
+        }
+        if !info
+            .columns
+            .iter()
+            .any(|column| column.name.o().eq_ignore_ascii_case(&name))
+        {
+            return Err(Error::new(
+                ERR_BAD_FIELD,
+                format!("Unknown column '{name}' in 'where clause'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_for_update_of(select: &SelectStmt, current_db: &str) -> Result<()> {
     if select.lock_of.is_empty() {
         return Ok(());
@@ -264,6 +319,7 @@ impl PlanBuilder {
         match stmt {
             Statement::Select(select) => {
                 validate_bit_in_list(select, is, current_db)?;
+                validate_simple_where_columns(select, is, current_db)?;
                 validate_for_update_of(select, current_db)?;
                 // Aggregate output columns left by `AggregationEliminator` need
                 // a residual output Projection (`MIN(c)` → `Projection col->Column#N`).
@@ -778,7 +834,7 @@ impl PlanBuilder {
                     // Aliased `FROM cte AS a`: join_side remaps physical↔alias;
                     // single-table path must too or build_cte_plan misses the CTE
                     // (TiDB cte suite: `from cte_8932 as cte_as_8960` → was 1146).
-                    if named_cte(select.with.as_ref(), from.resolve_name()) {
+                    if table_refs_named_cte(select.with.as_ref(), from) {
                         let mut cte_from = from.clone();
                         if from.physical.is_some() {
                             cte_from.name = from.resolve_name().to_string();
@@ -961,9 +1017,6 @@ impl PlanBuilder {
                 }
                 let mut stream_keep_order = false;
                 if needs_hash_agg(select) {
-                    if needs_window(select) {
-                        return Err(sealdb_errno::Error::unsupported("GROUP BY with window"));
-                    }
                     let (agg, keep_order) = match is
                         .and_then(|is| global_index_agg_plan(select, &plan, is, current_db))
                     {
@@ -1889,7 +1942,10 @@ impl PlanBuilder {
                 // themselves instead of the set-op output.
                 let stable_result = take_stable_result_mode() && !in_dml_source();
                 if std::env::var_os("SEALDB_DEBUG_SETOP").is_some() {
-                    eprintln!("SETOP stable={stable_result} rest={:?}", set.rest.iter().map(|(o, _)| o).collect::<Vec<_>>());
+                    eprintln!(
+                        "SETOP stable={stable_result} rest={:?}",
+                        set.rest.iter().map(|(o, _)| o).collect::<Vec<_>>()
+                    );
                     eprintln!(
                         "SETOP first={:?} rest={:?} order={:?} limit={:?}",
                         set.first.fields, set.rest, set.order_by, set.limit
@@ -1945,10 +2001,7 @@ impl PlanBuilder {
                 let stable_intersect = stable_result
                     && set.order_by.is_empty()
                     && set.rest.len() == 1
-                    && matches!(
-                        set.rest[0].0,
-                        SetOprType::Intersect | SetOprType::Except
-                    );
+                    && matches!(set.rest[0].0, SetOprType::Intersect | SetOprType::Except);
                 let plan = build_set_op_plan(
                     arms,
                     Some(&arm_selects),
@@ -1967,10 +2020,7 @@ impl PlanBuilder {
                             .collect();
                         Some(cols.join(", "))
                     } else if stable_intersect
-                        && matches!(
-                            set.rest[0].0,
-                            SetOprType::Intersect | SetOprType::Except
-                        )
+                        && matches!(set.rest[0].0, SetOprType::Intersect | SetOprType::Except)
                     {
                         select_output_columns_extended(&set.first, current_db, is, 0)
                             .map(|(_, refs, _)| refs.join(", "))
@@ -2054,6 +2104,7 @@ fn dml_scan_select(
         with_rollup: false,
         having: None,
         order_by: Vec::new(),
+        named_windows: Vec::new(),
         limit: None,
         offset: None,
         distinct: false,
@@ -2839,6 +2890,7 @@ impl PlanBuilder {
             info: format!("group by:{t2_col}, funcs:count(1)->Column#7"),
             cop_info: String::new(),
             est_rows: 8.0,
+            pushed_partial: false,
         };
         let outer_reader = reader(outer, format!("eq({t1_col}, {constant})"));
         let join = PhysicalPlan::HashJoin {
@@ -2969,6 +3021,13 @@ impl PlanBuilder {
             return Ok(None);
         }
         if from.schema.is_some() {
+            // A schema-qualified reference is a base table; derived-table
+            // aliases materialised as inline CTEs (e.g. multi-table UPDATE
+            // targets) must not shadow `db.t`.
+            let schema_db = from.schema.as_deref().unwrap_or(current_db);
+            if is.is_some_and(|schema| schema.table_by_name(schema_db, &from.name).is_some()) {
+                return Ok(None);
+            }
             return Err(Error::unsupported("qualified CTE name"));
         }
         let mut seed_select = with.seed_select(&from.name)?;
@@ -3095,13 +3154,19 @@ impl PlanBuilder {
         // so `cte2 as c1 … WHERE c2.col_2` resolves (TiDB CTE output names).
         let columns = {
             let listed = cte.map(|cte| cte.col_name_list.clone()).unwrap_or_default();
-            if listed.is_empty()
-                && !is_star_select(&seed_select)
-                && !seed_select.fields.iter().any(|f| is_star_field(&f.expr))
-            {
+            let has_star = seed_select.fields.iter().any(|f| is_star_field(&f.expr));
+            if listed.is_empty() && !has_star {
                 // Non-star seeds: AS aliases / column names become CTE output names.
                 // `SELECT *` keeps empty here so CTEExec inherits expanded seed schema.
                 cte_seed_output_names(&seed_select)
+            } else if listed.is_empty()
+                && !is_star_select(&seed_select)
+                && seed_select.fields.len() > 1
+                && has_star
+            {
+                // Mixed `SELECT t.*, expr`: expand the star so CTE output names
+                // cover both the inherited columns and the computed aliases.
+                select_expanded_output_names(&seed_select, is, current_db, 0).unwrap_or_default()
             } else {
                 listed
             }
@@ -3757,9 +3822,7 @@ impl PlanBuilder {
         } else {
             select
         };
-        if let Some(plan) =
-            self.build_empty_ne_null_equi_merge_join(select, is, current_db)?
-        {
+        if let Some(plan) = self.build_empty_ne_null_equi_merge_join(select, is, current_db)? {
             return Ok(plan);
         }
         // STRAIGHT_JOIN / /*+ MERGE_JOIN(...) */ freeze join order and prefer
@@ -3836,7 +3899,7 @@ impl PlanBuilder {
                 split_single_side_on(&first.on, &first.left, &first.right, is, current_db);
             let tables = [&first.left, &first.right];
             let derived_side = |table: &TableName| {
-                named_cte(select.with.as_ref(), table.resolve_name())
+                table_refs_named_cte(select.with.as_ref(), &table)
                     || is
                         .and_then(|schema| {
                             let (db, name) = table.qualified(current_db);
@@ -4331,7 +4394,10 @@ impl PlanBuilder {
                 &right_key,
                 is,
                 current_db,
-                matches!(first_tp, JoinType::LeftOuter | JoinType::Inner | JoinType::Cross),
+                matches!(
+                    first_tp,
+                    JoinType::LeftOuter | JoinType::Inner | JoinType::Cross
+                ),
             )
         } else {
             right
@@ -4403,9 +4469,7 @@ impl PlanBuilder {
                 plan_table_names(null_side, &mut null_tables);
                 let references_null = join.on.referenced_columns().iter().any(|(qual, _)| {
                     let Some(qual) = qual else { return false };
-                    null_tables
-                        .iter()
-                        .any(|t| qual.eq_ignore_ascii_case(t))
+                    null_tables.iter().any(|t| qual.eq_ignore_ascii_case(t))
                 });
                 if references_null {
                     *prev_tp = JoinType::Inner;
@@ -4589,9 +4653,7 @@ impl PlanBuilder {
                 (ExprNode::Column(col), ExprNode::Value(value)) => (col, value),
                 _ => continue,
             };
-            if !value.datum.is_null()
-                || !alias_matches(col_expr.table.as_deref(), &first.left)
-            {
+            if !value.datum.is_null() || !alias_matches(col_expr.table.as_deref(), &first.left) {
                 continue;
             }
             ne_col = Some(col_expr.name.clone());
@@ -4615,8 +4677,7 @@ impl PlanBuilder {
             };
             let col_on = |col: &sealdb_parser::ast::expressions::ColumnNameExpr,
                           table: &TableName| {
-                col.name.eq_ignore_ascii_case(&ne_col)
-                    && alias_matches(col.table.as_deref(), table)
+                col.name.eq_ignore_ascii_case(&ne_col) && alias_matches(col.table.as_deref(), table)
             };
             (col_on(a, &first.left) && col_on(b, &first.right))
                 || (col_on(a, &first.right) && col_on(b, &first.left))
@@ -5922,7 +5983,7 @@ impl PlanBuilder {
         }
         if tables
             .iter()
-            .any(|t| named_cte(select.with.as_ref(), t.resolve_name()))
+            .any(|t| table_refs_named_cte(select.with.as_ref(), &t))
         {
             return Ok(None);
         }
@@ -6022,7 +6083,7 @@ impl PlanBuilder {
         stats: Option<&Handle>,
         prune_mode: PartitionPruneMode,
     ) -> Result<PhysicalPlan> {
-        if named_cte(select.with.as_ref(), table.resolve_name()) {
+        if table_refs_named_cte(select.with.as_ref(), table) {
             let mut cte_from = table.clone();
             if table.physical.is_some() {
                 cte_from.name = table.resolve_name().to_string();
@@ -6142,6 +6203,7 @@ fn is_mysql_mem_table(from: &TableName, current_db: &str) -> bool {
                 | "stats_top_n"
                 | "stats_fm_sketch"
                 | "stats_table_locked"
+                | "stats_extended"
                 | "bind_info"
                 | "tables_priv"
                 | "global_variables"
@@ -6151,6 +6213,17 @@ fn is_mysql_mem_table(from: &TableName, current_db: &str) -> bool {
 
 fn named_cte(with: Option<&WithClause>, name: &str) -> bool {
     with.is_some_and(|with| with.find(name).is_some())
+}
+
+/// A CTE reference must be unqualified: an explicitly schema-qualified table
+/// (`db.t`) resolves to the stored base table even when a CTE / derived table
+/// is named `t` in the same statement (`UPDATE db.t, (SELECT 1) AS t …`).
+fn table_refs_named_cte(with: Option<&WithClause>, table: &TableName) -> bool {
+    table
+        .schema
+        .as_deref()
+        .is_none_or(|schema| schema.is_empty())
+        && named_cte(with, table.resolve_name())
 }
 
 /// MySQL `USING` resolution on a bushy `FromItem` tree: each side of a join
@@ -6880,6 +6953,7 @@ fn push_inner_null_reject(
             info,
             cop_info,
             est_rows,
+            pushed_partial,
         } => PhysicalPlan::HashAgg {
             child: Box::new(push_inner_null_reject(
                 *child, on, table, physical, is, current_db,
@@ -6887,6 +6961,7 @@ fn push_inner_null_reject(
             info,
             cop_info,
             est_rows,
+            pushed_partial,
         },
         PhysicalPlan::StreamAgg {
             child,
@@ -8225,13 +8300,17 @@ fn merge_join_key_labels_chained(
         else {
             continue;
         };
-        if belongs_right(b) && let Some(left_phys) = resolve_left_phys(a) {
+        if belongs_right(b)
+            && let Some(left_phys) = resolve_left_phys(a)
+        {
             return Some((
                 format!("{schema}.{left_phys}.{}", a.name),
                 format!("{schema}.{right_phys}.{}", b.name),
             ));
         }
-        if belongs_right(a) && let Some(left_phys) = resolve_left_phys(b) {
+        if belongs_right(a)
+            && let Some(left_phys) = resolve_left_phys(b)
+        {
             return Some((
                 format!("{schema}.{left_phys}.{}", b.name),
                 format!("{schema}.{right_phys}.{}", a.name),
@@ -9751,7 +9830,9 @@ fn order_by_covered_by_merge_join(
 ) -> bool {
     let merge = match plan {
         PhysicalPlan::MergeJoin { .. } => plan,
-        PhysicalPlan::Shuffle { child, .. } if matches!(child.as_ref(), PhysicalPlan::MergeJoin { .. }) => {
+        PhysicalPlan::Shuffle { child, .. }
+            if matches!(child.as_ref(), PhysicalPlan::MergeJoin { .. }) =>
+        {
             child.as_ref()
         }
         _ => return false,
@@ -9797,8 +9878,7 @@ fn order_by_covered_by_merge_join(
                         .checked_sub(qualified.len() + 1)
                         .and_then(|i| key.get(i..))
                         .is_some_and(|suffix| {
-                            suffix.starts_with('.')
-                                && suffix[1..].eq_ignore_ascii_case(&qualified)
+                            suffix.starts_with('.') && suffix[1..].eq_ignore_ascii_case(&qualified)
                         })
             } else {
                 key.eq_ignore_ascii_case(label)
@@ -9807,8 +9887,7 @@ fn order_by_covered_by_merge_join(
                         .checked_sub(label.len() + 1)
                         .and_then(|i| key.get(i..))
                         .is_some_and(|suffix| {
-                            suffix.starts_with('.')
-                                && suffix[1..].eq_ignore_ascii_case(label)
+                            suffix.starts_with('.') && suffix[1..].eq_ignore_ascii_case(label)
                         })
             }
         };
@@ -10689,6 +10768,7 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
             info,
             cop_info,
             est_rows,
+            pushed_partial,
         } => {
             let mut child = push_agg_to_cop(*child);
             let mut cop_info = cop_info;
@@ -10704,6 +10784,7 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
                 info,
                 cop_info,
                 est_rows,
+                pushed_partial,
             }
         }
         PhysicalPlan::StreamAgg {
@@ -12529,10 +12610,8 @@ fn render_set_join_tree(
                         })
                         .collect();
                     let est_rows = union_arm_projection_est(&node.plan, db, stats);
-                    let child = std::mem::replace(
-                        &mut node.plan,
-                        PhysicalPlan::TableDual { row_count: 0 },
-                    );
+                    let child =
+                        std::mem::replace(&mut node.plan, PhysicalPlan::TableDual { row_count: 0 });
                     node.plan = PhysicalPlan::Projection {
                         exprs,
                         est_rows,
@@ -12601,6 +12680,7 @@ fn render_set_join_tree(
                     info,
                     cop_info,
                     est_rows: probe_est,
+                    pushed_partial: false,
                 }
             };
             let probe_est = super::explain::est_rows(&probe);
@@ -12608,18 +12688,10 @@ fn render_set_join_tree(
             for column in 0..left.types.len() {
                 let raw_left = set_join_column_expr(&left.refs[column], &left.table);
                 let raw_right = set_join_column_expr(&right.refs[column], &right.table);
-                let left_expr = set_join_cast_expr(
-                    raw_left,
-                    &left.types[column],
-                    &right.types[column],
-                    true,
-                );
-                let right_expr = set_join_cast_expr(
-                    raw_right,
-                    &left.types[column],
-                    &right.types[column],
-                    false,
-                );
+                let left_expr =
+                    set_join_cast_expr(raw_left, &left.types[column], &right.types[column], true);
+                let right_expr =
+                    set_join_cast_expr(raw_right, &left.types[column], &right.types[column], false);
                 conds.push(ExprNode::Binary(BinaryOpExpr {
                     op: Op::NullSafeEq,
                     left: Box::new(left_expr),
@@ -12797,13 +12869,7 @@ fn build_set_op_plan(
         && let Some(selects) = arm_selects
         && selects.len() == 2
         && let Some(plan) = build_stable_set_join(
-            &arms[0].1,
-            &arms[1].1,
-            selects[0],
-            selects[1],
-            arms[1].0,
-            db,
-            is,
+            &arms[0].1, &arms[1].1, selects[0], selects[1], arms[1].0, db, is,
         )
     {
         return plan;
@@ -13082,8 +13148,7 @@ fn cast_union_arms(
                     };
                 } else {
                     let est_rows = union_arm_projection_est(plan, db, stats);
-                    let child =
-                        std::mem::replace(plan, PhysicalPlan::TableDual { row_count: 0 });
+                    let child = std::mem::replace(plan, PhysicalPlan::TableDual { row_count: 0 });
                     *plan = PhysicalPlan::Projection {
                         exprs,
                         est_rows,
@@ -13337,14 +13402,13 @@ fn expr_output_field_type(
             "COUNT" | "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" => {
                 Some(sealdb_types::FieldType::new_longlong())
             }
-            "PERCENT_RANK" | "CUME_DIST" | "AVG" => {
-                Some(sealdb_types::FieldType::new_double())
+            "PERCENT_RANK" | "CUME_DIST" | "AVG" => Some(sealdb_types::FieldType::new_double()),
+            "SUM" | "MIN" | "MAX" | "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" => {
+                window
+                    .args
+                    .first()
+                    .and_then(|arg| expr_output_field_type(arg, select, db, is, depth))
             }
-            "SUM" | "MIN" | "MAX" | "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE"
-            | "NTH_VALUE" => window
-                .args
-                .first()
-                .and_then(|arg| expr_output_field_type(arg, select, db, is, depth)),
             _ => None,
         },
         _ => None,
@@ -13367,10 +13431,7 @@ fn window_field_column_id(
     if windows.len() <= 1 {
         return first_id;
     }
-    let position = windows
-        .iter()
-        .position(|&i| i == field_index)
-        .unwrap_or(0);
+    let position = windows.iter().position(|&i| i == field_index).unwrap_or(0);
     first_id.saturating_sub(position)
 }
 
@@ -13467,10 +13528,23 @@ fn select_output_columns(
 /// TiDB `types.AggTypeForUnion` over the arms' column types: a string arm wins
 /// (widest length, its own charset/collation); numeric-only mismatches are left
 /// to the arms (TiDB's integer/decimal widening is not rendered by us).
-fn unify_union_field_type(types: &[&sealdb_types::FieldType]) -> Option<sealdb_types::FieldType> {
+pub fn unify_union_field_type(types: &[&sealdb_types::FieldType]) -> Option<sealdb_types::FieldType> {
     let first = types.first()?;
     if types.iter().all(|ty| union_type_eq(first, ty)) {
         return Some((*first).clone());
+    }
+    let has_datetime = types
+        .iter()
+        .any(|ty| ty.eval_type() == sealdb_types::field_type::EvalType::Datetime);
+    let has_non_datetime = types
+        .iter()
+        .any(|ty| ty.eval_type() != sealdb_types::field_type::EvalType::Datetime);
+    if has_datetime && has_non_datetime && !types.iter().any(|ty| {
+        ty.eval_type() == sealdb_types::field_type::EvalType::String
+            && !ty.charset.is_empty()
+            && ty.tp != sealdb_types::field_type::TYPE_NULL
+    }) {
+        return Some(sealdb_types::FieldType::new_string());
     }
     if let Some(string) = types
         .iter()
@@ -13490,9 +13564,38 @@ fn unify_union_field_type(types: &[&sealdb_types::FieldType]) -> Option<sealdb_t
         return Some(unified);
     }
     use sealdb_types::{
-        TYPE_DOUBLE, TYPE_FLOAT, TYPE_INT24, TYPE_LONG, TYPE_LONG_LONG, TYPE_NEW_DECIMAL,
-        TYPE_SHORT, TYPE_TINY,
+        TYPE_DATE, TYPE_DATETIME, TYPE_DOUBLE, TYPE_DURATION, TYPE_FLOAT, TYPE_INT24, TYPE_LONG,
+        TYPE_LONG_LONG, TYPE_NEW_DECIMAL, TYPE_SHORT, TYPE_TIMESTAMP, TYPE_TINY,
     };
+    // TiDB `AggTypeForUnion`: mixing a temporal arm with a numeric arm yields
+    // VARCHAR under the default utf8mb4 / utf8mb4_bin collation.
+    let is_temporal = |tp: u8| {
+        matches!(
+            tp,
+            TYPE_DATE | TYPE_DATETIME | TYPE_TIMESTAMP | TYPE_DURATION
+        )
+    };
+    let is_numeric = |tp: u8| {
+        matches!(
+            tp,
+            TYPE_TINY
+                | TYPE_SHORT
+                | TYPE_INT24
+                | TYPE_LONG
+                | TYPE_LONG_LONG
+                | TYPE_FLOAT
+                | TYPE_DOUBLE
+                | TYPE_NEW_DECIMAL
+        )
+    };
+    if types.iter().any(|ty| is_temporal(ty.tp))
+        && types.iter().any(|ty| is_numeric(ty.tp))
+    {
+        let mut unified = sealdb_types::FieldType::new_string();
+        unified.charset = "utf8mb4".to_string();
+        unified.collate = "utf8mb4_bin".to_string();
+        return Some(unified);
+    }
     let rank = |tp: u8| match tp {
         TYPE_TINY => 1,
         TYPE_SHORT => 2,
@@ -13520,7 +13623,12 @@ fn unify_union_field_type(types: &[&sealdb_types::FieldType]) -> Option<sealdb_t
     let mut unified = (*best).clone();
     let any_signed = types.iter().any(|ty| !ty.is_unsigned());
     let any_unsigned = types.iter().any(|ty| ty.is_unsigned());
-    let is_integer = |tp: u8| matches!(tp, TYPE_TINY | TYPE_SHORT | TYPE_INT24 | TYPE_LONG | TYPE_LONG_LONG);
+    let is_integer = |tp: u8| {
+        matches!(
+            tp,
+            TYPE_TINY | TYPE_SHORT | TYPE_INT24 | TYPE_LONG | TYPE_LONG_LONG
+        )
+    };
     if is_integer(best.tp) {
         if any_signed && any_unsigned {
             // Mixed signed/unsigned integers widen to a signed type whose range
@@ -15619,6 +15727,52 @@ pub fn set_limit_to_cop_hint(on: bool) {
     LIMIT_TO_COP_HINT.with(|c| c.set(on));
 }
 
+/// Session `tidb_opt_limit_push_down_threshold` (default 100).
+pub fn limit_push_down_threshold() -> u64 {
+    LIMIT_PUSH_DOWN_THRESHOLD.with(|c| c.get())
+}
+
+thread_local! {
+    /// TiDB `tidb_enable_extended_stats` (default OFF), published per
+    /// statement for the ported planner EXPLAIN fixtures.
+    static ENABLE_EXTENDED_STATS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// TiDB `tidb_opt_enable_correlation_adjustment` (default ON).
+    static OPT_ENABLE_CORRELATION_ADJUSTMENT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(true) };
+    /// TiDB `tidb_opt_advanced_join_hint` (default ON).
+    static ADVANCED_JOIN_HINT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Publish the session's `tidb_enable_extended_stats`.
+pub fn set_enable_extended_stats(on: bool) {
+    ENABLE_EXTENDED_STATS.with(|c| c.set(on));
+}
+
+/// Session `tidb_enable_extended_stats` (default OFF).
+pub fn enable_extended_stats() -> bool {
+    ENABLE_EXTENDED_STATS.with(|c| c.get())
+}
+
+/// Publish the session's `tidb_opt_enable_correlation_adjustment`.
+pub fn set_opt_enable_correlation_adjustment(on: bool) {
+    OPT_ENABLE_CORRELATION_ADJUSTMENT.with(|c| c.set(on));
+}
+
+/// Session `tidb_opt_enable_correlation_adjustment` (default ON).
+pub fn opt_enable_correlation_adjustment() -> bool {
+    OPT_ENABLE_CORRELATION_ADJUSTMENT.with(|c| c.get())
+}
+
+/// Publish the session's `tidb_opt_advanced_join_hint`.
+pub fn set_advanced_join_hint(on: bool) {
+    ADVANCED_JOIN_HINT.with(|c| c.set(on));
+}
+
+/// Session `tidb_opt_advanced_join_hint` (default ON).
+pub fn advanced_join_hint() -> bool {
+    ADVANCED_JOIN_HINT.with(|c| c.get())
+}
+
 thread_local! {
     /// TiDB `tidb_opt_range_max_size` (default 64 MiB). Published per
     /// statement so EXPLAIN shapes can follow the ranger memory cap.
@@ -17381,149 +17535,160 @@ pub(crate) fn topn_by_info(
         .map(|item| {
             let base = if let Some(label) = reorder_label(item) {
                 label
-            } else { match (&table, &item.expr) {
-                (_, ExprNode::Column(_)) if from_derived_union => "Column#3".to_string(),
-                (_, ExprNode::Column(col)) => {
-                    if let Some((alias, id)) = &derived_window_key
-                        && col.name.eq_ignore_ascii_case(alias)
-                        && col
-                            .table
-                            .as_deref()
-                            .is_none_or(|t| table.is_some_and(|tt| tt.eq_ignore_ascii_case(t)))
-                    {
-                        let key = format!("Column#{id}");
-                        return if item.desc {
-                            format!("{key}:desc")
-                        } else {
-                            key
-                        };
-                    }
-                    // `ORDER BY <select-list alias>` names the aliased base
-                    // column, not the alias (`…aa311c3c.43b06e99`).
-                    let aliased = select.fields.iter().find_map(|field| {
-                        let alias = field.as_name.as_deref()?;
-                        if alias.is_empty() || !alias.eq_ignore_ascii_case(&col.name) {
-                            return None;
+            } else {
+                match (&table, &item.expr) {
+                    (_, ExprNode::Column(_)) if from_derived_union => "Column#3".to_string(),
+                    (_, ExprNode::Column(col)) => {
+                        if let Some((alias, id)) = &derived_window_key
+                            && col.name.eq_ignore_ascii_case(alias)
+                            && col
+                                .table
+                                .as_deref()
+                                .is_none_or(|t| table.is_some_and(|tt| tt.eq_ignore_ascii_case(t)))
+                        {
+                            let key = format!("Column#{id}");
+                            return if item.desc {
+                                format!("{key}:desc")
+                            } else {
+                                key
+                            };
                         }
-                        match &field.expr {
-                            ExprNode::Column(inner)
-                                if inner.table.is_some() || !inner.name.eq_ignore_ascii_case(alias) =>
-                            {
-                                Some(inner)
+                        // `ORDER BY <select-list alias>` names the aliased base
+                        // column, not the alias (`…aa311c3c.43b06e99`).
+                        let aliased = select.fields.iter().find_map(|field| {
+                            let alias = field.as_name.as_deref()?;
+                            if alias.is_empty() || !alias.eq_ignore_ascii_case(&col.name) {
+                                return None;
                             }
-                            _ => None,
-                        }
-                    });
-                    let col = aliased.unwrap_or(col);
-                    // USING/NATURAL column: the output column follows the
-                    // preserved side (`t2.a` for RIGHT JOIN, `t1.a` otherwise),
-                    // then the qualifier the user wrote (`ORDER BY te.c`), and
-                    // only then the statement's first table.
-                    let owner = using_output_table(select, &col.name)
-                        .or_else(|| col.table.clone())
-                        .or_else(|| table.map(|t| t.to_string()))
-                        .map(|owner| match &derived_window_base {
-                            Some(base) if table.is_some_and(|t| t.eq_ignore_ascii_case(&owner)) => {
-                                base.clone()
-                            }
-                            _ => match derived_inline_owner(&col.name) {
-                                Some(base)
-                                    if table.is_some_and(|t| t.eq_ignore_ascii_case(&owner)) =>
+                            match &field.expr {
+                                ExprNode::Column(inner)
+                                    if inner.table.is_some()
+                                        || !inner.name.eq_ignore_ascii_case(alias) =>
                                 {
-                                    base
-                                }
-                                _ => owner,
-                            },
-                        });
-                    match owner {
-                        Some(t) => {
-                            // TiDB labels ORDER BY columns with the table's
-                            // original name (`ORDER BY d.left_value` over
-                            // `org_department AS d` → `…org_department.left_value`).
-                            let physical = select
-                                .join_tables()
-                                .into_iter()
-                                .find(|tbl| tbl.name.eq_ignore_ascii_case(&t))
-                                .map(|tbl| merge_join_orig_table(select, &tbl))
-                                .unwrap_or(t);
-                            let label_col = derived_inline_field(select, &col.name)
-                                .map(|(_, base)| base)
-                                .unwrap_or_else(|| col.name.clone());
-                            format!("{}.{physical}.{label_col}", schema_prefix(from_schema))
-                        }
-                        None => item.expr.restore_string(),
-                    }
-                }
-                (_, ExprNode::Value(v)) if matches!(v.datum, Datum::I64(_) | Datum::U64(_)) => {
-                    let ord = match v.datum {
-                        Datum::I64(n) => n as usize,
-                        Datum::U64(n) => n as usize,
-                        _ => 0,
-                    };
-                    if !join_labels.is_empty() {
-                        join_labels
-                            .get(ord.saturating_sub(1))
-                            .cloned()
-                            .unwrap_or_else(|| item.expr.restore_string())
-                    } else {
-                        // `ORDER BY 1` over a base table resolves to the field's
-                        // column label (`cte1.tt2.c1`), not the ordinal.
-                        let from_cte = table.is_some_and(|t| {
-                            select.with.as_ref().is_some_and(|w| w.find(t).is_some())
-                        });
-                        let label = select.fields.get(ord.saturating_sub(1)).and_then(|f| {
-                            match (&f.expr, table) {
-                                (ExprNode::Column(c), Some(t)) if !from_cte => Some(format!(
-                                    "{}.{}.{}",
-                                    schema_prefix(from_schema),
-                                    c.table.as_deref().unwrap_or(t),
-                                    c.name
-                                )),
-                                // `SELECT * … ORDER BY 1`: TiDB resolves the
-                                // ordinal against the expanded star, i.e. the
-                                // table's first visible column.
-                                (expr, Some(t)) if is_star_field(expr) => {
-                                    // A `SELECT * FROM cte1` ordinal resolves
-                                    // through the CTE to its seed's first
-                                    // visible column (`index_merge.t1.c1`).
-                                    let seed: Option<&SelectStmt> = from_cte
-                                        .then(|| select.with.as_ref()?.find(t))
-                                        .flatten()
-                                        .map(|cte| cte.query.as_ref());
-                                    // A constant seed (`select 1 c1, …`) has no
-                                    // source column to name: TiDB binds the
-                                    // ordinal to the CTE's output handle
-                                    // (`Column#16`, the id allocated after the
-                                    // working-table / union projection ids).
-                                    if let Some(ids) =
-                                        from_cte.then(|| t).and_then(|t| recursive_cte_ids(t))
-                                        && seed.and_then(|q| q.from.as_ref()).is_none()
-                                    {
-                                        let id = ids.result.last().copied().unwrap_or(3) + 1;
-                                        return Some(format!("Column#{id}"));
-                                    }
-                                    let (schema, table) = match seed.and_then(|q| q.from.as_ref()) {
-                                        Some(from) => {
-                                            let (db, table) = from.qualified(current_db);
-                                            (schema_prefix(&db).to_string(), table)
-                                        }
-                                        None => {
-                                            (schema_prefix(from_schema).to_string(), t.to_string())
-                                        }
-                                    };
-                                    let info =
-                                        from_table_info(seed.unwrap_or(select), is, current_db)?;
-                                    let column = info.columns.iter().find(|c| !c.hidden)?;
-                                    Some(format!("{schema}.{table}.{}", column.name.o()))
+                                    Some(inner)
                                 }
                                 _ => None,
                             }
                         });
-                        label.unwrap_or_else(|| item.expr.restore_string())
+                        let col = aliased.unwrap_or(col);
+                        // USING/NATURAL column: the output column follows the
+                        // preserved side (`t2.a` for RIGHT JOIN, `t1.a` otherwise),
+                        // then the qualifier the user wrote (`ORDER BY te.c`), and
+                        // only then the statement's first table.
+                        let owner = using_output_table(select, &col.name)
+                            .or_else(|| col.table.clone())
+                            .or_else(|| table.map(|t| t.to_string()))
+                            .map(|owner| match &derived_window_base {
+                                Some(base)
+                                    if table.is_some_and(|t| t.eq_ignore_ascii_case(&owner)) =>
+                                {
+                                    base.clone()
+                                }
+                                _ => match derived_inline_owner(&col.name) {
+                                    Some(base)
+                                        if table
+                                            .is_some_and(|t| t.eq_ignore_ascii_case(&owner)) =>
+                                    {
+                                        base
+                                    }
+                                    _ => owner,
+                                },
+                            });
+                        match owner {
+                            Some(t) => {
+                                // TiDB labels ORDER BY columns with the table's
+                                // original name (`ORDER BY d.left_value` over
+                                // `org_department AS d` → `…org_department.left_value`).
+                                let physical = select
+                                    .join_tables()
+                                    .into_iter()
+                                    .find(|tbl| tbl.name.eq_ignore_ascii_case(&t))
+                                    .map(|tbl| merge_join_orig_table(select, &tbl))
+                                    .unwrap_or(t);
+                                let label_col = derived_inline_field(select, &col.name)
+                                    .map(|(_, base)| base)
+                                    .unwrap_or_else(|| col.name.clone());
+                                format!("{}.{physical}.{label_col}", schema_prefix(from_schema))
+                            }
+                            None => item.expr.restore_string(),
+                        }
                     }
+                    (_, ExprNode::Value(v)) if matches!(v.datum, Datum::I64(_) | Datum::U64(_)) => {
+                        let ord = match v.datum {
+                            Datum::I64(n) => n as usize,
+                            Datum::U64(n) => n as usize,
+                            _ => 0,
+                        };
+                        if !join_labels.is_empty() {
+                            join_labels
+                                .get(ord.saturating_sub(1))
+                                .cloned()
+                                .unwrap_or_else(|| item.expr.restore_string())
+                        } else {
+                            // `ORDER BY 1` over a base table resolves to the field's
+                            // column label (`cte1.tt2.c1`), not the ordinal.
+                            let from_cte = table.is_some_and(|t| {
+                                select.with.as_ref().is_some_and(|w| w.find(t).is_some())
+                            });
+                            let label = select.fields.get(ord.saturating_sub(1)).and_then(|f| {
+                                match (&f.expr, table) {
+                                    (ExprNode::Column(c), Some(t)) if !from_cte => Some(format!(
+                                        "{}.{}.{}",
+                                        schema_prefix(from_schema),
+                                        c.table.as_deref().unwrap_or(t),
+                                        c.name
+                                    )),
+                                    // `SELECT * … ORDER BY 1`: TiDB resolves the
+                                    // ordinal against the expanded star, i.e. the
+                                    // table's first visible column.
+                                    (expr, Some(t)) if is_star_field(expr) => {
+                                        // A `SELECT * FROM cte1` ordinal resolves
+                                        // through the CTE to its seed's first
+                                        // visible column (`index_merge.t1.c1`).
+                                        let seed: Option<&SelectStmt> = from_cte
+                                            .then(|| select.with.as_ref()?.find(t))
+                                            .flatten()
+                                            .map(|cte| cte.query.as_ref());
+                                        // A constant seed (`select 1 c1, …`) has no
+                                        // source column to name: TiDB binds the
+                                        // ordinal to the CTE's output handle
+                                        // (`Column#16`, the id allocated after the
+                                        // working-table / union projection ids).
+                                        if let Some(ids) =
+                                            from_cte.then(|| t).and_then(|t| recursive_cte_ids(t))
+                                            && seed.and_then(|q| q.from.as_ref()).is_none()
+                                        {
+                                            let id = ids.result.last().copied().unwrap_or(3) + 1;
+                                            return Some(format!("Column#{id}"));
+                                        }
+                                        let (schema, table) =
+                                            match seed.and_then(|q| q.from.as_ref()) {
+                                                Some(from) => {
+                                                    let (db, table) = from.qualified(current_db);
+                                                    (schema_prefix(&db).to_string(), table)
+                                                }
+                                                None => (
+                                                    schema_prefix(from_schema).to_string(),
+                                                    t.to_string(),
+                                                ),
+                                            };
+                                        let info = from_table_info(
+                                            seed.unwrap_or(select),
+                                            is,
+                                            current_db,
+                                        )?;
+                                        let column = info.columns.iter().find(|c| !c.hidden)?;
+                                        Some(format!("{schema}.{table}.{}", column.name.o()))
+                                    }
+                                    _ => None,
+                                }
+                            });
+                            label.unwrap_or_else(|| item.expr.restore_string())
+                        }
+                    }
+                    _ => item.expr.restore_string(),
                 }
-                _ => item.expr.restore_string(),
-            }};
+            };
             if item.desc {
                 format!("{base}:desc")
             } else {
@@ -17943,7 +18108,22 @@ fn wrap_output_projection(
     // TiDB reads the row handle there and the DML node owns the projection, so
     // the SELECT-list projection belongs to a real query only.
     if std::env::var_os("SEALDB_WRAP_DBG").is_some() {
-        eprintln!("WRAPDBG sql={:?} star={} fields={:?} root={}", select.text.lines().next().unwrap_or(""), is_star_select(select), select.fields.iter().map(|f| (&f.expr).clone()).collect::<Vec<_>>(), match &plan { PhysicalPlan::Sort{..}=>"Sort", PhysicalPlan::HashJoin{..}=>"HashJoin", PhysicalPlan::Projection{..}=>"Proj", _=>"Other" });
+        eprintln!(
+            "WRAPDBG sql={:?} star={} fields={:?} root={}",
+            select.text.lines().next().unwrap_or(""),
+            is_star_select(select),
+            select
+                .fields
+                .iter()
+                .map(|f| (&f.expr).clone())
+                .collect::<Vec<_>>(),
+            match &plan {
+                PhysicalPlan::Sort { .. } => "Sort",
+                PhysicalPlan::HashJoin { .. } => "HashJoin",
+                PhysicalPlan::Projection { .. } => "Proj",
+                _ => "Other",
+            }
+        );
     }
     if select.synthesized && select.from_item.is_none() {
         return plan;
@@ -18391,9 +18571,10 @@ fn wrap_output_projection(
         &plan,
         PhysicalPlan::TopN { child, .. } if matches!(child.as_ref(), PhysicalPlan::IndexMerge { .. })
     ) && select.fields.iter().any(|f| match &f.expr {
-        ExprNode::Column(col) => f.as_name.as_deref().is_some_and(|alias| {
-            !alias.is_empty() && !alias.eq_ignore_ascii_case(&col.name)
-        }),
+        ExprNode::Column(col) => f
+            .as_name
+            .as_deref()
+            .is_some_and(|alias| !alias.is_empty() && !alias.eq_ignore_ascii_case(&col.name)),
         _ => false,
     });
     // A residual root Selection keeps a named Projection when:
@@ -20012,9 +20193,10 @@ fn cop_output_projection_inner(
     // An ORDER BY on a column outside the SELECT list still needs that column
     // from the reader, so the projection stays on the root task.
     if select.order_by.iter().any(|item| {
-        item.expr.referenced_columns().iter().any(|(_, name)| {
-            !out.iter().any(|o| o.eq_ignore_ascii_case(name))
-        })
+        item.expr
+            .referenced_columns()
+            .iter()
+            .any(|(_, name)| !out.iter().any(|o| o.eq_ignore_ascii_case(name)))
     }) {
         return None;
     }
@@ -20730,6 +20912,16 @@ fn star_columns_for_table(
         {
             continue;
         }
+        if table.schema.is_none()
+            && let Some(cols) = select.with.as_ref().and_then(|with| {
+                cte_columns_from_scope(with, table.resolve_name(), is, current_db, 0)
+            })
+        {
+            for col in cols {
+                out.push((table.resolve_name().to_string(), col));
+            }
+            continue;
+        }
         let schema = table
             .schema
             .as_deref()
@@ -20859,8 +21051,7 @@ fn tidb_scalar_explain(expr: &ExprNode, nil_as_angle: bool) -> String {
                 .as_deref()
                 .or(default_table.as_deref())
                 .unwrap_or("t");
-            let mapped = explain_physical_table(raw_tbl)
-                .unwrap_or_else(|| raw_tbl.to_string());
+            let mapped = explain_physical_table(raw_tbl).unwrap_or_else(|| raw_tbl.to_string());
             let tbl = mapped.as_str();
             let schema = c.schema.clone().unwrap_or_else(|| {
                 explain_table_schema(tbl).unwrap_or_else(sealdb_expression::current_db_name)
@@ -23234,10 +23425,7 @@ fn dnf_unique_point(
             tuples.push(tuple);
         }
     }
-    if tuples
-        .iter()
-        .any(|tuple| tuple.iter().any(Datum::is_null))
-    {
+    if tuples.iter().any(|tuple| tuple.iter().any(Datum::is_null)) {
         return None;
     }
     let hits: Vec<bool> = tuples
@@ -24823,8 +25011,7 @@ fn coerce_numeric_literals(
             // numeric strings become numeric constants before `fold_homogeneous_between`
             // rewrites the predicate, so the range carries `[1,2]`.
             if column_class(&coerced.expr, info) == Some(ColumnClass::Numeric) {
-                if let Some(datum) =
-                    bytes_number(&coerced.low).or_else(|| bit_as_u64(&coerced.low))
+                if let Some(datum) = bytes_number(&coerced.low).or_else(|| bit_as_u64(&coerced.low))
                 {
                     coerced.low = Box::new(value_expr(datum));
                 }
@@ -25013,7 +25200,7 @@ pub(crate) fn temporal_literal(
                     })
                 })
                 .ok()?
-        },
+        }
     };
     time.fsp = field_type.decimal.clamp(0, 6) as i8;
     Some(Datum::Time(time))
@@ -26208,7 +26395,9 @@ fn dnf_stats_selectivity(
                     .column(&column)
                     .and_then(|c| c.exact_points_count(&values))
                     .map(|n| n as f64)
-                    .or_else(|| column_rows_estimate(table_stats, info, &column, &bounds, prefer_index))?
+                    .or_else(|| {
+                        column_rows_estimate(table_stats, info, &column, &bounds, prefer_index)
+                    })?
             } else {
                 column_rows_estimate(table_stats, info, &column, &bounds, prefer_index)?
             };
@@ -26336,13 +26525,7 @@ fn clustered_range_rows(
     // full encoded key tuple instead of only the leading column.
     let base_rows = if pk.columns.len() > 1 {
         let conjuncts = selection.split_cnf();
-        super::access_range::index_access_range(
-            info,
-            pk,
-            &conjuncts,
-            realtime,
-            Some(&table_stats),
-        )
+        super::access_range::index_access_range(info, pk, &conjuncts, realtime, Some(&table_stats))
             .map(|access| access.range.rows)
             .unwrap_or(realtime)
     } else {
@@ -26356,13 +26539,23 @@ fn clustered_range_rows(
             return Some(0.0);
         }
         if std::env::var_os("SEALDB_DEBUG_EST").is_some() {
-            let idx = table_stats.index_range_estimate(pk.name.o(), &column.field_type, &stat_ranges);
+            let idx =
+                table_stats.index_range_estimate(pk.name.o(), &column.field_type, &stat_ranges);
             let col = table_stats.column_range_estimate(
                 column.name.o(),
                 sealdb_statistics::kind_of(&column.field_type),
                 &stat_ranges,
             );
-            eprintln!("CLUST_DEBUG table={table} column={} pk={} ranges={:?} idx={:?} col={:?} stats_count={} idx_ver={:?}", column.name.o(), pk.name.o(), stat_ranges, idx, col, table_stats.count, table_stats.index(pk.name.o()).map(|i| i.stats_ver));
+            eprintln!(
+                "CLUST_DEBUG table={table} column={} pk={} ranges={:?} idx={:?} col={:?} stats_count={} idx_ver={:?}",
+                column.name.o(),
+                pk.name.o(),
+                stat_ranges,
+                idx,
+                col,
+                table_stats.count,
+                table_stats.index(pk.name.o()).map(|i| i.stats_ver)
+            );
         }
         table_stats
             .index_range_estimate(pk.name.o(), &column.field_type, &stat_ranges)
@@ -26392,9 +26585,7 @@ fn clustered_range_rows(
     if let Some(filter_rows) = stats_cnf_filter_rows_with(&table_stats, info, selection, false)
         && base_rows + 0.00001 < filter_rows
     {
-        return Some(
-            (filter_rows / sealdb_statistics::pseudo::SELECTION_FACTOR).min(realtime),
-        );
+        return Some((filter_rows / sealdb_statistics::pseudo::SELECTION_FACTOR).min(realtime));
     }
     Some(base_rows)
 }
@@ -31539,9 +31730,7 @@ fn expr_contains_agg(expr: &ExprNode) -> bool {
         ExprNode::Cast(c) => expr_contains_agg(&c.expr),
         ExprNode::InList(l) => expr_contains_agg(&l.expr) || l.list.iter().any(expr_contains_agg),
         ExprNode::Between(b) => {
-            expr_contains_agg(&b.expr)
-                || expr_contains_agg(&b.low)
-                || expr_contains_agg(&b.high)
+            expr_contains_agg(&b.expr) || expr_contains_agg(&b.low) || expr_contains_agg(&b.high)
         }
         ExprNode::Like(l) => expr_contains_agg(&l.expr) || expr_contains_agg(&l.pattern),
         ExprNode::IsNull(i) => expr_contains_agg(&i.expr),
@@ -31720,6 +31909,7 @@ fn rewrite_derived_agg(plan: PhysicalPlan, ids: DerivedAggIds) -> PhysicalPlan {
             info,
             cop_info,
             est_rows,
+            pushed_partial,
         } if !cop_info.is_empty() => {
             let group = group_prefix(&info);
             let root = format!(
@@ -31727,13 +31917,21 @@ fn rewrite_derived_agg(plan: PhysicalPlan, ids: DerivedAggIds) -> PhysicalPlan {
                 ids.seed_partial, ids.seed_out
             );
             let cop = format!("{group}funcs:count(1)->Column#{}", ids.seed_partial);
-            PhysicalPlan::hash_agg_cop(*child, root, cop, est_rows)
+            let mut agg = PhysicalPlan::hash_agg_cop(*child, root, cop, est_rows);
+            if let PhysicalPlan::HashAgg {
+                pushed_partial: p, ..
+            } = &mut agg
+            {
+                *p = pushed_partial;
+            }
+            agg
         }
         PhysicalPlan::HashAgg {
             child,
             info,
             cop_info,
             est_rows,
+            pushed_partial,
         } if cop_info.is_empty() => {
             // Cop aggregation pushdown had not split yet: build both phases.
             let group = group_prefix(&info);
@@ -31742,7 +31940,14 @@ fn rewrite_derived_agg(plan: PhysicalPlan, ids: DerivedAggIds) -> PhysicalPlan {
                 ids.seed_partial, ids.seed_out
             );
             let cop = format!("{group}funcs:count(1)->Column#{}", ids.seed_partial);
-            PhysicalPlan::hash_agg_cop(*child, root, cop, est_rows)
+            let mut agg = PhysicalPlan::hash_agg_cop(*child, root, cop, est_rows);
+            if let PhysicalPlan::HashAgg {
+                pushed_partial: p, ..
+            } = &mut agg
+            {
+                *p = pushed_partial;
+            }
+            agg
         }
         other => other,
     }
@@ -34580,7 +34785,10 @@ fn build_agg_plan(
         && !select.distinct
         && matches!(plan, PhysicalPlan::TableReader { .. })
         && !select.group_by.is_empty()
-        && select.group_by.iter().all(|g| matches!(g, ExprNode::Column(_)))
+        && select
+            .group_by
+            .iter()
+            .all(|g| matches!(g, ExprNode::Column(_)))
         && select.fields.iter().all(|f| match &f.expr {
             ExprNode::Func(func) if is_agg_expr(&f.expr) && !func.distinct => {
                 func.args.len() == 1 && matches!(func.args[0], ExprNode::Column(_))
@@ -34619,10 +34827,7 @@ fn build_agg_plan(
                 partial_base + i,
                 out_base + i
             ));
-            cop_funcs.push(format!(
-                "funcs:{name}({arg})->Column#{}",
-                partial_base + i
-            ));
+            cop_funcs.push(format!("funcs:{name}({arg})->Column#{}", partial_base + i));
         }
         let info = format!("group by:{group_info}, {}", root_funcs.join(", "));
         let cop = format!("group by:{group_info}, {}", cop_funcs.join(", "));
@@ -35885,11 +36090,13 @@ fn explain_rewrite_pushed(
                 cop_info,
                 est_rows,
                 child,
+                pushed_partial,
             } => PhysicalPlan::HashAgg {
                 info,
                 cop_info,
                 est_rows,
                 child: Box::new(walk(*child, tables, is, current_db, stats)),
+                pushed_partial,
             },
             PhysicalPlan::StreamAgg {
                 info,
@@ -36350,7 +36557,7 @@ fn join_agg_push_down(
         group_info.join(", "),
         root_funcs.join(", ")
     );
-    let partial = if pseudo {
+    let mut partial = if pseudo {
         PhysicalPlan::hash_agg_cop(
             child,
             partial_info,
@@ -36364,6 +36571,9 @@ fn join_agg_push_down(
     } else {
         PhysicalPlan::hash_agg(child, partial_info, partial_est)
     };
+    if let PhysicalPlan::HashAgg { pushed_partial, .. } = &mut partial {
+        *pushed_partial = true;
+    }
     let join = if push_right {
         PhysicalPlan::HashJoin {
             tp,
@@ -36820,6 +37030,7 @@ fn reshape_derived_grouped_expr_isnull(
         info: agg_info,
         cop_info: String::new(),
         est_rows: new_est,
+        pushed_partial: false,
     };
     let inner_projection = PhysicalPlan::Projection {
         exprs: vec![format!("{expr_text}->Column#9")],
@@ -36977,9 +37188,11 @@ fn plan_side_est_rows(plan: &PhysicalPlan, table: &str) -> Option<f64> {
                 .is_some_and(|tail| tail.eq_ignore_ascii_case(table))
     }
     fn expr_mentions(expr: &ExprNode, table: &str) -> bool {
-        expr.referenced_columns()
-            .iter()
-            .any(|(qualifier, _)| qualifier.as_deref().is_some_and(|q| label_matches(q, table)))
+        expr.referenced_columns().iter().any(|(qualifier, _)| {
+            qualifier
+                .as_deref()
+                .is_some_and(|q| label_matches(q, table))
+        })
     }
     /// The pushed filter qualifies columns with the base table's physical
     /// name while the scan label carries the query alias (`FROM t AS a` puts
@@ -40765,28 +40978,187 @@ fn cte_output_columns(
     current_db: &str,
 ) -> Option<Vec<String>> {
     let with = select.with.as_ref()?;
+    cte_columns_from_scope(with, name, is, current_db, 0)
+}
+
+/// Output columns of a CTE, expanding `*` / `t.*` against CTE or base-table
+/// FROM entries (including nested CTEs such as `SELECT t1.*, … FROM (…) t1`).
+fn cte_columns_from_scope(
+    with: &sealdb_parser::ast::WithClause,
+    name: &str,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    depth: usize,
+) -> Option<Vec<String>> {
+    if depth > 32 {
+        return None;
+    }
     let cte = with.find(name)?;
     if !cte.col_name_list.is_empty() {
         return Some(cte.col_name_list.clone());
     }
     let seed = with.seed_select(name).ok()?;
-    if !is_star_select(&seed) {
-        return Some(cte_seed_output_names(&seed));
+    select_expanded_output_names(&seed, is, current_db, depth)
+}
+
+fn select_expanded_output_names(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    depth: usize,
+) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for field in &select.fields {
+        if let ExprNode::Column(column) = &field.expr
+            && column.name == "*"
+        {
+            let mut expanded = false;
+            for table in select.join_tables() {
+                if let Some(owner) = column.table.as_deref()
+                    && !table.name.eq_ignore_ascii_case(owner)
+                    && !table.resolve_name().eq_ignore_ascii_case(owner)
+                {
+                    continue;
+                }
+                let cols = cte_table_output_columns(select, table, is, current_db, depth + 1)?;
+                out.extend(cols);
+                expanded = true;
+            }
+            if !expanded {
+                return None;
+            }
+        } else if let ExprNode::Value(value) = &field.expr
+            && matches!(&value.datum, Datum::Bytes(bytes) if bytes == b"*")
+        {
+            let mut expanded = false;
+            for table in select.join_tables() {
+                let cols = cte_table_output_columns(select, table, is, current_db, depth + 1)?;
+                out.extend(cols);
+                expanded = true;
+            }
+            if !expanded {
+                return None;
+            }
+        } else if let Some(alias) = &field.as_name
+            && !alias.is_empty()
+        {
+            out.push(alias.clone());
+        } else if let ExprNode::Column(column) = &field.expr {
+            out.push(column.name.clone());
+        } else {
+            out.push(cte_seed_field_name(field));
+        }
     }
-    // `WITH cte AS (SELECT * FROM t)`: inherit the star's base columns.
-    if seed.from_item.is_some() || !seed.joins.is_empty() {
-        return None;
+    Some(out)
+}
+
+fn cte_table_output_columns(
+    select: &SelectStmt,
+    table: &TableName,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    depth: usize,
+) -> Option<Vec<String>> {
+    if table.schema.is_none()
+        && let Some(with) = select.with.as_ref()
+        && let Some(cols) =
+            cte_columns_from_scope(with, table.resolve_name(), is, current_db, depth)
+    {
+        return Some(cols);
     }
-    let from = seed.from.as_ref()?;
-    let (db, table) = from.qualified(current_db);
-    let info = is?.table_by_name(&db, &table)?;
+    let (schema, name) = table.qualified(current_db);
+    let info = is?.table_by_name(&schema, &name)?;
     Some(
         info.columns
             .iter()
-            .filter(|c| !c.hidden)
-            .map(|c| c.name.o().to_string())
+            .filter(|column| !column.hidden)
+            .map(|column| column.name.o().to_string())
             .collect(),
     )
+}
+
+fn cte_seed_field_name(field: &sealdb_parser::ast::SelectField) -> String {
+    if let Some(name) = &field.as_name
+        && !name.is_empty()
+    {
+        return name.clone();
+    }
+    if let Some(text) = field.orig_text.as_deref()
+        && !text.trim().is_empty()
+    {
+        return text.trim().to_string();
+    }
+    cte_seed_expr_display_name(&field.expr, false)
+}
+
+/// Executor `tidb_expr_display_name`: implicit select-field names used by CTE
+/// schemas (`__sealdb_assign(@c3,0)`, not `__sealdb_assign('@c3', 0)`).
+fn cte_seed_expr_display_name(expr: &ExprNode, keep_table_qual: bool) -> String {
+    match expr {
+        ExprNode::Column(col) => {
+            if keep_table_qual {
+                match &col.table {
+                    Some(table) => format!("{table}.{}", col.name),
+                    None => col.name.clone(),
+                }
+            } else {
+                col.name.clone()
+            }
+        }
+        ExprNode::Value(v) => match &v.datum {
+            Datum::I64(n) => n.to_string(),
+            Datum::Bool(b) => b.to_string(),
+            Datum::Year(n) => n.to_string(),
+            Datum::U64(n) => n.to_string(),
+            Datum::F64(n) => n.to_string(),
+            Datum::Bytes(b) | Datum::Bit(b) => String::from_utf8_lossy(b).into_owned(),
+            Datum::Null => "NULL".into(),
+            Datum::Time(t) => t.to_string(),
+            Datum::Decimal(d) => d.to_string(),
+            Datum::Enum(e) => String::from_utf8_lossy(&e.label).into_owned(),
+        },
+        ExprNode::Binary(b) => {
+            let op = match b.op {
+                Op::Eq => "= ".trim_end().to_string(),
+                Op::Ne => "!=".to_string(),
+                Op::Lt => "<".to_string(),
+                Op::Le => "<=".to_string(),
+                Op::Gt => ">".to_string(),
+                Op::Ge => ">=".to_string(),
+                Op::Plus => " + ".to_string(),
+                Op::Minus => " - ".to_string(),
+                Op::Mul => " * ".to_string(),
+                Op::Div => " / ".to_string(),
+                other => format!(" {} ", other.restore()),
+            };
+            format!(
+                "{}{}{}",
+                cte_seed_expr_display_name(&b.left, true),
+                op,
+                cte_seed_expr_display_name(&b.right, true)
+            )
+        }
+        ExprNode::Func(func) => {
+            let mut out = func.name.to_ascii_lowercase();
+            out.push('(');
+            if func.distinct {
+                out.push_str("distinct ");
+            }
+            if func.name.eq_ignore_ascii_case("COUNT") && func.args.is_empty() {
+                out.push('*');
+            } else {
+                for (i, arg) in func.args.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&cte_seed_expr_display_name(arg, true));
+                }
+            }
+            out.push(')');
+            out
+        }
+        other => other.restore_string(),
+    }
 }
 
 /// Output expressions of a derived table as TiDB prints them above a join:
@@ -42758,10 +43130,9 @@ fn rewrite_where_ne_any_cmp(
     let outer_q = format!("{schema}.{outer_name}.{}", outer_col.name);
     let inner_q = format!("{schema}.{inner_name}.{}", inner_col.name);
     // Probe keeps TiDB's null checker for the outer operand.
-    let probe_filter = sealdb_parser::sqlparser_bridge::parse_expr(&format!(
-        "if(isnull({outer_q}), NULL, 1)"
-    ))
-    .ok()?;
+    let probe_filter =
+        sealdb_parser::sqlparser_bridge::parse_expr(&format!("if(isnull({outer_q}), NULL, 1)"))
+            .ok()?;
     let probe_select = SelectStmt {
         selection: Some(probe_filter.clone()),
         order_by: Vec::new(),
@@ -43913,11 +44284,7 @@ fn fold_unique_key_group_having(
                 return None;
             };
             let name = func.name.to_ascii_lowercase();
-            if func.args.len() != 1
-                || !matches!(
-                    name.as_str(),
-                    "min" | "max" | "firstrow" | "sum"
-                )
+            if func.args.len() != 1 || !matches!(name.as_str(), "min" | "max" | "firstrow" | "sum")
             {
                 return None;
             }
@@ -43947,8 +44314,7 @@ fn fold_unique_key_group_having(
             .iter()
             .filter(|f| expr_contains_agg(&f.expr))
             .count();
-        let base_out =
-            scalar_agg_out_column(&table, &db, is).map_or(7, |id| id + agg_count.max(1));
+        let base_out = scalar_agg_out_column(&table, &db, is).map_or(7, |id| id + agg_count.max(1));
         if !has_having {
             for (offset, field) in fields.iter().enumerate() {
                 let text = rewrites
@@ -44024,16 +44390,16 @@ fn fits_identity_rewrites(
     orig: &[sealdb_parser::ast::dml::SelectField],
     rewritten: &[sealdb_parser::ast::dml::SelectField],
 ) -> bool {
-    orig.iter().zip(rewritten.iter()).all(|(before, after)| {
-        match &before.expr {
+    orig.iter()
+        .zip(rewritten.iter())
+        .all(|(before, after)| match &before.expr {
             ExprNode::Func(func) if expr_contains_agg(&before.expr) => {
                 let name = func.name.to_ascii_lowercase();
                 matches!(name.as_str(), "min" | "max" | "firstrow")
                     && matches!(after.expr, ExprNode::Column(_))
             }
             _ => true,
-        }
-    })
+        })
 }
 
 /// HAVING predicates pushed below an aggregate keep the JSON function
@@ -45820,6 +46186,7 @@ fn select_list_in_semi_plan(
             info: "funcs:sum(Column#9)->Column#8".to_string(),
             cop_info: String::new(),
             est_rows: 1.0,
+            pushed_partial: false,
             child: Box::new(cast),
         });
     }
@@ -47932,6 +48299,20 @@ fn in_subquery_select_plan(
     let ResultSetNode::Select(inner_sel) = sub.query.as_ref() else {
         return None;
     };
+    // Correlated IN over an aggregated / nested-subquery body cannot lower to
+    // a plain semi join on the inner table: the subquery must be materialized
+    // per outer row (`q.a IN (SELECT count(*) … WHERE NOT EXISTS …)`).
+    if inner_sel
+        .fields
+        .iter()
+        .any(|field| expr_contains_agg(&field.expr))
+        || inner_sel
+            .selection
+            .as_ref()
+            .is_some_and(|expr| expr.has_subquery())
+    {
+        return None;
+    }
     // `c IN (SELECT count(*) FROM t s USE INDEX(idx), t t1 WHERE …)` → Apply +
     // IndexJoin (cost model v1 / point predicates) or HashJoin (v2 + IN-list).
     if let Some(plan) = count_in_apply_index_join(select, sub, inner_sel, current_db, is, stats) {
@@ -48219,6 +48600,7 @@ fn hash_join_hint_plan(select: &SelectStmt, current_db: &str) -> Option<Physical
         info: "funcs:count(1)->Column#6".into(),
         cop_info: String::new(),
         est_rows: 1.0,
+        pushed_partial: false,
         child: Box::new(join),
     };
     if text.contains("inl_merge_join") {
@@ -50962,6 +51344,7 @@ fn wrap_scalar_count_agg(
             info,
             cop_info: String::new(),
             est_rows: 1.0,
+            pushed_partial: false,
             child: Box::new(plan),
         }
     }
@@ -51661,11 +52044,12 @@ pub fn hint_semantic_warnings(select: &SelectStmt) -> Vec<(i32, String)> {
                 "Join hints are conflict, you can only specify one type of join".to_string(),
             ));
         } else if reorder_conflict {
-            warnings.push((
-                ERR_INTERNAL,
+            let message = if advanced_join_hint() {
                 "Join hints conflict after join reorder phase, you can only specify one type of join"
-                    .to_string(),
-            ));
+            } else {
+                "Join hints are conflict, you can only specify one type of join"
+            };
+            warnings.push((ERR_INTERNAL, message.to_string()));
         }
 
         // HASH_JOIN_BUILD / PROBE cannot force a semi join side.
@@ -51773,7 +52157,8 @@ pub fn hint_semantic_warnings(select: &SelectStmt) -> Vec<(i32, String)> {
             .first()
             .and_then(|arg| arg.parse::<usize>().ok())
             .unwrap_or(0);
-        if nth_items.len() > 1 || param >= 3 {
+        let candidate_count_at_most_one = !select.joins.is_empty();
+        if nth_items.len() > 1 || param >= 3 || (candidate_count_at_most_one && param >= 2) {
             warnings.push((
                 1105,
                 "The parameter of nth_plan() is out of range".to_string(),
@@ -57995,8 +58380,9 @@ fn fold_pinned_join_on(
                 let (column, value) = match expr {
                     ExprNode::Binary(eq) if eq.op == Op::Eq => {
                         match (eq.left.as_ref(), eq.right.as_ref()) {
-                            (ExprNode::Column(c), value)
-                            | (value, ExprNode::Column(c)) => (c, value.const_datum()?),
+                            (ExprNode::Column(c), value) | (value, ExprNode::Column(c)) => {
+                                (c, value.const_datum()?)
+                            }
                             _ => return None,
                         }
                     }
@@ -58980,6 +59366,9 @@ fn note_inapplicable_index_merge_hint(
         return;
     };
     if hint.disabled {
+        push_index_merge_warning(
+            "IndexMerge is inapplicable or disabled. Got no_index_merge hint or tidb_enable_index_merge is off.",
+        );
         return;
     }
     if let Some(is) = is {
@@ -58994,6 +59383,18 @@ fn note_inapplicable_index_merge_hint(
     let table = scan_table_label(from);
     if plan_has_index_merge(plan, &table) {
         return;
+    }
+    if let Some(is) = is {
+        let (db, table) = from.qualified(current_db);
+        if is
+            .table_by_name(&db, &table)
+            .is_some_and(|info| info.indices.iter().all(|idx| idx.invisible))
+        {
+            push_index_merge_warning(
+                "IndexMerge is inapplicable or disabled. No available filter or available index.",
+            );
+            return;
+        }
     }
     push_index_merge_warning("IndexMerge is inapplicable");
 }
@@ -60061,8 +60462,7 @@ fn access_plan_inner(
                     ..
                 } = &mut plan
                 {
-                    let clustered =
-                        clustered_range_rows(from, info, stats, current_db, selection);
+                    let clustered = clustered_range_rows(from, info, stats, current_db, selection);
                     *row_count = if residual.is_empty() && info.partition.is_none() {
                         clustered.unwrap_or(access.range.rows)
                     } else {
@@ -60133,15 +60533,7 @@ fn access_plan_inner(
                 );
             } else {
                 stamp_handle_range_residual(
-                    &mut plan,
-                    selection,
-                    pk_col,
-                    &range,
-                    &residual,
-                    from,
-                    info,
-                    stats,
-                    current_db,
+                    &mut plan, selection, pk_col, &range, &residual, from, info, stats, current_db,
                 );
             }
             return plan;
@@ -60583,15 +60975,7 @@ fn access_plan_inner(
                 );
             } else {
                 stamp_handle_range_residual(
-                    &mut plan,
-                    selection,
-                    pk_col,
-                    &range,
-                    &residual,
-                    from,
-                    info,
-                    stats,
-                    current_db,
+                    &mut plan, selection, pk_col, &range, &residual, from, info, stats, current_db,
                 );
             }
             return plan;
@@ -60631,8 +61015,7 @@ fn access_plan_inner(
         // full table scan already yields the result order; a secondary index
         // would reintroduce a Sort, so TiDB keeps the table scan.
         let order_by_table_handle = order_by_handle(select, None, is, current_db).is_some()
-            || (needs_window(select)
-                && super::window::select_window_handle_ordered(select, info));
+            || (needs_window(select) && super::window::select_window_handle_ordered(select, info));
         if (is_plain_projection(select) || expression_projection_covers_index)
             && !order_by_table_handle
         {
@@ -61262,10 +61645,8 @@ fn stamp_handle_range_residual(
         .collect();
     let access = access_conjuncts(selection, column);
     let domains = pseudo_column_domains(info);
-    let access_rows =
-        sealdb_statistics::pseudo::filter_rows_with_domains(&access, total, &domains);
-    let filtered =
-        sealdb_statistics::pseudo::filter_rows_with_domains(&conjuncts, total, &domains);
+    let access_rows = sealdb_statistics::pseudo::filter_rows_with_domains(&access, total, &domains);
+    let filtered = sealdb_statistics::pseudo::filter_rows_with_domains(&conjuncts, total, &domains);
     let range = residual_range_scan(range, residual, &consumed, from);
     stamp_handle_range_scan(plan, range, Some(filtered), Some(access_rows));
 }
@@ -61311,7 +61692,8 @@ fn handle_scan_range(
                 residual.push(item.clone());
             }
             if pattern.has_wildcard
-                && let Some((_, _, high, false)) = sealdb_statistics::pseudo::like_prefix_bound(&item)
+                && let Some((_, _, high, false)) =
+                    sealdb_statistics::pseudo::like_prefix_bound(&item)
             {
                 like_prefix_high.push((high, pattern.prefix));
             }

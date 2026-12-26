@@ -1702,9 +1702,7 @@ fn add_column(
     )?;
     if let Some(generated) = &column.generated {
         validate_generated_expr(&column.name, &generated.expr)?;
-        if let Ok(parsed) =
-            sealdb_parser::sqlparser_bridge::lower::parse_expr(&generated.expr)
-        {
+        if let Ok(parsed) = sealdb_parser::sqlparser_bridge::lower::parse_expr(&generated.expr) {
             crate::create_table::validate_generated_json_args(&parsed, &info.columns)?;
         }
         if generated.stored {
@@ -3516,10 +3514,7 @@ fn convert_column_value(
             }
             let mut bits = 0u64;
             for part in label_text.split(',') {
-                if let Some(i) = elems
-                    .iter()
-                    .position(|m| m.eq_ignore_ascii_case(part))
-                {
+                if let Some(i) = elems.iter().position(|m| m.eq_ignore_ascii_case(part)) {
                     bits |= 1u64 << i;
                 }
             }

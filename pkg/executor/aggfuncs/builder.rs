@@ -34,9 +34,13 @@ pub fn build_agg_func(func: &FuncCallExpr, collations: &[CollateMode]) -> Result
     let mut agg: Box<dyn AggFunc> = match func.name.to_ascii_uppercase().as_str() {
         "COUNT" if func.distinct => {
             let count = Count::distinct();
-            let json = func.args.len() == 1
-                && sealdb_expression::evaluator::expr_is_json(&func.args[0]);
-            Box::new(if json { count.with_json_distinct() } else { count })
+            let json =
+                func.args.len() == 1 && sealdb_expression::evaluator::expr_is_json(&func.args[0]);
+            Box::new(if json {
+                count.with_json_distinct()
+            } else {
+                count
+            })
         }
         "COUNT" => Box::new(Count::new(func.args.is_empty())),
         "GROUP_CONCAT" => Box::new(
@@ -73,12 +77,24 @@ pub fn build_agg_func(func: &FuncCallExpr, collations: &[CollateMode]) -> Result
         "ANY_VALUE" => Box::new(AnyValue::new()),
         "APPROX_PERCENTILE" => Box::new(ApproxPercentile::new()),
         "JSON_ARRAYAGG" => {
-            let arg = func.args.first().cloned().unwrap_or(ExprNode::Value(ValueExpr { datum: Datum::Null }));
+            let arg = func
+                .args
+                .first()
+                .cloned()
+                .unwrap_or(ExprNode::Value(ValueExpr { datum: Datum::Null }));
             Box::new(JsonArrayAgg::new(arg))
         }
         "JSON_OBJECTAGG" => {
-            let key = func.args.first().cloned().unwrap_or(ExprNode::Value(ValueExpr { datum: Datum::Null }));
-            let value = func.args.get(1).cloned().unwrap_or(ExprNode::Value(ValueExpr { datum: Datum::Null }));
+            let key = func
+                .args
+                .first()
+                .cloned()
+                .unwrap_or(ExprNode::Value(ValueExpr { datum: Datum::Null }));
+            let value = func
+                .args
+                .get(1)
+                .cloned()
+                .unwrap_or(ExprNode::Value(ValueExpr { datum: Datum::Null }));
             Box::new(JsonObjectAgg::new(key, value))
         }
         other => {

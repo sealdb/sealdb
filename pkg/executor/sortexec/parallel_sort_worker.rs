@@ -108,13 +108,8 @@ enum SortedHint {
     Decreasing,
 }
 
-fn pdqsort_cmp<T, F>(
-    data: &mut [T],
-    mut a: usize,
-    mut b: usize,
-    mut limit: i32,
-    cmp: F,
-) where
+fn pdqsort_cmp<T, F>(data: &mut [T], mut a: usize, mut b: usize, mut limit: i32, cmp: F)
+where
     F: Fn(&T, &T) -> std::cmp::Ordering + Copy,
 {
     const MAX_INSERTION: usize = 12;
@@ -224,13 +219,7 @@ where
     }
 }
 
-fn partition_cmp<T, F>(
-    data: &mut [T],
-    a: usize,
-    b: usize,
-    pivot: usize,
-    cmp: F,
-) -> (usize, bool)
+fn partition_cmp<T, F>(data: &mut [T], a: usize, b: usize, pivot: usize, cmp: F) -> (usize, bool)
 where
     F: Fn(&T, &T) -> std::cmp::Ordering + Copy,
 {
@@ -391,13 +380,7 @@ where
     (j, hint)
 }
 
-fn order2_cmp<T, F>(
-    data: &[T],
-    a: usize,
-    b: usize,
-    swaps: &mut usize,
-    cmp: F,
-) -> (usize, usize)
+fn order2_cmp<T, F>(data: &[T], a: usize, b: usize, swaps: &mut usize, cmp: F) -> (usize, usize)
 where
     F: Fn(&T, &T) -> std::cmp::Ordering + Copy,
 {
@@ -408,14 +391,7 @@ where
     (a, b)
 }
 
-fn median_cmp<T, F>(
-    data: &[T],
-    a: usize,
-    b: usize,
-    c: usize,
-    swaps: &mut usize,
-    cmp: F,
-) -> usize
+fn median_cmp<T, F>(data: &[T], a: usize, b: usize, c: usize, swaps: &mut usize, cmp: F) -> usize
 where
     F: Fn(&T, &T) -> std::cmp::Ordering + Copy,
 {
@@ -426,12 +402,7 @@ where
     b
 }
 
-fn median_adjacent_cmp<T, F>(
-    data: &[T],
-    a: usize,
-    swaps: &mut usize,
-    cmp: F,
-) -> usize
+fn median_adjacent_cmp<T, F>(data: &[T], a: usize, swaps: &mut usize, cmp: F) -> usize
 where
     F: Fn(&T, &T) -> std::cmp::Ordering + Copy,
 {

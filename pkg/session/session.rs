@@ -91,8 +91,7 @@ fn note_setop_float_outputs(
         ) {
             continue;
         }
-        let Some(right) =
-            sealdb_planner::select_output_field_types(select, current_db, Some(is))
+        let Some(right) = sealdb_planner::select_output_field_types(select, current_db, Some(is))
         else {
             return;
         };
@@ -405,6 +404,10 @@ pub struct Session {
     /// Bind SQL used by the current `EXPLAIN`, reported as
     /// `Note 1105 Using the bindSQL: …` once the statement finishes.
     binding_note: Mutex<Option<String>>,
+    /// Warning raised when a statement with optimizer hints is rewritten by a
+    /// binding that also carries hints (TiDB `The system ignores the hints in
+    /// the current query and uses the hints specified in the bindSQL: …`).
+    binding_hint_warning: Mutex<Option<String>>,
     /// Last applied binding's `USING` text carried `/*+ IGNORE_PLAN_CACHE() */`.
     binding_ignore_plan_cache: Mutex<bool>,
     /// Raw text of the single statement being executed (empty for multi-
@@ -492,9 +495,7 @@ impl Session {
             enable_auto_analyze: Mutex::new(globals.enable_auto_analyze),
             auto_analyze_ratio: Mutex::new(0.5),
             window_concurrency: Mutex::new(sealdb_expression::DEFAULT_WINDOW_CONCURRENCY),
-            merge_join_concurrency: Mutex::new(
-                sealdb_expression::DEFAULT_MERGE_JOIN_CONCURRENCY,
-            ),
+            merge_join_concurrency: Mutex::new(sealdb_expression::DEFAULT_MERGE_JOIN_CONCURRENCY),
             autocommit: Mutex::new(true),
             allow_auto_random_explicit_insert: Mutex::new(false),
             auto_increment_increment: Mutex::new(1),
@@ -534,6 +535,7 @@ impl Session {
             last_plan_from_binding: Mutex::new(false),
             last_sql_use_alloc: Mutex::new(false),
             binding_note: Mutex::new(None),
+            binding_hint_warning: Mutex::new(None),
             binding_ignore_plan_cache: Mutex::new(false),
             current_stmt_sql: Mutex::new(String::new()),
             sysvar_overrides: Mutex::new(HashMap::new()),
@@ -1600,11 +1602,7 @@ impl Session {
         let info = if stmt_sql.trim().is_empty() {
             restore_sql(stmt)
         } else {
-            stmt_sql
-                .trim()
-                .trim_end_matches(';')
-                .trim_end()
-                .to_string()
+            stmt_sql.trim().trim_end_matches(';').trim_end().to_string()
         };
         let state = if *self.autocommit.lock().expect("session autocommit lock") {
             "autocommit".to_string()
@@ -1921,6 +1919,7 @@ impl Session {
             }
             None => stmt,
         };
+        validate_order_by_ordinals(stmt, &is_for_group, &current_db_for_group)?;
         // Publish this session's `tidb_window_concurrency` for the planner and
         // executor (thread-local), so a suite that changes it cannot leak its
         // value into a later session on the same thread.
@@ -2487,6 +2486,7 @@ impl Session {
                             with_rollup: false,
                             having: None,
                             order_by: Vec::new(),
+                            named_windows: Vec::new(),
                             limit: None,
                             offset: None,
                             distinct: false,
@@ -3679,10 +3679,23 @@ impl Session {
         // before only_full_group_by is checked (`Column 'a' in field list is
         // ambiguous` wins over 1055).
         validate_statement_ambiguous_columns(stmt, &is, &current_db)?;
+        validate_statement_where_columns(stmt, &is, &current_db)?;
         check_group_by_ambiguity(stmt)?;
         check_window_func_arguments(stmt)?;
+        check_statement_named_windows(stmt, &is, &current_db)?;
         validate_statement_func_arg_counts(stmt)?;
+        check_statement_order_by_aggregate(stmt)?;
         check_only_full_group_by(self, stmt, &is)?;
+        // Lift aggregate functions inside correlated scalar subqueries that
+        // reference only enclosing-query columns into hidden outer aggregates
+        // (TiDB's correlated-aggregate decorrelation). Runs after validation
+        // and ONLY_FULL_GROUP_BY so the original query shape is checked first.
+        rewrite_correlated_aggregates_in_stmt(&mut expanded, &is, &current_db)?;
+        normalize_having_aliases(&mut expanded);
+        if std::env::var("SEALDB_DEBUG_CORR").is_ok() {
+            eprintln!("CORRDBG {}", restore_sql(&expanded));
+        }
+        let stmt = &expanded;
         check_collate_on_enum_set(stmt, &current_db, &is)?;
         if let Some(result) = system_var_result(self, stmt)? {
             *self
@@ -3707,8 +3720,8 @@ impl Session {
         let _process_guard = ProcessInfoGuard;
         self.publish_ddl_jobs();
         let _ddl_jobs_guard = DdlJobsGuard;
-        let profiling_on = read_session_sysvar(self, "profiling")
-            .is_some_and(|v| set_value_is_on(&v));
+        let profiling_on =
+            read_session_sysvar(self, "profiling").is_some_and(|v| set_value_is_on(&v));
         sealdb_infoschema::infoschema::set_thread_profiling(profiling_on);
         let _profiling_guard = ProfilingGuard;
         let session_vars: Vec<(String, String)> = SHOW_VARIABLE_DEFAULTS
@@ -3730,9 +3743,7 @@ impl Session {
             .expect("session sysvar overrides lock")
             .get("default_collation_for_utf8mb4")
             .cloned()
-            .filter(|value| {
-                !value.is_empty() && !value.eq_ignore_ascii_case("DEFAULT")
-            });
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("DEFAULT"));
         sealdb_infoschema::infoschema::set_thread_utf8mb4_default_collation(utf8mb4_default);
         let _sysvars_guard = SysVarsGuard;
         let stats = self.domain.stats();
@@ -3900,6 +3911,36 @@ impl Session {
             read_session_sysvar(self, "tidb_opt_limit_push_down_threshold")
                 .and_then(|value| value.trim().parse::<u64>().ok())
                 .unwrap_or(100),
+        );
+        sealdb_planner::set_enable_extended_stats(
+            read_session_sysvar(self, "tidb_enable_extended_stats")
+                .map(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "1" | "on" | "true"
+                    )
+                })
+                .unwrap_or(false),
+        );
+        sealdb_planner::set_opt_enable_correlation_adjustment(
+            read_session_sysvar(self, "tidb_opt_enable_correlation_adjustment")
+                .map(|value| {
+                    !matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "0" | "off" | "false" | "no"
+                    )
+                })
+                .unwrap_or(true),
+        );
+        sealdb_planner::set_advanced_join_hint(
+            read_session_sysvar(self, "tidb_opt_advanced_join_hint")
+                .map(|value| {
+                    !matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "0" | "off" | "false" | "no"
+                    )
+                })
+                .unwrap_or(true),
         );
         sealdb_planner::set_track_aggregate_memory_usage(
             read_session_sysvar(self, "tidb_track_aggregate_memory_usage")
@@ -4089,6 +4130,11 @@ impl Session {
                                                             &is,
                                                             ast_cache_skip(self, &plan_cache_stmt),
                                                         );
+                                                        if range_max_size_in_list_too_long(&plan_cache_stmt) {
+                                                            skip_cache.optimize = true;
+                                                            skip_cache.rebuild = true;
+                                                            skip_cache.note_reason("in-list is too long");
+                                                        }
                                                         // TiDB re-checks these switches on every
                                                         // EXECUTE, not only when `IsASTCacheable`
                                                         // ran at PREPARE: flipping one off after a
@@ -4490,6 +4536,13 @@ impl Session {
                                                                 collate_mode,
                                                                 || {
                                                                     sealdb_expression::clear_warnings();
+                                                                    if let Some(message) =
+                                                                        range_max_size_warning_message(stmt)
+                                                                    {
+                                                                        sealdb_expression::note_warning(
+                                                                            1105, message,
+                                                                        );
+                                                                    }
                                                                     // Plan-cache skip reasons are collected
                                                                     // during optimization; keep them across the
                                                                     // per-query buffer reset.
@@ -4571,8 +4624,8 @@ impl Session {
         let mut result =
             sealdb_expression::with_charset_checks(skip_utf8, skip_ascii, check_mb4, || {
                 sealdb_planner::with_foreign_key_checks(foreign_key_checks, || {
-                sealdb_executor::insert::with_defer_unique_check(defer_unique_check, run_exec)
-            })
+                    sealdb_executor::insert::with_defer_unique_check(defer_unique_check, run_exec)
+                })
             });
         if let Ok(qr) = &mut result
             && !planner_warnings.is_empty()
@@ -4633,6 +4686,24 @@ impl Session {
         // Hint diagnostics precede executor warnings (TiDB reports them while
         // optimizing, before any execution-time warning).
         if let Ok(qr) = &mut result {
+            // Strip internal columns synthesized for correlated aggregates.
+            let hidden: Vec<usize> = qr
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| is_corr_agg_hidden_column(name))
+                .map(|(idx, _)| idx)
+                .collect();
+            for &idx in hidden.iter().rev() {
+                for row in &mut qr.rows {
+                    if idx < row.len() {
+                        row.remove(idx);
+                    }
+                }
+                if idx < qr.columns.len() {
+                    qr.columns.remove(idx);
+                }
+            }
             // FLOAT-typed outputs print with float32 precision; the table types
             // are only known now that the executors ran, so label them here.
             if let Some(select) = stmt.as_select() {
@@ -4715,6 +4786,15 @@ impl Session {
                 .lock()
                 .expect("session binding note lock")
                 .take();
+            if let Some(message) = self
+                .binding_hint_warning
+                .lock()
+                .expect("session binding hint warning lock")
+                .take()
+                && !matches!(stmt, Statement::Explain(_))
+            {
+                qr.warnings.insert(0, (1105, message));
+            }
             if let Some(bind_sql) = binding_note
                 && matches!(stmt, Statement::Explain(_))
             {
@@ -6564,6 +6644,8 @@ impl Session {
                 name: name.to_string(),
                 kind: "correlation".to_string(),
                 columns: columns.to_vec(),
+                stats: None,
+                status: 0,
             },
         );
         Ok(())
@@ -9344,6 +9426,47 @@ fn plan_cache_stats_version(session: &Session, stmt: &Statement, current_db: &st
     )
 }
 
+/// TiDB range-builder memory fallback warning for the given SELECT shape.
+/// Only plain SELECT statements emit this here; EXPLAIN warnings are produced
+/// by the explain renderer.
+fn range_max_size_warning_message(stmt: &Statement) -> Option<String> {
+    if !matches!(stmt, Statement::Select(_)) {
+        return None;
+    }
+    let max = sealdb_planner::opt_range_max_size();
+    if max == 0 {
+        return None;
+    }
+    let select = statement_select(stmt)?;
+    let selection = select.selection.as_ref()?;
+    let in_items = in_list_len(selection);
+    let estimate = 512u64.saturating_add(in_items.saturating_mul(200));
+    if estimate > max {
+        Some(format!(
+            "Memory capacity of {max} bytes for 'tidb_opt_range_max_size' exceeded when building ranges. Less accurate ranges such as full range are chosen"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Whether a prepared SELECT's in-list ranges exceed `tidb_opt_range_max_size`,
+/// which also makes TiDB skip the prepared plan cache (`in-list is too long`).
+fn range_max_size_in_list_too_long(stmt: &Statement) -> bool {
+    let max = sealdb_planner::opt_range_max_size();
+    if max == 0 {
+        return false;
+    }
+    let Some(select) = statement_select(stmt) else {
+        return false;
+    };
+    let Some(selection) = select.selection.as_ref() else {
+        return false;
+    };
+    let in_items = in_list_len(selection);
+    in_items > 0 && 512u64.saturating_add(in_items.saturating_mul(200)) > max
+}
+
 /// TiDB `getMaxParamLimit` (fix control `44823`, default 200; `0` disables the
 /// limit): the most in-list values / literals a statement may carry and still
 /// be cacheable.
@@ -10798,6 +10921,59 @@ fn handle_column_names(
         .collect()
 }
 
+/// MySQL/TiDB `ORDER BY n` names the n-th *expanded* SELECT-list item; an
+/// ordinal past the last output column is Error 1054 naming the ordinal.
+fn validate_order_by_ordinals(stmt: &Statement, is: &InfoSchema, current_db: &str) -> Result<()> {
+    match stmt {
+        Statement::Select(select) => validate_select_order_by_ordinals(select, is, current_db),
+        Statement::Explain(explain) => validate_order_by_ordinals(&explain.stmt, is, current_db),
+        Statement::Insert(insert) => match insert.select.as_ref() {
+            Some(select) => validate_select_order_by_ordinals(select, is, current_db),
+            None => Ok(()),
+        },
+        Statement::SetOpr(set) => {
+            validate_select_order_by_ordinals(&set.first, is, current_db)?;
+            for (_, arm) in &set.rest {
+                validate_select_order_by_ordinals(arm, is, current_db)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_select_order_by_ordinals(
+    select: &SelectStmt,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Result<()> {
+    if select.order_by.is_empty() {
+        return Ok(());
+    }
+    let Some(fields) = expand_select_fields_for_ordinal(select, is, current_db) else {
+        return Ok(());
+    };
+    for item in &select.order_by {
+        let ExprNode::Value(value) = &item.expr else {
+            continue;
+        };
+        let ordinal = match &value.datum {
+            Datum::I64(n) if *n >= 1 => Some(*n),
+            Datum::U64(n) if *n >= 1 => Some(*n as i64),
+            _ => None,
+        };
+        if let Some(ordinal) = ordinal
+            && ordinal as usize > fields.len()
+        {
+            return Err(Error::new(
+                ERR_BAD_FIELD,
+                format!("Unknown column '{ordinal}' in 'order clause'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn expand_group_by_ordinals(
     stmt: &Statement,
     is: &InfoSchema,
@@ -11131,7 +11307,9 @@ fn validate_select_func_arg_counts(select: &SelectStmt) -> Result<()> {
 fn validate_from_item_func_arg_counts(item: &sealdb_parser::ast::FromItem) -> Result<()> {
     match item {
         sealdb_parser::ast::FromItem::Table(_) => Ok(()),
-        sealdb_parser::ast::FromItem::Join { left, right, on, .. } => {
+        sealdb_parser::ast::FromItem::Join {
+            left, right, on, ..
+        } => {
             validate_from_item_func_arg_counts(left)?;
             validate_from_item_func_arg_counts(right)?;
             validate_expr_func_arg_counts(on)
@@ -11267,6 +11445,101 @@ fn check_window_func_arguments(stmt: &Statement) -> Result<()> {
     }
     for item in &select.order_by {
         check_window_expr_args(&item.expr)?;
+    }
+    Ok(())
+}
+
+fn check_statement_named_windows(
+    stmt: &Statement,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Result<()> {
+    let select = match stmt {
+        Statement::Select(s) => s,
+        Statement::Explain(e) => match e.stmt.as_ref() {
+            Statement::Select(s) => s,
+            _ => return Ok(()),
+        },
+        Statement::Insert(insert) => match insert.select.as_ref() {
+            Some(s) => s,
+            None => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    if select.named_windows.is_empty() {
+        return Ok(());
+    }
+    let owners = select_block_column_owners(select, is, current_db);
+    let tables: Vec<&TableName> = select.join_tables();
+    let check_columns = |exprs: &[&ExprNode], clause: &str| -> Result<()> {
+        let Some(owners) = owners.as_ref() else {
+            return Ok(());
+        };
+        for expr in exprs {
+            let mut columns = Vec::new();
+            collect_bare_columns(expr, &mut columns);
+            for col in columns {
+                if col.table.is_some()
+                    || col.name == "*"
+                    || col.name.starts_with('@')
+                    || col.name.eq_ignore_ascii_case("_tidb_rowid")
+                {
+                    continue;
+                }
+                if !owners.contains_key(&col.name.to_ascii_lowercase()) {
+                    return Err(sealdb_errno::Error::new(
+                        ERR_BAD_FIELD,
+                        format!("Unknown column '{}' in '{clause}'", col.name),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+    for (name, spec) in &select.named_windows {
+        let partition: Vec<&ExprNode> = spec.partition_by.iter().collect();
+        check_columns(&partition, "window partition by")?;
+        let order: Vec<&ExprNode> = spec.order_by.iter().map(|item| &item.expr).collect();
+        check_columns(&order, "window order by")?;
+        if let Some(frame) = &spec.frame
+            && frame.units == sealdb_parser::ast::expressions::WindowFrameUnits::Range
+        {
+            use sealdb_parser::ast::expressions::WindowFrameBound;
+            let has_offset = matches!(
+                frame.start,
+                WindowFrameBound::Preceding(_)
+                    | WindowFrameBound::Following(_)
+                    | WindowFrameBound::IntervalPreceding { .. }
+                    | WindowFrameBound::IntervalFollowing { .. }
+            ) || matches!(
+                frame.end,
+                WindowFrameBound::Preceding(_)
+                    | WindowFrameBound::Following(_)
+                    | WindowFrameBound::IntervalPreceding { .. }
+                    | WindowFrameBound::IntervalFollowing { .. }
+            );
+            if has_offset {
+                let mut valid = spec.order_by.len() == 1;
+                if valid
+                    && let ExprNode::Column(col) = &spec.order_by[0].expr
+                    && let Some(ft) = resolve_column_ft(&tables, col, current_db, is)
+                {
+                    use sealdb_types::EvalType;
+                    valid = matches!(
+                        ft.eval_type(),
+                        EvalType::Int | EvalType::Real | EvalType::Decimal | EvalType::Datetime
+                    );
+                }
+                if !valid {
+                    return Err(sealdb_errno::Error::new(
+                        3587,
+                        format!(
+                            "Window '{name}' with RANGE N PRECEDING/FOLLOWING frame requires exactly one ORDER BY expression, of numeric or temporal type"
+                        ),
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -11523,6 +11796,29 @@ fn normalize_select_having(select: &mut SelectStmt) {
             }
         }
     }
+    // Normalize HAVING in nested query blocks as well. After correlated
+    // aggregate rewriting a subquery `SELECT count(outer.x) FROM t HAVING ...`
+    // can become `SELECT outer_alias FROM t HAVING outer_alias = k`; moving a
+    // non-aggregated HAVING to the WHERE clause keeps the bound subquery
+    // filterable when the Apply re-binds it without re-running this pass.
+    for field in &mut select.fields {
+        normalize_subqueries_in_expr(&mut field.expr);
+    }
+    if let Some(selection) = &mut select.selection {
+        normalize_subqueries_in_expr(selection);
+    }
+    for expr in &mut select.group_by {
+        normalize_subqueries_in_expr(expr);
+    }
+    if let Some(having) = &mut select.having {
+        normalize_subqueries_in_expr(having);
+    }
+    for item in &mut select.order_by {
+        normalize_subqueries_in_expr(&mut item.expr);
+    }
+    for join in &mut select.joins {
+        normalize_subqueries_in_expr(&mut join.on);
+    }
     let Some(having) = select.having.clone() else {
         return;
     };
@@ -11576,6 +11872,92 @@ fn normalize_select_having(select: &mut SelectStmt) {
             None => resolved,
         });
         select.having = None;
+    }
+}
+
+fn normalize_subqueries_in_expr(expr: &mut ExprNode) {
+    match expr {
+        ExprNode::ScalarSubquery(sub) => normalize_result_set_having(&mut sub.query),
+        ExprNode::Exists(exists) => normalize_result_set_having(&mut exists.query),
+        ExprNode::InSubquery(sub) => {
+            normalize_subqueries_in_expr(&mut sub.expr);
+            normalize_result_set_having(&mut sub.query);
+        }
+        ExprNode::QuantifiedCmp(cmp) => {
+            normalize_subqueries_in_expr(&mut cmp.expr);
+            normalize_result_set_having(&mut cmp.query);
+        }
+        ExprNode::Binary(b) => {
+            normalize_subqueries_in_expr(&mut b.left);
+            normalize_subqueries_in_expr(&mut b.right);
+        }
+        ExprNode::Unary(u) => normalize_subqueries_in_expr(&mut u.expr),
+        ExprNode::Func(f) => {
+            for arg in &mut f.args {
+                normalize_subqueries_in_expr(arg);
+            }
+            for (key, _) in &mut f.order_by {
+                normalize_subqueries_in_expr(key);
+            }
+        }
+        ExprNode::Cast(c) => normalize_subqueries_in_expr(&mut c.expr),
+        ExprNode::InList(i) => {
+            normalize_subqueries_in_expr(&mut i.expr);
+            for item in &mut i.list {
+                normalize_subqueries_in_expr(item);
+            }
+        }
+        ExprNode::Between(b) => {
+            normalize_subqueries_in_expr(&mut b.expr);
+            normalize_subqueries_in_expr(&mut b.low);
+            normalize_subqueries_in_expr(&mut b.high);
+        }
+        ExprNode::Like(l) => {
+            normalize_subqueries_in_expr(&mut l.expr);
+            normalize_subqueries_in_expr(&mut l.pattern);
+        }
+        ExprNode::IsNull(i) => normalize_subqueries_in_expr(&mut i.expr),
+        ExprNode::Case(c) => {
+            if let Some(op) = &mut c.operand {
+                normalize_subqueries_in_expr(op);
+            }
+            for (w, t) in &mut c.when_then {
+                normalize_subqueries_in_expr(w);
+                normalize_subqueries_in_expr(t);
+            }
+            if let Some(e) = &mut c.else_expr {
+                normalize_subqueries_in_expr(e);
+            }
+        }
+        ExprNode::Row(r) => {
+            for item in &mut r.exprs {
+                normalize_subqueries_in_expr(item);
+            }
+        }
+        ExprNode::Window(w) => {
+            for arg in &mut w.args {
+                normalize_subqueries_in_expr(arg);
+            }
+            for part in &mut w.spec.partition_by {
+                normalize_subqueries_in_expr(part);
+            }
+            for item in &mut w.spec.order_by {
+                normalize_subqueries_in_expr(&mut item.expr);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_result_set_having(query: &mut sealdb_parser::ast::ResultSetNode) {
+    match query {
+        sealdb_parser::ast::ResultSetNode::Select(select) => normalize_select_having(select),
+        sealdb_parser::ast::ResultSetNode::SetOpr(set) => {
+            normalize_select_having(&mut set.first);
+            for (_, arm) in &mut set.rest {
+                normalize_select_having(arm);
+            }
+        }
     }
 }
 
@@ -11785,6 +12167,47 @@ fn check_select_collate_on_enum_set(
     Ok(())
 }
 
+/// MySQL/TiDB 3029: an aggregate in ORDER BY of a query that has no grouping
+/// or aggregate anywhere else (`SELECT a FROM t ORDER BY count(b)`).
+fn check_statement_order_by_aggregate(stmt: &Statement) -> Result<()> {
+    match stmt {
+        Statement::Select(select) => check_select_order_by_aggregate(select),
+        Statement::Explain(explain) => check_statement_order_by_aggregate(&explain.stmt),
+        Statement::SetOpr(set) => {
+            check_select_order_by_aggregate(&set.first)?;
+            for (_, arm) in &set.rest {
+                check_select_order_by_aggregate(arm)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_select_order_by_aggregate(select: &SelectStmt) -> Result<()> {
+    let aggregated = !select.group_by.is_empty()
+        || select
+            .fields
+            .iter()
+            .any(|field| expr_has_aggregate_func(&field.expr))
+        || select.having.as_ref().is_some_and(expr_has_aggregate_func);
+    if aggregated {
+        return Ok(());
+    }
+    for (i, item) in select.order_by.iter().enumerate() {
+        if expr_has_aggregate_func(&item.expr) {
+            return Err(sealdb_errno::Error::new(
+                3029,
+                format!(
+                    "Expression #{} of ORDER BY contains aggregate function and applies to the result of a non-aggregated query",
+                    i + 1
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// MySQL/TiDB ONLY_FULL_GROUP_BY: when the mode is set and the query has
 /// GROUP BY, every SELECT item must be an aggregate, a constant, or appear
 /// in the GROUP BY list (exact restore match). CTE/derived single-source
@@ -11986,7 +12409,13 @@ fn check_select_only_full_group_by(
                     field.as_name.as_deref().unwrap_or_default(),
                 )
             } else {
-                nonaggregated_column_message(i + 1, offender.as_ref(), current_db)
+                nonaggregated_column_message_for(
+                    i + 1,
+                    offender.as_ref(),
+                    current_db,
+                    select,
+                    Some(&field.expr),
+                )
             };
             return Err(sealdb_errno::Error::new(
                 sealdb_errno::ERR_WRONG_FIELD_WITH_GROUP,
@@ -11996,30 +12425,44 @@ fn check_select_only_full_group_by(
         // TiDB appends ORDER BY items to the SELECT list, so a non-grouped
         // ORDER BY column is reported as the next position
         // (`SELECT c FROM t GROUP BY c ORDER BY d` → Expression #2).
-        if new_check {
-            for (i, item) in select.order_by.iter().enumerate() {
-                if is_select_ordinal(&item.expr) {
-                    continue;
-                }
-                let order_expr = resolve_select_alias_expr(&item.expr, select);
-                let Some(offender) = fd.field_violation(&order_expr, select) else {
-                    continue;
-                };
+        for (i, item) in select.order_by.iter().enumerate() {
+            if is_select_ordinal(&item.expr) {
+                continue;
+            }
+            let order_expr = resolve_select_alias_expr(&item.expr, select);
+            let Some(offender) = fd.field_violation(&order_expr, select) else {
+                continue;
+            };
+            if new_check {
                 return Err(sealdb_errno::Error::new(
                     sealdb_errno::ERR_WRONG_FIELD_WITH_GROUP,
-                    nonaggregated_column_message(
+                    nonaggregated_column_message_for(
                         select.fields.len() + i + 1,
                         offender.as_ref(),
                         current_db,
+                        select,
+                        Some(&order_expr),
                     ),
                 ));
             }
+            return Err(sealdb_errno::Error::new(
+                sealdb_errno::ERR_WRONG_FIELD_WITH_GROUP,
+                format!(
+                    "Expression #{} of ORDER BY is not in GROUP BY clause and contains nonaggregated column '' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by",
+                    i + 1
+                ),
+            ));
         }
     } else if select
         .fields
         .iter()
         .any(|field| expr_has_aggregate_func(&field.expr))
+        || select.having.as_ref().is_some_and(expr_has_aggregate_func)
     {
+        let aggregate_in_select = select
+            .fields
+            .iter()
+            .any(|field| expr_has_aggregate_func(&field.expr));
         // Aggregated query without GROUP BY (MySQL/TiDB 8123): every SELECT
         // item must be constant or contain its columns only under an aggregate,
         // *unless* the column is limited to a single value by the WHERE clause
@@ -12045,9 +12488,14 @@ fn check_select_only_full_group_by(
                 if fd.key_determined(&key) {
                     continue;
                 }
+                let message = if aggregate_in_select {
+                    mix_group_func_message(i + 1, &select.fields[i].expr, select, current_db)
+                } else {
+                    mix_group_func_having_message(i + 1, &select.fields[i].expr)
+                };
                 return Err(sealdb_errno::Error::new(
                     sealdb_errno::ERR_MIX_OF_GROUP_FUNC_AND_FIELDS,
-                    mix_group_func_message(i + 1, &select.fields[i].expr, select, current_db),
+                    message,
                 ));
             }
         }
@@ -12218,7 +12666,9 @@ fn check_expr_subqueries_ofgb(
 struct GroupByFdTable<'a> {
     /// Lower-case alias the block refers to the table by.
     qualifier: String,
-    info: &'a sealdb_meta::TableInfo,
+    info: Option<&'a sealdb_meta::TableInfo>,
+    /// Lower-case output column names (derived tables have no TableInfo).
+    columns: Vec<String>,
 }
 
 /// Column reference inside the functional-dependency closure.
@@ -12451,7 +12901,48 @@ impl<'a> GroupByFd<'a> {
         if let Some(info) = resolve_from_source(table, select, &self.current_db, self.is) {
             self.tables.push(GroupByFdTable {
                 qualifier: table.name.to_ascii_lowercase(),
-                info,
+                info: Some(info),
+                columns: info
+                    .columns
+                    .iter()
+                    .map(|c| c.name.l().to_string())
+                    .collect(),
+            });
+            return;
+        }
+        // Derived table: record its output column names so an unqualified
+        // reference attributes to the derived alias (`t3.v2` in 1055 text).
+        if let Some(with) = &select.with
+            && let Some(cte) = with
+                .ctes
+                .iter()
+                .find(|cte| cte.derived && cte.name.eq_ignore_ascii_case(&table.name))
+        {
+            let columns = cte
+                .query
+                .fields
+                .iter()
+                .filter_map(|field| {
+                    field
+                        .as_name
+                        .clone()
+                        .filter(|n| !n.is_empty())
+                        .or_else(|| match &field.expr {
+                            ExprNode::Column(col) => Some(col.name.clone()),
+                            _ => field
+                                .expr
+                                .name()
+                                .is_empty()
+                                .then_some(None)?
+                                .or_else(|| Some(field.expr.name().to_string())),
+                        })
+                        .map(|n| n.to_ascii_lowercase())
+                })
+                .collect();
+            self.tables.push(GroupByFdTable {
+                qualifier: table.name.to_ascii_lowercase(),
+                info: None,
+                columns,
             });
         }
     }
@@ -12464,12 +12955,14 @@ impl<'a> GroupByFd<'a> {
         else {
             return false;
         };
-        table.info.columns.iter().any(|column| {
-            let key = GroupByColumn {
-                qualifier: Some(table.qualifier.clone()),
-                name: column.name.l().to_string(),
-            };
-            self.selection_proves_not_null(select, &key)
+        table.info.is_some_and(|info| {
+            info.columns.iter().any(|column| {
+                let key = GroupByColumn {
+                    qualifier: Some(table.qualifier.clone()),
+                    name: column.name.l().to_string(),
+                };
+                self.selection_proves_not_null(select, &key)
+            })
         })
     }
 
@@ -12594,7 +13087,9 @@ impl<'a> GroupByFd<'a> {
                 {
                     continue;
                 }
-                let info = self.tables[index].info;
+                let Some(info) = self.tables[index].info else {
+                    continue;
+                };
                 let covered = info.indices.iter().any(|index| {
                     index.unique
                         && !index.columns.is_empty()
@@ -12664,10 +13159,13 @@ impl<'a> GroupByFd<'a> {
         else {
             return false;
         };
-        if table.info.is_view() {
+        let Some(info) = table.info else {
+            return false;
+        };
+        if info.is_view() {
             return self.view_column_determined(table, key, depth);
         }
-        let Some(column) = table.info.columns.iter().find(|c| c.name.l() == key.name) else {
+        let Some(column) = info.columns.iter().find(|c| c.name.l() == key.name) else {
             return false;
         };
         let Some(text) = column.generated_expr.as_deref() else {
@@ -12701,7 +13199,7 @@ impl<'a> GroupByFd<'a> {
         if depth >= 8 {
             return false;
         }
-        let Some(view) = &table.info.view else {
+        let Some(view) = table.info.and_then(|info| info.view.as_ref()) else {
             return false;
         };
         let Ok(sealdb_parser::ast::Statement::Select(view_select)) =
@@ -12807,8 +13305,11 @@ impl<'a> GroupByFd<'a> {
         else {
             return false;
         };
-        table.info.columns.iter().any(|column| {
-            column.name.l() == key.name && column.field_type.flag & sealdb_types::NOT_NULL_FLAG != 0
+        table.info.is_some_and(|info| {
+            info.columns.iter().any(|column| {
+                column.name.l() == key.name
+                    && column.field_type.flag & sealdb_types::NOT_NULL_FLAG != 0
+            })
         })
     }
 
@@ -12839,7 +13340,7 @@ impl<'a> GroupByFd<'a> {
                 let mut owners = self
                     .tables
                     .iter()
-                    .filter(|t| t.info.columns.iter().any(|c| c.name.l() == name));
+                    .filter(|t| t.columns.iter().any(|c| c == &name));
                 let first = owners.next()?;
                 if owners.next().is_some() {
                     // Ambiguous across tables (TiDB reports 1052 elsewhere).
@@ -12940,10 +13441,10 @@ impl<'a> GroupByFd<'a> {
             {
                 continue;
             }
-            for column in &table.info.columns {
+            for column in &table.columns {
                 let key = GroupByColumn {
                     qualifier: Some(table.qualifier.clone()),
-                    name: column.name.l().to_string(),
+                    name: column.clone(),
                 };
                 if !self.key_determined(&key) {
                     let _ = select;
@@ -13329,28 +13830,122 @@ fn nonaggregated_column_alias_message(position: usize, alias: &str) -> String {
     )
 }
 
-/// Resolve a bare ORDER BY name that matches a SELECT output alias.
+/// Resolve bare ORDER BY names that match SELECT output aliases, recursing
+/// through enclosing expressions (`ORDER BY z+1` with `sum(v1) AS z`).
 fn resolve_select_alias_expr(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
-    if let ExprNode::Column(col) = expr
-        && col.table.is_none()
-    {
-        for field in &select.fields {
-            if field
-                .as_name
-                .as_deref()
-                .is_some_and(|alias| alias.eq_ignore_ascii_case(&col.name))
-            {
-                return field.expr.clone();
+    match expr {
+        ExprNode::Column(col) if col.table.is_none() => {
+            for field in &select.fields {
+                if field
+                    .as_name
+                    .as_deref()
+                    .is_some_and(|alias| alias.eq_ignore_ascii_case(&col.name))
+                {
+                    return field.expr.clone();
+                }
             }
+            expr.clone()
         }
+        ExprNode::Binary(bin) => ExprNode::Binary(sealdb_parser::ast::expressions::BinaryOpExpr {
+            op: bin.op,
+            left: Box::new(resolve_select_alias_expr(&bin.left, select)),
+            right: Box::new(resolve_select_alias_expr(&bin.right, select)),
+            single_cnf_item: false,
+        }),
+        ExprNode::Unary(unary) => {
+            ExprNode::Unary(sealdb_parser::ast::expressions::UnaryOpExpr {
+                op: unary.op,
+                expr: Box::new(resolve_select_alias_expr(&unary.expr, select)),
+            })
+        }
+        ExprNode::Cast(cast) => ExprNode::Cast(sealdb_parser::ast::expressions::FuncCastExpr {
+            expr: Box::new(resolve_select_alias_expr(&cast.expr, select)),
+            target: cast.target.clone(),
+            json: cast.json,
+        }),
+        ExprNode::Func(func) => ExprNode::Func(sealdb_parser::ast::expressions::FuncCallExpr {
+            name: func.name.clone(),
+            args: func
+                .args
+                .iter()
+                .map(|arg| resolve_select_alias_expr(arg, select))
+                .collect(),
+            distinct: func.distinct,
+            order_by: Vec::new(),
+            separator: None,
+        }),
+        ExprNode::Case(case) => ExprNode::Case(sealdb_parser::ast::expressions::CaseExpr {
+            operand: case
+                .operand
+                .as_ref()
+                .map(|e| Box::new(resolve_select_alias_expr(e, select))),
+            when_then: case
+                .when_then
+                .iter()
+                .map(|(w, t)| {
+                    (
+                        resolve_select_alias_expr(w, select),
+                        resolve_select_alias_expr(t, select),
+                    )
+                })
+                .collect(),
+            else_expr: case
+                .else_expr
+                .as_ref()
+                .map(|e| Box::new(resolve_select_alias_expr(e, select))),
+        }),
+        other => other.clone(),
     }
-    expr.clone()
 }
 
-fn nonaggregated_column_message(
+fn explicit_column_qualifier_for_offender(
+    expr: &ExprNode,
+    offender: &GroupByColumn,
+) -> Option<String> {
+    match expr {
+        ExprNode::Column(col) => {
+            let qualifier = col.table.as_deref()?;
+            if col.name.eq_ignore_ascii_case(&offender.name)
+                && offender
+                    .qualifier
+                    .as_deref()
+                    .is_none_or(|q| q.eq_ignore_ascii_case(qualifier))
+            {
+                Some(qualifier.to_string())
+            } else {
+                None
+            }
+        }
+        ExprNode::Binary(binary) => explicit_column_qualifier_for_offender(&binary.left, offender)
+            .or_else(|| explicit_column_qualifier_for_offender(&binary.right, offender)),
+        ExprNode::Unary(unary) => explicit_column_qualifier_for_offender(&unary.expr, offender),
+        ExprNode::Cast(cast) => explicit_column_qualifier_for_offender(&cast.expr, offender),
+        ExprNode::Func(func) => func
+            .args
+            .iter()
+            .find_map(|arg| explicit_column_qualifier_for_offender(arg, offender)),
+        ExprNode::Case(case) => case
+            .when_then
+            .iter()
+            .find_map(|(when, then)| {
+                explicit_column_qualifier_for_offender(when, offender)
+                    .or_else(|| explicit_column_qualifier_for_offender(then, offender))
+            })
+            .or_else(|| {
+                case.else_expr
+                    .as_ref()
+                    .and_then(|e| explicit_column_qualifier_for_offender(e, offender))
+            }),
+        _ => None,
+    }
+}
+
+fn nonaggregated_column_message_for(
     position: usize,
     offender: Option<&GroupByColumn>,
     current_db: &str,
+    select: &SelectStmt,
+    expr: Option<&ExprNode>,
 ) -> String {
     let column = match offender {
         Some(col) => {
@@ -13360,7 +13955,30 @@ fn nonaggregated_column_message(
                 current_db
             };
             match &col.qualifier {
-                Some(qualifier) => format!("column '{db}.{qualifier}.{}'", col.name),
+                Some(qualifier) => {
+                    let derived_alias = select.with.as_ref().and_then(|with| {
+                        with.ctes
+                            .iter()
+                            .find(|cte| cte.derived && cte.name.eq_ignore_ascii_case(qualifier))
+                            .map(|cte| cte.name.clone())
+                    });
+                    // Explicitly qualified derived-table references print the
+                    // alias exactly as written (`OUTR.col2`), without a database
+                    // prefix. Unqualified references attribute to the derived
+                    // owner and keep the `db.alias.col` form.
+                    let explicit = expr.and_then(|expr| {
+                        let written = explicit_column_qualifier(expr, col)?;
+                        derived_alias
+                            .as_deref()
+                            .is_some_and(|alias| alias.eq_ignore_ascii_case(&written))
+                            .then_some(written)
+                    });
+                    if let Some(alias) = explicit {
+                        format!("column '{alias}.{}'", col.name)
+                    } else {
+                        format!("column '{db}.{qualifier}.{}'", col.name)
+                    }
+                }
                 None => format!("column '{}'", col.name),
             }
         }
@@ -13369,6 +13987,58 @@ fn nonaggregated_column_message(
     format!(
         "Expression #{position} of SELECT list is not in GROUP BY clause and contains nonaggregated {column} which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by"
     )
+}
+
+/// Return the qualifier text written on the column reference that matches
+/// `target` (case-insensitive), if it was explicitly qualified in `expr`.
+fn explicit_column_qualifier(expr: &ExprNode, target: &GroupByColumn) -> Option<String> {
+    fn walk(expr: &ExprNode, target: &GroupByColumn, out: &mut Option<String>) {
+        if out.is_some() {
+            return;
+        }
+        match expr {
+            ExprNode::Column(col) => {
+                if col.name.eq_ignore_ascii_case(&target.name)
+                    && col.table.as_deref().is_some_and(|q| {
+                        target
+                            .qualifier
+                            .as_deref()
+                            .is_some_and(|tq| q.eq_ignore_ascii_case(tq))
+                    })
+                {
+                    *out = col.table.clone();
+                }
+            }
+            ExprNode::Func(func) => {
+                for arg in &func.args {
+                    walk(arg, target, out);
+                }
+            }
+            ExprNode::Binary(binary) => {
+                walk(&binary.left, target, out);
+                walk(&binary.right, target, out);
+            }
+            ExprNode::Unary(unary) => walk(&unary.expr, target, out),
+            ExprNode::Cast(cast) => walk(&cast.expr, target, out),
+            ExprNode::IsNull(is_null) => walk(&is_null.expr, target, out),
+            ExprNode::Case(case) => {
+                if let Some(op) = &case.operand {
+                    walk(op, target, out);
+                }
+                for (when, then) in &case.when_then {
+                    walk(when, target, out);
+                    walk(then, target, out);
+                }
+                if let Some(other) = &case.else_expr {
+                    walk(other, target, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = None;
+    walk(expr, target, &mut out);
+    out
 }
 
 /// MySQL/TiDB 8123 message for an aggregated query without `GROUP BY`.
@@ -13409,6 +14079,20 @@ fn mix_group_func_message(
                 None => format!("column '{}'", col.name),
             }
         })
+        .unwrap_or_else(|| "column".to_string());
+    format!(
+        "In aggregated query without GROUP BY, expression #{position} of SELECT list contains nonaggregated {column}; this is incompatible with sql_mode=only_full_group_by"
+    )
+}
+
+/// 8123 message when the aggregate comes only from HAVING: TiDB prints the
+/// bare column name instead of the `db.table.column` owner.
+fn mix_group_func_having_message(position: usize, expr: &ExprNode) -> String {
+    let mut columns = Vec::new();
+    collect_group_by_check_columns(expr, &mut columns);
+    let column = columns
+        .first()
+        .map(|col| format!("column '{}'", col.name))
         .unwrap_or_else(|| "column".to_string());
     format!(
         "In aggregated query without GROUP BY, expression #{position} of SELECT list contains nonaggregated {column}; this is incompatible with sql_mode=only_full_group_by"
@@ -14144,6 +14828,827 @@ fn ofgb_local_scope(select: &SelectStmt, current_db: &str, is: &InfoSchema) -> O
     OfgbLocalScope { tables }
 }
 
+/// Prefix for hidden outer-aggregate columns created by
+/// [`rewrite_correlated_aggregates_in_stmt`]. Any output column with this
+/// prefix is internal and stripped before returning results to the caller.
+const CORR_AGG_PREFIX: &str = "__sealdb_corr_agg_";
+
+static CORR_AGG_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn next_corr_agg_alias() -> String {
+    let id = CORR_AGG_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{CORR_AGG_PREFIX}{id}")
+}
+
+#[derive(Clone)]
+struct CorrelatedAggHoist {
+    alias: String,
+    expr: ExprNode,
+}
+
+/// Resolve `col` against a single query block's local scope.
+fn ofgb_scope_resolves(scope: &OfgbLocalScope, col: &ColumnNameExpr) -> bool {
+    ofgb_scopes_resolve(std::slice::from_ref(scope), col)
+}
+
+fn is_corr_agg_placeholder(col: &ColumnNameExpr) -> bool {
+    col.name.starts_with(CORR_AGG_PREFIX)
+}
+
+/// Collect column references inside an aggregate's arguments that are not
+/// already rewritten hidden-aggregate placeholders. Nested subqueries are
+/// skipped because their columns resolve in their own scope (or were hoisted
+/// while visiting the subquery).
+fn collect_corr_agg_raw_columns(expr: &ExprNode, out: &mut Vec<ColumnNameExpr>) {
+    match expr {
+        ExprNode::Column(col) => {
+            if !is_corr_agg_placeholder(col) {
+                out.push(col.clone());
+            }
+        }
+        ExprNode::Binary(bin) => {
+            collect_corr_agg_raw_columns(&bin.left, out);
+            collect_corr_agg_raw_columns(&bin.right, out);
+        }
+        ExprNode::Unary(unary) => collect_corr_agg_raw_columns(&unary.expr, out),
+        ExprNode::Func(func) => {
+            for arg in &func.args {
+                collect_corr_agg_raw_columns(arg, out);
+            }
+            for (order_expr, _) in &func.order_by {
+                collect_corr_agg_raw_columns(order_expr, out);
+            }
+        }
+        ExprNode::Cast(cast) => collect_corr_agg_raw_columns(&cast.expr, out),
+        ExprNode::InList(list) => {
+            collect_corr_agg_raw_columns(&list.expr, out);
+            for item in &list.list {
+                collect_corr_agg_raw_columns(item, out);
+            }
+        }
+        ExprNode::Between(between) => {
+            collect_corr_agg_raw_columns(&between.expr, out);
+            collect_corr_agg_raw_columns(&between.low, out);
+            collect_corr_agg_raw_columns(&between.high, out);
+        }
+        ExprNode::Like(like) => {
+            collect_corr_agg_raw_columns(&like.expr, out);
+            collect_corr_agg_raw_columns(&like.pattern, out);
+        }
+        ExprNode::IsNull(is_null) => collect_corr_agg_raw_columns(&is_null.expr, out),
+        ExprNode::Case(case) => {
+            if let Some(operand) = &case.operand {
+                collect_corr_agg_raw_columns(operand, out);
+            }
+            for (when, then) in &case.when_then {
+                collect_corr_agg_raw_columns(when, out);
+                collect_corr_agg_raw_columns(then, out);
+            }
+            if let Some(else_expr) = &case.else_expr {
+                collect_corr_agg_raw_columns(else_expr, out);
+            }
+        }
+        ExprNode::Window(window) => {
+            for arg in &window.args {
+                collect_corr_agg_raw_columns(arg, out);
+            }
+            for part in &window.spec.partition_by {
+                collect_corr_agg_raw_columns(part, out);
+            }
+            for item in &window.spec.order_by {
+                collect_corr_agg_raw_columns(&item.expr, out);
+            }
+        }
+        ExprNode::Row(row) => {
+            for item in &row.exprs {
+                collect_corr_agg_raw_columns(item, out);
+            }
+        }
+        ExprNode::Value(_)
+        | ExprNode::Exists(_)
+        | ExprNode::InSubquery(_)
+        | ExprNode::ScalarSubquery(_)
+        | ExprNode::QuantifiedCmp(_) => {}
+    }
+}
+
+fn push_corr_pending(pending: &mut Vec<CorrelatedAggHoist>, item: CorrelatedAggHoist) {
+    if !pending.iter().any(|p| p.alias == item.alias) {
+        pending.push(item);
+    }
+}
+
+fn rewrite_corr_result_set(
+    query: &mut sealdb_parser::ast::ResultSetNode,
+    outer_scopes: &[OfgbLocalScope],
+    current_db: &str,
+    is: &InfoSchema,
+) -> Vec<CorrelatedAggHoist> {
+    match query {
+        sealdb_parser::ast::ResultSetNode::Select(select) => {
+            rewrite_corr_select(select, outer_scopes, current_db, is)
+        }
+        sealdb_parser::ast::ResultSetNode::SetOpr(set) => {
+            let mut pending = Vec::new();
+            for item in rewrite_corr_select(&mut set.first, outer_scopes, current_db, is) {
+                push_corr_pending(&mut pending, item);
+            }
+            for (_, arm) in &mut set.rest {
+                for item in rewrite_corr_select(arm, outer_scopes, current_db, is) {
+                    push_corr_pending(&mut pending, item);
+                }
+            }
+            // Set-operation level WITH bodies are lifted the same way.
+            if let Some(with) = &mut set.with {
+                for cte in &mut with.ctes {
+                    for item in rewrite_corr_select(&mut cte.query, outer_scopes, current_db, is) {
+                        push_corr_pending(&mut pending, item);
+                    }
+                    for (_, arm) in &mut cte.set_rest {
+                        for item in rewrite_corr_select(arm, outer_scopes, current_db, is) {
+                            push_corr_pending(&mut pending, item);
+                        }
+                    }
+                    if let Some((_, arm)) = &mut cte.recursive {
+                        for item in rewrite_corr_select(arm, outer_scopes, current_db, is) {
+                            push_corr_pending(&mut pending, item);
+                        }
+                    }
+                    for (_, arm) in &mut cte.recursive_rest {
+                        for item in rewrite_corr_select(arm, outer_scopes, current_db, is) {
+                            push_corr_pending(&mut pending, item);
+                        }
+                    }
+                }
+            }
+            pending
+        }
+    }
+}
+
+fn rewrite_corr_select(
+    select: &mut SelectStmt,
+    outer_scopes: &[OfgbLocalScope],
+    current_db: &str,
+    is: &InfoSchema,
+) -> Vec<CorrelatedAggHoist> {
+    let local = ofgb_local_scope(select, current_db, is);
+    let mut child_scopes = outer_scopes.to_vec();
+    child_scopes.push(local.clone());
+    let mut pending: Vec<CorrelatedAggHoist> = Vec::new();
+    let mut local_map: HashMap<String, String> = HashMap::new();
+
+    // CTE bodies are evaluated as child query blocks. Correlated aggregates
+    // inside a derived CTE that reference an outer scope are lifted upward.
+    if let Some(with) = &mut select.with {
+        for cte in &mut with.ctes {
+            for item in rewrite_corr_select(&mut cte.query, &child_scopes, current_db, is) {
+                push_corr_pending(&mut pending, item);
+            }
+            for (_, arm) in &mut cte.set_rest {
+                for item in rewrite_corr_select(arm, &child_scopes, current_db, is) {
+                    push_corr_pending(&mut pending, item);
+                }
+            }
+            if let Some((_, arm)) = &mut cte.recursive {
+                for item in rewrite_corr_select(arm, &child_scopes, current_db, is) {
+                    push_corr_pending(&mut pending, item);
+                }
+            }
+            for (_, arm) in &mut cte.recursive_rest {
+                for item in rewrite_corr_select(arm, &child_scopes, current_db, is) {
+                    push_corr_pending(&mut pending, item);
+                }
+            }
+        }
+    }
+
+    let mut rewrite_expr = |expr: &mut ExprNode, pending: &mut Vec<CorrelatedAggHoist>| {
+        rewrite_corr_expr(
+            expr,
+            &local,
+            &child_scopes,
+            current_db,
+            is,
+            &mut local_map,
+            pending,
+        );
+    };
+    for field in &mut select.fields {
+        rewrite_expr(&mut field.expr, &mut pending);
+    }
+    if let Some(selection) = &mut select.selection {
+        rewrite_expr(selection, &mut pending);
+    }
+    for expr in &mut select.group_by {
+        rewrite_expr(expr, &mut pending);
+    }
+    if let Some(having) = &mut select.having {
+        rewrite_expr(having, &mut pending);
+    }
+    for item in &mut select.order_by {
+        rewrite_expr(&mut item.expr, &mut pending);
+    }
+    for join in &mut select.joins {
+        rewrite_expr(&mut join.on, &mut pending);
+    }
+    if let Some(item) = &mut select.from_item {
+        rewrite_corr_from_item(
+            item,
+            &local,
+            &child_scopes,
+            current_db,
+            is,
+            &mut local_map,
+            &mut pending,
+        );
+    }
+
+    // Attach hoisted aggregates whose referenced columns resolve in this
+    // block; forward the rest to the enclosing block.
+    let mut forwarded = Vec::new();
+    let mut attached = HashSet::new();
+    for item in pending {
+        let mut raw = Vec::new();
+        collect_corr_agg_raw_columns(&item.expr, &mut raw);
+        let attaches_here = raw.iter().any(|col| ofgb_scope_resolves(&local, col));
+        if attaches_here {
+            attached.insert(item.alias.to_ascii_lowercase());
+            select.fields.push(sealdb_parser::ast::SelectField {
+                expr: item.expr,
+                as_name: Some(item.alias),
+                orig_text: None,
+            });
+        } else {
+            push_corr_pending(&mut forwarded, item);
+        }
+    }
+    // A scalar subquery that merely projects hoisted aggregate placeholders
+    // attached to this block (no FROM, no predicates) can be inlined: HAVING
+    // and ORDER BY evaluate against the aggregate output schema, which
+    // carries the hidden aliases.
+    if !attached.is_empty() {
+        if let Some(having) = &mut select.having {
+            inline_hoisted_scalar_subqueries(having, &attached);
+        }
+        for item in &mut select.order_by {
+            inline_hoisted_scalar_subqueries(&mut item.expr, &attached);
+        }
+    }
+    // A non-aggregated SELECT whose ORDER BY carries a local aggregate call
+    // (e.g. `SELECT (SELECT outer_agg) FROM t ORDER BY count(b)`, which is
+    // valid after decorrelation) must still be planned as an aggregate. Expose
+    // the key as a hidden aggregate field and sort by its output column.
+    if !select.group_by.is_empty() || select.fields.iter().any(|f| expr_has_aggregate_func(&f.expr)) {
+        return forwarded;
+    }
+    for item in &mut select.order_by {
+        if !expr_has_aggregate_func(&item.expr) {
+            continue;
+        }
+        let key = {
+            let mut ctx = sealdb_parser::format::RestoreCtx::new();
+            let _ = item.expr.restore(&mut ctx);
+            ctx.into_string()
+        };
+        if select.fields.iter().any(|f| {
+            let mut ctx = sealdb_parser::format::RestoreCtx::new();
+            let _ = f.expr.restore(&mut ctx);
+            ctx.into_string().eq_ignore_ascii_case(&key)
+        }) {
+            continue;
+        }
+        let alias = next_corr_agg_alias();
+        select.fields.push(sealdb_parser::ast::SelectField {
+            expr: item.expr.clone(),
+            as_name: Some(alias.clone()),
+            orig_text: None,
+        });
+        item.expr = ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+            schema: None,
+            table: None,
+            name: alias,
+        });
+    }
+    forwarded
+}
+
+/// Replace a scalar subquery over a single placeholder column attached to the
+/// current block with that placeholder reference, or a simple expression made
+/// only of attached placeholders. Such subqueries have no independent rows or
+/// predicates (TiDB evaluates them against the enclosing aggregate row).
+fn inline_hoisted_scalar_subqueries(expr: &mut ExprNode, attached: &HashSet<String>) {
+    match expr {
+        ExprNode::ScalarSubquery(sub) => {
+            if let sealdb_parser::ast::ResultSetNode::Select(inner) = sub.query.as_ref()
+                && inner.from.is_none()
+                && inner.from_item.is_none()
+                && inner.joins.is_empty()
+                && inner.selection.is_none()
+                && inner.group_by.is_empty()
+                && inner.having.is_none()
+                && inner.order_by.is_empty()
+                && inner.limit.is_none()
+                && inner.offset.is_none()
+                && inner.with.is_none()
+                && inner.fields.len() == 1
+            {
+                let mut names = Vec::new();
+                collect_expr_column_names(&inner.fields[0].expr, &mut names);
+                if !names.is_empty()
+                    && names.iter().all(|n| attached.contains(&n.to_ascii_lowercase()))
+                {
+                    *expr = inner.fields[0].expr.clone();
+                }
+            }
+        }
+        ExprNode::Binary(b) => {
+            inline_hoisted_scalar_subqueries(&mut b.left, attached);
+            inline_hoisted_scalar_subqueries(&mut b.right, attached);
+        }
+        ExprNode::Unary(u) => inline_hoisted_scalar_subqueries(&mut u.expr, attached),
+        ExprNode::Func(f) => {
+            for arg in &mut f.args {
+                inline_hoisted_scalar_subqueries(arg, attached);
+            }
+        }
+        ExprNode::Cast(c) => inline_hoisted_scalar_subqueries(&mut c.expr, attached),
+        ExprNode::IsNull(i) => inline_hoisted_scalar_subqueries(&mut i.expr, attached),
+        ExprNode::InList(i) => {
+            inline_hoisted_scalar_subqueries(&mut i.expr, attached);
+            for item in &mut i.list {
+                inline_hoisted_scalar_subqueries(item, attached);
+            }
+        }
+        ExprNode::Between(b) => {
+            inline_hoisted_scalar_subqueries(&mut b.expr, attached);
+            inline_hoisted_scalar_subqueries(&mut b.low, attached);
+            inline_hoisted_scalar_subqueries(&mut b.high, attached);
+        }
+        ExprNode::Like(l) => {
+            inline_hoisted_scalar_subqueries(&mut l.expr, attached);
+            inline_hoisted_scalar_subqueries(&mut l.pattern, attached);
+        }
+        ExprNode::Case(c) => {
+            if let Some(op) = &mut c.operand {
+                inline_hoisted_scalar_subqueries(op, attached);
+            }
+            for (w, t) in &mut c.when_then {
+                inline_hoisted_scalar_subqueries(w, attached);
+                inline_hoisted_scalar_subqueries(t, attached);
+            }
+            if let Some(e) = &mut c.else_expr {
+                inline_hoisted_scalar_subqueries(e, attached);
+            }
+        }
+        ExprNode::Row(r) => {
+            for item in &mut r.exprs {
+                inline_hoisted_scalar_subqueries(item, attached);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_expr_column_names(expr: &ExprNode, out: &mut Vec<String>) {
+    match expr {
+        ExprNode::Column(c) => out.push(c.name.clone()),
+        ExprNode::Binary(b) => {
+            collect_expr_column_names(&b.left, out);
+            collect_expr_column_names(&b.right, out);
+        }
+        ExprNode::Unary(u) => collect_expr_column_names(&u.expr, out),
+        ExprNode::Func(f) => {
+            for arg in &f.args {
+                collect_expr_column_names(arg, out);
+            }
+        }
+        ExprNode::Cast(c) => collect_expr_column_names(&c.expr, out),
+        ExprNode::IsNull(i) => collect_expr_column_names(&i.expr, out),
+        ExprNode::InList(i) => {
+            collect_expr_column_names(&i.expr, out);
+            for item in &i.list {
+                collect_expr_column_names(item, out);
+            }
+        }
+        ExprNode::Between(b) => {
+            collect_expr_column_names(&b.expr, out);
+            collect_expr_column_names(&b.low, out);
+            collect_expr_column_names(&b.high, out);
+        }
+        ExprNode::Like(l) => {
+            collect_expr_column_names(&l.expr, out);
+            collect_expr_column_names(&l.pattern, out);
+        }
+        ExprNode::Case(c) => {
+            if let Some(op) = &c.operand {
+                collect_expr_column_names(op, out);
+            }
+            for (w, t) in &c.when_then {
+                collect_expr_column_names(w, out);
+                collect_expr_column_names(t, out);
+            }
+            if let Some(e) = &c.else_expr {
+                collect_expr_column_names(e, out);
+            }
+        }
+        ExprNode::Row(r) => {
+            for item in &r.exprs {
+                collect_expr_column_names(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_corr_from_item(
+    item: &mut sealdb_parser::ast::FromItem,
+    local: &OfgbLocalScope,
+    child_scopes: &[OfgbLocalScope],
+    current_db: &str,
+    is: &InfoSchema,
+    local_map: &mut HashMap<String, String>,
+    pending: &mut Vec<CorrelatedAggHoist>,
+) {
+    if let sealdb_parser::ast::FromItem::Join {
+        left, right, on, ..
+    } = item
+    {
+        rewrite_corr_from_item(
+            left,
+            local,
+            child_scopes,
+            current_db,
+            is,
+            local_map,
+            pending,
+        );
+        rewrite_corr_from_item(
+            right,
+            local,
+            child_scopes,
+            current_db,
+            is,
+            local_map,
+            pending,
+        );
+        rewrite_corr_expr(on, local, child_scopes, current_db, is, local_map, pending);
+    }
+}
+
+fn rewrite_corr_expr(
+    expr: &mut ExprNode,
+    local: &OfgbLocalScope,
+    child_scopes: &[OfgbLocalScope], // local + outer scopes
+    current_db: &str,
+    is: &InfoSchema,
+    local_map: &mut HashMap<String, String>,
+    pending: &mut Vec<CorrelatedAggHoist>,
+) {
+    match expr {
+        ExprNode::ScalarSubquery(sub) => {
+            for item in rewrite_corr_result_set(&mut sub.query, child_scopes, current_db, is) {
+                push_corr_pending(pending, item);
+            }
+        }
+        ExprNode::Exists(exists) => {
+            for item in rewrite_corr_result_set(&mut exists.query, child_scopes, current_db, is) {
+                push_corr_pending(pending, item);
+            }
+        }
+        ExprNode::InSubquery(sub) => {
+            rewrite_corr_expr(
+                &mut sub.expr,
+                local,
+                child_scopes,
+                current_db,
+                is,
+                local_map,
+                pending,
+            );
+            for item in rewrite_corr_result_set(&mut sub.query, child_scopes, current_db, is) {
+                push_corr_pending(pending, item);
+            }
+        }
+        ExprNode::QuantifiedCmp(cmp) => {
+            rewrite_corr_expr(
+                &mut cmp.expr,
+                local,
+                child_scopes,
+                current_db,
+                is,
+                local_map,
+                pending,
+            );
+            for item in rewrite_corr_result_set(&mut cmp.query, child_scopes, current_db, is) {
+                push_corr_pending(pending, item);
+            }
+        }
+        ExprNode::Func(func) => {
+            for arg in &mut func.args {
+                rewrite_corr_expr(arg, local, child_scopes, current_db, is, local_map, pending);
+            }
+            for (order_expr, _) in &mut func.order_by {
+                rewrite_corr_expr(
+                    order_expr,
+                    local,
+                    child_scopes,
+                    current_db,
+                    is,
+                    local_map,
+                    pending,
+                );
+            }
+            if is_aggregate_func_name(&func.name) {
+                let mut raw = Vec::new();
+                for arg in &func.args {
+                    collect_corr_agg_raw_columns(arg, &mut raw);
+                }
+                for (order_expr, _) in &func.order_by {
+                    collect_corr_agg_raw_columns(order_expr, &mut raw);
+                }
+                // A group function whose arguments reference only enclosing
+                // query columns (and no local FROM column) is a correlated
+                // aggregate over the outer scope; lift it to the owning block.
+                let all_outer = !raw.is_empty()
+                    && raw.iter().all(|col| {
+                        !ofgb_scope_resolves(local, col) && ofgb_scopes_resolve(child_scopes, col)
+                    });
+                if all_outer {
+                    let orig = ExprNode::Func(func.clone());
+                    let key = orig.restore_string();
+                    let alias = local_map
+                        .entry(key)
+                        .or_insert_with(next_corr_agg_alias)
+                        .clone();
+                    *expr = ExprNode::Column(ColumnNameExpr {
+                        schema: None,
+                        table: None,
+                        name: alias.clone(),
+                    });
+                    push_corr_pending(pending, CorrelatedAggHoist { alias, expr: orig });
+                }
+            }
+        }
+        ExprNode::Binary(bin) => {
+            rewrite_corr_expr(
+                &mut bin.left,
+                local,
+                child_scopes,
+                current_db,
+                is,
+                local_map,
+                pending,
+            );
+            rewrite_corr_expr(
+                &mut bin.right,
+                local,
+                child_scopes,
+                current_db,
+                is,
+                local_map,
+                pending,
+            );
+        }
+        ExprNode::Unary(unary) => rewrite_corr_expr(
+            &mut unary.expr,
+            local,
+            child_scopes,
+            current_db,
+            is,
+            local_map,
+            pending,
+        ),
+        ExprNode::Cast(cast) => rewrite_corr_expr(
+            &mut cast.expr,
+            local,
+            child_scopes,
+            current_db,
+            is,
+            local_map,
+            pending,
+        ),
+        ExprNode::InList(list) => {
+            rewrite_corr_expr(
+                &mut list.expr,
+                local,
+                child_scopes,
+                current_db,
+                is,
+                local_map,
+                pending,
+            );
+            for item in &mut list.list {
+                rewrite_corr_expr(
+                    item,
+                    local,
+                    child_scopes,
+                    current_db,
+                    is,
+                    local_map,
+                    pending,
+                );
+            }
+        }
+        ExprNode::Between(between) => {
+            rewrite_corr_expr(
+                &mut between.expr,
+                local,
+                child_scopes,
+                current_db,
+                is,
+                local_map,
+                pending,
+            );
+            rewrite_corr_expr(
+                &mut between.low,
+                local,
+                child_scopes,
+                current_db,
+                is,
+                local_map,
+                pending,
+            );
+            rewrite_corr_expr(
+                &mut between.high,
+                local,
+                child_scopes,
+                current_db,
+                is,
+                local_map,
+                pending,
+            );
+        }
+        ExprNode::Like(like) => {
+            rewrite_corr_expr(
+                &mut like.expr,
+                local,
+                child_scopes,
+                current_db,
+                is,
+                local_map,
+                pending,
+            );
+            rewrite_corr_expr(
+                &mut like.pattern,
+                local,
+                child_scopes,
+                current_db,
+                is,
+                local_map,
+                pending,
+            );
+        }
+        ExprNode::IsNull(is_null) => rewrite_corr_expr(
+            &mut is_null.expr,
+            local,
+            child_scopes,
+            current_db,
+            is,
+            local_map,
+            pending,
+        ),
+        ExprNode::Case(case) => {
+            if let Some(operand) = &mut case.operand {
+                rewrite_corr_expr(
+                    operand,
+                    local,
+                    child_scopes,
+                    current_db,
+                    is,
+                    local_map,
+                    pending,
+                );
+            }
+            for (when, then) in &mut case.when_then {
+                rewrite_corr_expr(
+                    when,
+                    local,
+                    child_scopes,
+                    current_db,
+                    is,
+                    local_map,
+                    pending,
+                );
+                rewrite_corr_expr(
+                    then,
+                    local,
+                    child_scopes,
+                    current_db,
+                    is,
+                    local_map,
+                    pending,
+                );
+            }
+            if let Some(else_expr) = &mut case.else_expr {
+                rewrite_corr_expr(
+                    else_expr,
+                    local,
+                    child_scopes,
+                    current_db,
+                    is,
+                    local_map,
+                    pending,
+                );
+            }
+        }
+        ExprNode::Window(window) => {
+            for arg in &mut window.args {
+                rewrite_corr_expr(arg, local, child_scopes, current_db, is, local_map, pending);
+            }
+            for part in &mut window.spec.partition_by {
+                rewrite_corr_expr(
+                    part,
+                    local,
+                    child_scopes,
+                    current_db,
+                    is,
+                    local_map,
+                    pending,
+                );
+            }
+            for item in &mut window.spec.order_by {
+                rewrite_corr_expr(
+                    &mut item.expr,
+                    local,
+                    child_scopes,
+                    current_db,
+                    is,
+                    local_map,
+                    pending,
+                );
+            }
+        }
+        ExprNode::Row(row) => {
+            for item in &mut row.exprs {
+                rewrite_corr_expr(
+                    item,
+                    local,
+                    child_scopes,
+                    current_db,
+                    is,
+                    local_map,
+                    pending,
+                );
+            }
+        }
+        ExprNode::Column(_) | ExprNode::Value(_) => {}
+    }
+}
+
+fn rewrite_correlated_aggregates_in_stmt(
+    stmt: &mut Statement,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Result<()> {
+    match stmt {
+        Statement::Select(select) => {
+            let pending = rewrite_corr_select(select, &[], current_db, is);
+            debug_assert!(pending.is_empty());
+        }
+        Statement::SetOpr(set) => {
+            let mut pending = rewrite_corr_select(&mut set.first, &[], current_db, is);
+            for (_, arm) in &mut set.rest {
+                for item in rewrite_corr_select(arm, &[], current_db, is) {
+                    push_corr_pending(&mut pending, item);
+                }
+            }
+            if let Some(with) = &mut set.with {
+                for cte in &mut with.ctes {
+                    for item in rewrite_corr_select(&mut cte.query, &[], current_db, is) {
+                        push_corr_pending(&mut pending, item);
+                    }
+                    for (_, arm) in &mut cte.set_rest {
+                        for item in rewrite_corr_select(arm, &[], current_db, is) {
+                            push_corr_pending(&mut pending, item);
+                        }
+                    }
+                    if let Some((_, arm)) = &mut cte.recursive {
+                        for item in rewrite_corr_select(arm, &[], current_db, is) {
+                            push_corr_pending(&mut pending, item);
+                        }
+                    }
+                    for (_, arm) in &mut cte.recursive_rest {
+                        for item in rewrite_corr_select(arm, &[], current_db, is) {
+                            push_corr_pending(&mut pending, item);
+                        }
+                    }
+                }
+            }
+            debug_assert!(pending.is_empty());
+        }
+        Statement::Explain(explain) => {
+            rewrite_correlated_aggregates_in_stmt(&mut explain.stmt, is, current_db)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn is_corr_agg_hidden_column(name: &str) -> bool {
+    name.replace('`', "").starts_with(CORR_AGG_PREFIX)
+}
+
 fn ofgb_scopes_resolve(scopes: &[OfgbLocalScope], col: &ColumnNameExpr) -> bool {
     let name = col.name.to_ascii_lowercase();
     if let Some(qualifier) = &col.table {
@@ -14349,6 +15854,9 @@ fn collect_correlated_columns(
             collect_correlated_result(&cmp.query, scopes, current_db, is, out);
         }
         ExprNode::Func(func) => {
+            if is_aggregate_func_name(&func.name) {
+                return;
+            }
             for arg in &func.args {
                 collect_correlated_columns(arg, scopes, current_db, is, out);
             }
@@ -16692,9 +18200,7 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                             sealdb_types::Datum::I64(v) => v as f64,
                             sealdb_types::Datum::U64(v) => v as f64,
                             sealdb_types::Datum::F64(v) => v,
-                            sealdb_types::Datum::Decimal(d) => {
-                                d.to_f64().map_err(|_| bad())?
-                            }
+                            sealdb_types::Datum::Decimal(d) => d.to_f64().map_err(|_| bad())?,
                             _ => return Err(bad()),
                         }
                     } else {
@@ -18367,9 +19873,7 @@ fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i
             } else {
                 value.to_string()
             };
-            session
-                .domain
-                .set_global_override(name, Some(normalized));
+            session.domain.set_global_override(name, Some(normalized));
             return Ok(warnings);
         }
         "tidb_mem_quota_query" => {}
@@ -18899,10 +20403,10 @@ fn system_var_result(session: &Session, stmt: &Statement) -> Result<Option<Query
                             let text = field
                                 .orig_text
                                 .as_deref()
-                                .and_then(sealdb_parser::sqlparser_bridge::first_string_literal_value)
-                                .unwrap_or_else(|| {
-                                    literal_field_name(&v.datum)
-                                });
+                                .and_then(
+                                    sealdb_parser::sqlparser_bridge::first_string_literal_value,
+                                )
+                                .unwrap_or_else(|| literal_field_name(&v.datum));
                             trim_literal_leading_non_graphic(&text)
                         } else if let sealdb_types::Datum::Decimal(_) = &v.datum
                             && let Some(text) = field.orig_text.as_deref().map(str::trim)
@@ -21826,7 +23330,7 @@ fn normalized_hint_comment(raw: &str) -> Option<String> {
     if items.is_empty() {
         return None;
     }
-    Some(format!("/*+ {}*/", items.join(", ")))
+    Some(format!("/*+ {}*/", items.join(" ")))
 }
 
 /// Byte range of the comment body of the first top-level `/*+ … */` comment.
@@ -21888,6 +23392,57 @@ fn split_top_level(text: &str, sep: char) -> Vec<&str> {
     parts
 }
 
+fn normalize_hint_identifier(arg: &str) -> String {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        return String::new();
+    }
+    if arg.contains('@') {
+        return arg
+            .split('@')
+            .map(normalize_hint_identifier)
+            .collect::<Vec<_>>()
+            .join("@");
+    }
+    let already = arg.starts_with('`') && arg.ends_with('`') && arg.len() >= 2;
+    let simple = already
+        || (!arg.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && arg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$')));
+    if simple {
+        if already {
+            arg.to_string()
+        } else {
+            format!("`{arg}`")
+        }
+    } else {
+        arg.to_string()
+    }
+}
+
+/// TiDB replaces a deterministic hint's query block name (`qb_name`) with the
+/// canonical scope form: `db.table@sel_2` becomes `` `db`. `table`@`sel_2` ``.
+fn normalize_qb_name_scope(scope: &str) -> String {
+    let compact: String = scope.chars().filter(|c| !c.is_whitespace()).collect();
+    compact
+        .split('.')
+        .map(|part| {
+            part.split('@')
+                .map(|piece| {
+                    if piece.is_empty() {
+                        "``".to_string()
+                    } else {
+                        normalize_hint_identifier(piece)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("@")
+        })
+        .collect::<Vec<_>>()
+        .join(". ")
+}
+
 /// `hash_join_build(t1, t2)` → `hash_join_build(`t1`, `t2`)`: simple
 /// identifiers inside the hint argument list are table names.
 fn normalize_hint_item(item: &str) -> String {
@@ -21899,23 +23454,40 @@ fn normalize_hint_item(item: &str) -> String {
     }
     let name = item[..open].trim();
     let args = &item[open + 1..item.len() - 1];
+    if name.eq_ignore_ascii_case("qb_name") {
+        let parts = split_top_level(args, ',');
+        let formatted: Vec<String> = parts
+            .iter()
+            .enumerate()
+            .map(|(idx, arg)| {
+                if idx == 0 {
+                    normalize_hint_identifier(arg)
+                } else {
+                    normalize_qb_name_scope(arg)
+                }
+            })
+            .collect();
+        return format!("{name}({})", formatted.join(" , "));
+    }
     let args: Vec<String> = split_top_level(args, ',')
         .into_iter()
-        .map(|arg| {
-            let arg = arg.trim();
-            let simple = !arg.is_empty()
-                && arg
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-                && !arg.chars().next().is_some_and(|c| c.is_ascii_digit());
-            if simple {
-                format!("`{arg}`")
-            } else {
-                arg.to_string()
-            }
-        })
+        .map(normalize_hint_identifier)
         .collect();
-    format!("{name}({})", args.join(", "))
+    // TiDB restores index hints as `use_index(`t` `idx`)*/` (space-separated
+    // table/index arguments, no comma).
+    let sep = if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "use_index"
+            | "ignore_index"
+            | "force_index"
+            | "order_index"
+            | "no_order_index"
+    ) {
+        " "
+    } else {
+        ", "
+    };
+    format!("{name}({})", args.join(sep))
 }
 
 /// Insert `hints` right after the leading statement keyword (`SELECT`).
@@ -23294,7 +24866,52 @@ fn validate_select_column_refs(select: &SelectStmt, outer: &[String]) -> Result<
     for join in &select.joins {
         check(&join.on, "on clause")?;
     }
+    if let Some(item) = &select.from_item {
+        validate_from_item_join_scopes(item, outer)?;
+    }
     Ok(())
+}
+
+/// TiDB resolves a join's `ON` condition against only the tables in that
+/// (possibly parenthesized) join group plus the outer query, not siblings of
+/// an enclosing join. `FROM t t0 CROSS JOIN (t t1 JOIN t t2 ON t0.a ...)`
+/// therefore reports `t0.a` in `on clause` even though `t0` is in the FROM.
+fn validate_from_item_join_scopes(
+    item: &sealdb_parser::ast::FromItem,
+    outer: &[String],
+) -> Result<()> {
+    use sealdb_parser::ast::FromItem;
+    fn collect_tables(item: &FromItem, out: &mut Vec<String>) {
+        match item {
+            FromItem::Table(table) => {
+                if table.physical.is_some() {
+                    out.push(table.name.to_ascii_lowercase());
+                } else {
+                    out.push(table.resolve_name().to_ascii_lowercase());
+                    out.push(table.name.to_ascii_lowercase());
+                }
+            }
+            FromItem::Join { left, right, .. } => {
+                collect_tables(left, out);
+                collect_tables(right, out);
+            }
+        }
+    }
+    match item {
+        FromItem::Table(_) => Ok(()),
+        FromItem::Join {
+            left, right, on, ..
+        } => {
+            validate_from_item_join_scopes(left, outer)?;
+            validate_from_item_join_scopes(right, outer)?;
+            let mut visible = outer.to_vec();
+            collect_tables(left, &mut visible);
+            collect_tables(right, &mut visible);
+            visible.sort();
+            visible.dedup();
+            validate_expr_column_refs(on, &visible, "on clause")
+        }
+    }
 }
 
 fn validate_expr_column_refs(expr: &ExprNode, visible: &[String], clause: &str) -> Result<()> {
@@ -23450,6 +25067,325 @@ fn validate_expr_column_refs(expr: &ExprNode, visible: &[String], clause: &str) 
     }
 }
 
+/// Resolve unqualified column names in `WHERE`/`ON` clauses before
+/// ONLY_FULL_GROUP_BY reports a nonaggregated column: a missing column is
+/// 1054 even inside an otherwise invalid aggregate query.
+fn validate_statement_where_columns(
+    stmt: &Statement,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Result<()> {
+    match stmt {
+        Statement::Select(select) => validate_select_where_columns(select, &[], is, current_db),
+        Statement::Explain(explain) => {
+            validate_statement_where_columns(&explain.stmt, is, current_db)
+        }
+        Statement::SetOpr(set) => {
+            validate_select_where_columns(&set.first, &[], is, current_db)?;
+            for (_, arm) in &set.rest {
+                validate_select_where_columns(arm, &[], is, current_db)?;
+            }
+            Ok(())
+        }
+        Statement::Insert(insert) => {
+            if let Some(select) = insert.select.as_ref() {
+                validate_select_where_columns(select, &[], is, current_db)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_result_set_where_columns(
+    node: &sealdb_parser::ast::ResultSetNode,
+    outer: &[std::collections::HashSet<String>],
+    is: &InfoSchema,
+    current_db: &str,
+) -> Result<()> {
+    match node {
+        sealdb_parser::ast::ResultSetNode::Select(select) => {
+            validate_select_where_columns(select, outer, is, current_db)
+        }
+        sealdb_parser::ast::ResultSetNode::SetOpr(set) => {
+            validate_select_where_columns(&set.first, outer, is, current_db)?;
+            for (_, arm) in &set.rest {
+                validate_select_where_columns(arm, outer, is, current_db)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_select_where_columns(
+    select: &SelectStmt,
+    outer: &[std::collections::HashSet<String>],
+    is: &InfoSchema,
+    current_db: &str,
+) -> Result<()> {
+    let Some(owners) = select_block_column_owners(select, is, current_db) else {
+        return Ok(());
+    };
+    let local: std::collections::HashSet<String> = owners.into_keys().collect();
+    let mut scopes = outer.to_vec();
+    scopes.push(local);
+    if let Some(selection) = &select.selection {
+        validate_expr_where_columns(selection, &scopes, true, "where clause", is, current_db)?;
+    }
+    for join in &select.joins {
+        validate_expr_where_columns(&join.on, &scopes, true, "on clause", is, current_db)?;
+    }
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            validate_select_where_columns(&cte.query, &scopes, is, current_db)?;
+            for (_, arm) in &cte.set_rest {
+                validate_select_where_columns(arm, &scopes, is, current_db)?;
+            }
+            if let Some((_, arm)) = &cte.recursive {
+                validate_select_where_columns(arm, &scopes, is, current_db)?;
+            }
+            for (_, arm) in &cte.recursive_rest {
+                validate_select_where_columns(arm, &scopes, is, current_db)?;
+            }
+        }
+    }
+    let recurse_subqueries = |expr: &ExprNode| -> Result<()> {
+        validate_expr_where_columns(expr, &scopes, false, "", is, current_db)
+    };
+    for field in &select.fields {
+        recurse_subqueries(&field.expr)?;
+    }
+    if let Some(selection) = &select.selection {
+        recurse_subqueries(selection)?;
+    }
+    for expr in &select.group_by {
+        recurse_subqueries(expr)?;
+    }
+    if let Some(having) = &select.having {
+        // SELECT aliases are visible to HAVING (and to subqueries correlated
+        // with it): `select count(*) as x … having x not in (select … where x = …)`.
+        let mut having_scopes = scopes.clone();
+        if let Some(scope) = having_scopes.last_mut() {
+            for field in &select.fields {
+                if let Some(alias) = field.as_name.as_deref().filter(|a| !a.is_empty()) {
+                    scope.insert(alias.to_ascii_lowercase());
+                }
+            }
+            for field in &select.fields {
+                if let ExprNode::Column(col) = &field.expr {
+                    scope.insert(col.name.to_ascii_lowercase());
+                }
+            }
+        }
+        validate_expr_where_columns(having, &having_scopes, false, "", is, current_db)?;
+    }
+    for item in &select.order_by {
+        recurse_subqueries(&item.expr)?;
+    }
+    for join in &select.joins {
+        recurse_subqueries(&join.on)?;
+    }
+    if let Some(item) = &select.from_item {
+        validate_from_item_where_columns(item, &scopes, is, current_db)?;
+    }
+    Ok(())
+}
+
+fn validate_from_item_where_columns(
+    item: &sealdb_parser::ast::FromItem,
+    scopes: &[std::collections::HashSet<String>],
+    is: &InfoSchema,
+    current_db: &str,
+) -> Result<()> {
+    if let sealdb_parser::ast::FromItem::Join {
+        left, right, on, ..
+    } = item
+    {
+        validate_from_item_where_columns(left, scopes, is, current_db)?;
+        validate_from_item_where_columns(right, scopes, is, current_db)?;
+        validate_expr_where_columns(on, scopes, true, "on clause", is, current_db)?;
+    }
+    Ok(())
+}
+
+fn validate_expr_where_columns(
+    expr: &ExprNode,
+    scopes: &[std::collections::HashSet<String>],
+    check_columns: bool,
+    clause: &str,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Result<()> {
+    let check_subquery = |node: &sealdb_parser::ast::ResultSetNode| -> Result<()> {
+        validate_result_set_where_columns(node, scopes, is, current_db)
+    };
+    match expr {
+        ExprNode::Column(col) => {
+            if !check_columns
+                || col.table.is_some()
+                || col.name == "*"
+                || col.name.starts_with('@')
+                || col.name.eq_ignore_ascii_case("_tidb_rowid")
+            {
+                return Ok(());
+            }
+            let name = col.name.to_ascii_lowercase();
+            if scopes.iter().any(|scope| scope.contains(&name)) {
+                return Ok(());
+            }
+            Err(sealdb_errno::Error::new(
+                ERR_BAD_FIELD,
+                format!("Unknown column '{}' in '{clause}'", col.name),
+            ))
+        }
+        ExprNode::ScalarSubquery(sub) => check_subquery(&sub.query),
+        ExprNode::Exists(exists) => check_subquery(&exists.query),
+        ExprNode::InSubquery(sub) => {
+            validate_expr_where_columns(&sub.expr, scopes, check_columns, clause, is, current_db)?;
+            check_subquery(&sub.query)
+        }
+        ExprNode::QuantifiedCmp(cmp) => {
+            validate_expr_where_columns(&cmp.expr, scopes, check_columns, clause, is, current_db)?;
+            check_subquery(&cmp.query)
+        }
+        ExprNode::Binary(binary) => {
+            validate_expr_where_columns(
+                &binary.left,
+                scopes,
+                check_columns,
+                clause,
+                is,
+                current_db,
+            )?;
+            validate_expr_where_columns(
+                &binary.right,
+                scopes,
+                check_columns,
+                clause,
+                is,
+                current_db,
+            )
+        }
+        ExprNode::Unary(unary) => {
+            validate_expr_where_columns(&unary.expr, scopes, check_columns, clause, is, current_db)
+        }
+        ExprNode::Func(func) => {
+            for arg in &func.args {
+                validate_expr_where_columns(arg, scopes, check_columns, clause, is, current_db)?;
+            }
+            Ok(())
+        }
+        ExprNode::Cast(cast) => {
+            validate_expr_where_columns(&cast.expr, scopes, check_columns, clause, is, current_db)
+        }
+        ExprNode::InList(list) => {
+            validate_expr_where_columns(&list.expr, scopes, check_columns, clause, is, current_db)?;
+            for item in &list.list {
+                validate_expr_where_columns(item, scopes, check_columns, clause, is, current_db)?;
+            }
+            Ok(())
+        }
+        ExprNode::Between(between) => {
+            validate_expr_where_columns(
+                &between.expr,
+                scopes,
+                check_columns,
+                clause,
+                is,
+                current_db,
+            )?;
+            validate_expr_where_columns(
+                &between.low,
+                scopes,
+                check_columns,
+                clause,
+                is,
+                current_db,
+            )?;
+            validate_expr_where_columns(
+                &between.high,
+                scopes,
+                check_columns,
+                clause,
+                is,
+                current_db,
+            )
+        }
+        ExprNode::Like(like) => {
+            validate_expr_where_columns(&like.expr, scopes, check_columns, clause, is, current_db)?;
+            validate_expr_where_columns(
+                &like.pattern,
+                scopes,
+                check_columns,
+                clause,
+                is,
+                current_db,
+            )
+        }
+        ExprNode::IsNull(is_null) => validate_expr_where_columns(
+            &is_null.expr,
+            scopes,
+            check_columns,
+            clause,
+            is,
+            current_db,
+        ),
+        ExprNode::Case(case) => {
+            if let Some(operand) = &case.operand {
+                validate_expr_where_columns(
+                    operand,
+                    scopes,
+                    check_columns,
+                    clause,
+                    is,
+                    current_db,
+                )?;
+            }
+            for (when, then) in &case.when_then {
+                validate_expr_where_columns(when, scopes, check_columns, clause, is, current_db)?;
+                validate_expr_where_columns(then, scopes, check_columns, clause, is, current_db)?;
+            }
+            if let Some(else_expr) = &case.else_expr {
+                validate_expr_where_columns(
+                    else_expr,
+                    scopes,
+                    check_columns,
+                    clause,
+                    is,
+                    current_db,
+                )?;
+            }
+            Ok(())
+        }
+        ExprNode::Window(window) => {
+            for arg in &window.args {
+                validate_expr_where_columns(arg, scopes, check_columns, clause, is, current_db)?;
+            }
+            for part in &window.spec.partition_by {
+                validate_expr_where_columns(part, scopes, check_columns, clause, is, current_db)?;
+            }
+            for item in &window.spec.order_by {
+                validate_expr_where_columns(
+                    &item.expr,
+                    scopes,
+                    check_columns,
+                    clause,
+                    is,
+                    current_db,
+                )?;
+            }
+            Ok(())
+        }
+        ExprNode::Row(row) => {
+            for item in &row.exprs {
+                validate_expr_where_columns(item, scopes, check_columns, clause, is, current_db)?;
+            }
+            Ok(())
+        }
+        ExprNode::Value(_) => Ok(()),
+    }
+}
+
 /// TiDB resolves an unqualified column name against every column the current
 /// query block exposes (`buildSelect` name resolution), so a name owned by two
 /// tables is 1052 even when the statement would return no row. Row evaluation
@@ -23539,6 +25475,22 @@ fn validate_select_ambiguous_columns(
                 .get(&col.name.to_ascii_lowercase())
                 .is_some_and(|tables| tables.len() > 1)
             {
+                {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("/tmp/amb_debug.log")
+                    {
+                        let _ = writeln!(
+                            f,
+                            "SESSION ambiguous col={} clause={} owners={:?}",
+                            col.name,
+                            clause,
+                            owners.get(&col.name.to_ascii_lowercase())
+                        );
+                    }
+                }
                 return Err(sealdb_errno::Error::new(
                     sealdb_errno::ERR_AMBIGUOUS_COLUMN,
                     format!("Column '{}' in {clause} is ambiguous", col.name),
@@ -24046,7 +25998,10 @@ fn expand_views_in_select(
         view_priv: &ViewPrivCtx<'_>,
         chain: &mut Vec<String>,
     ) -> Result<()> {
-        if let FromItem::Join { left, right, on, .. } = item {
+        if let FromItem::Join {
+            left, right, on, ..
+        } = item
+        {
             expand_from_item_views(left, is, current_db, view_priv, chain)?;
             expand_from_item_views(right, is, current_db, view_priv, chain)?;
             expand_views_in_expr(on, is, current_db, view_priv, chain)?;
@@ -26463,6 +28418,10 @@ impl Session {
             .binding_ignore_plan_cache
             .lock()
             .expect("session binding ignore plan cache lock") = false;
+        *self
+            .binding_hint_warning
+            .lock()
+            .expect("session binding hint warning lock") = None;
         match stmt {
             Statement::Select(_)
             | Statement::SetOpr(_)
@@ -26479,6 +28438,18 @@ impl Session {
                     // finishes (TiDB `Note 1105 Using the bindSQL: …`).
                     *self.binding_note.lock().expect("session binding note lock") =
                         Some(binding.display_bind_sql.clone());
+                    if !matches!(stmt, Statement::Explain(_))
+                        && statement_hint_text(stmt).contains("/*+")
+                        && binding.bind_sql.contains("/*+")
+                    {
+                        *self
+                            .binding_hint_warning
+                            .lock()
+                            .expect("session binding hint warning lock") = Some(format!(
+                            "The system ignores the hints in the current query and uses the hints specified in the bindSQL: {}",
+                            binding.display_bind_sql
+                        ));
+                    }
                     *self
                         .binding_ignore_plan_cache
                         .lock()

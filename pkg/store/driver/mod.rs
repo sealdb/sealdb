@@ -545,12 +545,7 @@ impl Transaction for TikvTransaction {
         self.get_for_update_wait(key, LockWait::Block)
     }
 
-    fn get_locked(
-        &mut self,
-        key: &[u8],
-        lock: RowLock,
-        wait: LockWait,
-    ) -> Result<Option<Vec<u8>>> {
+    fn get_locked(&mut self, key: &[u8], lock: RowLock, wait: LockWait) -> Result<Option<Vec<u8>>> {
         match lock {
             RowLock::None => self.get(key),
             RowLock::Share | RowLock::Exclusive => self.get_for_update_wait(key, wait),

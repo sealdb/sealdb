@@ -88,8 +88,8 @@ impl super::aggfuncs::AggFunc for VarianceAgg {
     }
 
     fn finalize(&self) -> Result<Datum> {
-        // `var_pop` over an empty/all-NULL group is NULL; a single row has zero
-        // variance (`var_samp` mirrors TiDB and returns 0 instead of NULL).
+        // `var_pop` over an empty/all-NULL group is NULL; sample variance and
+        // standard deviation need at least two rows (a single row is NULL).
         if self.count == 0 {
             return Ok(Datum::Null);
         }
@@ -97,7 +97,7 @@ impl super::aggfuncs::AggFunc for VarianceAgg {
             VarianceKind::Pop => self.count as i64,
             VarianceKind::Samp => {
                 if self.count <= 1 {
-                    return Ok(Datum::F64(0.0));
+                    return Ok(Datum::Null);
                 }
                 (self.count - 1) as i64
             }

@@ -31,7 +31,7 @@ use sealdb_parser::ast::{
     ByItem, ResultSetNode, SelectLock, SelectLockWait, SelectStmt, SetOprStmt, Statement, TableName,
 };
 use sealdb_planner::{
-    JoinType, PhysicalPlan, PlanBuilder, select_output_field_types, unify_setop_field_types,
+    JoinType, PhysicalPlan, PlanBuilder, select_output_field_types, unify_setop_field_types, unify_union_field_type,
 };
 use sealdb_types::FieldType;
 use sealdb_util::collate::CollateMode;
@@ -186,9 +186,8 @@ impl ExecutorBuilder {
                 // Only markers beyond the SELECT-list fields are injected
                 // ORDER BY keys; a computed field itself may carry a
                 // `expr->Column#N` label in the plan text.
-                let injected_markers = injected_sort_markers(
-                    &exprs[select.fields.len().min(exprs.len())..],
-                );
+                let injected_markers =
+                    injected_sort_markers(&exprs[select.fields.len().min(exprs.len())..]);
                 let (mut exprs, mut names) = {
                     // The planner rewrote a virtual generated column's body in
                     // the SELECT list (`a+1` → `c`) so a covering index that
@@ -293,6 +292,9 @@ impl ExecutorBuilder {
                 let json_keys = order_by_json_keys(&domain, stmt, current_db, &by);
                 let built = build_with_order_columns(child, stmt, domain, current_db, txn)?;
                 remap_ambiguous_alias_keys(child, stmt, built.schema(), &mut by);
+                if let Some(select) = stmt.as_select() {
+                    rewrite_order_by_aggregates_for_select(select, &mut by);
+                }
                 if is_window_plan(child)
                     && let Some(select) = stmt.as_select()
                 {
@@ -334,6 +336,9 @@ impl ExecutorBuilder {
                 };
                 let built = build_with_order_columns(child, stmt, domain, current_db, txn)?;
                 remap_ambiguous_alias_keys(child, stmt, built.schema(), &mut by);
+                if let Some(select) = stmt.as_select() {
+                    rewrite_order_by_aggregates_for_select(select, &mut by);
+                }
                 let topn = TopNExec::with_collations_and_json(
                     by, collations, json_keys, limit, offset, built,
                 );
@@ -442,11 +447,9 @@ impl ExecutorBuilder {
                     }
                     _ => return Err(Error::unsupported("show without show statement")),
                 };
-                Ok(Box::new(ShowExec::new(
-                    domain,
-                    show,
-                    current_db.to_string(),
-                )))
+                Ok(Box::new(
+                    ShowExec::new(domain, show, current_db.to_string()).with_txn(Arc::clone(&txn)),
+                ))
             }
             PhysicalPlan::Insert { .. } => {
                 let mut insert = match stmt {
@@ -530,9 +533,7 @@ impl ExecutorBuilder {
                         sealdb_privilege::thread_user(),
                         sealdb_privilege::thread_active_roles(),
                     ) {
-                        (Some(user), roles) => domain
-                            .privilege()
-                            .visible_databases(&user, &roles),
+                        (Some(user), roles) => domain.privilege().visible_databases(&user, &roles),
                         (None, _) => None,
                     };
                     sealdb_infoschema::tables::schemata(&is, visible.as_ref())
@@ -674,8 +675,7 @@ impl ExecutorBuilder {
                 let order_by = if range_scan
                     .as_ref()
                     .is_some_and(|range| range.keep_order && range_text_has_multiple(&range.text))
-                    || (keep_order
-                        && select.order_by.iter().any(|item| item.desc))
+                    || (keep_order && select.order_by.iter().any(|item| item.desc))
                 {
                     select.order_by.clone()
                 } else {
@@ -736,8 +736,7 @@ impl ExecutorBuilder {
                 let order_by = if range_scan
                     .as_ref()
                     .is_some_and(|range| range.keep_order && range_text_has_multiple(&range.text))
-                    || (keep_order
-                        && select.order_by.iter().any(|item| item.desc))
+                    || (keep_order && select.order_by.iter().any(|item| item.desc))
                 {
                     select.order_by.clone()
                 } else {
@@ -1232,7 +1231,7 @@ impl ExecutorBuilder {
                     if select
                         .fields
                         .iter()
-                        .any(|f| matches!(&f.expr, ExprNode::Func(func) if crate::aggfuncs::is_agg_name(&func.name)))
+                        .any(|f| expr_contains_aggregate_call(&f.expr))
                     {
                         let names: Vec<String> = select
                             .fields
@@ -1431,6 +1430,44 @@ impl ExecutorBuilder {
                     .as_select()
                     .ok_or_else(|| Error::unsupported("window without select"))?
                     .clone();
+                // Window over an aggregate: the child aggregate already emits
+                // the SELECT-list (non-window) values under their output names,
+                // and the window's partition/order keys may be aggregate calls.
+                // Rewrite those fields to columns of the aggregate output so
+                // `WindowExec` does not re-evaluate aggregate functions.
+                if is_agg_plan(child) {
+                    let agg_select = select.clone();
+                    for field in &mut select.fields {
+                        match &mut field.expr {
+                            ExprNode::Window(window) => {
+                                for item in &mut window.spec.partition_by {
+                                    *item =
+                                        crate::aggregate::agg_hash_executor::rewrite_having(
+                                            item,
+                                            &agg_select,
+                                        );
+                                }
+                                for item in &mut window.spec.order_by {
+                                    item.expr =
+                                        crate::aggregate::agg_hash_executor::rewrite_having(
+                                            &item.expr,
+                                            &agg_select,
+                                        );
+                                }
+                            }
+                            _ => {
+                                let name = field_output_name(field);
+                                field.expr = ExprNode::Column(
+                                    sealdb_parser::ast::expressions::ColumnNameExpr {
+                                        schema: None,
+                                        table: None,
+                                        name,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
                 // The Window executor evaluates select fields itself, so
                 // `COLLATION`/`COERCIBILITY`/`CHARSET` of window expressions
                 // must be folded here too (before the input rows are scanned).
@@ -1484,9 +1521,7 @@ impl ExecutorBuilder {
                     stmt,
                     Statement::SetOpr(set) if children.len() == set.rest.len() + 1
                 );
-                if matches_stmt
-                    && let Statement::SetOpr(set) = stmt
-                {
+                if matches_stmt && let Statement::SetOpr(set) = stmt {
                     Self::build_set_op_exec(set, domain, current_db, txn)
                 } else if let Some((first, rest)) = stmt.as_select().and_then(|select| {
                     let from = select.from.as_ref()?;
@@ -1525,9 +1560,9 @@ impl ExecutorBuilder {
                     Self::build_set_op_exec(&set, domain, current_db, txn)
                 } else {
                     let mut iter = children.iter();
-                    let first = iter.next().ok_or_else(|| {
-                        Error::unsupported("union without children")
-                    })?;
+                    let first = iter
+                        .next()
+                        .ok_or_else(|| Error::unsupported("union without children"))?;
                     let mut exec = Self::build(
                         first,
                         stmt,
@@ -1911,17 +1946,6 @@ impl ExecutorBuilder {
     ) -> Result<Box<dyn Executor>> {
         let left_est = sealdb_planner::plan_est_rows(left);
         let right_est = sealdb_planner::plan_est_rows(right);
-        let build_left =
-            if left_est.is_finite()
-                && right_est.is_finite()
-                && left_est > 0.0
-                && right_est > 0.0
-                && (left_est - right_est).abs() > 1e-9
-            {
-                Some(left_est < right_est)
-            } else {
-                None
-            };
         let using_cols = stmt
             .as_select()
             .map(|select| {
@@ -1983,14 +2007,50 @@ impl ExecutorBuilder {
             natural: false,
             straight,
         };
-        let left_exec = Self::build(
-            left,
+        let mut left_exec = Self::build(
+            strip_pushed_partial_agg(left),
             stmt,
             Arc::clone(&domain),
             current_db,
             Arc::clone(&txn),
         )?;
-        let right_exec = Self::build(right, stmt, domain, current_db, txn)?;
+        let mut right_exec = Self::build(
+            strip_pushed_partial_agg(right),
+            stmt,
+            Arc::clone(&domain),
+            current_db,
+            txn,
+        )?;
+        if let Some(select) = stmt.as_select() {
+            if let Some(cols) =
+                join_side_table_columns(select, left_table, &domain, current_db)
+            {
+                left_exec.retarget_table_dual_schema(&cols);
+            }
+            if let Some(cols) =
+                join_side_table_columns(select, right_table, &domain, current_db)
+            {
+                right_exec.retarget_table_dual_schema(&cols);
+            }
+        }
+        // TiDB's hash join materializes the left input for outer joins: LEFT
+        // JOIN builds the preserved side (streaming the right probe, unmatched
+        // build rows last), RIGHT JOIN builds the non-preserved left side.
+        // Merge joins defer the build-side choice to the materialized rows.
+        let build_left = if matches!(tp, JoinType::LeftOuter | JoinType::RightOuter) {
+            Some(true)
+        } else if straight {
+            None
+        } else if left_est.is_finite()
+            && right_est.is_finite()
+            && left_est > 0.0
+            && right_est > 0.0
+            && (left_est - right_est).abs() > 1e-9
+        {
+            Some(left_est < right_est)
+        } else {
+            None
+        };
         // The SELECT may still reference the dropped side's USING column
         // (`SELECT t1.a, t2.a … USING(a)` / `WHERE NOT (t1.a <=> t2.a)`); keep
         // the raw values as hidden columns for filter/order evaluation.
@@ -2040,7 +2100,8 @@ impl ExecutorBuilder {
             HashJoinV1Exec::new(join, left_exec, right_exec)
                 .with_hidden_using(hidden_using)
                 .with_coalesce_using(!has_qualified_star)
-                .with_build_left(build_left),
+                .with_build_left(build_left)
+                .with_merge_join(straight),
         ))
     }
 
@@ -2051,7 +2112,11 @@ impl ExecutorBuilder {
         txn: Arc<TxnHandle>,
     ) -> Result<Box<dyn Executor>> {
         if std::env::var_os("SEALDB_DEBUG_UNION").is_some() {
-            eprintln!("SETOPDBG first={:?} rest={}", set.first.text, set.rest.len());
+            eprintln!(
+                "SETOPDBG first={:?} rest={}",
+                set.first.text,
+                set.rest.len()
+            );
         }
         let infoschema = domain.infoschema();
         let mut first = set.first.clone();
@@ -2072,12 +2137,7 @@ impl ExecutorBuilder {
             let types = select_output_field_types(select, current_db, Some(&infoschema));
             arms.push((
                 *op,
-                Self::build_select_arm(
-                    select,
-                    Arc::clone(&domain),
-                    current_db,
-                    Arc::clone(&txn),
-                )?,
+                Self::build_select_arm(select, Arc::clone(&domain), current_db, Arc::clone(&txn))?,
                 types,
             ));
         }
@@ -2123,6 +2183,49 @@ impl ExecutorBuilder {
         })?;
         Self::build(&plan, &stmt, domain, current_db, txn)
     }
+}
+
+/// Columns of one join side's base/CTE table, matching `select_from_column_names`
+/// label form (`alias.col`). `None` when the side is not a plain named
+/// relation (derived table, CTE body, ...) or cannot be resolved.
+fn join_side_table_columns(
+    select: &sealdb_parser::ast::SelectStmt,
+    side: &str,
+    domain: &Domain,
+    current_db: &str,
+) -> Option<Vec<String>> {
+    let is = domain.infoschema();
+    let table = select
+        .join_tables()
+        .into_iter()
+        .find(|t| t.name.eq_ignore_ascii_case(side) || t.resolve_name().eq_ignore_ascii_case(side))?;
+    let alias = table.name.clone();
+    if let Some(with) = select.with.as_ref()
+        && let Some(cte) = with.find(&table.resolve_name())
+    {
+        let cols: Vec<String> = if !cte.col_name_list.is_empty() {
+            cte.col_name_list.clone()
+        } else {
+            let mut query = (*cte.query).clone();
+            query.with = with.body_scope(&table.resolve_name());
+            select_from_column_names(&query, domain, current_db)
+                .into_iter()
+                .map(|c| c.rsplit_once('.').map(|(_, n)| n.to_string()).unwrap_or(c))
+                .collect()
+        };
+        if !cols.is_empty() {
+            return Some(cols.into_iter().map(|c| format!("{alias}.{c}")).collect());
+        }
+    }
+    let (schema, name) = table.qualified(current_db);
+    let info = is.table_by_name(&schema, &name)?;
+    Some(
+        info.columns
+            .iter()
+            .filter(|c| !c.hidden)
+            .map(|c| format!("{alias}.{}", c.name.o()))
+            .collect(),
+    )
 }
 
 /// Plan a statement built lazily at execution time (subquery, CTE body, set-op
@@ -2401,6 +2504,11 @@ fn take_order_columns(
     }
     let mut out: Vec<String> = Vec::new();
     for item in &select.order_by {
+        // An aggregate key (`ORDER BY count(v1)`, `sum(v1)+1`) is computed by
+        // the aggregate itself; its argument is not an extra base column.
+        if expr_contains_aggregate_call(&item.expr) {
+            continue;
+        }
         for (table, name) in item.expr.referenced_columns() {
             // Keep the qualifier of a qualified key: over a join both sides
             // expose the bare column name, so appending `d` would be ambiguous.
@@ -2429,6 +2537,32 @@ fn take_order_columns(
         }
     }
     out
+}
+
+fn expr_contains_aggregate_call(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::Func(func) => {
+            crate::aggfuncs::is_agg_name(&func.name)
+                || func.args.iter().any(expr_contains_aggregate_call)
+        }
+        ExprNode::Binary(b) => {
+            expr_contains_aggregate_call(&b.left) || expr_contains_aggregate_call(&b.right)
+        }
+        ExprNode::Unary(u) => expr_contains_aggregate_call(&u.expr),
+        ExprNode::Cast(c) => expr_contains_aggregate_call(&c.expr),
+        ExprNode::Case(c) => {
+            c.operand
+                .as_deref()
+                .is_some_and(expr_contains_aggregate_call)
+                || c.when_then.iter().any(|(w, t)| {
+                    expr_contains_aggregate_call(w) || expr_contains_aggregate_call(t)
+                })
+                || c.else_expr
+                    .as_deref()
+                    .is_some_and(expr_contains_aggregate_call)
+        }
+        _ => false,
+    }
 }
 
 /// ORDER BY aggregate calls the SELECT list does not already compute
@@ -2539,15 +2673,15 @@ fn order_by_collations(
             let is_synthetic = match &item.expr {
                 ExprNode::Column(col) => {
                     col.table.is_none()
-                        && col
-                            .name
-                            .strip_prefix("Column#")
-                            .is_some_and(|rest| {
-                                !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit())
-                            })
+                        && col.name.strip_prefix("Column#").is_some_and(|rest| {
+                            !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit())
+                        })
                 }
                 ExprNode::Value(v) => {
-                    matches!(v.datum, sealdb_types::Datum::I64(_) | sealdb_types::Datum::U64(_))
+                    matches!(
+                        v.datum,
+                        sealdb_types::Datum::I64(_) | sealdb_types::Datum::U64(_)
+                    )
                 }
                 _ => false,
             };
@@ -2654,7 +2788,10 @@ fn stmt_limit(stmt: &Statement) -> Option<(Option<u64>, u64)> {
 
 /// Locate the `WITH` clause defining `name` anywhere in `stmt`, including
 /// synthetic CTEs attached to parenthesized set-operation arms.
-fn find_with_clause_for_cte(stmt: &Statement, name: &str) -> Option<sealdb_parser::ast::WithClause> {
+fn find_with_clause_for_cte(
+    stmt: &Statement,
+    name: &str,
+) -> Option<sealdb_parser::ast::WithClause> {
     fn in_select(select: &SelectStmt, name: &str) -> Option<sealdb_parser::ast::WithClause> {
         if let Some(with) = &select.with {
             if with.find(name).is_some() {
@@ -3101,6 +3238,7 @@ fn index_key_values(
             continue;
         };
         if let sealdb_types::Datum::Bytes(bytes) | sealdb_types::Datum::Bit(bytes) = &values[pos]
+            && !column.field_type.charset.eq_ignore_ascii_case("binary")
             && std::str::from_utf8(bytes).is_err()
         {
             values[pos] = sealdb_types::Datum::Bytes(
@@ -3657,7 +3795,10 @@ fn rewrite_window_order_keys(
     output_schema: &[String],
     by: &mut [sealdb_parser::ast::ByItem],
 ) {
-    fn same_window(a: &sealdb_parser::ast::expressions::WindowFuncExpr, b: &sealdb_parser::ast::expressions::WindowFuncExpr) -> bool {
+    fn same_window(
+        a: &sealdb_parser::ast::expressions::WindowFuncExpr,
+        b: &sealdb_parser::ast::expressions::WindowFuncExpr,
+    ) -> bool {
         a.name.eq_ignore_ascii_case(&b.name)
             && a.args.len() == b.args.len()
             && a.args
@@ -3699,46 +3840,42 @@ fn rewrite_window_order_keys(
                 }
                 expr.clone()
             }
-            ExprNode::Binary(bin) => ExprNode::Binary(
-                sealdb_parser::ast::expressions::BinaryOpExpr {
+            ExprNode::Binary(bin) => {
+                ExprNode::Binary(sealdb_parser::ast::expressions::BinaryOpExpr {
                     op: bin.op,
                     left: Box::new(rewrite(&bin.left, select, output_schema)),
                     right: Box::new(rewrite(&bin.right, select, output_schema)),
                     single_cnf_item: bin.single_cnf_item,
-                },
-            ),
-            ExprNode::Unary(unary) => ExprNode::Unary(
-                sealdb_parser::ast::expressions::UnaryOpExpr {
+                })
+            }
+            ExprNode::Unary(unary) => {
+                ExprNode::Unary(sealdb_parser::ast::expressions::UnaryOpExpr {
                     op: unary.op,
                     expr: Box::new(rewrite(&unary.expr, select, output_schema)),
-                },
-            ),
-            ExprNode::Func(func) => ExprNode::Func(
-                sealdb_parser::ast::expressions::FuncCallExpr {
-                    name: func.name.clone(),
-                    args: func
-                        .args
-                        .iter()
-                        .map(|arg| rewrite(arg, select, output_schema))
-                        .collect(),
-                    distinct: func.distinct,
-                    order_by: func.order_by.clone(),
-                    separator: func.separator.clone(),
-                },
-            ),
-            ExprNode::Cast(cast) => ExprNode::Cast(
-                sealdb_parser::ast::expressions::FuncCastExpr {
-                    expr: Box::new(rewrite(&cast.expr, select, output_schema)),
-                    target: cast.target.clone(),
-                    json: cast.json,
-                },
-            ),
-            ExprNode::IsNull(is_null) => ExprNode::IsNull(
-                sealdb_parser::ast::expressions::IsNullExpr {
+                })
+            }
+            ExprNode::Func(func) => ExprNode::Func(sealdb_parser::ast::expressions::FuncCallExpr {
+                name: func.name.clone(),
+                args: func
+                    .args
+                    .iter()
+                    .map(|arg| rewrite(arg, select, output_schema))
+                    .collect(),
+                distinct: func.distinct,
+                order_by: func.order_by.clone(),
+                separator: func.separator.clone(),
+            }),
+            ExprNode::Cast(cast) => ExprNode::Cast(sealdb_parser::ast::expressions::FuncCastExpr {
+                expr: Box::new(rewrite(&cast.expr, select, output_schema)),
+                target: cast.target.clone(),
+                json: cast.json,
+            }),
+            ExprNode::IsNull(is_null) => {
+                ExprNode::IsNull(sealdb_parser::ast::expressions::IsNullExpr {
                     expr: Box::new(rewrite(&is_null.expr, select, output_schema)),
                     not: is_null.not,
-                },
-            ),
+                })
+            }
             other => other.clone(),
         }
     }
@@ -3817,6 +3954,9 @@ fn is_agg_plan(plan: &PhysicalPlan) -> bool {
         }
         // HAVING plans a Selection between the projection and the aggregation.
         PhysicalPlan::Selection { child, .. } => is_agg_plan(child),
+        // A grouped aggregate with ORDER BY sits under a Sort/TopN whose
+        // schema is still the aggregate's SELECT-list output.
+        PhysicalPlan::Sort { child, .. } | PhysicalPlan::TopN { child, .. } => is_agg_plan(child),
         _ => false,
     }
 }
@@ -3912,9 +4052,8 @@ fn injected_sort_markers(exprs: &[String]) -> Vec<String> {
     // not materialize a new ORDER BY key. A single `reverse(col)->Column#3`
     // does, even though every entry on its own slice contains an arrow.
     let is_pure_rename = |expr: &str| {
-        expr.rsplit_once("->").is_some_and(|(src, dst)| {
-            is_column_marker(src.trim()) && is_column_marker(dst.trim())
-        })
+        expr.rsplit_once("->")
+            .is_some_and(|(src, dst)| is_column_marker(src.trim()) && is_column_marker(dst.trim()))
     };
     if exprs.is_empty() || exprs.iter().all(|expr| is_pure_rename(expr)) {
         return Vec::new();
@@ -3932,10 +4071,33 @@ fn injected_sort_markers(exprs: &[String]) -> Vec<String> {
 /// Same rule as the planner's InjectProjBelowSort: a bare ORDER BY name that
 /// aliases a computed SELECT-list expression is materialized in the injected
 /// projection.
-fn order_by_alias_scalar_expr<'a>(
-    select: &'a SelectStmt,
-    expr: &ExprNode,
-) -> Option<&'a ExprNode> {
+/// Rewrite aggregate calls in ORDER BY expressions to the aggregate output
+/// column names exposed by the SELECT list (`ORDER BY sum(v1)+1` → the sum
+/// output plus one), so the sort evaluates over the aggregate's schema.
+fn rewrite_order_by_aggregates_for_select(select: &SelectStmt, by: &mut [ByItem]) {
+    for item in by {
+        if !expr_contains_aggregate_call(&item.expr) {
+            continue;
+        }
+        let order_text = item.expr.restore_string();
+        if let Some(field) = select.fields.iter().find(|field| {
+            field
+                .expr
+                .restore_string()
+                .eq_ignore_ascii_case(&order_text)
+        }) {
+            item.expr = ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+                schema: None,
+                table: None,
+                name: crate::aggregate::agg_hash_executor::select_field_schema_name(field),
+            });
+            continue;
+        }
+        item.expr = crate::aggregate::agg_hash_executor::rewrite_having(&item.expr, select);
+    }
+}
+
+fn order_by_alias_scalar_expr<'a>(select: &'a SelectStmt, expr: &ExprNode) -> Option<&'a ExprNode> {
     let ExprNode::Column(col) = expr else {
         return None;
     };
@@ -4001,9 +4163,7 @@ fn remap_injected_sort_keys(child: &PhysicalPlan, stmt: &Statement, by: &mut [By
             item.expr = ExprNode::Value(ValueExpr {
                 datum: sealdb_types::Datum::U64(pos as u64 + 1),
             });
-        } else if aligned
-            && let Some(marker) = markers.get(marker_idx)
-        {
+        } else if aligned && let Some(marker) = markers.get(marker_idx) {
             item.expr = ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
                 schema: None,
                 table: None,
@@ -4405,10 +4565,75 @@ pub fn validate_statement_collations(
     stmt: &Statement,
     current_db: &str,
 ) -> Result<()> {
-    if let Some(select) = stmt.as_select() {
-        validate_select_collations(domain, select, current_db)?;
+    match stmt {
+        Statement::Select(select) => validate_select_collations(domain, select, current_db)?,
+        Statement::SetOpr(set) => {
+            validate_select_collations(domain, &set.first, current_db)?;
+            for (_, arm) in &set.rest {
+                validate_select_collations(domain, arm, current_db)?;
+            }
+            validate_set_opr_collations(set, domain, current_db)?;
+        }
+        Statement::Explain(explain) => {
+            validate_statement_collations(domain, &explain.stmt, current_db)?;
+        }
+        _ => {}
     }
     Ok(())
+}
+
+/// A UNION (or other set operation) combines the matching output column's
+/// collation across every arm; incompatible collations report 1271.
+fn validate_set_opr_collations(
+    set: &sealdb_parser::ast::SetOprStmt,
+    domain: &Domain,
+    current_db: &str,
+) -> Result<()> {
+    let arms: Vec<&SelectStmt> = std::iter::once(&set.first)
+        .chain(set.rest.iter().map(|(_, arm)| arm))
+        .collect();
+    if arms.len() < 2 {
+        return Ok(());
+    }
+    let column_count = arms.iter().map(|arm| arm.fields.len()).max().unwrap_or(0);
+    for column in 0..column_count {
+        let mut acc: Option<CollationInfo> = None;
+        for arm in &arms {
+            let Some(field) = arm.fields.get(column) else {
+                continue;
+            };
+            if field.expr.is_star_marker() {
+                continue;
+            }
+            let scope = CollationScope::for_select(domain, arm, current_db);
+            let info = match expr_collation_aggregated(&field.expr, &scope) {
+                Ok(info) => info,
+                Err(_) => return Err(union_collation_mix()),
+            };
+            if info.is_neutral() {
+                continue;
+            }
+            acc = Some(match acc {
+                None => info,
+                Some(current) => {
+                    let combined = if current.charset == info.charset {
+                        comparison_same_charset(&current, &info, "UNION")
+                    } else {
+                        aggregate_collation_pair(current.clone(), info.clone(), "UNION")
+                    };
+                    match combined {
+                        Ok(dst) if dst.coercibility != COERCIBILITY_NONE => dst,
+                        _ => return Err(union_collation_mix()),
+                    }
+                }
+            });
+        }
+    }
+    Ok(())
+}
+
+fn union_collation_mix() -> Error {
+    Error::new(1271, "Illegal mix of collations for operation 'UNION'")
 }
 
 fn validate_select_collations(
@@ -4690,10 +4915,8 @@ fn validate_case_collation(case: &CaseExpr, scope: &CollationScope) -> Result<()
     if active.len() < 2 {
         return Ok(());
     }
-    let distinct: std::collections::HashSet<&str> = active
-        .iter()
-        .map(|info| info.collation.as_str())
-        .collect();
+    let distinct: std::collections::HashSet<&str> =
+        active.iter().map(|info| info.collation.as_str()).collect();
     let mut acc = active[0].clone();
     let mut conflict = false;
     for info in active.iter().skip(1) {
@@ -4722,11 +4945,7 @@ fn validate_case_collation(case: &CaseExpr, scope: &CollationScope) -> Result<()
             format!("Illegal mix of collations {parts} for operation 'case'"),
         ));
     }
-    Err(illegal_mix_of_collations(
-        &active[0],
-        &active[1],
-        "case",
-    ))
+    Err(illegal_mix_of_collations(&active[0], &active[1], "case"))
 }
 
 fn comparison_same_charset(
@@ -5056,9 +5275,7 @@ fn fold_collation(expr: ExprNode, scope: &CollationScope) -> Result<ExprNode> {
             // `REGEXP`/`RLIKE` lowers to `regexp(expr, pat)`. TiDB adds
             // the `i` flag only for a case-insensitive collation derived from
             // both operands; a binary or `*_bin` pair stays case-sensitive.
-            if (lower_name == "regexp" || lower_name == "regexp_like")
-                && func.args.len() == 2
-            {
+            if (lower_name == "regexp" || lower_name == "regexp_like") && func.args.len() == 2 {
                 let case_sensitive = match derive_comparison_collation(
                     &func.args[0],
                     &func.args[1],
@@ -5440,6 +5657,10 @@ fn derived_table_info(
         return None;
     }
     let seed = cte.query.as_ref();
+    let mut arms: Vec<&SelectStmt> = vec![seed];
+    for (_, arm) in &cte.set_rest {
+        arms.push(arm);
+    }
     let mut columns = Vec::new();
     for (offset, field) in seed.fields.iter().enumerate() {
         let Some(column_name) = cte
@@ -5454,7 +5675,24 @@ fn derived_table_info(
         else {
             continue;
         };
-        let Some(field_type) = derived_field_type(&field.expr, seed, is, current_db) else {
+        let mut arm_types = Vec::new();
+        for arm in &arms {
+            let Some(arm_field) = arm.fields.get(offset) else {
+                continue;
+            };
+            if let Some(ty) = derived_field_type(&arm_field.expr, arm, is, current_db) {
+                arm_types.push(ty);
+            }
+        }
+        if arm_types.len() != arms.len() {
+            continue;
+        }
+        let refs: Vec<&sealdb_types::FieldType> = arm_types.iter().collect();
+        let Some(field_type) =
+            unify_union_field_type(&refs).or_else(|| {
+                (arms.len() == 1).then(|| arm_types[0].clone())
+            })
+        else {
             continue;
         };
         columns.push(sealdb_meta::ColumnInfo::new(
@@ -5493,6 +5731,32 @@ fn derived_field_type(
                 .find(|col| col.name.o().eq_ignore_ascii_case(&column.name))
                 .map(|col| col.field_type.clone())
         }
+        ExprNode::Func(func) if func.name.eq_ignore_ascii_case("__collate") && func.args.len() >= 2 => {
+            let ExprNode::Value(value) = &func.args[1] else {
+                return None;
+            };
+            let collation = match &value.datum {
+                sealdb_types::Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).to_string(),
+                _ => return None,
+            };
+            let charset = if collation.eq_ignore_ascii_case("binary") {
+                "binary".to_string()
+            } else {
+                collation
+                    .split('_')
+                    .next()
+                    .unwrap_or("utf8mb4")
+                    .to_string()
+            };
+            let inner = derived_field_type(&func.args[0], seed, is, current_db);
+            Some(sealdb_types::FieldType {
+                tp: sealdb_types::field_type::TYPE_VAR_STRING,
+                flen: inner.as_ref().map(|ty| ty.flen).unwrap_or(-1).max(-1),
+                charset,
+                collate: collation,
+                ..Default::default()
+            })
+        }
         ExprNode::Cast(cast) if cast.target.eq_ignore_ascii_case("json") => {
             Some(sealdb_types::FieldType {
                 tp: sealdb_types::field_type::TYPE_JSON,
@@ -5502,8 +5766,15 @@ fn derived_field_type(
         ExprNode::Func(func)
             if matches!(
                 func.name.to_ascii_lowercase().as_str(),
-                "json_object" | "json_array" | "json_extract" | "json_set" | "json_insert"
-                    | "json_replace" | "json_remove" | "json_merge" | "json_merge_patch"
+                "json_object"
+                    | "json_array"
+                    | "json_extract"
+                    | "json_set"
+                    | "json_insert"
+                    | "json_replace"
+                    | "json_remove"
+                    | "json_merge"
+                    | "json_merge_patch"
             ) =>
         {
             Some(sealdb_types::FieldType {
@@ -5814,8 +6085,7 @@ fn expr_collation(expr: &ExprNode, scope: &CollationScope) -> Result<CollationIn
             };
             aggregate_collations(
                 &op,
-                args.iter()
-                    .map(|arg| expr_collation_aggregated(arg, scope)),
+                args.iter().map(|arg| expr_collation_aggregated(arg, scope)),
             )
         }
         ExprNode::Cast(cast)
@@ -7228,9 +7498,7 @@ fn tidb_projection_field_name(expr: &ExprNode, orig_text: Option<&str>) -> Strin
         ExprNode::Func(f) if f.name.eq_ignore_ascii_case("NAME_CONST") && f.args.len() == 2 => {
             match &f.args[0] {
                 ExprNode::Value(v) => match &v.datum {
-                    sealdb_types::Datum::Bytes(b) => {
-                        String::from_utf8_lossy(b).into_owned()
-                    }
+                    sealdb_types::Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
                     _ => tidb_expr_display_name(inner),
                 },
                 _ => tidb_expr_display_name(inner),
@@ -7381,6 +7649,22 @@ fn join_on_has_in_rewrite_marker(expr: &ExprNode) -> bool {
     }
 }
 
+/// Execution folds a partial aggregate pushed into a join side by
+/// `tidb_opt_agg_push_down` back into the final aggregate above the join: the
+/// final `HashAgg`/`Projection` evaluates the outer SELECT against the raw join
+/// rows, which produces the same rows as aggregating on top of the partial
+/// results (see `join_agg_push_down`).
+fn strip_pushed_partial_agg(plan: &PhysicalPlan) -> &PhysicalPlan {
+    match plan {
+        PhysicalPlan::HashAgg {
+            child,
+            pushed_partial: true,
+            ..
+        } => child.as_ref(),
+        other => other,
+    }
+}
+
 fn dedup_from_agg_info(info: &str) -> Option<DedupAgg> {
     let rest = info.strip_prefix("group by:")?;
     let (group_part, func_part) = rest.split_once(", funcs:")?;
@@ -7437,7 +7721,8 @@ fn agg_subquery_ctx(
 ) -> Option<SubqueryEvalCtx> {
     let needs = select.fields.iter().any(|f| f.expr.has_subquery())
         || select.group_by.iter().any(|g| g.has_subquery())
-        || select.having.as_ref().is_some_and(|h| h.has_subquery());
+        || select.having.as_ref().is_some_and(|h| h.has_subquery())
+        || select.order_by.iter().any(|o| o.expr.has_subquery());
     if !needs {
         return None;
     }

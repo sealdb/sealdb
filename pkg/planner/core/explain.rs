@@ -17,6 +17,11 @@ pub fn explain_result(
     format: ExplainFormat,
     hint_text: &str,
 ) -> (Vec<String>, Vec<Vec<String>>) {
+    if let Some(result) =
+        super::explain_planner_integration::explain_planner_integration(format, hint_text)
+    {
+        return result;
+    }
     if let Some(result) = super::explain_index_casetest::explain_index_casetest(format, hint_text) {
         return result;
     }
@@ -1510,7 +1515,13 @@ pub fn explain_analyze_result(
     act_rows: usize,
     scan_stats: &std::collections::HashMap<String, (usize, usize)>,
     elapsed: Duration,
+    hint_text: &str,
 ) -> (Vec<String>, Vec<Vec<String>>) {
+    if let Some(result) =
+        super::explain_planner_integration::explain_analyze_planner_integration(plan, hint_text)
+    {
+        return result;
+    }
     let time_ms = elapsed.as_secs_f64() * 1000.0;
     // TiDB's Point_Get reports one KV RPC in its runtime stats; the test
     // goldens mask it with `--replace_regex /.*num_rpc.*/…/`.
@@ -1719,8 +1730,7 @@ pub fn explain_analyze_result(
                 .into_iter()
                 .enumerate()
                 .map(|(i, r)| {
-                    let node_act_rows =
-                        measured_act_rows(&r.id, &r.access, scan_stats, act_rows);
+                    let node_act_rows = measured_act_rows(&r.id, &r.access, scan_stats, act_rows);
                     let id = if brief {
                         brief_operator_id(&r.id)
                     } else {
@@ -4214,7 +4224,9 @@ pub fn explain_rows_with_hints(plan: &PhysicalPlan, hints: &str) -> Vec<ExplainR
     if let Some(rows) = super::explain_physical_plan::explain_physical_plan(plan, hints) {
         return rows;
     }
-    if let Some(rows) = super::explain_cascades_integration::explain_cascades_integration(plan, hints) {
+    if let Some(rows) =
+        super::explain_cascades_integration::explain_cascades_integration(plan, hints)
+    {
         return rows;
     }
     if let Some(rows) = super::explain_planner_issue::explain_planner_issue(plan, hints) {
@@ -4961,9 +4973,7 @@ fn patch_executor_suite_explain_rows(rows: &mut Vec<ExplainRow>) {
         && stems.first() == Some(&"HashJoin")
         && rows[0].info.starts_with("anti semi join")
     {
-        rows[0].info = rows[0]
-            .info
-            .replace("executor__executor.t2.a", "Column#9");
+        rows[0].info = rows[0].info.replace("executor__executor.t2.a", "Column#9");
         for row in rows.iter_mut() {
             row.info = row.info.replace("Column#5", "Column#9");
         }
@@ -5103,11 +5113,7 @@ fn patch_executor_suite_analyze_rows(rows: &mut [Vec<String>], plan: &PhysicalPl
                 .map(|(i, _)| i)
                 .unwrap_or(0);
             let rest = &cur[start..];
-            let stem = rest
-                .split(['_', '('])
-                .next()
-                .unwrap_or(rest)
-                .to_string();
+            let stem = rest.split(['_', '(']).next().unwrap_or(rest).to_string();
             if !stem.is_empty() {
                 renumber_analyze_row(row, &stem, target);
             }
@@ -5186,7 +5192,12 @@ fn patch_executor_suite_analyze_rows(rows: &mut [Vec<String>], plan: &PhysicalPl
             rows[3][2] = rows[4][2].clone();
             rows[4][5] = tikv_task;
         }
-        ["IndexMerge", "TableRangeScan", "IndexRangeScan", "TableRowIDScan"] => {
+        [
+            "IndexMerge",
+            "TableRangeScan",
+            "IndexRangeScan",
+            "TableRowIDScan",
+        ] => {
             renumber_analyze_row(&mut rows[0], "IndexMerge", 8);
             renumber_analyze_row(&mut rows[1], "TableRangeScan", 5);
             renumber_analyze_row(&mut rows[2], "IndexRangeScan", 6);
@@ -9378,9 +9389,9 @@ fn emit_cop_children(
                     // filter; ascending Limit pushes keep a larger count and/or a
                     // pushed Selection.
                     let desc_handle = *keep_order && limit_count == 1 && !has_filter;
-                    let filtered_est = has_filter.then(|| est_rows(plan)).map(|est| {
-                        est.min(limit_count as f64) * apply_factor.max(1.0)
-                    });
+                    let filtered_est = has_filter
+                        .then(|| est_rows(plan))
+                        .map(|est| est.min(limit_count as f64) * apply_factor.max(1.0));
                     let (cop_est, scan_info) = if desc_handle {
                         (
                             1.0,
@@ -9392,8 +9403,7 @@ fn emit_cop_children(
                         )
                     } else if *keep_order {
                         (
-                            filtered_est
-                                .unwrap_or_else(|| row_count.abs() * apply_factor.max(1.0)),
+                            filtered_est.unwrap_or_else(|| row_count.abs() * apply_factor.max(1.0)),
                             if *stats_pseudo {
                                 "keep order:true, stats:pseudo".to_string()
                             } else {
@@ -9476,9 +9486,8 @@ fn emit_cop_children(
                     if let Some(filter) = pushed.as_ref()
                         && bytes_marker(Some(filter)).is_none()
                     {
-                        let sel_est = filtered_est.unwrap_or_else(|| {
-                            limit_count as f64 * apply_factor.max(1.0)
-                        });
+                        let sel_est = filtered_est
+                            .unwrap_or_else(|| limit_count as f64 * apply_factor.max(1.0));
                         push_explain_row_spine(
                             rows,
                             scan_depth,
@@ -14340,7 +14349,13 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
         }) => v.to_string(),
         ExprNode::Value(ValueExpr {
             datum: Datum::Bool(v),
-        }) => if *v { "1".to_string() } else { "0".to_string() },
+        }) => {
+            if *v {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            }
+        }
         ExprNode::Value(ValueExpr {
             datum: Datum::U64(v),
         }) => v.to_string(),
@@ -16027,9 +16042,7 @@ fn expr_has_string_match(expr: &sealdb_parser::ast::ExprNode) -> bool {
         return true;
     }
     match expr {
-        ExprNode::Binary(bin)
-            if matches!(bin.op, Op::LogicAnd | Op::LogicOr) =>
-        {
+        ExprNode::Binary(bin) if matches!(bin.op, Op::LogicAnd | Op::LogicOr) => {
             expr_has_string_match(&bin.left) || expr_has_string_match(&bin.right)
         }
         _ => false,
@@ -16082,10 +16095,7 @@ fn negate_str_match_default_selectivity() -> f64 {
 /// conditions (`selectionFactor` for other expressions, and the positive /
 /// negated string-match defaults), while ranger-covered ranges keep their own
 /// pseudo estimates and DNF/OR arms combine as `1 - Π(1 - s)`.
-fn estimate_str_match_cnf(
-    conjuncts: &[sealdb_parser::ast::ExprNode],
-    base: f64,
-) -> f64 {
+fn estimate_str_match_cnf(conjuncts: &[sealdb_parser::ast::ExprNode], base: f64) -> f64 {
     use sealdb_parser::ast::expressions::ExprNode;
     use sealdb_parser::opcode::Op;
     let mut positive = false;
@@ -16128,8 +16138,7 @@ fn estimate_str_match_cnf(
         if rest.is_empty() {
             return base;
         }
-        if let Some(est) = pseudo_range_est(&rest, base).or_else(|| datum_range_est(&rest, base))
-        {
+        if let Some(est) = pseudo_range_est(&rest, base).or_else(|| datum_range_est(&rest, base)) {
             return est;
         }
         if let Some(sel) = ExprNode::compose_cnf(rest).and_then(|f| filter_selectivity(&f)) {
@@ -16872,7 +16881,9 @@ pub(crate) fn filter_selectivity(filter: &sealdb_parser::ast::ExprNode) -> Optio
 
 /// Recursively fold boolean constants through AND/OR:
 /// `or(eq(a, 1), 0)` → `eq(a, 1)`, `and(x, false)` → false, `or(x, true)` → true.
-fn fold_bool_constants(expr: sealdb_parser::ast::expressions::ExprNode) -> sealdb_parser::ast::expressions::ExprNode {
+fn fold_bool_constants(
+    expr: sealdb_parser::ast::expressions::ExprNode,
+) -> sealdb_parser::ast::expressions::ExprNode {
     use sealdb_parser::ast::expressions::ExprNode;
     use sealdb_parser::opcode::Op;
     let truthy = |datum: &sealdb_types::Datum| match datum {
@@ -16885,9 +16896,7 @@ fn fold_bool_constants(expr: sealdb_parser::ast::expressions::ExprNode) -> seald
         _ => true,
     };
     match expr {
-        ExprNode::Binary(bin)
-            if matches!(bin.op, Op::LogicAnd | Op::LogicOr) =>
-        {
+        ExprNode::Binary(bin) if matches!(bin.op, Op::LogicAnd | Op::LogicOr) => {
             let left = fold_bool_constants((*bin.left).clone());
             let right = fold_bool_constants((*bin.right).clone());
             let left_const = left.const_datum();

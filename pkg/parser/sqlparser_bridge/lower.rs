@@ -234,12 +234,12 @@ fn take_tidb_table_options() -> (Option<u32>, Option<u32>, Option<String>, Optio
 use sealdb_errno::{
     ERR_BAD_FIELD, ERR_COLLATION_CHARSET_MISMATCH, ERR_CONFLICTING_DECLARATIONS,
     ERR_CTE_RECURSIVE_REQUIRES_NONRECURSIVE_FIRST, ERR_DUP_FIELDNAME, ERR_ILLEGAL_VALUE_FOR_TYPE,
-    ERR_INCORRECT_USAGE, ERR_INVALID_DEFAULT, ERR_INVALID_LATERAL_JOIN, ERR_PARSE_ERROR,
-    ERR_PRIMARY_KEY_ON_EXPR_COLUMN, ERR_TABLE_MUST_HAVE_COLUMNS,
-    ERR_TABLE_OPTION_INSERT_METHOD_UNSUPPORTED, ERR_TABLE_OPTION_UNION_UNSUPPORTED,
-    ERR_M_BIGGER_THAN_D, ERR_TOO_BIG_PRECISION, ERR_TTL_MULTI_SCHEMA_CHANGE, ERR_TTL_NO_CONFIG, ERR_TTL_TEMPORARY_TABLE,
-    ERR_UNKNOWN_CHARACTER_SET, ERR_UNKNOWN_ERROR, ERR_UNSUPPORTED, ERR_UNSUPPORTED_DDL_OPERATION,
-    Error, Result,
+    ERR_INCORRECT_USAGE, ERR_INVALID_DEFAULT, ERR_INVALID_LATERAL_JOIN, ERR_M_BIGGER_THAN_D,
+    ERR_OPERAND_COLUMNS, ERR_PARSE_ERROR, ERR_PRIMARY_KEY_ON_EXPR_COLUMN,
+    ERR_TABLE_MUST_HAVE_COLUMNS, ERR_TABLE_OPTION_INSERT_METHOD_UNSUPPORTED,
+    ERR_TABLE_OPTION_UNION_UNSUPPORTED, ERR_TOO_BIG_PRECISION, ERR_TTL_MULTI_SCHEMA_CHANGE,
+    ERR_TTL_NO_CONFIG, ERR_TTL_TEMPORARY_TABLE, ERR_UNKNOWN_CHARACTER_SET, ERR_UNKNOWN_ERROR,
+    ERR_UNSUPPORTED, ERR_UNSUPPORTED_DDL_OPERATION, Error, Result,
 };
 use sealdb_types::{Datum, parse_date_literal, parse_time_literal, parse_timestamp_literal};
 use sqlparser::ast::{
@@ -273,10 +273,7 @@ thread_local! {
         std::cell::RefCell::new(HashMap::new());
 }
 
-fn collect_derived_aliases(
-    from: &[TableWithJoins],
-    counts: &mut HashMap<String, usize>,
-) {
+fn collect_derived_aliases(from: &[TableWithJoins], counts: &mut HashMap<String, usize>) {
     for twj in from {
         collect_factor_aliases(&twj.relation, counts);
         for join in &twj.joins {
@@ -388,8 +385,8 @@ fn first_overflowing_integer(sql: &str) -> Option<(usize, usize)> {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            let prev_ident = start > 0
-                && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            let prev_ident =
+                start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
             if !prev_ident && sql[start..i].parse::<u64>().is_err() {
                 return Some((start, i - start));
             }
@@ -1508,6 +1505,40 @@ pub fn hint_warnings(text: &str) -> Vec<(i32, String)> {
             ));
         } else {
             let lower_inner = inner.to_ascii_lowercase();
+            // `/*+ use_index_merge() */`: TiDB's hint parser rejects an empty
+            // argument list at parse time (`ErrParse` 1064 as a warning).
+            let mut scan = 0usize;
+            while let Some(pos) = lower_inner[scan..].find("use_index_merge") {
+                let name_start = scan + pos;
+                let name_end = name_start + "use_index_merge".len();
+                let after_ws = inner[name_end..]
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .count();
+                let open = name_end + after_ws;
+                if inner.as_bytes().get(open) == Some(&b'(') {
+                    let inner_ws = inner[open + 1..]
+                        .chars()
+                        .take_while(|c| c.is_whitespace())
+                        .count();
+                    let rparen = open + 1 + inner_ws;
+                    if inner.as_bytes().get(rparen) == Some(&b')') {
+                        let abs = i + 3 + rparen;
+                        let line = text[..abs].bytes().filter(|b| *b == b'\n').count() + 1;
+                        let line_start = text[..abs].rfind('\n').map_or(0, |p| p + 1);
+                        let col = abs - line_start + 1;
+                        let near_end = (close + 2).min(text.len());
+                        out.push((
+                            1064,
+                            format!(
+                                "Optimizer hint syntax error at line {line} column {col} near \"{}\" ",
+                                &text[abs..near_end]
+                            ),
+                        ));
+                    }
+                }
+                scan = name_end;
+            }
             let mut nth_base = 0usize;
             while let Some(pos) = lower_inner[nth_base..].find("nth_plan(") {
                 let open = nth_base + pos + "nth_plan(".len();
@@ -5694,8 +5725,7 @@ fn decode_show_open_tables(show: &mut ShowStmt) {
             .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_OPEN_TABLES_SCHEMA))
     {
         show.kind = ShowStmtKind::OpenTables;
-        show.db_name =
-            PENDING_SHOW_OPEN_TABLES.with(|cell| cell.borrow_mut().take().flatten());
+        show.db_name = PENDING_SHOW_OPEN_TABLES.with(|cell| cell.borrow_mut().take().flatten());
     }
 }
 
@@ -9915,16 +9945,14 @@ fn reject_dot_numeric_alias_trailing(sql: &str) -> Result<()> {
         let at_boundary = prev.map_or(true, |p| {
             !(p.is_ascii_alphanumeric() || p == b'_' || p == b'$' || p == b'.')
         });
-        if b == b'.'
-            && at_boundary
-            && i + 1 < bytes.len()
-            && bytes[i + 1].is_ascii_digit()
-        {
+        if b == b'.' && at_boundary && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
             let mut j = i + 1;
             while j < bytes.len() && bytes[j].is_ascii_digit() {
                 j += 1;
             }
-            if j < bytes.len() && (bytes[j] == b'$' || bytes[j] == b'_' || bytes[j].is_ascii_alphabetic()) {
+            if j < bytes.len()
+                && (bytes[j] == b'$' || bytes[j] == b'_' || bytes[j].is_ascii_alphabetic())
+            {
                 let is_exp = if bytes[j] == b'e' || bytes[j] == b'E' {
                     let mut m = j + 1;
                     if m < bytes.len() && (bytes[m] == b'+' || bytes[m] == b'-') {
@@ -9958,12 +9986,8 @@ fn reject_dot_numeric_alias_trailing(sql: &str) -> Result<()> {
                                 | b'&'
                                 | b'^'
                         )
-                        && !(bytes[k] == b'-'
-                            && k + 1 < bytes.len()
-                            && bytes[k + 1] == b'-')
-                        && !(bytes[k] == b'/'
-                            && k + 1 < bytes.len()
-                            && bytes[k + 1] == b'*')
+                        && !(bytes[k] == b'-' && k + 1 < bytes.len() && bytes[k + 1] == b'-')
+                        && !(bytes[k] == b'/' && k + 1 < bytes.len() && bytes[k + 1] == b'*')
                     {
                         return Err(tidb_syntax_error_at(sql, k));
                     }
@@ -10023,9 +10047,7 @@ fn rewrite_numeric_prefixed_identifiers(sql: &str) -> String {
             continue;
         }
         // Copy line comments verbatim.
-        if (b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-')
-            || b == b'#'
-        {
+        if (b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-') || b == b'#' {
             let start = i;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
@@ -10049,10 +10071,7 @@ fn rewrite_numeric_prefixed_identifiers(sql: &str) -> String {
         }
         // `.78$123`: sqlparser's numeric-prefix tokenizer would fold the `$123`
         // alias into a single Word token; keep the number and separate the alias.
-        if b == b'.'
-            && i + 1 < bytes.len()
-            && bytes[i + 1].is_ascii_digit()
-        {
+        if b == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
             let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
             let at_boundary = prev.map_or(true, |p| {
                 !(p.is_ascii_alphanumeric() || p == b'_' || p == b'$' || p == b'.')
@@ -10105,9 +10124,7 @@ fn rewrite_numeric_prefixed_identifiers(sql: &str) -> String {
             if qualified_after_dot {
                 let mut j = i;
                 while j < bytes.len()
-                    && (bytes[j].is_ascii_alphanumeric()
-                        || bytes[j] == b'_'
-                        || bytes[j] == b'$')
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'$')
                 {
                     j += 1;
                 }
@@ -10125,19 +10142,21 @@ fn rewrite_numeric_prefixed_identifiers(sql: &str) -> String {
                 let start = i;
                 let mut j = i;
                 while j < bytes.len()
-                    && (bytes[j].is_ascii_alphanumeric()
-                        || bytes[j] == b'_'
-                        || bytes[j] == b'$')
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'$')
                 {
                     j += 1;
                 }
                 let tok = &sql[start..j];
-                let has_alpha = tok.bytes().any(|c| c.is_ascii_alphabetic() || c == b'_' || c == b'$');
+                let has_alpha = tok
+                    .bytes()
+                    .any(|c| c.is_ascii_alphabetic() || c == b'_' || c == b'$');
                 if has_alpha {
                     let is_hex_bin = (tok.starts_with("0x") || tok.starts_with("0X"))
                         && tok[2..].bytes().all(|c| c.is_ascii_hexdigit() || c == b'_');
                     let is_bin = (tok.starts_with("0b") || tok.starts_with("0B"))
-                        && tok[2..].bytes().all(|c| c == b'0' || c == b'1' || c == b'_');
+                        && tok[2..]
+                            .bytes()
+                            .all(|c| c == b'0' || c == b'1' || c == b'_');
                     let is_exp = {
                         let digits_end = tok.bytes().take_while(|c| c.is_ascii_digit()).count();
                         let rest = &tok[digits_end..];
@@ -11283,7 +11302,10 @@ fn extract_misc_allowlist(sql: &str) -> Result<(String, Vec<Option<Statement>>)>
             if keyword_at(bytes, after, "STATS") {
                 let j = skip_ws(bytes, after + "STATS".len());
                 if j >= bytes.len() || (bytes[j] != b'\'' && bytes[j] != b'"') {
-                    return Err(tidb_syntax_error_at(sql, j.min(sql.len().saturating_sub(1))));
+                    return Err(tidb_syntax_error_at(
+                        sql,
+                        j.min(sql.len().saturating_sub(1)),
+                    ));
                 }
                 let (path, end) = read_sql_string(bytes, j)?;
                 out.push_str("SET NAMES '__sealdb_misc__'");
@@ -13422,10 +13444,10 @@ fn parse_table_priv_level(bytes: &[u8], mut i: usize) -> Result<Option<(GrantLev
     if bytes.get(i) == Some(&b'*') {
         let mut j = skip_ws(bytes, i + 1);
         if bytes.get(j) != Some(&b'.') {
-            // MySQL accepts `GRANT … ON *` as the global level.
+            // `GRANT … ON *` targets every table in the session database.
             return Ok(Some((
                 GrantLevel {
-                    level: GrantLevelType::Global,
+                    level: GrantLevelType::DB,
                     db_name: String::new(),
                     table_name: String::new(),
                 },
@@ -13776,10 +13798,7 @@ fn role_from_object_name(name: &ObjectName) -> Result<UserIdentity> {
 /// `PREPARE s FROM @var`: keep the variable reference instead of taking an
 /// empty identifier (the session resolves the user variable at prepare time).
 fn take_prepare_from_value(bytes: &[u8], i: usize) -> (String, usize) {
-    if i < bytes.len()
-        && bytes[i] == b'@'
-        && !(i + 1 < bytes.len() && bytes[i + 1] == b'@')
-    {
+    if i < bytes.len() && bytes[i] == b'@' && !(i + 1 < bytes.len() && bytes[i + 1] == b'@') {
         let mut j = i + 1;
         while j < bytes.len() && (is_ident_byte(bytes[j]) || bytes[j] == b'.') {
             j += 1;
@@ -18797,6 +18816,7 @@ fn isolate_setopr_group(query: &Query) -> Result<SelectStmt> {
         with_rollup: false,
         having: None,
         order_by: Vec::new(),
+        named_windows: Vec::new(),
         limit: None,
         offset: None,
         distinct: false,
@@ -18958,7 +18978,9 @@ fn lower_select(
             .collect();
         ORACLE_DUP_DERIVED.with(|c| *c.borrow_mut() = dups);
     }
-    let result = lower_select_inner(select, order_by, limit, offset, lock, lock_wait, lock_of, text);
+    let result = lower_select_inner(
+        select, order_by, limit, offset, lock, lock_wait, lock_of, text,
+    );
     ORACLE_DUP_DERIVED.with(|c| *c.borrow_mut() = saved_dups);
     ORACLE_DUP_COUNTER.with(|c| *c.borrow_mut() = saved_counter);
     result
@@ -18999,6 +19021,7 @@ fn lower_select_inner(
         with_rollup,
         having,
         order_by,
+        named_windows: windows,
         limit,
         offset,
         distinct,
@@ -19036,7 +19059,16 @@ fn merge_with_ctes(
         ctes: Vec::new(),
     });
     for cte in extra {
-        if with.find(&cte.name).is_some() {
+        if let Some(existing) = with.find(&cte.name) {
+            // Sibling scopes may each contain a derived table with the same
+            // alias and definition; the flattened CTE list can share one copy.
+            if existing.derived
+                && cte.derived
+                && existing.query.text == cte.query.text
+                && existing.col_name_list == cte.col_name_list
+            {
+                continue;
+            }
             return Err(Error::new(
                 1066,
                 format!("Not unique table/alias: '{}'", cte.name),
@@ -19084,10 +19116,7 @@ fn lower_from(from: &[TableWithJoins]) -> Result<LoweredFrom> {
     // a comma list still requires aliases (handled by the ordinary path).
     if from.len() == 1
         && from[0].joins.is_empty()
-        && matches!(
-            &from[0].relation,
-            TableFactor::Derived { alias: None, .. }
-        )
+        && matches!(&from[0].relation, TableFactor::Derived { alias: None, .. })
     {
         return crate::parser::with_allow_derived_without_alias(|| {
             lower_table_with_joins(&from[0])
@@ -19352,34 +19381,41 @@ fn table_factor_item(
 }
 
 fn flatten_from_item_joins(item: &crate::ast::FromItem) -> Vec<Join> {
-    match item {
-        crate::ast::FromItem::Table(_) => Vec::new(),
-        crate::ast::FromItem::Join {
-            left,
-            right,
-            tp,
-            on,
-            using_cols,
-            natural,
-        } => {
-            let mut joins = flatten_from_item_joins(left);
-            joins.extend(flatten_from_item_joins(right));
-            let left_tables = left.tables();
-            let right_tables = right.tables();
-            if let (Some(l), Some(r)) = (left_tables.last(), right_tables.first()) {
-                joins.push(Join {
-                    left: (*l).clone(),
-                    right: (*r).clone(),
-                    tp: *tp,
-                    on: on.clone(),
-                    using_cols: using_cols.clone(),
-                    natural: *natural,
-                    straight: false,
-                });
+    /// Return (operand tables in left-to-right order, left-deep join chain).
+    /// A right-nested `t1 JOIN (t2 JOIN t3)` must re-associate to the
+    /// left-deep chain `[t1 JOIN t2, JOIN t3]` so `restore_view_join` and the
+    /// planner iterate the tables in FROM order.
+    fn walk(item: &crate::ast::FromItem) -> (Vec<TableName>, Vec<Join>) {
+        match item {
+            crate::ast::FromItem::Table(t) => (vec![t.clone()], Vec::new()),
+            crate::ast::FromItem::Join {
+                left,
+                right,
+                tp,
+                on,
+                using_cols,
+                natural,
+            } => {
+                let (mut tables, mut joins) = walk(left);
+                let (right_tables, right_joins) = walk(right);
+                if let (Some(l), Some(r)) = (tables.last().cloned(), right_tables.first().cloned()) {
+                    joins.push(Join {
+                        left: l,
+                        right: r,
+                        tp: *tp,
+                        on: on.clone(),
+                        using_cols: using_cols.clone(),
+                        natural: *natural,
+                        straight: false,
+                    });
+                }
+                tables.extend(right_tables);
+                joins.extend(right_joins);
+                (tables, joins)
             }
-            joins
         }
     }
+    walk(item).1
 }
 
 /// Lower `t` or `t1 JOIN t2 ON ... JOIN t3 ON ...` into a left-deep `Join` list.
@@ -20054,7 +20090,7 @@ fn lower_update_tables(table: &TableWithJoins) -> Result<UpdateTables> {
     fn collect(
         item: &crate::ast::FromItem,
         names: &mut Vec<TableName>,
-        edges: &mut Vec<(JoinType, ExprNode)>,
+        edges: &mut Vec<(JoinType, ExprNode, bool)>,
     ) -> Result<()> {
         match item {
             crate::ast::FromItem::Table(t) => {
@@ -20069,12 +20105,6 @@ fn lower_update_tables(table: &TableWithJoins) -> Result<UpdateTables> {
                 using_cols: _,
                 natural,
             } => {
-                // `USING (…)` already arrives with a synthesized equality in
-                // `on`; a NATURAL join needs the catalog to find the common
-                // columns, so it stays unsupported here.
-                if *natural {
-                    return Err(Error::unsupported("NATURAL join in UPDATE"));
-                }
                 collect(left, names, edges)?;
                 match right.as_ref() {
                     crate::ast::FromItem::Table(t) => names.push(t.clone()),
@@ -20082,7 +20112,7 @@ fn lower_update_tables(table: &TableWithJoins) -> Result<UpdateTables> {
                         return Err(Error::unsupported("nested join in UPDATE"));
                     }
                 }
-                edges.push((*tp, on.clone()));
+                edges.push((*tp, on.clone(), *natural));
                 Ok(())
             }
         }
@@ -20101,22 +20131,23 @@ fn lower_update_tables(table: &TableWithJoins) -> Result<UpdateTables> {
         return Ok((first, None, Vec::new(), Vec::new(), derived, derived_ctes));
     }
     let head_right = names[1].clone();
-    let (head_tp, head_on) = edges
-        .first()
-        .cloned()
-        .unwrap_or((JoinType::Inner, true_expr()));
+    let (head_tp, head_on, head_natural) =
+        edges
+            .first()
+            .cloned()
+            .unwrap_or((JoinType::Inner, true_expr(), false));
     let head = Join {
         left: first.clone(),
         right: head_right.clone(),
         tp: head_tp,
         on: head_on,
         using_cols: Vec::new(),
-        natural: false,
+        natural: head_natural,
         straight: false,
     };
     let mut additional = Vec::new();
     let mut prev = head_right;
-    for (i, (tp, on)) in edges.into_iter().enumerate().skip(1) {
+    for (i, (tp, on, natural)) in edges.into_iter().enumerate().skip(1) {
         let right = names[i + 1].clone();
         additional.push(Join {
             left: prev.clone(),
@@ -20124,12 +20155,19 @@ fn lower_update_tables(table: &TableWithJoins) -> Result<UpdateTables> {
             tp,
             on,
             using_cols: Vec::new(),
-            natural: false,
+            natural,
             straight: false,
         });
         prev = right;
     }
-    Ok((first, Some(head), additional, Vec::new(), derived, derived_ctes))
+    Ok((
+        first,
+        Some(head),
+        additional,
+        Vec::new(),
+        derived,
+        derived_ctes,
+    ))
 }
 /// Flatten a right-nested `t1 JOIN (t2 JOIN t3)` chain (sqlparser's shape for
 /// three or more tables) into a left-deep list. Only comma-style inner joins
@@ -22611,11 +22649,7 @@ fn attach_json_arrow(left: Expr, op: BinaryOperator, right: Expr) -> Expr {
     }
 }
 
-fn fix_json_arrow_precedence(
-    left: &Expr,
-    op: &BinaryOperator,
-    right: &Expr,
-) -> Option<Expr> {
+fn fix_json_arrow_precedence(left: &Expr, op: &BinaryOperator, right: &Expr) -> Option<Expr> {
     if !matches!(op, BinaryOperator::Arrow | BinaryOperator::LongArrow) {
         return None;
     }
@@ -22967,9 +23001,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 [name] => (None, None, name.clone()),
                 [table, name] => {
                     let key = table.to_ascii_lowercase();
-                    let dup = ORACLE_DUP_DERIVED.with(|c| {
-                        c.borrow().iter().any(|d| d == &key)
-                    });
+                    let dup = ORACLE_DUP_DERIVED.with(|c| c.borrow().iter().any(|d| d == &key));
                     if dup {
                         (None, None, name.clone())
                     } else {
@@ -23012,6 +23044,21 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
         } => {
             let left = Box::new(lower_expr(expr)?);
             let list = list.iter().map(lower_expr).collect::<Result<Vec<_>>>()?;
+            // MySQL rejects IN operands whose row arity differs from the left
+            // operand, even when no rows are scanned: `(a, b) IN (1, 2)`.
+            let arity = |node: &ExprNode| match node {
+                ExprNode::Row(row) => row.exprs.len(),
+                _ => 1,
+            };
+            let expected = arity(&left);
+            for item in &list {
+                if arity(item) != expected {
+                    return Err(Error::new(
+                        ERR_OPERAND_COLUMNS,
+                        format!("Operand should contain {expected} column(s)"),
+                    ));
+                }
+            }
             // TiDB `inToExpression`: a one-element IN list is not kept as IN,
             // it becomes an equality (`a IN (x)` → `a = x`), which also lets
             // partition pruning and range scans see the constant.
@@ -23559,7 +23606,9 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
         }
         let first_ok = matches!(
             &args[0],
-            ExprNode::Value(ValueExpr { datum: Datum::Bytes(_) | Datum::Enum(_) })
+            ExprNode::Value(ValueExpr {
+                datum: Datum::Bytes(_) | Datum::Enum(_)
+            })
         );
         let second_ok = matches!(&args[1], ExprNode::Value(_))
             || matches!(
@@ -23680,41 +23729,48 @@ fn lower_over_spec(spec: &sqlparser::ast::WindowSpec) -> Result<WindowSpec> {
 }
 
 /// Lower `WINDOW w AS (...)` definitions in SELECT order.
-fn lower_named_windows(defs: &[NamedWindowDefinition]) -> Result<HashMap<String, WindowSpec>> {
-    let mut windows = HashMap::new();
+fn lower_named_windows(defs: &[NamedWindowDefinition]) -> Result<Vec<(String, WindowSpec)>> {
+    let mut windows: Vec<(String, WindowSpec)> = Vec::new();
     for NamedWindowDefinition(name, expr) in defs {
         let spec = match expr {
             NamedWindowExpr::WindowSpec(spec) => lower_over_spec(spec)?,
-            NamedWindowExpr::NamedWindow(other) => {
-                windows.get(&other.value).cloned().ok_or_else(|| {
-                    Error::unsupported(format!("unknown named window {}", other.value))
-                })?
-            }
+            NamedWindowExpr::NamedWindow(other) => windows
+                .iter()
+                .find(|(existing, _)| existing.eq_ignore_ascii_case(&other.value))
+                .map(|(_, spec)| spec.clone())
+                .ok_or_else(|| {
+                    Error::new(
+                        3579,
+                        format!("Window name '{}' is not defined.", other.value),
+                    )
+                })?,
         };
         if windows
-            .keys()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(&name.value))
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(&name.value))
         {
             return Err(Error::unsupported("duplicate named window"));
         }
-        windows.insert(name.value.clone(), spec);
+        windows.push((name.value.clone(), spec));
     }
     Ok(windows)
 }
 
-fn resolve_named_window(expr: &mut ExprNode, windows: &HashMap<String, WindowSpec>) -> Result<()> {
+fn resolve_named_window(expr: &mut ExprNode, windows: &[(String, WindowSpec)]) -> Result<()> {
     let ExprNode::Window(window) = expr else {
         return Ok(());
     };
     let Some(name) = window.window_ref.take() else {
         return Ok(());
     };
-    let Some(base) = windows
+    let Some((_, base)) = windows
         .iter()
         .find(|(existing, _)| existing.eq_ignore_ascii_case(&name))
-        .map(|(_, spec)| spec)
     else {
-        return Err(Error::unsupported(format!("unknown named window {name}")));
+        return Err(Error::new(
+            3579,
+            format!("Window name '{name}' is not defined."),
+        ));
     };
     window.spec = merge_window_spec(base, &window.spec)?;
     Ok(())
@@ -23847,6 +23903,26 @@ fn lower_frame_offset(expr: &Expr, preceding: bool) -> Result<WindowFrameBound> 
         } else {
             WindowFrameBound::Following(n)
         }),
+        ExprNode::Value(ValueExpr {
+            datum: Datum::Decimal(d),
+        }) => {
+            let n = d.to_f64().unwrap_or(0.0).max(0.0) as u64;
+            Ok(if preceding {
+                WindowFrameBound::Preceding(n)
+            } else {
+                WindowFrameBound::Following(n)
+            })
+        }
+        ExprNode::Value(ValueExpr {
+            datum: Datum::F64(f),
+        }) if f >= 0.0 => {
+            let n = f as u64;
+            Ok(if preceding {
+                WindowFrameBound::Preceding(n)
+            } else {
+                WindowFrameBound::Following(n)
+            })
+        }
         other => Err(Error::unsupported(format!("frame offset {other:?}"))),
     }
 }

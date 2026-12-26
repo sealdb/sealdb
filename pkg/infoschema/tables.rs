@@ -314,6 +314,7 @@ pub fn virtual_rows(table: &str, is: &InfoSchema) -> Result<(Vec<String>, Vec<Ve
         "stats_top_n" => Ok(stats_top_n(is)),
         "stats_fm_sketch" => Ok(stats_fm_sketch(is)),
         "stats_table_locked" => Ok(stats_table_locked(is)),
+        "stats_extended" => Ok(stats_extended(is)),
         // `mysql.bind_info` rows carry session bindings from the domain; the
         // executor fills them, this exposes the column layout.
         "bind_info" => Ok((
@@ -973,10 +974,7 @@ fn columns(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
 /// stores literal defaults as values, expression defaults bare).
 fn default_display(text: &str) -> String {
     let t = text.trim();
-    if t.len() > 3
-        && (t.starts_with("b'") || t.starts_with("B'"))
-        && t.ends_with('\'')
-    {
+    if t.len() > 3 && (t.starts_with("b'") || t.starts_with("B'")) && t.ends_with('\'') {
         return format!("b'{}'", &t[2..t.len() - 1]);
     }
     let unquote = |q: char| t.len() >= 2 && t.starts_with(q) && t.ends_with(q);
@@ -2809,6 +2807,46 @@ fn stats_table_locked(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
                 .locked_ids()
                 .into_iter()
                 .map(|id| vec![Datum::I64(id), Datum::I64(0), Datum::I64(0), Datum::I64(0)])
+                .collect()
+        })
+        .unwrap_or_default();
+    (columns, rows)
+}
+
+/// `mysql.stats_extended`: extended statistics registered by
+/// `ALTER TABLE … ADD STATS_EXTENDED` / refreshed by `ANALYZE`.
+fn stats_extended(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
+    let columns = vec![
+        "name".to_string(),
+        "type".to_string(),
+        "column_ids".to_string(),
+        "stats".to_string(),
+        "status".to_string(),
+        "version".to_string(),
+    ];
+    let rows = is
+        .stats()
+        .map(|stats| {
+            stats
+                .all_extended_stats()
+                .into_iter()
+                .map(|(_, item)| {
+                    let value = match item.stats {
+                        Some(v) => match sealdb_types::MyDecimal::parse(&format!("{v:.6}")) {
+                            Ok(decimal) => Datum::Decimal(decimal),
+                            Err(_) => Datum::Null,
+                        },
+                        None => Datum::Null,
+                    };
+                    vec![
+                        Datum::Bytes(item.name.into_bytes()),
+                        Datum::Bytes(item.kind.into_bytes()),
+                        Datum::Bytes(item.columns.join(",").into_bytes()),
+                        value,
+                        Datum::I64(item.status),
+                        Datum::U64(0),
+                    ]
+                })
                 .collect()
         })
         .unwrap_or_default();

@@ -559,6 +559,60 @@ impl TableInfo {
             .find(|col| col.id == 1 && col.field_type.eval_type() == EvalType::Int)
     }
 
+    /// Cut one index part to its declared prefix length (`CutDatumByPrefixLen`).
+    fn truncate_index_part(&self, part: &IndexColumn, value: Datum) -> Datum {
+        if part.length < 0 {
+            return value;
+        }
+        let bytes = match &value {
+            Datum::Bytes(bytes) | Datum::Bit(bytes) => bytes,
+            _ => return value,
+        };
+        let field_type = self
+            .columns
+            .get(part.offset as usize)
+            .map(|column| column.field_type.clone())
+            .unwrap_or_default();
+        let byte_counted = field_type.charset.eq_ignore_ascii_case("binary")
+            || field_type.charset.eq_ignore_ascii_case("ascii");
+        let length = part.length as usize;
+        let truncated = if byte_counted {
+            if bytes.len() <= length {
+                None
+            } else {
+                Some(bytes[..length].to_vec())
+            }
+        } else {
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                return value;
+            };
+            if text.chars().count() <= length {
+                None
+            } else {
+                Some(text.chars().take(length).collect::<String>().into_bytes())
+            }
+        };
+        match (truncated, value) {
+            (None, value) => value,
+            (Some(bytes), Datum::Bit(_)) => Datum::Bit(bytes),
+            (Some(bytes), _) => Datum::Bytes(bytes),
+        }
+    }
+
+    /// Prefix-truncate the index values already supplied, without padding the
+    /// missing trailing index columns. Range bounds only cover a prefix of the
+    /// index columns, so padding them with NULL would encode past the key.
+    pub fn index_prefix_values(&self, index: &IndexInfo, values: &[Datum]) -> Vec<Datum> {
+        values
+            .iter()
+            .enumerate()
+            .map(|(pos, value)| match index.columns.get(pos) {
+                Some(part) => self.truncate_index_part(part, value.clone()),
+                None => value.clone(),
+            })
+            .collect()
+    }
+
     /// Values stored in an index key for `values` (already in index-column
     /// order): string parts of a prefix index are cut to their declared prefix
     /// length (`CutDatumByPrefixLen`), matching TiDB's key encoding. The full
@@ -570,33 +624,7 @@ impl TableInfo {
             .enumerate()
             .map(|(pos, part)| {
                 let value = values.get(pos).cloned().unwrap_or(Datum::Null);
-                if part.length < 0 {
-                    return value;
-                }
-                let Datum::Bytes(bytes) = &value else {
-                    return value;
-                };
-                let field_type = self
-                    .columns
-                    .get(part.offset as usize)
-                    .map(|column| column.field_type.clone())
-                    .unwrap_or_default();
-                let byte_counted = field_type.charset.eq_ignore_ascii_case("binary")
-                    || field_type.charset.eq_ignore_ascii_case("ascii");
-                let length = part.length as usize;
-                if byte_counted {
-                    if bytes.len() <= length {
-                        return value;
-                    }
-                    return Datum::Bytes(bytes[..length].to_vec());
-                }
-                let Ok(text) = std::str::from_utf8(bytes) else {
-                    return value;
-                };
-                if text.chars().count() <= length {
-                    return value;
-                }
-                Datum::Bytes(text.chars().take(length).collect::<String>().into_bytes())
+                self.truncate_index_part(part, value)
             })
             .collect()
     }

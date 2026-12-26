@@ -61,12 +61,8 @@ fn parse_data() -> HashMap<usize, Record> {
                     seq,
                     Record {
                         key: std::mem::take(&mut key),
-                        explain: (kind == 'X').then(|| {
-                            (
-                                std::mem::take(&mut cols),
-                                std::mem::take(&mut rows),
-                            )
-                        }),
+                        explain: (kind == 'X')
+                            .then(|| (std::mem::take(&mut cols), std::mem::take(&mut rows))),
                         warnings: std::mem::take(&mut warnings),
                     },
                 );

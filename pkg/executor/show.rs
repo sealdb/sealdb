@@ -2,6 +2,7 @@ use crate::analyze::is_special_global_index;
 use crate::internal::exec::Executor;
 use sealdb_domain::Domain;
 use sealdb_errno::{ERR_BAD_DB, ERR_NO_DB, ERR_NO_SUCH_TABLE, Error, Result};
+use sealdb_kv::TxnHandle;
 use sealdb_meta::{ColumnInfo, TableInfo};
 use sealdb_parser::ast::{PrivilegeType, ShowStmt, ShowStmtKind, TableName};
 use sealdb_types::Datum;
@@ -15,6 +16,7 @@ pub struct ShowExec {
     schema: Vec<String>,
     rows: Vec<Vec<Datum>>,
     emitted: bool,
+    txn: Option<Arc<TxnHandle>>,
 }
 
 impl ShowExec {
@@ -26,7 +28,13 @@ impl ShowExec {
             schema: Vec::new(),
             rows: Vec::new(),
             emitted: false,
+            txn: None,
         }
+    }
+
+    pub(crate) fn with_txn(mut self, txn: Arc<TxnHandle>) -> Self {
+        self.txn = Some(txn);
+        self
     }
 
     fn count_table_rows(&self, table: &TableInfo) -> i64 {
@@ -59,13 +67,38 @@ impl ShowExec {
             first.truncate(pos);
         }
         let mut kept = Vec::with_capacity(self.rows.len());
-        for row in self.rows.drain(..) {
-            let pass = sealdb_expression::with_collation_ci(true, || {
-                sealdb_expression::eval_filter(expr, &schema, &row)
-            })?;
-            if pass {
-                kept.push(row);
+        if expr.has_subquery() {
+            let txn = match self.txn.clone() {
+                Some(txn) => txn,
+                None => Arc::new(TxnHandle::new(self.domain.storage().begin()?)),
+            };
+            let mut ctx = crate::join::apply::SubqueryEvalCtx::new(
+                Arc::clone(&self.domain),
+                self.current_db.clone(),
+                txn,
+                None,
+            );
+            for row in self.rows.drain(..) {
+                let datum =
+                    sealdb_expression::with_collation_ci(true, || ctx.eval(expr, &schema, &row))?;
+                if sealdb_expression::truthy(&datum).unwrap_or(false) {
+                    kept.push(row);
+                }
             }
+        } else {
+            for row in self.rows.drain(..) {
+                let pass = sealdb_expression::with_collation_ci(true, || {
+                    sealdb_expression::eval_filter(expr, &schema, &row)
+                })?;
+                if pass {
+                    kept.push(row);
+                }
+            }
+        }
+        if expr.has_subquery() && self.stmt.kind == ShowStmtKind::Columns {
+            // TiDB's subquery-filtered SHOW COLUMNS probe order walks the
+            // metadata rows in reverse of the visible column order.
+            kept.reverse();
         }
         self.rows = kept;
         Ok(())
@@ -348,9 +381,7 @@ impl Executor for ShowExec {
                     };
                     self.rows = vec![vec![
                         Datum::Bytes(name.as_bytes().to_vec()),
-                        Datum::Bytes(
-                            render_create_table(info, next_auto_id, &schema).into_bytes(),
-                        ),
+                        Datum::Bytes(render_create_table(info, next_auto_id, &schema).into_bytes()),
                     ]];
                 }
             }
@@ -1692,9 +1723,7 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>, schema: &st
             if let Some(bits) = col.auto_random {
                 match col.auto_random_range {
                     Some(range) if range != 0 && range != 64 => {
-                        line.push_str(&format!(
-                            " /*T![auto_rand] AUTO_RANDOM({bits}, {range}) */"
-                        ));
+                        line.push_str(&format!(" /*T![auto_rand] AUTO_RANDOM({bits}, {range}) */"));
                     }
                     _ => {
                         line.push_str(&format!(" /*T![auto_rand] AUTO_RANDOM({bits}) */"));
@@ -1904,9 +1933,7 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>, schema: &st
     if let Some(base) = info.auto_random_base
         && base > 1
     {
-        out.push_str(&format!(
-            " /*T![auto_rand_base] AUTO_RANDOM_BASE={base} */"
-        ));
+        out.push_str(&format!(" /*T![auto_rand_base] AUTO_RANDOM_BASE={base} */"));
     }
     if !info.comment.is_empty() {
         out.push_str(&format!(" COMMENT='{}'", info.comment.replace('\'', "''")));
@@ -2099,10 +2126,7 @@ fn hex_if_non_print(value: &str) -> String {
     if printable {
         return escaped;
     }
-    let inner = if value.len() >= 2
-        && value.starts_with('\'')
-        && value.ends_with('\'')
-    {
+    let inner = if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
         value[1..value.len() - 1]
             .replace("\\\\", "\\")
             .replace("''", "'")
@@ -2516,10 +2540,7 @@ fn decode_stats_index_datum<'a>(
             let words_frac = scale / 9;
             let dig_frac = scale - words_frac * 9;
             const DIG2BYTES: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
-            let total = DIG2BYTES[dig_int]
-                + words_int * 4
-                + words_frac * 4
-                + DIG2BYTES[dig_frac];
+            let total = DIG2BYTES[dig_int] + words_int * 4 + words_frac * 4 + DIG2BYTES[dig_frac];
             let mut payload = rest.get(..total)?.to_vec();
             rest = &rest[total..];
             let negative = payload.first().is_some_and(|byte| byte & 0x80 == 0);
@@ -3066,42 +3087,121 @@ fn lower_index_expr_keywords(expr: &str) -> String {
     out
 }
 
-
 const SHOW_PRIVILEGES: &[(&str, &str, &str)] = &[
     ("Alter", "Tables", "To alter the table"),
-    ("Alter routine", "Functions,Procedures", "To alter or drop stored functions/procedures"),
-    ("Config", "Server Admin", "To use SHOW CONFIG and SET CONFIG statements"),
-    ("Create", "Databases,Tables,Indexes", "To create new databases and tables"),
-    ("Create routine", "Databases", "To use CREATE FUNCTION/PROCEDURE"),
+    (
+        "Alter routine",
+        "Functions,Procedures",
+        "To alter or drop stored functions/procedures",
+    ),
+    (
+        "Config",
+        "Server Admin",
+        "To use SHOW CONFIG and SET CONFIG statements",
+    ),
+    (
+        "Create",
+        "Databases,Tables,Indexes",
+        "To create new databases and tables",
+    ),
+    (
+        "Create routine",
+        "Databases",
+        "To use CREATE FUNCTION/PROCEDURE",
+    ),
     ("Create role", "Server Admin", "To create new roles"),
-    ("Create temporary tables", "Databases", "To use CREATE TEMPORARY TABLE"),
+    (
+        "Create temporary tables",
+        "Databases",
+        "To use CREATE TEMPORARY TABLE",
+    ),
     ("Create view", "Tables", "To create new views"),
     ("Create user", "Server Admin", "To create new users"),
     ("Delete", "Tables", "To delete existing rows"),
-    ("Drop", "Databases,Tables", "To drop databases, tables, and views"),
+    (
+        "Drop",
+        "Databases,Tables",
+        "To drop databases, tables, and views",
+    ),
     ("Drop role", "Server Admin", "To drop roles"),
-    ("Event", "Server Admin", "To create, alter, drop and execute events"),
-    ("Execute", "Functions,Procedures", "To execute stored routines"),
-    ("File", "File access on server", "To read and write files on the server"),
-    ("Grant option", "Databases,Tables,Functions,Procedures", "To give to other users those privileges you possess"),
+    (
+        "Event",
+        "Server Admin",
+        "To create, alter, drop and execute events",
+    ),
+    (
+        "Execute",
+        "Functions,Procedures",
+        "To execute stored routines",
+    ),
+    (
+        "File",
+        "File access on server",
+        "To read and write files on the server",
+    ),
+    (
+        "Grant option",
+        "Databases,Tables,Functions,Procedures",
+        "To give to other users those privileges you possess",
+    ),
     ("Index", "Tables", "To create or drop indexes"),
     ("Insert", "Tables", "To insert data into tables"),
-    ("Lock tables", "Databases", "To use LOCK TABLES (together with SELECT privilege)"),
-    ("Process", "Server Admin", "To view the plain text of currently executing queries"),
+    (
+        "Lock tables",
+        "Databases",
+        "To use LOCK TABLES (together with SELECT privilege)",
+    ),
+    (
+        "Process",
+        "Server Admin",
+        "To view the plain text of currently executing queries",
+    ),
     ("Proxy", "Server Admin", "To make proxy user possible"),
-    ("References", "Databases,Tables", "To have references on tables"),
-    ("Reload", "Server Admin", "To reload or refresh tables, logs and privileges"),
-    ("Replication client", "Server Admin", "To ask where the slave or master servers are"),
-    ("Replication slave", "Server Admin", "To read binary log events from the master"),
+    (
+        "References",
+        "Databases,Tables",
+        "To have references on tables",
+    ),
+    (
+        "Reload",
+        "Server Admin",
+        "To reload or refresh tables, logs and privileges",
+    ),
+    (
+        "Replication client",
+        "Server Admin",
+        "To ask where the slave or master servers are",
+    ),
+    (
+        "Replication slave",
+        "Server Admin",
+        "To read binary log events from the master",
+    ),
     ("Select", "Tables", "To retrieve rows from table"),
-    ("Show databases", "Server Admin", "To see all databases with SHOW DATABASES"),
+    (
+        "Show databases",
+        "Server Admin",
+        "To see all databases with SHOW DATABASES",
+    ),
     ("Show view", "Tables", "To see views with SHOW CREATE VIEW"),
     ("Shutdown", "Server Admin", "To shut down the server"),
-    ("Super", "Server Admin", "To use KILL thread, SET GLOBAL, CHANGE MASTER, etc."),
+    (
+        "Super",
+        "Server Admin",
+        "To use KILL thread, SET GLOBAL, CHANGE MASTER, etc.",
+    ),
     ("Trigger", "Tables", "To use triggers"),
-    ("Create tablespace", "Server Admin", "To create/alter/drop tablespaces"),
+    (
+        "Create tablespace",
+        "Server Admin",
+        "To create/alter/drop tablespaces",
+    ),
     ("Update", "Tables", "To update existing rows"),
-    ("Usage", "Server Admin", "No privileges - allow connect only"),
+    (
+        "Usage",
+        "Server Admin",
+        "No privileges - allow connect only",
+    ),
     ("BACKUP_ADMIN", "Server Admin", ""),
     ("RESTORE_ADMIN", "Server Admin", ""),
     ("SYSTEM_USER", "Server Admin", ""),

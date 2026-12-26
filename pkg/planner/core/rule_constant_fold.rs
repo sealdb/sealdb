@@ -252,9 +252,7 @@ fn fold_case_control(case: &sealdb_parser::ast::expressions::CaseExpr) -> Option
                     return Some(coerce_branch(then, scale));
                 }
             }
-            case.else_expr
-                .as_ref()
-                .map(|e| coerce_branch(e, scale))
+            case.else_expr.as_ref().map(|e| coerce_branch(e, scale))
         }
         None => {
             for (when, then) in &case.when_then {
@@ -265,9 +263,7 @@ fn fold_case_control(case: &sealdb_parser::ast::expressions::CaseExpr) -> Option
             }
             match &case.else_expr {
                 Some(e) => Some(coerce_branch(e, scale)),
-                None => Some(ExprNode::Value(ValueExpr {
-                    datum: Datum::Null,
-                })),
+                None => Some(ExprNode::Value(ValueExpr { datum: Datum::Null })),
             }
         }
     }
@@ -1782,13 +1778,7 @@ fn simplify_predicates(
         .filter(|(table, name, value)| {
             !(is_string_datum(value)
                 && (binary_string_column_parts(select, table.as_deref(), name, is, current_db)
-                    || enum_set_column_parts(
-                        select,
-                        table.as_deref(),
-                        name,
-                        is,
-                        current_db,
-                    )))
+                    || enum_set_column_parts(select, table.as_deref(), name, is, current_db)))
         })
         .map(|(table, name, value)| {
             // `column_collation` only reports collations that affect

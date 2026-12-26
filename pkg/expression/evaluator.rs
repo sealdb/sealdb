@@ -1,7 +1,6 @@
 use sealdb_errno::{
     ERR_AMBIGUOUS_COLUMN, ERR_BAD_FIELD, ERR_CANNOT_CONVERT_STRING, ERR_DATA_OUT_OF_RANGE,
-    ERR_DATA_TOO_LONG,
-    ERR_DIVISION_BY_ZERO, ERR_INVALID_JSON_CHARSET, ERR_INVALID_JSON_ONE_OR_ALL,
+    ERR_DATA_TOO_LONG, ERR_DIVISION_BY_ZERO, ERR_INVALID_JSON_CHARSET, ERR_INVALID_JSON_ONE_OR_ALL,
     ERR_INVALID_JSON_PATH, ERR_INVALID_JSON_PATH_ARRAY_RANGE, ERR_INVALID_JSON_PATH_IN_CONTEXT,
     ERR_INVALID_JSON_SCHEMA, ERR_JSON_DOCUMENT_NULL_KEY, ERR_JSON_DOCUMENT_TOO_DEEP, ERR_NO_DB,
     ERR_TIMESTAMP_IN_DST_TRANSITION, ERR_TOO_BIG_PRECISION, ERR_TRUNCATED_WRONG_VALUE,
@@ -928,8 +927,7 @@ fn compare_for_op(
                 let encode = |expr: &ExprNode, bytes: &[u8]| -> Vec<u8> {
                     if raw_latin1
                         || expr_charset_of(expr).as_deref() == Some("binary")
-                        || expr_charset_of(expr)
-                            .is_some_and(|cs| cs.eq_ignore_ascii_case(&target))
+                        || expr_charset_of(expr).is_some_and(|cs| cs.eq_ignore_ascii_case(&target))
                     {
                         bytes.to_vec()
                     } else {
@@ -1001,7 +999,11 @@ fn compare_temporal_numeric_constant(
             t.tp = TimeType::Datetime;
         }
         let ord = t.cmp(&parsed);
-        Some(if temporal_on_right { ord.reverse() } else { ord })
+        Some(if temporal_on_right {
+            ord.reverse()
+        } else {
+            ord
+        })
     };
     try_one(&expr.left, left, &expr.right, right, false)
         .or_else(|| try_one(&expr.right, right, &expr.left, left, true))
@@ -1023,7 +1025,10 @@ fn expr_is_compile_time_constant(expr: &ExprNode) -> bool {
 }
 
 fn numeric_constant_time(d: &Datum) -> Option<Time> {
-    if !matches!(d, Datum::I64(_) | Datum::U64(_) | Datum::Decimal(_) | Datum::F64(_)) {
+    if !matches!(
+        d,
+        Datum::I64(_) | Datum::U64(_) | Datum::Decimal(_) | Datum::F64(_)
+    ) {
         return None;
     }
     let n = match d {
@@ -1099,7 +1104,10 @@ fn json_type_precedence(value: &serde_json::Value) -> i32 {
 /// TiDB `CompareBinaryJSON`: types first (MySQL's JSON precedence), then the
 /// value inside one type. `3.0` and `3` share the numeric precedence and
 /// compare numerically; objects compare element count, then keys, then values.
-pub fn compare_json_values(left: &serde_json::Value, right: &serde_json::Value) -> std::cmp::Ordering {
+pub fn compare_json_values(
+    left: &serde_json::Value,
+    right: &serde_json::Value,
+) -> std::cmp::Ordering {
     use serde_json::Value as Json;
     let (left_precedence, right_precedence) =
         (json_type_precedence(left), json_type_precedence(right));
@@ -1876,10 +1884,6 @@ fn resolve_column(col: &ColumnNameExpr, schema: &[String], row: &[Datum]) -> Res
                 if ambiguous_take_first() {
                     continue;
                 }
-                if std::env::var("SEALDB_DEBUG_COL").is_ok() {
-                    eprintln!("DEBUG ambiguous column {col:?} schema={schema:?}");
-                    eprintln!("{}", std::backtrace::Backtrace::force_capture());
-                }
                 return Err(Error::new(
                     ERR_AMBIGUOUS_COLUMN,
                     format!("Column '{}' in field list is ambiguous", col.name),
@@ -2185,7 +2189,7 @@ fn eval_binary(expr: &BinaryOpExpr, schema: &[String], row: &[Datum]) -> Result<
             if exact(&left) && exact(&right) {
                 // MySQL `/` is exact DECIMAL division: `6/4` is 1.5000.
                 return Ok(
-                    eval_decimal_binary(expr, Op::Div, &left, &right)?.unwrap_or(Datum::Null),
+                    eval_decimal_binary(expr, Op::Div, &left, &right)?.unwrap_or(Datum::Null)
                 );
             }
             if matches!(left, Datum::F64(_) | Datum::Bytes(_))
@@ -3462,9 +3466,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 }
                 // A JSON operand compares with JSON ordering (and converts a
                 // scalar list item into a JSON value), not as raw bytes.
-                if let Some(ord) =
-                    compare_json_operands(&func.args[1], &raw_value, arg, &item)
-                {
+                if let Some(ord) = compare_json_operands(&func.args[1], &raw_value, arg, &item) {
                     if ord == std::cmp::Ordering::Equal {
                         return Ok(bool_datum(!not));
                     }
@@ -4974,9 +4976,9 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
         "MICROSECOND" => eval_date_part(func, schema, row, |t| i64::from(t.micro)),
         "WEEKDAY" => eval_date_part(func, schema, row, weekday_of),
         // TiDB `DAYOFWEEK`: Sunday = 1 .. Saturday = 7.
-        "DAYOFWEEK" => eval_day_of_week_or_year(func, schema, row, |t| {
-            (weekday_of(t) + 1).rem_euclid(7) + 1
-        }),
+        "DAYOFWEEK" => {
+            eval_day_of_week_or_year(func, schema, row, |t| (weekday_of(t) + 1).rem_euclid(7) + 1)
+        }
         "DAYOFYEAR" => eval_day_of_week_or_year(func, schema, row, |t| {
             days_from_civil(t.year, t.month, t.day) - days_from_civil(t.year, 1, 1) + 1
         }),
@@ -5790,7 +5792,10 @@ fn eval_json_extract(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> R
         }
         let path = String::from_utf8_lossy(&path.as_bytes()).to_string();
         if parse_json_read_path(&path).is_none() {
-            eprintln!("DEBUG JSON path invalid: {path:?} doc={:?} arg={:?}", doc, func.args[0]);
+            eprintln!(
+                "DEBUG JSON path invalid: {path:?} doc={:?} arg={:?}",
+                doc, func.args[0]
+            );
         }
         let parts = parse_json_read_path(&path).ok_or_else(json_path_invalid_error)?;
         if let Some(value) = eval_read_path_parts(&parsed, &parts) {
@@ -5829,9 +5834,7 @@ fn eval_json_contains(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
         if parts.iter().any(|part| {
             matches!(
                 part,
-                ReadPathPart::KeyWildcard
-                    | ReadPathPart::ArrayWildcard
-                    | ReadPathPart::Range(_, _)
+                ReadPathPart::KeyWildcard | ReadPathPart::ArrayWildcard | ReadPathPart::Range(_, _)
             )
         }) {
             return Err(json_path_wildcard_error());
@@ -5948,8 +5951,7 @@ fn json_opaque_string(type_code: u8, bytes: &[u8]) -> String {
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = u32::from(chunk[0]);
@@ -6193,10 +6195,14 @@ fn json_value_eq(left: &serde_json::Value, right: &serde_json::Value) -> bool {
 fn json_contains_value(target: &serde_json::Value, candidate: &serde_json::Value) -> bool {
     match target {
         serde_json::Value::Array(items) => match candidate {
-            serde_json::Value::Array(candidates) => candidates
+            serde_json::Value::Array(candidates) => candidates.iter().all(|candidate| {
+                items
+                    .iter()
+                    .any(|item| json_contains_value(item, candidate))
+            }),
+            candidate => items
                 .iter()
-                .all(|candidate| items.iter().any(|item| json_contains_value(item, candidate))),
-            candidate => items.iter().any(|item| json_contains_value(item, candidate)),
+                .any(|item| json_contains_value(item, candidate)),
         },
         serde_json::Value::Object(target) => match candidate {
             serde_json::Value::Object(candidates) => candidates.iter().all(|(key, value)| {
@@ -6216,19 +6222,20 @@ fn json_overlaps_value(left: &serde_json::Value, right: &serde_json::Value) -> b
             .iter()
             .any(|item| b.iter().any(|other| json_value_eq(item, other))),
         (serde_json::Value::Array(_), _) => match left {
-            serde_json::Value::Array(items) => items.iter().any(|item| json_overlaps_value(item, right)),
+            serde_json::Value::Array(items) => {
+                items.iter().any(|item| json_overlaps_value(item, right))
+            }
             _ => false,
         },
         (_, serde_json::Value::Array(_)) => match right {
-            serde_json::Value::Array(items) => items.iter().any(|item| json_overlaps_value(left, item)),
+            serde_json::Value::Array(items) => {
+                items.iter().any(|item| json_overlaps_value(left, item))
+            }
             _ => false,
         },
-        (serde_json::Value::Object(a), serde_json::Value::Object(b)) => {
-            a.iter().any(|(key, value)| {
-                b.get(key)
-                    .is_some_and(|other| json_value_eq(value, other))
-            })
-        }
+        (serde_json::Value::Object(a), serde_json::Value::Object(b)) => a
+            .iter()
+            .any(|(key, value)| b.get(key).is_some_and(|other| json_value_eq(value, other))),
         _ => json_value_eq(left, right),
     }
 }
@@ -6404,20 +6411,20 @@ fn eval_json_type(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Resu
         "UNSIGNED INTEGER"
     } else {
         match &parsed {
-        serde_json::Value::Null => "NULL",
-        serde_json::Value::Bool(_) => "BOOLEAN",
-        serde_json::Value::Number(number) => {
-            if number.is_i64() {
-                "INTEGER"
-            } else if number.is_u64() {
-                "UNSIGNED INTEGER"
-            } else {
-                "DOUBLE"
+            serde_json::Value::Null => "NULL",
+            serde_json::Value::Bool(_) => "BOOLEAN",
+            serde_json::Value::Number(number) => {
+                if number.is_i64() {
+                    "INTEGER"
+                } else if number.is_u64() {
+                    "UNSIGNED INTEGER"
+                } else {
+                    "DOUBLE"
+                }
             }
-        }
-        serde_json::Value::String(_) => "STRING",
-        serde_json::Value::Array(_) => "ARRAY",
-        serde_json::Value::Object(_) => "OBJECT",
+            serde_json::Value::String(_) => "STRING",
+            serde_json::Value::Array(_) => "ARRAY",
+            serde_json::Value::Object(_) => "OBJECT",
         }
     };
     Ok(Datum::Bytes(name.as_bytes().to_vec()))
@@ -6473,7 +6480,8 @@ fn eval_json_unquote(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> R
     let bytes = value.as_bytes();
     if bytes.first() == Some(&b'"')
         && bytes.last() == Some(&b'"')
-        && let Ok(serde_json::Value::String(s)) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Ok(serde_json::Value::String(s)) =
+            serde_json::from_slice::<serde_json::Value>(&bytes)
     {
         return Ok(Datum::Bytes(s.into_bytes()));
     }
@@ -6580,12 +6588,7 @@ fn eval_json_merge(
     }
     for (position, (arg, value)) in func.args.iter().zip(values.iter()).enumerate() {
         if !value.is_null() {
-            check_json_document_arg(
-                &json_function_display_name(func),
-                arg,
-                value,
-                position + 1,
-            )?;
+            check_json_document_arg(&json_function_display_name(func), arg, value, position + 1)?;
         }
     }
     let mut merged: Option<serde_json::Value> = None;
@@ -6964,11 +6967,7 @@ fn eval_json_valid(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Res
 }
 
 /// MySQL `JSON_CONTAINS_PATH(doc, one_or_all, path…)`.
-fn eval_json_contains_path(
-    func: &FuncCallExpr,
-    schema: &[String],
-    row: &[Datum],
-) -> Result<Datum> {
+fn eval_json_contains_path(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.len() < 3 {
         return Err(Error::new(
             sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
@@ -7193,11 +7192,7 @@ fn json_schema_matches(schema: &serde_json::Value, doc: &serde_json::Value) -> b
 }
 
 /// MySQL `JSON_SCHEMA_VALID(schema, doc)`.
-fn eval_json_schema_valid(
-    func: &FuncCallExpr,
-    schema: &[String],
-    row: &[Datum],
-) -> Result<Datum> {
+fn eval_json_schema_valid(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.len() != 2 {
         return Err(Error::new(
             sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
@@ -7221,7 +7216,10 @@ fn eval_json_schema_valid(
         return Ok(Datum::Null);
     }
     let doc = json_schema_parse_arg(func, &func.args[1], &doc_datum, 2)?;
-    Ok(Datum::I64(i64::from(json_schema_matches(&schema_value, &doc))))
+    Ok(Datum::I64(i64::from(json_schema_matches(
+        &schema_value,
+        &doc,
+    ))))
 }
 
 /// MySQL `JSON_KEYS(doc[, path])`.
@@ -7256,7 +7254,9 @@ fn eval_json_keys(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Resu
         .keys()
         .map(|key| serde_json::Value::String(key.clone()))
         .collect();
-    Ok(Datum::Bytes(serialize_json(&serde_json::Value::Array(keys))))
+    Ok(Datum::Bytes(serialize_json(&serde_json::Value::Array(
+        keys,
+    ))))
 }
 
 /// MySQL `JSON_STORAGE_SIZE(doc)`.
@@ -7582,7 +7582,10 @@ fn resolve_path_bound(bound: PathBound, len: usize) -> Option<i64> {
     }
 }
 
-fn eval_read_path_parts(value: &serde_json::Value, parts: &[ReadPathPart]) -> Option<serde_json::Value> {
+fn eval_read_path_parts(
+    value: &serde_json::Value,
+    parts: &[ReadPathPart],
+) -> Option<serde_json::Value> {
     let mut current = vec![value.clone()];
     for part in parts {
         let mut next = Vec::new();
@@ -7678,7 +7681,11 @@ fn json_path_exists(value: &serde_json::Value, parts: &[ReadPathPart]) -> bool {
 }
 
 /// Apply `new` at `parts` inside `value`, materialising missing containers.
-fn json_path_set_parts(value: &mut serde_json::Value, parts: &[JsonPathPart], new: serde_json::Value) {
+fn json_path_set_parts(
+    value: &mut serde_json::Value,
+    parts: &[JsonPathPart],
+    new: serde_json::Value,
+) {
     fn set_at(target: &mut serde_json::Value, parts: &[JsonPathPart], new: serde_json::Value) {
         let Some((head, tail)) = parts.split_first() else {
             *target = new;
@@ -7686,7 +7693,10 @@ fn json_path_set_parts(value: &mut serde_json::Value, parts: &[JsonPathPart], ne
         };
         match head {
             JsonPathPart::Key(key) => {
-                if !matches!(target, serde_json::Value::Object(_) | serde_json::Value::Null) {
+                if !matches!(
+                    target,
+                    serde_json::Value::Object(_) | serde_json::Value::Null
+                ) {
                     return;
                 }
                 if matches!(target, serde_json::Value::Null) {
@@ -8026,8 +8036,7 @@ pub fn column_decimal_scale(name: &str) -> Option<i32> {
         map.borrow().get(&base).and_then(|col| {
             matches!(
                 col.tp,
-                sealdb_types::field_type::TYPE_DECIMAL
-                    | sealdb_types::field_type::TYPE_NEW_DECIMAL
+                sealdb_types::field_type::TYPE_DECIMAL | sealdb_types::field_type::TYPE_NEW_DECIMAL
             )
             .then_some(col.decimal)
         })
@@ -8051,7 +8060,6 @@ pub fn column_numeric_decimal_scale(name: &str) -> Option<i32> {
         })
     })
 }
-
 
 const MYSQL_RAND_MAX: u32 = 0x3fff_ffff;
 
@@ -8218,8 +8226,7 @@ fn expr_is_binary_charset(expr: &ExprNode) -> bool {
         ExprNode::Value(v) if matches!(v.datum, Datum::Bit(_)) => true,
         // `CHAR(...)` (without `USING`) produces a binary-charset string.
         ExprNode::Func(f)
-            if f.name.eq_ignore_ascii_case("CHAR")
-                || f.name.eq_ignore_ascii_case("BINARY") =>
+            if f.name.eq_ignore_ascii_case("CHAR") || f.name.eq_ignore_ascii_case("BINARY") =>
         {
             true
         }
@@ -8514,8 +8521,7 @@ fn eval_convert_using(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
     }
     let bytes = value.as_bytes();
     if expr_is_binary_charset(arg) {
-        if sealdb_parser::charset::is_utf8_charset(&charset)
-            && std::str::from_utf8(&bytes).is_err()
+        if sealdb_parser::charset::is_utf8_charset(&charset) && std::str::from_utf8(&bytes).is_err()
         {
             return Ok(Datum::Null);
         }
@@ -8806,7 +8812,9 @@ fn eval_substring(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Resu
             Some(n) => (start + n).min(total),
             None => total,
         };
-        return Ok(Datum::Bytes(src_bytes[start as usize..end as usize].to_vec()));
+        return Ok(Datum::Bytes(
+            src_bytes[start as usize..end as usize].to_vec(),
+        ));
     }
     let text = String::from_utf8_lossy(&src_bytes).into_owned();
     let chars: Vec<char> = text.chars().collect();
@@ -9078,22 +9086,21 @@ fn datum_as_time(d: &Datum) -> Result<Time> {
         Datum::Bytes(b) => {
             let s = String::from_utf8_lossy(b);
             let trimmed = s.trim();
-            let mut t = if trimmed.bytes().all(|b| b.is_ascii_digit())
-                && matches!(trimmed.len(), 6 | 8)
-            {
-                parse_date_literal(trimmed)?
-            } else if let Ok(t) = parse_timestamp_literal(&s) {
-                t
-            } else if !s.contains(' ') {
-                parse_timestamp_literal(&format!("{s} 00:00:00"))?
-            } else if let Some((date, clock)) = s.split_once(char::is_whitespace)
-                && clock.matches(':').count() == 1
-            {
-                // MySQL accepts a clock without seconds (`HH:MM`).
-                parse_timestamp_literal(&format!("{} {}:00", date.trim(), clock.trim()))?
-            } else {
-                parse_timestamp_literal(&s)?
-            };
+            let mut t =
+                if trimmed.bytes().all(|b| b.is_ascii_digit()) && matches!(trimmed.len(), 6 | 8) {
+                    parse_date_literal(trimmed)?
+                } else if let Ok(t) = parse_timestamp_literal(&s) {
+                    t
+                } else if !s.contains(' ') {
+                    parse_timestamp_literal(&format!("{s} 00:00:00"))?
+                } else if let Some((date, clock)) = s.split_once(char::is_whitespace)
+                    && clock.matches(':').count() == 1
+                {
+                    // MySQL accepts a clock without seconds (`HH:MM`).
+                    parse_timestamp_literal(&format!("{} {}:00", date.trim(), clock.trim()))?
+                } else {
+                    parse_timestamp_literal(&s)?
+                };
             // String literals are wall-clock DATETIME (no UTC convert / DST reject).
             t.tp = TimeType::Datetime;
             Ok(t)
@@ -10134,11 +10141,7 @@ fn zero_date_literal_warning(value: &Datum) -> bool {
         return false;
     };
     let all_zero_time = rest.trim().is_empty()
-        || rest.starts_with(' ')
-            && rest
-                .trim()
-                .chars()
-                .all(|c| matches!(c, '0' | ':' | '.'));
+        || rest.starts_with(' ') && rest.trim().chars().all(|c| matches!(c, '0' | ':' | '.'));
     if !all_zero_time {
         return false;
     }
@@ -10706,9 +10709,7 @@ fn decimal_prefix_scaled(text: &str, frac_digits: usize) -> Option<i128> {
     }
     let mut value: i128 = 0;
     for b in combined.bytes() {
-        value = value
-            .checked_mul(10)?
-            .checked_add(i128::from(b - b'0'))?;
+        value = value.checked_mul(10)?.checked_add(i128::from(b - b'0'))?;
     }
     Some(if neg { -value } else { value })
 }
@@ -11280,11 +11281,7 @@ fn eval_date_add_sub(
     let interval_fsp = interval_result_fsp(&unit, &amount_value, Some(&func.args[amount_index]));
     // An interval amount outside BIGINT range yields NULL (EvalInt overflow),
     // e.g. `INTERVAL 9223372036854775808 day`.
-    let Some(amount) = interval_amount_for(
-        &unit,
-        &amount_value,
-        Some(&func.args[amount_index]),
-    )?
+    let Some(amount) = interval_amount_for(&unit, &amount_value, Some(&func.args[amount_index]))?
     else {
         return Ok(Datum::Null);
     };
@@ -11877,23 +11874,10 @@ fn eval_timestamp_diff(func: &FuncCallExpr, schema: &[String], row: &[Datum]) ->
     };
     let diff = micros(&tb) - micros(&ta);
     let months = |a: &Time, b: &Time| -> i64 {
-        let mut n = (i64::from(b.year) - i64::from(a.year)) * 12
-            + i64::from(b.month)
-            - i64::from(a.month);
-        let b_clock = (
-            b.day,
-            b.hour,
-            b.minute,
-            b.second,
-            b.micro,
-        );
-        let a_clock = (
-            a.day,
-            a.hour,
-            a.minute,
-            a.second,
-            a.micro,
-        );
+        let mut n =
+            (i64::from(b.year) - i64::from(a.year)) * 12 + i64::from(b.month) - i64::from(a.month);
+        let b_clock = (b.day, b.hour, b.minute, b.second, b.micro);
+        let a_clock = (a.day, a.hour, a.minute, a.second, a.micro);
         if n > 0 && b_clock < a_clock {
             n -= 1;
         } else if n < 0 && b_clock > a_clock {
@@ -12058,11 +12042,7 @@ fn parse_seconds_text_micros(text: &str) -> Option<i128> {
     };
     let mut micro: u32 = 0;
     for i in 0..6 {
-        let d = frac_text
-            .as_bytes()
-            .get(i)
-            .copied()
-            .unwrap_or(b'0');
+        let d = frac_text.as_bytes().get(i).copied().unwrap_or(b'0');
         if !d.is_ascii_digit() {
             break;
         }
@@ -12191,9 +12171,7 @@ fn oct_bin_u64(d: &Datum) -> Result<u64> {
         if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
             return 0;
         }
-        let magnitude = int_part
-            .parse::<u128>()
-            .unwrap_or(u128::from(u64::MAX));
+        let magnitude = int_part.parse::<u128>().unwrap_or(u128::from(u64::MAX));
         if neg {
             if magnitude > i128::from(i64::MAX) as u128 {
                 u64::MAX
@@ -12570,9 +12548,7 @@ fn validate_password_score(bytes: &[u8]) -> i64 {
     let has_lower = text.chars().any(|c| c.is_ascii_lowercase());
     let has_upper = text.chars().any(|c| c.is_ascii_uppercase());
     let has_digit = text.chars().any(|c| c.is_ascii_digit());
-    let has_special = text
-        .chars()
-        .any(|c| !c.is_ascii_alphanumeric());
+    let has_special = text.chars().any(|c| !c.is_ascii_alphanumeric());
     if has_lower && has_upper {
         score += 25;
     }
@@ -12865,8 +12841,7 @@ fn eval_case(expr: &CaseExpr, schema: &[String], row: &[Datum]) -> Result<Datum>
                 let value = eval_expr_with_row(when, schema, row)?;
                 if operand.is_null() || value.is_null() {
                     false
-                } else if let Some(ord) =
-                    compare_json_operands(operand_expr, operand, when, &value)
+                } else if let Some(ord) = compare_json_operands(operand_expr, operand, when, &value)
                 {
                     ord.is_eq()
                 } else {
@@ -12909,16 +12884,11 @@ fn eval_between(expr: &BetweenExpr, schema: &[String], row: &[Datum]) -> Result<
     // comparison type. A string/number mix becomes REAL, so
     // `'b' BETWEEN enum_col AND 3` is `0.0 BETWEEN 2.0 AND 3.0` (false) rather
     // than a string/number comparison per bound.
-    let stringish =
-        |d: &Datum| matches!(d, Datum::Bytes(_) | Datum::Enum(_) | Datum::Bit(_));
+    let stringish = |d: &Datum| matches!(d, Datum::Bytes(_) | Datum::Enum(_) | Datum::Bit(_));
     let numeric = |d: &Datum| {
         matches!(
             d,
-            Datum::I64(_)
-                | Datum::U64(_)
-                | Datum::Year(_)
-                | Datum::F64(_)
-                | Datum::Decimal(_)
+            Datum::I64(_) | Datum::U64(_) | Datum::Year(_) | Datum::F64(_) | Datum::Decimal(_)
         )
     };
     let temporal = |d: &Datum| matches!(d, Datum::Time(_));
@@ -13155,15 +13125,17 @@ fn greatest_to_date(d: &Datum) -> Option<Time> {
             let text = String::from_utf8_lossy(b);
             sealdb_types::time::parse_date_literal(&text)
                 .ok()
-                .or_else(|| datum_as_time(d).ok().map(|mut t| {
-                    t.hour = 0;
-                    t.minute = 0;
-                    t.second = 0;
-                    t.micro = 0;
-                    t.fsp = 0;
-                    t.tp = TimeType::Date;
-                    t
-                }))
+                .or_else(|| {
+                    datum_as_time(d).ok().map(|mut t| {
+                        t.hour = 0;
+                        t.minute = 0;
+                        t.second = 0;
+                        t.micro = 0;
+                        t.fsp = 0;
+                        t.tp = TimeType::Date;
+                        t
+                    })
+                })
         }
         other => {
             let n = other.as_i64().ok()?;
@@ -13177,7 +13149,11 @@ fn greatest_to_date(d: &Datum) -> Option<Time> {
 fn greatest_to_datetime(d: &Datum) -> Option<Time> {
     match d {
         Datum::Time(t) => {
-            let mut out = *t;
+            let mut out = if t.tp == TimeType::Timestamp {
+                utc_to_session_local(*t).unwrap_or(*t)
+            } else {
+                *t
+            };
             if out.tp == TimeType::Time {
                 out.year = 0;
                 out.month = 0;
@@ -13223,7 +13199,9 @@ fn greatest_convert(arg: &ExprNode, value: Datum, kind: GreatestKind) -> Option<
             Datum::Bytes(_) => {
                 let bytes = value.as_bytes();
                 let text = String::from_utf8_lossy(bytes.as_slice());
-                sealdb_types::time::parse_time_literal(&text).ok().map(Datum::Time)
+                sealdb_types::time::parse_time_literal(&text)
+                    .ok()
+                    .map(Datum::Time)
             }
             other => {
                 let n = other.as_i64().ok()?;
@@ -13621,7 +13599,9 @@ fn like_at_chars_escape(
                 || (ti < text.len()
                     && like_at_chars_escape(text, ti + 1, pattern, pi, mode, ci, escape))
         }
-        '_' => ti < text.len() && like_at_chars_escape(text, ti + 1, pattern, pi + 1, mode, ci, escape),
+        '_' => {
+            ti < text.len() && like_at_chars_escape(text, ti + 1, pattern, pi + 1, mode, ci, escape)
+        }
         ch => {
             ti < text.len()
                 && like_char_eq(mode, text[ti], ch, ci)
@@ -13838,8 +13818,7 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
         let trimmed = text.trim();
         let unsigned = target.starts_with("UNSIGNED");
         let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
-        let all_digits =
-            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+        let all_digits = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
         if all_digits {
             if let Some(neg) = trimmed.strip_prefix('-') {
                 let mag = neg.parse::<u128>().unwrap_or(u128::MAX);
@@ -14152,7 +14131,10 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
         // remains after the numeric prefix.
         let trimmed = text.trim();
         if parsed == 0.0
-            && trimmed.bytes().next().is_some_and(|b| !b.is_ascii_digit() && b != b'-' && b != b'+' && b != b'.')
+            && trimmed
+                .bytes()
+                .next()
+                .is_some_and(|b| !b.is_ascii_digit() && b != b'-' && b != b'+' && b != b'.')
             || parsed.to_string() != trimmed
                 && !trimmed
                     .get(parsed.to_string().len()..)
@@ -14248,10 +14230,8 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
             && t.tp == sealdb_types::time::TimeType::Time
             && matches!(
                 ft.tp,
-                sealdb_types::field_type::TYPE_DATETIME
-                    | sealdb_types::field_type::TYPE_TIMESTAMP
-            )
-        {
+                sealdb_types::field_type::TYPE_DATETIME | sealdb_types::field_type::TYPE_TIMESTAMP
+            ) {
             let today = utc_to_session_local(Time::from_unix_secs(
                 unix_now_secs(),
                 sealdb_types::time::TimeType::Datetime,
@@ -14297,13 +14277,18 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
             Datum::F64(v) => format!("{v}"),
             Datum::Decimal(d) => d.to_string(),
             Datum::Bool(v) => i64::from(*v).to_string(),
-            other => String::from_utf8_lossy(&other.as_bytes()).trim().to_string(),
+            other => String::from_utf8_lossy(&other.as_bytes())
+                .trim()
+                .to_string(),
         };
         let unsigned = text.trim_start_matches(['-', '+']);
         let int_part = unsigned.split(['.', 'e', 'E']).next().unwrap_or("");
         let digits = int_part.trim_start_matches('0').len() as i32;
         if !text.is_empty() && digits > allowed {
-            let msg = format!("DECIMAL value is out of range in '({}, {})'", ft.flen, scale);
+            let msg = format!(
+                "DECIMAL value is out of range in '({}, {})'",
+                ft.flen, scale
+            );
             if strict_dml() {
                 return Err(Error::new(ERR_DATA_OUT_OF_RANGE, msg));
             }
@@ -14953,10 +14938,7 @@ fn apply_control_temporal_fsp(out: Datum, fsp: Option<i8>) -> Datum {
 
 /// Compare an IN-list operand pair when either side is temporal and the other
 /// is a string, parsing the string as the temporal type (`'12:12:12'`) .
-fn compare_in_temporal(
-    left: &Datum,
-    right: &Datum,
-) -> Result<Option<std::cmp::Ordering>> {
+fn compare_in_temporal(left: &Datum, right: &Datum) -> Result<Option<std::cmp::Ordering>> {
     let parse = |text: &str, tp: TimeType| -> Option<Time> {
         match tp {
             TimeType::Time => sealdb_types::time::parse_time_literal(text).ok(),
@@ -15032,7 +15014,10 @@ fn f64_to_div_decimal(v: f64) -> Result<MyDecimal> {
         if v.is_finite() {
             push_warning(
                 ERR_TRUNCATED_WRONG_VALUE,
-                format!("Truncated incorrect DECIMAL value: '{}'", go_exp_exponent(v)),
+                format!(
+                    "Truncated incorrect DECIMAL value: '{}'",
+                    go_exp_exponent(v)
+                ),
             );
         }
         let nines = "9".repeat(DIV_DECIMAL_MAX_DIGITS);

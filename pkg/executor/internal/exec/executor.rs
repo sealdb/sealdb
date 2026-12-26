@@ -7,6 +7,13 @@ pub trait Executor: Send {
     fn next(&mut self) -> Result<Option<Chunk>>;
     fn close(&mut self) -> Result<()>;
     fn schema(&self) -> &[String];
+
+    /// Retarget a TableDual leaf's header to one join side's columns. A
+    /// pruned table scan under a join carries only that table's schema, even
+    /// though the statement-level `SELECT *` expands every joined table.
+    fn retarget_table_dual_schema(&mut self, _schema: &[String]) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -100,8 +107,8 @@ impl QueryResult {
                             Datum::F64(v)
                                 if sealdb_expression::column_float_decimal(label).is_some() =>
                             {
-                                let decimal = sealdb_expression::column_float_decimal(label)
-                                    .unwrap_or(0);
+                                let decimal =
+                                    sealdb_expression::column_float_decimal(label).unwrap_or(0);
                                 sealdb_types::datum::format_float_exact_prec(*v, decimal)
                             }
                             Datum::F64(v) => sealdb_types::datum::format_float_exact(*v),

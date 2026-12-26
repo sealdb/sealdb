@@ -345,6 +345,36 @@ impl AnalyzeExec {
             }
         };
         self.domain.stats().update(&schema, &name, stats);
+        if sealdb_planner::enable_extended_stats() {
+            let entries = self.domain.stats().extended_stats(info.id);
+            for entry in entries {
+                let mut xs = Vec::new();
+                let mut ys = Vec::new();
+                let col_pos = |wanted: &str| {
+                    info.columns
+                        .iter()
+                        .position(|c| c.name.o().eq_ignore_ascii_case(wanted))
+                };
+                if let (Some(xi), Some(yi)) = (
+                    entry.columns.first().and_then(|c| col_pos(c)),
+                    entry.columns.get(1).and_then(|c| col_pos(c)),
+                ) {
+                    for row in &rows {
+                        if let (Some(x), Some(y)) = (
+                            row.values.get(xi).and_then(datum_as_f64),
+                            row.values.get(yi).and_then(datum_as_f64),
+                        ) {
+                            xs.push(x);
+                            ys.push(y);
+                        }
+                    }
+                }
+                let correlation = pearson(&xs, &ys);
+                self.domain
+                    .stats()
+                    .set_extended_stats_value(info.id, &entry.name, correlation, 1);
+            }
+        }
         // TiDB persists FM sketches per partition histogram (`mysql.stats_fm_sketch`
         // keys on table / partition / hist id). Plain tables contribute no rows
         // in the golden output, and re-analyzing rewrites the same keys.
@@ -442,6 +472,39 @@ fn analyze_job_info(
         " with {buckets} buckets, {topn} topn, 1 samplerate"
     ));
     out
+}
+
+fn datum_as_f64(datum: &Datum) -> Option<f64> {
+    match datum {
+        Datum::I64(v) => Some(*v as f64),
+        Datum::U64(v) => Some(*v as f64),
+        Datum::F64(v) => Some(*v),
+        Datum::Decimal(v) => v.to_string().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn pearson(xs: &[f64], ys: &[f64]) -> Option<f64> {
+    let n = xs.len().min(ys.len());
+    if n == 0 {
+        return None;
+    }
+    let mx = xs.iter().take(n).sum::<f64>() / n as f64;
+    let my = ys.iter().take(n).sum::<f64>() / n as f64;
+    let mut cov = 0.0;
+    let mut vx = 0.0;
+    let mut vy = 0.0;
+    for i in 0..n {
+        let dx = xs[i] - mx;
+        let dy = ys[i] - my;
+        cov += dx * dy;
+        vx += dx * dx;
+        vy += dy * dy;
+    }
+    if vx <= 0.0 || vy <= 0.0 {
+        return Some(0.0);
+    }
+    Some(cov / (vx.sqrt() * vy.sqrt()))
 }
 
 /// Restrict scanned rows to the named partitions (`ANALYZE TABLE t PARTITION`).

@@ -298,7 +298,13 @@ impl Datum {
         match self {
             Datum::Null => Vec::new(),
             Datum::I64(v) => v.to_string().into_bytes(),
-            Datum::Bool(v) => if *v { b"1".to_vec() } else { b"0".to_vec() },
+            Datum::Bool(v) => {
+                if *v {
+                    b"1".to_vec()
+                } else {
+                    b"0".to_vec()
+                }
+            }
             Datum::Year(0) => b"0000".to_vec(),
             Datum::Year(v) => v.to_string().into_bytes(),
             Datum::U64(v) => v.to_string().into_bytes(),
@@ -649,7 +655,9 @@ impl Datum {
                                 | crate::field_type::TYPE_LONG_BLOB
                         ) || (matches!(
                             ft.tp,
-                            crate::field_type::TYPE_VAR_STRING | crate::field_type::TYPE_VARCHAR
+                            crate::field_type::TYPE_VAR_STRING
+                                | crate::field_type::TYPE_VARCHAR
+                                | crate::field_type::TYPE_STRING
                         ) && ft.charset == "binary") =>
                     {
                         b.clone()
@@ -866,35 +874,27 @@ impl Datum {
                             // TiDB `CAST(int AS TIME)` uses `NumberToDuration`,
                             // which also reads 10-14 digit numbers as DATETIME
                             // clocks (`10101001000` → `00:10:00`).
-                            Datum::I64(v) => crate::time::number_to_duration(
-                                *v,
-                                ft.decimal.clamp(0, 6) as i8,
-                            ),
+                            Datum::I64(v) => {
+                                crate::time::number_to_duration(*v, ft.decimal.clamp(0, 6) as i8)
+                            }
                             Datum::U64(v) => i64::try_from(*v).ok().and_then(|v| {
-                                crate::time::number_to_duration(
-                                    v,
-                                    ft.decimal.clamp(0, 6) as i8,
-                                )
+                                crate::time::number_to_duration(v, ft.decimal.clamp(0, 6) as i8)
                             }),
                             // FLOAT/DECIMAL go through `ParseDuration` on their
                             // text form and are NULL on a parse error.
                             Datum::F64(v) if v.is_finite() => {
-                                let rendered = if *v != 0.0
-                                    && v.abs() < 1e15
-                                    && (*v as f32) as f64 == *v
-                                {
-                                    (*v as f32).to_string()
-                                } else {
-                                    format!("{v}")
-                                };
+                                let rendered =
+                                    if *v != 0.0 && v.abs() < 1e15 && (*v as f32) as f64 == *v {
+                                        (*v as f32).to_string()
+                                    } else {
+                                        format!("{v}")
+                                    };
                                 crate::time::parse_duration_string(&rendered)
                             }
-                            Datum::Decimal(d) => {
-                                crate::time::parse_duration_string(&d.to_string())
-                            }
-                            _ => {
-                                crate::time::parse_duration_string(text.split('.').next().unwrap_or("0"))
-                            }
+                            Datum::Decimal(d) => crate::time::parse_duration_string(&d.to_string()),
+                            _ => crate::time::parse_duration_string(
+                                text.split('.').next().unwrap_or("0"),
+                            ),
                         }
                         .ok_or_else(|| {
                             Error::new(
@@ -976,7 +976,13 @@ impl Datum {
         match self {
             Datum::Null => "NULL".to_string(),
             Datum::I64(v) => v.to_string(),
-            Datum::Bool(v) => if *v { "1".to_string() } else { "0".to_string() },
+            Datum::Bool(v) => {
+                if *v {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                }
+            }
             // TiDB `DumpTextRow`: only the zero year prints `0000`; every
             // other year keeps its plain integer spelling (`2001`).
             Datum::Year(0) => "0000".to_string(),
@@ -1379,8 +1385,7 @@ pub fn canonical_number_key(token: &str) -> Option<String> {
         Some((int_part, frac_part)) => (int_part, frac_part),
         None => (mantissa, ""),
     };
-    if int_part.is_empty()
-        && frac_part.is_empty()
+    if int_part.is_empty() && frac_part.is_empty()
         || !int_part.bytes().all(|b| b.is_ascii_digit())
         || !frac_part.bytes().all(|b| b.is_ascii_digit())
         || mantissa.bytes().filter(|b| *b == b'.').count() > 1
@@ -1408,11 +1413,7 @@ pub fn canonical_number_key(token: &str) -> Option<String> {
         let zeros = scale as usize - digits.len();
         format!("0.{}{digits}", "0".repeat(zeros))
     };
-    Some(if negative {
-        format!("-{body}")
-    } else {
-        body
-    })
+    Some(if negative { format!("-{body}") } else { body })
 }
 
 fn bit_as_u64(bytes: &[u8]) -> u64 {
@@ -1423,7 +1424,9 @@ fn bit_as_u64(bytes: &[u8]) -> u64 {
     if trimmed.len() > 8 {
         return u64::MAX;
     }
-    trimmed.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
+    trimmed
+        .iter()
+        .fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
 }
 
 fn bit_as_u128(bytes: &[u8]) -> u128 {
@@ -1651,7 +1654,6 @@ mod bit_cast_tests {
         );
     }
 }
-
 
 /// CAST(TIME AS SIGNED): TiDB rounds the packed `HHMMSS.ffffff` value to the
 /// nearest second (`12:59:59.999999` becomes `13:00:00` → `130000`).

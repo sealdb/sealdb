@@ -1,5 +1,5 @@
 use super::ddl::TableName;
-use super::expressions::ExprNode;
+use super::expressions::{ExprNode, WindowSpec};
 use crate::format::RestoreCtx;
 use sealdb_errno::{Error, Result};
 
@@ -363,6 +363,8 @@ pub struct SelectStmt {
     pub with_rollup: bool,
     pub having: Option<ExprNode>,
     pub order_by: Vec<ByItem>,
+    /// `WINDOW w AS (...)` definitions, kept for validation even when unused.
+    pub named_windows: Vec<(String, WindowSpec)>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
     /// `SELECT DISTINCT` (TiDB HashAgg firstrow rewrite over StreamAgg).

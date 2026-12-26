@@ -2997,6 +2997,24 @@ fn bound_tuple(def: &PartitionDef) -> Vec<Option<String>> {
         .collect()
 }
 
+/// Compare two RANGE bound strings. Compact DATE/DATETIME literals
+/// (`'20000101'`) and their dashed rendering (`'2000-10-01'`) denote the same
+/// temporal domain, so normalize compact digits before comparing.
+fn compare_bound_strings(a: &str, b: &str, ci: bool) -> std::cmp::Ordering {
+    let dashed_hint = |s: &str| s.contains('-') || s.contains(':');
+    if let Some(dashed) = compact_date_bound_dashed(a)
+        && dashed_hint(b)
+    {
+        return sealdb_meta::model::compare_partition_strings(&dashed, b, ci);
+    }
+    if let Some(dashed) = compact_date_bound_dashed(b)
+        && dashed_hint(a)
+    {
+        return sealdb_meta::model::compare_partition_strings(a, &dashed, ci);
+    }
+    sealdb_meta::model::compare_partition_strings(a, b, ci)
+}
+
 /// TiDB `checkRangeColumnsPartitionValue`: multi-column bounds compare as
 /// tuples, column by column, with `MAXVALUE` above every value.
 fn bound_tuple_greater(cur: &[Option<String>], prev: &[Option<String>], ci: bool) -> bool {
@@ -3009,7 +3027,7 @@ fn bound_tuple_greater(cur: &[Option<String>], prev: &[Option<String>], ci: bool
                 let (c, p) = (strip_bound_literal(c), strip_bound_literal(p));
                 match (c.parse::<i128>(), p.parse::<i128>()) {
                     (Ok(a), Ok(b)) => a.cmp(&b),
-                    _ => sealdb_meta::model::compare_partition_strings(&c, &p, ci),
+                    _ => compare_bound_strings(&c, &p, ci),
                 }
             }
         };
@@ -3056,11 +3074,7 @@ fn validate_range_create_increasing(defs: &[PartitionDef], ci: bool) -> Result<(
             let increasing = match (prev_plain.parse::<i128>(), bound_plain.parse::<i128>()) {
                 (Ok(a), Ok(b)) => b > a,
                 _ => {
-                    let cmp = sealdb_meta::model::compare_partition_strings(
-                        &bound_plain,
-                        &prev_plain,
-                        ci,
-                    );
+                    let cmp = compare_bound_strings(&bound_plain, &prev_plain, ci);
                     cmp == std::cmp::Ordering::Greater
                 }
             };

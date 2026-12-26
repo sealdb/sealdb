@@ -19,6 +19,7 @@ use std::collections::HashMap;
 
 // `Const` carries a `Datum`; boxing it would slow the hot per-row path.
 #[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
 enum OutputItem {
     Group(usize),
     Agg(usize),
@@ -137,6 +138,12 @@ impl HashAggExec {
             }
             if let ExprNode::Value(v) = &field.expr {
                 outputs.push(OutputItem::Const(v.datum.clone()));
+                continue;
+            }
+            // A window field is evaluated by `WindowExec` over this aggregate's
+            // output; the aggregate child must not try to evaluate it per row.
+            if matches!(&field.expr, ExprNode::Window(_)) {
+                outputs.push(OutputItem::Const(Datum::Null));
                 continue;
             }
             if let Some(idx) = group_by
@@ -569,7 +576,16 @@ impl HashAggExec {
                 } else {
                     let any_vals = any_exprs
                         .iter()
-                        .map(|expr| self.eval(expr, input_schema, &row))
+                        .map(|expr| {
+                            // SELECT-list subqueries are evaluated once the
+                            // group's aggregate results are finalized below, so
+                            // they can reference hidden correlated aggregates.
+                            if expr.has_subquery() {
+                                Ok(Datum::Null)
+                            } else {
+                                self.eval(expr, input_schema, &row)
+                            }
+                        })
                         .collect::<Result<Vec<_>>>()?;
                     let idx = groups.len();
                     groups.push(GroupState {
@@ -660,7 +676,7 @@ impl HashAggExec {
     }
 
     fn finish_row(
-        &self,
+        &mut self,
         keys: &[Datum],
         any_vals: &[Datum],
         aggs: &mut [Box<dyn crate::aggfuncs::AggFunc>],
@@ -669,26 +685,35 @@ impl HashAggExec {
             .iter_mut()
             .map(|agg| agg.finalize())
             .collect::<Result<Vec<_>>>()?;
-        self.outputs
-            .iter()
-            .map(|item| match item {
-                OutputItem::Group(idx) => Ok(keys.get(*idx).cloned().unwrap_or(Datum::Null)),
-                OutputItem::Agg(idx) => Ok(finals.get(*idx).cloned().unwrap_or(Datum::Null)),
-                OutputItem::Const(d) => Ok(d.clone()),
+        let outputs = self.outputs.clone();
+        let any_exprs = self.any_exprs.clone();
+        let output_schema = self.schema.clone();
+        // Shared schema/row used for SELECT-list subqueries: the group's full
+        // output (including hidden correlated-aggregate columns), group keys
+        // and aggregate results, so a subquery can resolve them as outer refs.
+        let eval_schema = output_schema.clone();
+        let mut out_row = Vec::with_capacity(output_schema.len());
+        let mut deferred: Vec<(usize, ExprNode)> = Vec::new();
+        for (i, item) in outputs.iter().enumerate() {
+            let value = match item {
+                OutputItem::Group(idx) => keys.get(*idx).cloned().unwrap_or(Datum::Null),
+                OutputItem::Agg(idx) => finals.get(*idx).cloned().unwrap_or(Datum::Null),
+                OutputItem::Const(d) => d.clone(),
                 // Expanded away in `expand_stars` before any row is produced.
-                OutputItem::Star(_) => Ok(Datum::Null),
-                // `SELECT CONCAT(':', product, ':') … GROUP BY product WITH
-                // ROLLUP` evaluates an expression over the grouping columns,
-                // so the grand total must observe the nullified key, not the
-                // base value.
+                OutputItem::Star(_) => Datum::Null,
                 OutputItem::Any(idx) => {
-                    if self.rollup_levels > 0
-                        && let Some(expr) = self.any_exprs.get(*idx)
+                    let expr = any_exprs.get(*idx);
+                    if expr.is_some_and(|e| e.has_subquery()) {
+                        deferred.push((i, expr.unwrap().clone()));
+                        Datum::Null
+                    } else if self.rollup_levels > 0
+                        && let Some(expr) = expr
                         && let Some(substituted) = substitute_group_keys(expr, &self.group_by, keys)
                     {
-                        return eval_expr_with_row(&substituted, &[], &[]);
+                        eval_expr_with_row(&substituted, &[], &[])?
+                    } else {
+                        any_vals.get(*idx).cloned().unwrap_or(Datum::Null)
                     }
-                    Ok(any_vals.get(*idx).cloned().unwrap_or(Datum::Null))
                 }
                 OutputItem::Expr(expr) => {
                     let mut schema = Vec::with_capacity(self.group_by.len() + self.agg_specs.len());
@@ -701,10 +726,45 @@ impl HashAggExec {
                         schema.push(restore_expr(&ExprNode::Func(spec.clone())));
                         row.push(finals.get(idx).cloned().unwrap_or(Datum::Null));
                     }
-                    eval_expr_with_row(expr, &schema, &row)
+                    eval_expr_with_row(expr, &schema, &row)?
                 }
-            })
-            .collect()
+            };
+            out_row.push(value);
+        }
+        // Extend only the evaluation context (not the output row) with group
+        // keys / aggregate expression names a subquery may reference.
+        let mut eval_schema = eval_schema;
+        let mut eval_row: Vec<Datum> = out_row.iter().take(eval_schema.len()).cloned().collect();
+        if eval_row.len() < eval_schema.len() {
+            eval_row.resize(eval_schema.len(), Datum::Null);
+        }
+        for (idx, group) in self.group_by.iter().enumerate() {
+            let name = restore_expr(group);
+            if !eval_schema.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
+                eval_schema.push(name);
+                eval_row.push(keys.get(idx).cloned().unwrap_or(Datum::Null));
+            }
+        }
+        for (idx, spec) in self.agg_specs.iter().enumerate() {
+            let name = restore_expr(&ExprNode::Func(spec.clone()));
+            if !eval_schema.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
+                eval_schema.push(name);
+                eval_row.push(finals.get(idx).cloned().unwrap_or(Datum::Null));
+            }
+        }
+        for (i, expr) in deferred {
+            let value = match self.subquery.as_mut() {
+                Some(ctx) => ctx.eval(&expr, &eval_schema, &eval_row)?,
+                None => eval_expr_with_row(&expr, &eval_schema, &eval_row)?,
+            };
+            if i < out_row.len() {
+                out_row[i] = value.clone();
+            }
+            if i < eval_row.len() {
+                eval_row[i] = value;
+            }
+        }
+        Ok(out_row)
     }
 }
 
@@ -1003,7 +1063,7 @@ fn resolve_aliased_columns(
     expr.clone()
 }
 
-fn rewrite_having(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
+pub(crate) fn rewrite_having(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
     match expr {
         ExprNode::Func(func) if is_agg_name(&func.name) => {
             let restored = restore_expr(expr);

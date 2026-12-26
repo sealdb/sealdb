@@ -196,11 +196,7 @@ pub fn check_arg_count(name: &str, argc: usize) -> Result<(), (i8, i8)> {
     // `getFunction`: `JSON_SET`/`JSON_INSERT`/`JSON_REPLACE` take path/value
     // pairs after the document and `JSON_OBJECT` takes key/value pairs.
     let upper = name.to_ascii_uppercase();
-    if matches!(
-        upper.as_str(),
-        "JSON_SET" | "JSON_INSERT" | "JSON_REPLACE"
-    ) && argc % 2 == 0
-    {
+    if matches!(upper.as_str(), "JSON_SET" | "JSON_INSERT" | "JSON_REPLACE") && argc % 2 == 0 {
         return Err((meta.min_args, meta.max_args));
     }
     if upper == "JSON_OBJECT" && argc % 2 == 1 {

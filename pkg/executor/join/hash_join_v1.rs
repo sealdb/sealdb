@@ -39,6 +39,9 @@ pub struct HashJoinV1Exec {
     /// Build-side preference (true = left side is hashed) derived from planner
     /// row estimates, matching TiDB's `chooseBuildSide` for cross joins.
     build_left: Option<bool>,
+    /// Executor stands in for a `MergeJoin` plan, whose hash buckets prepend
+    /// build rows even for cartesian joins.
+    merge_join: bool,
 }
 
 impl HashJoinV1Exec {
@@ -55,11 +58,17 @@ impl HashJoinV1Exec {
             hidden_using: Vec::new(),
             coalesce_using: true,
             build_left: None,
+            merge_join: false,
         }
     }
 
     pub fn with_build_left(mut self, build_left: Option<bool>) -> Self {
         self.build_left = build_left;
+        self
+    }
+
+    pub fn with_merge_join(mut self, merge_join: bool) -> Self {
+        self.merge_join = merge_join;
         self
     }
 
@@ -201,8 +210,13 @@ impl Executor for HashJoinV1Exec {
                     right_width,
                 )?;
             } else {
-                self.rows =
-                    probe_cross_tracked(&left_rows, &right_rows, self.join.tp, self.build_left)?;
+                self.rows = probe_cross_tracked(
+                    &left_rows,
+                    &right_rows,
+                    self.join.tp,
+                    self.build_left,
+                    self.merge_join,
+                )?;
                 if !is_trivial_on_true(&self.join.on) {
                     self.rows = filter_rows_by_on(
                         std::mem::take(&mut self.rows),
@@ -244,6 +258,7 @@ impl Executor for HashJoinV1Exec {
             &right_schema,
             self.join.tp,
         )?;
+        let build_left = self.build_left.unwrap_or(left_rows.len() < right_rows.len());
         if left_rows.len() < self.mem_limit && right_rows.len() < self.mem_limit {
             self.rows = probe_join(
                 self.join.tp,
@@ -256,6 +271,7 @@ impl Executor for HashJoinV1Exec {
                 &residual,
                 left_width,
                 right_width,
+                build_left,
             )?;
             if self.coalesce_using && !self.join.using_cols.is_empty() {
                 self.rows = if coalesce_right {
@@ -300,6 +316,7 @@ impl Executor for HashJoinV1Exec {
                 &residual,
                 left_width,
                 right_width,
+                build_left,
             )?);
         }
         self.rows = out;
@@ -359,6 +376,7 @@ fn probe_join(
     residual: &[&ExprNode],
     left_width: usize,
     right_width: usize,
+    build_left: bool,
 ) -> Result<Vec<Vec<Datum>>> {
     match tp {
         JoinType::Inner => probe_inner(
@@ -369,6 +387,21 @@ fn probe_join(
             left_key,
             right_key,
             residual,
+        ),
+        // TiDB streams the non-preserved side when the preserved side builds;
+        // when the preserved side is built, matched rows come out in probe
+        // (non-preserved) order and unmatched build rows last.
+        JoinType::LeftOuter if build_left => probe_outer_build_preserved(
+            right_rows,
+            left_rows,
+            right_schema,
+            left_schema,
+            right_key,
+            left_key,
+            residual,
+            left_width,
+            right_width,
+            true,
         ),
         JoinType::LeftOuter => probe_outer(
             left_rows,
@@ -384,6 +417,18 @@ fn probe_join(
         ),
         // Probe is the preserved right side; output rows stay `[left, right]`,
         // so an unmatched row null-pads the *build* (original left) width.
+        JoinType::RightOuter if !build_left => probe_outer_build_preserved(
+            left_rows,
+            right_rows,
+            left_schema,
+            right_schema,
+            left_key,
+            right_key,
+            residual,
+            left_width,
+            right_width,
+            false,
+        ),
         JoinType::RightOuter => probe_outer(
             right_rows,
             left_rows,
@@ -687,10 +732,16 @@ fn probe_cross_tracked(
     right_rows: &[Vec<Datum>],
     tp: JoinType,
     preferred_build_left: Option<bool>,
+    merge_join: bool,
 ) -> Result<Vec<Vec<Datum>>> {
     let mut out = Vec::with_capacity(left_rows.len().saturating_mul(right_rows.len()));
-    let build_is_left =
-        preferred_build_left.unwrap_or(left_rows.len() < right_rows.len());
+    let build_is_left = preferred_build_left.unwrap_or_else(|| {
+        if merge_join {
+            left_rows.len() <= right_rows.len()
+        } else {
+            left_rows.len() < right_rows.len()
+        }
+    });
     let mut push = |row: Vec<Datum>| -> Result<()> {
         consume_query_mem(row_mem_size(&row))?;
         out.push(row);
@@ -699,7 +750,7 @@ fn probe_cross_tracked(
     // Hash bucket chains prepend, so matched build rows come back in reverse
     // insertion order. Cross joins expose that build order; inner cartesian
     // joins (e.g. a constant-true ON) probe each side in scan order.
-    let reverse = tp == JoinType::Cross;
+    let reverse = tp == JoinType::Cross || merge_join;
     let inner_loop = |rows: &[Vec<Datum>], rev: bool| -> Vec<Vec<Datum>> {
         if rev {
             rows.iter().rev().cloned().collect()
@@ -1360,6 +1411,61 @@ fn probe_outer(
     Ok(out)
 }
 
+/// Outer join whose preserved side is the hash build side. The other side is
+/// streamed as probe; build rows nobody matched are appended afterwards.
+#[allow(clippy::too_many_arguments)]
+fn probe_outer_build_preserved(
+    probe_rows: &[Vec<Datum>],
+    build_rows: &[Vec<Datum>],
+    probe_schema: &[String],
+    build_schema: &[String],
+    probe_key: &ExprNode,
+    build_key: &ExprNode,
+    residual: &[&ExprNode],
+    left_width: usize,
+    right_width: usize,
+    build_is_left: bool,
+) -> Result<Vec<Vec<Datum>>> {
+    let index = build_index(build_rows, build_schema, build_key)?;
+    let pair_schema: Vec<String> = if build_is_left {
+        build_schema.iter().chain(probe_schema).cloned().collect()
+    } else {
+        probe_schema.iter().chain(build_schema).cloned().collect()
+    };
+    let mut matched_build = vec![false; build_rows.len()];
+    let mut out = Vec::new();
+    for probe in probe_rows {
+        let key = eval_expr_with_row(probe_key, probe_schema, probe)?;
+        if key.is_null() {
+            continue;
+        }
+        for bi in matched_ids(&index, &key, build_rows, build_schema, build_key)? {
+            let build = &build_rows[bi];
+            let (left, right) = if build_is_left {
+                (build, probe)
+            } else {
+                (probe, build)
+            };
+            if !residual_passes(residual, &pair_schema, left, right)? {
+                continue;
+            }
+            matched_build[bi] = true;
+            out.push(concat_row(left, right));
+        }
+    }
+    for (bi, build) in build_rows.iter().enumerate() {
+        if matched_build[bi] {
+            continue;
+        }
+        out.push(if build_is_left {
+            concat_row(build, &vec![Datum::Null; right_width])
+        } else {
+            concat_row(&vec![Datum::Null; left_width], build)
+        });
+    }
+    Ok(out)
+}
+
 fn build_index(
     rows: &[Vec<Datum>],
     schema: &[String],
@@ -1535,13 +1641,11 @@ pub(crate) fn hash_join_pairs(
     let (left_key, right_key) = match split_join_eq(&join.on, &join.left.name, &join.right.name)
         .or_else(|err| {
             if join.tp.is_semi_anti() {
-                split_semi_operand_eq(&join.on)
-                    .ok_or(err)
+                split_semi_operand_eq(&join.on).ok_or(err)
             } else {
                 Err(err)
             }
-        })
-    {
+        }) {
         Ok(keys) => keys,
         Err(_) if join.tp == JoinType::Inner => {
             let mut out = Vec::with_capacity(left_rows.len().saturating_mul(right_rows.len()));

@@ -18,6 +18,11 @@ pub struct ExtendedStats {
     /// TiDB `StatsTypeCorrelation`; only that kind is accepted at DDL time.
     pub kind: String,
     pub columns: Vec<String>,
+    /// Collected correlation value (None until a successful `ANALYZE`).
+    pub stats: Option<f64>,
+    /// TiDB `mysql.stats_extended.status`: 0 created / not yet analyzed, 1
+    /// analyzed and active.
+    pub status: i64,
 }
 
 pub struct Handle {
@@ -68,6 +73,41 @@ impl Handle {
             .entry(table_id)
             .or_default()
             .push(stats);
+    }
+
+    /// Record the correlation value produced by `ANALYZE` for the named
+    /// extended statistics object.
+    pub fn set_extended_stats_value(
+        &self,
+        table_id: i64,
+        name: &str,
+        stats: Option<f64>,
+        status: i64,
+    ) {
+        let mut extended = self.extended.lock().expect("stats lock");
+        if let Some(items) = extended.get_mut(&table_id)
+            && let Some(item) = items.iter_mut().find(|s| s.name.eq_ignore_ascii_case(name))
+        {
+            item.stats = stats;
+            item.status = status;
+        }
+    }
+
+    /// Every extended statistics row `(table_id, stats)` in creation order.
+    pub fn all_extended_stats(&self) -> Vec<(i64, ExtendedStats)> {
+        let extended = self.extended.lock().expect("stats lock");
+        let mut ids: Vec<i64> = extended.keys().copied().collect();
+        ids.sort_unstable();
+        ids.into_iter()
+            .flat_map(|id| {
+                extended
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .map(move |stats| (id, stats))
+            })
+            .collect()
     }
 
     /// Drop the extended statistics called `name`; returns whether a row was

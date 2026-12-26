@@ -413,9 +413,7 @@ pub fn duration_from_signed_numeric(s: &str) -> Option<Time> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let take = |from: usize, to: usize| -> u64 {
-        digits[from..to].parse::<u64>().unwrap_or(0)
-    };
+    let take = |from: usize, to: usize| -> u64 { digits[from..to].parse::<u64>().unwrap_or(0) };
     let n = digits.len();
     let second = if n >= 2 { take(n - 2, n) } else { take(0, n) };
     let minute = if n >= 4 { take(n - 4, n - 2) } else { 0 };
@@ -505,7 +503,10 @@ fn can_fallback_to_datetime(s: &str) -> bool {
         rest = &rest[n..];
         if group < 2 {
             let mut chars = rest.chars();
-            if !chars.next().is_some_and(|c| !c.is_alphanumeric() && c != ' ') {
+            if !chars
+                .next()
+                .is_some_and(|c| !c.is_alphanumeric() && c != ' ')
+            {
                 return false;
             }
             rest = chars.as_str();

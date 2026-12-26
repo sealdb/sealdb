@@ -597,6 +597,29 @@ fn infer(expr: &ExprNode, info: &TableInfo, index_name: &str, text: &str) -> Res
             })
         }
         ExprNode::Func(f) => function_field_type(&f.name, f, info, index_name, text),
+        ExprNode::Case(c) => {
+            let mut result: Option<FieldType> = None;
+            for (_, then) in &c.when_then {
+                let ty = infer(then, info, index_name, text)?;
+                result = Some(match result {
+                    None => ty,
+                    Some(prev) => merge_case_field_type(prev, ty),
+                });
+            }
+            if let Some(else_expr) = &c.else_expr {
+                let ty = infer(else_expr, info, index_name, text)?;
+                result = Some(match result {
+                    None => ty,
+                    Some(prev) => merge_case_field_type(prev, ty),
+                });
+            }
+            result.ok_or_else(|| {
+                Error::new(
+                    ERR_FUNCTIONAL_INDEX_ON_BLOB,
+                    format!("The used storage engine cannot index the expression '{text}'"),
+                )
+            })
+        }
         ExprNode::Cast(c) => {
             let target = c.target.trim();
             // Multi-valued index part `CAST(json_col AS SIGNED ARRAY)`: the
@@ -621,6 +644,40 @@ fn infer(expr: &ExprNode, info: &TableInfo, index_name: &str, text: &str) -> Res
             ERR_FUNCTIONAL_INDEX_ON_BLOB,
             format!("The used storage engine cannot index the expression '{text}'"),
         )),
+    }
+}
+
+/// Aggregate the result types of `CASE` result branches the way
+/// `inferType4ControlFuncs` unifies them.
+fn merge_case_field_type(left: FieldType, right: FieldType) -> FieldType {
+    use sealdb_types::field_type::EvalType;
+    if left.tp == right.tp {
+        let mut out = left;
+        out.flen = out.flen.max(right.flen);
+        out.decimal = out.decimal.max(right.decimal);
+        return out;
+    }
+    match (left.eval_type(), right.eval_type()) {
+        (EvalType::Int, EvalType::Int)
+        | (EvalType::Int, EvalType::Decimal)
+        | (EvalType::Decimal, EvalType::Int)
+        | (EvalType::Int, EvalType::Real)
+        | (EvalType::Real, EvalType::Int)
+        | (EvalType::Decimal, EvalType::Real)
+        | (EvalType::Real, EvalType::Decimal) => numeric_result(&left, &right),
+        (EvalType::String, _) | (_, EvalType::String) => {
+            let mut out = if left.eval_type() == EvalType::String {
+                left
+            } else {
+                right
+            };
+            if out.flen < 0 {
+                out.flen = 0;
+            }
+            out
+        }
+        // Temporal/temporal or other combinations: keep the first branch type.
+        _ => left,
     }
 }
 

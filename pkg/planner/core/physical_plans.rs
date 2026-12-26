@@ -454,6 +454,12 @@ pub enum PhysicalPlan {
         /// Empty = no cop push.
         cop_info: String,
         est_rows: f64,
+        /// Partial aggregate pushed into one side of a join by
+        /// `tidb_opt_agg_push_down`. EXPLAIN renders it normally, but execution
+        /// folds it back into the final aggregate over the raw join rows because
+        /// the executor evaluates the outer SELECT against the raw inputs.
+        #[serde(skip)]
+        pushed_partial: bool,
     },
     StreamAgg {
         child: Box<PhysicalPlan>,
@@ -942,6 +948,7 @@ impl PhysicalPlan {
             info: info.into(),
             cop_info: String::new(),
             est_rows,
+            pushed_partial: false,
         }
     }
 
@@ -956,6 +963,7 @@ impl PhysicalPlan {
             info: info.into(),
             cop_info: cop_info.into(),
             est_rows,
+            pushed_partial: false,
         }
     }
 
