@@ -16858,7 +16858,9 @@ fn parse_partition_by(bytes: &[u8], mut i: usize) -> Result<(PartitionOption, us
         }
         PartitionType::Range => {
             // TiDB RANGE INTERVAL (…) FIRST … LAST … [NULL] [MAXVALUE].
-            if keyword_at(bytes, i, "INTERVAL") {
+            // `rewrite_interval_function` may already have renamed the
+            // `INTERVAL (` prefix to the placeholder function name.
+            if keyword_at(bytes, i, "INTERVAL") || keyword_at(bytes, i, SEALDB_INTERVAL_FN) {
                 let (opt, end) =
                     parse_range_interval(bytes, i, tp, column, columns, expr, range_columns)?;
                 return Ok((opt, end));
@@ -17007,7 +17009,12 @@ fn parse_range_interval(
     expr: Option<String>,
     range_columns: bool,
 ) -> Result<(PartitionOption, usize)> {
-    i = skip_ws(bytes, i + "INTERVAL".len());
+    let interval_kw = if keyword_at(bytes, i, "INTERVAL") {
+        "INTERVAL"
+    } else {
+        SEALDB_INTERVAL_FN
+    };
+    i = skip_ws(bytes, i + interval_kw.len());
     if i >= bytes.len() || bytes[i] != b'(' {
         return Err(Error::unsupported("INTERVAL (expr)"));
     }

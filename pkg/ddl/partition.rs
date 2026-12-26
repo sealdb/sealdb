@@ -838,6 +838,11 @@ pub fn add_partitions(
     // TiDB preprocess `checkAlterTableGrammar` rejects bad partition names
     // before the table is even resolved (1567).
     validate_partition_names(defs)?;
+    // Constant expressions in ADD PARTITION bounds (`VALUES LESS THAN (5-1)`)
+    // are folded under the session before type/range validation, as in CREATE.
+    let mut evaluated_defs = defs.to_vec();
+    evaluate_constant_bounds(&mut evaluated_defs);
+    let defs = evaluated_defs.as_slice();
     let (schema, name) = resolve_name(table, current_db)?;
     let db = is
         .schema_by_name(&schema)
