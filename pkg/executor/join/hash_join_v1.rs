@@ -932,20 +932,34 @@ fn project_using_rows_right(
         .collect()
 }
 
+/// Peel the hash-join collation-key wrapper so side classification sees the
+/// underlying expression. The wrapper stays in place for key evaluation.
+fn strip_coll_key(expr: &ExprNode) -> &ExprNode {
+    if let ExprNode::Func(func) = expr
+        && func.name.eq_ignore_ascii_case("__COLL_KEY")
+        && let Some(arg) = func.args.first()
+    {
+        return strip_coll_key(arg);
+    }
+    expr
+}
+
 fn join_on_is_equijoin(on: &ExprNode, left_schema: &[String], right_schema: &[String]) -> bool {
     match on {
         ExprNode::Binary(bin) if bin.op == Op::Eq => {
+            let left = strip_coll_key(&bin.left);
+            let right = strip_coll_key(&bin.right);
             matches!(
                 (
-                    side_in_schema(&bin.left, left_schema, right_schema),
-                    side_in_schema(&bin.right, left_schema, right_schema),
+                    side_in_schema(left, left_schema, right_schema),
+                    side_in_schema(right, left_schema, right_schema),
                 ),
                 (Some(true), Some(false)) | (Some(false), Some(true))
             )
                 // Self semi-join: both columns resolve on both sides, so the
                 // equality is still the hash key (sides split by operand order).
                 || matches!(
-                    (bin.left.as_ref(), bin.right.as_ref()),
+                    (left, right),
                     (ExprNode::Column(_), ExprNode::Column(_))
                 )
         }
@@ -1087,8 +1101,8 @@ fn split_join_eq_by_schema(
         return Err(Error::unsupported("JOIN ON must be equality"));
     }
     match (
-        side_in_schema(&bin.left, left_schema, right_schema),
-        side_in_schema(&bin.right, left_schema, right_schema),
+        side_in_schema(strip_coll_key(&bin.left), left_schema, right_schema),
+        side_in_schema(strip_coll_key(&bin.right), left_schema, right_schema),
     ) {
         (Some(true), Some(false)) => Ok((*bin.left.clone(), *bin.right.clone())),
         (Some(false), Some(true)) => Ok((*bin.right.clone(), *bin.left.clone())),
@@ -1112,8 +1126,8 @@ fn split_semi_operand_eq(on: &ExprNode) -> Option<(ExprNode, ExprNode)> {
         return None;
     };
     if !matches!(bin.op, Op::Eq | Op::NullSafeEq)
-        || !matches!(bin.left.as_ref(), ExprNode::Column(_))
-        || !matches!(bin.right.as_ref(), ExprNode::Column(_))
+        || !matches!(strip_coll_key(&bin.left), ExprNode::Column(_))
+        || !matches!(strip_coll_key(&bin.right), ExprNode::Column(_))
     {
         return None;
     }
@@ -1302,8 +1316,8 @@ fn split_join_eq(
     // keys carry the same table qualifier, so the sides are the operand order
     // (`from_in` emits `eq(outer, inner)` and `left_table` names the outer).
     if left_table.eq_ignore_ascii_case(right_table)
-        && matches!(bin.left.as_ref(), ExprNode::Column(_))
-        && matches!(bin.right.as_ref(), ExprNode::Column(_))
+        && matches!(strip_coll_key(&bin.left), ExprNode::Column(_))
+        && matches!(strip_coll_key(&bin.right), ExprNode::Column(_))
     {
         return Ok((*bin.left.clone(), *bin.right.clone()));
     }
@@ -1322,7 +1336,7 @@ fn split_join_eq(
 /// `true` = accumulated left side, `false` = the new right table.
 /// For n-table joins any table other than `right_table` lives on the left.
 fn side_of(expr: &ExprNode, _left_table: &str, right_table: &str) -> Option<bool> {
-    let ExprNode::Column(col) = expr else {
+    let ExprNode::Column(col) = strip_coll_key(expr) else {
         return None;
     };
     match col.table.as_deref() {
