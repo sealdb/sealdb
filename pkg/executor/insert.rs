@@ -4032,7 +4032,11 @@ fn next_row_handle(domain: &Domain, info: &sealdb_meta::TableInfo) -> Result<i64
         } else if info.common_handle {
             i128::from(domain.next_handle_with_cache(info.id, step)?)
         } else {
-            domain.next_auto_id_with_cache(info.id, step, 1, 1)?
+            // A strided AUTO_INCREMENT sequence allocates point-wise from the
+            // shared counter, so the hidden rowid must not reserve a cached
+            // batch that would make the next auto-increment value jump.
+            let shared_step = if auto_increment_increment() > 1 { 1 } else { step };
+            domain.next_auto_id_with_cache(info.id, shared_step, 1, 1)?
         };
         i64::try_from(next).map_err(|_| {
             Error::new(
