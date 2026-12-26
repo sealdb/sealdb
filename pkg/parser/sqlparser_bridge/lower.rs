@@ -3691,7 +3691,10 @@ fn hex_member_bytes(hex: &str) -> Option<String> {
 fn rewrite_hypo_ddl(sql: &str) -> String {
     let trimmed = sql.trim();
     let body = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
-    if body.len() >= 11 && body[..11].eq_ignore_ascii_case("alter table") {
+    if body
+        .get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case("alter table"))
+    {
         let rest = body[11..].trim_start();
         let Some((table, after_table)) = split_table_token(rest) else {
             return sql.to_string();
@@ -3718,7 +3721,10 @@ fn rewrite_hypo_ddl(sql: &str) -> String {
         };
         return format!("ALTER TABLE {table} SET (sealdb_hypo_tiflash_replica = {count})");
     }
-    if body.len() >= 5 && body[..5].eq_ignore_ascii_case("drop ") {
+    if body
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("drop "))
+    {
         let bytes = body.as_bytes();
         let after_drop = skip_ws(bytes, "DROP".len());
         if keyword_at(bytes, after_drop, "HYPO") {
@@ -3730,7 +3736,10 @@ fn rewrite_hypo_ddl(sql: &str) -> String {
         }
         return sql.to_string();
     }
-    if body.len() >= 6 && body[..6].eq_ignore_ascii_case("create") {
+    if body
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("create"))
+    {
         let lower = body.to_ascii_lowercase();
         let bytes = lower.as_bytes();
         // Find `type` followed by `hypo` as standalone words.
@@ -10377,7 +10386,10 @@ fn derived_update_alias(item: &str) -> Option<String> {
     let text = item.trim();
     let close = text.rfind(')')?;
     let mut rest = text[close + 1..].trim();
-    if rest.len() >= 2 && rest[..2].eq_ignore_ascii_case("as") {
+    if rest
+        .get(..2)
+        .is_some_and(|p| p.eq_ignore_ascii_case("as"))
+    {
         rest = rest[2..].trim_start();
     }
     let alias = rest.trim_matches('`');
@@ -10397,7 +10409,10 @@ fn is_derived_update_side(item: &str) -> bool {
         return false;
     }
     let mut alias = text[close + 1..].trim();
-    if alias.len() >= 2 && alias[..2].eq_ignore_ascii_case("as") {
+    if alias
+        .get(..2)
+        .is_some_and(|p| p.eq_ignore_ascii_case("as"))
+    {
         alias = alias[2..].trim_start();
     }
     let alias = alias.trim_matches('`');
@@ -10417,7 +10432,10 @@ fn rewrite_simple_derived_update_side(item: &str) -> Option<(String, Option<Stri
         return None;
     }
     let mut alias = text[close + 1..].trim();
-    if alias.len() >= 2 && alias[..2].eq_ignore_ascii_case("as") {
+    if alias
+        .get(..2)
+        .is_some_and(|p| p.eq_ignore_ascii_case("as"))
+    {
         alias = alias[2..].trim_start();
     }
     if alias.is_empty() || alias.split_whitespace().count() != 1 {
