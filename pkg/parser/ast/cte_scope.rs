@@ -12,8 +12,12 @@ use super::expressions::ExprNode;
 /// Push `select.with` (already merged with any outer scope) into every nested
 /// SELECT reachable from this select's expressions.
 pub fn inherit_cte_scope_in_select(select: &mut SelectStmt) {
-    let scope = select.with.clone();
-    let scope = scope.as_ref();
+    // Derived tables are lowered to `derived` CTEs, but their aliases only
+    // name a table factor in this query block. They must not leak into nested
+    // subqueries as table sources, where `FROM t` still resolves the base
+    // table (or a real CTE) rather than the outer derived alias.
+    let inherited = inherited_cte_scope(select.with.as_ref());
+    let scope = inherited.as_ref();
     for field in &mut select.fields {
         inherit_cte_in_expr(&mut field.expr, scope);
     }
@@ -35,6 +39,19 @@ pub fn inherit_cte_scope_in_select(select: &mut SelectStmt) {
     if let Some(item) = select.from_item.as_mut() {
         inherit_cte_in_from_item(item, scope);
     }
+}
+
+/// Scope visible to nested SELECTs: real CTE definitions only.
+fn inherited_cte_scope(with: Option<&WithClause>) -> Option<WithClause> {
+    let with = with?;
+    let ctes: Vec<_> = with.ctes.iter().filter(|cte| !cte.derived).cloned().collect();
+    if ctes.is_empty() {
+        return None;
+    }
+    Some(WithClause {
+        is_recursive: with.is_recursive,
+        ctes,
+    })
 }
 
 /// Attach `outer` to `select.with`: inner definitions win on shadowed names.
@@ -154,7 +171,7 @@ fn inherit_cte_in_result_set(query: &mut super::ResultSetNode, scope: Option<&Wi
                 (None, inner) => inner,
             };
             set.with = merged;
-            let scope = set.with.clone();
+            let scope = inherited_cte_scope(set.with.as_ref());
             if let Some(outer) = scope.as_ref() {
                 merge_cte_scope(&mut set.first, outer);
             }

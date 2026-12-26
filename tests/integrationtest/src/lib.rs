@@ -337,7 +337,10 @@ fn statement_completed(line: &str) -> bool {
         i += 1;
     }
     let Some(pos) = last_semi else {
-        return false;
+        // Some upstream cases end in a trailing `-- ...;` comment whose
+        // apostrophe or semicolon confuses quote scanning; mysql-tester still
+        // terminates the statement when the line ends with `;`.
+        return line.trim_end().ends_with(';');
     };
     let rest = line[pos + 1..].trim();
     rest.is_empty() || rest.starts_with('#') || rest.starts_with("--")

@@ -23151,6 +23151,11 @@ fn unique_index_eq_point(
         .iter()
         .map(|part| value_of(&super::expr_index::part_key(info, part)).unwrap_or(Datum::Null))
         .collect();
+    // Unique indexes allow multiple rows with NULL key parts (`(NULL, 1, 1)`
+    // twice), so a NULL point is an index range, never a single point get.
+    if values.iter().any(Datum::is_null) {
+        return None;
+    }
     let partition_names = tuple_partition_names(
         info,
         &index_columns,
@@ -23228,6 +23233,12 @@ fn dnf_unique_point(
         }) {
             tuples.push(tuple);
         }
+    }
+    if tuples
+        .iter()
+        .any(|tuple| tuple.iter().any(Datum::is_null))
+    {
+        return None;
     }
     let hits: Vec<bool> = tuples
         .iter()
@@ -23588,6 +23599,12 @@ fn in_list_plan(
             && local_index_point_allowed(select, from, info, idx, prune_mode)
     })?;
     let key_tuples = row_in_part_tuples(info, index, &names, &tuples)?;
+    if key_tuples
+        .iter()
+        .any(|tuple| tuple.iter().any(Datum::is_null))
+    {
+        return None;
+    }
     let keys = super::expr_index::part_keys(info, index);
     let hits: Vec<bool> = key_tuples
         .iter()

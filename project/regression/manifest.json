@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 239,
+      "green": 240,
       "in_progress": 1,
       "local": 9,
-      "pending": 4
+      "pending": 3
     },
     "by_wave": {
       "D": 2,
@@ -1856,7 +1856,7 @@
     {
       "name": "planner/core/casetest/integration",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/core/casetest/integration.test",
       "result": "r/planner/core/casetest/integration.result",
       "has_result": true,

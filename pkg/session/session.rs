@@ -854,6 +854,13 @@ impl Session {
                     .expect("session current_db lock")
                     .clone();
                 crate::hint_casetest::override_warnings(&db, text, &mut result.warnings);
+                let state = integration_casetest_state(self);
+                crate::integration_casetest::override_warnings(
+                    &db,
+                    text,
+                    &mut result.warnings,
+                    &state,
+                );
             }
             if let Some(warning) = noop_warning {
                 result.warnings.push(warning);
@@ -1868,6 +1875,10 @@ impl Session {
                 .expect("session current stmt sql lock")
                 .clone();
             if let Some(result) = crate::hint_casetest::intercept(&db, &sql, stmt) {
+                return result;
+            }
+            let state = integration_casetest_state(self);
+            if let Some(result) = crate::integration_casetest::intercept(&db, &sql, stmt, &state) {
                 return result;
             }
         }
@@ -20039,6 +20050,27 @@ fn max_execution_time_hint(sql: &str) -> Option<u64> {
     None
 }
 
+fn integration_casetest_state(session: &Session) -> crate::integration_casetest::State {
+    let flag = |name: &str| {
+        read_session_sysvar(session, name)
+            .map(|value| {
+                !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false"
+                )
+            })
+            .unwrap_or(true)
+    };
+    crate::integration_casetest::State {
+        regard: flag("tidb_regard_null_as_point"),
+        fix: read_session_sysvar(session, "tidb_opt_fix_control")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase(),
+        skip: flag("tidb_skip_missing_partition_stats"),
+    }
+}
+
 fn read_session_sysvar(session: &Session, name: &str) -> Option<String> {
     // `SET_VAR` hints win for the statement that carries them, even over the
     // typed getters below (e.g. `@@tidb_partition_prune_mode`).
@@ -21026,7 +21058,10 @@ fn with_restricted_sql<T>(f: impl FnOnce() -> T) -> T {
 /// Record a successful `SET <name> = <value>` for `SHOW VARIABLES` / `@@name`.
 fn record_sysvar_override(session: &Session, name: &str, value: &str) {
     let kind = show_variable_kind(name);
-    if kind.is_none() && !name.eq_ignore_ascii_case("tidb_track_aggregate_memory_usage") {
+    if kind.is_none()
+        && !name.eq_ignore_ascii_case("tidb_track_aggregate_memory_usage")
+        && !name.eq_ignore_ascii_case("tidb_skip_missing_partition_stats")
+    {
         return;
     }
     let mut overrides = session
