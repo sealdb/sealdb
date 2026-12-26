@@ -518,7 +518,18 @@ fn can_fallback_to_datetime(s: &str) -> bool {
 /// TiDB `docs/../types.ParseDuration` after a failed `matchDuration`: parse the
 /// whole value as DATETIME/DATE and convert its clock to a TIME.
 fn duration_from_datetime_text(s: &str) -> Option<Time> {
-    let dt = parse_datetime_lenient(s).ok()?;
+    let dt = parse_datetime_lenient(s).ok().or_else(|| {
+        // Compact 12/14-digit numeric datetime with an optional fraction
+        // (`20200805111307.111`) has no separators for the lenient parser.
+        let whole = s.split('.').next().unwrap_or(s);
+        if (whole.len() == 12 || whole.len() == 14)
+            && whole.bytes().all(|b| b.is_ascii_digit())
+        {
+            datetime_from_numeric_string(whole, TimeType::Datetime)
+        } else {
+            None
+        }
+    })?;
     Some(Time {
         year: 0,
         month: 0,
@@ -721,8 +732,16 @@ pub fn parse_duration_string(s: &str) -> Option<Time> {
 /// duration as DATETIME for 12/14 digit or dated text and keeps its clock.
 pub fn parse_duration_string_truncated(s: &str) -> Option<(Time, bool)> {
     let trimmed = s.trim();
-    if let Some(found) = match_duration(trimmed) {
-        return Some(found);
+    if let Some((time, truncated)) = match_duration(trimmed) {
+        // TiDB's `matchDuration` reports truncation/overflow as an error, so
+        // `ParseDuration` retries 12/14-digit and dated literals as DATETIME
+        // (keeping the clock part) before surfacing the truncation warning.
+        if truncated && can_fallback_to_datetime(trimmed)
+            && let Some(time) = duration_from_datetime_text(trimmed)
+        {
+            return Some((time, false));
+        }
+        return Some((time, truncated));
     }
     if !can_fallback_to_datetime(trimmed) {
         return None;

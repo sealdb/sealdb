@@ -889,9 +889,34 @@ impl Datum {
                                     } else {
                                         format!("{v}")
                                     };
+                                // TiDB `convertToMysqlDuration`: a numeric value
+                                // whose integer part exceeds TIME's max HHMMSS
+                                // (but is below a 11-digit DATETIME) is reported as
+                                // `Incorrect time value` (ErrWrongValue, 1292).
+                                let time_num = *v as i64;
+                                if (time_num > 8_385_959 && time_num < 10_000_000_000)
+                                    || time_num < -8_385_959
+                                {
+                                    return Err(Error::new(
+                                        ERR_TRUNCATED_WRONG_VALUE,
+                                        format!("Incorrect time value: '{rendered}'"),
+                                    ));
+                                }
                                 crate::time::parse_duration_string(&rendered)
                             }
-                            Datum::Decimal(d) => crate::time::parse_duration_string(&d.to_string()),
+                            Datum::Decimal(d) => {
+                                let rendered = d.to_string();
+                                let time_num = d.to_i64().unwrap_or(0);
+                                if (time_num > 8_385_959 && time_num < 10_000_000_000)
+                                    || time_num < -8_385_959
+                                {
+                                    return Err(Error::new(
+                                        ERR_TRUNCATED_WRONG_VALUE,
+                                        format!("Incorrect time value: '{rendered}'"),
+                                    ));
+                                }
+                                crate::time::parse_duration_string(&rendered)
+                            }
                             _ => crate::time::parse_duration_string(
                                 text.split('.').next().unwrap_or("0"),
                             ),

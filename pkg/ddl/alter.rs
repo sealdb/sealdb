@@ -4134,7 +4134,15 @@ fn json_temporal_source(bytes: &[u8], ft: &FieldType) -> Result<sealdb_types::Da
                     ),
                 ));
             }
-            Ok(sealdb_types::Datum::Bytes(raw.into_bytes()))
+            let kind = match ft.tp {
+                sealdb_types::field_type::TYPE_DATE => "date",
+                sealdb_types::field_type::TYPE_TIMESTAMP => "timestamp",
+                _ => "datetime",
+            };
+            Err(Error::new(
+                sealdb_errno::ERR_TRUNCATED_WRONG_VALUE,
+                format!("Incorrect {kind} value: '{}'", sealdb_errno::error_value(&raw)),
+            ))
         }
     }
 }

@@ -3623,6 +3623,19 @@ fn cast_enum_set(v: &Datum, ft: &FieldType, col: &str) -> Result<Datum> {
     let mut bits: u64 = 0;
     let numeric_value = match v {
         Datum::Bit(_) => None,
+        Datum::Bytes(bytes) => {
+            // TiDB `ParseSet` tries member names before treating the string as
+            // a numeric bitmask (`SET('123', ...)` accepts `'123'` as a name).
+            let s = String::from_utf8_lossy(bytes);
+            let matches_all_labels = !s.is_empty()
+                && s.split(',')
+                    .all(|part| label_index(elems, part).is_some());
+            if matches_all_labels {
+                None
+            } else {
+                numeric_form(v)
+            }
+        }
         _ => numeric_form(v),
     };
     if let Some(n) = numeric_value {
