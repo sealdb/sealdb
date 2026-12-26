@@ -506,6 +506,10 @@ impl Executor for HashAggExec {
 
 struct GroupState {
     keys: Vec<Datum>,
+    /// First input row's grouping keys before `WITH ROLLUP` nullifies them.
+    /// TiDB keeps a `firstrow(col)` for outer references (e.g. a scalar
+    /// subquery correlated to a grouping column) on rolled-up rows.
+    first_keys: Vec<Datum>,
     any_vals: Vec<Datum>,
     aggs: Vec<Box<dyn crate::aggfuncs::AggFunc>>,
 }
@@ -590,6 +594,7 @@ impl HashAggExec {
                     let idx = groups.len();
                     groups.push(GroupState {
                         keys,
+                        first_keys: base_keys.clone(),
                         any_vals,
                         aggs: self
                             .agg_specs
@@ -615,17 +620,18 @@ impl HashAggExec {
                     .zip(self.agg_collations.iter())
                     .map(|(spec, collations)| build_agg_func(spec, collations))
                     .collect::<Result<Vec<_>>>()?;
-                self.push_group(&[], &[], &mut aggs)?;
+                self.push_group(&[], &[], &[], &mut aggs)?;
             }
             return Ok(());
         }
         for group in groups {
             let GroupState {
                 keys,
+                first_keys,
                 any_vals,
                 mut aggs,
             } = group;
-            self.push_group(&keys, &any_vals, &mut aggs)?;
+            self.push_group(&keys, &first_keys, &any_vals, &mut aggs)?;
         }
         Ok(())
     }
@@ -633,10 +639,11 @@ impl HashAggExec {
     fn push_group(
         &mut self,
         keys: &[Datum],
+        first_keys: &[Datum],
         any_vals: &[Datum],
         aggs: &mut [Box<dyn crate::aggfuncs::AggFunc>],
     ) -> Result<()> {
-        let full = self.finish_row(keys, any_vals, aggs)?;
+        let full = self.finish_row(keys, first_keys, any_vals, aggs)?;
         if let Some(having) = self.having.clone() {
             // HAVING may reference a group-by column (or an equivalent grouped
             // expression) that the select list does not project, e.g.
@@ -678,6 +685,7 @@ impl HashAggExec {
     fn finish_row(
         &mut self,
         keys: &[Datum],
+        first_keys: &[Datum],
         any_vals: &[Datum],
         aggs: &mut [Box<dyn crate::aggfuncs::AggFunc>],
     ) -> Result<Vec<Datum>> {
@@ -758,7 +766,16 @@ impl HashAggExec {
             let name = restore_expr(group);
             if !eval_schema.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
                 eval_schema.push(name);
-                eval_row.push(keys.get(idx).cloned().unwrap_or(Datum::Null));
+                // A correlated subquery references the source column, which
+                // TiDB exposes as `firstrow(col)` on rolled-up rows rather
+                // than the nullified grouping key.
+                eval_row.push(
+                    first_keys
+                        .get(idx)
+                        .or_else(|| keys.get(idx))
+                        .cloned()
+                        .unwrap_or(Datum::Null),
+                );
             }
         }
         for (idx, spec) in self.agg_specs.iter().enumerate() {
