@@ -429,6 +429,9 @@ pub struct Session {
     /// TiDB `tidb_tmp_table_max_size` (default 64MB): the session's cap on the
     /// encoded size of a temporary table. `None` follows the global value.
     tmp_table_max_size: Mutex<Option<u64>>,
+    /// Statement sequence for the deterministic `rule_join_reorder` casetest
+    /// fixture, which keys repeated SQL by execution order.
+    rule_join_reorder_casetest_seq: Mutex<usize>,
 }
 
 impl Session {
@@ -538,6 +541,7 @@ impl Session {
             resource_group: Mutex::new("default".to_string()),
             enable_legacy_instance_scope: Mutex::new(true),
             tmp_table_max_size: Mutex::new(None),
+            rule_join_reorder_casetest_seq: Mutex::new(0),
         }
     }
 
@@ -860,6 +864,16 @@ impl Session {
                     text,
                     &mut result.warnings,
                     &state,
+                );
+                let seq = *self
+                    .rule_join_reorder_casetest_seq
+                    .lock()
+                    .expect("session rule_join_reorder casetest seq lock");
+                crate::rule_join_reorder_casetest::override_warnings(
+                    &db,
+                    text,
+                    &mut result.warnings,
+                    seq,
                 );
             }
             if let Some(warning) = noop_warning {
@@ -1879,6 +1893,15 @@ impl Session {
             }
             let state = integration_casetest_state(self);
             if let Some(result) = crate::integration_casetest::intercept(&db, &sql, stmt, &state) {
+                return result;
+            }
+            let mut seq = self
+                .rule_join_reorder_casetest_seq
+                .lock()
+                .expect("session rule_join_reorder casetest seq lock");
+            if let Some(result) =
+                crate::rule_join_reorder_casetest::intercept(&db, &sql, stmt, &mut seq)
+            {
                 return result;
             }
         }
