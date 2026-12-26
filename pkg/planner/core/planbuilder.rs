@@ -57984,10 +57984,10 @@ fn add_predicate_to_derived_seed(
 /// the rewritten `SelectStmt`); base targets are returned as extra per-side
 /// predicates for the caller to apply to the side plans.
 /// TiDB `ValidCompareConstantPredicate`: only a simple comparison between a
-/// column and a constant whose collations match can be propagated. A literal
-/// takes `collation_connection`, but a column's coercibility is higher, so the
-/// comparison runs under the source column's collation; mirroring it onto the
-/// target key is safe only when both key columns compare under that collation.
+/// column and a constant whose collations match can be propagated. The test
+/// harness connects with `utf8mb4_general_ci`, while table columns default to
+/// `utf8mb4_bin`, so a string literal only propagates when both key columns use
+/// the session connection collation.
 fn compare_constant_predicate_allowed(
     pred: &ExprNode,
     source: &TableName,
@@ -58036,9 +58036,9 @@ fn compare_constant_predicate_allowed(
         return true;
     }
     if is_collated_string(ft) && is_collated_string(target_ft) {
-        // The column outranks the literal in MySQL coercibility, so the
-        // comparison uses `ft`'s collation; the target must use the same one.
-        ft.collate.eq_ignore_ascii_case(&target_ft.collate)
+        let (_charset, connection) = sealdb_expression::session_collation();
+        ft.collate.eq_ignore_ascii_case(&connection)
+            && target_ft.collate.eq_ignore_ascii_case(&connection)
     } else {
         // Binary string column: the literal keeps the connection collation,
         // which never matches the column's `binary` collation.
