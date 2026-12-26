@@ -847,6 +847,7 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     // sqlparser mis-tokenizes a trailing `e` as the start of an exponent. Quote
     // such tokens as identifiers before parsing.
     let rewritten = rewrite_numeric_prefixed_identifiers(&rewritten);
+    let rewritten = quote_definer_accounts(&rewritten);
     // MySQL `SET @v := expr`: sqlparser's SET grammar only knows `=` / `TO`.
     let rewritten = rewrite_set_assign_operator(&rewritten);
     // MySQL `SET CHARACTER SET <charset>` (no sqlparser grammar).
@@ -10229,6 +10230,174 @@ fn rewrite_numeric_prefixed_identifiers(sql: &str) -> String {
         i += ch_len;
     }
     out
+}
+
+/// MySQL's tokenizer treats `@` as an identifier character, so an unquoted
+/// `user@host` collapses into one identifier, while a backtick-quoted user
+/// followed by an unquoted `@host` is rejected at `@`. Quote both unquoted
+/// account parts in `DEFINER = user@host` so sqlparser yields `UserHost`.
+fn quote_definer_accounts(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let start = i;
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                i += 1;
+                if c == b'\\' && quote == b'\'' && i < bytes.len() {
+                    i += 1;
+                } else if c == quote {
+                    if i < bytes.len() && bytes[i] == quote {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        if b == b'`' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                i += 1;
+                if c == b'`' {
+                    if i < bytes.len() && bytes[i] == b'`' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        if (b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-') || b == b'#' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        if keyword_at(bytes, i, "DEFINER") {
+            let mut k = skip_ws(bytes, i + "DEFINER".len());
+            if k < bytes.len() && bytes[k] == b'=' {
+                k = skip_ws(bytes, k + 1);
+                let user_start = k;
+                let user_quoted = k < bytes.len() && matches!(bytes[k], b'\'' | b'"' | b'`');
+                if user_quoted {
+                    let q = bytes[k];
+                    k += 1;
+                    while k < bytes.len() {
+                        if bytes[k] == b'\\' && q == b'\'' && k + 1 < bytes.len() {
+                            k += 2;
+                            continue;
+                        }
+                        if bytes[k] == q {
+                            k += 1;
+                            if k < bytes.len() && bytes[k] == q {
+                                k += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        k += 1;
+                    }
+                } else {
+                    while k < bytes.len() && is_definer_account_byte(bytes[k]) {
+                        k += 1;
+                    }
+                }
+                if k > user_start {
+                    let at = skip_ws(bytes, k);
+                    if at < bytes.len() && bytes[at] == b'@' {
+                        let host_start = skip_ws(bytes, at + 1);
+                        let mut host_end = host_start;
+                        let host_quoted = host_start < bytes.len()
+                            && matches!(bytes[host_start], b'\'' | b'"' | b'`');
+                        if host_quoted {
+                            let q = bytes[host_start];
+                            host_end += 1;
+                            while host_end < bytes.len() {
+                                if bytes[host_end] == b'\\'
+                                    && q == b'\''
+                                    && host_end + 1 < bytes.len()
+                                {
+                                    host_end += 2;
+                                    continue;
+                                }
+                                if bytes[host_end] == q {
+                                    host_end += 1;
+                                    if host_end < bytes.len() && bytes[host_end] == q {
+                                        host_end += 1;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                                host_end += 1;
+                            }
+                        } else {
+                            while host_end < bytes.len() && is_definer_account_byte(bytes[host_end])
+                            {
+                                host_end += 1;
+                            }
+                        }
+                        if host_end > host_start {
+                            out.push_str(&sql[i..user_start]);
+                            if user_quoted {
+                                out.push_str(&sql[user_start..k]);
+                            } else {
+                                out.push('`');
+                                out.push_str(&sql[user_start..k]);
+                                out.push('`');
+                            }
+                            out.push_str(&sql[k..at]);
+                            out.push('@');
+                            out.push_str(&sql[at + 1..host_start]);
+                            if host_quoted {
+                                out.push_str(&sql[host_start..host_end]);
+                            } else {
+                                out.push('`');
+                                out.push_str(&sql[host_start..host_end]);
+                                out.push('`');
+                            }
+                            i = host_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch_len = sql[i..].chars().next().map_or(1, |c| c.len_utf8());
+        out.push_str(&sql[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+fn is_definer_account_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'%' | b'.' | b'-')
 }
 
 fn rewrite_begin_pessimistic(sql: &str) -> (String, Vec<bool>) {
