@@ -855,6 +855,86 @@ fn incorrect(kind: &str, s: &str) -> Error {
     )
 }
 
+/// Whether TiDB's string-to-datetime parser fails with a `strconv` syntax or
+/// range error (8034 in vectorized CAST) instead of using dynamic `ErrWrongValue`
+/// (1292), mirroring the separator split in `types.ParseDateFormat`.
+pub fn datetime_cast_uses_syntax_error(s: &str) -> bool {
+    let is_punct = |b: u8| {
+        matches!(
+            b,
+            0x21..=0x2F | 0x3A..=0x40 | 0x5B..=0x60 | 0x7B..=0x7E
+        )
+    };
+    let trimmed = s.trim();
+    let bytes = trimmed.as_bytes();
+    // TiDB `splitDateTime` peels a fractional-seconds suffix before splitting
+    // the date/time separators.
+    let mut frac_idx = None;
+    for i in (0..bytes.len()).rev() {
+        let b = bytes[i];
+        if b != b'+' && b != b'-' && is_punct(b) {
+            if b == b'.' {
+                frac_idx = Some(i);
+            }
+            break;
+        }
+    }
+    let trimmed = match frac_idx {
+        Some(mut cut) if cut > 0 => {
+            while cut > 0 && is_punct(bytes[cut - 1]) {
+                cut -= 1;
+            }
+            &trimmed[..cut]
+        }
+        _ => trimmed,
+    };
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    let is_sep = |b: u8, prev_parts: usize| {
+        is_punct(b)
+            || (prev_parts == 2
+                && matches!(
+                    b,
+                    b'T' | b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r'
+                ))
+            || (prev_parts > 4 && !b.is_ascii_digit())
+    };
+    let mut seps: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut i = 1usize;
+    while i + 1 < bytes.len() {
+        if is_sep(bytes[i], seps.len()) {
+            let prev_parts = seps.len();
+            seps.push(&trimmed[start..i]);
+            start = i + 1;
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if !is_sep(bytes[j], prev_parts) {
+                    break;
+                }
+                start += 1;
+                i += 1;
+                j += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if !bytes[i].is_ascii_digit() {
+            return false;
+        }
+        i += 1;
+    }
+    seps.push(&trimmed[start..]);
+    // TiDB cases 3..6 call `scanTimeArgs`, whose `strconv.Atoi` failure is
+    // returned verbatim; vectorized CAST maps it to ErrIncorrectDatetimeValue.
+    matches!(seps.len(), 3..=6)
+        && seps
+            .iter()
+            .any(|part| part.is_empty() || part.parse::<i32>().is_err())
+}
+
 /// TiDB `timestampPattern` (expression/builtin_time.go).
 fn timestamp_pattern_ok(s: &str) -> bool {
     let s = s.trim();

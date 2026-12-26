@@ -78,7 +78,8 @@ pub const ERR_TRUNCATED_WRONG_VALUE: i32 = 1292;
 /// MySQL `ER_WRONG_VALUE_FOR_TYPE` (1411): `STR_TO_DATE` rejects a value under
 /// `NO_ZERO_DATE`.
 pub const ERR_WRONG_VALUE_FOR_TYPE: i32 = 1411;
-/// TiDB's constant-folded `CAST(<literal> AS DATE)` invalid-date warning.
+/// TiDB's vectorized CAST warning for a `strconv` syntax/range error while
+/// parsing a constant temporal string (const-folded `CAST(<literal> AS DATE)`).
 pub const ERR_TRUNCATED_WRONG_VALUE_CAST: i32 = 8034;
 /// MySQL `ER_DUPLICATED_VALUE_IN_TYPE`: duplicate member in ENUM/SET (1291).
 pub const ERR_DUPLICATED_VALUE_IN_TYPE: i32 = 1291;

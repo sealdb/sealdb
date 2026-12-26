@@ -4003,10 +4003,13 @@ fn next_row_handle(domain: &Domain, info: &sealdb_meta::TableInfo) -> Result<i64
     // has no `AUTO_INCREMENT` column: TiDB still allocates its hidden row ids
     // in the default 30,000-id cache batches (`AUTO_ID_CACHE=1` only applies to
     // auto-increment columns, not row ids).
+    let has_auto_increment = info.columns.iter().any(|c| c.auto_increment);
     let step = if info.temporary {
         1
-    } else if info.columns.iter().any(|c| c.auto_increment) {
-        info.auto_id_cache.unwrap_or(1)
+    } else if has_auto_increment {
+        // The hidden rowid allocator shares the AUTO_INCREMENT column's chunk
+        // batch size, including its 30,000 default when AUTO_ID_CACHE is unset.
+        info.auto_id_cache.unwrap_or(AUTO_ID_CACHE_DEFAULT)
     } else {
         info.auto_id_cache
             .filter(|&cache| cache > 1)
@@ -4016,14 +4019,18 @@ fn next_row_handle(domain: &Domain, info: &sealdb_meta::TableInfo) -> Result<i64
         // TiDB `SHARD_ROW_ID_BITS`: heap-table row ids embed a shard prefix that
         // changes every `tidb_shard_allocate_step` rows of a batch.
         domain.next_sharded_handle(info.id, info.shard_row_id_bits)
-    } else if info.columns.iter().any(|c| c.auto_increment) {
+    } else if has_auto_increment {
         // `AUTO_ID_CACHE=1` gives every column its own allocator, so the
         // hidden rowid advances sequentially instead of sharing the
         // `AUTO_INCREMENT` column's counter. With a shared cache (the default
-        // and `AUTO_ID_CACHE > 1`) the hidden rowid and the auto-increment
-        // column draw from the same chunked allocator.
+        // and `AUTO_ID_CACHE > 1`) a heap table's hidden rowid and its
+        // auto-increment column draw from the same chunked allocator. A common
+        // (clustered non-integer) handle keeps its own row-id allocator so it
+        // does not consume AUTO_INCREMENT values.
         let next = if info.auto_id_cache == Some(1) {
             domain.next_row_id_point(info.id)?
+        } else if info.common_handle {
+            i128::from(domain.next_handle_with_cache(info.id, step)?)
         } else {
             domain.next_auto_id_with_cache(info.id, step, 1, 1)?
         };

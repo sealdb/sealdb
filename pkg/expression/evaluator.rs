@@ -14340,6 +14340,13 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
                             | sealdb_types::field_type::TYPE_DATETIME
                             | sealdb_types::field_type::TYPE_TIMESTAMP
                     )
+                    && matches!(
+                        &value,
+                        Datum::Bytes(bytes)
+                            if sealdb_types::time::datetime_cast_uses_syntax_error(
+                                &String::from_utf8_lossy(bytes)
+                            )
+                    )
                 {
                     sealdb_errno::ERR_TRUNCATED_WRONG_VALUE_CAST
                 } else {
