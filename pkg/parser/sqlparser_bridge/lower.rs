@@ -10198,7 +10198,19 @@ fn rewrite_numeric_prefixed_identifiers(sql: &str) -> String {
                             && (bytes[j] == b'+' || bytes[j] == b'-')
                             && bytes[j + 1].is_ascii_digit()
                     };
-                    if !(is_hex_bin || is_bin || is_exp || is_trailing_exp_sign) {
+                    // A digit-led word followed by `(` is a function call in
+                    // TiDB; leave it unquoted so sqlparser splits it and
+                    // `tidb_parse_error` can report TiDB's error position.
+                    let followed_by_paren = {
+                        let mut k = j;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        k < bytes.len() && bytes[k] == b'('
+                    };
+                    if !(is_hex_bin || is_bin || is_exp || is_trailing_exp_sign)
+                        && !followed_by_paren
+                    {
                         out.push('`');
                         out.push_str(tok);
                         out.push('`');
