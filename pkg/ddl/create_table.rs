@@ -2788,6 +2788,7 @@ fn check_expr_has_subquery(expr: &ExprNode) -> bool {
 /// Builtin functions whose result TiDB types as boolean.
 fn check_bool_function(name: &str) -> bool {
     [
+        "regexp",
         "regexp_like",
         "json_valid",
         "json_contains",
@@ -4102,7 +4103,7 @@ fn parse_len_i64(type_name: &str) -> Option<i64> {
 
 /// `ENUM` / `SET` reject a member list with duplicates (MySQL 1291). A
 /// case-insensitive collation makes `'e'` and `'E'` the same member.
-fn validate_enum_set_members(col_name: &str, ft: &FieldType) -> Result<()> {
+pub(crate) fn validate_enum_set_members(col_name: &str, ft: &FieldType) -> Result<()> {
     let kind = match ft.tp {
         sealdb_types::field_type::TYPE_ENUM => "ENUM",
         sealdb_types::field_type::TYPE_SET => "SET",
@@ -4111,20 +4112,19 @@ fn validate_enum_set_members(col_name: &str, ft: &FieldType) -> Result<()> {
     let Some(elems) = &ft.elems else {
         return Ok(());
     };
-    let ci = ft.collate.ends_with("_ci") || ft.collate == "gbk_chinese_ci";
-    let mut seen = std::collections::HashSet::new();
+    let mode = sealdb_util::collate::CollateMode::from_name(&ft.collate);
+    let mut seen: Vec<&str> = Vec::new();
     for elem in elems {
-        let key = if ci {
-            elem.to_ascii_lowercase()
-        } else {
-            elem.clone()
-        };
-        if !seen.insert(key) {
+        if seen.iter().any(|prev| {
+            sealdb_util::collate::compare_bytes(mode, prev.as_bytes(), elem.as_bytes())
+                == std::cmp::Ordering::Equal
+        }) {
             return Err(Error::new(
                 ERR_DUPLICATED_VALUE_IN_TYPE,
                 format!("Column '{col_name}' has duplicated value '{elem}' in {kind}"),
             ));
         }
+        seen.push(elem);
     }
     Ok(())
 }
@@ -4199,6 +4199,11 @@ fn parse_elems_with_binary(type_name: &str) -> Result<(Vec<String>, Vec<bool>)> 
             member.starts_with(sealdb_parser::sqlparser_bridge::lower::BINARY_ELEM_MARKER);
         if is_binary {
             member.remove(0);
+        } else {
+            // MySQL strips trailing spaces from ENUM/SET member values.
+            while member.ends_with(' ') {
+                member.pop();
+            }
         }
         out.push(member);
         binary.push(is_binary);

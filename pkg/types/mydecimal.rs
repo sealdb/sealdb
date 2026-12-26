@@ -449,6 +449,23 @@ impl MyDecimal {
         )
     }
 
+    /// Decimal remainder (MySQL `DecimalMod`): the result keeps the wider
+    /// operand scale and the sign of the dividend (`2.4 MOD 1.1` is `0.2`,
+    /// `13 MOD 0.01` is `0.00`).
+    pub fn checked_rem(&self, other: &Self) -> Option<Self> {
+        if other.digits.chars().all(|c| c == '0' || c == '.') {
+            return None;
+        }
+        let (int1, frac1) = self.int_frac();
+        let (int2, frac2) = other.int_frac();
+        let scale = frac1.len().max(frac2.len());
+        let a = format!("{int1}{frac1:0<scale$}");
+        let b = format!("{int2}{frac2:0<scale$}");
+        let (_, rem) = udivmod(&a, &b);
+        let result = Self::from_unscaled(self.negative, &rem, scale);
+        Some(result.set_result_frac(scale as i32))
+    }
+
     fn int_frac(&self) -> (String, String) {
         match self.digits.split_once('.') {
             Some((int, frac)) => (int.to_string(), frac.to_string()),
@@ -490,6 +507,17 @@ impl MyDecimal {
             .split_once('.')
             .map(|(_, frac)| frac.len() as i32)
             .unwrap_or(0)
+    }
+
+    /// Number of digits in the integer part (ignoring leading zeros).
+    pub fn integer_digits(&self) -> usize {
+        let int_part = self
+            .digits
+            .split_once('.')
+            .map(|(int, _)| int)
+            .unwrap_or(&self.digits);
+        let trimmed = int_part.trim_start_matches('0');
+        if trimmed.is_empty() { 0 } else { trimmed.len() }
     }
 }
 

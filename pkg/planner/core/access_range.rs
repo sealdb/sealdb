@@ -213,7 +213,7 @@ fn truncate_like_prefix(pos: usize, bytes: &[u8], index: &IndexInfo) -> Vec<u8> 
 }
 
 /// TiDB's end-key bump: increment the last non-0xFF byte and drop the tail.
-fn bump_sort_key(key: &[u8]) -> Vec<u8> {
+pub(crate) fn bump_sort_key(key: &[u8]) -> Vec<u8> {
     let mut end = key.to_vec();
     for i in (0..end.len()).rev() {
         if end[i] != 0xFF {
@@ -582,7 +582,7 @@ fn cut_datum_prefix(
 /// `likeFuncReserve`). Exact literals and full-length trailing `%` under NO PAD
 /// collations are fully covered by the range; prefix indexes, PAD SPACE
 /// collations, `_` and interior/last `%` need the residual filter.
-fn like_condition_reserved(
+pub(crate) fn like_condition_reserved(
     pattern: &pseudo::LikePattern,
     full_key_part: bool,
     field_type: &sealdb_types::FieldType,

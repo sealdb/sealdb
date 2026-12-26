@@ -905,7 +905,25 @@ fn eval_scalar_subquery(
     cache: &mut HashMap<String, QueryResult>,
 ) -> Result<Datum> {
     let inner = bind_result_set(&sub.query, ctx)?;
+    if std::env::var_os("SEALDB_DEBUG_SUBQ").is_some() {
+        eprintln!(
+            "SUBQ outer_schema={:?} outer_row={:?} bound={:?}",
+            ctx.outer_schema,
+            ctx.outer_row.iter().map(|d| d.display()).collect::<Vec<_>>(),
+            restore_result_set(&inner)
+        );
+    }
     let result = run_result_set(&inner, ctx, cache)?;
+    if std::env::var_os("SEALDB_DEBUG_SUBQ").is_some() {
+        eprintln!(
+            "SUBQ result rows={:?}",
+            result
+                .rows
+                .iter()
+                .map(|r| r.iter().map(|d| d.display()).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
+    }
     if result.rows.len() > 1 {
         return Err(Error::new(
             ERR_SUBQUERY_NO_1_ROW,
@@ -1292,6 +1310,11 @@ fn bind_select_with_cte_schemas(
             inner_cols.extend(cte_output_names(cte));
         }
     }
+    if let Some(with) = &ctx.outer_with {
+        for cte in &with.ctes {
+            inner_cols.extend(cte_columns_with(cte, with, ctx));
+        }
+    }
     let mut out = select.clone();
     // Attach outer WITH when the subquery references those CTEs (no_decorrelate
     // EXISTS over a WITH recursive cte1 defined on the outer SELECT).
@@ -1303,7 +1326,7 @@ fn bind_select_with_cte_schemas(
     };
     if let Some(with) = &out.with {
         for cte in &with.ctes {
-            inner_cols.extend(cte_output_names(cte));
+            inner_cols.extend(cte_columns_with(cte, with, ctx));
         }
     }
     out.fields = select
@@ -1408,6 +1431,22 @@ fn cte_output_names(cte: &CommonTableExpression) -> Vec<String> {
     names
 }
 
+fn cte_columns_with(
+    cte: &CommonTableExpression,
+    with: &WithClause,
+    ctx: &ApplyCtx,
+) -> Vec<String> {
+    if !cte.col_name_list.is_empty() {
+        return cte.col_name_list.clone();
+    }
+    let mut query = (*cte.query).clone();
+    query.with = with.body_scope(&cte.name);
+    if query.with.is_none() && !with.ctes.iter().all(|c| c.name.eq_ignore_ascii_case(&cte.name)) {
+        query.with = Some(with.clone());
+    }
+    crate::builder::query_output_column_names(&query, &ctx.domain, &ctx.current_db)
+}
+
 fn inner_columns(
     select: &SelectStmt,
     ctx: &ApplyCtx,
@@ -1424,6 +1463,11 @@ fn inner_columns(
         && let Some(cte) = with.find(from.resolve_name())
     {
         return cte_output_names(cte);
+    }
+    if let Some(with) = &ctx.outer_with
+        && let Some(cte) = with.find(from.resolve_name())
+    {
+        return cte_columns_with(cte, with, ctx);
     }
     let (schema, name) = from.qualified(&ctx.current_db);
     ctx.domain

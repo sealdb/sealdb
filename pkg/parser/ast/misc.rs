@@ -854,6 +854,8 @@ pub enum ShowStmtKind {
     StatsLocked,
     /// `SHOW STATS_TOPN [WHERE …]`
     StatsTopN,
+    /// `SHOW STATS_BUCKETS [WHERE …]`
+    StatsBuckets,
     /// `SHOW STATS_HISTOGRAMS [WHERE …]`
     StatsHistograms,
     /// `SHOW WARNINGS`
@@ -1000,6 +1002,7 @@ impl ShowStmt {
             ShowStmtKind::Bindings => ctx.write_str("SHOW BINDINGS"),
             ShowStmtKind::StatsLocked => ctx.write_str("SHOW STATS_LOCKED"),
             ShowStmtKind::StatsTopN => ctx.write_str("SHOW STATS_TOPN"),
+            ShowStmtKind::StatsBuckets => ctx.write_str("SHOW STATS_BUCKETS"),
             ShowStmtKind::StatsHistograms => ctx.write_str("SHOW STATS_HISTOGRAMS"),
             ShowStmtKind::Warnings => ctx.write_str("SHOW WARNINGS"),
             ShowStmtKind::OpenTables => ctx.write_str("SHOW OPEN TABLES"),

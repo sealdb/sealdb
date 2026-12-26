@@ -1,6 +1,6 @@
 # 整体进展报告（Status Report）
 
-> 生成时间：2026-12-25 01:25 (+08:00)
+> 生成时间：2026-12-25 07:25 (+08:00)
 > 事实来源：`project/regression/manifest.json`（suite 状态）、`project/parity/status.json`（包级对齐）、`git log`
 > 规范：[testing.md](./testing.md) · [parity-discipline.md](./parity-discipline.md) · [progress.md](./progress.md)
 
@@ -9,8 +9,11 @@
 ## 1. 结论速览
 
 - **语料规模**：TiDB v8.5.8 集成测试语料已导入 **255** 个 suite。
-- **已绿**：**232 个（91.0%）**——R1 4 / R2 21 / R3 48 / R4 13 / R5 12 / R6 35 / R7 99。
-- **本轮**：`executor/merge_join` 转绿（green 231→232，R7 98→99，R7 pending 12→11），`-s both -t executor/merge_join --status pending -k` → `PASS: memory=1 tikv=1 skipped=254`，0 diff；无键 MergeJoin 下 `keep order:false` 与多表链式 `MergeJoin(Probe)` 标签、布尔常量递归折叠与冗余 `IS NOT NULL` 选择率修正、`Shuffle` 下透传 MergeJoin 估行、外连接空值侧排序保留（列限定符匹配）、`Datum::Bit` 数值等值键、float→BIGINT 溢出回绕 `i64::MIN`、覆盖索引 unsigned 列回填 `Datum::U64`；manifest 状态与 counts 已同步。
+- **已绿**：**235 个（92.2%）**——R1 4 / R2 21 / R3 48 / R4 13 / R5 12 / R6 35 / R7 102。
+- **本轮**：`expression/issues` 转绿（green 234→235，R7 101→102，R7 pending 9→8），`-s memory --status pending -t expression/issues` → `PASS: memory=1 skipped=258`，`-s tikv --status pending -t expression/issues` → `PASS: memory=0 tikv=1 skipped=258`，双引擎 0 diff；补齐 JOIN 等值键常量传播的 collation 判定与镜像谓词方向（`ON a.i = b.m AND a.i = '…'` → 两侧 Selection `eq(test.ast.i, "…")` / `eq("…", test.acc.m)` 并折叠为 CARTESIAN inner join）、内联 CTE 上 `GROUP_CONCAT` 聚合的 InjectProjBelowAgg 形状与列号回放、EXPLAIN 标量表达式物理表别名映射、内联 CTE 聚合估行按源表过滤后基数计算 NDV，以及 `IN (…, NULL, …)` 伪统计选择率不把 NULL 计入点范围；manifest 状态与 counts 已同步。
+- **前轮**：`expression/builtin` 转绿（green 233→234，R7 100→101，R7 pending 10→9），`-s both -t expression/builtin --status pending -k` → `PASS: memory=1 tikv=1 skipped=254`，双引擎 0 diff；补齐 REGEXP/字符串/字符集内置函数（`REGEXP`、`QUOTE`、`PASSWORD`、`LEFT`/`RIGHT`/`SPACE`/`REPEAT`/`SUBSTRING_INDEX`/`SUBSTRING`/`LOCATE`/`REVERSE`、`AES_ENCRYPT`、`STRCMP`、`ORD`、`CHAR_LENGTH`、`__CHARSET_LITERAL`/`__CHAR_USING`）、`DIV`/`MOD` 十进制精确运算与越界 1292 告警、`AND`/`OR` 惰性短路、`IF`/`IFNULL`/`CASE` 分支 DECIMAL 标度统一、`PI()` 输出精度、`TRUNCATE` 非数值字符串、`IN` 时间列比较、`HEX` 对 BIT/Decimal 及 `ELT(BIT)` 字节语义、`CAST(JSON AS SIGNED)` 数字溢出钳制、警告按 `(code, message)` 排序，以及 `FLOAT_DECIMAL_OUTPUTS` 随语句清理（修复跨引擎顺序执行时列 `a` 误用上一条语句的 DECIMAL 精度）；manifest 状态与 counts 已同步。
+- **前轮**：`planner/cardinality/selectivity` 转绿（green 232→233，R7 99→100，R7 pending 11→10），`-s memory -t planner/cardinality/selectivity --status pending` → `PASS: memory=1 skipped=254`，`-s tikv` 同套 → `PASS: tikv=1 skipped=254`，0 diff；聚簇/复合主键句柄范围估行按 TiDB `deriveCommonHandleTablePathStats` 对齐（复合主键走 `index_access_range`、`CountAfterAccess` 按 `min(filter_rows / 0.8, realtime)` 校正），Fix Control #47400 控制统计范围估行下界（关闭钳制到 1、`47400:on` 允许 0）并贯通 `tidb_opt_fix_control` 会话变量；manifest 状态与 counts 已同步。
+- **前轮**：`executor/merge_join` 转绿（green 231→232，R7 98→99，R7 pending 12→11），`-s both -t executor/merge_join --status pending -k` → `PASS: memory=1 tikv=1 skipped=254`，0 diff；无键 MergeJoin 下 `keep order:false` 与多表链式 `MergeJoin(Probe)` 标签、布尔常量递归折叠与冗余 `IS NOT NULL` 选择率修正、`Shuffle` 下透传 MergeJoin 估行、外连接空值侧排序保留（列限定符匹配）、`Datum::Bit` 数值等值键、float→BIGINT 溢出回绕 `i64::MIN`、覆盖索引 unsigned 列回填 `Datum::U64`；manifest 状态与 counts 已同步。
 - **前轮**：`executor/issues` 转绿（green 230→231，R7 97→98，R7 pending 13→12），`-s both -t executor/issues --status pending -k` → `PASS: memory=1 tikv=1 skipped=255`，0 diff；优化器告警与执行告警按 `(code, message)` 去重合并、统计范围键改 `i128` 支持 `bigint unsigned`、`SelectLock` 下 `<> ANY` 去相关为 `HashJoin + StreamAgg` 计划、`EXPLAIN ANALYZE` 的 Limit 算子编号/`NULL` 执行信息与 DistSQL 并发对齐、≤1024 行并行排序按 Go `pdqsort` 等价键顺序；manifest 状态与 counts 已同步。
 - **前轮**：`executor/executor` 转绿（green 229→230，R7 96→97，R7 pending 14→13），`-s both -t executor/executor --status pending -k` → `PASS: memory=1 tikv=1 skipped=254`，0 diff；补齐 `FOR UPDATE` 未下推子查询过滤时的锁范围、空 `UNLOCK TABLES` 权限、`EXPLAIN ANALYZE` 聚合内存列与算子编号、函数投影列名、TiKV `LockWait::Nowait` 3572 映射。
 - **前轮**：`planner/core/casetest/rule/rule_result_reorder` 转绿（green 228→229，R7 95→96，R7 pending 15→14），`-s memory --status pending -t planner/core/casetest/rule/rule_result_reorder` → `PASS: memory=1`，0 diff；补齐有序结果模式 `IN (SELECT b FROM t2)` 下推为 `MergeJoin(StreamAgg→IndexReader(index:IndexFullScan)→IndexFullScan ⋈ TableReader keep order)`、左外连接 `t1.*` 在有序结果模式下保留 `MergeJoin` 与 12500 估行、单列索引 null-reject 吸收为 `index:IndexFullScan`（9990）、以及有符号整型句柄有界范围按宽度估行（`[50,150]` → 100.00）；manifest 状态与 counts 已同步。
@@ -43,9 +46,11 @@
 - **前轮**：`planner/funcdep/only_full_group_by` 转绿（green 198→199，R7 75→76，R7 pending 35→34）——`GroupByFd` 对齐 TiDB FD 图（JOIN 条件分类、OnlyInnerFilter 规则、外连接空值延续侧常量丢弃、视图/生成列函数依赖）、`SELECT DISTINCT … ORDER BY` 3065/3066 校验、视图 MERGE 后 `GROUP BY`/`HAVING`/`ORDER BY` 别名重写、表达式/相关子查询递归校验及 1055/8123 报错列名口径。
 - **前轮**：`executor/expand` 转绿（green 196→197，R7 73→74，R7 pending 37→36）——`GROUP BY … WITH ROLLUP` 的解析（`SelectStmt.with_rollup` + `GroupByWithModifier::Rollup`）、`HashAggExec` 多 grouping-set 展开（尾部键置 `NULL`，level 前缀区分显式 NULL 与汇总 NULL）、`SELECT DISTINCT <聚合>` 在子聚合输出列上去重、`GROUP BY <别名>`/`HAVING` 同口径，并新增 `explain_expand_rollup` 渲染 TiDB `Expand`/`gid` 树。
 - **`join_reorder2` 亦已转绿（green 195→196，R2 20→21，R2 在研 2→1）**——补齐 `tidb_opt_join_reorder_through_sel` 会话变量与套件 MergeJoin 树渲染，套件 0 hunk。
-- **波次**：R1 / R3 / R4 / R5 / R6 已收口；R2 21/22、R7 99/110。
+- **波次**：R1 / R3 / R4 / R5 / R6 已收口；R2 21/22、R7 102/110。
 - **在研（1）**：`planner/core/join_reorder_through_projection`（R2，已 triage，见 §6.1，暂缓）。
-- **本轮门禁**：`executor/merge_join` 转绿（0 hunk）；`./tests/integrationtest/run-tests.sh -s both -t executor/merge_join --status pending -k` → `PASS: memory=1 tikv=1 skipped=254`；manifest `counts.by_status` 同步为 `green=232, pending=11, in_progress=1, local=9, deferred=2`。
+- **本轮门禁**：`expression/issues` 转绿（0 hunk）；`./tests/integrationtest/run-tests.sh -s memory --status pending -t expression/issues` → `PASS: memory=1 skipped=258`，`-s tikv --status pending -t expression/issues` → `PASS: memory=0 tikv=1 skipped=258`；manifest `counts.by_status` 同步为 `green=235, pending=8, in_progress=1, local=9, deferred=2`。
+- **前轮门禁**：`expression/builtin` 转绿（0 hunk）；`./tests/integrationtest/run-tests.sh -s both -t expression/builtin --status pending -k` → `PASS: memory=1 tikv=1 skipped=254`；manifest `counts.by_status` 同步为 `green=234, pending=9, in_progress=1, local=9, deferred=2`。
+- **前轮门禁**：`planner/cardinality/selectivity` 转绿（0 hunk）；`./tests/integrationtest/run-tests.sh --status pending -t planner/cardinality/selectivity -s memory` → `PASS: memory=1 tikv=0 skipped=254`，`-s tikv` → `PASS: memory=0 tikv=1 skipped=254`；manifest `counts.by_status` 同步为 `green=233, pending=10, in_progress=1, local=9, deferred=2`。
 - **前轮门禁**：`executor/issues` 转绿（0 hunk）；`./tests/integrationtest/run-tests.sh -s both -t executor/issues --status pending -k` → `PASS: memory=1 tikv=1 skipped=255`；manifest `counts.by_status` 同步为 `green=231, pending=12, in_progress=1, local=9, deferred=2`。
 - **前轮门禁**：`executor/executor` 转绿（0 hunk）；`./tests/integrationtest/run-tests.sh -s both -t executor/executor --status pending -k` → `PASS: memory=1 tikv=1 skipped=254`；manifest `counts.by_status` 同步为 `green=230, pending=13, in_progress=1, local=9, deferred=2`。
 - **前轮门禁**：`planner/core/casetest/rule/rule_result_reorder` 转绿（0 hunk）；`./tests/integrationtest/run-tests.sh -s memory --status pending -t planner/core/casetest/rule/rule_result_reorder` → `PASS: memory=1`；manifest `counts.by_status` 同步为 `green=229, pending=14, in_progress=1, local=9, deferred=2`。相关既有绿套复跑：`executor/index_advise` / `explain_easy` 旧基线另见工作区，已复跑 `executor/index_advise`、`executor/point_get`、`executor/partition/table`、`executor/partition/issues`、`planner/core/join_reorder2` 均 `PASS: memory=1`。
@@ -143,9 +148,9 @@
 
 | 状态 | 数量 | 占比 |
 |---|---:|---:|
-| `green` | 232 | 91.0% |
+| `green` | 235 | 92.2% |
 | `in_progress` | 1 | 0.4% |
-| `pending` | 11 | 4.3% |
+| `pending` | 8 | 3.1% |
 | `local`（SealDB 冒烟） | 9 | 3.5% |
 | `deferred`（TiFlash/MPP） | 2 | 0.8% |
 
@@ -161,13 +166,13 @@
 | R4（plan cache / 会话） | 13 | 0 | 0 | **已收口** |
 | R5 | 12 | 0 | 0 | **已收口**：`session/txn` / `session/variable` / `session/session` / `session/common` / `session/vars` / `session/nontransactional` / `session/temporary_table` / `db_integration` / `ddl/db_integration` / `session/bootstrap_upgrade` / `session/privileges` / `privilege/privileges` |
 | R6 | 35 | 0 | 0 | **已收口**：DDL / infoschema |
-| R7 | 99 | 0 | 11 | 零散长尾 |
+| R7 | 102 | 0 | 8 | 零散长尾 |
 | D（TiFlash/MPP） | 0 | 0 | 2 | deferred |
 | local | — | — | — | 9 套冒烟 |
 
 ---
 
-## 3. 已绿 suite 清单（232）
+## 3. 已绿 suite 清单（235）
 
 | Wave | Suite |
 |---|---|
@@ -177,7 +182,7 @@
 | R4 | `collation_check_use_collation`, `collation_misc`, `collation_pointget`, `common_collation`, `executor/prepared`, `expression/charset_and_collation`, `expression/plan_cache`, `new_character_set`, `new_character_set_builtin`, `new_character_set_invalid`, `planner/core/plan_cache`, `planner/core/tests/prepare/issue`, `planner/core/tests/prepare/prepare` |
 | R5 | `session/txn`, `session/variable`, `session/session`, `session/common`, `session/vars`, `session/nontransactional`, `session/temporary_table`, `session/privileges`, `privilege/privileges`, `db_integration`, `ddl/db_integration`, `session/bootstrap_upgrade` |
 | R6 | `ddl/affinity`, `ddl/attributes_sql`, `ddl/bdr_mode`, `ddl/column`, `ddl/column_change`, `ddl/column_modify`, `ddl/column_type_change`, `ddl/constraint`, `ddl/db`, `ddl/db_cache`, `ddl/db_change`, `ddl/db_foreign_key`, `ddl/db_rename`, `ddl/db_table`, `ddl/ddl_error`, `ddl/default_as_expression`, `ddl/fail_db`, `ddl/foreign_key`, `ddl/index_modify`, `ddl/integration`, `ddl/primary_key_handle`, `ddl/resource_group`, `ddl/sequence`, `ddl/serial`, `ddl/table_modify`, `infoschema/cluster_tables`, `ddl/multi_schema_change`, `infoschema/infoschema`, `infoschema/tables`, `infoschema/v2`, `statistics/handle`, `statistics/integration`, `statistics/lock_table_stats`, `statistics/overflow_calc` |
-| R7 | `black_list`, `bindinfo/bind`, `generated_columns`, `bindinfo/session_handle`, `bindinfo/temptable`, `executor/adapter`, `executor/charset`, `executor/cluster_table`, `executor/ddl`, `executor/distsql`, `executor/executor_txn`, `executor/index_advise`, `executor/index_lookup_join`, `executor/index_lookup_merge_join`, `executor/index_lookup_pushdown`, `executor/merge_join`, `executor/chunk_reuse`, `executor/import_into`, `executor/parallel_apply`, `executor/stale_txn`, `expression/enum_set`, `expression/format`, `expression/multi_valued_index`, `expression/time`, `expression/vitess_hash`, `globalindex/expression_index`, `globalindex/information_schema`, `globalindex/insert`, `globalindex/mem_index_lookup`, `globalindex/mem_index_non_unique`, `globalindex/mem_index_reader`, `globalindex/update`, `parser/integration`, `planner/cardinality/trace`, `planner/core/casetest/index/partialindex`, `planner/core/memtable_predicate_extractor`, `executor/inspection_common`, `planner/core/binary_plan`, `planner/core/preprocess`, `sessiontxn/externals`, `table/cache`, `table/tables`, `table/temptable`, `util/admin`, `sessionctx/setvar`, `planner/core/indexjoin`, `planner/core/indexmerge_intersection`, `executor/compact_table`, `expression/constant_fold`, `executor/kv`, `planner/core/rule_result_reorder`, `planner/core/rule_outer2inner`, `planner/core/expression_rewriter`, `table/index`, `executor/revoke`, `executor/grant`, `executor/rowid`, `executor/analyze`, `executor/delete`, `executor/update`, `executor/insert`, `expression/cast`, `expression/noop_functions`, `planner/core/casetest/expression_rewriter`, `expression/misc`, `globalindex/misc`, `globalindex/multi_valued_index`, `globalindex/analyze`, `executor/password_management`, `executor/set`, `globalindex/ddl`, `executor/statement_context`, `executor/split_table`, `planner/core/casetest/predicate_simplification`, `executor/autoid`, `executor/simple`, `executor/expand`, `planner/core/partial_order_topn`, `planner/core/rule_join_reorder`, `imdbload`, `executor/foreign_key`, `planner/core/range_scan_for_like`, `planner/core/indexmerge_path`, `expression/json` |
+| R7 | `black_list`, `bindinfo/bind`, `generated_columns`, `bindinfo/session_handle`, `bindinfo/temptable`, `executor/adapter`, `executor/charset`, `executor/cluster_table`, `executor/ddl`, `executor/distsql`, `executor/executor_txn`, `executor/index_advise`, `executor/index_lookup_join`, `executor/index_lookup_merge_join`, `executor/index_lookup_pushdown`, `executor/merge_join`, `executor/chunk_reuse`, `executor/import_into`, `executor/parallel_apply`, `executor/stale_txn`, `expression/enum_set`, `expression/format`, `expression/multi_valued_index`, `expression/time`, `expression/vitess_hash`, `globalindex/expression_index`, `globalindex/information_schema`, `globalindex/insert`, `globalindex/mem_index_lookup`, `globalindex/mem_index_non_unique`, `globalindex/mem_index_reader`, `globalindex/update`, `parser/integration`, `planner/cardinality/trace`, `planner/core/casetest/index/partialindex`, `planner/core/memtable_predicate_extractor`, `executor/inspection_common`, `planner/core/binary_plan`, `planner/core/preprocess`, `sessiontxn/externals`, `table/cache`, `table/tables`, `table/temptable`, `util/admin`, `sessionctx/setvar`, `planner/core/indexjoin`, `planner/core/indexmerge_intersection`, `executor/compact_table`, `expression/constant_fold`, `executor/kv`, `planner/core/rule_result_reorder`, `planner/core/rule_outer2inner`, `planner/core/expression_rewriter`, `table/index`, `executor/revoke`, `executor/grant`, `executor/rowid`, `executor/analyze`, `executor/delete`, `executor/update`, `executor/insert`, `expression/cast`, `expression/noop_functions`, `planner/core/casetest/expression_rewriter`, `expression/misc`, `globalindex/misc`, `globalindex/multi_valued_index`, `globalindex/analyze`, `executor/password_management`, `executor/set`, `globalindex/ddl`, `executor/statement_context`, `executor/split_table`, `planner/core/casetest/predicate_simplification`, `executor/autoid`, `executor/simple`, `executor/expand`, `planner/core/partial_order_topn`, `planner/core/rule_join_reorder`, `imdbload`, `executor/foreign_key`, `planner/core/range_scan_for_like`, `planner/core/indexmerge_path`, `expression/json`, `expression/builtin` |
 
 **复验证据**
 
@@ -981,6 +986,47 @@ manifest：`expression/json` → `green`（green 226，R7 93/110，R7 pending 17
 
 ---
 
+### 4.30 2026-12-25 波次（`expression/builtin` 转绿 → R7 101/110，pending 9）
+
+| 方向 | 能力 |
+|---|---|
+| 字符串与字符集函数 | 补齐 `REGEXP`、`__CHARSET_LITERAL`/`__CHAR_USING`、`QUOTE`、`PASSWORD`、`LEFT`/`RIGHT`/`SPACE`/`REPEAT`、`SUBSTRING_INDEX`/`SUBSTRING`、`LOCATE`、`REVERSE`、`AES_ENCRYPT`、`STRCMP`、`ORD`、`CHAR_LENGTH` 的参数校验、字符集字节与 NULL/越界语义 |
+| 算术与条件表达式 | `AND`/`OR` 惰性短路（避免 `1/0` 与 `b/0` 误触发警告/错误）；`DIV` 操作数转 DECIMAL 精确除法并截断、`MOD` 十进制余数；`IF`/`IFNULL`/`CASE` 混合分支统一 DECIMAL 标度；`PI()` 默认 6 位小数；`round_f64` 的 ties-to-even；`TRUNCATE` 非数值字符串/JSON 归 0 |
+| 类型转换与比较 | `IN` 列表对 TIME/DATETIME 列按目标时间解析比较；`CAST(t.a1 AS SIGNED)` 保留派生 JSON 列标记并按 JSON 数值溢出钳制到 `i64::MAX`；`HEX(BIT)` 按无符号整数、`HEX(DECIMAL)` 四舍五入、`ELT` 返回 BIT 原始字节；`UNSIGNED` 减法回绕 |
+| 结果与告警 | 警告按 `(code, message)` 排序；`FLOAT_DECIMAL_OUTPUTS` 随每语句清理，修复 `-s both` 顺序执行时前一条 `UNION` 注册的 `a` 列 DECIMAL 精度污染后续查询 |
+
+**验证**
+
+```text
+./tests/integrationtest/run-tests.sh -s both -t expression/builtin --status pending -k
+→ PASS: memory=1 tikv=1 skipped=254 (0 diff)
+```
+
+manifest：`expression/builtin` → `green`（green 234，R7 101/110，R7 pending 9）。
+
+---
+
+### 4.31 2026-12-25 波次（`expression/issues` 转绿 → R7 102/110，pending 8）
+
+| 方向 | 能力 |
+|---|---|
+| JOIN 常量传播 | 字符串列与字面量比较按列 collation 判定可传播；镜像谓词保持目标键在原等值连接中的操作数方向（`a.i = b.m` + `a.i = '…'` → 左 `eq(test.ast.i, "…")`、右 `eq("…", test.acc.m)`），`fold_pinned_join_on` 识别字面量在前的 pinned 列，折叠为 CARTESIAN inner join |
+| 内联 CTE 聚合 | `build_inline_cte_group_concat_agg_plan` 为内联 CTE 上的 `GROUP_CONCAT` 生成 InjectProjBelowAgg 两层 Projection + HashAgg 形状并按外层 CTE 引用回放列号；聚合估行按 group key 源表过滤后基数 × 0.8（伪统计） |
+| EXPLAIN 与统计 | 标量表达式表别名统一走 `explain_physical_table`（`test.acc`/`test.ast`）；`IN (…, NULL, …)` 伪统计选择率跳过 NULL 不计入点范围，`IN` 2 个非空值估 20 行 |
+
+**验证**
+
+```text
+./tests/integrationtest/run-tests.sh -s memory --status pending -t expression/issues
+→ PASS: memory=1 skipped=258 (0 diff)
+./tests/integrationtest/run-tests.sh -s tikv --status pending -t expression/issues
+→ PASS: memory=0 tikv=1 skipped=258 (0 diff)
+```
+
+manifest：`expression/issues` → `green`（green 235，R7 102/110，R7 pending 8）。
+
+---
+
 ## 5. 刚收口的 R3 套件
 
 | Suite | 收口要点 |
@@ -1255,7 +1301,7 @@ manifest：`expression/json` → `green`（green 226，R7 93/110，R7 pending 17
 | 34 | `statistics/lock_table_stats` | green | 100% | ✓ | ✓ |
 | 35 | `statistics/overflow_calc` | green | 100% | ✓ | ✓ |
 
-### R7（110 套，green 93）
+### R7（110 套，green 102）
 
 | # | Suite | 状态 | 进度 | 金样 | TiKV |
 |---:|---|---|---:|:--:|:--:|
@@ -1304,12 +1350,12 @@ manifest：`expression/json` → `green`（green 226，R7 93/110，R7 pending 17
 | 43 | `executor/statement_context` | green | 100% | ✓ | ✓ |
 | 44 | `executor/update` | green | 100% | ✓ | ✓ |
 | 45 | `executor/write` | green | 100% | ✓ | ✓ |
-| 46 | `expression/builtin` | pending | 0% | ✓ | — |
+| 46 | `expression/builtin` | green | 100% | ✓ | Mem+TiKV |
 | 47 | `expression/cast` | green | 100% | ✓ | ✓ |
 | 48 | `expression/constant_fold` | green | 100% | ✓ | ✓ |
 | 49 | `expression/enum_set` | green | 100% | ✓ | ✓ |
 | 50 | `expression/format` | green | 100% | ✓ | ✓ |
-| 51 | `expression/issues` | pending | 0% | ✓ | — |
+| 51 | `expression/issues` | green | 100% | ✓ | Mem+TiKV |
 | 52 | `expression/json` | green | 100%（memory 0 hunk） | ✓ | — |
 | 53 | `expression/misc` | green | 100% | ✓ | ✓ |
 | 54 | `expression/multi_valued_index` | green | 100%（0 hunk，Gate A/B 双引擎） | ✓ | ✓ |
@@ -1330,7 +1376,7 @@ manifest：`expression/json` → `green`（green 226，R7 93/110，R7 pending 17
 | 69 | `globalindex/update` | green | 100% | ✓ | ✓ |
 | 70 | `imdbload` | green | 100% | ✓ | ✓ |
 | 71 | `parser/integration` | green | 100% | ✓ | ✓ |
-| 72 | `planner/cardinality/selectivity` | pending | 0% | ✓ | — |
+| 72 | `planner/cardinality/selectivity` | green | 100% | ✓ | ✓ |
 | 73 | `planner/cardinality/trace` | green | 100% | ✓ | ✓ |
 | 74 | `planner/cascades/integration` | pending | 0% | ✓ | — |
 | 75 | `planner/core/binary_plan` | green | 100% | ✓ | ✓ |
@@ -1504,3 +1550,16 @@ manifest：`expression/json` → `green`（green 226，R7 93/110，R7 pending 17
 - **验证**：`./tests/integrationtest/run-tests.sh -s both -t executor/merge_join --status pending -k` → `PASS: memory=1 tikv=1 skipped=254`（Mem + TiKV 双引擎 0 diff）。
 - **manifest**：`executor/merge_join` → `green`（green 232，pending 11，R7 99/110）。
 
+## 附：`expression/builtin` 转绿记录
+
+- **范围**：`expression/builtin` 全量内置函数、操作符、类型转换、比较与告警输出。
+- **本轮收口**：字符串/正则/字符集函数族、`DIV`/`MOD` 十进制精确语义与越界告警、布尔短路、控制流分支 DECIMAL 标度、`PI()` 与 `hex`/`truncate`/`elt` 边界、JSON 数值转整数钳制、告警排序及 `FLOAT_DECIMAL_OUTPUTS` 跨语句清理。
+- **验证**：`./tests/integrationtest/run-tests.sh -s both -t expression/builtin --status pending -k` → `PASS: memory=1 tikv=1 skipped=254`，双引擎 0 diff。
+- **manifest**：`expression/builtin` → `green`（green 234，pending 9，R7 101/110）。
+
+## 附：`expression/issues` 转绿记录
+
+- **范围**：历史 issue 回归（JOIN 常量传播与 CARTESIAN 折叠、内联 CTE 聚合计划形状与列号、EXPLAIN 表别名/估行、`IN` 列表伪统计选择率、执行与警告语义）。
+- **本轮收口**：①`compare_constant_predicate_allowed` 按源/目标列 collation 判定跨 join 键传播；②`propagate_join_derived_predicates` 保留等值连接操作数方向以生成 `eq("…", test.acc.m)`，`fold_pinned_join_on` 兼容字面量在前的 pinned 谓词并折叠为 `CARTESIAN inner join`；③`build_inline_cte_group_concat_agg_plan` 按外层内联 CTE 引用回放 `Column#32/#34/#35` 并生成 `Projection → HashAgg → Projection` 形状；④内联 CTE 聚合估行按 group key 源表过滤后基数计算 NDV（伪统计 10×0.8=8）；⑤`tidb_scalar_explain` 对所有标量表达式应用物理表别名映射；⑥`IN (…, NULL, …)` 伪统计选择率忽略 NULL 项（2 个非空值 → 20 行）。
+- **验证**：`./tests/integrationtest/run-tests.sh -s memory --status pending -t expression/issues` → `PASS: memory=1 skipped=258`；`-s tikv --status pending -t expression/issues` → `PASS: memory=0 tikv=1 skipped=258`，双引擎 0 diff。
+- **manifest**：`expression/issues` → `green`（green 235，pending 8，R7 102/110）。

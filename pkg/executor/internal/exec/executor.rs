@@ -97,6 +97,13 @@ impl QueryResult {
                             Datum::F64(v) if sealdb_expression::column_base_is_float(label) => {
                                 sealdb_types::datum::format_float32(*v)
                             }
+                            Datum::F64(v)
+                                if sealdb_expression::column_float_decimal(label).is_some() =>
+                            {
+                                let decimal = sealdb_expression::column_float_decimal(label)
+                                    .unwrap_or(0);
+                                sealdb_types::datum::format_float_exact_prec(*v, decimal)
+                            }
                             Datum::F64(v) => sealdb_types::datum::format_float_exact(*v),
                             Datum::Bytes(_) | Datum::Enum(_) => {
                                 sealdb_expression::encode_result_data(label, &d.display())

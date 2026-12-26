@@ -1693,6 +1693,7 @@ fn is_agg_name(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
         "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
+            | "ANY_VALUE" | "APPROX_PERCENTILE"
     )
 }
 
@@ -2489,8 +2490,10 @@ fn from_in(
             equal,
             None,
             // `x IN (SELECT c FROM t)`: TiDB rewrites the semi join into an
-            // inner join against the de-duplicated subquery.
-            !not,
+            // inner join against the de-duplicated subquery. A self-table IN
+            // (`t.a IN (SELECT b FROM t)`) keeps the semi join because the
+            // rewritten inner join would have both sides owned by `t`.
+            !not && !self_join,
             is,
             current_db,
         );

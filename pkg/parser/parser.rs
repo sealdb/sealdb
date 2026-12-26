@@ -35,6 +35,26 @@ pub fn high_not_precedence() -> bool {
 }
 
 thread_local! {
+    /// TiDB `NO_ZERO_DATE` / `NO_ZERO_IN_DATE` sql_mode flags: DATE literals
+    /// reject `0000-00-00` / partial zero dates at parse time under these modes.
+    static NO_ZERO_DATE: Cell<bool> = const { Cell::new(false) };
+    static NO_ZERO_IN_DATE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn set_zero_date_modes(no_zero_date: bool, no_zero_in_date: bool) {
+    NO_ZERO_DATE.with(|flag| flag.set(no_zero_date));
+    NO_ZERO_IN_DATE.with(|flag| flag.set(no_zero_in_date));
+}
+
+pub fn no_zero_date() -> bool {
+    NO_ZERO_DATE.with(Cell::get)
+}
+
+pub fn no_zero_in_date() -> bool {
+    NO_ZERO_IN_DATE.with(Cell::get)
+}
+
+thread_local! {
     /// TiDB `sql_mode = 'ORACLE'`: derived tables may omit their alias and
     /// duplicate table aliases are accepted (ambiguous columns report 1052).
     static ORACLE_MODE: Cell<bool> = const { Cell::new(false) };

@@ -193,6 +193,24 @@ impl HashAggExec {
             }
         }
         let having = having_ast.as_ref().map(|expr| rewrite_having(expr, select));
+        // `GROUP_CONCAT` warning labels qualify the argument with the source
+        // table (`db.t.a`); the parsed column only carries a table name when
+        // the query spelled it explicitly, so fill it in for a single-table
+        // FROM.
+        if select.joins.is_empty()
+            && select.from_item.is_none()
+            && let Some(from) = &select.from
+        {
+            let table = from.resolve_name().to_string();
+            for spec in &mut agg_specs {
+                if spec.name.eq_ignore_ascii_case("GROUP_CONCAT")
+                    && let Some(ExprNode::Column(col)) = spec.args.first_mut()
+                    && col.table.is_none()
+                {
+                    col.table = Some(table.clone());
+                }
+            }
+        }
         let agg_inputs: Vec<Vec<ExprNode>> = agg_specs
             .iter()
             .map(|spec| {
@@ -781,6 +799,18 @@ fn walk_aggs(expr: &ExprNode, out: &mut Vec<FuncCallExpr>) {
         // HAVING row constructors compare aggregates against a subquery.
         ExprNode::InSubquery(sub) => walk_aggs(&sub.expr, out),
         ExprNode::Row(row) => row.exprs.iter().for_each(|item| walk_aggs(item, out)),
+        ExprNode::Case(case) => {
+            if let Some(operand) = &case.operand {
+                walk_aggs(operand, out);
+            }
+            for (when, then) in &case.when_then {
+                walk_aggs(when, out);
+                walk_aggs(then, out);
+            }
+            if let Some(else_expr) = &case.else_expr {
+                walk_aggs(else_expr, out);
+            }
+        }
         _ => {}
     }
 }
@@ -1066,6 +1096,21 @@ fn rewrite_having(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
                 .iter()
                 .map(|item| rewrite_having(item, select))
                 .collect(),
+        }),
+        ExprNode::Case(case) => ExprNode::Case(sealdb_parser::ast::expressions::CaseExpr {
+            operand: case
+                .operand
+                .as_ref()
+                .map(|e| Box::new(rewrite_having(e, select))),
+            when_then: case
+                .when_then
+                .iter()
+                .map(|(w, t)| (rewrite_having(w, select), rewrite_having(t, select)))
+                .collect(),
+            else_expr: case
+                .else_expr
+                .as_ref()
+                .map(|e| Box::new(rewrite_having(e, select))),
         }),
         other => other.clone(),
     }

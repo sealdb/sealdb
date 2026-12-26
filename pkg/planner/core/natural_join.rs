@@ -270,6 +270,7 @@ fn table_side_columns(
     Some(
         info.columns
             .iter()
+            .filter(|col| !col.hidden)
             .map(|col| (col.name.o().to_string(), table.name.clone()))
             .collect(),
     )

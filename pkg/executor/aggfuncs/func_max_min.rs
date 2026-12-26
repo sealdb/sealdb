@@ -71,6 +71,9 @@ impl AggFunc for Extremum {
                     (Datum::Enum(a), Datum::Enum(b)) => {
                         compare_bytes(self.collation, &a.label, &b.label)
                     }
+                    (Datum::Bytes(a), Datum::Bytes(b)) => {
+                        compare_bytes(self.collation, a, b)
+                    }
                     _ => v.compare(cur),
                 };
                 if (self.is_max && ord.is_gt()) || (!self.is_max && ord.is_lt()) {

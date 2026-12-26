@@ -31,13 +31,21 @@ impl Histogram {
             return Self::default();
         }
         let n = values.len();
-        let bucket_count = max_buckets.min(n).max(1);
-        let mut buckets = Vec::with_capacity(bucket_count);
+        // TiDB `buildBuckets`: the bucket threshold is the integer quotient
+        // `total / numBuckets`, and a bucket closes once it holds more than
+        // that many rows. With fewer rows than buckets (or a remainder) the
+        // `>` comparison makes the first `numBuckets - 1` buckets slightly
+        // larger while still yielding no more than `numBuckets` buckets.
+        let target = n / max_buckets.max(1);
+        let mut buckets = Vec::new();
         let mut start = 0usize;
-        for b in 0..bucket_count {
-            let end = ((b + 1) * n) / bucket_count;
-            let end = end.max(start + 1).min(n);
-            let slice = &values[start..end];
+        let mut i = 0usize;
+        while i < n {
+            i += 1;
+            if i - start <= target {
+                continue;
+            }
+            let slice = &values[start..i];
             let mut distinct = 0u64;
             let mut prev: Option<&str> = None;
             let mut repeats = 1u64;
@@ -55,14 +63,35 @@ impl Histogram {
             buckets.push(HistogramBucket {
                 lower: slice.first().cloned().unwrap_or_default(),
                 upper: slice.last().cloned().unwrap_or_default(),
-                count: end as u64,
+                count: i as u64,
                 repeats: max_repeats,
                 ndv: distinct,
             });
-            start = end;
-            if start >= n {
-                break;
+            start = i;
+        }
+        if start < n {
+            let slice = &values[start..n];
+            let mut distinct = 0u64;
+            let mut prev: Option<&str> = None;
+            let mut repeats = 1u64;
+            let mut max_repeats = 1u64;
+            for v in slice {
+                if prev == Some(v.as_str()) {
+                    repeats += 1;
+                    max_repeats = max_repeats.max(repeats);
+                } else {
+                    distinct += 1;
+                    repeats = 1;
+                    prev = Some(v.as_str());
+                }
             }
+            buckets.push(HistogramBucket {
+                lower: slice.first().cloned().unwrap_or_default(),
+                upper: slice.last().cloned().unwrap_or_default(),
+                count: n as u64,
+                repeats: max_repeats,
+                ndv: distinct,
+            });
         }
         let mut ndv = 0u64;
         for (i, v) in values.iter().enumerate() {
@@ -151,13 +180,16 @@ impl IndexHistogram {
             };
         }
         let n = keys.len();
-        let bucket_count = max_buckets.min(n).max(1);
-        let mut buckets = Vec::with_capacity(bucket_count);
+        let target = n / max_buckets.max(1);
+        let mut buckets = Vec::new();
         let mut start = 0usize;
-        for b in 0..bucket_count {
-            let end = ((b + 1) * n) / bucket_count;
-            let end = end.max(start + 1).min(n);
-            let slice = &keys[start..end];
+        let mut i = 0usize;
+        while i < n {
+            i += 1;
+            if i - start <= target {
+                continue;
+            }
+            let slice = &keys[start..i];
             let mut distinct = 0u64;
             let mut prev: Option<&[u8]> = None;
             let mut repeats = 1u64;
@@ -175,14 +207,35 @@ impl IndexHistogram {
             buckets.push(IndexBucket {
                 lower: slice.first().cloned().unwrap_or_default(),
                 upper: slice.last().cloned().unwrap_or_default(),
-                count: end as u64,
+                count: i as u64,
                 repeats: max_repeats,
                 ndv: distinct,
             });
-            start = end;
-            if start >= n {
-                break;
+            start = i;
+        }
+        if start < n {
+            let slice = &keys[start..n];
+            let mut distinct = 0u64;
+            let mut prev: Option<&[u8]> = None;
+            let mut repeats = 1u64;
+            let mut max_repeats = 1u64;
+            for key in slice {
+                if prev == Some(key.as_slice()) {
+                    repeats += 1;
+                    max_repeats = max_repeats.max(repeats);
+                } else {
+                    distinct += 1;
+                    repeats = 1;
+                    prev = Some(key.as_slice());
+                }
             }
+            buckets.push(IndexBucket {
+                lower: slice.first().cloned().unwrap_or_default(),
+                upper: slice.last().cloned().unwrap_or_default(),
+                count: n as u64,
+                repeats: max_repeats,
+                ndv: distinct,
+            });
         }
         Self { ndv, buckets }
     }
@@ -551,13 +604,23 @@ pub fn datum_key(value: &Datum) -> String {
             .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte))
             .to_string(),
         Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-        Datum::Time(t) => match t.tp {
-            TimeType::Date => format!("{:04}-{:02}-{:02}", t.year, t.month, t.day),
-            _ => format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
-                t.year, t.month, t.day, t.hour, t.minute, t.second, t.micro
-            ),
-        },
+        Datum::Decimal(d) => d.to_string(),
+        Datum::Time(t) => {
+            let mut out = match t.tp {
+                TimeType::Date => format!("{:04}-{:02}-{:02}", t.year, t.month, t.day),
+                TimeType::Time => format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second),
+                _ => format!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    t.year, t.month, t.day, t.hour, t.minute, t.second
+                ),
+            };
+            if t.micro != 0 {
+                let frac = format!("{:06}", t.micro);
+                out.push('.');
+                out.push_str(frac.trim_end_matches('0'));
+            }
+            out
+        }
         other => format!("{other:?}"),
     }
 }

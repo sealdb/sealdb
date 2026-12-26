@@ -18,6 +18,23 @@ use sealdb_types::field_type::{
 };
 use sealdb_types::{Datum, FieldType, Time};
 
+thread_local! {
+    /// TiDB optimizer fix control #47400 (`allowZeroEst`): `getIndexRowCountForStatsV2`
+    /// clamps its final result to `[0, realtimeRowCount]` instead of `[1, realtimeRowCount]`.
+    static ALLOW_ZERO_EST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Publish the session's fix-control #47400 setting for range estimation on
+/// this thread.
+pub fn set_allow_zero_est(on: bool) {
+    ALLOW_ZERO_EST.with(|c| c.set(on));
+}
+
+/// Session `tidb_opt_fix_control` #47400 (`allowZeroEst`).
+pub fn allow_zero_est() -> bool {
+    ALLOW_ZERO_EST.with(|c| c.get())
+}
+
 /// How a histogram bound / literal is turned into an ordered scalar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HistValueKind {
@@ -678,7 +695,8 @@ impl ColumnStats {
             if topn_total_rows > 0.0 && realtime > 0.0 {
                 count *= realtime / topn_total_rows;
             }
-            return Some(count.clamp(1.0, realtime.max(1.0)));
+            let min: f64 = if allow_zero_est() { 0.0 } else { 1.0 };
+            return Some(count.clamp(min, realtime.max(1.0)));
         }
         if !v2 {
             let notnull = hist_notnull;
@@ -869,7 +887,8 @@ impl Table {
         for range in ranges {
             total += col.range_row_count(kind, range, realtime, field_type)?;
         }
-        Some(total.clamp(1.0, realtime))
+        let min: f64 = if allow_zero_est() { 0.0 } else { 1.0 };
+        Some(total.clamp(min.min(realtime), realtime))
     }
 
     /// Whether an index carries real statistics. A `load stats` file may hold
@@ -984,7 +1003,8 @@ impl Table {
         // that falls between TopN keys still costs one row.
         let scaled = count * increase + sketch_count;
         if idx.stats_ver >= 2 && realtime >= 1.0 {
-            Some(scaled.clamp(1.0_f64.min(realtime), realtime))
+            let min: f64 = if allow_zero_est() { 0.0 } else { 1.0 };
+            Some(scaled.clamp(min.min(realtime), realtime))
         } else {
             Some(scaled.min(total.max(0.0)).min(realtime))
         }
@@ -1229,8 +1249,12 @@ impl Table {
             count *= increase;
             total_count += count;
         }
+        if std::env::var_os("SEALDB_DEBUG_EST").is_some() {
+            eprintln!("IKR_DEBUG idx={} ver={} realtime={} total={} increase={} total_count={} buckets={:?} topn={:?}", index, idx.stats_ver, realtime, total, increase, total_count, idx.histogram.as_ref().map(|h| h.buckets.iter().map(|b| (b.lower.clone(), b.upper.clone(), b.count, b.repeats, b.ndv)).collect::<Vec<_>>()), idx.topn);
+        }
         if idx.stats_ver >= 2 && realtime >= 1.0 {
-            Some(total_count.clamp(1.0_f64.min(realtime), realtime))
+            let min: f64 = if allow_zero_est() { 0.0 } else { 1.0 };
+            Some(total_count.clamp(min.min(realtime), realtime))
         } else {
             Some(total_count.min(total.max(0.0)).min(realtime))
         }

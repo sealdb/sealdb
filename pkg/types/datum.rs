@@ -417,6 +417,16 @@ impl Datum {
                 .partial_cmp(&(bit_as_u128(a) as f64))
                 .unwrap_or(Ordering::Equal),
             (Datum::Decimal(a), Datum::Decimal(b)) => a.cmp(b),
+            (Datum::I64(a), Datum::Decimal(b)) => MyDecimal::from_i64(*a).cmp(b),
+            (Datum::Decimal(a), Datum::I64(b)) => a.cmp(&MyDecimal::from_i64(*b)),
+            (Datum::U64(a), Datum::Decimal(b)) => match MyDecimal::parse(&a.to_string()) {
+                Ok(d) => d.cmp(b),
+                Err(_) => a.cmp(&u64::MAX),
+            },
+            (Datum::Decimal(a), Datum::U64(b)) => match MyDecimal::parse(&b.to_string()) {
+                Ok(d) => a.cmp(&d),
+                Err(_) => Ordering::Less,
+            },
             (Datum::Time(a), Datum::Time(b)) => a.cmp(b),
             // TiDB compares temporal values with numbers via their MySQL
             // numeric form (`20191111 = DATE '2019-11-11'`).
@@ -558,6 +568,16 @@ impl Datum {
                             }
                             Ok(Datum::U64(rounded.parse::<u64>().unwrap_or(u64::MAX)))
                         }
+                        Datum::F64(v) => {
+                            if !v.is_finite() || *v <= 0.0 {
+                                Ok(Datum::U64(0))
+                            } else if *v >= u64::MAX as f64 {
+                                Ok(Datum::U64(u64::MAX))
+                            } else {
+                                Ok(Datum::U64(*v as u64))
+                            }
+                        }
+                        Datum::Time(t) => Ok(Datum::U64(time_cast_int(t)? as u64)),
                         other => {
                             let v = other.as_i64()?;
                             if v < 0 {
@@ -585,6 +605,7 @@ impl Datum {
                         // MySQL/TiDB: CAST(UNSIGNED AS SIGNED) reinterprets
                         // the two's-complement bits instead of overflowing.
                         Datum::U64(v) => Ok(Datum::I64(*v as i64)),
+                        Datum::Time(t) => Ok(Datum::I64(time_cast_int(t)?)),
                         other => Ok(Datum::I64(other.as_i64()?)),
                     }
                 }
@@ -738,26 +759,33 @@ impl Datum {
                     // so `20200826173501.125` is 17:35:01). A TIME target keeps
                     // only the clock of the parsed datetime.
                     let whole = numeric_datetime_whole(s.trim());
-                    let numeric = whole.and_then(|text| {
-                        if ft.tp == crate::field_type::TYPE_DURATION {
-                            return crate::time::duration_from_numeric(text);
-                        }
-                        let tp = if ft.tp == crate::field_type::TYPE_DATE {
-                            crate::time::TimeType::Date
-                        } else if ft.tp == crate::field_type::TYPE_TIMESTAMP {
-                            crate::time::TimeType::Timestamp
-                        } else {
-                            crate::time::TimeType::Datetime
-                        };
-                        // A string keeps its digit width (`'2008261'` is
-                        // YYMMDDH); a numeric value of the same digits reads
-                        // as `YYYYMMDD` (`1121212` → 0112-12-12).
-                        crate::time::datetime_from_numeric_string(text, tp)
-                    }).or_else(|| {
-                        (ft.tp == crate::field_type::TYPE_DURATION)
-                            .then(|| crate::time::duration_from_signed_numeric(s.trim()))
-                            .flatten()
-                    });
+                    let tp = if ft.tp == crate::field_type::TYPE_DATE {
+                        crate::time::TimeType::Date
+                    } else if ft.tp == crate::field_type::TYPE_TIMESTAMP {
+                        crate::time::TimeType::Timestamp
+                    } else {
+                        crate::time::TimeType::Datetime
+                    };
+                    let numeric = crate::time::numeric_dotted_digits(s.trim())
+                        .map(|(digits, _)| digits)
+                        .and_then(|digits| {
+                            if ft.tp == crate::field_type::TYPE_DURATION {
+                                crate::time::duration_from_numeric(&digits)
+                            } else {
+                                crate::time::datetime_from_numeric_string(&digits, tp)
+                            }
+                        })
+                        .or_else(|| {
+                            whole.and_then(|text| {
+                                if ft.tp == crate::field_type::TYPE_DURATION {
+                                    return crate::time::duration_from_numeric(text);
+                                }
+                                // A string keeps its digit width (`'2008261'` is
+                                // YYMMDDH); a numeric value of the same digits reads
+                                // as `YYYYMMDD` (`1121212` → 0112-12-12).
+                                crate::time::datetime_from_numeric_string(text, tp)
+                            })
+                        });
                     let mut t = if let Some(t) = numeric {
                         t
                     } else if ft.tp == crate::field_type::TYPE_DURATION {
@@ -834,62 +862,46 @@ impl Datum {
                     // for a bare date (`20200805` is an "Incorrect time value").
                     if ft.tp == crate::field_type::TYPE_DURATION {
                         let text = other.display();
-                        // A negative number has no TIME form; TiDB reports it
-                        // as written instead of dropping the sign and keeping
-                        // the clock digits.
-                        if text.trim_start().starts_with('-') {
-                            return Err(Error::new(
-                                ERR_TRUNCATED_WRONG_VALUE,
-                                format!("Incorrect time value: '{text}'"),
-                            ));
-                        }
-                        // Only the integral part feeds the clock digits; a
-                        // FLOAT's shortest form can be scientific notation.
-                        let integral = match other {
+                        let t = match other {
+                            // TiDB `CAST(int AS TIME)` uses `NumberToDuration`,
+                            // which also reads 10-14 digit numbers as DATETIME
+                            // clocks (`10101001000` → `00:10:00`).
+                            Datum::I64(v) => crate::time::number_to_duration(
+                                *v,
+                                ft.decimal.clamp(0, 6) as i8,
+                            ),
+                            Datum::U64(v) => i64::try_from(*v).ok().and_then(|v| {
+                                crate::time::number_to_duration(
+                                    v,
+                                    ft.decimal.clamp(0, 6) as i8,
+                                )
+                            }),
+                            // FLOAT/DECIMAL go through `ParseDuration` on their
+                            // text form and are NULL on a parse error.
                             Datum::F64(v) if v.is_finite() => {
-                                // A FLOAT column keeps its shortest float32 form
-                                // (`200805100000`, not the exact binary value).
-                                if *v != 0.0 && v.abs() < 1e15 && (*v as f32) as f64 == *v {
+                                let rendered = if *v != 0.0
+                                    && v.abs() < 1e15
+                                    && (*v as f32) as f64 == *v
+                                {
                                     (*v as f32).to_string()
                                 } else {
-                                    format!("{:.0}", v.trunc())
-                                }
+                                    format!("{v}")
+                                };
+                                crate::time::parse_duration_string(&rendered)
                             }
                             Datum::Decimal(d) => {
-                                d.to_string().split('.').next().unwrap_or("0").to_string()
+                                crate::time::parse_duration_string(&d.to_string())
                             }
-                            _ => text.split('.').next().unwrap_or("0").to_string(),
-                        };
-                        let mut t =
-                            crate::time::duration_from_numeric(&integral).ok_or_else(|| {
-                                // TiDB reads a FLOAT through `ParseDuration`
-                                // (`Incorrect time value`); an integer goes through
-                                // the numeric parser (`Truncated incorrect time value`).
-                                let message = if matches!(other, Datum::F64(_)) {
-                                    format!("Incorrect time value: '{text}'")
-                                } else {
-                                    format!("Truncated incorrect time value: '{text}'")
-                                };
-                                Error::new(ERR_TRUNCATED_WRONG_VALUE, message)
-                            })?;
-                        // A numeric datetime keeps its fractional seconds
-                        // (`20070219173709.055870` → `17:37:09.055870`) only
-                        // when the target TIME declares a fractional precision.
-                        if ft.decimal > 0
-                            && let Some((_, frac)) = text.split_once('.')
-                        {
-                            let digits: String = frac
-                                .chars()
-                                .take_while(|c| c.is_ascii_digit())
-                                .take(6)
-                                .collect();
-                            if !digits.is_empty() {
-                                let padded = format!("{digits:0<6}");
-                                if let Ok(micro) = padded.parse::<u32>() {
-                                    t.micro = micro;
-                                }
+                            _ => {
+                                crate::time::parse_duration_string(text.split('.').next().unwrap_or("0"))
                             }
                         }
+                        .ok_or_else(|| {
+                            Error::new(
+                                ERR_TRUNCATED_WRONG_VALUE,
+                                format!("Truncated incorrect time value: '{text}'"),
+                            )
+                        })?;
                         return Ok(Datum::Time(crate::time::round_to_fsp(
                             t,
                             ft.decimal.clamp(0, 6) as i8,
@@ -931,8 +943,12 @@ impl Datum {
                         )
                     })?;
                     // Keep the fractional seconds of a DECIMAL/DOUBLE source
-                    // (`20201030082133.455555` → `.455555`).
+                    // (`20201030082133.455555` → `.455555`). Date-only numeric
+                    // values such as `20170118.999` carry no time component, so
+                    // the fractional digits are ignored rather than rounded into
+                    // the result.
                     if ft.tp != crate::field_type::TYPE_DATE
+                        && n.abs() >= 100_000_000
                         && let Some((_, frac)) = other.display().split_once('.')
                     {
                         let mut digits: String = frac
@@ -1263,6 +1279,18 @@ fn normalize_json_numbers(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// TiDB `BinaryJSON.marshalFloat64To` for a JSON float64 value: the shortest
+/// round-trip digits, switching to scientific notation outside MySQL's
+/// `[1e-15, 1e15)` window.
+fn format_json_float(v: f64) -> String {
+    let abs = v.abs();
+    if abs != 0.0 && (abs < 1e-15 || abs >= 1e15) {
+        format!("{v:e}")
+    } else {
+        v.to_string()
+    }
+}
+
 /// The stored text of one JSON number token.
 fn json_number_text(token: &str) -> String {
     // TiDB stores scientific-notation numbers in canonical lowercase form
@@ -1283,9 +1311,21 @@ fn json_number_text(token: &str) -> String {
         return format!("{mantissa}e{exponent}");
     }
     let plain = !token.contains(['e', 'E']);
-    // An integer keeps its literal form (int64/uint64 JSON kind).
+    // An integer keeps its literal form only when it fits TiDB's int64/uint64
+    // JSON kinds; larger integers are stored as float64 and rendered with the
+    // binary JSON float formatter (`184467440737095516160` →
+    // `1.844674407370955e20`).
     if plain && !token.contains('.') {
-        return token.to_string();
+        if token.parse::<i64>().is_ok() || token.parse::<u64>().is_ok() {
+            return token.to_string();
+        }
+        let Ok(v) = token.parse::<f64>() else {
+            return token.to_string();
+        };
+        if !v.is_finite() {
+            return token.to_string();
+        }
+        return format_json_float(v);
     }
     let Ok(v) = token.parse::<f64>() else {
         return token.to_string();
@@ -1376,7 +1416,14 @@ pub fn canonical_number_key(token: &str) -> Option<String> {
 }
 
 fn bit_as_u64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
+    // TiDB `BinaryLiteral.ToInt`: trim leading zero bytes; more than 8
+    // significant bytes truncates to `MaxUint64` (with a 1292 warning).
+    let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+    let trimmed = &bytes[start..];
+    if trimmed.len() > 8 {
+        return u64::MAX;
+    }
+    trimmed.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
 }
 
 fn bit_as_u128(bytes: &[u8]) -> u128 {
@@ -1452,6 +1499,32 @@ pub fn format_float_exact(v: f64) -> String {
         return s.replace("e+", "e").replace("E+", "e").replace('E', "e");
     }
     v.to_string()
+}
+
+/// TiDB `AppendFormatFloat(..., prec, bitSize=64)` with an explicit column
+/// decimal precision (`DOUBLE(M, D)` union result columns). Values outside
+/// MySQL's fixed window use exponent form with `prec` fractional digits and
+/// trailing zeros trimmed; the rest print with `prec` fractional digits.
+pub fn format_float_exact_prec(v: f64, prec: i32) -> String {
+    if v.is_infinite() {
+        return if v > 0.0 {
+            "1.7976931348623157e308".to_string()
+        } else {
+            "-1.7976931348623157e308".to_string()
+        };
+    }
+    if v.is_nan() {
+        return "NaN".to_string();
+    }
+    let prec = prec.max(0) as usize;
+    let abs = v.abs();
+    if abs != 0.0 && (abs >= 1e15 || abs < 1e-15) {
+        let rendered = format!("{v:.prec$e}");
+        let (mantissa, exponent) = rendered.split_once('e').unwrap_or((&rendered, ""));
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        return format!("{mantissa}e{exponent}");
+    }
+    format!("{v:.prec$}")
 }
 
 fn format_float(v: f64) -> String {
@@ -1577,4 +1650,26 @@ mod bit_cast_tests {
             "got {out:?}"
         );
     }
+}
+
+
+/// CAST(TIME AS SIGNED): TiDB rounds the packed `HHMMSS.ffffff` value to the
+/// nearest second (`12:59:59.999999` becomes `13:00:00` → `130000`).
+fn time_cast_int(t: &crate::time::Time) -> Result<i64> {
+    let mut t = *t;
+    if t.micro >= 500_000 {
+        t.micro = 0;
+        t.second += 1;
+        if t.second >= 60 {
+            t.second -= 60;
+            t.minute += 1;
+            if t.minute >= 60 {
+                t.minute -= 60;
+                t.hour += 1;
+            }
+        }
+    } else {
+        t.micro = 0;
+    }
+    Ok(t.to_number())
 }

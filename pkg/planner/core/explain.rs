@@ -7603,6 +7603,17 @@ fn walk_with_parent(
         // at the unfiltered rowid cardinality and lets the `Selection` apply the
         // filter (it sized that from the merged rows, see `merge_logical_est`).
         *probe_est
+    } else if let PhysicalPlan::TableReader {
+        row_count,
+        range_scan: Some(shape),
+        ..
+    } = plan
+        && shape.contains("\u{1}PREADER")
+    {
+        // A partitioned heap table keeps the table count on its reader for a
+        // `_tidb_rowid` range (no handle histogram), while the parent lock /
+        // projection still carries the `selectionFactor` estimate.
+        row_count.abs()
     } else {
         est_rows(plan)
     };
@@ -14729,6 +14740,15 @@ pub(crate) fn explain_scalar_expr(expr: &sealdb_parser::ast::ExprNode, table: &s
         // `NOT (expr)`: a null-reject filter over a scalar expression
         // (`not(isnull(minus(t.c_int, 1)))`).
         ExprNode::Unary(u) if u.op == Op::Not => {
+            if let ExprNode::Func(inner) = u.expr.as_ref()
+                && (inner.name.eq_ignore_ascii_case("regexp")
+                    || inner.name.eq_ignore_ascii_case("regexp_like"))
+            {
+                return format!(
+                    "not(istrue_with_null({}))",
+                    explain_scalar_expr(&u.expr, table)
+                );
+            }
             format!("not({})", explain_scalar_expr(&u.expr, table))
         }
         ExprNode::Unary(u) if u.op == Op::BitNeg => {
@@ -15955,50 +15975,201 @@ fn is_equality_filter(filter: &sealdb_parser::ast::ExprNode) -> bool {
     }
 }
 
+/// How a string-matching predicate participates in TiDB's
+/// `tidb_default_string_match_selectivity` estimation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrMatchKind {
+    /// `LIKE`, `REGEXP`, `RLIKE`, `REGEXP_LIKE`.
+    Positive,
+    /// `NOT LIKE`, `NOT REGEXP`, `NOT RLIKE`.
+    Negated,
+}
+
+fn regexp_func_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("regexp") || name.eq_ignore_ascii_case("regexp_like")
+}
+
+/// Classify a top-level string-matching predicate (TiDB `cardinality.Selectivity`
+/// case `ast.Like` / `ast.Ilike` / `ast.Regexp` / `ast.RegexpLike` and its
+/// negated `ast.UnaryNot` form).
+fn str_match_kind(expr: &sealdb_parser::ast::ExprNode) -> Option<StrMatchKind> {
+    use sealdb_parser::ast::expressions::ExprNode;
+    use sealdb_parser::opcode::Op;
+    match expr {
+        ExprNode::Like(like) => Some(if like.not {
+            StrMatchKind::Negated
+        } else {
+            StrMatchKind::Positive
+        }),
+        ExprNode::Func(func) if regexp_func_name(&func.name) => Some(StrMatchKind::Positive),
+        ExprNode::Unary(unary) if unary.op == Op::Not => match unary.expr.as_ref() {
+            ExprNode::Like(like) if !like.not => Some(StrMatchKind::Negated),
+            ExprNode::Func(func) if regexp_func_name(&func.name) => Some(StrMatchKind::Negated),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn expr_has_string_match(expr: &sealdb_parser::ast::ExprNode) -> bool {
+    use sealdb_parser::ast::expressions::ExprNode;
+    use sealdb_parser::opcode::Op;
+    if str_match_kind(expr).is_some() {
+        return true;
+    }
+    match expr {
+        ExprNode::Binary(bin)
+            if matches!(bin.op, Op::LogicAnd | Op::LogicOr) =>
+        {
+            expr_has_string_match(&bin.left) || expr_has_string_match(&bin.right)
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn filter_has_like(filter: &sealdb_parser::ast::ExprNode) -> bool {
-    use sealdb_parser::ast::expressions::ExprNode;
-    filter.split_cnf().iter().any(|c| {
-        matches!(c, ExprNode::Like(_))
-            || matches!(c, ExprNode::Binary(b) if matches!(b.left.as_ref(), ExprNode::Like(_))
-                || matches!(b.right.as_ref(), ExprNode::Like(_)))
-    })
+    filter
+        .split_cnf()
+        .iter()
+        .any(|conjunct| expr_has_string_match(conjunct))
 }
 
-/// TiDB `cardinality.Selectivity`: every unconsumed `like` / `not like`
-/// conjunct shares the single `tidb_default_string_match_selectivity` factor
-/// (0.8 by default; the negated form keeps 0.8 for backward compatibility).
-fn str_match_conjunct(expr: &sealdb_parser::ast::ExprNode) -> bool {
-    use sealdb_parser::ast::expressions::ExprNode;
-    matches!(expr, ExprNode::Like(_))
+pub(crate) fn filter_has_string_match(filter: &sealdb_parser::ast::ExprNode) -> bool {
+    filter_has_like(filter)
 }
 
-/// Cardinality of a filter holding string-matching conjuncts: the `0.8`
-/// default applies once, while range-buildable conjuncts keep their own pseudo
+thread_local! {
+    /// Session `tidb_default_string_match_selectivity` published for the
+    /// statement being planned / rendered. `0` is TiDB's special value meaning
+    /// "use 0.1 and enable TopN-assisted estimation" (we keep the default 0.1
+    /// factor).
+    static DEFAULT_STRING_MATCH_SELECTIVITY: std::cell::Cell<f64> =
+        const { std::cell::Cell::new(0.8) };
+}
+
+/// Publish the session's `tidb_default_string_match_selectivity`.
+pub fn set_default_string_match_selectivity(value: f64) {
+    DEFAULT_STRING_MATCH_SELECTIVITY.with(|c| c.set(value));
+}
+
+fn str_match_default_selectivity() -> f64 {
+    let value = DEFAULT_STRING_MATCH_SELECTIVITY.with(|c| c.get());
+    if value == 0.0 { 0.1 } else { value }
+}
+
+fn negate_str_match_default_selectivity() -> f64 {
+    let value = DEFAULT_STRING_MATCH_SELECTIVITY.with(|c| c.get());
+    // TiDB keeps 0.8 for backward compatibility: at the default value both the
+    // positive and negated string matches use 0.8.
+    if value == 0.8 {
+        0.8
+    } else {
+        1.0 - str_match_default_selectivity()
+    }
+}
+
+/// Estimate a CNF condition list containing at least one string match:
+/// TiDB applies the *minimum* default selectivity across all unconsumed
+/// conditions (`selectionFactor` for other expressions, and the positive /
+/// negated string-match defaults), while ranger-covered ranges keep their own
+/// pseudo estimates and DNF/OR arms combine as `1 - Π(1 - s)`.
+fn estimate_str_match_cnf(
+    conjuncts: &[sealdb_parser::ast::ExprNode],
+    base: f64,
+) -> f64 {
+    use sealdb_parser::ast::expressions::ExprNode;
+    use sealdb_parser::opcode::Op;
+    let mut positive = false;
+    let mut negated = false;
+    let mut rest: Vec<sealdb_parser::ast::ExprNode> = Vec::new();
+    let mut dnf_factor = 1.0_f64;
+    let mut any_str = false;
+    for conjunct in conjuncts {
+        if let Some(kind) = str_match_kind(conjunct) {
+            any_str = true;
+            match kind {
+                StrMatchKind::Positive => positive = true,
+                StrMatchKind::Negated => negated = true,
+            }
+            continue;
+        }
+        if matches!(conjunct, ExprNode::Binary(bin) if bin.op == Op::LogicOr)
+            && expr_has_string_match(conjunct)
+        {
+            any_str = true;
+            let mut sel = 0.0_f64;
+            for arm in conjunct.split_dnf() {
+                let arm_est = estimate_str_match_cnf(&arm.split_cnf(), base);
+                let arm_sel = if base > 0.0 {
+                    (arm_est / base).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                sel = sel + arm_sel - sel * arm_sel;
+            }
+            dnf_factor *= sel;
+            continue;
+        }
+        rest.push(conjunct.clone());
+    }
+    if !any_str {
+        // An OR arm without a string match keeps TiDB's normal single-table
+        // estimate: range-buildable conditions use their pseudo factor, all
+        // other opaque expressions use `selectionFactor` (0.8).
+        if rest.is_empty() {
+            return base;
+        }
+        if let Some(est) = pseudo_range_est(&rest, base).or_else(|| datum_range_est(&rest, base))
+        {
+            return est;
+        }
+        if let Some(sel) = ExprNode::compose_cnf(rest).and_then(|f| filter_selectivity(&f)) {
+            return (base * sel).max(0.0);
+        }
+        return base * 0.8;
+    }
+    let (rest_est, rest_unestimated) = if rest.is_empty() {
+        (base, false)
+    } else if let Some(est) = pseudo_range_est(&rest, base).or_else(|| datum_range_est(&rest, base))
+    {
+        (est, false)
+    } else if let Some(sel) = ExprNode::compose_cnf(rest).and_then(|f| filter_selectivity(&f)) {
+        ((base * sel).max(0.0), false)
+    } else {
+        // Un-estimable residuals join the same `minSelection` as the string
+        // match, so they are not multiplied in a second time.
+        (base, true)
+    };
+    let mut min_sel = 1.0_f64;
+    if rest_unestimated {
+        min_sel = min_sel.min(0.8);
+    }
+    if positive {
+        min_sel = min_sel.min(str_match_default_selectivity());
+    }
+    if negated {
+        min_sel = min_sel.min(negate_str_match_default_selectivity());
+    }
+    (rest_est * dnf_factor * min_sel).max(0.0)
+}
+
+/// Cardinality of a filter holding string-matching conjuncts:
+/// `tidb_default_string_match_selectivity` applies once to the minimum of the
+/// unconsumed factors, while range-buildable conjuncts keep their own pseudo
 /// factors (`like(NULL, …) AND col` → `10000 × 0.66567 × 0.8 = 5325.33`).
 /// `None` when no conjunct is a string match.
 pub(crate) fn str_match_filter_est(
     filter: &sealdb_parser::ast::ExprNode,
     base: f64,
 ) -> Option<f64> {
-    use sealdb_parser::ast::expressions::ExprNode;
-    let (str_match, rest): (Vec<_>, Vec<_>) =
-        filter.split_cnf().into_iter().partition(str_match_conjunct);
-    if str_match.is_empty() {
+    if !filter
+        .split_cnf()
+        .iter()
+        .any(|conjunct| expr_has_string_match(conjunct))
+    {
         return None;
     }
-    let rest_est = if rest.is_empty() {
-        base
-    } else if let Some(est) = pseudo_range_est(&rest, base).or_else(|| datum_range_est(&rest, base))
-    {
-        est
-    } else if let Some(sel) = ExprNode::compose_cnf(rest).and_then(|f| filter_selectivity(&f)) {
-        (base * sel).max(0.0)
-    } else {
-        // Un-estimable residuals join the same `minSelection` as the string
-        // match, so they are not multiplied in a second time.
-        return Some(base * 0.8);
-    };
-    Some((rest_est * 0.8).max(0.0))
+    Some(estimate_str_match_cnf(&filter.split_cnf(), base))
 }
 
 /// Range lower/upper bounds as TiDB `ranger` builds them for pseudo stats
@@ -16603,6 +16774,25 @@ fn conjunct_selectivity(expr: &sealdb_parser::ast::ExprNode) -> Option<f64> {
         // generic comparison/selection factor applies.
         return Some(0.8);
     }
+    if let ExprNode::InList(list) = expr {
+        // TiDB pseudo `IN` list: each constant value is a point range at
+        // `pseudoEqualRate` (`in(a, 1, 2, 3)` over pseudo rows = 3/1000).
+        // NULL members never match, so they do not contribute a point range.
+        if list.not
+            || list.list.is_empty()
+            || !matches!(*list.expr, ExprNode::Column(_))
+            || !list.list.iter().all(|item| item.const_datum().is_some())
+        {
+            return None;
+        }
+        let matched = list
+            .list
+            .iter()
+            .filter_map(|item| item.const_datum())
+            .filter(|datum| !matches!(datum, sealdb_types::Datum::Null))
+            .count();
+        return Some((matched as f64 * 0.001).min(1.0));
+    }
     let ExprNode::Binary(bin) = expr else {
         return None;
     };
@@ -17050,6 +17240,11 @@ fn projection_has_sort_key_expr(plan: &PhysicalPlan, by_info: &str) -> bool {
         let arrow = format!("->{key}");
         exprs.iter().any(|item| item.ends_with(&arrow))
     })
+}
+
+/// Estimated output rows of a physical plan subtree (TiDB `EstRows`).
+pub fn plan_est_rows(plan: &PhysicalPlan) -> f64 {
+    est_rows(plan)
 }
 
 pub(crate) fn est_rows(plan: &PhysicalPlan) -> f64 {

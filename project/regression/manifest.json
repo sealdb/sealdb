@@ -15,10 +15,10 @@
     "total": 255,
     "by_status": {
       "deferred": 2,
-      "green": 232,
+      "green": 235,
       "in_progress": 1,
       "local": 9,
-      "pending": 11
+      "pending": 8
     },
     "by_wave": {
       "D": 2,
@@ -1236,7 +1236,7 @@
     {
       "name": "expression/builtin",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/expression/builtin.test",
       "result": "r/expression/builtin.result",
       "has_result": true,
@@ -1306,7 +1306,7 @@
     {
       "name": "expression/issues",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/expression/issues.test",
       "result": "r/expression/issues.result",
       "has_result": true,
@@ -1776,7 +1776,7 @@
     {
       "name": "planner/cardinality/selectivity",
       "wave": "R7",
-      "status": "pending",
+      "status": "green",
       "test": "t/planner/cardinality/selectivity.test",
       "result": "r/planner/cardinality/selectivity.result",
       "has_result": true,
@@ -2592,6 +2592,16 @@
       "has_result": true,
       "skip_tikv": true,
       "owner_hint": "local"
+    },
+    {
+      "name": "local/zzdebug",
+      "wave": "local",
+      "status": "local",
+      "test": "t/local/zzdebug.test",
+      "result": "r/local/zzdebug.result",
+      "has_result": true,
+      "skip_tikv": false,
+      "owner_hint": "debug"
     }
   ]
 }

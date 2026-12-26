@@ -5,7 +5,7 @@
 use crate::aggfuncs::{AggFunc, build_agg_func};
 use crate::internal::exec::Executor;
 use sealdb_errno::{Error, Result};
-use sealdb_expression::eval_expr_with_row;
+use sealdb_expression::{column_decimal_scale, decimal_coerce_datum, eval_expr_with_row};
 use sealdb_parser::ast::SelectStmt;
 use sealdb_parser::ast::expressions::{
     ColumnNameExpr, ExprNode, FuncCallExpr, WindowFrameBound, WindowFrameSpec, WindowFrameUnits,
@@ -30,6 +30,19 @@ impl WindowExec {
         // schema. The child's schema (e.g. a `TableReader`) is only finalised
         // once it is opened, so expansion is deferred to `open()`.
         let schema = select.fields.iter().map(field_schema_name).collect();
+        Self {
+            child,
+            select,
+            schema,
+            pending: VecDeque::new(),
+        }
+    }
+
+    pub fn new_with_schema(
+        select: SelectStmt,
+        schema: Vec<String>,
+        child: Box<dyn Executor>,
+    ) -> Self {
         Self {
             child,
             select,
@@ -323,10 +336,17 @@ fn fill_lag_lead(
     let lead = window.name.eq_ignore_ascii_case("LEAD");
     for (i, idx) in ordered.iter().enumerate() {
         let offset = integer_arg(window, schema, &rows[*idx], 1, 1)?.max(0);
-        let default = match window.args.get(2) {
+        let mut default = match window.args.get(2) {
             Some(arg) => eval_expr_with_row(arg, schema, &rows[*idx])?,
             None => Datum::Null,
         };
+        // LAG/LEAD returns the expression's column type; scale an integer
+        // default to a DECIMAL column's declared fractional digits.
+        if let ExprNode::Column(col) = expr
+            && let Some(scale) = column_decimal_scale(&col.name)
+        {
+            default = decimal_coerce_datum(default, i64::from(scale));
+        }
         out[*idx] = offset_value(
             expr,
             schema,

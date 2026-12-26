@@ -636,6 +636,7 @@ fn is_agg_name(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
         "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
+            | "ANY_VALUE" | "APPROX_PERCENTILE"
     )
 }
 

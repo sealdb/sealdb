@@ -25,6 +25,8 @@ pub struct BatchPointGetExec {
     txn: Arc<TxnHandle>,
     lock: RowLock,
     wait: LockWait,
+    /// Project TiDB's `_tidb_rowid` (the heap table handle) as a hidden column.
+    with_rowid: bool,
     schema: Vec<String>,
     rows: Vec<Vec<Datum>>,
     emitted: bool,
@@ -46,6 +48,7 @@ impl BatchPointGetExec {
         txn: Arc<TxnHandle>,
         lock: RowLock,
         wait: LockWait,
+        with_rowid: bool,
         desc: bool,
     ) -> Self {
         Self {
@@ -58,6 +61,7 @@ impl BatchPointGetExec {
             txn,
             lock,
             wait,
+            with_rowid,
             schema: Vec::new(),
             rows: Vec::new(),
             emitted: false,
@@ -89,6 +93,10 @@ impl Executor for BatchPointGetExec {
             .iter()
             .map(|c| c.name.o().to_string())
             .collect();
+        let expose_rowid = self.with_rowid && !info.pk_is_handle;
+        if expose_rowid {
+            self.schema.push("\u{1}_tidb_rowid".to_string());
+        }
         let pinned: Vec<i64> = info
             .partition
             .as_ref()
@@ -164,19 +172,25 @@ impl Executor for BatchPointGetExec {
         if self.desc {
             handles.reverse();
         }
-        self.rows = self.txn.with_txn(|txn| {
+        let mut handle_rows = self.txn.with_txn(|txn| {
             if self.lock == RowLock::None {
                 get_rows_batch(txn, &info, &handles, &pinned)
             } else {
                 let mut rows = Vec::new();
                 for handle in handles {
                     if let Some(row) = get_row(txn, &info, handle, &pinned, self.lock, self.wait)? {
-                        rows.push(row);
+                        rows.push((handle, row));
                     }
                 }
                 Ok(rows)
             }
         })?;
+        if expose_rowid {
+            for (handle, row) in &mut handle_rows {
+                row.push(Datum::I64(*handle));
+            }
+        }
+        self.rows = handle_rows.into_iter().map(|(_, row)| row).collect();
         Ok(())
     }
 
@@ -267,7 +281,7 @@ fn get_rows_batch(
     info: &TableInfo,
     handles: &[i64],
     pinned: &[i64],
-) -> Result<Vec<Vec<Datum>>> {
+) -> Result<Vec<(i64, Vec<Datum>)>> {
     let mut handle_keys: Vec<(i64, Vec<Vec<u8>>)> = Vec::with_capacity(handles.len());
     let mut all_keys = Vec::new();
     for &handle in handles {
@@ -285,10 +299,10 @@ fn get_rows_batch(
     let pairs = txn.batch_get(&all_keys)?;
     let by_key: std::collections::HashMap<Vec<u8>, Vec<u8>> = pairs.into_iter().collect();
     let mut rows = Vec::new();
-    for (_handle, keys) in handle_keys {
+    for (handle, keys) in handle_keys {
         for key in keys {
             if let Some(raw) = by_key.get(&key) {
-                rows.push(decode_table_row(info, raw));
+                rows.push((handle, decode_table_row(info, raw)));
                 break;
             }
         }

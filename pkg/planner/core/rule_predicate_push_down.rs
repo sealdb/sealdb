@@ -1614,6 +1614,8 @@ fn push_into(
                         &on,
                         &left_map,
                         &right_map,
+                        &left_tables,
+                        &right_tables,
                         &left_table,
                         &right_table,
                         is_single_table_subtree(&left),
@@ -2433,7 +2435,7 @@ pub(crate) fn cop_pushable(expr: &ExprNode, table: &str) -> bool {
             // commented out), so a predicate over one stays a root `Selection`.
             if matches!(
                 name.as_str(),
-                "greatest" | "least" | "interval" | "truncate"
+                "greatest" | "least" | "interval" | "truncate" | "timestampdiff"
             ) && std::env::var("SEALDB_NO_COPEXT").is_err()
             {
                 return false;
@@ -2869,7 +2871,8 @@ fn mem_table_pattern(expr: &ExprNode, columns: &[String]) -> Option<(String, Str
             (col.name.clone(), datum, false)
         }
         ExprNode::Func(func)
-            if func.name.eq_ignore_ascii_case("regexp_like")
+            if func.name.eq_ignore_ascii_case("regexp")
+                || func.name.eq_ignore_ascii_case("regexp_like")
                 || func.name.eq_ignore_ascii_case("rlike") =>
         {
             if func.args.len() < 2 {
@@ -3500,7 +3503,7 @@ enum Side {
 /// `outerJoin` predicate simplification): `t.a > 0` yields `NULL` there, while
 /// `t.a IS NULL` yields `TRUE`. Evaluate the predicate with every column
 /// replaced by `NULL`; anything that is not a plain `TRUE` rejects the row.
-fn null_rejecting(expr: &ExprNode) -> bool {
+pub(crate) fn null_rejecting(expr: &ExprNode) -> bool {
     if expr.has_subquery() {
         return false;
     }
@@ -3521,6 +3524,27 @@ fn null_rejecting(expr: &ExprNode) -> bool {
                 op: un.op,
                 expr: Box::new(nullify(&un.expr)),
             }),
+            ExprNode::Func(f) => {
+                let mut f = f.clone();
+                f.args = f.args.iter().map(nullify).collect();
+                ExprNode::Func(f)
+            }
+            ExprNode::Cast(c) => {
+                let mut c = c.clone();
+                c.expr = Box::new(nullify(&c.expr));
+                ExprNode::Cast(c)
+            }
+            ExprNode::IsNull(n) => {
+                let mut n = n.clone();
+                n.expr = Box::new(nullify(&n.expr));
+                ExprNode::IsNull(n)
+            }
+            ExprNode::InList(list) => {
+                let mut list = list.clone();
+                list.expr = Box::new(nullify(&list.expr));
+                list.list = list.list.iter().map(nullify).collect();
+                ExprNode::InList(list)
+            }
             _ => expr.clone(),
         }
     }
@@ -4717,6 +4741,8 @@ fn derive_equal_cond_preds(
     on: &ExprNode,
     left_map: &std::collections::HashMap<String, Vec<String>>,
     right_map: &std::collections::HashMap<String, Vec<String>>,
+    left_tables: &std::collections::HashSet<String>,
+    right_tables: &std::collections::HashSet<String>,
     left_table: &str,
     right_table: &str,
     left_single: bool,
@@ -4803,6 +4829,17 @@ fn derive_equal_cond_preds(
         }
     }
 
+    let belongs_to = |c: &ColumnNameExpr,
+                      map: &std::collections::HashMap<String, Vec<String>>,
+                      tables: &std::collections::HashSet<String>,
+                      single: bool| {
+        if c.table.is_some() {
+            owner_of(c.table.as_deref(), &c.name, map, tables).is_some()
+        } else {
+            owns(map, &c.name, single)
+        }
+    };
+
     let mut dl = Vec::new();
     let mut dr = Vec::new();
     for item in on.split_cnf() {
@@ -4816,50 +4853,74 @@ fn derive_equal_cond_preds(
         else {
             continue;
         };
+        // Orient the key endpoints by which join input actually owns each
+        // column. Matching only column names can pick the wrong endpoint when
+        // both inputs have a column with that name (`t1.b = t2.a` with a
+        // predicate on `t2.b` must not mirror onto `t1.a`).
+        let a_left = owner_of(a.table.as_deref(), &a.name, left_map, left_tables);
+        let a_right = owner_of(a.table.as_deref(), &a.name, right_map, right_tables);
+        let b_left = owner_of(b.table.as_deref(), &b.name, left_map, left_tables);
+        let b_right = owner_of(b.table.as_deref(), &b.name, right_map, right_tables);
+        let mut left_to_right: Vec<(String, String)> = Vec::new();
+        let mut right_to_left: Vec<(String, String)> = Vec::new();
+        if a_left.is_some() && b_right.is_some() {
+            left_to_right.push((a.name.clone(), b.name.clone()));
+            right_to_left.push((b.name.clone(), a.name.clone()));
+        }
+        if b_left.is_some() && a_right.is_some() {
+            left_to_right.push((b.name.clone(), a.name.clone()));
+            right_to_left.push((a.name.clone(), b.name.clone()));
+        }
+        if left_to_right.is_empty() && right_to_left.is_empty() {
+            // Unresolved subtree columns: keep the historical name-based
+            // inference, deduplicating self-joins (`a` and `b` share a name).
+            left_to_right.push((a.name.clone(), b.name.clone()));
+            right_to_left.push((b.name.clone(), a.name.clone()));
+            if !a.name.eq_ignore_ascii_case(&b.name) {
+                left_to_right.push((b.name.clone(), a.name.clone()));
+                right_to_left.push((a.name.clone(), b.name.clone()));
+            }
+        }
         for p in left_preds {
             let Some(c) = single_col(p) else { continue };
-            if !owns(left_map, &c.name, left_single) {
+            if !belongs_to(&c, left_map, left_tables, left_single) {
                 continue;
             }
-            let (from, to) =
-                if c.name.eq_ignore_ascii_case(&a.name) && !c.name.eq_ignore_ascii_case(&b.name) {
-                    (a.name.clone(), b.name.clone())
-                } else if c.name.eq_ignore_ascii_case(&b.name) {
-                    (b.name.clone(), a.name.clone())
-                } else {
+            for (from, to) in &left_to_right {
+                if !c.name.eq_ignore_ascii_case(from) {
+                    continue;
+                }
+                let Some(alias) = alias_for(right_map, to, right_table, right_single) else {
                     continue;
                 };
-            let Some(alias) = alias_for(right_map, &to, right_table, right_single) else {
-                continue;
-            };
-            if !equal_mirror_collation_allowed(is, current_db, left_table, &from, &alias, &to) {
-                continue;
-            }
-            if let Some(d) = replace(p, &from, &to, &alias) {
-                dr.push(d);
+                if !equal_mirror_collation_allowed(is, current_db, left_table, from, &alias, to)
+                {
+                    continue;
+                }
+                if let Some(d) = replace(p, from, to, &alias) {
+                    dr.push(d);
+                }
             }
         }
         for p in right_preds {
             let Some(c) = single_col(p) else { continue };
-            if !owns(right_map, &c.name, right_single) {
+            if !belongs_to(&c, right_map, right_tables, right_single) {
                 continue;
             }
-            let (from, to) =
-                if c.name.eq_ignore_ascii_case(&b.name) && !c.name.eq_ignore_ascii_case(&a.name) {
-                    (b.name.clone(), a.name.clone())
-                } else if c.name.eq_ignore_ascii_case(&a.name) {
-                    (a.name.clone(), b.name.clone())
-                } else {
+            for (from, to) in &right_to_left {
+                if !c.name.eq_ignore_ascii_case(from) {
+                    continue;
+                }
+                let Some(alias) = alias_for(left_map, to, left_table, left_single) else {
                     continue;
                 };
-            let Some(alias) = alias_for(left_map, &to, left_table, left_single) else {
-                continue;
-            };
-            if !equal_mirror_collation_allowed(is, current_db, right_table, &from, &alias, &to) {
-                continue;
-            }
-            if let Some(d) = replace(p, &from, &to, &alias) {
-                dl.push(d);
+                if !equal_mirror_collation_allowed(is, current_db, right_table, from, &alias, to)
+                {
+                    continue;
+                }
+                if let Some(d) = replace(p, from, to, &alias) {
+                    dl.push(d);
+                }
             }
         }
     }

@@ -98,6 +98,19 @@ impl ExprNode {
         cur
     }
 
+    /// Non-`utf8mb4` charset introducer wrapper (`_ascii'…'`, `_latin1'…'`):
+    /// carries the introducer's charset while evaluating to the literal itself.
+    pub fn charset_literal_inner(&self) -> Option<&ExprNode> {
+        match self {
+            ExprNode::Func(f)
+                if f.name.eq_ignore_ascii_case("__charset_literal") && f.args.len() == 2 =>
+            {
+                Some(&f.args[0])
+            }
+            _ => None,
+        }
+    }
+
     pub fn restore(&self, ctx: &mut RestoreCtx) -> Result<()> {
         match self {
             ExprNode::Value(v) => v.restore(ctx),
@@ -181,7 +194,10 @@ impl ExprNode {
     /// field's implicit name: identifiers unquoted, functions lowercased,
     /// binary operators without surrounding spaces.
     pub fn text(&self) -> String {
-        if let Some(inner) = self.utf8mb4_literal_inner() {
+        if let Some(inner) = self
+            .utf8mb4_literal_inner()
+            .or_else(|| self.charset_literal_inner())
+        {
             return inner.text();
         }
         match self {
@@ -251,7 +267,9 @@ impl ExprNode {
                 out.push(')');
                 out
             }
-            ExprNode::Cast(c) => format!("cast({} as {})", c.expr.text(), c.target),
+            ExprNode::Cast(c) => {
+                format!("cast({} as {})", c.expr.text(), c.target.to_ascii_lowercase())
+            }
             // TiDB `field.Text()` for window exprs is lowercase
             // (`first_value(a) over(rows between 1 preceding and 1 following)`).
             ExprNode::Window(w) => w.field_text(),
@@ -263,7 +281,10 @@ impl ExprNode {
     /// an empty string when the expression has no usable name (subqueries), so
     /// callers can fall back to `name_exp_N`.
     pub fn name(&self) -> String {
-        if let Some(inner) = self.utf8mb4_literal_inner() {
+        if let Some(inner) = self
+            .utf8mb4_literal_inner()
+            .or_else(|| self.charset_literal_inner())
+        {
             return inner.name();
         }
         match self {
@@ -352,7 +373,10 @@ impl ExprNode {
 
     /// Fold a literal constant (including unary `-`/`+`) to a datum.
     pub fn const_datum(&self) -> Option<Datum> {
-        if let Some(inner) = self.utf8mb4_literal_inner() {
+        if let Some(inner) = self
+            .utf8mb4_literal_inner()
+            .or_else(|| self.charset_literal_inner())
+        {
             return inner.const_datum();
         }
         match self {
@@ -525,7 +549,10 @@ impl ExprNode {
     fn write_expr_key(&self, out: &mut String) {
         // `_utf8mb4'…'` is a transparent introducer wrapper: expression
         // matching (generated columns, index parts) should see the literal.
-        if let Some(inner) = self.utf8mb4_literal_inner() {
+        if let Some(inner) = self
+            .utf8mb4_literal_inner()
+            .or_else(|| self.charset_literal_inner())
+        {
             inner.write_expr_key(out);
             return;
         }
@@ -1207,6 +1234,12 @@ impl FuncCallExpr {
         // `_utf8mb4'…'` keeps its introducer transparent on restore; the
         // literal's own restore adds `_utf8mb4` in generated/view contexts.
         if self.name.eq_ignore_ascii_case("__utf8mb4_literal")
+            && let Some(arg) = self.args.first()
+        {
+            return arg.restore(ctx);
+        }
+        // Non-utf8mb4 charset introducer (`_ascii'…'`): transparent on restore.
+        if self.name.eq_ignore_ascii_case("__charset_literal")
             && let Some(arg) = self.args.first()
         {
             return arg.restore(ctx);

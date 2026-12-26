@@ -948,6 +948,8 @@ pub fn add_partitions(
         }
         if range_columns {
             validate_range_columns_add_bounds(defs, &info, &key_cols)?;
+        } else {
+            validate_range_int_bounds(defs, &info, &key_cols)?;
         }
         // New RANGE bounds must be strictly increasing vs the current last bound.
         let multi_column = existing_defs.last().is_some_and(|d| d.less_than.len() > 1)
@@ -3117,6 +3119,32 @@ fn key_columns_collations(info: &TableInfo, key_cols: &[String]) -> Vec<Option<S
         .collect()
 }
 
+/// An unquoted bare identifier in a LESS THAN bound is evaluated as an
+/// expression without table columns; MySQL/TiDB reports 1054 instead of the
+/// type error (e.g. `VALUES LESS THAN (a)`).
+fn partition_bound_unknown_column(bound: &str) -> Option<&str> {
+    let text = bound.trim();
+    if text.is_empty()
+        || text.eq_ignore_ascii_case("MAXVALUE")
+        || text.starts_with('\'')
+        || text.starts_with('"')
+        || text.starts_with("0x")
+        || text.starts_with("0X")
+        || text.parse::<i64>().is_ok()
+        || text.parse::<u64>().is_ok()
+    {
+        return None;
+    }
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+        return None;
+    }
+    chars
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        .then_some(text)
+}
+
 /// Plain `RANGE (int_col)` rejects non-integer LESS THAN bounds (TiDB 1697).
 fn validate_range_int_bounds(
     defs: &[PartitionDef],
@@ -3131,6 +3159,12 @@ fn validate_range_int_bounds(
         {
             if bound.eq_ignore_ascii_case("MAXVALUE") {
                 continue;
+            }
+            if let Some(col) = partition_bound_unknown_column(bound) {
+                return Err(Error::new(
+                    ERR_BAD_FIELD,
+                    format!("Unknown column '{col}' in 'expression'"),
+                ));
             }
             let ok = bound.parse::<i64>().is_ok()
                 || bound.parse::<u64>().is_ok()
@@ -3271,6 +3305,12 @@ fn validate_range_columns_bounds(
         for bound in std::iter::once(def.less_than.as_ref()).flatten() {
             if bound.eq_ignore_ascii_case("MAXVALUE") {
                 continue;
+            }
+            if let Some(col) = partition_bound_unknown_column(bound) {
+                return Err(Error::new(
+                    ERR_BAD_FIELD,
+                    format!("Unknown column '{col}' in 'expression'"),
+                ));
             }
             let bytes = bound.as_bytes();
             let quoted = bytes.len() >= 2

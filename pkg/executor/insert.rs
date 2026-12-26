@@ -276,8 +276,8 @@ impl InsertExec {
     }
 }
 
-impl Executor for InsertExec {
-    fn open(&mut self) -> Result<()> {
+impl InsertExec {
+    fn open_stmt(&mut self) -> Result<()> {
         LAST_ID_RECORDED.with(|cell| cell.set(false));
         let _ignore_mode = IgnoreModeGuard::new(self.stmt.ignore);
         let (schema, table) = self.stmt.table.qualified(&self.current_db);
@@ -842,6 +842,16 @@ impl Executor for InsertExec {
         }
         Ok(())
     }
+}
+
+impl Executor for InsertExec {
+    fn open(&mut self) -> Result<()> {
+        let prev_dml_table =
+            sealdb_expression::set_current_dml_table(Some(self.stmt.table.name.clone()));
+        let out = self.open_stmt();
+        sealdb_expression::set_current_dml_table(prev_dml_table);
+        out
+    }
 
     fn next(&mut self) -> Result<Option<Chunk>> {
         if self.done {
@@ -1402,7 +1412,19 @@ fn eval_insert_row(
         let _ = sealdb_expression::take_binary_value();
         let mut eval_expr = expr.clone();
         replace_default_exprs(&mut eval_expr, info)?;
-        let value = subquery.eval_without_outer_row(&eval_expr, &schema, &state)?;
+        let value = match subquery.eval_without_outer_row(&eval_expr, &schema, &state) {
+            Ok(value) => value,
+            // `INSERT IGNORE` turns an oversized function result (1301) into a
+            // warning and stores NULL for that value.
+            Err(err)
+                if IGNORE_MODE.with(std::cell::Cell::get)
+                    && err.code == sealdb_errno::ERR_ALLOWED_PACKET_OVERFLOWED =>
+            {
+                sealdb_expression::note_warning(err.code, err.message);
+                Datum::Null
+            }
+            Err(err) => return Err(err),
+        };
         let value = if sealdb_expression::evaluator::expr_is_json(expr)
             && target.is_some_and(|col| {
                 !matches!(
@@ -2614,9 +2636,10 @@ fn cast_for_column_impl(v: &Datum, col: &sealdb_meta::ColumnInfo, binary: bool) 
         && let Datum::Bytes(bytes) = v
         && let Some(t) = relaxed_temporal(&String::from_utf8_lossy(bytes), col.field_type.tp)
         && (sealdb_expression::sql_mode_flag("ALLOW_INVALID_DATES")
-            || ((t.month == 0 || t.day == 0)
-                && !sealdb_expression::sql_mode_flag("NO_ZERO_IN_DATE"))
-            || (t.year == 0 && !sealdb_expression::sql_mode_flag("NO_ZERO_DATE")))
+            || (t.year == 0 && !sealdb_expression::sql_mode_flag("NO_ZERO_DATE"))
+            || (t.year != 0
+                && (t.month == 0 || t.day == 0)
+                && !sealdb_expression::sql_mode_flag("NO_ZERO_IN_DATE")))
     {
         return Ok(Datum::Time(t));
     }
@@ -2666,16 +2689,30 @@ fn cast_for_column_impl(v: &Datum, col: &sealdb_meta::ColumnInfo, binary: bool) 
         match check_bit_assignment(v, m) {
             BitAssignment::Ok => {}
             BitAssignment::TooLong => {
-                let msg = format!("Data too long for column '{}' at row 1", col.name.o());
+                let msg = format!(
+                    "Data too long for column '{}' at row {}",
+                    col.name.o(),
+                    cast_row_no()
+                );
                 if strict_sql_mode() {
                     return Err(Error::new(ERR_DATA_TOO_LONG, msg));
                 }
                 sealdb_expression::note_warning(ERR_DATA_TOO_LONG, msg);
+                // Non-strict overflow saturates to the widest value the column
+                // can hold (`BIT(16)` → 0xFFFF), not the low-order bits.
+                let width = ((m as usize).div_ceil(8)).clamp(1, 8);
+                let max = if m >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << m) - 1
+                };
+                return Ok(Datum::Bit(max.to_be_bytes()[8 - width..].to_vec()));
             }
             BitAssignment::WrongValue(shown) => {
                 let msg = format!(
-                    "Incorrect bit value: '{shown}' for column '{}' at row 1",
-                    col.name.o()
+                    "Incorrect bit value: '{shown}' for column '{}' at row {}",
+                    col.name.o(),
+                    cast_row_no()
                 );
                 if strict_sql_mode() {
                     return Err(Error::new(ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD, msg));
@@ -2717,8 +2754,7 @@ fn cast_for_column_impl(v: &Datum, col: &sealdb_meta::ColumnInfo, binary: bool) 
     if matches!(
         col.field_type.tp,
         TYPE_DATE | TYPE_DATETIME | sealdb_types::TYPE_TIMESTAMP
-    ) && matches!(v, Datum::Bytes(_))
-        && let Datum::Time(t) = out
+    ) && let Datum::Time(t) = out
     {
         let zero_date = t.year == 0 && t.month == 0 && t.day == 0;
         let zero_in_date = !zero_date && (t.month == 0 || t.day == 0);
@@ -2746,7 +2782,13 @@ fn cast_for_column_impl(v: &Datum, col: &sealdb_meta::ColumnInfo, binary: bool) 
         && let Datum::Time(t) = out
     {
         if t.year == 0 {
-            if sealdb_expression::sql_mode_flag("NO_ZERO_DATE") {
+            let zero_timestamp = t.month == 0
+                && t.day == 0
+                && t.hour == 0
+                && t.minute == 0
+                && t.second == 0
+                && t.micro == 0;
+            if !zero_timestamp || sealdb_expression::sql_mode_flag("NO_ZERO_DATE") {
                 // The message quotes the value as the user wrote it (`0`, not
                 // the normalized zero timestamp). An UPDATE assignment reports
                 // the value alone; INSERT/REPLACE append the column and row.
@@ -2764,15 +2806,15 @@ fn cast_for_column_impl(v: &Datum, col: &sealdb_meta::ColumnInfo, binary: bool) 
                     return Err(Error::new(ERR_TRUNCATED_WRONG_VALUE, msg));
                 }
                 sealdb_expression::note_warning(ERR_TRUNCATED_WRONG_VALUE, msg);
+                let mut zero = sealdb_types::time::Time::new(0, 0, 0, 0, 0, 0);
+                zero.tp = sealdb_types::TimeType::Timestamp;
+                return Ok(Datum::Time(zero));
             }
         } else {
             // A wall clock in a DST spring-forward gap does not exist; MySQL
             // rejects it in strict mode and moves it past the gap otherwise.
             if !sealdb_expression::session_local_time_exists(&t) {
-                let msg = format!(
-                    "Incorrect timestamp value: '{t}' for column '{}' at row 1",
-                    col.name.o()
-                );
+                let msg = timestamp_value_error(&t.to_string(), col, 1);
                 if strict_sql_mode() {
                     return Err(Error::new(ERR_TRUNCATED_WRONG_VALUE, msg));
                 }
@@ -2786,10 +2828,7 @@ fn cast_for_column_impl(v: &Datum, col: &sealdb_meta::ColumnInfo, binary: bool) 
                 utc.year, utc.month, utc.day, utc.hour, utc.minute, utc.second,
             );
             if stamp <= (1970, 1, 1, 0, 0, 0) || stamp > (2038, 1, 19, 3, 14, 7) {
-                let msg = format!(
-                    "Incorrect timestamp value: '{t}' for column '{}' at row 1",
-                    col.name.o()
-                );
+                let msg = timestamp_value_error(&t.to_string(), col, 1);
                 if strict_sql_mode() {
                     return Err(Error::new(ERR_TRUNCATED_WRONG_VALUE, msg));
                 }
@@ -2871,6 +2910,9 @@ fn check_decimal_scale(raw: &Datum, col: &sealdb_meta::ColumnInfo) -> Result<()>
 /// `ProduceFloat64` / `ProduceInteger`: an out-of-range assignment is clamped
 /// with warning 1264 outside strict mode and fails with 1264 inside it.
 fn check_numeric_range(raw: &Datum, out: Datum, col: &sealdb_meta::ColumnInfo) -> Result<Datum> {
+    if raw.is_null() || out.is_null() {
+        return Ok(out);
+    }
     let ft = &col.field_type;
     let msg = || {
         format!(
@@ -3033,7 +3075,27 @@ fn raw_int_assignment(d: &Datum) -> Option<i128> {
         Datum::U64(v) => Some(i128::from(*v)),
         Datum::Year(v) => Some(i128::from(*v)),
         Datum::F64(v) if v.is_finite() => Some(v.round() as i128),
-        Datum::Decimal(d) => d.to_f64().ok().map(|v| v.round() as i128),
+        Datum::Decimal(d) => {
+            let text = d.to_string();
+            if let Ok(v) = text.parse::<i128>() {
+                Some(v)
+            } else {
+                d.to_f64().ok().map(|v| v.round() as i128)
+            }
+        }
+        Datum::Bit(b) => {
+            let start = b.iter().position(|&byte| byte != 0).unwrap_or(b.len());
+            let trimmed = &b[start..];
+            if trimmed.len() > 8 {
+                Some(i128::from(u64::MAX))
+            } else {
+                Some(i128::from(
+                    trimmed
+                        .iter()
+                        .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte)),
+                ))
+            }
+        }
         Datum::Bytes(b) => {
             let text = String::from_utf8_lossy(b);
             let text = text.trim();
@@ -3424,22 +3486,40 @@ fn temporal_column_error(v: &Datum, col: &sealdb_meta::ColumnInfo, err: Error) -
     if !is_temporal(col.field_type.tp) {
         return err;
     }
-    let Datum::Bytes(bytes) = v else {
-        return err;
-    };
     let kind = match col.field_type.tp {
         TYPE_DATE => "date",
         TYPE_TIMESTAMP => "timestamp",
         _ => "datetime",
     };
-    Error::new(
-        ERR_TRUNCATED_WRONG_VALUE,
+    let text = match v {
+        Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        Datum::Time(t) => t.to_string(),
+        other => other.display(),
+    };
+    let message = if UPDATE_ASSIGNMENT.with(std::cell::Cell::get)
+        || INSERT_SELECT_SOURCE.with(std::cell::Cell::get)
+    {
+        format!("Incorrect {kind} value: '{text}'")
+    } else {
         format!(
-            "Incorrect {kind} value: '{}' for column '{}' at row 1",
-            String::from_utf8_lossy(bytes),
+            "Incorrect {kind} value: '{text}' for column '{}' at row 1",
             col.name.o()
-        ),
-    )
+        )
+    };
+    Error::new(ERR_TRUNCATED_WRONG_VALUE, message)
+}
+
+/// Message for an out-of-range TIMESTAMP assignment: UPDATE reports the value
+/// alone, while INSERT/REPLACE append the column and row.
+fn timestamp_value_error(text: &str, col: &sealdb_meta::ColumnInfo, row: u64) -> String {
+    if UPDATE_ASSIGNMENT.with(std::cell::Cell::get) {
+        format!("Incorrect timestamp value: '{text}'")
+    } else {
+        format!(
+            "Incorrect timestamp value: '{text}' for column '{}' at row {row}",
+            col.name.o()
+        )
+    }
 }
 
 /// `ALLOW_INVALID_DATES`: accept `YYYY-MM-DD[ HH:MM:SS[.ffffff]]` while only
@@ -3548,6 +3628,16 @@ fn cast_enum_set(v: &Datum, ft: &FieldType, col: &str) -> Result<Datum> {
         }
         let s = String::from_utf8_lossy(&v.as_bytes()).into_owned();
         if s.is_empty() {
+            // An ENUM already coerced to the invalid index 0 (`VALUES(c)` in
+            // `ON DUPLICATE KEY UPDATE` re-casts the inserted row) reports the
+            // truncation warning again, like a fresh invalid value.
+            if matches!(v, Datum::Enum(e) if e.number == 0) {
+                return invalid_enum_set_value(
+                    v,
+                    col,
+                    Datum::Enum(EnumValue::new(Vec::new(), 0)),
+                );
+            }
             return Ok(Datum::Enum(EnumValue::new(Vec::new(), 0)));
         }
         return invalid_enum_set_value(v, col, Datum::Enum(EnumValue::new(Vec::new(), 0)));
@@ -3565,7 +3655,13 @@ fn cast_enum_set(v: &Datum, ft: &FieldType, col: &str) -> Result<Datum> {
     } else {
         let s = String::from_utf8_lossy(&v.as_bytes()).into_owned();
         if s.is_empty() {
-            return Ok(Datum::Enum(EnumValue::new(Vec::new(), 0)));
+            if let Some(i) = label_index(elems, "")
+                && i < 64
+            {
+                bits = 1u64 << i;
+            } else {
+                return Ok(Datum::Enum(EnumValue::new(Vec::new(), 0)));
+            }
         }
         for part in s.split(',') {
             match label_index(elems, part) {
@@ -3630,7 +3726,9 @@ enum CharsetOutcome {
 /// boundary, mirroring TiDB's `Charset.Convert` (the valid prefix is kept).
 fn charset_convert(charset: &str, bytes: &[u8], binary: bool) -> CharsetOutcome {
     let charset = charset.to_ascii_lowercase();
-    if charset == "binary" {
+    if charset == "binary" || charset == "latin1" {
+        // latin1 maps every byte 0x00..=0xFF, so a binary literal such as
+        // `0xF6` is already a valid stored byte.
         return CharsetOutcome::Fine;
     }
     // `@@tidb_skip_utf8_check` / `@@tidb_skip_ascii_check` disable the
@@ -3807,6 +3905,12 @@ impl Drop for IgnoreModeGuard {
 /// state so the caller can restore it.
 pub(crate) fn set_update_assignment(on: bool) -> bool {
     UPDATE_ASSIGNMENT.with(|flag| flag.replace(on))
+}
+
+/// Marks the surrounding statement as an `INSERT IGNORE` / `UPDATE IGNORE`
+/// (non-strict value conversion); returns the previous state.
+pub(crate) fn set_ignore_mode(on: bool) -> bool {
+    IGNORE_MODE.with(|flag| flag.replace(on))
 }
 
 fn truncated_error_message(col: &str) -> Error {

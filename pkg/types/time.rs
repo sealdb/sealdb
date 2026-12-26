@@ -110,6 +110,12 @@ impl Time {
     /// MySQL numeric value: `YYYYMMDD` for DATE, `YYYYMMDDHHMMSS` for the
     /// temporal types (TiDB `Time.ToNumber`).
     pub fn to_number(self) -> i64 {
+        if self.tp == TimeType::Time {
+            let n = i64::from(self.hour) * 10_000
+                + i64::from(self.minute) * 100
+                + i64::from(self.second);
+            return if self.neg { -n } else { n };
+        }
         let ymd = i64::from(self.year) * 10_000 + i64::from(self.month) * 100 + i64::from(self.day);
         match self.tp {
             TimeType::Date => ymd,
@@ -334,7 +340,7 @@ pub fn datetime_from_numeric_string(digits: &str, tp: TimeType) -> Option<Time> 
         // YYMMDDHHMM
         10 => (yy(0, 2)?, d(2, 4)?, d(4, 6)?, d(6, 8)?, d(8, 10)?, 0),
         // YYMMDDHHM
-        9 => (yy(0, 2)?, d(2, 4)?, d(4, 6)?, d(6, 7)?, d(7, 9)?, 0),
+        9 => (yy(0, 2)?, d(2, 4)?, d(4, 6)?, d(6, 8)?, d(8, 9)?, 0),
         // YYYYMMDD
         8 => (d(0, 4)?, d(4, 6)?, d(6, 8)?, 0, 0, 0),
         // YYMMDDH
@@ -434,7 +440,99 @@ pub fn duration_from_signed_numeric(s: &str) -> Option<Time> {
     })
 }
 
-/// TiDB `matchDuration` (`types.ParseDuration`): `[-] [D ]HH[:MM[:SS]][.frac]`,
+/// TiDB `types.NumberToDuration` (CAST(int AS TIME)): up to `HHMMSS` within
+/// 838 hours; larger 10-to-14-digit values try a DATETIME reading first
+/// (`10101000000` is `2001-01-01 00:00:00` → `00:00:00`). `None` is the
+/// overflow/truncation case that CAST turns into NULL with a 1292 warning.
+pub fn number_to_duration(number: i64, fsp: i8) -> Option<Time> {
+    const TIME_MAX_VALUE: i64 = 838 * 10_000 + 59 * 100 + 59;
+    if number > TIME_MAX_VALUE {
+        if number >= 10_000_000_000
+            && let Some(datetime) = time_from_number(number, TimeType::Datetime)
+        {
+            return Some(Time {
+                year: 0,
+                month: 0,
+                day: 0,
+                hour: datetime.hour,
+                minute: datetime.minute,
+                second: datetime.second,
+                micro: 0,
+                fsp: fsp.clamp(0, 6),
+                neg: false,
+                tp: TimeType::Time,
+            });
+        }
+        return None;
+    }
+    if number < -TIME_MAX_VALUE {
+        return None;
+    }
+    let negative = number < 0;
+    let abs = number.unsigned_abs();
+    if abs / 10_000 > 838 || abs % 100 >= 60 || (abs / 100) % 100 >= 60 {
+        return None;
+    }
+    Some(Time {
+        year: 0,
+        month: 0,
+        day: 0,
+        hour: (abs / 10_000) as u16,
+        minute: ((abs / 100) % 100) as u8,
+        second: (abs % 100) as u8,
+        micro: 0,
+        fsp: fsp.clamp(0, 6),
+        neg: negative && abs != 0,
+        tp: TimeType::Time,
+    })
+}
+
+/// TiDB `canFallbackToDateTime`: a failed duration parse retries as DATETIME
+/// when the text starts with 12/14 digits or a `Y-M-D` style date followed by
+/// a space/`T` (a datetime cast to TIME keeps its clock part).
+fn can_fallback_to_datetime(s: &str) -> bool {
+    let digit_len = s.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_len == 12 || digit_len == 14 {
+        return true;
+    }
+    // `Y[sep]M[sep]D <time>`: two punctuation separators after digit runs.
+    let mut rest = &s[..];
+    for group in 0..3 {
+        let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if n == 0 {
+            return false;
+        }
+        rest = &rest[n..];
+        if group < 2 {
+            let mut chars = rest.chars();
+            if !chars.next().is_some_and(|c| !c.is_alphanumeric() && c != ' ') {
+                return false;
+            }
+            rest = chars.as_str();
+        }
+    }
+    rest.starts_with(' ') || rest.starts_with('T')
+}
+
+/// TiDB `docs/../types.ParseDuration` after a failed `matchDuration`: parse the
+/// whole value as DATETIME/DATE and convert its clock to a TIME.
+fn duration_from_datetime_text(s: &str) -> Option<Time> {
+    let dt = parse_datetime_lenient(s).ok()?;
+    Some(Time {
+        year: 0,
+        month: 0,
+        day: 0,
+        hour: dt.hour,
+        minute: dt.minute,
+        second: dt.second,
+        micro: dt.micro,
+        fsp: dt.fsp,
+        neg: false,
+        tp: TimeType::Time,
+    })
+}
+
+/// TiDB `types.NumberToDuration` (CAST(int AS TIME)): up to `HHMMSS` within
 /// also accepting the compact `HHMMSS` digits. The fraction is rounded to six
 /// digits; `None` covers both unparsable text and an out-of-range hour.
 fn match_duration(s: &str) -> Option<(Time, bool)> {
@@ -481,8 +579,28 @@ fn match_duration(s: &str) -> Option<(Time, bool)> {
             }
         }
     }
-    if minute >= 60 || second >= 60 || hour > 838 {
+    if minute >= 60 || second >= 60 {
         return None;
+    }
+    // TiDB `matchDuration`: an hour past 838 with a valid minute/second is
+    // clamped to `±838:59:59` and reported as truncated (`1292`), while bad
+    // minute/second components make the whole value NULL.
+    if hour > 838 {
+        return Some((
+            Time {
+                year: 0,
+                month: 0,
+                day: 0,
+                hour: 838,
+                minute: 59,
+                second: 59,
+                micro: 0,
+                fsp: 0,
+                neg: negative,
+                tp: TimeType::Time,
+            },
+            true,
+        ));
     }
     Some((
         Time {
@@ -594,14 +712,21 @@ fn digit_prefix(s: &str) -> &str {
 
 /// Duration text (`'01:01:01'`, `'838:59:59'`) → TIME.
 pub fn parse_duration_string(s: &str) -> Option<Time> {
-    match_duration(s.trim()).map(|(time, _)| time)
+    parse_duration_string_truncated(s).map(|(time, _)| time)
 }
 
-/// `parse_duration_string` plus whether the matching prefix ignored trailing
-/// text (TiDB `matchDuration` reports `ErrTruncatedWrongVal` for that tail;
-/// `CAST` keeps the parsed clock and warns).
+/// `parse_duration_string` plus whether the value was truncated/clamped
+/// (trailing text or an hour past 838). TiDB `ParseDuration` retries a failed
+/// duration as DATETIME for 12/14 digit or dated text and keeps its clock.
 pub fn parse_duration_string_truncated(s: &str) -> Option<(Time, bool)> {
-    match_duration(s.trim())
+    let trimmed = s.trim();
+    if let Some(found) = match_duration(trimmed) {
+        return Some(found);
+    }
+    if !can_fallback_to_datetime(trimmed) {
+        return None;
+    }
+    duration_from_datetime_text(trimmed).map(|time| (time, false))
 }
 
 /// Howard Hinnant's civil-from-days: days since 1970-01-01 → (y, m, d).
@@ -679,7 +804,11 @@ impl Ord for Time {
                 Ordering::Greater
             };
         }
-        self.to_packed_u64().cmp(&other.to_packed_u64())
+        // A negative `TIME` sorts below zero, which the packed magnitude
+        // encoding alone cannot express. Among two negatives the larger
+        // magnitude is the smaller value (`-37:12:12 < -13:12:12`).
+        let ord = self.to_packed_u64().cmp(&other.to_packed_u64());
+        if self.neg { ord.reverse() } else { ord }
     }
 }
 
@@ -878,21 +1007,23 @@ pub fn round_to_fsp(mut t: Time, fsp: i8) -> Time {
         t.fsp = fsp as i8;
         return t;
     }
-    let mut digits: Vec<u8> = format!("{:06}", t.micro)
+    let digits: Vec<u8> = format!("{:06}", t.micro)
         .bytes()
         .map(|b| b - b'0')
         .collect();
     let round = digits.get(fsp as usize).copied().unwrap_or(0) >= 5;
-    for d in digits.iter_mut().skip(fsp as usize) {
-        *d = 0;
+    let mut kept = 0u32;
+    for d in digits.iter().take(fsp as usize) {
+        kept = kept * 10 + u32::from(*d);
     }
-    let mut micro = 0u32;
-    for (i, d) in digits.iter().enumerate() {
-        micro += u32::from(*d) * 10u32.pow((5 - i) as u32);
-    }
-    t.micro = micro;
-    t.fsp = fsp as i8;
     if round {
+        kept += 1;
+    }
+    let overflow = kept >= 10u32.pow(fsp);
+    let scale = 10u32.pow(6 - fsp);
+    t.micro = if overflow { 0 } else { kept * scale };
+    t.fsp = fsp as i8;
+    if overflow {
         t.second += 1;
         if t.second >= 60 {
             t.second = 0;
@@ -1067,10 +1198,44 @@ pub fn parse_timestamp_literal(s: &str) -> Result<Time> {
 /// non-digit as the date/time separator (`2020-10-22-16`, `2020.10-22:16`,
 /// `2020-10-22T16.31.15`). A trailing `Z`/`±HH[:MM]` is reported separately by
 /// [`parse_datetime_with_zone`].
+/// Digits of a numeric string with a fractional-looking tail
+/// (`1701020304.111`, `150101.1a`). TiDB concatenates the digits of such a
+/// string and reads it as a packed `[YY]YYMMDDHHMMSS` value, keeping at most 12
+/// digits; extra digits or trailing junk mark the value truncated.
+pub fn numeric_dotted_digits(s: &str) -> Option<(String, bool)> {
+    let s = s.trim();
+    let (whole, rest) = s.split_once('.')?;
+    if whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || whole.len() > 10
+        || rest.contains('.')
+    {
+        return None;
+    }
+    let mut digits = whole.to_string();
+    let mut truncated = false;
+    for c in rest.chars() {
+        if c.is_ascii_digit() {
+            if digits.len() < 12 {
+                digits.push(c);
+            } else {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+    Some((digits, truncated))
+}
+
 /// Whether a datetime string carries more fields than DATE/DATETIME use
 /// (`'2020-05-13 00:00:00 00:00:00'`, `'2020-10-22 10:31-10:12'`); TiDB parses
 /// the first six groups and reports 1292 `Truncated incorrect datetime value`.
 pub fn datetime_text_truncated(s: &str) -> bool {
+    if numeric_dotted_digits(s).is_some_and(|(_, truncated)| truncated) {
+        return true;
+    }
     // Separator before each digit run (the first run has `'\0'`).
     let mut seps: Vec<char> = Vec::new();
     let mut last_sep = '\0';
@@ -1170,7 +1335,8 @@ pub fn parse_datetime_lenient_with_truncation(s: &str) -> Result<(Time, bool)> {
     let month = month as u8;
     let day = day as u8;
     let zero_date = year == 0 && month == 0 && day == 0;
-    if (!valid_ymd(year, month, day) && !zero_date) || hour > 23 || minute > 59 {
+    let zero_part = (month == 0 || day == 0) && month <= 12 && day <= 31;
+    if (!valid_ymd(year, month, day) && !zero_date && !zero_part) || hour > 23 || minute > 59 {
         return Err(incorrect("datetime", s));
     }
     Ok((
@@ -1280,11 +1446,15 @@ pub fn relaxed_temporal(s: &str, tp: TimeType) -> Option<Time> {
         None => (s, None),
     };
     let mut date_parts = date.split('-');
-    let year: u16 = date_parts.next()?.parse().ok()?;
+    let year_text = date_parts.next()?;
+    let mut year: u16 = year_text.parse().ok()?;
     let month: u8 = date_parts.next()?.parse().ok()?;
     let day: u8 = date_parts.next()?.parse().ok()?;
     if date_parts.next().is_some() || month > 12 || day > 31 {
         return None;
+    }
+    if year_text.len() <= 2 && !(year == 0 && month == 0 && day == 0) {
+        year = adjust_two_digit_year(u32::from(year)) as u16;
     }
     let (hour, minute, second, micro) = match clock {
         Some(clock) => {
@@ -1333,18 +1503,45 @@ pub fn parse_date_literal(s: &str) -> Result<Time> {
         return Err(incorrect("date", s));
     }
     let s = s.trim();
-    let seps = split_digit_parts(s);
-    if seps.len() != 3 {
-        return Err(incorrect("date", s));
-    }
-    let year: u16 = seps[0].parse().map_err(|_| incorrect("date", s))?;
-    let month: u8 = seps[1].parse().map_err(|_| incorrect("date", s))?;
-    let day: u8 = seps[2].parse().map_err(|_| incorrect("date", s))?;
+    let (year, month, day) = if s.bytes().all(|b| b.is_ascii_digit()) {
+        // Compact numeric spellings `YYYYMMDD` / `YYMMDD`.
+        let year: u32;
+        let month: u32;
+        let day: u32;
+        if s.len() == 8 {
+            year = s[0..4].parse().map_err(|_| incorrect("date", s))?;
+            month = s[4..6].parse().map_err(|_| incorrect("date", s))?;
+            day = s[6..8].parse().map_err(|_| incorrect("date", s))?;
+        } else if s.len() == 6 {
+            year = adjust_two_digit_year(s[0..2].parse().map_err(|_| incorrect("date", s))?);
+            month = s[2..4].parse().map_err(|_| incorrect("date", s))?;
+            day = s[4..6].parse().map_err(|_| incorrect("date", s))?;
+        } else {
+            return Err(incorrect("date", s));
+        }
+        (year as u16, month as u8, day as u8)
+    } else {
+        let seps = split_digit_parts(s);
+        if seps.len() != 3 {
+            return Err(incorrect("date", s));
+        }
+        let mut year: u16 = seps[0].parse().map_err(|_| incorrect("date", s))?;
+        let month: u8 = seps[1].parse().map_err(|_| incorrect("date", s))?;
+        let day: u8 = seps[2].parse().map_err(|_| incorrect("date", s))?;
+        if seps[0].len() <= 2 && !(year == 0 && month == 0 && day == 0) {
+            year = adjust_two_digit_year(u32::from(year)) as u16;
+        }
+        (year, month, day)
+    };
     // The zero date and partial dates (`2024-0-1`, `2024-1-0`) parse at the
     // literal layer; `NO_ZERO_DATE` / `NO_ZERO_IN_DATE` are storage policies.
     let zero_part = (month == 0 || day == 0) && !(year == 0 && month == 0 && day == 0) && day <= 31;
     let zero_date = year == 0 && month == 0 && day == 0;
     if !valid_ymd(year, month, day) && !zero_part && !zero_date {
+        // TiDB reports a fully invalid Y-M-D triple as a datetime error.
+        if s.contains('-') {
+            return Err(incorrect("datetime", s));
+        }
         return Err(incorrect("date", s));
     }
     Ok(Time {

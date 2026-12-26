@@ -430,17 +430,43 @@ fn negated_bound_sets(expr: &ExprNode) -> Option<(String, Vec<Bounds>)> {
     if matches!(expr, ExprNode::Binary(bin) if bin.op == Op::NullSafeEq) {
         return None;
     }
-    if let Some((column, op, value)) = expr.cmp_key_const() {
+    // `NOT (col <> v)` is `col = v` (a single point), while `NOT (col = v)`
+    // splits into the two exclusive ranges around `v`.
+    if let Some((column, value)) = expr.ne_column_const() {
+        let point = (Some((value.clone(), true)), Some((value, true)));
+        return Some((column, vec![point]));
+    }
+    if let Some((column, value)) = expr.eq_column_const() {
+        let below = (None, Some((value.clone(), false)));
+        let above = (Some((value, false)), None);
+        return Some((column, vec![below, above]));
+    }
+    if let Some((column, op, value)) = expr
+        .column_cmp_const()
+        .or_else(|| expr.cmp_key_const())
+    {
         let flipped = match op {
             Op::Lt => Op::Ge,
             Op::Le => Op::Gt,
             Op::Gt => Op::Le,
             Op::Ge => Op::Lt,
+            Op::Ne => {
+                let point = (Some((value.clone(), true)), Some((value, true)));
+                return Some((column, vec![point]));
+            }
+            Op::Eq => {
+                let below = (None, Some((value.clone(), false)));
+                let above = (Some((value, false)), None);
+                return Some((column, vec![below, above]));
+            }
             _ => return None,
         };
         return Some((column, cmp_bounds(flipped, value)?));
     }
-    if let Some((column, low, high)) = expr.between_key_const() {
+    if let Some((column, low, high)) = expr
+        .between_column_const()
+        .or_else(|| expr.between_key_const())
+    {
         // `NOT BETWEEN` keeps everything outside `[low, high]`.
         return Some((
             column,

@@ -60,7 +60,9 @@ impl Executor for UpdateExec {
     fn open(&mut self) -> Result<()> {
         let prev = sealdb_expression::set_current_dml_table(Some(self.stmt.table.name.clone()));
         let prev_assign = crate::insert::set_update_assignment(true);
+        let prev_ignore = crate::insert::set_ignore_mode(self.stmt.ignore);
         let out = self.open_stmt();
+        crate::insert::set_ignore_mode(prev_ignore);
         crate::insert::set_update_assignment(prev_assign);
         sealdb_expression::set_current_dml_table(prev);
         out

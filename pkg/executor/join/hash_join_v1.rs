@@ -36,6 +36,9 @@ pub struct HashJoinV1Exec {
     /// SELECT lists qualified stars (`t1.*, t2.*`), where TiDB returns every
     /// table's raw columns.
     coalesce_using: bool,
+    /// Build-side preference (true = left side is hashed) derived from planner
+    /// row estimates, matching TiDB's `chooseBuildSide` for cross joins.
+    build_left: Option<bool>,
 }
 
 impl HashJoinV1Exec {
@@ -51,7 +54,13 @@ impl HashJoinV1Exec {
             emitted: false,
             hidden_using: Vec::new(),
             coalesce_using: true,
+            build_left: None,
         }
+    }
+
+    pub fn with_build_left(mut self, build_left: Option<bool>) -> Self {
+        self.build_left = build_left;
+        self
     }
 
     /// Keep every raw column of both sides (qualified `t1.*` star expansion).
@@ -192,7 +201,8 @@ impl Executor for HashJoinV1Exec {
                     right_width,
                 )?;
             } else {
-                self.rows = probe_cross_tracked(&left_rows, &right_rows, self.join.tp)?;
+                self.rows =
+                    probe_cross_tracked(&left_rows, &right_rows, self.join.tp, self.build_left)?;
                 if !is_trivial_on_true(&self.join.on) {
                     self.rows = filter_rows_by_on(
                         std::mem::take(&mut self.rows),
@@ -232,6 +242,7 @@ impl Executor for HashJoinV1Exec {
             &self.join.right.name,
             &left_schema,
             &right_schema,
+            self.join.tp,
         )?;
         if left_rows.len() < self.mem_limit && right_rows.len() < self.mem_limit {
             self.rows = probe_join(
@@ -675,9 +686,11 @@ fn probe_cross_tracked(
     left_rows: &[Vec<Datum>],
     right_rows: &[Vec<Datum>],
     tp: JoinType,
+    preferred_build_left: Option<bool>,
 ) -> Result<Vec<Vec<Datum>>> {
     let mut out = Vec::with_capacity(left_rows.len().saturating_mul(right_rows.len()));
-    let build_is_left = left_rows.len() < right_rows.len();
+    let build_is_left =
+        preferred_build_left.unwrap_or(left_rows.len() < right_rows.len());
     let mut push = |row: Vec<Datum>| -> Result<()> {
         consume_query_mem(row_mem_size(&row))?;
         out.push(row);
@@ -902,6 +915,7 @@ fn split_on_conditions<'a>(
     right_table: &str,
     left_schema: &[String],
     right_schema: &[String],
+    tp: JoinType,
 ) -> Result<(ExprNode, ExprNode, Vec<&'a ExprNode>)> {
     let mut conjuncts = Vec::new();
     on_conjuncts(on, &mut conjuncts);
@@ -916,6 +930,16 @@ fn split_on_conditions<'a>(
                 continue;
             }
             if let Ok(keys) = split_join_eq(conjunct, left_table, right_table) {
+                key = Some(keys);
+                continue;
+            }
+            // Semi/anti joins produced by subquery rewriting keep outer rows on
+            // the left and the subquery on the right; when the subquery reads
+            // the same table as one side of the outer join both qualifiers
+            // collide, so fall back to the rewritten `eq(outer, inner)` order.
+            if tp.is_semi_anti()
+                && let Some(keys) = split_semi_operand_eq(conjunct)
+            {
                 key = Some(keys);
                 continue;
             }
@@ -1023,6 +1047,28 @@ fn split_join_eq_by_schema(
     }
 }
 
+/// Extract `eq(outer, inner)` in operand order for a rewritten semi/anti join.
+fn split_semi_operand_eq(on: &ExprNode) -> Option<(ExprNode, ExprNode)> {
+    if let ExprNode::Binary(bin) = on
+        && bin.op == Op::LogicAnd
+    {
+        if let Some(keys) = split_semi_operand_eq(&bin.left) {
+            return Some(keys);
+        }
+        return split_semi_operand_eq(&bin.right);
+    }
+    let ExprNode::Binary(bin) = on else {
+        return None;
+    };
+    if !matches!(bin.op, Op::Eq | Op::NullSafeEq)
+        || !matches!(bin.left.as_ref(), ExprNode::Column(_))
+        || !matches!(bin.right.as_ref(), ExprNode::Column(_))
+    {
+        return None;
+    }
+    Some((*bin.left.clone(), *bin.right.clone()))
+}
+
 fn on_conjuncts<'a>(on: &'a ExprNode, out: &mut Vec<&'a ExprNode>) {
     if let ExprNode::Binary(bin) = on
         && bin.op == Op::LogicAnd
@@ -1077,9 +1123,11 @@ fn probe_outer_non_equi(
 ) -> Result<Vec<Vec<Datum>>> {
     let mut out = Vec::new();
     if tp == JoinType::RightOuter {
+        // Hash join chains prepend, so the inner (left) build side matches in
+        // reverse insertion order.
         for right in right_rows {
             let mut matched = false;
-            for left in left_rows {
+            for left in left_rows.iter().rev() {
                 let row = concat_row(left, right);
                 if row_passes_on(&row, full_schema, on)? {
                     matched = true;
@@ -1094,7 +1142,7 @@ fn probe_outer_non_equi(
     }
     for left in left_rows {
         let mut matched = false;
-        for right in right_rows {
+        for right in right_rows.iter().rev() {
             let row = concat_row(left, right);
             if row_passes_on(&row, full_schema, on)? {
                 matched = true;
@@ -1484,7 +1532,16 @@ pub(crate) fn hash_join_pairs(
     // An inner join whose `ON` has no cross-table equality (`ON (a.k = 'x')`
     // from a flattened derived-table arm) is a filtered cross product: pair
     // every row and let the caller evaluate the `ON` conjuncts.
-    let (left_key, right_key) = match split_join_eq(&join.on, &join.left.name, &join.right.name) {
+    let (left_key, right_key) = match split_join_eq(&join.on, &join.left.name, &join.right.name)
+        .or_else(|err| {
+            if join.tp.is_semi_anti() {
+                split_semi_operand_eq(&join.on)
+                    .ok_or(err)
+            } else {
+                Err(err)
+            }
+        })
+    {
         Ok(keys) => keys,
         Err(_) if join.tp == JoinType::Inner => {
             let mut out = Vec::with_capacity(left_rows.len().saturating_mul(right_rows.len()));

@@ -35,7 +35,10 @@ pub use blacklist::{
     PlannerBlacklist, expr_contains_blacklisted_pushdown, expr_node_pushdown_disabled,
     expr_pushdown_disabled, normalize_expr_name, opt_rule_disabled, with_planner_blacklist,
 };
-pub use explain::{plan_cache_shape, plan_contains_apply, set_track_aggregate_memory_usage};
+pub use explain::{
+    plan_cache_shape, plan_contains_apply, plan_est_rows, set_default_string_match_selectivity,
+    set_track_aggregate_memory_usage,
+};
 pub use foreign_key::{foreign_key_checks, with_foreign_key_checks};
 pub use natural_join::{expand_natural_joins, stmt_has_natural_join};
 pub use physical_plans::{DdlKind, JoinType, PhysicalPlan};
@@ -45,7 +48,8 @@ pub use plan_cache_lru::LRUPlanCache;
 pub use plan_cache_param::{ParamTypeSig, normalize_prep_cache_key};
 pub use planbuilder::{
     ILP_POLICY_AFFINITY_FORCE, ILP_POLICY_FORCE, ILP_POLICY_HINT_ONLY, PlanBuilder, agg_push_down,
-    cost_model_version, derive_topn, distsql_scan_concurrency, fix_control_52869_enabled,
+    cost_model_version, derive_topn, distsql_scan_concurrency, fix_control_47400_enabled,
+    fix_control_52869_enabled,
     hashagg_cpu_amortized, hint_semantic_warnings, index_join_double_read_penalty_rate,
     index_merge_hint_table_warnings, inl_join_inapplicable_warnings, insubq_to_join_and_agg,
     join_reorder_through_sel, mark_json_temporal_cast_fields, merged_star_columns,

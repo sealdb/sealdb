@@ -114,13 +114,9 @@ impl AggFunc for Sum {
                 }
             }
             Acc::Dec(decimal) => Ok(Datum::Decimal(decimal.clone())),
-            Acc::Float(sum) => {
-                if sum.fract() == 0.0 && sum.is_finite() {
-                    Ok(Datum::I64(*sum as i64))
-                } else {
-                    Ok(Datum::F64(*sum))
-                }
-            }
+            // A DOUBLE argument stays DOUBLE even when the total is integral:
+            // `sum(1.2e2) * 0.1` computes in real (12), not as a DECIMAL (12.0).
+            Acc::Float(sum) => Ok(Datum::F64(*sum)),
         }
     }
 }

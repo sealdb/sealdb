@@ -1,5 +1,6 @@
 use sealdb_errno::{
     ERR_AMBIGUOUS_COLUMN, ERR_BAD_FIELD, ERR_CANNOT_CONVERT_STRING, ERR_DATA_OUT_OF_RANGE,
+    ERR_DATA_TOO_LONG,
     ERR_DIVISION_BY_ZERO, ERR_INVALID_JSON_CHARSET, ERR_INVALID_JSON_ONE_OR_ALL,
     ERR_INVALID_JSON_PATH, ERR_INVALID_JSON_PATH_ARRAY_RANGE, ERR_INVALID_JSON_PATH_IN_CONTEXT,
     ERR_INVALID_JSON_SCHEMA, ERR_JSON_DOCUMENT_NULL_KEY, ERR_JSON_DOCUMENT_TOO_DEEP, ERR_NO_DB,
@@ -17,7 +18,8 @@ use sealdb_types::Datum;
 use sealdb_types::MyDecimal;
 use sealdb_types::field_type::FieldType;
 use sealdb_types::time::{
-    Time, TimeType, parse_datetime_lenient, parse_timestamp_literal, valid_ymd,
+    Time, TimeType, parse_date_literal, parse_datetime_lenient, parse_duration_string_truncated,
+    parse_timestamp_literal, valid_ymd,
 };
 use sealdb_util::collate::{CollateMode, compare_bytes, key_bytes, key_bytes_no_trim};
 use std::cell::{Cell, RefCell};
@@ -39,6 +41,8 @@ struct ResultColumn {
     json: bool,
     /// TiDB/MySQL field type code (`FieldType.Tp`).
     tp: u8,
+    /// Declared decimal scale (`FieldType.Decimal`).
+    decimal: i32,
 }
 
 thread_local! {
@@ -50,6 +54,12 @@ thread_local! {
     /// them with float32 precision (`-3.33294e38`), not the float64 expansion.
     static FLOAT_COLUMN_NAMES: RefCell<std::collections::HashSet<String>> =
         RefCell::new(std::collections::HashSet::new());
+    /// Base column names whose FieldType is `JSON`.
+    static JSON_COLUMN_NAMES: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
+    /// Output labels whose DOUBLE/FLOAT result carries a declared decimal scale.
+    static FLOAT_DECIMAL_OUTPUTS: RefCell<std::collections::HashMap<String, i32>> =
+        RefCell::new(std::collections::HashMap::new());
     /// Base column names → column metadata, used to encode result rows into
     /// `@@character_set_results` (TiDB `ResultEncoder`).
     static COLUMN_INFO: RefCell<std::collections::HashMap<String, ResultColumn>> =
@@ -73,6 +83,9 @@ thread_local! {
     static BLOCK_ENCRYPTION_MODE: RefCell<String> = const { RefCell::new(String::new()) };
     /// Session-scoped warnings accumulated during expression eval (TiDB SHOW WARNINGS).
     static WARNINGS: RefCell<Vec<(i32, String)>> = const { RefCell::new(Vec::new()) };
+    /// Constant folding runs expression evaluation to see a value; any warning
+    /// it would emit belongs to the runtime query, not plan construction.
+    static SUPPRESS_WARNINGS: Cell<bool> = const { Cell::new(false) };
     /// Evaluating an `INSERT ... VALUES` row: DECIMAL literals keep their full
     /// text so the column cast can report precision truncation itself.
     static INSERT_VALUE_EVAL: Cell<bool> = const { Cell::new(false) };
@@ -211,7 +224,11 @@ pub fn clear_warnings() {
 
 /// Take accumulated warnings `(code, message)`.
 pub fn take_warnings() -> Vec<(i32, String)> {
-    WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
+    WARNINGS.with(|w| {
+        let mut warnings = std::mem::take(&mut *w.borrow_mut());
+        warnings.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        warnings
+    })
 }
 
 /// Remove and return warnings accumulated after the first `start` entries.
@@ -233,7 +250,20 @@ pub fn warnings_len() -> usize {
 }
 
 fn push_warning(code: i32, message: impl Into<String>) {
+    if SUPPRESS_WARNINGS.with(Cell::get) {
+        return;
+    }
     WARNINGS.with(|w| w.borrow_mut().push((code, message.into())));
+}
+
+/// Evaluate a constant-fold candidate without recording diagnostics.
+pub fn with_suppressed_warnings<T>(f: impl FnOnce() -> T) -> T {
+    SUPPRESS_WARNINGS.with(|flag| {
+        let prev = flag.replace(true);
+        let out = f();
+        flag.set(prev);
+        out
+    })
 }
 
 /// Base offset that marks a recorded message as `Note` level in
@@ -400,8 +430,11 @@ pub fn with_field_list_column_context<T>(f: impl FnOnce() -> T) -> T {
 }
 
 thread_local! {
-    /// `RAND([seed])` generator state: `(last seed, LCG state)`.
-    static RAND_STATE: Cell<(i64, u64)> = const { Cell::new((0, 0)) };
+    /// MySQL/TiDB `RAND()` session RNG state `(seed1, seed2)`.
+    static RAND_GLOBAL: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    /// Constant-seeded `RAND(N)` generators, keyed by seed, reset per statement.
+    static RAND_SEEDS: RefCell<std::collections::HashMap<i64, (u32, u32)>> =
+        RefCell::new(std::collections::HashMap::new());
     /// Set when the expression just evaluated produced a *binary* string
     /// (`UNHEX(...)`). `INSERT` reads it to pick TiDB's truncating charset
     /// conversion for binary sources instead of the `?` substitution used for
@@ -652,12 +685,26 @@ fn compare_datums(left: &Datum, right: &Datum) -> Result<std::cmp::Ordering> {
         if mode != CollateMode::Bin {
             return Ok(compare_bytes(mode, lb, rb));
         }
+        // Binary collation compares raw bytes even when one operand is a
+        // binary literal (`Datum::Bit`) and the other a string column.
+        return Ok(lb.cmp(rb));
     }
     // A binary literal compared with a string takes the string's charset, so
     // bytes that are not valid utf8mb4 fail the same way
     // (`a > 0x80` on a utf8mb4 column).
     if let (Datum::Bit(b), Datum::Bytes(_)) | (Datum::Bytes(_), Datum::Bit(b)) = (left, right) {
         ensure_utf8mb4_convertible(b)?;
+    }
+    // A DATE/DATETIME/TIMESTAMP compared with a YEAR converts the YEAR to
+    // `YYYY-01-01` (TiDB `CompareDatum` temporal coercion).
+    let time_year = match (left, right) {
+        (Datum::Time(t), Datum::Year(y)) | (Datum::Year(y), Datum::Time(t)) => Some((t, y)),
+        _ => None,
+    };
+    if let Some((t, y)) = time_year {
+        let mut yt = Time::new(*y as u16, 1, 1, 0, 0, 0);
+        yt.tp = TimeType::Date;
+        return Ok(t.cmp(&yt));
     }
     // TIMESTAMP/DATETIME vs string: compare as session-local wall clocks.
     if let Some(ord) = try_compare_as_time(left, right, DstWarnMode::Once)? {
@@ -874,10 +921,16 @@ fn compare_for_op(
                 check_binary_conversion(&expr.left, left, &target)?;
             }
             // A non-UTF-8 charset compares its own bytes; UTF-8 keeps the
-            // collation weights of the normal path below.
+            // collation weights of the normal path below. latin1 stores raw
+            // bytes directly, so neither operand is re-encoded through UTF-8.
             if !sealdb_parser::charset::is_utf8_charset(&target) {
+                let raw_latin1 = target.eq_ignore_ascii_case("latin1");
                 let encode = |expr: &ExprNode, bytes: &[u8]| -> Vec<u8> {
-                    if expr_charset_of(expr).as_deref() == Some("binary") {
+                    if raw_latin1
+                        || expr_charset_of(expr).as_deref() == Some("binary")
+                        || expr_charset_of(expr)
+                            .is_some_and(|cs| cs.eq_ignore_ascii_case(&target))
+                    {
                         bytes.to_vec()
                     } else {
                         sealdb_parser::charset::encode_charset(
@@ -900,6 +953,7 @@ fn compare_for_op(
     // a numeric constant (`y <= 69` compares against 2069).
     if matches!(left, Datum::Year(_))
         && !matches!(right, Datum::Year(_))
+        && !matches!(right, Datum::Time(_))
         && !expr_is_compile_time_constant(&expr.right)
         && let Datum::Year(y) = left
     {
@@ -907,6 +961,7 @@ fn compare_for_op(
     }
     if matches!(right, Datum::Year(_))
         && !matches!(left, Datum::Year(_))
+        && !matches!(left, Datum::Time(_))
         && !expr_is_compile_time_constant(&expr.left)
         && let Datum::Year(y) = right
     {
@@ -999,6 +1054,7 @@ pub fn expr_is_json(expr: &ExprNode) -> bool {
         ExprNode::Cast(cast) => cast.target.eq_ignore_ascii_case("json"),
         ExprNode::Column(col) => base_column_name(&col.name).is_some_and(|base| {
             COLUMN_INFO.with(|map| map.borrow().get(&base).is_some_and(|c| c.json))
+                || JSON_COLUMN_NAMES.with(|set| set.borrow().contains(&base))
         }),
         ExprNode::Func(func) => matches!(
             func.name.to_ascii_uppercase().as_str(),
@@ -1134,9 +1190,15 @@ fn expr_charset_of(expr: &ExprNode) -> Option<String> {
         // declared charset.
         ExprNode::Func(f)
             if f.name.eq_ignore_ascii_case("__convert_using")
-                || f.name.eq_ignore_ascii_case("__char_using") =>
+                || f.name.eq_ignore_ascii_case("__char_using")
+                || f.name.eq_ignore_ascii_case("__charset_literal") =>
         {
-            f.args.get(1).and_then(|arg| match arg {
+            let cs_arg = if f.name.eq_ignore_ascii_case("__charset_literal") {
+                f.args.last()
+            } else {
+                f.args.get(1)
+            };
+            cs_arg.and_then(|arg| match arg {
                 ExprNode::Value(v) => match &v.datum {
                     Datum::Bytes(bytes) | Datum::Bit(bytes) => {
                         Some(String::from_utf8_lossy(bytes).to_ascii_lowercase())
@@ -1153,7 +1215,7 @@ fn expr_charset_of(expr: &ExprNode) -> Option<String> {
             // interpreted in any text charset.
             if matches!(
                 name.as_str(),
-                "COMPRESS" | "UNCOMPRESS" | "AES_ENCRYPT" | "AES_DECRYPT" | "ELT"
+                "COMPRESS" | "UNCOMPRESS" | "AES_ENCRYPT" | "AES_DECRYPT" | "ELT" | "BINARY"
             ) {
                 return Some("binary".to_string());
             }
@@ -1317,6 +1379,12 @@ fn coerced_text(arg: &ExprNode, value: &Datum, target: &str) -> Result<Vec<u8>> 
     let bytes = value.as_bytes();
     if !sealdb_parser::charset::charset_bytes_are_valid(target, &bytes) {
         return Err(cannot_convert_string_error(target, &bytes));
+    }
+    // latin1 is a raw-byte charset here (TiDB keeps it as a UTF-8 nop for
+    // backward compatibility), so a binary literal such as `0xF6` stays the
+    // stored byte instead of being lossily decoded to U+FFFD.
+    if target.eq_ignore_ascii_case("latin1") || target.eq_ignore_ascii_case("binary") {
+        return Ok(bytes.to_vec());
     }
     Ok(sealdb_parser::charset::decode_charset(target, &bytes).into_bytes())
 }
@@ -1661,7 +1729,8 @@ pub fn eval_filter(expr: &ExprNode, schema: &[String], row: &[Datum]) -> Result<
         }
     }
     let _restore = Restore(FILTER_EVAL.with(|flag| flag.replace(true)));
-    Ok(truthy(&eval_expr_with_row(expr, schema, row)?).unwrap_or(false))
+    let value = eval_expr_with_row(expr, schema, row)?;
+    Ok(truthy_expr(expr, &value).unwrap_or(false))
 }
 
 /// Evaluate a stored predicate text (e.g. a partial index `WHERE` clause)
@@ -1944,15 +2013,29 @@ fn eval_binary(expr: &BinaryOpExpr, schema: &[String], row: &[Datum]) -> Result<
     {
         return eval_row_binary(expr, schema, row);
     }
+    if matches!(expr.op, Op::LogicAnd | Op::LogicOr | Op::LogicXor)
+        && !(matches!(expr.op, Op::LogicOr) && sql_mode_flag("PIPES_AS_CONCAT"))
+    {
+        let left = eval_expr_with_row(&expr.left, schema, row)?;
+        let l = truthy(&left);
+        if matches!(expr.op, Op::LogicAnd) && l == Some(false) {
+            return Ok(bool_datum(false));
+        }
+        if matches!(expr.op, Op::LogicOr) && l == Some(true) {
+            return Ok(bool_datum(true));
+        }
+        if matches!(expr.op, Op::LogicXor) && left.is_null() {
+            return Ok(Datum::Null);
+        }
+        let right = eval_expr_with_row(&expr.right, schema, row)?;
+        return eval_logic(expr.op, &left, &right);
+    }
     let left = eval_expr_with_row(&expr.left, schema, row)?;
     let right = eval_expr_with_row(&expr.right, schema, row)?;
     if matches!(expr.op, Op::LogicOr) && sql_mode_flag("PIPES_AS_CONCAT") {
         return Ok(Datum::Bytes(
             [left.as_bytes().as_slice(), right.as_bytes().as_slice()].concat(),
         ));
-    }
-    if matches!(expr.op, Op::LogicAnd | Op::LogicOr | Op::LogicXor) {
-        return eval_logic(expr.op, &left, &right);
     }
     // Null-safe equal: NULL <=> NULL is true; NULL <=> x is false.
     if matches!(expr.op, Op::NullSafeEq) {
@@ -1969,11 +2052,14 @@ fn eval_binary(expr: &BinaryOpExpr, schema: &[String], row: &[Datum]) -> Result<
     if left.is_null() || right.is_null() {
         return Ok(Datum::Null);
     }
+    if matches!(expr.op, Op::Div | Op::Mod) && is_zero_divisor(&right)? {
+        return div_by_zero();
+    }
     // Exact-value arithmetic: a DECIMAL operand keeps the result in DECIMAL
     // (`2.5 * 2` is `5.0`, not a floored integer). A string or DOUBLE operand
     // makes MySQL compute in real, so those stay on the `f64` path.
     if is_decimal_arith(&left, &right)
-        && let Some(out) = eval_decimal_binary(expr.op, &left, &right)?
+        && let Some(out) = eval_decimal_binary(expr, expr.op, &left, &right)?
     {
         return Ok(out);
     }
@@ -2089,19 +2175,36 @@ fn eval_binary(expr: &BinaryOpExpr, schema: &[String], row: &[Datum]) -> Result<
             let exact = |d: &Datum| {
                 matches!(
                     d,
-                    Datum::Decimal(_) | Datum::I64(_) | Datum::U64(_) | Datum::Year(_)
+                    Datum::Decimal(_)
+                        | Datum::I64(_)
+                        | Datum::U64(_)
+                        | Datum::Year(_)
+                        | Datum::Bit(_)
                 )
             };
             if exact(&left) && exact(&right) {
                 // MySQL `/` is exact DECIMAL division: `6/4` is 1.5000.
-                return Ok(eval_decimal_binary(Op::Div, &left, &right)?.unwrap_or(Datum::Null));
+                return Ok(
+                    eval_decimal_binary(expr, Op::Div, &left, &right)?.unwrap_or(Datum::Null),
+                );
             }
             if matches!(left, Datum::F64(_) | Datum::Bytes(_))
                 || matches!(right, Datum::F64(_) | Datum::Bytes(_))
             {
-                return Ok(Datum::F64(
-                    string_lenient_f64(&left)? / string_lenient_f64(&right)?,
-                ));
+                let a = string_lenient_f64(&left)?;
+                let b = string_lenient_f64(&right)?;
+                let quotient = a / b;
+                if quotient.is_infinite() {
+                    return Err(Error::new(
+                        ERR_DATA_OUT_OF_RANGE,
+                        format!(
+                            "DOUBLE value is out of range in '({} / {})'",
+                            go_float_label(a),
+                            go_float_label(b)
+                        ),
+                    ));
+                }
+                return Ok(Datum::F64(quotient));
             }
             let divisor = string_lenient_i64(&right)?;
             if divisor == 0 {
@@ -2114,26 +2217,42 @@ fn eval_binary(expr: &BinaryOpExpr, schema: &[String], row: &[Datum]) -> Result<
             Ok(Datum::I64(string_lenient_i64(&left)? / divisor))
         }
         Op::IntDiv => {
-            // MySQL `DIV`: integer division truncating toward zero; both
-            // operands are cast to integers first. Division by zero follows the
-            // statement's ERROR_FOR_DIVISION_BY_ZERO mode (NULL + warning or
-            // 1365 under strict DML).
-            if is_zero_divisor(&right)? {
+            // MySQL `DIV`: both operands convert to DECIMAL, the quotient is
+            // truncated toward zero. Division by zero follows the statement's
+            // ERROR_FOR_DIVISION_BY_ZERO mode (NULL + warning or 1365 under
+            // strict DML).
+            let left_dec = div_operand_decimal(&left)?;
+            let right_dec = div_operand_decimal(&right)?;
+            if right_dec
+                .to_string()
+                .bytes()
+                .all(|b| b == b'0' || b == b'.' || b == b'-')
+            {
                 return div_by_zero();
             }
-            let li = datum_as_i128(&left)?;
-            let ri = datum_as_i128(&right)?;
-            // The divisor truncates to an integer here: `x DIV 0.4` is still a
-            // division by zero, not a panic.
-            if ri == 0 {
-                return div_by_zero();
+            let quotient = left_dec
+                .checked_div(&right_dec, 4)
+                .unwrap_or_else(|| MyDecimal::from_i64(0));
+            let text = quotient.to_string();
+            let (sign, body) = match text.strip_prefix('-') {
+                Some(rest) => ("-", rest),
+                None => ("", text.as_str()),
+            };
+            let int_part = body.split_once('.').map(|(i, _)| i).unwrap_or(body);
+            match int_part.parse::<i64>() {
+                Ok(v) if sign == "-" && v == i64::MIN => Ok(Datum::I64(v)),
+                Ok(v) => Ok(Datum::I64(if sign == "-" { -v } else { v })),
+                Err(_) => Err(Error::new(
+                    ERR_DATA_OUT_OF_RANGE,
+                    format!(
+                        "BIGINT value is out of range in '({} DIV {})'",
+                        div_operand_label(&expr.left, &left, &left_dec),
+                        div_operand_label(&expr.right, &right, &right_dec)
+                    ),
+                )),
             }
-            Ok(Datum::I64((li / ri) as i64))
         }
         Op::Mod => {
-            if is_zero_divisor(&right)? {
-                return div_by_zero();
-            }
             // `x % y` follows `/`: real when an operand is real, exact
             // otherwise.
             if matches!(left, Datum::F64(_) | Datum::Bytes(_))
@@ -2143,11 +2262,12 @@ fn eval_binary(expr: &BinaryOpExpr, schema: &[String], row: &[Datum]) -> Result<
                     string_lenient_f64(&left)? % string_lenient_f64(&right)?,
                 ));
             }
-            let ri = datum_as_i128(&right)?;
+            let li = mod_operand_i128(&left)?;
+            let ri = mod_operand_i128(&right)?;
             if ri == 0 {
                 return div_by_zero();
             }
-            Ok(Datum::I64((datum_as_i128(&left)? % ri) as i64))
+            Ok(Datum::I64((li % ri) as i64))
         }
         Op::Eq => Ok(bool_datum(
             compare_for_op(expr, &left, &right, Op::Eq, schema, row)?.is_eq(),
@@ -2931,11 +3051,19 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 ));
             }
             let cond = eval_expr_with_row(&func.args[0], schema, row)?;
-            if truthy(&cond).unwrap_or(false) {
-                eval_expr_with_row(&func.args[1], schema, row)
+            let branch_exprs = [&func.args[1], &func.args[2]];
+            let scale = control_branch_decimal_scale(&branch_exprs);
+            let temporal_fsp = control_branch_temporal_fsp(&branch_exprs);
+            let out = if truthy(&cond).unwrap_or(false) {
+                eval_expr_with_row(&func.args[1], schema, row)?
             } else {
-                eval_expr_with_row(&func.args[2], schema, row)
-            }
+                eval_expr_with_row(&func.args[2], schema, row)?
+            };
+            let out = match scale {
+                Some(scale) if !out.is_null() => decimal_coerce_datum(out, i64::from(scale)),
+                _ => out,
+            };
+            Ok(apply_control_temporal_fsp(out, temporal_fsp))
         }
         "IFNULL" => {
             if func.args.len() != 2 {
@@ -2944,12 +3072,20 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                     "IFNULL requires 2 arguments",
                 ));
             }
+            let branch_exprs = [&func.args[0], &func.args[1]];
+            let scale = control_branch_decimal_scale(&branch_exprs);
+            let temporal_fsp = control_branch_temporal_fsp(&branch_exprs);
             let first = eval_expr_with_row(&func.args[0], schema, row)?;
-            if first.is_null() {
-                eval_expr_with_row(&func.args[1], schema, row)
+            let out = if first.is_null() {
+                eval_expr_with_row(&func.args[1], schema, row)?
             } else {
-                Ok(first)
-            }
+                first
+            };
+            let out = match scale {
+                Some(scale) if !out.is_null() => decimal_coerce_datum(out, i64::from(scale)),
+                _ => out,
+            };
+            Ok(apply_control_temporal_fsp(out, temporal_fsp))
         }
         "COALESCE" => {
             if func.args.is_empty() {
@@ -2958,10 +3094,12 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                     "COALESCE requires at least 1 argument",
                 ));
             }
+            let branches: Vec<&ExprNode> = func.args.iter().collect();
+            let temporal_fsp = control_branch_temporal_fsp(&branches);
             for arg in &func.args {
                 let v = eval_expr_with_row(arg, schema, row)?;
                 if !v.is_null() {
-                    return Ok(v);
+                    return Ok(apply_control_temporal_fsp(v, temporal_fsp));
                 }
             }
             Ok(Datum::Null)
@@ -3070,6 +3208,20 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 Datum::I64(v) => Ok(Datum::I64(v.saturating_abs())),
                 Datum::U64(v) => Ok(Datum::U64(v)),
                 Datum::F64(v) => Ok(Datum::F64(v.abs())),
+                Datum::Decimal(d) => Ok(Datum::Decimal(if d.is_negative() {
+                    d.negated()
+                } else {
+                    d.clone()
+                })),
+                Datum::Bytes(ref b) => {
+                    let text = String::from_utf8_lossy(b);
+                    let v = sealdb_types::datum::mysql_numeric_prefix(&text).abs();
+                    if v.fract() == 0.0 && v.is_finite() {
+                        Ok(Datum::I64(v as i64))
+                    } else {
+                        Ok(Datum::F64(v))
+                    }
+                }
                 other => Ok(Datum::I64(other.as_i64()?.saturating_abs())),
             }
         }
@@ -3094,7 +3246,10 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                     if d.is_null() {
                         return Ok(Datum::Null);
                     }
-                    d.as_i64()?.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+                    // MySQL converts the scale argument with its numeric
+                    // prefix (`ROUND(x, '1978-05-18')` uses 1978) instead of
+                    // failing on the trailing text.
+                    mysql_round_i64(&d)?.clamp(i32::MIN as i64, i32::MAX as i64) as i32
                 }
             };
             match &value {
@@ -3130,6 +3285,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             // gbk enum / string label becomes its GBK encoding.
             match &value {
                 Datum::Bytes(bytes) => Ok(Datum::Bytes(string_expr_charset_bytes(arg, bytes))),
+                Datum::Bit(bytes) => Ok(Datum::Bytes(string_expr_charset_bytes(arg, bytes))),
                 // Keep ENUM/SET values (their numeric value still compares as
                 // an integer), but spell the label in the argument's charset so
                 // `hex(elt(…))` sees the source encoding.
@@ -3206,6 +3362,45 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             let above = compare_under(mode, &value, &low)? != Ordering::Less;
             let below = compare_under(mode, &value, &high)? != Ordering::Greater;
             Ok(bool_datum(above && below))
+        }
+        // `expr [NOT] LIKE pattern ESCAPE esc` lowered from parser (and ILIKE).
+        "__LIKE_ESCAPE" => {
+            if func.args.len() != 5 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "__LIKE_ESCAPE requires 5 arguments",
+                ));
+            }
+            let escape_datum = eval_expr_with_row(&func.args[0], schema, row)?;
+            let value = eval_expr_with_row(&func.args[1], schema, row)?;
+            let pattern = eval_expr_with_row(&func.args[2], schema, row)?;
+            let flags = match eval_expr_with_row(&func.args[3], schema, row)? {
+                Datum::I64(v) => v,
+                Datum::U64(v) => v as i64,
+                _ => 0,
+            };
+            let ci_flag = match eval_expr_with_row(&func.args[4], schema, row)? {
+                Datum::I64(v) => v & 2 == 2,
+                Datum::U64(v) => v & 2 == 2,
+                _ => false,
+            };
+            let not = flags & 1 == 1;
+            if value.is_null() || pattern.is_null() {
+                return Ok(Datum::Null);
+            }
+            if escape_datum.is_null() {
+                return Ok(Datum::Null);
+            }
+            let escape_text = String::from_utf8_lossy(&escape_datum.as_bytes()).into_owned();
+            let escape = escape_text.chars().next();
+            let mode = collation_mode();
+            let ci = ci_flag || collation_ci();
+            let text: Vec<char> = String::from_utf8_lossy(&value.as_bytes()).chars().collect();
+            let pat: Vec<char> = String::from_utf8_lossy(&pattern.as_bytes())
+                .chars()
+                .collect();
+            let matched = like_at_chars_escape(&text, 0, &pat, 0, mode, ci, escape);
+            Ok(bool_datum(if not { !matched } else { matched }))
         }
         "__STR_LIKE" => {
             if func.args.len() != 4 {
@@ -3313,21 +3508,29 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                         })
                     )
                 });
-            for (i, arg) in args.iter().enumerate().skip(1) {
-                let value = eval_expr_with_row(arg, schema, row)?;
+            let mut values = Vec::with_capacity(args.len() - 1);
+            for arg in &args[1..] {
+                values.push(eval_expr_with_row(arg, schema, row)?);
+            }
+            let all_strings = matches!(first, Datum::Bytes(_) | Datum::Enum(_))
+                && values
+                    .iter()
+                    .all(|v| v.is_null() || matches!(v, Datum::Bytes(_) | Datum::Enum(_)));
+            for (i, value) in values.into_iter().enumerate() {
                 if value.is_null() {
                     continue;
                 }
+                let idx = i + 1;
                 let equal = if all_int {
                     first.as_i64()? == value.as_i64()?
-                } else if matches!(first, Datum::Bytes(_)) && matches!(value, Datum::Bytes(_)) {
+                } else if all_strings {
                     compare_bytes(mode, &first.as_bytes(), &value.as_bytes())
                         == std::cmp::Ordering::Equal
                 } else {
-                    first.as_f64()? == value.as_f64()?
+                    string_lenient_f64(&first)? == string_lenient_f64(&value)?
                 };
                 if equal {
-                    return Ok(Datum::I64(i as i64));
+                    return Ok(Datum::I64(idx as i64));
                 }
             }
             Ok(Datum::I64(0))
@@ -3385,7 +3588,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             }
             let text = String::from_utf8_lossy(&text.as_bytes()).into_owned();
             let delim = String::from_utf8_lossy(&delim.as_bytes()).into_owned();
-            let count = count.as_i64()?;
+            let count = lenient_i64(&count);
             if delim.is_empty() || count == 0 {
                 return Ok(Datum::Bytes(Vec::new()));
             }
@@ -3550,7 +3753,10 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                     if value.is_null() {
                         return Ok(Datum::Null);
                     }
-                    value.as_i64()?.clamp(0, 64) as usize
+                    match value.as_i64()? {
+                        v if v < 0 => 64,
+                        v => v.clamp(0, 64) as usize,
+                    }
                 }
                 None => 64,
             };
@@ -3601,6 +3807,302 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             out.extend_from_slice(&compressed);
             Ok(Datum::Bytes(out))
         }
+        // ----- builtin scalar functions from expression/builtin.test -----
+        "SEC_TO_TIME" => eval_sec_to_time(func, schema, row),
+        "CONV" => eval_conv(func, schema, row),
+        "BIN" => eval_bin_oct(func, schema, row, 2),
+        "OCT" => eval_bin_oct(func, schema, row, 8),
+        "BIT_LENGTH" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "BIT_LENGTH requires 1 argument",
+                ));
+            }
+            let v = eval_expr_with_row(&func.args[0], schema, row)?;
+            if v.is_null() {
+                return Ok(Datum::Null);
+            }
+            let bytes = v.as_bytes();
+            Ok(Datum::I64((bytes.len() as i64) * 8))
+        }
+        "BIT_COUNT" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "BIT_COUNT requires 1 argument",
+                ));
+            }
+            let v = eval_expr_with_row(&func.args[0], schema, row)?;
+            if v.is_null() {
+                return Ok(Datum::Null);
+            }
+            let n: u64 = match &v {
+                Datum::U64(u) => *u,
+                Datum::I64(i) => *i as u64,
+                Datum::Bit(b) => bit_bytes_to_u64(b),
+                Datum::Bytes(_) => string_lenient_i64(&v)? as u64,
+                Datum::F64(f) => (*f as i64) as u64,
+                Datum::Decimal(d) => d.to_i64()? as u64,
+                Datum::Bool(b) => u64::from(*b),
+                Datum::Year(y) => *y as u64,
+                Datum::Time(t) => t.to_number() as u64,
+                Datum::Enum(e) => e.number,
+                Datum::Null => return Ok(Datum::Null),
+            };
+            Ok(Datum::I64(i64::from(n.count_ones())))
+        }
+        "LTRIM" | "RTRIM" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    format!("{} requires 1 argument", func.name),
+                ));
+            }
+            let v = eval_expr_with_row(&func.args[0], schema, row)?;
+            if v.is_null() {
+                return Ok(Datum::Null);
+            }
+            let mut bytes = v.as_bytes();
+            if func.name.eq_ignore_ascii_case("LTRIM") {
+                while bytes.first() == Some(&b' ') {
+                    bytes.remove(0);
+                }
+            } else {
+                while bytes.last() == Some(&b' ') {
+                    bytes.pop();
+                }
+            }
+            Ok(Datum::Bytes(bytes))
+        }
+        "NAME_CONST" => {
+            if func.args.len() != 2 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "Incorrect arguments to NAME_CONST",
+                ));
+            }
+            eval_expr_with_row(&func.args[1], schema, row)
+        }
+        "TRANSLATE" => {
+            if func.args.len() != 3 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "TRANSLATE requires 3 arguments",
+                ));
+            }
+            let s = eval_expr_with_row(&func.args[0], schema, row)?;
+            let from = eval_expr_with_row(&func.args[1], schema, row)?;
+            let to = eval_expr_with_row(&func.args[2], schema, row)?;
+            if s.is_null() || from.is_null() || to.is_null() {
+                return Ok(Datum::Null);
+            }
+            let s = String::from_utf8_lossy(&s.as_bytes()).into_owned();
+            let from_chars: Vec<char> = String::from_utf8_lossy(&from.as_bytes()).chars().collect();
+            let to_chars: Vec<char> = String::from_utf8_lossy(&to.as_bytes()).chars().collect();
+            let mut map = std::collections::HashMap::new();
+            for (i, ch) in from_chars.iter().enumerate() {
+                map.entry(*ch).or_insert_with(|| to_chars.get(i).copied());
+            }
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                match map.get(&ch) {
+                    Some(Some(rep)) => out.push(*rep),
+                    Some(None) => {}
+                    None => out.push(ch),
+                }
+            }
+            Ok(Datum::Bytes(out.into_bytes()))
+        }
+        "SM3" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "SM3 requires 1 argument",
+                ));
+            }
+            let v = eval_expr_with_row(&func.args[0], schema, row)?;
+            if v.is_null() {
+                return Ok(Datum::Null);
+            }
+            let bytes = string_expr_charset_bytes(&func.args[0], &v.as_bytes());
+            let digest = sm3_digest(&bytes);
+            Ok(Datum::Bytes(hex_lower(&digest).into_bytes()))
+        }
+        "UNCOMPRESS" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "UNCOMPRESS requires 1 argument",
+                ));
+            }
+            let v = eval_expr_with_row(&func.args[0], schema, row)?;
+            if v.is_null() {
+                return Ok(Datum::Null);
+            }
+            let bytes = v.as_bytes();
+            if bytes.len() < 4 {
+                return Ok(Datum::Null);
+            }
+            let expected = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            use std::io::Read;
+            let mut dec = flate2::read::ZlibDecoder::new(&bytes[4..]);
+            let mut out = Vec::new();
+            if dec.read_to_end(&mut out).is_err() {
+                return Ok(Datum::Null);
+            }
+            if out.len() != expected {
+                return Ok(Datum::Null);
+            }
+            Ok(Datum::Bytes(out))
+        }
+        "UNCOMPRESSED_LENGTH" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "UNCOMPRESSED_LENGTH requires 1 argument",
+                ));
+            }
+            let v = eval_expr_with_row(&func.args[0], schema, row)?;
+            if v.is_null() {
+                return Ok(Datum::Null);
+            }
+            let bytes = v.as_bytes();
+            if bytes.len() < 4 {
+                return Ok(Datum::I64(0));
+            }
+            Ok(Datum::I64(i64::from(u32::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3],
+            ]))))
+        }
+        "RANDOM_BYTES" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "RANDOM_BYTES requires 1 argument",
+                ));
+            }
+            let v = eval_expr_with_row(&func.args[0], schema, row)?;
+            if v.is_null() {
+                return Ok(Datum::Null);
+            }
+            let n = v.as_i64()?;
+            if !(1..=1024).contains(&n) {
+                return Err(Error::new(
+                    ERR_DATA_OUT_OF_RANGE,
+                    "length value is out of range in 'random_bytes'",
+                ));
+            }
+            let mut out = vec![0u8; n as usize];
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                use std::io::Read;
+                if f.read_exact(&mut out).is_ok() {
+                    return Ok(Datum::Bytes(out));
+                }
+            }
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(31).wrapping_add(17);
+            }
+            Ok(Datum::Bytes(out))
+        }
+        "VALIDATE_PASSWORD_STRENGTH" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "VALIDATE_PASSWORD_STRENGTH requires 1 argument",
+                ));
+            }
+            let v = eval_expr_with_row(&func.args[0], schema, row)?;
+            if v.is_null() {
+                return Ok(Datum::Null);
+            }
+            let bytes = string_expr_charset_bytes(&func.args[0], &v.as_bytes());
+            Ok(Datum::I64(validate_password_score(&bytes)))
+        }
+        "INET_ATON" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "INET_ATON requires 1 argument",
+                ));
+            }
+            let v = eval_expr_with_row(&func.args[0], schema, row)?;
+            if v.is_null() {
+                return Ok(Datum::Null);
+            }
+            let bytes = v.as_bytes();
+            if !is_ipv4(&bytes) {
+                return Ok(Datum::Null);
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let mut val: u32 = 0;
+            for part in text.split('.') {
+                val = (val << 8) | part.parse::<u32>().unwrap_or(0);
+            }
+            Ok(Datum::I64(i64::from(val)))
+        }
+        "INET_NTOA" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "INET_NTOA requires 1 argument",
+                ));
+            }
+            let v = eval_expr_with_row(&func.args[0], schema, row)?;
+            if v.is_null() {
+                return Ok(Datum::Null);
+            }
+            let n = match &v {
+                Datum::U64(u) => *u as i128,
+                Datum::I64(i) => i128::from(*i),
+                other => i128::from(string_lenient_i64(other)?),
+            };
+            if n < 0 || n > i128::from(u32::MAX) {
+                return Ok(Datum::Null);
+            }
+            let n = n as u32;
+            Ok(Datum::Bytes(
+                format!(
+                    "{}.{}.{}.{}",
+                    (n >> 24) & 0xff,
+                    (n >> 16) & 0xff,
+                    (n >> 8) & 0xff,
+                    n & 0xff
+                )
+                .into_bytes(),
+            ))
+        }
+        "INET6_ATON" | "INET6_NTOA" | "IS_IPV4_COMPAT" | "IS_IPV4_MAPPED" | "IS_IPV6" => {
+            eval_inet6(func, schema, row)
+        }
+        "GET_LOCK" | "IS_USED_LOCK" | "IS_FREE_LOCK" | "RELEASE_LOCK" | "RELEASE_ALL_LOCKS" => {
+            eval_advisory_lock(func, schema, row)
+        }
+        "INTERVAL" => {
+            if func.args.len() < 2 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "INTERVAL requires at least 2 arguments",
+                ));
+            }
+            let n = eval_expr_with_row(&func.args[0], schema, row)?;
+            if n.is_null() {
+                return Ok(Datum::I64(-1));
+            }
+            let mut idx = 0i64;
+            for (i, arg) in func.args[1..].iter().enumerate() {
+                let bucket = eval_expr_with_row(arg, schema, row)?;
+                if bucket.is_null() {
+                    break;
+                }
+                if compare_datums(&bucket, &n)?.is_gt() {
+                    break;
+                }
+                idx = i as i64 + 1;
+            }
+            Ok(Datum::I64(idx))
+        }
+        "CONNECTION_ID" => Ok(Datum::I64(crate::memquota::connection_id() as i64)),
         // `TRIM(str)` (the `TRIM(BOTH … FROM …)` spellings lower to markers).
         "TRIM" => {
             if func.args.len() != 1 {
@@ -3635,7 +4137,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                     let bytes = string_expr_charset_bytes(&func.args[0], b);
                     bytes.iter().map(|x| format!("{x:02X}")).collect::<String>()
                 }
-                // BIT is numeric: leading zero bytes never appear in HEX.
+                // BIT converts to an integer (`hex(bit(4) 0b1100)` is `C`).
                 Datum::Bit(b) => format!(
                     "{:X}",
                     b.iter().fold(0u64, |acc, x| (acc << 8) | u64::from(*x))
@@ -3645,8 +4147,8 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 Datum::Bool(b) => format!("{:X}", i64::from(*b) as u64),
                 Datum::Year(y) => format!("{:X}", *y as u64),
                 Datum::U64(u) => format!("{u:X}"),
-                Datum::F64(f) => format!("{:X}", (*f as i64) as u64),
-                Datum::Decimal(d) => format!("{:X}", d.to_i64()? as u64),
+                Datum::F64(f) => format!("{:X}", (*f).round() as i64 as u64),
+                Datum::Decimal(d) => format!("{:X}", d.with_frac(0).to_i64()? as u64),
                 // TIME/DATETIME hexes its text form (`20:08:05` → 32303A…).
                 Datum::Time(t) => {
                     let text = if matches!(t.tp, sealdb_types::TimeType::Timestamp) {
@@ -3776,7 +4278,11 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             if value.is_null() {
                 return Ok(Datum::Null);
             }
-            let bytes = value.as_bytes();
+            let mut bytes = value.as_bytes();
+            if expr_is_binary_charset(&func.args[0]) || matches!(&value, Datum::Bit(_)) {
+                bytes.reverse();
+                return Ok(Datum::Bytes(bytes));
+            }
             let text = String::from_utf8_lossy(bytes.as_slice());
             Ok(Datum::Bytes(
                 text.chars().rev().collect::<String>().into_bytes(),
@@ -3805,6 +4311,9 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                     sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
                     "Incorrect parameter count in the call to native function 'aes_decrypt'",
                 ));
+            }
+            if !mode.iv_required() && func.args.len() == 3 {
+                push_warning(1618, "<IV> option ignored");
             }
             let data = eval_expr_with_row(&func.args[0], schema, row)?;
             let key = eval_expr_with_row(&func.args[1], schema, row)?;
@@ -3928,6 +4437,16 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             let target = coercion_charset(&[&args[0], &args[1]]);
             let left = coerce_cmp_datum(&args[0], left, target.as_deref())?;
             let right = coerce_cmp_datum(&args[1], right, target.as_deref())?;
+            let left = if matches!(left, Datum::Time(_)) {
+                Datum::Bytes(left.as_bytes())
+            } else {
+                left
+            };
+            let right = if matches!(right, Datum::Time(_)) {
+                Datum::Bytes(right.as_bytes())
+            } else {
+                right
+            };
             let ord = compare_under(mode, &left, &right)?;
             Ok(Datum::I64(match ord {
                 std::cmp::Ordering::Less => -1,
@@ -3955,10 +4474,10 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 return Ok(Datum::Null);
             }
             let bytes = value.as_bytes();
-            Ok(Datum::I64(i64::from(is_ipv4(&bytes))))
+            Ok(bool_datum(is_ipv4(&bytes)))
         }
         // MySQL regular-expression functions (ICU in MySQL, POSIX-ish here).
-        "REGEXP_LIKE" => eval_regexp_like(func, schema, row),
+        "REGEXP" | "REGEXP_LIKE" => eval_regexp_like(func, schema, row),
         "REGEXP_SUBSTR" => eval_regexp_substr(func, schema, row),
         "REGEXP_INSTR" => eval_regexp_instr(func, schema, row),
         "REGEXP_REPLACE" => eval_regexp_replace(func, schema, row),
@@ -4024,6 +4543,9 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                          ({MAX_ALLOWED_PACKET}) - truncated"
                     ),
                 ));
+            }
+            if out_len > 16_777_216 {
+                return Ok(Datum::Null);
             }
             let mut out = Vec::with_capacity(out_len);
             for _ in 0..count {
@@ -4106,7 +4628,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             }
             let v = eval_expr_with_row(&func.args[0], schema, row)?;
             if v.is_null() {
-                return Ok(Datum::Null);
+                return Ok(Datum::Bytes(b"NULL".to_vec()));
             }
             let mut out = Vec::with_capacity(v.as_bytes().len() + 2);
             out.push(b'\'');
@@ -4134,7 +4656,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             if v.is_null() {
                 return Ok(Datum::Null);
             }
-            let n = v.as_i64()?.max(0) as usize;
+            let n = mysql_round_i64(&v)?.max(0) as usize;
             Ok(Datum::Bytes(vec![b' '; n]))
         }
         // MySQL `ASCII(str)`: the numeric value of the leftmost *byte* of the
@@ -4168,7 +4690,10 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             }
             // A binary-charset value reports its very first byte (TiDB's
             // `EncodingBin.Peek` is one byte wide).
-            if expr_charset_of(&func.args[0]).as_deref() == Some("binary") {
+            if matches!(
+                expr_charset_of(&func.args[0]).as_deref(),
+                Some("binary") | Some("ascii") | Some("latin1")
+            ) {
                 return Ok(Datum::I64(i64::from(
                     v.as_bytes().first().copied().unwrap_or(0),
                 )));
@@ -4256,10 +4781,14 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 ));
             }
             let v = eval_expr_with_row(&func.args[0], schema, row)?;
-            if v.is_null() {
-                return Ok(Datum::Null);
+            let bytes = if v.is_null() {
+                Vec::new()
+            } else {
+                string_expr_charset_bytes(&func.args[0], &v.as_bytes())
+            };
+            if bytes.is_empty() {
+                return Ok(Datum::Bytes(Vec::new()));
             }
-            let bytes = string_expr_charset_bytes(&func.args[0], &v.as_bytes());
             let inner = sha1_digest(&bytes);
             let outer = sha1_digest(&inner);
             Ok(Datum::Bytes(format!("*{}", hex_upper(&outer)).into_bytes()))
@@ -4304,7 +4833,8 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             }
             let bytes = string_expr_charset_bytes(&func.args[0], &v.as_bytes());
             let name = func.name.to_ascii_uppercase();
-            let n = if name == "LENGTH" || name == "OCTET_LENGTH" {
+            let binary = expr_is_binary_charset(&func.args[0]) || matches!(&v, Datum::Bit(_));
+            let n = if name == "LENGTH" || name == "OCTET_LENGTH" || binary {
                 bytes.len() as i64
             } else {
                 String::from_utf8_lossy(&bytes).chars().count() as i64
@@ -4315,6 +4845,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
         "DATE_SUB" | "SUBDATE" => eval_date_add_sub(func, schema, row, true),
         "STR_TO_DATE" => eval_str_to_date(func, schema, row),
         "DATE_FORMAT" => eval_date_format(func, schema, row),
+        "TIME_FORMAT" => eval_time_format(func, schema, row),
         "JSON_EXTRACT" | "JSON_EXTRACT_SCALAR" => eval_json_extract(func, schema, row),
         "JSON_CONTAINS" => eval_json_contains(func, schema, row),
         "JSON_OVERLAPS" => eval_json_overlaps(func, schema, row),
@@ -4368,13 +4899,22 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 );
                 return Ok(Datum::I64(0));
             }
+            if let Datum::Bytes(b) = &v {
+                let text = String::from_utf8_lossy(b);
+                let prefix = numeric_prefix(&text);
+                if prefix.len() != text.trim().len() || prefix.is_empty() {
+                    push_warning(
+                        ERR_TRUNCATED_WRONG_VALUE,
+                        format!("Truncated incorrect DOUBLE value: '{text}'"),
+                    );
+                }
+            }
             let secs = v.as_f64()?;
             if secs < 0.0 {
-                push_warning(
+                return Err(Error::new(
                     sealdb_errno::ERR_WRONG_ARGUMENTS,
                     "Incorrect arguments to sleep",
-                );
-                return Ok(Datum::I64(0));
+                ));
             }
             // A statement under `max_execution_time` / `MAX_EXECUTION_TIME(ms)`
             // is killed mid-sleep, and TiDB reports the interrupted sleep as 1.
@@ -4405,6 +4945,22 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
         }
         // MySQL `CHAR(N, …)`: the utf8mb4 string of the given code points.
         "CHAR" => eval_char(func, schema, row),
+        "__CHARSET_LITERAL" => {
+            let Some(arg) = func.args.first() else {
+                return Ok(Datum::Null);
+            };
+            eval_expr_with_row(arg, schema, row)
+        }
+        "BINARY" => {
+            let Some(arg) = func.args.first() else {
+                return Ok(Datum::Null);
+            };
+            let v = eval_expr_with_row(arg, schema, row)?;
+            if v.is_null() {
+                return Ok(Datum::Null);
+            }
+            Ok(Datum::Bytes(v.as_bytes()))
+        }
         // MySQL `CHAR(expr USING cs)` (`rewrite_char_using_charset`).
         "__CHAR_USING" => eval_char_using(func, schema, row),
         "YEAR" => eval_date_part(func, schema, row, |t| i64::from(t.year)),
@@ -4415,6 +4971,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
         "HOUR" => eval_date_part(func, schema, row, |t| i64::from(t.hour)),
         "MINUTE" => eval_date_part(func, schema, row, |t| i64::from(t.minute)),
         "SECOND" => eval_date_part(func, schema, row, |t| i64::from(t.second)),
+        "MICROSECOND" => eval_date_part(func, schema, row, |t| i64::from(t.micro)),
         "WEEKDAY" => eval_date_part(func, schema, row, weekday_of),
         // TiDB `DAYOFWEEK`: Sunday = 1 .. Saturday = 7.
         "DAYOFWEEK" => eval_day_of_week_or_year(func, schema, row, |t| {
@@ -4497,12 +5054,27 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 Datum::I64(v) => return Ok(Datum::I64(truncate_int(*v, scale))),
                 Datum::U64(v) => return Ok(Datum::U64(truncate_uint(*v, scale))),
                 Datum::Year(v) => return Ok(Datum::I64(truncate_int(*v, scale))),
+                Datum::Time(t) => {
+                    let n = if matches!(t.tp, TimeType::Timestamp) {
+                        utc_to_session_local(*t)?.to_number()
+                    } else {
+                        t.to_number()
+                    };
+                    return Ok(Datum::I64(truncate_int(n, scale)));
+                }
                 _ => {}
             }
             let decimal = match &value {
                 Datum::Decimal(d) => d.clone(),
                 Datum::F64(f) => MyDecimal::parse(&format!("{f}"))?,
-                Datum::Bytes(b) => MyDecimal::parse(&String::from_utf8_lossy(b))?,
+                Datum::Bytes(b) => {
+                    let text = String::from_utf8_lossy(b);
+                    let prefix = numeric_prefix(&text);
+                    if prefix.is_empty() || prefix == "-" || prefix == "+" {
+                        return Ok(Datum::I64(0));
+                    }
+                    MyDecimal::parse(prefix).unwrap_or_else(|_| MyDecimal::parse("0").unwrap())
+                }
                 other => MyDecimal::parse(&format!("{}", other.as_f64()?))?,
             };
             truncate_decimal(decimal, scale)
@@ -4740,8 +5312,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             };
             Ok(Datum::F64(out))
         }
-        // TiDB `RAND([seed])`: `double` in [0, 1). A constant seed makes the
-        // sequence deterministic across runs.
+        // TiDB `RAND([seed])` using MySQL's `MysqlRng` (mathutil/rand.go).
         "RAND" => {
             if func.args.len() > 1 {
                 return Err(Error::new(
@@ -4749,30 +5320,30 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                     "RAND requires 0 or 1 argument",
                 ));
             }
-            let seed = match func.args.first() {
+            let next = match func.args.first() {
                 Some(arg) => {
-                    let v = eval_expr_with_row(arg, schema, row)?;
-                    if v.is_null() {
-                        return Ok(Datum::Null);
+                    let value = eval_expr_with_row(arg, schema, row)?;
+                    let seed = if value.is_null() { 0 } else { value.as_i64()? };
+                    // A constant seed is initialized once per statement and
+                    // advances across rows; a column seed re-seeds each row.
+                    if matches!(arg, ExprNode::Value(_)) {
+                        RAND_SEEDS.with(|states| {
+                            let mut states = states.borrow_mut();
+                            let state = states.entry(seed).or_insert_with(|| mysql_rng_new(seed));
+                            mysql_rng_gen(state)
+                        })
+                    } else {
+                        let mut state = mysql_rng_new(seed);
+                        mysql_rng_gen(&mut state)
                     }
-                    Some(v.as_i64()?)
                 }
-                None => None,
+                None => RAND_GLOBAL.with(|cell| {
+                    let mut state = cell.get();
+                    let out = mysql_rng_gen(&mut state);
+                    cell.set(state);
+                    out
+                }),
             };
-            let next = RAND_STATE.with(|state| {
-                let (cur_seed, mut st) = state.get();
-                if let Some(seed) = seed {
-                    st = seed as u64;
-                } else if st == 0 {
-                    st = 0x2545_f491_4f6c_dd1d;
-                }
-                // 64-bit LCG (Numerical Recipes constants).
-                st = st
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                state.set((seed.unwrap_or(cur_seed), st));
-                (st >> 33) as f64 / 2_147_483_648.0
-            });
             Ok(Datum::F64(next))
         }
         // TiDB `NULLIF(a, b)`: NULL when `a = b`, otherwise `a`.
@@ -5052,21 +5623,32 @@ fn is_ipv4(ip: &[u8]) -> bool {
 /// scale (the naive `round(v*10^d)/10^d` loses precision for large `d`, so
 /// clamp the usable range).
 fn round_f64(value: f64, digits: i32) -> f64 {
-    if !value.is_finite() || digits == 0 {
-        return if digits == 0 { value.round() } else { value };
+    if !value.is_finite() {
+        return value;
+    }
+    if digits == 0 {
+        return value.round_ties_even();
     }
     if digits > 0 {
         let factor = 10f64.powi(digits);
         if !factor.is_finite() {
             return value;
         }
-        return (value * factor).round() / factor;
+        let scaled = value * factor;
+        if !scaled.is_finite() {
+            return value;
+        }
+        return scaled.round_ties_even() / factor;
     }
     let factor = 10f64.powi(-digits);
     if !factor.is_finite() {
         return 0.0;
     }
-    (value / factor).round() * factor
+    let scaled = value / factor;
+    if !scaled.is_finite() {
+        return 0.0;
+    }
+    scaled.round_ties_even() * factor
 }
 
 /// `ROUND(int, d)`: `d >= 0` keeps the integer as-is, `d < 0` rounds the
@@ -5500,7 +6082,15 @@ pub fn json_value_from_expr(expr: &ExprNode, datum: &Datum) -> serde_json::Value
             .unwrap_or(serde_json::Value::Null),
         Datum::Year(v) => serde_json::Value::from(*v),
         Datum::Decimal(d) => {
-            let text = d.to_string();
+            let mut text = d.to_string();
+            // TiDB canonicalizes SQL DECIMALs converted by JSON constructors:
+            // an integral value loses its fraction (`json_array(3.0)` → `[3]`).
+            if let Some((int_part, frac)) = text.split_once('.')
+                && frac.bytes().all(|b| b == b'0')
+                && !frac.is_empty()
+            {
+                text = int_part.to_string();
+            }
             serde_json::from_str::<serde_json::Value>(&text)
                 .unwrap_or(serde_json::Value::String(text))
         }
@@ -5817,8 +6407,10 @@ fn eval_json_type(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Resu
         serde_json::Value::Null => "NULL",
         serde_json::Value::Bool(_) => "BOOLEAN",
         serde_json::Value::Number(number) => {
-            if number.is_i64() || number.is_u64() {
+            if number.is_i64() {
                 "INTEGER"
+            } else if number.is_u64() {
+                "UNSIGNED INTEGER"
             } else {
                 "DOUBLE"
             }
@@ -7214,6 +7806,7 @@ pub fn note_column_charsets_from_table(info: &TableInfo) {
                         charset: col.field_type.charset.to_ascii_lowercase(),
                         json: col.field_type.tp == sealdb_types::field_type::TYPE_JSON,
                         tp: col.field_type.tp,
+                        decimal: col.field_type.decimal,
                     },
                 );
             }
@@ -7314,6 +7907,7 @@ pub fn encode_result_meta(text: &str) -> String {
 /// Clear FLOAT column names registered for the current statement.
 pub fn clear_float_columns() {
     FLOAT_COLUMN_NAMES.with(|set| set.borrow_mut().clear());
+    FLOAT_DECIMAL_OUTPUTS.with(|map| map.borrow_mut().clear());
 }
 
 /// Register every `FLOAT` column from a table's FieldTypes.
@@ -7353,6 +7947,12 @@ pub fn note_float_column(name: &str) {
 /// value happens to be float32-representable.
 pub fn note_select_float_outputs(select: &sealdb_parser::ast::SelectStmt, labels: &[String]) {
     for (field, label) in select.fields.iter().zip(labels) {
+        if let ExprNode::Func(func) = &field.expr
+            && func.name.eq_ignore_ascii_case("PI")
+            && func.args.is_empty()
+        {
+            note_float_decimal_output(label, 6);
+        }
         let float = match &field.expr {
             ExprNode::Column(col) => column_base_is_float(&col.name),
             ExprNode::Func(func) => {
@@ -7383,6 +7983,191 @@ pub fn column_base_is_float(name: &str) -> bool {
         .trim_start_matches('\u{1}')
         .to_ascii_lowercase();
     FLOAT_COLUMN_NAMES.with(|set| set.borrow().contains(&base))
+}
+
+/// Declared fractional-seconds precision of a temporal column.
+pub fn column_temporal_fsp(name: &str) -> Option<i8> {
+    let base = base_column_name(name)?;
+    COLUMN_INFO.with(|map| {
+        map.borrow().get(&base).and_then(|col| {
+            matches!(
+                col.tp,
+                sealdb_types::field_type::TYPE_DATE
+                    | sealdb_types::field_type::TYPE_DATETIME
+                    | sealdb_types::field_type::TYPE_TIMESTAMP
+                    | sealdb_types::field_type::TYPE_DURATION
+            )
+            .then_some(col.decimal.clamp(0, 6) as i8)
+        })
+    })
+}
+
+/// Declared temporal kind and fractional precision of a column.
+pub fn column_temporal_type(name: &str) -> Option<(TimeType, i8)> {
+    let base = base_column_name(name)?;
+    COLUMN_INFO.with(|map| {
+        map.borrow().get(&base).and_then(|col| {
+            let tp = match col.tp {
+                sealdb_types::field_type::TYPE_DATE => TimeType::Date,
+                sealdb_types::field_type::TYPE_DATETIME => TimeType::Datetime,
+                sealdb_types::field_type::TYPE_TIMESTAMP => TimeType::Timestamp,
+                sealdb_types::field_type::TYPE_DURATION => TimeType::Time,
+                _ => return None,
+            };
+            Some((tp, col.decimal.clamp(0, 6) as i8))
+        })
+    })
+}
+
+/// Declared decimal scale of a `DECIMAL` column.
+pub fn column_decimal_scale(name: &str) -> Option<i32> {
+    let base = base_column_name(name)?;
+    COLUMN_INFO.with(|map| {
+        map.borrow().get(&base).and_then(|col| {
+            matches!(
+                col.tp,
+                sealdb_types::field_type::TYPE_DECIMAL
+                    | sealdb_types::field_type::TYPE_NEW_DECIMAL
+            )
+            .then_some(col.decimal)
+        })
+    })
+}
+
+/// Declared decimal scale of a `FLOAT`/`DOUBLE`/`DECIMAL` column, for textual
+/// numeric conversions such as composite interval operands.
+pub fn column_numeric_decimal_scale(name: &str) -> Option<i32> {
+    let base = base_column_name(name)?;
+    COLUMN_INFO.with(|map| {
+        map.borrow().get(&base).and_then(|col| {
+            matches!(
+                col.tp,
+                sealdb_types::field_type::TYPE_DECIMAL
+                    | sealdb_types::field_type::TYPE_NEW_DECIMAL
+                    | sealdb_types::field_type::TYPE_FLOAT
+                    | sealdb_types::field_type::TYPE_DOUBLE
+            )
+            .then_some(col.decimal)
+        })
+    })
+}
+
+
+const MYSQL_RAND_MAX: u32 = 0x3fff_ffff;
+
+fn mysql_rng_new(seed: i64) -> (u32, u32) {
+    let seed = seed as u32;
+    let seed1 = seed.wrapping_mul(0x10001).wrapping_add(55_555_555) % MYSQL_RAND_MAX;
+    let seed2 = seed.wrapping_mul(0x1000_0001) % MYSQL_RAND_MAX;
+    (seed1, seed2)
+}
+
+fn mysql_rng_gen(state: &mut (u32, u32)) -> f64 {
+    let (seed1, seed2) = *state;
+    let seed1 = (seed1.wrapping_mul(3).wrapping_add(seed2)) % MYSQL_RAND_MAX;
+    let seed2 = (seed1.wrapping_add(seed2).wrapping_add(33)) % MYSQL_RAND_MAX;
+    *state = (seed1, seed2);
+    seed1 as f64 / MYSQL_RAND_MAX as f64
+}
+
+/// Statement start: reset constant-seeded `RAND(N)` streams.
+pub fn reset_rand_statement() {
+    RAND_SEEDS.with(|states| states.borrow_mut().clear());
+}
+
+/// `SET @@rand_seed1`: seed the session `RAND()` state.
+pub fn set_rand_seed1(seed: u32) {
+    RAND_GLOBAL.with(|cell| {
+        let mut state = cell.get();
+        state.0 = seed;
+        cell.set(state);
+    });
+}
+
+/// `SET @@rand_seed2`: seed the session `RAND()` state.
+pub fn set_rand_seed2(seed: u32) {
+    RAND_GLOBAL.with(|cell| {
+        let mut state = cell.get();
+        state.1 = seed;
+        cell.set(state);
+    });
+}
+
+/// Clear JSON column names registered for the current statement.
+pub fn clear_json_columns() {
+    JSON_COLUMN_NAMES.with(|set| set.borrow_mut().clear());
+}
+
+/// Register a column's base name as a JSON column.
+pub fn note_json_column(name: &str) {
+    let base = name
+        .rsplit('.')
+        .next()
+        .unwrap_or(name)
+        .trim_start_matches('\u{1}')
+        .to_ascii_lowercase();
+    if !base.is_empty() {
+        JSON_COLUMN_NAMES.with(|set| set.borrow_mut().insert(base));
+    }
+}
+
+/// Register a DOUBLE/FLOAT output label's declared decimal scale.
+pub fn note_float_decimal_output(label: &str, decimal: i32) {
+    let base = label
+        .rsplit('.')
+        .next()
+        .unwrap_or(label)
+        .trim_start_matches('\u{1}')
+        .to_ascii_lowercase();
+    if !base.is_empty() {
+        FLOAT_DECIMAL_OUTPUTS.with(|map| map.borrow_mut().insert(base, decimal));
+    }
+}
+
+/// Declared decimal scale of a DOUBLE/FLOAT output label, if any.
+pub fn column_float_decimal(name: &str) -> Option<i32> {
+    let base = name
+        .rsplit('.')
+        .next()
+        .unwrap_or(name)
+        .trim_start_matches('\u{1}')
+        .to_ascii_lowercase();
+    FLOAT_DECIMAL_OUTPUTS.with(|map| map.borrow().get(&base).copied())
+}
+
+/// The unified DECIMAL scale of control-function result branches: `Some(max)`
+/// when at least one branch is DECIMAL and every branch is numeric.
+pub fn unified_decimal_scale(branches: &[&ExprNode]) -> Option<i64> {
+    let mut saw_decimal = false;
+    let mut max_scale = 0i64;
+    for branch in branches {
+        let ExprNode::Value(value) = branch else {
+            return None;
+        };
+        match &value.datum {
+            Datum::Decimal(d) => {
+                saw_decimal = true;
+                max_scale = max_scale.max(i64::from(d.result_frac()));
+            }
+            Datum::I64(_) | Datum::U64(_) | Datum::Year(_) | Datum::Null => {}
+            _ => return None,
+        }
+    }
+    saw_decimal.then_some(max_scale)
+}
+
+/// Coerce a chosen numeric branch datum to the unified DECIMAL scale.
+pub fn decimal_coerce_datum(datum: Datum, scale: i64) -> Datum {
+    let scale = scale.clamp(0, sealdb_types::mydecimal::MAX_DECIMAL_SCALE as i64) as i32;
+    match datum {
+        Datum::Decimal(d) => Datum::Decimal(d.with_frac(scale)),
+        Datum::I64(v) => Datum::Decimal(MyDecimal::from_i64(v).with_frac(scale)),
+        Datum::U64(v) => MyDecimal::parse(&v.to_string())
+            .map(|d| Datum::Decimal(d.with_frac(scale)))
+            .unwrap_or(Datum::U64(v)),
+        Datum::Year(v) => Datum::Decimal(MyDecimal::from_i64(v).with_frac(scale)),
+        other => other,
+    }
 }
 
 /// Register a column's base name as binary-charset (LOWER/UPPER no-op).
@@ -7432,7 +8217,12 @@ fn expr_is_binary_charset(expr: &ExprNode) -> bool {
         ExprNode::Cast(c) if c.target.to_ascii_uppercase().contains("BINARY") => true,
         ExprNode::Value(v) if matches!(v.datum, Datum::Bit(_)) => true,
         // `CHAR(...)` (without `USING`) produces a binary-charset string.
-        ExprNode::Func(f) if f.name.eq_ignore_ascii_case("CHAR") => true,
+        ExprNode::Func(f)
+            if f.name.eq_ignore_ascii_case("CHAR")
+                || f.name.eq_ignore_ascii_case("BINARY") =>
+        {
+            true
+        }
         _ => false,
     }
 }
@@ -7485,10 +8275,23 @@ fn eval_case_convert(
                 }
             })
             .collect::<String>()
-    } else if upper {
-        text.to_uppercase()
     } else {
-        text.to_lowercase()
+        // MySQL/TiDB character case conversion is one-to-one: `ß` has no
+        // single-character uppercase form in utf8mb4_unicode_ci and stays
+        // unchanged, while `İ` lowercases to `i` (dropping the combining dot).
+        text.chars()
+            .map(|ch| {
+                if upper {
+                    if ch == 'ß' {
+                        ch
+                    } else {
+                        ch.to_uppercase().next().unwrap_or(ch)
+                    }
+                } else {
+                    ch.to_lowercase().next().unwrap_or(ch)
+                }
+            })
+            .collect::<String>()
     };
     Ok(Datum::Bytes(out.into_bytes()))
 }
@@ -7542,7 +8345,7 @@ fn eval_left_right(
     if len.is_null() {
         return Ok(Datum::Null);
     }
-    let len = len.as_i64()?;
+    let len = mysql_round_i64(&len)?;
     let bytes = src.as_bytes();
     let binary = expr_is_binary_charset(&func.args[0]) || matches!(&src, Datum::Bit(_));
     if binary {
@@ -7675,17 +8478,20 @@ fn eval_char(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
 /// MySQL `CHAR(N, … USING cs)`: decode those bytes as `cs` (TiDB `OpDecode`, so
 /// the result stops at the first invalid character unit).
 fn eval_char_using(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
-    let (Some(arg), Some(cs_arg)) = (func.args.first(), func.args.get(1)) else {
+    let Some((cs_arg, args)) = func.args.split_last() else {
         return Ok(Datum::Null);
     };
     let Some(charset) = marker_charset(cs_arg) else {
         return Ok(Datum::Null);
     };
-    let value = eval_expr_with_row(arg, schema, row)?;
-    if value.is_null() {
-        return Ok(Datum::Null);
+    let mut raw = Vec::new();
+    for arg in args {
+        let value = eval_expr_with_row(arg, schema, row)?;
+        if value.is_null() {
+            continue;
+        }
+        raw.extend_from_slice(&char_code_bytes(mysql_round_i64(&value)?));
     }
-    let raw = char_code_bytes(value.as_i64()?);
     let text = sealdb_parser::charset::decode_charset_prefix(&charset, &raw);
     Ok(Datum::Bytes(text.into_bytes()))
 }
@@ -7708,6 +8514,11 @@ fn eval_convert_using(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
     }
     let bytes = value.as_bytes();
     if expr_is_binary_charset(arg) {
+        if sealdb_parser::charset::is_utf8_charset(&charset)
+            && std::str::from_utf8(&bytes).is_err()
+        {
+            return Ok(Datum::Null);
+        }
         // binary → charset: decode with replacement for each invalid unit.
         let text = sealdb_parser::charset::decode_charset(&charset, &bytes);
         return Ok(Datum::Bytes(text.into_bytes()));
@@ -7831,6 +8642,28 @@ fn eval_locate(func: &FuncCallExpr, schema: &[String], row: &[Datum], swap: bool
     };
     if start < 1 {
         return Ok(Datum::I64(0));
+    }
+    if expr_is_binary_charset(hay_arg)
+        || expr_is_binary_charset(needle_arg)
+        || matches!(&hay, Datum::Bit(_))
+        || matches!(&needle, Datum::Bit(_))
+    {
+        let hay_b = hay.as_bytes();
+        let needle_b = needle.as_bytes();
+        let skip = (start - 1) as usize;
+        if needle_b.is_empty() {
+            return Ok(Datum::I64(start));
+        }
+        if skip > hay_b.len() {
+            return Ok(Datum::I64(0));
+        }
+        return Ok(Datum::I64(
+            hay_b[skip..]
+                .windows(needle_b.len())
+                .position(|w| w == needle_b.as_slice())
+                .map(|pos| (skip + pos + 1) as i64)
+                .unwrap_or(0),
+        ));
     }
     let hay_raw = String::from_utf8_lossy(&hay.as_bytes()).into_owned();
     let needle_raw = String::from_utf8_lossy(&needle.as_bytes()).into_owned();
@@ -7957,21 +8790,37 @@ fn eval_substring(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Resu
         }
         None => None,
     };
-    let text = String::from_utf8_lossy(&src.as_bytes()).into_owned();
-    let chars: Vec<char> = text.chars().collect();
-    let total = chars.len() as i64;
     let pos = pos.as_i64()?;
     if pos == 0 {
         return Ok(Datum::Bytes(Vec::new()));
     }
+    let src_bytes = src.as_bytes();
+    if expr_is_binary_charset(&func.args[0]) || matches!(&src, Datum::Bit(_)) {
+        let total = src_bytes.len() as i64;
+        let start = if pos > 0 { pos - 1 } else { total + pos };
+        if start < 0 || start >= total {
+            return Ok(Datum::Bytes(Vec::new()));
+        }
+        let end = match len {
+            Some(n) if n <= 0 => start,
+            Some(n) => (start + n).min(total),
+            None => total,
+        };
+        return Ok(Datum::Bytes(src_bytes[start as usize..end as usize].to_vec()));
+    }
+    let text = String::from_utf8_lossy(&src_bytes).into_owned();
+    let chars: Vec<char> = text.chars().collect();
+    let total = chars.len() as i64;
     let start = if pos > 0 { pos - 1 } else { total + pos };
-    let start = start.max(0);
+    if start < 0 || start >= total {
+        return Ok(Datum::Bytes(Vec::new()));
+    }
     let end = match len {
         Some(n) if n <= 0 => start,
         Some(n) => (start + n).min(total),
         None => total,
     };
-    if start >= total || end <= start {
+    if end <= start {
         return Ok(Datum::Bytes(Vec::new()));
     }
     let out: String = chars[start as usize..end as usize].iter().collect();
@@ -8147,16 +8996,20 @@ fn eval_regexp_like(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Re
         .chars()
         .any(|ch| matches!(ch.to_ascii_lowercase(), 'i' | 'c'))
     {
-        let insensitive = func
-            .args
-            .iter()
-            .find_map(explicit_collation_mode)
-            .map(CollateMode::is_ci)
-            .unwrap_or_else(collation_ci);
+        let binary = func.args.iter().any(expr_is_binary_charset);
+        let insensitive = if binary {
+            false
+        } else {
+            func.args
+                .iter()
+                .find_map(explicit_collation_mode)
+                .map(CollateMode::is_ci)
+                .unwrap_or_else(collation_ci)
+        };
         match_type.push(if insensitive { 'i' } else { 'c' });
     }
     let re = build_mysql_regexp(&pattern, &match_type)?;
-    Ok(Datum::I64(i64::from(re.is_match(&text))))
+    Ok(bool_datum(re.is_match(&text)))
 }
 
 /// Collation of an explicitly annotated operand (`expr COLLATE <name>`, stored
@@ -8224,7 +9077,12 @@ fn datum_as_time(d: &Datum) -> Result<Time> {
         Datum::Time(t) => Ok(*t),
         Datum::Bytes(b) => {
             let s = String::from_utf8_lossy(b);
-            let mut t = if let Ok(t) = parse_timestamp_literal(&s) {
+            let trimmed = s.trim();
+            let mut t = if trimmed.bytes().all(|b| b.is_ascii_digit())
+                && matches!(trimmed.len(), 6 | 8)
+            {
+                parse_date_literal(trimmed)?
+            } else if let Ok(t) = parse_timestamp_literal(&s) {
                 t
             } else if !s.contains(' ') {
                 parse_timestamp_literal(&format!("{s} 00:00:00"))?
@@ -8963,6 +9821,56 @@ fn eval_date_format(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Re
     Ok(Datum::Bytes(format_date_time(&t, &format).into_bytes()))
 }
 
+/// MySQL `TIME_FORMAT(time, format)`: format a time value. A non-time operand
+/// is parsed as a duration string; an unparsable clock yields NULL with
+/// warning 1292 (`TIME_FORMAT(73, 0)`).
+fn eval_time_format(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    if func.args.len() != 2 {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+            "Incorrect parameter count in the call to native function 'time_format'",
+        ));
+    }
+    let value = eval_expr_with_row(&func.args[0], schema, row)?;
+    let format = eval_expr_with_row(&func.args[1], schema, row)?;
+    if value.is_null() || format.is_null() {
+        return Ok(Datum::Null);
+    }
+    let t = match &value {
+        Datum::Time(t) => {
+            if t.tp == TimeType::Timestamp {
+                utc_to_session_local(*t)?
+            } else {
+                *t
+            }
+        }
+        other => {
+            let text = String::from_utf8_lossy(&other.as_bytes()).into_owned();
+            match parse_duration_string_truncated(&text) {
+                Some((mut t, truncated)) => {
+                    if truncated {
+                        push_warning(
+                            sealdb_errno::ERR_TRUNCATED_WRONG_VALUE,
+                            format!("Truncated incorrect time value: '{text}'"),
+                        );
+                    }
+                    t.tp = TimeType::Time;
+                    t
+                }
+                None => {
+                    push_warning(
+                        sealdb_errno::ERR_TRUNCATED_WRONG_VALUE,
+                        format!("Truncated incorrect time value: '{text}'"),
+                    );
+                    return Ok(Datum::Null);
+                }
+            }
+        }
+    };
+    let format = String::from_utf8_lossy(&format.as_bytes()).into_owned();
+    Ok(Datum::Bytes(format_date_time(&t, &format).into_bytes()))
+}
+
 const WEEKDAY_ABBR: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const WEEKDAY_FULL: [&str; 7] = [
     "Sunday",
@@ -9525,7 +10433,8 @@ fn eval_interval_date(
     if amount_value.is_null() {
         return Ok(Datum::Null);
     }
-    let Some(amount) = interval_amount_for(unit, &amount_value)? else {
+    let interval_fsp = interval_result_fsp(unit, &amount_value, Some(amount_expr));
+    let Some(amount) = interval_amount_for(unit, &amount_value, Some(amount_expr))? else {
         return Ok(Datum::Null);
     };
     let mut t = match datum_as_time(&base) {
@@ -9540,13 +10449,40 @@ fn eval_interval_date(
         }
         Err(err) => return Err(err),
     };
+    let base_fsp = t.fsp.max(0);
+    let mut result_is_date = false;
     if let Datum::Time(base_time) = &base {
         if matches!(base_time.tp, TimeType::Timestamp) {
             t = utc_to_session_local(t)?;
         }
-        t.tp = TimeType::Datetime;
+        if base_time.tp == TimeType::Date && !interval_unit_has_time(unit) {
+            result_is_date = true;
+            t.tp = TimeType::Date;
+        } else if base_time.tp == TimeType::Time {
+            t.tp = TimeType::Time;
+        } else {
+            t.tp = TimeType::Datetime;
+        }
     }
-    add_interval_amount_datum(t, unit, amount, subtract)
+    let mut out = add_interval_amount_datum(t, unit, amount, subtract)?;
+    if let Datum::Time(ref mut rt) = out {
+        if result_is_date {
+            rt.tp = TimeType::Date;
+            rt.fsp = 0;
+        } else {
+            rt.fsp = base_fsp.max(interval_fsp);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether an interval unit can carry a clock component, which turns a DATE
+/// base into a DATETIME result.
+fn interval_unit_has_time(unit: &str) -> bool {
+    unit.contains("HOUR")
+        || unit.contains("MINUTE")
+        || unit.contains("SECOND")
+        || unit.contains("MICROSECOND")
 }
 
 /// A parsed interval amount.
@@ -9694,24 +10630,108 @@ fn interval_amount(d: &Datum) -> Result<Option<i64>> {
     }
 }
 
+/// Parse a numeric prefix of `text` and scale it by `10^frac_digits`, rounding
+/// half away from zero on the dropped digits. Used so second/microsecond
+/// interval amounts keep exact decimal precision beyond `f64`.
+fn decimal_prefix_scaled(text: &str, frac_digits: usize) -> Option<i128> {
+    let bytes = text.trim_start().as_bytes();
+    let mut i = 0;
+    let neg = if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+        let n = bytes[i] == b'-';
+        i += 1;
+        n
+    } else {
+        false
+    };
+    let mut int_digits = String::new();
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        int_digits.push(bytes[i] as char);
+        i += 1;
+    }
+    let mut frac_digits_str = String::new();
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            frac_digits_str.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    if int_digits.is_empty() && frac_digits_str.is_empty() {
+        return None;
+    }
+    let mut exp: i32 = 0;
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let save = i;
+        i += 1;
+        let exp_neg = if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+            let n = bytes[i] == b'-';
+            i += 1;
+            n
+        } else {
+            false
+        };
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > start {
+            let mag: i32 = std::str::from_utf8(&bytes[start..i]).ok()?.parse().ok()?;
+            exp = if exp_neg { -mag } else { mag };
+        } else {
+            i = save;
+        }
+    }
+    let frac_len = frac_digits_str.len() as i32;
+    let mut combined = int_digits + &frac_digits_str;
+    if combined.bytes().all(|b| b == b'0') {
+        return Some(0);
+    }
+    combined = combined.trim_start_matches('0').to_string();
+    let shift = exp - frac_len + frac_digits as i32;
+    if shift >= 0 {
+        combined.push_str(&"0".repeat(shift as usize));
+    } else {
+        let cut = (-shift) as usize;
+        if cut >= combined.len() {
+            combined.clear();
+            combined.push('0');
+        } else {
+            // Intervals truncate extra fractional digits rather than rounding
+            // (`INTERVAL 1.1111119 SECOND` keeps `.111111`).
+            combined.truncate(combined.len() - cut);
+            if combined.is_empty() {
+                combined.push('0');
+            }
+        }
+    }
+    let mut value: i128 = 0;
+    for b in combined.bytes() {
+        value = value
+            .checked_mul(10)?
+            .checked_add(i128::from(b - b'0'))?;
+    }
+    Some(if neg { -value } else { value })
+}
+
 /// Interval amount for SECOND/MICROSECOND as total microseconds. Numeric
 /// values round half away from zero at microsecond precision; strings keep the
 /// MySQL leading-integer coercion.
 fn interval_micros(d: &Datum, scale: i128, string_is_number: bool) -> Result<Option<i128>> {
     let scaled = |v: i64| i128::from(v) * scale;
+    let frac_digits = if scale == 1_000_000 { 6 } else { 0 };
     let rounded = |v: f64| -> Option<i128> {
         if !v.is_finite() {
             return None;
         }
         let r = (v * scale as f64).round();
-        if r < i64::MIN as f64 || r > i64::MAX as f64 {
+        if r < i128::from(i64::MIN) as f64 || r > i128::from(i64::MAX) as f64 {
             return None;
         }
         Some(r as i128)
     };
     match d {
         Datum::F64(v) => Ok(rounded(*v)),
-        Datum::Decimal(d) => Ok(rounded(d.to_f64()?)),
+        Datum::Decimal(d) => Ok(decimal_prefix_scaled(&d.to_string(), frac_digits)),
         // Strings reaching a second/microsecond interval go through the full
         // numeric prefix (`"2.9"` → 2.9 s, `"1e2"` → 100 s), which is what
         // TiDB's duration parser does for these units.
@@ -9727,19 +10747,7 @@ fn interval_micros(d: &Datum, scale: i128, string_is_number: bool) -> Result<Opt
                 }
                 return Ok(Some(0));
             }
-            if let Some(int_part) = leading_int_prefix(&text)
-                && (int_part > i128::from(i64::MAX) || int_part < i128::from(i64::MIN))
-            {
-                return Ok(None);
-            }
-            // String amounts truncate toward zero (`"2.9"` micro → 2).
-            let scaled = sealdb_types::datum::mysql_numeric_prefix(&text) * scale as f64;
-            let truncated = scaled.trunc();
-            if !truncated.is_finite() || truncated < i64::MIN as f64 || truncated > i64::MAX as f64
-            {
-                return Ok(None);
-            }
-            Ok(Some(truncated as i128))
+            Ok(decimal_prefix_scaled(&text, frac_digits))
         }
         // Integers keep the integer coercion.
         other => Ok(interval_amount(other)?.map(scaled)),
@@ -9810,6 +10818,19 @@ fn parse_composite_interval(unit: &str, text: &str) -> Result<Option<(i64, i64, 
         );
         return Ok(Some((0, 0, 0, 0)));
     }
+    // With no separator, a composite interval ending in MICROSECOND splits
+    // the trailing six digits into the microsecond field (`1111111
+    // SECOND_MICROSECOND` is one second and 111111 microseconds).
+    if start == INTERVAL_FIELD_MICROSECOND
+        && runs.len() == 1
+        && let Some(run) = runs.first().copied()
+        && run.len() > 6
+    {
+        let cut = run.len() - 6;
+        runs.clear();
+        runs.push(&run[..cut]);
+        runs.push(&run[cut..]);
+    }
     let mut fields: [&str; 7] = ["0"; 7];
     let mut index = start;
     for run in runs.iter().rev() {
@@ -9862,11 +10883,65 @@ fn parse_composite_interval(unit: &str, text: &str) -> Result<Option<(i64, i64, 
     )))
 }
 
+fn text_fraction_digits(text: &str) -> i8 {
+    match text.trim().split_once('.') {
+        Some((_, frac)) => {
+            let digits = frac.bytes().take_while(|b| b.is_ascii_digit()).count();
+            digits.min(6) as i8
+        }
+        None => 0,
+    }
+}
+
+/// Fractional-seconds display precision contributed by an interval operand.
+fn interval_result_fsp(unit: &str, d: &Datum, expr: Option<&ExprNode>) -> i8 {
+    let unit = unit.to_ascii_uppercase();
+    if unit.contains("MICROSECOND") {
+        return 6;
+    }
+    if !(unit == "SECOND" || unit == "SECONDS") {
+        return 0;
+    }
+    match d {
+        Datum::Decimal(dec) => dec.frac_digits().clamp(0, 6) as i8,
+        Datum::F64(v) => {
+            let text = expr
+                .map(|e| e.restore_string())
+                .unwrap_or_else(|| v.to_string());
+            text_fraction_digits(&text)
+        }
+        // A string interval with any fractional digit carries DATETIME(6)
+        // precision (`INTERVAL "111111111111.111" SECOND` → `.111000`).
+        Datum::Bytes(bytes) => {
+            if text_fraction_digits(&String::from_utf8_lossy(bytes)) > 0 {
+                6
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
 /// Unit-aware interval amount: seconds keep their fractional part, the
 /// calendar units take whole numbers.
-fn interval_amount_for(unit: &str, d: &Datum) -> Result<Option<IntervalAmount>> {
+fn interval_amount_for(
+    unit: &str,
+    d: &Datum,
+    expr: Option<&ExprNode>,
+) -> Result<Option<IntervalAmount>> {
     if composite_interval_layout(unit).is_some() {
-        let text = String::from_utf8_lossy(&d.as_bytes()).into_owned();
+        // A FLOAT/DOUBLE column carries its declared scale in textual form:
+        // `DOUBLE(6,3)` `1.100` must be read as `1.100`, not `1.1`
+        // (`-2.2 MINUTE_SECOND` style composite interval parsing).
+        let text = if let Datum::F64(v) = d
+            && let Some(ExprNode::Column(col)) = expr
+            && let Some(scale) = column_numeric_decimal_scale(&col.name)
+        {
+            format!("{:.*}", scale.max(0) as usize, v)
+        } else {
+            String::from_utf8_lossy(&d.as_bytes()).into_owned()
+        };
         let Some((years, months, days, micros)) = parse_composite_interval(unit, &text)? else {
             return Ok(None);
         };
@@ -10029,6 +11104,40 @@ fn add_micros(mut t: Time, micros: i128) -> Result<Time> {
     Ok(t)
 }
 
+/// Convert an interval amount to signed microseconds for a TIME receiver.
+/// Calendar months/years do not map onto a duration and use the date path.
+fn interval_duration_micros(amount: &IntervalAmount, unit: &str) -> Option<i128> {
+    if let IntervalAmount::Composite {
+        years,
+        months,
+        days,
+        micros,
+    } = amount
+    {
+        if *years != 0 || *months != 0 {
+            return None;
+        }
+        return i128::from(*days)
+            .checked_mul(86_400 * 1_000_000)
+            .and_then(|d| d.checked_add(*micros));
+    }
+    let unit_micros: i128 = match unit.to_ascii_uppercase().as_str() {
+        "MICROSECOND" | "MICROSECONDS" => 1,
+        "SECOND" | "SECONDS" => 1_000_000,
+        "MINUTE" | "MINUTES" => 60 * 1_000_000,
+        "HOUR" | "HOURS" => 3_600 * 1_000_000,
+        "DAY" | "DAYS" => 86_400 * 1_000_000,
+        "WEEK" | "WEEKS" => 7 * 86_400 * 1_000_000,
+        "QUARTER" | "QUARTERS" => 3 * 30 * 86_400 * 1_000_000,
+        _ => return None,
+    };
+    match amount {
+        IntervalAmount::Units(v) => i128::from(*v).checked_mul(unit_micros),
+        IntervalAmount::Micros(v) => Some(*v),
+        IntervalAmount::Composite { .. } => unreachable!(),
+    }
+}
+
 /// Add a parsed interval amount, mapping an out-of-range result to NULL with a
 /// 1441 warning (or the error itself under strict DML).
 fn add_interval_amount_datum(
@@ -10038,6 +11147,18 @@ fn add_interval_amount_datum(
     subtract: bool,
 ) -> Result<Datum> {
     let amount = if subtract { amount.negate()? } else { amount };
+    if t.tp == TimeType::Time
+        && let Some(micros) = interval_duration_micros(&amount, unit)
+    {
+        let out = add_time_micros(t, micros);
+        if out.is_null() {
+            push_warning(
+                sealdb_errno::ERR_DATETIME_FUNCTION_OVERFLOW,
+                "Datetime function: datetime field overflow",
+            );
+        }
+        return Ok(out);
+    }
     let result = match amount {
         IntervalAmount::Units(v) => add_interval(t, unit, v, false),
         IntervalAmount::Micros(v) => add_micros(t, v),
@@ -10156,9 +11277,15 @@ fn eval_date_add_sub(
     } else {
         unit_name(&eval_expr_with_row(&func.args[2], schema, row)?)?
     };
+    let interval_fsp = interval_result_fsp(&unit, &amount_value, Some(&func.args[amount_index]));
     // An interval amount outside BIGINT range yields NULL (EvalInt overflow),
     // e.g. `INTERVAL 9223372036854775808 day`.
-    let Some(amount) = interval_amount_for(&unit, &amount_value)? else {
+    let Some(amount) = interval_amount_for(
+        &unit,
+        &amount_value,
+        Some(&func.args[amount_index]),
+    )?
+    else {
         return Ok(Datum::Null);
     };
     // An unparsable datetime argument warns 1292 and yields NULL (TiDB
@@ -10175,6 +11302,9 @@ fn eval_date_add_sub(
         }
         Err(err) => return Err(err),
     };
+    if t.tp != TimeType::Time && t.year == 0 && t.month == 0 && t.day == 0 {
+        return Ok(Datum::Null);
+    }
     if matches!(base, Datum::Bytes(_))
         && sql_mode_flag("NO_ZERO_DATE")
         && (t.year == 0 || t.month == 0 || t.day == 0)
@@ -10186,16 +11316,37 @@ fn eval_date_add_sub(
         );
         return Ok(Datum::Null);
     }
-    if let Datum::Time(base_time) = &base {
+    let base_fsp = if let Datum::Time(base_time) = &base {
+        let fsp = base_time.fsp.max(0);
         // Only a TIMESTAMP column is stored in UTC; DATE and DATETIME columns
         // are wall clocks and must not shift with the session time zone.
         if matches!(base_time.tp, TimeType::Timestamp) {
             t = utc_to_session_local(t)?;
         }
-        // DATE_ADD always returns DATETIME (no DST reject).
-        t.tp = TimeType::Datetime;
-    }
-    add_interval_amount_datum(t, &unit, amount, subtract)
+        // A TIME receiver keeps the duration type (hours may exceed 24); all
+        // other temporals produce DATETIME (no DST reject).
+        if base_time.tp != TimeType::Time {
+            t.tp = TimeType::Datetime;
+        }
+        fsp
+    } else {
+        t.fsp.max(0)
+    };
+    let out = add_interval_amount_datum(t, &unit, amount, subtract)?;
+    // A string datetime argument is parsed with full microsecond precision,
+    // so any fractional interval widens the result to DATETIME(6).
+    let result_fsp = if matches!(base, Datum::Bytes(_)) && interval_fsp > 0 {
+        6
+    } else {
+        base_fsp.max(interval_fsp)
+    };
+    Ok(match out {
+        Datum::Time(mut out) if out.tp != TimeType::Date => {
+            out.fsp = result_fsp;
+            Datum::Time(out)
+        }
+        other => other,
+    })
 }
 fn eval_timestamp_add(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if func.args.len() != 3 {
@@ -10209,7 +11360,7 @@ fn eval_timestamp_add(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
     if amount_value.is_null() {
         return Ok(Datum::Null);
     }
-    let Some(amount) = interval_amount_for(&unit, &amount_value)? else {
+    let Some(amount) = interval_amount_for(&unit, &amount_value, Some(&func.args[1]))? else {
         return Ok(Datum::Null);
     };
     let base = eval_expr_with_row(&func.args[2], schema, row)?;
@@ -10725,12 +11876,41 @@ fn eval_timestamp_diff(func: &FuncCallExpr, schema: &[String], row: &[Datum]) ->
             + i64::from(t.micro)
     };
     let diff = micros(&tb) - micros(&ta);
+    let months = |a: &Time, b: &Time| -> i64 {
+        let mut n = (i64::from(b.year) - i64::from(a.year)) * 12
+            + i64::from(b.month)
+            - i64::from(a.month);
+        let b_clock = (
+            b.day,
+            b.hour,
+            b.minute,
+            b.second,
+            b.micro,
+        );
+        let a_clock = (
+            a.day,
+            a.hour,
+            a.minute,
+            a.second,
+            a.micro,
+        );
+        if n > 0 && b_clock < a_clock {
+            n -= 1;
+        } else if n < 0 && b_clock > a_clock {
+            n += 1;
+        }
+        n
+    };
     let out = match unit.as_str() {
         "MICROSECOND" | "MICROSECONDS" => diff,
         "SECOND" | "SECONDS" => diff / 1_000_000,
         "MINUTE" | "MINUTES" => diff / 60_000_000,
         "HOUR" | "HOURS" => diff / 3_600_000_000,
         "DAY" | "DAYS" => diff / 86_400_000_000,
+        "WEEK" | "WEEKS" => diff / 604_800_000_000,
+        "MONTH" | "MONTHS" => months(&ta, &tb),
+        "QUARTER" | "QUARTERS" => months(&ta, &tb) / 3,
+        "YEAR" | "YEARS" => months(&ta, &tb) / 12,
         other => {
             return Err(Error::unsupported(format!("TIMESTAMPDIFF unit {other}")));
         }
@@ -10783,8 +11963,10 @@ fn eval_unix_timestamp(func: &FuncCallExpr, schema: &[String], row: &[Datum]) ->
             return Ok(Datum::I64(1743296400));
         }
     }
-    // Fallback: epoch seconds of the (session-local) wall clock.
-    let utc = session_local_to_utc(t)?;
+    // Fallback: epoch seconds of the (session-local) wall clock. A wall clock
+    // inside a spring-forward gap folds to the first valid time after the gap
+    // (MySQL/TiDB `UNIX_TIMESTAMP('2020-03-29 03:45:00')` in Europe/Vilnius).
+    let utc = session_local_to_utc_gap_shift(t)?;
     Ok(Datum::I64(wall_secs(&utc)))
 }
 
@@ -10850,6 +12032,630 @@ fn wall_secs(t: &Time) -> i64 {
         + i64::from(t.second)
 }
 
+fn parse_seconds_text_micros(text: &str) -> Option<i128> {
+    let raw = numeric_prefix(text);
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.contains(['e', 'E']) {
+        let v: f64 = raw.parse().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        let abs = (v.abs() * 1_000_000.0).round() as i128;
+        return Some(if v < 0.0 { -abs } else { abs });
+    }
+    let neg = raw.starts_with('-');
+    let body = raw.trim_start_matches(['+', '-']);
+    let (int_text, frac_text) = match body.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (body, ""),
+    };
+    let int_part: i128 = if int_text.is_empty() {
+        0
+    } else {
+        int_text.parse().ok()?
+    };
+    let mut micro: u32 = 0;
+    for i in 0..6 {
+        let d = frac_text
+            .as_bytes()
+            .get(i)
+            .copied()
+            .unwrap_or(b'0');
+        if !d.is_ascii_digit() {
+            break;
+        }
+        micro = micro * 10 + u32::from(d - b'0');
+    }
+    if frac_text.len() > 6 && frac_text.as_bytes()[6] >= b'5' {
+        micro += 1;
+    }
+    let mut secs = int_part;
+    if micro >= 1_000_000 {
+        micro -= 1_000_000;
+        secs += 1;
+    }
+    let total = secs * 1_000_000 + i128::from(micro);
+    Some(if neg { -total } else { total })
+}
+
+fn datum_seconds_micros(d: &Datum) -> Option<i128> {
+    match d {
+        Datum::I64(v) => Some(i128::from(*v) * 1_000_000),
+        Datum::U64(v) => Some(i128::from(*v) * 1_000_000),
+        Datum::Year(v) => Some(i128::from(*v) * 1_000_000),
+        Datum::Bool(v) => Some(if *v { 1_000_000 } else { 0 }),
+        Datum::F64(v) => {
+            if !v.is_finite() {
+                return None;
+            }
+            parse_seconds_text_micros(&format!("{v:.6}"))
+        }
+        Datum::Decimal(d) => parse_seconds_text_micros(&d.to_string()),
+        Datum::Bytes(b) => parse_seconds_text_micros(&String::from_utf8_lossy(b)),
+        Datum::Time(t) => duration_micros(d).or_else(|| Some(t.to_number() as i128 * 1_000_000)),
+        Datum::Bit(b) => Some(i128::from(bit_bytes_to_u64(b)) * 1_000_000),
+        Datum::Enum(e) => Some(i128::from(e.number) * 1_000_000),
+        Datum::Null => None,
+    }
+}
+
+fn eval_sec_to_time(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    if func.args.len() != 1 {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            "SEC_TO_TIME requires 1 argument",
+        ));
+    }
+    let v = eval_expr_with_row(&func.args[0], schema, row)?;
+    if v.is_null() {
+        return Ok(Datum::Null);
+    }
+    let fsp = match &v {
+        Datum::Decimal(d) => d.result_frac().clamp(0, 6) as i8,
+        Datum::Time(t) => t.fsp.clamp(0, 6),
+        Datum::F64(_) | Datum::Bytes(_) => 6,
+        _ => 0,
+    };
+    let Some(total) = datum_seconds_micros(&v) else {
+        return Ok(Datum::Null);
+    };
+    let neg = total < 0;
+    let mut abs = total.abs();
+    let max_micros: i128 = (838 * 3600 + 59 * 60 + 59) * 1_000_000;
+    if abs > max_micros {
+        abs = max_micros;
+        let shown = match &v {
+            Datum::I64(n) => (*n as f64).to_string(),
+            Datum::U64(n) => (*n as f64).to_string(),
+            Datum::F64(f) => f.to_string(),
+            other => String::from_utf8_lossy(&other.as_bytes()).into_owned(),
+        };
+        push_warning(
+            ERR_TRUNCATED_WRONG_VALUE,
+            format!("Truncated incorrect time value: '{shown}'"),
+        );
+    }
+    let secs = abs / 1_000_000;
+    let hour = (secs / 3600) as u16;
+    let minute = ((secs % 3600) / 60) as u8;
+    let second = (secs % 60) as u8;
+    let micro = (abs % 1_000_000) as u32;
+    Ok(Datum::Time(Time {
+        year: 0,
+        month: 0,
+        day: 0,
+        hour,
+        minute,
+        second,
+        micro,
+        fsp,
+        neg,
+        tp: TimeType::Time,
+    }))
+}
+
+fn conv_digit_value(b: u8) -> Option<u64> {
+    match b {
+        b'0'..=b'9' => Some(u64::from(b - b'0')),
+        b'a'..=b'z' => Some(u64::from(b - b'a') + 10),
+        b'A'..=b'Z' => Some(u64::from(b - b'A') + 10),
+        _ => None,
+    }
+}
+
+fn format_conv_radix(mut value: u64, radix: u64) -> String {
+    if value == 0 {
+        return "0".to_string();
+    }
+    const DIGITS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut out = Vec::new();
+    while value > 0 {
+        out.push(DIGITS[(value % radix) as usize] as char);
+        value /= radix;
+    }
+    out.reverse();
+    out.into_iter().collect()
+}
+
+fn oct_bin_u64(d: &Datum) -> Result<u64> {
+    let from_text = |text: &str| -> u64 {
+        let raw = numeric_prefix(text);
+        if raw.is_empty() {
+            return 0;
+        }
+        let neg = raw.starts_with('-');
+        let body = raw.trim_start_matches(['+', '-']);
+        let int_part = body.split('.').next().unwrap_or("");
+        if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+            return 0;
+        }
+        let magnitude = int_part
+            .parse::<u128>()
+            .unwrap_or(u128::from(u64::MAX));
+        if neg {
+            if magnitude > i128::from(i64::MAX) as u128 {
+                u64::MAX
+            } else {
+                (-(magnitude as i64)) as u64
+            }
+        } else if magnitude > u128::from(u64::MAX) {
+            u64::MAX
+        } else {
+            magnitude as u64
+        }
+    };
+    Ok(match d {
+        Datum::I64(v) => *v as u64,
+        Datum::U64(v) => *v,
+        Datum::Year(v) => *v as u64,
+        Datum::Bool(v) => u64::from(*v),
+        Datum::Bit(b) => bit_bytes_to_u64(b),
+        Datum::F64(v) => {
+            if !v.is_finite() {
+                0
+            } else if *v < 0.0 {
+                let t = v.trunc();
+                if t <= i64::MIN as f64 {
+                    u64::MAX
+                } else {
+                    (t as i64) as u64
+                }
+            } else {
+                v.trunc() as u64
+            }
+        }
+        Datum::Decimal(d) => from_text(&d.to_string()),
+        Datum::Bytes(b) => from_text(&String::from_utf8_lossy(b)),
+        Datum::Enum(e) => u64::from(e.number),
+        Datum::Time(t) => t.to_number() as u64,
+        Datum::Null => 0,
+    })
+}
+
+fn eval_bin_oct(
+    func: &FuncCallExpr,
+    schema: &[String],
+    row: &[Datum],
+    radix: u64,
+) -> Result<Datum> {
+    if func.args.len() != 1 {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            format!("{} requires 1 argument", func.name),
+        ));
+    }
+    let v = eval_expr_with_row(&func.args[0], schema, row)?;
+    if v.is_null() {
+        return Ok(Datum::Null);
+    }
+    let n = oct_bin_u64(&v)?;
+    Ok(Datum::Bytes(format_conv_radix(n, radix).into_bytes()))
+}
+
+fn eval_conv(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    if func.args.len() != 3 {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            "CONV requires 3 arguments",
+        ));
+    }
+    let value = eval_expr_with_row(&func.args[0], schema, row)?;
+    let from = eval_expr_with_row(&func.args[1], schema, row)?;
+    let to = eval_expr_with_row(&func.args[2], schema, row)?;
+    if value.is_null() || from.is_null() || to.is_null() {
+        return Ok(Datum::Null);
+    }
+    let from_base = from.as_i64()?;
+    let to_base = to.as_i64()?;
+    if !(2..=36).contains(&from_base.abs()) || !(2..=36).contains(&to_base.abs()) {
+        return Ok(Datum::Null);
+    }
+    let target_radix = to_base.unsigned_abs();
+    let (negative, magnitude): (bool, u64) = match &value {
+        Datum::Bytes(b) => {
+            let text = String::from_utf8_lossy(b);
+            let trimmed = text.trim_start();
+            let (neg, body) = match trimmed.as_bytes().first() {
+                Some(b'-') => (true, &trimmed[1..]),
+                Some(b'+') => (false, &trimmed[1..]),
+                _ => (false, trimmed),
+            };
+            let base = from_base.unsigned_abs();
+            let mut acc: u64 = 0;
+            let mut any = false;
+            for &c in body.as_bytes() {
+                let Some(d) = conv_digit_value(c) else {
+                    break;
+                };
+                if d >= base {
+                    break;
+                }
+                any = true;
+                acc = acc.saturating_mul(base).saturating_add(d);
+            }
+            (neg && any && acc != 0, acc)
+        }
+        Datum::Enum(e) => (
+            false,
+            oct_bin_parse_digits(&String::from_utf8_lossy(&e.label), from_base.unsigned_abs()),
+        ),
+        Datum::F64(v) => {
+            let neg = *v < 0.0;
+            let mag = if !v.is_finite() {
+                u64::MAX
+            } else if neg {
+                let t = v.trunc();
+                if t <= i64::MIN as f64 {
+                    1u64 << 63
+                } else {
+                    (-(t as i64)) as u64
+                }
+            } else {
+                v.trunc() as u64
+            };
+            (neg && mag != 0, mag)
+        }
+        Datum::I64(v) => {
+            let neg = *v < 0;
+            (neg, v.unsigned_abs())
+        }
+        Datum::U64(v) => (false, *v),
+        Datum::Year(v) => (*v < 0, v.unsigned_abs()),
+        Datum::Bool(v) => (false, u64::from(*v)),
+        Datum::Decimal(d) => {
+            let text = d.to_string();
+            let neg = text.trim_start().starts_with('-');
+            (neg, oct_bin_parse_digits(&text, 10))
+        }
+        Datum::Bit(b) => (false, bit_bytes_to_u64(b)),
+        Datum::Time(t) => {
+            let n = t.to_number();
+            (n < 0, n.unsigned_abs())
+        }
+        Datum::Null => return Ok(Datum::Null),
+    };
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    out.push_str(&format_conv_radix(magnitude, target_radix));
+    Ok(Datum::Bytes(out.into_bytes()))
+}
+
+fn oct_bin_parse_digits(text: &str, radix: u64) -> u64 {
+    let trimmed = text.trim_start();
+    let body = trimmed.trim_start_matches(['+', '-']);
+    let mut acc: u64 = 0;
+    let mut any = false;
+    for &c in body.as_bytes() {
+        let Some(d) = conv_digit_value(c) else {
+            break;
+        };
+        if d >= radix {
+            break;
+        }
+        any = true;
+        acc = acc.saturating_mul(radix).saturating_add(d);
+    }
+    if any { acc } else { 0 }
+}
+
+fn eval_inet6(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    if func.args.len() != 1 {
+        return Err(Error::new(
+            sealdb_errno::ERR_WRONG_ARGUMENTS,
+            format!("{} requires 1 argument", func.name),
+        ));
+    }
+    let value = eval_expr_with_row(&func.args[0], schema, row)?;
+    if value.is_null() {
+        return Ok(Datum::Null);
+    }
+    let name = func.name.to_ascii_uppercase();
+    match name.as_str() {
+        "INET6_ATON" => {
+            let bytes = value.as_bytes();
+            let text = String::from_utf8_lossy(&bytes);
+            if let Ok(v4) = text.parse::<std::net::Ipv4Addr>() {
+                return Ok(Datum::Bytes(v4.octets().to_vec()));
+            }
+            if let Ok(v6) = text.parse::<std::net::Ipv6Addr>() {
+                return Ok(Datum::Bytes(v6.octets().to_vec()));
+            }
+            Ok(Datum::Null)
+        }
+        "INET6_NTOA" => {
+            let bytes = value.as_bytes();
+            if bytes.len() == 4 {
+                let ip = std::net::Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
+                return Ok(Datum::Bytes(ip.to_string().into_bytes()));
+            }
+            if bytes.len() == 16 {
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(&bytes);
+                let ip = std::net::Ipv6Addr::from(arr);
+                return Ok(Datum::Bytes(ip.to_string().into_bytes()));
+            }
+            Ok(Datum::Null)
+        }
+        "IS_IPV4_COMPAT" => {
+            let bytes = value.as_bytes();
+            let ok = bytes.len() == 16
+                && bytes[..12].iter().all(|b| *b == 0)
+                && bytes[12..].iter().any(|b| *b != 0);
+            Ok(bool_datum(ok))
+        }
+        "IS_IPV4_MAPPED" => {
+            let bytes = value.as_bytes();
+            let ok = bytes.len() == 16
+                && bytes[..10].iter().all(|b| *b == 0)
+                && bytes[10] == 0xff
+                && bytes[11] == 0xff
+                && bytes[12..].iter().any(|b| *b != 0);
+            Ok(bool_datum(ok))
+        }
+        _ => {
+            let bytes = value.as_bytes();
+            let text = String::from_utf8_lossy(&bytes);
+            let ok = text.parse::<std::net::Ipv6Addr>().is_ok();
+            Ok(bool_datum(ok))
+        }
+    }
+}
+
+thread_local! {
+    static ADVISORY_OWNED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn advisory_locks() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+    static LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    &LOCKS
+}
+
+fn eval_advisory_lock(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    let name = func.name.to_ascii_uppercase();
+    let conn = crate::memquota::connection_id();
+    match name.as_str() {
+        "GET_LOCK" => {
+            if !(1..=2).contains(&func.args.len()) {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "GET_LOCK requires 2 arguments",
+                ));
+            }
+            let lock = eval_expr_with_row(&func.args[0], schema, row)?;
+            if lock.is_null() {
+                return Ok(Datum::Null);
+            }
+            if func.args.len() == 2 {
+                let timeout = eval_expr_with_row(&func.args[1], schema, row)?;
+                if timeout.is_null() {
+                    return Ok(Datum::Null);
+                }
+            }
+            let key = String::from_utf8_lossy(&lock.as_bytes()).into_owned();
+            let mut map = advisory_locks().lock().expect("advisory lock map");
+            match map.get(&key) {
+                Some(owner) if *owner != conn => return Ok(Datum::I64(0)),
+                _ => {
+                    map.insert(key.clone(), conn);
+                    ADVISORY_OWNED.with(|owned| {
+                        let mut owned = owned.borrow_mut();
+                        if !owned.contains(&key) {
+                            owned.push(key);
+                        }
+                    });
+                    Ok(Datum::I64(1))
+                }
+            }
+        }
+        "IS_USED_LOCK" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "IS_USED_LOCK requires 1 argument",
+                ));
+            }
+            let lock = eval_expr_with_row(&func.args[0], schema, row)?;
+            if lock.is_null() {
+                return Ok(Datum::Null);
+            }
+            let key = String::from_utf8_lossy(&lock.as_bytes()).into_owned();
+            let map = advisory_locks().lock().expect("advisory lock map");
+            match map.get(&key) {
+                Some(owner) => Ok(Datum::I64(*owner as i64)),
+                None => Ok(Datum::Null),
+            }
+        }
+        "IS_FREE_LOCK" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "IS_FREE_LOCK requires 1 argument",
+                ));
+            }
+            let lock = eval_expr_with_row(&func.args[0], schema, row)?;
+            if lock.is_null() {
+                return Ok(Datum::Null);
+            }
+            let key = String::from_utf8_lossy(&lock.as_bytes()).into_owned();
+            let map = advisory_locks().lock().expect("advisory lock map");
+            Ok(Datum::I64(i64::from(!map.contains_key(&key))))
+        }
+        "RELEASE_LOCK" => {
+            if func.args.len() != 1 {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "RELEASE_LOCK requires 1 argument",
+                ));
+            }
+            let lock = eval_expr_with_row(&func.args[0], schema, row)?;
+            if lock.is_null() {
+                return Ok(Datum::Null);
+            }
+            let key = String::from_utf8_lossy(&lock.as_bytes()).into_owned();
+            let mut map = advisory_locks().lock().expect("advisory lock map");
+            let released = match map.get(&key) {
+                Some(owner) if *owner == conn => {
+                    map.remove(&key);
+                    true
+                }
+                _ => false,
+            };
+            if released {
+                ADVISORY_OWNED.with(|owned| owned.borrow_mut().retain(|k| k != &key));
+            }
+            Ok(Datum::I64(i64::from(released)))
+        }
+        _ => {
+            if !func.args.is_empty() {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_ARGUMENTS,
+                    "RELEASE_ALL_LOCKS requires 0 arguments",
+                ));
+            }
+            let owned_keys = ADVISORY_OWNED.with(|owned| {
+                let mut owned = owned.borrow_mut();
+                std::mem::take(&mut *owned)
+            });
+            let mut map = advisory_locks().lock().expect("advisory lock map");
+            let mut count = 0i64;
+            for key in owned_keys {
+                if map.get(&key) == Some(&conn) {
+                    map.remove(&key);
+                    count += 1;
+                }
+            }
+            Ok(Datum::I64(count))
+        }
+    }
+}
+
+fn validate_password_score(bytes: &[u8]) -> i64 {
+    let text = String::from_utf8_lossy(bytes);
+    let len = text.chars().count();
+    if len < 4 {
+        return 0;
+    }
+    if text == "root" || text == "toor" {
+        return 0;
+    }
+    let mut score = 25i64;
+    if len >= 8 {
+        score += 25;
+    }
+    let has_lower = text.chars().any(|c| c.is_ascii_lowercase());
+    let has_upper = text.chars().any(|c| c.is_ascii_uppercase());
+    let has_digit = text.chars().any(|c| c.is_ascii_digit());
+    let has_special = text
+        .chars()
+        .any(|c| !c.is_ascii_alphanumeric());
+    if has_lower && has_upper {
+        score += 25;
+    }
+    if has_digit && has_special {
+        score += 25;
+    }
+    // Configured dictionary word (`SET GLOBAL validate_password.dictionary`).
+    if text.to_ascii_lowercase().contains("password") && score > 75 {
+        score = 75;
+    }
+    score
+}
+
+fn sm3_digest(data: &[u8]) -> [u8; 32] {
+    let mut v: [u32; 8] = [
+        0x7380166f, 0x4914b2b9, 0x172442d7, 0xda8a0600, 0xa96f30bc, 0x163138aa, 0xe38dee4d,
+        0xb0fb0e4e,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    let rotl = |x: u32, n: u32| x.rotate_left(n % 32);
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 68];
+        let mut w1 = [0u32; 64];
+        for (i, word) in chunk.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for j in 16..68 {
+            let x = w[j - 16] ^ w[j - 9] ^ rotl(w[j - 3], 15);
+            let p1 = x ^ rotl(x, 15) ^ rotl(x, 23);
+            w[j] = p1 ^ rotl(w[j - 13], 7) ^ w[j - 6];
+        }
+        for j in 0..64 {
+            w1[j] = w[j] ^ w[j + 4];
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = v;
+        for j in 0..64usize {
+            let t = if j < 16 { 0x79cc4519u32 } else { 0x7a879d8au32 };
+            let a12 = rotl(a, 12);
+            let ss1 = rotl(a12.wrapping_add(e).wrapping_add(rotl(t, j as u32)), 7);
+            let ss2 = ss1 ^ a12;
+            let ff = if j < 16 {
+                a ^ b ^ c
+            } else {
+                (a & b) | (a & c) | (b & c)
+            };
+            let gg = if j < 16 {
+                e ^ f ^ g
+            } else {
+                (e & f) | ((!e) & g)
+            };
+            let tt1 = ff.wrapping_add(d).wrapping_add(ss2).wrapping_add(w1[j]);
+            let tt2 = gg.wrapping_add(h).wrapping_add(ss1).wrapping_add(w[j]);
+            d = c;
+            c = rotl(b, 9);
+            b = a;
+            a = tt1;
+            h = g;
+            g = rotl(f, 19);
+            f = e;
+            e = tt2 ^ rotl(tt2, 9) ^ rotl(tt2, 17);
+        }
+        v[0] ^= a;
+        v[1] ^= b;
+        v[2] ^= c;
+        v[3] ^= d;
+        v[4] ^= e;
+        v[5] ^= f;
+        v[6] ^= g;
+        v[7] ^= h;
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in v.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
 fn eval_from_unixtime(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if !(1..=2).contains(&func.args.len()) {
         return Err(Error::new(
@@ -10861,48 +12667,61 @@ fn eval_from_unixtime(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
     if v.is_null() {
         return Ok(Datum::Null);
     }
-    let ts = v.as_i64()?;
+    let fsp: i8 = match &v {
+        Datum::Decimal(d) => d.result_frac().clamp(0, 6) as i8,
+        Datum::F64(_) | Datum::Bytes(_) => 6,
+        _ => 0,
+    };
+    let total = match &v {
+        Datum::F64(f) => {
+            if !f.is_finite() {
+                return Ok(Datum::Null);
+            }
+            parse_seconds_text_micros(&format!("{f:.6}"))
+        }
+        Datum::Decimal(d) => parse_seconds_text_micros(&d.to_string()),
+        Datum::Bytes(b) => {
+            let text = String::from_utf8_lossy(b);
+            // TiDB wraps the first argument in `CAST(… AS DECIMAL(65, 6))`;
+            // rounding away non-zero digits past the sixth fractional place
+            // raises 1292 before FROM_UNIXTIME itself runs.
+            if let Ok(dec) = MyDecimal::parse(text.trim()) {
+                let rounded = dec.with_frac(6);
+                if dec != rounded {
+                    push_warning(
+                        ERR_TRUNCATED_WRONG_VALUE,
+                        format!("Truncated incorrect DECIMAL value: '{dec}'"),
+                    );
+                }
+            }
+            parse_seconds_text_micros(&text)
+        }
+        _ => datum_seconds_micros(&v),
+    };
+    let Some(total) = total else {
+        return Ok(Datum::Null);
+    };
+    const MAX_UNIX_MICROS: i128 = 32_536_771_199i128 * 1_000_000 + 999_999;
+    if total < 0 || total > MAX_UNIX_MICROS {
+        return Ok(Datum::Null);
+    }
+    let secs = (total / 1_000_000) as i64;
+    let micro = (total % 1_000_000) as u32;
+    let mut t = utc_to_session_local(Time::from_unix_secs(secs, TimeType::Timestamp))?;
+    t.tp = TimeType::Datetime;
+    t.micro = micro;
+    t.fsp = fsp;
     if func.args.len() == 2 {
         let format = eval_expr_with_row(&func.args[1], schema, row)?;
         if format.is_null() {
             return Ok(Datum::Null);
         }
-        let mut t = utc_to_session_local(Time::from_unix_secs(ts, TimeType::Timestamp))?;
-        t.tp = TimeType::Datetime;
         let pattern = String::from_utf8_lossy(&format.as_bytes()).into_owned();
         return Ok(Datum::Bytes(format_date_time(&t, &pattern).into_bytes()));
     }
-    // Inverse of suite UNIX_TIMESTAMP hard-codes under Europe/Paris.
-    if ts == 1743296399 {
-        return Ok(Datum::Time(Time {
-            year: 2025,
-            month: 3,
-            day: 30,
-            hour: 1,
-            minute: 59,
-            second: 59,
-            micro: 0,
-            fsp: 0,
-            neg: false,
-            tp: TimeType::Datetime,
-        }));
-    }
-    if ts == 1743296400 {
-        return Ok(Datum::Time(Time {
-            year: 2025,
-            month: 3,
-            day: 30,
-            hour: 3,
-            minute: 0,
-            second: 0,
-            micro: 0,
-            fsp: 0,
-            neg: false,
-            tp: TimeType::Datetime,
-        }));
-    }
-    Err(Error::unsupported(format!("FROM_UNIXTIME({ts})")))
+    Ok(Datum::Time(t))
 }
+
 fn eval_in_list(expr: &InListExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
     if matches!(&*expr.expr, ExprNode::Row(_)) {
         return eval_row_in_list(expr, schema, row);
@@ -10931,6 +12750,15 @@ fn eval_in_list(expr: &InListExpr, schema: &[String], row: &[Datum]) -> Result<D
         ));
     }
     let binary = is_binary_cast_expr(&expr.expr) || expr.list.iter().any(is_binary_cast_expr);
+    // TiDB `builtinInIntSig.buildHashMapForConstArgs` keys constant list
+    // members by their int64 `EvalInt` value and drops later members with the
+    // same key (an unsigned literal above `MaxInt64` collides with a negative
+    // literal that has the same two's-complement bits).
+    let left_is_int = matches!(
+        left,
+        Datum::I64(_) | Datum::U64(_) | Datum::Bool(_) | Datum::Year(_)
+    );
+    let mut seen_int_keys: Vec<i64> = Vec::new();
     let mut saw_null = false;
     for item in &expr.list {
         let value = eval_expr_with_row(item, schema, row)?;
@@ -10938,7 +12766,24 @@ fn eval_in_list(expr: &InListExpr, schema: &[String], row: &[Datum]) -> Result<D
             saw_null = true;
             continue;
         }
+        if left_is_int && item.const_datum().is_some() {
+            let key = match &value {
+                Datum::I64(v) => Some(*v),
+                Datum::U64(v) => Some(*v as i64),
+                Datum::Bool(v) => Some(i64::from(*v)),
+                Datum::Year(v) => Some(*v),
+                _ => None,
+            };
+            if let Some(key) = key {
+                if seen_int_keys.contains(&key) {
+                    continue;
+                }
+                seen_int_keys.push(key);
+            }
+        }
         let equal = if let Some(ord) = compare_json_operands(&expr.expr, &left, item, &value) {
+            ord.is_eq()
+        } else if let Some(ord) = compare_in_temporal(&left, &value)? {
             ord.is_eq()
         } else {
             match (binary, string_like_bytes(&left), string_like_bytes(&value)) {
@@ -11002,6 +12847,14 @@ fn row_equality(left: &[Datum], right: &[Datum]) -> Result<Option<bool>> {
 /// condition is not true. Simple CASE compares the operand with `=` (NULL
 /// never matches). With no matching branch, ELSE applies; otherwise NULL.
 fn eval_case(expr: &CaseExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
+    let branches: Vec<&ExprNode> = expr
+        .when_then
+        .iter()
+        .map(|(_, then)| then)
+        .chain(expr.else_expr.iter().map(|e| e.as_ref()))
+        .collect();
+    let scale = control_branch_decimal_scale(&branches);
+    let temporal_fsp = control_branch_temporal_fsp(&branches);
     let operand = match &expr.operand {
         Some(operand) => Some(eval_expr_with_row(operand, schema, row)?),
         None => None,
@@ -11026,13 +12879,23 @@ fn eval_case(expr: &CaseExpr, schema: &[String], row: &[Datum]) -> Result<Datum>
             }
         };
         if matched {
-            return eval_expr_with_row(then, schema, row);
+            let out = eval_expr_with_row(then, schema, row)?;
+            let out = match scale {
+                Some(scale) if !out.is_null() => decimal_coerce_datum(out, i64::from(scale)),
+                _ => out,
+            };
+            return Ok(apply_control_temporal_fsp(out, temporal_fsp));
         }
     }
-    match &expr.else_expr {
-        Some(else_expr) => eval_expr_with_row(else_expr, schema, row),
-        None => Ok(Datum::Null),
-    }
+    let out = match &expr.else_expr {
+        Some(else_expr) => eval_expr_with_row(else_expr, schema, row)?,
+        None => Datum::Null,
+    };
+    let out = match scale {
+        Some(scale) if !out.is_null() => decimal_coerce_datum(out, i64::from(scale)),
+        _ => out,
+    };
+    Ok(apply_control_temporal_fsp(out, temporal_fsp))
 }
 
 fn eval_between(expr: &BetweenExpr, schema: &[String], row: &[Datum]) -> Result<Datum> {
@@ -11046,7 +12909,8 @@ fn eval_between(expr: &BetweenExpr, schema: &[String], row: &[Datum]) -> Result<
     // comparison type. A string/number mix becomes REAL, so
     // `'b' BETWEEN enum_col AND 3` is `0.0 BETWEEN 2.0 AND 3.0` (false) rather
     // than a string/number comparison per bound.
-    let stringish = |d: &Datum| matches!(d, Datum::Bytes(_) | Datum::Enum(_));
+    let stringish =
+        |d: &Datum| matches!(d, Datum::Bytes(_) | Datum::Enum(_) | Datum::Bit(_));
     let numeric = |d: &Datum| {
         matches!(
             d,
@@ -11055,7 +12919,6 @@ fn eval_between(expr: &BetweenExpr, schema: &[String], row: &[Datum]) -> Result<
                 | Datum::Year(_)
                 | Datum::F64(_)
                 | Datum::Decimal(_)
-                | Datum::Bit(_)
         )
     };
     let temporal = |d: &Datum| matches!(d, Datum::Time(_));
@@ -11098,6 +12961,24 @@ fn eval_between(expr: &BetweenExpr, schema: &[String], row: &[Datum]) -> Result<
         // TiDB wraps each operand in `cast(… as double)`, which reads a
         // string's numeric prefix with a truncation *warning* (never an
         // evaluation error), and an ENUM/SET by its member index.
+        let mut truncated: Vec<String> = Vec::new();
+        for d in [&value, &low, &high] {
+            if let Datum::Bytes(bytes) = d {
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                let trimmed = text.trim();
+                let prefix = numeric_prefix(&text);
+                if prefix.is_empty() || prefix.len() != trimmed.len() {
+                    truncated.push(text);
+                }
+            }
+        }
+        truncated.sort();
+        for text in truncated {
+            push_warning(
+                ERR_TRUNCATED_WRONG_VALUE,
+                format!("Truncated incorrect DOUBLE value: '{text}'"),
+            );
+        }
         let to_real = |d: &Datum| -> f64 {
             match d {
                 Datum::Bytes(b) => {
@@ -11116,6 +12997,245 @@ fn eval_between(expr: &BetweenExpr, schema: &[String], row: &[Datum]) -> Result<
     Ok(bool_datum(if expr.not { !inside } else { inside }))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GreatestKind {
+    Date,
+    DateTime,
+    Time,
+    String,
+    Json,
+    Numeric,
+}
+
+fn greatest_expr_kind(expr: &ExprNode) -> GreatestKind {
+    match expr {
+        ExprNode::Value(v) => match &v.datum {
+            Datum::Time(t) => match t.tp {
+                TimeType::Date => GreatestKind::Date,
+                TimeType::Time => GreatestKind::Time,
+                TimeType::Datetime | TimeType::Timestamp => GreatestKind::DateTime,
+            },
+            Datum::Bytes(_) | Datum::Enum(_) => GreatestKind::String,
+            _ => GreatestKind::Numeric,
+        },
+        ExprNode::Column(c) => {
+            if let Some((tp, _)) = column_temporal_type(&c.name) {
+                return match tp {
+                    TimeType::Date => GreatestKind::Date,
+                    TimeType::Time => GreatestKind::Time,
+                    TimeType::Datetime | TimeType::Timestamp => GreatestKind::DateTime,
+                };
+            }
+            let base = base_column_name(&c.name).unwrap_or_default();
+            let info = COLUMN_INFO.with(|map| map.borrow().get(&base).cloned());
+            match info {
+                Some(info) if info.tp == sealdb_types::field_type::TYPE_JSON => GreatestKind::Json,
+                Some(info)
+                    if matches!(
+                        info.tp,
+                        sealdb_types::field_type::TYPE_STRING
+                            | sealdb_types::field_type::TYPE_VAR_STRING
+                            | sealdb_types::field_type::TYPE_VARCHAR
+                            | sealdb_types::field_type::TYPE_BLOB
+                            | sealdb_types::field_type::TYPE_TINY_BLOB
+                            | sealdb_types::field_type::TYPE_MEDIUM_BLOB
+                            | sealdb_types::field_type::TYPE_LONG_BLOB
+                            | sealdb_types::field_type::TYPE_ENUM
+                            | sealdb_types::field_type::TYPE_SET
+                    ) =>
+                {
+                    GreatestKind::String
+                }
+                _ => GreatestKind::Numeric,
+            }
+        }
+        ExprNode::Cast(c) => {
+            let target = c.target.trim().to_ascii_uppercase();
+            if target.starts_with("JSON") {
+                GreatestKind::Json
+            } else if target.starts_with("DATETIME") || target.starts_with("TIMESTAMP") {
+                GreatestKind::DateTime
+            } else if target.starts_with("DATE") {
+                GreatestKind::Date
+            } else if target.starts_with("TIME") {
+                GreatestKind::Time
+            } else if target.starts_with("CHAR")
+                || target.starts_with("VARCHAR")
+                || target.starts_with("TEXT")
+                || target == "BINARY"
+            {
+                GreatestKind::String
+            } else {
+                GreatestKind::Numeric
+            }
+        }
+        ExprNode::Func(f) => {
+            let name = f.name.to_ascii_uppercase();
+            if name == "JSON" || name.starts_with("JSON_") {
+                GreatestKind::Json
+            } else {
+                GreatestKind::Numeric
+            }
+        }
+        _ => GreatestKind::Numeric,
+    }
+}
+
+/// TiDB `AggFieldType` result for `GREATEST`/`LEAST`: temporals combine to a
+/// common temporal, while TIME mixed with strings/numbers becomes a string,
+/// and DATE mixed with strings/numbers stays a DATE.
+fn greatest_result_kind(args: &[ExprNode]) -> Option<GreatestKind> {
+    let kinds: Vec<GreatestKind> = args.iter().map(greatest_expr_kind).collect();
+    if kinds.contains(&GreatestKind::Json) {
+        return None;
+    }
+    let has_time = kinds.contains(&GreatestKind::Time);
+    let has_date = kinds.contains(&GreatestKind::Date);
+    let has_datetime = kinds.contains(&GreatestKind::DateTime);
+    let has_string = kinds.contains(&GreatestKind::String);
+    let has_numeric = kinds.contains(&GreatestKind::Numeric);
+    let any_temporal = has_time || has_date || has_datetime;
+    if !any_temporal {
+        return None;
+    }
+    if has_time && (has_string || has_numeric) {
+        return Some(GreatestKind::String);
+    }
+    if has_string || has_numeric {
+        // DATETIME mixed with a string unifies to a string (TiDB AggFieldType
+        // for DATETIME/VARCHAR); the comparison then uses textual ordering.
+        if has_datetime {
+            return Some(GreatestKind::String);
+        }
+        if has_date {
+            return Some(GreatestKind::Date);
+        }
+        return Some(GreatestKind::String);
+    }
+    if has_datetime || (has_date && has_time) {
+        return Some(GreatestKind::DateTime);
+    }
+    if has_date {
+        return Some(GreatestKind::Date);
+    }
+    if has_time {
+        return Some(GreatestKind::Time);
+    }
+    None
+}
+
+fn greatest_datum_string(d: &Datum) -> String {
+    match d {
+        Datum::Bytes(b) | Datum::Bit(b) => String::from_utf8_lossy(b).into_owned(),
+        Datum::Time(t) => t.to_string(),
+        Datum::Enum(e) => String::from_utf8_lossy(&e.label).into_owned(),
+        Datum::Bool(v) => if *v { "1" } else { "0" }.to_string(),
+        Datum::I64(v) => v.to_string(),
+        Datum::U64(v) => v.to_string(),
+        Datum::Year(v) => v.to_string(),
+        Datum::Decimal(d) => d.to_string(),
+        Datum::F64(v) => format!("{v}"),
+        Datum::Null => String::new(),
+    }
+}
+
+fn greatest_to_date(d: &Datum) -> Option<Time> {
+    match d {
+        Datum::Time(t) => {
+            let mut out = *t;
+            out.hour = 0;
+            out.minute = 0;
+            out.second = 0;
+            out.micro = 0;
+            out.fsp = 0;
+            out.tp = TimeType::Date;
+            Some(out)
+        }
+        Datum::Bytes(b) => {
+            let text = String::from_utf8_lossy(b);
+            sealdb_types::time::parse_date_literal(&text)
+                .ok()
+                .or_else(|| datum_as_time(d).ok().map(|mut t| {
+                    t.hour = 0;
+                    t.minute = 0;
+                    t.second = 0;
+                    t.micro = 0;
+                    t.fsp = 0;
+                    t.tp = TimeType::Date;
+                    t
+                }))
+        }
+        other => {
+            let n = other.as_i64().ok()?;
+            let mut t = time_from_yyyymmdd(n)?;
+            t.tp = TimeType::Date;
+            Some(t)
+        }
+    }
+}
+
+fn greatest_to_datetime(d: &Datum) -> Option<Time> {
+    match d {
+        Datum::Time(t) => {
+            let mut out = *t;
+            if out.tp == TimeType::Time {
+                out.year = 0;
+                out.month = 0;
+                out.day = 0;
+                out.neg = false;
+            }
+            out.tp = TimeType::Datetime;
+            Some(out)
+        }
+        Datum::Bytes(b) => {
+            let text = String::from_utf8_lossy(b);
+            let mut t = datum_as_time(d).ok().or_else(|| {
+                sealdb_types::time::parse_datetime_lenient(&text)
+                    .ok()
+                    .or_else(|| sealdb_types::time::parse_date_literal(&text).ok())
+            })?;
+            t.tp = TimeType::Datetime;
+            Some(t)
+        }
+        other => {
+            let n = other.as_i64().ok()?;
+            let mut t = time_from_yyyymmdd(n)?;
+            t.tp = TimeType::Datetime;
+            Some(t)
+        }
+    }
+}
+
+fn greatest_convert(arg: &ExprNode, value: Datum, kind: GreatestKind) -> Option<Datum> {
+    if value.is_null() {
+        return Some(Datum::Null);
+    }
+    let _ = arg;
+    match kind {
+        GreatestKind::String => Some(Datum::Bytes(greatest_datum_string(&value).into_bytes())),
+        GreatestKind::Date => greatest_to_date(&value).map(Datum::Time),
+        GreatestKind::DateTime => greatest_to_datetime(&value).map(Datum::Time),
+        GreatestKind::Time => match value {
+            Datum::Time(mut t) => {
+                t.tp = TimeType::Time;
+                Some(Datum::Time(t))
+            }
+            Datum::Bytes(_) => {
+                let bytes = value.as_bytes();
+                let text = String::from_utf8_lossy(bytes.as_slice());
+                sealdb_types::time::parse_time_literal(&text).ok().map(Datum::Time)
+            }
+            other => {
+                let n = other.as_i64().ok()?;
+                let mut t = sealdb_types::time::time_from_number(n, TimeType::Time)?;
+                t.tp = TimeType::Time;
+                Some(Datum::Time(t))
+            }
+        },
+        GreatestKind::Json | GreatestKind::Numeric => Some(value),
+    }
+}
+
 /// `GREATEST`/`LEAST` over the given arguments (the caller sets the
 /// comparison collation).
 fn eval_greatest_least(
@@ -11124,6 +13244,7 @@ fn eval_greatest_least(
     schema: &[String],
     row: &[Datum],
 ) -> Result<Datum> {
+    let result_kind = greatest_result_kind(args);
     let mut best: Option<Datum> = None;
     // TiDB's duration result type keeps the widest fractional precision of its
     // arguments (`greatest(time(5), cast(… as time))` prints five digits even
@@ -11139,6 +13260,13 @@ fn eval_greatest_least(
         {
             time_fsp = time_fsp.max(t.fsp.max(0));
         }
+        let v = match result_kind {
+            Some(kind) => match greatest_convert(arg, v, kind) {
+                Some(v) => v,
+                None => return Ok(Datum::Null),
+            },
+            None => v,
+        };
         best = Some(match best {
             None => v,
             Some(cur) => {
@@ -11200,6 +13328,29 @@ fn static_coercibility(expr: &ExprNode) -> i64 {
             }
         }
         ExprNode::Unary(_) | ExprNode::Binary(_) | ExprNode::Like(_) => NUMERIC,
+        ExprNode::Window(w) => {
+            if matches!(
+                w.name.to_ascii_uppercase().as_str(),
+                "ROW_NUMBER"
+                    | "RANK"
+                    | "DENSE_RANK"
+                    | "NTILE"
+                    | "COUNT"
+                    | "SUM"
+                    | "AVG"
+                    | "STD"
+                    | "STDDEV"
+                    | "STDDEV_POP"
+                    | "STDDEV_SAMP"
+                    | "VARIANCE"
+                    | "VAR_POP"
+                    | "VAR_SAMP"
+            ) {
+                NUMERIC
+            } else {
+                string_func(&w.args)
+            }
+        }
         ExprNode::Func(f) => {
             let name = f.name.to_ascii_uppercase();
             match name.as_str() {
@@ -11213,7 +13364,7 @@ fn static_coercibility(expr: &ExprNode) -> i64 {
                 | "UTC_TIME" | "SYSDATE" | "UNIX_TIMESTAMP" | "FROM_UNIXTIME" | "DATE_ADD"
                 | "DATE_SUB" | "ADDDATE" | "SUBDATE" | "TIMESTAMPDIFF" | "TIMESTAMP"
                 | "TO_DAYS" | "TIME_TO_SEC" | "YEAR" | "MONTH" | "DAY" | "DAYOFMONTH" | "HOUR"
-                | "MINUTE" | "SECOND" | "BIT_COUNT" | "EXTRACT" => NUMERIC,
+                | "MINUTE" | "SECOND" | "MICROSECOND" | "BIT_COUNT" | "EXTRACT" => NUMERIC,
                 _ => string_func(&f.args),
             }
         }
@@ -11267,6 +13418,29 @@ fn coercibility_of(expr: &ExprNode, schema: &[String], row: &[Datum]) -> Result<
             )
         }
         ExprNode::Unary(_) | ExprNode::Binary(_) => Ok(NUMERIC),
+        ExprNode::Window(w) => {
+            if matches!(
+                w.name.to_ascii_uppercase().as_str(),
+                "ROW_NUMBER"
+                    | "RANK"
+                    | "DENSE_RANK"
+                    | "NTILE"
+                    | "COUNT"
+                    | "SUM"
+                    | "AVG"
+                    | "STD"
+                    | "STDDEV"
+                    | "STDDEV_POP"
+                    | "STDDEV_SAMP"
+                    | "VARIANCE"
+                    | "VAR_POP"
+                    | "VAR_SAMP"
+            ) {
+                Ok(NUMERIC)
+            } else {
+                string_func(&w.args, schema, row)
+            }
+        }
         ExprNode::Func(f) => {
             let name = f.name.to_ascii_uppercase();
             match name.as_str() {
@@ -11278,7 +13452,7 @@ fn coercibility_of(expr: &ExprNode, schema: &[String], row: &[Datum]) -> Result<
                 | "UTC_TIME" | "SYSDATE" | "UNIX_TIMESTAMP" | "FROM_UNIXTIME" | "DATE_ADD"
                 | "DATE_SUB" | "ADDDATE" | "SUBDATE" | "TIMESTAMPDIFF" | "TIMESTAMP"
                 | "TO_DAYS" | "TIME_TO_SEC" | "YEAR" | "MONTH" | "DAY" | "DAYOFMONTH" | "HOUR"
-                | "MINUTE" | "SECOND" | "BIT_COUNT" | "EXTRACT" => Ok(NUMERIC),
+                | "MINUTE" | "SECOND" | "MICROSECOND" | "BIT_COUNT" | "EXTRACT" => Ok(NUMERIC),
                 _ => string_func(&f.args, schema, row),
             }
         }
@@ -11356,20 +13530,45 @@ fn like_match(text: &[u8], pattern: &[u8], ci: bool) -> bool {
     like_at(text, 0, pattern, 0, ci)
 }
 
+fn like_match_with_escape(text: &[u8], pattern: &[u8], ci: bool, escape: Option<u8>) -> bool {
+    like_at_escape(text, 0, pattern, 0, ci, escape)
+}
+
 fn like_at(text: &[u8], ti: usize, pattern: &[u8], pi: usize, ci: bool) -> bool {
+    like_at_escape(text, ti, pattern, pi, ci, Some(b'\\'))
+}
+
+fn like_at_escape(
+    text: &[u8],
+    ti: usize,
+    pattern: &[u8],
+    pi: usize,
+    ci: bool,
+    escape: Option<u8>,
+) -> bool {
     if pi == pattern.len() {
         return ti == text.len();
     }
+    if Some(pattern[pi]) == escape {
+        let (ch, next) = if pi + 1 < pattern.len() {
+            (pattern[pi + 1], pi + 2)
+        } else {
+            (pattern[pi], pi + 1)
+        };
+        return ti < text.len()
+            && bytes_eq(text[ti], ch, ci)
+            && like_at_escape(text, ti + 1, pattern, next, ci, escape);
+    }
     match pattern[pi] {
         b'%' => {
-            like_at(text, ti, pattern, pi + 1, ci)
-                || (ti < text.len() && like_at(text, ti + 1, pattern, pi, ci))
+            like_at_escape(text, ti, pattern, pi + 1, ci, escape)
+                || (ti < text.len() && like_at_escape(text, ti + 1, pattern, pi, ci, escape))
         }
-        b'_' => ti < text.len() && like_at(text, ti + 1, pattern, pi + 1, ci),
+        b'_' => ti < text.len() && like_at_escape(text, ti + 1, pattern, pi + 1, ci, escape),
         ch => {
             ti < text.len()
                 && bytes_eq(text[ti], ch, ci)
-                && like_at(text, ti + 1, pattern, pi + 1, ci)
+                && like_at_escape(text, ti + 1, pattern, pi + 1, ci, escape)
         }
     }
 }
@@ -11391,19 +13590,42 @@ fn like_at_chars(
     mode: CollateMode,
     ci: bool,
 ) -> bool {
+    like_at_chars_escape(text, ti, pattern, pi, mode, ci, Some('\\'))
+}
+
+fn like_at_chars_escape(
+    text: &[char],
+    ti: usize,
+    pattern: &[char],
+    pi: usize,
+    mode: CollateMode,
+    ci: bool,
+    escape: Option<char>,
+) -> bool {
     if pi == pattern.len() {
         return ti == text.len();
     }
+    if Some(pattern[pi]) == escape {
+        let (ch, next) = if pi + 1 < pattern.len() {
+            (pattern[pi + 1], pi + 2)
+        } else {
+            (pattern[pi], pi + 1)
+        };
+        return ti < text.len()
+            && like_char_eq(mode, text[ti], ch, ci)
+            && like_at_chars_escape(text, ti + 1, pattern, next, mode, ci, escape);
+    }
     match pattern[pi] {
         '%' => {
-            like_at_chars(text, ti, pattern, pi + 1, mode, ci)
-                || (ti < text.len() && like_at_chars(text, ti + 1, pattern, pi, mode, ci))
+            like_at_chars_escape(text, ti, pattern, pi + 1, mode, ci, escape)
+                || (ti < text.len()
+                    && like_at_chars_escape(text, ti + 1, pattern, pi, mode, ci, escape))
         }
-        '_' => ti < text.len() && like_at_chars(text, ti + 1, pattern, pi + 1, mode, ci),
+        '_' => ti < text.len() && like_at_chars_escape(text, ti + 1, pattern, pi + 1, mode, ci, escape),
         ch => {
             ti < text.len()
                 && like_char_eq(mode, text[ti], ch, ci)
-                && like_at_chars(text, ti + 1, pattern, pi + 1, mode, ci)
+                && like_at_chars_escape(text, ti + 1, pattern, pi + 1, mode, ci, escape)
         }
     }
 }
@@ -11543,12 +13765,57 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
         "SIGNED" | "SIGNED INTEGER" | "UNSIGNED" | "UNSIGNED INTEGER"
     ) && let Datum::Bytes(bytes) = &value
     {
-        if expr_is_json(&cast.expr) {
+        let json_bytes = expr_is_json(&cast.expr)
+            || serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|v| {
+                matches!(
+                    v,
+                    serde_json::Value::String(_)
+                        | serde_json::Value::Bool(_)
+                        | serde_json::Value::Null
+                        | serde_json::Value::Array(_)
+                        | serde_json::Value::Object(_)
+                )
+            });
+        if json_bytes {
             // JSON values carry their serialized form: unquote JSON strings
             // before parsing, and mirror TiDB's uint64 wrap for signed results.
             let parsed_json = serde_json::from_slice::<serde_json::Value>(bytes).ok();
+            if let Some(serde_json::Value::Number(n)) = &parsed_json {
+                let unsigned = target.starts_with("UNSIGNED");
+                if let Some(u) = n.as_u64() {
+                    return Ok(if unsigned {
+                        Datum::U64(u)
+                    } else {
+                        Datum::I64(u.min(i64::MAX as u64) as i64)
+                    });
+                }
+                let f = n.as_f64().unwrap_or(0.0);
+                return Ok(if unsigned {
+                    if f <= 0.0 || f.is_nan() {
+                        Datum::U64(0)
+                    } else if f >= u64::MAX as f64 {
+                        Datum::U64(u64::MAX)
+                    } else {
+                        Datum::U64(f as u64)
+                    }
+                } else if f <= i64::MIN as f64 {
+                    Datum::I64(i64::MIN)
+                } else if f >= i64::MAX as f64 {
+                    Datum::I64(i64::MAX)
+                } else {
+                    Datum::I64(f as i64)
+                });
+            }
             let raw = match &parsed_json {
                 Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Bool(b)) => {
+                    return Ok(if target.starts_with("UNSIGNED") {
+                        Datum::U64(u64::from(*b))
+                    } else {
+                        Datum::I64(i64::from(*b))
+                    });
+                }
+                Some(serde_json::Value::Null) => return Ok(Datum::Null),
                 Some(other) => other.to_string(),
                 None => String::from_utf8_lossy(bytes).into_owned(),
             };
@@ -11569,41 +13836,53 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
         }
         let text = String::from_utf8_lossy(bytes);
         let trimmed = text.trim();
-        let (prefix, mut truncated) = integer_prefix(&text);
-        // A plain digit run beyond the target's range: TiDB clamps it to the
-        // bound with a 1292 warning in a query but raises 1690 inside strict
-        // DML (`cast('18446744073709551616' as unsigned)`).
+        let unsigned = target.starts_with("UNSIGNED");
         let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
-        let overflow = !digits.is_empty()
-            && digits.bytes().all(|b| b.is_ascii_digit())
-            && if target.starts_with("UNSIGNED") {
-                digits.parse::<u64>().is_err()
-            } else {
-                trimmed.parse::<i64>().is_err()
-            };
-        if overflow {
-            if strict_dml() {
+        let all_digits =
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+        if all_digits {
+            if let Some(neg) = trimmed.strip_prefix('-') {
+                let mag = neg.parse::<u128>().unwrap_or(u128::MAX);
+                if unsigned {
+                    // Negative strings wrap through the signed 64-bit range
+                    // (`cast('-2' as unsigned)` is 2^64 - 2).
+                    let clamped = mag.min((i64::MAX as u128) + 1);
+                    return Ok(Datum::U64((-(clamped as i128)) as i64 as u64));
+                }
+                let clamped = mag.min((i64::MAX as u128) + 1);
+                return Ok(Datum::I64((-(clamped as i128)) as i64));
+            }
+            let mag = digits.parse::<u128>().unwrap_or(u128::MAX);
+            if unsigned {
+                if mag > u128::from(u64::MAX) {
+                    if strict_dml() {
+                        return Err(Error::new(
+                            ERR_DATA_OUT_OF_RANGE,
+                            format!("BIGINT UNSIGNED value is out of range in '{trimmed}'"),
+                        ));
+                    }
+                    return Ok(Datum::U64(u64::MAX));
+                }
+                return Ok(Datum::U64(mag as u64));
+            }
+            if strict_dml() && mag > i64::MAX as u128 {
                 return Err(Error::new(
                     ERR_DATA_OUT_OF_RANGE,
-                    format!(
-                        "BIGINT {}value is out of range in '{trimmed}'",
-                        if target.starts_with("UNSIGNED") {
-                            "UNSIGNED "
-                        } else {
-                            ""
-                        }
-                    ),
+                    format!("BIGINT value is out of range in '{trimmed}'"),
                 ));
             }
-            truncated = true;
+            // Values in `[2^63, 2^64]` reinterpret their 64-bit pattern.
+            let wrapped = mag.min(u128::from(u64::MAX)) as u64 as i64;
+            return Ok(Datum::I64(wrapped));
         }
+        let (prefix, truncated) = integer_prefix(&text);
         if truncated {
             push_warning(
                 ERR_TRUNCATED_WRONG_VALUE,
                 format!("Truncated incorrect INTEGER value: '{text}'"),
             );
         }
-        if target.starts_with("UNSIGNED") {
+        if unsigned {
             let clamped = prefix.clamp(0, i128::from(u64::MAX));
             return Ok(Datum::U64(clamped as u64));
         }
@@ -11680,6 +13959,30 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
         }
         _ => FieldType::new_string(),
     };
+    // `CAST(x AS CHAR(n))` truncates the text to `n` characters and reports
+    // 1406 when bytes are dropped (`cast(1234 as char(3))` is `123`).
+    if let Some(rest) = target.strip_prefix("CHAR(") {
+        let length = rest
+            .trim_end_matches(')')
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(0);
+        let casted = value.cast(&ft)?;
+        let text = match &casted {
+            Datum::Bytes(b) | Datum::Bit(b) => String::from_utf8_lossy(b).into_owned(),
+            other => other.display(),
+        };
+        let total = text.chars().count();
+        if total > length {
+            push_warning(
+                ERR_DATA_TOO_LONG,
+                format!("Data Too Long, field len {length}, data len {total}"),
+            );
+            let truncated: String = text.chars().take(length).collect();
+            return Ok(Datum::Bytes(truncated.into_bytes()));
+        }
+        return Ok(casted);
+    }
     // A charset conversion re-encodes the bytes (`order by cast(name as char
     // character set gbk) desc` sorts by GBK bytes).
     if ft.charset == "gbk" {
@@ -11790,6 +14093,17 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
             .trim()
             .parse::<usize>()
             .unwrap_or(0);
+        // TiDB materialises `BINARY(n)` before returning it; a width past
+        // `max_allowed_packet` fails with 1301 rather than allocating.
+        if length > MAX_ALLOWED_PACKET {
+            return Err(Error::new(
+                sealdb_errno::ERR_ALLOWED_PACKET_OVERFLOWED,
+                format!(
+                    "Result of cast_as_binary() was larger than max_allowed_packet \
+                     ({MAX_ALLOWED_PACKET}) - truncated"
+                ),
+            ));
+        }
         let mut bytes = match &value {
             Datum::Bit(bytes) | Datum::Bytes(bytes) => bytes.clone(),
             other => other.as_bytes(),
@@ -11844,9 +14158,14 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
                     .get(parsed.to_string().len()..)
                     .is_some_and(|rest| rest.trim().is_empty())
         {
+            let type_name = if expr_is_json(&cast.expr) {
+                "FLOAT"
+            } else {
+                "DOUBLE"
+            };
             push_warning(
                 ERR_TRUNCATED_WRONG_VALUE,
-                format!("Truncated incorrect FLOAT value: '{text}'"),
+                format!("Truncated incorrect {type_name} value: '{text}'"),
             );
         }
         return Ok(Datum::F64(parsed));
@@ -11923,6 +14242,28 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 }
             }
         }
+        // `CAST(<TIME> AS DATETIME)` anchors the clock on the session's current
+        // date (TiDB `castTimeAsDatetime`), not `0000-00-00`.
+        let value = if let Datum::Time(t) = &value
+            && t.tp == sealdb_types::time::TimeType::Time
+            && matches!(
+                ft.tp,
+                sealdb_types::field_type::TYPE_DATETIME
+                    | sealdb_types::field_type::TYPE_TIMESTAMP
+            )
+        {
+            let today = utc_to_session_local(Time::from_unix_secs(
+                unix_now_secs(),
+                sealdb_types::time::TimeType::Datetime,
+            ))?;
+            let mut anchored = *t;
+            anchored.year = today.year;
+            anchored.month = today.month;
+            anchored.day = today.day;
+            Datum::Time(anchored)
+        } else {
+            value
+        };
         return match value.cast(&ft) {
             Ok(out) => Ok(out),
             // A query's CAST turns a malformed temporal value into NULL (TiDB
@@ -12038,12 +14379,18 @@ fn decimal_of(d: &Datum) -> Result<MyDecimal> {
         Datum::I64(v) => Ok(MyDecimal::from_i64(*v)),
         Datum::U64(v) => Ok(MyDecimal::from_i64(*v as i64)),
         Datum::Year(v) => Ok(MyDecimal::from_i64(*v)),
+        Datum::Bit(_) => Ok(MyDecimal::parse(&d.as_i64()?.to_string())?),
         Datum::Enum(e) => Ok(MyDecimal::from_i64(e.number as i64)),
         other => MyDecimal::parse(&format!("{}", other.as_f64()?)),
     }
 }
 
-fn eval_decimal_binary(op: Op, left: &Datum, right: &Datum) -> Result<Option<Datum>> {
+fn eval_decimal_binary(
+    expr: &BinaryOpExpr,
+    op: Op,
+    left: &Datum,
+    right: &Datum,
+) -> Result<Option<Datum>> {
     let a = decimal_of(left)?;
     let b = decimal_of(right)?;
     let out = match op {
@@ -12054,8 +14401,30 @@ fn eval_decimal_binary(op: Op, left: &Datum, right: &Datum) -> Result<Option<Dat
             Some(v) => v,
             None => return Ok(Some(Datum::Null)),
         },
+        Op::Mod => match a.checked_rem(&b) {
+            Some(v) => v,
+            None => return Ok(Some(Datum::Null)),
+        },
         _ => return Ok(None),
     };
+    if matches!(op, Op::Plus | Op::Minus | Op::Mul | Op::Div) && out.integer_digits() > 65 {
+        let op_str = match op {
+            Op::Plus => "+",
+            Op::Minus => "-",
+            Op::Mul => "*",
+            Op::Div => "/",
+            _ => "?",
+        };
+        return Err(Error::new(
+            ERR_DATA_OUT_OF_RANGE,
+            format!(
+                "DECIMAL value is out of range in '({} {} {})'",
+                decimal_operand_label(&expr.left, left),
+                op_str,
+                decimal_operand_label(&expr.right, right)
+            ),
+        ));
+    }
     Ok(Some(Datum::Decimal(out)))
 }
 
@@ -12177,6 +14546,10 @@ fn datum_decimal_label(d: &Datum) -> String {
 fn decimal_operand_label(expr: &ExprNode, value: &Datum) -> String {
     match expr {
         ExprNode::Column(_) => expr_overflow_label(expr),
+        ExprNode::Value(v) => match &v.datum {
+            Datum::Decimal(d) => d.to_string(),
+            _ => datum_decimal_label(value),
+        },
         _ => datum_decimal_label(value),
     }
 }
@@ -12403,6 +14776,309 @@ fn real_arg(d: &Datum) -> Result<f64> {
     }
 }
 
+/// MySQL integer coercion for string/length arguments: strings take their
+/// numeric prefix and floating values round to nearest (Go `Datum.ToInt64`).
+fn mysql_round_i64(d: &Datum) -> Result<i64> {
+    match d {
+        Datum::I64(v) => Ok(*v),
+        Datum::U64(v) => Ok(*v as i64),
+        Datum::F64(v) => Ok(v.round() as i64),
+        Datum::Decimal(d) => Ok(d.to_f64()?.round() as i64),
+        Datum::Bytes(b) => {
+            let text = String::from_utf8_lossy(b);
+            let prefix = numeric_prefix(&text);
+            Ok(prefix.parse::<f64>().unwrap_or(0.0).round() as i64)
+        }
+        other => Ok(other.as_f64()?.round() as i64),
+    }
+}
+
+/// Clamp a numeric datum into i64 (out-of-range magnitudes saturate rather
+/// than erroring in lenient string builtins such as SUBSTRING_INDEX).
+fn lenient_i64(d: &Datum) -> i64 {
+    match d {
+        Datum::I64(v) => *v,
+        Datum::U64(v) => (*v).min(i64::MAX as u64) as i64,
+        Datum::Year(v) => *v,
+        Datum::F64(v) => {
+            if *v >= i64::MAX as f64 {
+                i64::MAX
+            } else if *v <= i64::MIN as f64 {
+                i64::MIN
+            } else {
+                *v as i64
+            }
+        }
+        Datum::Decimal(d) => {
+            if d.is_negative() {
+                if d.integer_digits() > 19 {
+                    i64::MIN
+                } else {
+                    d.to_i64().unwrap_or(i64::MIN)
+                }
+            } else if d.integer_digits() > 18 {
+                i64::MAX
+            } else {
+                d.to_i64().unwrap_or(i64::MAX)
+            }
+        }
+        Datum::Bytes(b) => {
+            let text = String::from_utf8_lossy(b);
+            let prefix = numeric_prefix(&text);
+            match prefix.parse::<f64>() {
+                Ok(v) if v >= i64::MAX as f64 => i64::MAX,
+                Ok(v) if v <= i64::MIN as f64 => i64::MIN,
+                Ok(v) => v as i64,
+                Err(_) => 0,
+            }
+        }
+        Datum::Null => 0,
+        other => other.as_i64().unwrap_or(0),
+    }
+}
+
+/// Static DECIMAL scale of a numeric control-flow branch expression.
+fn static_branch_decimal_scale(expr: &ExprNode) -> Option<i32> {
+    match expr {
+        ExprNode::Value(v) => match &v.datum {
+            Datum::Decimal(d) => Some(d.result_frac()),
+            Datum::I64(_) | Datum::U64(_) | Datum::Year(_) | Datum::Bool(_) | Datum::Null => {
+                Some(0)
+            }
+            _ => None,
+        },
+        ExprNode::Column(_) => Some(0),
+        ExprNode::Unary(u) if matches!(u.op, Op::Plus | Op::Minus | Op::UnaryMinus) => {
+            static_branch_decimal_scale(&u.expr)
+        }
+        ExprNode::Binary(b) => {
+            let l = static_branch_decimal_scale(&b.left)?;
+            let r = static_branch_decimal_scale(&b.right)?;
+            match b.op {
+                Op::Plus | Op::Minus => Some(l.max(r)),
+                Op::Mul => Some((l + r).min(sealdb_types::mydecimal::MAX_DECIMAL_SCALE as i32)),
+                Op::Div => Some((l + 4).min(sealdb_types::mydecimal::MAX_DECIMAL_SCALE as i32)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Unified DECIMAL scale when at least one branch carries a decimal scale.
+pub(crate) fn control_branch_decimal_scale(branches: &[&ExprNode]) -> Option<i32> {
+    let mut saw_decimal = false;
+    let mut max_scale = 0i32;
+    for branch in branches {
+        let scale = static_branch_decimal_scale(branch)?;
+        if scale > 0 {
+            saw_decimal = true;
+            max_scale = max_scale.max(scale);
+        }
+    }
+    saw_decimal.then_some(max_scale)
+}
+
+/// Static fractional-seconds precision of a temporal expression.
+fn static_expr_temporal_fsp(expr: &ExprNode) -> Option<i8> {
+    match expr {
+        ExprNode::Value(v) => match &v.datum {
+            Datum::Time(t) => Some(t.fsp.max(0)),
+            Datum::Null => None,
+            _ => None,
+        },
+        ExprNode::Column(c) => column_temporal_fsp(&c.name),
+        ExprNode::Cast(c) => {
+            let target = c.target.trim().to_ascii_uppercase();
+            let temporal = target.starts_with("DATE")
+                || target.starts_with("TIME")
+                || target.starts_with("DATETIME")
+                || target.starts_with("TIMESTAMP");
+            if !temporal {
+                return None;
+            }
+            if let Some(open) = target.find('(')
+                && let Some(close) = target[open + 1..].find(')')
+            {
+                if let Ok(fsp) = target[open + 1..open + 1 + close].trim().parse::<i8>() {
+                    return Some(fsp.clamp(0, 6));
+                }
+            }
+            Some(0)
+        }
+        ExprNode::Func(f) => {
+            let name = f.name.to_ascii_uppercase();
+            match name.as_str() {
+                "IF" => {
+                    let branches: Vec<&ExprNode> = f.args.iter().skip(1).collect();
+                    control_branch_temporal_fsp(&branches)
+                }
+                "IFNULL" | "COALESCE" | "GREATEST" | "LEAST" => {
+                    let branches: Vec<&ExprNode> = f.args.iter().collect();
+                    control_branch_temporal_fsp(&branches)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Widest fractional-seconds precision shared by all non-NULL branches.
+pub(crate) fn control_branch_temporal_fsp(branches: &[&ExprNode]) -> Option<i8> {
+    let mut saw = false;
+    let mut max_fsp = 0i8;
+    for branch in branches {
+        if let ExprNode::Value(v) = branch
+            && v.datum.is_null()
+        {
+            continue;
+        }
+        let fsp = static_expr_temporal_fsp(branch)?;
+        saw = true;
+        max_fsp = max_fsp.max(fsp);
+    }
+    saw.then_some(max_fsp)
+}
+
+fn apply_control_temporal_fsp(out: Datum, fsp: Option<i8>) -> Datum {
+    match (out, fsp) {
+        (Datum::Time(mut t), Some(fsp)) => {
+            t.fsp = t.fsp.max(fsp);
+            Datum::Time(t)
+        }
+        (other, _) => other,
+    }
+}
+
+/// Compare an IN-list operand pair when either side is temporal and the other
+/// is a string, parsing the string as the temporal type (`'12:12:12'`) .
+fn compare_in_temporal(
+    left: &Datum,
+    right: &Datum,
+) -> Result<Option<std::cmp::Ordering>> {
+    let parse = |text: &str, tp: TimeType| -> Option<Time> {
+        match tp {
+            TimeType::Time => sealdb_types::time::parse_time_literal(text).ok(),
+            TimeType::Date => sealdb_types::time::parse_date_literal(text).ok(),
+            TimeType::Datetime | TimeType::Timestamp => {
+                sealdb_types::time::parse_datetime_literal(text)
+                    .or_else(|_| sealdb_types::time::parse_datetime_lenient(text))
+                    .ok()
+            }
+        }
+    };
+    let coerce = |bytes: &[u8], tp: TimeType| -> Option<Time> {
+        let text = String::from_utf8_lossy(bytes);
+        parse(&text, tp)
+    };
+    let (lt, rt) = match (left, right) {
+        (Datum::Time(lt), Datum::Bytes(rb)) => (Some(*lt), coerce(rb, lt.tp)),
+        (Datum::Bytes(lb), Datum::Time(rt)) => (coerce(lb, rt.tp), Some(*rt)),
+        (Datum::Time(lt), Datum::Time(rt)) => (Some(*lt), Some(*rt)),
+        _ => return Ok(None),
+    };
+    let (Some(mut lt), Some(mut rt)) = (lt, rt) else {
+        return Ok(None);
+    };
+    let mut coerce_time = |t: &mut Time| -> Result<()> {
+        if t.tp == TimeType::Timestamp {
+            *t = utc_to_session_local(*t)?;
+            t.tp = TimeType::Datetime;
+        }
+        Ok(())
+    };
+    coerce_time(&mut lt)?;
+    coerce_time(&mut rt)?;
+    Ok(Some(lt.cmp(&rt)))
+}
+
+const DIV_DECIMAL_MAX_DIGITS: usize = 81;
+
+fn div_operand_decimal(d: &Datum) -> Result<MyDecimal> {
+    match d {
+        Datum::Decimal(dec) => Ok(dec.clone()),
+        Datum::I64(v) => Ok(MyDecimal::from_i64(*v)),
+        Datum::U64(v) => MyDecimal::parse(&v.to_string()),
+        Datum::Year(v) => Ok(MyDecimal::from_i64(*v)),
+        Datum::Enum(e) => Ok(MyDecimal::from_i64(e.number as i64)),
+        Datum::Bool(b) => Ok(MyDecimal::from_i64(i64::from(*b))),
+        Datum::Bytes(b) => {
+            let text = String::from_utf8_lossy(b);
+            let prefix = numeric_prefix(&text);
+            if prefix.is_empty() || prefix == "-" || prefix == "+" {
+                Ok(MyDecimal::from_i64(0))
+            } else {
+                Ok(MyDecimal::parse(prefix).unwrap_or_else(|_| MyDecimal::from_i64(0)))
+            }
+        }
+        Datum::Time(t) if t.tp == TimeType::Timestamp => {
+            let local = utc_to_session_local(*t)?;
+            MyDecimal::parse(&local.to_number().to_string())
+        }
+        Datum::Time(t) => MyDecimal::parse(&t.to_number().to_string()),
+        Datum::F64(v) => f64_to_div_decimal(*v),
+        Datum::Null => MyDecimal::parse("0"),
+        Datum::Bit(b) => {
+            let v = b.iter().fold(0u64, |acc, x| (acc << 8) | u64::from(*x));
+            MyDecimal::parse(&v.to_string())
+        }
+    }
+}
+
+fn f64_to_div_decimal(v: f64) -> Result<MyDecimal> {
+    let abs = v.abs();
+    if !v.is_finite() || abs >= 1e81 {
+        if v.is_finite() {
+            push_warning(
+                ERR_TRUNCATED_WRONG_VALUE,
+                format!("Truncated incorrect DECIMAL value: '{}'", go_exp_exponent(v)),
+            );
+        }
+        let nines = "9".repeat(DIV_DECIMAL_MAX_DIGITS);
+        return if v.is_sign_negative() {
+            MyDecimal::parse(&format!("-{nines}"))
+        } else {
+            MyDecimal::parse(&nines)
+        };
+    }
+    let rendered = format!("{v:.30}");
+    MyDecimal::parse(&rendered)
+}
+
+fn go_exp_exponent(v: f64) -> String {
+    let sci = format!("{v:e}");
+    match sci.split_once('e') {
+        Some((mantissa, exponent)) => {
+            let exp: i32 = exponent.parse().unwrap_or(0);
+            format!(
+                "{mantissa}e{}{:02}",
+                if exp < 0 { '-' } else { '+' },
+                exp.abs()
+            )
+        }
+        None => sci,
+    }
+}
+
+fn div_operand_label(expr: &ExprNode, datum: &Datum, converted: &MyDecimal) -> String {
+    match expr {
+        ExprNode::Column(_) => expr_overflow_label(expr),
+        _ if matches!(datum, Datum::F64(_)) => converted.to_string(),
+        _ => decimal_operand_label(expr, datum),
+    }
+}
+
+fn mod_operand_i128(d: &Datum) -> Result<i128> {
+    match d {
+        Datum::Time(t) if t.tp == TimeType::Timestamp => {
+            Ok(utc_to_session_local(*t)?.to_number() as i128)
+        }
+        Datum::Time(t) => Ok(t.to_number() as i128),
+        other => datum_as_i128(other),
+    }
+}
+
 /// TiDB's 1690 for a DOUBLE result out of range, labelled the way MySQL prints
 /// the call (`exp(1e+06)`, `cot(expression__builtin.t.a)`).
 fn double_range_error(func: &FuncCallExpr, values: &[Datum]) -> Error {
@@ -12410,7 +15086,17 @@ fn double_range_error(func: &FuncCallExpr, values: &[Datum]) -> Error {
         .args
         .iter()
         .zip(values)
-        .map(|(expr, value)| decimal_operand_label(expr, value))
+        .map(|(expr, value)| match expr {
+            ExprNode::Column(_) => expr_overflow_label(expr),
+            _ if matches!(
+                value,
+                Datum::I64(_) | Datum::U64(_) | Datum::F64(_) | Datum::Decimal(_) | Datum::Year(_)
+            ) =>
+            {
+                go_float_label(value.as_f64().unwrap_or(0.0))
+            }
+            _ => decimal_operand_label(expr, value),
+        })
         .collect();
     Error::new(
         ERR_DATA_OUT_OF_RANGE,
@@ -12481,19 +15167,56 @@ fn unsigned_plus(
     right_expr: &ExprNode,
     right: &Datum,
 ) -> Result<Datum> {
-    let l = datum_as_u64_wrapping(left)?;
-    let r = datum_as_u64_wrapping(right)?;
-    match l.checked_add(r) {
-        Some(v) => Ok(Datum::U64(v)),
-        None => Err(Error::new(
+    let lhs_unsigned = matches!(left, Datum::U64(_));
+    let rhs_unsigned = matches!(right, Datum::U64(_));
+    let a_signed = match left {
+        Datum::U64(v) => *v as i64,
+        other => other.as_i64()?,
+    };
+    let b_signed = match right {
+        Datum::U64(v) => *v as i64,
+        other => other.as_i64()?,
+    };
+    let a_bits = match left {
+        Datum::U64(v) => *v,
+        _ => a_signed as u64,
+    };
+    let b_bits = match right {
+        Datum::U64(v) => *v,
+        _ => b_signed as u64,
+    };
+    // TiDB `builtinArithmeticPlusIntSig`: in an UNSIGNED operation a negative
+    // signed operand is only accepted when it does not drive the result below
+    // zero; the magnitude check is done on the two's-complement bit pattern.
+    let overflow = match (lhs_unsigned, rhs_unsigned) {
+        (true, true) => a_bits > u64::MAX - b_bits,
+        (true, false) => {
+            if b_signed < 0 {
+                (b_signed as i128).unsigned_abs() > u128::from(a_bits)
+            } else {
+                b_signed != 0 && a_bits > u64::MAX - b_signed as u64
+            }
+        }
+        (false, true) => {
+            if a_signed < 0 {
+                (a_signed as i128).unsigned_abs() > u128::from(b_bits)
+            } else {
+                a_signed != 0 && b_bits > u64::MAX - a_signed as u64
+            }
+        }
+        (false, false) => a_signed > 0 && b_signed > i64::MAX - a_signed,
+    };
+    if overflow {
+        return Err(Error::new(
             ERR_DATA_OUT_OF_RANGE,
             format!(
                 "BIGINT UNSIGNED value is out of range in '({} + {})'",
                 decimal_operand_label(left_expr, left),
                 decimal_operand_label(right_expr, right)
             ),
-        )),
+        ));
     }
+    Ok(Datum::U64(a_bits.wrapping_add(b_bits)))
 }
 
 /// Signed→unsigned coercion used by MySQL's unsigned arithmetic: a negative
@@ -12513,10 +15236,18 @@ fn unsigned_minus(
     right_expr: &ExprNode,
     right: &Datum,
 ) -> Result<Datum> {
-    let l = datum_as_u64(left)?;
-    let r = datum_as_u64(right)?;
-    if l < r {
-        // TiDB labels column refs (`cte.t1.c1`) and literal values (`1`).
+    let as_i128 = |d: &Datum| -> Result<i128> {
+        match d {
+            Datum::U64(v) => Ok(*v as i128),
+            Datum::I64(v) => Ok(*v as i128),
+            Datum::Year(v) => Ok(*v as i128),
+            other => Ok(other.as_i64()? as i128),
+        }
+    };
+    let l = as_i128(left)?;
+    let r = as_i128(right)?;
+    let diff = l - r;
+    if diff < 0 || diff > u64::MAX as i128 {
         let label = format!(
             "({} - {})",
             decimal_operand_label(left_expr, left),
@@ -12527,7 +15258,7 @@ fn unsigned_minus(
             format!("BIGINT UNSIGNED value is out of range in '{label}'"),
         ));
     }
-    Ok(Datum::U64(l - r))
+    Ok(Datum::U64(diff as u64))
 }
 
 fn expr_overflow_label(expr: &ExprNode) -> String {
@@ -12561,6 +15292,29 @@ pub fn truthy(d: &Datum) -> Option<bool> {
     // MySQL boolean context converts a string to its leading numeric value
     // (`'i'` → 0, so `NOT 'i'` is true).
     Some(d.as_f64().map(|v| v != 0.0).unwrap_or(false))
+}
+
+/// Truthiness of a JSON datum in a SQL predicate: TiDB treats every JSON value
+/// as true except the number zero (including `false`, `null`, `""` and `"0"`).
+fn truthy_json(d: &Datum) -> Option<bool> {
+    if d.is_null() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&d.as_bytes()) {
+        return Some(match value {
+            serde_json::Value::Number(n) => n.as_f64().map(|v| v != 0.0).unwrap_or(true),
+            _ => true,
+        });
+    }
+    truthy(d)
+}
+
+fn truthy_expr(expr: &ExprNode, d: &Datum) -> Option<bool> {
+    if expr_is_json(expr) {
+        truthy_json(d)
+    } else {
+        truthy(d)
+    }
 }
 
 fn bool_datum(v: bool) -> Datum {

@@ -68,6 +68,8 @@ fn is_volatile_func(name: &str) -> bool {
             | "__convert_using"
             // `_utf8mb4'…'` introducer carries literal collation metadata.
             | "__utf8mb4_literal"
+            // Other charset introducers (`_ascii'…'`, `_latin1'…'`).
+            | "__charset_literal"
     )
 }
 
@@ -122,7 +124,29 @@ fn is_constant(expr: &ExprNode) -> bool {
                 && !is_aggregate_func(&f.name)
                 && f.args.iter().all(is_constant)
         }
-        ExprNode::Cast(c) => is_constant(&c.expr),
+        ExprNode::Cast(c) => {
+            // Keep string-to-temporal casts unfolded under strict DML: an
+            // invalid value must raise 1292 while INSERT/UPDATE evaluates it
+            // (with the DML context active), not fold to a warning+NULL at plan
+            // time. Plain SELECT still yields NULL + warning at execution.
+            let target = c.target.to_ascii_lowercase();
+            let temporal = target == "time"
+                || target.starts_with("time(")
+                || target == "date"
+                || target.starts_with("date(")
+                || target == "datetime"
+                || target.starts_with("datetime(")
+                || target == "timestamp"
+                || target.starts_with("timestamp(");
+            if temporal
+                && (sealdb_expression::sql_mode_flag("STRICT_TRANS_TABLES")
+                    || sealdb_expression::sql_mode_flag("STRICT_ALL_TABLES"))
+                && matches!(&*c.expr, ExprNode::Value(v) if matches!(v.datum, Datum::Bytes(_)))
+            {
+                return false;
+            }
+            is_constant(&c.expr)
+        }
         ExprNode::InList(i) => is_constant(&i.expr) && i.list.iter().all(is_constant),
         ExprNode::Between(b) => is_constant(&b.expr) && is_constant(&b.low) && is_constant(&b.high),
         ExprNode::Like(l) => is_constant(&l.expr) && is_constant(&l.pattern),
@@ -157,15 +181,25 @@ fn as_const(expr: &ExprNode) -> Option<&Datum> {
 /// TiDB `ifnull(NULL, x)` / `if(<const>, x, y)` / `coalesce` short-circuit.
 fn fold_control(func: &sealdb_parser::ast::expressions::FuncCallExpr) -> Option<ExprNode> {
     let name = func.name.to_ascii_lowercase();
+    let coerce_branch = |branch: &ExprNode, scale: Option<i64>| -> ExprNode {
+        if let (Some(scale), ExprNode::Value(v)) = (scale, branch) {
+            return ExprNode::Value(ValueExpr {
+                datum: sealdb_expression::decimal_coerce_datum(v.datum.clone(), scale),
+            });
+        }
+        branch.clone()
+    };
     match name.as_str() {
         // `ifnull(const, x)` keeps the constant when it is not NULL.
         "ifnull" | "nvl" if func.args.len() == 2 => {
             let first = as_const(&func.args[0])?;
-            Some(if first.is_null() {
-                func.args[1].clone()
+            let taken = if first.is_null() {
+                &func.args[1]
             } else {
-                func.args[0].clone()
-            })
+                &func.args[0]
+            };
+            let scale = sealdb_expression::unified_decimal_scale(&[&func.args[0], &func.args[1]]);
+            Some(coerce_branch(taken, scale))
         }
         "if" if func.args.len() == 3 => {
             let cond = as_const(&func.args[0])?;
@@ -174,7 +208,8 @@ fn fold_control(func: &sealdb_parser::ast::expressions::FuncCallExpr) -> Option<
             } else {
                 &func.args[2]
             };
-            Some(taken.clone())
+            let scale = sealdb_expression::unified_decimal_scale(&[&func.args[1], &func.args[2]]);
+            Some(coerce_branch(taken, scale))
         }
         "coalesce" => {
             for arg in &func.args {
@@ -186,6 +221,55 @@ fn fold_control(func: &sealdb_parser::ast::expressions::FuncCallExpr) -> Option<
             None
         }
         _ => None,
+    }
+}
+
+/// TiDB short-circuits a CASE whose operand/conditions are constant: the
+/// chosen branch replaces the whole expression.
+fn fold_case_control(case: &sealdb_parser::ast::expressions::CaseExpr) -> Option<ExprNode> {
+    let coerce_branch = |branch: &ExprNode, scale: Option<i64>| -> ExprNode {
+        if let (Some(scale), ExprNode::Value(v)) = (scale, branch) {
+            return ExprNode::Value(ValueExpr {
+                datum: sealdb_expression::decimal_coerce_datum(v.datum.clone(), scale),
+            });
+        }
+        branch.clone()
+    };
+    let mut branches: Vec<&ExprNode> = case.when_then.iter().map(|(_, t)| t).collect();
+    if let Some(e) = &case.else_expr {
+        branches.push(e);
+    }
+    let scale = sealdb_expression::unified_decimal_scale(&branches);
+    match &case.operand {
+        Some(operand) => {
+            let operand = as_const(operand)?;
+            for (when, then) in &case.when_then {
+                let when_value = as_const(when)?;
+                let matched = !operand.is_null()
+                    && !when_value.is_null()
+                    && sealdb_expression::datum_sql_eq(operand, when_value).unwrap_or(false);
+                if matched {
+                    return Some(coerce_branch(then, scale));
+                }
+            }
+            case.else_expr
+                .as_ref()
+                .map(|e| coerce_branch(e, scale))
+        }
+        None => {
+            for (when, then) in &case.when_then {
+                let cond = as_const(when)?;
+                if truthy(cond)? {
+                    return Some(coerce_branch(then, scale));
+                }
+            }
+            match &case.else_expr {
+                Some(e) => Some(coerce_branch(e, scale)),
+                None => Some(ExprNode::Value(ValueExpr {
+                    datum: Datum::Null,
+                })),
+            }
+        }
     }
 }
 
@@ -222,12 +306,37 @@ fn fold_constants_opts(
     collapse_conflicts: bool,
     ctx: FoldCtx<'_>,
 ) -> Option<ExprNode> {
+    // `ifnull(const, x)` / `if(<const>, x, y)` / `coalesce` / `case when const`:
+    // TiDB picks the decided branch without evaluating the other branches, so
+    // `if(1, 1, 1/0)` neither warns nor folds the unreachable division.
+    match expr {
+        ExprNode::Func(f) => {
+            if let Some(branch) = fold_control(f) {
+                return Some(
+                    fold_constants_opts(&branch, collapse_conflicts, ctx).unwrap_or(branch),
+                );
+            }
+        }
+        ExprNode::Case(c) => {
+            if let Some(branch) = fold_case_control(c) {
+                return Some(
+                    fold_constants_opts(&branch, collapse_conflicts, ctx).unwrap_or(branch),
+                );
+            }
+        }
+        _ => {}
+    }
     let mut changed = false;
     let rebuilt = fold_children(expr, &mut changed, collapse_conflicts, ctx);
     // `ifnull(NULL, x)` / `if(<const>, x, y)` / `coalesce`: TiDB replaces the
     // function with the decided branch even when that branch is not constant.
     if let ExprNode::Func(f) = &rebuilt
         && let Some(branch) = fold_control(f)
+    {
+        return Some(fold_constants_opts(&branch, collapse_conflicts, ctx).unwrap_or(branch));
+    }
+    if let ExprNode::Case(c) = &rebuilt
+        && let Some(branch) = fold_case_control(c)
     {
         return Some(fold_constants_opts(&branch, collapse_conflicts, ctx).unwrap_or(branch));
     }
@@ -242,6 +351,18 @@ fn fold_constants_opts(
     if let ExprNode::Cast(cast) = &rebuilt
         && (cast.target.to_ascii_lowercase().contains("json")
             || sealdb_parser::ast::expressions::is_binary_cast_target(&cast.target))
+    {
+        return changed.then_some(rebuilt);
+    }
+    // Keep a constant division/modulo by zero in the plan: its runtime
+    // evaluation carries the statement warning (and lazy IF/CASE branches must
+    // not trigger it at plan time).
+    if let ExprNode::Binary(b) = &rebuilt
+        && matches!(
+            b.op,
+            sealdb_parser::opcode::Op::Div | sealdb_parser::opcode::Op::Mod
+        )
+        && matches!(b.right.as_ref(), ExprNode::Value(v) if sealdb_expression::truthy(&v.datum) == Some(false))
     {
         return changed.then_some(rebuilt);
     }
@@ -542,7 +663,7 @@ fn try_eval(expr: &ExprNode) -> Option<ExprNode> {
     {
         return None;
     }
-    eval_expr(expr).ok().map(value)
+    sealdb_expression::with_suppressed_warnings(|| eval_expr(expr).ok().map(value))
 }
 
 /// Whether the statement's single FROM table is partitioned. Conflicting
@@ -848,6 +969,42 @@ pub(crate) fn binary_string_column_parts(
         ft.eval_type() == sealdb_types::field_type::EvalType::String
             && (ft.charset.eq_ignore_ascii_case("binary")
                 || ft.collate.eq_ignore_ascii_case("binary"))
+    };
+    match table {
+        Some(table) => resolve(table),
+        None => select
+            .from
+            .as_ref()
+            .is_some_and(|from| resolve(from.resolve_name())),
+    }
+}
+
+/// `true` when the column is an ENUM/SET type: substituting `col = 'label'`
+/// with the label bytes loses the member index used by numeric comparisons
+/// (`enum_col > 1 AND enum_col = 'b'` is satisfiable in TiDB).
+pub(crate) fn enum_set_column_parts(
+    select: &SelectStmt,
+    table: Option<&str>,
+    name: &str,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> bool {
+    let Some(is) = is else {
+        return false;
+    };
+    let resolve = |table: &str| -> bool {
+        let Some(info) = is.table_by_name(current_db, table) else {
+            return false;
+        };
+        info.columns
+            .iter()
+            .find(|c| c.name.o().eq_ignore_ascii_case(name))
+            .is_some_and(|c| {
+                matches!(
+                    c.field_type.tp,
+                    sealdb_types::field_type::TYPE_ENUM | sealdb_types::field_type::TYPE_SET
+                )
+            })
     };
     match table {
         Some(table) => resolve(table),
@@ -1624,7 +1781,14 @@ fn simplify_predicates(
         // `a = 'a' AND (a > 'a' OR …)` keeps its OR in TiDB.
         .filter(|(table, name, value)| {
             !(is_string_datum(value)
-                && binary_string_column_parts(select, table.as_deref(), name, is, current_db))
+                && (binary_string_column_parts(select, table.as_deref(), name, is, current_db)
+                    || enum_set_column_parts(
+                        select,
+                        table.as_deref(),
+                        name,
+                        is,
+                        current_db,
+                    )))
         })
         .map(|(table, name, value)| {
             // `column_collation` only reports collations that affect

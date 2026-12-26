@@ -2845,6 +2845,7 @@ fn change_column(
         new_ft.flag |= sealdb_types::field_type::NOT_NULL_FLAG;
     }
     crate::create_table::check_column_attributes(new_name, &new_ft)?;
+    crate::create_table::validate_enum_set_members(new_name, &new_ft)?;
     // TiDB `validateCommentLength` for the re-specified column comment (1629).
     let comment = crate::create_table::validate_comment_length(
         ERR_TOO_LONG_FIELD_COMMENT,
@@ -3341,6 +3342,7 @@ fn field_type_changed(old: &FieldType, new: &FieldType) -> bool {
         || old.unsigned != new.unsigned
         || old.decimal != new.decimal
         || (new.flen >= 0 && old.flen >= 0 && new.flen < old.flen)
+        || (matches!(new.tp, TYPE_ENUM | TYPE_SET) && old.elems != new.elems)
 }
 
 fn rewrite_column_rows(
@@ -3474,6 +3476,58 @@ fn convert_column_value(
             label: Vec::new(),
             number: 0,
         }));
+    }
+    // Re-check ENUM/SET member labels when a reorg narrows or reorders the
+    // member list: an existing value that is no longer a valid member fails
+    // with 1265 in strict mode (and warns outside strict mode).
+    if matches!(ft.tp, TYPE_ENUM | TYPE_SET)
+        && matches!(old_ft.tp, TYPE_ENUM | TYPE_SET)
+        && let sealdb_types::Datum::Enum(enum_value) = value
+    {
+        let label_text = String::from_utf8_lossy(&enum_value.label).into_owned();
+        let elems = ft.elems.as_deref().unwrap_or_default();
+        let valid = if ft.tp == TYPE_ENUM {
+            if label_text.is_empty() {
+                elems.iter().any(|m| m.is_empty())
+            } else {
+                ft.enum_set_number(&enum_value.label) != 0
+            }
+        } else if label_text.is_empty() {
+            true
+        } else {
+            label_text
+                .split(',')
+                .all(|part| elems.iter().any(|m| m.eq_ignore_ascii_case(part)))
+        };
+        if !valid {
+            let msg = format!(
+                "Data truncated for column '{col_name}', value is '{}'",
+                datum_text(value)
+            );
+            if strict_sql_mode() {
+                return Err(Error::new(sealdb_errno::ERR_WARN_DATA_TRUNCATED, msg));
+            }
+            reorg_warnings.push((sealdb_errno::ERR_WARN_DATA_TRUNCATED, msg));
+            if ft.tp == TYPE_ENUM {
+                return Ok(sealdb_types::Datum::Enum(sealdb_types::EnumValue {
+                    label: Vec::new(),
+                    number: 0,
+                }));
+            }
+            let mut bits = 0u64;
+            for part in label_text.split(',') {
+                if let Some(i) = elems
+                    .iter()
+                    .position(|m| m.eq_ignore_ascii_case(part))
+                {
+                    bits |= 1u64 << i;
+                }
+            }
+            return Ok(sealdb_types::Datum::Enum(sealdb_types::EnumValue {
+                label: ft.enum_set_label(bits),
+                number: bits,
+            }));
+        }
     }
     // A JSON source contributes its scalar form: a string is unquoted and a
     // number keeps its text (a boolean/object/array/`null` keeps the raw text

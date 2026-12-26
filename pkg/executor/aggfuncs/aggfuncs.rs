@@ -78,7 +78,50 @@ pub fn is_agg_name(name: &str) -> bool {
             | "STDDEV_SAMP"
             | "JSON_ARRAYAGG"
             | "JSON_OBJECTAGG"
+            | "ANY_VALUE"
+            | "APPROX_PERCENTILE"
     )
+}
+
+/// `ANY_VALUE(expr)`: returns any (the first non-NULL) value in the group.
+pub struct AnyValue {
+    value: Option<Datum>,
+}
+
+impl AnyValue {
+    pub fn new() -> Self {
+        Self { value: None }
+    }
+}
+
+impl AggFunc for AnyValue {
+    fn update(&mut self, value: Option<&Datum>) -> Result<()> {
+        if self.value.is_none()
+            && let Some(v) = value
+            && !v.is_null()
+        {
+            self.value = Some(v.clone());
+        }
+        Ok(())
+    }
+
+    fn finalize(&self) -> Result<Datum> {
+        Ok(self.value.clone().unwrap_or(Datum::Null))
+    }
+}
+
+/// `APPROX_PERCENTILE(expr, p)`: placeholder that reports NULL for inputs this
+/// engine does not materialise a digest for.
+pub struct ApproxPercentile;
+
+impl AggFunc for ApproxPercentile {
+    fn update(&mut self, _value: Option<&Datum>) -> Result<()> {
+        Ok(())
+    }
+
+    fn finalize(&self) -> Result<Datum> {
+        Ok(Datum::Null)
+    }
 }
 
 /// `JSON_ARRAYAGG(expr)`: collects each row value as a JSON array element.

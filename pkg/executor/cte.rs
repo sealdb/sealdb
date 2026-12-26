@@ -924,6 +924,8 @@ fn is_aggregate_name(name: &str) -> bool {
             | "JSON_ARRAYAGG"
             | "JSON_OBJECTAGG"
             | "APPROX_COUNT_DISTINCT"
+            | "ANY_VALUE"
+            | "APPROX_PERCENTILE"
     )
 }
 

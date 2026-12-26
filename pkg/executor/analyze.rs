@@ -207,6 +207,7 @@ impl AnalyzeExec {
             buckets,
             topn_size,
             table_correlation,
+            effective_version == 2,
         );
         let columns = analyzed_columns.clone();
         let index_stats =
@@ -224,7 +225,7 @@ impl AnalyzeExec {
                 &skip_types,
                 buckets,
                 topn_size,
-                effective_version == 1,
+                effective_version == 2,
             )
         } else {
             Vec::new()
@@ -499,9 +500,10 @@ fn collect_index_stats(
         if skip_multi_valued && is_multi_valued_index(info, index) {
             continue;
         }
-        // A plain index is estimated from its key column's statistics; only an
-        // expression key part (a hidden generated column) needs a histogram of
-        // its own, which TiDB keeps as the index's encoded-key statistics.
+        // TiDB's version 2 analyze collects statistics for every index (plain
+        // or expression), stored as the index's own encoded-key histogram and
+        // TopN. Version 1 keeps plain indexes on their key column's statistics
+        // and only materializes expression indexes as in previous behavior.
         let mut parts = Vec::with_capacity(index.columns.len());
         let mut expression = false;
         for part in &index.columns {
@@ -513,13 +515,12 @@ fn collect_index_stats(
                 break;
             };
             expression |= info.columns[pos].hidden;
-            parts.push(pos);
+            parts.push((pos, part.length));
         }
-        if !expression || parts.len() != index.columns.len() || rows.is_empty() {
-            // TiDB's version 2 analyze collects statistics for every index, so
-            // an index that existed at ANALYZE time is never missing, even when
-            // the table (or an expression key) holds no row. SealDB keeps plain
-            // index estimates on the key column's histogram; the placeholder
+        let collect_real = !skip_multi_valued || expression;
+        if !collect_real || parts.len() != index.columns.len() || rows.is_empty() {
+            // An index that existed at ANALYZE time is never missing, even when
+            // the table (or an expression key) holds no row. The placeholder
             // entry only records the index is not missing (see
             // `IndexStats::placeholder`).
             if !skip_multi_valued && (rows.is_empty() || parts.len() == index.columns.len()) {
@@ -546,13 +547,30 @@ fn collect_index_stats(
         for row in rows {
             let mut key = Vec::new();
             let mut all_null = true;
-            for &pos in &parts {
+            for &(pos, length) in &parts {
                 let field_type = info.columns[pos].field_type.clone();
                 let value = row.values.get(pos).unwrap_or(&Datum::Null);
                 if !matches!(value, Datum::Null) {
                     all_null = false;
                 }
-                match sealdb_statistics::range_est::encode_index_key(&field_type, value) {
+                // A prefix index stores only the leading `length` characters
+                // (bytes for binary strings) of the key part.
+                let value = if length >= 0
+                    && let Datum::Bytes(bytes) = value
+                {
+                    let truncated = match std::str::from_utf8(bytes) {
+                        Ok(text) => text
+                            .chars()
+                            .take(length as usize)
+                            .collect::<String>()
+                            .into_bytes(),
+                        Err(_) => bytes[..bytes.len().min(length as usize)].to_vec(),
+                    };
+                    Datum::Bytes(truncated)
+                } else {
+                    value.clone()
+                };
+                match sealdb_statistics::range_est::encode_index_key(&field_type, &value) {
                     Some(encoded) => key.extend_from_slice(&encoded),
                     None => {
                         key.clear();
@@ -713,6 +731,7 @@ fn collect_column_stats(
     buckets: Option<u64>,
     topn_size: Option<u64>,
     correlation: bool,
+    version2: bool,
 ) -> Vec<(String, ColumnStats)> {
     // Columns backing any index are collected even when their type is on the
     // skip list (TiDB keeps prefix-index statistics for TEXT columns).
@@ -808,20 +827,24 @@ fn collect_column_stats(
             .map(|n| n as usize)
             .unwrap_or(Table::DEFAULT_HIST_BUCKETS);
         let counts: Vec<(String, u64)> = freq.into_iter().collect();
-        // TiDB `BuildHistAndTopN`: when the TopN already holds every distinct
-        // value (`haveAllNDV`) no bucket is built, so the histogram keeps only
-        // the NDV/null metadata and every estimate comes from the TopN rows
-        // (`analyze table t all columns with 1 buckets` over 4 distinct values).
+        // TiDB `BuildHistAndTopN`: the TopN keeps the most frequent values and
+        // the histogram is built over the remaining rows. When the TopN covers
+        // every distinct value (`haveAllNDV`) no bucket is built and every
+        // estimate comes from the TopN rows.
         let topn_max = topn_size.map(|n| n as usize).unwrap_or(Table::DEFAULT_TOPN);
-        let histogram = Some(if distinct.len() <= topn_max {
-            Histogram {
-                ndv: distinct.len() as u64,
-                buckets: Vec::new(),
-            }
-        } else {
-            Histogram::from_sorted(&values, max_buckets)
-        });
-        let topn = Some(TopN::from_counts(&counts, topn_max));
+        let topn = TopN::from_counts(&counts, topn_max);
+        let mut histogram_values = values;
+        if version2 {
+            // TiDB `BuildHistAndTopN`: the version-2 histogram only holds the
+            // rows that are not in the TopN; version 1 keeps every row in the
+            // histogram.
+            let topn_keys: HashSet<&str> = topn.items.iter().map(|(v, _)| v.as_str()).collect();
+            histogram_values.retain(|value| !topn_keys.contains(value.as_str()));
+        }
+        let mut histogram = Histogram::from_sorted(&histogram_values, max_buckets);
+        histogram.ndv = distinct.len() as u64;
+        let histogram = Some(histogram);
+        let topn = Some(topn);
         // Planner selectivity for partition pruning needs exact counts; keep
         // them only for narrow columns.
         let value_counts = (distinct.len() <= Table::MAX_VALUE_COUNTS).then(|| {
@@ -842,9 +865,9 @@ fn collect_column_stats(
                 ci,
                 correlation,
                 cm_sketch: None,
-                // ANALYZE builds the histogram over every row (TopN is a
-                // subset), so version-1 accounting applies.
-                stats_ver: 0,
+                // Version-2 histograms hold the TopN rows out of their bucket
+                // counts; version-1 histograms cover every row.
+                stats_ver: if version2 { 2 } else { 0 },
             },
         ));
     }
@@ -896,7 +919,7 @@ fn collect_partition_stats(
     skip_types: &[String],
     buckets: Option<u64>,
     topn_size: Option<u64>,
-    skip_multi_valued: bool,
+    version2: bool,
 ) -> Vec<PartitionStats> {
     let mut groups: Vec<(i64, Vec<crate::table_reader::ScannedRow>)> = Vec::new();
     for row in rows {
@@ -929,8 +952,9 @@ fn collect_partition_stats(
                 buckets,
                 topn_size,
                 true,
+                version2,
             ),
-            indices: collect_index_stats(info, &part_rows, buckets, topn_size, skip_multi_valued),
+            indices: collect_index_stats(info, &part_rows, buckets, topn_size, !version2),
         })
         .collect()
 }

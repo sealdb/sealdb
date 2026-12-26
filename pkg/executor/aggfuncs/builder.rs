@@ -1,4 +1,4 @@
-use super::aggfuncs::{AggFunc, JsonArrayAgg, JsonObjectAgg};
+use super::aggfuncs::{AggFunc, AnyValue, ApproxPercentile, JsonArrayAgg, JsonObjectAgg};
 use super::func_avg::Avg;
 use super::func_bit::{BitAgg, BitKind};
 use super::func_count::Count;
@@ -10,6 +10,25 @@ use sealdb_errno::{ERR_UNKNOWN_FUNCTION, Error, Result};
 use sealdb_parser::ast::expressions::{ExprNode, FuncCallExpr, ValueExpr};
 use sealdb_types::Datum;
 use sealdb_util::collate::CollateMode;
+
+/// TiDB's GROUP_CONCAT warning label: the first argument qualified with the
+/// current database and table (`expression__builtin.t.a`).
+fn group_concat_label(func: &FuncCallExpr) -> String {
+    match func.args.first() {
+        Some(ExprNode::Column(col)) => {
+            let db = col
+                .schema
+                .clone()
+                .unwrap_or_else(sealdb_expression::current_db_name);
+            match &col.table {
+                Some(table) => format!("{db}.{table}.{}", col.name),
+                None => format!("{db}.{}", col.name),
+            }
+        }
+        Some(other) => other.text(),
+        None => String::new(),
+    }
+}
 
 pub fn build_agg_func(func: &FuncCallExpr, collations: &[CollateMode]) -> Result<Box<dyn AggFunc>> {
     let mut agg: Box<dyn AggFunc> = match func.name.to_ascii_uppercase().as_str() {
@@ -23,7 +42,8 @@ pub fn build_agg_func(func: &FuncCallExpr, collations: &[CollateMode]) -> Result
         "GROUP_CONCAT" => Box::new(
             GroupConcat::new(func.distinct)
                 .with_shape(func.separator.clone(), func.args.len())
-                .with_order_dirs(func.order_by.iter().map(|(_, desc)| *desc).collect()),
+                .with_order_dirs(func.order_by.iter().map(|(_, desc)| *desc).collect())
+                .with_label(group_concat_label(func)),
         ),
         "SUM" if func.distinct => Box::new(Sum::distinct()),
         "SUM" => Box::new(Sum::default()),
@@ -50,6 +70,8 @@ pub fn build_agg_func(func: &FuncCallExpr, collations: &[CollateMode]) -> Result
             statistical_variance(func, VarianceKind::Pop, Report::Stddev)
         }
         "STDDEV_SAMP" => statistical_variance(func, VarianceKind::Samp, Report::Stddev),
+        "ANY_VALUE" => Box::new(AnyValue::new()),
+        "APPROX_PERCENTILE" => Box::new(ApproxPercentile),
         "JSON_ARRAYAGG" => {
             let arg = func.args.first().cloned().unwrap_or(ExprNode::Value(ValueExpr { datum: Datum::Null }));
             Box::new(JsonArrayAgg::new(arg))

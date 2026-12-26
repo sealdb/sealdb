@@ -1,6 +1,6 @@
 use super::aggfuncs::{AggFunc, remember_distinct};
 use sealdb_errno::Result;
-use sealdb_expression::note_warning;
+use sealdb_expression::{note_warning, utc_to_session_local};
 use sealdb_types::Datum;
 use sealdb_types::mydecimal::{MAX_DECIMAL_SCALE, MyDecimal};
 use std::collections::HashSet;
@@ -96,6 +96,24 @@ impl AggFunc for Avg {
                 let frac = d.result_frac();
                 self.frac = Some(self.frac.map_or(frac, |f| f.max(frac)));
                 self.add_decimal(d.clone());
+            }
+            Datum::Time(t) => {
+                let local = if t.tp == sealdb_types::TimeType::Timestamp {
+                    utc_to_session_local(*t)?
+                } else {
+                    *t
+                };
+                let mut text = local.to_number().to_string();
+                let fsp = local.fsp.clamp(0, 6) as usize;
+                if fsp > 0 && local.micro != 0 {
+                    let frac = format!("{:06}", local.micro);
+                    text.push('.');
+                    text.push_str(&frac[..fsp]);
+                }
+                let d = MyDecimal::parse(&text)?;
+                let frac = d.result_frac();
+                self.frac = Some(self.frac.map_or(frac, |f| f.max(frac)));
+                self.add_decimal(d);
             }
             other => self.add_float(other.as_f64()?),
         }

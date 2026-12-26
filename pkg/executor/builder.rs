@@ -453,41 +453,48 @@ impl ExecutorBuilder {
                     Statement::Insert(s) => s.clone(),
                     _ => return Err(Error::unsupported("insert without insert statement")),
                 };
-                // `ON DUPLICATE KEY UPDATE` may reference the source query's
-                // tables. Widen the source projection with those columns so the
-                // executor can evaluate the assignments against the source row.
-                let (source_scope, source_extra) =
-                    widen_insert_source(&mut insert, &domain, current_db);
-                let select = if let Some(set) = insert.select_set.as_ref() {
-                    Some(Self::build_set_opr_arm(
-                        set,
-                        Arc::clone(&domain),
-                        current_db,
-                        Arc::clone(&txn),
-                    )?)
-                } else {
-                    insert
-                        .select
-                        .as_ref()
-                        .map(|select| {
-                            Self::build_select_arm(
-                                select,
-                                Arc::clone(&domain),
-                                current_db,
-                                Arc::clone(&txn),
-                            )
-                        })
-                        .transpose()?
-                };
-                Ok(Box::new(InsertExec::new(
-                    domain,
-                    insert,
-                    current_db.to_string(),
-                    txn,
-                    select,
-                    source_scope,
-                    source_extra,
-                )))
+                let prev_dml_table =
+                    sealdb_expression::set_current_dml_table(Some(insert.table.name.clone()));
+                let built: Result<Box<dyn Executor>> = (|| {
+                    // `ON DUPLICATE KEY UPDATE` may reference the source query's
+                    // tables. Widen the source projection with those columns so the
+                    // executor can evaluate the assignments against the source row.
+                    let (source_scope, source_extra) =
+                        widen_insert_source(&mut insert, &domain, current_db);
+                    let select = if let Some(set) = insert.select_set.as_ref() {
+                        Some(Self::build_set_opr_arm(
+                            set,
+                            Arc::clone(&domain),
+                            current_db,
+                            Arc::clone(&txn),
+                        )?)
+                    } else {
+                        insert
+                            .select
+                            .as_ref()
+                            .map(|select| {
+                                Self::build_select_arm(
+                                    select,
+                                    Arc::clone(&domain),
+                                    current_db,
+                                    Arc::clone(&txn),
+                                )
+                            })
+                            .transpose()?
+                    };
+                    let exec: Box<dyn Executor> = Box::new(InsertExec::new(
+                        domain,
+                        insert,
+                        current_db.to_string(),
+                        txn,
+                        select,
+                        source_scope,
+                        source_extra,
+                    ));
+                    Ok(exec)
+                })();
+                sealdb_expression::set_current_dml_table(prev_dml_table);
+                built
             }
             PhysicalPlan::InfoSchema {
                 table,
@@ -963,6 +970,7 @@ impl ExecutorBuilder {
                     txn,
                     row_lock,
                     select_lock_wait(select),
+                    Self::select_references_tidb_rowid(select),
                     *desc,
                 )))
             }
@@ -1405,10 +1413,25 @@ impl ExecutorBuilder {
                 ) {
                     return Self::build(child, stmt, domain, current_db, txn);
                 }
-                let select = stmt
+                let mut select = stmt
                     .as_select()
                     .ok_or_else(|| Error::unsupported("window without select"))?
                     .clone();
+                // The Window executor evaluates select fields itself, so
+                // `COLLATION`/`COERCIBILITY`/`CHARSET` of window expressions
+                // must be folded here too (before the input rows are scanned).
+                let window_schema: Vec<String> =
+                    select.fields.iter().map(field_output_name).collect();
+                if select
+                    .fields
+                    .iter()
+                    .any(|field| contains_collation(&field.expr))
+                {
+                    let scope = CollationScope::for_select(&domain, &select, current_db);
+                    for field in &mut select.fields {
+                        field.expr = fold_collation(field.expr.clone(), &scope)?;
+                    }
+                }
                 // `SELECT row_number() over ()` plans a placeholder Projection
                 // (`ROW_NUMBER() OVER ()->Column#1`) over TableDual. The Window
                 // executor evaluates the window functions itself, so that
@@ -1420,8 +1443,9 @@ impl ExecutorBuilder {
                         (**child).clone()
                     }
                 });
-                Ok(Box::new(WindowExec::new(
+                Ok(Box::new(WindowExec::new_with_schema(
                     select,
+                    window_schema,
                     Self::build(&child_plan, stmt, domain, current_db, txn)?,
                 )))
             }
@@ -1431,6 +1455,17 @@ impl ExecutorBuilder {
                 Self::build(child, stmt, domain, current_db, txn)
             }
             PhysicalPlan::Union { op, children } => {
+                if std::env::var_os("SEALDB_DEBUG_UNION").is_some() {
+                    eprintln!(
+                        "UNIONDBG plan children={} stmt={}",
+                        children.len(),
+                        match stmt {
+                            Statement::Select(s) => s.text.clone(),
+                            Statement::SetOpr(s) => format!("SETOP {}", s.text),
+                            _ => "OTHER".to_string(),
+                        }
+                    );
+                }
                 let matches_stmt = matches!(
                     stmt,
                     Statement::SetOpr(set) if children.len() == set.rest.len() + 1
@@ -1439,6 +1474,41 @@ impl ExecutorBuilder {
                     && let Statement::SetOpr(set) = stmt
                 {
                     Self::build_set_op_exec(set, domain, current_db, txn)
+                } else if let Some((first, rest)) = stmt.as_select().and_then(|select| {
+                    let from = select.from.as_ref()?;
+                    let with = find_with_clause_for_cte(stmt, &from.name)?;
+                    let cte = with.find(&from.name)?;
+                    if !cte.derived
+                        || cte.set_rest.is_empty()
+                        || children.len() != cte.set_rest.len() + 1
+                    {
+                        return None;
+                    }
+                    Some((
+                        with.seed_select(&from.name).ok()?,
+                        with.set_rest(&from.name).ok()?,
+                    ))
+                }) {
+                    if std::env::var_os("SEALDB_DEBUG_UNION").is_some() {
+                        eprintln!(
+                            "UNIONDBG derived first={:?} rest={}",
+                            first.text,
+                            rest.len()
+                        );
+                    }
+                    // A derived table holding a set operation is flattened into
+                    // a synthetic CTE; each arm must execute with its own
+                    // SELECT list rather than the outer `SELECT *` statement.
+                    let set = sealdb_parser::ast::SetOprStmt {
+                        first,
+                        rest,
+                        order_by: Vec::new(),
+                        limit: None,
+                        offset: None,
+                        with: None,
+                        text: String::new(),
+                    };
+                    Self::build_set_op_exec(&set, domain, current_db, txn)
                 } else {
                     let mut iter = children.iter();
                     let first = iter.next().ok_or_else(|| {
@@ -1578,6 +1648,22 @@ impl ExecutorBuilder {
                     .with
                     .as_ref()
                     .is_some_and(|nested| nested.find(name).is_some());
+                let cte = with.find(name);
+                let recursive = with.recursive_arms(name)?;
+                // `SELECT *` CTEs leave the plan column list empty; derive the
+                // output names from the body so the CTE schema uses bare output
+                // labels (like explicit column-list CTEs) instead of leaking
+                // the seed table's qualifier (`t1.id` instead of `id`).
+                let columns = if columns.is_empty() && recursive.is_empty() {
+                    let derived = query_output_column_names(&first, &domain, current_db);
+                    if derived.is_empty() {
+                        columns.clone()
+                    } else {
+                        derived
+                    }
+                } else {
+                    columns.clone()
+                };
                 let rest = with.set_rest(name)?;
                 let seed_stmt = if rest.is_empty() {
                     Statement::Select(first)
@@ -1592,13 +1678,11 @@ impl ExecutorBuilder {
                         text: String::new(),
                     })
                 };
-                let cte = with.find(name);
-                let recursive = with.recursive_arms(name)?;
                 let limit = cte.and_then(|c| c.limit);
                 let offset = cte.and_then(|c| c.offset);
                 let share = !inline;
                 Ok(Box::new(CTEExec::new(
-                    columns.clone(),
+                    columns,
                     name.clone(),
                     recursive,
                     Self::build(seed, &seed_stmt, domain.clone(), current_db, txn.clone())?,
@@ -1811,6 +1895,19 @@ impl ExecutorBuilder {
         current_db: &str,
         txn: Arc<TxnHandle>,
     ) -> Result<Box<dyn Executor>> {
+        let left_est = sealdb_planner::plan_est_rows(left);
+        let right_est = sealdb_planner::plan_est_rows(right);
+        let build_left =
+            if left_est.is_finite()
+                && right_est.is_finite()
+                && left_est > 0.0
+                && right_est > 0.0
+                && (left_est - right_est).abs() > 1e-9
+            {
+                Some(left_est < right_est)
+            } else {
+                None
+            };
         let using_cols = stmt
             .as_select()
             .map(|select| {
@@ -1928,7 +2025,8 @@ impl ExecutorBuilder {
         Ok(Box::new(
             HashJoinV1Exec::new(join, left_exec, right_exec)
                 .with_hidden_using(hidden_using)
-                .with_coalesce_using(!has_qualified_star),
+                .with_coalesce_using(!has_qualified_star)
+                .with_build_left(build_left),
         ))
     }
 
@@ -1938,6 +2036,9 @@ impl ExecutorBuilder {
         current_db: &str,
         txn: Arc<TxnHandle>,
     ) -> Result<Box<dyn Executor>> {
+        if std::env::var_os("SEALDB_DEBUG_UNION").is_some() {
+            eprintln!("SETOPDBG first={:?} rest={}", set.first.text, set.rest.len());
+        }
         let infoschema = domain.infoschema();
         let mut first = set.first.clone();
         if first.with.is_none() {
@@ -2411,16 +2512,65 @@ fn order_by_collations(
         let (db, table) = from.qualified(current_db);
         is.table_by_name(&db, &table)
     });
+    let scope = select.map(|s| CollationScope::for_select(domain, s, current_db));
+    let original_by: Vec<&ExprNode> = select
+        .map(|s| s.order_by.iter().map(|o| &o.expr).collect())
+        .unwrap_or_default();
     by.iter()
-        .map(|item| {
-            let mode = match &item.expr {
+        .enumerate()
+        .map(|(idx, item)| {
+            // `InjectProjBelowSort` may replace an ORDER BY expression with a
+            // synthetic projected column (`Column#N`) or an ordinal while the
+            // Sort item itself no longer carries the original expression.
+            let is_synthetic = match &item.expr {
+                ExprNode::Column(col) => {
+                    col.table.is_none()
+                        && col
+                            .name
+                            .strip_prefix("Column#")
+                            .is_some_and(|rest| {
+                                !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit())
+                            })
+                }
+                ExprNode::Value(v) => {
+                    matches!(v.datum, sealdb_types::Datum::I64(_) | sealdb_types::Datum::U64(_))
+                }
+                _ => false,
+            };
+            let lookup = if is_synthetic {
+                original_by.get(idx).copied().unwrap_or(&item.expr)
+            } else {
+                &item.expr
+            };
+            let expr_mode = |expr: &ExprNode| {
+                scope.as_ref().and_then(|scope| {
+                    expr_collation(expr, scope)
+                        .ok()
+                        .map(|info| sealdb_util::collate::CollateMode::from_name(&info.collation))
+                })
+            };
+            let mode = match lookup {
                 ExprNode::Column(col) => info
                     .and_then(|info| {
                         info.columns
                             .iter()
                             .find(|c| c.name.o().eq_ignore_ascii_case(&col.name))
                     })
-                    .map(|c| sealdb_util::collate::CollateMode::from_name(&c.field_type.collate)),
+                    .map(|c| sealdb_util::collate::CollateMode::from_name(&c.field_type.collate))
+                    .or_else(|| {
+                        // An ORDER BY alias refers to the select-list expression,
+                        // whose collation determines the sort comparison.
+                        select.and_then(|s| {
+                            s.fields
+                                .iter()
+                                .find(|f| {
+                                    f.as_name
+                                        .as_deref()
+                                        .is_some_and(|a| a.eq_ignore_ascii_case(&col.name))
+                                })
+                                .and_then(|f| expr_mode(&f.expr))
+                        })
+                    }),
                 // `expr COLLATE name` overrides the session collation for the
                 // sort key (`ORDER BY a COLLATE utf8mb4_general_ci` when the
                 // connection is utf8mb4_bin).
@@ -2437,7 +2587,10 @@ fn order_by_collations(
                         _ => None,
                     })
                 }
-                _ => None,
+                // Other expressions inherit the collation derived from their
+                // operands (`ORDER BY reverse(bit_col)` stays binary, not the
+                // session's Unicode collation).
+                other => expr_mode(other),
             };
             mode.unwrap_or_else(sealdb_expression::collation_mode)
         })
@@ -3684,7 +3837,19 @@ fn remap_ambiguous_alias_keys(
 /// names are the raw expression bytes (bit literals do not round-trip through
 /// `restore_string`), so name-based key resolution cannot find them.
 fn injected_sort_markers(exprs: &[String]) -> Vec<String> {
-    if exprs.is_empty() || exprs.iter().all(|expr| expr.contains("->Column#")) {
+    let is_column_marker = |text: &str| {
+        text.strip_prefix("Column#")
+            .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
+    };
+    // An identity projection (`Column#8->Column#9`) is EXPLAIN-only and does
+    // not materialize a new ORDER BY key. A single `reverse(col)->Column#3`
+    // does, even though every entry on its own slice contains an arrow.
+    let is_pure_rename = |expr: &str| {
+        expr.rsplit_once("->").is_some_and(|(src, dst)| {
+            is_column_marker(src.trim()) && is_column_marker(dst.trim())
+        })
+    };
+    if exprs.is_empty() || exprs.iter().all(|expr| is_pure_rename(expr)) {
         return Vec::new();
     }
     exprs
@@ -3692,9 +3857,7 @@ fn injected_sort_markers(exprs: &[String]) -> Vec<String> {
         .filter_map(|expr| {
             let (_, marker) = expr.rsplit_once("->")?;
             let marker = marker.trim();
-            let digits = marker.strip_prefix("Column#")?;
-            (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
-                .then(|| marker.to_string())
+            is_column_marker(marker).then(|| marker.to_string())
         })
         .collect()
 }
@@ -4283,6 +4446,7 @@ fn validate_expr_collation(
         }
         ExprNode::IsNull(is_null) => walk(&is_null.expr),
         ExprNode::Case(case) => {
+            validate_case_collation(case, scope)?;
             if let Some(operand) = &case.operand {
                 walk(operand)?;
             }
@@ -4441,6 +4605,63 @@ fn validate_between_collation(
     Ok(())
 }
 
+/// `CASE ... THEN ... ELSE ... END` aggregates the collations of its result
+/// branches; a conflicting mix reports 1267 for two collations and 1270 when
+/// more than two distinct collations are involved.
+fn validate_case_collation(case: &CaseExpr, scope: &CollationScope) -> Result<()> {
+    let mut infos = Vec::new();
+    for (_, then) in &case.when_then {
+        infos.push(expr_collation_aggregated(then, scope)?);
+    }
+    if let Some(else_expr) = &case.else_expr {
+        infos.push(expr_collation_aggregated(else_expr, scope)?);
+    }
+    let active: Vec<CollationInfo> = infos
+        .into_iter()
+        .filter(|info| !info.is_neutral())
+        .collect();
+    if active.len() < 2 {
+        return Ok(());
+    }
+    let distinct: std::collections::HashSet<&str> = active
+        .iter()
+        .map(|info| info.collation.as_str())
+        .collect();
+    let mut acc = active[0].clone();
+    let mut conflict = false;
+    for info in active.iter().skip(1) {
+        if acc.collation == info.collation {
+            continue;
+        }
+        match aggregate_collation_pair(acc.clone(), info.clone(), "case") {
+            Ok(dst) if dst.coercibility != COERCIBILITY_NONE => acc = dst,
+            _ => {
+                conflict = true;
+                break;
+            }
+        }
+    }
+    if !conflict && acc.coercibility != COERCIBILITY_NONE {
+        return Ok(());
+    }
+    if distinct.len() >= 3 {
+        let parts = active
+            .iter()
+            .map(|info| format!("({},{})", info.collation, info.coercibility_name()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Error::new(
+            1270,
+            format!("Illegal mix of collations {parts} for operation 'case'"),
+        ));
+    }
+    Err(illegal_mix_of_collations(
+        &active[0],
+        &active[1],
+        "case",
+    ))
+}
+
 fn comparison_same_charset(
     a: &CollationInfo,
     b: &CollationInfo,
@@ -4555,6 +4776,7 @@ fn contains_collation(expr: &ExprNode) -> bool {
                 || func.name.eq_ignore_ascii_case("locate")
                 // `REGEXP`'s case sensitivity comes from the collation
                 // aggregated across its value and pattern operands.
+                || func.name.eq_ignore_ascii_case("regexp")
                 || func.name.eq_ignore_ascii_case("regexp_like")
                 || func.name.eq_ignore_ascii_case("regexp_instr")
                 || func.name.eq_ignore_ascii_case("regexp_substr")
@@ -4572,6 +4794,7 @@ fn contains_collation(expr: &ExprNode) -> bool {
                 || contains_collation(&binary.right)
         }
         ExprNode::Unary(unary) => contains_collation(&unary.expr),
+        ExprNode::Window(window) => window.args.iter().any(contains_collation),
         _ => false,
     }
 }
@@ -4763,10 +4986,12 @@ fn fold_collation(expr: ExprNode, scope: &CollationScope) -> Result<ExprNode> {
                 );
             }
             let lower_name = func.name.to_ascii_lowercase();
-            // `REGEXP`/`RLIKE` lowers to `regexp_like(expr, pat)`. TiDB adds
+            // `REGEXP`/`RLIKE` lowers to `regexp(expr, pat)`. TiDB adds
             // the `i` flag only for a case-insensitive collation derived from
             // both operands; a binary or `*_bin` pair stays case-sensitive.
-            if lower_name == "regexp_like" && func.args.len() == 2 {
+            if (lower_name == "regexp" || lower_name == "regexp_like")
+                && func.args.len() == 2
+            {
                 let case_sensitive = match derive_comparison_collation(
                     &func.args[0],
                     &func.args[1],
@@ -4842,6 +5067,14 @@ fn fold_collation(expr: ExprNode, scope: &CollationScope) -> Result<ExprNode> {
                 ));
             }
             Ok(ExprNode::Func(func))
+        }
+        ExprNode::Window(mut window) => {
+            window.args = window
+                .args
+                .into_iter()
+                .map(|arg| fold_collation(arg, scope))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(ExprNode::Window(window))
         }
         ExprNode::Cast(mut cast) => {
             cast.expr = Box::new(fold_collation(*cast.expr, scope)?);
@@ -5075,16 +5308,21 @@ impl CollationScope {
         let mut tables = Vec::new();
         for table in select.join_tables() {
             let (db, name) = table.qualified(current_db);
-            let resolved = match is.table_by_name(&db, &name) {
-                Some(info) => Some(info.clone()),
-                // A derived table (`FROM (SELECT …) x`) is a synthetic CTE
-                // rather than an infoschema entry; its column types still
-                // drive `collation()` on the outer reference.
-                None => derived_table_info(select, table.resolve_name(), &is, current_db),
+            // A derived table (`FROM (SELECT …) x`) is a synthetic CTE rather
+            // than an infoschema entry; its alias shadows a same-named base
+            // table and its column types still drive `collation()`.
+            let resolved = match derived_table_info(select, table.resolve_name(), &is, current_db) {
+                Some(info) => Some(info),
+                None => is.table_by_name(&db, &name).cloned(),
             };
             let Some(info) = resolved else {
                 continue;
             };
+            for column in &info.columns {
+                if column.field_type.tp == sealdb_types::field_type::TYPE_JSON {
+                    sealdb_expression::note_json_column(column.name.o());
+                }
+            }
             tables.push((table.name.to_ascii_lowercase(), info.clone()));
             if let Some(physical) = &table.physical {
                 tables.push((physical.to_ascii_lowercase(), info));
@@ -5188,6 +5426,24 @@ fn derived_field_type(
                 .find(|col| col.name.o().eq_ignore_ascii_case(&column.name))
                 .map(|col| col.field_type.clone())
         }
+        ExprNode::Cast(cast) if cast.target.eq_ignore_ascii_case("json") => {
+            Some(sealdb_types::FieldType {
+                tp: sealdb_types::field_type::TYPE_JSON,
+                ..Default::default()
+            })
+        }
+        ExprNode::Func(func)
+            if matches!(
+                func.name.to_ascii_lowercase().as_str(),
+                "json_object" | "json_array" | "json_extract" | "json_set" | "json_insert"
+                    | "json_replace" | "json_remove" | "json_merge" | "json_merge_patch"
+            ) =>
+        {
+            Some(sealdb_types::FieldType {
+                tp: sealdb_types::field_type::TYPE_JSON,
+                ..Default::default()
+            })
+        }
         _ => None,
     }
 }
@@ -5249,6 +5505,38 @@ fn expr_collation(expr: &ExprNode, scope: &CollationScope) -> Result<CollationIn
             Ok(CollationInfo {
                 collation: sealdb_expression::default_utf8mb4_collation(),
                 charset: "utf8mb4".to_string(),
+                coercibility: COERCIBILITY_COERCIBLE,
+                text,
+            })
+        }
+        // `_ascii'…'` / `_latin1'…'`: the literal is coercible and takes the
+        // introducer's charset and its default collation.
+        ExprNode::Func(func) if func.name.eq_ignore_ascii_case("__charset_literal") => {
+            let charset = func
+                .args
+                .get(1)
+                .and_then(|arg| match arg {
+                    ExprNode::Value(v) => match &v.datum {
+                        sealdb_types::Datum::Bytes(bytes) => {
+                            Some(String::from_utf8_lossy(bytes).to_ascii_lowercase())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap_or_else(|| "utf8mb4".to_string());
+            let text = func.args.first().and_then(|arg| match arg {
+                ExprNode::Value(v) => match &v.datum {
+                    sealdb_types::Datum::Bytes(bytes) => {
+                        Some(String::from_utf8_lossy(bytes).into_owned())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            });
+            Ok(CollationInfo {
+                collation: default_collation_for_charset(&charset),
+                charset,
                 coercibility: COERCIBILITY_COERCIBLE,
                 text,
             })
@@ -5356,7 +5644,7 @@ fn expr_collation(expr: &ExprNode, scope: &CollationScope) -> Result<CollationIn
         ExprNode::Func(func)
             if matches!(
                 func.name.to_ascii_lowercase().as_str(),
-                "date_format" | "time_format"
+                "date_format" | "time_format" | "format_bytes" | "format_nano_time"
             ) =>
         {
             let (session_charset, session_collation) = sealdb_expression::session_collation();
@@ -5449,17 +5737,28 @@ fn expr_collation(expr: &ExprNode, scope: &CollationScope) -> Result<CollationIn
             ) =>
         {
             let op = func.name.to_ascii_lowercase();
+            // `IF`'s condition is a boolean control argument, not part of the
+            // result charset: `if(a = 'x', a, b)` keeps the string arguments'
+            // collation rather than the condition's binary collation.
+            let args = if op == "if" {
+                &func.args[1.min(func.args.len())..]
+            } else {
+                &func.args[..]
+            };
             aggregate_collations(
                 &op,
-                func.args
-                    .iter()
+                args.iter()
                     .map(|arg| expr_collation_aggregated(arg, scope)),
             )
         }
         ExprNode::Cast(cast)
             if cast.target.to_ascii_uppercase().starts_with("CHAR")
                 || cast.target.to_ascii_uppercase().starts_with("VARCHAR")
-                || cast.target.to_ascii_uppercase().starts_with("TEXT") =>
+                || cast.target.to_ascii_uppercase().starts_with("TEXT")
+                || cast.target.to_ascii_uppercase().starts_with("DATE")
+                || cast.target.to_ascii_uppercase().starts_with("DATETIME")
+                || cast.target.to_ascii_uppercase().starts_with("TIME")
+                || cast.target.to_ascii_uppercase().starts_with("TIMESTAMP") =>
         {
             // `CAST(expr AS CHAR)`: TiDB types the result with the connection
             // charset/collation, not the argument's (`CAST('a' COLLATE
@@ -5486,6 +5785,41 @@ fn expr_collation(expr: &ExprNode, scope: &CollationScope) -> Result<CollationIn
                         .map(|e| expr_collation_aggregated(e, scope)),
                 ),
         ),
+        ExprNode::Window(window) => {
+            let name = window.name.to_ascii_uppercase();
+            if matches!(
+                name.as_str(),
+                "ROW_NUMBER"
+                    | "RANK"
+                    | "DENSE_RANK"
+                    | "NTILE"
+                    | "COUNT"
+                    | "SUM"
+                    | "AVG"
+                    | "STD"
+                    | "STDDEV"
+                    | "STDDEV_POP"
+                    | "STDDEV_SAMP"
+                    | "VARIANCE"
+                    | "VAR_POP"
+                    | "VAR_SAMP"
+            ) {
+                Ok(CollationInfo {
+                    collation: "binary".to_string(),
+                    charset: "binary".to_string(),
+                    coercibility: COERCIBILITY_NUMERIC,
+                    text: None,
+                })
+            } else {
+                aggregate_collations(
+                    &window.name.to_ascii_lowercase(),
+                    window
+                        .args
+                        .iter()
+                        .map(|arg| expr_collation_aggregated(arg, scope)),
+                )
+            }
+        }
         _ => {
             if let ExprNode::Func(func) = expr {
                 let name = func.name.to_ascii_lowercase();
@@ -5507,22 +5841,15 @@ fn expr_collation(expr: &ExprNode, scope: &CollationScope) -> Result<CollationIn
                     });
                 }
             }
-            if let ExprNode::Binary(binary) = expr
-                && matches!(
-                    binary.op,
-                    sealdb_parser::opcode::Op::Plus
-                        | sealdb_parser::opcode::Op::Minus
-                        | sealdb_parser::opcode::Op::Mul
-                        | sealdb_parser::opcode::Op::Div
-                        | sealdb_parser::opcode::Op::IntDiv
-                        | sealdb_parser::opcode::Op::Mod
-                        | sealdb_parser::opcode::Op::LeftShift
-                        | sealdb_parser::opcode::Op::RightShift
-                        | sealdb_parser::opcode::Op::BitAnd
-                        | sealdb_parser::opcode::Op::BitOr
-                        | sealdb_parser::opcode::Op::BitXor
-                )
-            {
+            if matches!(
+                expr,
+                ExprNode::Binary(_)
+                    | ExprNode::Unary(_)
+                    | ExprNode::Like(_)
+                    | ExprNode::Between(_)
+                    | ExprNode::InList(_)
+                    | ExprNode::IsNull(_)
+            ) {
                 return Ok(CollationInfo {
                     collation: "binary".to_string(),
                     charset: "binary".to_string(),
@@ -5703,7 +6030,8 @@ fn expr_between_kind(expr: &ExprNode, scope: &CollationScope) -> Result<Option<B
         }
         ExprNode::Func(func)
             if func.name.eq_ignore_ascii_case("__collate")
-                || func.name.eq_ignore_ascii_case("__convert_using") =>
+                || func.name.eq_ignore_ascii_case("__convert_using")
+                || func.name.eq_ignore_ascii_case("__charset_literal") =>
         {
             match func.args.first() {
                 Some(arg) => expr_between_kind(arg, scope)?,
@@ -5946,22 +6274,37 @@ fn aggregate_collations(
     infos: impl Iterator<Item = Result<CollationInfo>>,
 ) -> Result<CollationInfo> {
     let mut out: Option<CollationInfo> = None;
+    let mut any_operand = false;
+    let mut all_ignorable = true;
     for info in infos {
         let info = info?;
+        any_operand = true;
         if info.is_neutral() {
+            if info.coercibility != COERCIBILITY_IGNORABLE {
+                all_ignorable = false;
+            }
             continue;
         }
+        all_ignorable = false;
         out = Some(match out {
             None => info,
             Some(current) => aggregate_collation_pair(current, info, op)?,
         });
     }
-    Ok(out.unwrap_or_else(|| CollationInfo {
+    if let Some(out) = out {
+        return Ok(out);
+    }
+    // `CONCAT(NULL, NULL)` keeps the ignorable/binary result of its all-NULL
+    // operands; numeric operands alone still use the utf8mb4 fallback.
+    if any_operand && all_ignorable {
+        return Ok(CollationInfo::ignorable());
+    }
+    Ok(CollationInfo {
         collation: "utf8mb4_general_ci".to_string(),
         charset: "utf8mb4".to_string(),
         coercibility: COERCIBILITY_COERCIBLE,
         text: None,
-    }))
+    })
 }
 
 fn aggregate_collation_pair(a: CollationInfo, b: CollationInfo, op: &str) -> Result<CollationInfo> {
@@ -6362,6 +6705,46 @@ fn qualify_expr_table(expr: ExprNode, table: &str) -> ExprNode {
 
 /// Column names visible to `SELECT *` from the FROM/JOIN clause.
 /// `USING (c)` coalesces `c` (emit once from the left spine).
+/// Output column labels of a SELECT list, expanding `*` / `t.*` stars against
+/// the query's FROM schema (bare labels, matching CTE output names).
+pub(crate) fn query_output_column_names(
+    query: &sealdb_parser::ast::SelectStmt,
+    domain: &Domain,
+    current_db: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for field in &query.fields {
+        let wanted = match &field.expr {
+            sealdb_parser::ast::expressions::ExprNode::Column(c) if c.name == "*" => {
+                Some(c.table.as_ref().map(|t| t.to_ascii_lowercase()))
+            }
+            expr if is_star_expr(expr) => Some(None),
+            _ => None,
+        };
+        if let Some(wanted) = wanted {
+            for col in select_from_column_names(query, domain, current_db) {
+                let owner = col
+                    .rsplit_once('.')
+                    .map(|(t, _)| t.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if let Some(wanted) = &wanted
+                    && &owner != wanted
+                {
+                    continue;
+                }
+                out.push(
+                    col.rsplit_once('.')
+                        .map(|(_, n)| n.to_string())
+                        .unwrap_or(col),
+                );
+            }
+        } else {
+            out.push(field_output_name(field));
+        }
+    }
+    out
+}
+
 fn select_from_column_names(
     select: &sealdb_parser::ast::SelectStmt,
     domain: &Domain,
@@ -6380,19 +6763,11 @@ fn select_from_column_names(
         if !cte.col_name_list.is_empty() {
             return cte.col_name_list.clone();
         }
-        let mut out = Vec::new();
-        for field in &cte.query.fields {
-            if is_star_expr(&field.expr) {
-                out.extend(
-                    select_from_column_names(&cte.query, domain, current_db)
-                        .into_iter()
-                        .map(|c| c.rsplit_once('.').map(|(_, n)| n.to_string()).unwrap_or(c)),
-                );
-            } else {
-                out.push(field_output_name(field));
-            }
-        }
-        out
+        let mut query = (*cte.query).clone();
+        // Attach the CTE body scope so `SELECT *` over a preceding sibling CTE
+        // (`tmp2 AS (SELECT tmp1.*, … FROM tmp1)`) can expand its columns.
+        query.with = with.body_scope(name);
+        query_output_column_names(&query, domain, current_db)
     };
     let table_cols = |table: &TableName| -> Vec<String> {
         let (schema, name) = table.qualified(current_db);
@@ -6783,6 +7158,17 @@ fn tidb_projection_field_name(expr: &ExprNode, orig_text: Option<&str>) -> Strin
                 }
             }
         },
+        ExprNode::Func(f) if f.name.eq_ignore_ascii_case("NAME_CONST") && f.args.len() == 2 => {
+            match &f.args[0] {
+                ExprNode::Value(v) => match &v.datum {
+                    sealdb_types::Datum::Bytes(b) => {
+                        String::from_utf8_lossy(b).into_owned()
+                    }
+                    _ => tidb_expr_display_name(inner),
+                },
+                _ => tidb_expr_display_name(inner),
+            }
+        }
         ExprNode::Column(_) => tidb_expr_display_name(inner),
         _ => {
             // Non-literal: TiDB uses field.Text().

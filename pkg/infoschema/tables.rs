@@ -1538,11 +1538,13 @@ fn referential_constraints(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
                         })
                 })
                 .unwrap_or_else(|| "PRIMARY".to_string());
-            let rule = |cascade: bool| {
+            let rule = |cascade: bool, set_null: bool| {
                 if cascade {
                     "CASCADE".to_string()
+                } else if set_null {
+                    "SET NULL".to_string()
                 } else {
-                    "NO ACTION".to_string()
+                    "RESTRICT".to_string()
                 }
             };
             rows.push(vec![
@@ -1553,8 +1555,8 @@ fn referential_constraints(is: &InfoSchema) -> (Vec<String>, Vec<Vec<Datum>>) {
                 bytes(ref_db),
                 bytes(&unique_name),
                 bytes("NONE"),
-                bytes(&rule(fk.on_update_cascade)),
-                bytes(&rule(fk.on_delete_cascade)),
+                bytes(&rule(fk.on_update_cascade, fk.on_update_set_null)),
+                bytes(&rule(fk.on_delete_cascade, fk.on_delete_set_null)),
                 bytes(table.name.o()),
                 bytes(&fk.ref_table),
             ]);

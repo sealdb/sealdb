@@ -527,7 +527,7 @@ fn is_const_expr(expr: &ExprNode) -> bool {
         ExprNode::Value(_) => true,
         ExprNode::Column(_) => false,
         ExprNode::Func(f) => {
-            if is_non_deterministic_func(&f.name) {
+            if is_non_deterministic_func(&f.name) || is_aggregate_function(&f.name) {
                 return false;
             }
             f.args.iter().all(is_const_expr)
@@ -537,6 +537,35 @@ fn is_const_expr(expr: &ExprNode) -> bool {
         ExprNode::Cast(c) => is_const_expr(&c.expr),
         _ => false,
     }
+}
+
+/// Aggregate functions are not foldable constants even when every argument is
+/// a literal (`ORDER BY c` where `c` aliases `count(1)` must still sort).
+fn is_aggregate_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "COUNT"
+            | "SUM"
+            | "AVG"
+            | "MIN"
+            | "MAX"
+            | "GROUP_CONCAT"
+            | "BIT_AND"
+            | "BIT_OR"
+            | "BIT_XOR"
+            | "APPROX_COUNT_DISTINCT"
+            | "VAR_POP"
+            | "VAR_SAMP"
+            | "VARIANCE"
+            | "STD"
+            | "STDDEV"
+            | "STDDEV_POP"
+            | "STDDEV_SAMP"
+            | "JSON_ARRAYAGG"
+            | "JSON_OBJECTAGG"
+            | "ANY_VALUE"
+            | "APPROX_PERCENTILE"
+    )
 }
 
 fn is_non_deterministic_func(name: &str) -> bool {

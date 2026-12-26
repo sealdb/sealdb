@@ -2068,6 +2068,7 @@ dependencies = [
  "sealdb-parser",
  "sealdb-tablecodec",
  "sealdb-types",
+ "sealdb-util",
  "serde_json",
  "thiserror 2.0.21",
 ]

@@ -9,7 +9,7 @@ use sealdb_parser::Parser;
 use sealdb_parser::ast::ddl::TableName;
 use sealdb_parser::ast::expressions::{ColumnNameExpr, ExprNode, ValueExpr};
 use sealdb_parser::ast::{
-    CommonTableExpression, CteMaterialize, ExplainFormat, InsertStmt,
+    CommonTableExpression, CteMaterialize, ExplainFormat, FromItem, InsertStmt,
     IsolationLevel as AstIsolation, PrivilegeType, ResultSetNode, SelectStmt, SetOprStmt,
     SetVarScope, Statement, UserIdentity, WithClause,
 };
@@ -67,6 +67,45 @@ static NEXT_TEMP_TABLE_ID: std::sync::LazyLock<std::sync::atomic::AtomicI64> =
 
 fn next_temp_table_id() -> i64 {
     NEXT_TEMP_TABLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Label set-operation output columns that carry an explicit unified
+/// `DOUBLE(M, D)` / `FLOAT(M, D)` decimal precision, matching TiDB's
+/// `AppendFormatFloat(..., prec, 64)` for `DOUBLE` results with an empty
+/// `Column.Table` (e.g. a UNION over `bigint unsigned` and `double(64, 10)`).
+fn note_setop_float_outputs(
+    set: &SetOprStmt,
+    labels: &[String],
+    is: &InfoSchema,
+    current_db: &str,
+) {
+    let Some(mut types) =
+        sealdb_planner::select_output_field_types(&set.first, current_db, Some(is))
+    else {
+        return;
+    };
+    for (op, select) in &set.rest {
+        if !matches!(
+            op,
+            sealdb_parser::ast::SetOprType::Union | sealdb_parser::ast::SetOprType::UnionAll
+        ) {
+            continue;
+        }
+        let Some(right) =
+            sealdb_planner::select_output_field_types(select, current_db, Some(is))
+        else {
+            return;
+        };
+        let Some(unified) = sealdb_planner::unify_setop_field_types(&types, &right) else {
+            return;
+        };
+        types = unified;
+    }
+    for (label, ft) in labels.iter().zip(&types) {
+        if matches!(ft.tp, sealdb_types::TYPE_DOUBLE | sealdb_types::TYPE_FLOAT) {
+            sealdb_expression::note_float_decimal_output(label, ft.decimal);
+        }
+    }
 }
 
 /// Clears the thread-local temporary table catalog when a statement ends, so
@@ -635,6 +674,10 @@ impl Session {
             // needs the session mode.
             sealdb_parser::set_high_not_precedence(sql_mode_has(&mode, "HIGH_NOT_PRECEDENCE"));
             sealdb_parser::set_oracle_mode(sql_mode_has(&mode, "ORACLE"));
+            sealdb_parser::set_zero_date_modes(
+                sql_mode_has(&mode, "NO_ZERO_DATE"),
+                sql_mode_has(&mode, "NO_ZERO_IN_DATE"),
+            );
             // TiDB decodes the statement text from `character_set_client`
             // before lowering, so identifiers and string literals arrive as
             // UTF-8 (`convert2System` / `convert2Connection`).
@@ -647,6 +690,7 @@ impl Session {
                 sealdb_parser::with_client_charset(&client_charset, || self.parser.parse_sql(sql));
             sealdb_parser::set_high_not_precedence(false);
             sealdb_parser::set_oracle_mode(false);
+            sealdb_parser::set_zero_date_modes(false, false);
             match parsed {
                 Ok(parsed) => parsed,
                 Err(error) => {
@@ -1623,6 +1667,25 @@ impl Session {
         rewrite_temp_table_refs(&mut stmt, &temps, current_db)
     }
 
+    /// Whether `stmt` reads or writes any partitioned table (`GetPartitionInfo`
+    /// non-nil in TiDB): static partition prune mode only makes a query
+    /// un-cacheable when it touches one of these.
+    fn references_partitioned_table(&self, stmt: &Statement, current_db: &str) -> bool {
+        let mut names = Vec::new();
+        collect_table_names(stmt, current_db, &mut names);
+        if names.is_empty() {
+            return false;
+        }
+        let is = self.domain.infoschema();
+        names.iter().any(|qualified| {
+            let (db, table) = qualified
+                .split_once('.')
+                .unwrap_or((current_db, qualified.as_str()));
+            is.table_by_name(db, table)
+                .is_some_and(|info| info.partition.is_some())
+        })
+    }
+
     /// Remove a session-local temporary table entry and its rows.
     fn drop_temp_table_entry(
         &self,
@@ -1698,6 +1761,7 @@ impl Session {
     }
 
     fn execute_one(&self, stmt: &Statement) -> Result<QueryResult> {
+        sealdb_expression::evaluator::reset_rand_statement();
         let result = sealdb_expression::with_statement_now(|| self.execute_one_inner(stmt))?;
         // `EXECUTE` reports the prepared statement's own row count (the inner
         // `execute_one` already recorded it); every other statement records
@@ -2677,7 +2741,8 @@ impl Session {
                     .lock()
                     .expect("session current_db lock")
                     .clone();
-                if let Some(inner) = parse_prepare_template(&self.parser, &prepare.sql) {
+                let prepare_sql = resolve_prepare_from_sql(self, &prepare.sql);
+                if let Some(inner) = parse_prepare_template(&self.parser, &prepare_sql) {
                     let mut is = self.domain.infoschema();
                     self.overlay_temp_tables(&mut is, &db);
                     // A session temporary table shadows a permanent one with
@@ -2696,11 +2761,11 @@ impl Session {
                 // plan is not cached and `SHOW WARNINGS` reports the skip.
                 // Prepared templates keep `?` markers that the parser rejects as
                 // literals; probe from the SQL text (TiDB still resolves CTEs).
-                let warnings = prepared_plan_cache_skip_warnings_sql(self, &prepare.sql, &db);
+                let warnings = prepared_plan_cache_skip_warnings_sql(self, &prepare_sql, &db);
                 self.prepared.lock().expect("session prepared lock").insert(
                     prepare.name.to_ascii_lowercase(),
                     PreparedStmt {
-                        sql: prepare.sql.clone(),
+                        sql: prepare_sql,
                         db: db.clone(),
                         cacheable: warnings.is_empty(),
                     },
@@ -2887,7 +2952,10 @@ impl Session {
                 );
                 let cacheable = prepared_plan_cache_enabled(self)
                     && prepared.cacheable
-                    && !static_prune
+                    // TiDB only rejects static prune mode when the statement
+                    // actually accesses a partitioned table.
+                    && !(static_prune
+                        && self.references_partitioned_table(&inner, &prepared.db))
                     // TiDB never caches a plan that reads a temporary table.
                     && !self.references_temp_table(&inner, &prepared.db);
                 *self.cache_plans.lock().expect("session cache flag lock") = cacheable;
@@ -3729,6 +3797,15 @@ impl Session {
             read_session_sysvar(self, "tidb_opt_fix_control")
                 .is_some_and(|value| sealdb_planner::fix_control_52869_enabled(&value)),
         );
+        sealdb_statistics::range_est::set_allow_zero_est(
+            read_session_sysvar(self, "tidb_opt_fix_control")
+                .is_some_and(|value| sealdb_planner::fix_control_47400_enabled(&value)),
+        );
+        sealdb_planner::set_default_string_match_selectivity(
+            read_session_sysvar(self, "tidb_default_string_match_selectivity")
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .unwrap_or(0.8),
+        );
         // `tidb_opt_join_reorder_through_sel` is likewise per statement: the
         // flag decides whether the `Selection` above a join stays put (and which
         // EXPLAIN shape the `join_reorder2` suite expects).
@@ -3812,6 +3889,7 @@ impl Session {
         // TiDB derives the collation of every string comparison / string
         // function while building the expression tree, so an illegal mix
         // (1267/1271) surfaces before execution.
+        sealdb_expression::clear_json_columns();
         sealdb_executor::validate_statement_collations(&self.domain, stmt, &current_db)?;
         let plan = sealdb_planner::with_inl_join_inner_multi_pattern(
             inl_join_inner_multi_pattern,
@@ -4478,6 +4556,9 @@ impl Session {
             if let Some(select) = stmt.as_select() {
                 sealdb_expression::note_select_float_outputs(select, &qr.columns);
             }
+            if let Statement::SetOpr(set) = stmt {
+                note_setop_float_outputs(set, &qr.columns, &is, &current_db);
+            }
             if !rg_warnings.is_empty() {
                 let mut warnings = rg_warnings;
                 warnings.extend(qr.warnings.iter().cloned());
@@ -4626,6 +4707,9 @@ impl Session {
             }
             _ => false,
         };
+        if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
+            eprintln!("DBGPROBE hit={hit} stmt={source_stmt:?}");
+        }
         *self
             .last_plan_from_cache
             .lock()
@@ -14271,6 +14355,7 @@ fn is_aggregate_func_name(name: &str) -> bool {
             | "APPROX_COUNT_DISTINCT"
             // TiDB builds `any_value` as an aggregate for grouping checks.
             | "ANY_VALUE"
+            | "APPROX_PERCENTILE"
     )
 }
 
@@ -14657,6 +14742,31 @@ fn is_user_var_name(name: &str) -> bool {
 
 fn user_var_key(name: &str) -> String {
     name.trim_start_matches('@').to_ascii_lowercase()
+}
+
+/// `PREPARE name FROM @var`: TiDB reads the user variable and prepares its
+/// string value. The parser stops at the `@var` token, so resolve it here.
+fn resolve_prepare_from_sql(session: &Session, sql: &str) -> String {
+    let trimmed = sql.trim();
+    if !is_user_var_name(trimmed) {
+        return sql.to_string();
+    }
+    let rest = &trimmed[1..];
+    if rest.is_empty()
+        || !rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.')
+    {
+        return sql.to_string();
+    }
+    let vars = session.user_vars.lock().expect("session user vars lock");
+    match vars.get(&user_var_key(trimmed)) {
+        Some(value) => match value {
+            sealdb_types::Datum::Null => String::new(),
+            other => other.display(),
+        },
+        None => String::new(),
+    }
 }
 
 /// Evaluate an integer expression accepted as a `SET` numeric value, e.g.
@@ -15265,7 +15375,15 @@ fn eval_set_value(
     }
     let collation = sealdb_executor::derive_expr_collation(raw);
     let expr = subst_user_vars_in_expr(session, raw);
-    Ok((sealdb_expression::eval_expr(&expr)?, collation))
+    let current_db = session
+        .current_db
+        .lock()
+        .expect("session current_db lock")
+        .clone();
+    let datum = sealdb_expression::with_current_db(current_db.as_str(), || {
+        sealdb_expression::eval_expr(&expr)
+    })?;
+    Ok((datum, collation))
 }
 
 fn parse_set_literal(value: &str) -> sealdb_types::Datum {
@@ -15911,7 +16029,12 @@ fn div_by_zero_mode(
     }
     if !flag("ERROR_FOR_DIVISION_BY_ZERO") {
         sealdb_expression::DivByZeroMode::Ignore
-    } else if strict {
+    } else if strict
+        && !matches!(
+            stmt,
+            sealdb_parser::ast::Statement::Insert(insert) if insert.ignore
+        )
+    {
         sealdb_expression::DivByZeroMode::Error
     } else {
         sealdb_expression::DivByZeroMode::Warn
@@ -16463,12 +16586,38 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                 if value.eq_ignore_ascii_case("DEFAULT") {
                     sealdb_expression::set_session_timestamp(None);
                 } else {
-                    let secs = value.trim().parse::<f64>().map_err(|_| {
+                    let bad = || {
                         sealdb_errno::Error::new(
                             sealdb_errno::ERR_WRONG_ARGUMENTS,
                             format!("Variable 'timestamp' can't be set to the value of '{value}'"),
                         )
-                    })?;
+                    };
+                    let secs = if let Ok(secs) = value.trim().parse::<f64>() {
+                        secs
+                    } else if let Ok(expr) =
+                        sealdb_parser::sqlparser_bridge::lower::parse_expr(value.trim())
+                    {
+                        let tz = session
+                            .time_zone
+                            .lock()
+                            .expect("session time zone lock")
+                            .clone();
+                        let datum = sealdb_expression::with_time_zone(tz, || {
+                            sealdb_expression::eval_expr(&expr)
+                        })
+                        .map_err(|_| bad())?;
+                        match datum {
+                            sealdb_types::Datum::I64(v) => v as f64,
+                            sealdb_types::Datum::U64(v) => v as f64,
+                            sealdb_types::Datum::F64(v) => v,
+                            sealdb_types::Datum::Decimal(d) => {
+                                d.to_f64().map_err(|_| bad())?
+                            }
+                            _ => return Err(bad()),
+                        }
+                    } else {
+                        return Err(bad());
+                    };
                     sealdb_expression::set_session_timestamp(Some(secs.floor() as i64));
                 }
             }
@@ -17501,6 +17650,26 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                         1231,
                         format!("Variable '{name}' can't be set to the value of '{value}'"),
                     ));
+                }
+            }
+            // MySQL session RNG state seeds used by `RAND()`.
+            "rand_seed1" | "rand_seed2" => {
+                if value.eq_ignore_ascii_case("DEFAULT") {
+                    record_value = "0".to_string();
+                } else {
+                    let parsed: i64 = value.trim().parse().map_err(|_| {
+                        sealdb_errno::Error::new(
+                            1232,
+                            format!("Variable '{name}' can't be set to the value of '{value}'"),
+                        )
+                    })?;
+                    let seed = parsed as u32;
+                    if name == "rand_seed1" {
+                        sealdb_expression::evaluator::set_rand_seed1(seed);
+                    } else {
+                        sealdb_expression::evaluator::set_rand_seed2(seed);
+                    }
+                    record_value = seed.to_string();
                 }
             }
             // TiDB `removedSysVars`: the assignment is silently accepted.
@@ -18653,6 +18822,14 @@ fn system_var_result(session: &Session, stmt: &Statement) -> Result<Option<Query
                                     literal_field_name(&v.datum)
                                 });
                             trim_literal_leading_non_graphic(&text)
+                        } else if let sealdb_types::Datum::Decimal(_) = &v.datum
+                            && let Some(text) = field.orig_text.as_deref().map(str::trim)
+                            && !text.is_empty()
+                            && text
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-'))
+                        {
+                            text.to_string()
                         } else {
                             literal_field_name(&v.datum)
                         }
@@ -20295,6 +20472,7 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
     ),
     ("default_week_format", "0", VarKind::Text),
     ("group_concat_max_len", "1024", VarKind::Text),
+    ("information_schema_stats_expiry", "86400", VarKind::Text),
     ("init_connect", "", VarKind::Text),
     ("innodb_default_row_format", "dynamic", VarKind::Text),
     ("innodb_file_format", "Barracuda", VarKind::Text),
@@ -23517,6 +23695,21 @@ fn expand_views(
                     format!("The target table {cte} of the UPDATE is not updatable"),
                 ));
             }
+            if let Some(with) = update.with.as_mut() {
+                expand_views_in_with(with, is, current_db, view_priv, &mut Vec::new())?;
+            }
+            for item in &mut update.list {
+                expand_views_in_expr(&mut item.expr, is, current_db, view_priv, &mut Vec::new())?;
+            }
+            if let Some(selection) = update.selection.as_mut() {
+                expand_views_in_expr(selection, is, current_db, view_priv, &mut Vec::new())?;
+            }
+            if let Some(join) = update.join.as_mut() {
+                expand_views_in_expr(&mut join.on, is, current_db, view_priv, &mut Vec::new())?;
+            }
+            for join in &mut update.additional_joins {
+                expand_views_in_expr(&mut join.on, is, current_db, view_priv, &mut Vec::new())?;
+            }
         }
         Statement::Delete(delete) => {
             if delete.join.is_none()
@@ -23527,6 +23720,18 @@ fn expand_views(
                     sealdb_errno::ERR_NON_UPDATABLE_TABLE,
                     format!("The target table {cte} of the DELETE is not updatable"),
                 ));
+            }
+            if let Some(with) = delete.with.as_mut() {
+                expand_views_in_with(with, is, current_db, view_priv, &mut Vec::new())?;
+            }
+            if let Some(selection) = delete.selection.as_mut() {
+                expand_views_in_expr(selection, is, current_db, view_priv, &mut Vec::new())?;
+            }
+            if let Some(join) = delete.join.as_mut() {
+                expand_views_in_expr(&mut join.on, is, current_db, view_priv, &mut Vec::new())?;
+            }
+            for join in &mut delete.additional_joins {
+                expand_views_in_expr(&mut join.on, is, current_db, view_priv, &mut Vec::new())?;
             }
         }
         Statement::SetOpr(set) => {
@@ -23572,6 +23777,134 @@ fn view_target(name: &str, is: &InfoSchema, current_db: &str) -> Option<String> 
         .map(|_| table)
 }
 
+fn expand_views_in_with(
+    with: &mut WithClause,
+    is: &InfoSchema,
+    current_db: &str,
+    view_priv: &ViewPrivCtx<'_>,
+    chain: &mut Vec<String>,
+) -> Result<()> {
+    for cte in &mut with.ctes {
+        expand_views_in_select(&mut cte.query, is, current_db, view_priv, chain)?;
+        for (_, arm) in &mut cte.set_rest {
+            expand_views_in_select(arm, is, current_db, view_priv, chain)?;
+        }
+        if let Some((_, rec)) = cte.recursive.as_mut() {
+            expand_views_in_select(rec, is, current_db, view_priv, chain)?;
+        }
+        for (_, rec) in &mut cte.recursive_rest {
+            expand_views_in_select(rec, is, current_db, view_priv, chain)?;
+        }
+    }
+    Ok(())
+}
+
+fn expand_views_in_result_set(
+    query: &mut sealdb_parser::ast::ResultSetNode,
+    is: &InfoSchema,
+    current_db: &str,
+    view_priv: &ViewPrivCtx<'_>,
+    chain: &mut Vec<String>,
+) -> Result<()> {
+    match query {
+        sealdb_parser::ast::ResultSetNode::Select(select) => {
+            expand_views_in_select(select, is, current_db, view_priv, chain)
+        }
+        sealdb_parser::ast::ResultSetNode::SetOpr(set) => {
+            if let Some(with) = set.with.as_mut() {
+                expand_views_in_with(with, is, current_db, view_priv, chain)?;
+            }
+            expand_views_in_select(&mut set.first, is, current_db, view_priv, chain)?;
+            for (_, arm) in &mut set.rest {
+                expand_views_in_select(arm, is, current_db, view_priv, chain)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn expand_views_in_expr(
+    expr: &mut ExprNode,
+    is: &InfoSchema,
+    current_db: &str,
+    view_priv: &ViewPrivCtx<'_>,
+    chain: &mut Vec<String>,
+) -> Result<()> {
+    match expr {
+        ExprNode::Binary(b) => {
+            expand_views_in_expr(&mut b.left, is, current_db, view_priv, chain)?;
+            expand_views_in_expr(&mut b.right, is, current_db, view_priv, chain)?;
+        }
+        ExprNode::Unary(u) => {
+            expand_views_in_expr(&mut u.expr, is, current_db, view_priv, chain)?;
+        }
+        ExprNode::Func(f) => {
+            for arg in &mut f.args {
+                expand_views_in_expr(arg, is, current_db, view_priv, chain)?;
+            }
+        }
+        ExprNode::Cast(c) => {
+            expand_views_in_expr(&mut c.expr, is, current_db, view_priv, chain)?;
+        }
+        ExprNode::Exists(e) => {
+            expand_views_in_result_set(&mut e.query, is, current_db, view_priv, chain)?;
+        }
+        ExprNode::InSubquery(i) => {
+            expand_views_in_expr(&mut i.expr, is, current_db, view_priv, chain)?;
+            expand_views_in_result_set(&mut i.query, is, current_db, view_priv, chain)?;
+        }
+        ExprNode::InList(l) => {
+            expand_views_in_expr(&mut l.expr, is, current_db, view_priv, chain)?;
+            for item in &mut l.list {
+                expand_views_in_expr(item, is, current_db, view_priv, chain)?;
+            }
+        }
+        ExprNode::Between(b) => {
+            expand_views_in_expr(&mut b.expr, is, current_db, view_priv, chain)?;
+            expand_views_in_expr(&mut b.low, is, current_db, view_priv, chain)?;
+            expand_views_in_expr(&mut b.high, is, current_db, view_priv, chain)?;
+        }
+        ExprNode::Like(l) => {
+            expand_views_in_expr(&mut l.expr, is, current_db, view_priv, chain)?;
+            expand_views_in_expr(&mut l.pattern, is, current_db, view_priv, chain)?;
+        }
+        ExprNode::IsNull(i) => {
+            expand_views_in_expr(&mut i.expr, is, current_db, view_priv, chain)?;
+        }
+        ExprNode::Case(c) => {
+            if let Some(operand) = c.operand.as_mut() {
+                expand_views_in_expr(operand, is, current_db, view_priv, chain)?;
+            }
+            for (when, then) in &mut c.when_then {
+                expand_views_in_expr(when, is, current_db, view_priv, chain)?;
+                expand_views_in_expr(then, is, current_db, view_priv, chain)?;
+            }
+            if let Some(else_expr) = c.else_expr.as_mut() {
+                expand_views_in_expr(else_expr, is, current_db, view_priv, chain)?;
+            }
+        }
+        ExprNode::ScalarSubquery(s) => {
+            expand_views_in_result_set(&mut s.query, is, current_db, view_priv, chain)?;
+        }
+        ExprNode::QuantifiedCmp(q) => {
+            expand_views_in_expr(&mut q.expr, is, current_db, view_priv, chain)?;
+            expand_views_in_result_set(&mut q.query, is, current_db, view_priv, chain)?;
+        }
+        ExprNode::Window(w) => {
+            for arg in &mut w.args {
+                expand_views_in_expr(arg, is, current_db, view_priv, chain)?;
+            }
+        }
+        ExprNode::Row(r) => {
+            for item in &mut r.exprs {
+                expand_views_in_expr(item, is, current_db, view_priv, chain)?;
+            }
+        }
+        ExprNode::Value(_) | ExprNode::Column(_) => {}
+    }
+    Ok(())
+}
+
 fn expand_views_in_select(
     select: &mut SelectStmt,
     is: &InfoSchema,
@@ -23580,15 +23913,42 @@ fn expand_views_in_select(
     chain: &mut Vec<String>,
 ) -> Result<()> {
     if let Some(with) = select.with.as_mut() {
-        for cte in &mut with.ctes {
-            expand_views_in_select(&mut cte.query, is, current_db, view_priv, chain)?;
-            for (_, arm) in &mut cte.set_rest {
-                expand_views_in_select(arm, is, current_db, view_priv, chain)?;
-            }
-            if let Some((_, rec)) = cte.recursive.as_mut() {
-                expand_views_in_select(rec, is, current_db, view_priv, chain)?;
-            }
+        expand_views_in_with(with, is, current_db, view_priv, chain)?;
+    }
+    for field in &mut select.fields {
+        expand_views_in_expr(&mut field.expr, is, current_db, view_priv, chain)?;
+    }
+    if let Some(selection) = select.selection.as_mut() {
+        expand_views_in_expr(selection, is, current_db, view_priv, chain)?;
+    }
+    for expr in &mut select.group_by {
+        expand_views_in_expr(expr, is, current_db, view_priv, chain)?;
+    }
+    if let Some(having) = select.having.as_mut() {
+        expand_views_in_expr(having, is, current_db, view_priv, chain)?;
+    }
+    for item in &mut select.order_by {
+        expand_views_in_expr(&mut item.expr, is, current_db, view_priv, chain)?;
+    }
+    for join in &mut select.joins {
+        expand_views_in_expr(&mut join.on, is, current_db, view_priv, chain)?;
+    }
+    fn expand_from_item_views(
+        item: &mut FromItem,
+        is: &InfoSchema,
+        current_db: &str,
+        view_priv: &ViewPrivCtx<'_>,
+        chain: &mut Vec<String>,
+    ) -> Result<()> {
+        if let FromItem::Join { left, right, on, .. } = item {
+            expand_from_item_views(left, is, current_db, view_priv, chain)?;
+            expand_from_item_views(right, is, current_db, view_priv, chain)?;
+            expand_views_in_expr(on, is, current_db, view_priv, chain)?;
         }
+        Ok(())
+    }
+    if let Some(item) = select.from_item.as_mut() {
+        expand_from_item_views(item, is, current_db, view_priv, chain)?;
     }
     let refs: Vec<TableName> = select.join_tables().into_iter().cloned().collect();
     for table in refs {
@@ -25242,21 +25602,34 @@ fn map_statement_tables(stmt: &mut Statement, map: &mut dyn FnMut(&mut TableName
     match stmt {
         Statement::Select(select) => map_select_with_ctes(select, map),
         Statement::SetOpr(set) => {
-            map_select_with_ctes(&mut set.first, map);
+            let cte_names = map_statement_ctes(&mut set.with, map);
+            map_select_with_outer_ctes(&mut set.first, &cte_names, map);
             for (_, arm) in &mut set.rest {
-                map_select_with_ctes(arm, map);
+                map_select_with_outer_ctes(arm, &cte_names, map);
             }
         }
         Statement::Insert(insert) => {
             let cte_names = map_statement_ctes(&mut insert.with, map);
             map(&mut insert.table);
             if let Some(select) = insert.select.as_deref_mut() {
-                map_select_tables(select, &cte_names, map);
+                if insert.with.is_some() {
+                    map_select_with_outer_ctes(select, &cte_names, map);
+                } else {
+                    map_select_with_ctes(select, map);
+                }
             }
             if let Some(set) = insert.select_set.as_deref_mut() {
-                map_select_tables(&mut set.first, &cte_names, map);
-                for (_, arm) in &mut set.rest {
-                    map_select_tables(arm, &cte_names, map);
+                if insert.with.is_some() {
+                    map_select_tables(&mut set.first, &cte_names, map);
+                    for (_, arm) in &mut set.rest {
+                        map_select_tables(arm, &cte_names, map);
+                    }
+                } else {
+                    let set_ctes = map_statement_ctes(&mut set.with, map);
+                    map_select_with_outer_ctes(&mut set.first, &set_ctes, map);
+                    for (_, arm) in &mut set.rest {
+                        map_select_with_outer_ctes(arm, &set_ctes, map);
+                    }
                 }
             }
         }
@@ -25362,7 +25735,18 @@ fn map_select_tables(
 /// Recurse into a SELECT's nested `WITH` (sibling CTE scoping), then map the
 /// outer SELECT.
 fn map_select_with_ctes(select: &mut SelectStmt, map: &mut dyn FnMut(&mut TableName)) {
-    let cte_names = map_statement_ctes(&mut select.with, map);
+    map_select_with_outer_ctes(select, &[], map);
+}
+
+/// Map a SELECT whose CTE bodies and body see `outer` CTE names in addition to
+/// the ones its own `WITH` clause defines.
+fn map_select_with_outer_ctes(
+    select: &mut SelectStmt,
+    outer: &[String],
+    map: &mut dyn FnMut(&mut TableName),
+) {
+    let mut cte_names = outer.to_vec();
+    cte_names.extend(map_statement_ctes_with_outer(&mut select.with, outer, map));
     map_select_tables(select, &cte_names, map);
 }
 
@@ -25372,20 +25756,30 @@ fn map_statement_ctes(
     with: &mut Option<WithClause>,
     map: &mut dyn FnMut(&mut TableName),
 ) -> Vec<String> {
+    map_statement_ctes_with_outer(with, &[], map)
+}
+
+fn map_statement_ctes_with_outer(
+    with: &mut Option<WithClause>,
+    outer: &[String],
+    map: &mut dyn FnMut(&mut TableName),
+) -> Vec<String> {
+    let mut visible = outer.to_vec();
     let mut cte_names = Vec::new();
     if let Some(with) = with.as_mut() {
         for cte in &mut with.ctes {
             // Nested WITH bodies see only preceding sibling CTE names.
-            map_select_tables(cte.query.as_mut(), &cte_names, map);
+            map_select_with_outer_ctes(cte.query.as_mut(), &visible, map);
             for (_, arm) in &mut cte.set_rest {
-                map_select_tables(arm, &cte_names, map);
+                map_select_with_outer_ctes(arm, &visible, map);
             }
             if let Some((_, rec)) = cte.recursive.as_mut() {
                 // Recursive arm may self-ref this CTE.
-                let mut with_self = cte_names.clone();
+                let mut with_self = visible.clone();
                 with_self.push(cte.name.clone());
-                map_select_tables(rec, &with_self, map);
+                map_select_with_outer_ctes(rec, &with_self, map);
             }
+            visible.push(cte.name.clone());
             cte_names.push(cte.name.clone());
         }
     }

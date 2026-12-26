@@ -1057,18 +1057,108 @@ impl Executor for ShowExec {
                                 ]);
                             }
                         }
-                        for (index_name, index) in &table_stats.indices {
-                            for (value, count) in &index.topn {
+                        for (index_name, index_stats) in &table_stats.indices {
+                            let index_info = table
+                                .indices
+                                .iter()
+                                .find(|index| index.name.o().eq_ignore_ascii_case(index_name));
+                            for (value, count) in &index_stats.topn {
+                                let rendered = index_info
+                                    .map(|index| stats_index_value(value, index, &table))
+                                    .unwrap_or_else(|| String::from_utf8_lossy(value).into_owned());
                                 rows.push(vec![
                                     Datum::Bytes(db_name.as_bytes().to_vec()),
                                     Datum::Bytes(table_name.as_bytes().to_vec()),
                                     Datum::Bytes(Vec::new()),
                                     Datum::Bytes(index_name.as_bytes().to_vec()),
                                     Datum::I64(1),
-                                    Datum::Bytes(value.clone()),
+                                    Datum::Bytes(rendered.into_bytes()),
                                     Datum::I64(*count as i64),
                                 ]);
                             }
+                        }
+                    }
+                }
+                self.rows = rows;
+                self.apply_where_filter()?;
+            }
+            ShowStmtKind::StatsBuckets => {
+                self.schema = [
+                    "Db_name",
+                    "Table_name",
+                    "Partition_name",
+                    "Column_name",
+                    "Is_index",
+                    "Bucket_id",
+                    "Count",
+                    "Repeats",
+                    "Lower_Bound",
+                    "Upper_Bound",
+                    "Ndv",
+                ]
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect();
+                let stats = self.domain.stats();
+                let mut rows = Vec::new();
+                for db in is.all_schemas() {
+                    let db_name = db.name.o().to_string();
+                    if db_name.eq_ignore_ascii_case("information_schema")
+                        || db_name.eq_ignore_ascii_case("mysql")
+                    {
+                        continue;
+                    }
+                    for table in is.schema_tables(&db_name) {
+                        let table_name = table.name.o().to_string();
+                        let Some(table_stats) = stats.raw_table(&db_name, &table_name) else {
+                            continue;
+                        };
+                        match table.partition.as_ref().filter(|part| part.enable) {
+                            Some(part) => {
+                                push_stats_bucket_rows(
+                                    &mut rows,
+                                    &db_name,
+                                    &table_name,
+                                    "global",
+                                    &table,
+                                    &table_stats.columns,
+                                    &table_stats.indices,
+                                    true,
+                                );
+                                for def in &part.definitions {
+                                    let partition_name = def.name.o().to_string();
+                                    let partition_stats = table_stats
+                                        .partitions
+                                        .iter()
+                                        .find(|stats| stats.id == def.id);
+                                    let empty_columns = Vec::new();
+                                    let empty_indices = Vec::new();
+                                    push_stats_bucket_rows(
+                                        &mut rows,
+                                        &db_name,
+                                        &table_name,
+                                        &partition_name,
+                                        &table,
+                                        partition_stats
+                                            .map(|stats| &stats.columns)
+                                            .unwrap_or(&empty_columns),
+                                        partition_stats
+                                            .map(|stats| &stats.indices)
+                                            .unwrap_or(&empty_indices),
+                                        false,
+                                    );
+                                }
+                            }
+                            None => push_stats_bucket_rows(
+                                &mut rows,
+                                &db_name,
+                                &table_name,
+                                "",
+                                &table,
+                                &table_stats.columns,
+                                &table_stats.indices,
+                                true,
+                            ),
                         }
                     }
                 }
@@ -2244,6 +2334,244 @@ fn push_stats_histogram_rows(
             0.0,
             topn_mem,
         ));
+    }
+}
+
+fn push_stats_bucket_rows(
+    rows: &mut Vec<Vec<Datum>>,
+    db: &str,
+    table: &str,
+    partition: &str,
+    info: &TableInfo,
+    columns: &[(String, sealdb_statistics::ColumnStats)],
+    indices: &[(String, sealdb_statistics::IndexStats)],
+    include_special: bool,
+) {
+    for (name, column) in columns {
+        let Some(histogram) = column.histogram.as_ref() else {
+            continue;
+        };
+        for (bucket_id, bucket) in histogram.buckets.iter().enumerate() {
+            rows.push(vec![
+                Datum::Bytes(db.as_bytes().to_vec()),
+                Datum::Bytes(table.as_bytes().to_vec()),
+                Datum::Bytes(partition.as_bytes().to_vec()),
+                Datum::Bytes(name.as_bytes().to_vec()),
+                Datum::I64(0),
+                Datum::I64(bucket_id as i64),
+                Datum::I64(bucket.count as i64),
+                Datum::I64(bucket.repeats as i64),
+                Datum::Bytes(bucket.lower.as_bytes().to_vec()),
+                Datum::Bytes(bucket.upper.as_bytes().to_vec()),
+                Datum::I64(0),
+            ]);
+        }
+    }
+    for index in &info.indices {
+        if index.state != sealdb_meta::STATE_PUBLIC {
+            continue;
+        }
+        let special = is_special_global_index(info, index);
+        if special && !include_special {
+            continue;
+        }
+        let Some((_, stats)) = indices
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(index.name.o()))
+            .filter(|(_, stats)| !stats.placeholder)
+        else {
+            continue;
+        };
+        let Some(histogram) = stats.histogram.as_ref() else {
+            continue;
+        };
+        for (bucket_id, bucket) in histogram.buckets.iter().enumerate() {
+            let lower = stats_index_value(&bucket.lower, index, info);
+            let upper = stats_index_value(&bucket.upper, index, info);
+            rows.push(vec![
+                Datum::Bytes(db.as_bytes().to_vec()),
+                Datum::Bytes(table.as_bytes().to_vec()),
+                Datum::Bytes(partition.as_bytes().to_vec()),
+                Datum::Bytes(index.name.o().as_bytes().to_vec()),
+                Datum::I64(1),
+                Datum::I64(bucket_id as i64),
+                Datum::I64(bucket.count as i64),
+                Datum::I64(bucket.repeats as i64),
+                Datum::Bytes(lower.into_bytes()),
+                Datum::Bytes(upper.into_bytes()),
+                Datum::I64(0),
+            ]);
+        }
+    }
+}
+
+/// Decode the `codec.EncodeKey` bytes stored in an index TopN entry or
+/// histogram bucket bound and render them the way TiDB's `SHOW STATS_TOPN`
+/// / `SHOW STATS_BUCKETS` prints index keys.
+fn stats_index_value(encoded: &[u8], index: &sealdb_meta::IndexInfo, table: &TableInfo) -> String {
+    let mut rest = encoded;
+    let mut parts = Vec::with_capacity(index.columns.len());
+    for part in &index.columns {
+        let column = table
+            .columns
+            .iter()
+            .find(|column| column.name.o().eq_ignore_ascii_case(part.name.o()));
+        let Some(column) = column else {
+            return String::from_utf8_lossy(encoded).into_owned();
+        };
+        match decode_stats_index_datum(rest, &column.field_type) {
+            Some((next, datum)) => {
+                parts.push(datum.display());
+                rest = next;
+            }
+            None => return String::from_utf8_lossy(encoded).into_owned(),
+        }
+    }
+    if parts.len() == 1 {
+        parts.pop().unwrap_or_default()
+    } else {
+        format!("({})", parts.join(", "))
+    }
+}
+
+fn decode_stats_index_datum<'a>(
+    rest: &'a [u8],
+    field_type: &sealdb_types::FieldType,
+) -> Option<(&'a [u8], Datum)> {
+    let (&marker, mut rest) = rest.split_first()?;
+    match marker {
+        0x00 => Some((rest, Datum::Null)),
+        0x01 => {
+            if field_type.tp == sealdb_types::TYPE_BIT {
+                // BIT columns are encoded as the raw big-endian bytes.
+                return Some((&[], Datum::Bit(rest.to_vec())));
+            }
+            let (next, bytes) = sealdb_util::codec::decode_bytes(rest, false).ok()?;
+            Some((next, Datum::Bytes(bytes)))
+        }
+        0x02 => {
+            let bytes: [u8; 8] = rest.get(..8)?.try_into().ok()?;
+            rest = &rest[8..];
+            Some((rest, Datum::F64(f64::from_bits(u64::from_be_bytes(bytes)))))
+        }
+        0x03 => {
+            let bytes: [u8; 8] = rest.get(..8)?.try_into().ok()?;
+            rest = &rest[8..];
+            let raw = u64::from_be_bytes(bytes) ^ 0x8000_0000_0000_0000;
+            let value = raw as i64;
+            if field_type.tp == sealdb_types::TYPE_ENUM {
+                return Some((
+                    rest,
+                    Datum::Enum(sealdb_types::EnumValue::new(
+                        field_type.enum_set_label(value as u64),
+                        value as u64,
+                    )),
+                ));
+            }
+            if field_type.tp == sealdb_types::TYPE_YEAR {
+                return Some((rest, Datum::Year(value)));
+            }
+            Some((rest, Datum::I64(value)))
+        }
+        0x04 => {
+            let bytes: [u8; 8] = rest.get(..8)?.try_into().ok()?;
+            rest = &rest[8..];
+            let raw = u64::from_be_bytes(bytes);
+            if matches!(
+                field_type.tp,
+                sealdb_types::TYPE_DATE
+                    | sealdb_types::TYPE_DATETIME
+                    | sealdb_types::TYPE_TIMESTAMP
+                    | sealdb_types::TYPE_DURATION
+            ) {
+                let mut time = sealdb_types::Time::from_packed_u64(raw);
+                time.tp = match field_type.tp {
+                    sealdb_types::TYPE_DATE => sealdb_types::TimeType::Date,
+                    sealdb_types::TYPE_DATETIME => sealdb_types::TimeType::Datetime,
+                    sealdb_types::TYPE_TIMESTAMP => sealdb_types::TimeType::Timestamp,
+                    _ => sealdb_types::TimeType::Time,
+                };
+                return Some((rest, Datum::Time(time)));
+            }
+            Some((rest, Datum::U64(raw)))
+        }
+        0x05 => {
+            let bytes: [u8; 8] = rest.get(..8)?.try_into().ok()?;
+            rest = &rest[8..];
+            let flipped = u64::from_be_bytes(bytes);
+            let bits = if flipped & 0x8000_0000_0000_0000 != 0 {
+                flipped ^ 0x8000_0000_0000_0000
+            } else {
+                !flipped
+            };
+            Some((rest, Datum::F64(f64::from_bits(bits))))
+        }
+        0x06 => {
+            let precision = *rest.first()? as usize;
+            let scale = *rest.get(1)? as usize;
+            rest = &rest[2..];
+            let intg = precision.saturating_sub(scale);
+            let words_int = intg / 9;
+            let dig_int = intg - words_int * 9;
+            let words_frac = scale / 9;
+            let dig_frac = scale - words_frac * 9;
+            const DIG2BYTES: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
+            let total = DIG2BYTES[dig_int]
+                + words_int * 4
+                + words_frac * 4
+                + DIG2BYTES[dig_frac];
+            let mut payload = rest.get(..total)?.to_vec();
+            rest = &rest[total..];
+            let negative = payload.first().is_some_and(|byte| byte & 0x80 == 0);
+            if let Some(first) = payload.first_mut() {
+                *first ^= 0x80;
+            }
+            if negative {
+                for byte in &mut payload {
+                    *byte ^= 0xff;
+                }
+            }
+            let mut offset = 0usize;
+            let mut int_text = String::new();
+            let mut frac_text = String::new();
+            let read_group = |payload: &[u8], offset: &mut usize, width: usize| -> u32 {
+                let nbytes = DIG2BYTES[width];
+                let mut value = 0u32;
+                for byte in &payload[*offset..*offset + nbytes] {
+                    value = (value << 8) | u32::from(*byte);
+                }
+                *offset += nbytes;
+                value
+            };
+            if dig_int > 0 {
+                let value = read_group(&payload, &mut offset, dig_int);
+                int_text.push_str(&format!("{value:0dig_int$}"));
+            }
+            for _ in 0..words_int {
+                let value = read_group(&payload, &mut offset, 9);
+                int_text.push_str(&format!("{value:09}"));
+            }
+            for _ in 0..words_frac {
+                let value = read_group(&payload, &mut offset, 9);
+                frac_text.push_str(&format!("{value:09}"));
+            }
+            if dig_frac > 0 {
+                let value = read_group(&payload, &mut offset, dig_frac);
+                let width = dig_frac;
+                frac_text.push_str(&format!("{value:0width$}"));
+            }
+            let int_text = int_text.trim_start_matches('0');
+            let int_text = if int_text.is_empty() { "0" } else { int_text };
+            let sign = if negative { "-" } else { "" };
+            let numeric = if scale == 0 {
+                format!("{sign}{int_text}")
+            } else {
+                format!("{sign}{int_text}.{frac_text}")
+            };
+            let decimal = sealdb_types::MyDecimal::parse(&numeric).ok()?;
+            Some((rest, Datum::Decimal(decimal)))
+        }
+        _ => None,
     }
 }
 

@@ -40,6 +40,8 @@ pub struct GroupConcat {
     rows: Vec<(Vec<Datum>, Vec<u8>)>,
     seen: HashSet<Vec<u8>>,
     collations: Vec<CollateMode>,
+    /// Argument label TiDB prints in warning 1260 (`db.table.col`).
+    label: String,
 }
 
 impl GroupConcat {
@@ -52,7 +54,13 @@ impl GroupConcat {
             rows: Vec::new(),
             seen: HashSet::new(),
             collations: Vec::new(),
+            label: String::new(),
         }
+    }
+
+    pub fn with_label(mut self, label: String) -> Self {
+        self.label = label;
+        self
     }
 
     pub fn with_shape(mut self, separator: Option<String>, arg_count: usize) -> Self {
@@ -207,7 +215,11 @@ impl AggFunc for GroupConcat {
         let max_len = group_concat_max_len();
         if out.len() > max_len {
             out.truncate(max_len);
-            note_warning(1260, "Row 1 was cut by GROUP_CONCAT()");
+            let message = format!("Some rows were cut by GROUPCONCAT({})", self.label);
+            if sealdb_expression::evaluator::strict_dml() {
+                return Err(sealdb_errno::Error::new(1260, message));
+            }
+            note_warning(1260, message);
         }
         Ok(Datum::Bytes(out))
     }

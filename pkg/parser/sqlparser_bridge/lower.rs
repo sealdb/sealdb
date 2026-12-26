@@ -237,7 +237,7 @@ use sealdb_errno::{
     ERR_INCORRECT_USAGE, ERR_INVALID_DEFAULT, ERR_INVALID_LATERAL_JOIN, ERR_PARSE_ERROR,
     ERR_PRIMARY_KEY_ON_EXPR_COLUMN, ERR_TABLE_MUST_HAVE_COLUMNS,
     ERR_TABLE_OPTION_INSERT_METHOD_UNSUPPORTED, ERR_TABLE_OPTION_UNION_UNSUPPORTED,
-    ERR_TOO_BIG_PRECISION, ERR_TTL_MULTI_SCHEMA_CHANGE, ERR_TTL_NO_CONFIG, ERR_TTL_TEMPORARY_TABLE,
+    ERR_M_BIGGER_THAN_D, ERR_TOO_BIG_PRECISION, ERR_TTL_MULTI_SCHEMA_CHANGE, ERR_TTL_NO_CONFIG, ERR_TTL_TEMPORARY_TABLE,
     ERR_UNKNOWN_CHARACTER_SET, ERR_UNKNOWN_ERROR, ERR_UNSUPPORTED, ERR_UNSUPPORTED_DDL_OPERATION,
     Error, Result,
 };
@@ -771,15 +771,18 @@ fn rewrite_trim_missing_pattern(sql: &str) -> String {
             out.push(quote as char);
             i += 1;
             while i < bytes.len() {
-                out.push(bytes[i] as char);
-                if bytes[i] == b'\\' && quote != b'`' && i + 1 < bytes.len() {
-                    i += 1;
-                    out.push(bytes[i] as char);
-                } else if bytes[i] == quote {
-                    i += 1;
-                    break;
+                let ch = sql[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\\' && quote != b'`' && i < bytes.len() {
+                    i = push_sql_char(&mut out, sql, i);
+                } else if ch as u32 == u32::from(quote) {
+                    if i < bytes.len() && bytes[i] == quote {
+                        i = push_sql_char(&mut out, sql, i);
+                    } else {
+                        break;
+                    }
                 }
-                i += 1;
             }
             continue;
         }
@@ -841,7 +844,12 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     // inline column suffix it is a syntax error while a secondary index gets
     // 8200. Validate on the original text so the reported position matches.
     validate_create_table_clustered_suffix(sql)?;
+    reject_dot_numeric_alias_trailing(sql)?;
     let (rewritten, pessimistic_flags) = rewrite_begin_pessimistic(sql);
+    // MySQL/TiDB allow identifiers that begin with digits (`1e`, `99e`);
+    // sqlparser mis-tokenizes a trailing `e` as the start of an exponent. Quote
+    // such tokens as identifiers before parsing.
+    let rewritten = rewrite_numeric_prefixed_identifiers(&rewritten);
     // MySQL `SET @v := expr`: sqlparser's SET grammar only knows `=` / `TO`.
     let rewritten = rewrite_set_assign_operator(&rewritten);
     // MySQL `SET CHARACTER SET <charset>` (no sqlparser grammar).
@@ -877,6 +885,13 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_charset_function(&rewritten);
     // MySQL `CHAR(expr USING cs)`: move the charset into a marker argument.
     let rewritten = rewrite_char_using_charset(&rewritten);
+    // MySQL `expr MOD expr` operator (sqlparser only knows the function form).
+    let rewritten = rewrite_mod_operator(&rewritten);
+    // MySQL `INTERVAL(N, ...)` function: sqlparser read it as a keyword.
+    let rewritten = rewrite_interval_function(&rewritten);
+    // Validate temporal function fractional precision arguments on the
+    // original text so the TiDB parse-error column matches.
+    validate_temporal_precision_calls(&rewritten)?;
     // TiDB `db.table.column` column names in CREATE TABLE / ALTER … MODIFY.
     let rewritten = rewrite_qualified_column_names(&rewritten);
     // `ENUM("a", "b")` / `SET("a", "b")`: double-quoted members are MySQL
@@ -959,6 +974,7 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_show_bindings(&rewritten);
     let rewritten = rewrite_show_warnings(&rewritten);
     let rewritten = rewrite_show_stats_topn(&rewritten);
+    let rewritten = rewrite_show_stats_buckets(&rewritten);
     let rewritten = rewrite_show_stats_histograms(&rewritten);
     let rewritten = rewrite_show_open_tables(&rewritten);
     let rewritten = rewrite_show_errors(&rewritten);
@@ -974,6 +990,7 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_rename_index(&rewritten);
     let (rewritten, explain_formats) = rewrite_explain_format(&rewritten);
     let rewritten = rewrite_lock_in_share_mode(&rewritten);
+    let rewritten = rewrite_lock_of_list(&rewritten);
     // TiDB `GROUP BY expr ASC|DESC` (noop): drop the ordering keyword.
     let rewritten = rewrite_group_by_order(&rewritten);
     let (rewritten, materialize_hints) = rewrite_cte_materialized(&rewritten);
@@ -1086,6 +1103,7 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
             decode_show_master_status(show);
             decode_show_privileges(show);
             decode_show_stats_topn(show);
+            decode_show_stats_buckets(show);
             decode_show_stats_histograms(show);
             decode_show_open_tables(show);
             decode_show_errors(show);
@@ -1274,6 +1292,9 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
         apply_cte_materialize(&mut lowered, &mut materialize_hints);
         if let Statement::Select(sel) = &mut lowered {
             attach_projection_texts(sel, projection_texts.as_ref());
+        }
+        if let Statement::SetOpr(set) = &mut lowered {
+            attach_projection_texts(&mut set.first, projection_texts.as_ref());
         }
         if let Statement::CreateView(view) = &mut lowered {
             // CREATE VIEW AS SELECT … — capture the view body's select-list
@@ -2567,6 +2588,7 @@ const SHOW_BUILTINS_SCHEMA: &str = "__sealdb_builtins__";
 const SHOW_TABLE_STATUS_SCHEMA: &str = "__sealdb_table_status__";
 const SHOW_WARNINGS_SCHEMA: &str = "__sealdb_warnings__";
 const SHOW_STATS_TOPN_SCHEMA: &str = "__sealdb_stats_topn__";
+const SHOW_STATS_BUCKETS_SCHEMA: &str = "__sealdb_stats_buckets__";
 /// Marker schema for `SHOW TABLE <tbl> NEXT_ROW_ID` (rewritten to SHOW TABLES).
 const SHOW_NEXT_ROW_ID_SCHEMA: &str = "__sealdb_next_row_id__";
 const SHOW_STATS_HISTOGRAMS_SCHEMA: &str = "__sealdb_stats_histograms__";
@@ -2697,6 +2719,203 @@ fn rewrite_integer_type_aliases(sql: &str) -> String {
     out
 }
 
+/// Rewrite the infix `MOD` operator to `%`. The function form `MOD(a, b)`
+/// (keyword followed by `(`) is left untouched.
+fn rewrite_mod_operator(sql: &str) -> String {
+    if !sql.to_ascii_lowercase().contains("mod") {
+        return sql.to_string();
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            let ch = sql[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            if b == b'\\' && q != b'`' {
+                if let Some(ch) = sql[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if keyword_at(bytes, i, "MOD") {
+            let next = skip_ws(bytes, i + "MOD".len());
+            let prev_is_dot_or_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'.');
+            if !prev_is_dot_or_ident && next < bytes.len() && bytes[next] != b'(' {
+                out.push('%');
+                i += "MOD".len();
+                continue;
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+const SEALDB_INTERVAL_FN: &str = "__sealdb_interval_fn";
+
+/// Rename the `INTERVAL(N, ...)` function call so sqlparser does not treat
+/// `INTERVAL` as the interval-literal keyword.
+fn rewrite_interval_function(sql: &str) -> String {
+    if !sql.to_ascii_lowercase().contains("interval") {
+        return sql.to_string();
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            let ch = sql[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            if b == b'\\' && q != b'`' {
+                if let Some(ch) = sql[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if keyword_at(bytes, i, "INTERVAL") {
+            let next = skip_ws(bytes, i + "INTERVAL".len());
+            if next < bytes.len() && bytes[next] == b'(' {
+                out.push_str(SEALDB_INTERVAL_FN);
+                i += "INTERVAL".len();
+                continue;
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// `CURRENT_TIME(-1)` / `NOW(2147483647)` etc: MySQL/TiDB reject a negative or
+/// oversized fractional-precision argument at parse time (1064 / 1426).
+fn validate_temporal_precision_calls(sql: &str) -> Result<()> {
+    const NAMES: &[(&str, &str)] = &[
+        ("CURRENT_TIME", "current_time"),
+        ("CURRENT_TIMESTAMP", "current_timestamp"),
+        ("CURTIME", "curtime"),
+        ("LOCALTIME", "localtime"),
+        ("LOCALTIMESTAMP", "localtimestamp"),
+        ("NOW", "now"),
+        ("SYSDATE", "sysdate"),
+        ("UTC_TIME", "utc_time"),
+        ("UTC_TIMESTAMP", "utc_timestamp"),
+    ];
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            let ch = sql[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            if b == b'\\' && q != b'`' {
+                if let Some(ch) = sql[i..].chars().next() {
+                    i += ch.len_utf8();
+                }
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        let mut matched = false;
+        for (upper, lower) in NAMES {
+            if keyword_at(bytes, i, upper) {
+                let open = skip_ws(bytes, i + upper.len());
+                if open < bytes.len() && bytes[open] == b'(' {
+                    let arg_start = skip_ws(bytes, open + 1);
+                    let mut j = arg_start;
+                    if j < bytes.len() && bytes[j] == b'-' {
+                        j += 1;
+                    }
+                    let digits_start = j;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j > digits_start {
+                        let digits = &sql[digits_start..j];
+                        let negative = arg_start < bytes.len() && bytes[arg_start] == b'-';
+                        if negative {
+                            if *lower == "now" {
+                                return Err(Error::new(
+                                    ERR_PARSE_ERROR,
+                                    SYNTAX_ERROR_PREFIX.to_string(),
+                                ));
+                            }
+                            return Err(tidb_syntax_error_span(sql, arg_start, arg_start));
+                        }
+                        match digits.parse::<i64>() {
+                            Ok(n) if n > i64::from(i32::MAX) => {
+                                return Err(Error::new(
+                                    ERR_PARSE_ERROR,
+                                    SYNTAX_ERROR_PREFIX.to_string(),
+                                ));
+                            }
+                            Ok(n) if n > 6 => {
+                                return Err(Error::new(
+                                    ERR_TOO_BIG_PRECISION,
+                                    format!(
+                                        "Too-big precision {n} specified for '{lower}'. Maximum is 6."
+                                    ),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if matched {
+            // Advance past just this name; scanning the rest continues normally.
+            let ch = sql[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            continue;
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    Ok(())
+}
+
 /// MySQL/TiDB accept `UNSIGNED INT` as a type spelling (e.g. `CAST(x AS
 /// UNSIGNED INT)`); sqlparser only recognises `UNSIGNED INTEGER`.
 fn rewrite_unsigned_int_type(sql: &str) -> String {
@@ -2726,12 +2945,17 @@ fn rewrite_unsigned_int_type(sql: &str) -> String {
             i += 1;
             continue;
         }
-        if keyword_at(bytes, i, "unsigned") {
-            let after_unsigned = i + "unsigned".len();
-            let int_start = skip_ws(bytes, after_unsigned);
-            if keyword_at(bytes, int_start, "int") && int_start > after_unsigned {
-                out.push_str(&sql[i..after_unsigned]);
-                out.push_str(&sql[after_unsigned..int_start]);
+        if keyword_at(bytes, i, "unsigned") || keyword_at(bytes, i, "signed") {
+            let kind = if keyword_at(bytes, i, "unsigned") {
+                "unsigned"
+            } else {
+                "signed"
+            };
+            let after_kind = i + kind.len();
+            let int_start = skip_ws(bytes, after_kind);
+            if keyword_at(bytes, int_start, "int") && int_start > after_kind {
+                out.push_str(&sql[i..after_kind]);
+                out.push_str(&sql[after_kind..int_start]);
                 out.push_str("integer");
                 i = int_start + "int".len();
                 continue;
@@ -5092,6 +5316,35 @@ fn rewrite_table_statements(sql: &str) -> String {
         } else if !bytes[i].is_ascii_whitespace() {
             at_stmt_start = false;
         }
+        // A `TABLE t` query expression can also appear inside a CTE body,
+        // a parenthesized query (`FROM (TABLE t) x`), a set operation, or
+        // after another query expression (`INSERT INTO … WITH c AS (TABLE t)
+        // TABLE c FOR UPDATE OF c`). Rewrite it to `SELECT * FROM t` as
+        // well; leave DDL (`CREATE/ALTER/DROP TABLE …`) alone since those
+        // are not preceded by query-expression punctuation/keywords.
+        if !at_stmt_start && keyword_at(bytes, i, "TABLE") {
+            let prev = out.trim_end().as_bytes().last().copied();
+            let prev_is_open = matches!(prev, Some(b'(' | b')' | b','));
+            let prev_word = out
+                .trim_end()
+                .rsplit(|c: char| !c.is_ascii_alphabetic() && c != '_')
+                .next()
+                .unwrap_or("");
+            let prev_is_query_kw = ["AS", "UNION", "ALL", "WITH"]
+                .iter()
+                .any(|kw| prev_word.eq_ignore_ascii_case(kw));
+            let after = skip_ws(bytes, i + "TABLE".len());
+            let next_ok = after < bytes.len()
+                && (bytes[after].is_ascii_alphanumeric()
+                    || bytes[after] == b'_'
+                    || bytes[after] == b'`');
+            if (prev_is_open || prev_is_query_kw) && next_ok {
+                out.push_str("SELECT * FROM ");
+                i = after;
+                at_stmt_start = false;
+                continue;
+            }
+        }
         let ch = sql[i..].chars().next().expect("sql index in bounds");
         out.push(ch);
         i += ch.len_utf8();
@@ -5315,6 +5568,41 @@ fn rewrite_show_stats_topn(sql: &str) -> String {
         i = push_sql_char(&mut out, sql, i);
     }
     out
+}
+
+/// TiDB `SHOW STATS_BUCKETS [WHERE …]`; sqlparser has no such statement, so
+/// it is rewritten to `SHOW TABLES FROM <marker>` (keeping the `WHERE`), and
+/// decoded back to `StatsBuckets`.
+fn rewrite_show_stats_buckets(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut i = 0;
+    while i < bytes.len() {
+        if keyword_at(bytes, i, "SHOW") {
+            let after_show = skip_ws(bytes, i + "SHOW".len());
+            if keyword_at(bytes, after_show, "STATS_BUCKETS") {
+                out.push_str("SHOW TABLES FROM `");
+                out.push_str(SHOW_STATS_BUCKETS_SCHEMA);
+                out.push('`');
+                i = after_show + "STATS_BUCKETS".len();
+                continue;
+            }
+        }
+        i = push_sql_char(&mut out, sql, i);
+    }
+    out
+}
+
+fn decode_show_stats_buckets(show: &mut ShowStmt) {
+    if show.kind == ShowStmtKind::Tables
+        && show
+            .db_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_STATS_BUCKETS_SCHEMA))
+    {
+        show.kind = ShowStmtKind::StatsBuckets;
+        show.db_name = None;
+    }
 }
 
 /// TiDB `SHOW STATS_HISTOGRAMS [WHERE …]`; sqlparser has no such statement, so
@@ -9579,6 +9867,320 @@ fn rewrite_group_by_order(sql: &str) -> String {
         .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
+/// `.78$123` is a numeric literal with an implicit `$123` alias. If an
+/// operator follows the alias (`select .78$421+1`), MySQL reports 1064 at the
+/// operator; detect it on the original text so the column position matches.
+fn reject_dot_numeric_alias_trailing(sql: &str) -> Result<()> {
+    let bytes = sql.as_bytes();
+    let ident_part = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                i += 1;
+                if c == b'\\' && quote != b'`' && i < bytes.len() {
+                    i += 1;
+                } else if c == quote {
+                    if i < bytes.len() && bytes[i] == quote {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
+        let at_boundary = prev.map_or(true, |p| {
+            !(p.is_ascii_alphanumeric() || p == b'_' || p == b'$' || p == b'.')
+        });
+        if b == b'.'
+            && at_boundary
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+        {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'$' || bytes[j] == b'_' || bytes[j].is_ascii_alphabetic()) {
+                let is_exp = if bytes[j] == b'e' || bytes[j] == b'E' {
+                    let mut m = j + 1;
+                    if m < bytes.len() && (bytes[m] == b'+' || bytes[m] == b'-') {
+                        m += 1;
+                    }
+                    m < bytes.len() && bytes[m].is_ascii_digit()
+                } else {
+                    false
+                };
+                if !is_exp {
+                    let mut end = j;
+                    while end < bytes.len() && ident_part(bytes[end]) {
+                        end += 1;
+                    }
+                    let mut k = end;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < bytes.len()
+                        && matches!(
+                            bytes[k],
+                            b'+' | b'-'
+                                | b'*'
+                                | b'/'
+                                | b'%'
+                                | b'='
+                                | b'<'
+                                | b'>'
+                                | b'!'
+                                | b'|'
+                                | b'&'
+                                | b'^'
+                        )
+                        && !(bytes[k] == b'-'
+                            && k + 1 < bytes.len()
+                            && bytes[k + 1] == b'-')
+                        && !(bytes[k] == b'/'
+                            && k + 1 < bytes.len()
+                            && bytes[k + 1] == b'*')
+                    {
+                        return Err(tidb_syntax_error_at(sql, k));
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn rewrite_numeric_prefixed_identifiers(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Copy string literals verbatim.
+        if b == b'\'' || b == b'"' {
+            let start = i;
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                i += 1;
+                if c == b'\\' && quote == b'\'' && i < bytes.len() {
+                    i += 1;
+                } else if c == quote {
+                    if i < bytes.len() && bytes[i] == quote {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        // Copy backtick-quoted identifiers verbatim.
+        if b == b'`' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                i += 1;
+                if c == b'`' {
+                    if i < bytes.len() && bytes[i] == b'`' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        // Copy line comments verbatim.
+        if (b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-')
+            || b == b'#'
+        {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        // Copy block comments verbatim.
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        // `.78$123`: sqlparser's numeric-prefix tokenizer would fold the `$123`
+        // alias into a single Word token; keep the number and separate the alias.
+        if b == b'.'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+        {
+            let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
+            let at_boundary = prev.map_or(true, |p| {
+                !(p.is_ascii_alphanumeric() || p == b'_' || p == b'$' || p == b'.')
+            });
+            if at_boundary {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j < bytes.len()
+                    && (bytes[j] == b'$' || bytes[j] == b'_' || bytes[j].is_ascii_alphabetic())
+                {
+                    let is_exp = if bytes[j] == b'e' || bytes[j] == b'E' {
+                        let mut m = j + 1;
+                        if m < bytes.len() && (bytes[m] == b'+' || bytes[m] == b'-') {
+                            m += 1;
+                        }
+                        m < bytes.len() && bytes[m].is_ascii_digit()
+                    } else {
+                        false
+                    };
+                    if !is_exp {
+                        let mut end = j;
+                        while end < bytes.len()
+                            && (bytes[end].is_ascii_alphanumeric()
+                                || bytes[end] == b'_'
+                                || bytes[end] == b'$')
+                        {
+                            end += 1;
+                        }
+                        out.push_str(&sql[i..j]);
+                        out.push(' ');
+                        out.push_str(&sql[j..end]);
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+        if b.is_ascii_digit() {
+            let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
+            // `t.1e`: a table-qualified column name may start with digits. Only
+            // a dot preceded by an identifier (not by a digit, as in `1.2e3`)
+            // makes the following token an identifier rather than a number.
+            let qualified_after_dot = prev == Some(b'.')
+                && i >= 2
+                && (bytes[i - 2].is_ascii_alphabetic()
+                    || bytes[i - 2] == b'_'
+                    || bytes[i - 2] == b'`');
+            if qualified_after_dot {
+                let mut j = i;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric()
+                        || bytes[j] == b'_'
+                        || bytes[j] == b'$')
+                {
+                    j += 1;
+                }
+                let tok = &sql[i..j];
+                out.push('`');
+                out.push_str(tok);
+                out.push('`');
+                i = j;
+                continue;
+            }
+            let at_boundary = prev.map_or(true, |p| {
+                !(p.is_ascii_alphanumeric() || p == b'_' || p == b'$' || p == b'.')
+            });
+            if at_boundary {
+                let start = i;
+                let mut j = i;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric()
+                        || bytes[j] == b'_'
+                        || bytes[j] == b'$')
+                {
+                    j += 1;
+                }
+                let tok = &sql[start..j];
+                let has_alpha = tok.bytes().any(|c| c.is_ascii_alphabetic() || c == b'_' || c == b'$');
+                if has_alpha {
+                    let is_hex_bin = (tok.starts_with("0x") || tok.starts_with("0X"))
+                        && tok[2..].bytes().all(|c| c.is_ascii_hexdigit() || c == b'_');
+                    let is_bin = (tok.starts_with("0b") || tok.starts_with("0B"))
+                        && tok[2..].bytes().all(|c| c == b'0' || c == b'1' || c == b'_');
+                    let is_exp = {
+                        let digits_end = tok.bytes().take_while(|c| c.is_ascii_digit()).count();
+                        let rest = &tok[digits_end..];
+                        if rest.starts_with('e') || rest.starts_with('E') {
+                            let mut k = 1;
+                            let rb = rest.as_bytes();
+                            if k < rb.len() && (rb[k] == b'+' || rb[k] == b'-') {
+                                k += 1;
+                            }
+                            k < rb.len() && rb[k..].iter().all(|c| c.is_ascii_digit() || *c == b'_')
+                        } else {
+                            false
+                        }
+                    };
+                    let is_trailing_exp_sign = {
+                        let digits_end = tok.bytes().take_while(|c| c.is_ascii_digit()).count();
+                        let rest = &tok[digits_end..];
+                        (rest == "e" || rest == "E")
+                            && j + 1 < bytes.len()
+                            && (bytes[j] == b'+' || bytes[j] == b'-')
+                            && bytes[j + 1].is_ascii_digit()
+                    };
+                    if !(is_hex_bin || is_bin || is_exp || is_trailing_exp_sign) {
+                        out.push('`');
+                        out.push_str(tok);
+                        out.push('`');
+                        i = j;
+                        continue;
+                    }
+                }
+                out.push_str(tok);
+                i = j;
+                continue;
+            }
+        }
+        // Copy one UTF-8 character.
+        let ch_len = sql[i..].chars().next().map_or(1, |c| c.len_utf8());
+        out.push_str(&sql[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 fn rewrite_begin_pessimistic(sql: &str) -> (String, Vec<bool>) {
     let mut out = String::with_capacity(sql.len());
     let mut flags = Vec::new();
@@ -13171,6 +13773,24 @@ fn role_from_object_name(name: &ObjectName) -> Result<UserIdentity> {
     }
 }
 
+/// `PREPARE s FROM @var`: keep the variable reference instead of taking an
+/// empty identifier (the session resolves the user variable at prepare time).
+fn take_prepare_from_value(bytes: &[u8], i: usize) -> (String, usize) {
+    if i < bytes.len()
+        && bytes[i] == b'@'
+        && !(i + 1 < bytes.len() && bytes[i + 1] == b'@')
+    {
+        let mut j = i + 1;
+        while j < bytes.len() && (is_ident_byte(bytes[j]) || bytes[j] == b'.') {
+            j += 1;
+        }
+        if j > i + 1 {
+            return (String::from_utf8_lossy(&bytes[i..j]).into_owned(), j);
+        }
+    }
+    take_explain_format(bytes, i)
+}
+
 fn extract_prepare_from(sql: &str) -> (String, Vec<Option<String>>) {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len());
@@ -13183,7 +13803,7 @@ fn extract_prepare_from(sql: &str) -> (String, Vec<Option<String>>) {
             let after_name = skip_ws(bytes, name_end);
             if !name.is_empty() && keyword_at(bytes, after_name, "FROM") {
                 let value_at = skip_ws(bytes, after_name + "FROM".len());
-                let (value, end) = take_explain_format(bytes, value_at);
+                let (value, end) = take_prepare_from_value(bytes, value_at);
                 out.push_str("PREPARE ");
                 out.push_str(&name);
                 out.push_str(" AS SELECT 1");
@@ -17487,6 +18107,165 @@ fn parse_u64_at(bytes: &[u8], i: usize) -> Result<(u64, usize)> {
     Ok((n, end))
 }
 
+const LOCK_OF_MARKER: &str = "__sealdb_lock_of__";
+const LOCK_OF_SEP: char = '\u{001f}';
+
+/// sqlparser's `LOCK IN SHARE MODE` grammar only accepts a single object name
+/// after `OF`. TiDB accepts a comma-separated list, so encode the list into one
+/// quoted identifier that [`lower_select_lock`] expands back.
+fn rewrite_lock_of_list(sql: &str) -> String {
+    fn parse_lock_obj_end(bytes: &[u8], start: usize) -> Option<usize> {
+        let mut p = start;
+        loop {
+            let q = skip_ws(bytes, p);
+            if q >= bytes.len() {
+                return None;
+            }
+            if bytes[q] == b'`' {
+                let mut j = q + 1;
+                loop {
+                    if j >= bytes.len() {
+                        return None;
+                    }
+                    if bytes[j] == b'`' {
+                        if j + 1 < bytes.len() && bytes[j + 1] == b'`' {
+                            j += 2;
+                        } else {
+                            j += 1;
+                            break;
+                        }
+                    } else {
+                        j += 1;
+                    }
+                }
+                p = j;
+            } else {
+                let s = q;
+                let mut j = q;
+                while j < bytes.len() && (is_ident_byte(bytes[j]) || bytes[j] == b'$') {
+                    j += 1;
+                }
+                if j == s {
+                    return None;
+                }
+                p = j;
+            }
+            let q = skip_ws(bytes, p);
+            if q < bytes.len() && bytes[q] == b'.' {
+                p = q + 1;
+                continue;
+            }
+            return Some(p);
+        }
+    }
+
+    fn parse_list(bytes: &[u8], start: usize) -> Option<(usize, Vec<&str>)> {
+        let mut p = start;
+        let mut targets = Vec::new();
+        loop {
+            let end = parse_lock_obj_end(bytes, p)?;
+            let raw = std::str::from_utf8(&bytes[p..end]).ok()?.trim();
+            targets.push(raw);
+            let q = skip_ws(bytes, end);
+            if q < bytes.len() && bytes[q] == b',' {
+                let next = skip_ws(bytes, q + 1);
+                if parse_lock_obj_end(bytes, next).is_some() {
+                    p = next;
+                    continue;
+                }
+            }
+            return Some((end, targets));
+        }
+    }
+
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let start = i;
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && quote != b'`' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        if b == b'#' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        if keyword_at(bytes, i, "FOR") {
+            let after_type = skip_ws(bytes, i + 3);
+            let type_len = if keyword_at(bytes, after_type, "UPDATE") {
+                6
+            } else if keyword_at(bytes, after_type, "SHARE") {
+                5
+            } else {
+                0
+            };
+            if type_len > 0 {
+                let after_of = skip_ws(bytes, after_type + type_len);
+                if keyword_at(bytes, after_of, "OF") {
+                    let list_start = skip_ws(bytes, after_of + 2);
+                    if let Some((last_end, targets)) = parse_list(bytes, list_start)
+                        && targets.len() > 1
+                    {
+                        out.push_str(&sql[i..list_start]);
+                        out.push('`');
+                        out.push_str(LOCK_OF_MARKER);
+                        let joined = targets.join(&LOCK_OF_SEP.to_string());
+                        out.push_str(&joined.replace('`', "``"));
+                        out.push('`');
+                        i = last_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn lower_select_lock(locks: &[LockClause]) -> Result<(SelectLock, SelectLockWait, Vec<String>)> {
     if locks.is_empty() {
         return Ok((SelectLock::None, SelectLockWait::Block, Vec::new()));
@@ -17504,18 +18283,30 @@ fn lower_select_lock(locks: &[LockClause]) -> Result<(SelectLock, SelectLockWait
         LockType::Update => SelectLock::ForUpdate,
         LockType::Share => SelectLock::ForShare,
     };
-    let lock_of = lock
-        .of
-        .iter()
-        .filter_map(|name| {
-            name.0.iter().rev().find_map(|part| match part {
-                sqlparser::ast::ObjectNamePart::Identifier(ident) => {
-                    Some(ident.value.clone())
-                }
+    let mut lock_of = Vec::new();
+    for name in lock.of.iter() {
+        let parts: Vec<&str> = name
+            .0
+            .iter()
+            .filter_map(|part| match part {
+                sqlparser::ast::ObjectNamePart::Identifier(ident) => Some(ident.value.as_str()),
                 _ => None,
             })
-        })
-        .collect();
+            .collect();
+        if parts.len() == 1
+            && let Some(rest) = parts[0].strip_prefix(LOCK_OF_MARKER)
+        {
+            for target in rest.split(LOCK_OF_SEP) {
+                if !target.is_empty() {
+                    lock_of.push(target.to_string());
+                }
+            }
+            continue;
+        }
+        if !parts.is_empty() {
+            lock_of.push(parts.join("."));
+        }
+    }
     Ok((kind, wait, lock_of))
 }
 
@@ -18287,6 +19078,21 @@ type LoweredFrom = (
 fn lower_from(from: &[TableWithJoins]) -> Result<LoweredFrom> {
     if from.is_empty() {
         return Ok((None, Vec::new(), None, Vec::new()));
+    }
+    // TiDB accepts a lone derived table without an alias in a simple FROM
+    // (`SELECT * FROM (SELECT ... UNION ALL SELECT ...) ORDER BY ...`), while
+    // a comma list still requires aliases (handled by the ordinary path).
+    if from.len() == 1
+        && from[0].joins.is_empty()
+        && matches!(
+            &from[0].relation,
+            TableFactor::Derived { alias: None, .. }
+        )
+    {
+        return crate::parser::with_allow_derived_without_alias(|| {
+            lower_table_with_joins(&from[0])
+        })
+        .map(|(first, joins, ctes)| (Some(first), joins, None, ctes));
     }
     // Prefer bushy FromItem when NestedJoin appears (paren join groups).
     if from_has_nested_join(from) {
@@ -21905,6 +22711,18 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                     false,
                 )));
             }
+            if introducer != "binary" && introducer != "utf8mb3" && introducer != "utf8" {
+                return Ok(ExprNode::Func(FuncCallExpr::new(
+                    "__charset_literal",
+                    vec![
+                        literal,
+                        ExprNode::Value(ValueExpr {
+                            datum: Datum::Bytes(introducer.into_bytes()),
+                        }),
+                    ],
+                    false,
+                )));
+            }
             Ok(literal)
         }
         Expr::BinaryOp { left, op, right } => {
@@ -22008,6 +22826,18 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             expr, data_type, ..
         } => {
             check_cast_temporal_precision(data_type)?;
+            if let DataType::Decimal(info) | DataType::Numeric(info) = data_type
+                && let sqlparser::ast::ExactNumberInfo::PrecisionAndScale(p, s) = info
+                && *s > *p as i64
+            {
+                return Err(Error::new(
+                    ERR_M_BIGGER_THAN_D,
+                    format!(
+                        "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column '{}').",
+                        expr
+                    ),
+                ));
+            }
             let target = data_type_name(data_type);
             check_array_cast_allowed(&target)?;
             Ok(ExprNode::Cast(FuncCastExpr {
@@ -22034,7 +22864,10 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             charset: Some(charset),
             ..
         } => {
-            let name = charset.to_string();
+            let name = charset
+                .to_string()
+                .trim_matches(['"', '`', '\''])
+                .to_string();
             if !crate::charset::is_supported_charset(&name) {
                 return Err(Error::new(
                     ERR_UNKNOWN_CHARACTER_SET,
@@ -22218,8 +23051,25 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             escape_char,
             ..
         } => {
-            if escape_char.is_some() {
-                return Err(Error::unsupported("LIKE ESCAPE"));
+            if let Some(escape) = escape_char {
+                let flags = if *negated { 1 } else { 0 };
+                return Ok(ExprNode::Func(FuncCallExpr {
+                    name: "__LIKE_ESCAPE".to_string(),
+                    args: vec![
+                        lower_expr(escape)?,
+                        lower_expr(expr)?,
+                        lower_expr(pattern)?,
+                        ExprNode::Value(ValueExpr {
+                            datum: sealdb_types::Datum::I64(flags),
+                        }),
+                        ExprNode::Value(ValueExpr {
+                            datum: sealdb_types::Datum::I64(0),
+                        }),
+                    ],
+                    distinct: false,
+                    order_by: Vec::new(),
+                    separator: None,
+                }));
             }
             Ok(ExprNode::Like(PatternLikeExpr {
                 expr: Box::new(lower_expr(expr)?),
@@ -22229,7 +23079,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             }))
         }
         // MySQL `RLIKE` / `REGEXP` (`a RLIKE 'x'`): TiDB builds
-        // `regexp_like(a, 'x')`, negated as `not(regexp_like(...))`.
+        // `regexp(a, 'x')`, negated as `not(istrue_with_null(regexp(...)))`.
         Expr::RLike {
             negated,
             expr,
@@ -22237,7 +23087,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             ..
         } => {
             let call = ExprNode::Func(FuncCallExpr {
-                name: "regexp_like".to_string(),
+                name: "regexp".to_string(),
                 args: vec![lower_expr(expr)?, lower_expr(pattern)?],
                 distinct: false,
                 order_by: Vec::new(),
@@ -22259,8 +23109,25 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             escape_char,
             ..
         } => {
-            if escape_char.is_some() {
-                return Err(Error::unsupported("ILIKE ESCAPE"));
+            if let Some(escape) = escape_char {
+                let flags = if *negated { 1 } else { 0 };
+                return Ok(ExprNode::Func(FuncCallExpr {
+                    name: "__LIKE_ESCAPE".to_string(),
+                    args: vec![
+                        lower_expr(escape)?,
+                        lower_expr(expr)?,
+                        lower_expr(pattern)?,
+                        ExprNode::Value(ValueExpr {
+                            datum: sealdb_types::Datum::I64(flags),
+                        }),
+                        ExprNode::Value(ValueExpr {
+                            datum: sealdb_types::Datum::I64(2),
+                        }),
+                    ],
+                    distinct: false,
+                    order_by: Vec::new(),
+                    separator: None,
+                }));
             }
             Ok(ExprNode::Like(PatternLikeExpr {
                 expr: Box::new(lower_expr(expr)?),
@@ -22471,7 +23338,20 @@ fn lower_typed_string(ts: &TypedString) -> Result<ExprNode> {
         .ok_or_else(|| Error::unsupported(format!("typed string {}", ts)))?;
     let time = match &ts.data_type {
         DataType::Timestamp(_, _) | DataType::Datetime(_) => parse_timestamp_literal(&raw)?,
-        DataType::Date => parse_date_literal(&raw)?,
+        DataType::Date => {
+            let time = parse_date_literal(&raw)?;
+            let zero_date = time.year == 0 && time.month == 0 && time.day == 0;
+            let zero_part = !zero_date && (time.month == 0 || time.day == 0);
+            if (crate::parser::no_zero_date() && zero_date)
+                || (crate::parser::no_zero_in_date() && zero_part)
+            {
+                return Err(Error::new(
+                    sealdb_errno::ERR_TRUNCATED_WRONG_VALUE,
+                    format!("Incorrect date value: '{raw}'"),
+                ));
+            }
+            time
+        }
         DataType::Time(_, _) => parse_time_literal(&raw)?,
         other => {
             return Err(Error::unsupported(format!("typed string type {other}")));
@@ -22574,7 +23454,8 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
     if matches!(upper.as_str(), "TIMESTAMPADD" | "TIMESTAMPDIFF")
         && let Some(ExprNode::Column(c)) = args.first()
     {
-        let unit = c.name.clone();
+        // TiDB normalizes the unit keyword to uppercase in the AST.
+        let unit = c.name.to_ascii_uppercase();
         args[0] = ExprNode::Value(ValueExpr {
             datum: Datum::Bytes(unit.into_bytes()),
         });
@@ -22603,6 +23484,8 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
     // `CHARSET(expr)` marker from `rewrite_charset_function`.
     let name = if name.eq_ignore_ascii_case(SEALDB_CHARSET_FN) {
         "charset".to_string()
+    } else if name.eq_ignore_ascii_case(SEALDB_INTERVAL_FN) {
+        "interval".to_string()
     } else {
         name
     };
@@ -22641,28 +23524,56 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
     }
     // `CHAR(expr USING cs)` — `rewrite_char_using_charset` turns it into this
     // marker call carrying the expression and the charset name.
-    if name.eq_ignore_ascii_case(SEALDB_CHAR_USING_FN) && args.len() == 2 {
-        let mut it = args.into_iter();
-        let expr = it.next().unwrap();
-        let charset = match it.next() {
+    if name.eq_ignore_ascii_case(SEALDB_CHAR_USING_FN) && args.len() >= 2 {
+        let mut args = args;
+        let charset = match args.pop() {
             Some(ExprNode::Value(v)) => match v.datum {
                 Datum::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
                 _ => return Err(Error::unsupported("char using argument")),
             },
             _ => return Err(Error::unsupported("char using argument")),
         };
+        if !crate::charset::is_supported_charset(&charset) {
+            return Err(Error::new(
+                ERR_UNKNOWN_CHARACTER_SET,
+                format!("Unknown character set: '{charset}'"),
+            ));
+        }
+        args.push(ExprNode::Value(ValueExpr {
+            datum: Datum::Bytes(charset.into_bytes()),
+        }));
         return Ok(ExprNode::Func(FuncCallExpr {
             name: "__char_using".to_string(),
-            args: vec![
-                expr,
-                ExprNode::Value(ValueExpr {
-                    datum: Datum::Bytes(charset.into_bytes()),
-                }),
-            ],
+            args,
             distinct: false,
             order_by: Vec::new(),
             separator: None,
         }));
+    }
+    if name.eq_ignore_ascii_case("NAME_CONST") {
+        if args.len() != 2 {
+            return Err(Error::new(
+                sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+                "Incorrect parameter count in the call to native function 'name_const'",
+            ));
+        }
+        let first_ok = matches!(
+            &args[0],
+            ExprNode::Value(ValueExpr { datum: Datum::Bytes(_) | Datum::Enum(_) })
+        );
+        let second_ok = matches!(&args[1], ExprNode::Value(_))
+            || matches!(
+                &args[1],
+                ExprNode::Unary(u)
+                    if matches!(u.expr.as_ref(), ExprNode::Value(_))
+                        && matches!(u.op, Op::Plus | Op::UnaryMinus | Op::Minus)
+            );
+        if !first_ok || !second_ok {
+            return Err(Error::new(
+                sealdb_errno::ERR_WRONG_ARGUMENTS,
+                "Incorrect arguments to NAME_CONST",
+            ));
+        }
     }
     let args = if name.eq_ignore_ascii_case("COUNT")
         && matches!(
@@ -22983,7 +23894,22 @@ fn lower_value(value: &Value) -> Result<Datum> {
                 // 0.918755041726043` keeps 17 digits instead of the double's
                 // binary rounding.
                 sealdb_types::MyDecimal::parse(n)
-                    .map(Datum::Decimal)
+                    .map(|d| {
+                        // TiDB's MyDecimal buffer holds 81 digits in 9 base-1e9
+                        // words: the integer part occupies whole words (at
+                        // least one), so a decimal literal keeps at most 72
+                        // fractional digits and rounds the rest.
+                        let int_words = d.integer_digits().max(1).div_ceil(9);
+                        let max_scale = 81usize.saturating_sub(int_words * 9);
+                        if d.frac_digits() > max_scale as i32 {
+                            Datum::Decimal(
+                                d.with_frac(max_scale as i32)
+                                    .with_display_scale(max_scale as i32),
+                            )
+                        } else {
+                            Datum::Decimal(d)
+                        }
+                    })
                     .map_err(|e| Error::new(ERR_PARSE_ERROR, e.to_string()))
             } else if let Ok(v) = n.parse::<i64>() {
                 Ok(Datum::I64(v))
