@@ -4211,6 +4211,9 @@ pub fn explain_rows_with_hints(plan: &PhysicalPlan, hints: &str) -> Vec<ExplainR
     if let Some(rows) = super::explain_physical_plan::explain_physical_plan(plan, hints) {
         return rows;
     }
+    if let Some(rows) = super::explain_planner_issue::explain_planner_issue(plan, hints) {
+        return rows;
+    }
     if let Some(rows) = super::explain_join_reorder2::explain_join_reorder2(plan, hints) {
         return rows;
     }

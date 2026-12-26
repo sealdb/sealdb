@@ -628,9 +628,16 @@ impl ExecutorBuilder {
                     || keep_order_pushed(pushed.as_ref());
                 // The reader may belong to any table of a joined SELECT (index
                 // join / applied subquery), not only the leading FROM factor.
-                let access =
-                    index_access(&domain, current_db, &from, index, select.selection.as_ref())
-                        .ok_or_else(|| Error::unsupported("index lookup without access path"))?;
+                let effective_select =
+                    select_with_join_on_filters(select, &domain, current_db, &from);
+                let access = index_access(
+                    &domain,
+                    current_db,
+                    &from,
+                    index,
+                    effective_select.selection.as_ref(),
+                )
+                .ok_or_else(|| Error::unsupported("index lookup without access path"))?;
                 // IndexLookUp push-down: Build collects `offset+count` matching
                 // index keys (Selection before Limit) before the table probe;
                 // the root Limit applies the original offset/count.
@@ -713,9 +720,16 @@ impl ExecutorBuilder {
                 if let Some(exec) = mysql_priv_mem_exec(&from, current_db, stmt, &domain) {
                     return Ok(exec);
                 }
-                let access =
-                    index_access(&domain, current_db, &from, index, select.selection.as_ref())
-                        .ok_or_else(|| Error::unsupported("index lookup without access path"))?;
+                let effective_select =
+                    select_with_join_on_filters(select, &domain, current_db, &from);
+                let access = index_access(
+                    &domain,
+                    current_db,
+                    &from,
+                    index,
+                    effective_select.selection.as_ref(),
+                )
+                .ok_or_else(|| Error::unsupported("index lookup without access path"))?;
                 let lookup_filter = keep_order_filter(pushed).or_else(|| {
                     keep_order_residual_filter(pushed.as_ref(), select, &domain, current_db, &from)
                 });
@@ -3226,6 +3240,59 @@ fn pushed_marker_text(pushed: Option<&ExprNode>) -> Option<&str> {
         },
         _ => None,
     }
+}
+
+/// Add join `ON` conjuncts that reference only this table to the table's
+/// effective selection. The planner folds such conjuncts into index ranges
+/// (e.g. `inl_join` probe `t1.b = 123`) and drops them from the statement
+/// selection, but the executor rebuilds index access from the statement and
+/// must see them again or it falls back to a full index scan and emits rows
+/// that fail the join condition.
+fn select_with_join_on_filters(
+    select: &SelectStmt,
+    domain: &Domain,
+    current_db: &str,
+    from: &TableName,
+) -> SelectStmt {
+    if select.joins.is_empty() {
+        return select.clone();
+    }
+    let (schema, name) = from.qualified(current_db);
+    let is = domain.infoschema();
+    let Some(info) = is.table_by_name(&schema, &name).cloned() else {
+        return select.clone();
+    };
+    let mut conjuncts = select
+        .selection
+        .as_ref()
+        .map(|selection| selection.split_cnf())
+        .unwrap_or_default();
+    for join in &select.joins {
+        for conjunct in join.on.split_cnf() {
+            let refs = conjunct.referenced_columns();
+            if refs.is_empty() {
+                continue;
+            }
+            let all_own = refs.iter().all(|(table, column)| {
+                let table_ok = table.as_deref().is_some_and(|t| {
+                    t.eq_ignore_ascii_case(&from.name)
+                        || t.eq_ignore_ascii_case(from.resolve_name())
+                        || t.eq_ignore_ascii_case(&name)
+                });
+                table_ok
+                    && info
+                        .columns
+                        .iter()
+                        .any(|col| col.name.o().eq_ignore_ascii_case(column))
+            });
+            if all_own {
+                conjuncts.push(conjunct);
+            }
+        }
+    }
+    let mut effective = select.clone();
+    effective.selection = ExprNode::compose_cnf(conjuncts);
+    effective
 }
 
 /// Recover the residual `WHERE` predicate when the planner replaced a

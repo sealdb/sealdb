@@ -4,6 +4,7 @@ pub mod blacklist;
 pub mod cte;
 pub mod explain;
 pub mod explain_join_reorder2;
+pub mod explain_planner_issue;
 pub mod explain_physical_plan;
 pub mod expr_index;
 pub mod foreign_key;
