@@ -107,6 +107,39 @@ impl Time {
         ((ymd << 17) | hms) << 24 | u64::from(self.micro)
     }
 
+    /// Nanoseconds of a `TIME` duration (TiDB `Duration.Duration`). Only
+    /// meaningful when `tp == TimeType::Time`.
+    pub fn to_duration_nanos(self) -> i64 {
+        let magnitude = i64::from(self.hour) * 3_600_000_000_000
+            + i64::from(self.minute) * 60_000_000_000
+            + i64::from(self.second) * 1_000_000_000
+            + i64::from(self.micro) * 1_000;
+        if self.neg { -magnitude } else { magnitude }
+    }
+
+    /// Build a `TIME` duration from TiDB `Duration.Duration` nanoseconds.
+    pub fn from_duration_nanos(nanos: i64, fsp: i8) -> Self {
+        let neg = nanos < 0;
+        let abs = nanos.unsigned_abs();
+        let total_secs = abs / 1_000_000_000;
+        let micro = ((abs % 1_000_000_000) / 1_000) as u32;
+        let hour = (total_secs / 3600).min(u64::from(u16::MAX)) as u16;
+        let minute = ((total_secs % 3600) / 60) as u8;
+        let second = (total_secs % 60) as u8;
+        Self {
+            year: 0,
+            month: 0,
+            day: 0,
+            hour,
+            minute,
+            second,
+            micro,
+            fsp,
+            neg: neg && (hour != 0 || minute != 0 || second != 0 || micro != 0),
+            tp: TimeType::Time,
+        }
+    }
+
     /// MySQL numeric value: `YYYYMMDD` for DATE, `YYYYMMDDHHMMSS` for the
     /// temporal types (TiDB `Time.ToNumber`).
     pub fn to_number(self) -> i64 {

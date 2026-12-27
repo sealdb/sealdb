@@ -111,12 +111,16 @@ fn decode_value(data: &[u8], ft: &FieldType) -> Datum {
             MyDecimal::parse(&String::from_utf8_lossy(data))
                 .unwrap_or_else(|_| MyDecimal::from_i64(0)),
         ),
-        TYPE_DATE | TYPE_DATETIME | TYPE_TIMESTAMP | TYPE_DURATION => {
+        TYPE_DURATION => {
+            // TiDB rowcodec stores TIME as signed nanosecond duration.
+            let fsp = ft.decimal.clamp(0, 6) as i8;
+            Datum::Time(Time::from_duration_nanos(decode_int(data), fsp))
+        }
+        TYPE_DATE | TYPE_DATETIME | TYPE_TIMESTAMP => {
             let mut t = Time::from_packed_u64(decode_uint(data));
             t.tp = match ft.tp {
                 TYPE_DATE => TimeType::Date,
                 TYPE_TIMESTAMP => TimeType::Timestamp,
-                TYPE_DURATION => TimeType::Time,
                 _ => TimeType::Datetime,
             };
             // The column's fsp fixes the displayed fraction width
@@ -147,8 +151,14 @@ fn decode_value(data: &[u8], ft: &FieldType) -> Datum {
         }
         TYPE_VAR_STRING | TYPE_VARCHAR | TYPE_BLOB | TYPE_TINY_BLOB | TYPE_MEDIUM_BLOB
         | TYPE_LONG_BLOB => Datum::Bytes(data.to_vec()),
-        // BIT(n) rows store the raw big-endian bytes (see insert `cast_for_column`).
-        TYPE_BIT => Datum::Bit(data.to_vec()),
+        // TiDB rowcodec stores BIT as a compact unsigned integer; rebuild the
+        // big-endian bytes of the column's declared width.
+        TYPE_BIT => {
+            let n = ft.flen.max(1) as u32;
+            let width = ((n as usize).div_ceil(8)).clamp(1, 8);
+            let be = decode_uint(data).to_be_bytes();
+            Datum::Bit(be[8 - width..].to_vec())
+        }
         _ => Datum::Bytes(data.to_vec()),
     }
 }

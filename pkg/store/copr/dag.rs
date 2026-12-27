@@ -304,10 +304,14 @@ fn coerce_datum(ft: &ColumnFieldType, datum: Datum) -> Datum {
             };
             Datum::Time(t)
         }
-        (TYPE_DURATION, Datum::I64(nanos)) => Datum::Time(time_from_duration_nanos(nanos, ft)),
-        (TYPE_DURATION, Datum::U64(nanos)) => {
-            Datum::Time(time_from_duration_nanos(nanos as i64, ft))
-        }
+        (TYPE_DURATION, Datum::I64(nanos)) => Datum::Time(Time::from_duration_nanos(
+            nanos,
+            ft.decimal.clamp(0, 6) as i8,
+        )),
+        (TYPE_DURATION, Datum::U64(nanos)) => Datum::Time(Time::from_duration_nanos(
+            nanos as i64,
+            ft.decimal.clamp(0, 6) as i8,
+        )),
         (TYPE_DURATION, Datum::Time(mut t)) => {
             t.tp = TimeType::Time;
             t.fsp = ft.decimal.clamp(0, 6) as i8;
@@ -333,28 +337,6 @@ fn coerce_datum(ft: &ColumnFieldType, datum: Datum) -> Datum {
             Datum::Bytes(bytes)
         }
         (_, other) => other,
-    }
-}
-
-fn time_from_duration_nanos(nanos: i64, ft: &ColumnFieldType) -> Time {
-    let neg = nanos < 0;
-    let abs = nanos.unsigned_abs();
-    let total_secs = abs / 1_000_000_000;
-    let micro = ((abs % 1_000_000_000) / 1_000) as u32;
-    let hour = (total_secs / 3600).min(u64::from(u16::MAX)) as u16;
-    let minute = ((total_secs % 3600) / 60) as u8;
-    let second = (total_secs % 60) as u8;
-    Time {
-        year: 0,
-        month: 0,
-        day: 0,
-        hour,
-        minute,
-        second,
-        micro,
-        fsp: ft.decimal.clamp(0, 6) as i8,
-        neg,
-        tp: TimeType::Time,
     }
 }
 

@@ -565,7 +565,9 @@ mod tests {
         next_prefix,
     };
     use sealdb_types::Datum;
-    use sealdb_types::field_type::{FieldType as ColumnFt, TYPE_ENUM, TYPE_SET, TYPE_STRING};
+    use sealdb_types::field_type::{
+        FieldType as ColumnFt, TYPE_BIT, TYPE_DURATION, TYPE_ENUM, TYPE_SET, TYPE_STRING,
+    };
 
     #[test]
     fn test_execute_cop_task_if_available() {
@@ -793,12 +795,12 @@ mod tests {
     }
 
     #[test]
-    fn test_live_table_scan_enum_set_char_if_available() {
+    fn test_live_table_scan_rich_types_if_available() {
         let pd = vec!["127.0.0.1:2379".to_string()];
         let storage = match TikvStorage::connect(&pd) {
             Ok(s) => s,
             Err(err) => {
-                eprintln!("skip live enum/set/char scan: {err}");
+                eprintln!("skip live rich-type scan: {err}");
                 return;
             }
         };
@@ -809,8 +811,10 @@ mod tests {
                 .as_nanos()
                 % 1_000_000) as i64;
         let key = encode_row_key_with_handle(table_id, 1);
+        let mut time = sealdb_types::Time::from_duration_nanos(3_723_456_000_000, 3);
+        time.tp = sealdb_types::TimeType::Time;
         let row = encode_row(
-            &[1, 2, 3],
+            &[1, 2, 3, 4, 5],
             &[
                 Datum::Enum(sealdb_types::EnumValue {
                     label: b"b".to_vec(),
@@ -821,6 +825,8 @@ mod tests {
                     number: 6,
                 }),
                 Datum::Bytes(b"ab   ".to_vec()),
+                Datum::Bit(vec![0x02, 0x01]),
+                Datum::Time(time),
             ],
         );
         let mut txn = storage.begin().expect("begin write txn");
@@ -856,6 +862,21 @@ mod tests {
                 flag: 0,
                 ..Default::default()
             },
+            ColumnInfo {
+                column_id: 4,
+                tp: i32::from(TYPE_BIT),
+                columnlen: 10,
+                flag: 0,
+                ..Default::default()
+            },
+            ColumnInfo {
+                column_id: 5,
+                tp: i32::from(TYPE_DURATION),
+                columnlen: 10,
+                decimal: 3,
+                flag: 0,
+                ..Default::default()
+            },
         ];
         let ft = |tp: u8, elems: Option<Vec<String>>| ColumnFt {
             tp,
@@ -871,8 +892,17 @@ mod tests {
                 flen: 8,
                 ..ft(TYPE_STRING, None)
             },
+            ColumnFt {
+                flen: 10,
+                ..ft(TYPE_BIT, None)
+            },
+            ColumnFt {
+                flen: 10,
+                decimal: 3,
+                ..ft(TYPE_DURATION, None)
+            },
         ];
-        let data = encode_table_scan_dag(start_ts, table_id, &cols, &[0, 1, 2], None, None);
+        let data = encode_table_scan_dag(start_ts, table_id, &cols, &[0, 1, 2, 3, 4], None, None);
         let task = CopTask::dag(vec![KeyRange::new(start, end)], data, start_ts);
         let resp = execute_cop_task_blocking(&pd, &task);
         let mut cleanup = storage.begin().expect("begin cleanup txn");
@@ -880,8 +910,8 @@ mod tests {
         cleanup.commit().expect("commit cleanup");
         let decoded = resp
             .and_then(|r| decode_select_rows_typed(&r, &field_types))
-            .expect("live enum/set/char scan");
-        eprintln!("decoded enum/set/char: {decoded:?}");
+            .expect("live rich-type scan");
+        eprintln!("decoded rich types: {decoded:?}");
         assert_eq!(decoded.len(), 1);
         assert_eq!(
             decoded[0][0],
@@ -898,5 +928,7 @@ mod tests {
             })
         );
         assert_eq!(decoded[0][2], Datum::Bytes(b"ab".to_vec()));
+        assert_eq!(decoded[0][3], Datum::Bit(vec![0x02, 0x01]));
+        assert_eq!(decoded[0][4], Datum::Time(time));
     }
 }

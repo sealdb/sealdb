@@ -1,7 +1,7 @@
 use super::common::{ROW_FLAG_LARGE, encode_int, encode_uint};
 use super::row::to_bytes;
 use crate::codec::encode_float;
-use sealdb_types::Datum;
+use sealdb_types::{Datum, TimeType};
 
 /// Encode one table row in CodecVer 128 (TiDB `rowcodec.Encoder.Encode`).
 /// Column ids are split into sorted not-null / null runs. Checksum is omitted.
@@ -38,8 +38,13 @@ fn encode_value(buf: &mut Vec<u8>, value: &Datum) {
         Datum::U64(v) => encode_uint(buf, *v),
         Datum::F64(v) => encode_float(buf, *v),
         Datum::Bytes(b) => buf.extend_from_slice(b),
-        Datum::Bit(b) => buf.extend_from_slice(b),
+        // TiDB rowcodec stores BIT as the compact unsigned integer value of
+        // its big-endian bytes (`KindBinaryLiteral` -> `encodeUint`).
+        Datum::Bit(b) => encode_uint(buf, bit_as_u64(b)),
         Datum::Decimal(d) => buf.extend_from_slice(d.to_string().as_bytes()),
+        // TIME is a signed nanosecond duration in rowcodec; DATE/DATETIME/
+        // TIMESTAMP use the packed unsigned layout.
+        Datum::Time(t) if t.tp == TimeType::Time => encode_int(buf, t.to_duration_nanos()),
         Datum::Time(t) => encode_uint(buf, t.to_packed_u64()),
         // ENUM keeps its member index, SET its bitmask (TiDB rowcodec stores
         // both as an unsigned integer). The label is rebuilt from the column's
@@ -47,4 +52,16 @@ fn encode_value(buf: &mut Vec<u8>, value: &Datum) {
         // from an empty string member (`ENUM('a','','b')`).
         Datum::Enum(e) => encode_uint(buf, e.number),
     }
+}
+
+/// Big-endian bytes -> unsigned integer, like TiDB `BinaryLiteral.ToInt`.
+fn bit_as_u64(bytes: &[u8]) -> u64 {
+    let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+    let trimmed = &bytes[start..];
+    if trimmed.len() > 8 {
+        return u64::MAX;
+    }
+    trimmed
+        .iter()
+        .fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
 }

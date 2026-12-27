@@ -15,10 +15,10 @@ use sealdb_store::{
 use sealdb_tablecodec::{encode_int_handle, gen_table_record_prefix, next_prefix};
 use sealdb_types::field_type::TYPE_NEW_DATE;
 use sealdb_types::{
-    Datum, MyDecimal, TYPE_BLOB, TYPE_DATE, TYPE_DATETIME, TYPE_DOUBLE, TYPE_ENUM, TYPE_FLOAT,
-    TYPE_INT24, TYPE_LONG, TYPE_LONG_BLOB, TYPE_LONG_LONG, TYPE_MEDIUM_BLOB, TYPE_NEW_DECIMAL,
-    TYPE_SET, TYPE_SHORT, TYPE_STRING, TYPE_TIMESTAMP, TYPE_TINY, TYPE_TINY_BLOB, TYPE_VAR_STRING,
-    TYPE_VARCHAR, TYPE_YEAR,
+    Datum, MyDecimal, TYPE_BIT, TYPE_BLOB, TYPE_DATE, TYPE_DATETIME, TYPE_DOUBLE, TYPE_DURATION,
+    TYPE_ENUM, TYPE_FLOAT, TYPE_INT24, TYPE_LONG, TYPE_LONG_BLOB, TYPE_LONG_LONG, TYPE_MEDIUM_BLOB,
+    TYPE_NEW_DECIMAL, TYPE_SET, TYPE_SHORT, TYPE_STRING, TYPE_TIMESTAMP, TYPE_TINY, TYPE_TINY_BLOB,
+    TYPE_VAR_STRING, TYPE_VARCHAR, TYPE_YEAR,
 };
 use sealdb_util::codec::{encode_float, encode_int, encode_value};
 
@@ -649,8 +649,8 @@ fn try_mpp_or_batch(
 
 /// Column types whose TypeDefault payload decodes losslessly in SealDB.
 ///
-/// BIT/TIME/JSON still take the local KV scan path until SealDB's stored row
-/// layout for those types matches TiDB's rowcodec byte-for-byte.
+/// JSON still takes the local KV scan path until SealDB's stored row layout
+/// (canonical JSON text) matches TiDB's BinaryJSON rowcodec byte-for-byte.
 fn remote_table_scan_type_supported(tp: u8) -> bool {
     matches!(
         tp,
@@ -672,6 +672,8 @@ fn remote_table_scan_type_supported(tp: u8) -> bool {
             | TYPE_STRING
             | TYPE_ENUM
             | TYPE_SET
+            | TYPE_BIT
+            | TYPE_DURATION
             | TYPE_BLOB
             | TYPE_TINY_BLOB
             | TYPE_MEDIUM_BLOB
