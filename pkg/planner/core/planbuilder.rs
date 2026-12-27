@@ -30933,15 +30933,12 @@ fn index_merge_plan(
         // just read everything, so it keeps the TableFullScan + Selection.
         let mut seen = std::collections::HashSet::new();
         for path in &paths {
-            seen.insert((
-                path.index.to_ascii_lowercase(),
-                path.table_range,
-                path.range.as_ref().map(|range| range.text.clone()),
-            ));
+            seen.insert((path.index.to_ascii_lowercase(), path.table_range));
         }
-        // TiDB skips the union only when *every* arm reads the same access
-        // path and range (`len(indexMap) == 1`); two DNF items may still seek
-        // the same index with different ranges (`col = 1 or col > 2`).
+        // TiDB keys its arm map by index (`len(indexMap) == 1`): a DNF whose
+        // every arm reads the same index collapses to one index path with
+        // multiple ranges (`ranger`), never an IndexMerge union.
+        // Two DNF items may still share one index alongside another index.
         if paths
             .iter()
             .any(|path| path.table_range && path.range.is_none())
