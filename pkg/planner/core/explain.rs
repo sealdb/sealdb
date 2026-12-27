@@ -17145,8 +17145,59 @@ fn conjunct_list_selectivity(conjuncts: &[sealdb_parser::ast::ExprNode]) -> Opti
         return Some(0.0);
     }
     let mut sel = 1.0;
+    // TiDB `MergeDNF`: several IN lists on the same bare column intersect
+    // their point ranges (`b IN (1, 2) AND b IN (1, 3)` -> `b IN (1)`), so the
+    // combined selectivity is the cardinality of the intersection rather than
+    // the independent product of each list.
+    let mut in_groups: Vec<(String, Vec<usize>, Vec<sealdb_types::Datum>)> = Vec::new();
+    for (index, conjunct) in conjuncts.iter().enumerate() {
+        let sealdb_parser::ast::expressions::ExprNode::InList(list) = conjunct else {
+            continue;
+        };
+        if list.not
+            || list.list.is_empty()
+            || !matches!(*list.expr, sealdb_parser::ast::expressions::ExprNode::Column(_))
+            || !list.list.iter().all(|item| item.const_datum().is_some())
+        {
+            continue;
+        }
+        let mut values: Vec<sealdb_types::Datum> = Vec::new();
+        for item in &list.list {
+            let Some(datum) = item.const_datum() else {
+                continue;
+            };
+            if datum.is_null()
+                || values
+                    .iter()
+                    .any(|known| known.compare(&datum).is_eq())
+            {
+                continue;
+            }
+            values.push(datum);
+        }
+        let column = list.expr.expr_key();
+        if let Some((_, indices, common)) = in_groups
+            .iter_mut()
+            .find(|(name, _, _)| name.eq_ignore_ascii_case(&column))
+        {
+            indices.push(index);
+            common.retain(|known| values.iter().any(|value| value.compare(known).is_eq()));
+        } else {
+            in_groups.push((column, vec![index], values));
+        }
+    }
+    let mut skipped = vec![false; conjuncts.len()];
+    for (_, indices, common) in in_groups.into_iter().filter(|(_, indices, _)| indices.len() > 1) {
+        for index in indices {
+            skipped[index] = true;
+        }
+        sel *= (common.len() as f64 * 0.001).min(1.0);
+    }
     let skip_null_reject = conjuncts.len() > 1;
-    for conjunct in conjuncts {
+    for (index, conjunct) in conjuncts.iter().enumerate() {
+        if skipped[index] {
+            continue;
+        }
         if skip_null_reject
             && (matches!(
                 conjunct,

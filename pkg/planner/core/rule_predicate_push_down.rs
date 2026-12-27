@@ -3669,7 +3669,7 @@ pub(crate) fn null_rejecting(expr: &ExprNode) -> bool {
         }
     }
     match sealdb_expression::eval_expr(&nullify(expr)) {
-        Ok(datum) => !matches!(datum, Datum::I64(1) | Datum::U64(1)),
+        Ok(datum) => !matches!(datum, Datum::I64(1) | Datum::U64(1) | Datum::Bool(true)),
         // Unevaluable predicates stay where they are (residual), which never
         // changes the result set.
         Err(_) => false,

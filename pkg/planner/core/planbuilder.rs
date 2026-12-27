@@ -46467,21 +46467,25 @@ fn scalar_count_having_outer_join_plan(
         return None;
     }
     let alias = field.as_name.as_deref()?;
-    // `HAVING k != 0` — true for every non-empty group.
+    // `HAVING k != 0` — true for every non-empty group. Session HAVING alias
+    // resolution may already have substituted the select-list aggregate
+    // (`HAVING count(1) != 0`), so accept either form.
     let ExprNode::Binary(hav) = inner.having.as_ref()? else {
         return None;
     };
     if !matches!(hav.op, Op::Ne) {
         return None;
     }
-    let (hav_col, hav_val) = match (hav.left.as_ref(), hav.right.as_ref()) {
-        (ExprNode::Column(col), ExprNode::Value(val)) => (col, val),
-        _ => return None,
+    let hav_left_ok = match hav.left.as_ref() {
+        ExprNode::Column(col) => {
+            col.table.is_none() && col.name.eq_ignore_ascii_case(alias)
+        }
+        other => other.restore_string() == field.expr.restore_string(),
     };
-    if !hav_col.table.is_none()
-        || !hav_col.name.eq_ignore_ascii_case(alias)
-        || !matches!(hav_val.datum, Datum::I64(0))
-    {
+    let ExprNode::Value(hav_val) = hav.right.as_ref() else {
+        return None;
+    };
+    if !hav_left_ok || !matches!(hav_val.datum, Datum::I64(0) | Datum::U64(0)) {
         return None;
     }
     // `WHERE inner.col = outer.col`.
@@ -48351,6 +48355,11 @@ fn in_subquery_select_plan(
     let ResultSetNode::Select(inner_sel) = sub.query.as_ref() else {
         return None;
     };
+    // `c IN (SELECT count(*) FROM t s USE INDEX(idx), t t1 WHERE …)` → Apply +
+    // IndexJoin (cost model v1 / point predicates) or HashJoin (v2 + IN-list).
+    if let Some(plan) = count_in_apply_index_join(select, sub, inner_sel, current_db, is, stats) {
+        return Some(plan);
+    }
     // Correlated IN over an aggregated / nested-subquery body cannot lower to
     // a plain semi join on the inner table: the subquery must be materialized
     // per outer row (`q.a IN (SELECT count(*) … WHERE NOT EXISTS …)`).
@@ -48364,11 +48373,6 @@ fn in_subquery_select_plan(
             .is_some_and(|expr| expr.has_subquery())
     {
         return None;
-    }
-    // `c IN (SELECT count(*) FROM t s USE INDEX(idx), t t1 WHERE …)` → Apply +
-    // IndexJoin (cost model v1 / point predicates) or HashJoin (v2 + IN-list).
-    if let Some(plan) = count_in_apply_index_join(select, sub, inner_sel, current_db, is, stats) {
-        return Some(plan);
     }
     let outer = select.from.as_ref()?;
     let inner = inner_sel.from.as_ref()?;
@@ -61092,7 +61096,7 @@ fn access_plan_inner(
             && !select
                 .fields
                 .iter()
-                .any(|field| expr_contains_agg(&field.expr));
+                .any(|field| expr_contains_agg(&field.expr) || field.expr.has_subquery());
         // When ORDER BY is the table's own handle/clustered-key order, the
         // full table scan already yields the result order; a secondary index
         // would reintroduce a Sort, so TiDB keeps the table scan.
