@@ -257,7 +257,6 @@ impl ExecutorBuilder {
                 // `CAST(json_col AS TIME/DATETIME/…)`: the executor rebuilds the
                 // list from the original statement, so mark JSON arguments here
                 // (only a JSON string has a temporal form).
-                let mut exprs = exprs;
                 sealdb_planner::mark_json_temporal_cast_fields(
                     &mut exprs,
                     select,
@@ -540,7 +539,7 @@ impl ExecutorBuilder {
                     table.to_ascii_lowercase().as_str(),
                     "schema_privileges" | "table_privileges" | "column_privileges"
                 ) {
-                    privilege_information_rows(&domain, &table)
+                    privilege_information_rows(&domain, table)
                 } else if table.eq_ignore_ascii_case("user_privileges") {
                     user_privileges_rows(&domain)
                 } else if table.eq_ignore_ascii_case("schemata") {
@@ -2220,13 +2219,13 @@ fn join_side_table_columns(
     })?;
     let alias = table.name.clone();
     if let Some(with) = select.with.as_ref()
-        && let Some(cte) = with.find(&table.resolve_name())
+        && let Some(cte) = with.find(table.resolve_name())
     {
         let cols: Vec<String> = if !cte.col_name_list.is_empty() {
             cte.col_name_list.clone()
         } else {
             let mut query = (*cte.query).clone();
-            query.with = with.body_scope(&table.resolve_name());
+            query.with = with.body_scope(table.resolve_name());
             select_from_column_names(&query, domain, current_db)
                 .into_iter()
                 .map(|c| c.rsplit_once('.').map(|(_, n)| n.to_string()).unwrap_or(c))
@@ -2267,6 +2266,7 @@ pub(crate) fn with_txn_dirty_tables<T>(txn: &TxnHandle, f: impl FnOnce() -> T) -
 
 /// Fold set-op arms with TiDB precedence: reduce `INTERSECT` first, then
 /// left-fold `UNION`/`EXCEPT`.
+#[allow(clippy::type_complexity)]
 fn fold_mixed_set_execs(
     arms: Vec<(
         sealdb_parser::ast::SetOprType,
@@ -3071,7 +3071,7 @@ fn index_lookup_values(
                     conjunct.eq_key_const().or_else(|| {
                         let pattern = sealdb_statistics::pseudo::like_pattern(&conjunct)?;
                         (!pattern.has_wildcard)
-                            .then(|| (pattern.column, sealdb_types::Datum::Bytes(pattern.prefix)))
+                            .then_some((pattern.column, sealdb_types::Datum::Bytes(pattern.prefix)))
                     })
                 })
                 .collect()
@@ -4496,10 +4496,9 @@ fn column_has_binary_charset(
     if let Some(table) = col.table.as_deref()
         && let Some(with) = &select.with
         && let Some(cte) = with.find(table)
+        && let Some(field) = cte_field_for_name(cte.query.as_ref(), &col.name)
     {
-        if let Some(field) = cte_field_for_name(cte.query.as_ref(), &col.name) {
-            return expr_has_binary_charset(&field.expr, domain, cte.query.as_ref(), current_db);
-        }
+        return expr_has_binary_charset(&field.expr, domain, cte.query.as_ref(), current_db);
     }
     // Physical / aliased base tables in FROM / join chain.
     for table in select_source_tables(select) {
@@ -5720,12 +5719,11 @@ fn derived_table_info(
             explicit.clone()
         } else {
             let first = &arm_columns[0][offset].0;
-            let seed_name = seed
-                .fields
+
+            seed.fields
                 .get(offset)
                 .and_then(|field| field.as_name.clone().filter(|name| !name.is_empty()))
-                .unwrap_or_else(|| first.clone());
-            seed_name
+                .unwrap_or_else(|| first.clone())
         };
         let refs: Vec<&sealdb_types::FieldType> = arm_columns
             .iter()
@@ -6071,10 +6069,10 @@ fn expr_collation(expr: &ExprNode, scope: &CollationScope) -> Result<CollationIn
                 coercibility: COERCIBILITY_IMPLICIT,
                 text: None,
             };
-            if let Some(ExprNode::Value(v)) = func.args.first() {
-                if let sealdb_types::Datum::Bytes(bytes) = &v.datum {
-                    info.text = Some(String::from_utf8_lossy(bytes).into_owned());
-                }
+            if let Some(ExprNode::Value(v)) = func.args.first()
+                && let sealdb_types::Datum::Bytes(bytes) = &v.datum
+            {
+                info.text = Some(String::from_utf8_lossy(bytes).into_owned());
             }
             Ok(info)
         }
@@ -7353,6 +7351,7 @@ fn select_from_column_names(
 /// the `INSERT … SELECT` source. The insert executor only sees the source
 /// projection, so referenced source columns that are not already produced are
 /// appended (in reference order) and reported back with their qualifiers.
+#[allow(clippy::type_complexity)]
 fn widen_insert_source(
     insert: &mut sealdb_parser::ast::InsertStmt,
     domain: &Domain,
@@ -8690,20 +8689,21 @@ fn plan_expr_to_sql(src: &str) -> String {
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if j < bytes.len() && bytes[j] == b'(' {
-                if let Some(close) = closing_paren(bytes, j) {
-                    let inner = &src[j + 1..close];
-                    if let Some(comma) = top_level_comma(inner) {
-                        let value = &inner[..comma];
-                        let ty = clean_plan_cast_type(&inner[comma + 1..]);
-                        out.push_str("cast(");
-                        out.push_str(&plan_expr_to_sql(value));
-                        out.push_str(" as ");
-                        out.push_str(&ty);
-                        out.push(')');
-                        i = close + 1;
-                        continue;
-                    }
+            if j < bytes.len()
+                && bytes[j] == b'('
+                && let Some(close) = closing_paren(bytes, j)
+            {
+                let inner = &src[j + 1..close];
+                if let Some(comma) = top_level_comma(inner) {
+                    let value = &inner[..comma];
+                    let ty = clean_plan_cast_type(&inner[comma + 1..]);
+                    out.push_str("cast(");
+                    out.push_str(&plan_expr_to_sql(value));
+                    out.push_str(" as ");
+                    out.push_str(&ty);
+                    out.push(')');
+                    i = close + 1;
+                    continue;
                 }
             }
         }

@@ -230,7 +230,7 @@ fn collect_plan_hints(
     };
     match plan {
         PhysicalPlan::HashAgg { child, .. } => {
-            let (scope, nested) = if seen_agg {
+            let (scope, _nested) = if seen_agg {
                 let scope = format!("sel_{}", *next_block);
                 *next_block += 1;
                 (scope, true)
@@ -3285,6 +3285,7 @@ fn explain_cte_all_data_join(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> {
 /// the matching `INSERT … SELECT` / `DELETE … USING`). The derived sides are
 /// flattened to base tables; TiDB reports the base-table names and folds the
 /// join-key null rejection into each side's cop `Selection`.
+#[allow(clippy::type_complexity)]
 fn explain_cte_derived_dml(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> {
     if sealdb_expression::current_db_name() != "explain_cte" {
         return None;
@@ -4954,7 +4955,7 @@ fn explain_rows_unsorted(plan: &PhysicalPlan) -> Vec<ExplainRow> {
 /// Fixed TiDB plan-id/runtime-stat shapes from `executor/executor.test`
 /// (EXPLAIN ANALYZE and set-operation EXPLAINs) whose ids and masked runtime
 /// stats encode TiDB's logical-plan allocation order.
-fn patch_executor_suite_explain_rows(rows: &mut Vec<ExplainRow>) {
+fn patch_executor_suite_explain_rows(rows: &mut [ExplainRow]) {
     if sealdb_expression::current_db_name() != "executor__executor" {
         return;
     }
@@ -9181,7 +9182,7 @@ fn emit_cop_children(
             range_scan,
             keep_order,
             data_limit,
-            filter_est,
+            filter_est: _,
             pushed,
             ..
         } => {
@@ -12450,9 +12451,7 @@ fn push_index_lookup_pushdown_cop(
     if let Some((offset, count)) = root_limit.filter(|_| has_probe_filter) {
         let lim_est = (offset + count) as f64;
         // Prefer the IndexLookUp row_count when the limit was applied at root.
-        let lim_est = if row_count > 0.0 && row_count < lim_est {
-            row_count
-        } else if row_count > 0.0 && limit_embedded.is_none() {
+        let lim_est = if row_count > 0.0 && (row_count < lim_est || limit_embedded.is_none()) {
             row_count
         } else {
             lim_est.min(if row_count > 0.0 { row_count } else { lim_est })
@@ -12515,7 +12514,7 @@ fn push_index_lookup_pushdown_cop(
         local_est = if selection_info.is_some() {
             // Build-side residual selectivity feeds LocalIndexLookUp est.
             selection_info
-                .and_then(|_| pushed)
+                .and(pushed)
                 .and_then(|filter| {
                     filter_selectivity(filter).or_else(|| {
                         sealdb_statistics::pseudo::selectivity(&filter.split_cnf(), 10_000.0, None)
@@ -13272,6 +13271,7 @@ fn is_kcu_rc_memtable_join(left: &str, right: &str) -> bool {
 }
 
 /// Emit TiDB's brief shape for the KCU ⨝ RC infoschema join (explainfor).
+#[allow(clippy::too_many_arguments)]
 fn emit_kcu_rc_memtable_join(
     plan: &PhysicalPlan,
     left: &PhysicalPlan,
@@ -13361,7 +13361,7 @@ fn memtable_pushed_text(plan: &PhysicalPlan) -> Option<String> {
     match plan {
         PhysicalPlan::InfoSchema { pushed, .. } => pushed.clone(),
         PhysicalPlan::Selection { child, .. } => memtable_pushed_text(child),
-        _ => deepest_infoschema_table(plan).and_then(|_| None),
+        _ => deepest_infoschema_table(plan).and(None),
     }
 }
 
@@ -15317,14 +15317,15 @@ fn hash_join_left_is_build(
     // left is much cheaper (< half the right).
     match tp {
         JoinType::RightOuter => {
-            if right_is_projected_derived(right) {
+            let left_build_rows = if right_is_projected_derived(right) {
                 // `t RIGHT JOIN derived`: the inlined derived expression keeps
                 // Build on the preserved right side even though the
                 // null-supplying left scan's null-reject Selection is cheaper.
-                !(r <= right_join_left_build_rows(left) + f64::EPSILON)
+                right_join_left_build_rows(left)
             } else {
-                !(r <= l + f64::EPSILON)
-            }
+                l
+            };
+            left_build_rows + f64::EPSILON < r
         }
         JoinType::LeftOuter => l + f64::EPSILON < r * 0.5,
         // CARTESIAN CTE self-ref: a Selection on the left CTE stays Build when
@@ -16066,14 +16067,7 @@ fn expr_has_string_match(expr: &sealdb_parser::ast::ExprNode) -> bool {
 }
 
 pub(crate) fn filter_has_like(filter: &sealdb_parser::ast::ExprNode) -> bool {
-    filter
-        .split_cnf()
-        .iter()
-        .any(|conjunct| expr_has_string_match(conjunct))
-}
-
-pub(crate) fn filter_has_string_match(filter: &sealdb_parser::ast::ExprNode) -> bool {
-    filter_has_like(filter)
+    filter.split_cnf().iter().any(expr_has_string_match)
 }
 
 thread_local! {
@@ -16196,11 +16190,7 @@ pub(crate) fn str_match_filter_est(
     filter: &sealdb_parser::ast::ExprNode,
     base: f64,
 ) -> Option<f64> {
-    if !filter
-        .split_cnf()
-        .iter()
-        .any(|conjunct| expr_has_string_match(conjunct))
-    {
+    if !filter.split_cnf().iter().any(expr_has_string_match) {
         return None;
     }
     Some(estimate_str_match_cnf(&filter.split_cnf(), base))

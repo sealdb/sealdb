@@ -1209,7 +1209,7 @@ fn convert_charset(
             continue;
         }
         if !compatible_collate(&col.field_type.collate, &collation)
-            && is_indexed_column(&info, col.name.o())
+            && is_indexed_column(info, col.name.o())
         {
             return Err(Error::new(
                 ERR_UNSUPPORTED_MODIFY_CHARSET,
@@ -2133,6 +2133,7 @@ fn is_indexed_column(info: &TableInfo, name: &str) -> bool {
 }
 
 /// `ALTER TABLE … ADD [CONSTRAINT name] CHECK (expr) [[NOT] ENFORCED]`.
+#[allow(clippy::too_many_arguments)]
 fn add_check(
     meta: &mut Mutator,
     is: &InfoSchema,
@@ -2435,6 +2436,7 @@ fn check_column_dependency(constraint: &str, column: &str) -> Error {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drop_column(
     meta: &mut Mutator,
     is: &InfoSchema,
@@ -2764,6 +2766,7 @@ fn modify_type_needs_reorg(old_ft: &FieldType, new_ft: &FieldType) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn change_column(
     meta: &mut Mutator,
     is: &InfoSchema,
@@ -3000,7 +3003,7 @@ fn change_column(
             let next = u64::try_from(meta.peek_auto_id(info.id).saturating_add(1).max(1))
                 .unwrap_or(u64::MAX);
             let used_bits = 64 - next.leading_zeros() as u64;
-            let inc_bits = ((new_range as u32).saturating_sub(new_shard) as u64)
+            let inc_bits = (new_range.saturating_sub(new_shard) as u64)
                 .saturating_sub(if new_ft.unsigned { 0 } else { 1 });
             if used_bits > inc_bits {
                 let overflow = used_bits - inc_bits;

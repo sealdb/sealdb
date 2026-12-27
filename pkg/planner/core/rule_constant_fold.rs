@@ -499,7 +499,7 @@ fn fold_children(
                     )
                     && (is_constant(&bin.left) || is_constant(&bin.right))
                 {
-                    let push = |side: &ExprNode, changed: &mut bool| {
+                    let push = |side: &ExprNode, _changed: &mut bool| {
                         let negated = ExprNode::Unary(ast::UnaryOpExpr {
                             op: u.op,
                             expr: Box::new(side.clone()),
@@ -1111,40 +1111,39 @@ fn comparison_parts(
         Op::Ge => Op::Ge,
         _ => return None,
     };
-    if let ExprNode::Column(col) = bin.left.as_ref() {
-        if let Some(value) = bin.right.const_datum() {
-            return Some((col, op, value));
-        }
+    if let ExprNode::Column(col) = bin.left.as_ref()
+        && let Some(value) = bin.right.const_datum()
+    {
+        return Some((col, op, value));
     }
-    if let ExprNode::Column(col) = bin.right.as_ref() {
-        if let Some(value) = bin.left.const_datum() {
-            // Flip the operator so the column stays on the left.
-            let flipped = match op {
-                Op::Lt => Op::Gt,
-                Op::Gt => Op::Lt,
-                Op::Le => Op::Ge,
-                Op::Ge => Op::Le,
-                other => other,
-            };
-            return Some((col, flipped, value));
-        }
+    if let ExprNode::Column(col) = bin.right.as_ref()
+        && let Some(value) = bin.left.const_datum()
+    {
+        // Flip the operator so the column stays on the left.
+        let flipped = match op {
+            Op::Lt => Op::Gt,
+            Op::Gt => Op::Lt,
+            Op::Le => Op::Ge,
+            Op::Ge => Op::Le,
+            other => other,
+        };
+        return Some((col, flipped, value));
     }
     None
 }
 
 fn pred_kind(expr: &ExprNode) -> PredKind {
-    if let ExprNode::Binary(bin) = expr {
-        if bin.op == sealdb_parser::opcode::Op::LogicOr {
-            return PredKind::Or;
-        }
+    if let ExprNode::Binary(bin) = expr
+        && bin.op == sealdb_parser::opcode::Op::LogicOr
+    {
+        return PredKind::Or;
     }
     if let ExprNode::InList(list) = expr {
-        if !list.not {
-            if matches!(list.expr.as_ref(), ExprNode::Column(_))
-                && list.list.iter().all(|item| item.const_datum().is_some())
-            {
-                return PredKind::InList;
-            }
+        if !list.not
+            && matches!(list.expr.as_ref(), ExprNode::Column(_))
+            && list.list.iter().all(|item| item.const_datum().is_some())
+        {
+            return PredKind::InList;
         }
         return PredKind::Other;
     }
@@ -1584,22 +1583,20 @@ fn replace_column_with_const(
         }),
         ExprNode::InList(list) => {
             let inner = replace_column_with_const(&list.expr, columns);
-            if inner.is_none() {
-                return None;
-            }
+            inner.as_ref()?;
             let mut rebuilt = list.clone();
             rebuilt.expr = Box::new(inner.unwrap());
             let out = ExprNode::InList(rebuilt);
             Some(try_eval(&out).unwrap_or(out))
         }
-        ExprNode::IsNull(is_null) => replace_column_with_const(&is_null.expr, columns)
-            .map(|inner| {
+        ExprNode::IsNull(is_null) => {
+            replace_column_with_const(&is_null.expr, columns).map(|inner| {
                 let mut rebuilt = is_null.clone();
                 rebuilt.expr = Box::new(inner);
                 let out = ExprNode::IsNull(rebuilt);
-                Some(try_eval(&out).unwrap_or(out))
+                try_eval(&out).unwrap_or(out)
             })
-            .flatten(),
+        }
         ExprNode::Between(between) => {
             let inner = replace_column_with_const(&between.expr, columns);
             let low = replace_column_with_const(&between.low, columns);
@@ -1712,7 +1709,7 @@ fn indexed_expression_keys(
 
 fn expr_contains_key(expr: &ExprNode, keys: &[String]) -> bool {
     let key = expr.expr_key();
-    if keys.iter().any(|candidate| *candidate == key) {
+    if keys.contains(&key) {
         return true;
     }
     match expr {

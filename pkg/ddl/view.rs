@@ -523,7 +523,7 @@ pub fn create_view(
     cap_view_field_names(&mut schema_select);
     if let Some(set) = &mut view_set {
         dedup_view_anonymous_fields(&mut set.first);
-        schema_select = Box::new(set.first.clone());
+        *schema_select = set.first.clone();
         cap_view_field_names(&mut schema_select);
     }
     let mut restore = RestoreCtx::new_view(&schema);
@@ -855,7 +855,7 @@ fn insert_view_hint(sql: &str, hint: &str) -> String {
     out.push_str(&sql[..at + 6]);
     out.push(' ');
     out.push_str(hint);
-    out.push_str(&sql[at + 6..].trim_start_matches(' '));
+    out.push_str(sql[at + 6..].trim_start_matches(' '));
     out
 }
 

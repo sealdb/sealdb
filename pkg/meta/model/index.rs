@@ -142,10 +142,10 @@ pub fn remember_hypo_index(schema: &str, table: &str, index: &IndexInfo) {
 }
 
 pub fn forget_hypo_index(schema: &str, table: &str, index: &str) {
-    if let Ok(mut map) = hypo_index_registry().lock() {
-        if let Some(entry) = map.get_mut(&(schema.to_lowercase(), table.to_lowercase())) {
-            entry.remove(&index.to_lowercase());
-        }
+    if let Ok(mut map) = hypo_index_registry().lock()
+        && let Some(entry) = map.get_mut(&(schema.to_lowercase(), table.to_lowercase()))
+    {
+        entry.remove(&index.to_lowercase());
     }
 }
 

@@ -96,6 +96,12 @@ impl AnyValue {
     }
 }
 
+impl Default for AnyValue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AggFunc for AnyValue {
     fn update(&mut self, value: Option<&Datum>) -> Result<()> {
         if self.value.is_none()
@@ -134,6 +140,12 @@ impl ApproxPercentile {
         if !value.is_null() && !matches!(value, Datum::Bit(_)) {
             self.values.push(value.clone());
         }
+    }
+}
+
+impl Default for ApproxPercentile {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

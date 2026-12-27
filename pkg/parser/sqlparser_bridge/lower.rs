@@ -335,7 +335,7 @@ fn tidb_parse_error(sql: &str, e: &sqlparser::parser::ParserError) -> Error {
         return tidb_syntax_error_at(sql, keyword);
     }
     if text.contains("number too large to fit in target type")
-        && let Some((start, len)) = first_overflowing_integer(sql)
+        && let Some((start, _len)) = first_overflowing_integer(sql)
     {
         return tidb_syntax_error_at(sql, start);
     }
@@ -9962,9 +9962,8 @@ fn reject_dot_numeric_alias_trailing(sql: &str) -> Result<()> {
             continue;
         }
         let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
-        let at_boundary = prev.map_or(true, |p| {
-            !(p.is_ascii_alphanumeric() || p == b'_' || p == b'$' || p == b'.')
-        });
+        let at_boundary = prev
+            .is_none_or(|p| !(p.is_ascii_alphanumeric() || p == b'_' || p == b'$' || p == b'.'));
         if b == b'.' && at_boundary && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
             let mut j = i + 1;
             while j < bytes.len() && bytes[j].is_ascii_digit() {
@@ -10093,7 +10092,7 @@ fn rewrite_numeric_prefixed_identifiers(sql: &str) -> String {
         // alias into a single Word token; keep the number and separate the alias.
         if b == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
             let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
-            let at_boundary = prev.map_or(true, |p| {
+            let at_boundary = prev.is_none_or(|p| {
                 !(p.is_ascii_alphanumeric() || p == b'_' || p == b'$' || p == b'.')
             });
             if at_boundary {
@@ -10155,7 +10154,7 @@ fn rewrite_numeric_prefixed_identifiers(sql: &str) -> String {
                 i = j;
                 continue;
             }
-            let at_boundary = prev.map_or(true, |p| {
+            let at_boundary = prev.is_none_or(|p| {
                 !(p.is_ascii_alphanumeric() || p == b'_' || p == b'$' || p == b'.')
             });
             if at_boundary {
@@ -19240,6 +19239,7 @@ fn lower_result_set(query: &Query) -> Result<ResultSetNode> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_select(
     select: &sqlparser::ast::Select,
     order_by: Option<&sqlparser::ast::OrderBy>,
@@ -19270,6 +19270,7 @@ fn lower_select(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_select_inner(
     select: &sqlparser::ast::Select,
     order_by: Option<&sqlparser::ast::OrderBy>,

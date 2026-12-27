@@ -135,10 +135,12 @@ where
             pivot = (b - 1) - (pivot - a);
             hint = SortedHint::Increasing;
         }
-        if was_balanced && was_partitioned && hint == SortedHint::Increasing {
-            if partial_insertion_sort_cmp(data, a, b, cmp) {
-                return;
-            }
+        if was_balanced
+            && was_partitioned
+            && hint == SortedHint::Increasing
+            && partial_insertion_sort_cmp(data, a, b, cmp)
+        {
+            return;
         }
         if a > 0 && !cmp(&data[a - 1], &data[pivot]).is_lt() {
             let mid = partition_equal_cmp(data, a, b, pivot, cmp);
@@ -342,7 +344,7 @@ fn break_patterns_cmp<T>(data: &mut [T], a: usize, b: usize) {
             random ^= random << 13;
             random ^= random >> 7;
             random ^= random << 17;
-            let mut other = ((random as usize) & (modulus - 1)) as usize;
+            let mut other = (random as usize) & (modulus - 1);
             if other >= length {
                 other -= length;
             }
@@ -397,7 +399,7 @@ where
 {
     let (a, b) = order2_cmp(data, a, b, swaps, cmp);
     let (b, c) = order2_cmp(data, b, c, swaps, cmp);
-    let (a, b) = order2_cmp(data, a, b, swaps, cmp);
+    let (_a, b) = order2_cmp(data, a, b, swaps, cmp);
     let _ = c;
     b
 }

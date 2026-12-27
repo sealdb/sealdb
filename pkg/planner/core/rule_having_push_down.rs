@@ -735,7 +735,7 @@ fn inject_avg_group_projection(
         13
     };
     let (cast_ty, cast_unsigned) =
-        super::planbuilder::agg_int_decimal_cast(&agg_fn, arg_expr, select, current_db, is)
+        super::planbuilder::agg_int_decimal_cast(agg_fn, arg_expr, select, current_db, is)
             .unwrap_or(("decimal(10,0)".to_string(), false));
     let unsigned = if cast_unsigned { " UNSIGNED" } else { "" };
     exprs.push(format!(

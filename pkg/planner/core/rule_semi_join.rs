@@ -883,8 +883,7 @@ fn natural_index_merge_spec_join(
             let scan_rows = if not_null {
                 count
             } else {
-                t.column_not_null_count(&right_col)
-                    .map_or(count, |nn| nn as f64)
+                t.column_not_null_count(&right_col).unwrap_or(count)
             };
             let agg_rows = t
                 .column_ndv(&right_col)
@@ -989,7 +988,7 @@ fn clean_ordered_handle_reader(plan: &PhysicalPlan) -> Option<PhysicalPlan> {
         row_count: *row_count,
         stats_pseudo: *stats_pseudo,
         data_limit: *data_limit,
-        filter_est: filter_est.clone(),
+        filter_est: *filter_est,
         range_scan: range_scan.clone(),
         keep_order: true,
         pushed: None,
@@ -1186,10 +1185,7 @@ fn rewrite_or_in_left_outer_semi(
     let outer_width = table_schema_width(is, current_db, &left_table).unwrap_or(3);
     let inner_width = table_schema_width(is, current_db, &inner.name).unwrap_or(3);
     let marker = outer_width + inner_width + 1;
-    let mut or_arms: Vec<String> = other_arms
-        .iter()
-        .map(|arm| explain_semi_pred(arm))
-        .collect();
+    let mut or_arms: Vec<String> = other_arms.iter().map(explain_semi_pred).collect();
     or_arms.push(format!("Column#{marker}"));
     let sel_info = if or_arms.len() == 2 {
         format!("or({}, {})", or_arms[0], or_arms[1])
@@ -2423,7 +2419,7 @@ fn from_in(
         return from_in_row(
             &row.exprs,
             query,
-            &inner,
+            inner,
             inner_physical,
             outer_table,
             not,
@@ -2942,11 +2938,10 @@ fn reader_reads_extra_column(plan: &PhysicalPlan, table: &str, keys: &[String]) 
 fn collect_filter_columns(plan: &PhysicalPlan, out: &mut Vec<(Option<String>, String)>) {
     use PhysicalPlan as P;
     match plan {
-        P::TableReader { pushed, .. } => {
-            if let Some(expr) = pushed {
-                expr.collect_columns(out);
-            }
-        }
+        P::TableReader {
+            pushed: Some(expr), ..
+        } => expr.collect_columns(out),
+        P::TableReader { .. } => {}
         P::Selection { child, filter, .. } => {
             filter.collect_columns(out);
             collect_filter_columns(child, out);
@@ -3025,6 +3020,7 @@ impl SemiSpec {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_spec(
     tp: JoinType,
     inner: &TableName,

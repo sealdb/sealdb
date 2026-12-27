@@ -785,6 +785,7 @@ fn resolve_index_columns(info: &TableInfo, indexes: &[String]) -> Result<Option<
     Ok(Some(cols))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_column_stats(
     info: &TableInfo,
     rows: &[crate::table_reader::ScannedRow],
@@ -830,7 +831,7 @@ fn collect_column_stats(
             .next()
             .unwrap_or(type_name.as_str())
             .to_ascii_lowercase();
-        if !indexed.contains(&name) && skip_types.iter().any(|tp| *tp == base_type) {
+        if !indexed.contains(&name) && skip_types.contains(&base_type) {
             continue;
         }
         // TiDB collects string statistics under the column collation: a

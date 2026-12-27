@@ -494,7 +494,7 @@ fn can_fallback_to_datetime(s: &str) -> bool {
         return true;
     }
     // `Y[sep]M[sep]D <time>`: two punctuation separators after digit runs.
-    let mut rest = &s[..];
+    let mut rest = s;
     for group in 0..3 {
         let n = rest.bytes().take_while(u8::is_ascii_digit).count();
         if n == 0 {

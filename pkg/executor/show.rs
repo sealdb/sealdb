@@ -1095,7 +1095,7 @@ impl Executor for ShowExec {
                                 .find(|index| index.name.o().eq_ignore_ascii_case(index_name));
                             for (value, count) in &index_stats.topn {
                                 let rendered = index_info
-                                    .map(|index| stats_index_value(value, index, &table))
+                                    .map(|index| stats_index_value(value, index, table))
                                     .unwrap_or_else(|| String::from_utf8_lossy(value).into_owned());
                                 rows.push(vec![
                                     Datum::Bytes(db_name.as_bytes().to_vec()),
@@ -1151,7 +1151,7 @@ impl Executor for ShowExec {
                                     &db_name,
                                     &table_name,
                                     "global",
-                                    &table,
+                                    table,
                                     &table_stats.columns,
                                     &table_stats.indices,
                                     true,
@@ -1169,7 +1169,7 @@ impl Executor for ShowExec {
                                         &db_name,
                                         &table_name,
                                         &partition_name,
-                                        &table,
+                                        table,
                                         partition_stats
                                             .map(|stats| &stats.columns)
                                             .unwrap_or(&empty_columns),
@@ -1185,7 +1185,7 @@ impl Executor for ShowExec {
                                 &db_name,
                                 &table_name,
                                 "",
-                                &table,
+                                table,
                                 &table_stats.columns,
                                 &table_stats.indices,
                                 true,
@@ -1225,7 +1225,7 @@ impl Executor for ShowExec {
                                     &db_name,
                                     &table_name,
                                     "global",
-                                    &table,
+                                    table,
                                     &table_stats.columns,
                                     &table_stats.indices,
                                     true,
@@ -1243,7 +1243,7 @@ impl Executor for ShowExec {
                                         &db_name,
                                         &table_name,
                                         &partition_name,
-                                        &table,
+                                        table,
                                         partition_stats
                                             .map(|stats| &stats.columns)
                                             .unwrap_or(&empty_columns),
@@ -1261,7 +1261,7 @@ impl Executor for ShowExec {
                                 &db_name,
                                 &table_name,
                                 "",
-                                &table,
+                                table,
                                 &table_stats.columns,
                                 &table_stats.indices,
                                 true,
@@ -2241,6 +2241,7 @@ const STATS_HISTOGRAMS_COLUMNS: [&str; 15] = [
 /// One statistics block: the columns first, then every index. TiDB keeps a
 /// plain index's statistics on its key column, so a missing (or placeholder)
 /// index record is reported from the leading column's statistics.
+#[allow(clippy::too_many_arguments)]
 fn push_stats_histogram_rows(
     rows: &mut Vec<Vec<Datum>>,
     db: &str,
@@ -2361,6 +2362,7 @@ fn push_stats_histogram_rows(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_stats_bucket_rows(
     rows: &mut Vec<Vec<Datum>>,
     db: &str,
@@ -2609,6 +2611,7 @@ fn datum_encoded_size(value: &str, eval: Option<sealdb_types::field_type::EvalTy
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stats_histogram_row(
     db: &str,
     table: &str,

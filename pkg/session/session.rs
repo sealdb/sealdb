@@ -1086,7 +1086,7 @@ impl Session {
                     warnings.push((3128, format!("Unresolved name '{lname}' for SET_VAR hint")));
                     continue;
                 }
-                if seen.iter().any(|known| *known == lname) {
+                if seen.contains(&lname) {
                     warnings.push((
                         3126,
                         format!(
@@ -3777,11 +3777,10 @@ impl Session {
         // `expanded` below — detect the hint on the original bind template
         // stored alongside the note.
         let ignore_from_binding = binding_used
-            && self
+            && *self
                 .binding_ignore_plan_cache
                 .lock()
-                .expect("session binding ignore plan cache lock")
-                .clone();
+                .expect("session binding ignore plan cache lock");
         let ignore_plan_cache = stmt_has_ignore_plan_cache_hint(stmt)
             || cache_key.to_ascii_uppercase().contains("IGNORE_PLAN_CACHE")
             || ignore_from_binding;
@@ -6520,16 +6519,16 @@ impl Session {
                     )?;
                 }
             }
-            Statement::Do(_) if sealdb_parser::sqlparser_bridge::peek_admin_op() => {
+            Statement::Do(_)
+                if sealdb_parser::sqlparser_bridge::peek_admin_op()
                 // All `ADMIN` commands require the SUPER privilege (TiDB
                 // `buildAdmin` visitInfo).
-                if !mgr.request_verification_with_roles(&user, &roles, "", "", PrivilegeType::SUPER)
-                {
-                    return Err(sealdb_errno::Error::new(
-                        8121,
-                        "privilege check for 'Super' fail",
-                    ));
-                }
+                && !mgr.request_verification_with_roles(&user, &roles, "", "", PrivilegeType::SUPER) =>
+            {
+                return Err(sealdb_errno::Error::new(
+                    8121,
+                    "privilege check for 'Super' fail",
+                ));
             }
             _ => {}
         }
@@ -7468,29 +7467,29 @@ fn split_index_column<'a>(
 }
 
 fn split_handle_columns(info: &sealdb_meta::TableInfo) -> SplitHandle {
-    if info.pk_is_handle {
-        if let Some(pk) = info.handle_column() {
-            return SplitHandle {
-                unsigned: pk.field_type.is_unsigned(),
-                columns: vec![pk.clone()],
-                is_int: true,
-            };
-        }
+    if info.pk_is_handle
+        && let Some(pk) = info.handle_column()
+    {
+        return SplitHandle {
+            unsigned: pk.field_type.is_unsigned(),
+            columns: vec![pk.clone()],
+            is_int: true,
+        };
     }
-    if info.common_handle {
-        if let Some(pk) = info.indices.iter().find(|index| index.primary) {
-            let columns: Vec<sealdb_meta::ColumnInfo> = pk
-                .columns
-                .iter()
-                .filter_map(|index_column| split_index_column(info, index_column).cloned())
-                .collect();
-            if !columns.is_empty() {
-                return SplitHandle {
-                    columns,
-                    is_int: false,
-                    unsigned: false,
-                };
-            }
+    if info.common_handle
+        && let Some(pk) = info.indices.iter().find(|index| index.primary)
+    {
+        let columns: Vec<sealdb_meta::ColumnInfo> = pk
+            .columns
+            .iter()
+            .filter_map(|index_column| split_index_column(info, index_column).cloned())
+            .collect();
+        if !columns.is_empty() {
+            return SplitHandle {
+                columns,
+                is_int: false,
+                unsigned: false,
+            };
         }
     }
     // A heap table splits by `_tidb_rowid` (TiDB `NewExtraHandleColInfo`).
@@ -8760,10 +8759,10 @@ fn check_batch_shard_assignment(
 ) -> Result<()> {
     let mut aliased = shard.source.table.clone();
     for source in sources {
-        if source.table.eq_ignore_ascii_case(&aliased) {
-            if let Some(alias) = &source.alias {
-                aliased = alias.clone();
-            }
+        if source.table.eq_ignore_ascii_case(&aliased)
+            && let Some(alias) = &source.alias
+        {
+            aliased = alias.clone();
         }
     }
     for assignment in assignments {
@@ -9005,7 +9004,7 @@ fn param_type_sigs(params: &[ExprNode]) -> Vec<ParamTypeSig> {
                 // TiDB `DefaultTypeForValue`: `len(ToString()) + 1` accounts
                 // for the sign, `digitsFrac` keeps the scale.
                 flen: (decimal.to_string().len() + 1) as i32,
-                frac: decimal.frac_digits() as i32,
+                frac: decimal.frac_digits(),
             },
             Some(Datum::Bytes(_)) => ParamTypeSig::Str,
             Some(Datum::Null) => ParamTypeSig::Null,
@@ -9671,7 +9670,7 @@ fn stmt_param_skips_cache(
         let before = (skip.optimize, skip.rebuild);
         stmt_predicate_skips_cache(
             predicate,
-            &params,
+            params,
             &mut skip,
             &column_ft,
             full_scan,
@@ -9692,7 +9691,7 @@ fn stmt_param_skips_cache(
         skip.optimize = true;
     }
     if point_get
-        && point_get_key_constant_fails_rebuild(select, &point_get_keys, &params, &column_ft)
+        && point_get_key_constant_fails_rebuild(select, &point_get_keys, params, &column_ft)
     {
         skip.rebuild = true;
     }
@@ -9712,7 +9711,7 @@ fn stmt_param_skips_cache(
     // A prefix index (`KEY(a(5))`) stores only a truncated value, so
     // `RebuildPlan4CachedPlan` cannot re-parameterize its range for another
     // string and gives up with "rebuild to get an unsafe range".
-    if prefix_index_range_rebuild_unsafe(plan, current_db, is, &params) {
+    if prefix_index_range_rebuild_unsafe(plan, current_db, is, params) {
         skip.unsafe_rebuild = true;
     }
     skip
@@ -9741,7 +9740,7 @@ fn prefix_index_range_rebuild_unsafe(
     }
     let (db, name) = match table.split_once('.') {
         Some((db, name)) => (db, name),
-        None => (current_db, &table[..]),
+        None => (current_db, table),
     };
     let Some(info) = is.table_by_name(db, name) else {
         if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
@@ -10097,10 +10096,9 @@ fn quoted_number_matches(text: &[u8], numeric: &Datum) -> bool {
     if matches!(
         numeric,
         Datum::I64(_) | Datum::U64(_) | Datum::Year(_) | Datum::Decimal(_)
-    ) {
-        if let (Some(expected), Ok(value)) = (datum_as_i128(numeric), text.parse::<i128>()) {
-            return value == expected;
-        }
+    ) && let (Some(expected), Ok(value)) = (datum_as_i128(numeric), text.parse::<i128>())
+    {
+        return value == expected;
     }
     match (text.parse::<f64>(), numeric.as_f64()) {
         (Ok(value), Ok(expected)) => value == expected,
@@ -10285,6 +10283,7 @@ fn stmt_predicate_skips_cache(
 
 /// The column and constant of `col <cmp> const` (either side, with an integer
 /// offset applied to the column: `col + 10 <=> ? + 10`).
+#[allow(clippy::type_complexity)]
 fn comparison_operands(
     bin: &sealdb_parser::ast::expressions::BinaryOpExpr,
 ) -> Option<(&ColumnNameExpr, Datum, Option<(Op, i128)>)> {
@@ -12788,14 +12787,13 @@ impl<'a> GroupByFd<'a> {
                         join.tp = sealdb_parser::ast::JoinType::Inner;
                     }
                 }
-                sealdb_parser::ast::JoinType::RightOuter => {
+                sealdb_parser::ast::JoinType::RightOuter
                     if join
                         .left_quals
                         .iter()
-                        .any(|q| fd.table_null_rejected(select, q))
-                    {
-                        join.tp = sealdb_parser::ast::JoinType::Inner;
-                    }
+                        .any(|q| fd.table_null_rejected(select, q)) =>
+                {
+                    join.tp = sealdb_parser::ast::JoinType::Inner;
                 }
                 _ => {}
             }
@@ -13144,14 +13142,13 @@ impl<'a> GroupByFd<'a> {
     }
 
     fn key_determined_inner(&self, key: &GroupByColumn, depth: usize) -> bool {
-        if let Some(qualifier) = &key.qualifier {
-            if self
+        if let Some(qualifier) = &key.qualifier
+            && self
                 .determined_tables
                 .iter()
                 .any(|q| q.eq_ignore_ascii_case(qualifier))
-            {
-                return true;
-            }
+        {
+            return true;
         }
         if self.determined.iter().any(|d| {
             d.name == key.name
@@ -13753,14 +13750,13 @@ fn resolve_from_source<'a>(
     current_db: &str,
     is: &'a InfoSchema,
 ) -> Option<&'a sealdb_meta::TableInfo> {
-    if let Some(with) = &select.with {
-        if let Some(cte) = with
+    if let Some(with) = &select.with
+        && let Some(cte) = with
             .ctes
             .iter()
             .find(|cte| cte.derived && cte.name.eq_ignore_ascii_case(&table.name))
-        {
-            return derived_star_base_info(&cte.query, current_db, is);
-        }
+    {
+        return derived_star_base_info(&cte.query, current_db, is);
     }
     let (db, name) = table.qualified(current_db);
     is.table_by_name(&db, &name)
@@ -13930,48 +13926,6 @@ fn resolve_select_alias_expr(
                 .map(|e| Box::new(resolve_select_alias_expr(e, select, fd, false))),
         }),
         other => other.clone(),
-    }
-}
-
-fn explicit_column_qualifier_for_offender(
-    expr: &ExprNode,
-    offender: &GroupByColumn,
-) -> Option<String> {
-    match expr {
-        ExprNode::Column(col) => {
-            let qualifier = col.table.as_deref()?;
-            if col.name.eq_ignore_ascii_case(&offender.name)
-                && offender
-                    .qualifier
-                    .as_deref()
-                    .is_none_or(|q| q.eq_ignore_ascii_case(qualifier))
-            {
-                Some(qualifier.to_string())
-            } else {
-                None
-            }
-        }
-        ExprNode::Binary(binary) => explicit_column_qualifier_for_offender(&binary.left, offender)
-            .or_else(|| explicit_column_qualifier_for_offender(&binary.right, offender)),
-        ExprNode::Unary(unary) => explicit_column_qualifier_for_offender(&unary.expr, offender),
-        ExprNode::Cast(cast) => explicit_column_qualifier_for_offender(&cast.expr, offender),
-        ExprNode::Func(func) => func
-            .args
-            .iter()
-            .find_map(|arg| explicit_column_qualifier_for_offender(arg, offender)),
-        ExprNode::Case(case) => case
-            .when_then
-            .iter()
-            .find_map(|(when, then)| {
-                explicit_column_qualifier_for_offender(when, offender)
-                    .or_else(|| explicit_column_qualifier_for_offender(then, offender))
-            })
-            .or_else(|| {
-                case.else_expr
-                    .as_ref()
-                    .and_then(|e| explicit_column_qualifier_for_offender(e, offender))
-            }),
-        _ => None,
     }
 }
 
@@ -14694,7 +14648,6 @@ fn skip_ws_bytes(bytes: &[u8], mut i: usize) -> usize {
 
 /// Double each `\` inside `'...'` / `"..."` so sqlparser's unescape yields
 /// literal backslashes (TiDB `NO_BACKSLASH_ESCAPES`).
-
 fn double_backslashes_in_sql_strings(sql: &str) -> String {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 8);
@@ -18369,9 +18322,8 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                     } else {
                         return Err(sealdb_errno::Error::new(
                             1231,
-                            format!(
-                                "Variable 'character_set_client' can't be set to the value of 'NULL'"
-                            ),
+                            "Variable 'character_set_client' can't be set to the value of 'NULL'"
+                                .to_string(),
                         ));
                     }
                 } else if value.eq_ignore_ascii_case("DEFAULT") {
@@ -19813,7 +19765,7 @@ fn apply_set_global(session: &Session, name: &str, value: &str) -> Result<Vec<(i
             let mode = if value.eq_ignore_ascii_case("DEFAULT") {
                 DEFAULT_SQL_MODE.to_string()
             } else {
-                expand_sql_mode_alias(&value)
+                expand_sql_mode_alias(value)
             };
             session.domain.set_global_sql_mode(mode);
         }
@@ -24404,10 +24356,9 @@ fn view_body_table_columns(
         if let Some(col) = base_columns
             .iter()
             .find(|c| c.eq_ignore_ascii_case(&column))
+            && !out.iter().any(|seen| seen.eq_ignore_ascii_case(col))
         {
-            if !out.iter().any(|seen| seen.eq_ignore_ascii_case(col)) {
-                out.push(col.clone());
-            }
+            out.push(col.clone());
         }
     }
     if out.is_empty() { None } else { Some(out) }

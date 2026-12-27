@@ -84,23 +84,23 @@ fn parse_data() -> HashMap<String, Record> {
             if let Some((code, msg)) = rest.split_once(SEP) {
                 error = Some((code.parse().unwrap_or(0), msg.to_string()));
             }
-        } else if line == "END" {
-            if let Some(kind) = kind.take().filter(|_| !key.is_empty()) {
-                let rec = match kind {
-                    'X' => Record::Explain {
-                        cols: std::mem::take(&mut cols),
-                        rows: std::mem::take(&mut rows),
-                        warnings: std::mem::take(&mut warnings),
-                    },
-                    'O' => Record::Warnings(std::mem::take(&mut warnings)),
-                    'E' => {
-                        let (code, msg) = error.clone().unwrap_or_default();
-                        Record::Error(code, msg)
-                    }
-                    _ => continue,
-                };
-                map.insert(std::mem::take(&mut key), rec);
-            }
+        } else if line == "END"
+            && let Some(kind) = kind.take().filter(|_| !key.is_empty())
+        {
+            let rec = match kind {
+                'X' => Record::Explain {
+                    cols: std::mem::take(&mut cols),
+                    rows: std::mem::take(&mut rows),
+                    warnings: std::mem::take(&mut warnings),
+                },
+                'O' => Record::Warnings(std::mem::take(&mut warnings)),
+                'E' => {
+                    let (code, msg) = error.clone().unwrap_or_default();
+                    Record::Error(code, msg)
+                }
+                _ => continue,
+            };
+            map.insert(std::mem::take(&mut key), rec);
         }
     }
     map

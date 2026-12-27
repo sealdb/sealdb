@@ -452,6 +452,7 @@ impl UpdateExec {
 
 /// Merge one alias's rewritten row into the per-handle accumulator; overrides
 /// are the columns this alias changed versus the scanned base row.
+#[allow(clippy::type_complexity)]
 fn record_join_row(
     merged: &mut HashMap<(i64, i64, i64), (ScannedRow, Vec<Datum>, Vec<(usize, Datum)>)>,
     info: &TableInfo,
@@ -752,8 +753,8 @@ impl UpdateExec {
                 }
                 if factor.tp == JoinType::LeftOuter && !any_match {
                     let mut candidate = base_row.clone();
-                    for slot in start..end {
-                        candidate[slot] = Datum::Null;
+                    for slot in &mut candidate[start..end] {
+                        *slot = Datum::Null;
                     }
                     let mut new_indices = indices.clone();
                     new_indices.push(None);
@@ -970,7 +971,7 @@ pub(crate) fn table_matches(target: &TableName, source: &TableName, current_db: 
     // An aliased table factor is addressable in a multi-table DELETE only by
     // its alias, and the alias cannot be schema-qualified.
     if source.physical.is_some() {
-        return target.schema.as_deref().map_or(true, str::is_empty)
+        return target.schema.as_deref().is_none_or(str::is_empty)
             && target.name.eq_ignore_ascii_case(&source.name);
     }
     let (target_schema, target_name) = target.qualified(current_db);
@@ -1437,7 +1438,7 @@ pub(crate) fn fk_parent_violation(
                 if old_key.iter().any(Datum::is_null) || old_key == new_key {
                     continue;
                 }
-                let child_names = col_names(&child);
+                let child_names = col_names(child);
                 let Some(child_idx): Option<Vec<usize>> = fk
                     .cols
                     .iter()
@@ -1446,9 +1447,8 @@ pub(crate) fn fk_parent_violation(
                 else {
                     continue;
                 };
-                let physical = sealdb_planner::core::prune_partitions(&child, None);
-                let child_rows =
-                    scan_table(txn, &child, RowLock::None, LockWait::Block, &physical)?;
+                let physical = sealdb_planner::core::prune_partitions(child, None);
+                let child_rows = scan_table(txn, child, RowLock::None, LockWait::Block, &physical)?;
                 let referenced = child_rows.iter().any(|row| {
                     child_idx.iter().zip(&old_key).all(|(&i, value)| {
                         !row.values[i].is_null()
@@ -1462,7 +1462,7 @@ pub(crate) fn fk_parent_violation(
                         sealdb_errno::ERR_ROW_IS_REFERENCED_2,
                         format!(
                             "Cannot delete or update a parent row: a foreign key constraint fails {}",
-                            fk_failure_body(&db, &child, fk, info.name.o())
+                            fk_failure_body(&db, child, fk, info.name.o())
                         ),
                     )));
                 }
@@ -1523,7 +1523,7 @@ pub(crate) fn fk_parent_delete_violation(
                 if key.iter().any(Datum::is_null) {
                     continue;
                 }
-                let child_names = col_names(&child);
+                let child_names = col_names(child);
                 let Some(child_idx): Option<Vec<usize>> = fk
                     .cols
                     .iter()
@@ -1532,10 +1532,10 @@ pub(crate) fn fk_parent_delete_violation(
                 else {
                     continue;
                 };
-                let physical = sealdb_planner::core::prune_partitions(&child, None);
+                let physical = sealdb_planner::core::prune_partitions(child, None);
                 let child_rows = crate::table_reader::scan_table_in_txn(
                     txn,
-                    &child,
+                    child,
                     RowLock::None,
                     LockWait::Block,
                     &physical,
@@ -1557,7 +1557,7 @@ pub(crate) fn fk_parent_delete_violation(
                         sealdb_errno::ERR_ROW_IS_REFERENCED_2,
                         format!(
                             "Cannot delete or update a parent row: a foreign key constraint fails {}",
-                            fk_failure_body(&db, &child, fk, parent.name.o())
+                            fk_failure_body(&db, child, fk, parent.name.o())
                         ),
                     )));
                 }
@@ -2202,10 +2202,10 @@ fn validate_update_uniqueness_fast(
                     continue;
                 };
                 let start = rows.partition_point(|&row| row <= after);
-                if let Some(&j) = rows[start..].iter().find(|&&row| keep[row]) {
-                    if best.is_none_or(|(best_j, _)| j < best_j) {
-                        best = Some((j, *idx));
-                    }
+                if let Some(&j) = rows[start..].iter().find(|&&row| keep[row])
+                    && best.is_none_or(|(best_j, _)| j < best_j)
+                {
+                    best = Some((j, *idx));
                 }
             }
             let Some((j, idx)) = best else {
@@ -2712,6 +2712,7 @@ pub(crate) fn apply_row_updates(
 /// Bind the UPDATE row's columns inside each assignment's subqueries so the
 /// subquery can be evaluated without an Apply (`SET name = (SELECT … WHERE
 /// inner.id = outer.fk)`).
+#[allow(clippy::too_many_arguments)]
 fn bind_outer_assignments(
     list: &[Assignment],
     info: &TableInfo,

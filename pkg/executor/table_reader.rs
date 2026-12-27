@@ -351,7 +351,7 @@ fn scan_table_sampled_in_txn(
                 .unwrap_or_default();
             let mut entries: Vec<_> = pairs
                 .iter()
-                .zip(decoded.into_iter())
+                .zip(decoded)
                 .map(|(pair, row)| {
                     let pk_values: Vec<Datum> = pk_offsets
                         .iter()
@@ -370,7 +370,7 @@ fn scan_table_sampled_in_txn(
         } else {
             let mut entries: Vec<(Vec<u8>, ScannedRow)> = pairs
                 .into_iter()
-                .zip(decoded.into_iter())
+                .zip(decoded)
                 .map(|(pair, row)| (pair.0, row))
                 .collect();
             entries.sort_by(|a, b| a.0.cmp(&b.0));

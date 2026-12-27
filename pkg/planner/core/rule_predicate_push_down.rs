@@ -1082,7 +1082,6 @@ fn push_into(
                 && let Some(filter) = ExprNode::compose_cnf(
                     pushable
                         .iter()
-                        .cloned()
                         .map(|expr| expr.rewrite_row_in_dnf())
                         .collect(),
                 )
@@ -1564,10 +1563,10 @@ fn push_into(
                                 &left_tables,
                                 &right_tables,
                             );
-                            let is_target = match (&side, target_left) {
-                                (Some(Side::Left), true) | (Some(Side::Right), false) => true,
-                                _ => false,
-                            };
+                            let is_target = matches!(
+                                (&side, target_left),
+                                (Some(Side::Left), true) | (Some(Side::Right), false)
+                            );
                             if is_target {
                                 derived.push((target_left, mirrored));
                             }
@@ -1743,43 +1742,39 @@ fn push_into(
                     let a_right = owner_of(a.table.as_deref(), &a.name, &right_map, &right_tables);
                     // (source column, target column, source alias, target
                     // alias, predicates on the source side, source is left).
-                    let mut sides: Vec<(&str, &str, String, String, &Vec<ExprNode>, bool)> =
-                        Vec::new();
+                    #[allow(clippy::type_complexity)]
+                    let mut sides: Vec<(
+                        &str,
+                        &str,
+                        String,
+                        String,
+                        &Vec<ExprNode>,
+                        bool,
+                    )> = Vec::new();
                     // Self-join (`t1.col = t2.col`): the key columns carry the
                     // same name (and the same base-table qualifier), so their
                     // side is resolved by each input's alias instead.
-                    if a.name.eq_ignore_ascii_case(&b.name) {
-                        if let (Some(l_alias), Some(r_alias)) = (
+                    if a.name.eq_ignore_ascii_case(&b.name)
+                        && let (Some(l_alias), Some(r_alias)) = (
                             owner_of(None, &a.name, &left_map, &left_tables),
                             owner_of(None, &b.name, &right_map, &right_tables),
-                        ) {
-                            sides.push((
-                                &a.name,
-                                &b.name,
-                                l_alias.clone(),
-                                r_alias.clone(),
-                                &left_preds,
-                                true,
-                            ));
-                            sides.push((&b.name, &a.name, r_alias, l_alias, &right_preds, false));
-                        }
-                    }
-                    match (a_left, b_right) {
-                        (Some(from_alias), Some(to_alias)) => {
-                            sides.push((&a.name, &b.name, from_alias, to_alias, &left_preds, true))
-                        }
-                        _ => {}
-                    }
-                    match (a_right, b_left) {
-                        (Some(from_alias), Some(to_alias)) => sides.push((
+                        )
+                    {
+                        sides.push((
                             &a.name,
                             &b.name,
-                            from_alias,
-                            to_alias,
-                            &right_preds,
-                            false,
-                        )),
-                        _ => {}
+                            l_alias.clone(),
+                            r_alias.clone(),
+                            &left_preds,
+                            true,
+                        ));
+                        sides.push((&b.name, &a.name, r_alias, l_alias, &right_preds, false));
+                    }
+                    if let (Some(from_alias), Some(to_alias)) = (a_left, b_right) {
+                        sides.push((&a.name, &b.name, from_alias, to_alias, &left_preds, true))
+                    }
+                    if let (Some(from_alias), Some(to_alias)) = (a_right, b_left) {
+                        sides.push((&a.name, &b.name, from_alias, to_alias, &right_preds, false))
                     }
                     for (from, to, from_alias, to_alias, preds, source_left) in sides {
                         for pred in preds {
@@ -1832,14 +1827,16 @@ fn push_into(
                                             extra_left.push(mirrored);
                                         }
                                     }
-                                    Some(Side::Right) if !target_left => {
-                                        if !right_preds.iter().any(|p| p.restore_string() == text)
-                                            && !extra_right
+                                    Some(Side::Right)
+                                        if !target_left
+                                            && !right_preds
                                                 .iter()
                                                 .any(|p| p.restore_string() == text)
-                                        {
-                                            extra_right.push(mirrored);
-                                        }
+                                            && !extra_right
+                                                .iter()
+                                                .any(|p| p.restore_string() == text) =>
+                                    {
+                                        extra_right.push(mirrored);
                                     }
                                     _ => {}
                                 }
@@ -2409,13 +2406,14 @@ fn push_into(
                 }
             }
             let mut new_info = info;
-            if tp != outer_tp && matches!(tp, JoinType::Inner) {
-                if let Some(text) = new_info.as_mut() {
-                    if text.starts_with("left outer join") {
-                        *text = text.replacen("left outer join", "inner join", 1);
-                    } else if text.starts_with("right outer join") {
-                        *text = text.replacen("right outer join", "inner join", 1);
-                    }
+            if tp != outer_tp
+                && matches!(tp, JoinType::Inner)
+                && let Some(text) = new_info.as_mut()
+            {
+                if text.starts_with("left outer join") {
+                    *text = text.replacen("left outer join", "inner join", 1);
+                } else if text.starts_with("right outer join") {
+                    *text = text.replacen("right outer join", "inner join", 1);
                 }
             }
             let plan = PhysicalPlan::MergeJoin {
@@ -3045,11 +3043,11 @@ fn mark_mem_table_like_ci(mut expr: ExprNode, columns: &[String]) -> ExprNode {
             }
         }
         ExprNode::Binary(bin) if matches!(bin.op, Op::LogicAnd | Op::LogicOr | Op::LogicXor) => {
-            bin.left = Box::new(mark_mem_table_like_ci((*bin.left).clone(), columns));
-            bin.right = Box::new(mark_mem_table_like_ci((*bin.right).clone(), columns));
+            *bin.left = mark_mem_table_like_ci((*bin.left).clone(), columns);
+            *bin.right = mark_mem_table_like_ci((*bin.right).clone(), columns);
         }
         ExprNode::Unary(unary) if matches!(unary.op, Op::Not) => {
-            unary.expr = Box::new(mark_mem_table_like_ci((*unary.expr).clone(), columns));
+            *unary.expr = mark_mem_table_like_ci((*unary.expr).clone(), columns);
         }
         _ => {}
     }
@@ -3216,7 +3214,7 @@ fn wrap_residual(plan: PhysicalPlan, residual: Vec<ExprNode>) -> PhysicalPlan {
                 super::blacklist::expr_contains_blacklisted_pushdown(expr)
                     || (super::blacklist::expr_pushdown_disabled("enum")
                         && expr_references_enum_column(expr, read_table))
-                    || !cop_pushable(expr, &read_table)
+                    || !cop_pushable(expr, read_table)
             })
             .then(|| super::explain::est_rows(&plan) * 0.8);
         PhysicalPlan::Selection {
@@ -3677,60 +3675,7 @@ pub(crate) fn null_rejecting(expr: &ExprNode) -> bool {
     }
 }
 
-fn classify(
-    expr: &ExprNode,
-    left_table: &str,
-    right_table: &str,
-    left_cols: &[String],
-    right_cols: &[String],
-    tp: JoinType,
-) -> Side {
-    if expr.has_subquery() {
-        return Side::Residual;
-    }
-    let cols = expr.referenced_columns();
-    if cols.is_empty() {
-        return Side::Residual;
-    }
-    let mut left = true;
-    let mut right = true;
-    for (table, name) in cols {
-        let on_left = column_on(table.as_deref(), &name, left_table, left_cols);
-        let on_right = column_on(table.as_deref(), &name, right_table, right_cols);
-        if !on_left {
-            left = false;
-        }
-        if !on_right {
-            right = false;
-        }
-        if !on_left && !on_right {
-            return Side::Residual;
-        }
-    }
-    match (left, right, tp) {
-        (true, false, JoinType::RightOuter) => Side::NullSupplying,
-        (true, false, _) => Side::Left,
-        (false, true, JoinType::Inner | JoinType::Cross | JoinType::Semi | JoinType::Anti) => {
-            Side::Right
-        }
-        (false, true, JoinType::RightOuter) => Side::Right,
-        (false, true, JoinType::LeftOuter) => Side::NullSupplying,
-        (true, true, _) => Side::Residual,
-        (false, false, _) => Side::Residual,
-    }
-}
-
-fn column_on(table: Option<&str>, name: &str, owner: &str, cols: &[String]) -> bool {
-    if let Some(table) = table {
-        return table.eq_ignore_ascii_case(owner);
-    }
-    if cols.is_empty() {
-        return false;
-    }
-    cols.iter().any(|col| col.eq_ignore_ascii_case(name))
-}
-
-/// [`classify`] over a whole join subtree: the side owns `expr` when every
+/// Classify a predicate over a whole join subtree: the side owns `expr` when every
 /// column qualifier names one of the subtree's tables. A chained join labels
 /// only its outermost sides, so a filter on the preserved base table has to be
 /// matched against the base table nested inside.
@@ -4228,10 +4173,10 @@ fn coerce_temporal_comparison(
     };
     let (left, right) = match coerce(&bin.left, &bin.right) {
         Some(right) => (bin.left.as_ref().clone(), right),
-        None => match coerce(&bin.right, &bin.left) {
-            Some(left) => (left, bin.right.as_ref().clone()),
-            None => return None,
-        },
+        None => {
+            let left = coerce(&bin.right, &bin.left)?;
+            (left, bin.right.as_ref().clone())
+        }
     };
     Some(ExprNode::Binary(BinaryOpExpr {
         op: bin.op,
@@ -4889,6 +4834,7 @@ fn derive_other_not_null(
     (dl, dr)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn derive_equal_cond_preds(
     on: &ExprNode,
     left_map: &std::collections::HashMap<String, Vec<String>>,
@@ -5167,6 +5113,7 @@ fn explicit_collation_name(expr: &ExprNode) -> Option<String> {
 /// itself compares under the same collation. Otherwise a binary-collated range
 /// (`t2.b >= 'a' collate utf8mb4_bin`) mirrored onto a `utf8mb4_general_ci`
 /// key drops rows whose equal key value differs in case/order.
+#[allow(clippy::too_many_arguments)]
 fn mirror_predicate_collation_compatible(
     pred: &ExprNode,
     from_table: &str,

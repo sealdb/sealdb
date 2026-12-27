@@ -655,11 +655,11 @@ fn eval_not_in_pair(
                     _ => Some(false),
                 }
             };
-            return Ok(match (truth(&lv), truth(&rv)) {
+            Ok(match (truth(&lv), truth(&rv)) {
                 (Some(false), _) | (_, Some(false)) => Datum::I64(0),
                 (Some(true), Some(true)) => Datum::I64(1),
                 _ => Datum::Null,
-            });
+            })
         }
         ExprNode::Binary(bin) if matches!(bin.op, Op::Eq | Op::NullSafeEq) => {
             let eval_left = eval_expr_with_row(&bin.left, left_schema, left);
@@ -681,7 +681,7 @@ fn eval_not_in_pair(
                 right: Box::new(ExprNode::Value(ValueExpr { datum: rv })),
                 single_cnf_item: false,
             });
-            return eval_expr_with_row(&eq_expr, pair_schema, pair_row);
+            eval_expr_with_row(&eq_expr, pair_schema, pair_row)
         }
         other => eval_expr_with_row(other, pair_schema, pair_row),
     }
@@ -737,7 +737,7 @@ fn probe_cross_tracked(
     merge_join: bool,
 ) -> Result<Vec<Vec<Datum>>> {
     let mut out = Vec::with_capacity(left_rows.len().saturating_mul(right_rows.len()));
-    let build_is_left = preferred_build_left.unwrap_or_else(|| {
+    let build_is_left = preferred_build_left.unwrap_or({
         if merge_join {
             left_rows.len() <= right_rows.len()
         } else {

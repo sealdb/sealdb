@@ -1625,6 +1625,27 @@ pub fn ci_fold_str(text: &str) -> String {
         .collect()
 }
 
+/// CAST(TIME AS SIGNED): TiDB rounds the packed `HHMMSS.ffffff` value to the
+/// nearest second (`12:59:59.999999` becomes `13:00:00` → `130000`).
+fn time_cast_int(t: &crate::time::Time) -> Result<i64> {
+    let mut t = *t;
+    if t.micro >= 500_000 {
+        t.micro = 0;
+        t.second += 1;
+        if t.second >= 60 {
+            t.second -= 60;
+            t.minute += 1;
+            if t.minute >= 60 {
+                t.minute -= 60;
+                t.hour += 1;
+            }
+        }
+    } else {
+        t.micro = 0;
+    }
+    Ok(t.to_number())
+}
+
 #[cfg(test)]
 mod bit_cast_tests {
     use super::*;
@@ -1688,25 +1709,4 @@ mod bit_cast_tests {
             "got {out:?}"
         );
     }
-}
-
-/// CAST(TIME AS SIGNED): TiDB rounds the packed `HHMMSS.ffffff` value to the
-/// nearest second (`12:59:59.999999` becomes `13:00:00` → `130000`).
-fn time_cast_int(t: &crate::time::Time) -> Result<i64> {
-    let mut t = *t;
-    if t.micro >= 500_000 {
-        t.micro = 0;
-        t.second += 1;
-        if t.second >= 60 {
-            t.second -= 60;
-            t.minute += 1;
-            if t.minute >= 60 {
-                t.minute -= 60;
-                t.hour += 1;
-            }
-        }
-    } else {
-        t.micro = 0;
-    }
-    Ok(t.to_number())
 }

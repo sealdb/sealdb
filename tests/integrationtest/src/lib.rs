@@ -691,7 +691,7 @@ fn parse_error_code(raw: &str) -> Result<Option<i32>> {
         // A list that includes 0 means "may fail" (e.g. MySQL/TiDB portability
         // shims): mysql-tester keeps the golden free of any error line, so the
         // failure is tolerated without logging it.
-        if codes.iter().any(|code| *code == "0") {
+        if codes.contains(&"0") {
             return Ok(Some(-2));
         }
         return Ok(Some(-1));
@@ -944,17 +944,16 @@ pub fn run_suite(suite: &Suite, storage: Arc<dyn sealdb_kv::Storage>) -> Result<
                         let session = Session::with_domain(Arc::clone(&domain));
                         init_driver_session(&session);
                         if !user.is_empty() {
-                            session
-                                .set_current_user(domain.privilege().resolve_login(&user, &host));
+                            session.set_current_user(domain.privilege().resolve_login(user, host));
                             // The mysql client dials 127.0.0.1 for `localhost`;
                             // TiDB reports that peer host in access-denied errors.
-                            session.set_login_host(if host.eq_ignore_ascii_case("localhost") {
-                                "127.0.0.1".to_string()
-                            } else if host.is_empty() {
-                                "127.0.0.1".to_string()
-                            } else {
-                                host.clone()
-                            });
+                            session.set_login_host(
+                                if host.eq_ignore_ascii_case("localhost") || host.is_empty() {
+                                    "127.0.0.1".to_string()
+                                } else {
+                                    host.clone()
+                                },
+                            );
                         }
                         if !db.is_empty() {
                             let _ = session.execute_stmt(&format!("USE `{db}`"));

@@ -990,7 +990,7 @@ fn compare_for_op(
             }
         }
     }
-    if let Some(ord) = compare_temporal_numeric_constant(&expr, left, right) {
+    if let Some(ord) = compare_temporal_numeric_constant(expr, left, right) {
         return Ok(ord);
     }
     // A YEAR column compared with another column keeps its plain integer value
@@ -1098,7 +1098,6 @@ fn numeric_constant_time(d: &Datum) -> Option<Time> {
 }
 
 /// Whether `expr` yields a JSON document: a `cast(… AS JSON)` or a
-
 /// JSON-returning builtin. Comparisons between two such operands follow MySQL's
 /// JSON ordering.
 pub fn expr_is_json(expr: &ExprNode) -> bool {
@@ -1126,14 +1125,6 @@ pub fn expr_is_json(expr: &ExprNode) -> bool {
         ),
         _ => false,
     }
-}
-
-/// Parse a JSON document operand; `None` when the datum is not a document.
-fn json_operand_value(datum: &Datum) -> Option<serde_json::Value> {
-    if datum.is_null() {
-        return Some(serde_json::Value::Null);
-    }
-    serde_json::from_slice(&datum.as_bytes()).ok()
 }
 
 /// TiDB `jsonTypePrecedences` (`pkg/types/json_constants.go`).
@@ -6050,13 +6041,6 @@ fn time_to_json_text(t: &Time) -> String {
     }
 }
 
-/// Column type code used when TiDB encodes a binary value as opaque JSON.
-fn column_type_code(name: &str) -> Option<u8> {
-    let base = base_column_name(name)?;
-    let info = COLUMN_INFO.with(|map| map.borrow().get(&base).cloned())?;
-    Some(info.tp)
-}
-
 /// Type code for an expression whose value TiDB turns into an opaque base64
 /// JSON string rather than text.
 fn expr_binary_json_type_code(expr: &ExprNode) -> Option<u8> {
@@ -6120,10 +6104,10 @@ pub fn json_value_from_expr(expr: &ExprNode, datum: &Datum) -> serde_json::Value
     if datum.is_null() {
         return serde_json::Value::Null;
     }
-    if expr_is_json(expr) {
-        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&datum.as_bytes()) {
-            return value;
-        }
+    if expr_is_json(expr)
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&datum.as_bytes())
+    {
+        return value;
     }
     if let Some(code) = expr_binary_json_type_code(expr) {
         let bytes = match datum {
@@ -6866,11 +6850,10 @@ fn eval_json_array_insert(func: &FuncCallExpr, schema: &[String], row: &[Datum])
         };
         if let Some(parent) = json_path_get_mut_parts(&mut parsed, parents)
             && let serde_json::Value::Array(items) = parent
+            && *idx <= items.len()
         {
-            if *idx <= items.len() {
-                let new = json_value_from_expr(&pair[1], &inserted);
-                items.insert(*idx, new);
-            }
+            let new = json_value_from_expr(&pair[1], &inserted);
+            items.insert(*idx, new);
         }
         ensure_json_depth(&parsed)?;
     }
@@ -7087,7 +7070,7 @@ fn eval_json_storage_free(func: &FuncCallExpr, schema: &[String], row: &[Datum])
 }
 
 fn json_schema_parse_arg(
-    func: &FuncCallExpr,
+    _func: &FuncCallExpr,
     expr: &ExprNode,
     datum: &Datum,
     position: usize,
@@ -7410,20 +7393,6 @@ fn eval_json_pretty(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Re
     Ok(Datum::Bytes(text.into_bytes()))
 }
 
-/// `Datum` → JSON value, the way TiDB coerces a `JSON_SET` argument.
-fn datum_to_json(datum: &Datum) -> serde_json::Value {
-    match datum {
-        Datum::Null => serde_json::Value::Null,
-        Datum::I64(v) => serde_json::Value::from(*v),
-        Datum::Bool(v) => serde_json::Value::Bool(*v),
-        Datum::U64(v) => serde_json::Value::from(*v),
-        Datum::F64(v) => serde_json::Number::from_f64(*v)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        other => serde_json::Value::String(String::from_utf8_lossy(&other.as_bytes()).to_string()),
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 enum ReadPathPart {
     Key(String),
@@ -7466,8 +7435,8 @@ fn parse_json_path_bound(text: &str) -> Option<PathBound> {
     if lower == "last" {
         return Some(PathBound::Last(0));
     }
-    if lower.starts_with("last") {
-        let rest: String = lower[4..].chars().filter(|c| !c.is_whitespace()).collect();
+    if let Some(tail) = lower.strip_prefix("last") {
+        let rest: String = tail.chars().filter(|c| !c.is_whitespace()).collect();
         if rest.is_empty() {
             return Some(PathBound::Last(0));
         }
@@ -7592,19 +7561,6 @@ fn parse_json_read_path(path: &str) -> Option<Vec<ReadPathPart>> {
     Some(parts)
 }
 
-fn parse_json_path(path: &str) -> Option<Vec<JsonPathPart>> {
-    let parts = parse_json_read_path(path)?;
-    let mut out = Vec::with_capacity(parts.len());
-    for part in parts {
-        match part {
-            ReadPathPart::Key(key) => out.push(JsonPathPart::Key(key)),
-            ReadPathPart::Index(idx) if idx >= 0 => out.push(JsonPathPart::Index(idx as usize)),
-            _ => return None,
-        }
-    }
-    Some(out)
-}
-
 /// Parse a path for a mutating JSON function, enforcing TiDB's error codes.
 fn parse_write_path_parts(path: &str, allow_root: bool) -> Result<Vec<JsonPathPart>> {
     let parts = parse_json_read_path(path).ok_or_else(json_path_invalid_error)?;
@@ -7726,12 +7682,6 @@ fn eval_read_path_parts(
     } else {
         Some(serde_json::Value::Array(current))
     }
-}
-
-/// Resolve a MySQL JSON path (`$.a.b`, `$[0]`, `$.a[1].b`) against a document.
-fn json_path_get(value: &serde_json::Value, path: &str) -> Option<serde_json::Value> {
-    let parts = parse_json_read_path(path)?;
-    eval_read_path_parts(value, &parts)
 }
 
 fn json_path_exists(value: &serde_json::Value, parts: &[ReadPathPart]) -> bool {
@@ -10738,7 +10688,6 @@ fn decimal_prefix_scaled(text: &str, frac_digits: usize) -> Option<i128> {
     }
     let mut exp: i32 = 0;
     if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-        let save = i;
         i += 1;
         let exp_neg = if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
             let n = bytes[i] == b'-';
@@ -10754,8 +10703,6 @@ fn decimal_prefix_scaled(text: &str, frac_digits: usize) -> Option<i128> {
         if i > start {
             let mag: i32 = std::str::from_utf8(&bytes[start..i]).ok()?.parse().ok()?;
             exp = if exp_neg { -mag } else { mag };
-        } else {
-            i = save;
         }
     }
     let frac_len = frac_digits_str.len() as i32;
@@ -12313,7 +12260,7 @@ fn oct_bin_u64(d: &Datum) -> Result<u64> {
         }
         Datum::Decimal(d) => from_text(&d.to_string()),
         Datum::Bytes(b) => from_text(&String::from_utf8_lossy(b)),
-        Datum::Enum(e) => u64::from(e.number),
+        Datum::Enum(e) => e.number,
         Datum::Time(t) => t.to_number() as u64,
         Datum::Null => 0,
     })
@@ -12544,7 +12491,7 @@ fn eval_advisory_lock(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
             let key = String::from_utf8_lossy(&lock.as_bytes()).into_owned();
             let mut map = advisory_locks().lock().expect("advisory lock map");
             match map.get(&key) {
-                Some(owner) if *owner != conn => return Ok(Datum::I64(0)),
+                Some(owner) if *owner != conn => Ok(Datum::I64(0)),
                 _ => {
                     map.insert(key.clone(), conn);
                     ADVISORY_OWNED.with(|owned| {
@@ -12785,7 +12732,7 @@ fn eval_from_unixtime(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
         return Ok(Datum::Null);
     };
     const MAX_UNIX_MICROS: i128 = 32_536_771_199i128 * 1_000_000 + 999_999;
-    if total < 0 || total > MAX_UNIX_MICROS {
+    if !(0..=MAX_UNIX_MICROS).contains(&total) {
         return Ok(Datum::Null);
     }
     let secs = (total / 1_000_000) as i64;
@@ -13615,10 +13562,6 @@ fn like_match(text: &[u8], pattern: &[u8], ci: bool) -> bool {
     like_at(text, 0, pattern, 0, ci)
 }
 
-fn like_match_with_escape(text: &[u8], pattern: &[u8], ci: bool, escape: Option<u8>) -> bool {
-    like_at_escape(text, 0, pattern, 0, ci, escape)
-}
-
 fn like_at(text: &[u8], ti: usize, pattern: &[u8], pi: usize, ci: bool) -> bool {
     like_at_escape(text, ti, pattern, pi, ci, Some(b'\\'))
 }
@@ -14371,10 +14314,10 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
                     return Err(err);
                 }
                 let mut message = err.message;
-                if ft.tp == sealdb_types::field_type::TYPE_DATE {
-                    if let Some(rest) = message.strip_prefix("Incorrect date value") {
-                        message = format!("Incorrect datetime value{rest}");
-                    }
+                if ft.tp == sealdb_types::field_type::TYPE_DATE
+                    && let Some(rest) = message.strip_prefix("Incorrect date value")
+                {
+                    message = format!("Incorrect datetime value{rest}");
                 }
                 let code = if expr_is_compile_time_constant(&cast.expr)
                     && matches!(
@@ -14678,27 +14621,6 @@ fn decimal_operand_label(expr: &ExprNode, value: &Datum) -> String {
     }
 }
 
-fn datum_as_u64(d: &Datum) -> Result<u64> {
-    match d {
-        Datum::U64(v) => Ok(*v),
-        Datum::I64(v) if *v >= 0 => Ok(*v as u64),
-        Datum::I64(_) => Err(Error::new(
-            ERR_DATA_OUT_OF_RANGE,
-            "BIGINT UNSIGNED value is out of range",
-        )),
-        other => {
-            let v = other.as_i64()?;
-            if v < 0 {
-                return Err(Error::new(
-                    ERR_DATA_OUT_OF_RANGE,
-                    "BIGINT UNSIGNED value is out of range",
-                ));
-            }
-            Ok(v as u64)
-        }
-    }
-}
-
 /// Every integer-valued `Datum` (`Year` included) takes the exact integer
 /// arithmetic path; anything else (DOUBLE, string, temporal) keeps the older
 /// `num_bin` coercion.
@@ -14710,20 +14632,20 @@ fn is_plain_int(d: &Datum) -> bool {
 /// TiDB evaluates TAN/COT with Go's libm, whose last-bit results for huge
 /// arguments can differ from the platform `f64::tan`.
 fn go_tan(mut x: f64) -> f64 {
-    const PI4A: f64 = 7.85398125648498535156e-1;
-    const PI4B: f64 = 3.77489470793079817668e-8;
-    const PI4C: f64 = 2.69515142907905952645e-15;
+    const PI4A: f64 = 7.853_981_256_484_985e-1;
+    const PI4B: f64 = 3.774_894_707_930_798e-8;
+    const PI4C: f64 = 2.695_151_429_079_059_5e-15;
     const TAN_P: [f64; 3] = [
-        -1.30936939181383777646e4,
-        1.15351664838587416140e6,
-        -1.79565251976484877988e7,
+        -1.309_369_391_813_837_9e4,
+        1.153_516_648_385_874_2e6,
+        -1.795_652_519_764_848_8e7,
     ];
     const TAN_Q: [f64; 5] = [
         1.0,
-        1.36812963470692954678e4,
-        -1.32089234440210967447e6,
-        2.50083801823357915839e7,
-        -5.38695755929454629881e7,
+        1.368_129_634_706_929_6e4,
+        -1.320_892_344_402_109_7e6,
+        2.500_838_018_233_579e7,
+        -5.386_957_559_294_546_4e7,
     ];
     if x == 0.0 || x.is_nan() {
         return x;
@@ -15023,10 +14945,9 @@ fn static_expr_temporal_fsp(expr: &ExprNode) -> Option<i8> {
             }
             if let Some(open) = target.find('(')
                 && let Some(close) = target[open + 1..].find(')')
+                && let Ok(fsp) = target[open + 1..open + 1 + close].trim().parse::<i8>()
             {
-                if let Ok(fsp) = target[open + 1..open + 1 + close].trim().parse::<i8>() {
-                    return Some(fsp.clamp(0, 6));
-                }
+                return Some(fsp.clamp(0, 6));
             }
             Some(0)
         }
@@ -15102,7 +15023,7 @@ fn compare_in_temporal(left: &Datum, right: &Datum) -> Result<Option<std::cmp::O
     let (Some(mut lt), Some(mut rt)) = (lt, rt) else {
         return Ok(None);
     };
-    let mut coerce_time = |t: &mut Time| -> Result<()> {
+    let coerce_time = |t: &mut Time| -> Result<()> {
         if t.tp == TimeType::Timestamp {
             *t = utc_to_session_local(*t)?;
             t.tp = TimeType::Datetime;

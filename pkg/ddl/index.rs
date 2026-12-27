@@ -301,16 +301,16 @@ fn fk_covered_after_drop(info: &TableInfo, cols: &[String], remaining: &[IndexIn
     }
     // A single-column integer PRIMARY KEY is the row handle and needs no
     // separate secondary index entry.
-    if info.pk_is_handle && cols.len() == 1 {
-        if let Some(col) = info
+    if info.pk_is_handle
+        && cols.len() == 1
+        && let Some(col) = info
             .columns
             .iter()
             .find(|c| c.name.o().eq_ignore_ascii_case(&cols[0]))
-        {
-            return info.indices.iter().any(|idx| {
-                idx.primary && idx.columns.len() == 1 && idx.columns[0].offset == col.offset
-            });
-        }
+    {
+        return info.indices.iter().any(|idx| {
+            idx.primary && idx.columns.len() == 1 && idx.columns[0].offset == col.offset
+        });
     }
     false
 }

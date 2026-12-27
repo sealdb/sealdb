@@ -1111,9 +1111,7 @@ fn range_high_tokens(range: &pseudo::KeyRange) -> Vec<RangeToken> {
         .iter()
         .map(|(value, _)| RangeToken::Value(value.clone()))
         .collect();
-    if range.high.is_empty() || range.high_open {
-        out.push(RangeToken::PosInf);
-    } else if range.high.last().is_some_and(|(_, inc)| *inc) {
+    if range.high.is_empty() || range.high_open || range.high.last().is_some_and(|(_, inc)| *inc) {
         out.push(RangeToken::PosInf);
     }
     out

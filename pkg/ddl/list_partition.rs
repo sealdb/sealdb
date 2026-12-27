@@ -372,18 +372,20 @@ fn check_list_columns_type(
                 if unsigned && n.starts_with('-') {
                     return type_err();
                 }
-                if matches!(tp, TYPE_TINY) {
-                    if let Ok(v) = n.parse::<i64>() {
-                        let (min, max) = if unsigned { (0, 255) } else { (-128, 127) };
-                        if v < min || v > max {
-                            return type_err();
-                        }
-                    }
-                }
-                if matches!(tp, TYPE_LONG_LONG) && !unsigned {
-                    if n.parse::<i64>().is_err() && n.parse::<u64>().is_ok() {
+                if matches!(tp, TYPE_TINY)
+                    && let Ok(v) = n.parse::<i64>()
+                {
+                    let (min, max) = if unsigned { (0, 255) } else { (-128, 127) };
+                    if v < min || v > max {
                         return type_err();
                     }
+                }
+                if matches!(tp, TYPE_LONG_LONG)
+                    && !unsigned
+                    && n.parse::<i64>().is_err()
+                    && n.parse::<u64>().is_ok()
+                {
+                    return type_err();
                 }
                 let _ = (TYPE_LONG, TYPE_YEAR);
             }

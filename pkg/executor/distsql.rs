@@ -410,19 +410,15 @@ impl Executor for IndexLookUpExecutor {
                             }
                         }
                         fetched.sort_by(|a, b| a.0.cmp(&b.0));
-                        if per_partition_cap {
-                            if let Some(cap) = fetch_cap {
-                                fetched.truncate(cap as usize);
-                            }
+                        if per_partition_cap && let Some(cap) = fetch_cap {
+                            fetched.truncate(cap as usize);
                         }
                         rows.extend(fetched.into_iter().map(|(_, row)| row));
                     } else {
                         // Key order is the storage order: table id, then the row handle.
                         pending.sort_unstable();
-                        if per_partition_cap {
-                            if let Some(cap) = fetch_cap {
-                                pending.truncate(cap as usize);
-                            }
+                        if per_partition_cap && let Some(cap) = fetch_cap {
+                            pending.truncate(cap as usize);
                         }
                         for (physical_id, handle) in pending {
                             let row_key = encode_row_key_with_handle(physical_id, handle);

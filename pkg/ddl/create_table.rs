@@ -943,7 +943,8 @@ fn days_in_month(year: u16, month: u16) -> u16 {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
         2 => {
-            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            let leap =
+                (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
             if leap { 29 } else { 28 }
         }
         _ => 0,
@@ -2115,7 +2116,7 @@ pub fn build_table_info_with_defaults(
         } // TiDB `decodeEnumSetBinaryLiteralToUTF8`: hex/bit member literals are
         // raw bytes in the column charset; rewrite them to UTF-8.
         decode_enum_set_binary_literals(&mut info.field_type);
-        validate_enum_set_members(&info.name.o().to_string(), &info.field_type)?;
+        validate_enum_set_members(info.name.o(), &info.field_type)?;
         // A function-call default (`DEFAULT (date_format(now(), …))`) keeps its
         // body: TiDB marks the column `DefaultIsExpr` and prints it back.
         let expr_default = col.default.as_deref().and_then(|default| {
@@ -4325,6 +4326,20 @@ fn parse_flen_decimal(type_name: &str) -> Option<(i32, i32)> {
     Some((flen, decimal))
 }
 
+/// Parse the `AUTO_ID_CACHE` table option. TiDB stores it as an `int64`, so a
+/// larger value is 1105 `table option auto_id_cache overflows int64`.
+pub(crate) fn parse_auto_id_cache(raw: &str) -> Result<i64> {
+    raw.trim()
+        .trim_matches(|c| c == '\'' || c == '"')
+        .parse::<i64>()
+        .map_err(|_| {
+            Error::new(
+                ERR_UNKNOWN_ERROR,
+                "table option auto_id_cache overflows int64",
+            )
+        })
+}
+
 #[cfg(test)]
 mod precise_type_tests {
     use super::field_type_from_name;
@@ -4417,18 +4432,4 @@ mod precise_type_tests {
             Some(["??".to_string(), "jY".to_string()].as_slice())
         );
     }
-}
-
-/// Parse the `AUTO_ID_CACHE` table option. TiDB stores it as an `int64`, so a
-/// larger value is 1105 `table option auto_id_cache overflows int64`.
-pub(crate) fn parse_auto_id_cache(raw: &str) -> Result<i64> {
-    raw.trim()
-        .trim_matches(|c| c == '\'' || c == '"')
-        .parse::<i64>()
-        .map_err(|_| {
-            Error::new(
-                ERR_UNKNOWN_ERROR,
-                "table option auto_id_cache overflows int64",
-            )
-        })
 }

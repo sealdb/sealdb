@@ -431,8 +431,7 @@ fn attach_partitions_in(
                 .columns
                 .iter()
                 .find(|c| c.name.o().eq_ignore_ascii_case(name))
-            {
-                if matches!(
+                && matches!(
                     col.field_type.tp,
                     TYPE_TIMESTAMP
                         | TYPE_DURATION
@@ -440,15 +439,15 @@ fn attach_partitions_in(
                         | TYPE_DOUBLE
                         | TYPE_DECIMAL
                         | TYPE_NEW_DECIMAL
-                ) {
-                    return Err(Error::new(
-                        1659,
-                        format!(
-                            "Field '{}' is of a not allowed type for this type of partitioning",
-                            col.name.o()
-                        ),
-                    ));
-                }
+                )
+            {
+                return Err(Error::new(
+                    1659,
+                    format!(
+                        "Field '{}' is of a not allowed type for this type of partitioning",
+                        col.name.o()
+                    ),
+                ));
             }
         }
     }
@@ -1896,15 +1895,13 @@ fn date_interval_scheme_ok(part: &PartitionInfo) -> bool {
     // TiDB always adds the interval to the CURRENT FIRST bound, so each bound
     // must equal `first + i * step` (this is exactly why a FIRST on day 28/29/30
     // of a month gets stuck).
-    let mut index = 1i64;
-    for expect in bounds.iter().skip(1) {
+    for (index, expect) in (1i64..).zip(bounds.iter().skip(1)) {
         let Some(next) = advance_interval_bound(&bounds[0], n, &unit, index) else {
             return false;
         };
         if &next != expect {
             return false;
         }
-        index += 1;
     }
     true
 }
@@ -1993,13 +1990,7 @@ fn add_months_ymd_str(date: &str, months: i64) -> Option<String> {
     let max_d = match nm {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => {
-            if ny % 4 == 0 && (ny % 100 != 0 || ny % 400 == 0) {
-                29
-            } else {
-                28
-            }
-        }
+        2 if ny % 4 == 0 && (ny % 100 != 0 || ny % 400 == 0) => 29,
         _ => 28,
     };
     let nd = d.min(max_d);
@@ -2819,7 +2810,7 @@ fn decode_hex_bound_to_quoted(bound: &str) -> Option<String> {
     } else if bound.len() > 2
         && (bound.starts_with("0x") || bound.starts_with("0X"))
         && bound[2..].bytes().all(|b| b.is_ascii_hexdigit())
-        && bound[2..].len() % 2 == 0
+        && bound[2..].len().is_multiple_of(2)
     {
         (0..bound[2..].len())
             .step_by(2)

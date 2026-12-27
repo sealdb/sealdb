@@ -1073,6 +1073,7 @@ fn validate_odku_expr(
 /// Evaluate `ON DUPLICATE KEY UPDATE` against the existing target row (bare
 /// columns), the would-be inserted row (`VALUES(col)`), and the extra source
 /// columns widened into the source projection.
+#[allow(clippy::too_many_arguments)]
 fn apply_on_duplicate_assignments(
     info: &sealdb_meta::TableInfo,
     list: &[sealdb_parser::ast::Assignment],
@@ -1359,10 +1360,10 @@ fn eval_insert_row(
                 Some(col) => column_default_raw_value(col)?,
                 None => Datum::Null,
             };
-            if let Some(col) = target {
-                if let Some(slot) = state.get_mut(col.offset as usize) {
-                    *slot = value.clone();
-                }
+            if let Some(col) = target
+                && let Some(slot) = state.get_mut(col.offset as usize)
+            {
+                *slot = value.clone();
             }
             values.push(value);
             binary_values.push(false);
@@ -2193,7 +2194,7 @@ fn fill_auto_increment(
                 auto_increment_offset(),
             )?;
             if let Some(max) = auto_increment_ceiling(&col.field_type)
-                && next > i128::from(max)
+                && next > max
             {
                 // Under `INSERT IGNORE` TiDB reports the exhausted allocator
                 // as warnings (`constant <max+1> overflows <type>` from the
@@ -2214,7 +2215,7 @@ fn fill_auto_increment(
                     // `ON DUPLICATE KEY UPDATE` can still resolve the row, so
                     // the allocator saturates at the column maximum and lets
                     // the conflict path update it; otherwise the row keeps 0.
-                    let fallback: i128 = if has_odku { i128::from(max) } else { 0 };
+                    let fallback: i128 = if has_odku { max } else { 0 };
                     values[idx] = cast_for_column(&auto_id_datum(fallback)?, col)?;
                     continue;
                 }
@@ -3053,8 +3054,8 @@ fn check_numeric_range(raw: &Datum, out: Datum, col: &sealdb_meta::ColumnInfo) -
     if ft.flen <= 0 || ft.decimal < 0 {
         return Ok(out);
     }
-    let m = i32::from(ft.flen);
-    let d = i32::from(ft.decimal.clamp(0, 30));
+    let m = ft.flen;
+    let d = ft.decimal.clamp(0, 30);
     if d > m {
         return Ok(out);
     }
@@ -3122,10 +3123,11 @@ fn raw_int_assignment(d: &Datum) -> Option<i128> {
             // An integral literal keeps full 64-bit precision; the float path
             // would round values beyond 2^53.
             let digits = text.strip_prefix('-').unwrap_or(text);
-            if !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()) {
-                if let Ok(v) = text.parse::<i128>() {
-                    return Some(v);
-                }
+            if !digits.is_empty()
+                && digits.bytes().all(|c| c.is_ascii_digit())
+                && let Ok(v) = text.parse::<i128>()
+            {
+                return Some(v);
             }
             // Scientific notation (`'1e100'`) is a complete float literal;
             // convert it as a whole so an out-of-range value is caught
@@ -3371,7 +3373,7 @@ fn invalid_numeric_text(
         ))));
     }
     sealdb_expression::note_warning(sealdb_errno::ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD, msg);
-    Ok(Some(Ok(implicit_zero(&ft))))
+    Ok(Some(Ok(implicit_zero(ft))))
 }
 
 /// Leading valid decimal spelling (`'1,9999.00'` → `"1"`); empty when the

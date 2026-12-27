@@ -487,6 +487,7 @@ fn window_shape(
 /// The window's own `Sort` uses `partition by … order by …` keys, so a query
 /// `ORDER BY` that is a prefix of those keys is already satisfied and gets no
 /// extra `Sort` (TiDB `PhysicalWindow` keeps the child order).
+#[allow(clippy::too_many_arguments)]
 fn apply_window_outer_order(
     mut plan: PhysicalPlan,
     select: &SelectStmt,

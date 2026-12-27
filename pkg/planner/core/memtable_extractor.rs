@@ -120,16 +120,16 @@ fn extract_cluster_log(conjuncts: Vec<ExprNode>) -> Extracted {
     let mut node_types: Vec<String> = Vec::new();
     let mut residual = Vec::new();
     for conjunct in conjuncts {
-        if let Some((col, low, high)) = time_bound(&conjunct) {
-            if col.eq_ignore_ascii_case("time") {
-                if let Some(v) = low {
-                    start = Some(v);
-                }
-                if let Some(v) = high {
-                    end = Some(v);
-                }
-                continue;
+        if let Some((col, low, high)) = time_bound(&conjunct)
+            && col.eq_ignore_ascii_case("time")
+        {
+            if let Some(v) = low {
+                start = Some(v);
             }
+            if let Some(v) = high {
+                end = Some(v);
+            }
+            continue;
         }
         if let Some((col, mut vals)) = in_or_eq_strings(&conjunct) {
             if col.eq_ignore_ascii_case("level") {
@@ -347,15 +347,15 @@ fn extract_inspection_rules(conjuncts: Vec<ExprNode>) -> Extracted {
             or_types.extend(vals);
             continue;
         }
-        if let Some((col, vals)) = in_or_eq_strings(&conjunct) {
-            if col.eq_ignore_ascii_case("type") {
-                if vals.len() == 1 && !matches!(conjunct, ExprNode::InList(_)) {
-                    eq_types.push(vals[0].clone());
-                } else {
-                    or_types.extend(vals);
-                }
-                continue;
+        if let Some((col, vals)) = in_or_eq_strings(&conjunct)
+            && col.eq_ignore_ascii_case("type")
+        {
+            if vals.len() == 1 && !matches!(conjunct, ExprNode::InList(_)) {
+                eq_types.push(vals[0].clone());
+            } else {
+                or_types.extend(vals);
             }
+            continue;
         }
         residual.push(conjunct);
     }
@@ -612,15 +612,15 @@ fn cluster_info_filter(expr: &ExprNode) -> Option<(String, Vec<String>)> {
     if let ExprNode::Binary(bin) = expr
         && matches!(bin.op, Op::Eq)
     {
-        if let Some(col) = lower_upper_column(&bin.left) {
-            if let Some(v) = lower_upper_const(&bin.right) {
-                return Some((col, vec![v.to_ascii_lowercase()]));
-            }
+        if let Some(col) = lower_upper_column(&bin.left)
+            && let Some(v) = lower_upper_const(&bin.right)
+        {
+            return Some((col, vec![v.to_ascii_lowercase()]));
         }
-        if let Some(col) = lower_upper_column(&bin.right) {
-            if let Some(v) = lower_upper_const(&bin.left) {
-                return Some((col, vec![v.to_ascii_lowercase()]));
-            }
+        if let Some(col) = lower_upper_column(&bin.right)
+            && let Some(v) = lower_upper_const(&bin.left)
+        {
+            return Some((col, vec![v.to_ascii_lowercase()]));
         }
     }
     None
@@ -805,16 +805,16 @@ fn extract_time_bounds(
     let mut end = None;
     let mut residual = Vec::new();
     for conjunct in conjuncts {
-        if let Some((col, low, high)) = time_bound(&conjunct) {
-            if col.eq_ignore_ascii_case("time") {
-                if let Some(v) = low {
-                    start = Some(if micros { ensure_micros(&v) } else { v });
-                }
-                if let Some(v) = high {
-                    end = Some(if micros { ensure_micros(&v) } else { v });
-                }
-                continue;
+        if let Some((col, low, high)) = time_bound(&conjunct)
+            && col.eq_ignore_ascii_case("time")
+        {
+            if let Some(v) = low {
+                start = Some(if micros { ensure_micros(&v) } else { v });
             }
+            if let Some(v) = high {
+                end = Some(if micros { ensure_micros(&v) } else { v });
+            }
+            continue;
         }
         residual.push(conjunct);
     }

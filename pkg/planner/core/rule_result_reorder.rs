@@ -60,7 +60,7 @@ fn sort_keys(select: &SelectStmt, is: &InfoSchema, current_db: &str) -> Option<V
     // Aggregation: `LogicalAggregation` is not a handle chain and its pruned
     // schema keeps the aggregate outputs referenced above (selected aggregate
     // fields; unselected GROUP BY columns are pruned from the schema).
-    if select.group_by.is_empty() == false
+    if !select.group_by.is_empty()
         || select.fields.iter().any(|f| expr_has_aggregate(&f.expr))
         || select.having.as_ref().is_some_and(expr_has_aggregate)
     {
@@ -98,24 +98,6 @@ fn sort_keys(select: &SelectStmt, is: &InfoSchema, current_db: &str) -> Option<V
     // the columns referenced by the query block, and the integer row handle
     // alone orders it when that handle is in the schema.
     simple_table_keys(select, is, current_db)
-}
-
-fn expr_has_window(expr: &ExprNode) -> bool {
-    match expr {
-        ExprNode::Window(_) => true,
-        ExprNode::Binary(b) => expr_has_window(&b.left) || expr_has_window(&b.right),
-        ExprNode::Unary(u) => expr_has_window(&u.expr),
-        ExprNode::Func(f) => f.args.iter().any(expr_has_window),
-        ExprNode::Cast(c) => expr_has_window(&c.expr),
-        ExprNode::Case(c) => {
-            c.operand.as_deref().is_some_and(expr_has_window)
-                || c.when_then
-                    .iter()
-                    .any(|(w, t)| expr_has_window(w) || expr_has_window(t))
-                || c.else_expr.as_deref().is_some_and(expr_has_window)
-        }
-        _ => false,
-    }
 }
 
 fn window_keys(select: &SelectStmt) -> Option<Vec<ExprNode>> {
@@ -240,12 +222,12 @@ fn simple_table_keys(
             .columns
             .iter()
             .filter(|c| !c.hidden)
-            .map(|c| column(&alias, &c.name.o().to_string()))
+            .map(|c| column(&alias, c.name.o()))
             .collect();
-        if let Some(handle) = handle_name(info) {
-            if cols.iter().any(|c| same_column_name(c, &handle)) {
-                return Some(vec![column(&alias, &handle)]);
-            }
+        if let Some(handle) = handle_name(info)
+            && cols.iter().any(|c| same_column_name(c, &handle))
+        {
+            return Some(vec![column(&alias, &handle)]);
         }
         return Some(cols);
     }
@@ -268,14 +250,14 @@ fn simple_table_keys(
                 .iter()
                 .any(|r| r.eq_ignore_ascii_case(c.name.o()))
         })
-        .map(|c| column(&alias, &c.name.o().to_string()))
+        .map(|c| column(&alias, c.name.o()))
         .collect();
     if cols.is_empty() {
         // `SELECT 1 FROM t` forces a key column into the DataSource schema.
         if let Some(handle) = handle_name(info) {
             cols.push(column(&alias, &handle));
         } else if let Some(first) = info.columns.iter().find(|c| !c.hidden) {
-            cols.push(column(&alias, &first.name.o().to_string()));
+            cols.push(column(&alias, first.name.o()));
         }
         return Some(cols);
     }

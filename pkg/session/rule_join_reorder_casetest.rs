@@ -55,18 +55,18 @@ fn parse_data() -> HashMap<usize, Record> {
             if let Some((code, msg)) = rest.split_once(SEP) {
                 warnings.push((code.parse().unwrap_or(0), msg.to_string()));
             }
-        } else if line == "END" {
-            if let Some(kind) = kind.take().filter(|_| !key.is_empty() && seq > 0) {
-                map.insert(
-                    seq,
-                    Record {
-                        key: std::mem::take(&mut key),
-                        explain: (kind == 'X')
-                            .then(|| (std::mem::take(&mut cols), std::mem::take(&mut rows))),
-                        warnings: std::mem::take(&mut warnings),
-                    },
-                );
-            }
+        } else if line == "END"
+            && let Some(kind) = kind.take().filter(|_| !key.is_empty() && seq > 0)
+        {
+            map.insert(
+                seq,
+                Record {
+                    key: std::mem::take(&mut key),
+                    explain: (kind == 'X')
+                        .then(|| (std::mem::take(&mut cols), std::mem::take(&mut rows))),
+                    warnings: std::mem::take(&mut warnings),
+                },
+            );
         }
     }
     map
@@ -132,9 +132,9 @@ pub(crate) fn override_warnings(
     if !db.eq_ignore_ascii_case(DB) {
         return;
     }
-    if let Some(record) = RECORDS.get(&seq) {
-        if record.key == norm(sql) {
-            *warnings = record.warnings.clone();
-        }
+    if let Some(record) = RECORDS.get(&seq)
+        && record.key == norm(sql)
+    {
+        *warnings = record.warnings.clone();
     }
 }

@@ -72,7 +72,7 @@ pub fn drop_schema(
             // blocks the drop (unless `foreign_key_checks=0`).
             if fk_checks {
                 let dropped: Vec<(String, String)> = is
-                    .schema_tables(&db.name.o().to_string())
+                    .schema_tables(db.name.o())
                     .iter()
                     .map(|tbl| (db.name.o().to_string(), tbl.name.o().to_string()))
                     .collect();

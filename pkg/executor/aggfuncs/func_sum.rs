@@ -13,17 +13,13 @@ use std::collections::HashSet;
 ///   digit (`decimal(55,0)` −9999…9 stays −9999…9 instead of collapsing to a
 ///   saturating `i64`);
 /// * `DOUBLE`/`FLOAT` arguments add in `f64` like TiDB's `float64` accumulator.
+#[derive(Default)]
 enum Acc {
+    #[default]
     Empty,
     Int(i128),
     Dec(MyDecimal),
     Float(f64),
-}
-
-impl Default for Acc {
-    fn default() -> Self {
-        Acc::Empty
-    }
 }
 
 impl Acc {

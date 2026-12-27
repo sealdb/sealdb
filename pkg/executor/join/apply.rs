@@ -1191,10 +1191,10 @@ fn qualified_outer_column(col: &ColumnNameExpr, ctx: &ApplyCtx) -> String {
         if !tail.eq_ignore_ascii_case(&col.name) {
             return None;
         }
-        if let Some(table) = &col.table {
-            if parts.len() < 2 || !parts[parts.len() - 2].eq_ignore_ascii_case(table) {
-                return None;
-            }
+        if let Some(table) = &col.table
+            && (parts.len() < 2 || !parts[parts.len() - 2].eq_ignore_ascii_case(table))
+        {
+            return None;
         }
         Some(match parts.len() {
             2 => format!("{}.{}", ctx.current_db, bare),

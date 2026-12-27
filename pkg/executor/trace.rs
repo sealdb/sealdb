@@ -114,7 +114,7 @@ fn estimation_records(domain: &Domain, current_db: &str, select: &SelectStmt) ->
                     continue;
                 }
                 seen.push(key);
-                let row_count = column_estimate(&info, coll, &column, &ranges);
+                let row_count = column_estimate(info, coll, &column, &ranges);
                 records.push(CeRecord {
                     table_name: table.clone(),
                     ty: format!("{COLUMN_PREFIX}-{}", point_or_range(&ranges)),
@@ -154,7 +154,7 @@ fn estimation_records(domain: &Domain, current_db: &str, select: &SelectStmt) ->
             let Some(expr) = ranges_to_string(column, ranges) else {
                 continue;
             };
-            let row_count = column_estimate(&info, coll, column, ranges);
+            let row_count = column_estimate(info, coll, column, ranges);
             records.push(CeRecord {
                 table_name: table.clone(),
                 ty: format!("{COLUMN_PREFIX}-{}", point_or_range(ranges)),
@@ -177,8 +177,7 @@ fn estimation_records(domain: &Domain, current_db: &str, select: &SelectStmt) ->
         for arm in &dnf_arms {
             let arm_conjuncts = arm.split_cnf_all();
             for index in &info.indices {
-                if let Some((record, _)) = index_record(&info, coll, index, &arm_conjuncts, &table)
-                {
+                if let Some((record, _)) = index_record(info, coll, index, &arm_conjuncts, &table) {
                     records.push(record);
                 }
             }
@@ -186,7 +185,7 @@ fn estimation_records(domain: &Domain, current_db: &str, select: &SelectStmt) ->
         let full_conjuncts = selection.split_cnf_all();
         for index in &info.indices {
             if let Some((record, covered)) =
-                index_record(&info, coll, index, &full_conjuncts, &table)
+                index_record(info, coll, index, &full_conjuncts, &table)
             {
                 if predicate_columns.is_subset(&covered) {
                     full_estimates.push(record.row_count);
@@ -197,7 +196,7 @@ fn estimation_records(domain: &Domain, current_db: &str, select: &SelectStmt) ->
     } else {
         let conjuncts = selection.split_cnf_all();
         for index in &info.indices {
-            if let Some((record, covered)) = index_record(&info, coll, index, &conjuncts, &table) {
+            if let Some((record, covered)) = index_record(info, coll, index, &conjuncts, &table) {
                 if predicate_columns.is_subset(&covered) {
                     full_estimates.push(record.row_count);
                 }
@@ -208,7 +207,7 @@ fn estimation_records(domain: &Domain, current_db: &str, select: &SelectStmt) ->
     let full_rows = full_estimates
         .into_iter()
         .min()
-        .unwrap_or_else(|| fallback_filter_rows(&info, coll, selection));
+        .unwrap_or_else(|| fallback_filter_rows(info, coll, selection));
 
     // Table-level expression statistics (`Table Stats-Expression-CNF`).
     if is_dnf {
@@ -230,21 +229,21 @@ fn estimation_records(domain: &Domain, current_db: &str, select: &SelectStmt) ->
             records.push(CeRecord {
                 table_name: table.clone(),
                 ty: EXPR_CNF_TYPE.to_string(),
-                expr: format_expr(conjunct, &info, &db, &table_name),
-                row_count: column_estimate(&info, coll, &column, &ranges),
+                expr: format_expr(conjunct, info, &db, &table_name),
+                row_count: column_estimate(info, coll, &column, &ranges),
             });
         }
         records.push(CeRecord {
             table_name: table.clone(),
             ty: EXPR_CNF_TYPE.to_string(),
-            expr: format_expr(selection, &info, &db, &table_name),
+            expr: format_expr(selection, info, &db, &table_name),
             row_count: full_rows,
         });
     } else {
         records.push(CeRecord {
             table_name: table.clone(),
             ty: EXPR_CNF_TYPE.to_string(),
-            expr: format_expr(selection, &info, &db, &table_name),
+            expr: format_expr(selection, info, &db, &table_name),
             row_count: full_rows,
         });
         // When an `IS NULL` prefix condition is combined with equality
@@ -268,8 +267,8 @@ fn estimation_records(domain: &Domain, current_db: &str, select: &SelectStmt) ->
                 records.push(CeRecord {
                     table_name: table.clone(),
                     ty: EXPR_CNF_TYPE.to_string(),
-                    expr: format_expr(&conjunct, &info, &db, &table_name),
-                    row_count: column_estimate(&info, coll, &column, &ranges),
+                    expr: format_expr(&conjunct, info, &db, &table_name),
+                    row_count: column_estimate(info, coll, &column, &ranges),
                 });
             }
         }
@@ -290,10 +289,7 @@ fn index_record(
         return None;
     }
     let expr = index_ranges_to_string(info, index, &access.key_ranges)?;
-    let all_point = access
-        .key_ranges
-        .iter()
-        .all(|range| key_range_is_point(range));
+    let all_point = access.key_ranges.iter().all(key_range_is_point);
     let row_count = clamp_count(access.range.rows, coll.count);
     let covered: HashSet<String> = access_range::index_key_parts(info, index)
         .map(|parts| {

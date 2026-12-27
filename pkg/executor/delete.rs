@@ -557,7 +557,7 @@ impl DeleteExec {
                     else {
                         continue;
                     };
-                    let child_names = col_names(&child);
+                    let child_names = col_names(child);
                     let Some(child_cols): Option<Vec<usize>> = fk
                         .cols
                         .iter()
@@ -570,10 +570,10 @@ impl DeleteExec {
                     else {
                         continue;
                     };
-                    let physical = sealdb_planner::core::prune_partitions(&child, None);
+                    let physical = sealdb_planner::core::prune_partitions(child, None);
                     let child_rows = scan_table(
                         &self.txn,
-                        &child,
+                        child,
                         sealdb_kv::RowLock::None,
                         LockWait::Block,
                         &physical,
@@ -603,7 +603,7 @@ impl DeleteExec {
                                     "Cannot delete or update a parent row: a foreign key constraint fails {}",
                                     crate::update::fk_failure_body(
                                         &db,
-                                        &child,
+                                        child,
                                         fk,
                                         parent.name.o()
                                     )

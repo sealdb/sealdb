@@ -144,7 +144,7 @@ fn validate_simple_where_columns(
     };
     // Inside a recursive CTE arm the self-reference is the working table, not
     // a same-named base table: resolve it against the CTE output schema.
-    if recursive_cte_seed_rows(&table.resolve_name()).is_some() {
+    if recursive_cte_seed_rows(table.resolve_name()).is_some() {
         return Ok(());
     }
     let Some(selection) = select.selection.as_ref() else {
@@ -221,13 +221,13 @@ fn validate_for_update_of(select: &SelectStmt, current_db: &str) -> Result<()> {
             }
             if base.eq_ignore_ascii_case(target_name) {
                 matched = true;
-                if let Some(alias) = table.physical.as_ref().map(|_| table.name.as_str()) {
-                    if warned_aliases.insert(alias.to_ascii_lowercase()) {
-                        let msg = format!(
-                            "FOR UPDATE OF references the base table name while the table is aliased. Use the alias '{alias}' in OF to make the lock target explicit."
-                        );
-                        sealdb_expression::note_warning(1105, msg);
-                    }
+                if let Some(alias) = table.physical.as_ref().map(|_| table.name.as_str())
+                    && warned_aliases.insert(alias.to_ascii_lowercase())
+                {
+                    let msg = format!(
+                        "FOR UPDATE OF references the base table name while the table is aliased. Use the alias '{alias}' in OF to make the lock target explicit."
+                    );
+                    sealdb_expression::note_warning(1105, msg);
                 }
                 break;
             }
@@ -2883,7 +2883,7 @@ impl PlanBuilder {
         };
         if !inner_col.table.as_deref().is_some_and(|t| {
             t.eq_ignore_ascii_case(&inner_table.name)
-                || t.eq_ignore_ascii_case(&inner_table.resolve_name())
+                || t.eq_ignore_ascii_case(inner_table.resolve_name())
         }) {
             return None;
         }
@@ -3940,7 +3940,7 @@ impl PlanBuilder {
                 split_single_side_on(&first.on, &first.left, &first.right, is, current_db);
             let tables = [&first.left, &first.right];
             let derived_side = |table: &TableName| {
-                table_refs_named_cte(select.with.as_ref(), &table)
+                table_refs_named_cte(select.with.as_ref(), table)
                     || is
                         .and_then(|schema| {
                             let (db, name) = table.qualified(current_db);
@@ -6025,7 +6025,7 @@ impl PlanBuilder {
         }
         if tables
             .iter()
-            .any(|t| table_refs_named_cte(select.with.as_ref(), &t))
+            .any(|t| table_refs_named_cte(select.with.as_ref(), t))
         {
             return Ok(None);
         }
@@ -7644,10 +7644,10 @@ fn resolve_derived_base_column(
             if let Some(table) = col.table.clone() {
                 return Some(table);
             }
-            if seed.joins.is_empty() {
-                if let Some(from) = seed.from.as_ref() {
-                    return Some(from.resolve_name().to_string());
-                }
+            if seed.joins.is_empty()
+                && let Some(from) = seed.from.as_ref()
+            {
+                return Some(from.resolve_name().to_string());
             }
             let tables = seed.join_tables();
             if tables.len() == 1 {
@@ -7964,7 +7964,7 @@ fn inject_inner_join_null_reject(
                             matches!(conjunct, ExprNode::Binary(bin) if bin.op == Op::Eq)
                         })
                         .collect();
-                    ExprNode::compose_cnf(eqs).unwrap_or_else(|| {
+                    ExprNode::compose_cnf(eqs).unwrap_or({
                         ExprNode::Value(ValueExpr {
                             datum: Datum::I64(1),
                         })
@@ -10102,6 +10102,7 @@ fn dual_row_count(plan: &PhysicalPlan) -> Option<f64> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_order_limit(
     mut plan: PhysicalPlan,
     ordered: bool,
@@ -10291,7 +10292,7 @@ fn rewrite_lateral_probe_to_index(
         .iter()
         .any(|t| recursive_cte_ids(t.resolve_name()).is_some());
     if !recursive_lateral
-        || seed_select.joins.len() != 0
+        || !seed_select.joins.is_empty()
         || seed_select.limit.is_none()
         || seed_select.order_by.is_empty()
         || seed_select.from.is_none()
@@ -12418,8 +12419,8 @@ fn rewrite_ordered_union_explain_arms(
             }),
         }),
     };
-    children[0] = Box::new(arm1);
-    children[1] = Box::new(arm2);
+    *children[0] = arm1;
+    *children[1] = arm2;
     PhysicalPlan::TopN {
         child: Box::new(PhysicalPlan::Union { op, children }),
         by_info,
@@ -12429,10 +12430,10 @@ fn rewrite_ordered_union_explain_arms(
 }
 
 /// Intermediate set-operation tree used to lower distinct INTERSECT/EXCEPT.
+#[allow(clippy::large_enum_variant)]
 enum SetJoinTree {
     Leaf {
         plan: PhysicalPlan,
-        select: SelectStmt,
         types: Vec<sealdb_types::FieldType>,
         refs: Vec<String>,
         table: String,
@@ -12515,7 +12516,6 @@ fn lower_set_join_ops(
         }
         nodes.push(SetJoinTree::Leaf {
             plan,
-            select,
             types,
             refs,
             table,
@@ -12542,7 +12542,7 @@ fn lower_set_join_ops(
         }
     }
     let mut acc = nodes.remove(0);
-    for (op, right) in ops.into_iter().zip(nodes.into_iter()) {
+    for (op, right) in ops.into_iter().zip(nodes) {
         acc = match op {
             SetOprType::UnionAll => {
                 let mut children = Vec::new();
@@ -12576,7 +12576,7 @@ fn lower_set_join_ops(
             },
         };
     }
-    render_set_join_tree(acc, ids, db, is, stats).map(|node| node.plan)
+    render_set_join_tree(acc, ids, db, stats).map(|node| node.plan)
 }
 
 /// A set-op probe only needs a dedup `HashAgg` when its input rows can repeat
@@ -12701,14 +12701,12 @@ fn render_set_join_tree(
     tree: SetJoinTree,
     ids: &SetOpColumnIds,
     db: &str,
-    is: Option<&InfoSchema>,
     stats: Option<&sealdb_statistics::Handle>,
 ) -> Option<RenderedSetNode> {
     let is_distinct = matches!(&tree, SetJoinTree::UnionDistinct(_));
     match tree {
         SetJoinTree::Leaf {
             plan,
-            select: _,
             types,
             refs,
             table,
@@ -12727,7 +12725,7 @@ fn render_set_join_tree(
         SetJoinTree::UnionAll(children) | SetJoinTree::UnionDistinct(children) => {
             let mut rendered = Vec::with_capacity(children.len());
             for child in children {
-                rendered.push(render_set_join_tree(child, ids, db, is, stats)?);
+                rendered.push(render_set_join_tree(child, ids, db, stats)?);
             }
             let width = rendered.first()?.types.len();
             if rendered.iter().any(|n| n.types.len() != width) {
@@ -12805,8 +12803,8 @@ fn render_set_join_tree(
             })
         }
         SetJoinTree::Join { op, left, right } => {
-            let left = render_set_join_tree(*left, ids, db, is, stats)?;
-            let right = render_set_join_tree(*right, ids, db, is, stats)?;
+            let left = render_set_join_tree(*left, ids, db, stats)?;
+            let right = render_set_join_tree(*right, ids, db, stats)?;
             if left.types.len() != right.types.len() || left.types.is_empty() {
                 return None;
             }
@@ -13382,6 +13380,7 @@ struct UnionOutputColumn {
     source_refs: Vec<String>,
 }
 
+#[allow(clippy::type_complexity)]
 fn select_output_columns_extended(
     select: &SelectStmt,
     db: &str,
@@ -15116,11 +15115,12 @@ thread_local! {
     /// thread. EXPLAIN renders its plan after the statement scope drops, so the
     /// `(Build)` / `(Probe)` labels read this snapshot.
     static LAST_HASH_JOIN_SIDE_HINT: std::cell::RefCell<Option<(Option<String>, Option<String>)>> =
-        std::cell::RefCell::new(None);
+        const { std::cell::RefCell::new(None) };
     /// Derived-table aliases (`FROM (SELECT …) x`) keyed by the statement text
     /// that introduced them. The session can re-plan the same statement from a
     /// copy whose `WITH` clause is already consumed; TiDB still qualifies the
     /// inlined derived table's columns with its base table.
+    #[allow(clippy::type_complexity)]
     static DERIVED_FLAT_CACHE: std::cell::RefCell<
         std::collections::HashMap<String, Vec<(String, String, String)>>,
     > = std::cell::RefCell::new(std::collections::HashMap::new());
@@ -15266,6 +15266,7 @@ thread_local! {
     /// `/*+ HASH_JOIN_BUILD(t) */` / `/*+ HASH_JOIN_PROBE(t) */` table names of
     /// the statement being built: `(build, probe)`. TiDB's `getHashJoins` emits
     /// only the matching build-side alternative when a hint is present.
+    #[allow(clippy::type_complexity)]
     static HASH_JOIN_SIDE_HINT: std::cell::RefCell<Vec<Option<(Option<String>, Option<String>)>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -15409,10 +15410,7 @@ fn hint_table_argument(text: &str, hint: &str) -> Option<String> {
 
 /// The innermost `HASH_JOIN_BUILD` / `HASH_JOIN_PROBE` hint names, if any.
 pub(crate) fn hash_join_side_hint() -> Option<(Option<String>, Option<String>)> {
-    let active = HASH_JOIN_SIDE_HINT.with(|stack| match stack.borrow().last() {
-        Some(hint) => Some(hint.clone()),
-        None => None,
-    });
+    let active = HASH_JOIN_SIDE_HINT.with(|stack| stack.borrow().last().cloned());
     match active {
         Some(hint) => hint,
         None => LAST_HASH_JOIN_SIDE_HINT.with(|last| last.borrow().clone()),
@@ -15542,7 +15540,7 @@ fn outer_base_column_offset(
     for table in select.join_tables() {
         if table
             .resolve_name()
-            .eq_ignore_ascii_case(&excluded.resolve_name())
+            .eq_ignore_ascii_case(excluded.resolve_name())
             || table.name.eq_ignore_ascii_case(&excluded.name)
         {
             found = true;
@@ -15557,7 +15555,7 @@ fn outer_base_column_offset(
         for table in select.join_tables() {
             if table
                 .resolve_name()
-                .eq_ignore_ascii_case(&excluded.resolve_name())
+                .eq_ignore_ascii_case(excluded.resolve_name())
                 || table.name.eq_ignore_ascii_case(&excluded.name)
             {
                 continue;
@@ -16488,7 +16486,7 @@ pub(crate) fn explain_column_type_any(column: &str) -> Option<sealdb_types::Fiel
             .map(|(_, ft)| ft.clone())
     };
     TABLE_COL_TYPE
-        .with(|stack| stack.borrow().iter().rev().find_map(|map| find(map)))
+        .with(|stack| stack.borrow().iter().rev().find_map(&find))
         .or_else(|| LAST_TABLE_COL_TYPE.with(|last| find(&last.borrow())))
 }
 
@@ -17787,7 +17785,7 @@ pub(crate) fn topn_by_info(
                                     .join_tables()
                                     .into_iter()
                                     .find(|tbl| tbl.name.eq_ignore_ascii_case(&t))
-                                    .map(|tbl| merge_join_orig_table(select, &tbl))
+                                    .map(|tbl| merge_join_orig_table(select, tbl))
                                     .unwrap_or(t);
                                 let label_col = derived_inline_field(select, &col.name)
                                     .map(|(_, base)| base)
@@ -17839,7 +17837,7 @@ pub(crate) fn topn_by_info(
                                         // (`Column#16`, the id allocated after the
                                         // working-table / union projection ids).
                                         if let Some(ids) =
-                                            from_cte.then(|| t).and_then(|t| recursive_cte_ids(t))
+                                            from_cte.then_some(t).and_then(recursive_cte_ids)
                                             && seed.and_then(|q| q.from.as_ref()).is_none()
                                         {
                                             let id = ids.result.last().copied().unwrap_or(3) + 1;
@@ -18274,7 +18272,7 @@ fn covering_index_returns_select_columns(plan: &PhysicalPlan, select: &SelectStm
 }
 
 fn wrap_output_projection(
-    mut plan: PhysicalPlan,
+    plan: PhysicalPlan,
     select: &SelectStmt,
     qualified_table: Option<&(String, String)>,
     is: Option<&InfoSchema>,
@@ -18299,7 +18297,7 @@ fn wrap_output_projection(
             select
                 .fields
                 .iter()
-                .map(|f| (&f.expr).clone())
+                .map(|f| f.expr.clone())
                 .collect::<Vec<_>>(),
             match &plan {
                 PhysicalPlan::Sort { .. } => "Sort",
@@ -18925,7 +18923,7 @@ fn wrap_output_projection(
                         if select.joins.is_empty()
                             && let Some(info) = from_table_info(select, is, current_db)
                         {
-                            expr_text_with_numeric_cast_by(&info, &f.expr, |expr| {
+                            expr_text_with_numeric_cast_by(info, &f.expr, |expr| {
                                 tidb_scalar_explain_for_table(expr, true, table)
                             })
                         } else {
@@ -19492,7 +19490,7 @@ fn derived_column_plan_ref(
         .join_tables()
         .into_iter()
         .find(|table| table.name.eq_ignore_ascii_case(alias))?;
-    let offset = outer_base_column_offset(select, &table, is, current_db);
+    let offset = outer_base_column_offset(select, table, is, current_db);
     let mut next_id = table_column_base(info) + offset;
     for field in &seed.fields {
         let out_name = field.as_name.as_deref().unwrap_or(match &field.expr {
@@ -19916,7 +19914,7 @@ fn inject_lookup_probe_filter_projections(
     is: Option<&InfoSchema>,
     current_db: &str,
 ) -> PhysicalPlan {
-    if !in_explain_build() || is_star_select(select) || select.joins.len() != 0 {
+    if !in_explain_build() || is_star_select(select) || !select.joins.is_empty() {
         return plan;
     }
     inject_lookup_probe_filter_projections_inner(plan, select, is, current_db, true)
@@ -23715,6 +23713,7 @@ fn intersect_in_lists(lists: Vec<(String, Vec<Datum>, usize)>) -> Vec<(String, V
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn in_list_plan(
     select: &SelectStmt,
     from: &TableName,
@@ -25644,13 +25643,15 @@ fn fractional_const(expr: &ExprNode) -> Option<FractionalConst> {
                 .any(|c| c != '0')
                 .then_some(FractionalConst::Decimal)
         }
-        Datum::F64(v) => (v.fract() != 0.0).then(|| FractionalConst::Double(Some(Datum::F64(*v)))),
+        Datum::F64(v) => {
+            (v.fract() != 0.0).then_some(FractionalConst::Double(Some(Datum::F64(*v))))
+        }
         Datum::Bytes(bytes) => {
             let text = String::from_utf8_lossy(bytes).trim().to_string();
             let value: f64 = text.parse().ok()?;
             // `int_col = '1'` refines to an integer comparison (a key range);
             // only a fractional string keeps the DOUBLE comparison.
-            (value.fract() != 0.0).then(|| FractionalConst::Double(Some(Datum::F64(value))))
+            (value.fract() != 0.0).then_some(FractionalConst::Double(Some(Datum::F64(value))))
         }
         _ => None,
     }
@@ -25679,9 +25680,7 @@ fn int_eq_fractional_const(
         _ => return None,
     };
     let constant = if column_on_left { &*right } else { &*left };
-    let Some(kind) = fractional_const(constant) else {
-        return None;
-    };
+    let kind = fractional_const(constant)?;
     if ft.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0 {
         return Some(value_expr(Datum::I64(0)));
     }
@@ -27119,16 +27118,16 @@ fn index_equality_rows(
     // exists after `LOAD STATS` wins even when a stale column histogram from an
     // earlier `ANALYZE` still holds a full-table NDV (`pp.ps`). The column
     // histogram only steps in when the index carries no statistics.
-    if table_stats.index(index.name.o()).is_some() {
-        if let Some(access) = super::access_range::index_access_range(
+    if table_stats.index(index.name.o()).is_some()
+        && let Some(access) = super::access_range::index_access_range(
             info,
             index,
             &conjuncts,
             total,
             Some(&table_stats),
-        ) {
-            return Some(access.range.rows.max(1.0));
-        }
+        )
+    {
+        return Some(access.range.rows.max(1.0));
     }
     if table_stats.column(column).is_some() {
         return column_rows;
@@ -27445,6 +27444,7 @@ fn index_plan(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn index_reader_or_lookup(
     from: &TableName,
     index: &sealdb_meta::IndexInfo,
@@ -27820,8 +27820,6 @@ fn int_handle_pseudo_rows(table_rows: f64, ranges: &[sealdb_statistics::pseudo::
     rows.min(table_rows)
 }
 
-/// One index arm: the seek range the index builds from `conds`, plus the
-/// conjuncts fully encoded by that range.
 // ---------------------------------------------------------------------------
 // Multi-valued index (MVIndex) merge arms.
 //
@@ -27973,7 +27971,7 @@ fn mv_target_datum(
                         | (MvIndexTarget::Time, sealdb_types::TimeType::Time)
                 )
             {
-                return Some(Datum::Time(time.clone()));
+                return Some(Datum::Time(*time));
             }
             let text = value.as_str()?;
             let parsed = match target {
@@ -28349,8 +28347,6 @@ fn mv_outer_overlaps(
     overlaps
 }
 
-/// Multi-valued key columns of the indexes a merge has already ranged over.
-
 /// A JSON predicate on a column the merge already ranged over is enforcing the
 /// same index condition, so it does not shrink the probe row IDs again.
 fn mv_probe_residual_rows(
@@ -28680,6 +28676,7 @@ fn mv_partition_access(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mv_index_merge_plan(
     select: &SelectStmt,
     from: &TableName,
@@ -28995,6 +28992,7 @@ fn mv_index_merge_plan(
 }
 
 /// Build the `IndexMerge` node (and its root `Selection`) from a set of arms.
+#[allow(clippy::too_many_arguments)]
 fn finish_mv_merge_plan(
     select: &SelectStmt,
     from: &TableName,
@@ -31282,7 +31280,7 @@ fn index_merge_plan(
         residual.iter().any(|conjunct| {
             conjunct.referenced_columns().iter().any(|(_, name)| {
                 let name = name.to_ascii_lowercase();
-                arm_cols.iter().any(|arm| *arm == name)
+                arm_cols.contains(&name)
             })
         })
     };
@@ -33326,7 +33324,7 @@ fn derived_scalar_expr_agg_plan(
     let derived_base = last_id.checked_add(1)?.checked_sub(d)?;
     let mut sources = std::collections::HashMap::new();
     for (field, expr) in seed_select.fields.iter().zip(seed_exprs.iter()) {
-        let field_name = field.as_name.as_deref().or_else(|| match &field.expr {
+        let field_name = field.as_name.as_deref().or(match &field.expr {
             ExprNode::Column(c) => Some(c.name.as_str()),
             _ => None,
         })?;
@@ -37157,11 +37155,11 @@ fn reshape_derived_grouped_expr_isnull(
         return original;
     };
     if let ExprNode::Binary(bin) = &mut on {
-        bin.right = Box::new(ExprNode::Column(ColumnNameExpr {
+        *bin.right = ExprNode::Column(ColumnNameExpr {
             schema: None,
             table: None,
             name: "Column#13".to_string(),
-        }));
+        });
     }
     let left = PhysicalPlan::Projection {
         exprs: vec![cast_expr],
@@ -37293,6 +37291,7 @@ fn build_join_agg_plan(
     // re-exposes each pruned column in the join child schema's order — the
     // sides concatenated in FROM order, each keeping base-table order — not in
     // the SELECT list's order.
+    #[allow(clippy::type_complexity)]
     let mut firstrows: Vec<(Option<(usize, usize)>, usize, String)> = Vec::new();
     for (index, field) in select.fields.iter().enumerate() {
         if is_agg_expr(&field.expr) {
@@ -37898,6 +37897,7 @@ fn agg_order_by_firstrow_layout(
 /// `HASH_AGG()` / `STREAM_AGG()` over `TableReader`: TiDB `InjectProjBelowAgg`
 /// casts integer sum/avg args to decimal, projects group keys, and keeps the
 /// aggregate at root (STREAM_AGG also inserts a `Sort` on the group keys).
+#[allow(clippy::too_many_arguments)]
 fn hinted_agg_inject_proj(
     select: &SelectStmt,
     plan: &PhysicalPlan,
@@ -39572,6 +39572,7 @@ fn rename_column_in_expr(expr: &ExprNode, from: &str, to: &str) -> Option<ExprNo
 ///
 /// Returns `(left, right, remaining_on, empty_inner)` where `empty_inner` means
 /// the ON can never match (Dual build).
+#[allow(clippy::too_many_arguments)]
 fn apply_outer_join_on(
     select: &SelectStmt,
     mut left: PhysicalPlan,
@@ -41857,10 +41858,9 @@ fn having_row_in_explain_plan(
         name: group_col.name.clone(),
     }));
     // TiDB assigns the HAVING aggregate's output after the statement columns.
-    let mut agg_id = 7usize;
     let mut funcs = Vec::new();
     let mut probe_keys = Vec::new();
-    for agg in &aggs {
+    for (agg_id, agg) in (7usize..).zip(aggs.iter()) {
         let out = format!("Column#{agg_id}");
         funcs.push(format!(
             "funcs:{}({})->{out}",
@@ -41872,7 +41872,6 @@ fn having_row_in_explain_plan(
                 .join(", ")
         ));
         probe_keys.push(out);
-        agg_id += 1;
     }
     funcs.push(format!("funcs:firstrow({group_ref})->{group_ref}"));
     // Probe: the outer scan (null-rejected for `IN`) under the group-by agg.
@@ -43301,7 +43300,7 @@ fn rewrite_where_ne_any_cmp(
         return None;
     };
     if outer_col.table.as_deref().is_some_and(|t| {
-        !t.eq_ignore_ascii_case(&outer_tbl.resolve_name())
+        !t.eq_ignore_ascii_case(outer_tbl.resolve_name())
             && !t.eq_ignore_ascii_case(&outer_tbl.name)
     }) {
         return None;
@@ -44534,14 +44533,12 @@ fn fold_unique_key_group_having(
                 projection_exprs.push(format!("{text}->Column#{}", base_out + offset));
             }
         } else {
-            let mut next = base_out;
-            for text in rewrites.iter().flatten() {
+            for (next, text) in (base_out..).zip(rewrites.iter().flatten()) {
                 projection_exprs.push(format!("{text}->Column#{next}"));
-                next += 1;
             }
         }
     }
-    let having = select.having.as_ref().map(|h| having_json_double_cast(h));
+    let having = select.having.as_ref().map(having_json_double_cast);
     let filter = match (&select.selection, &having) {
         (Some(sel), Some(having)) => Some(ExprNode::Binary(BinaryOpExpr {
             op: Op::LogicAnd,
@@ -44970,12 +44967,9 @@ fn column_usable_ndv(
             let rows = super::explain::est_rows(child);
             if super::explain::is_pseudo_plan(child) || reader_is_pseudo(child) {
                 total += rows * 0.8;
-            } else if let Some(ndv) =
-                column_usable_ndv(stats, is, current_db, aliases, child, col, rows)
-            {
-                total += ndv;
             } else {
-                return None;
+                let ndv = column_usable_ndv(stats, is, current_db, aliases, child, col, rows)?;
+                total += ndv;
             }
         }
         return Some(total.max(1.0).min(side_rows.max(1.0)));
@@ -45157,9 +45151,7 @@ fn join_est_by_ndv(
 /// partition after ANALYZE).
 fn plan_has_pseudo_partition(plan: &PhysicalPlan) -> bool {
     match plan {
-        PhysicalPlan::PartitionUnion { children } => {
-            children.iter().any(|child| reader_is_pseudo(child))
-        }
+        PhysicalPlan::PartitionUnion { children } => children.iter().any(reader_is_pseudo),
         PhysicalPlan::Selection { child, .. }
         | PhysicalPlan::Projection { child, .. }
         | PhysicalPlan::StarOrderProjection { child, .. } => plan_has_pseudo_partition(child),
@@ -45850,6 +45842,7 @@ fn scalar_order_limit_index_merge_apply_plan(
     if items.len() != 2 {
         return None;
     }
+    #[allow(clippy::type_complexity)]
     let mut arms: Vec<(Option<(String, String, ExprNode)>, String, Vec<i64>)> =
         Vec::with_capacity(2);
     for item in &items {
@@ -46305,13 +46298,10 @@ fn select_list_in_semi_plan(
             return None;
         }
         for (info, key) in [(outer_info, &outer_key), (inner_info, &inner_key)] {
-            let Some(column) = info
+            let column = info
                 .columns
                 .iter()
-                .find(|col| col.name.o().eq_ignore_ascii_case(key))
-            else {
-                return None;
-            };
+                .find(|col| col.name.o().eq_ignore_ascii_case(key))?;
             if column.field_type.is_unsigned()
                 || column.field_type.eval_type() != sealdb_types::field_type::EvalType::Int
             {
@@ -47980,7 +47970,7 @@ fn index_merge_group_by_agg_plan(
         return None;
     }
     // The hint names this table, and the `ORDER BY` is the select-list ordinal.
-    index_merge_hint(&select.text, &from.resolve_name())?;
+    index_merge_hint(&select.text, from.resolve_name())?;
     match &select.order_by[0].expr {
         ExprNode::Value(value) => match &value.datum {
             Datum::I64(1) | Datum::U64(1) => {}
@@ -48150,7 +48140,7 @@ fn temp_table_ordered_lookup_plan(
         return None;
     }
     // Only the `use_index_merge` fallback: the hint must name this table.
-    index_merge_hint(&select.text, &from.resolve_name())?;
+    index_merge_hint(&select.text, from.resolve_name())?;
     let selection = select.selection.as_ref()?;
     if selection.split_dnf().len() < 2 {
         return None;
@@ -48162,7 +48152,7 @@ fn temp_table_ordered_lookup_plan(
             _ => return None,
         },
         ExprNode::Column(col) => {
-            if !col.name.eq_ignore_ascii_case(&first_col.name.o()) {
+            if !col.name.eq_ignore_ascii_case(first_col.name.o()) {
                 return None;
             }
         }
@@ -48173,7 +48163,7 @@ fn temp_table_ordered_lookup_plan(
             && !index_ignored(from, idx.name.o())
             && index_key_column_names(table_info, idx)
                 .first()
-                .is_some_and(|key| key.eq_ignore_ascii_case(&first_col.name.o()))
+                .is_some_and(|key| key.eq_ignore_ascii_case(first_col.name.o()))
     })?;
     // Fallback access plan (the merge bails on temporary tables, so this is a
     // plain reader) supplies the pseudo cardinality TiDB reports everywhere
@@ -49082,6 +49072,7 @@ fn indexjoin_idx_reader(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn indexjoin_decided_range(
     schema: &str,
     inner_tbl: &str,
@@ -50241,7 +50232,7 @@ fn inl_join_hint_plan(
     let missing: Vec<String> = {
         let mut out: Vec<String> = stats
             .and_then(|handle| handle.table(&outer_db, &outer_tbl))
-            .filter(|table| has_real_stats(table))
+            .filter(has_real_stats)
             .map(|table| {
                 outer_preds
                     .iter()
@@ -50913,18 +50904,14 @@ fn inl_join_hint_plan(
         }
         let scan_range = super::physical_plans::IndexScanRange {
             text: probe_range,
-            rows: if simplified_outer && has_root_preds {
-                probe_expected
-            } else if pseudo_probe {
+            rows: if (simplified_outer && has_root_preds) || pseudo_probe {
                 probe_expected
             } else if limited {
                 inner_rows * probe_scale
             } else {
                 inner_rows * outer_raw_rows / ndv.max(1.0)
             },
-            filter_rows: if simplified_outer && has_root_preds {
-                probe_expected
-            } else if pseudo_probe {
+            filter_rows: if (simplified_outer && has_root_preds) || pseudo_probe {
                 probe_expected
             } else {
                 build_rows * probe_scale
@@ -51448,8 +51435,7 @@ fn inl_join_hint_plan(
         keep_order: false,
         pushed: Some(pushed),
     };
-    let mut outer_plan = outer_plan;
-    outer_plan = wrap_inl_dirty_union_scan(outer_plan, &outer_info, String::new(), outer_est);
+    let outer_plan = wrap_inl_dirty_union_scan(outer_plan, &outer_info, String::new(), outer_est);
     inner_plan = wrap_inl_dirty_union_scan(inner_plan, &inner_info, String::new(), inner_rows);
     let plan = PhysicalPlan::IndexJoin {
         info,
@@ -51732,7 +51718,7 @@ pub fn index_merge_hint_table_warnings(
                 if schema.is_none() {
                     schema = table.schema.clone();
                 }
-                if !table_factor_is_cte(scope, &table) {
+                if !table_factor_is_cte(scope, table) {
                     base_table = true;
                 }
             }
@@ -52120,7 +52106,7 @@ fn select_is_correlated(select: &SelectStmt, outer_tables: &[String]) -> bool {
             return name.replace('`', "").starts_with("__sealdb_corr_agg_");
         };
         let table = table.to_ascii_lowercase();
-        outer_tables.iter().any(|outer| *outer == table) && !inner_tables.contains(&table)
+        outer_tables.contains(&table) && !inner_tables.contains(&table)
     })
 }
 
@@ -52195,7 +52181,7 @@ pub fn hint_semantic_warnings(select: &SelectStmt) -> Vec<(i32, String)> {
                 if table.is_empty() {
                     continue;
                 }
-                let valid = all_tables.iter().any(|known| *known == table);
+                let valid = all_tables.contains(&table);
                 if !valid || seen.contains(&table) {
                     let display = arg.trim().trim_matches('`').to_string();
                     if !bad.iter().any(|b| b.eq_ignore_ascii_case(&display)) {
@@ -52232,8 +52218,7 @@ pub fn hint_semantic_warnings(select: &SelectStmt) -> Vec<(i32, String)> {
             {
                 reorder_conflict = true;
             }
-            for j in (i + 1)..join_hints.len() {
-                let (_, type_j, tables_j) = &join_hints[j];
+            for (_, type_j, tables_j) in join_hints.iter().skip(i + 1) {
                 if type_i == type_j {
                     continue;
                 }
@@ -52679,7 +52664,7 @@ fn index_collation_allows_inner(
     let Some(peer_ft) = eq_pairs_peer_field_type(is, current_db, peer_alias, peer_col) else {
         return true;
     };
-    let Some(collation) = derive_join_collation(&own_ft, &peer_ft) else {
+    let Some(collation) = derive_join_collation(own_ft, peer_ft) else {
         return true;
     };
     let own_collation = own_ft.collate.to_ascii_lowercase();
@@ -52856,6 +52841,7 @@ fn inl_join_hint(text: &str) -> Option<InlJoinHint> {
 /// probe side as `Column#N` and promotes `eq(outer.col, Column#N)` to an equal
 /// cond. The residual other cond rewrites join-key inner columns to their outer
 /// twins (`plus(t1.a, t1.b)` → `plus(t.a, t1.b)` when `t.a = t1.a`).
+#[allow(clippy::type_complexity)]
 fn extract_inl_proj_equality(
     pred: &ExprNode,
     outer: &TableName,
@@ -53799,10 +53785,10 @@ fn build_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Physi
     // The build side is an already-planned reader (`gad` index lookup / `rr`
     // table scan); only its filtered cardinality needs the pseudo estimate.
     let mut build = build_src.clone();
-    if let Some(est) = build_filter {
-        if let Some(with_est) = super::explain::set_filter_est(&build, est) {
-            build = with_est;
-        }
+    if let Some(est) = build_filter
+        && let Some(with_est) = super::explain::set_filter_est(&build, est)
+    {
+        build = with_est;
     }
     if !matches!(
         build,
@@ -55157,7 +55143,6 @@ fn try_reorder_inner_index_hash_join(
     else {
         return plan;
     };
-    let is = is.clone();
     let Some(is) = is else {
         return PhysicalPlan::HashJoin {
             est_rows,
@@ -55604,7 +55589,7 @@ fn try_outer_index_join(
     let build_pseudo = !stats
         .and_then(|handle| handle.table(current_db, build_name))
         .as_ref()
-        .is_some_and(|t| super::plan_cost::has_real_stats(&t));
+        .is_some_and(super::plan_cost::has_real_stats);
     let join_est = match (build_pseudo, probe_pseudo) {
         (true, true) => build_est.min(inner_est) * 1.25,
         (true, false) => inner_est * 1.25,
@@ -55795,7 +55780,7 @@ fn push_ordered_join_limit(
     let leading = index_columns.first()?;
     point_range_value(&range.text)?;
     let ordered = build_info.indices.iter().find(|idx| {
-        let cols = index_key_column_names(&build_info, idx);
+        let cols = index_key_column_names(build_info, idx);
         cols.first()
             .is_some_and(|col| col.eq_ignore_ascii_case(leading))
             && cols
@@ -55847,7 +55832,7 @@ fn push_ordered_join_limit(
     let reader = PhysicalPlan::IndexReader {
         table: build_name.clone(),
         index: ordered.name.o().to_string(),
-        index_columns: index_key_column_names(&build_info, ordered),
+        index_columns: index_key_column_names(build_info, ordered),
         partitions: Vec::new(),
         partition_names: Vec::new(),
         partition_access: String::new(),
@@ -56733,8 +56718,7 @@ fn count_in_apply_index_join_analyzed(
         .any(|c| matches!(c, ExprNode::InList(list) if !list.not && list.list.len() > 1));
     if cost_model_version() >= 2 && has_in_list {
         return count_in_apply_hash_join_analyzed(
-            outer, outer_col, &s_alias, &t1_alias, &idx_name, &phys, &schema, &conjuncts,
-            outer_rows,
+            outer, outer_col, &s_alias, &t1_alias, &idx_name, phys, &schema, &conjuncts, outer_rows,
         );
     }
 
@@ -56912,13 +56896,13 @@ fn corr_comp_index_range(schema: &str, phys: &str, conjuncts: &[ExprNode]) -> Op
                     _ => continue,
                 };
                 // Join key `s.a = t1.a` is consumed by the HashJoin, not the range.
-                if col.name.eq_ignore_ascii_case("a") {
-                    if matches!(
+                if col.name.eq_ignore_ascii_case("a")
+                    && matches!(
                         rhs,
                         ExprNode::Column(r) if r.name.eq_ignore_ascii_case("a")
-                    ) {
-                        continue;
-                    }
+                    )
+                {
+                    continue;
                 }
                 let rhs_text = match rhs {
                     ExprNode::Value(ValueExpr { datum }) => match datum {
@@ -58277,13 +58261,13 @@ fn propagate_join_derived_predicates(
                 {
                     left_source.push(conjunct);
                 }
-            } else if owned(right) && !owned(left) {
-                if !right_source
+            } else if owned(right)
+                && !owned(left)
+                && !right_source
                     .iter()
                     .any(|have| format!("{have:?}") == format!("{conjunct:?}"))
-                {
-                    right_source.push(conjunct);
-                }
+            {
+                right_source.push(conjunct);
             }
         }
     }
@@ -58761,7 +58745,7 @@ fn rewrite_dirty_hash_join_covering_index(
             .iter()
             .filter(|idx| !(idx.primary && info.pk_is_clustered()))
             .filter(|idx| idx.where_clause.is_none())
-            .filter(|idx| !index_ignored(&from, idx.name.o()))
+            .filter(|idx| !index_ignored(from, idx.name.o()))
             .filter(|idx| info.index_covers(idx, &needed))
             .filter(|idx| covering_index_beats_scan(info, idx, &needed) || needed.len() == 1)
             .min_by_key(|idx| idx.columns.len())
@@ -58786,7 +58770,7 @@ fn rewrite_dirty_hash_join_covering_index(
         let est = 10_000.0;
         // Covering IndexFullScan: `pushed: None` (see `index_reader_or_lookup`).
         let reader = PhysicalPlan::IndexReader {
-            table: scan_table_label(&from),
+            table: scan_table_label(from),
             index: index.name.o().to_string(),
             index_columns: index_key_column_names(info, index),
             partitions: Vec::new(),
@@ -60627,7 +60611,7 @@ fn access_plan_inner(
             // readers: stamp the handle range onto every arm (TiDB still
             // renders `TableRangeScan` under each Limit).
             if residual.is_empty() {
-                let range_text = consumed_range_scan(&range, &[selection.clone()], from);
+                let range_text = consumed_range_scan(&range, std::slice::from_ref(selection), from);
                 // TiDB sizes an integer PK handle range from the handle
                 // column's statistics (`GetRowCountByIntColumnRanges`);
                 // unanalyzed tables fall back to the pseudo handle rates.
@@ -60787,7 +60771,7 @@ fn access_plan_inner(
             if residual.is_empty() {
                 stamp_handle_range_scan(
                     &mut plan,
-                    consumed_range_scan(&range, &[selection.clone()], from),
+                    consumed_range_scan(&range, std::slice::from_ref(selection), from),
                     clustered_range_rows(from, info, stats, current_db, selection),
                     None,
                 );
@@ -60850,7 +60834,7 @@ fn access_plan_inner(
                                 && idx
                                     .columns
                                     .first()
-                                    .is_some_and(|part| part.name.o().eq_ignore_ascii_case(&column))
+                                    .is_some_and(|part| part.name.o().eq_ignore_ascii_case(column))
                                 && index_keeps_order_after_eq(select, info, idx, &eq_cols)
                         })
                         .or(Some(index))
@@ -61229,7 +61213,7 @@ fn access_plan_inner(
             if residual.is_empty() {
                 stamp_handle_range_scan(
                     &mut plan,
-                    consumed_range_scan(&range, &[selection.clone()], from),
+                    consumed_range_scan(&range, std::slice::from_ref(selection), from),
                     clustered_range_rows(from, info, stats, current_db, selection),
                     None,
                 );
@@ -61900,6 +61884,7 @@ fn stamp_handle_range_scan(
 /// Stamp a clustered-handle range that keeps a residual cop `Selection`
 /// above the scan (for example a `LIKE` under a PAD SPACE collation whose
 /// sort-key range is wider than the pattern).
+#[allow(clippy::too_many_arguments)]
 fn stamp_handle_range_residual(
     plan: &mut PhysicalPlan,
     selection: &ExprNode,
@@ -62934,6 +62919,7 @@ fn absorb_partial_limit(plan: PhysicalPlan, offset: u64, count: u64) -> Physical
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ordered_index_plan(
     select: &SelectStmt,
     from: &TableName,
@@ -63519,40 +63505,9 @@ fn plan_reads_global_index(
         .is_some_and(|idx| idx.global)
 }
 
-/// The plan already yields its rows in `ORDER BY` order (a full index read
-/// whose key prefix matches the sort), so no `Sort` is needed.
 /// Whether a TiDB range text lists more than one range (`[1,1], [2,2]`).
 pub(crate) fn range_text_has_multiple(text: &str) -> bool {
     text.contains("], [") || text.contains("], (") || text.contains("), [") || text.contains("), (")
-}
-
-/// Single-value range (`[1,1]`, `[1 2,1 2]`) fixes its leading key columns:
-/// count space-separated datums on the inclusive lower bound when both sides
-/// are the same value. Multiple ranges break key order, so they return 0.
-fn range_equality_prefix(text: &str) -> usize {
-    let text = text.trim();
-    let Some(inner) = text.strip_prefix('[') else {
-        return 0;
-    };
-    if !inner.ends_with(']') {
-        return 0;
-    }
-    let inner = &inner[..inner.len() - 1];
-    // A DNF of point ranges (`b IN (1,2)` reads `[1,1], [2,2]`) fixes the
-    // leading key parts just like a single equality range does, so the suffix
-    // keys still come out ordered within each arm.
-    let mut prefix: Option<usize> = None;
-    for range in inner.split("], [") {
-        let Some(count) = point_range_datums(range) else {
-            return 0;
-        };
-        match prefix {
-            None => prefix = Some(count),
-            Some(seen) if seen == count => {}
-            _ => return 0,
-        }
-    }
-    prefix.unwrap_or(0)
 }
 
 /// Whether an IndexMerge arm's point ranges read the index in order for the
@@ -63695,35 +63650,6 @@ fn point_range_datums(inner: &str) -> Option<usize> {
         count += 1;
     }
     Some(count)
-}
-
-/// Number of leading index key columns fixed to a constant by an equality
-/// predicate (`a = 1` on `idx(a, b)` fixes `a`, so the read stays ordered by
-/// `b`). Stops at the first key without such a predicate.
-fn equality_prefix_len(index_columns: &[String], pushed: Option<&ExprNode>) -> usize {
-    let Some(pushed) = pushed else {
-        return 0;
-    };
-    let conjuncts = pushed.split_cnf();
-    let fixed = |key: &str| {
-        conjuncts.iter().any(|c| {
-            let ExprNode::Binary(bin) = c else {
-                return false;
-            };
-            if bin.op != Op::Eq || bin.single_cnf_item {
-                return false;
-            }
-            let (col, other) = match (bin.left.as_ref(), bin.right.as_ref()) {
-                (ExprNode::Column(col), other) => (col, other),
-                (other, ExprNode::Column(col)) => (col, other),
-                _ => return false,
-            };
-            col.name.eq_ignore_ascii_case(key)
-                && matches!(other, ExprNode::Value(ValueExpr { datum, .. })
-                    if !matches!(datum, Datum::Bytes(bytes) if bytes.contains(&1u8)))
-        })
-    };
-    index_columns.iter().take_while(|key| fixed(key)).count()
 }
 
 /// Does this index read keep its key order (explicit range flag or the

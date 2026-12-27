@@ -353,10 +353,9 @@ fn comparison_rows(
     // explicit collation, and a `*_ci` literal cannot reuse the binary column
     // statistics. Equality against a `*_ci` column still estimates normally.
     if let Some(explicit_ci) = explicit_collation_ci(left).or_else(|| explicit_collation_ci(right))
+        && (op != Op::Eq || (explicit_ci && !stats.ci))
     {
-        if op != Op::Eq || (explicit_ci && !stats.ci) {
-            return Some(rows * 0.8);
-        }
+        return Some(rows * 0.8);
     }
     let point = || stats.exact_point_count(&datum).map(|c| c as f64);
     match op {
