@@ -55447,41 +55447,20 @@ fn try_outer_index_join(
     // handle may still probe a unique secondary index when the join key is not
     // the handle.
     let probe_is_index_reader = matches!(probe_plan, PhysicalPlan::IndexReader { .. });
-    let probe_is_handle = !probe_is_index_reader && probe_info.pk_is_handle;
-    let handle = if probe_is_handle {
-        probe_info.handle_column()?.name.o().to_string()
+    let handle = if !probe_is_index_reader && probe_info.pk_is_handle {
+        Some(probe_info.handle_column()?.name.o().to_string())
     } else {
-        String::new()
+        None
     };
-    if probe_is_handle && nullable_column(&probe_info, &handle) {
+    let handle_probe_possible = handle
+        .as_deref()
+        .is_some_and(|h| !nullable_column(&probe_info, h));
+    let unique_probe_possible = (probe_is_index_reader
+        || matches!(probe_plan, PhysicalPlan::TableReader { .. }))
+        && matches!(build_plan, PhysicalPlan::IndexJoin { .. });
+    if !handle_probe_possible && !unique_probe_possible {
         return None;
     }
-    let probe_is_unique =
-        probe_is_index_reader && matches!(build_plan, PhysicalPlan::IndexJoin { .. });
-    if !probe_is_handle && !probe_is_unique {
-        return None;
-    }
-    // Clustered-handle probe filters come from the probe reader's pushed
-    // `Selection`; a unique-index probe is built from the join key alone.
-    let (inner_preds, probe_pseudo, probe_rows) = if probe_is_handle {
-        let PhysicalPlan::TableReader {
-            pushed,
-            stats_pseudo,
-            row_count,
-            ..
-        } = probe_plan
-        else {
-            return None;
-        };
-        let preds: Vec<ExprNode> = match pushed.as_ref() {
-            None => Vec::new(),
-            Some(ExprNode::Value(_)) => return None,
-            Some(filter) => filter.split_cnf(),
-        };
-        (preds, *stats_pseudo, *row_count)
-    } else {
-        (Vec::new(), true, 0.0)
-    };
     let owns = |table: &str, info: &sealdb_meta::TableInfo, column: &ColumnNameExpr| {
         if let Some(qualifier) = column.table.as_deref() {
             return qualifier.eq_ignore_ascii_case(table);
@@ -55490,26 +55469,10 @@ fn try_outer_index_join(
             .iter()
             .any(|known| known.name.o().eq_ignore_ascii_case(&column.name))
     };
-    if inner_preds.iter().any(|pred| {
-        pred.referenced_columns().iter().any(|(qualifier, name)| {
-            !owns(
-                probe_name,
-                &probe_info,
-                &ColumnNameExpr {
-                    schema: None,
-                    table: qualifier.clone(),
-                    name: name.clone(),
-                },
-            )
-        })
-    }) {
-        return None;
-    }
     // Seek key is the handle / unique-key equality `outer.k = inner.k`;
     // remaining column equalities stay in `equal cond`
     // (TiDB `SortedExplainExpressionList`).
-    let mut outer_key: Option<String> = None;
-    let mut unique_key: Option<(String, String)> = None;
+    let mut handle_outer_key: Option<String> = None;
     let mut equal_outer: Vec<String> = Vec::new();
     let mut equal_inner: Vec<String> = Vec::new();
     for conjunct in on.split_cnf() {
@@ -55535,42 +55498,89 @@ fn try_outer_index_join(
         };
         equal_outer.push(outer_col.name.clone());
         equal_inner.push(inner_col.name.clone());
-        if probe_is_handle && inner_col.name.eq_ignore_ascii_case(&handle) {
-            if outer_key.is_some() {
+        if handle_probe_possible
+            && handle
+                .as_deref()
+                .is_some_and(|h| inner_col.name.eq_ignore_ascii_case(h))
+        {
+            if handle_outer_key.is_some() {
                 return None;
             }
-            outer_key = Some(outer_col.name.clone());
+            handle_outer_key = Some(outer_col.name.clone());
         }
     }
-    let seek_index = if probe_is_handle {
-        None
-    } else {
-        // The unique index must be single-column and match the join equality
-        // already served by the probe's covering `IndexReader`.
+    if equal_outer.is_empty() {
+        return None;
+    }
+    let (probe_is_handle, unique_key, seek_index) = if handle_outer_key.is_some() {
+        (true, None, None)
+    } else if unique_probe_possible {
+        // The unique index must be single-column and match the join equality.
+        // A covering `IndexReader` probe fixes the index name up front.
         let probe_index_name = match probe_plan {
-            PhysicalPlan::IndexReader { index, .. } => index.as_str(),
-            _ => return None,
+            PhysicalPlan::IndexReader { index, .. } => Some(index.as_str()),
+            _ => None,
         };
         let mut found = None;
+        let mut matched = None;
         for (o, i) in equal_outer.iter().zip(equal_inner.iter()) {
             if let Some(index) = probe_info.indices.iter().find(|idx| {
                 idx.unique
                     && !idx.invisible
                     && idx.columns.len() == 1
                     && idx.columns[0].name.o().eq_ignore_ascii_case(i)
-                    && idx.name.o().eq_ignore_ascii_case(probe_index_name)
+                    && probe_index_name
+                        .is_none_or(|name| idx.name.o().eq_ignore_ascii_case(name))
             }) {
-                if unique_key.is_some() {
+                if matched.is_some() {
                     return None;
                 }
-                unique_key = Some((o.clone(), i.clone()));
+                matched = Some((o.clone(), i.clone()));
                 found = Some(index);
             }
         }
-        found
+        (false, matched, found)
+    } else {
+        return None;
     };
+    // Clustered-handle probe filters come from the probe reader's pushed
+    // `Selection`; a unique-index probe is built from the join key alone.
+    let (inner_preds, probe_pseudo, probe_rows) = if probe_is_handle {
+        let PhysicalPlan::TableReader {
+            pushed,
+            stats_pseudo,
+            row_count,
+            ..
+        } = probe_plan
+        else {
+            return None;
+        };
+        let preds: Vec<ExprNode> = match pushed.as_ref() {
+            None => Vec::new(),
+            Some(ExprNode::Value(_)) => return None,
+            Some(filter) => filter.split_cnf(),
+        };
+        (preds, *stats_pseudo, *row_count)
+    } else {
+        (Vec::new(), true, 0.0)
+    };
+    if inner_preds.iter().any(|pred| {
+        pred.referenced_columns().iter().any(|(qualifier, name)| {
+            !owns(
+                probe_name,
+                &probe_info,
+                &ColumnNameExpr {
+                    schema: None,
+                    table: qualifier.clone(),
+                    name: name.clone(),
+                },
+            )
+        })
+    }) {
+        return None;
+    }
     let (outer_key, inner_key) = if probe_is_handle {
-        (outer_key?, handle)
+        (handle_outer_key?, handle?)
     } else {
         unique_key?
     };
