@@ -62816,6 +62816,10 @@ fn validate_order_index_hints(
                 } else {
                     true
                 }
+            } else if let Some((trailing_len, _)) = order_by_index_match(select, info, index) {
+                // A trailing prefix key (e.g. `name(10)`) is only usable when
+                // partial ordered TopN optimization is enabled.
+                trailing_len >= 0 && opt_partial_ordered_index_for_topn()
             } else {
                 false
             };
