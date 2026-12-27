@@ -1018,6 +1018,7 @@ impl ExecutorBuilder {
                 pushed,
                 range_scan,
                 keep_order,
+                data_limit,
                 ..
             } => {
                 let from = resolve_reader_table(stmt, table)?;
@@ -1084,6 +1085,14 @@ impl ExecutorBuilder {
                 } else {
                     stmt_row_lock_for_table(stmt, &from)
                 };
+                // Plain TableReader LIMIT is safe to push only when the scan
+                // itself owns row order (a descending/handle keep-order scan
+                // would otherwise return the wrong end of the table).
+                let pushed_limit = if *keep_order {
+                    None
+                } else {
+                    data_limit.map(|(offset, count)| offset.saturating_add(count))
+                };
                 Ok(Box::new(
                     TableReaderExec::new(
                         domain,
@@ -1096,7 +1105,8 @@ impl ExecutorBuilder {
                         pushed,
                         with_rowid,
                     )
-                    .with_order_by(order_by),
+                    .with_order_by(order_by)
+                    .with_pushed_limit(pushed_limit),
                 ))
             }
             PhysicalPlan::PartitionUnion { children } => {

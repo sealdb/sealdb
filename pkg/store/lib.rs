@@ -17,12 +17,13 @@ pub use copr::pd::{
     pd_get_store, pd_list_stores, pd_scan_regions, pd_store_address,
 };
 pub use copr::{
-    Chunk, ColumnInfo, CopTask, DagRequest, EncodeType, ExecType, Executor, IndexScan, KeyRange,
-    Limit, REQ_TYPE_DAG, RowMeta, SelectResponse, Selection, TableScan, TipbError,
-    build_table_scan_tasks, clear_pd_endpoints, decode_default_rows, decode_select_response,
-    decode_select_rows, encode_default_row, encode_select_response, encode_select_response_chunk,
-    encode_table_scan_dag, execute_cop_task, execute_cop_task_blocking, pd_endpoints,
-    set_pd_endpoints, split_key_ranges, split_key_ranges_for_scan, split_key_ranges_via_pd,
+    Chunk, ColumnInfo, CopTask, DagRequest, EncodeType, ExecType, Executor, Expr, FieldType,
+    IndexScan, KeyRange, Limit, REQ_TYPE_DAG, RowMeta, SelectResponse, Selection, TableScan,
+    TipbError, build_table_scan_tasks, clear_pd_endpoints, decode_default_rows,
+    decode_select_response, decode_select_rows, encode_default_row, encode_select_response,
+    encode_select_response_chunk, encode_table_scan_dag, execute_cop_task,
+    execute_cop_task_blocking, pd_endpoints, set_pd_endpoints, split_key_ranges,
+    split_key_ranges_for_scan, split_key_ranges_via_pd,
 };
 pub use driver::TikvStorage as TikvStore;
 

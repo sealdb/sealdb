@@ -553,7 +553,10 @@ impl TikvCopClient {
 mod tests {
     use super::*;
     use crate::copr::KeyRange;
-    use crate::copr::dag::{ColumnInfo, decode_select_rows, encode_table_scan_dag};
+    use crate::copr::dag::{
+        ColumnInfo, Expr as TipbExpr, FieldType as TipbFieldType, Selection, decode_select_rows,
+        encode_table_scan_dag,
+    };
     use crate::copr::task::CopTask;
     use crate::driver::TikvStorage;
     use sealdb_kv::Storage;
@@ -614,8 +617,8 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let scan = |limit: Option<u64>| {
-            let data = encode_table_scan_dag(start_ts, table_id, &cols, &[0, 1], None, limit);
+        let scan = |selection: Option<Selection>, limit: Option<u64>| {
+            let data = encode_table_scan_dag(start_ts, table_id, &cols, &[0, 1], selection, limit);
             let task = CopTask::dag(
                 vec![KeyRange::new(start.clone(), end.clone())],
                 data,
@@ -624,8 +627,52 @@ mod tests {
             execute_cop_task_blocking(&pd, &task)
                 .and_then(|resp| decode_select_rows(&resp, &[8, sealdb_types::TYPE_NEW_DECIMAL]))
         };
-        let all = scan(None);
-        let limited = scan(Some(1));
+        let all = scan(None, None);
+        let limited = scan(None, Some(1));
+        let int_type = || TipbFieldType {
+            tp: 8,
+            flag: 0,
+            flen: 20,
+            decimal: 0,
+            collate: 63,
+            charset: String::new(),
+            elems: Vec::new(),
+        };
+        let mut col_val = Vec::new();
+        sealdb_util::codec::encode_int(&mut col_val, 0);
+        let mut const_val = Vec::new();
+        sealdb_util::codec::encode_int(&mut const_val, 42);
+        let predicate = TipbExpr {
+            tp: 10000,
+            val: Vec::new(),
+            children: vec![
+                TipbExpr {
+                    tp: 201,
+                    val: col_val,
+                    children: Vec::new(),
+                    sig: 0,
+                    field_type: Some(int_type()),
+                },
+                TipbExpr {
+                    tp: 1,
+                    val: const_val,
+                    children: Vec::new(),
+                    sig: 0,
+                    field_type: Some(int_type()),
+                },
+            ],
+            sig: 120,
+            field_type: Some(TipbFieldType {
+                flen: 1,
+                ..int_type()
+            }),
+        };
+        let filtered = scan(
+            Some(Selection {
+                conditions: vec![predicate],
+            }),
+            None,
+        );
         let mut cleanup = storage.begin().expect("begin cleanup txn");
         for k in &keys {
             cleanup.delete(k).expect("delete row");
@@ -641,6 +688,10 @@ mod tests {
         assert_eq!(
             limited.expect("live limited TableScan"),
             vec![vec![Datum::I64(42), decimal("12.34")]]
+        );
+        assert_eq!(
+            filtered.expect("live selection TableScan"),
+            vec![vec![Datum::I64(43), decimal("-0.50")]]
         );
     }
 }

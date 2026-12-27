@@ -6,23 +6,404 @@ use crate::table_reader::{ScannedRow, decode_scanned_rows};
 use sealdb_errno::Result;
 use sealdb_kv::{LockWait, RowLock, Transaction};
 use sealdb_meta::TableInfo;
+use sealdb_parser::ast::ExprNode;
+use sealdb_parser::opcode::Op;
 use sealdb_store::{
-    ColumnInfo, CopTask, KeyRange, MppClient, SelectResponse, build_table_scan_tasks,
-    decode_select_rows, pd_endpoints,
+    ColumnInfo, CopTask, Expr as TipbExpr, FieldType as TipbFieldType, KeyRange, MppClient,
+    SelectResponse, Selection, build_table_scan_tasks, decode_select_rows, pd_endpoints,
 };
 use sealdb_tablecodec::{encode_int_handle, gen_table_record_prefix, next_prefix};
 use sealdb_types::field_type::TYPE_NEW_DATE;
 use sealdb_types::{
-    Datum, TYPE_BLOB, TYPE_DATE, TYPE_DATETIME, TYPE_DOUBLE, TYPE_FLOAT, TYPE_INT24, TYPE_LONG,
-    TYPE_LONG_BLOB, TYPE_LONG_LONG, TYPE_MEDIUM_BLOB, TYPE_NEW_DECIMAL, TYPE_SHORT, TYPE_TIMESTAMP,
-    TYPE_TINY, TYPE_TINY_BLOB, TYPE_VAR_STRING, TYPE_VARCHAR, TYPE_YEAR,
+    Datum, MyDecimal, TYPE_BLOB, TYPE_DATE, TYPE_DATETIME, TYPE_DOUBLE, TYPE_FLOAT, TYPE_INT24,
+    TYPE_LONG, TYPE_LONG_BLOB, TYPE_LONG_LONG, TYPE_MEDIUM_BLOB, TYPE_NEW_DECIMAL, TYPE_SHORT,
+    TYPE_TIMESTAMP, TYPE_TINY, TYPE_TINY_BLOB, TYPE_VAR_STRING, TYPE_VARCHAR, TYPE_YEAR,
 };
+use sealdb_util::codec::{encode_float, encode_int, encode_value};
+
+const EXPR_INT64: i32 = 1;
+const EXPR_FLOAT64: i32 = 4;
+const EXPR_MYSQL_DECIMAL: i32 = 102;
+const EXPR_COLUMN_REF: i32 = 201;
+const EXPR_SCALAR_FUNC: i32 = 10000;
+
+const SIG_LT_INT: i32 = 100;
+const SIG_LT_REAL: i32 = 101;
+const SIG_LT_DECIMAL: i32 = 102;
+const SIG_LE_INT: i32 = 110;
+const SIG_LE_REAL: i32 = 111;
+const SIG_LE_DECIMAL: i32 = 112;
+const SIG_GT_INT: i32 = 120;
+const SIG_GT_REAL: i32 = 121;
+const SIG_GT_DECIMAL: i32 = 122;
+const SIG_GE_INT: i32 = 130;
+const SIG_GE_REAL: i32 = 131;
+const SIG_GE_DECIMAL: i32 = 132;
+const SIG_EQ_INT: i32 = 140;
+const SIG_EQ_REAL: i32 = 141;
+const SIG_EQ_DECIMAL: i32 = 142;
+const SIG_NE_INT: i32 = 150;
+const SIG_NE_REAL: i32 = 151;
+const SIG_NE_DECIMAL: i32 = 152;
+const SIG_NULL_EQ_INT: i32 = 160;
+const SIG_NULL_EQ_REAL: i32 = 161;
+const SIG_NULL_EQ_DECIMAL: i32 = 162;
+const SIG_LOGICAL_AND: i32 = 3101;
+const SIG_LOGICAL_OR: i32 = 3102;
+const SIG_UNARY_NOT_INT: i32 = 3104;
+const SIG_DECIMAL_IS_NULL: i32 = 3111;
+const SIG_REAL_IS_NULL: i32 = 3113;
+const SIG_INT_IS_NULL: i32 = 3116;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CmpFamily {
+    Int,
+    Real,
+    Decimal,
+}
+
+fn collation_proto_id(name: &str) -> i32 {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "binary" => 63,
+        "utf8mb4_bin" => 46,
+        "utf8mb4_general_ci" => 45,
+        "utf8mb4_unicode_ci" => 224,
+        "utf8mb4_0900_ai_ci" => 255,
+        "utf8mb4_0900_bin" => 309,
+        "ascii_bin" => 65,
+        "latin1_bin" => 47,
+        _ => 63,
+    }
+}
+
+fn tipb_field_type(ft: &sealdb_types::FieldType) -> TipbFieldType {
+    TipbFieldType {
+        tp: i32::from(ft.tp),
+        flag: ft.flag,
+        flen: ft.flen,
+        decimal: ft.decimal,
+        collate: collation_proto_id(&ft.collate),
+        charset: ft.charset.clone(),
+        elems: ft.elems.clone().unwrap_or_default(),
+    }
+}
+
+fn bool_field_type() -> TipbFieldType {
+    TipbFieldType {
+        tp: i32::from(TYPE_LONG_LONG),
+        flag: 0,
+        flen: 1,
+        decimal: 0,
+        collate: 63,
+        charset: String::new(),
+        elems: Vec::new(),
+    }
+}
+
+fn scalar_expr(sig: i32, children: Vec<TipbExpr>) -> TipbExpr {
+    TipbExpr {
+        tp: EXPR_SCALAR_FUNC,
+        val: Vec::new(),
+        children,
+        sig,
+        field_type: Some(bool_field_type()),
+    }
+}
+
+fn column_family(col: &sealdb_meta::model::ColumnInfo) -> Option<CmpFamily> {
+    let ft = &col.field_type;
+    if ft.is_unsigned() {
+        return None;
+    }
+    match ft.tp {
+        TYPE_TINY | TYPE_SHORT | TYPE_INT24 | TYPE_LONG | TYPE_LONG_LONG => Some(CmpFamily::Int),
+        TYPE_DOUBLE => Some(CmpFamily::Real),
+        TYPE_NEW_DECIMAL => Some(CmpFamily::Decimal),
+        _ => None,
+    }
+}
+
+fn resolve_column<'a>(
+    info: &'a TableInfo,
+    expr: &ExprNode,
+) -> Option<(usize, &'a sealdb_meta::model::ColumnInfo, CmpFamily)> {
+    let ExprNode::Column(col) = expr else {
+        return None;
+    };
+    let (index, meta) = info
+        .columns
+        .iter()
+        .enumerate()
+        .find(|(_, c)| c.name.o().eq_ignore_ascii_case(&col.name))?;
+    let family = column_family(meta)?;
+    Some((index, meta, family))
+}
+
+fn encode_column_ref(index: usize, col: &sealdb_meta::model::ColumnInfo) -> TipbExpr {
+    let mut val = Vec::with_capacity(8);
+    encode_int(&mut val, index as i64);
+    TipbExpr {
+        tp: EXPR_COLUMN_REF,
+        val,
+        children: Vec::new(),
+        sig: 0,
+        field_type: Some(tipb_field_type(&col.field_type)),
+    }
+}
+
+/// Extract a numeric literal, including a unary minus folded by the parser.
+fn literal_datum(expr: &ExprNode) -> Option<Datum> {
+    match expr {
+        ExprNode::Value(v) => match &v.datum {
+            Datum::Null => Some(Datum::Null),
+            Datum::I64(_) | Datum::U64(_) | Datum::Bool(_) | Datum::F64(_) | Datum::Decimal(_) => {
+                Some(v.datum.clone())
+            }
+            _ => None,
+        },
+        ExprNode::Unary(u) if u.op == Op::UnaryMinus => match literal_datum(&u.expr)? {
+            Datum::I64(v) => v.checked_neg().map(Datum::I64),
+            Datum::U64(v) => i64::try_from(v)
+                .ok()
+                .and_then(|v| v.checked_neg())
+                .map(Datum::I64),
+            Datum::Bool(v) => Some(Datum::I64(-i64::from(v))),
+            Datum::F64(v) => Some(Datum::F64(-v)),
+            Datum::Decimal(d) => Some(Datum::Decimal(d.negated())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn encode_constant(datum: &Datum, family: CmpFamily) -> Option<TipbExpr> {
+    match family {
+        CmpFamily::Int => {
+            let v = match datum {
+                Datum::I64(v) => *v,
+                Datum::Bool(v) => i64::from(*v),
+                Datum::U64(v) => i64::try_from(*v).ok()?,
+                _ => return None,
+            };
+            let mut val = Vec::with_capacity(8);
+            encode_int(&mut val, v);
+            Some(TipbExpr {
+                tp: EXPR_INT64,
+                val,
+                children: Vec::new(),
+                sig: 0,
+                field_type: Some(TipbFieldType {
+                    tp: i32::from(TYPE_LONG_LONG),
+                    flag: 0,
+                    flen: 20,
+                    decimal: 0,
+                    collate: 63,
+                    charset: String::new(),
+                    elems: Vec::new(),
+                }),
+            })
+        }
+        CmpFamily::Real => {
+            let v = match datum {
+                Datum::F64(v) => *v,
+                Datum::I64(v) => *v as f64,
+                Datum::Bool(v) => f64::from(i32::from(*v)),
+                Datum::U64(v) => *v as f64,
+                _ => return None,
+            };
+            if v == 0.0 && v.is_sign_negative() {
+                return None;
+            }
+            let mut val = Vec::with_capacity(8);
+            encode_float(&mut val, v);
+            Some(TipbExpr {
+                tp: EXPR_FLOAT64,
+                val,
+                children: Vec::new(),
+                sig: 0,
+                field_type: Some(TipbFieldType {
+                    tp: i32::from(TYPE_DOUBLE),
+                    flag: 0,
+                    flen: 22,
+                    decimal: -1,
+                    collate: 63,
+                    charset: String::new(),
+                    elems: Vec::new(),
+                }),
+            })
+        }
+        CmpFamily::Decimal => {
+            let dec = match datum {
+                Datum::Decimal(d) => d.clone(),
+                Datum::I64(v) => MyDecimal::from_i64(*v),
+                Datum::Bool(v) => MyDecimal::from_i64(i64::from(*v)),
+                Datum::U64(v) => MyDecimal::parse(&v.to_string()).ok()?,
+                _ => return None,
+            };
+            let scale = dec.frac_digits().max(0);
+            let precision = (dec.integer_digits() + scale as usize).max(1);
+            let mut val = Vec::new();
+            encode_value(&mut val, &Datum::Decimal(dec));
+            Some(TipbExpr {
+                tp: EXPR_MYSQL_DECIMAL,
+                val,
+                children: Vec::new(),
+                sig: 0,
+                field_type: Some(TipbFieldType {
+                    tp: i32::from(TYPE_NEW_DECIMAL),
+                    flag: 0,
+                    flen: precision as i32,
+                    decimal: scale,
+                    collate: 63,
+                    charset: String::new(),
+                    elems: Vec::new(),
+                }),
+            })
+        }
+    }
+}
+
+fn flip_cmp(op: Op) -> Option<Op> {
+    match op {
+        Op::Lt => Some(Op::Gt),
+        Op::Gt => Some(Op::Lt),
+        Op::Le => Some(Op::Ge),
+        Op::Ge => Some(Op::Le),
+        Op::Eq | Op::Ne | Op::NullSafeEq => Some(op),
+        _ => None,
+    }
+}
+
+fn compare_sig(op: Op, family: CmpFamily) -> Option<i32> {
+    let sig = match family {
+        CmpFamily::Int => match op {
+            Op::Lt => SIG_LT_INT,
+            Op::Le => SIG_LE_INT,
+            Op::Gt => SIG_GT_INT,
+            Op::Ge => SIG_GE_INT,
+            Op::Eq => SIG_EQ_INT,
+            Op::Ne => SIG_NE_INT,
+            Op::NullSafeEq => SIG_NULL_EQ_INT,
+            _ => return None,
+        },
+        CmpFamily::Real => match op {
+            Op::Lt => SIG_LT_REAL,
+            Op::Le => SIG_LE_REAL,
+            Op::Gt => SIG_GT_REAL,
+            Op::Ge => SIG_GE_REAL,
+            Op::Eq => SIG_EQ_REAL,
+            Op::Ne => SIG_NE_REAL,
+            Op::NullSafeEq => SIG_NULL_EQ_REAL,
+            _ => return None,
+        },
+        CmpFamily::Decimal => match op {
+            Op::Lt => SIG_LT_DECIMAL,
+            Op::Le => SIG_LE_DECIMAL,
+            Op::Gt => SIG_GT_DECIMAL,
+            Op::Ge => SIG_GE_DECIMAL,
+            Op::Eq => SIG_EQ_DECIMAL,
+            Op::Ne => SIG_NE_DECIMAL,
+            Op::NullSafeEq => SIG_NULL_EQ_DECIMAL,
+            _ => return None,
+        },
+    };
+    Some(sig)
+}
+
+fn encode_col_lit_cmp(
+    info: &TableInfo,
+    col_expr: &ExprNode,
+    lit_expr: &ExprNode,
+    op: Op,
+) -> Option<TipbExpr> {
+    let (index, meta, family) = resolve_column(info, col_expr)?;
+    let datum = literal_datum(lit_expr)?;
+    let sig = compare_sig(op, family)?;
+    let constant = encode_constant(&datum, family)?;
+    Some(scalar_expr(
+        sig,
+        vec![encode_column_ref(index, meta), constant],
+    ))
+}
+
+fn negate_expr(expr: TipbExpr) -> TipbExpr {
+    scalar_expr(SIG_UNARY_NOT_INT, vec![expr])
+}
+
+fn encode_push_expr(info: &TableInfo, expr: &ExprNode) -> Option<TipbExpr> {
+    match expr {
+        ExprNode::Binary(b) => match b.op {
+            Op::LogicAnd | Op::LogicOr => {
+                let left = encode_push_expr(info, &b.left)?;
+                let right = encode_push_expr(info, &b.right)?;
+                let sig = if b.op == Op::LogicAnd {
+                    SIG_LOGICAL_AND
+                } else {
+                    SIG_LOGICAL_OR
+                };
+                Some(scalar_expr(sig, vec![left, right]))
+            }
+            Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::NullSafeEq => {
+                if let Some(e) = encode_col_lit_cmp(info, &b.left, &b.right, b.op) {
+                    return Some(e);
+                }
+                let flipped = flip_cmp(b.op)?;
+                encode_col_lit_cmp(info, &b.right, &b.left, flipped)
+            }
+            _ => None,
+        },
+        ExprNode::Unary(u) if matches!(u.op, Op::Not | Op::Not2) => {
+            Some(negate_expr(encode_push_expr(info, &u.expr)?))
+        }
+        ExprNode::IsNull(i) => {
+            let (index, meta, family) = resolve_column(info, &i.expr)?;
+            let sig = match family {
+                CmpFamily::Int => SIG_INT_IS_NULL,
+                CmpFamily::Real => SIG_REAL_IS_NULL,
+                CmpFamily::Decimal => SIG_DECIMAL_IS_NULL,
+            };
+            let inner = scalar_expr(sig, vec![encode_column_ref(index, meta)]);
+            Some(if i.not { negate_expr(inner) } else { inner })
+        }
+        ExprNode::Between(b) => {
+            let ge = encode_col_lit_cmp(info, &b.expr, &b.low, Op::Ge)?;
+            let le = encode_col_lit_cmp(info, &b.expr, &b.high, Op::Le)?;
+            let both = scalar_expr(SIG_LOGICAL_AND, vec![ge, le]);
+            Some(if b.not { negate_expr(both) } else { both })
+        }
+        ExprNode::InList(i) if !i.list.is_empty() => {
+            let mut acc: Option<TipbExpr> = None;
+            for item in &i.list {
+                let eq = encode_col_lit_cmp(info, &i.expr, item, Op::Eq)?;
+                acc = Some(match acc {
+                    Some(prev) => scalar_expr(SIG_LOGICAL_OR, vec![prev, eq]),
+                    None => eq,
+                });
+            }
+            let acc = acc?;
+            Some(if i.not { negate_expr(acc) } else { acc })
+        }
+        _ => None,
+    }
+}
+
+/// Encode a pushed selection predicate into a tipb `Selection` when every
+/// node maps losslessly to TiKV scalar functions.
+pub(crate) fn encode_selection(info: &TableInfo, filter: &ExprNode) -> Option<Selection> {
+    let expr = encode_push_expr(info, filter)?;
+    Some(Selection {
+        conditions: vec![expr],
+    })
+}
 
 /// Build Region-split TableScan CopTasks for a physical table id.
 pub(crate) fn build_table_cop_tasks(
     info: &TableInfo,
     physical_id: i64,
     start_ts: u64,
+    selection: Option<Selection>,
+    limit: Option<u64>,
 ) -> Result<Vec<CopTask>> {
     let prefix = gen_table_record_prefix(physical_id);
     // TiKV's TableScan requires record-key bounds: the bare `_r` prefix is
@@ -56,8 +437,8 @@ pub(crate) fn build_table_cop_tasks(
         &offsets,
         &start,
         &end,
-        None,
-        None,
+        selection,
+        limit,
     )
 }
 
@@ -318,6 +699,100 @@ mod tests {
         let _ = cop_rpc_enabled();
         let _ = batch_cop_enabled();
         let _ = mpp_enabled();
+    }
+
+    fn test_table() -> TableInfo {
+        use sealdb_meta::model::{ColumnInfo as MetaColumnInfo, TableInfo as MetaTableInfo};
+        MetaTableInfo::new(
+            1,
+            "t",
+            vec![
+                MetaColumnInfo::new(1, 0, "id", sealdb_types::FieldType::new_longlong()),
+                MetaColumnInfo::new(2, 1, "amount", sealdb_types::FieldType::new_newdecimal()),
+                MetaColumnInfo::new(3, 2, "name", sealdb_types::FieldType::new_string()),
+            ],
+        )
+    }
+
+    fn col(name: &str) -> ExprNode {
+        ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+            schema: None,
+            table: None,
+            name: name.to_string(),
+        })
+    }
+
+    fn lit(datum: Datum) -> ExprNode {
+        ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr { datum })
+    }
+
+    fn binary(op: Op, left: ExprNode, right: ExprNode) -> ExprNode {
+        ExprNode::Binary(sealdb_parser::ast::expressions::BinaryOpExpr {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+            single_cnf_item: false,
+        })
+    }
+
+    #[test]
+    fn test_encode_selection_int_and_decimal() {
+        let info = test_table();
+        let filter = binary(
+            Op::LogicAnd,
+            binary(Op::Ge, col("id"), lit(Datum::I64(10))),
+            binary(
+                Op::Lt,
+                col("amount"),
+                lit(Datum::Decimal(MyDecimal::parse("12.50").unwrap())),
+            ),
+        );
+        let sel = encode_selection(&info, &filter).expect("pushable predicate");
+        assert_eq!(sel.conditions.len(), 1);
+        let root = &sel.conditions[0];
+        assert_eq!(root.tp, EXPR_SCALAR_FUNC);
+        assert_eq!(root.sig, SIG_LOGICAL_AND);
+        assert_eq!(root.children.len(), 2);
+        assert_eq!(root.children[0].sig, SIG_GE_INT);
+        assert_eq!(root.children[0].children[0].tp, EXPR_COLUMN_REF);
+        assert_eq!(root.children[0].children[1].tp, EXPR_INT64);
+        assert_eq!(root.children[1].sig, SIG_LT_DECIMAL);
+        assert_eq!(root.children[1].children[0].tp, EXPR_COLUMN_REF);
+        assert_eq!(root.children[1].children[1].tp, EXPR_MYSQL_DECIMAL);
+    }
+
+    #[test]
+    fn test_encode_selection_skips_strings_and_unsigned() {
+        let info = test_table();
+        let filter = binary(Op::Eq, col("name"), lit(Datum::Bytes(b"a".to_vec())));
+        assert!(encode_selection(&info, &filter).is_none());
+
+        let mut unsigned_info = test_table();
+        unsigned_info.columns[0].field_type.unsigned = true;
+        let filter = binary(Op::Gt, col("id"), lit(Datum::I64(1)));
+        assert!(encode_selection(&unsigned_info, &filter).is_none());
+    }
+
+    #[test]
+    fn test_encode_selection_between_not_and_in() {
+        let info = test_table();
+        let between = ExprNode::Between(sealdb_parser::ast::expressions::BetweenExpr {
+            expr: Box::new(col("id")),
+            not: true,
+            low: Box::new(lit(Datum::I64(1))),
+            high: Box::new(lit(Datum::I64(5))),
+        });
+        let sel = encode_selection(&info, &between).expect("between");
+        assert_eq!(sel.conditions[0].sig, SIG_UNARY_NOT_INT);
+        assert_eq!(sel.conditions[0].children[0].sig, SIG_LOGICAL_AND);
+
+        let in_list = ExprNode::InList(sealdb_parser::ast::expressions::InListExpr {
+            expr: Box::new(col("id")),
+            not: false,
+            list: vec![lit(Datum::I64(1)), lit(Datum::I64(2))],
+        });
+        let sel = encode_selection(&info, &in_list).expect("in list");
+        assert_eq!(sel.conditions[0].sig, SIG_LOGICAL_OR);
     }
 
     #[test]

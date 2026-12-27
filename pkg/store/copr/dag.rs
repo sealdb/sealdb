@@ -83,8 +83,42 @@ pub struct IndexScan {
 /// tipb.Selection (empty conditions = pass-through).
 #[derive(Clone, PartialEq, Message)]
 pub struct Selection {
-    #[prost(bytes = "vec", repeated, tag = "1")]
-    pub conditions: Vec<Vec<u8>>,
+    #[prost(message, repeated, tag = "1")]
+    pub conditions: Vec<Expr>,
+}
+
+/// tipb.FieldType (subset used in pushdown expressions).
+#[derive(Clone, PartialEq, Message)]
+pub struct FieldType {
+    #[prost(int32, tag = "1")]
+    pub tp: i32,
+    #[prost(uint32, tag = "2")]
+    pub flag: u32,
+    #[prost(int32, tag = "3")]
+    pub flen: i32,
+    #[prost(int32, tag = "4")]
+    pub decimal: i32,
+    #[prost(int32, tag = "5")]
+    pub collate: i32,
+    #[prost(string, tag = "6")]
+    pub charset: String,
+    #[prost(string, repeated, tag = "7")]
+    pub elems: Vec<String>,
+}
+
+/// tipb.Expr.
+#[derive(Clone, PartialEq, Message)]
+pub struct Expr {
+    #[prost(int32, tag = "1")]
+    pub tp: i32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub val: Vec<u8>,
+    #[prost(message, repeated, tag = "3")]
+    pub children: Vec<Expr>,
+    #[prost(int32, tag = "4")]
+    pub sig: i32,
+    #[prost(message, optional, tag = "5")]
+    pub field_type: Option<FieldType>,
 }
 
 /// tipb.Limit

@@ -31,6 +31,8 @@ pub struct TableReaderExec {
     /// ORDER BY items for a multi-range keep-order scan that must merge the
     /// range groups in the query's requested order.
     order_by: Vec<ByItem>,
+    /// Pushed coprocessor `Limit` count (EXPLAIN-only `data_limit` when safe).
+    pushed_limit: Option<u64>,
     schema: Vec<String>,
     rows: Vec<Vec<Datum>>,
     emitted: bool,
@@ -60,6 +62,7 @@ impl TableReaderExec {
             pushed,
             with_rowid,
             order_by: Vec::new(),
+            pushed_limit: None,
             schema: Vec::new(),
             rows: Vec::new(),
             emitted: false,
@@ -68,6 +71,11 @@ impl TableReaderExec {
 
     pub fn with_order_by(mut self, order_by: Vec<ByItem>) -> Self {
         self.order_by = order_by;
+        self
+    }
+
+    pub fn with_pushed_limit(mut self, limit: Option<u64>) -> Self {
+        self.pushed_limit = limit;
         self
     }
 }
@@ -122,13 +130,14 @@ impl Executor for TableReaderExec {
         let scanned = if self.table.tablesample_regions {
             scan_table_sampled(&self.txn, &self.domain, &info, &physical)?
         } else {
-            scan_table_filtered(
+            scan_table_filtered_limit(
                 &self.txn,
                 &info,
                 self.lock,
                 self.wait,
                 &physical,
                 self.pushed.as_ref(),
+                self.pushed_limit,
             )?
         };
         let scanned_rows = scanned.len();
@@ -247,7 +256,21 @@ pub(crate) fn scan_table_filtered(
     physical_ids: &[i64],
     filter: Option<&ExprNode>,
 ) -> Result<Vec<ScannedRow>> {
-    handle.with_txn(|txn| scan_table_in_txn(txn, info, lock, wait, physical_ids, filter))
+    scan_table_filtered_limit(handle, info, lock, wait, physical_ids, filter, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_table_filtered_limit(
+    handle: &TxnHandle,
+    info: &TableInfo,
+    lock: RowLock,
+    wait: LockWait,
+    physical_ids: &[i64],
+    filter: Option<&ExprNode>,
+    limit: Option<u64>,
+) -> Result<Vec<ScannedRow>> {
+    handle
+        .with_txn(|txn| scan_table_in_txn_limit(txn, info, lock, wait, physical_ids, filter, limit))
 }
 
 /// [`scan_table_filtered`] against an already-borrowed transaction, so a caller
@@ -260,6 +283,19 @@ pub(crate) fn scan_table_in_txn(
     wait: LockWait,
     physical_ids: &[i64],
     filter: Option<&ExprNode>,
+) -> Result<Vec<ScannedRow>> {
+    scan_table_in_txn_limit(txn, info, lock, wait, physical_ids, filter, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_table_in_txn_limit(
+    txn: &mut dyn sealdb_kv::Transaction,
+    info: &TableInfo,
+    lock: RowLock,
+    wait: LockWait,
+    physical_ids: &[i64],
+    filter: Option<&ExprNode>,
+    limit: Option<u64>,
 ) -> Result<Vec<ScannedRow>> {
     {
         let mut rows = Vec::new();
@@ -274,7 +310,20 @@ pub(crate) fn scan_table_in_txn(
         for physical_id in physical_ids {
             // DistSQL / Cop scheduling: Region-split tipb TableScan tasks, then
             // remote TiKV Coprocessor RPC or local KV execute.
-            let tasks = crate::cop_client::build_table_cop_tasks(info, *physical_id, start_ts)?;
+            let pushed_selection =
+                filter.and_then(|f| crate::cop_client::encode_selection(info, f));
+            let effective_limit = if filter.is_none() || pushed_selection.is_some() {
+                limit
+            } else {
+                None
+            };
+            let tasks = crate::cop_client::build_table_cop_tasks(
+                info,
+                *physical_id,
+                start_ts,
+                pushed_selection,
+                effective_limit,
+            )?;
             let remote = if remote_allowed {
                 crate::cop_client::try_execute_cop_tasks_remote(info, *physical_id, &tasks)
             } else {
