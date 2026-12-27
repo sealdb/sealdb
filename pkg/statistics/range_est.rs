@@ -1423,6 +1423,32 @@ fn encode_uvarint(v: u64) -> Vec<u8> {
 
 /// `codec.EncodeKey` of one datum.
 pub fn encode_index_key(ft: &FieldType, value: &Datum) -> Option<Vec<u8>> {
+    // TiDB `ranger` converts each bound to the index column's type before
+    // encoding it. Numeric literals like `0` arrive as `I64`; encoding them
+    // with the integer marker against a FLOAT/DOUBLE index would place the
+    // bound before every double key (all of which start with marker `0x05`).
+    if matches!(ft.tp, TYPE_FLOAT | TYPE_DOUBLE) {
+        let float_value = match value {
+            Datum::I64(v) => Some(*v as f64),
+            Datum::U64(v) => Some(*v as f64),
+            Datum::Year(v) => Some(*v as f64),
+            Datum::Bool(v) => Some(if *v { 1.0 } else { 0.0 }),
+            Datum::Decimal(d) => d.to_f64().ok(),
+            Datum::Bytes(b) => String::from_utf8_lossy(b).trim().parse::<f64>().ok(),
+            _ => None,
+        };
+        if let Some(v) = float_value {
+            let mut out = vec![0x05];
+            let bits = v.to_bits();
+            let flipped = if v.is_sign_negative() {
+                !bits
+            } else {
+                bits ^ 0x8000_0000_0000_0000
+            };
+            out.extend_from_slice(&flipped.to_be_bytes());
+            return Some(out);
+        }
+    }
     let mut out = Vec::new();
     match value {
         Datum::Null => out.push(0x00),
