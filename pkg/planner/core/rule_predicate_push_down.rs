@@ -1535,6 +1535,18 @@ fn push_into(
                     }
                     for (pres, supply, pres_owner, supply_owner) in pairs {
                         for expr in &residual {
+                            if !mirror_predicate_collation_compatible(
+                                expr,
+                                &pres_owner,
+                                &pres.name,
+                                &supply_owner,
+                                &supply.name,
+                                is,
+                                current_db,
+                                aliases,
+                            ) {
+                                continue;
+                            }
                             let Some(mirrored) = mirror_outer_join_predicate(
                                 expr,
                                 &pres_owner,
@@ -1671,6 +1683,7 @@ fn push_into(
                         &right_preds,
                         is,
                         current_db,
+                        aliases,
                     );
                     left_preds.extend(dl);
                     right_preds.extend(dr);
@@ -1770,6 +1783,18 @@ fn push_into(
                     }
                     for (from, to, from_alias, to_alias, preds, source_left) in sides {
                         for pred in preds {
+                            if !mirror_predicate_collation_compatible(
+                                pred,
+                                &from_alias,
+                                from,
+                                &to_alias,
+                                to,
+                                is,
+                                current_db,
+                                aliases,
+                            ) {
+                                continue;
+                            }
                             let Some(mirrored) =
                                 mirror_predicate_across_key(pred, from, to, &from_alias, &to_alias)
                             else {
@@ -3959,8 +3984,17 @@ fn same_join_key_type(
             .find(|c| c.name.o().eq_ignore_ascii_case(&col.name))
             .map(|c| c.field_type.tp)
     };
+    // The string family (CHAR / VARCHAR / VAR_STRING) compares through the
+    // same collation-aware path, so its members are interchangeable as hash
+    // keys even though the stored type codes differ.
+    let family = |tp: u8| match tp {
+        sealdb_types::TYPE_STRING
+        | sealdb_types::TYPE_VAR_STRING
+        | sealdb_types::TYPE_VARCHAR => sealdb_types::TYPE_VAR_STRING,
+        other => other,
+    };
     match (tp(lhs), tp(rhs)) {
-        (Some(a), Some(b)) => a == b,
+        (Some(a), Some(b)) => family(a) == family(b),
         _ => true,
     }
 }
@@ -4860,6 +4894,7 @@ fn derive_equal_cond_preds(
     right_preds: &[ExprNode],
     is: Option<&InfoSchema>,
     current_db: &str,
+    aliases: &QueryAliases,
 ) -> (Vec<ExprNode>, Vec<ExprNode>) {
     use sealdb_parser::ast::expressions::{BinaryOpExpr, ColumnNameExpr, ExprNode, UnaryOpExpr};
 
@@ -5002,7 +5037,18 @@ fn derive_equal_cond_preds(
                 let Some(alias) = alias_for(right_map, to, right_table, right_single) else {
                     continue;
                 };
-                if !equal_mirror_collation_allowed(is, current_db, left_table, from, &alias, to) {
+                if !equal_mirror_collation_allowed(is, current_db, left_table, from, &alias, to)
+                    || !mirror_predicate_collation_compatible(
+                        p,
+                        left_table,
+                        from,
+                        &alias,
+                        to,
+                        is,
+                        current_db,
+                        aliases,
+                    )
+                {
                     continue;
                 }
                 if let Some(d) = replace(p, from, to, &alias) {
@@ -5022,7 +5068,18 @@ fn derive_equal_cond_preds(
                 let Some(alias) = alias_for(left_map, to, left_table, left_single) else {
                     continue;
                 };
-                if !equal_mirror_collation_allowed(is, current_db, right_table, from, &alias, to) {
+                if !equal_mirror_collation_allowed(is, current_db, right_table, from, &alias, to)
+                    || !mirror_predicate_collation_compatible(
+                        p,
+                        right_table,
+                        from,
+                        &alias,
+                        to,
+                        is,
+                        current_db,
+                        aliases,
+                    )
+                {
                     continue;
                 }
                 if let Some(d) = replace(p, from, to, &alias) {
@@ -5069,6 +5126,82 @@ fn equal_mirror_collation_allowed(
     }
     match derive_join_collation(from_ft, to_ft) {
         Some(collation) => collation.eq_ignore_ascii_case(&to_ft.collate),
+        None => true,
+    }
+}
+
+/// First explicit `COLLATE` name carried by an expression, if any.
+fn explicit_collation_name(expr: &ExprNode) -> Option<String> {
+    match expr {
+        ExprNode::Func(func) => {
+            if func.name.eq_ignore_ascii_case("__collate")
+                && let Some(ExprNode::Value(value)) = func.args.get(1)
+                && let Datum::Bytes(bytes) = &value.datum
+            {
+                return Some(String::from_utf8_lossy(bytes).into_owned());
+            }
+            func.args.iter().find_map(explicit_collation_name)
+        }
+        ExprNode::Binary(bin) => {
+            explicit_collation_name(&bin.left).or_else(|| explicit_collation_name(&bin.right))
+        }
+        ExprNode::Unary(unary) => explicit_collation_name(&unary.expr),
+        ExprNode::Cast(cast) => explicit_collation_name(&cast.expr),
+        ExprNode::IsNull(is_null) => explicit_collation_name(&is_null.expr),
+        ExprNode::InList(list) => {
+            explicit_collation_name(&list.expr)
+                .or_else(|| list.list.iter().find_map(explicit_collation_name))
+        }
+        ExprNode::Between(between) => explicit_collation_name(&between.expr)
+            .or_else(|| explicit_collation_name(&between.low))
+            .or_else(|| explicit_collation_name(&between.high)),
+        ExprNode::Like(like) => explicit_collation_name(&like.expr)
+            .or_else(|| explicit_collation_name(&like.pattern)),
+        _ => None,
+    }
+}
+
+/// A predicate with an explicit `COLLATE` compares under that collation, so
+/// mirroring it across `from_col = to_col` is only sound when the join key
+/// itself compares under the same collation. Otherwise a binary-collated range
+/// (`t2.b >= 'a' collate utf8mb4_bin`) mirrored onto a `utf8mb4_general_ci`
+/// key drops rows whose equal key value differs in case/order.
+fn mirror_predicate_collation_compatible(
+    pred: &ExprNode,
+    from_table: &str,
+    from_col: &str,
+    to_table: &str,
+    to_col: &str,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+    aliases: &QueryAliases,
+) -> bool {
+    use crate::core::planbuilder::{derive_join_collation, is_collated_string};
+    let Some(explicit) = explicit_collation_name(pred) else {
+        return true;
+    };
+    let Some(is) = is else {
+        return true;
+    };
+    let lookup = |table: &str, column: &str| {
+        let physical = aliased_table(table, aliases);
+        is.table_by_name(current_db, physical)
+            .and_then(|info| {
+                info.columns
+                    .iter()
+                    .find(|c| c.name.o().eq_ignore_ascii_case(column))
+            })
+            .map(|c| &c.field_type)
+    };
+    let (Some(from_ft), Some(to_ft)) = (lookup(from_table, from_col), lookup(to_table, to_col))
+    else {
+        return true;
+    };
+    if !is_collated_string(from_ft) || !is_collated_string(to_ft) {
+        return true;
+    }
+    match derive_join_collation(from_ft, to_ft) {
+        Some(collation) => collation.eq_ignore_ascii_case(&explicit),
         None => true,
     }
 }
