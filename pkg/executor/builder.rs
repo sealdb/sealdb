@@ -781,6 +781,16 @@ impl ExecutorBuilder {
                     .clone()
                     .ok_or_else(|| Error::unsupported("index merge without FROM"))?;
                 let row_lock = select_row_lock_for_table(select, &from);
+                if std::env::var_os("SEALDB_IM_DEBUG").is_some() {
+                    eprintln!(
+                        "[imb] text={} keep={} order_col={:?} desc={} descs={:?}",
+                        select.text,
+                        keep_order,
+                        order_column,
+                        order_desc,
+                        paths.iter().map(|p| p.desc).collect::<Vec<_>>()
+                    );
+                }
                 Ok(Box::new(IndexMergeExecutor::new(
                     domain,
                     from,
@@ -5689,37 +5699,31 @@ fn derived_table_info(
     for (_, arm) in &cte.set_rest {
         arms.push(arm);
     }
+    let mut arm_columns = Vec::new();
+    for arm in &arms {
+        arm_columns.push(derived_arm_columns(arm, is, current_db)?);
+    }
+    let width = arm_columns[0].len();
+    if arm_columns.iter().any(|columns| columns.len() != width) {
+        return None;
+    }
     let mut columns = Vec::new();
-    for (offset, field) in seed.fields.iter().enumerate() {
-        let Some(column_name) = cte
-            .col_name_list
-            .get(offset)
-            .cloned()
-            .or_else(|| field.as_name.clone().filter(|name| !name.is_empty()))
-            .or_else(|| match &field.expr {
-                ExprNode::Column(column) => Some(column.name.clone()),
-                _ => None,
-            })
-        else {
-            continue;
+    for offset in 0..width {
+        let column_name = if let Some(explicit) = cte.col_name_list.get(offset) {
+            explicit.clone()
+        } else {
+            let first = &arm_columns[0][offset].0;
+            let seed_name = seed
+                .fields
+                .get(offset)
+                .and_then(|field| field.as_name.clone().filter(|name| !name.is_empty()))
+                .unwrap_or_else(|| first.clone());
+            seed_name
         };
-        let mut arm_types = Vec::new();
-        for arm in &arms {
-            let Some(arm_field) = arm.fields.get(offset) else {
-                continue;
-            };
-            if let Some(ty) = derived_field_type(&arm_field.expr, arm, is, current_db) {
-                arm_types.push(ty);
-            }
-        }
-        if arm_types.len() != arms.len() {
-            continue;
-        }
-        let refs: Vec<&sealdb_types::FieldType> = arm_types.iter().collect();
-        let Some(field_type) =
-            unify_union_field_type(&refs).or_else(|| {
-                (arms.len() == 1).then(|| arm_types[0].clone())
-            })
+        let refs: Vec<&sealdb_types::FieldType> =
+            arm_columns.iter().map(|columns| &columns[offset].1).collect();
+        let Some(field_type) = unify_union_field_type(&refs)
+            .or_else(|| (arms.len() == 1).then(|| refs[0].clone()))
         else {
             continue;
         };
@@ -5734,6 +5738,70 @@ fn derived_table_info(
         return None;
     }
     Some(sealdb_meta::TableInfo::new(0, name, columns))
+}
+
+/// Expand a derived table arm's output columns, including `*` projections
+/// whose column types and collations come from the underlying base table.
+fn derived_arm_columns(
+    arm: &SelectStmt,
+    is: &sealdb_infoschema::InfoSchema,
+    current_db: &str,
+) -> Option<Vec<(String, sealdb_types::FieldType)>> {
+    let mut columns = Vec::new();
+    for field in &arm.fields {
+        let star_table = match &field.expr {
+            ExprNode::Column(column) if column.name == "*" => {
+                Some(column.table.clone().map(|table| table.to_ascii_lowercase()))
+            }
+            expr if is_star_expr(expr) => Some(None),
+            _ => None,
+        };
+        if let Some(wanted) = star_table {
+            let mut matched = false;
+            for table in arm.join_tables() {
+                if let Some(wanted) = wanted.as_deref() {
+                    let alias = table.name.to_ascii_lowercase();
+                    let physical = table
+                        .physical
+                        .as_ref()
+                        .map(|physical| physical.to_ascii_lowercase());
+                    let matches = alias == wanted
+                        || physical.as_deref() == Some(wanted)
+                        || table.resolve_name().eq_ignore_ascii_case(wanted);
+                    if !matches {
+                        continue;
+                    }
+                }
+                let (db, name) = table.qualified(current_db);
+                let info = is.table_by_name(&db, &name)?;
+                matched = true;
+                for column in &info.columns {
+                    if column.hidden {
+                        continue;
+                    }
+                    columns.push((column.name.o().to_string(), column.field_type.clone()));
+                }
+            }
+            if !matched {
+                return None;
+            }
+            continue;
+        }
+        let Some(column_name) = field
+            .as_name
+            .clone()
+            .filter(|name| !name.is_empty())
+            .or_else(|| match &field.expr {
+                ExprNode::Column(column) => Some(column.name.clone()),
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        let field_type = derived_field_type(&field.expr, arm, is, current_db)?;
+        columns.push((column_name, field_type));
+    }
+    Some(columns)
 }
 
 /// Static type of a derived table's output expression.

@@ -263,19 +263,44 @@ fn rewrite_apply(
     let mut leftover = Vec::new();
     for item in filter.split_cnf() {
         match try_semi_spec(&plan, &item, is, current_db) {
-            Some(spec) => {
+            Some(mut spec) => {
                 let left_table = plan_table(&plan).unwrap_or_else(|| spec.right_table.clone());
                 // `NOT IN` over a scalar equality becomes TiDB's null-aware
                 // anti semi join (`PhysicalHashJoin` with `NullAwareAntiJoin`),
                 // not a plain anti join. Null-rejection filters are internal to
                 // the null-aware semantics and are not emitted on either side.
+                // When every key column on both sides is NOT NULL the three-
+                // valued marker is unnecessary: TiDB simplifies the predicate
+                // to an ordinary anti semi join.
                 if spec.tp == JoinType::Anti
                     && spec.on.split_cnf().iter().any(is_not_in_marker)
-                    && let Some(naaj) =
-                        null_aware_anti_from_spec(plan.clone(), &spec, &left_table, is, current_db)
                 {
-                    plan = naaj;
-                    continue;
+                    if not_in_keys_not_null(
+                        &spec.on,
+                        &left_table,
+                        &spec.right_table,
+                        &spec.right_physical,
+                        is,
+                        current_db,
+                    ) {
+                        spec.on = ExprNode::compose_cnf(
+                            spec.on
+                                .split_cnf()
+                                .into_iter()
+                                .filter(|part| !is_not_in_marker(part))
+                                .collect(),
+                        )
+                        .unwrap_or(spec.on);
+                    } else if let Some(naaj) = null_aware_anti_from_spec(
+                        plan.clone(),
+                        &spec,
+                        &left_table,
+                        is,
+                        current_db,
+                    ) {
+                        plan = naaj;
+                        continue;
+                    }
                 }
                 // Clustered integer handles on both sides: TiDB orders the two
                 // scans and joins with MergeJoin instead of building a hash
@@ -413,6 +438,70 @@ fn is_not_in_marker(expr: &ExprNode) -> bool {
         ExprNode::Value(ValueExpr { datum: Datum::Bytes(bytes) })
             if bytes.as_slice() == NOT_IN_MARKER.as_bytes()
     )
+}
+
+/// Whether every equality key of a `NOT IN` anti join is a plain column on
+/// both sides and declared NOT NULL. Only then can the null-aware marker be
+/// dropped without changing three-valued semantics.
+fn not_in_keys_not_null(
+    on: &ExprNode,
+    outer_table: &str,
+    inner_alias: &str,
+    inner_physical: &str,
+    is: Option<&sealdb_infoschema::InfoSchema>,
+    current_db: &str,
+) -> bool {
+    let outer_physical = super::planbuilder::explain_physical_table(outer_table)
+        .unwrap_or_else(|| outer_table.to_string());
+    let mut saw_key = false;
+    for part in on.split_cnf() {
+        if is_not_in_marker(&part)
+            || matches!(
+                &part,
+                ExprNode::Value(ValueExpr {
+                    datum: Datum::Bytes(_)
+                })
+            )
+        {
+            continue;
+        }
+        let ExprNode::Binary(bin) = &part else {
+            return false;
+        };
+        if bin.op != Op::Eq {
+            return false;
+        }
+        let (ExprNode::Column(lhs), ExprNode::Column(rhs)) =
+            (bin.left.as_ref(), bin.right.as_ref())
+        else {
+            return false;
+        };
+        let is_inner = |col: &ColumnNameExpr| {
+            col.table.as_deref().is_some_and(|table| {
+                table.eq_ignore_ascii_case(inner_alias) || table.eq_ignore_ascii_case(inner_physical)
+            })
+        };
+        let is_outer = |col: &ColumnNameExpr| {
+            col.table.as_deref().is_some_and(|table| {
+                table.eq_ignore_ascii_case(outer_table)
+                    || table.eq_ignore_ascii_case(&outer_physical)
+            })
+        };
+        let (outer, inner) = if is_inner(lhs) && is_outer(rhs) {
+            (rhs, lhs)
+        } else if is_inner(rhs) && is_outer(lhs) {
+            (lhs, rhs)
+        } else {
+            return false;
+        };
+        if !table_column_not_null(is, current_db, &outer_physical, &outer.name)
+            || !table_column_not_null(is, current_db, inner_physical, &inner.name)
+        {
+            return false;
+        }
+        saw_key = true;
+    }
+    saw_key
 }
 
 /// Convert a `NOT IN` anti-join spec into TiDB's null-aware anti semi join:

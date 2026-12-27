@@ -504,8 +504,6 @@ pub struct IndexMergeExecutor {
     /// Planner-built partial paths; empty for the legacy union shape that
     /// derives arms from `selection` at execution time.
     paths: Vec<sealdb_planner::core::physical_plans::IndexMergePath>,
-    /// Rows read in the query's ORDER BY order (arms provide key order).
-    keep_order: bool,
     order_column: Option<String>,
     order_desc: bool,
     /// Limit carried by the merge root (`limit embedded(offset, count)`).
@@ -531,7 +529,7 @@ impl IndexMergeExecutor {
         selection: Option<ExprNode>,
         probe_selection: Option<ExprNode>,
         paths: Vec<sealdb_planner::core::physical_plans::IndexMergePath>,
-        keep_order: bool,
+        _keep_order: bool,
         order_column: Option<String>,
         order_desc: bool,
         limit: Option<(u64, u64)>,
@@ -549,7 +547,6 @@ impl IndexMergeExecutor {
             selection,
             probe_selection,
             paths,
-            keep_order,
             order_column,
             order_desc,
             limit,
@@ -757,8 +754,7 @@ impl Executor for IndexMergeExecutor {
         }
         // An arm-ordered merge (`keep order:true`) yields the ORDER BY order;
         // a DESC order sorts the merged result backwards.
-        if self.keep_order
-            && let Some(column) = self.order_column.as_deref()
+        if let Some(column) = self.order_column.as_deref()
             && let Some(pos) = self
                 .schema
                 .iter()

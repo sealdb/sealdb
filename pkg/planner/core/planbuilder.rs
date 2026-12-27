@@ -9973,7 +9973,16 @@ fn order_by_covered_by_merge_join(
                 .and_then(|n| output_refs.get(n - 1))
                 .is_some_and(|reference| key_matches(reference, None))
         }
-        ExprNode::Column(c) => key_matches(&c.name, c.table.as_deref()),
+        ExprNode::Column(c) => resolve_output_column(
+            select,
+            c.table.as_deref(),
+            &c.name,
+            current_db,
+            is,
+            0,
+        )
+        .map(|column| key_matches(&column.reference, None))
+        .unwrap_or_else(|| key_matches(&c.name, c.table.as_deref())),
         _ => false,
     })
 }
@@ -52032,9 +52041,11 @@ fn select_is_correlated(select: &SelectStmt, outer_tables: &[String]) -> bool {
     for join in &select.joins {
         join.on.collect_columns(&mut columns);
     }
-    columns.into_iter().any(|(table, _)| {
+    columns.into_iter().any(|(table, name)| {
         let Some(table) = table else {
-            return false;
+            // Hidden outer-aggregate placeholders created by the correlated
+            // aggregate rewrite stand in for enclosing-query columns.
+            return name.replace('`', "").starts_with("__sealdb_corr_agg_");
         };
         let table = table.to_ascii_lowercase();
         outer_tables.iter().any(|outer| *outer == table) && !inner_tables.contains(&table)

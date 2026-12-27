@@ -3986,11 +3986,19 @@ fn same_join_key_type(
     };
     // The string family (CHAR / VARCHAR / VAR_STRING) compares through the
     // same collation-aware path, so its members are interchangeable as hash
-    // keys even though the stored type codes differ.
+    // keys even though the stored type codes differ. Integer widths likewise
+    // share canonical numeric hashing in the executor (`int = bigint` is a
+    // normal hash key in TiDB).
     let family = |tp: u8| match tp {
         sealdb_types::TYPE_STRING
         | sealdb_types::TYPE_VAR_STRING
         | sealdb_types::TYPE_VARCHAR => sealdb_types::TYPE_VAR_STRING,
+        sealdb_types::TYPE_TINY
+        | sealdb_types::TYPE_SHORT
+        | sealdb_types::TYPE_INT24
+        | sealdb_types::TYPE_LONG
+        | sealdb_types::TYPE_LONG_LONG
+        | sealdb_types::TYPE_YEAR => sealdb_types::TYPE_LONG_LONG,
         other => other,
     };
     match (tp(lhs), tp(rhs)) {
