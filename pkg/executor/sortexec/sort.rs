@@ -227,12 +227,23 @@ fn eval_order_key(expr: &sealdb_parser::ast::ExprNode, schema: &[String], row: &
     // A bare ENUM column sorts by member index (`enum('c','b','a')` sorts
     // `c < b < a`), while an expression that merely yields an ENUM value
     // (e.g. `if(..., c_enum, c_enum)`) has a string type in TiDB and compares
-    // by label. Only direct column references keep the numeric ordering.
-    if matches!(expr, sealdb_parser::ast::ExprNode::Column(_)) {
+    // by label. `InjectProjBelowSort` binds the expression through a synthetic
+    // `Column#N` output, which must not take the bare-column path.
+    let bare_column = matches!(
+        expr,
+        sealdb_parser::ast::ExprNode::Column(col) if !is_synthetic_column(&col.name)
+    );
+    if bare_column {
         enum_sort_key(value)
     } else {
         value
     }
+}
+
+/// Whether `name` is a planner-assigned output slot like `Column#3`.
+fn is_synthetic_column(name: &str) -> bool {
+    name.strip_prefix("Column#")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn restore_expr(expr: &sealdb_parser::ast::ExprNode) -> String {

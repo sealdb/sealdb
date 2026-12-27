@@ -1686,9 +1686,10 @@ pub fn parse_date_literal(s: &str) -> Result<Time> {
 
 /// Parse `TIME '...'` / `{t '...'}` literal (suite: HH:MM:SS).
 pub fn parse_time_literal(s: &str) -> Result<Time> {
-    match_duration(s.trim())
-        .map(|(time, _)| time)
-        .ok_or_else(|| incorrect("time", s))
+    match match_duration(s.trim()) {
+        Some((time, false)) => Ok(time),
+        _ => Err(incorrect("time", s)),
+    }
 }
 
 #[cfg(test)]
