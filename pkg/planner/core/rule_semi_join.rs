@@ -1103,12 +1103,15 @@ fn rewrite_or_in_left_outer_semi(
     } else {
         format!("or({})", or_arms.join(", "))
     };
+    // TiDB applies the marker Selection's `selectionFactor` (0.8) on top of
+    // the semi join's cardinality.
+    let selection_est = super::explain::est_rows(&join) * 0.8;
     let selection = PhysicalPlan::Selection {
         child: Box::new(join),
         filter: ExprNode::Value(ValueExpr {
             datum: Datum::Bytes(sel_info.into_bytes()),
         }),
-        est_rows: None,
+        est_rows: Some(selection_est),
     };
     // Project away the marker: TiDB keeps a named Projection of the outer
     // table's user columns above the Selection.
