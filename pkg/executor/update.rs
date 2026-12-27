@@ -1686,14 +1686,21 @@ fn reject_derived_assignments(
         let owner = tables
             .iter()
             .find(|(_, info, offset)| idx >= *offset && idx < *offset + info.columns.len());
+        // A schema-qualified assignment (`db.t.a=…`) can only target the base
+        // table, never a derived-table alias that happens to share its name.
+        let schema_qualified = item
+            .table
+            .as_deref()
+            .is_some_and(|table| table.contains('.'));
         let target = match owner {
             // The comma-UPDATE rewrite flattens a simple derived side into an
             // alias of its base table, so `tables` still carries a real
             // `TableInfo` for it; the alias remains a derived target (1288).
             Some((alias, info, _)) => (info.is_view()
-                || derived
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(alias)))
+                || (!schema_qualified
+                    && derived
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(alias))))
             .then(|| (*alias).to_string()),
             // Derived/CTE sides have no TableInfo entry, so recover the arm
             // alias from the qualified schema label (`t.a`).
