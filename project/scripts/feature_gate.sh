@@ -8,9 +8,23 @@ if [[ ! -d "$TIDB_ROOT" && -d /home/wslu/work/github/db/pingcap/tidb ]]; then
 fi
 FEATURE="${1:-}"
 REPORT_DIR="$ROOT/project/reports/features/${FEATURE}"
-CARGO_BIN="${CARGO_BIN:-$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/cargo}"
-export PATH="$(dirname "$CARGO_BIN"):$PATH"
-export RUSTC="${RUSTC:-$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/rustc}"
+if [[ -z "${CARGO_BIN:-}" ]]; then
+  if [[ -x "$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/cargo" ]]; then
+    CARGO_BIN="$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/cargo"
+  else
+    CARGO_BIN="$(command -v cargo)"
+  fi
+fi
+CARGO_DIR="$(dirname "$CARGO_BIN")"
+export PATH="$CARGO_DIR:$PATH"
+if [[ -z "${RUSTC:-}" ]]; then
+  if [[ -x "$CARGO_DIR/rustc" ]]; then
+    RUSTC="$CARGO_DIR/rustc"
+  else
+    RUSTC="$(command -v rustc)"
+  fi
+fi
+export RUSTC
 
 usage() {
   echo "usage: TIDB_ROOT=/path/to/tidb $0 <FEATURE-ID>   e.g. F01"

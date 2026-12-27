@@ -13,9 +13,23 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-CARGO_BIN="${CARGO_BIN:-$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/cargo}"
-export PATH="$(dirname "$CARGO_BIN"):$PATH"
-export RUSTC="${RUSTC:-$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/rustc}"
+if [[ -z "${CARGO_BIN:-}" ]]; then
+  if [[ -x "$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/cargo" ]]; then
+    CARGO_BIN="$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/cargo"
+  else
+    CARGO_BIN="$(command -v cargo)"
+  fi
+fi
+CARGO_DIR="$(dirname "$CARGO_BIN")"
+export PATH="$CARGO_DIR:$PATH"
+if [[ -z "${RUSTC:-}" ]]; then
+  if [[ -x "$CARGO_DIR/rustc" ]]; then
+    RUSTC="$CARGO_DIR/rustc"
+  else
+    RUSTC="$(command -v rustc)"
+  fi
+fi
+export RUSTC
 unset CARGO_HOME CARGO_TARGET_DIR RUSTUP_HOME || true
 
 RECORD=0
