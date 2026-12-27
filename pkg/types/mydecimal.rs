@@ -372,6 +372,96 @@ impl MyDecimal {
         Ok(out)
     }
 
+    /// Inverse of [`MyDecimal::encode_bin`] / TiDB `MyDecimal.FromBin`.
+    ///
+    /// `bin` starts at the payload after the TiDB `decimalFlag` header
+    /// (`precision` and `scale` already read). Returns the number of payload
+    /// bytes consumed and the decoded value.
+    pub fn decode_bin(bin: &[u8], precision: usize, scale: usize) -> Result<(usize, Self)> {
+        if precision == 0 || precision > 65 || scale > 30 || scale > precision {
+            return Err(Error::new(ERR_TRUNCATED_WRONG_VALUE, "bad decimal spec"));
+        }
+        const DIG2BYTES: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
+        let intg = precision - scale;
+        let words_int = intg / 9;
+        let dig_int = intg - words_int * 9;
+        let words_frac = scale / 9;
+        let dig_frac = scale - words_frac * 9;
+        let bin_size = words_int * 4 + DIG2BYTES[dig_int] + words_frac * 4 + DIG2BYTES[dig_frac];
+        if bin.len() < bin_size || bin_size == 0 {
+            return Err(Error::new(
+                ERR_TRUNCATED_WRONG_VALUE,
+                "insufficient bytes to decode decimal",
+            ));
+        }
+        let mut work = bin[..bin_size].to_vec();
+        // TiDB flips the high bit of the first byte so the binary form sorts
+        // in numeric order; undo it before rebuilding the base-1e9 groups.
+        let mask = if work[0] & 0x80 == 0 { u32::MAX } else { 0 };
+        work[0] ^= 0x80;
+        let negative = mask != 0;
+        let mut idx = 0usize;
+        let read = |idx: &mut usize, n: usize| -> u32 {
+            // TiDB's `readWord` sign-extends fewer-than-4-byte groups into
+            // `int32`; the negative-mask XOR relies on those high one bits.
+            let mut v = if work[*idx] & 0x80 != 0 { u32::MAX } else { 0 };
+            for b in &work[*idx..*idx + n] {
+                v = (v << 8) | u32::from(*b);
+            }
+            *idx += n;
+            v
+        };
+        let bad = |m: &str| Error::new(ERR_TRUNCATED_WRONG_VALUE, m.to_string());
+        let mut int_str = String::new();
+        if dig_int > 0 {
+            let v = read(&mut idx, DIG2BYTES[dig_int]) ^ mask;
+            if v >= POWERS10[dig_int] {
+                return Err(bad("decimal leading group out of range"));
+            }
+            int_str.push_str(&format!("{:0>width$}", v, width = dig_int));
+        }
+        for _ in 0..words_int {
+            let v = read(&mut idx, 4) ^ mask;
+            if v >= 1_000_000_000 {
+                return Err(bad("decimal word out of range"));
+            }
+            int_str.push_str(&format!("{v:09}"));
+        }
+        let mut frac_str = String::new();
+        for _ in 0..words_frac {
+            let v = read(&mut idx, 4) ^ mask;
+            if v >= 1_000_000_000 {
+                return Err(bad("decimal word out of range"));
+            }
+            frac_str.push_str(&format!("{v:09}"));
+        }
+        if dig_frac > 0 {
+            let v = read(&mut idx, DIG2BYTES[dig_frac]) ^ mask;
+            if v >= POWERS10[dig_frac] {
+                return Err(bad("decimal trailing group out of range"));
+            }
+            frac_str.push_str(&format!("{:0>width$}", v, width = dig_frac));
+        }
+        let int_trimmed = int_str.trim_start_matches('0');
+        let int_trimmed = if int_trimmed.is_empty() {
+            "0"
+        } else {
+            int_trimmed
+        };
+        let is_zero = int_trimmed == "0" && frac_str.bytes().all(|b| b == b'0');
+        let digits = if scale == 0 {
+            int_trimmed.to_string()
+        } else {
+            format!("{int_trimmed}.{frac_str}")
+        };
+        let value = Self {
+            negative: negative && !is_zero,
+            digits,
+            result_frac: Some(scale as u8),
+        };
+        Ok((bin_size, value))
+    }
+
     /// Exact decimal `+` / `-` (MySQL `DecimalAdd` / `DecimalSub`): the result
     /// keeps the wider operand scale, so `1.10 + 2` is `3.10`.
     pub fn checked_add(&self, other: &Self, subtract: bool) -> Self {
@@ -733,6 +823,31 @@ mod arith_tests {
         assert_eq!(d("0.5e1").to_string(), "5");
         assert_eq!(d("0e-3").to_string(), "0.000");
         assert_eq!(d("1E2").to_string(), "100");
+    }
+
+    #[test]
+    fn bin_codec_roundtrip_matches_tidb_layout() {
+        for (text, precision, scale) in [
+            ("0.00", 2, 2),
+            ("0.12", 2, 2),
+            ("-0.12", 2, 2),
+            ("100", 3, 0),
+            ("-100", 3, 0),
+            ("1234567890.1234", 14, 4),
+            ("-1234567890.1234", 14, 4),
+            ("99999999999999999999999999999999999999.999999999", 47, 9),
+        ] {
+            let expected = MyDecimal::parse(text).unwrap().with_frac(scale as i32);
+            let encoded = expected.encode_bin(precision, scale).unwrap();
+            let (used, decoded) = MyDecimal::decode_bin(&encoded, precision, scale).unwrap();
+            assert_eq!(used, encoded.len(), "{text}");
+            assert_eq!(decoded.to_string(), expected.to_string(), "{text}");
+            assert_eq!(decoded.result_frac(), scale as i32, "{text}");
+        }
+        let encoded = d("-1234567890.1234").encode_bin(14, 4).unwrap();
+        assert!(MyDecimal::decode_bin(&encoded, 14, 4).is_ok());
+        assert!(MyDecimal::decode_bin(&encoded[..2], 14, 4).is_err());
+        assert!(MyDecimal::decode_bin(&encoded, 0, 0).is_err());
     }
 
     #[test]

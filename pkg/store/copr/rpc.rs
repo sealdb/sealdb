@@ -583,9 +583,12 @@ mod tests {
             encode_row_key_with_handle(table_id, 1).as_bytes().to_vec(),
             encode_row_key_with_handle(table_id, 2).as_bytes().to_vec(),
         ];
+        let decimal = |s: &str| {
+            Datum::Decimal(sealdb_types::MyDecimal::parse(s).expect("valid decimal literal"))
+        };
         let values = [
-            encode_row(&[1], &[Datum::I64(42)]),
-            encode_row(&[1], &[Datum::I64(43)]),
+            encode_row(&[1, 2], &[Datum::I64(42), decimal("12.34")]),
+            encode_row(&[1, 2], &[Datum::I64(43), decimal("-0.50")]),
         ];
         let mut txn = storage.begin().expect("begin write txn");
         for (k, v) in keys.iter().zip(values.iter()) {
@@ -597,19 +600,29 @@ mod tests {
         let mut start = prefix.as_bytes().to_vec();
         start.extend_from_slice(&encode_int_handle(i64::MIN));
         let end = next_prefix(prefix.as_bytes());
-        let cols = [ColumnInfo {
-            column_id: 1,
-            tp: 8,
-            ..Default::default()
-        }];
+        let cols = [
+            ColumnInfo {
+                column_id: 1,
+                tp: 8,
+                ..Default::default()
+            },
+            ColumnInfo {
+                column_id: 2,
+                tp: i32::from(sealdb_types::TYPE_NEW_DECIMAL),
+                columnlen: 10,
+                decimal: 2,
+                ..Default::default()
+            },
+        ];
         let scan = |limit: Option<u64>| {
-            let data = encode_table_scan_dag(start_ts, table_id, &cols, &[0], None, limit);
+            let data = encode_table_scan_dag(start_ts, table_id, &cols, &[0, 1], None, limit);
             let task = CopTask::dag(
                 vec![KeyRange::new(start.clone(), end.clone())],
                 data,
                 start_ts,
             );
-            execute_cop_task_blocking(&pd, &task).and_then(|resp| decode_select_rows(&resp, &[8]))
+            execute_cop_task_blocking(&pd, &task)
+                .and_then(|resp| decode_select_rows(&resp, &[8, sealdb_types::TYPE_NEW_DECIMAL]))
         };
         let all = scan(None);
         let limited = scan(Some(1));
@@ -620,11 +633,14 @@ mod tests {
         cleanup.commit().expect("commit cleanup");
         assert_eq!(
             all.expect("live full TableScan"),
-            vec![vec![Datum::I64(42)], vec![Datum::I64(43)]]
+            vec![
+                vec![Datum::I64(42), decimal("12.34")],
+                vec![Datum::I64(43), decimal("-0.50")],
+            ]
         );
         assert_eq!(
             limited.expect("live limited TableScan"),
-            vec![vec![Datum::I64(42)]]
+            vec![vec![Datum::I64(42), decimal("12.34")]]
         );
     }
 }

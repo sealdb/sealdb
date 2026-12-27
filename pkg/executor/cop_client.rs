@@ -14,8 +14,8 @@ use sealdb_tablecodec::{encode_int_handle, gen_table_record_prefix, next_prefix}
 use sealdb_types::field_type::TYPE_NEW_DATE;
 use sealdb_types::{
     Datum, TYPE_BLOB, TYPE_DATE, TYPE_DATETIME, TYPE_DOUBLE, TYPE_FLOAT, TYPE_INT24, TYPE_LONG,
-    TYPE_LONG_BLOB, TYPE_LONG_LONG, TYPE_MEDIUM_BLOB, TYPE_SHORT, TYPE_TIMESTAMP, TYPE_TINY,
-    TYPE_TINY_BLOB, TYPE_VAR_STRING, TYPE_VARCHAR, TYPE_YEAR,
+    TYPE_LONG_BLOB, TYPE_LONG_LONG, TYPE_MEDIUM_BLOB, TYPE_NEW_DECIMAL, TYPE_SHORT, TYPE_TIMESTAMP,
+    TYPE_TINY, TYPE_TINY_BLOB, TYPE_VAR_STRING, TYPE_VARCHAR, TYPE_YEAR,
 };
 
 /// Build Region-split TableScan CopTasks for a physical table id.
@@ -216,9 +216,9 @@ fn try_mpp_or_batch(
 
 /// Column types whose TypeDefault payload decodes losslessly in SealDB.
 ///
-/// Decimal (TiDB binary `EncodeDecimal`), ENUM/SET (label lookup needs schema
-/// elems), BIT/JSON, TIME durations, and CHAR (PAD SPACE trimming) still take
-/// the local KV scan path until their wire decoders are added.
+/// ENUM/SET (label lookup needs schema elems), BIT/JSON, TIME durations, and
+/// CHAR (PAD SPACE trimming) still take the local KV scan path until their
+/// wire decoders are added.
 fn remote_table_scan_type_supported(tp: u8) -> bool {
     matches!(
         tp,
@@ -229,6 +229,7 @@ fn remote_table_scan_type_supported(tp: u8) -> bool {
             | TYPE_LONG_LONG
             | TYPE_FLOAT
             | TYPE_DOUBLE
+            | TYPE_NEW_DECIMAL
             | TYPE_YEAR
             | TYPE_DATE
             | TYPE_NEW_DATE

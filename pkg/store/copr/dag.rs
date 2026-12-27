@@ -420,6 +420,28 @@ mod tests {
     }
 
     #[test]
+    fn test_default_decimal_roundtrip() {
+        let rows = vec![vec![
+            Datum::Decimal(sealdb_types::MyDecimal::parse("-12345.67").unwrap()),
+            Datum::Decimal(sealdb_types::MyDecimal::parse("0.00").unwrap()),
+        ]];
+        let resp = encode_select_response(&rows);
+        let tps = [
+            sealdb_types::TYPE_NEW_DECIMAL,
+            sealdb_types::TYPE_NEW_DECIMAL,
+        ];
+        let decoded = decode_select_rows(&resp, &tps).unwrap();
+        assert_eq!(
+            decoded[0][0],
+            Datum::Decimal(sealdb_types::MyDecimal::parse("-12345.67").unwrap())
+        );
+        assert_eq!(
+            decoded[0][1],
+            Datum::Decimal(sealdb_types::MyDecimal::parse("0.00").unwrap())
+        );
+    }
+
+    #[test]
     fn test_typechunk_select_roundtrip() {
         let tps = [
             sealdb_types::TYPE_LONG_LONG,

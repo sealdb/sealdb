@@ -2,10 +2,10 @@
 
 use super::{
     decode_bytes, decode_float, decode_int, decode_uint, decode_uvarint, decode_varint,
-    encode_bytes, encode_float, encode_int, encode_uint, encode_varint,
+    encode_bytes, encode_float, encode_int, encode_uint,
 };
 use sealdb_errno::{ERR_INVALID_KEY, Error, Result};
-use sealdb_types::Datum;
+use sealdb_types::{Datum, MyDecimal};
 
 pub const NIL_FLAG: u8 = 0;
 pub const BYTES_FLAG: u8 = 1;
@@ -55,11 +55,15 @@ pub fn encode_value(buf: &mut Vec<u8>, value: &Datum) {
             );
         }
         Datum::Decimal(d) => {
-            // MVB: UTF-8 decimal string after a compact-bytes length (TiDB uses
-            // MyDecimal bin; string form is enough for round-trip in tests).
-            let s = d.to_string();
+            // TiDB `EncodeDecimal`: precision/frac header followed by the
+            // base-1e9 binary payload (`MyDecimal.WriteBin`).
+            let scale = d.frac_digits().max(0) as usize;
+            let precision = (d.integer_digits() + scale).max(1);
+            let payload = d.encode_bin(precision, scale).unwrap_or_default();
             buf.push(DECIMAL_FLAG);
-            encode_compact_bytes(buf, s.as_bytes());
+            buf.push(precision as u8);
+            buf.push(scale as u8);
+            buf.extend_from_slice(&payload);
         }
         Datum::Time(t) => {
             buf.push(UINT_FLAG);
@@ -113,11 +117,38 @@ pub fn decode_one(b: &[u8]) -> Result<(&[u8], Datum)> {
             Ok((rest, Datum::Bytes(v)))
         }
         DECIMAL_FLAG => {
-            let (rest, v) = decode_compact_bytes(rest)?;
-            let s = String::from_utf8_lossy(&v);
-            let dec = sealdb_types::MyDecimal::parse(&s)
+            // TiKV's Coprocessor `Datum` writer sends the decimal text directly
+            // (`decimalFlag` + "12.34"), while TiDB's `codec.EncodeDecimal`
+            // (keys / stats) uses a precision/scale header plus the base-1e9
+            // binary payload. Try the header form first; its scale is limited
+            // to 30, so ordinary decimal text falls through to the ASCII form.
+            if rest.len() >= 2 {
+                let precision = rest[0] as usize;
+                let scale = rest[1] as usize;
+                if precision > 0
+                    && precision <= 65
+                    && scale <= 30
+                    && scale <= precision
+                    && let Ok((used, dec)) = MyDecimal::decode_bin(&rest[2..], precision, scale)
+                {
+                    return Ok((&rest[2 + used..], Datum::Decimal(dec)));
+                }
+            }
+            let end = rest
+                .iter()
+                .position(|b| !matches!(b, b'0'..=b'9' | b'.' | b'-' | b'+'))
+                .unwrap_or(rest.len());
+            if end == 0 {
+                return Err(Error::new(
+                    ERR_INVALID_KEY,
+                    "insufficient bytes to decode decimal",
+                ));
+            }
+            let text = std::str::from_utf8(&rest[..end])
+                .map_err(|_| Error::new(ERR_INVALID_KEY, "invalid decimal utf8"))?;
+            let dec = MyDecimal::parse(text)
                 .map_err(|e| Error::new(ERR_INVALID_KEY, format!("decimal decode: {e}")))?;
-            Ok((rest, Datum::Decimal(dec)))
+            Ok((&rest[end..], Datum::Decimal(dec)))
         }
         DURATION_FLAG => {
             let (rest, v) = decode_int(rest)?;
@@ -128,11 +159,6 @@ pub fn decode_one(b: &[u8]) -> Result<(&[u8], Datum)> {
             format!("invalid encoded key flag {other}"),
         )),
     }
-}
-
-fn encode_compact_bytes(buf: &mut Vec<u8>, v: &[u8]) {
-    encode_varint(buf, v.len() as i64);
-    buf.extend_from_slice(v);
 }
 
 fn decode_compact_bytes(b: &[u8]) -> Result<(&[u8], Vec<u8>)> {
@@ -156,6 +182,7 @@ mod tests {
             Datum::U64(42),
             Datum::F64(1.5),
             Datum::Bytes(b"hi".to_vec()),
+            Datum::Decimal(MyDecimal::parse("-12345.67").unwrap()),
         ];
         let mut buf = Vec::new();
         for v in &values {
@@ -168,5 +195,15 @@ mod tests {
             rest = next;
         }
         assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn test_decode_tikv_decimal_text() {
+        let mut buf = vec![DECIMAL_FLAG];
+        buf.extend_from_slice(b"-12345.67");
+        buf.push(INT_FLAG);
+        let (rest, got) = decode_one(&buf).unwrap();
+        assert_eq!(got, Datum::Decimal(MyDecimal::parse("-12345.67").unwrap()));
+        assert_eq!(rest, &[INT_FLAG]);
     }
 }
