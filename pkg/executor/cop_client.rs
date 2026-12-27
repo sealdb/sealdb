@@ -24,6 +24,7 @@ use sealdb_types::{
 use sealdb_util::codec::{encode_float, encode_int, encode_uint, encode_value};
 
 const EXPR_INT64: i32 = 1;
+const EXPR_UINT64: i32 = 2;
 const EXPR_FLOAT64: i32 = 4;
 const EXPR_STRING: i32 = 5;
 const EXPR_MYSQL_DECIMAL: i32 = 102;
@@ -78,6 +79,7 @@ const SIG_INT_IS_NULL: i32 = 3116;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CmpFamily {
     Int,
+    Uint,
     Real,
     Decimal,
     Time,
@@ -135,11 +137,14 @@ fn scalar_expr(sig: i32, children: Vec<TipbExpr>) -> TipbExpr {
 
 fn column_family(col: &sealdb_meta::model::ColumnInfo) -> Option<CmpFamily> {
     let ft = &col.field_type;
-    if ft.is_unsigned() {
-        return None;
-    }
     match ft.tp {
-        TYPE_TINY | TYPE_SHORT | TYPE_INT24 | TYPE_LONG | TYPE_LONG_LONG => Some(CmpFamily::Int),
+        TYPE_TINY | TYPE_SHORT | TYPE_INT24 | TYPE_LONG | TYPE_LONG_LONG => {
+            if ft.is_unsigned() {
+                Some(CmpFamily::Uint)
+            } else {
+                Some(CmpFamily::Int)
+            }
+        }
         TYPE_DOUBLE => Some(CmpFamily::Real),
         TYPE_NEW_DECIMAL => Some(CmpFamily::Decimal),
         TYPE_DATE | TYPE_NEW_DATE | TYPE_DATETIME => Some(CmpFamily::Time),
@@ -228,6 +233,31 @@ fn encode_constant(datum: &Datum, family: CmpFamily) -> Option<TipbExpr> {
                 field_type: Some(TipbFieldType {
                     tp: i32::from(TYPE_LONG_LONG),
                     flag: 0,
+                    flen: 20,
+                    decimal: 0,
+                    collate: 63,
+                    charset: String::new(),
+                    elems: Vec::new(),
+                }),
+            })
+        }
+        CmpFamily::Uint => {
+            let v: u64 = match datum {
+                Datum::U64(v) => *v,
+                Datum::I64(v) if *v >= 0 => *v as u64,
+                Datum::Bool(v) => u64::from(*v),
+                _ => return None,
+            };
+            let mut val = Vec::with_capacity(8);
+            encode_uint(&mut val, v);
+            Some(TipbExpr {
+                tp: EXPR_UINT64,
+                val,
+                children: Vec::new(),
+                sig: 0,
+                field_type: Some(TipbFieldType {
+                    tp: i32::from(TYPE_LONG_LONG),
+                    flag: 32,
                     flen: 20,
                     decimal: 0,
                     collate: 63,
@@ -332,7 +362,7 @@ fn flip_cmp(op: Op) -> Option<Op> {
 
 fn compare_sig(op: Op, family: CmpFamily) -> Option<i32> {
     let sig = match family {
-        CmpFamily::Int => match op {
+        CmpFamily::Int | CmpFamily::Uint => match op {
             Op::Lt => SIG_LT_INT,
             Op::Le => SIG_LE_INT,
             Op::Gt => SIG_GT_INT,
@@ -491,7 +521,7 @@ fn encode_push_expr(info: &TableInfo, expr: &ExprNode) -> Option<TipbExpr> {
         ExprNode::IsNull(i) => {
             let (index, meta, family) = resolve_column(info, &i.expr)?;
             let sig = match family {
-                CmpFamily::Int => SIG_INT_IS_NULL,
+                CmpFamily::Int | CmpFamily::Uint => SIG_INT_IS_NULL,
                 CmpFamily::Real => SIG_REAL_IS_NULL,
                 CmpFamily::Decimal => SIG_DECIMAL_IS_NULL,
                 CmpFamily::Time => SIG_TIME_IS_NULL,
@@ -911,15 +941,29 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_selection_skips_strings_and_unsigned() {
+    fn test_encode_selection_skips_non_binary_string() {
         let info = test_table();
         let filter = binary(Op::Eq, col("name"), lit(Datum::Bytes(b"a".to_vec())));
         assert!(encode_selection(&info, &filter).is_none());
+    }
 
+    #[test]
+    fn test_encode_selection_unsigned_int() {
         let mut unsigned_info = test_table();
         unsigned_info.columns[0].field_type.unsigned = true;
-        let filter = binary(Op::Gt, col("id"), lit(Datum::I64(1)));
-        assert!(encode_selection(&unsigned_info, &filter).is_none());
+        let filter = binary(Op::Gt, col("id"), lit(Datum::U64(u64::MAX - 1)));
+        let sel = encode_selection(&unsigned_info, &filter).expect("unsigned predicate");
+        let root = &sel.conditions[0];
+        assert_eq!(root.sig, SIG_GT_INT);
+        assert_eq!(root.children[1].tp, EXPR_UINT64);
+        assert_eq!(root.children[1].field_type.as_ref().unwrap().flag, 32);
+        let mut expected = Vec::new();
+        encode_uint(&mut expected, u64::MAX - 1);
+        assert_eq!(root.children[1].val, expected);
+
+        // A negative literal against an unsigned column stays local.
+        let negative = binary(Op::Lt, col("id"), lit(Datum::I64(-1)));
+        assert!(encode_selection(&unsigned_info, &negative).is_none());
     }
 
     #[test]
