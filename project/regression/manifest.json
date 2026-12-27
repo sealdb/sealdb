@@ -514,7 +514,7 @@
       "test": "t/executor/adapter.test",
       "result": "r/executor/adapter.result",
       "has_result": true,
-      "skip_tikv": true,
+      "skip_tikv": false,
       "owner_hint": "planner,statistics"
     },
     {
@@ -1700,7 +1700,7 @@
       "test": "t/local/txn.test",
       "result": "r/local/txn.result",
       "has_result": true,
-      "skip_tikv": true,
+      "skip_tikv": false,
       "owner_hint": "sealdb smoke (non-TiDB golden)"
     },
     {
@@ -2590,7 +2590,7 @@
       "test": "t/local/bdrcheck.test",
       "result": "local/bdrcheck.result",
       "has_result": true,
-      "skip_tikv": true,
+      "skip_tikv": false,
       "owner_hint": "local"
     }
   ]

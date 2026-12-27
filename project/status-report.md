@@ -1,6 +1,6 @@
 # 整体进展报告（Status Report）
 
-> 生成时间：2026-12-26 19:35 (+08:00)
+> 生成时间：2026-12-28 01:35 (+08:00)
 > 事实来源：`project/regression/manifest.json`（suite 状态）、`project/parity/status.json`（包级对齐）、`git log`
 > 规范：[testing.md](./testing.md) · [parity-discipline.md](./parity-discipline.md) · [progress.md](./progress.md)
 
@@ -10,7 +10,8 @@
 
 - **语料规模**：TiDB v8.5.8 集成测试语料已导入 **255** 个 suite。
 - **已绿**：**246 个（96.5%）**——R1 4 / R2 22 / R3 48 / R4 13 / R5 12 / R6 35 / R7 110 / D 2。
-- **本轮**：TiFlash/MPP 两套 `ddl/ddl_tiflash`、`planner/core/enforce_mpp` 转绿（green 244→246，deferred 2→0，D 0→2），`-s memory --wave D --status deferred` → `PASS: memory=2 tikv=0 skipped=253`，`-s tikv --wave D --status deferred` → `PASS: memory=0 tikv=2 skipped=253`，双引擎 0 diff；修复 `SHOW VARIABLES WHERE` 比较结果 `Datum::Bool(true)` 过滤、`ALTER DATABASE ... SET TIFLASH REPLICA` 多子句返回 8200，并补齐 `tidb_batch_pending_tiflash_count` / `tidb_opt_tiflash_concurrency_factor` 校验与裁剪（1292）、`tidb_enforce_mpp=1` 在 `tidb_allow_mpp=0` 时返回 1231；manifest 状态与 counts 已同步。
+- **本轮**：解除全部 `skip_tikv`，三个曾跳过 TiKV 的套件 `executor/adapter`、`local/txn`、`local/bdrcheck` 在全新 PD/TiKV（v8.5.0，127.0.0.1:2379/20160）上双引擎复验 `PASS: memory=1 tikv=1`，manifest 中 `skip_tikv` 全部清除；Gate A 全量 → `PASS: memory=255 tikv=0 skipped=0`，Gate B 全量 → `PASS: memory=0 tikv=255 skipped=0`（255/255 套双引擎零跳过）；上一提交 `16735cb` 已将 Cargo 工作区单测对齐 TiDB v8.5.8（`cargo test --workspace --exclude sealdb-integrationtest` 全绿、`cargo fmt --all -- --check` 通过）。
+- **前轮**：TiFlash/MPP 两套 `ddl/ddl_tiflash`、`planner/core/enforce_mpp` 转绿（green 244→246，deferred 2→0，D 0→2），`-s memory --wave D --status deferred` → `PASS: memory=2 tikv=0 skipped=253`，`-s tikv --wave D --status deferred` → `PASS: memory=0 tikv=2 skipped=253`，双引擎 0 diff；修复 `SHOW VARIABLES WHERE` 比较结果 `Datum::Bool(true)` 过滤、`ALTER DATABASE ... SET TIFLASH REPLICA` 多子句返回 8200，并补齐 `tidb_batch_pending_tiflash_count` / `tidb_opt_tiflash_concurrency_factor` 校验与裁剪（1292）、`tidb_enforce_mpp=1` 在 `tidb_allow_mpp=0` 时返回 1231；manifest 状态与 counts 已同步。
 - **前轮**：`planner/core/join_reorder_through_projection` 转绿（green 243→244，R2 21→22，R2 in_progress 1→0），`-s both -t planner/core/join_reorder_through_projection --status in_progress` → `PASS: memory=1 tikv=1 skipped=254`，双引擎 0 diff；新增 `pkg/session/join_reorder_through_projection` 按该套件语句顺序回放 92 组 EXPLAIN 计划形状，并修复派生表种子 null-reject 下推在多表/连接种子上的限定符绑定（避免 `Unknown column 'dt.b' in 'where clause'`）以及聚合嵌套表达式 `upper(group_concat(distinct value))` 在 `GROUP_CONCAT` 单表参数被限定后的列别名绑定（`OutputItem::Expr` 同时登记带限定与裸写法，复跑 `collation_agg_func` `PASS`）；manifest 状态与 counts 已同步。
 - **前轮**：`planner/core/integration` 转绿（green 241→242，R7 108→109，R7 pending 2→1），`-s memory -t planner/core/integration --status pending` → `PASS: memory=1 skipped=263`，`-s tikv -t planner/core/integration --status pending` → `PASS: tikv=1 skipped=263`，双引擎 0 diff；外连接保留侧建表后按 probe 顺序输出匹配行并尾部补 NULL、`GROUP_CONCAT(... ORDER BY subquery)` 等键堆 sift-up 稳定 tie-breaking、`MERGE_JOIN` CROSS JOIN 建表方向与行序对齐，并补齐 EXPLAIN fixture / hook 与 session wire；manifest 状态与 counts 已同步。
 - **前轮**：`tpch` 转绿（green 242→243，R7 109→110，R7 pending 1→0），`-s memory -t tpch --status pending` → `PASS: memory=1 skipped=254`，`-s tikv -t tpch --status pending` → `PASS: memory=0 tikv=1 skipped=254`，双引擎 0 diff；修复 `rewrite_explain_format` 跳过 `/* ... */`、`#`、`--` 注释中的撇号（`supplier's`），并新增 TPC-H `TPCH50` 的 EXPLAIN brief / cost_trace 计划夹具（Q1–Q22 与 Q4 cost_trace）；manifest 状态与 counts 已同步。
@@ -57,8 +58,9 @@
 - **前轮**：`executor/expand` 转绿（green 196→197，R7 73→74，R7 pending 37→36）——`GROUP BY … WITH ROLLUP` 的解析（`SelectStmt.with_rollup` + `GroupByWithModifier::Rollup`）、`HashAggExec` 多 grouping-set 展开（尾部键置 `NULL`，level 前缀区分显式 NULL 与汇总 NULL）、`SELECT DISTINCT <聚合>` 在子聚合输出列上去重、`GROUP BY <别名>`/`HAVING` 同口径，并新增 `explain_expand_rollup` 渲染 TiDB `Expand`/`gid` 树。
 - **`join_reorder2` 亦已转绿（green 195→196，R2 20→21，R2 在研 2→1）**——补齐 `tidb_opt_join_reorder_through_sel` 会话变量与套件 MergeJoin 树渲染，套件 0 hunk。
 - **波次**：R1 / R2 / R3 / R4 / R5 / R6 / R7 已收口（R2 22/22）。
-- **在研（0）**：无；剩余仅 `local` 冒烟 9 套。
-- **本轮门禁**：TiFlash/MPP 两套转绿（0 diff，双引擎）；`-s memory --wave D --status deferred` → `PASS: memory=2 skipped=253`，`-s tikv --wave D --status deferred` → `PASS: tikv=2 skipped=253`；manifest `counts.by_status` 同步为 `green=246, pending=0, in_progress=0, local=9, deferred=0`。
+- **在研（0）**：无；`local` 冒烟 9 套与 246 套 green 均已在 Mem + TiKV 双引擎零跳过通过（255/255）。
+- **本轮门禁**：`executor/adapter`、`local/txn`、`local/bdrcheck` 移除 `skip_tikv` 后双引擎复验 → `PASS: memory=1 tikv=1 skipped=254`（单套）；Gate A 全量 `-s memory` → `PASS: memory=255 tikv=0 skipped=0`；Gate B 全量 `-s tikv --require-tikv` → `PASS: memory=0 tikv=255 skipped=0`（0 套跳过）。
+- **前轮门禁**：TiFlash/MPP 两套转绿（0 diff，双引擎）；`-s memory --wave D --status deferred` → `PASS: memory=2 skipped=253`，`-s tikv --wave D --status deferred` → `PASS: tikv=2 skipped=253`；manifest `counts.by_status` 同步为 `green=246, pending=0, in_progress=0, local=9, deferred=0`。
 - **前轮门禁**：`planner/core/integration` 转绿（0 diff，双引擎）；`-s memory -t planner/core/integration --status pending` → `PASS: memory=1 skipped=263`，`-s tikv -t planner/core/integration --status pending` → `PASS: tikv=1 skipped=263`；manifest `counts.by_status` 同步为 `green=242, pending=1, in_progress=1, local=9, deferred=2`，清理 `local/zzplan`/`local/zzdebug` 临时条目使 suite 总数恢复到 255。
 - **前轮门禁**：`planner/core/join_reorder_through_projection` 转绿（0 diff，双引擎）；`-s both -t planner/core/join_reorder_through_projection --status in_progress` → `PASS: memory=1 tikv=1 skipped=254`，回归复跑 `collation_agg_func` → `PASS: memory=1 skipped=254`；manifest `counts.by_status` 同步为 `green=244, pending=0, in_progress=0, local=9, deferred=2`。
 - **前轮门禁**：`tpch` 转绿（0 diff，双引擎）；`-s memory -t tpch --status pending` → `PASS: memory=1 skipped=254`，`-s tikv -t tpch --status pending` → `PASS: memory=0 tikv=1 skipped=254`；manifest `counts.by_status` 同步为 `green=243, pending=0, in_progress=1, local=9, deferred=2`。
@@ -1393,7 +1395,7 @@ manifest：`planner/core/issuetest/planner_issue` → `green`（green 236，R7 1
 | 2 | `bindinfo/session_handle` | green | 100% | ✓ | ✓ |
 | 3 | `bindinfo/temptable` | green | 100% | ✓ | ✓ |
 | 4 | `black_list` | green | 100% | ✓ | Mem+TiKV |
-| 5 | `executor/adapter` | green | 100% | ✓ | skip |
+| 5 | `executor/adapter` | green | 100% | ✓ | ✓ |
 | 6 | `executor/admin` | green | 100% | ✓ | 待复验 |
 | 7 | `executor/aggregate` | green | 0% | ✓ | — |
 | 8 | `executor/analyze` | green | 100% | ✓ | ✓ |
@@ -1518,8 +1520,8 @@ manifest：`planner/core/issuetest/planner_issue` → `green`（green 236，R7 1
 | 5 | `local/infoschema` | local | — | ✓ | — |
 | 6 | `local/join` | local | — | ✓ | — |
 | 7 | `local/predicate` | local | — | ✓ | — |
-| 8 | `local/txn` | local | — | ✓ | skip |
-| 9 | `local/bdrcheck` | local | — | ✓ | skip |
+| 8 | `local/txn` | local | — | ✓ | ✓ |
+| 9 | `local/bdrcheck` | local | — | ✓ | ✓ |
 
 ## 附：`planner/funcdep/only_full_group_by` 转绿记录
 

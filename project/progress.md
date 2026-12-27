@@ -6499,3 +6499,13 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - **构建**：清理未使用辅助函数与编译警告。
 - 验证：`-t planner/core/indexmerge_path`（memory / tikv）均 PASS（0 hunk）；Gate A 全量 `--status green` → `PASS: memory=221 tikv=0 skipped=34`；Gate B 全量 `--status green --require-tikv` → `PASS: memory=0 tikv=220 skipped=35`（转绿前基线，0 回归）。
 - manifest：`planner/core/indexmerge_path` → `green`（green 222，R7 89/110，pending 21；`counts.by_status` 同步为 `green=222, pending=21, in_progress=1, local=9, deferred=2`）。
+
+### 2026-12-28 — 全量双引擎零跳过（移除全部 `skip_tikv`，255/255）
+
+- 变更：`project/regression/manifest.json` 中 `executor/adapter`、`local/txn`、`local/bdrcheck` 的 `skip_tikv` 由 `true` 改为 `false`（全量清零），`counts.by_status` 保持 `green=246, in_progress=0, pending=0, local=9, deferred=0`。
+- 复验（全新本地 PD/TiKV v8.5.0，127.0.0.1:2379/20160，清空旧数据目录避免历史 region 分裂/epoch 抖动）：
+  - `executor/adapter` → `PASS: memory=1 tikv=1 skipped=254`（`timestampdiff(..., now(6)) < 1s` 亚秒计时断言在干净集群稳定通过）
+  - `local/txn` → `PASS: memory=1 tikv=1 skipped=254`
+  - `local/bdrcheck` → `PASS: memory=1 tikv=1 skipped=254`
+- 全量门禁：Gate A `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；Gate B `./tests/integrationtest/run-tests.sh -s tikv --require-tikv` → `PASS: memory=0 tikv=255 skipped=0`。
+- 前置提交：`16735cb fix(session,planner,executor,kv): align workspace unit tests with TiDB v8.5.8`（`cargo test --workspace --exclude sealdb-integrationtest` 全绿、`cargo fmt --all -- --check` 通过）。
