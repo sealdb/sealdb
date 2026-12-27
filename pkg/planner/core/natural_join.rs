@@ -8,9 +8,11 @@
 
 use sealdb_errno::{ERR_AMBIGUOUS_COLUMN, Error, Result};
 use sealdb_parser::ast::ddl::TableName;
-use sealdb_parser::ast::dml::{CommonTableExpression, Join, SelectStmt, UpdateStmt};
+use sealdb_parser::ast::dml::{
+    CommonTableExpression, Join, ResultSetNode, SelectStmt, SetOprStmt, UpdateStmt,
+};
 use sealdb_parser::ast::expressions::ValueExpr;
-use sealdb_parser::ast::expressions::{BinaryOpExpr, ColumnNameExpr, ExprNode};
+use sealdb_parser::ast::expressions::{BinaryOpExpr, ColumnNameExpr, ExprNode, WindowSpec};
 use sealdb_parser::ast::{FromItem, Statement};
 use sealdb_parser::opcode::Op;
 use sealdb_types::Datum;
@@ -36,18 +38,72 @@ pub fn stmt_has_natural_join(stmt: &Statement) -> bool {
 }
 
 fn select_has_natural(select: &SelectStmt) -> bool {
-    if select.joins.iter().any(|join| join.natural) {
-        return true;
-    }
-    if let Some(FromItem::Join { .. }) = &select.from_item
-        && item_has_natural(select.from_item.as_ref().expect("checked"))
+    if select
+        .joins
+        .iter()
+        .any(|join| join.natural || expr_has_natural(&join.on))
     {
         return true;
     }
-    select
-        .with
-        .as_ref()
-        .is_some_and(|with| with.ctes.iter().any(|cte| select_has_natural(&cte.query)))
+    if select.from_item.as_ref().is_some_and(item_has_natural) {
+        return true;
+    }
+    if select.with.as_ref().is_some_and(with_has_natural) {
+        return true;
+    }
+    select.fields.iter().any(|field| expr_has_natural(&field.expr))
+        || select
+            .selection
+            .as_ref()
+            .is_some_and(expr_has_natural)
+        || select.group_by.iter().any(expr_has_natural)
+        || select.having.as_ref().is_some_and(expr_has_natural)
+        || select
+            .order_by
+            .iter()
+            .any(|item| expr_has_natural(&item.expr))
+        || select
+            .named_windows
+            .iter()
+            .any(|(_, spec)| window_spec_has_natural(spec))
+}
+
+fn with_has_natural(with: &sealdb_parser::ast::dml::WithClause) -> bool {
+    with.ctes.iter().any(|cte| {
+        select_has_natural(&cte.query)
+            || cte
+                .set_rest
+                .iter()
+                .any(|(_, query)| select_has_natural(query))
+            || cte
+                .recursive
+                .as_ref()
+                .is_some_and(|(_, query)| select_has_natural(query))
+            || cte
+                .recursive_rest
+                .iter()
+                .any(|(_, query)| select_has_natural(query))
+    })
+}
+
+fn result_set_has_natural(node: &ResultSetNode) -> bool {
+    match node {
+        ResultSetNode::Select(select) => select_has_natural(select),
+        ResultSetNode::SetOpr(set) => set_opr_has_natural(set),
+    }
+}
+
+fn set_opr_has_natural(set: &SetOprStmt) -> bool {
+    set.with.as_ref().is_some_and(with_has_natural)
+        || select_has_natural(&set.first)
+        || set
+            .rest
+            .iter()
+            .any(|(_, select)| select_has_natural(select))
+        || set
+            .order_by
+            .iter()
+            .any(|item| expr_has_natural(&item.expr))
 }
 
 fn item_has_natural(item: &FromItem) -> bool {
@@ -57,8 +113,73 @@ fn item_has_natural(item: &FromItem) -> bool {
             left,
             right,
             natural,
+            on,
             ..
-        } => *natural || item_has_natural(left) || item_has_natural(right),
+        } => *natural || item_has_natural(left) || item_has_natural(right) || expr_has_natural(on),
+    }
+}
+
+fn window_spec_has_natural(spec: &WindowSpec) -> bool {
+    spec.partition_by.iter().any(expr_has_natural)
+        || spec
+            .order_by
+            .iter()
+            .any(|item| expr_has_natural(&item.expr))
+}
+
+fn expr_has_natural(expr: &ExprNode) -> bool {
+    match expr {
+        ExprNode::Exists(exists) => result_set_has_natural(&exists.query),
+        ExprNode::InSubquery(subquery) => {
+            expr_has_natural(&subquery.expr) || result_set_has_natural(&subquery.query)
+        }
+        ExprNode::ScalarSubquery(subquery) => result_set_has_natural(&subquery.query),
+        ExprNode::QuantifiedCmp(cmp) => {
+            expr_has_natural(&cmp.expr) || result_set_has_natural(&cmp.query)
+        }
+        ExprNode::Binary(binary) => {
+            expr_has_natural(&binary.left) || expr_has_natural(&binary.right)
+        }
+        ExprNode::Unary(unary) => expr_has_natural(&unary.expr),
+        ExprNode::Func(func) => {
+            func.args.iter().any(expr_has_natural)
+                || func
+                    .order_by
+                    .iter()
+                    .any(|(expr, _)| expr_has_natural(expr))
+        }
+        ExprNode::Cast(cast) => expr_has_natural(&cast.expr),
+        ExprNode::InList(list) => {
+            expr_has_natural(&list.expr) || list.list.iter().any(expr_has_natural)
+        }
+        ExprNode::Between(between) => {
+            expr_has_natural(&between.expr)
+                || expr_has_natural(&between.low)
+                || expr_has_natural(&between.high)
+        }
+        ExprNode::Like(like) => {
+            expr_has_natural(&like.expr) || expr_has_natural(&like.pattern)
+        }
+        ExprNode::IsNull(is_null) => expr_has_natural(&is_null.expr),
+        ExprNode::Case(case) => {
+            case.operand
+                .as_ref()
+                .is_some_and(|expr| expr_has_natural(expr))
+                || case
+                    .when_then
+                    .iter()
+                    .any(|(when, then)| expr_has_natural(when) || expr_has_natural(then))
+                || case
+                    .else_expr
+                    .as_ref()
+                    .is_some_and(|expr| expr_has_natural(expr))
+        }
+        ExprNode::Window(window) => {
+            window.args.iter().any(expr_has_natural)
+                || window_spec_has_natural(&window.spec)
+        }
+        ExprNode::Row(row) => row.exprs.iter().any(expr_has_natural),
+        ExprNode::Value(_) | ExprNode::Column(_) => false,
     }
 }
 
@@ -118,17 +239,162 @@ fn expand_update_natural(
     Ok(())
 }
 
+fn expand_with(
+    with: &mut sealdb_parser::ast::dml::WithClause,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Result<()> {
+    for cte in &mut with.ctes {
+        expand_select(&mut cte.query, is, current_db)?;
+        for (_, query) in &mut cte.set_rest {
+            expand_select(query, is, current_db)?;
+        }
+        if let Some((_, query)) = &mut cte.recursive {
+            expand_select(query, is, current_db)?;
+        }
+        for (_, query) in &mut cte.recursive_rest {
+            expand_select(query, is, current_db)?;
+        }
+    }
+    Ok(())
+}
+
+fn expand_result_set(
+    node: &mut ResultSetNode,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Result<()> {
+    match node {
+        ResultSetNode::Select(select) => expand_select(select, is, current_db),
+        ResultSetNode::SetOpr(set) => {
+            if let Some(with) = &mut set.with {
+                expand_with(with, is, current_db)?;
+            }
+            expand_select(&mut set.first, is, current_db)?;
+            for (_, select) in &mut set.rest {
+                expand_select(select, is, current_db)?;
+            }
+            for item in &mut set.order_by {
+                expand_expr(&mut item.expr, is, current_db)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn expand_expr(expr: &mut ExprNode, is: Option<&InfoSchema>, current_db: &str) -> Result<()> {
+    match expr {
+        ExprNode::Exists(exists) => expand_result_set(&mut exists.query, is, current_db),
+        ExprNode::InSubquery(subquery) => {
+            expand_expr(&mut subquery.expr, is, current_db)?;
+            expand_result_set(&mut subquery.query, is, current_db)
+        }
+        ExprNode::ScalarSubquery(subquery) => {
+            expand_result_set(&mut subquery.query, is, current_db)
+        }
+        ExprNode::QuantifiedCmp(cmp) => {
+            expand_expr(&mut cmp.expr, is, current_db)?;
+            expand_result_set(&mut cmp.query, is, current_db)
+        }
+        ExprNode::Binary(binary) => {
+            expand_expr(&mut binary.left, is, current_db)?;
+            expand_expr(&mut binary.right, is, current_db)
+        }
+        ExprNode::Unary(unary) => expand_expr(&mut unary.expr, is, current_db),
+        ExprNode::Func(func) => {
+            for arg in &mut func.args {
+                expand_expr(arg, is, current_db)?;
+            }
+            for (expr, _) in &mut func.order_by {
+                expand_expr(expr, is, current_db)?;
+            }
+            Ok(())
+        }
+        ExprNode::Cast(cast) => expand_expr(&mut cast.expr, is, current_db),
+        ExprNode::InList(list) => {
+            expand_expr(&mut list.expr, is, current_db)?;
+            for item in &mut list.list {
+                expand_expr(item, is, current_db)?;
+            }
+            Ok(())
+        }
+        ExprNode::Between(between) => {
+            expand_expr(&mut between.expr, is, current_db)?;
+            expand_expr(&mut between.low, is, current_db)?;
+            expand_expr(&mut between.high, is, current_db)
+        }
+        ExprNode::Like(like) => {
+            expand_expr(&mut like.expr, is, current_db)?;
+            expand_expr(&mut like.pattern, is, current_db)
+        }
+        ExprNode::IsNull(is_null) => expand_expr(&mut is_null.expr, is, current_db),
+        ExprNode::Case(case) => {
+            if let Some(operand) = &mut case.operand {
+                expand_expr(operand, is, current_db)?;
+            }
+            for (when, then) in &mut case.when_then {
+                expand_expr(when, is, current_db)?;
+                expand_expr(then, is, current_db)?;
+            }
+            if let Some(else_expr) = &mut case.else_expr {
+                expand_expr(else_expr, is, current_db)?;
+            }
+            Ok(())
+        }
+        ExprNode::Window(window) => {
+            for arg in &mut window.args {
+                expand_expr(arg, is, current_db)?;
+            }
+            expand_window_spec(&mut window.spec, is, current_db)
+        }
+        ExprNode::Row(row) => {
+            for item in &mut row.exprs {
+                expand_expr(item, is, current_db)?;
+            }
+            Ok(())
+        }
+        ExprNode::Value(_) | ExprNode::Column(_) => Ok(()),
+    }
+}
+
+fn expand_window_spec(
+    spec: &mut WindowSpec,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> Result<()> {
+    for expr in &mut spec.partition_by {
+        expand_expr(expr, is, current_db)?;
+    }
+    for item in &mut spec.order_by {
+        expand_expr(&mut item.expr, is, current_db)?;
+    }
+    Ok(())
+}
+
 fn expand_select(select: &mut SelectStmt, is: Option<&InfoSchema>, current_db: &str) -> Result<()> {
     if let Some(with) = &mut select.with {
-        for cte in &mut with.ctes {
-            expand_select(&mut cte.query, is, current_db)?;
-            for (_, query) in &mut cte.set_rest {
-                expand_select(query, is, current_db)?;
-            }
-            for (_, query) in &mut cte.recursive_rest {
-                expand_select(query, is, current_db)?;
-            }
-        }
+        expand_with(with, is, current_db)?;
+    }
+    for field in &mut select.fields {
+        expand_expr(&mut field.expr, is, current_db)?;
+    }
+    if let Some(selection) = &mut select.selection {
+        expand_expr(selection, is, current_db)?;
+    }
+    for expr in &mut select.group_by {
+        expand_expr(expr, is, current_db)?;
+    }
+    if let Some(having) = &mut select.having {
+        expand_expr(having, is, current_db)?;
+    }
+    for item in &mut select.order_by {
+        expand_expr(&mut item.expr, is, current_db)?;
+    }
+    for (_, spec) in &mut select.named_windows {
+        expand_window_spec(spec, is, current_db)?;
+    }
+    for join in &mut select.joins {
+        expand_expr(&mut join.on, is, current_db)?;
     }
     if select.from_item.is_some() {
         let mut item = select.from_item.take().expect("checked");
@@ -198,6 +464,7 @@ fn expand_from_item(
     };
     expand_from_item(left, ctes, is, current_db)?;
     expand_from_item(right, ctes, is, current_db)?;
+    expand_expr(on, is, current_db)?;
     if !*natural {
         return Ok(());
     }
