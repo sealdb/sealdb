@@ -28,6 +28,7 @@ const EXPR_UINT64: i32 = 2;
 const EXPR_FLOAT64: i32 = 4;
 const EXPR_STRING: i32 = 5;
 const EXPR_MYSQL_DECIMAL: i32 = 102;
+const EXPR_MYSQL_DURATION: i32 = 103;
 const EXPR_MYSQL_TIME: i32 = 107;
 const EXPR_COLUMN_REF: i32 = 201;
 const EXPR_SCALAR_FUNC: i32 = 10000;
@@ -37,40 +38,48 @@ const SIG_LT_REAL: i32 = 101;
 const SIG_LT_DECIMAL: i32 = 102;
 const SIG_LT_STRING: i32 = 103;
 const SIG_LT_TIME: i32 = 104;
+const SIG_LT_DURATION: i32 = 105;
 const SIG_LE_INT: i32 = 110;
 const SIG_LE_REAL: i32 = 111;
 const SIG_LE_DECIMAL: i32 = 112;
 const SIG_LE_STRING: i32 = 113;
 const SIG_LE_TIME: i32 = 114;
+const SIG_LE_DURATION: i32 = 115;
 const SIG_GT_INT: i32 = 120;
 const SIG_GT_REAL: i32 = 121;
 const SIG_GT_DECIMAL: i32 = 122;
 const SIG_GT_STRING: i32 = 123;
 const SIG_GT_TIME: i32 = 124;
+const SIG_GT_DURATION: i32 = 125;
 const SIG_GE_INT: i32 = 130;
 const SIG_GE_REAL: i32 = 131;
 const SIG_GE_DECIMAL: i32 = 132;
 const SIG_GE_STRING: i32 = 133;
 const SIG_GE_TIME: i32 = 134;
+const SIG_GE_DURATION: i32 = 135;
 const SIG_EQ_INT: i32 = 140;
 const SIG_EQ_REAL: i32 = 141;
 const SIG_EQ_DECIMAL: i32 = 142;
 const SIG_EQ_STRING: i32 = 143;
 const SIG_EQ_TIME: i32 = 144;
+const SIG_EQ_DURATION: i32 = 145;
 const SIG_NE_INT: i32 = 150;
 const SIG_NE_REAL: i32 = 151;
 const SIG_NE_DECIMAL: i32 = 152;
 const SIG_NE_STRING: i32 = 153;
 const SIG_NE_TIME: i32 = 154;
+const SIG_NE_DURATION: i32 = 155;
 const SIG_NULL_EQ_INT: i32 = 160;
 const SIG_NULL_EQ_REAL: i32 = 161;
 const SIG_NULL_EQ_DECIMAL: i32 = 162;
 const SIG_NULL_EQ_STRING: i32 = 163;
 const SIG_NULL_EQ_TIME: i32 = 164;
+const SIG_NULL_EQ_DURATION: i32 = 165;
 const SIG_LOGICAL_AND: i32 = 3101;
 const SIG_LOGICAL_OR: i32 = 3102;
 const SIG_UNARY_NOT_INT: i32 = 3104;
 const SIG_DECIMAL_IS_NULL: i32 = 3111;
+const SIG_DURATION_IS_NULL: i32 = 3112;
 const SIG_REAL_IS_NULL: i32 = 3113;
 const SIG_STRING_IS_NULL: i32 = 3114;
 const SIG_TIME_IS_NULL: i32 = 3115;
@@ -83,6 +92,7 @@ enum CmpFamily {
     Real,
     Decimal,
     Time,
+    Duration,
     String,
 }
 
@@ -148,6 +158,7 @@ fn column_family(col: &sealdb_meta::model::ColumnInfo) -> Option<CmpFamily> {
         TYPE_DOUBLE => Some(CmpFamily::Real),
         TYPE_NEW_DECIMAL => Some(CmpFamily::Decimal),
         TYPE_DATE | TYPE_NEW_DATE | TYPE_DATETIME => Some(CmpFamily::Time),
+        TYPE_DURATION => Some(CmpFamily::Duration),
         // Only bytewise binary collations: TiKV's collator then matches
         // SealDB's `Datum` byte comparison exactly (no case/weight folding).
         TYPE_STRING | TYPE_VARCHAR | TYPE_VAR_STRING | TYPE_BLOB | TYPE_TINY_BLOB
@@ -197,6 +208,7 @@ fn literal_datum(expr: &ExprNode) -> Option<Datum> {
                 Some(v.datum.clone())
             }
             Datum::Bytes(_) => Some(v.datum.clone()),
+            Datum::Time(_) => Some(v.datum.clone()),
             _ => None,
         },
         ExprNode::Unary(u) if u.op == Op::UnaryMinus => match literal_datum(&u.expr)? {
@@ -325,7 +337,7 @@ fn encode_constant(datum: &Datum, family: CmpFamily) -> Option<TipbExpr> {
         }
         // Temporal constants carry the column's FieldType, so they are built
         // separately by `encode_time_literal`.
-        CmpFamily::Time => None,
+        CmpFamily::Time | CmpFamily::Duration => None,
         CmpFamily::String => {
             let Datum::Bytes(bytes) = datum else {
                 return None;
@@ -402,6 +414,16 @@ fn compare_sig(op: Op, family: CmpFamily) -> Option<i32> {
             Op::NullSafeEq => SIG_NULL_EQ_TIME,
             _ => return None,
         },
+        CmpFamily::Duration => match op {
+            Op::Lt => SIG_LT_DURATION,
+            Op::Le => SIG_LE_DURATION,
+            Op::Gt => SIG_GT_DURATION,
+            Op::Ge => SIG_GE_DURATION,
+            Op::Eq => SIG_EQ_DURATION,
+            Op::Ne => SIG_NE_DURATION,
+            Op::NullSafeEq => SIG_NULL_EQ_DURATION,
+            _ => return None,
+        },
         CmpFamily::String => match op {
             Op::Lt => SIG_LT_STRING,
             Op::Le => SIG_LE_STRING,
@@ -423,7 +445,7 @@ fn encode_time_literal(meta: &sealdb_meta::model::ColumnInfo, datum: &Datum) -> 
     let ft = &meta.field_type;
     let is_date = matches!(ft.tp, TYPE_DATE | TYPE_NEW_DATE);
     let time = match datum {
-        Datum::Time(t) => *t,
+        Datum::Time(t) if t.tp != TimeType::Time => *t,
         Datum::Bytes(bytes) => {
             let text = std::str::from_utf8(bytes).ok()?;
             let trimmed = text.trim();
@@ -469,6 +491,34 @@ fn encode_time_literal(meta: &sealdb_meta::model::ColumnInfo, datum: &Datum) -> 
     })
 }
 
+/// Coerce a TIME literal to a `Duration` and encode it as a tipb
+/// `MysqlDuration` constant. Planner constant folding already turns a TIME
+/// column comparison into a `Datum::Time` (`TimeType::Time`); plain clock
+/// strings are accepted for direct callers.
+fn encode_duration_literal(
+    meta: &sealdb_meta::model::ColumnInfo,
+    datum: &Datum,
+) -> Option<TipbExpr> {
+    let time = match datum {
+        Datum::Time(t) if t.tp == TimeType::Time => *t,
+        Datum::Bytes(bytes) => {
+            let text = std::str::from_utf8(bytes).ok()?;
+            sealdb_types::parse_duration_string(text)?
+        }
+        _ => return None,
+    };
+    let ft = &meta.field_type;
+    let mut val = Vec::with_capacity(8);
+    encode_int(&mut val, time.to_duration_nanos());
+    Some(TipbExpr {
+        tp: EXPR_MYSQL_DURATION,
+        val,
+        children: Vec::new(),
+        sig: 0,
+        field_type: Some(tipb_field_type(ft)),
+    })
+}
+
 fn encode_col_lit_cmp(
     info: &TableInfo,
     col_expr: &ExprNode,
@@ -478,10 +528,10 @@ fn encode_col_lit_cmp(
     let (index, meta, family) = resolve_column(info, col_expr)?;
     let datum = literal_datum(lit_expr)?;
     let sig = compare_sig(op, family)?;
-    let constant = if family == CmpFamily::Time {
-        encode_time_literal(meta, &datum)?
-    } else {
-        encode_constant(&datum, family)?
+    let constant = match family {
+        CmpFamily::Time => encode_time_literal(meta, &datum)?,
+        CmpFamily::Duration => encode_duration_literal(meta, &datum)?,
+        _ => encode_constant(&datum, family)?,
     };
     Some(scalar_expr(
         sig,
@@ -525,6 +575,7 @@ fn encode_push_expr(info: &TableInfo, expr: &ExprNode) -> Option<TipbExpr> {
                 CmpFamily::Real => SIG_REAL_IS_NULL,
                 CmpFamily::Decimal => SIG_DECIMAL_IS_NULL,
                 CmpFamily::Time => SIG_TIME_IS_NULL,
+                CmpFamily::Duration => SIG_DURATION_IS_NULL,
                 CmpFamily::String => SIG_STRING_IS_NULL,
             };
             let inner = scalar_expr(sig, vec![encode_column_ref(index, meta)]);
@@ -997,6 +1048,70 @@ mod tests {
             lit(Datum::Bytes(b"2020-01-15T12:30:00Z".to_vec())),
         );
         assert!(encode_selection(&info, &zone).is_none());
+    }
+
+    #[test]
+    fn test_encode_selection_time() {
+        let mut info = test_table();
+        info.columns.push(sealdb_meta::model::ColumnInfo::new(
+            5,
+            4,
+            "tm",
+            sealdb_types::FieldType {
+                tp: TYPE_DURATION,
+                decimal: 3,
+                ..Default::default()
+            },
+        ));
+        let mut dur = sealdb_types::Time::new(0, 0, 0, 12, 30, 5);
+        dur.tp = TimeType::Time;
+        dur.micro = 250_000;
+        dur.fsp = 3;
+        let filter = binary(Op::Ge, col("tm"), lit(Datum::Time(dur)));
+        let sel = encode_selection(&info, &filter).expect("time predicate");
+        let root = &sel.conditions[0];
+        assert_eq!(root.sig, SIG_GE_DURATION);
+        assert_eq!(root.children[0].tp, EXPR_COLUMN_REF);
+        assert_eq!(root.children[1].tp, EXPR_MYSQL_DURATION);
+        let mut expected = Vec::new();
+        encode_int(&mut expected, dur.to_duration_nanos());
+        assert_eq!(root.children[1].val, expected);
+        assert_eq!(
+            root.children[1].field_type.as_ref().unwrap().tp,
+            i32::from(TYPE_DURATION)
+        );
+
+        // Negative durations round-trip through the signed nanosecond payload.
+        let mut neg = sealdb_types::Time::new(0, 0, 0, 1, 2, 3);
+        neg.tp = TimeType::Time;
+        neg.neg = true;
+        let neg_filter = binary(Op::Lt, col("tm"), lit(Datum::Time(neg)));
+        let sel = encode_selection(&info, &neg_filter).expect("negative time predicate");
+        let mut expected_neg = Vec::new();
+        encode_int(&mut expected_neg, -3_723_000_000_000);
+        assert_eq!(sel.conditions[0].children[1].val, expected_neg);
+        assert_eq!(sel.conditions[0].sig, SIG_LT_DURATION);
+
+        let is_null = ExprNode::IsNull(sealdb_parser::ast::expressions::IsNullExpr {
+            expr: Box::new(col("tm")),
+            not: true,
+        });
+        let sel = encode_selection(&info, &is_null).expect("time is not null");
+        assert_eq!(sel.conditions[0].sig, SIG_UNARY_NOT_INT);
+        assert_eq!(sel.conditions[0].children[0].sig, SIG_DURATION_IS_NULL);
+    }
+
+    #[test]
+    fn test_encode_selection_folded_datetime_datum() {
+        let info = test_table();
+        let mut dt = sealdb_types::Time::new(2020, 1, 15, 12, 30, 0);
+        dt.tp = TimeType::Datetime;
+        let filter = binary(Op::Le, col("dt"), lit(Datum::Time(dt)));
+        let sel = encode_selection(&info, &filter).expect("folded datetime predicate");
+        assert_eq!(sel.conditions[0].sig, SIG_LE_TIME);
+        let mut expected = Vec::new();
+        encode_uint(&mut expected, dt.to_packed_u64());
+        assert_eq!(sel.conditions[0].children[1].val, expected);
     }
 
     #[test]

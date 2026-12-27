@@ -1156,4 +1156,134 @@ mod tests {
             .expect("live unsigned selection scan");
         assert_eq!(decoded, vec![vec![Datum::U64(u64::MAX - 1)]]);
     }
+    #[test]
+    fn test_live_table_scan_duration_selection_if_available() {
+        let pd = vec!["127.0.0.1:2379".to_string()];
+        let storage = match TikvStorage::connect(&pd) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("skip live duration scan: {err}");
+                return;
+            }
+        };
+        let table_id = 9_400_000
+            + (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                % 1_000_000) as i64;
+        let keys = [
+            encode_row_key_with_handle(table_id, 1).as_bytes().to_vec(),
+            encode_row_key_with_handle(table_id, 2).as_bytes().to_vec(),
+        ];
+        let mut t1 = sealdb_types::Time::new(0, 0, 0, 1, 0, 0);
+        t1.tp = sealdb_types::TimeType::Time;
+        let mut t2 = sealdb_types::Time::new(0, 0, 0, 3, 0, 0);
+        t2.tp = sealdb_types::TimeType::Time;
+        let values = [
+            encode_row(&[1, 2], &[Datum::I64(1), Datum::Time(t1)]),
+            encode_row(&[1, 2], &[Datum::I64(2), Datum::Time(t2)]),
+        ];
+        let mut txn = storage.begin().expect("begin write txn");
+        for (k, v) in keys.iter().zip(values.iter()) {
+            txn.set(k, v).expect("set row");
+        }
+        txn.commit().expect("commit rows");
+        let start_ts = storage.current_timestamp().expect("fresh TSO");
+        let prefix = gen_table_record_prefix(table_id);
+        let mut start = prefix.as_bytes().to_vec();
+        start.extend_from_slice(&encode_int_handle(i64::MIN));
+        let end = next_prefix(prefix.as_bytes());
+        let cols = [
+            ColumnInfo {
+                column_id: 1,
+                tp: 8,
+                ..Default::default()
+            },
+            ColumnInfo {
+                column_id: 2,
+                tp: i32::from(sealdb_types::TYPE_DURATION),
+                columnlen: 10,
+                ..Default::default()
+            },
+        ];
+        let dur_type = || TipbFieldType {
+            tp: i32::from(sealdb_types::TYPE_DURATION),
+            flag: 0,
+            flen: 10,
+            decimal: 0,
+            collate: 63,
+            charset: String::new(),
+            elems: Vec::new(),
+        };
+        let bool_type = || TipbFieldType {
+            tp: 8,
+            flag: 0,
+            flen: 1,
+            decimal: 0,
+            collate: 63,
+            charset: String::new(),
+            elems: Vec::new(),
+        };
+        let mut col_val = Vec::new();
+        sealdb_util::codec::encode_int(&mut col_val, 1);
+        let mut const_val = Vec::new();
+        let mut bound = sealdb_types::Time::new(0, 0, 0, 2, 0, 0);
+        bound.tp = sealdb_types::TimeType::Time;
+        sealdb_util::codec::encode_int(&mut const_val, bound.to_duration_nanos());
+        let predicate = TipbExpr {
+            tp: 10000,
+            val: Vec::new(),
+            children: vec![
+                TipbExpr {
+                    tp: 201,
+                    val: col_val,
+                    children: Vec::new(),
+                    sig: 0,
+                    field_type: Some(dur_type()),
+                },
+                TipbExpr {
+                    tp: 103,
+                    val: const_val,
+                    children: Vec::new(),
+                    sig: 0,
+                    field_type: Some(dur_type()),
+                },
+            ],
+            sig: 115,
+            field_type: Some(bool_type()),
+        };
+        let data = encode_table_scan_dag(
+            start_ts,
+            table_id,
+            &cols,
+            &[0, 1],
+            Some(Selection {
+                conditions: vec![predicate],
+            }),
+            None,
+        );
+        let task = CopTask::dag(vec![KeyRange::new(start, end)], data, start_ts);
+        let resp = execute_cop_task_blocking(&pd, &task);
+        let mut cleanup = storage.begin().expect("begin cleanup txn");
+        for k in &keys {
+            cleanup.delete(k).expect("delete row");
+        }
+        cleanup.commit().expect("commit cleanup");
+        let ft = [
+            ColumnFt {
+                tp: 8,
+                ..Default::default()
+            },
+            ColumnFt {
+                tp: TYPE_DURATION,
+                flen: 10,
+                ..Default::default()
+            },
+        ];
+        let decoded = resp
+            .and_then(|r| decode_select_rows_typed(&r, &ft))
+            .expect("live duration selection scan");
+        assert_eq!(decoded, vec![vec![Datum::I64(1), Datum::Time(t1)]]);
+    }
 }
