@@ -1187,7 +1187,7 @@ manifest：`planner/core/issuetest/planner_issue` → `green`（green 236，R7 1
 
 1. R1–R7 与 D 共 246 套 `green` 已全部收口，`local` 冒烟 9 套随 `green+local` 门禁在 Mem + TiKV 双引擎零跳过通过（合计 255/255）。
 2. 工作区质量门禁已恢复：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 GitHub Actions `rust` job 的 fmt / clippy / test / green+local / SELECT 1 步骤全部启用。
-3. CI 侧后续工作：`oracle-smoke` 待接入 TiDB v8.5.8 checkout；S4 远端 Coprocessor DAG 属后续完整性波，其余风险项随 255 套全绿重新评估。
+3. Phase 0 已收口：`oracle-smoke` 已接入稀疏 TiDB v8.5.8 parser 检出，PD/TiKV 实集群客户端 spike 有书面结论，`parity_check.py --strict` 通过（188 条 Go 映射 + 61 条 `rust_only`）。后续进入 C6-A/B 语义与语句补齐；S4 远端 Coprocessor DAG 在 C6-C 继续深化（`cop-live-coverage` 缺口）。
 
 **备注（`planner/core/indexmerge_path` 历史 triage 记录，已于 2026-12-22 转绿，已用本地 TiDB v8.5.8 只读对拍确认）**
 
@@ -1214,11 +1214,11 @@ manifest：`planner/core/issuetest/planner_issue` → `green`（green 236，R7 1
 
 | 项 | 数值 |
 |---|---:|
-| Rust 源文件（pkg/cmd/tests/tools） | 276 |
+| Rust 源文件（pkg/cmd/tests/tools） | 302 |
 | Rust 代码行 | ~154,657 |
 | 集成测试输入 `t/**/*.test` | 255 |
 | 权威金样 `r/**/*.result` | 258 |
-| 包级对齐登记文件 | 178 |
+| 包级对齐登记文件 | 188（另有 61 条 `rust_only`） |
 
 ---
 
