@@ -1177,16 +1177,16 @@ manifest：`planner/core/issuetest/planner_issue` → `green`（green 236，R7 1
 | S2 | EXPLAIN 节点编号（`_N`）目前与 TiDB 的分配顺序不一致 | 所有 `desc/explain` 段 diff 的共同根因之一 | 按 TiDB `planID` 分配顺序重排 walk |
 | S3 | 优化器 hint 只覆盖 `TIDB_INLJ` / `INL_JOIN` / `MERGE_JOIN` / `INL_HASH_JOIN` 的最小闭环 | `TIDB_SMJ` / `TIDB_HJ` 的物理选择与有序索引扫描仍缺 | 补 hint → 物理算子映射（含 `keep order:true` 索引扫描） |
 | S4 | 远端 Coprocessor DAG 未落地（谓词在 scan 侧过滤） | 真集群下推路径不一致 | 后续完整性波 |
-| S5 | `local/agg` 冒烟金样因投影列名去反引号漂移而红 | 本地冒烟信号失真 | 待确认后由 `record` 流程重录（非 TiDB 语料） |
-| S6 | 30 套 pending 与 1 套 in_progress 体量大 | 进度曲线前慢后快 | 按波次批量吃同根因 |
+| S5 | `local/agg` 为本地冒烟套件（非 TiDB 语料），金样随投影列名规范化维护 | 不纳入 `green` 统计，但纳入 `green+local` 门禁 | 已随 `local` 9 套在 Mem + TiKV 稳定通过（255/255） |
+| S6 | 旧版遗留 30 套 pending 与 1 套 in_progress | 进度曲线前慢后快 | 已关闭：`pending=0 / in_progress=0 / deferred=0`（255 套全部通过） |
 
 ---
 
 ## 9. 下一步（有序队列）
 
-1. R2 已收口（`join_reorder_through_projection` 于本轮转绿，R2 22/22）；R7 已完成 110/110、pending 0，全部 TiDB 对齐波次（R1–R7 与 D）均已转绿。
-2. `planner/core/indexmerge_path` 已随本轮转绿（见 §4.28）；R7 余 6 套 pending：按「同一根因带绿多套」推进。
-3. R3 已收口（48/48）、R4 已收口（13/13）、R5 已收口（12/12）、R6 已收口（35/35）；TiFlash/MPP 已收口（D 2/2），全部 TiDB 语料波次均转绿，剩余仅 `local` 冒烟 9 套。
+1. R1–R7 与 D 共 246 套 `green` 已全部收口，`local` 冒烟 9 套随 `green+local` 门禁在 Mem + TiKV 双引擎零跳过通过（合计 255/255）。
+2. 工作区质量门禁已恢复：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 GitHub Actions `rust` job 的 fmt / clippy / test / green+local / SELECT 1 步骤全部启用。
+3. CI 侧后续工作：`oracle-smoke` 待接入 TiDB v8.5.8 checkout；S4 远端 Coprocessor DAG 属后续完整性波，其余风险项随 255 套全绿重新评估。
 
 **备注（`planner/core/indexmerge_path` 历史 triage 记录，已于 2026-12-22 转绿，已用本地 TiDB v8.5.8 只读对拍确认）**
 
