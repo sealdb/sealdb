@@ -51,6 +51,21 @@ impl ExecutorBuilder {
         // tracker: a tiny `tidb_mem_quota_query` cancels even a plan whose
         // tables are empty (TestCompileOutOfMemoryQuota).
         sealdb_expression::consume_query_mem(64)?;
+        // Planner lowers EXCEPT / INTERSECT into semi / anti-semi HashJoins and
+        // renders UNION chains as Union nodes. Build the whole set-op body from
+        // its AST arms so each arm executes against its own SELECT statement,
+        // while keeping outer Sort / TopN / Limit wrappers.
+        if let Statement::SetOpr(set) = stmt
+            && !matches!(
+                plan,
+                PhysicalPlan::Sort { .. }
+                    | PhysicalPlan::TopN { .. }
+                    | PhysicalPlan::Limit { .. }
+                    | PhysicalPlan::TableDual { .. }
+            )
+        {
+            return Self::build_set_op_exec(set, domain, current_db, txn);
+        }
         match plan {
             PhysicalPlan::DDL { .. } => Ok(Box::new(DDLExec::new(
                 domain,
@@ -1762,28 +1777,19 @@ impl ExecutorBuilder {
                 right_table,
                 est_rows: _,
                 on,
-            } => {
-                // Planner lowers EXCEPT / INTERSECT to anti/semi HashJoins.
-                // Execute them through the set-op executor so each arm builds
-                // against its own SELECT statement rather than the top-level
-                // SetOpr statement.
-                if let Statement::SetOpr(set) = stmt {
-                    return Self::build_set_op_exec(set, domain, current_db, txn);
-                }
-                Self::build_hash_join(
-                    *tp,
-                    left,
-                    right,
-                    left_table,
-                    right_table,
-                    on,
-                    false,
-                    stmt,
-                    domain,
-                    current_db,
-                    txn,
-                )
-            }
+            } => Self::build_hash_join(
+                *tp,
+                left,
+                right,
+                left_table,
+                right_table,
+                on,
+                false,
+                stmt,
+                domain,
+                current_db,
+                txn,
+            ),
             // MergeJoin executes as HashJoin; EXPLAIN already labeled MergeJoin.
             PhysicalPlan::MergeJoin {
                 left,
