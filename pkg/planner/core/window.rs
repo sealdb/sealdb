@@ -690,14 +690,22 @@ fn maybe_index_for_window(
     current_db: &str,
     keys: &[String],
 ) -> (PhysicalPlan, bool) {
-    let (table, partitions, row_count, pushed, existing_index) = match &child {
+    let (table, partitions, row_count, pushed, existing_index, has_range_scan) = match &child {
         PhysicalPlan::TableReader {
             table,
             partitions,
             row_count,
             pushed,
+            range_scan,
             ..
-        } => (table, partitions, row_count, pushed, None),
+        } => (
+            table,
+            partitions,
+            row_count,
+            pushed,
+            None,
+            range_scan.is_some(),
+        ),
         PhysicalPlan::IndexReader {
             table,
             partitions,
@@ -705,7 +713,14 @@ fn maybe_index_for_window(
             pushed,
             index,
             ..
-        } => (table, partitions, row_count, pushed, Some(index.as_str())),
+        } => (
+            table,
+            partitions,
+            row_count,
+            pushed,
+            Some(index.as_str()),
+            false,
+        ),
         _ => return (child, false),
     };
     let Some(from) = &select.from else {
@@ -769,8 +784,9 @@ fn maybe_index_for_window(
     }
     // A clustered table scan yields handle order, so when the window keys are
     // a prefix of the clustered handle the table scan already supplies them
-    // (no Sort and no covering secondary index needed).
-    if handle_orders_window(info, keys) {
+    // (no Sort and no covering secondary index needed). A decided key range
+    // (`TableRangeScan`) is not treated as an ordered window source by TiDB.
+    if handle_orders_window(info, keys) && !has_range_scan {
         let mut ordered_child = child.clone();
         if let PhysicalPlan::TableReader { keep_order, .. } = &mut ordered_child {
             *keep_order = true;
