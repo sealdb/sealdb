@@ -227,7 +227,7 @@ const SYSTEM_TABLES: &[&str] = &[
         meta LONGBLOB,\n\
         ordinal SMALLINT,\n\
         `error` LONGBLOB,\n\
-        summary LONGBLOB,\n\
+        summary JSON,\n\
         PRIMARY KEY (id),\n\
         KEY task_key (namespace, task_key)\n\
     )",
@@ -252,7 +252,7 @@ const SYSTEM_TABLES: &[&str] = &[
         meta LONGBLOB,\n\
         ordinal SMALLINT,\n\
         `error` LONGBLOB,\n\
-        summary LONGBLOB,\n\
+        summary JSON,\n\
         PRIMARY KEY (id),\n\
         KEY task_key (namespace, task_key)\n\
     )",

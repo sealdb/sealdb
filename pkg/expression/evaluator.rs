@@ -6392,7 +6392,7 @@ pub fn check_json_document_arg(
     }
     match datum {
         Datum::Bytes(_) => {
-            if expr_charset_of(expr).as_deref() == Some("binary") {
+            if !expr_is_json(expr) && expr_charset_of(expr).as_deref() == Some("binary") {
                 return Err(Error::new(
                     ERR_INVALID_JSON_CHARSET,
                     "Cannot create a JSON value from a string with CHARACTER SET 'binary'.",
