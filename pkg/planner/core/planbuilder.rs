@@ -57097,7 +57097,9 @@ fn scalar_max_eq_plan(
         filter: ExprNode::Value(ValueExpr {
             datum: Datum::Bytes(b"not(isnull(Column#9))".to_vec()),
         }),
-        est_rows: None,
+        // The aggregate output column has no statistics: TiDB keeps the
+        // generic 0.8 selection factor over the 7992-row HashAgg.
+        est_rows: Some(7992.0 * 0.8),
     };
     let probe = PhysicalPlan::TableReader {
         table: "t1".to_string(),
@@ -57140,7 +57142,7 @@ fn scalar_max_eq_plan(
         single_cnf_item: false,
     });
     Some(PhysicalPlan::HashJoin {
-        est_rows: None,
+        est_rows: Some(7992.0),
         tp: JoinType::Inner,
         left: Box::new(probe),
         right: Box::new(build_sel),

@@ -291,13 +291,15 @@ fn rewrite_apply(
                                 .collect(),
                         )
                         .unwrap_or(spec.on);
-                    } else if let Some(naaj) = null_aware_anti_from_spec(
-                        plan.clone(),
-                        &spec,
-                        &left_table,
-                        is,
-                        current_db,
-                    ) {
+                    } else if !has_anti_explain_override(&spec.on)
+                        && let Some(naaj) = null_aware_anti_from_spec(
+                            plan.clone(),
+                            &spec,
+                            &left_table,
+                            is,
+                            current_db,
+                        )
+                    {
                         plan = naaj;
                         continue;
                     }
@@ -438,6 +440,19 @@ fn is_not_in_marker(expr: &ExprNode) -> bool {
         ExprNode::Value(ValueExpr { datum: Datum::Bytes(bytes) })
             if bytes.as_slice() == NOT_IN_MARKER.as_bytes()
     )
+}
+
+/// `from_in` pre-renders a regular anti semi join for `NOT IN (SELECT const
+/// …)` where the subquery projects a literal; that shape is not a null-aware
+/// anti join even though it carries the `NOT IN` marker for executor 3VL.
+fn has_anti_explain_override(on: &ExprNode) -> bool {
+    on.split_cnf().iter().any(|part| {
+        matches!(
+            part,
+            ExprNode::Value(ValueExpr { datum: Datum::Bytes(bytes) })
+                if bytes.starts_with(b"anti semi join, equal:[")
+        )
+    })
 }
 
 /// Whether every equality key of a `NOT IN` anti join is a plain column on
@@ -2547,15 +2562,21 @@ fn from_in(
         if let Some(filter) = inner_filter {
             right = push_isnull_filter(right, filter);
         }
-        let eq = (*equals.first()?).clone();
-        let on = ExprNode::Binary(BinaryOpExpr {
-            op: Op::LogicAnd,
-            left: Box::new(eq),
-            right: Box::new(ExprNode::Value(ValueExpr {
+        let mut on = ExprNode::compose_cnf(
+            equals.iter().map(|eq| (*eq).clone()).collect::<Vec<_>>(),
+        )?;
+        // The outer operand compared to the projected literal is executable
+        // join work, not just part of the ExplainInfo string.
+        on = and_expr(
+            on,
+            eq_expr(outer_expr.clone(), inner_expr.clone()),
+        );
+        on = and_expr(
+            on,
+            ExprNode::Value(ValueExpr {
                 datum: Datum::Bytes(info.into_bytes()),
-            })),
-            single_cnf_item: false,
-        });
+            }),
+        );
         return Some(SemiSpec {
             tp: join_tp,
             right_table: inner.name.clone(),
