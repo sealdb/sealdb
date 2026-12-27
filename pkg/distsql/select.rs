@@ -42,6 +42,7 @@ mod tests {
             column_id: 1,
             tp: 8,
             pk_handle: true,
+            ..Default::default()
         }];
         let tasks =
             build_table_select_tasks(&[], 7, 99, &cols, &[0], &[0x74], &[0x75], None, Some(5))

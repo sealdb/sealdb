@@ -63,11 +63,20 @@ struct CopRequest {
     start_ts: u64,
 }
 
+/// Minimal `errorpb.Error` (message is tag 1).
+#[derive(Clone, PartialEq, Message)]
+struct RegionError {
+    #[prost(string, tag = "1")]
+    message: String,
+}
+
 /// `coprocessor.Response` (data + errors only).
 #[derive(Clone, PartialEq, Message)]
 struct CopResponse {
     #[prost(bytes = "vec", tag = "1")]
     data: Vec<u8>,
+    #[prost(message, optional, tag = "2")]
+    region_error: Option<RegionError>,
     #[prost(string, tag = "4")]
     other_error: String,
 }
@@ -386,6 +395,12 @@ async fn execute_cop_range(
         .await
         .map_err(map_status)?
         .into_inner();
+    if let Some(region_err) = &resp.region_error {
+        return Err(Error::new(
+            ERR_UNKNOWN_ERROR,
+            format!("coprocessor region error: {}", region_err.message),
+        ));
+    }
     if !resp.other_error.is_empty() {
         return Err(Error::new(
             ERR_UNKNOWN_ERROR,
@@ -462,6 +477,12 @@ async fn execute_cop_on_store(task: &BatchCopTask, range: &KeyRange) -> Result<S
         .await
         .map_err(map_status)?
         .into_inner();
+    if let Some(region_err) = &resp.region_error {
+        return Err(Error::new(
+            ERR_UNKNOWN_ERROR,
+            format!("coprocessor region error: {}", region_err.message),
+        ));
+    }
     if !resp.other_error.is_empty() {
         return Err(Error::new(
             ERR_UNKNOWN_ERROR,
@@ -532,27 +553,78 @@ impl TikvCopClient {
 mod tests {
     use super::*;
     use crate::copr::KeyRange;
-    use crate::copr::dag::{ColumnInfo, encode_table_scan_dag};
+    use crate::copr::dag::{ColumnInfo, decode_select_rows, encode_table_scan_dag};
     use crate::copr::task::CopTask;
+    use crate::driver::TikvStorage;
+    use sealdb_kv::Storage;
+    use sealdb_tablecodec::{
+        encode_int_handle, encode_row, encode_row_key_with_handle, gen_table_record_prefix,
+        next_prefix,
+    };
+    use sealdb_types::Datum;
 
-    #[tokio::test]
-    async fn test_execute_cop_task_if_available() {
+    #[test]
+    fn test_execute_cop_task_if_available() {
         let pd = vec!["127.0.0.1:2379".to_string()];
+        let storage = match TikvStorage::connect(&pd) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("skip live cop rpc: {err}");
+                return;
+            }
+        };
+        let table_id = 9_000_000
+            + (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                % 1_000_000) as i64;
+        let keys = [
+            encode_row_key_with_handle(table_id, 1).as_bytes().to_vec(),
+            encode_row_key_with_handle(table_id, 2).as_bytes().to_vec(),
+        ];
+        let values = [
+            encode_row(&[1], &[Datum::I64(42)]),
+            encode_row(&[1], &[Datum::I64(43)]),
+        ];
+        let mut txn = storage.begin().expect("begin write txn");
+        for (k, v) in keys.iter().zip(values.iter()) {
+            txn.set(k, v).expect("set row");
+        }
+        txn.commit().expect("commit rows");
+        let start_ts = storage.current_timestamp().expect("fresh TSO");
+        let prefix = gen_table_record_prefix(table_id);
+        let mut start = prefix.as_bytes().to_vec();
+        start.extend_from_slice(&encode_int_handle(i64::MIN));
+        let end = next_prefix(prefix.as_bytes());
         let cols = [ColumnInfo {
             column_id: 1,
             tp: 8,
-            pk_handle: true,
+            ..Default::default()
         }];
-        let data = encode_table_scan_dag(1, 1, &cols, &[0], None, Some(1));
-        let task = CopTask::dag(vec![KeyRange::new(b"t".to_vec(), b"u".to_vec())], data, 1);
-        match execute_cop_task(&pd, &task).await {
-            Ok(resp) => {
-                // Empty table / no rows is fine; presence of a response proves RPC.
-                let _ = resp;
-            }
-            Err(err) => {
-                eprintln!("skip cop rpc: {err}");
-            }
+        let scan = |limit: Option<u64>| {
+            let data = encode_table_scan_dag(start_ts, table_id, &cols, &[0], None, limit);
+            let task = CopTask::dag(
+                vec![KeyRange::new(start.clone(), end.clone())],
+                data,
+                start_ts,
+            );
+            execute_cop_task_blocking(&pd, &task).and_then(|resp| decode_select_rows(&resp, &[8]))
+        };
+        let all = scan(None);
+        let limited = scan(Some(1));
+        let mut cleanup = storage.begin().expect("begin cleanup txn");
+        for k in &keys {
+            cleanup.delete(k).expect("delete row");
         }
+        cleanup.commit().expect("commit cleanup");
+        assert_eq!(
+            all.expect("live full TableScan"),
+            vec![vec![Datum::I64(42)], vec![Datum::I64(43)]]
+        );
+        assert_eq!(
+            limited.expect("live limited TableScan"),
+            vec![vec![Datum::I64(42)]]
+        );
     }
 }

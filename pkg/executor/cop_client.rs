@@ -10,8 +10,13 @@ use sealdb_store::{
     ColumnInfo, CopTask, KeyRange, MppClient, SelectResponse, build_table_scan_tasks,
     decode_select_rows, pd_endpoints,
 };
-use sealdb_tablecodec::{gen_table_record_prefix, next_prefix};
-use sealdb_types::Datum;
+use sealdb_tablecodec::{encode_int_handle, gen_table_record_prefix, next_prefix};
+use sealdb_types::field_type::TYPE_NEW_DATE;
+use sealdb_types::{
+    Datum, TYPE_BLOB, TYPE_DATE, TYPE_DATETIME, TYPE_DOUBLE, TYPE_FLOAT, TYPE_INT24, TYPE_LONG,
+    TYPE_LONG_BLOB, TYPE_LONG_LONG, TYPE_MEDIUM_BLOB, TYPE_SHORT, TYPE_TIMESTAMP, TYPE_TINY,
+    TYPE_TINY_BLOB, TYPE_VAR_STRING, TYPE_VARCHAR, TYPE_YEAR,
+};
 
 /// Build Region-split TableScan CopTasks for a physical table id.
 pub(crate) fn build_table_cop_tasks(
@@ -19,8 +24,14 @@ pub(crate) fn build_table_cop_tasks(
     physical_id: i64,
     start_ts: u64,
 ) -> Result<Vec<CopTask>> {
-    let start = gen_table_record_prefix(physical_id);
-    let end = next_prefix(start.as_bytes());
+    let prefix = gen_table_record_prefix(physical_id);
+    // TiKV's TableScan requires record-key bounds: the bare `_r` prefix is
+    // treated as an invalid handle bound and silently yields no rows. Use
+    // EncodeInt(MinInt64) (8 zero bytes) as the inclusive lower bound, matching
+    // TiDB's `ranger.FullIntRange` -> `TableRangesToKVRanges`.
+    let mut start = prefix.as_bytes().to_vec();
+    start.extend_from_slice(&encode_int_handle(i64::MIN));
+    let end = next_prefix(prefix.as_bytes());
     let handle_id = info.handle_column().map(|c| c.id);
     let columns: Vec<ColumnInfo> = info
         .columns
@@ -28,7 +39,12 @@ pub(crate) fn build_table_cop_tasks(
         .map(|c| ColumnInfo {
             column_id: c.id,
             tp: i32::from(c.field_type.tp),
+            columnlen: c.field_type.flen,
+            decimal: c.field_type.decimal,
+            flag: c.field_type.flag as i32,
+            elems: c.field_type.elems.clone().unwrap_or_default(),
             pk_handle: info.pk_is_handle && handle_id == Some(c.id),
+            ..Default::default()
         })
         .collect();
     let offsets: Vec<i64> = (0..columns.len() as i64).collect();
@@ -38,7 +54,7 @@ pub(crate) fn build_table_cop_tasks(
         physical_id,
         &columns,
         &offsets,
-        start.as_bytes(),
+        &start,
         &end,
         None,
         None,
@@ -198,12 +214,48 @@ fn try_mpp_or_batch(
     rows_from_select_response(resp, info, physical_id)
 }
 
+/// Column types whose TypeDefault payload decodes losslessly in SealDB.
+///
+/// Decimal (TiDB binary `EncodeDecimal`), ENUM/SET (label lookup needs schema
+/// elems), BIT/JSON, TIME durations, and CHAR (PAD SPACE trimming) still take
+/// the local KV scan path until their wire decoders are added.
+fn remote_table_scan_type_supported(tp: u8) -> bool {
+    matches!(
+        tp,
+        TYPE_TINY
+            | TYPE_SHORT
+            | TYPE_INT24
+            | TYPE_LONG
+            | TYPE_LONG_LONG
+            | TYPE_FLOAT
+            | TYPE_DOUBLE
+            | TYPE_YEAR
+            | TYPE_DATE
+            | TYPE_NEW_DATE
+            | TYPE_DATETIME
+            | TYPE_TIMESTAMP
+            | TYPE_VARCHAR
+            | TYPE_VAR_STRING
+            | TYPE_BLOB
+            | TYPE_TINY_BLOB
+            | TYPE_MEDIUM_BLOB
+            | TYPE_LONG_BLOB
+    )
+}
+
 /// Try remote Cop / BatchCop / MPP + tipb TypeDefault decode; `None` → local KV.
 pub(crate) fn try_execute_cop_tasks_remote(
     info: &TableInfo,
     physical_id: i64,
     tasks: &[CopTask],
 ) -> Option<Vec<ScannedRow>> {
+    if !info
+        .columns
+        .iter()
+        .all(|c| remote_table_scan_type_supported(c.field_type.tp))
+    {
+        return None;
+    }
     // Prefer MPP / BatchCop when requested; fall through to Cop RPC on failure.
     if (mpp_enabled() || batch_cop_enabled())
         && let Some(rows) = try_mpp_or_batch(info, physical_id, tasks)

@@ -22,3 +22,6 @@ serde_json.workspace = true
 tikv-client.workspace = true
 tokio.workspace = true
 tonic.workspace = true
+
+[dev-dependencies]
+sealdb-tablecodec.workspace = true

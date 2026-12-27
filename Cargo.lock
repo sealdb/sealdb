@@ -2343,6 +2343,7 @@ dependencies = [
  "sealdb-config",
  "sealdb-errno",
  "sealdb-kv",
+ "sealdb-tablecodec",
  "sealdb-types",
  "sealdb-util",
  "serde",

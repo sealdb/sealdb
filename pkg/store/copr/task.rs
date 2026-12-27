@@ -74,6 +74,7 @@ mod tests {
             column_id: 1,
             tp: 8,
             pk_handle: true,
+            ..Default::default()
         }];
         let tasks =
             build_table_scan_tasks(&[], 1, 10, &cols, &[0], b"t", b"u", None, None).unwrap();

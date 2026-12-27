@@ -4,7 +4,8 @@
 
 use prost::Message;
 use sealdb_errno::{ERR_UNKNOWN_ERROR, Error, Result};
-use sealdb_types::Datum;
+use sealdb_types::field_type::TYPE_NEW_DATE;
+use sealdb_types::{Datum, TYPE_DATE, TYPE_DATETIME, TYPE_TIMESTAMP, TYPE_YEAR, Time, TimeType};
 use sealdb_util::codec::{decode_one, encode_value};
 
 /// TiDB / TiKV Coprocessor request type for a tipb DAG.
@@ -41,6 +42,16 @@ pub struct ColumnInfo {
     pub column_id: i64,
     #[prost(int32, tag = "2")]
     pub tp: i32,
+    #[prost(int32, tag = "3")]
+    pub collation: i32,
+    #[prost(int32, tag = "4")]
+    pub columnlen: i32,
+    #[prost(int32, tag = "5")]
+    pub decimal: i32,
+    #[prost(int32, tag = "6")]
+    pub flag: i32,
+    #[prost(string, repeated, tag = "7")]
+    pub elems: Vec<String>,
     #[prost(bool, tag = "21")]
     pub pk_handle: bool,
 }
@@ -237,11 +248,42 @@ pub fn decode_default_rows(rows_data: &[u8], col_count: usize) -> Result<Vec<Vec
     Ok(rows)
 }
 
+/// Coerce a wire-decoded datum into the column's logical datum kind.
+///
+/// TypeDefault/TypeChunk encode temporal columns as packed `uint64` values
+/// (TiDB `EncodeValue` writes `uintFlag` + `EncodeUint(ToPackedUint())`), while
+/// the executor expects `Datum::Time` so comparisons and display use the
+/// column's temporal type. YEAR likewise travels as an integer.
+fn coerce_datum(tp: u8, datum: Datum) -> Datum {
+    match (tp, datum) {
+        (TYPE_DATE | TYPE_NEW_DATE | TYPE_DATETIME | TYPE_TIMESTAMP, Datum::U64(v)) => {
+            let mut t = Time::from_packed_u64(v);
+            t.tp = match tp {
+                TYPE_DATE | TYPE_NEW_DATE => TimeType::Date,
+                TYPE_TIMESTAMP => TimeType::Timestamp,
+                _ => TimeType::Datetime,
+            };
+            Datum::Time(t)
+        }
+        (TYPE_YEAR, Datum::U64(v)) => Datum::Year(v as i64),
+        (TYPE_YEAR, Datum::I64(v)) => Datum::Year(v),
+        (_, other) => other,
+    }
+}
+
 /// Decode SelectResponse rows. `col_tps` is MySQL type codes (one per column).
 ///
 /// Dispatches on `encode_type`: TypeDefault uses EncodeValue stream; TypeChunk
 /// uses columnar tipb chunk codec. TypeCHBlock is unsupported.
 pub fn decode_select_rows(resp: &SelectResponse, col_tps: &[u8]) -> Result<Vec<Vec<Datum>>> {
+    let mapped = |mut row: Vec<Datum>| {
+        for (i, datum) in row.iter_mut().enumerate() {
+            let tp = col_tps.get(i).copied().unwrap_or_default();
+            let owned = std::mem::replace(datum, Datum::Null);
+            *datum = coerce_datum(tp, owned);
+        }
+        row
+    };
     match resp.encode_type {
         x if x == EncodeType::TypeCHBlock as i32 => Err(Error::new(
             ERR_UNKNOWN_ERROR,
@@ -250,7 +292,8 @@ pub fn decode_select_rows(resp: &SelectResponse, col_tps: &[u8]) -> Result<Vec<V
         x if x == EncodeType::TypeChunk as i32 => {
             let mut out = Vec::new();
             for chunk in &resp.chunks {
-                out.extend(sealdb_util::chunk::decode_chunk(col_tps, &chunk.rows_data)?);
+                let rows = sealdb_util::chunk::decode_chunk(col_tps, &chunk.rows_data)?;
+                out.extend(rows.into_iter().map(mapped));
             }
             Ok(out)
         }
@@ -258,7 +301,8 @@ pub fn decode_select_rows(resp: &SelectResponse, col_tps: &[u8]) -> Result<Vec<V
             // TypeDefault (0) and unknown → EncodeValue layout.
             let mut out = Vec::new();
             for chunk in &resp.chunks {
-                out.extend(decode_default_rows(&chunk.rows_data, col_tps.len())?);
+                let rows = decode_default_rows(&chunk.rows_data, col_tps.len())?;
+                out.extend(rows.into_iter().map(mapped));
             }
             Ok(out)
         }
@@ -310,6 +354,7 @@ mod tests {
             column_id: 1,
             tp: 8,
             pk_handle: true,
+            ..Default::default()
         }];
         let bytes = encode_table_scan_dag(42, 100, &cols, &[0], None, Some(10));
         let dag = DagRequest::decode(bytes.as_slice()).unwrap();
@@ -358,6 +403,20 @@ mod tests {
         let wire = resp.encode_to_vec();
         let parsed = decode_select_response(&wire).unwrap();
         assert_eq!(decode_select_rows(&parsed, &tps).unwrap(), rows);
+    }
+
+    #[test]
+    fn test_default_date_and_year_coercion() {
+        let mut date = Time::new(1991, 9, 6, 0, 0, 0);
+        date.tp = TimeType::Date;
+        let packed = date.to_packed_u64();
+        let rows = vec![vec![Datum::U64(packed), Datum::U64(2024), Datum::I64(-5)]];
+        let resp = encode_select_response(&rows);
+        let tps = [TYPE_DATE, TYPE_YEAR, sealdb_types::TYPE_LONG_LONG];
+        let decoded = decode_select_rows(&resp, &tps).unwrap();
+        assert_eq!(decoded[0][0], Datum::Time(date));
+        assert_eq!(decoded[0][1], Datum::Year(2024));
+        assert_eq!(decoded[0][2], Datum::I64(-5));
     }
 
     #[test]

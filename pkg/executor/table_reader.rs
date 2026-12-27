@@ -263,14 +263,24 @@ pub(crate) fn scan_table_in_txn(
 ) -> Result<Vec<ScannedRow>> {
     {
         let mut rows = Vec::new();
-        let start_ts = 0;
+        // Remote Cop RPC reads a committed snapshot at this transaction's TSO;
+        // only use it for read-only table scans whose row handle is stored in
+        // the row itself (clustered PK), otherwise keep the local scan path
+        // that reads the transaction's pending write overlay and real handles.
+        let start_ts = txn.start_timestamp().unwrap_or(0);
+        let remote_allowed = lock == RowLock::None
+            && txn.dirty_keys().is_empty()
+            && (info.pk_is_handle || info.common_handle);
         for physical_id in physical_ids {
             // DistSQL / Cop scheduling: Region-split tipb TableScan tasks, then
-            // local KV execute (tipb chunk decode from TiKV RPC still deferred).
+            // remote TiKV Coprocessor RPC or local KV execute.
             let tasks = crate::cop_client::build_table_cop_tasks(info, *physical_id, start_ts)?;
-            if let Some(remote) =
+            let remote = if remote_allowed {
                 crate::cop_client::try_execute_cop_tasks_remote(info, *physical_id, &tasks)
-            {
+            } else {
+                None
+            };
+            if let Some(remote) = remote {
                 rows.extend(remote);
             } else {
                 rows.extend(crate::cop_client::execute_cop_tasks_locally(

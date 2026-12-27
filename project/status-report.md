@@ -1177,7 +1177,7 @@ manifest：`planner/core/issuetest/planner_issue` → `green`（green 236，R7 1
 | S1 | 本地 PD/TiKV 会被沙箱网络限制打死（`Operation not permitted`） | TiKV Gate B 无法复验 | 启动集群时使用完整权限；状态用 `run_local_pd_tikv.sh status` 先探活 |
 | S2 | EXPLAIN 节点编号（`_N`）目前与 TiDB 的分配顺序不一致 | 所有 `desc/explain` 段 diff 的共同根因之一 | 按 TiDB `planID` 分配顺序重排 walk |
 | S3 | 优化器 hint 只覆盖 `TIDB_INLJ` / `INL_JOIN` / `MERGE_JOIN` / `INL_HASH_JOIN` 的最小闭环 | `TIDB_SMJ` / `TIDB_HJ` 的物理选择与有序索引扫描仍缺 | 补 hint → 物理算子映射（含 `keep order:true` 索引扫描） |
-| S4 | 远端 Coprocessor DAG 未落地（谓词在 scan 侧过滤） | 真集群下推路径不一致 | 后续完整性波 |
+| S4 | 远端 Coprocessor DAG 仅覆盖 TableScan/Limit：`SEALDB_USE_COP_RPC=1` 下聚簇 PK 只读表扫描已走 TiKV 实集群 DAG，谓词仍在 scan 后过滤；DECIMAL/ENUM/SET/JSON/BIT/TIME/CHAR 列暂回退本地扫描 | 真集群下推覆盖率仍有限 | C6-C 继续补类型解码与 Selection/Agg 下推 |
 | S5 | `local/agg` 为本地冒烟套件（非 TiDB 语料），金样随投影列名规范化维护 | 不纳入 `green` 统计，但纳入 `green+local` 门禁 | 已随 `local` 9 套在 Mem + TiKV 稳定通过（255/255） |
 | S6 | 旧版遗留 30 套 pending 与 1 套 in_progress | 进度曲线前慢后快 | 已关闭：`pending=0 / in_progress=0 / deferred=0`（255 套全部通过） |
 
@@ -1187,7 +1187,7 @@ manifest：`planner/core/issuetest/planner_issue` → `green`（green 236，R7 1
 
 1. R1–R7 与 D 共 246 套 `green` 已全部收口，`local` 冒烟 9 套随 `green+local` 门禁在 Mem + TiKV 双引擎零跳过通过（合计 255/255）。
 2. 工作区质量门禁已恢复：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 GitHub Actions `rust` job 的 fmt / clippy / test / green+local / SELECT 1 步骤全部启用。
-3. Phase 0 已收口：`oracle-smoke` 已接入稀疏 TiDB v8.5.8 parser 检出，PD/TiKV 实集群客户端 spike 有书面结论，`parity_check.py --strict` 通过（188 条 Go 映射 + 61 条 `rust_only`）。后续进入 C6-A/B 语义与语句补齐；S4 远端 Coprocessor DAG 在 C6-C 继续深化（`cop-live-coverage` 缺口）。
+3. Phase 0 已收口：`oracle-smoke` 已接入稀疏 TiDB v8.5.8 parser 检出，PD/TiKV 实集群客户端 spike 有书面结论，`parity_check.py --strict` 通过（188 条 Go 映射 + 61 条 `rust_only`）。后续进入 C6-A/B 语义与语句补齐；S4 远端 Coprocessor DAG 在 C6-C 继续深化（`cop-live-coverage` 缺口）。<br>**C6-C 进展**：TableScan KeyRange 改用 `EncodeInt(MinInt64)` 记录键下界，TypeDefault/TypeChunk 解码补 DATE/DATETIME/TIMESTAMP/YEAR 类型还原，`ColumnInfo` 透传 `flag/decimal/columnlen/elems`；`SEALDB_USE_COP_RPC=1` 下 TiKV 实集群验证 `executor/aggregate` 与 `local/{basic,predicate,agg,dml}` 全部通过，`sealdb-store` 33 项单测含 live Cop RPC 全过。
 
 **备注（`planner/core/indexmerge_path` 历史 triage 记录，已于 2026-12-22 转绿，已用本地 TiDB v8.5.8 只读对拍确认）**
 
