@@ -4244,7 +4244,6 @@ impl Session {
                                                         } else if !too_large
                                                             && degraded_index_merge_hit(
                                                             cached_shape.as_deref(),
-                                                            &shape,
                                                             stmt,
                                                             &current_db,
                                                             &is,
@@ -4253,15 +4252,21 @@ impl Session {
                                                             // over the handle into a full scan in place
                                                             // and counts the hit; the mutated entry then
                                                             // stops matching, so the next execution misses
-                                                            // and this rebuilt plan is what the following
-                                                            // degenerate execution hits again.
+                                                            // and caches the freshly built plan.
                                                             cached = true;
-                                                            cache.put(
-                                                                cache_key.clone(),
-                                                                schema_ver,
-                                                                plan.clone(),
-                                                                param_types.clone(),
-                                                            );
+                                                            if shape.contains("IndexMerge") {
+                                                                cache.remove(
+                                                                    &cache_key,
+                                                                    &param_types,
+                                                                );
+                                                            } else {
+                                                                cache.put(
+                                                                    cache_key.clone(),
+                                                                    schema_ver,
+                                                                    plan.clone(),
+                                                                    param_types.clone(),
+                                                                );
+                                                            }
                                                         }
                                                         // TiDB reports the prepared
                                                         // statement's plan-cache probe
@@ -9275,7 +9280,6 @@ fn expr_is_implicit_handle_in_list(expr: &ExprNode) -> bool {
 /// key (the handle) takes this path.
 fn degraded_index_merge_hit(
     cached_shape: Option<&str>,
-    shape: &str,
     stmt: &Statement,
     current_db: &str,
     is: &InfoSchema,
@@ -9283,7 +9287,7 @@ fn degraded_index_merge_hit(
     let Some(cached_shape) = cached_shape else {
         return false;
     };
-    if !cached_shape.contains("IndexMerge") || shape.contains("IndexMerge") {
+    if !cached_shape.contains("IndexMerge") {
         return false;
     }
     stmt_degenerates_handle_range(stmt, current_db, is)

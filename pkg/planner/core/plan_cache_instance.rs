@@ -76,6 +76,13 @@ impl InstancePlanCache {
         cache.put(key, PlanCacheValue::new(schema_ver, plan, param_types));
     }
 
+    /// Drop the cached plan for `key` that accepts `param_types`
+    /// (TiDB `Delete` of a single plan-cache entry).
+    pub fn remove(&self, key: &str, param_types: &[ParamTypeSig]) {
+        let mut cache = self.inner.lock().expect("instance plan cache lock");
+        cache.remove(key, param_types);
+    }
+
     /// Test / metrics hook: number of successful [`Self::get`] hits.
     pub fn hit_count(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)

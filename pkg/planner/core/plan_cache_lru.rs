@@ -79,6 +79,25 @@ impl LRUPlanCache {
         self.map.insert(key, vec![value]);
     }
 
+    /// Drop the entry of bucket `key` compatible with `param_types`
+    /// (TiDB `Delete` of a single plan-cache entry).
+    pub fn remove(&mut self, key: &str, param_types: &[ParamTypeSig]) {
+        let Some(bucket) = self.map.get_mut(key) else {
+            return;
+        };
+        let before = bucket.len();
+        bucket.retain(|value| !value.accepts(param_types));
+        if bucket.len() == before {
+            return;
+        }
+        if bucket.is_empty() {
+            self.map.remove(key);
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
