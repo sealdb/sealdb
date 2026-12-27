@@ -25264,6 +25264,10 @@ fn source_charset_introducers(source: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
+        if matches!(bytes[i], b'\'' | b'"' | b'`') {
+            i = skip_quoted(bytes, i);
+            continue;
+        }
         if bytes[i] == b'_' && (i == 0 || !ident(bytes[i - 1])) {
             let start = i + 1;
             let mut j = start;
