@@ -5183,6 +5183,16 @@ fn wrap_join_keys(expr: ExprNode, scope: &CollationScope) -> Result<ExprNode> {
         ExprNode::Binary(mut binary) => {
             binary.left = Box::new(wrap_join_keys(*binary.left, scope)?);
             binary.right = Box::new(wrap_join_keys(*binary.right, scope)?);
+            // Boolean connectives carry their own conjuncts; each child already
+            // got the key/treatment it needs. Folding the connective itself
+            // would rewrap a key equality into `__STR_CMP`, which the hash join
+            // cannot split into hash keys.
+            if matches!(
+                binary.op,
+                sealdb_parser::opcode::Op::LogicAnd | sealdb_parser::opcode::Op::LogicOr
+            ) {
+                return Ok(ExprNode::Binary(binary));
+            }
             if matches!(
                 binary.op,
                 sealdb_parser::opcode::Op::Eq | sealdb_parser::opcode::Op::NullSafeEq

@@ -1076,9 +1076,10 @@ impl PlanBuilder {
                     // A multi-partition read returns rows partition by partition,
                     // so its output is not globally handle-ordered.
                     let order_by_is_handle = order_by_handle(select, Some(&plan), is, current_db);
-                    let handle_order_desc = plan_has_table_reader(&plan)
-                        .then_some(order_by_is_handle)
-                        .flatten();
+                    let handle_order_desc = (plan_has_table_reader(&plan)
+                        && partition_scan_preserves_handle_order(select, is, current_db))
+                    .then_some(order_by_is_handle)
+                    .flatten();
                     let handle_order =
                         handle_order_desc.is_some_and(|desc| !desc || select.limit.is_some());
                     if handle_order {
@@ -39101,7 +39102,7 @@ fn is_false_literal(expr: &ExprNode) -> bool {
     matches!(
         expr,
         ExprNode::Value(ValueExpr {
-            datum: Datum::I64(0) | Datum::U64(0)
+            datum: Datum::I64(0) | Datum::U64(0) | Datum::Bool(false)
         })
     )
 }
@@ -63058,6 +63059,44 @@ fn select_spans_multiple_partitions(
     let (db, table) = from.qualified(current_db);
     is.and_then(|schema| schema.table_by_name(&db, &table))
         .is_some_and(|info| partition_read_spans_multiple(info, from))
+}
+
+/// Whether a multi-partition table read still yields a globally handle-ordered
+/// row stream. Clustered common handles are sorted across partitions by the
+/// executor; an integer PK handle keeps its order only when the partitions are
+/// ascending RANGE slices of that same handle column. A heap table's hidden
+/// `_tidb_rowid` is allocated independently of partition ranges, so scanning
+/// partitions one by one does not order it.
+fn partition_scan_preserves_handle_order(
+    select: &SelectStmt,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) -> bool {
+    let Some(from) = select.from.as_ref() else {
+        return true;
+    };
+    let (db, table) = from.qualified(current_db);
+    let Some(info) = is.and_then(|schema| schema.table_by_name(&db, &table)) else {
+        return true;
+    };
+    if !partition_read_spans_multiple(info, from) {
+        return true;
+    }
+    if info.common_handle {
+        return true;
+    }
+    if !info.pk_is_handle {
+        return false;
+    }
+    let Some(handle) = info.handle_column() else {
+        return false;
+    };
+    let Some(part) = info.partition.as_ref() else {
+        return true;
+    };
+    part.tp == sealdb_meta::PartitionType::Range
+        && part.columns.len() == 1
+        && part.column().eq_ignore_ascii_case(handle.name.o())
 }
 
 /// A partitioned read that touches more than one partition (static `all` or a

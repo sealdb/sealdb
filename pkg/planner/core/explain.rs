@@ -18577,28 +18577,26 @@ fn hash_join_explain_info(
     if matches!(tp, JoinType::Cross) && matches!(on, ExprNode::Value(_)) {
         return "CARTESIAN inner join".to_string();
     }
+    let truthy_literal = match on {
+        ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
+            datum: sealdb_types::Datum::Bool(true),
+        }) => true,
+        ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
+            datum: sealdb_types::Datum::I64(n),
+        }) => *n != 0,
+        ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
+            datum: sealdb_types::Datum::U64(n),
+        }) => *n != 0,
+        _ => false,
+    };
     // A comma join lowered to `JOIN … ON TRUE` has no residual cond: TiDB
     // renders the pair as a bare `CARTESIAN inner join`.
-    if matches!(tp, JoinType::Inner | JoinType::Cross)
-        && matches!(
-            on,
-            ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
-                datum: sealdb_types::Datum::I64(n)
-            }) if *n != 0
-        )
-    {
+    if matches!(tp, JoinType::Inner | JoinType::Cross) && truthy_literal {
         return "CARTESIAN inner join".to_string();
     }
     // `ON TRUE` / empty residual after outer-join pushdown: bare CARTESIAN
     // outer join with no cond decoration.
-    if matches!(tp, JoinType::LeftOuter | JoinType::RightOuter)
-        && matches!(
-            on,
-            ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
-                datum: sealdb_types::Datum::I64(n)
-            }) if *n != 0
-        )
-    {
+    if matches!(tp, JoinType::LeftOuter | JoinType::RightOuter) && truthy_literal {
         return format!("CARTESIAN {outer}");
     }
     if !join_on_has_equijoin(on) {
