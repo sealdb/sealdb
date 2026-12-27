@@ -29,6 +29,7 @@ pub fn reorder_hash_join(
         right_rows,
         8.0,
         8.0,
+        join_on_has_equality(&on),
         on,
     )
 }
@@ -49,6 +50,7 @@ pub fn reorder_hash_join_with_row_sizes(
     right_rows: f64,
     left_row_size: f64,
     right_row_size: f64,
+    has_eq_hint: bool,
     on: sealdb_parser::ast::ExprNode,
 ) -> PhysicalPlan {
     if !matches!(tp, JoinType::Inner | JoinType::Cross) {
@@ -94,7 +96,7 @@ pub fn reorder_hash_join_with_row_sizes(
     let swap = if (swap_cost - keep_cost).abs() <= f64::EPSILON {
         // A covering `IndexReader` is the cheaper probe side; TiDB probes the
         // expression-index scan and builds the table scan.
-        let has_eq = join_on_has_equality(&on);
+        let has_eq = has_eq_hint || join_on_has_equality(&on);
         match (is_index_reader(&left), is_index_reader(&right)) {
             (false, true) if has_eq => true,
             (true, false) if has_eq => false,

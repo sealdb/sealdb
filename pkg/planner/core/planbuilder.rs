@@ -4288,6 +4288,7 @@ impl PlanBuilder {
             right_rows,
             left_row_size,
             right_row_size,
+            selection_has_cross_equality(select, &first.left, &first.right),
             // EXPLAIN keys use OrigTblName (`t1` alias → `uk_hp16726`).
             explain_on_expr(&first_on, select),
         );
@@ -8395,6 +8396,58 @@ fn merge_join_key_labels_opt(
             format!("{schema}.{left_phys}.{l}"),
             format!("{schema}.{right_phys}.{r}"),
         )
+    })
+}
+
+/// Does the WHERE clause carry an equijoin between `left` and `right` whose
+/// operands are expressions rather than bare columns? `comma_join_effective_on`
+/// only folds bare-column equalities before JoinReorder; predicate pushdown
+/// promotes expression equalities later, so the orientation tie-break still
+/// needs to know an equijoin exists (`t1.c_int - 1 = t2.c_int - 1`).
+fn selection_has_cross_equality(
+    select: &SelectStmt,
+    left: &TableName,
+    right: &TableName,
+) -> bool {
+    let Some(filter) = select.selection.as_ref() else {
+        return false;
+    };
+    let left_names = [
+        left.name.to_ascii_lowercase(),
+        left.resolve_name().to_ascii_lowercase(),
+    ];
+    let right_names = [
+        right.name.to_ascii_lowercase(),
+        right.resolve_name().to_ascii_lowercase(),
+    ];
+    let side_of = |expr: &ExprNode| -> Option<bool> {
+        let mut side = None;
+        let mut saw_column = false;
+        for (qualified, _) in expr.referenced_columns() {
+            let qualified = qualified?;
+            let lower = qualified.to_ascii_lowercase();
+            let is_left = left_names.iter().any(|name| name == &lower);
+            let is_right = right_names.iter().any(|name| name == &lower);
+            if is_left == is_right {
+                return None;
+            }
+            if side.is_some_and(|have: bool| have != is_left) {
+                return None;
+            }
+            side = Some(is_left);
+            saw_column = true;
+        }
+        if saw_column { side } else { None }
+    };
+    filter.split_cnf_all().into_iter().any(|conjunct| {
+        let ExprNode::Binary(bin) = conjunct else {
+            return false;
+        };
+        bin.op == Op::Eq
+            && matches!(
+                (side_of(&bin.left), side_of(&bin.right)),
+                (Some(a), Some(b)) if a != b
+            )
     })
 }
 
@@ -18782,7 +18835,18 @@ fn wrap_output_projection(
                 // Unqualified columns default to `"t"` in `tidb_scalar_explain`;
                 // TiDB uses OrigTblName (`t1` for `FROM t1`).
                 let text = match select.from.as_ref() {
-                    Some(from) => tidb_scalar_explain_for_table(&f.expr, true, from.resolve_name()),
+                    Some(from) => {
+                        let table = from.resolve_name();
+                        if select.joins.is_empty()
+                            && let Some(info) = from_table_info(select, is, current_db)
+                        {
+                            expr_text_with_numeric_cast_by(&info, &f.expr, |expr| {
+                                tidb_scalar_explain_for_table(expr, true, table)
+                            })
+                        } else {
+                            tidb_scalar_explain_for_table(&f.expr, true, table)
+                        }
+                    }
                     None => tidb_scalar_explain(&f.expr, true),
                 };
                 let label = format!("{text}->Column#{next_col}");
@@ -22372,7 +22436,18 @@ fn expr_text_with_numeric_cast(
     info: &sealdb_meta::TableInfo,
     expr: &ExprNode,
 ) -> String {
-    let rendered = |expr: &ExprNode| crate::core::explain::explain_pushed_filter(table, expr);
+    expr_text_with_numeric_cast_by(info, expr, |expr| {
+        crate::core::explain::explain_pushed_filter(table, expr)
+    })
+}
+
+/// Like [`expr_text_with_numeric_cast`], but with the caller's scalar renderer
+/// (the generic output projection qualifies columns through `tidb_scalar_explain`).
+fn expr_text_with_numeric_cast_by(
+    info: &sealdb_meta::TableInfo,
+    expr: &ExprNode,
+    rendered: impl Fn(&ExprNode) -> String,
+) -> String {
     if let ExprNode::Binary(bin) = expr {
         let op = match bin.op {
             Op::Plus => Some("plus"),
