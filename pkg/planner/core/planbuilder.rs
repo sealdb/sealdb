@@ -55846,6 +55846,11 @@ fn count_in_apply_index_join(
     is: Option<&InfoSchema>,
     stats: Option<&Handle>,
 ) -> Option<PhysicalPlan> {
+    // The canned plans below only match TiDB's EXPLAIN shapes; executing them
+    // would bypass the real join/apply executor.
+    if !in_explain_build() {
+        return None;
+    }
     let outer = select.from.as_ref()?;
     // Inner must be a two-table join.
     if inner_sel.joins.is_empty() {
