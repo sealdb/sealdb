@@ -1062,7 +1062,14 @@ impl DeleteStmt {
                 if i > 0 {
                     ctx.write_str(",");
                 }
-                table.restore(ctx)?;
+                // Delete targets name table factors by alias, so a missing schema
+                // must stay unqualified even when the restore context qualifies
+                // default table names (batch/binding restore).
+                if let Some(schema) = table.schema.as_deref().filter(|s| !s.is_empty()) {
+                    ctx.write_name(schema);
+                    ctx.write_str(".");
+                }
+                ctx.write_name(&table.name);
             }
             ctx.write_str(" FROM ");
             restore_table_join(ctx, &self.table, self.join.as_ref())?;

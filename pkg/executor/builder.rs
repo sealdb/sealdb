@@ -1762,19 +1762,28 @@ impl ExecutorBuilder {
                 right_table,
                 est_rows: _,
                 on,
-            } => Self::build_hash_join(
-                *tp,
-                left,
-                right,
-                left_table,
-                right_table,
-                on,
-                false,
-                stmt,
-                domain,
-                current_db,
-                txn,
-            ),
+            } => {
+                // Planner lowers EXCEPT / INTERSECT to anti/semi HashJoins.
+                // Execute them through the set-op executor so each arm builds
+                // against its own SELECT statement rather than the top-level
+                // SetOpr statement.
+                if let Statement::SetOpr(set) = stmt {
+                    return Self::build_set_op_exec(set, domain, current_db, txn);
+                }
+                Self::build_hash_join(
+                    *tp,
+                    left,
+                    right,
+                    left_table,
+                    right_table,
+                    on,
+                    false,
+                    stmt,
+                    domain,
+                    current_db,
+                    txn,
+                )
+            }
             // MergeJoin executes as HashJoin; EXPLAIN already labeled MergeJoin.
             PhysicalPlan::MergeJoin {
                 left,
