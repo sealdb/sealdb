@@ -244,6 +244,9 @@ struct SemiSpec {
     dedup_in: bool,
     /// Physical (unaliased) name of the inner table, for statistics lookups.
     right_physical: String,
+    /// Keep a plain anti semi join because the `NOT IN` subquery projects a
+    /// constant literal, which TiDB does not lower to a null-aware anti join.
+    plain_anti: bool,
 }
 
 fn rewrite_apply(
@@ -291,7 +294,7 @@ fn rewrite_apply(
                                 .collect(),
                         )
                         .unwrap_or(spec.on);
-                    } else if !has_anti_explain_override(&spec.on)
+                    } else if !spec.plain_anti
                         && let Some(naaj) = null_aware_anti_from_spec(
                             plan.clone(),
                             &spec,
@@ -440,19 +443,6 @@ fn is_not_in_marker(expr: &ExprNode) -> bool {
         ExprNode::Value(ValueExpr { datum: Datum::Bytes(bytes) })
             if bytes.as_slice() == NOT_IN_MARKER.as_bytes()
     )
-}
-
-/// `from_in` pre-renders a regular anti semi join for `NOT IN (SELECT const
-/// …)` where the subquery projects a literal; that shape is not a null-aware
-/// anti join even though it carries the `NOT IN` marker for executor 3VL.
-fn has_anti_explain_override(on: &ExprNode) -> bool {
-    on.split_cnf().iter().any(|part| {
-        matches!(
-            part,
-            ExprNode::Value(ValueExpr { datum: Datum::Bytes(bytes) })
-                if bytes.starts_with(b"anti semi join, equal:[")
-        )
-    })
 }
 
 /// Whether every equality key of a `NOT IN` anti join is a plain column on
@@ -1958,6 +1948,7 @@ fn cartesian_exists_spec(
         outer_filter: merge_filters(ExprNode::compose_cnf(outer_preds), left_nulls),
         dedup_in: false,
         right_physical: inner_physical.to_string(),
+        plain_anti: false,
     })
 }
 
@@ -2184,6 +2175,7 @@ fn from_exists_semi_join_rewrite(
         outer_filter: outer_nulls,
         dedup_in: false,
         right_physical: inner_physical,
+        plain_anti: false,
     })
 }
 
@@ -2253,6 +2245,7 @@ fn from_exists_cte(not: bool, query: &SelectStmt, outer_table: Option<&str>) -> 
         outer_filter: left_nulls,
         dedup_in: false,
         right_physical: inner_physical.to_string(),
+        plain_anti: false,
     })
 }
 
@@ -2532,6 +2525,7 @@ fn from_in(
             outer_filter: None,
             dedup_in: false,
             right_physical: inner_physical.to_string(),
+            plain_anti: false,
         });
     }
     // `name NOT IN (SELECT const FROM exam WHERE exam.stu_id = stu.id)`:
@@ -2585,6 +2579,7 @@ fn from_in(
             outer_filter: None,
             dedup_in: false,
             right_physical: inner_physical.to_string(),
+            plain_anti: true,
         });
     }
     if !matches!(inner_expr, ExprNode::Column(_)) || !matches!(outer_expr, ExprNode::Column(_)) {
@@ -2700,6 +2695,7 @@ fn from_in(
         outer_filter: left_nulls,
         dedup_in: false,
         right_physical: inner_physical.to_string(),
+        plain_anti: false,
     })
 }
 
@@ -2747,6 +2743,7 @@ fn from_in_row(
         outer_filter: None,
         dedup_in: !not,
         right_physical: inner_physical.to_string(),
+        plain_anti: false,
     })
 }
 
@@ -3060,6 +3057,7 @@ fn build_spec(
         outer_filter,
         dedup_in,
         right_physical: right_table,
+        plain_anti: false,
     }
 }
 
