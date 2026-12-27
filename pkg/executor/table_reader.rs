@@ -310,9 +310,12 @@ pub(crate) fn scan_table_in_txn_limit(
         for physical_id in physical_ids {
             // DistSQL / Cop scheduling: Region-split tipb TableScan tasks, then
             // remote TiKV Coprocessor RPC or local KV execute.
-            let pushed_selection =
-                filter.and_then(|f| crate::cop_client::encode_selection(info, f));
-            let effective_limit = if filter.is_none() || pushed_selection.is_some() {
+            let pushed = filter.and_then(|f| crate::cop_client::encode_pushed_selection(info, f));
+            let exact = pushed.as_ref().is_none_or(|p| p.exact);
+            let pushed_selection = pushed.map(|p| p.selection);
+            // A relaxed (superset) selection may pass extra rows for the root
+            // Selection to discard, so a pushed LIMIT would truncate too early.
+            let effective_limit = if filter.is_none() || (pushed_selection.is_some() && exact) {
                 limit
             } else {
                 None

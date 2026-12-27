@@ -1416,4 +1416,154 @@ mod tests {
             .expect("live timestamp selection scan");
         assert_eq!(decoded, vec![vec![Datum::I64(1), Datum::Time(t1)]]);
     }
+
+    #[test]
+    fn test_live_table_scan_utf8mb4_bin_selection_if_available() {
+        let pd = vec!["127.0.0.1:2379".to_string()];
+        let storage = match TikvStorage::connect(&pd) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("skip live utf8mb4_bin scan: {err}");
+                return;
+            }
+        };
+        let table_id = 9_600_000
+            + (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                % 1_000_000) as i64;
+        let keys: Vec<Vec<u8>> = (1..=4)
+            .map(|h| encode_row_key_with_handle(table_id, h).as_bytes().to_vec())
+            .collect();
+        let samples = [b"abc".as_slice(), b"abc ", b"ABC", b"abd"];
+        let values: Vec<Vec<u8>> = samples
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                encode_row(
+                    &[1, 2],
+                    &[Datum::I64(i as i64 + 1), Datum::Bytes(s.to_vec())],
+                )
+            })
+            .collect();
+        let mut txn = storage.begin().expect("begin write txn");
+        for (k, v) in keys.iter().zip(values.iter()) {
+            txn.set(k, v).expect("set row");
+        }
+        txn.commit().expect("commit rows");
+        let start_ts = storage.current_timestamp().expect("fresh TSO");
+        let prefix = gen_table_record_prefix(table_id);
+        let mut start = prefix.as_bytes().to_vec();
+        start.extend_from_slice(&encode_int_handle(i64::MIN));
+        let end = next_prefix(prefix.as_bytes());
+        let cols = [
+            ColumnInfo {
+                column_id: 1,
+                tp: 8,
+                ..Default::default()
+            },
+            ColumnInfo {
+                column_id: 2,
+                tp: i32::from(sealdb_types::TYPE_VARCHAR),
+                collation: 46,
+                columnlen: 10,
+                ..Default::default()
+            },
+        ];
+        let varchar_type = || TipbFieldType {
+            tp: i32::from(sealdb_types::TYPE_VARCHAR),
+            flag: 0,
+            flen: 10,
+            decimal: 0,
+            collate: 46,
+            charset: "utf8mb4".into(),
+            elems: Vec::new(),
+        };
+        let bool_type = || TipbFieldType {
+            tp: 8,
+            flag: 0,
+            flen: 1,
+            decimal: 0,
+            collate: 63,
+            charset: String::new(),
+            elems: Vec::new(),
+        };
+        let mut col_val = Vec::new();
+        sealdb_util::codec::encode_int(&mut col_val, 1);
+        let string_cmp = |sig: i32, bound: &[u8]| TipbExpr {
+            tp: 10000,
+            val: Vec::new(),
+            children: vec![
+                TipbExpr {
+                    tp: 201,
+                    val: col_val.clone(),
+                    children: Vec::new(),
+                    sig: 0,
+                    field_type: Some(varchar_type()),
+                },
+                TipbExpr {
+                    tp: 5,
+                    val: bound.to_vec(),
+                    children: Vec::new(),
+                    sig: 0,
+                    field_type: Some(TipbFieldType {
+                        flen: bound.len() as i32,
+                        ..varchar_type()
+                    }),
+                },
+            ],
+            sig,
+            field_type: Some(bool_type()),
+        };
+        // Relaxed superset for `s = 'abc'` under PAD SPACE: s >= 'abc' AND
+        // s <= 'abc\x7f' keeps both `'abc'` and `'abc '` in the pushed result.
+        let predicate = TipbExpr {
+            tp: 10000,
+            val: Vec::new(),
+            children: vec![string_cmp(133, b"abc"), string_cmp(113, b"abc\x7f")],
+            sig: 3101,
+            field_type: Some(bool_type()),
+        };
+        let data = encode_table_scan_dag(
+            start_ts,
+            table_id,
+            &cols,
+            &[0, 1],
+            Some(Selection {
+                conditions: vec![predicate],
+            }),
+            None,
+        );
+        let task = CopTask::dag(vec![KeyRange::new(start, end)], data, start_ts);
+        let resp = execute_cop_task_blocking(&pd, &task);
+        let mut cleanup = storage.begin().expect("begin cleanup txn");
+        for k in &keys {
+            cleanup.delete(k).expect("delete row");
+        }
+        cleanup.commit().expect("commit cleanup");
+        let ft = [
+            ColumnFt {
+                tp: 8,
+                ..Default::default()
+            },
+            ColumnFt {
+                tp: sealdb_types::TYPE_VARCHAR,
+                flen: 10,
+                charset: "utf8mb4".into(),
+                collate: "utf8mb4_bin".into(),
+                ..Default::default()
+            },
+        ];
+        let decoded = resp
+            .and_then(|r| decode_select_rows_typed(&r, &ft))
+            .expect("live utf8mb4_bin selection scan");
+        assert_eq!(
+            decoded,
+            vec![
+                vec![Datum::I64(1), Datum::Bytes(b"abc".to_vec())],
+                vec![Datum::I64(2), Datum::Bytes(b"abc ".to_vec())],
+            ]
+        );
+    }
 }

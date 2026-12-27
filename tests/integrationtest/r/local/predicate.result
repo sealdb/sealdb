@@ -25,3 +25,53 @@ id	name
 2	b
 3	c
 4	NULL
+DROP TABLE IF EXISTS itest.s;
+CREATE TABLE itest.s (id INT, v VARCHAR(20) COLLATE utf8mb4_bin);
+INSERT INTO itest.s VALUES (1, 'abc'), (2, 'abc '), (3, 'ABC'), (4, 'abd'), (5, NULL);
+SELECT id FROM itest.s WHERE v = 'abc' ORDER BY id;
+id
+1
+2
+SELECT id FROM itest.s WHERE v = 'abc   ' ORDER BY id;
+id
+1
+2
+SELECT id FROM itest.s WHERE v < 'abc' ORDER BY id;
+id
+3
+SELECT id FROM itest.s WHERE v <= 'abc' ORDER BY id;
+id
+1
+2
+3
+SELECT id FROM itest.s WHERE v > 'abc' ORDER BY id;
+id
+4
+SELECT id FROM itest.s WHERE v >= 'abc' ORDER BY id;
+id
+1
+2
+4
+SELECT id FROM itest.s WHERE v != 'abc' ORDER BY id;
+id
+3
+4
+SELECT id FROM itest.s WHERE NOT (v = 'abc') ORDER BY id;
+id
+3
+4
+SELECT id FROM itest.s WHERE v NOT BETWEEN 'abc' AND 'abc' ORDER BY id;
+id
+3
+4
+SELECT id FROM itest.s WHERE v IN ('abc', 'abd') ORDER BY id;
+id
+1
+2
+4
+SELECT id FROM itest.s WHERE v NOT IN ('abc', 'abd') ORDER BY id;
+id
+3
+SELECT id FROM itest.s WHERE v = 'abc' ORDER BY id LIMIT 1;
+id
+1

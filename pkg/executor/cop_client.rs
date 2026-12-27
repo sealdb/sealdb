@@ -93,7 +93,12 @@ enum CmpFamily {
     Decimal,
     Time,
     Duration,
+    /// Raw byte-order comparison (`binary` / `utf8mb4_0900_bin`).
     String,
+    /// `utf8mb4_bin` (PAD SPACE): trailing spaces are ignored locally, so
+    /// only a relaxed byte-wise superset is pushed and the row is rechecked by
+    /// the caller's local filter.
+    PaddedString,
 }
 
 fn collation_proto_id(name: &str) -> i32 {
@@ -159,13 +164,25 @@ fn column_family(col: &sealdb_meta::model::ColumnInfo) -> Option<CmpFamily> {
         TYPE_NEW_DECIMAL => Some(CmpFamily::Decimal),
         TYPE_DATE | TYPE_NEW_DATE | TYPE_DATETIME | TYPE_TIMESTAMP => Some(CmpFamily::Time),
         TYPE_DURATION => Some(CmpFamily::Duration),
-        // Only bytewise binary collations: TiKV's collator then matches
-        // SealDB's `Datum` byte comparison exactly (no case/weight folding).
+        // Byte-order collations: raw `binary` bytes and NO PAD
+        // `utf8mb4_0900_bin` compare losslessly. `utf8mb4_bin` is PAD SPACE
+        // locally, so it uses a relaxed superset that the root Selection
+        // rechecks. Case/accent-folding collations stay local because their
+        // weight tables can drift from SealDB's.
         TYPE_STRING | TYPE_VARCHAR | TYPE_VAR_STRING | TYPE_BLOB | TYPE_TINY_BLOB
         | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB
-            if ft.charset == "binary" || ft.collate == "binary" =>
+            if ft.charset == "binary"
+                || ft.collate == "binary"
+                || (ft.charset == "utf8mb4"
+                    && ft.collate.eq_ignore_ascii_case("utf8mb4_0900_bin")) =>
         {
             Some(CmpFamily::String)
+        }
+        TYPE_STRING | TYPE_VARCHAR | TYPE_VAR_STRING | TYPE_BLOB | TYPE_TINY_BLOB
+        | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB
+            if ft.charset == "utf8mb4" && ft.collate.eq_ignore_ascii_case("utf8mb4_bin") =>
+        {
+            Some(CmpFamily::PaddedString)
         }
         _ => None,
     }
@@ -335,30 +352,51 @@ fn encode_constant(datum: &Datum, family: CmpFamily) -> Option<TipbExpr> {
                 }),
             })
         }
-        // Temporal constants carry the column's FieldType, so they are built
-        // separately by `encode_time_literal`.
-        CmpFamily::Time | CmpFamily::Duration => None,
-        CmpFamily::String => {
-            let Datum::Bytes(bytes) = datum else {
-                return None;
-            };
-            Some(TipbExpr {
-                tp: EXPR_STRING,
-                val: bytes.clone(),
-                children: Vec::new(),
-                sig: 0,
-                field_type: Some(TipbFieldType {
-                    tp: i32::from(TYPE_VAR_STRING),
-                    flag: 0,
-                    flen: bytes.len() as i32,
-                    decimal: 0,
-                    collate: 63,
-                    charset: "binary".to_string(),
-                    elems: Vec::new(),
-                }),
-            })
-        }
+        // Temporal and string constants carry the column's FieldType, so they
+        // are built separately by `encode_time_literal` / `encode_string_literal`.
+        CmpFamily::Time | CmpFamily::Duration | CmpFamily::String | CmpFamily::PaddedString => None,
     }
+}
+
+/// Encode raw string bytes with the column's charset/collation. Binary columns
+/// keep the raw byte collation; non-binary collations require valid UTF-8 so
+/// TiKV's collator can compare against the stored bytes losslessly.
+fn string_constant_with(meta: &sealdb_meta::model::ColumnInfo, bytes: &[u8]) -> Option<TipbExpr> {
+    let ft = &meta.field_type;
+    let binary = ft.charset == "binary" || ft.collate == "binary";
+    if !binary && std::str::from_utf8(bytes).is_err() {
+        return None;
+    }
+    Some(TipbExpr {
+        tp: EXPR_STRING,
+        val: bytes.to_vec(),
+        children: Vec::new(),
+        sig: 0,
+        field_type: Some(TipbFieldType {
+            tp: i32::from(TYPE_VAR_STRING),
+            flag: 0,
+            flen: bytes.len() as i32,
+            decimal: 0,
+            collate: if binary {
+                63
+            } else {
+                collation_proto_id(&ft.collate)
+            },
+            charset: if binary {
+                "binary".to_string()
+            } else {
+                ft.charset.clone()
+            },
+            elems: Vec::new(),
+        }),
+    })
+}
+
+fn encode_string_literal(meta: &sealdb_meta::model::ColumnInfo, datum: &Datum) -> Option<TipbExpr> {
+    let Datum::Bytes(bytes) = datum else {
+        return None;
+    };
+    string_constant_with(meta, bytes)
 }
 
 fn flip_cmp(op: Op) -> Option<Op> {
@@ -424,7 +462,7 @@ fn compare_sig(op: Op, family: CmpFamily) -> Option<i32> {
             Op::NullSafeEq => SIG_NULL_EQ_DURATION,
             _ => return None,
         },
-        CmpFamily::String => match op {
+        CmpFamily::String | CmpFamily::PaddedString => match op {
             Op::Lt => SIG_LT_STRING,
             Op::Le => SIG_LE_STRING,
             Op::Gt => SIG_GT_STRING,
@@ -533,11 +571,17 @@ fn encode_col_lit_cmp(
     op: Op,
 ) -> Option<TipbExpr> {
     let (index, meta, family) = resolve_column(info, col_expr)?;
+    if family == CmpFamily::PaddedString {
+        // Needs the relaxed superset encoder below so PAD SPACE rows are not
+        // dropped before the root Selection rechecks them.
+        return None;
+    }
     let datum = literal_datum(lit_expr)?;
     let sig = compare_sig(op, family)?;
     let constant = match family {
         CmpFamily::Time => encode_time_literal(meta, &datum)?,
         CmpFamily::Duration => encode_duration_literal(meta, &datum)?,
+        CmpFamily::String => encode_string_literal(meta, &datum)?,
         _ => encode_constant(&datum, family)?,
     };
     Some(scalar_expr(
@@ -583,7 +627,7 @@ fn encode_push_expr(info: &TableInfo, expr: &ExprNode) -> Option<TipbExpr> {
                 CmpFamily::Decimal => SIG_DECIMAL_IS_NULL,
                 CmpFamily::Time => SIG_TIME_IS_NULL,
                 CmpFamily::Duration => SIG_DURATION_IS_NULL,
-                CmpFamily::String => SIG_STRING_IS_NULL,
+                CmpFamily::String | CmpFamily::PaddedString => SIG_STRING_IS_NULL,
             };
             let inner = scalar_expr(sig, vec![encode_column_ref(index, meta)]);
             Some(if i.not { negate_expr(inner) } else { inner })
@@ -610,13 +654,223 @@ fn encode_push_expr(info: &TableInfo, expr: &ExprNode) -> Option<TipbExpr> {
     }
 }
 
-/// Encode a pushed selection predicate into a tipb `Selection` when every
-/// node maps losslessly to TiKV scalar functions.
-pub(crate) fn encode_selection(info: &TableInfo, filter: &ExprNode) -> Option<Selection> {
-    let expr = encode_push_expr(info, filter)?;
-    Some(Selection {
-        conditions: vec![expr],
+/// A pushed expression plus whether it equals the local predicate exactly.
+struct PushedExpr {
+    expr: TipbExpr,
+    exact: bool,
+}
+
+/// A selection pushed to TiKV together with whether TiKV's filtering is exact.
+/// When `exact` is false the predicate is a superset and the caller must keep
+/// the local row filter (and must not push a `Limit` alongside it).
+pub(crate) struct PushedSelection {
+    pub selection: Selection,
+    pub exact: bool,
+}
+
+fn negate_compare_op(op: Op) -> Option<Op> {
+    match op {
+        Op::Lt => Some(Op::Ge),
+        Op::Le => Some(Op::Gt),
+        Op::Gt => Some(Op::Le),
+        Op::Ge => Some(Op::Lt),
+        Op::Eq => Some(Op::Ne),
+        Op::Ne => Some(Op::Eq),
+        _ => None,
+    }
+}
+
+fn string_cmp_constant(
+    meta: &sealdb_meta::model::ColumnInfo,
+    index: usize,
+    op: Op,
+    bytes: &[u8],
+) -> Option<TipbExpr> {
+    let sig = compare_sig(op, CmpFamily::PaddedString)?;
+    let col = encode_column_ref(index, meta);
+    let constant = string_constant_with(meta, bytes)?;
+    Some(scalar_expr(sig, vec![col, constant]))
+}
+
+/// Relaxed byte-wise predicate for a PAD SPACE `utf8mb4_bin` comparison.
+///
+/// Locally `col op lit` compares after stripping trailing ASCII spaces. TiKV's
+/// pushed comparator compares raw bytes, so the literal is trimmed and the
+/// bound is widened where needed so no locally matching row is dropped; the
+/// root `Selection` rechecks the original predicate.
+fn encode_padded_string_cmp(
+    meta: &sealdb_meta::model::ColumnInfo,
+    index: usize,
+    datum: &Datum,
+    op: Op,
+) -> Option<TipbExpr> {
+    let Datum::Bytes(raw) = datum else {
+        return None;
+    };
+    let mut lit = raw.clone();
+    while lit.last() == Some(&b' ') {
+        lit.pop();
+    }
+    if std::str::from_utf8(&lit).is_err() || lit.iter().any(|b| *b < 0x20) {
+        return None;
+    }
+    let upper = |lit: &[u8]| {
+        let mut bound = lit.to_vec();
+        bound.push(0x7f);
+        bound
+    };
+    match op {
+        Op::Eq | Op::NullSafeEq => {
+            let ge = string_cmp_constant(meta, index, Op::Ge, &lit)?;
+            let le = string_cmp_constant(meta, index, Op::Le, &upper(&lit))?;
+            Some(scalar_expr(SIG_LOGICAL_AND, vec![ge, le]))
+        }
+        Op::Ne => string_cmp_constant(meta, index, Op::Ne, &lit),
+        Op::Lt => string_cmp_constant(meta, index, Op::Lt, &lit),
+        Op::Le => string_cmp_constant(meta, index, Op::Le, &upper(&lit)),
+        Op::Gt => string_cmp_constant(meta, index, Op::Gt, &lit),
+        Op::Ge => string_cmp_constant(meta, index, Op::Ge, &lit),
+        _ => None,
+    }
+}
+
+fn encode_approx_col_lit(
+    info: &TableInfo,
+    col_expr: &ExprNode,
+    lit_expr: &ExprNode,
+    op: Op,
+    negated: bool,
+) -> Option<PushedExpr> {
+    let (index, meta, family) = resolve_column(info, col_expr)?;
+    let datum = literal_datum(lit_expr)?;
+    if family == CmpFamily::PaddedString {
+        let effective = if negated { negate_compare_op(op)? } else { op };
+        let expr = encode_padded_string_cmp(meta, index, &datum, effective)?;
+        return Some(PushedExpr { expr, exact: false });
+    }
+    let expr = encode_col_lit_cmp(info, col_expr, lit_expr, op)?;
+    let expr = if negated { negate_expr(expr) } else { expr };
+    Some(PushedExpr { expr, exact: true })
+}
+
+/// Superset encoder used when the exact encoder cannot represent a predicate
+/// (e.g. a PAD SPACE `utf8mb4_bin` comparison). Boolean structure is inverted
+/// with De Morgan's laws when `negated`, so every emitted predicate is implied
+/// by the local predicate.
+fn encode_approx_expr(info: &TableInfo, expr: &ExprNode, negated: bool) -> Option<PushedExpr> {
+    match expr {
+        ExprNode::Unary(u) if matches!(u.op, Op::Not | Op::Not2) => {
+            encode_approx_expr(info, &u.expr, !negated)
+        }
+        ExprNode::Binary(b) => match b.op {
+            Op::LogicAnd | Op::LogicOr => {
+                let left = encode_approx_expr(info, &b.left, negated)?;
+                let right = encode_approx_expr(info, &b.right, negated)?;
+                let is_and = (b.op == Op::LogicAnd) ^ negated;
+                let sig = if is_and {
+                    SIG_LOGICAL_AND
+                } else {
+                    SIG_LOGICAL_OR
+                };
+                Some(PushedExpr {
+                    expr: scalar_expr(sig, vec![left.expr, right.expr]),
+                    exact: left.exact && right.exact,
+                })
+            }
+            Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::NullSafeEq => {
+                if let Some(p) = encode_approx_col_lit(info, &b.left, &b.right, b.op, negated) {
+                    return Some(p);
+                }
+                let flipped = flip_cmp(b.op)?;
+                encode_approx_col_lit(info, &b.right, &b.left, flipped, negated)
+            }
+            _ => None,
+        },
+        ExprNode::IsNull(i) => {
+            let (index, meta, family) = resolve_column(info, &i.expr)?;
+            let sig = match family {
+                CmpFamily::Int | CmpFamily::Uint => SIG_INT_IS_NULL,
+                CmpFamily::Real => SIG_REAL_IS_NULL,
+                CmpFamily::Decimal => SIG_DECIMAL_IS_NULL,
+                CmpFamily::Time => SIG_TIME_IS_NULL,
+                CmpFamily::Duration => SIG_DURATION_IS_NULL,
+                CmpFamily::String | CmpFamily::PaddedString => SIG_STRING_IS_NULL,
+            };
+            let inner = scalar_expr(sig, vec![encode_column_ref(index, meta)]);
+            let expr = if i.not ^ negated {
+                negate_expr(inner)
+            } else {
+                inner
+            };
+            Some(PushedExpr { expr, exact: true })
+        }
+        ExprNode::Between(b) => {
+            let negated_between = negated ^ b.not;
+            let (low_op, high_op, sig) = if negated_between {
+                (Op::Lt, Op::Gt, SIG_LOGICAL_OR)
+            } else {
+                (Op::Ge, Op::Le, SIG_LOGICAL_AND)
+            };
+            let low = encode_approx_col_lit(info, &b.expr, &b.low, low_op, false)?;
+            let high = encode_approx_col_lit(info, &b.expr, &b.high, high_op, false)?;
+            Some(PushedExpr {
+                expr: scalar_expr(sig, vec![low.expr, high.expr]),
+                exact: low.exact && high.exact,
+            })
+        }
+        ExprNode::InList(i) if !i.list.is_empty() => {
+            let negated_in = negated ^ i.not;
+            let (op, sig) = if negated_in {
+                (Op::Ne, SIG_LOGICAL_AND)
+            } else {
+                (Op::Eq, SIG_LOGICAL_OR)
+            };
+            let mut acc: Option<PushedExpr> = None;
+            for item in &i.list {
+                let item_pushed = encode_approx_col_lit(info, &i.expr, item, op, false)?;
+                acc = Some(match acc {
+                    None => item_pushed,
+                    Some(prev) => PushedExpr {
+                        expr: scalar_expr(sig, vec![prev.expr, item_pushed.expr]),
+                        exact: prev.exact && item_pushed.exact,
+                    },
+                });
+            }
+            acc
+        }
+        _ => None,
+    }
+}
+
+/// Encode a pushed selection predicate into a tipb `Selection`, preferring an
+/// exact encoding and falling back to a superset encoding for PAD SPACE
+/// `utf8mb4_bin` comparisons.
+pub(crate) fn encode_pushed_selection(
+    info: &TableInfo,
+    filter: &ExprNode,
+) -> Option<PushedSelection> {
+    if let Some(expr) = encode_push_expr(info, filter) {
+        return Some(PushedSelection {
+            selection: Selection {
+                conditions: vec![expr],
+            },
+            exact: true,
+        });
+    }
+    let pushed = encode_approx_expr(info, filter, false)?;
+    Some(PushedSelection {
+        selection: Selection {
+            conditions: vec![pushed.expr],
+        },
+        exact: pushed.exact,
     })
+}
+
+/// Encode a pushed selection predicate into a tipb `Selection` when every
+/// node maps to TiKV scalar functions (exact or relaxed superset).
+#[cfg(test)]
+fn encode_selection(info: &TableInfo, filter: &ExprNode) -> Option<Selection> {
+    encode_pushed_selection(info, filter).map(|pushed| pushed.selection)
 }
 
 /// Build Region-split TableScan CopTasks for a physical table id.
@@ -999,8 +1253,90 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_selection_skips_non_binary_string() {
-        let info = test_table();
+    fn test_encode_selection_utf8mb4_bin_string() {
+        let mut info = test_table();
+        info.columns[2].field_type.charset = "utf8mb4".into();
+        info.columns[2].field_type.collate = "utf8mb4_bin".into();
+        let filter = binary(Op::Eq, col("name"), lit(Datum::Bytes(b"a  ".to_vec())));
+        let pushed = encode_pushed_selection(&info, &filter).expect("utf8mb4_bin string predicate");
+        assert!(!pushed.exact, "PAD SPACE predicate is a relaxed superset");
+        let root = &pushed.selection.conditions[0];
+        assert_eq!(root.sig, SIG_LOGICAL_AND);
+        assert_eq!(root.children[0].sig, SIG_GE_STRING);
+        assert_eq!(root.children[0].children[0].tp, EXPR_COLUMN_REF);
+        assert_eq!(root.children[0].children[1].tp, EXPR_STRING);
+        assert_eq!(root.children[0].children[1].val, b"a".to_vec());
+        assert_eq!(root.children[1].sig, SIG_LE_STRING);
+        assert_eq!(root.children[1].children[1].val, b"a\x7f".to_vec());
+        let ft = root.children[0].children[1].field_type.as_ref().unwrap();
+        assert_eq!(ft.collate, 46);
+        assert_eq!(ft.charset, "utf8mb4");
+
+        let invalid_utf8 = binary(Op::Eq, col("name"), lit(Datum::Bytes(vec![0xff, 0xfe])));
+        assert!(encode_selection(&info, &invalid_utf8).is_none());
+        let control = binary(Op::Eq, col("name"), lit(Datum::Bytes(b"a\x01".to_vec())));
+        assert!(encode_selection(&info, &control).is_none());
+    }
+
+    #[test]
+    fn test_encode_selection_padded_string_ops() {
+        let mut info = test_table();
+        info.columns[2].field_type.charset = "utf8mb4".into();
+        info.columns[2].field_type.collate = "utf8mb4_bin".into();
+        let lit_abc = || lit(Datum::Bytes(b"abc".to_vec()));
+
+        let not_eq = ExprNode::Unary(sealdb_parser::ast::expressions::UnaryOpExpr {
+            op: Op::Not,
+            expr: Box::new(binary(Op::Eq, col("name"), lit_abc())),
+        });
+        let pushed = encode_pushed_selection(&info, &not_eq).expect("negated equality");
+        assert!(!pushed.exact);
+        assert_eq!(pushed.selection.conditions[0].sig, SIG_NE_STRING);
+
+        let not_between = ExprNode::Between(sealdb_parser::ast::expressions::BetweenExpr {
+            expr: Box::new(col("name")),
+            not: true,
+            low: Box::new(lit(Datum::Bytes(b"abc".to_vec()))),
+            high: Box::new(lit(Datum::Bytes(b"abd".to_vec()))),
+        });
+        let pushed = encode_pushed_selection(&info, &not_between).expect("not between");
+        assert!(!pushed.exact);
+        let root = &pushed.selection.conditions[0];
+        assert_eq!(root.sig, SIG_LOGICAL_OR);
+        assert_eq!(root.children[0].sig, SIG_LT_STRING);
+        assert_eq!(root.children[1].sig, SIG_GT_STRING);
+
+        let not_in = ExprNode::InList(sealdb_parser::ast::expressions::InListExpr {
+            expr: Box::new(col("name")),
+            not: true,
+            list: vec![
+                lit(Datum::Bytes(b"abc".to_vec())),
+                lit(Datum::Bytes(b"abd".to_vec())),
+            ],
+        });
+        let pushed = encode_pushed_selection(&info, &not_in).expect("not in");
+        assert!(!pushed.exact);
+        let root = &pushed.selection.conditions[0];
+        assert_eq!(root.sig, SIG_LOGICAL_AND);
+        assert_eq!(root.children[0].sig, SIG_NE_STRING);
+        assert_eq!(root.children[1].sig, SIG_NE_STRING);
+
+        // NO PAD `utf8mb4_0900_bin` stays exact.
+        let mut no_pad = info.clone();
+        no_pad.columns[2].field_type.collate = "utf8mb4_0900_bin".into();
+        let eq = binary(Op::Eq, col("name"), lit_abc());
+        let pushed = encode_pushed_selection(&no_pad, &eq).expect("0900_bin equality");
+        assert!(pushed.exact);
+        let root = &pushed.selection.conditions[0];
+        assert_eq!(root.sig, SIG_EQ_STRING);
+        assert_eq!(root.children[1].field_type.as_ref().unwrap().collate, 309);
+    }
+
+    #[test]
+    fn test_encode_selection_skips_case_insensitive_string() {
+        let mut info = test_table();
+        info.columns[2].field_type.charset = "utf8mb4".into();
+        info.columns[2].field_type.collate = "utf8mb4_general_ci".into();
         let filter = binary(Op::Eq, col("name"), lit(Datum::Bytes(b"a".to_vec())));
         assert!(encode_selection(&info, &filter).is_none());
     }
