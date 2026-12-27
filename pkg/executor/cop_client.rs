@@ -24,6 +24,7 @@ use sealdb_util::codec::{encode_float, encode_int, encode_value};
 
 const EXPR_INT64: i32 = 1;
 const EXPR_FLOAT64: i32 = 4;
+const EXPR_STRING: i32 = 5;
 const EXPR_MYSQL_DECIMAL: i32 = 102;
 const EXPR_COLUMN_REF: i32 = 201;
 const EXPR_SCALAR_FUNC: i32 = 10000;
@@ -31,29 +32,37 @@ const EXPR_SCALAR_FUNC: i32 = 10000;
 const SIG_LT_INT: i32 = 100;
 const SIG_LT_REAL: i32 = 101;
 const SIG_LT_DECIMAL: i32 = 102;
+const SIG_LT_STRING: i32 = 103;
 const SIG_LE_INT: i32 = 110;
 const SIG_LE_REAL: i32 = 111;
 const SIG_LE_DECIMAL: i32 = 112;
+const SIG_LE_STRING: i32 = 113;
 const SIG_GT_INT: i32 = 120;
 const SIG_GT_REAL: i32 = 121;
 const SIG_GT_DECIMAL: i32 = 122;
+const SIG_GT_STRING: i32 = 123;
 const SIG_GE_INT: i32 = 130;
 const SIG_GE_REAL: i32 = 131;
 const SIG_GE_DECIMAL: i32 = 132;
+const SIG_GE_STRING: i32 = 133;
 const SIG_EQ_INT: i32 = 140;
 const SIG_EQ_REAL: i32 = 141;
 const SIG_EQ_DECIMAL: i32 = 142;
+const SIG_EQ_STRING: i32 = 143;
 const SIG_NE_INT: i32 = 150;
 const SIG_NE_REAL: i32 = 151;
 const SIG_NE_DECIMAL: i32 = 152;
+const SIG_NE_STRING: i32 = 153;
 const SIG_NULL_EQ_INT: i32 = 160;
 const SIG_NULL_EQ_REAL: i32 = 161;
 const SIG_NULL_EQ_DECIMAL: i32 = 162;
+const SIG_NULL_EQ_STRING: i32 = 163;
 const SIG_LOGICAL_AND: i32 = 3101;
 const SIG_LOGICAL_OR: i32 = 3102;
 const SIG_UNARY_NOT_INT: i32 = 3104;
 const SIG_DECIMAL_IS_NULL: i32 = 3111;
 const SIG_REAL_IS_NULL: i32 = 3113;
+const SIG_STRING_IS_NULL: i32 = 3114;
 const SIG_INT_IS_NULL: i32 = 3116;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,6 +70,7 @@ enum CmpFamily {
     Int,
     Real,
     Decimal,
+    String,
 }
 
 fn collation_proto_id(name: &str) -> i32 {
@@ -121,6 +131,14 @@ fn column_family(col: &sealdb_meta::model::ColumnInfo) -> Option<CmpFamily> {
         TYPE_TINY | TYPE_SHORT | TYPE_INT24 | TYPE_LONG | TYPE_LONG_LONG => Some(CmpFamily::Int),
         TYPE_DOUBLE => Some(CmpFamily::Real),
         TYPE_NEW_DECIMAL => Some(CmpFamily::Decimal),
+        // Only bytewise binary collations: TiKV's collator then matches
+        // SealDB's `Datum` byte comparison exactly (no case/weight folding).
+        TYPE_STRING | TYPE_VARCHAR | TYPE_VAR_STRING | TYPE_BLOB | TYPE_TINY_BLOB
+        | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB
+            if ft.charset == "binary" || ft.collate == "binary" =>
+        {
+            Some(CmpFamily::String)
+        }
         _ => None,
     }
 }
@@ -161,6 +179,7 @@ fn literal_datum(expr: &ExprNode) -> Option<Datum> {
             Datum::I64(_) | Datum::U64(_) | Datum::Bool(_) | Datum::F64(_) | Datum::Decimal(_) => {
                 Some(v.datum.clone())
             }
+            Datum::Bytes(_) => Some(v.datum.clone()),
             _ => None,
         },
         ExprNode::Unary(u) if u.op == Op::UnaryMinus => match literal_datum(&u.expr)? {
@@ -262,6 +281,26 @@ fn encode_constant(datum: &Datum, family: CmpFamily) -> Option<TipbExpr> {
                 }),
             })
         }
+        CmpFamily::String => {
+            let Datum::Bytes(bytes) = datum else {
+                return None;
+            };
+            Some(TipbExpr {
+                tp: EXPR_STRING,
+                val: bytes.clone(),
+                children: Vec::new(),
+                sig: 0,
+                field_type: Some(TipbFieldType {
+                    tp: i32::from(TYPE_VAR_STRING),
+                    flag: 0,
+                    flen: bytes.len() as i32,
+                    decimal: 0,
+                    collate: 63,
+                    charset: "binary".to_string(),
+                    elems: Vec::new(),
+                }),
+            })
+        }
     }
 }
 
@@ -306,6 +345,16 @@ fn compare_sig(op: Op, family: CmpFamily) -> Option<i32> {
             Op::Eq => SIG_EQ_DECIMAL,
             Op::Ne => SIG_NE_DECIMAL,
             Op::NullSafeEq => SIG_NULL_EQ_DECIMAL,
+            _ => return None,
+        },
+        CmpFamily::String => match op {
+            Op::Lt => SIG_LT_STRING,
+            Op::Le => SIG_LE_STRING,
+            Op::Gt => SIG_GT_STRING,
+            Op::Ge => SIG_GE_STRING,
+            Op::Eq => SIG_EQ_STRING,
+            Op::Ne => SIG_NE_STRING,
+            Op::NullSafeEq => SIG_NULL_EQ_STRING,
             _ => return None,
         },
     };
@@ -363,6 +412,7 @@ fn encode_push_expr(info: &TableInfo, expr: &ExprNode) -> Option<TipbExpr> {
                 CmpFamily::Int => SIG_INT_IS_NULL,
                 CmpFamily::Real => SIG_REAL_IS_NULL,
                 CmpFamily::Decimal => SIG_DECIMAL_IS_NULL,
+                CmpFamily::String => SIG_STRING_IS_NULL,
             };
             let inner = scalar_expr(sig, vec![encode_column_ref(index, meta)]);
             Some(if i.not { negate_expr(inner) } else { inner })
@@ -776,6 +826,21 @@ mod tests {
         unsigned_info.columns[0].field_type.unsigned = true;
         let filter = binary(Op::Gt, col("id"), lit(Datum::I64(1)));
         assert!(encode_selection(&unsigned_info, &filter).is_none());
+    }
+
+    #[test]
+    fn test_encode_selection_binary_string() {
+        let mut info = test_table();
+        info.columns[2].field_type.charset = "binary".into();
+        info.columns[2].field_type.collate = "binary".into();
+        let filter = binary(Op::Ge, col("name"), lit(Datum::Bytes(b"ab".to_vec())));
+        let sel = encode_selection(&info, &filter).expect("binary string predicate");
+        let root = &sel.conditions[0];
+        assert_eq!(root.sig, SIG_GE_STRING);
+        assert_eq!(root.children[0].tp, EXPR_COLUMN_REF);
+        assert_eq!(root.children[1].tp, EXPR_STRING);
+        assert_eq!(root.children[1].val, b"ab".to_vec());
+        assert_eq!(root.children[1].field_type.as_ref().unwrap().collate, 63);
     }
 
     #[test]

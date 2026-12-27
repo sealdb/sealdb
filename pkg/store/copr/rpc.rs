@@ -591,8 +591,22 @@ mod tests {
             Datum::Decimal(sealdb_types::MyDecimal::parse(s).expect("valid decimal literal"))
         };
         let values = [
-            encode_row(&[1, 2], &[Datum::I64(42), decimal("12.34")]),
-            encode_row(&[1, 2], &[Datum::I64(43), decimal("-0.50")]),
+            encode_row(
+                &[1, 2, 3],
+                &[
+                    Datum::I64(42),
+                    decimal("12.34"),
+                    Datum::Bytes(b"abc".to_vec()),
+                ],
+            ),
+            encode_row(
+                &[1, 2, 3],
+                &[
+                    Datum::I64(43),
+                    decimal("-0.50"),
+                    Datum::Bytes(b"abd".to_vec()),
+                ],
+            ),
         ];
         let mut txn = storage.begin().expect("begin write txn");
         for (k, v) in keys.iter().zip(values.iter()) {
@@ -617,16 +631,32 @@ mod tests {
                 decimal: 2,
                 ..Default::default()
             },
+            ColumnInfo {
+                column_id: 3,
+                tp: i32::from(sealdb_types::TYPE_VARCHAR),
+                collation: 63,
+                columnlen: 3,
+                ..Default::default()
+            },
         ];
         let scan = |selection: Option<Selection>, limit: Option<u64>| {
-            let data = encode_table_scan_dag(start_ts, table_id, &cols, &[0, 1], selection, limit);
+            let data =
+                encode_table_scan_dag(start_ts, table_id, &cols, &[0, 1, 2], selection, limit);
             let task = CopTask::dag(
                 vec![KeyRange::new(start.clone(), end.clone())],
                 data,
                 start_ts,
             );
-            execute_cop_task_blocking(&pd, &task)
-                .and_then(|resp| decode_select_rows(&resp, &[8, sealdb_types::TYPE_NEW_DECIMAL]))
+            execute_cop_task_blocking(&pd, &task).and_then(|resp| {
+                decode_select_rows(
+                    &resp,
+                    &[
+                        8,
+                        sealdb_types::TYPE_NEW_DECIMAL,
+                        sealdb_types::TYPE_VARCHAR,
+                    ],
+                )
+            })
         };
         let all = scan(None, None);
         let limited = scan(None, Some(1));
@@ -674,6 +704,48 @@ mod tests {
             }),
             None,
         );
+        let str_type = || TipbFieldType {
+            tp: i32::from(sealdb_types::TYPE_VARCHAR),
+            flag: 0,
+            flen: 3,
+            decimal: 0,
+            collate: 63,
+            charset: "binary".into(),
+            elems: Vec::new(),
+        };
+        let mut str_col_val = Vec::new();
+        sealdb_util::codec::encode_int(&mut str_col_val, 2);
+        let str_predicate = TipbExpr {
+            tp: 10000,
+            val: Vec::new(),
+            children: vec![
+                TipbExpr {
+                    tp: 201,
+                    val: str_col_val,
+                    children: Vec::new(),
+                    sig: 0,
+                    field_type: Some(str_type()),
+                },
+                TipbExpr {
+                    tp: 5,
+                    val: b"abd".to_vec(),
+                    children: Vec::new(),
+                    sig: 0,
+                    field_type: Some(str_type()),
+                },
+            ],
+            sig: 133,
+            field_type: Some(TipbFieldType {
+                flen: 1,
+                ..int_type()
+            }),
+        };
+        let str_filtered = scan(
+            Some(Selection {
+                conditions: vec![str_predicate],
+            }),
+            None,
+        );
         let mut cleanup = storage.begin().expect("begin cleanup txn");
         for k in &keys {
             cleanup.delete(k).expect("delete row");
@@ -682,17 +754,41 @@ mod tests {
         assert_eq!(
             all.expect("live full TableScan"),
             vec![
-                vec![Datum::I64(42), decimal("12.34")],
-                vec![Datum::I64(43), decimal("-0.50")],
+                vec![
+                    Datum::I64(42),
+                    decimal("12.34"),
+                    Datum::Bytes(b"abc".to_vec()),
+                ],
+                vec![
+                    Datum::I64(43),
+                    decimal("-0.50"),
+                    Datum::Bytes(b"abd".to_vec()),
+                ],
             ]
         );
         assert_eq!(
             limited.expect("live limited TableScan"),
-            vec![vec![Datum::I64(42), decimal("12.34")]]
+            vec![vec![
+                Datum::I64(42),
+                decimal("12.34"),
+                Datum::Bytes(b"abc".to_vec()),
+            ]]
         );
         assert_eq!(
             filtered.expect("live selection TableScan"),
-            vec![vec![Datum::I64(43), decimal("-0.50")]]
+            vec![vec![
+                Datum::I64(43),
+                decimal("-0.50"),
+                Datum::Bytes(b"abd".to_vec()),
+            ]]
+        );
+        assert_eq!(
+            str_filtered.expect("live binary string selection TableScan"),
+            vec![vec![
+                Datum::I64(43),
+                decimal("-0.50"),
+                Datum::Bytes(b"abd".to_vec()),
+            ]]
         );
     }
 
