@@ -20247,11 +20247,13 @@ fn cop_output_projection_inner(
     ) {
         return None;
     }
-    // The DataSource materialises the hidden generated column only when the
-    // access path actually reads the expression index; the cop projection
-    // hides it from the reader output exactly like a filter-only column.
-    let hidden = hidden_table_info(select, is, current_db)
-        .is_some_and(|info| plan_reads_expr_index(plan, info));
+    // The DataSource materialises the hidden generated column for a table scan
+    // (every table column, hidden ones included) or when the access path
+    // actually reads the expression index; the cop projection hides it from
+    // the reader output exactly like a filter-only column.
+    let hidden = hidden_table_info(select, is, current_db).is_some_and(|info| {
+        matches!(plan, PhysicalPlan::TableReader { .. }) || plan_reads_expr_index(plan, info)
+    });
     let mut out = Vec::new();
     for field in &select.fields {
         if is_star_field(&field.expr) {
