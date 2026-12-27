@@ -157,7 +157,7 @@ fn column_family(col: &sealdb_meta::model::ColumnInfo) -> Option<CmpFamily> {
         }
         TYPE_DOUBLE => Some(CmpFamily::Real),
         TYPE_NEW_DECIMAL => Some(CmpFamily::Decimal),
-        TYPE_DATE | TYPE_NEW_DATE | TYPE_DATETIME => Some(CmpFamily::Time),
+        TYPE_DATE | TYPE_NEW_DATE | TYPE_DATETIME | TYPE_TIMESTAMP => Some(CmpFamily::Time),
         TYPE_DURATION => Some(CmpFamily::Duration),
         // Only bytewise binary collations: TiKV's collator then matches
         // SealDB's `Datum` byte comparison exactly (no case/weight folding).
@@ -438,13 +438,16 @@ fn compare_sig(op: Op, family: CmpFamily) -> Option<i32> {
     Some(sig)
 }
 
-/// Coerce a DATE/DATETIME literal to a `Time` and encode it as a tipb
+/// Coerce a DATE/DATETIME/TIMESTAMP literal to a `Time` and encode it as a tipb
 /// `MysqlTime` constant. Only unambiguous, whitespace/date-separator text is
-/// pushed so TiKV's parse matches the local comparison.
+/// pushed so TiKV's parse matches the local comparison. TIMESTAMP literals are
+/// converted from the session wall clock to UTC (TiKV stores TIMESTAMP in UTC);
+/// ambiguous DST wall clocks stay on the local path.
 fn encode_time_literal(meta: &sealdb_meta::model::ColumnInfo, datum: &Datum) -> Option<TipbExpr> {
     let ft = &meta.field_type;
     let is_date = matches!(ft.tp, TYPE_DATE | TYPE_NEW_DATE);
-    let time = match datum {
+    let is_timestamp = ft.tp == TYPE_TIMESTAMP;
+    let mut time = match datum {
         Datum::Time(t) if t.tp != TimeType::Time => *t,
         Datum::Bytes(bytes) => {
             let text = std::str::from_utf8(bytes).ok()?;
@@ -475,6 +478,10 @@ fn encode_time_literal(meta: &sealdb_meta::model::ColumnInfo, datum: &Datum) -> 
     };
     if is_date && (time.hour != 0 || time.minute != 0 || time.second != 0 || time.micro != 0) {
         return None;
+    }
+    if is_timestamp && time.tp != TimeType::Timestamp {
+        time = sealdb_expression::session_local_to_utc_unambiguous(time)?;
+        time.tp = TimeType::Timestamp;
     }
     let fsp = ft.decimal.clamp(0, 6) as u32;
     if time.micro % 10u32.pow(6 - fsp) != 0 {
@@ -1048,6 +1055,57 @@ mod tests {
             lit(Datum::Bytes(b"2020-01-15T12:30:00Z".to_vec())),
         );
         assert!(encode_selection(&info, &zone).is_none());
+    }
+
+    #[test]
+    fn test_encode_selection_timestamp() {
+        let mut info = test_table();
+        info.columns.push(sealdb_meta::model::ColumnInfo::new(
+            5,
+            4,
+            "ts",
+            sealdb_types::FieldType {
+                tp: TYPE_TIMESTAMP,
+                decimal: 0,
+                ..Default::default()
+            },
+        ));
+        let wall = sealdb_types::Time::new(2020, 1, 15, 12, 30, 0);
+        sealdb_expression::with_time_zone("+08:00", || {
+            let filter = binary(Op::Le, col("ts"), lit(Datum::Time(wall)));
+            let sel = encode_selection(&info, &filter).expect("timestamp predicate");
+            let root = &sel.conditions[0];
+            assert_eq!(root.sig, SIG_LE_TIME);
+            assert_eq!(root.children[1].tp, EXPR_MYSQL_TIME);
+            let mut expected = Vec::new();
+            sealdb_util::codec::encode_uint(&mut expected, {
+                let mut utc = sealdb_types::Time::new(2020, 1, 15, 4, 30, 0);
+                utc.tp = TimeType::Timestamp;
+                utc.to_packed_u64()
+            });
+            assert_eq!(root.children[1].val, expected);
+            assert_eq!(
+                root.children[1].field_type.as_ref().unwrap().tp,
+                i32::from(TYPE_TIMESTAMP)
+            );
+        });
+
+        // An explicit-zone literal arrives already converted to UTC.
+        let mut utc_lit = sealdb_types::Time::new(2020, 1, 15, 4, 30, 0);
+        utc_lit.tp = TimeType::Timestamp;
+        sealdb_expression::with_time_zone("Europe/Paris", || {
+            let filter = binary(Op::Ge, col("ts"), lit(Datum::Time(utc_lit)));
+            let sel = encode_selection(&info, &filter).expect("zoned timestamp predicate");
+            let mut expected = Vec::new();
+            encode_uint(&mut expected, utc_lit.to_packed_u64());
+            assert_eq!(sel.conditions[0].children[1].val, expected);
+
+            // A DST-gap wall clock keeps local evaluation so warnings fire.
+            let mut gap = sealdb_types::Time::new(2025, 3, 30, 2, 30, 0);
+            gap.tp = TimeType::Datetime;
+            let filter = binary(Op::Eq, col("ts"), lit(Datum::Time(gap)));
+            assert!(encode_selection(&info, &filter).is_none());
+        });
     }
 
     #[test]

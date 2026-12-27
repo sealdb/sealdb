@@ -11557,6 +11557,38 @@ pub fn session_local_to_utc(mut t: Time) -> Result<Time> {
     }
 }
 
+/// Session-local wall clock → UTC only when the session time zone maps this
+/// wall clock to a single instant (fixed offsets, or an IANA zone outside a
+/// DST gap/fall-back overlap). Coprocessor pushdown uses this to avoid
+/// diverging from local TIMESTAMP comparisons when a literal is ambiguous.
+pub fn session_local_to_utc_unambiguous(mut t: Time) -> Option<Time> {
+    if t.year == 0 && t.month == 0 && t.day == 0 {
+        return Some(t);
+    }
+    let tz = current_time_zone();
+    if let Some(zone) = named_zone(&tz) {
+        let naive = naive_of(&t)?;
+        if !matches!(
+            chrono::TimeZone::from_local_datetime(&zone, &naive),
+            chrono::LocalResult::Single(_)
+        ) {
+            return None;
+        }
+    }
+    let minutes = if let Some(zone) = named_zone(&tz) {
+        local_offset_minutes(zone, &t)
+    } else {
+        zone_offset_minutes(&tz)
+    };
+    match minutes {
+        Some(minutes) => {
+            shift_minutes(&mut t, -minutes).ok()?;
+            Some(t)
+        }
+        None => Some(t),
+    }
+}
+
 /// Shift a [`Time`] by `minutes`, normalizing the calendar (public wrapper for
 /// time-zone offset application in DML casting).
 pub fn shift_time_minutes(mut t: Time, minutes: i64) -> Result<Time> {
