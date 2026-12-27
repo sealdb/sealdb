@@ -14,18 +14,20 @@ use sealdb_store::{
 };
 use sealdb_tablecodec::{encode_int_handle, gen_table_record_prefix, next_prefix};
 use sealdb_types::field_type::TYPE_NEW_DATE;
+use sealdb_types::time::{TimeType, parse_datetime_lenient_with_truncation};
 use sealdb_types::{
     Datum, MyDecimal, TYPE_BIT, TYPE_BLOB, TYPE_DATE, TYPE_DATETIME, TYPE_DOUBLE, TYPE_DURATION,
     TYPE_ENUM, TYPE_FLOAT, TYPE_INT24, TYPE_LONG, TYPE_LONG_BLOB, TYPE_LONG_LONG, TYPE_MEDIUM_BLOB,
     TYPE_NEW_DECIMAL, TYPE_SET, TYPE_SHORT, TYPE_STRING, TYPE_TIMESTAMP, TYPE_TINY, TYPE_TINY_BLOB,
     TYPE_VAR_STRING, TYPE_VARCHAR, TYPE_YEAR,
 };
-use sealdb_util::codec::{encode_float, encode_int, encode_value};
+use sealdb_util::codec::{encode_float, encode_int, encode_uint, encode_value};
 
 const EXPR_INT64: i32 = 1;
 const EXPR_FLOAT64: i32 = 4;
 const EXPR_STRING: i32 = 5;
 const EXPR_MYSQL_DECIMAL: i32 = 102;
+const EXPR_MYSQL_TIME: i32 = 107;
 const EXPR_COLUMN_REF: i32 = 201;
 const EXPR_SCALAR_FUNC: i32 = 10000;
 
@@ -33,36 +35,44 @@ const SIG_LT_INT: i32 = 100;
 const SIG_LT_REAL: i32 = 101;
 const SIG_LT_DECIMAL: i32 = 102;
 const SIG_LT_STRING: i32 = 103;
+const SIG_LT_TIME: i32 = 104;
 const SIG_LE_INT: i32 = 110;
 const SIG_LE_REAL: i32 = 111;
 const SIG_LE_DECIMAL: i32 = 112;
 const SIG_LE_STRING: i32 = 113;
+const SIG_LE_TIME: i32 = 114;
 const SIG_GT_INT: i32 = 120;
 const SIG_GT_REAL: i32 = 121;
 const SIG_GT_DECIMAL: i32 = 122;
 const SIG_GT_STRING: i32 = 123;
+const SIG_GT_TIME: i32 = 124;
 const SIG_GE_INT: i32 = 130;
 const SIG_GE_REAL: i32 = 131;
 const SIG_GE_DECIMAL: i32 = 132;
 const SIG_GE_STRING: i32 = 133;
+const SIG_GE_TIME: i32 = 134;
 const SIG_EQ_INT: i32 = 140;
 const SIG_EQ_REAL: i32 = 141;
 const SIG_EQ_DECIMAL: i32 = 142;
 const SIG_EQ_STRING: i32 = 143;
+const SIG_EQ_TIME: i32 = 144;
 const SIG_NE_INT: i32 = 150;
 const SIG_NE_REAL: i32 = 151;
 const SIG_NE_DECIMAL: i32 = 152;
 const SIG_NE_STRING: i32 = 153;
+const SIG_NE_TIME: i32 = 154;
 const SIG_NULL_EQ_INT: i32 = 160;
 const SIG_NULL_EQ_REAL: i32 = 161;
 const SIG_NULL_EQ_DECIMAL: i32 = 162;
 const SIG_NULL_EQ_STRING: i32 = 163;
+const SIG_NULL_EQ_TIME: i32 = 164;
 const SIG_LOGICAL_AND: i32 = 3101;
 const SIG_LOGICAL_OR: i32 = 3102;
 const SIG_UNARY_NOT_INT: i32 = 3104;
 const SIG_DECIMAL_IS_NULL: i32 = 3111;
 const SIG_REAL_IS_NULL: i32 = 3113;
 const SIG_STRING_IS_NULL: i32 = 3114;
+const SIG_TIME_IS_NULL: i32 = 3115;
 const SIG_INT_IS_NULL: i32 = 3116;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,6 +80,7 @@ enum CmpFamily {
     Int,
     Real,
     Decimal,
+    Time,
     String,
 }
 
@@ -131,6 +142,7 @@ fn column_family(col: &sealdb_meta::model::ColumnInfo) -> Option<CmpFamily> {
         TYPE_TINY | TYPE_SHORT | TYPE_INT24 | TYPE_LONG | TYPE_LONG_LONG => Some(CmpFamily::Int),
         TYPE_DOUBLE => Some(CmpFamily::Real),
         TYPE_NEW_DECIMAL => Some(CmpFamily::Decimal),
+        TYPE_DATE | TYPE_NEW_DATE | TYPE_DATETIME => Some(CmpFamily::Time),
         // Only bytewise binary collations: TiKV's collator then matches
         // SealDB's `Datum` byte comparison exactly (no case/weight folding).
         TYPE_STRING | TYPE_VARCHAR | TYPE_VAR_STRING | TYPE_BLOB | TYPE_TINY_BLOB
@@ -281,6 +293,9 @@ fn encode_constant(datum: &Datum, family: CmpFamily) -> Option<TipbExpr> {
                 }),
             })
         }
+        // Temporal constants carry the column's FieldType, so they are built
+        // separately by `encode_time_literal`.
+        CmpFamily::Time => None,
         CmpFamily::String => {
             let Datum::Bytes(bytes) = datum else {
                 return None;
@@ -347,6 +362,16 @@ fn compare_sig(op: Op, family: CmpFamily) -> Option<i32> {
             Op::NullSafeEq => SIG_NULL_EQ_DECIMAL,
             _ => return None,
         },
+        CmpFamily::Time => match op {
+            Op::Lt => SIG_LT_TIME,
+            Op::Le => SIG_LE_TIME,
+            Op::Gt => SIG_GT_TIME,
+            Op::Ge => SIG_GE_TIME,
+            Op::Eq => SIG_EQ_TIME,
+            Op::Ne => SIG_NE_TIME,
+            Op::NullSafeEq => SIG_NULL_EQ_TIME,
+            _ => return None,
+        },
         CmpFamily::String => match op {
             Op::Lt => SIG_LT_STRING,
             Op::Le => SIG_LE_STRING,
@@ -361,6 +386,59 @@ fn compare_sig(op: Op, family: CmpFamily) -> Option<i32> {
     Some(sig)
 }
 
+/// Coerce a DATE/DATETIME literal to a `Time` and encode it as a tipb
+/// `MysqlTime` constant. Only unambiguous, whitespace/date-separator text is
+/// pushed so TiKV's parse matches the local comparison.
+fn encode_time_literal(meta: &sealdb_meta::model::ColumnInfo, datum: &Datum) -> Option<TipbExpr> {
+    let ft = &meta.field_type;
+    let is_date = matches!(ft.tp, TYPE_DATE | TYPE_NEW_DATE);
+    let time = match datum {
+        Datum::Time(t) => *t,
+        Datum::Bytes(bytes) => {
+            let text = std::str::from_utf8(bytes).ok()?;
+            let trimmed = text.trim();
+            if trimmed.is_empty()
+                || !trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.' | b':' | b' ' | b'T'))
+            {
+                return None;
+            }
+            let (parsed, truncated) = parse_datetime_lenient_with_truncation(trimmed).ok()?;
+            if truncated {
+                return None;
+            }
+            let mut t = parsed;
+            if is_date {
+                if t.hour != 0 || t.minute != 0 || t.second != 0 || t.micro != 0 {
+                    return None;
+                }
+                t.tp = TimeType::Date;
+            } else {
+                t.tp = TimeType::Datetime;
+            }
+            t
+        }
+        _ => return None,
+    };
+    if is_date && (time.hour != 0 || time.minute != 0 || time.second != 0 || time.micro != 0) {
+        return None;
+    }
+    let fsp = ft.decimal.clamp(0, 6) as u32;
+    if time.micro % 10u32.pow(6 - fsp) != 0 {
+        return None;
+    }
+    let mut val = Vec::with_capacity(8);
+    encode_uint(&mut val, time.to_packed_u64());
+    Some(TipbExpr {
+        tp: EXPR_MYSQL_TIME,
+        val,
+        children: Vec::new(),
+        sig: 0,
+        field_type: Some(tipb_field_type(ft)),
+    })
+}
+
 fn encode_col_lit_cmp(
     info: &TableInfo,
     col_expr: &ExprNode,
@@ -370,7 +448,11 @@ fn encode_col_lit_cmp(
     let (index, meta, family) = resolve_column(info, col_expr)?;
     let datum = literal_datum(lit_expr)?;
     let sig = compare_sig(op, family)?;
-    let constant = encode_constant(&datum, family)?;
+    let constant = if family == CmpFamily::Time {
+        encode_time_literal(meta, &datum)?
+    } else {
+        encode_constant(&datum, family)?
+    };
     Some(scalar_expr(
         sig,
         vec![encode_column_ref(index, meta), constant],
@@ -412,6 +494,7 @@ fn encode_push_expr(info: &TableInfo, expr: &ExprNode) -> Option<TipbExpr> {
                 CmpFamily::Int => SIG_INT_IS_NULL,
                 CmpFamily::Real => SIG_REAL_IS_NULL,
                 CmpFamily::Decimal => SIG_DECIMAL_IS_NULL,
+                CmpFamily::Time => SIG_TIME_IS_NULL,
                 CmpFamily::String => SIG_STRING_IS_NULL,
             };
             let inner = scalar_expr(sig, vec![encode_column_ref(index, meta)]);
@@ -767,6 +850,15 @@ mod tests {
                 MetaColumnInfo::new(1, 0, "id", sealdb_types::FieldType::new_longlong()),
                 MetaColumnInfo::new(2, 1, "amount", sealdb_types::FieldType::new_newdecimal()),
                 MetaColumnInfo::new(3, 2, "name", sealdb_types::FieldType::new_string()),
+                MetaColumnInfo::new(
+                    4,
+                    3,
+                    "dt",
+                    sealdb_types::FieldType {
+                        tp: TYPE_DATETIME,
+                        ..Default::default()
+                    },
+                ),
             ],
         )
     }
@@ -828,6 +920,39 @@ mod tests {
         unsigned_info.columns[0].field_type.unsigned = true;
         let filter = binary(Op::Gt, col("id"), lit(Datum::I64(1)));
         assert!(encode_selection(&unsigned_info, &filter).is_none());
+    }
+
+    #[test]
+    fn test_encode_selection_datetime() {
+        let info = test_table();
+        let filter = binary(
+            Op::Le,
+            col("dt"),
+            lit(Datum::Bytes(b"2020-01-15 12:30:00".to_vec())),
+        );
+        let sel = encode_selection(&info, &filter).expect("datetime predicate");
+        let root = &sel.conditions[0];
+        assert_eq!(root.sig, SIG_LE_TIME);
+        assert_eq!(root.children[0].tp, EXPR_COLUMN_REF);
+        assert_eq!(root.children[1].tp, EXPR_MYSQL_TIME);
+        let t = sealdb_types::Time::new(2020, 1, 15, 12, 30, 0);
+        let mut expected = Vec::new();
+        encode_uint(&mut expected, t.to_packed_u64());
+        assert_eq!(root.children[1].val, expected);
+        assert_eq!(
+            root.children[1].field_type.as_ref().unwrap().tp,
+            i32::from(TYPE_DATETIME)
+        );
+
+        let date_only = binary(Op::Eq, col("dt"), lit(Datum::Bytes(b"2020-01-15".to_vec())));
+        assert!(encode_selection(&info, &date_only).is_some());
+
+        let zone = binary(
+            Op::Gt,
+            col("dt"),
+            lit(Datum::Bytes(b"2020-01-15T12:30:00Z".to_vec())),
+        );
+        assert!(encode_selection(&info, &zone).is_none());
     }
 
     #[test]

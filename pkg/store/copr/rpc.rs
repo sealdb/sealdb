@@ -931,4 +931,123 @@ mod tests {
         assert_eq!(decoded[0][3], Datum::Bit(vec![0x02, 0x01]));
         assert_eq!(decoded[0][4], Datum::Time(time));
     }
+    #[test]
+    fn test_live_table_scan_datetime_selection_if_available() {
+        let pd = vec!["127.0.0.1:2379".to_string()];
+        let storage = match TikvStorage::connect(&pd) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("skip live datetime scan: {err}");
+                return;
+            }
+        };
+        let table_id = 9_200_000
+            + (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                % 1_000_000) as i64;
+        let keys = [
+            encode_row_key_with_handle(table_id, 1).as_bytes().to_vec(),
+            encode_row_key_with_handle(table_id, 2).as_bytes().to_vec(),
+        ];
+        let t1 = sealdb_types::Time::new(2020, 1, 1, 10, 0, 0);
+        let t2 = sealdb_types::Time::new(2020, 2, 1, 10, 0, 0);
+        let values = [
+            encode_row(&[1, 2], &[Datum::I64(1), Datum::Time(t1)]),
+            encode_row(&[1, 2], &[Datum::I64(2), Datum::Time(t2)]),
+        ];
+        let mut txn = storage.begin().expect("begin write txn");
+        for (k, v) in keys.iter().zip(values.iter()) {
+            txn.set(k, v).expect("set row");
+        }
+        txn.commit().expect("commit rows");
+        let start_ts = storage.current_timestamp().expect("fresh TSO");
+        let prefix = gen_table_record_prefix(table_id);
+        let mut start = prefix.as_bytes().to_vec();
+        start.extend_from_slice(&encode_int_handle(i64::MIN));
+        let end = next_prefix(prefix.as_bytes());
+        let cols = [
+            ColumnInfo {
+                column_id: 1,
+                tp: 8,
+                ..Default::default()
+            },
+            ColumnInfo {
+                column_id: 2,
+                tp: i32::from(sealdb_types::TYPE_DATETIME),
+                columnlen: 19,
+                ..Default::default()
+            },
+        ];
+        let int_type = || TipbFieldType {
+            tp: 8,
+            flag: 0,
+            flen: 20,
+            decimal: 0,
+            collate: 63,
+            charset: String::new(),
+            elems: Vec::new(),
+        };
+        let dt_type = || TipbFieldType {
+            tp: i32::from(sealdb_types::TYPE_DATETIME),
+            flag: 0,
+            flen: 19,
+            decimal: 0,
+            collate: 63,
+            charset: String::new(),
+            elems: Vec::new(),
+        };
+        let mut col_val = Vec::new();
+        sealdb_util::codec::encode_int(&mut col_val, 1);
+        let mut const_val = Vec::new();
+        let bound = sealdb_types::Time::new(2020, 1, 15, 12, 30, 0);
+        sealdb_util::codec::encode_uint(&mut const_val, bound.to_packed_u64());
+        let predicate = TipbExpr {
+            tp: 10000,
+            val: Vec::new(),
+            children: vec![
+                TipbExpr {
+                    tp: 201,
+                    val: col_val,
+                    children: Vec::new(),
+                    sig: 0,
+                    field_type: Some(dt_type()),
+                },
+                TipbExpr {
+                    tp: 107,
+                    val: const_val,
+                    children: Vec::new(),
+                    sig: 0,
+                    field_type: Some(dt_type()),
+                },
+            ],
+            sig: 114,
+            field_type: Some(TipbFieldType {
+                flen: 1,
+                ..int_type()
+            }),
+        };
+        let data = encode_table_scan_dag(
+            start_ts,
+            table_id,
+            &cols,
+            &[0, 1],
+            Some(Selection {
+                conditions: vec![predicate],
+            }),
+            None,
+        );
+        let task = CopTask::dag(vec![KeyRange::new(start, end)], data, start_ts);
+        let resp = execute_cop_task_blocking(&pd, &task);
+        let mut cleanup = storage.begin().expect("begin cleanup txn");
+        for k in &keys {
+            cleanup.delete(k).expect("delete row");
+        }
+        cleanup.commit().expect("commit cleanup");
+        let decoded = resp
+            .and_then(|r| decode_select_rows(&r, &[8, sealdb_types::TYPE_DATETIME]))
+            .expect("live datetime selection scan");
+        assert_eq!(decoded, vec![vec![Datum::I64(1), Datum::Time(t1)]]);
+    }
 }
