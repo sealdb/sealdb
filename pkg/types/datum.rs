@@ -1129,11 +1129,19 @@ fn valid_float_prefix(bytes: &[u8]) -> Option<usize> {
 }
 
 fn parse_f64(b: &[u8]) -> Result<f64> {
-    let s = std::str::from_utf8(b).unwrap_or("").trim();
+    // Work on raw bytes: a binary string like `UNHEX(2038330881)` has a valid
+    // numeric prefix followed by non-UTF8 bytes that must not hide it.
+    let start = b
+        .iter()
+        .position(|c| !c.is_ascii_whitespace())
+        .unwrap_or(b.len());
     // `sum('1ff')` is 1 in MySQL: the numeric text ends where the number ends.
     // A string with no leading digits reads as 0.
-    match valid_float_prefix(s.as_bytes()) {
-        Some(end) => Ok(s[..end].parse::<f64>().unwrap_or(0.0)),
+    match valid_float_prefix(&b[start..]) {
+        Some(end) => {
+            let text = std::str::from_utf8(&b[start..start + end]).unwrap_or("");
+            Ok(text.parse::<f64>().unwrap_or(0.0))
+        }
         None => Ok(0.0),
     }
 }

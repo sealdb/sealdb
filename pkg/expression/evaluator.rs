@@ -14526,7 +14526,10 @@ fn eval_decimal_binary(
         },
         _ => return Ok(None),
     };
-    if matches!(op, Op::Plus | Op::Minus | Op::Mul | Op::Div) && out.integer_digits() > 65 {
+    // TiDB's `MyDecimal` word buffer holds 9 groups of 9 digits, so an
+    // arithmetic result only overflows when its integer part exceeds 81
+    // digits (a 66-digit DECIMAL product still fits).
+    if matches!(op, Op::Plus | Op::Minus | Op::Mul | Op::Div) && out.integer_digits() > 81 {
         let op_str = match op {
             Op::Plus => "+",
             Op::Minus => "-",
