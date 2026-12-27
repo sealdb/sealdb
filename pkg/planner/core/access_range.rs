@@ -1419,6 +1419,7 @@ pub fn index_access_range(
                     high: range.high.clone(),
                     low_open: range.low_open,
                     high_open: range.high_open,
+                    high_prefix: range.high_prefix,
                 })
                 .collect();
             stats.index_key_ranges_estimate(

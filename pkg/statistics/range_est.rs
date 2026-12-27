@@ -87,6 +87,9 @@ pub struct IndexKeyRange {
     pub high: Vec<(Datum, bool)>,
     pub low_open: bool,
     pub high_open: bool,
+    /// The last high bound came from a `LIKE 'prefix%'` pattern: the range
+    /// covers every key with that prefix rather than ending at the value.
+    pub high_prefix: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1106,7 +1109,9 @@ impl Table {
                 })
                 .collect();
             let low_exclude = !range.low_open && range.low.last().is_some_and(|(_, inc)| !*inc);
-            let high_exclude = !range.high_open && range.high.last().is_some_and(|(_, inc)| !*inc);
+            let high_exclude = !range.high_prefix
+                && !range.high_open
+                && range.high.last().is_some_and(|(_, inc)| !*inc);
             let mut lb = Vec::new();
             let mut rb = Vec::new();
             for i in 0..n {
@@ -1115,7 +1120,7 @@ impl Table {
                 rb.extend_from_slice(&encode_range_bound(part, &high_bounds[i])?);
             }
             let full_len = n == parts.len();
-            if lb == rb {
+            if lb == rb && !range.high_prefix {
                 // Case 1: a point range.
                 if low_exclude || high_exclude {
                     continue;
@@ -1160,7 +1165,7 @@ impl Table {
                 .find(|&i| low_bounds[i].compare(&high_bounds[i]) != std::cmp::Ordering::Equal)
                 .unwrap_or(n);
             let mut exp_backoff_success = false;
-            if ordinal > 0 && idx.stats_ver >= 2 {
+            if ordinal > 0 && !range.high_prefix && idx.stats_ver >= 2 {
                 let mut sels: Vec<f64> = Vec::new();
                 for i in 0..n {
                     let Some(part) = parts.get(i) else {
@@ -1602,6 +1607,7 @@ mod composite_tests {
             ],
             low_open: false,
             high_open: false,
+            high_prefix: false,
         }];
         let rows = table
             .index_key_ranges_estimate("itest", &parts, &ranges, false)
