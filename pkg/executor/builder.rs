@@ -3350,6 +3350,7 @@ fn is_explain_marker(expr: &ExprNode) -> bool {
         "FILTER_EST|",
         "PARTIAL_SEL|",
         "TID_SEL|",
+        "TID_SEL_INFO|",
         "MINMAX_SEL|",
         "MINMAX_TOPN|",
         "TOPN_PUSH|",
