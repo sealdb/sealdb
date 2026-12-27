@@ -60485,7 +60485,25 @@ fn access_plan_inner(
             .use_indexes
             .iter()
             .all(|hint| hint.trim_matches('`').eq_ignore_ascii_case("primary"));
+        // An OR/IN DNF on the clustered PRIMARY prefix must not hide a
+        // narrower secondary index on the same leading column
+        // (`mysql.global_grants … where user = 'xxx' or user = 'yyy'` reads
+        // `i_user(USER)` instead of the composite PRIMARY range).
+        let dnf_secondary_index = select.selection.as_ref().is_some_and(|selection| {
+            let conjuncts = selection.split_cnf();
+            conjuncts
+                .iter()
+                .any(|conjunct| conjunct.split_dnf().len() > 1)
+                && info.indices.iter().any(|idx| {
+                    !idx.primary
+                        && !index_ignored(from, idx.name.o())
+                        && !index_is_multi_valued(info, idx)
+                        && super::access_range::index_key_ranges(info, idx, &conjuncts)
+                            .is_some_and(|access| access.ranges.len() >= 2)
+                })
+        });
         if info.common_handle
+            && !dnf_secondary_index
             && (!from.use_indexes.is_empty() && primary_only_hint
                 || covering_filter_index(select, from, info, &join_keys).is_none())
             && let Some(pk) = info
