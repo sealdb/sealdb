@@ -99,6 +99,19 @@ fn validate_bit_in_list(
     walk(selection, &bit_columns)
 }
 
+thread_local! {
+    /// True while building a LATERAL derived table's probe query, whose
+    /// predicates may reference unqualified columns from the build side.
+    static IN_LATERAL_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn with_lateral_probe<T>(f: impl FnOnce() -> T) -> T {
+    let prev = IN_LATERAL_PROBE.with(|c| c.replace(true));
+    let out = f();
+    IN_LATERAL_PROBE.with(|c| c.set(prev));
+    out
+}
+
 /// Validate `SELECT ... FOR UPDATE OF <tables>` targets against the tables in
 /// the FROM clause. TiDB raises `Unknown table '<name>' in locking clause`
 /// (1109) when a target is missing, and emits a warning when the base table
@@ -114,6 +127,11 @@ fn validate_simple_where_columns(
     let Some(is) = is else {
         return Ok(());
     };
+    // Lateral probe queries may reference unqualified outer columns; those
+    // resolve against the build side rather than the probe's own FROM table.
+    if IN_LATERAL_PROBE.with(|c| c.get()) {
+        return Ok(());
+    }
     if select.with.is_some()
         || select.from_item.is_some()
         || !select.joins.is_empty()
@@ -3709,13 +3727,15 @@ impl PlanBuilder {
         if seed_select.limit.is_none() && seed_select.offset.is_none() {
             seed_select.order_by.clear();
         }
-        let probe = self.build_with_schema(
-            &Statement::Select(seed_select.clone()),
-            is,
-            current_db,
-            stats,
-            prune_mode,
-        )?;
+        let probe = with_lateral_probe(|| {
+            self.build_with_schema(
+                &Statement::Select(seed_select.clone()),
+                is,
+                current_db,
+                stats,
+                prune_mode,
+            )
+        })?;
         let probe =
             rewrite_lateral_probe_to_index(probe, &seed_select, is, current_db, &outer_tables);
         let probe = match probe {
