@@ -2497,10 +2497,9 @@ fn from_in(
             equal,
             None,
             // `x IN (SELECT c FROM t)`: TiDB rewrites the semi join into an
-            // inner join against the de-duplicated subquery. A self-table IN
-            // (`t.a IN (SELECT b FROM t)`) keeps the semi join because the
-            // rewritten inner join would have both sides owned by `t`.
-            !not && !self_join,
+            // inner join against the de-duplicated subquery, even when the
+            // subquery reads the same table (`t1.c1 IN (SELECT c1 FROM t1)`).
+            !not,
             is,
             current_db,
         );
