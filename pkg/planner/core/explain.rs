@@ -16768,7 +16768,10 @@ fn pseudo_range_est(conjuncts: &[sealdb_parser::ast::ExprNode], row_count: f64) 
 /// (`statistics.pseudoSelectivity`): a comparison whose column side needs a
 /// cast cannot use the index, so it keeps `selectionFactor` (0.8), while a
 /// plain `col = const` over pseudo stats contributes `1/1000`.
-fn conjunct_selectivity(expr: &sealdb_parser::ast::ExprNode) -> Option<f64> {
+fn conjunct_selectivity(
+    expr: &sealdb_parser::ast::ExprNode,
+    domains: &[(String, sealdb_statistics::pseudo::NumericDomain)],
+) -> Option<f64> {
     use sealdb_parser::ast::expressions::ExprNode;
     use sealdb_parser::opcode::Op;
     if let ExprNode::IsNull(is_null) = expr {
@@ -16820,11 +16823,38 @@ fn conjunct_selectivity(expr: &sealdb_parser::ast::ExprNode) -> Option<f64> {
         {
             return None;
         }
+        let column_name = match &*list.expr {
+            ExprNode::Column(col) => col.name.as_str(),
+            _ => "",
+        };
+        let domain = domains.iter().find_map(|(name, domain)| {
+            (name.eq_ignore_ascii_case(column_name)
+                || name
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|short| short.eq_ignore_ascii_case(column_name)))
+            .then_some(*domain)
+        });
         let matched = list
             .list
             .iter()
-            .filter_map(|item| item.const_datum())
-            .filter(|datum| !matches!(datum, sealdb_types::Datum::Null))
+            .filter(|item| {
+                let Some(datum) = item.const_datum() else {
+                    return false;
+                };
+                if matches!(datum, sealdb_types::Datum::Null) {
+                    return false;
+                }
+                if let Some(domain) = domain
+                    && let Some(value) = expr_to_i128_const(item)
+                    && (value < domain.min || value > domain.max)
+                {
+                    // TiDB ranger discards IN-list values outside the
+                    // column's signed/unsigned range.
+                    return false;
+                }
+                true
+            })
             .count();
         return Some((matched as f64 * 0.001).min(1.0));
     }
@@ -17013,7 +17043,7 @@ pub(crate) fn filter_selectivity_with_domains(
         let mut groups: Vec<(String, f64, Vec<String>)> = Vec::new();
         for arm in &arms {
             let conjuncts = arm.split_cnf();
-            let sel = conjunct_list_selectivity(&conjuncts)?;
+            let sel = conjunct_list_selectivity(&conjuncts, domains)?;
             let cols = arm.referenced_columns();
             let mergeable = conjuncts.len() == 1
                 && cols.len() == 1
@@ -17042,7 +17072,7 @@ pub(crate) fn filter_selectivity_with_domains(
         }
         return Some(1.0 - product);
     }
-    conjunct_list_selectivity(&arms[0].split_cnf())
+    conjunct_list_selectivity(&arms[0].split_cnf(), domains)
 }
 
 /// Whether a single `col = const` DNF arm names a value outside the column's
@@ -17125,7 +17155,10 @@ fn ifnull_isnull_union_selectivity(filter: &sealdb_parser::ast::ExprNode) -> Opt
     }
 }
 
-fn conjunct_list_selectivity(conjuncts: &[sealdb_parser::ast::ExprNode]) -> Option<f64> {
+fn conjunct_list_selectivity(
+    conjuncts: &[sealdb_parser::ast::ExprNode],
+    domains: &[(String, sealdb_statistics::pseudo::NumericDomain)],
+) -> Option<f64> {
     // `x IS NULL AND NOT (x IS NULL)` is unsatisfiable: TiDB sizes the cop
     // `Selection` (and the reader above it) at zero, not at the product of the
     // null and non-null rates.
@@ -17207,31 +17240,55 @@ fn conjunct_list_selectivity(conjuncts: &[sealdb_parser::ast::ExprNode]) -> Opti
         }
         sel *= (common.len() as f64 * 0.001).min(1.0);
     }
-    let skip_null_reject = conjuncts.len() > 1;
     for (index, conjunct) in conjuncts.iter().enumerate() {
         if skipped[index] {
             continue;
         }
-        if skip_null_reject
-            && (matches!(
-                conjunct,
-                sealdb_parser::ast::expressions::ExprNode::IsNull(inner) if inner.not
-            ) || matches!(
-                conjunct,
-                sealdb_parser::ast::expressions::ExprNode::Unary(unary)
-                    if unary.op == sealdb_parser::opcode::Op::Not
-                        && matches!(
-                            unary.expr.as_ref(),
-                            sealdb_parser::ast::expressions::ExprNode::IsNull(inner)
-                                if !inner.not
-                        )
-            ))
-        {
-            // A `col IS NOT NULL` conjunct over a column that also has a
-            // range/equality predicate is redundant with the ranger bound.
-            continue;
+        let not_null_inner = match conjunct {
+            sealdb_parser::ast::expressions::ExprNode::IsNull(inner) if inner.not => {
+                Some(inner.expr.as_ref())
+            }
+            sealdb_parser::ast::expressions::ExprNode::Unary(unary)
+                if unary.op == sealdb_parser::opcode::Op::Not =>
+            {
+                match unary.expr.as_ref() {
+                    sealdb_parser::ast::expressions::ExprNode::IsNull(inner) if !inner.not => {
+                        Some(inner.expr.as_ref())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(inner) = not_null_inner {
+            let cols = inner.referenced_columns();
+            let same_col_predicate = conjuncts.iter().enumerate().any(|(other_index, other)| {
+                other_index != index
+                    && !skipped[other_index]
+                    && other.referenced_columns().iter().any(|(table, name)| {
+                        cols.iter().any(|(t, n)| {
+                            let table_matches = match (t.as_deref(), table.as_deref()) {
+                                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                                _ => true,
+                            };
+                            table_matches && n.eq_ignore_ascii_case(name)
+                        })
+                    })
+                    // Do not treat another `IS NOT NULL` on the same column as
+                    // the range predicate that subsumes null rejection.
+                    && !matches!(
+                        other,
+                        sealdb_parser::ast::expressions::ExprNode::IsNull(inner) if inner.not
+                    )
+                    && !(matches!(other, sealdb_parser::ast::expressions::ExprNode::Unary(unary) if unary.op == sealdb_parser::opcode::Op::Not && matches!(unary.expr.as_ref(), sealdb_parser::ast::expressions::ExprNode::IsNull(inner) if !inner.not)))
+            });
+            if same_col_predicate {
+                // A `col IS NOT NULL` conjunct over a column that also has a
+                // range/equality predicate is redundant with the ranger bound.
+                continue;
+            }
         }
-        sel *= conjunct_selectivity(conjunct)?;
+        sel *= conjunct_selectivity(conjunct, domains)?;
     }
     Some(sel)
 }
