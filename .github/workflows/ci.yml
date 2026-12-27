@@ -28,8 +28,23 @@ jobs:
 
   oracle-smoke:
     runs-on: ubuntu-latest
-    if: false
     steps:
       - uses: actions/checkout@v4
-      - name: placeholder
-        run: echo "Enable when a v8.5.8 TiDB checkout is available in CI"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/oracle/go.mod
+          cache-dependency-path: tools/oracle/go.sum
+      - name: Checkout TiDB v8.5.8 parser source
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse \
+            --branch release-8.5-20261015-v8.5.8 \
+            https://github.com/pingcap/tidb.git "$RUNNER_TEMP/tidb"
+          git -C "$RUNNER_TEMP/tidb" sparse-checkout set pkg/parser
+      - name: Link TiDB checkout for tools/oracle replace paths
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/../../pingcap"
+          ln -sfn "$RUNNER_TEMP/tidb" "$GITHUB_WORKSPACE/../../pingcap/tidb"
+      - name: Oracle parse smoke
+        env:
+          GOPROXY: https://proxy.golang.org,direct
+        run: ./project/scripts/oracle_diff.sh --sql "SELECT 1" --out "$RUNNER_TEMP/oracle.json"
