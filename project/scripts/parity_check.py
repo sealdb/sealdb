@@ -14,6 +14,13 @@ Manifest schema:
         "phase": 2,
         "notes": "..."
       }
+    },
+    "rust_only": {
+      "pkg/store/copr/rpc.rs": {
+        "status": "ported|partial|reimplemented|stub|omitted|not-started",
+        "phase": 10,
+        "notes": "Rust-only split/helper with no 1:1 upstream file"
+      }
     }
   }
 
@@ -70,6 +77,7 @@ class Report:
     go_files: int = 0
     rs_files: int = 0
     manifest_entries: int = 0
+    rust_only_entries: int = 0
     status_counts: dict[str, int] = field(default_factory=dict)
     missing_dirs: list[str] = field(default_factory=list)
     missing_rs: list[str] = field(default_factory=list)
@@ -146,6 +154,9 @@ def load_manifest(path: Path) -> dict:
     files = data.get("files", {})
     if not isinstance(files, dict):
         raise ValueError("manifest.files must be an object")
+    rust_only = data.get("rust_only", {})
+    if not isinstance(rust_only, dict):
+        raise ValueError("manifest.rust_only must be an object")
     return data
 
 
@@ -251,6 +262,24 @@ def main() -> int:
         if not (rust_root / req).is_dir():
             report.missing_dirs.append(req)
 
+    rust_only = manifest.get("rust_only", {})
+    report.rust_only_entries = len(rust_only)
+    for rs_rel in sorted(rust_only):
+        entry = rust_only[rs_rel]
+        if not isinstance(entry, dict):
+            report.invalid_entries.append(f"{rs_rel}: rust_only entry must be an object")
+            continue
+        status = entry.get("status")
+        if status not in VALID_STATUS:
+            report.invalid_entries.append(f"{rs_rel}: unknown rust_only status {status!r}")
+        if status == "omitted" and (rust_root / rs_rel).exists():
+            report.invalid_entries.append(f"{rs_rel}: omitted but exists")
+            continue
+        if not (rust_root / rs_rel).exists():
+            report.invalid_entries.append(f"{rs_rel}: rust_only entry but file is missing")
+            continue
+        mapped_rs.add(rs_rel)
+
     if args.include_extra or args.strict:
         for rs_rel in sorted(rs_map):
             if rs_rel in mapped_rs or is_allowed_extra(rs_rel):
@@ -271,6 +300,7 @@ def main() -> int:
     print(f"Go files  : {report.go_files}")
     print(f"Rust files: {report.rs_files}")
     print(f"Entries   : {report.manifest_entries}")
+    print(f"Rust-only : {report.rust_only_entries}")
     print("Status    : " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
 
     if required:

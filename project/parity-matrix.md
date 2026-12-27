@@ -70,6 +70,10 @@ pkg/executor/foo.rs                          -> (unmapped)                  [inv
 pkg/parser/sqlparser_bridge/lower.rs         -> (extra, allowed)            [bridge]
 ```
 
+没有 1:1 上游文件的 Rust 侧拆分/辅助模块在 `project/parity/status.json` 的
+`rust_only` 节显式登记（含 `status`/`phase`/`notes`）；`--strict` 会拒绝未登记的
+`.rs`，因此 `rust_only` 不是绕过门禁，而是让这类文件同样可审计。
+
 ### 3.1 使用
 
 ```bash

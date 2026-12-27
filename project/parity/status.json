@@ -996,6 +996,363 @@
       "rust": "pkg/planner/cascades/task/task_scheduler.rs",
       "phase": 10,
       "notes": "skeleton"
+    },
+    "pkg/ddl/bdr.go": {
+      "status": "partial",
+      "phase": 8,
+      "notes": "BDR role DDL restrictions (deniedByBDR)"
+    },
+    "pkg/executor/aggfuncs/func_group_concat.go": {
+      "status": "partial",
+      "phase": 5,
+      "notes": "GROUP_CONCAT aggregate (max_len/order/distinct)"
+    },
+    "pkg/executor/trace.go": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "TRACE PLAN TARGET='estimation' CE trace output"
+    },
+    "pkg/expression/vectorized.go": {
+      "status": "stub",
+      "phase": 10,
+      "notes": "VecEval surface stub; scalar evaluator remains production path"
+    },
+    "pkg/planner/core/foreign_key.go": {
+      "status": "partial",
+      "phase": 8,
+      "notes": "Foreign key check/cascade plan nodes under DML"
+    },
+    "pkg/planner/core/rule_aggregation_push_down.go": {
+      "status": "partial",
+      "phase": 7,
+      "notes": "AggregationPushDownSolver subset over joins"
+    },
+    "pkg/planner/core/rule_inject_extra_projection.go": {
+      "status": "partial",
+      "phase": 7,
+      "notes": "Inject Projection for ORDER BY scalar expressions under Sort/TopN"
+    },
+    "pkg/planner/core/rule_result_reorder.go": {
+      "status": "partial",
+      "phase": 7,
+      "notes": "ordered result mode Sort injection/extension"
+    },
+    "pkg/statistics/cmsketch.go": {
+      "status": "partial",
+      "phase": 7,
+      "notes": "stats v1 CM sketch point equality estimation"
+    },
+    "pkg/util/collate/general_ci.go": {
+      "status": "partial",
+      "phase": 1,
+      "notes": "general_ci u16 weight table sort keys"
+    }
+  },
+  "rust_only": {
+    "pkg/ddl/bootstrap.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/ddl/expr_index.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/ddl/list_partition.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/ddl/view.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/distsql/select.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/executor/aggfuncs/func_bit.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/executor/aggfuncs/func_variance.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/executor/cop_client.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/executor/join/naaj.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/expression/builtin_binary_plan.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/expression/encryption.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/expression/exectime.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/expression/funcs.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/expression/memquota.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/expression/plancodec.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/expression/sequence.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/expression/shard.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/expression/sql_digest.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/expression/stmt_summary.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/infoschema/metric_tables.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/infoschema/system_view.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/meta/model/key_hash.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/parser/ast/cte_scope.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/parser/charset/collate_0900.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/planner/core/access_range.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/planner/core/blacklist.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/planner/core/explain_cascades_integration.rs": {
+      "status": "reimplemented",
+      "phase": 10,
+      "notes": "Rust-only EXPLAIN/integration fixture"
+    },
+    "pkg/planner/core/explain_index_casetest.rs": {
+      "status": "reimplemented",
+      "phase": 10,
+      "notes": "Rust-only EXPLAIN/integration fixture"
+    },
+    "pkg/planner/core/explain_join_reorder2.rs": {
+      "status": "reimplemented",
+      "phase": 10,
+      "notes": "Rust-only EXPLAIN/integration fixture"
+    },
+    "pkg/planner/core/explain_physical_plan.rs": {
+      "status": "reimplemented",
+      "phase": 10,
+      "notes": "Rust-only EXPLAIN/integration fixture"
+    },
+    "pkg/planner/core/explain_planner_integration.rs": {
+      "status": "reimplemented",
+      "phase": 10,
+      "notes": "Rust-only EXPLAIN/integration fixture"
+    },
+    "pkg/planner/core/explain_planner_issue.rs": {
+      "status": "reimplemented",
+      "phase": 10,
+      "notes": "Rust-only EXPLAIN/integration fixture"
+    },
+    "pkg/planner/core/explain_tpch.rs": {
+      "status": "reimplemented",
+      "phase": 10,
+      "notes": "Rust-only EXPLAIN/integration fixture"
+    },
+    "pkg/planner/core/expr_index.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/planner/core/memtable_extractor.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/planner/core/natural_join.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/planner/core/rule_constant_fold.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/planner/core/rule_having_push_down.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/planner/core/rule_not_null_fold.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/session/brie.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/session/brie_agent.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/session/brie_gcs.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/session/brie_hdfs.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/session/brie_s3.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/session/default_function.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/session/hint_casetest.rs": {
+      "status": "reimplemented",
+      "phase": 10,
+      "notes": "Rust-only EXPLAIN/integration fixture"
+    },
+    "pkg/session/import_into.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/session/integration_casetest.rs": {
+      "status": "reimplemented",
+      "phase": 10,
+      "notes": "Rust-only EXPLAIN/integration fixture"
+    },
+    "pkg/session/join_reorder_through_projection.rs": {
+      "status": "reimplemented",
+      "phase": 10,
+      "notes": "Rust-only EXPLAIN/integration fixture"
+    },
+    "pkg/session/rule_join_reorder_casetest.rs": {
+      "status": "reimplemented",
+      "phase": 10,
+      "notes": "Rust-only EXPLAIN/integration fixture"
+    },
+    "pkg/statistics/json.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/statistics/pseudo.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/statistics/range_est.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/store/copr/dag.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/store/copr/mpp_exchange.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/store/copr/pd.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/store/copr/rpc.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/store/copr/task.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/util/chunk/tipb_codec.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/util/codec/datum.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
+    },
+    "pkg/util/collate/unicode_0900.rs": {
+      "status": "partial",
+      "phase": 10,
+      "notes": "Rust-only helper/split with no 1:1 upstream file in v8.5.8"
     }
   }
 }
