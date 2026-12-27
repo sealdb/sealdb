@@ -10537,7 +10537,13 @@ fn eval_interval_date(
             rt.tp = TimeType::Date;
             rt.fsp = 0;
         } else {
-            rt.fsp = base_fsp.max(interval_fsp);
+            // An exact zero fraction displays without decimals, matching
+            // DATE_ADD/DATE_SUB and bare datetime formatting.
+            rt.fsp = if rt.micro == 0 {
+                0
+            } else {
+                base_fsp.max(interval_fsp)
+            };
         }
     }
     Ok(out)
@@ -10783,7 +10789,7 @@ fn decimal_prefix_scaled(text: &str, frac_digits: usize) -> Option<i128> {
 /// MySQL leading-integer coercion.
 fn interval_micros(d: &Datum, scale: i128, string_is_number: bool) -> Result<Option<i128>> {
     let scaled = |v: i64| i128::from(v) * scale;
-    let frac_digits = if scale == 1_000_000 { 6 } else { 0 };
+    let frac_digits: usize = if scale == 1_000_000 { 6 } else { 0 };
     let rounded = |v: f64| -> Option<i128> {
         if !v.is_finite() {
             return None;
@@ -10796,23 +10802,32 @@ fn interval_micros(d: &Datum, scale: i128, string_is_number: bool) -> Result<Opt
     };
     match d {
         Datum::F64(v) => Ok(rounded(*v)),
-        Datum::Decimal(d) => Ok(decimal_prefix_scaled(&d.to_string(), frac_digits)),
+        // Numeric decimals round half away from zero at the target precision;
+        // string amounts below use MySQL's leading-integer truncation instead.
+        Datum::Decimal(d) => {
+            let rounded = d.with_frac(frac_digits as i32);
+            Ok(decimal_prefix_scaled(&rounded.to_string(), frac_digits))
+        }
         // Strings reaching a second/microsecond interval go through the full
         // numeric prefix (`"2.9"` → 2.9 s, `"1e2"` → 100 s), which is what
         // TiDB's duration parser does for these units.
         Datum::Bytes(bytes) if !string_is_number => Ok(interval_amount(d)?.map(scaled)),
         Datum::Bytes(bytes) => {
             let text = String::from_utf8_lossy(bytes).trim().to_string();
-            if !text.bytes().any(|b| b.is_ascii_digit()) {
-                if strict_dml() {
-                    return Err(Error::new(
-                        sealdb_errno::ERR_TRUNCATED_WRONG_VALUE,
-                        format!("Truncated incorrect DECIMAL value: '{text}'"),
-                    ));
-                }
-                return Ok(Some(0));
+            if let Some(scaled) = decimal_prefix_scaled(&text, frac_digits) {
+                return Ok(Some(scaled));
             }
-            Ok(decimal_prefix_scaled(&text, frac_digits))
+            if strict_dml() {
+                return Err(Error::new(
+                    sealdb_errno::ERR_TRUNCATED_WRONG_VALUE,
+                    format!("Truncated incorrect DECIMAL value: '{text}'"),
+                ));
+            }
+            push_warning(
+                sealdb_errno::ERR_TRUNCATED_WRONG_VALUE,
+                format!("Truncated incorrect DECIMAL value: '{text}'"),
+            );
+            Ok(Some(0))
         }
         // Integers keep the integer coercion.
         other => Ok(interval_amount(other)?.map(scaled)),
@@ -10968,12 +10983,20 @@ fn interval_result_fsp(unit: &str, d: &Datum, expr: Option<&ExprNode>) -> i8 {
         return 0;
     }
     match d {
-        Datum::Decimal(dec) => dec.frac_digits().clamp(0, 6) as i8,
+        // A numeric literal with any fractional digit renders at DATETIME(6)
+        // precision (`INTERVAL 1.2 SECOND` → `.200000`).
+        Datum::Decimal(dec) => {
+            if dec.frac_digits() > 0 {
+                6
+            } else {
+                0
+            }
+        }
         Datum::F64(v) => {
             let text = expr
                 .map(|e| e.restore_string())
                 .unwrap_or_else(|| v.to_string());
-            text_fraction_digits(&text)
+            if text_fraction_digits(&text) > 0 { 6 } else { 0 }
         }
         // A string interval with any fractional digit carries DATETIME(6)
         // precision (`INTERVAL "111111111111.111" SECOND` → `.111000`).
@@ -11403,7 +11426,9 @@ fn eval_date_add_sub(
     };
     Ok(match out {
         Datum::Time(mut out) if out.tp != TimeType::Date => {
-            out.fsp = result_fsp;
+            // An exact zero fraction displays without decimals (`00:00:00`),
+            // while a non-zero result keeps the widened precision.
+            out.fsp = if out.micro == 0 { 0 } else { result_fsp };
             Datum::Time(out)
         }
         other => other,
@@ -11436,10 +11461,12 @@ fn eval_timestamp_add(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
     {
         t = utc_to_session_local(t)?;
     }
-    // TIMESTAMPADD yields a DATETIME even for a DATE/TIMESTAMP argument.
-    t.tp = TimeType::Datetime;
+    // Keep a TIMESTAMP receiver's type through the arithmetic so a result
+    // landing in a DST gap raises 8179; the produced value itself is a
+    // DATETIME even for a DATE/TIMESTAMP argument.
     match add_interval_amount_datum(t, &unit, amount, false)? {
         Datum::Time(mut out) => {
+            out.tp = TimeType::Datetime;
             out.fsp = if out.micro == 0 { 0 } else { 6 };
             Ok(Datum::Time(out))
         }

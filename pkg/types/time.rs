@@ -1478,6 +1478,16 @@ pub fn parse_datetime_lenient_with_truncation(s: &str) -> Result<(Time, bool)> {
 pub fn parse_datetime_prefix(s: &str) -> Result<Time> {
     let trimmed = s.trim();
     if let Some(dot) = trimmed.find('.') {
+        // The dot has to follow a complete `YYYY-MM-DD HH:MM:SS` clock; a
+        // mixed separator can also use `.` between clock fields
+        // (`2026-12-27 12.12.27`), where it is not a fractional marker.
+        let groups_before = trimmed[..dot]
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|part| !part.is_empty())
+            .count();
+        if groups_before < 6 {
+            return Err(incorrect("datetime", s));
+        }
         let rest = &trimmed[dot + 1..];
         let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
         let end = dot + 1 + digits;

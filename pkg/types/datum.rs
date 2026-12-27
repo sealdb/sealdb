@@ -808,9 +808,13 @@ impl Datum {
                         })?
                     } else {
                         // Mixed date/time separators (`2020-10-22 16.31-15`)
-                        // parse by digit runs; fall back to the stricter regex
-                        // form for long fractional-second forms.
-                        crate::time::parse_datetime_lenient(&s)
+                        // parse by digit runs, but a complete datetime with a
+                        // fractional clock followed by a zone/trailing tail
+                        // (`2020-01-01 12:00:00.123456 +0600 PST`) must keep
+                        // its fraction instead of letting the lenient digit-run
+                        // reader swallow the zone as extra fields.
+                        crate::time::parse_datetime_prefix(&s)
+                            .or_else(|_| crate::time::parse_datetime_lenient(&s))
                             .or_else(|_| crate::time::parse_timestamp_literal(&s))
                             .or_else(|_| {
                                 if s.contains(' ') {
