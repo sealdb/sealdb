@@ -61,23 +61,27 @@ Rust 侧可选：
 
 ## Phase 0 Spike 交付
 
-- [x] `tools/spikes/tikv-client/` 乐观事务最小示例（TSO + begin/put/get/commit）。
-- [x] 能力矩阵（API 审阅，待实集群勾选）。
+- [x] `tools/spikes/tikv-client/` 全清单（TSO + 乐观/悲观事务 + Snapshot + 错误映射 + Raw 表面）。
+- [x] 能力矩阵（API 审阅 + 实集群勾选）。
 - [x] 失败/缺失项兜底：Cop DAG、批量 pessimistic lock、Keyspace/TLS → `kvproto + tonic` 最小客户端，藏在 `pkg/store/driver`。
 - [x] 结论：继续首选 `tikv-client 0.4.x`；Planner/Executor 禁止直接依赖客户端类型。
 
-### 能力矩阵（2026-11-01）
+### 能力矩阵（2026-11-01 审阅 / 2026-12-28 实集群验证）
+
+实集群：本地 PD `127.0.0.1:2379` + TiKV `127.0.0.1:20160`（v8.5.0），`PD_ENDPOINTS=127.0.0.1:2379 cargo run --manifest-path tools/spikes/tikv-client/Cargo.toml` 全部通过。
 
 | 能力 | 结论 |
 |---|---|
-| `TransactionClient::new` / `current_timestamp` | API 存在；spike 代码已写 |
-| `begin_optimistic` + get/put/commit | API 存在；spike 代码已写 |
-| `begin_pessimistic` / `get_for_update` | crate 暴露，待实集群 |
-| `RawClient::coprocessor` | 有原始入口，无 DAG 高层封装 → 自建 |
-| 批量锁 / lock_keys | 可能缺失 → kvproto 兜底 |
-| TLS / API v2 / Keyspace | 配置面待验证 |
-
-实集群验证仍缺：本机未默认运行 v8.5.8 PD/TiKV。解除条件：`make docker-up` 后跑 `tools/spikes/tikv-client`。
+| `TransactionClient::new` / `current_timestamp` | 实集群 PASS；TSO 单调递增 |
+| `begin_optimistic` + get/put/commit | 实集群 PASS |
+| `Snapshot` get at commit_ts | 实集群 PASS |
+| `begin_pessimistic` / `get_for_update` / put / commit | 实集群 PASS |
+| 悲观锁冲突错误映射 | `Error::PessimisticLockError { inner: ResolveLockError([LockInfo]), .. }`（`wait_timeout=0` 不阻塞） |
+| 乐观写冲突错误映射 | `Error::MultipleKeyErrors([KeyError(KeyError { conflict: Some(WriteConflict { reason: Optimistic }), .. })])` |
+| Region epoch 错误映射 | `Error::RegionError(Box<ProtoRegionError>)`；单 Region 集群未触发 |
+| 批量锁 / `lock_keys` | `Transaction::lock_keys` 暴露（乐观入 buffer、悲观走 pessimistic_lock）；实际批量 DML 锁仍由 `pkg/store/driver` 封装 |
+| `RawClient::coprocessor` | 实集群仅返回 `Coprocessor plugin is disabled!`：是 RawCoprocessor 插件 RPC，**不是** tipb DAG；DAG 走 `kvproto + tonic`（`pkg/store/copr`） |
+| TLS / API v2 / Keyspace | `Config::with_security` / `with_keyspace` 可构造；本地集群未启用 TLS/API v2，未做实连接验证 |
 
 ## 验证方式
 

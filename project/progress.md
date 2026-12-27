@@ -6509,3 +6509,10 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - `local/bdrcheck` → `PASS: memory=1 tikv=1 skipped=254`
 - 全量门禁：Gate A `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；Gate B `./tests/integrationtest/run-tests.sh -s tikv --require-tikv` → `PASS: memory=0 tikv=255 skipped=0`。
 - 前置提交：`16735cb fix(session,planner,executor,kv): align workspace unit tests with TiDB v8.5.8`（`cargo test --workspace --exclude sealdb-integrationtest` 全绿、`cargo fmt --all -- --check` 通过）。
+
+### 2026-12-28 — Phase 0 收口：oracle-smoke CI + PD/TiKV 实集群 spike + parity `--strict`
+
+- **CI**：`.github/workflows/ci.yml` 的 `oracle-smoke` 去掉 `if: false`，接入 Go（`tools/oracle/go.mod`）+ TiDB v8.5.8 parser 稀疏检出（`release-8.5-20261015-v8.5.8`，`sparse-checkout pkg/parser`）+ `oracle_diff.sh --sql "SELECT 1"`；本地模拟稀疏检出运行 oracle 输出 `SelectStmt` JSON 通过。
+- **TiKV/PD spike**：`tools/spikes/tikv-client` 扩充为全清单并针对本地 PD/TiKV v8.5.0 实跑全部 PASS：PD TSO 单调、乐观 put/get/commit、Snapshot 读、悲观 `get_for_update`/put/commit、悲观锁冲突 `PessimisticLockError(ResolveLockError)`、乐观写冲突 `MultipleKeyErrors([KeyError(WriteConflict)])`；`RawClient::coprocessor` 仅返回 `Coprocessor plugin is disabled!`（插件 RPC，非 tipb DAG，DAG 继续走 `pkg/store/copr` 的 kvproto+tonic）；结论写入 `project/decisions/0004-tikv-client-strategy.md`。
+- **parity `--strict`**：`project/scripts/parity_check.py` 支持 manifest `rust_only` 节（显式登记无 1:1 上游文件的 Rust 拆分/辅助模块，并校验文件存在/状态合法）；`project/parity/status.json` 补齐 10 个缺失 Go 文件条目（`bdr`/`func_group_concat`/`trace`/`vectorized`/`foreign_key`/3 个 planner rule/`cmsketch`/`general_ci`）并登记 61 个 `rust_only` 文件；`parity_check.py --strict` → EXIT 0（`Entries: 188`, `Rust-only: 61`, 无 invalid/extra）。
+- 路线图 Phase 0 三项 checkbox 全部勾选。
