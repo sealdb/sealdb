@@ -10,7 +10,7 @@
 
 use crate::create_table::build_table_info;
 use sealdb_errno::{Error, Result};
-use sealdb_meta::{DBInfo, Mutator, ViewInfo};
+use sealdb_meta::{DBInfo, Mutator, TableInfo, ViewInfo};
 use sealdb_parser::ast::Statement;
 use sealdb_parser::parser::Parser;
 
@@ -345,11 +345,7 @@ pub fn bootstrap_system_tables(meta: &mut Mutator) -> Result<bool> {
     };
     // Storage created by an older build already has the `mysql` schema, so
     // upgrade it table by table instead of skipping bootstrap wholesale.
-    let existing: Vec<String> = meta
-        .list_tables(db_id)?
-        .into_iter()
-        .map(|table| table.name.l().to_ascii_lowercase())
-        .collect();
+    let existing: Vec<TableInfo> = meta.list_tables(db_id)?;
     let parser = Parser::new();
     for sql in SYSTEM_TABLES {
         let stmt = parser.parse_one_stmt(sql)?;
@@ -358,10 +354,15 @@ pub fn bootstrap_system_tables(meta: &mut Mutator) -> Result<bool> {
         };
         let table_id = meta.gen_global_id()?;
         let info = build_table_info(&create, table_id)?;
-        if existing
+        if let Some(mut current) = existing
             .iter()
-            .any(|name| name.eq_ignore_ascii_case(info.name.l()))
+            .find(|table| table.name.l().eq_ignore_ascii_case(info.name.l()))
+            .cloned()
         {
+            if upgrade_system_table_columns(&mut current, &info) {
+                meta.update_table(db_id, &current)?;
+                created = true;
+            }
             continue;
         }
         meta.create_table_or_view(db_id, &info)?;
@@ -383,11 +384,7 @@ pub fn bootstrap_system_tables(meta: &mut Mutator) -> Result<bool> {
             }
         }
     };
-    let sys_existing: Vec<String> = meta
-        .list_tables(sys_db_id)?
-        .into_iter()
-        .map(|table| table.name.l().to_ascii_lowercase())
-        .collect();
+    let sys_existing: Vec<TableInfo> = meta.list_tables(sys_db_id)?;
     for (schema, name, ddl, select_stmt) in SYSTEM_VIEWS {
         let target_db = if *schema == "mysql" { db_id } else { sys_db_id };
         let existing_tables = if *schema == "mysql" {
@@ -397,7 +394,7 @@ pub fn bootstrap_system_tables(meta: &mut Mutator) -> Result<bool> {
         };
         if existing_tables
             .iter()
-            .any(|table| table.eq_ignore_ascii_case(name))
+            .any(|table| table.name.l().eq_ignore_ascii_case(name))
         {
             continue;
         }
@@ -421,4 +418,116 @@ pub fn bootstrap_system_tables(meta: &mut Mutator) -> Result<bool> {
         meta.gen_schema_version()?;
     }
     Ok(created)
+}
+
+/// Align an existing `mysql` system table with the current bootstrap DDL.
+///
+/// Storage created by an older build keeps the definition it was born with
+/// (`CREATE TABLE` bootstrap only adds missing tables). When a system table's
+/// column definition changes — e.g. `tidb_background_subtask.summary` moving
+/// from `LONGBLOB` to `JSON` — refresh the stored column metadata in place,
+/// preserving column ids and offsets so existing rows still decode, and append
+/// any column introduced after the table was created.
+fn upgrade_system_table_columns(current: &mut TableInfo, expected: &TableInfo) -> bool {
+    let mut changed = false;
+    let mut next_id = current
+        .max_col_id
+        .max(current.columns.iter().map(|column| column.id).max().unwrap_or(0));
+    let mut next_offset = current
+        .columns
+        .iter()
+        .map(|column| column.offset)
+        .max()
+        .map_or(0, |offset| offset + 1);
+    for wanted in &expected.columns {
+        if let Some(column) = current
+            .columns
+            .iter_mut()
+            .find(|column| column.name.l().eq_ignore_ascii_case(wanted.name.l()))
+        {
+            if column.field_type != wanted.field_type {
+                column.field_type = wanted.field_type.clone();
+                changed = true;
+            }
+            if column.default_expr != wanted.default_expr
+                || column.default_is_expr != wanted.default_is_expr
+                || column.no_default != wanted.no_default
+                || column.origin_default_expr != wanted.origin_default_expr
+                || column.auto_increment != wanted.auto_increment
+                || column.generated_expr != wanted.generated_expr
+                || column.generated_stored != wanted.generated_stored
+                || column.hidden != wanted.hidden
+                || column.comment != wanted.comment
+                || column.on_update_expr != wanted.on_update_expr
+            {
+                column.default_expr = wanted.default_expr.clone();
+                column.default_is_expr = wanted.default_is_expr;
+                column.no_default = wanted.no_default;
+                column.origin_default_expr = wanted.origin_default_expr.clone();
+                column.auto_increment = wanted.auto_increment;
+                column.generated_expr = wanted.generated_expr.clone();
+                column.generated_stored = wanted.generated_stored;
+                column.hidden = wanted.hidden;
+                column.comment = wanted.comment.clone();
+                column.on_update_expr = wanted.on_update_expr.clone();
+                changed = true;
+            }
+        } else {
+            let mut added = wanted.clone();
+            next_id += 1;
+            added.id = next_id;
+            added.offset = next_offset;
+            next_offset += 1;
+            current.columns.push(added);
+            changed = true;
+        }
+    }
+    if changed {
+        current.max_col_id = next_id;
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sealdb_types::field_type::{TYPE_JSON, TYPE_LONG_BLOB};
+
+    #[test]
+    fn upgrade_existing_system_table_columns_refreshes_summary_type() {
+        let parser = Parser::new();
+        let sql = SYSTEM_TABLES
+            .iter()
+            .find(|sql| sql.contains("CREATE TABLE tidb_background_subtask ("))
+            .expect("background subtask DDL");
+        let Statement::CreateTable(create) = parser.parse_one_stmt(sql).expect("parse") else {
+            panic!("system table DDL is not CREATE TABLE");
+        };
+        let expected = build_table_info(&create, 100).expect("table info");
+        let mut current = expected.clone();
+        let summary = current
+            .columns
+            .iter_mut()
+            .find(|column| column.name.l().eq_ignore_ascii_case("summary"))
+            .expect("summary column");
+        summary.field_type.tp = TYPE_LONG_BLOB;
+        summary.field_type.charset = "binary".to_string();
+        assert!(upgrade_system_table_columns(&mut current, &expected));
+        let summary = current
+            .columns
+            .iter()
+            .find(|column| column.name.l().eq_ignore_ascii_case("summary"))
+            .expect("summary column");
+        assert_eq!(summary.field_type.tp, TYPE_JSON);
+        assert_eq!(
+            summary.field_type,
+            expected
+                .columns
+                .iter()
+                .find(|column| column.name.l().eq_ignore_ascii_case("summary"))
+                .expect("summary column")
+                .field_type
+        );
+        assert!(!upgrade_system_table_columns(&mut current, &expected));
+    }
 }
