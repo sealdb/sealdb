@@ -909,13 +909,14 @@ impl PlanBuilder {
                 if let Some(filter) = &select.selection {
                     if !is_four_table_outer_reorder_select(select) {
                         if !absorbed_union_filter {
-                            plan = super::rule_predicate_push_down::predicate_push_down_with_aliases(
-                                plan,
-                                filter,
-                                is,
-                                current_db,
-                                &query_alias_map(select),
-                            );
+                            plan =
+                                super::rule_predicate_push_down::predicate_push_down_with_aliases(
+                                    plan,
+                                    filter,
+                                    is,
+                                    current_db,
+                                    &query_alias_map(select),
+                                );
                         }
                         // Cross joins promote their WHERE equijoin to the join
                         // key here, so the null rejection (`not(isnull(key))`)
@@ -8431,11 +8432,7 @@ fn merge_join_key_labels_opt(
 /// only folds bare-column equalities before JoinReorder; predicate pushdown
 /// promotes expression equalities later, so the orientation tie-break still
 /// needs to know an equijoin exists (`t1.c_int - 1 = t2.c_int - 1`).
-fn selection_has_cross_equality(
-    select: &SelectStmt,
-    left: &TableName,
-    right: &TableName,
-) -> bool {
+fn selection_has_cross_equality(select: &SelectStmt, left: &TableName, right: &TableName) -> bool {
     let Some(filter) = select.selection.as_ref() else {
         return false;
     };
@@ -10000,16 +9997,11 @@ fn order_by_covered_by_merge_join(
                 .and_then(|n| output_refs.get(n - 1))
                 .is_some_and(|reference| key_matches(reference, None))
         }
-        ExprNode::Column(c) => resolve_output_column(
-            select,
-            c.table.as_deref(),
-            &c.name,
-            current_db,
-            is,
-            0,
-        )
-        .map(|column| key_matches(&column.reference, None))
-        .unwrap_or_else(|| key_matches(&c.name, c.table.as_deref())),
+        ExprNode::Column(c) => {
+            resolve_output_column(select, c.table.as_deref(), &c.name, current_db, is, 0)
+                .map(|column| key_matches(&column.reference, None))
+                .unwrap_or_else(|| key_matches(&c.name, c.table.as_deref()))
+        }
         _ => false,
     })
 }
@@ -13688,7 +13680,9 @@ fn select_output_columns(
 /// TiDB `types.AggTypeForUnion` over the arms' column types: a string arm wins
 /// (widest length, its own charset/collation); numeric-only mismatches are left
 /// to the arms (TiDB's integer/decimal widening is not rendered by us).
-pub fn unify_union_field_type(types: &[&sealdb_types::FieldType]) -> Option<sealdb_types::FieldType> {
+pub fn unify_union_field_type(
+    types: &[&sealdb_types::FieldType],
+) -> Option<sealdb_types::FieldType> {
     let first = types.first()?;
     if types.iter().all(|ty| union_type_eq(first, ty)) {
         return Some((*first).clone());
@@ -13699,11 +13693,14 @@ pub fn unify_union_field_type(types: &[&sealdb_types::FieldType]) -> Option<seal
     let has_non_datetime = types
         .iter()
         .any(|ty| ty.eval_type() != sealdb_types::field_type::EvalType::Datetime);
-    if has_datetime && has_non_datetime && !types.iter().any(|ty| {
-        ty.eval_type() == sealdb_types::field_type::EvalType::String
-            && !ty.charset.is_empty()
-            && ty.tp != sealdb_types::field_type::TYPE_NULL
-    }) {
+    if has_datetime
+        && has_non_datetime
+        && !types.iter().any(|ty| {
+            ty.eval_type() == sealdb_types::field_type::EvalType::String
+                && !ty.charset.is_empty()
+                && ty.tp != sealdb_types::field_type::TYPE_NULL
+        })
+    {
         return Some(sealdb_types::FieldType::new_string());
     }
     if let Some(string) = types
@@ -13766,9 +13763,7 @@ pub fn unify_union_field_type(types: &[&sealdb_types::FieldType]) -> Option<seal
                 | TYPE_NEW_DECIMAL
         )
     };
-    if types.iter().any(|ty| is_temporal(ty.tp))
-        && types.iter().any(|ty| is_numeric(ty.tp))
-    {
+    if types.iter().any(|ty| is_temporal(ty.tp)) && types.iter().any(|ty| is_numeric(ty.tp)) {
         let mut unified = sealdb_types::FieldType::new_string();
         unified.charset = "utf8mb4".to_string();
         unified.collate = "utf8mb4_bin".to_string();
@@ -16842,10 +16837,8 @@ fn recursive_cte_seed_rows(name: &str) -> Option<f64> {
 /// recursive arm at execution time, so a self-reference resolves to the CTE
 /// even when a base table shares its name.
 pub fn with_recursive_cte_scope<T>(name: &str, rows: f64, f: impl FnOnce() -> T) -> T {
-    let saved = RECURSIVE_CTE_SEED_ROWS.with(|cell| {
-        cell.borrow_mut()
-            .replace((name.to_string(), rows))
-    });
+    let saved =
+        RECURSIVE_CTE_SEED_ROWS.with(|cell| cell.borrow_mut().replace((name.to_string(), rows)));
     let out = f();
     RECURSIVE_CTE_SEED_ROWS.with(|cell| *cell.borrow_mut() = saved);
     out
@@ -26743,9 +26736,7 @@ fn clustered_range_rows(
     // `GetRowCountByIndexRanges` over the PRIMARY index ranges. For a composite
     // common handle the ranges pin several key parts (`[1 1,1 8]`), so size the
     // full encoded key tuple instead of only the leading column.
-    let base_rows = if pk.columns.len() > 1
-        && pk.columns.iter().all(|part| part.length < 0)
-    {
+    let base_rows = if pk.columns.len() > 1 && pk.columns.iter().all(|part| part.length < 0) {
         let conjuncts = selection.split_cnf();
         super::access_range::index_access_range(info, pk, &conjuncts, realtime, Some(&table_stats))
             .map(|access| access.range.rows)
@@ -46644,9 +46635,7 @@ fn scalar_count_having_outer_join_plan(
         return None;
     }
     let hav_left_ok = match hav.left.as_ref() {
-        ExprNode::Column(col) => {
-            col.table.is_none() && col.name.eq_ignore_ascii_case(alias)
-        }
+        ExprNode::Column(col) => col.table.is_none() && col.name.eq_ignore_ascii_case(alias),
         other => other.restore_string() == field.expr.restore_string(),
     };
     let ExprNode::Value(hav_val) = hav.right.as_ref() else {
@@ -55529,8 +55518,7 @@ fn try_outer_index_join(
                     && !idx.invisible
                     && idx.columns.len() == 1
                     && idx.columns[0].name.o().eq_ignore_ascii_case(i)
-                    && probe_index_name
-                        .is_none_or(|name| idx.name.o().eq_ignore_ascii_case(name))
+                    && probe_index_name.is_none_or(|name| idx.name.o().eq_ignore_ascii_case(name))
             }) {
                 if matched.is_some() {
                     return None;

@@ -1923,7 +1923,8 @@ fn push_into(
             let seed_table = seed_scan_table(&seed);
             let flat_seed = seed_table.as_deref().is_some_and(|table| {
                 seed_is_direct_scan_columns(&seed)
-                    && is.and_then(|is| is.table_by_name(current_db, table))
+                    && is
+                        .and_then(|is| is.table_by_name(current_db, table))
                         .is_some_and(|info| {
                             !columns.is_empty()
                                 && columns.iter().all(|name| {
@@ -3990,9 +3991,9 @@ fn same_join_key_type(
     // share canonical numeric hashing in the executor (`int = bigint` is a
     // normal hash key in TiDB).
     let family = |tp: u8| match tp {
-        sealdb_types::TYPE_STRING
-        | sealdb_types::TYPE_VAR_STRING
-        | sealdb_types::TYPE_VARCHAR => sealdb_types::TYPE_VAR_STRING,
+        sealdb_types::TYPE_STRING | sealdb_types::TYPE_VAR_STRING | sealdb_types::TYPE_VARCHAR => {
+            sealdb_types::TYPE_VAR_STRING
+        }
         sealdb_types::TYPE_TINY
         | sealdb_types::TYPE_SHORT
         | sealdb_types::TYPE_INT24
@@ -5047,14 +5048,7 @@ fn derive_equal_cond_preds(
                 };
                 if !equal_mirror_collation_allowed(is, current_db, left_table, from, &alias, to)
                     || !mirror_predicate_collation_compatible(
-                        p,
-                        left_table,
-                        from,
-                        &alias,
-                        to,
-                        is,
-                        current_db,
-                        aliases,
+                        p, left_table, from, &alias, to, is, current_db, aliases,
                     )
                 {
                     continue;
@@ -5156,15 +5150,14 @@ fn explicit_collation_name(expr: &ExprNode) -> Option<String> {
         ExprNode::Unary(unary) => explicit_collation_name(&unary.expr),
         ExprNode::Cast(cast) => explicit_collation_name(&cast.expr),
         ExprNode::IsNull(is_null) => explicit_collation_name(&is_null.expr),
-        ExprNode::InList(list) => {
-            explicit_collation_name(&list.expr)
-                .or_else(|| list.list.iter().find_map(explicit_collation_name))
-        }
+        ExprNode::InList(list) => explicit_collation_name(&list.expr)
+            .or_else(|| list.list.iter().find_map(explicit_collation_name)),
         ExprNode::Between(between) => explicit_collation_name(&between.expr)
             .or_else(|| explicit_collation_name(&between.low))
             .or_else(|| explicit_collation_name(&between.high)),
-        ExprNode::Like(like) => explicit_collation_name(&like.expr)
-            .or_else(|| explicit_collation_name(&like.pattern)),
+        ExprNode::Like(like) => {
+            explicit_collation_name(&like.expr).or_else(|| explicit_collation_name(&like.pattern))
+        }
         _ => None,
     }
 }

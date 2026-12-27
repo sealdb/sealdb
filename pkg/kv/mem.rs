@@ -223,6 +223,31 @@ impl MemTransaction {
         store.data.get(key).and_then(|v| latest_committed(v))
     }
 
+    /// Current-read scan used by optimistic locking reads: latest committed
+    /// versions plus this transaction's own writes, skipping deletes.
+    fn scan_latest(&self, start: &[u8], end: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = BTreeMap::new();
+        {
+            let store = self.store.lock().expect("mem kv");
+            for (k, versions) in store.data.range(start.to_vec()..end.to_vec()) {
+                if self.deletes.contains(k) {
+                    continue;
+                }
+                if let Some(v) = self.writes.get(k) {
+                    out.insert(k.clone(), v.clone());
+                } else if let Some(v) = latest_committed(versions) {
+                    out.insert(k.clone(), v);
+                }
+            }
+        }
+        for (k, v) in self.writes.range(start.to_vec()..end.to_vec()) {
+            if !self.deletes.contains(k) {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out.into_iter().collect()
+    }
+
     /// Value this transaction sees for `key` (own writes, then snapshot).
     fn visible_value(&self, key: &[u8]) -> Option<Vec<u8>> {
         if self.deletes.contains(key) {
@@ -323,6 +348,20 @@ impl MemTransaction {
     /// `FOR SHARE`. `LockWait::Block` waits until the holder releases or
     /// `SEALDB_LOCK_WAIT_MS` elapses (errno 1205).
     fn lock_key(&mut self, key: &[u8], exclusive: bool, wait: LockWait) -> Result<bool> {
+        self.wait_lock_key(key, exclusive, wait, true)
+    }
+
+    /// Wait until no other transaction holds a conflicting lock on `key`.
+    /// With `acquire == false` the lock is not taken (optimistic
+    /// `SELECT ... FOR UPDATE` records the read for commit-time conflict
+    /// checks instead of blocking writers).
+    fn wait_lock_key(
+        &mut self,
+        key: &[u8],
+        exclusive: bool,
+        wait: LockWait,
+        acquire: bool,
+    ) -> Result<bool> {
         let store = Arc::clone(&self.store);
         let cond = Arc::clone(&self.wait);
         let start_ts = self.start_ts;
@@ -330,7 +369,9 @@ impl MemTransaction {
         let deadline = Instant::now() + Self::lock_wait_timeout();
         loop {
             if !Self::conflicts(&guard, start_ts, key, exclusive) {
-                Self::take(&mut guard, &mut self.locked, start_ts, key, exclusive);
+                if acquire {
+                    Self::take(&mut guard, &mut self.locked, start_ts, key, exclusive);
+                }
                 return Ok(true);
             }
             match wait {
@@ -572,8 +613,17 @@ impl Transaction for MemTransaction {
             return self.get(key);
         }
         if !self.pessimistic {
+            // Optimistic `FOR UPDATE` does not acquire a lock, but an existing
+            // lock held by a pessimistic transaction still blocks / answers
+            // NOWAIT and SKIP LOCKED just like a locking read.
+            if !self.wait_lock_key(key, lock == RowLock::Exclusive, wait, false)? {
+                return Ok(None);
+            }
             self.for_update.insert(key.to_vec());
-            return self.get(key);
+            // Locking reads return the latest committed version even inside
+            // an optimistic transaction's repeatable-read snapshot.
+            let store = self.store.lock().expect("mem kv");
+            return Ok(Self::latest_value(&store, &self.writes, &self.deletes, key));
         }
         if !self.lock_key(key, lock == RowLock::Exclusive, wait)? {
             return Ok(None);
@@ -592,12 +642,28 @@ impl Transaction for MemTransaction {
         match lock {
             RowLock::None => self.scan(start, end),
             RowLock::Exclusive if !self.pessimistic => {
-                let rows = self.scan(start, end)?;
-                self.for_update
-                    .extend(rows.iter().map(|(key, _)| key.clone()));
-                Ok(rows)
+                let rows = self.scan_latest(start, end);
+                let mut kept = Vec::with_capacity(rows.len());
+                for (key, value) in rows {
+                    if !self.wait_lock_key(&key, true, wait, false)? {
+                        continue;
+                    }
+                    self.for_update.insert(key.clone());
+                    kept.push((key, value));
+                }
+                Ok(kept)
             }
-            RowLock::Share if !self.pessimistic => self.scan(start, end),
+            RowLock::Share if !self.pessimistic => {
+                let rows = self.scan_latest(start, end);
+                let mut kept = Vec::with_capacity(rows.len());
+                for (key, value) in rows {
+                    if !self.wait_lock_key(&key, false, wait, false)? {
+                        continue;
+                    }
+                    kept.push((key, value));
+                }
+                Ok(kept)
+            }
             RowLock::Exclusive => self.scan_with_lock(start, end, true, wait),
             RowLock::Share => self.scan_with_lock(start, end, false, wait),
         }

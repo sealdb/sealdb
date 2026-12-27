@@ -430,9 +430,14 @@ pub fn bootstrap_system_tables(meta: &mut Mutator) -> Result<bool> {
 /// any column introduced after the table was created.
 fn upgrade_system_table_columns(current: &mut TableInfo, expected: &TableInfo) -> bool {
     let mut changed = false;
-    let mut next_id = current
-        .max_col_id
-        .max(current.columns.iter().map(|column| column.id).max().unwrap_or(0));
+    let mut next_id = current.max_col_id.max(
+        current
+            .columns
+            .iter()
+            .map(|column| column.id)
+            .max()
+            .unwrap_or(0),
+    );
     let mut next_offset = current
         .columns
         .iter()

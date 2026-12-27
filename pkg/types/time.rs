@@ -522,9 +522,7 @@ fn duration_from_datetime_text(s: &str) -> Option<Time> {
         // Compact 12/14-digit numeric datetime with an optional fraction
         // (`20200805111307.111`) has no separators for the lenient parser.
         let whole = s.split('.').next().unwrap_or(s);
-        if (whole.len() == 12 || whole.len() == 14)
-            && whole.bytes().all(|b| b.is_ascii_digit())
-        {
+        if (whole.len() == 12 || whole.len() == 14) && whole.bytes().all(|b| b.is_ascii_digit()) {
             let mut dt = datetime_from_numeric_string(whole, TimeType::Datetime)?;
             if let Some((_, frac)) = s.split_once('.') {
                 let digits: String = frac
@@ -752,7 +750,8 @@ pub fn parse_duration_string_truncated(s: &str) -> Option<(Time, bool)> {
         // TiDB's `matchDuration` reports truncation/overflow as an error, so
         // `ParseDuration` retries 12/14-digit and dated literals as DATETIME
         // (keeping the clock part) before surfacing the truncation warning.
-        if truncated && can_fallback_to_datetime(trimmed)
+        if truncated
+            && can_fallback_to_datetime(trimmed)
             && let Some(time) = duration_from_datetime_text(trimmed)
         {
             return Some((time, false));
@@ -894,11 +893,7 @@ pub fn datetime_cast_uses_syntax_error(s: &str) -> bool {
     }
     let is_sep = |b: u8, prev_parts: usize| {
         is_punct(b)
-            || (prev_parts == 2
-                && matches!(
-                    b,
-                    b'T' | b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r'
-                ))
+            || (prev_parts == 2 && matches!(b, b'T' | b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r'))
             || (prev_parts > 4 && !b.is_ascii_digit())
     };
     let mut seps: Vec<&str> = Vec::new();

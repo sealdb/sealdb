@@ -607,9 +607,9 @@ fn bound_index(
         // Numeric RANGE offsets compare the ordering value against the
         // current row's value (`RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING`).
         (WindowFrameUnits::Range, WindowFrameBound::Preceding(n)) => {
-            if let Some(index) =
-                range_offset_index(rows, schema, ordered, i, order_by, *n as f64, true, is_start)
-            {
+            if let Some(index) = range_offset_index(
+                rows, schema, ordered, i, order_by, *n as f64, true, is_start,
+            ) {
                 Ok(index)
             } else {
                 Ok(if is_start {
@@ -620,9 +620,9 @@ fn bound_index(
             }
         }
         (WindowFrameUnits::Range, WindowFrameBound::Following(n)) => {
-            if let Some(index) =
-                range_offset_index(rows, schema, ordered, i, order_by, *n as f64, false, is_start)
-            {
+            if let Some(index) = range_offset_index(
+                rows, schema, ordered, i, order_by, *n as f64, false, is_start,
+            ) {
                 Ok(index)
             } else {
                 Ok(if is_start {
@@ -635,8 +635,7 @@ fn bound_index(
         // INTERVAL RANGE offsets still approximate with peer group bounds.
         (
             WindowFrameUnits::Range,
-            WindowFrameBound::IntervalPreceding { .. }
-            | WindowFrameBound::IntervalFollowing { .. },
+            WindowFrameBound::IntervalPreceding { .. } | WindowFrameBound::IntervalFollowing { .. },
         ) => Ok(if is_start {
             peer_start(ordered, rows, schema, order_by, i)
         } else {
@@ -693,24 +692,12 @@ fn range_offset_index(
     let len = ordered.len() as i64;
     if is_start {
         let found = (0..ordered.len()).find(|&pos| {
-            value_at(pos).is_some_and(|v| {
-                if item.desc {
-                    v <= target
-                } else {
-                    v >= target
-                }
-            })
+            value_at(pos).is_some_and(|v| if item.desc { v <= target } else { v >= target })
         });
         Some(found.map(|pos| pos as i64).unwrap_or(len))
     } else {
         let found = (0..ordered.len()).rev().find(|&pos| {
-            value_at(pos).is_some_and(|v| {
-                if item.desc {
-                    v >= target
-                } else {
-                    v <= target
-                }
-            })
+            value_at(pos).is_some_and(|v| if item.desc { v >= target } else { v <= target })
         });
         Some(found.map(|pos| pos as i64).unwrap_or(-1))
     }

@@ -184,11 +184,11 @@ pub fn pd_get_region(pd_endpoints: &[String], key: &[u8]) -> Result<PdRegion> {
             )
         });
     }
-    let hex = hex_encode(key);
+    let key = escape_key(key);
     let mut last_err = None;
     for ep in pd_endpoints {
         let base = normalize_pd_http(ep);
-        let url = format!("{base}/pd/api/v1/region/key/{hex}");
+        let url = format!("{base}/pd/api/v1/region/key/{key}");
         match pd_http_get(&url).and_then(|r| r.error_for_status()) {
             Ok(resp) => {
                 return resp
@@ -273,21 +273,21 @@ pub fn pd_list_stores(pd_endpoints: &[String]) -> Result<Vec<PdStoreInfo>> {
     ))
 }
 
-/// `GET /pd/api/v1/regions/key?key={hex}&limit=N` (falls back to `/regions?limit=`).
+/// `GET /pd/api/v1/regions/key?key={escaped}&limit=N` (falls back to `/regions?limit=`).
 pub fn pd_scan_regions(
     pd_endpoints: &[String],
     start_key: &[u8],
     limit: u32,
 ) -> Result<Vec<PdRegion>> {
     let limit = limit.max(1);
-    let hex = hex_encode(start_key);
+    let key = escape_key(start_key);
     let mut last_err = None;
     for ep in pd_endpoints {
         let base = normalize_pd_http(ep);
         let url = if start_key.is_empty() {
             format!("{base}/pd/api/v1/regions?limit={limit}")
         } else {
-            format!("{base}/pd/api/v1/regions/key?key={hex}&limit={limit}")
+            format!("{base}/pd/api/v1/regions/key?key={key}&limit={limit}")
         };
         match pd_http_get(&url).and_then(|r| r.error_for_status()) {
             Ok(resp) => {
@@ -318,6 +318,22 @@ pub fn normalize_pd_http(endpoint: &str) -> String {
     } else {
         format!("http://{ep}")
     }
+}
+
+/// Percent-encode every byte of a Region lookup key.
+///
+/// PD's HTTP API decodes the `key` path/query component as raw bytes; it does
+/// not hex-decode it. Sending the hex spelling makes PD look up the ASCII
+/// characters instead of the key itself, so encode each byte with `%XX`.
+pub fn escape_key(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for b in bytes {
+        out.push('%');
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {

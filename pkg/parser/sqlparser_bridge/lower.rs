@@ -10567,10 +10567,7 @@ fn derived_update_alias(item: &str) -> Option<String> {
     let text = item.trim();
     let close = text.rfind(')')?;
     let mut rest = text[close + 1..].trim();
-    if rest
-        .get(..2)
-        .is_some_and(|p| p.eq_ignore_ascii_case("as"))
-    {
+    if rest.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("as")) {
         rest = rest[2..].trim_start();
     }
     let alias = rest.trim_matches('`');
@@ -10590,10 +10587,7 @@ fn is_derived_update_side(item: &str) -> bool {
         return false;
     }
     let mut alias = text[close + 1..].trim();
-    if alias
-        .get(..2)
-        .is_some_and(|p| p.eq_ignore_ascii_case("as"))
-    {
+    if alias.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("as")) {
         alias = alias[2..].trim_start();
     }
     let alias = alias.trim_matches('`');
@@ -10613,10 +10607,7 @@ fn rewrite_simple_derived_update_side(item: &str) -> Option<(String, Option<Stri
         return None;
     }
     let mut alias = text[close + 1..].trim();
-    if alias
-        .get(..2)
-        .is_some_and(|p| p.eq_ignore_ascii_case("as"))
-    {
+    if alias.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("as")) {
         alias = alias[2..].trim_start();
     }
     if alias.is_empty() || alias.split_whitespace().count() != 1 {
@@ -13478,6 +13469,7 @@ fn try_parse_table_priv_grant(bytes: &[u8], start: usize) -> Result<Option<(Stat
 fn try_parse_table_priv_revoke(bytes: &[u8], start: usize) -> Result<Option<(Statement, usize)>> {
     let mut i = skip_ws(bytes, start + "REVOKE".len());
     let mut grant_option = false;
+    let mut grant_option_for = false;
     // MySQL `REVOKE GRANT OPTION ON level FROM user` lists no privileges.
     let mut only_grant_option = false;
     if keyword_at(bytes, i, "GRANT") {
@@ -13486,6 +13478,7 @@ fn try_parse_table_priv_revoke(bytes: &[u8], start: usize) -> Result<Option<(Sta
             let after = skip_ws(bytes, after + "OPTION".len());
             if keyword_at(bytes, after, "FOR") {
                 grant_option = true;
+                grant_option_for = true;
                 i = skip_ws(bytes, after + "FOR".len());
             } else if keyword_at(bytes, after, "ON") {
                 grant_option = true;
@@ -13494,7 +13487,7 @@ fn try_parse_table_priv_revoke(bytes: &[u8], start: usize) -> Result<Option<(Sta
             }
         }
     }
-    let (privs, dynamic_privs, after) = if only_grant_option {
+    let (mut privs, dynamic_privs, after) = if only_grant_option {
         (Vec::new(), Vec::new(), i)
     } else {
         let Some((privs, dynamic_privs, after)) = parse_table_priv_list(bytes, i)? else {
@@ -13502,6 +13495,11 @@ fn try_parse_table_priv_revoke(bytes: &[u8], start: usize) -> Result<Option<(Sta
         };
         (privs, dynamic_privs, after)
     };
+    // `REVOKE GRANT OPTION FOR priv ...` clears only the grant option bit and
+    // keeps the named privileges granted.
+    if grant_option_for {
+        privs.clear();
+    }
     let mut i = skip_ws(bytes, after);
     // `REVOKE priv, GRANT OPTION ON …`: revoke the named privileges *and*
     // their grant option.
@@ -19684,7 +19682,8 @@ fn flatten_from_item_joins(item: &crate::ast::FromItem) -> Vec<Join> {
             } => {
                 let (mut tables, mut joins) = walk(left);
                 let (right_tables, right_joins) = walk(right);
-                if let (Some(l), Some(r)) = (tables.last().cloned(), right_tables.first().cloned()) {
+                if let (Some(l), Some(r)) = (tables.last().cloned(), right_tables.first().cloned())
+                {
                     joins.push(Join {
                         left: l,
                         right: r,

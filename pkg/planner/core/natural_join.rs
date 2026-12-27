@@ -51,11 +51,11 @@ fn select_has_natural(select: &SelectStmt) -> bool {
     if select.with.as_ref().is_some_and(with_has_natural) {
         return true;
     }
-    select.fields.iter().any(|field| expr_has_natural(&field.expr))
-        || select
-            .selection
-            .as_ref()
-            .is_some_and(expr_has_natural)
+    select
+        .fields
+        .iter()
+        .any(|field| expr_has_natural(&field.expr))
+        || select.selection.as_ref().is_some_and(expr_has_natural)
         || select.group_by.iter().any(expr_has_natural)
         || select.having.as_ref().is_some_and(expr_has_natural)
         || select
@@ -100,10 +100,7 @@ fn set_opr_has_natural(set: &SetOprStmt) -> bool {
             .rest
             .iter()
             .any(|(_, select)| select_has_natural(select))
-        || set
-            .order_by
-            .iter()
-            .any(|item| expr_has_natural(&item.expr))
+        || set.order_by.iter().any(|item| expr_has_natural(&item.expr))
 }
 
 fn item_has_natural(item: &FromItem) -> bool {
@@ -143,10 +140,7 @@ fn expr_has_natural(expr: &ExprNode) -> bool {
         ExprNode::Unary(unary) => expr_has_natural(&unary.expr),
         ExprNode::Func(func) => {
             func.args.iter().any(expr_has_natural)
-                || func
-                    .order_by
-                    .iter()
-                    .any(|(expr, _)| expr_has_natural(expr))
+                || func.order_by.iter().any(|(expr, _)| expr_has_natural(expr))
         }
         ExprNode::Cast(cast) => expr_has_natural(&cast.expr),
         ExprNode::InList(list) => {
@@ -157,9 +151,7 @@ fn expr_has_natural(expr: &ExprNode) -> bool {
                 || expr_has_natural(&between.low)
                 || expr_has_natural(&between.high)
         }
-        ExprNode::Like(like) => {
-            expr_has_natural(&like.expr) || expr_has_natural(&like.pattern)
-        }
+        ExprNode::Like(like) => expr_has_natural(&like.expr) || expr_has_natural(&like.pattern),
         ExprNode::IsNull(is_null) => expr_has_natural(&is_null.expr),
         ExprNode::Case(case) => {
             case.operand
@@ -175,8 +167,7 @@ fn expr_has_natural(expr: &ExprNode) -> bool {
                     .is_some_and(|expr| expr_has_natural(expr))
         }
         ExprNode::Window(window) => {
-            window.args.iter().any(expr_has_natural)
-                || window_spec_has_natural(&window.spec)
+            window.args.iter().any(expr_has_natural) || window_spec_has_natural(&window.spec)
         }
         ExprNode::Row(row) => row.exprs.iter().any(expr_has_natural),
         ExprNode::Value(_) | ExprNode::Column(_) => false,

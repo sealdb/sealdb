@@ -674,20 +674,20 @@ impl UpdateExec {
             offsets.push(width);
             width += side_names.len() + usize::from(rowid_sides[side]);
         }
-        let schema: Vec<String> = chain_tables
-            .iter()
-            .zip(&names)
-            .zip(&rowid_sides)
-            .flat_map(|((table, cols), rowid)| {
-                cols.iter()
-                    .map(|c| qualified_column_label(table, c, &self.current_db))
-                    .chain(
-                        rowid
-                            .then(|| qualified_column_label(table, "_tidb_rowid", &self.current_db)),
-                    )
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let schema: Vec<String> =
+            chain_tables
+                .iter()
+                .zip(&names)
+                .zip(&rowid_sides)
+                .flat_map(|((table, cols), rowid)| {
+                    cols.iter()
+                        .map(|c| qualified_column_label(table, c, &self.current_db))
+                        .chain(rowid.then(|| {
+                            qualified_column_label(table, "_tidb_rowid", &self.current_db)
+                        }))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
         let tables: Vec<(&str, &TableInfo, usize)> = chain_tables
             .iter()
             .zip(infos.iter())
@@ -1037,13 +1037,7 @@ pub(crate) fn joined_schema_with_rowid(
     right_rowid: bool,
     current_db: &str,
 ) -> Vec<String> {
-    let mut out = joined_schema(
-        left_table,
-        left_names,
-        right_table,
-        right_names,
-        current_db,
-    );
+    let mut out = joined_schema(left_table, left_names, right_table, right_names, current_db);
     if left_rowid {
         out.insert(left_names.len(), format!("{}._tidb_rowid", left_table.name));
     }
@@ -1698,9 +1692,7 @@ fn reject_derived_assignments(
             // `TableInfo` for it; the alias remains a derived target (1288).
             Some((alias, info, _)) => (info.is_view()
                 || (!schema_qualified
-                    && derived
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(alias))))
+                    && derived.iter().any(|name| name.eq_ignore_ascii_case(alias))))
             .then(|| (*alias).to_string()),
             // Derived/CTE sides have no TableInfo entry, so recover the arm
             // alias from the qualified schema label (`t.a`).

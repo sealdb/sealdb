@@ -861,9 +861,6 @@ impl Manager {
         let result = (|| -> Result<()> {
             for pair in &stmt.user_to_users {
                 validate_account_name(&pair.new_user)?;
-                if self.skip_grant_table {
-                    continue;
-                }
                 let old_key = user_key(&pair.old_user);
                 let new_key = user_key(&pair.new_user);
                 if !inner.users.contains_key(&old_key) {

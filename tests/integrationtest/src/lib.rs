@@ -1615,7 +1615,7 @@ mod tests {
             m.len()
         );
         assert!(m.values().any(|s| s.status == "local"));
-        assert!(m.values().any(|s| s.status == "deferred"));
+        assert!(m.values().any(|s| s.status == "green"));
     }
 
     /// Both CI gate tests run the whole suite; they share the tmp-dir meta, so

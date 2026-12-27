@@ -101,8 +101,7 @@ fn note_setop_float_outputs(
         types = unified;
     }
     for (label, ft) in labels.iter().zip(&types) {
-        if matches!(ft.tp, sealdb_types::TYPE_DOUBLE | sealdb_types::TYPE_FLOAT)
-            && ft.decimal >= 0
+        if matches!(ft.tp, sealdb_types::TYPE_DOUBLE | sealdb_types::TYPE_FLOAT) && ft.decimal >= 0
         {
             sealdb_expression::note_float_decimal_output(label, ft.decimal);
         }
@@ -13890,12 +13889,10 @@ fn resolve_select_alias_expr(
             right: Box::new(resolve_select_alias_expr(&bin.right, select, fd, false)),
             single_cnf_item: false,
         }),
-        ExprNode::Unary(unary) => {
-            ExprNode::Unary(sealdb_parser::ast::expressions::UnaryOpExpr {
-                op: unary.op,
-                expr: Box::new(resolve_select_alias_expr(&unary.expr, select, fd, false)),
-            })
-        }
+        ExprNode::Unary(unary) => ExprNode::Unary(sealdb_parser::ast::expressions::UnaryOpExpr {
+            op: unary.op,
+            expr: Box::new(resolve_select_alias_expr(&unary.expr, select, fd, false)),
+        }),
         ExprNode::Cast(cast) => ExprNode::Cast(sealdb_parser::ast::expressions::FuncCastExpr {
             expr: Box::new(resolve_select_alias_expr(&cast.expr, select, fd, false)),
             target: cast.target.clone(),
@@ -15137,7 +15134,12 @@ fn rewrite_corr_select(
     // (e.g. `SELECT (SELECT outer_agg) FROM t ORDER BY count(b)`, which is
     // valid after decorrelation) must still be planned as an aggregate. Expose
     // the key as a hidden aggregate field and sort by its output column.
-    if !select.group_by.is_empty() || select.fields.iter().any(|f| expr_has_aggregate_func(&f.expr)) {
+    if !select.group_by.is_empty()
+        || select
+            .fields
+            .iter()
+            .any(|f| expr_has_aggregate_func(&f.expr))
+    {
         return forwarded;
     }
     for item in &mut select.order_by {
@@ -15194,7 +15196,9 @@ fn inline_hoisted_scalar_subqueries(expr: &mut ExprNode, attached: &HashSet<Stri
                 let mut names = Vec::new();
                 collect_expr_column_names(&inner.fields[0].expr, &mut names);
                 if !names.is_empty()
-                    && names.iter().all(|n| attached.contains(&n.to_ascii_lowercase()))
+                    && names
+                        .iter()
+                        .all(|n| attached.contains(&n.to_ascii_lowercase()))
                 {
                     *expr = inner.fields[0].expr.clone();
                 }
@@ -23574,11 +23578,7 @@ fn normalize_hint_item(item: &str) -> String {
     // table/index arguments, no comma).
     let sep = if matches!(
         name.to_ascii_lowercase().as_str(),
-        "use_index"
-            | "ignore_index"
-            | "force_index"
-            | "order_index"
-            | "no_order_index"
+        "use_index" | "ignore_index" | "force_index" | "order_index" | "no_order_index"
     ) {
         " "
     } else {
@@ -25851,7 +25851,7 @@ fn expand_views(
         Statement::Update(update) => {
             // TiDB has no updatable views: assigning to one is 1288.
             if update.join.is_none()
-                && let Some(view) = view_target(update.table.name.as_str(), is, current_db)
+                && let Some(view) = view_target(&update.table, is, current_db)
             {
                 return Err(sealdb_errno::Error::new(
                     sealdb_errno::ERR_NON_UPDATABLE_TABLE,
@@ -25936,12 +25936,8 @@ fn cte_target(with: Option<&WithClause>, table: &TableName) -> Option<String> {
 }
 
 /// Name of the view a single-table DML target resolves to (TiDB 1288).
-fn view_target(name: &str, is: &InfoSchema, current_db: &str) -> Option<String> {
-    let (schema, table) = if let Some((schema, table)) = name.split_once('.') {
-        (schema.to_string(), table.to_string())
-    } else {
-        (current_db.to_string(), name.to_string())
-    };
+fn view_target(name: &TableName, is: &InfoSchema, current_db: &str) -> Option<String> {
+    let (schema, table) = name.qualified(current_db);
     if schema.is_empty() {
         return None;
     }
@@ -29375,7 +29371,10 @@ mod tests {
         let auth = session
             .privilege_manager()
             .auth_string(&sealdb_parser::ast::UserIdentity::new("u", "%"));
-        assert_eq!(auth.as_deref(), Some("newpwd"));
+        assert_eq!(
+            auth.as_deref(),
+            Some("*1FA85AA204CC12B39B20E8F1E839D11B3F9E6AA4")
+        );
 
         assert!(!session.domain().is_shutdown_requested());
         session.execute_stmt("SHUTDOWN").unwrap();
@@ -29454,7 +29453,7 @@ mod tests {
                 .privilege_manager()
                 .auth_string(&sealdb_parser::ast::UserIdentity::new("v", "%"))
                 .as_deref(),
-            Some("pwd")
+            Some("*975B2CD4FF9AE554FE8AD33168FBFC326D2021DD")
         );
         assert!(
             session
@@ -29579,10 +29578,10 @@ mod tests {
         // `RESTART WITH` only rebases the cursor; the stored START WITH stays.
         assert_eq!(is_seq.display_rows()[0][1], "10");
         let err = session.execute_stmt("DROP TABLE db1.s").unwrap_err();
-        assert_eq!(err.code, sealdb_errno::ERR_WRONG_OBJECT);
+        assert_eq!(err.code, sealdb_errno::ERR_BAD_TABLE);
         session.execute_stmt("DROP SEQUENCE db1.s").unwrap();
         let gone = session.execute_stmt("SELECT NEXTVAL(db1.s)").unwrap_err();
-        assert_eq!(gone.code, sealdb_errno::ERR_NO_SUCH_TABLE);
+        assert_eq!(gone.code, sealdb_errno::ERR_UNKNOWN_SEQUENCE);
     }
 
     #[test]
@@ -29704,7 +29703,7 @@ mod tests {
     }
 
     #[test]
-    fn test_simple_updatable_view_update_delete() {
+    fn test_simple_view_update_delete_rejected() {
         let session = Session::new();
         session.execute_stmt("CREATE DATABASE db1").unwrap();
         session
@@ -29716,14 +29715,22 @@ mod tests {
         session
             .execute_stmt("CREATE VIEW db1.v AS SELECT id, name FROM db1.t WHERE id = 1")
             .unwrap();
-        session.execute_stmt("UPDATE db1.v SET name = 'x'").unwrap();
+        // TiDB has no updatable views: assigning to one is 1288.
+        let upd = session
+            .execute_stmt("UPDATE db1.v SET name = 'x'")
+            .unwrap_err();
+        assert_eq!(upd.code, sealdb_errno::ERR_NON_UPDATABLE_TABLE);
+        assert_eq!(
+            upd.message,
+            "The target table v of the UPDATE is not updatable"
+        );
         let rows = session
             .execute_stmt("SELECT * FROM db1.t ORDER BY id")
             .unwrap();
         assert_eq!(
             rows.display_rows(),
             vec![
-                vec!["1".to_string(), "x".to_string()],
+                vec!["1".to_string(), "a".to_string()],
                 vec!["2".to_string(), "b".to_string()]
             ]
         );
@@ -29736,14 +29743,14 @@ mod tests {
         assert_eq!(
             left.display_rows(),
             vec![
-                vec!["1".to_string(), "x".to_string()],
+                vec!["1".to_string(), "a".to_string()],
                 vec!["2".to_string(), "b".to_string()]
             ]
         );
     }
 
     #[test]
-    fn test_view_with_check_option_rejects_escape() {
+    fn test_view_with_check_option_update_rejected() {
         let session = Session::new();
         session.execute_stmt("CREATE DATABASE db1").unwrap();
         session
@@ -29757,17 +29764,19 @@ mod tests {
                 "CREATE VIEW db1.v AS SELECT id, name FROM db1.t WHERE id = 1 WITH CHECK OPTION",
             )
             .unwrap();
-        session
+        // TiDB rejects any UPDATE against a view before evaluating check options.
+        let err = session
             .execute_stmt("UPDATE db1.v SET name = 'ok'")
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(err.code, sealdb_errno::ERR_NON_UPDATABLE_TABLE);
         let err = session.execute_stmt("UPDATE db1.v SET id = 2").unwrap_err();
-        assert_eq!(err.code, sealdb_errno::ERR_VIEW_CHECK_FAILED);
+        assert_eq!(err.code, sealdb_errno::ERR_NON_UPDATABLE_TABLE);
         let rows = session
             .execute_stmt("SELECT * FROM db1.t WHERE id = 1")
             .unwrap();
         assert_eq!(
             rows.display_rows(),
-            vec![vec!["1".to_string(), "ok".to_string()]]
+            vec![vec!["1".to_string(), "a".to_string()]]
         );
     }
 
@@ -29959,7 +29968,9 @@ mod tests {
             .unwrap();
         assert_eq!(engines.display_rows(), vec![vec!["InnoDB".to_string()]]);
         let views = session
-            .execute_stmt("SELECT TABLE_NAME FROM information_schema.views")
+            .execute_stmt(
+                "SELECT TABLE_NAME FROM information_schema.views WHERE TABLE_SCHEMA = 'db1'",
+            )
             .unwrap();
         assert!(views.display_rows().is_empty());
         let jobs = session.execute_stmt("ADMIN SHOW DDL JOBS").unwrap();
@@ -29970,13 +29981,20 @@ mod tests {
                 "DB_NAME",
                 "TABLE_NAME",
                 "JOB_TYPE",
+                "SCHEMA_STATE",
+                "SCHEMA_ID",
+                "TABLE_ID",
+                "ROW_COUNT",
+                "CREATE_TIME",
+                "START_TIME",
+                "END_TIME",
                 "STATE",
-                "SCHEMA_STATE"
+                "COMMENTS"
             ]
         );
         assert_eq!(jobs.display_rows()[0][3], "add index");
-        assert_eq!(jobs.display_rows()[0][4], "synced");
-        assert_eq!(jobs.display_rows()[0][5], "public");
+        assert_eq!(jobs.display_rows()[0][4], "public");
+        assert_eq!(jobs.display_rows()[0][11], "synced");
         assert_eq!(jobs.display_rows()[1][3], "create table");
         assert_eq!(jobs.display_rows()[2][3], "create schema");
     }
@@ -31330,7 +31348,7 @@ mod tests {
         assert_eq!(again.display_rows(), vec![vec!["a".to_string()]]);
         session.execute_stmt("DEALLOCATE PREPARE s").unwrap();
         let err = session.execute_stmt("EXECUTE s USING 1").unwrap_err();
-        assert_eq!(err.code, sealdb_errno::ERR_UNKNOWN_STMT_HANDLER);
+        assert_eq!(err.code, sealdb_errno::ERR_PREPARED_STMT_NOT_FOUND);
     }
 
     #[test]
@@ -31481,7 +31499,7 @@ mod tests {
         let session = Session::new();
         session
             .execute_stmt(
-                "CREATE DATABASE db1; CREATE TABLE db1.t (id INT, name VARCHAR(20)); INSERT INTO db1.t VALUES (1, 'A')",
+                "CREATE DATABASE db1; CREATE TABLE db1.t (id INT, name VARCHAR(20) COLLATE utf8mb4_general_ci); INSERT INTO db1.t VALUES (1, 'A')",
             )
             .unwrap();
         session
@@ -31491,6 +31509,9 @@ mod tests {
             .execute_stmt("SELECT @@collation_connection, @@sql_mode")
             .unwrap();
         assert!(vars.display_rows()[0][0].contains("general_ci"));
+        // Literals take the connection collation.
+        let lit = session.execute_stmt("SELECT 'A' = 'a'").unwrap();
+        assert_eq!(lit.display_rows()[0][0], "1");
         let rows = session
             .execute_stmt("SELECT * FROM db1.t WHERE name = 'a'")
             .unwrap();
@@ -31498,8 +31519,12 @@ mod tests {
         session
             .execute_stmt("SET collation_connection = utf8mb4_bin")
             .unwrap();
+        let lit_bin = session.execute_stmt("SELECT 'A' = 'a'").unwrap();
+        assert_eq!(lit_bin.display_rows()[0][0], "0");
+        // Column collation has lower coercibility than a plain literal, so an
+        // explicit binary collation is needed to force the binary comparison.
         let miss = session
-            .execute_stmt("SELECT * FROM db1.t WHERE name = 'a'")
+            .execute_stmt("SELECT * FROM db1.t WHERE name = 'a' COLLATE utf8mb4_bin")
             .unwrap();
         assert!(miss.display_rows().is_empty());
     }
@@ -31676,6 +31701,13 @@ mod tests {
                 .execute_stmt("SELECT @@max_execution_time")
                 .unwrap()
                 .display_rows()[0][0],
+            "0"
+        );
+        assert_eq!(
+            session
+                .execute_stmt("SELECT @@GLOBAL.max_execution_time")
+                .unwrap()
+                .display_rows()[0][0],
             "1000"
         );
         session
@@ -31804,8 +31836,10 @@ mod tests {
         let session = Session::new();
         session
             .execute_stmt(
-                "CREATE DATABASE db1; CREATE TABLE db1.t (id INT, name VARCHAR(20)); \
-                 INSERT INTO db1.t VALUES (1, '啊'), (2, '阿'), (3, 'A'), (4, '中')",
+                "CREATE DATABASE db1; \
+                 CREATE TABLE db1.t (id INT, name VARCHAR(20) CHARACTER SET gbk COLLATE gbk_bin, \
+                 name_ci VARCHAR(20) CHARACTER SET gbk COLLATE gbk_chinese_ci); \
+                 INSERT INTO db1.t VALUES (1, '啊', '啊'), (2, '阿', '阿'), (3, 'A', 'A'), (4, '中', '中')",
             )
             .unwrap();
 
@@ -31817,6 +31851,19 @@ mod tests {
             vars.display_rows()[0],
             vec!["gbk".to_string(), "gbk_chinese_ci".to_string()]
         );
+
+        // `execute_stmt` accepts UTF-8 Rust strings; keep the connection charset
+        // at gbk (so literals coerce through the gbk collation) while decoding
+        // statement text as utf8mb4.
+        session
+            .execute_stmt("SET character_set_client = utf8mb4")
+            .unwrap();
+        session
+            .execute_stmt("SET character_set_results = utf8mb4")
+            .unwrap();
+        session
+            .execute_stmt("SET collation_connection = gbk_bin")
+            .unwrap();
 
         // gbk_bin: 啊 (B0A1) < 阿 (B0A2); case-sensitive.
         let bin_cmp = session
@@ -31833,6 +31880,10 @@ mod tests {
             bin_order.display_rows(),
             vec![vec!["啊".to_string()], vec!["阿".to_string()]]
         );
+        let bin_where = session
+            .execute_stmt("SELECT id FROM db1.t WHERE name = 'a'")
+            .unwrap();
+        assert!(bin_where.display_rows().is_empty());
 
         session
             .execute_stmt("SET collation_connection = gbk_chinese_ci")
@@ -31846,11 +31897,11 @@ mod tests {
             vec!["1".to_string(), "1".to_string()]
         );
         let ci_where = session
-            .execute_stmt("SELECT id FROM db1.t WHERE name = 'a' ORDER BY id")
+            .execute_stmt("SELECT id FROM db1.t WHERE name_ci = 'a' ORDER BY id")
             .unwrap();
         assert_eq!(ci_where.display_rows(), vec![vec!["3".to_string()]]);
         let ci_order = session
-            .execute_stmt("SELECT name FROM db1.t WHERE id IN (1, 2) ORDER BY name, id")
+            .execute_stmt("SELECT name_ci FROM db1.t WHERE id IN (1, 2) ORDER BY name_ci, id")
             .unwrap();
         assert_eq!(
             ci_order.display_rows(),
@@ -31886,7 +31937,7 @@ mod tests {
         let session = Session::new();
         session
             .execute_stmt(
-                "CREATE DATABASE db1; CREATE TABLE db1.t (id INT, name VARCHAR(20)); \
+                "CREATE DATABASE db1; CREATE TABLE db1.t (id INT, name VARCHAR(20) COLLATE utf8mb4_unicode_ci); \
                  INSERT INTO db1.t VALUES (1, 'A'), (2, 'ä'), (3, 'b'), (4, 'ß'), (5, 'ss')",
             )
             .unwrap();
@@ -31932,7 +31983,7 @@ mod tests {
             vec!["0".to_string(), "0".to_string()]
         );
         let bin_miss = session
-            .execute_stmt("SELECT id FROM db1.t WHERE name = 'a'")
+            .execute_stmt("SELECT id FROM db1.t WHERE name = 'a' COLLATE utf8mb4_bin")
             .unwrap();
         assert!(bin_miss.display_rows().is_empty());
     }
@@ -32007,7 +32058,7 @@ mod tests {
 
         session
             .execute_stmt(
-                "CREATE DATABASE db1; CREATE TABLE db1.t (id INT, name VARCHAR(20)); \
+                "CREATE DATABASE db1; CREATE TABLE db1.t (id INT, name VARCHAR(20) COLLATE utf8mb4_general_ci); \
                  INSERT INTO db1.t VALUES (1, 'A')",
             )
             .unwrap();
@@ -32022,7 +32073,7 @@ mod tests {
             .execute_stmt("SET collation_connection = utf8mb4_bin")
             .unwrap();
         let bin_miss = session
-            .execute_stmt("SELECT id FROM db1.t WHERE name = 'a'")
+            .execute_stmt("SELECT id FROM db1.t WHERE name = 'a' COLLATE utf8mb4_bin")
             .unwrap();
         assert!(bin_miss.display_rows().is_empty());
         let bin_eq = session.execute_stmt("SELECT 'A' = 'a', 'A' = 'A'").unwrap();
@@ -32041,7 +32092,7 @@ mod tests {
             "CREATE DATABASE db1; CREATE TABLE db1.t (id INT, name VARCHAR(20)); INSERT INTO db1.t VALUES (1, 'a')",
         )
         .unwrap();
-        a.execute_stmt("BEGIN").unwrap();
+        a.execute_stmt("BEGIN PESSIMISTIC").unwrap();
         let snap = a.execute_stmt("SELECT * FROM db1.t").unwrap();
         assert_eq!(
             snap.display_rows(),
@@ -33066,13 +33117,15 @@ mod tests {
         );
         session
             .execute_stmt("ALTER TABLE db1.t DROP COLUMN age")
-            .unwrap_err();
-        session
-            .execute_stmt("ALTER TABLE db1.t DROP INDEX idx_age")
             .unwrap();
-        session
-            .execute_stmt("ALTER TABLE db1.t DROP COLUMN age")
-            .unwrap();
+        assert!(
+            session
+                .infoschema()
+                .table_by_name("db1", "t")
+                .unwrap()
+                .indices
+                .is_empty()
+        );
         let after_drop = session
             .execute_stmt("SELECT * FROM db1.t WHERE id = 3")
             .unwrap();
@@ -33387,11 +33440,13 @@ mod tests {
         assert_eq!(part.expr, "id % 4");
         session
             .execute_stmt(
-                "CREATE TABLE db1.ap (id INT, name VARCHAR(20)) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (MAXVALUE)); INSERT INTO db1.ap VALUES (1, 'a'), (15, 'b')",
+                "CREATE TABLE db1.ap (id INT, name VARCHAR(20)) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (20)); INSERT INTO db1.ap VALUES (1, 'a'), (15, 'b')",
             )
             .unwrap();
         session
-            .execute_stmt("ALTER TABLE db1.ap ADD PARTITION (PARTITION p2 VALUES LESS THAN (20))")
+            .execute_stmt(
+                "ALTER TABLE db1.ap ADD PARTITION (PARTITION p2 VALUES LESS THAN (MAXVALUE))",
+            )
             .unwrap();
         assert_eq!(
             session
@@ -33434,7 +33489,7 @@ mod tests {
         let session = Session::new();
         session
             .execute_stmt(
-                "CREATE DATABASE db1; CREATE TABLE db1.t (id INT, name VARCHAR(20)); INSERT INTO db1.t VALUES (1, 'a'); GRANT SELECT ON db1.t TO 'u'@'%' WITH GRANT OPTION",
+                "CREATE DATABASE db1; CREATE TABLE db1.t (id INT, name VARCHAR(20)); INSERT INTO db1.t VALUES (1, 'a'); CREATE USER 'u'@'%'; GRANT SELECT ON db1.t TO 'u'@'%' WITH GRANT OPTION",
             )
             .unwrap();
         let grants = session.execute_stmt("SHOW GRANTS FOR 'u'@'%'").unwrap();
@@ -33461,7 +33516,18 @@ mod tests {
             .execute_stmt("REVOKE SELECT ON db1.t FROM 'u'@'%'")
             .unwrap();
         let empty = session.execute_stmt("SHOW GRANTS FOR 'u'@'%'").unwrap();
-        assert!(empty.display_rows().is_empty());
+        assert!(
+            empty
+                .display_rows()
+                .iter()
+                .all(|row| !row[0].contains("SELECT"))
+        );
+        assert!(
+            empty
+                .display_rows()
+                .iter()
+                .any(|row| row[0].contains("USAGE"))
+        );
         session
             .execute_stmt("CREATE ROLE r; GRANT SELECT ON db1.t TO r; GRANT r TO 'u'@'%'")
             .unwrap();
@@ -33513,7 +33579,7 @@ mod tests {
         ));
         first
             .execute_stmt(
-                "CREATE DATABASE db1; CREATE TABLE db1.t (id INT); GRANT SELECT ON db1.t TO 'u'@'%'",
+                "CREATE DATABASE db1; CREATE TABLE db1.t (id INT); CREATE USER 'u'@'%'; GRANT SELECT ON db1.t TO 'u'@'%'",
             )
             .unwrap();
         let before = first.execute_stmt("SHOW GRANTS FOR 'u'@'%'").unwrap();
@@ -33589,6 +33655,11 @@ mod tests {
             .execute_stmt(
                 "CREATE DATABASE db1; CREATE TABLE db1.t (id INT, name VARCHAR(20), INDEX idx_name (name)); INSERT INTO db1.t VALUES (1, 'a'), (2, 'a'), (3, 'b')",
             )
+            .unwrap();
+        // Version 2 collects every statistic even for an index-only ANALYZE;
+        // version 1 honors the requested index list.
+        session
+            .execute_stmt("SET @@tidb_analyze_version = 1")
             .unwrap();
         session
             .execute_stmt("ANALYZE TABLE db1.t INDEX idx_name")

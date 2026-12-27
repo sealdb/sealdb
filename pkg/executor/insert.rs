@@ -324,21 +324,24 @@ impl InsertExec {
         validate_on_duplicate(info, &self.stmt, &self.source_scope)?;
         let mut extra_start = usize::MAX;
         let source_rows = if let Some(select) = &mut self.select {
-            sealdb_expression::with_ignore_expr_errors(self.stmt.ignore, || -> Result<Vec<Vec<Datum>>> {
-                select.open()?;
-                extra_start = select
-                    .schema()
-                    .len()
-                    .saturating_sub(self.source_extra.len());
-                let mut rows = Vec::new();
-                while let Some(chunk) = select.next()? {
-                    for i in 0..chunk.num_rows() {
-                        rows.push(chunk.get_row(i));
+            sealdb_expression::with_ignore_expr_errors(
+                self.stmt.ignore,
+                || -> Result<Vec<Vec<Datum>>> {
+                    select.open()?;
+                    extra_start = select
+                        .schema()
+                        .len()
+                        .saturating_sub(self.source_extra.len());
+                    let mut rows = Vec::new();
+                    while let Some(chunk) = select.next()? {
+                        for i in 0..chunk.num_rows() {
+                            rows.push(chunk.get_row(i));
+                        }
                     }
-                }
-                select.close()?;
-                Ok(rows)
-            })?
+                    select.close()?;
+                    Ok(rows)
+                },
+            )?
         } else {
             Vec::new()
         };
@@ -1613,8 +1616,7 @@ fn is_sequence_default(default: &str) -> bool {
     let Some(prefix) = text.get(.."nextval".len()) else {
         return false;
     };
-    prefix.eq_ignore_ascii_case("nextval")
-        && text["nextval".len()..].trim_start().starts_with('(')
+    prefix.eq_ignore_ascii_case("nextval") && text["nextval".len()..].trim_start().starts_with('(')
 }
 
 fn reference_implicit_zero(ft: &FieldType) -> Datum {
@@ -3661,9 +3663,8 @@ fn cast_enum_set(v: &Datum, ft: &FieldType, col: &str) -> Result<Datum> {
             // TiDB `ParseSet` tries member names before treating the string as
             // a numeric bitmask (`SET('123', ...)` accepts `'123'` as a name).
             let s = String::from_utf8_lossy(bytes);
-            let matches_all_labels = !s.is_empty()
-                && s.split(',')
-                    .all(|part| label_index(elems, part).is_some());
+            let matches_all_labels =
+                !s.is_empty() && s.split(',').all(|part| label_index(elems, part).is_some());
             if matches_all_labels {
                 None
             } else {
@@ -4035,7 +4036,11 @@ fn next_row_handle(domain: &Domain, info: &sealdb_meta::TableInfo) -> Result<i64
             // A strided AUTO_INCREMENT sequence allocates point-wise from the
             // shared counter, so the hidden rowid must not reserve a cached
             // batch that would make the next auto-increment value jump.
-            let shared_step = if auto_increment_increment() > 1 { 1 } else { step };
+            let shared_step = if auto_increment_increment() > 1 {
+                1
+            } else {
+                step
+            };
             domain.next_auto_id_with_cache(info.id, shared_step, 1, 1)?
         };
         i64::try_from(next).map_err(|_| {

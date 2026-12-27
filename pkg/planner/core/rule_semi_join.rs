@@ -275,9 +275,7 @@ fn rewrite_apply(
                 // When every key column on both sides is NOT NULL the three-
                 // valued marker is unnecessary: TiDB simplifies the predicate
                 // to an ordinary anti semi join.
-                if spec.tp == JoinType::Anti
-                    && spec.on.split_cnf().iter().any(is_not_in_marker)
-                {
+                if spec.tp == JoinType::Anti && spec.on.split_cnf().iter().any(is_not_in_marker) {
                     if not_in_keys_not_null(
                         &spec.on,
                         &left_table,
@@ -483,7 +481,8 @@ fn not_in_keys_not_null(
         };
         let is_inner = |col: &ColumnNameExpr| {
             col.table.as_deref().is_some_and(|table| {
-                table.eq_ignore_ascii_case(inner_alias) || table.eq_ignore_ascii_case(inner_physical)
+                table.eq_ignore_ascii_case(inner_alias)
+                    || table.eq_ignore_ascii_case(inner_physical)
             })
         };
         let is_outer = |col: &ColumnNameExpr| {
@@ -2556,15 +2555,11 @@ fn from_in(
         if let Some(filter) = inner_filter {
             right = push_isnull_filter(right, filter);
         }
-        let mut on = ExprNode::compose_cnf(
-            equals.iter().map(|eq| (*eq).clone()).collect::<Vec<_>>(),
-        )?;
+        let mut on =
+            ExprNode::compose_cnf(equals.iter().map(|eq| (*eq).clone()).collect::<Vec<_>>())?;
         // The outer operand compared to the projected literal is executable
         // join work, not just part of the ExplainInfo string.
-        on = and_expr(
-            on,
-            eq_expr(outer_expr.clone(), inner_expr.clone()),
-        );
+        on = and_expr(on, eq_expr(outer_expr.clone(), inner_expr.clone()));
         on = and_expr(
             on,
             ExprNode::Value(ValueExpr {

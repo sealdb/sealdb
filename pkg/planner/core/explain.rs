@@ -9393,8 +9393,8 @@ fn emit_cop_children(
                     // pushed Selection.
                     let desc_handle = *keep_order && limit_count == 1 && !has_filter;
                     let filter_base = has_filter.then(|| est_rows(plan));
-                    let filtered_est = filter_base
-                        .map(|est| est.min(limit_count as f64) * apply_factor.max(1.0));
+                    let filtered_est =
+                        filter_base.map(|est| est.min(limit_count as f64) * apply_factor.max(1.0));
                     let (cop_est, scan_info) = if desc_handle {
                         (
                             1.0,
@@ -9514,10 +9514,9 @@ fn emit_cop_children(
                         let factor = apply_factor.max(1.0);
                         let scan_rows = match filter_base {
                             Some(base) if base > 0.0 => {
-                                let cap = filtered_est.unwrap_or(limit_count as f64 * factor) / factor;
-                                (cap * row_count.abs() / base)
-                                    .min(row_count.abs())
-                                    * factor
+                                let cap =
+                                    filtered_est.unwrap_or(limit_count as f64 * factor) / factor;
+                                (cap * row_count.abs() / base).min(row_count.abs()) * factor
                             }
                             _ => row_count.abs() * factor,
                         };
@@ -17203,7 +17202,10 @@ fn conjunct_list_selectivity(
         };
         if list.not
             || list.list.is_empty()
-            || !matches!(*list.expr, sealdb_parser::ast::expressions::ExprNode::Column(_))
+            || !matches!(
+                *list.expr,
+                sealdb_parser::ast::expressions::ExprNode::Column(_)
+            )
             || !list.list.iter().all(|item| item.const_datum().is_some())
         {
             continue;
@@ -17213,11 +17215,7 @@ fn conjunct_list_selectivity(
             let Some(datum) = item.const_datum() else {
                 continue;
             };
-            if datum.is_null()
-                || values
-                    .iter()
-                    .any(|known| known.compare(&datum).is_eq())
-            {
+            if datum.is_null() || values.iter().any(|known| known.compare(&datum).is_eq()) {
                 continue;
             }
             values.push(datum);
@@ -17234,7 +17232,10 @@ fn conjunct_list_selectivity(
         }
     }
     let mut skipped = vec![false; conjuncts.len()];
-    for (_, indices, common) in in_groups.into_iter().filter(|(_, indices, _)| indices.len() > 1) {
+    for (_, indices, common) in in_groups
+        .into_iter()
+        .filter(|(_, indices, _)| indices.len() > 1)
+    {
         for index in indices {
             skipped[index] = true;
         }

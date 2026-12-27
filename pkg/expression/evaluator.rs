@@ -280,8 +280,7 @@ fn push_warning_tagged(code: i32, message: impl Into<String>, sortable: bool) {
         return;
     }
     WARNINGS.with(|w| {
-        w.borrow_mut()
-            .push((code, message.into(), sortable));
+        w.borrow_mut().push((code, message.into(), sortable));
     });
 }
 
@@ -11001,7 +11000,11 @@ fn interval_result_fsp(unit: &str, d: &Datum, expr: Option<&ExprNode>) -> i8 {
             let text = expr
                 .map(|e| e.restore_string())
                 .unwrap_or_else(|| v.to_string());
-            if text_fraction_digits(&text) > 0 { 6 } else { 0 }
+            if text_fraction_digits(&text) > 0 {
+                6
+            } else {
+                0
+            }
         }
         // A string interval keeps DATETIME(6) precision only when its numeric
         // prefix carries a non-zero sub-second part (`"1.2+2"` → 1.2s,
@@ -14386,8 +14389,7 @@ fn eval_cast(cast: &FuncCastExpr, schema: &[String], row: &[Datum]) -> Result<Da
                             if sealdb_types::time::datetime_cast_uses_syntax_error(
                                 &String::from_utf8_lossy(bytes)
                             )
-                    )
-                {
+                    ) {
                     sealdb_errno::ERR_TRUNCATED_WRONG_VALUE_CAST
                 } else {
                     ERR_TRUNCATED_WRONG_VALUE
@@ -15464,10 +15466,10 @@ mod tests {
             eval_sql_expr("6 / 2"),
             Datum::Decimal(sealdb_types::mydecimal::MyDecimal::parse("3.0000").unwrap())
         );
-        assert_eq!(eval_sql_expr("1 = 1"), Datum::I64(1));
-        assert_eq!(eval_sql_expr("1 < 2"), Datum::I64(1));
-        assert_eq!(eval_sql_expr("1 AND 0"), Datum::I64(0));
-        assert_eq!(eval_sql_expr("0 OR 1"), Datum::I64(1));
+        assert_eq!(eval_sql_expr("1 = 1"), Datum::Bool(true));
+        assert_eq!(eval_sql_expr("1 < 2"), Datum::Bool(true));
+        assert_eq!(eval_sql_expr("1 AND 0"), Datum::Bool(false));
+        assert_eq!(eval_sql_expr("0 OR 1"), Datum::Bool(true));
         assert_eq!(
             eval_sql_expr("CAST(1 AS CHAR)"),
             Datum::Bytes(b"1".to_vec())
@@ -15655,10 +15657,16 @@ mod high_not_tests {
     #[test]
     fn not_between_default_and_high() {
         with_sql_mode("", || {
-            assert_eq!(eval_select("SELECT NOT 1 BETWEEN -5 AND 5"), Datum::I64(0));
+            assert_eq!(
+                eval_select("SELECT NOT 1 BETWEEN -5 AND 5"),
+                Datum::Bool(false)
+            );
         });
         with_sql_mode("HIGH_NOT_PRECEDENCE", || {
-            assert_eq!(eval_select("SELECT NOT 1 BETWEEN -5 AND 5"), Datum::I64(1));
+            assert_eq!(
+                eval_select("SELECT NOT 1 BETWEEN -5 AND 5"),
+                Datum::Bool(true)
+            );
         });
     }
 }

@@ -655,9 +655,7 @@ impl Datum {
                                 | crate::field_type::TYPE_LONG_BLOB
                         ) || (matches!(
                             ft.tp,
-                            crate::field_type::TYPE_VAR_STRING
-                                | crate::field_type::TYPE_VARCHAR
-                                | crate::field_type::TYPE_STRING
+                            crate::field_type::TYPE_VAR_STRING | crate::field_type::TYPE_VARCHAR
                         ) && ft.charset == "binary") =>
                     {
                         b.clone()

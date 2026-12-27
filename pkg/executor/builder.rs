@@ -31,7 +31,8 @@ use sealdb_parser::ast::{
     ByItem, ResultSetNode, SelectLock, SelectLockWait, SelectStmt, SetOprStmt, Statement, TableName,
 };
 use sealdb_planner::{
-    JoinType, PhysicalPlan, PlanBuilder, select_output_field_types, unify_setop_field_types, unify_union_field_type,
+    JoinType, PhysicalPlan, PlanBuilder, select_output_field_types, unify_setop_field_types,
+    unify_union_field_type,
 };
 use sealdb_types::FieldType;
 use sealdb_util::collate::CollateMode;
@@ -1466,18 +1467,16 @@ impl ExecutorBuilder {
                         match &mut field.expr {
                             ExprNode::Window(window) => {
                                 for item in &mut window.spec.partition_by {
-                                    *item =
-                                        crate::aggregate::agg_hash_executor::rewrite_having(
-                                            item,
-                                            &agg_select,
-                                        );
+                                    *item = crate::aggregate::agg_hash_executor::rewrite_having(
+                                        item,
+                                        &agg_select,
+                                    );
                                 }
                                 for item in &mut window.spec.order_by {
-                                    item.expr =
-                                        crate::aggregate::agg_hash_executor::rewrite_having(
-                                            &item.expr,
-                                            &agg_select,
-                                        );
+                                    item.expr = crate::aggregate::agg_hash_executor::rewrite_having(
+                                        &item.expr,
+                                        &agg_select,
+                                    );
                                 }
                             }
                             _ => {
@@ -2047,14 +2046,10 @@ impl ExecutorBuilder {
             txn,
         )?;
         if let Some(select) = stmt.as_select() {
-            if let Some(cols) =
-                join_side_table_columns(select, left_table, &domain, current_db)
-            {
+            if let Some(cols) = join_side_table_columns(select, left_table, &domain, current_db) {
                 left_exec.retarget_table_dual_schema(&cols);
             }
-            if let Some(cols) =
-                join_side_table_columns(select, right_table, &domain, current_db)
-            {
+            if let Some(cols) = join_side_table_columns(select, right_table, &domain, current_db) {
                 right_exec.retarget_table_dual_schema(&cols);
             }
         }
@@ -2220,10 +2215,9 @@ fn join_side_table_columns(
     current_db: &str,
 ) -> Option<Vec<String>> {
     let is = domain.infoschema();
-    let table = select
-        .join_tables()
-        .into_iter()
-        .find(|t| t.name.eq_ignore_ascii_case(side) || t.resolve_name().eq_ignore_ascii_case(side))?;
+    let table = select.join_tables().into_iter().find(|t| {
+        t.name.eq_ignore_ascii_case(side) || t.resolve_name().eq_ignore_ascii_case(side)
+    })?;
     let alias = table.name.clone();
     if let Some(with) = select.with.as_ref()
         && let Some(cte) = with.find(&table.resolve_name())
@@ -4259,9 +4253,7 @@ fn is_scalar_over_agg(expr: &sealdb_parser::ast::expressions::ExprNode) -> bool 
     use sealdb_parser::ast::expressions::ExprNode;
     match expr {
         ExprNode::Func(func) if crate::aggfuncs::is_agg_name(&func.name) => true,
-        ExprNode::Func(func) => {
-            !func.args.is_empty() && func.args.iter().all(is_scalar_over_agg)
-        }
+        ExprNode::Func(func) => !func.args.is_empty() && func.args.iter().all(is_scalar_over_agg),
         ExprNode::Cast(cast) => is_scalar_over_agg(&cast.expr),
         _ => false,
     }
@@ -5735,10 +5727,12 @@ fn derived_table_info(
                 .unwrap_or_else(|| first.clone());
             seed_name
         };
-        let refs: Vec<&sealdb_types::FieldType> =
-            arm_columns.iter().map(|columns| &columns[offset].1).collect();
-        let Some(field_type) = unify_union_field_type(&refs)
-            .or_else(|| (arms.len() == 1).then(|| refs[0].clone()))
+        let refs: Vec<&sealdb_types::FieldType> = arm_columns
+            .iter()
+            .map(|columns| &columns[offset].1)
+            .collect();
+        let Some(field_type) =
+            unify_union_field_type(&refs).or_else(|| (arms.len() == 1).then(|| refs[0].clone()))
         else {
             continue;
         };
@@ -5842,7 +5836,9 @@ fn derived_field_type(
                 .find(|col| col.name.o().eq_ignore_ascii_case(&column.name))
                 .map(|col| col.field_type.clone())
         }
-        ExprNode::Func(func) if func.name.eq_ignore_ascii_case("__collate") && func.args.len() >= 2 => {
+        ExprNode::Func(func)
+            if func.name.eq_ignore_ascii_case("__collate") && func.args.len() >= 2 =>
+        {
             let ExprNode::Value(value) = &func.args[1] else {
                 return None;
             };
@@ -5853,11 +5849,7 @@ fn derived_field_type(
             let charset = if collation.eq_ignore_ascii_case("binary") {
                 "binary".to_string()
             } else {
-                collation
-                    .split('_')
-                    .next()
-                    .unwrap_or("utf8mb4")
-                    .to_string()
+                collation.split('_').next().unwrap_or("utf8mb4").to_string()
             };
             let inner = derived_field_type(&func.args[0], seed, is, current_db);
             Some(sealdb_types::FieldType {
@@ -6216,7 +6208,11 @@ fn expr_collation(expr: &ExprNode, scope: &CollationScope) -> Result<CollationIn
                 .to_ascii_uppercase()
                 .strip_prefix("CHAR CHARSET ")
             {
-                let charset = charset.trim().trim_end_matches(')').trim().to_ascii_lowercase();
+                let charset = charset
+                    .trim()
+                    .trim_end_matches(')')
+                    .trim()
+                    .to_ascii_lowercase();
                 return Ok(CollationInfo {
                     collation: default_collation_for_charset(&charset),
                     charset,

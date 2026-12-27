@@ -4141,7 +4141,10 @@ fn json_temporal_source(bytes: &[u8], ft: &FieldType) -> Result<sealdb_types::Da
             };
             Err(Error::new(
                 sealdb_errno::ERR_TRUNCATED_WRONG_VALUE,
-                format!("Incorrect {kind} value: '{}'", sealdb_errno::error_value(&raw)),
+                format!(
+                    "Incorrect {kind} value: '{}'",
+                    sealdb_errno::error_value(&raw)
+                ),
             ))
         }
     }

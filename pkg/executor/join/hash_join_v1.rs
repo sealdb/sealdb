@@ -258,7 +258,9 @@ impl Executor for HashJoinV1Exec {
             &right_schema,
             self.join.tp,
         )?;
-        let build_left = self.build_left.unwrap_or(left_rows.len() < right_rows.len());
+        let build_left = self
+            .build_left
+            .unwrap_or(left_rows.len() < right_rows.len());
         if left_rows.len() < self.mem_limit && right_rows.len() < self.mem_limit {
             self.rows = probe_join(
                 self.join.tp,
