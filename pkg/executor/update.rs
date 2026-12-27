@@ -500,6 +500,7 @@ impl UpdateExec {
             &join.right,
             &right_names,
             right_rowid,
+            &self.current_db,
         );
         let mut tables: Vec<(&str, &TableInfo, usize)> = Vec::new();
         if let Some(info) = left_info.as_ref() {
@@ -679,8 +680,11 @@ impl UpdateExec {
             .zip(&rowid_sides)
             .flat_map(|((table, cols), rowid)| {
                 cols.iter()
-                    .map(|c| qualified_column_label(table, c))
-                    .chain(rowid.then(|| qualified_column_label(table, "_tidb_rowid")))
+                    .map(|c| qualified_column_label(table, c, &self.current_db))
+                    .chain(
+                        rowid
+                            .then(|| qualified_column_label(table, "_tidb_rowid", &self.current_db)),
+                    )
                     .collect::<Vec<_>>()
             })
             .collect();
@@ -985,9 +989,16 @@ pub(crate) fn table_matches(target: &TableName, source: &TableName, current_db: 
 pub(crate) fn qualified_column_label(
     table: &sealdb_parser::ast::TableName,
     column: &str,
+    current_db: &str,
 ) -> String {
     match table.schema.as_deref().filter(|schema| !schema.is_empty()) {
         Some(schema) => format!("{schema}.{}.{column}", table.name),
+        // An unaliased table in the current database is addressable by its
+        // schema-qualified name (`db.t.col`) in UPDATE/DELETE assignments even
+        // though the factor itself did not spell the schema.
+        None if table.physical.is_none() && !current_db.is_empty() => {
+            format!("{current_db}.{}.{column}", table.name)
+        }
         None => format!("{}.{column}", table.name),
     }
 }
@@ -997,14 +1008,15 @@ pub(crate) fn joined_schema(
     left_names: &[String],
     right_table: &sealdb_parser::ast::TableName,
     right_names: &[String],
+    current_db: &str,
 ) -> Vec<String> {
     left_names
         .iter()
-        .map(|c| qualified_column_label(left_table, c))
+        .map(|c| qualified_column_label(left_table, c, current_db))
         .chain(
             right_names
                 .iter()
-                .map(|c| qualified_column_label(right_table, c)),
+                .map(|c| qualified_column_label(right_table, c, current_db)),
         )
         .collect()
 }
@@ -1023,8 +1035,15 @@ pub(crate) fn joined_schema_with_rowid(
     right_table: &sealdb_parser::ast::TableName,
     right_names: &[String],
     right_rowid: bool,
+    current_db: &str,
 ) -> Vec<String> {
-    let mut out = joined_schema(left_table, left_names, right_table, right_names);
+    let mut out = joined_schema(
+        left_table,
+        left_names,
+        right_table,
+        right_names,
+        current_db,
+    );
     if left_rowid {
         out.insert(left_names.len(), format!("{}._tidb_rowid", left_table.name));
     }
@@ -1668,7 +1687,14 @@ fn reject_derived_assignments(
             .iter()
             .find(|(_, info, offset)| idx >= *offset && idx < *offset + info.columns.len());
         let target = match owner {
-            Some((alias, info, _)) => info.is_view().then(|| (*alias).to_string()),
+            // The comma-UPDATE rewrite flattens a simple derived side into an
+            // alias of its base table, so `tables` still carries a real
+            // `TableInfo` for it; the alias remains a derived target (1288).
+            Some((alias, info, _)) => (info.is_view()
+                || derived
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(alias)))
+            .then(|| (*alias).to_string()),
             // Derived/CTE sides have no TableInfo entry, so recover the arm
             // alias from the qualified schema label (`t.a`).
             None => schema.get(idx).and_then(|label| {

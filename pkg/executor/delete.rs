@@ -255,6 +255,7 @@ impl DeleteExec {
             &join.right,
             &right_names,
             right_rowid,
+            &self.current_db,
         );
         let left_values: Vec<Vec<Datum>> = left_rows.iter().map(|r| r.values.clone()).collect();
         let right_values: Vec<Vec<Datum>> = right_rows.iter().map(|r| r.values.clone()).collect();
