@@ -9392,8 +9392,8 @@ fn emit_cop_children(
                     // filter; ascending Limit pushes keep a larger count and/or a
                     // pushed Selection.
                     let desc_handle = *keep_order && limit_count == 1 && !has_filter;
-                    let filtered_est = has_filter
-                        .then(|| est_rows(plan))
+                    let filter_base = has_filter.then(|| est_rows(plan));
+                    let filtered_est = filter_base
                         .map(|est| est.min(limit_count as f64) * apply_factor.max(1.0));
                     let (cop_est, scan_info) = if desc_handle {
                         (
@@ -9506,7 +9506,21 @@ fn emit_cop_children(
                             if under_bushy { &scan_spine } else { &[] },
                         );
                         scan_depth += 1;
-                        let scan_rows = row_count.abs() * apply_factor.max(1.0);
+                        // TiDB `expectedCnt / selectivity`: the pushed limit's
+                        // expected rows scale the scan below the selection
+                        // (`gt(a, 10)` pseudo 1/3 with LIMIT 10 → scan 30),
+                        // capped by the table count. Without a limit cap the
+                        // ratio is 1 and the scan stays at the table count.
+                        let factor = apply_factor.max(1.0);
+                        let scan_rows = match filter_base {
+                            Some(base) if base > 0.0 => {
+                                let cap = filtered_est.unwrap_or(limit_count as f64 * factor) / factor;
+                                (cap * row_count.abs() / base)
+                                    .min(row_count.abs())
+                                    * factor
+                            }
+                            _ => row_count.abs() * factor,
+                        };
                         let mut deep_spine = scan_spine.clone();
                         if under_bushy {
                             deep_spine.push(false);
