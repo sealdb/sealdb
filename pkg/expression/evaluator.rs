@@ -10501,6 +10501,7 @@ fn eval_interval_date(
         return Ok(Datum::Null);
     }
     let interval_fsp = interval_result_fsp(unit, &amount_value, Some(amount_expr));
+    let base_is_temporal = matches!(base, Datum::Time(_));
     let Some(amount) = interval_amount_for(unit, &amount_value, Some(amount_expr))? else {
         return Ok(Datum::Null);
     };
@@ -10536,9 +10537,17 @@ fn eval_interval_date(
         if result_is_date {
             rt.tp = TimeType::Date;
             rt.fsp = 0;
+        } else if base_is_temporal {
+            // A typed temporal receiver keeps the wider of receiver/interval
+            // precision even when the fraction is zero (`DATETIME(6)` stays
+            // `.000000`, `TIME + INTERVAL 1.0 SECOND` stays `.0`).
+            rt.fsp = base_fsp.max(interval_fsp);
+        } else if rt.micro == 0 {
+            // Strings/numbers parsed into DATETIME drop a zero fraction.
+            rt.fsp = 0;
+        } else if matches!(base, Datum::Bytes(_)) && interval_fsp > 0 {
+            rt.fsp = 6;
         } else {
-            // Keep the wider of the receiver and interval precision even when
-            // the fractional digits are zero (`DATETIME(6)` stays `.000000`).
             rt.fsp = base_fsp.max(interval_fsp);
         }
     }
@@ -10798,10 +10807,17 @@ fn interval_micros(d: &Datum, scale: i128, string_is_number: bool) -> Result<Opt
     };
     match d {
         Datum::F64(v) => Ok(rounded(*v)),
-        // Decimal intervals truncate beyond microsecond precision
-        // (`INTERVAL 1.1111119 SECOND` keeps `.111111`); string amounts below
-        // use the same decimal-prefix path.
-        Datum::Decimal(d) => Ok(decimal_prefix_scaled(&d.to_string(), frac_digits)),
+        // Decimal SECOND intervals truncate beyond microsecond precision
+        // (`INTERVAL 1.1111119 SECOND` keeps `.111111`), while integer-unit
+        // amounts (MICROSECOND) still round half away from zero.
+        Datum::Decimal(d) => {
+            if scale == 1_000_000 {
+                Ok(decimal_prefix_scaled(&d.to_string(), frac_digits))
+            } else {
+                let rounded = d.with_frac(frac_digits as i32);
+                Ok(decimal_prefix_scaled(&rounded.to_string(), frac_digits))
+            }
+        }
         // Strings reaching a second/microsecond interval go through the full
         // numeric prefix (`"2.9"` → 2.9 s, `"1e2"` → 100 s), which is what
         // TiDB's duration parser does for these units.
@@ -10987,13 +11003,14 @@ fn interval_result_fsp(unit: &str, d: &Datum, expr: Option<&ExprNode>) -> i8 {
                 .unwrap_or_else(|| v.to_string());
             if text_fraction_digits(&text) > 0 { 6 } else { 0 }
         }
-        // A string interval with any fractional digit carries DATETIME(6)
-        // precision (`INTERVAL "111111111111.111" SECOND` → `.111000`).
+        // A string interval keeps DATETIME(6) precision only when its numeric
+        // prefix carries a non-zero sub-second part (`"1.2+2"` → 1.2s,
+        // `"2+2.2"` → 2s, `"0.0000009"` → 0s).
         Datum::Bytes(bytes) => {
-            if text_fraction_digits(&String::from_utf8_lossy(bytes)) > 0 {
-                6
-            } else {
-                0
+            let text = String::from_utf8_lossy(bytes);
+            match decimal_prefix_scaled(&text, 6) {
+                Some(scaled) if scaled.rem_euclid(1_000_000) != 0 => 6,
+                _ => 0,
             }
         }
         _ => 0,
@@ -11389,6 +11406,7 @@ fn eval_date_add_sub(
         );
         return Ok(Datum::Null);
     }
+    let base_is_temporal = matches!(base, Datum::Time(_));
     let base_fsp = if let Datum::Time(base_time) = &base {
         let fsp = base_time.fsp.max(0);
         // Only a TIMESTAMP column is stored in UTC; DATE and DATETIME columns
@@ -11407,16 +11425,22 @@ fn eval_date_add_sub(
     };
     let out = add_interval_amount_datum(t, &unit, amount, subtract)?;
     // A string datetime argument is parsed with full microsecond precision,
-    // so any fractional interval widens the result to DATETIME(6).
-    let result_fsp = if matches!(base, Datum::Bytes(_)) && interval_fsp > 0 {
+    // so any fractional interval widens the result to DATETIME(6). Typed
+    // temporals instead keep the wider receiver/interval precision even for a
+    // zero fraction, while untyped bases drop a zero fraction.
+    let result_fsp = if base_is_temporal {
+        base_fsp.max(interval_fsp)
+    } else if let Datum::Time(out_time) = &out
+        && out_time.micro == 0
+    {
+        0
+    } else if matches!(base, Datum::Bytes(_)) && interval_fsp > 0 {
         6
     } else {
         base_fsp.max(interval_fsp)
     };
     Ok(match out {
         Datum::Time(mut out) if out.tp != TimeType::Date => {
-            // Preserve the receiver/interval precision, including a zero
-            // fraction under `DATETIME(6)` (`00:00:01.000000`).
             out.fsp = result_fsp;
             Datum::Time(out)
         }
