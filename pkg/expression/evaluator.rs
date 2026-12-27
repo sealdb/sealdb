@@ -10537,13 +10537,9 @@ fn eval_interval_date(
             rt.tp = TimeType::Date;
             rt.fsp = 0;
         } else {
-            // An exact zero fraction displays without decimals, matching
-            // DATE_ADD/DATE_SUB and bare datetime formatting.
-            rt.fsp = if rt.micro == 0 {
-                0
-            } else {
-                base_fsp.max(interval_fsp)
-            };
+            // Keep the wider of the receiver and interval precision even when
+            // the fractional digits are zero (`DATETIME(6)` stays `.000000`).
+            rt.fsp = base_fsp.max(interval_fsp);
         }
     }
     Ok(out)
@@ -10802,12 +10798,10 @@ fn interval_micros(d: &Datum, scale: i128, string_is_number: bool) -> Result<Opt
     };
     match d {
         Datum::F64(v) => Ok(rounded(*v)),
-        // Numeric decimals round half away from zero at the target precision;
-        // string amounts below use MySQL's leading-integer truncation instead.
-        Datum::Decimal(d) => {
-            let rounded = d.with_frac(frac_digits as i32);
-            Ok(decimal_prefix_scaled(&rounded.to_string(), frac_digits))
-        }
+        // Decimal intervals truncate beyond microsecond precision
+        // (`INTERVAL 1.1111119 SECOND` keeps `.111111`); string amounts below
+        // use the same decimal-prefix path.
+        Datum::Decimal(d) => Ok(decimal_prefix_scaled(&d.to_string(), frac_digits)),
         // Strings reaching a second/microsecond interval go through the full
         // numeric prefix (`"2.9"` → 2.9 s, `"1e2"` → 100 s), which is what
         // TiDB's duration parser does for these units.
@@ -10983,15 +10977,10 @@ fn interval_result_fsp(unit: &str, d: &Datum, expr: Option<&ExprNode>) -> i8 {
         return 0;
     }
     match d {
-        // A numeric literal with any fractional digit renders at DATETIME(6)
-        // precision (`INTERVAL 1.2 SECOND` → `.200000`).
-        Datum::Decimal(dec) => {
-            if dec.frac_digits() > 0 {
-                6
-            } else {
-                0
-            }
-        }
+        // A numeric decimal literal keeps its own fractional digit count as the
+        // result precision (`INTERVAL 1.2 SECOND` → fsp 1; seven digits cap at
+        // 6).
+        Datum::Decimal(dec) => dec.frac_digits().clamp(0, 6) as i8,
         Datum::F64(v) => {
             let text = expr
                 .map(|e| e.restore_string())
@@ -11426,9 +11415,9 @@ fn eval_date_add_sub(
     };
     Ok(match out {
         Datum::Time(mut out) if out.tp != TimeType::Date => {
-            // An exact zero fraction displays without decimals (`00:00:00`),
-            // while a non-zero result keeps the widened precision.
-            out.fsp = if out.micro == 0 { 0 } else { result_fsp };
+            // Preserve the receiver/interval precision, including a zero
+            // fraction under `DATETIME(6)` (`00:00:01.000000`).
+            out.fsp = result_fsp;
             Datum::Time(out)
         }
         other => other,
