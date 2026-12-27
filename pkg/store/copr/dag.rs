@@ -4,8 +4,11 @@
 
 use prost::Message;
 use sealdb_errno::{ERR_UNKNOWN_ERROR, Error, Result};
-use sealdb_types::field_type::TYPE_NEW_DATE;
-use sealdb_types::{Datum, TYPE_DATE, TYPE_DATETIME, TYPE_TIMESTAMP, TYPE_YEAR, Time, TimeType};
+use sealdb_types::field_type::{FieldType as ColumnFieldType, TYPE_NEW_DATE};
+use sealdb_types::{
+    Datum, EnumValue, TYPE_BIT, TYPE_DATE, TYPE_DATETIME, TYPE_DURATION, TYPE_ENUM, TYPE_SET,
+    TYPE_STRING, TYPE_TIMESTAMP, TYPE_YEAR, Time, TimeType,
+};
 use sealdb_util::codec::{decode_one, encode_value};
 
 /// TiDB / TiKV Coprocessor request type for a tipb DAG.
@@ -287,8 +290,10 @@ pub fn decode_default_rows(rows_data: &[u8], col_count: usize) -> Result<Vec<Vec
 /// TypeDefault/TypeChunk encode temporal columns as packed `uint64` values
 /// (TiDB `EncodeValue` writes `uintFlag` + `EncodeUint(ToPackedUint())`), while
 /// the executor expects `Datum::Time` so comparisons and display use the
-/// column's temporal type. YEAR likewise travels as an integer.
-fn coerce_datum(tp: u8, datum: Datum) -> Datum {
+/// column's temporal type. YEAR likewise travels as an integer. ENUM/SET and
+/// BIT travel as unsigned integers; TIME as a signed nanosecond duration.
+fn coerce_datum(ft: &ColumnFieldType, datum: Datum) -> Datum {
+    let tp = ft.tp;
     match (tp, datum) {
         (TYPE_DATE | TYPE_NEW_DATE | TYPE_DATETIME | TYPE_TIMESTAMP, Datum::U64(v)) => {
             let mut t = Time::from_packed_u64(v);
@@ -299,22 +304,114 @@ fn coerce_datum(tp: u8, datum: Datum) -> Datum {
             };
             Datum::Time(t)
         }
+        (TYPE_DURATION, Datum::I64(nanos)) => Datum::Time(time_from_duration_nanos(nanos, ft)),
+        (TYPE_DURATION, Datum::U64(nanos)) => {
+            Datum::Time(time_from_duration_nanos(nanos as i64, ft))
+        }
+        (TYPE_DURATION, Datum::Time(mut t)) => {
+            t.tp = TimeType::Time;
+            t.fsp = ft.decimal.clamp(0, 6) as i8;
+            Datum::Time(t)
+        }
         (TYPE_YEAR, Datum::U64(v)) => Datum::Year(v as i64),
         (TYPE_YEAR, Datum::I64(v)) => Datum::Year(v),
+        (TYPE_ENUM | TYPE_SET, Datum::U64(number)) => Datum::Enum(EnumValue {
+            label: ft.enum_set_label(number),
+            number,
+        }),
+        (TYPE_ENUM | TYPE_SET, Datum::I64(number)) => Datum::Enum(EnumValue {
+            label: ft.enum_set_label(number as u64),
+            number: number as u64,
+        }),
+        (TYPE_ENUM | TYPE_SET, Datum::Bytes(label)) => enum_from_label(ft, label),
+        (TYPE_BIT, Datum::U64(v)) => Datum::Bit(bit_bytes(v, ft.flen)),
+        (TYPE_BIT, Datum::I64(v)) => Datum::Bit(bit_bytes(v as u64, ft.flen)),
+        (TYPE_STRING, Datum::Bytes(mut bytes)) if ft.charset != "binary" => {
+            while bytes.last() == Some(&b' ') {
+                bytes.pop();
+            }
+            Datum::Bytes(bytes)
+        }
         (_, other) => other,
     }
 }
 
-/// Decode SelectResponse rows. `col_tps` is MySQL type codes (one per column).
-///
-/// Dispatches on `encode_type`: TypeDefault uses EncodeValue stream; TypeChunk
-/// uses columnar tipb chunk codec. TypeCHBlock is unsupported.
-pub fn decode_select_rows(resp: &SelectResponse, col_tps: &[u8]) -> Result<Vec<Vec<Datum>>> {
+fn time_from_duration_nanos(nanos: i64, ft: &ColumnFieldType) -> Time {
+    let neg = nanos < 0;
+    let abs = nanos.unsigned_abs();
+    let total_secs = abs / 1_000_000_000;
+    let micro = ((abs % 1_000_000_000) / 1_000) as u32;
+    let hour = (total_secs / 3600).min(u64::from(u16::MAX)) as u16;
+    let minute = ((total_secs % 3600) / 60) as u8;
+    let second = (total_secs % 60) as u8;
+    Time {
+        year: 0,
+        month: 0,
+        day: 0,
+        hour,
+        minute,
+        second,
+        micro,
+        fsp: ft.decimal.clamp(0, 6) as i8,
+        neg,
+        tp: TimeType::Time,
+    }
+}
+
+fn bit_bytes(value: u64, flen: i32) -> Vec<u8> {
+    let n = flen.max(1) as u32;
+    let mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+    let width = ((n as usize).div_ceil(8)).clamp(1, 8);
+    let be = (value & mask).to_be_bytes();
+    be[8 - width..].to_vec()
+}
+
+fn enum_from_label(ft: &ColumnFieldType, label: Vec<u8>) -> Datum {
+    let elems = ft.elems.as_deref().unwrap_or(&[]);
+    let text = String::from_utf8_lossy(&label);
+    if ft.tp == TYPE_ENUM {
+        let number = elems
+            .iter()
+            .position(|e| e == &text)
+            .or_else(|| elems.iter().position(|e| e.eq_ignore_ascii_case(&text)))
+            .map(|i| i as u64 + 1)
+            .unwrap_or(0);
+        Datum::Enum(EnumValue {
+            label: ft.enum_set_label(number),
+            number,
+        })
+    } else {
+        let mut number = 0u64;
+        for part in text.split(',').filter(|p| !p.is_empty()) {
+            if let Some(i) = elems
+                .iter()
+                .position(|e| e == part)
+                .or_else(|| elems.iter().position(|e| e.eq_ignore_ascii_case(part)))
+            {
+                number |= 1u64 << i;
+            }
+        }
+        Datum::Enum(EnumValue {
+            label: ft.enum_set_label(number),
+            number,
+        })
+    }
+}
+
+/// Decode SelectResponse rows using full column field types (ENUM/SET labels,
+/// CHAR trimming, TIME fsp, etc.).
+pub fn decode_select_rows_typed(
+    resp: &SelectResponse,
+    columns: &[ColumnFieldType],
+) -> Result<Vec<Vec<Datum>>> {
+    let col_tps: Vec<u8> = columns.iter().map(|c| c.tp).collect();
     let mapped = |mut row: Vec<Datum>| {
         for (i, datum) in row.iter_mut().enumerate() {
-            let tp = col_tps.get(i).copied().unwrap_or_default();
             let owned = std::mem::replace(datum, Datum::Null);
-            *datum = coerce_datum(tp, owned);
+            *datum = match columns.get(i) {
+                Some(ft) => coerce_datum(ft, owned),
+                None => owned,
+            };
         }
         row
     };
@@ -326,21 +423,35 @@ pub fn decode_select_rows(resp: &SelectResponse, col_tps: &[u8]) -> Result<Vec<V
         x if x == EncodeType::TypeChunk as i32 => {
             let mut out = Vec::new();
             for chunk in &resp.chunks {
-                let rows = sealdb_util::chunk::decode_chunk(col_tps, &chunk.rows_data)?;
+                let rows = sealdb_util::chunk::decode_chunk(&col_tps, &chunk.rows_data)?;
                 out.extend(rows.into_iter().map(mapped));
             }
             Ok(out)
         }
         _ => {
-            // TypeDefault (0) and unknown → EncodeValue layout.
             let mut out = Vec::new();
             for chunk in &resp.chunks {
-                let rows = decode_default_rows(&chunk.rows_data, col_tps.len())?;
+                let rows = decode_default_rows(&chunk.rows_data, columns.len())?;
                 out.extend(rows.into_iter().map(mapped));
             }
             Ok(out)
         }
     }
+}
+
+/// Decode SelectResponse rows. `col_tps` is MySQL type codes (one per column).
+///
+/// Dispatches on `encode_type`: TypeDefault uses EncodeValue stream; TypeChunk
+/// uses columnar tipb chunk codec. TypeCHBlock is unsupported.
+pub fn decode_select_rows(resp: &SelectResponse, col_tps: &[u8]) -> Result<Vec<Vec<Datum>>> {
+    let cols: Vec<ColumnFieldType> = col_tps
+        .iter()
+        .map(|tp| ColumnFieldType {
+            tp: *tp,
+            ..Default::default()
+        })
+        .collect();
+    decode_select_rows_typed(resp, &cols)
 }
 
 /// Build a SelectResponse carrying TypeDefault-encoded rows (tests / local sim).
@@ -472,6 +583,92 @@ mod tests {
         assert_eq!(
             decoded[0][1],
             Datum::Decimal(sealdb_types::MyDecimal::parse("0.00").unwrap())
+        );
+    }
+
+    #[test]
+    fn test_typed_enum_set_bit_char_coercion() {
+        use sealdb_types::FieldType as Ft;
+        let enum_ft = Ft {
+            tp: TYPE_ENUM,
+            elems: Some(vec!["a".into(), "b".into()]),
+            ..Default::default()
+        };
+        let set_ft = Ft {
+            tp: TYPE_SET,
+            elems: Some(vec!["x".into(), "y".into(), "z".into()]),
+            ..Default::default()
+        };
+        let bit_ft = Ft {
+            tp: TYPE_BIT,
+            flen: 10,
+            ..Default::default()
+        };
+        let char_ft = Ft {
+            tp: TYPE_STRING,
+            flen: 8,
+            charset: "utf8mb4".into(),
+            ..Default::default()
+        };
+        let rows = vec![vec![
+            Datum::U64(2),
+            Datum::U64(5),
+            Datum::U64(0b10_0000_0001),
+            Datum::Bytes(b"ab   ".to_vec()),
+        ]];
+        let resp = encode_select_response(&rows);
+        let cols = [enum_ft, set_ft, bit_ft, char_ft];
+        let decoded = decode_select_rows_typed(&resp, &cols).unwrap();
+        assert_eq!(
+            decoded[0][0],
+            Datum::Enum(EnumValue {
+                label: b"b".to_vec(),
+                number: 2
+            })
+        );
+        assert_eq!(
+            decoded[0][1],
+            Datum::Enum(EnumValue {
+                label: b"x,z".to_vec(),
+                number: 5
+            })
+        );
+        assert_eq!(decoded[0][2], Datum::Bit(vec![0x02, 0x01]));
+        assert_eq!(decoded[0][3], Datum::Bytes(b"ab".to_vec()));
+    }
+
+    #[test]
+    fn test_typed_enum_from_label_bytes() {
+        use sealdb_types::FieldType as Ft;
+        let enum_ft = Ft {
+            tp: TYPE_ENUM,
+            elems: Some(vec!["a".into(), "b".into()]),
+            ..Default::default()
+        };
+        let set_ft = Ft {
+            tp: TYPE_SET,
+            elems: Some(vec!["x".into(), "y".into(), "z".into()]),
+            ..Default::default()
+        };
+        let rows = vec![vec![
+            Datum::Bytes(b"b".to_vec()),
+            Datum::Bytes(b"y,z".to_vec()),
+        ]];
+        let resp = encode_select_response(&rows);
+        let decoded = decode_select_rows_typed(&resp, &[enum_ft, set_ft]).unwrap();
+        assert_eq!(
+            decoded[0][0],
+            Datum::Enum(EnumValue {
+                label: b"b".to_vec(),
+                number: 2
+            })
+        );
+        assert_eq!(
+            decoded[0][1],
+            Datum::Enum(EnumValue {
+                label: b"y,z".to_vec(),
+                number: 6
+            })
         );
     }
 

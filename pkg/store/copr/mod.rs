@@ -28,8 +28,9 @@ pub use batch_request_sender::BatchRequestSender;
 pub use dag::{
     Chunk, ColumnInfo, DagRequest, EncodeType, ExecType, Executor, Expr, FieldType, IndexScan,
     Limit, REQ_TYPE_DAG, RowMeta, SelectResponse, Selection, TableScan, TipbError,
-    decode_default_rows, decode_select_response, decode_select_rows, encode_default_row,
-    encode_select_response, encode_select_response_chunk, encode_table_scan_dag,
+    decode_default_rows, decode_select_response, decode_select_rows, decode_select_rows_typed,
+    encode_default_row, encode_select_response, encode_select_response_chunk,
+    encode_table_scan_dag,
 };
 pub use mpp::{MppClient, MppDispatchPlan};
 pub use mpp_exchange::{

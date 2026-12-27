@@ -10,14 +10,15 @@ use sealdb_parser::ast::ExprNode;
 use sealdb_parser::opcode::Op;
 use sealdb_store::{
     ColumnInfo, CopTask, Expr as TipbExpr, FieldType as TipbFieldType, KeyRange, MppClient,
-    SelectResponse, Selection, build_table_scan_tasks, decode_select_rows, pd_endpoints,
+    SelectResponse, Selection, build_table_scan_tasks, decode_select_rows_typed, pd_endpoints,
 };
 use sealdb_tablecodec::{encode_int_handle, gen_table_record_prefix, next_prefix};
 use sealdb_types::field_type::TYPE_NEW_DATE;
 use sealdb_types::{
-    Datum, MyDecimal, TYPE_BLOB, TYPE_DATE, TYPE_DATETIME, TYPE_DOUBLE, TYPE_FLOAT, TYPE_INT24,
-    TYPE_LONG, TYPE_LONG_BLOB, TYPE_LONG_LONG, TYPE_MEDIUM_BLOB, TYPE_NEW_DECIMAL, TYPE_SHORT,
-    TYPE_TIMESTAMP, TYPE_TINY, TYPE_TINY_BLOB, TYPE_VAR_STRING, TYPE_VARCHAR, TYPE_YEAR,
+    Datum, MyDecimal, TYPE_BLOB, TYPE_DATE, TYPE_DATETIME, TYPE_DOUBLE, TYPE_ENUM, TYPE_FLOAT,
+    TYPE_INT24, TYPE_LONG, TYPE_LONG_BLOB, TYPE_LONG_LONG, TYPE_MEDIUM_BLOB, TYPE_NEW_DECIMAL,
+    TYPE_SET, TYPE_SHORT, TYPE_STRING, TYPE_TIMESTAMP, TYPE_TINY, TYPE_TINY_BLOB, TYPE_VAR_STRING,
+    TYPE_VARCHAR, TYPE_YEAR,
 };
 use sealdb_util::codec::{encode_float, encode_int, encode_value};
 
@@ -420,12 +421,12 @@ pub(crate) fn build_table_cop_tasks(
         .map(|c| ColumnInfo {
             column_id: c.id,
             tp: i32::from(c.field_type.tp),
+            collation: collation_proto_id(&c.field_type.collate),
             columnlen: c.field_type.flen,
             decimal: c.field_type.decimal,
             flag: c.field_type.flag as i32,
             elems: c.field_type.elems.clone().unwrap_or_default(),
             pk_handle: info.pk_is_handle && handle_id == Some(c.id),
-            ..Default::default()
         })
         .collect();
     let offsets: Vec<i64> = (0..columns.len() as i64).collect();
@@ -538,9 +539,10 @@ fn rows_from_select_response(
     info: &TableInfo,
     physical_id: i64,
 ) -> Option<Vec<ScannedRow>> {
-    let col_tps: Vec<u8> = info.columns.iter().map(|c| c.field_type.tp).collect();
+    let col_tps: Vec<sealdb_types::FieldType> =
+        info.columns.iter().map(|c| c.field_type.clone()).collect();
     let col_count = col_tps.len();
-    let decoded = match decode_select_rows(&resp, &col_tps) {
+    let decoded = match decode_select_rows_typed(&resp, &col_tps) {
         Ok(r) => r,
         Err(err) => {
             eprintln!("sealdb tipb decode: {err}; falling back to local scan");
@@ -597,9 +599,8 @@ fn try_mpp_or_batch(
 
 /// Column types whose TypeDefault payload decodes losslessly in SealDB.
 ///
-/// ENUM/SET (label lookup needs schema elems), BIT/JSON, TIME durations, and
-/// CHAR (PAD SPACE trimming) still take the local KV scan path until their
-/// wire decoders are added.
+/// BIT/TIME/JSON still take the local KV scan path until SealDB's stored row
+/// layout for those types matches TiDB's rowcodec byte-for-byte.
 fn remote_table_scan_type_supported(tp: u8) -> bool {
     matches!(
         tp,
@@ -618,6 +619,9 @@ fn remote_table_scan_type_supported(tp: u8) -> bool {
             | TYPE_TIMESTAMP
             | TYPE_VARCHAR
             | TYPE_VAR_STRING
+            | TYPE_STRING
+            | TYPE_ENUM
+            | TYPE_SET
             | TYPE_BLOB
             | TYPE_TINY_BLOB
             | TYPE_MEDIUM_BLOB
@@ -651,7 +655,8 @@ pub(crate) fn try_execute_cop_tasks_remote(
     if pd.is_empty() {
         return None;
     }
-    let col_tps: Vec<u8> = info.columns.iter().map(|c| c.field_type.tp).collect();
+    let col_tps: Vec<sealdb_types::FieldType> =
+        info.columns.iter().map(|c| c.field_type.clone()).collect();
     let col_count = col_tps.len();
     let mut rows = Vec::new();
     for task in tasks {
@@ -662,7 +667,7 @@ pub(crate) fn try_execute_cop_tasks_remote(
                 return None;
             }
         };
-        let decoded = match decode_select_rows(&resp, &col_tps) {
+        let decoded = match decode_select_rows_typed(&resp, &col_tps) {
             Ok(r) => r,
             Err(err) => {
                 eprintln!("sealdb tipb decode: {err}; falling back to local scan");

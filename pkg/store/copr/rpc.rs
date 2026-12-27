@@ -555,7 +555,7 @@ mod tests {
     use crate::copr::KeyRange;
     use crate::copr::dag::{
         ColumnInfo, Expr as TipbExpr, FieldType as TipbFieldType, Selection, decode_select_rows,
-        encode_table_scan_dag,
+        decode_select_rows_typed, encode_table_scan_dag,
     };
     use crate::copr::task::CopTask;
     use crate::driver::TikvStorage;
@@ -565,6 +565,7 @@ mod tests {
         next_prefix,
     };
     use sealdb_types::Datum;
+    use sealdb_types::field_type::{FieldType as ColumnFt, TYPE_ENUM, TYPE_SET, TYPE_STRING};
 
     #[test]
     fn test_execute_cop_task_if_available() {
@@ -693,5 +694,113 @@ mod tests {
             filtered.expect("live selection TableScan"),
             vec![vec![Datum::I64(43), decimal("-0.50")]]
         );
+    }
+
+    #[test]
+    fn test_live_table_scan_enum_set_char_if_available() {
+        let pd = vec!["127.0.0.1:2379".to_string()];
+        let storage = match TikvStorage::connect(&pd) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("skip live enum/set/char scan: {err}");
+                return;
+            }
+        };
+        let table_id = 9_100_000
+            + (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                % 1_000_000) as i64;
+        let key = encode_row_key_with_handle(table_id, 1);
+        let row = encode_row(
+            &[1, 2, 3],
+            &[
+                Datum::Enum(sealdb_types::EnumValue {
+                    label: b"b".to_vec(),
+                    number: 2,
+                }),
+                Datum::Enum(sealdb_types::EnumValue {
+                    label: b"y,z".to_vec(),
+                    number: 6,
+                }),
+                Datum::Bytes(b"ab   ".to_vec()),
+            ],
+        );
+        let mut txn = storage.begin().expect("begin write txn");
+        txn.set(key.as_bytes(), &row).expect("set row");
+        txn.commit().expect("commit row");
+        let start_ts = storage.current_timestamp().expect("fresh TSO");
+        let prefix = gen_table_record_prefix(table_id);
+        let mut start = prefix.as_bytes().to_vec();
+        start.extend_from_slice(&encode_int_handle(i64::MIN));
+        let end = next_prefix(prefix.as_bytes());
+        let cols = [
+            ColumnInfo {
+                column_id: 1,
+                tp: i32::from(TYPE_ENUM),
+                columnlen: 1,
+                flag: 0,
+                elems: vec!["a".into(), "b".into()],
+                ..Default::default()
+            },
+            ColumnInfo {
+                column_id: 2,
+                tp: i32::from(TYPE_SET),
+                columnlen: 5,
+                flag: 0,
+                elems: vec!["x".into(), "y".into(), "z".into()],
+                ..Default::default()
+            },
+            ColumnInfo {
+                column_id: 3,
+                tp: i32::from(TYPE_STRING),
+                collation: 46,
+                columnlen: 8,
+                flag: 0,
+                ..Default::default()
+            },
+        ];
+        let ft = |tp: u8, elems: Option<Vec<String>>| ColumnFt {
+            tp,
+            elems,
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            ..Default::default()
+        };
+        let field_types = [
+            ft(TYPE_ENUM, Some(vec!["a".into(), "b".into()])),
+            ft(TYPE_SET, Some(vec!["x".into(), "y".into(), "z".into()])),
+            ColumnFt {
+                flen: 8,
+                ..ft(TYPE_STRING, None)
+            },
+        ];
+        let data = encode_table_scan_dag(start_ts, table_id, &cols, &[0, 1, 2], None, None);
+        let task = CopTask::dag(vec![KeyRange::new(start, end)], data, start_ts);
+        let resp = execute_cop_task_blocking(&pd, &task);
+        let mut cleanup = storage.begin().expect("begin cleanup txn");
+        cleanup.delete(key.as_bytes()).expect("delete row");
+        cleanup.commit().expect("commit cleanup");
+        let decoded = resp
+            .and_then(|r| decode_select_rows_typed(&r, &field_types))
+            .expect("live enum/set/char scan");
+        eprintln!("decoded enum/set/char: {decoded:?}");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(
+            decoded[0][0],
+            Datum::Enum(sealdb_types::EnumValue {
+                label: b"b".to_vec(),
+                number: 2,
+            })
+        );
+        assert_eq!(
+            decoded[0][1],
+            Datum::Enum(sealdb_types::EnumValue {
+                label: b"y,z".to_vec(),
+                number: 6,
+            })
+        );
+        assert_eq!(decoded[0][2], Datum::Bytes(b"ab".to_vec()));
     }
 }
