@@ -6124,6 +6124,22 @@ fn expr_collation(expr: &ExprNode, scope: &CollationScope) -> Result<CollationIn
                 || cast.target.to_ascii_uppercase().starts_with("TIME")
                 || cast.target.to_ascii_uppercase().starts_with("TIMESTAMP") =>
         {
+            // `CAST(expr AS CHAR CHARACTER SET gbk)`: the target charset
+            // carries its own default collation, so the result bytes are
+            // compared under that charset (GBK sort keys), not the session's.
+            if let Some(charset) = cast
+                .target
+                .to_ascii_uppercase()
+                .strip_prefix("CHAR CHARSET ")
+            {
+                let charset = charset.trim().trim_end_matches(')').trim().to_ascii_lowercase();
+                return Ok(CollationInfo {
+                    collation: default_collation_for_charset(&charset),
+                    charset,
+                    coercibility: COERCIBILITY_IMPLICIT,
+                    text: None,
+                });
+            }
             // `CAST(expr AS CHAR)`: TiDB types the result with the connection
             // charset/collation, not the argument's (`CAST('a' COLLATE
             // utf8mb4_bin AS CHAR)` reports `utf8mb4_general_ci` under a
