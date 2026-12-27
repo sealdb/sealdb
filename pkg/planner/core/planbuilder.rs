@@ -1076,8 +1076,15 @@ impl PlanBuilder {
                     // A multi-partition read returns rows partition by partition,
                     // so its output is not globally handle-ordered.
                     let order_by_is_handle = order_by_handle(select, Some(&plan), is, current_db);
+                    // `ResultReorder`'s implicit handle ordering keeps the
+                    // partitioned `TableRangeScan keep order:true` shape even
+                    // for hash partitions; explicit `ORDER BY` still requires
+                    // the partition slices to preserve handle order.
+                    let result_reorder_only = !select.order_by.is_empty()
+                        && select.order_by.iter().all(|item| item.reorder);
                     let handle_order_desc = (plan_has_table_reader(&plan)
-                        && partition_scan_preserves_handle_order(select, is, current_db))
+                        && (result_reorder_only
+                            || partition_scan_preserves_handle_order(select, is, current_db)))
                     .then_some(order_by_is_handle)
                     .flatten();
                     let handle_order =
@@ -12469,6 +12476,9 @@ fn lower_set_join_ops(
             .map(|t| t.name.clone())
             .unwrap_or_default();
         let mut distinct = false;
+        if set_join_base_rows_unique(&select, &plan, &refs, db, is) {
+            distinct = true;
+        }
         if let Some(from) = select.from.as_ref()
             && let Some(with) = select.with.as_ref()
             && let Some(cte) = with
@@ -12555,6 +12565,59 @@ fn lower_set_join_ops(
         };
     }
     render_set_join_tree(acc, ids, db, is, stats).map(|node| node.plan)
+}
+
+/// A set-op probe only needs a dedup `HashAgg` when its input rows can repeat
+/// over the compared columns. A base-table read whose output includes every
+/// column of a unique key already produces distinct rows (`t1`'s primary key
+/// `a` in `SELECT * FROM t1 … INTERSECT …`).
+fn set_join_base_rows_unique(
+    select: &SelectStmt,
+    plan: &PhysicalPlan,
+    refs: &[String],
+    db: &str,
+    is: Option<&InfoSchema>,
+) -> bool {
+    let Some(is) = is else {
+        return false;
+    };
+    if !matches!(
+        plan,
+        PhysicalPlan::TableReader { .. } | PhysicalPlan::IndexReader { .. }
+    ) {
+        return false;
+    }
+    let Some(from) = select.from.as_ref() else {
+        return false;
+    };
+    let (db_name, table_name) = from.qualified(db);
+    let Some(info) = is.table_by_name(&db_name, &table_name) else {
+        return false;
+    };
+    let output_cols: Vec<&str> = refs
+        .iter()
+        .map(|reference| reference.rsplit('.').next().unwrap_or(reference))
+        .collect();
+    info.indices.iter().any(|index| {
+        if !(index.unique || index.primary) || index.columns.is_empty() {
+            return false;
+        }
+        index.columns.iter().all(|column| {
+            let name = column.name.o();
+            column.length == -1
+                && output_cols
+                    .iter()
+                    .any(|out| (*out).eq_ignore_ascii_case(name))
+                && (index.primary
+                    || info
+                        .columns
+                        .iter()
+                        .find(|c| c.name.o().eq_ignore_ascii_case(name))
+                        .is_some_and(|c| {
+                            c.field_type.flag & sealdb_types::field_type::NOT_NULL_FLAG != 0
+                        }))
+        })
+    })
 }
 
 fn set_join_column_expr(ref_text: &str, table: &str) -> ExprNode {
