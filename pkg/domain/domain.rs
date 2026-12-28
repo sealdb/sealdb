@@ -1631,6 +1631,12 @@ fn meta_lock_expired(path: &Path) -> bool {
 
 #[cfg(unix)]
 fn process_is_alive(pid: u32) -> bool {
+    // A pid outside `1..=i32::MAX` cannot name a process. Passing it to
+    // `kill -0` wraps to a negative pid_t on Linux (`4294967295` -> `-1`),
+    // which signals the whole process table and always succeeds.
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
     match std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
         .output()
@@ -1678,6 +1684,15 @@ mod meta_lock_tests {
 
     fn scratch_lock(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("sealdb-meta-lock-{}-{name}", std::process::id()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn out_of_range_pids_are_not_alive() {
+        // `kill -0` wraps values above i32::MAX to negative pids on Linux.
+        assert!(!process_is_alive(0));
+        assert!(!process_is_alive(u32::MAX));
+        assert!(process_is_alive(std::process::id()));
     }
 
     #[test]
