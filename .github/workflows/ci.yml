@@ -12,6 +12,8 @@ jobs:
     env:
       # Integration goldens were recorded with SYSTEM time zone Asia/Shanghai.
       TZ: Asia/Shanghai
+      # Show per-suite progress so the long integration gate is not silent.
+      SEALDB_ITEST_PROGRESS: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -25,7 +27,12 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: test
-        run: cargo test --workspace
+        # The integrationtest crate's full-suite gate tests run in the
+        # dedicated step below; skip them here so 255 suites run once.
+        run: |
+          cargo test --workspace --exclude sealdb-integrationtest
+          cargo test -p sealdb-integrationtest --lib -- \
+            --skip test_ci_suites_memory --skip test_ci_suites_tikv
       - name: SELECT 1
         run: cargo run -p sealdb-server-bin -- --execute "SELECT 1"
       - name: integrationtest green+local
