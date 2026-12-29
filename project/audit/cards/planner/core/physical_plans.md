@@ -1,0 +1,55 @@
+# 审计卡：pkg/planner/core/physical_plans.rs
+
+- **包/层级**：T1 · `sealdb-planner`
+- **审计日期**：2026-12-29
+- **审计人**：agent（E1 精读，Phase 2 补全覆盖）
+- **抽样依据**：>1000 生产行（1,031 行）；`PhysicalPlan` 是 planner→executor 的核心契约
+- **关联账本**：AU-013, AU-028
+
+## 1. 上游对照
+
+| 项 | TiDB v8.5.8 | SealDB |
+|---|---|---|
+| 入口文件 | `pkg/planner/core/physical_plans.go`（`PhysicalPlan` 接口 + 各算子结构体，如 `PhysicalHashJoin`、`PhysicalTableReader`、`PhysicalIndexReader`、`PhysicalProjection`） | `pkg/planner/core/physical_plans.rs`（1,031 行）：`DdlKind`、`FkAction`、`FkNode`、`IndexScanRange`、`IndexMergePath`、`PhysicalPlan` 枚举（:140-660）、`impl PhysicalPlan::explain()`（:670-1000） |
+| 关键类型 | 每个算子实现 `PhysicalPlan` 接口（`ExplainInfo()` 动态渲染、`Clone`、`ResolveIndices` 等） | 单一 `PhysicalPlan` 枚举（含 ~30+ 变体），序列化（`#[derive(Serialize)]`）暴露给测试/调试；`explain()` 返回内部字符串 |
+| 关键字段 | `TableReader` 保存 plan（带 ranges/conditions）与 store 信息；展示信息由 `ExplainInfo()` 计算，不存入 DB 字段 | `TableReader` 保存 `partition_names`、`partition_access`、`stats_pseudo`、`filter_est`、`range_scan`、`keep_order`、`data_limit`、`pushed: Option<ExprNode>`；`IndexScanRange` 保存 `text: String`（预渲染 range 文本）、`rows`、`filter_rows`、`pseudo`、`partial`、`keep_order`、`keep_order_desc` |
+
+## 2. 结构与算法对照
+
+| 维度 | TiDB 做法 | SealDB 做法 | 判定 | 说明 |
+|---|---|---|---|---|
+| 计划-展示分离 | 计划节点字段是执行语义；`ExplainInfo()` 基于字段实时渲染 | 计划节点**混入大量仅展示字段**：`partition_names`/`partition_access`（注释 “Static EXPLAIN names ... Dynamic EXPLAIN access”）、`stats_pseudo`、`filter_est`、`range_scan`（注释 “EXPLAIN-only handle range ... execution still filters via pushed”）、`keep_order`、`data_limit`（注释 “Also carries a plain pushed LIMIT as (offset, count) so EXPLAIN renders the cop Limit child; execution is unaffected”）、`IndexScanRange.text`（预渲染 TiDB 风格 range 字符串）、`partial`/`pseudo`/`filter_rows`/`keep_order_desc` 等 | **S2/S3** / D1,D8 | 展示信息被写入计划 IR 并随执行路径传递；优化器规则（`rule_having_push_down.rs:281`）还读取 `pushed` 中的展示标记反推基数 |
+| 展示专用变体 | 无（执行算子即计划算子） | `StarOrderProjection` 变体（:160-163）注释：“Real projection that only restores `SELECT *` column order a HashJoin build/probe swap reversed. TiDB's join schema keeps logical order, so its EXPLAIN has no Projection here; SealDB's join executor emits probe ++ build, so the reorder must stay for execution while EXPLAIN renders the child directly.” | **S2/S3** / D8 | 用“执行期存在、EXPLAIN 不渲染”的专用算子树补丁，说明执行器输出顺序与 TiDB 计划语义脱节（根因见 AU-030 HashJoin 物化顺序） |
+| 数据结构 | 指针/接口组合，算子各异 | 单一枚举 + `Serialize`（计划以 JSON 输出给 oracle/测试？）；`PhysicalPlan::explain()` 生成简写字符串（`TableReader_t[id]` 等） | S1/S2 | 枚举模型本身是合理 Rust 化；但 `Serialize` 使展示字段成为外部可观测契约 |
+| EXPLAIN-only 字段的注释 | — | 多处字段注释直接写明“EXPLAIN-only / execution unaffected / EXPLAIN renders ...” | S2 / D8 | 与 AU-013（`pushed` 标记 + `is_explain_marker` 剥离）同族 |
+| FK 信息 | `FKCheck`/`FKCascade` 计划算子 | `FkNode { table, index, fk_name, action }` 挂在 Insert/Update/Delete | S1 | 结构对齐 |
+| `DdlKind`/`Show`/`Simple` | 分别的 `PhysicalDDL`/`PhysicalShow`/`PhysicalSimpleWrapper` | 枚举变体 `DDL`/`Show`/`Simple` | S1 | 对齐 |
+
+### 2.1 关键信号核实（E1）
+
+- `physical_plans.rs:140-660`：`PhysicalPlan` 枚举；:206-236 `TableReader` 字段含 `partition_names`、`partition_access`、`stats_pseudo`、`filter_est`、`range_scan`、`keep_order`、`data_limit`、`pushed`。
+- `physical_plans.rs:48-82`：`IndexScanRange` 含 `text`、`filter_rows`、`pseudo`、`partial`、`keep_order`、`keep_order_desc`。
+- `physical_plans.rs:160-163`：`StarOrderProjection` 注释。
+- `physical_plans.rs:670-1000`：`explain()` 简写渲染；`StarOrderProjection` 在 :679 渲染为 `Projection(...)`，在 EXPLAIN 侧 `explain.rs:6774` 会被剥离。
+
+## 3. 性能设计评述（非语言本身）
+
+- **计划体积膨胀**：每个 scan 节点携带预渲染 range 文本、多个展示 f64、`partition_names` 等，克隆（`PhysicalPlan: Clone` 被 `predicate_push_down` 等规则频繁克隆）时带来额外字符串分配与拷贝，增加规划期内存/CPU。
+- **`explain()` 递归格式化**：仅调试用途；真正 EXPLAIN 在 `explain.rs` 渲染展示字段（部分走静态 fixture，见 AU-001）。
+- **`Serialize` 计划**：序列化包含展示字段，外部工具 payload 变大。
+- **执行无关字段对执行器的影响**：执行器需忽略 `range_scan`/`data_limit`/`keep_order` 等字段（或在 builder 中剥离 marker），增加复杂度和出错面；`StarOrderProjection` 让执行计划多一层投影搬运整行（性能开销小，但暴露根因）。
+
+## 4. 简化与模拟账本
+
+| 发现 | 位置 | 分类 | 严重度 | 证据等级 |
+|---|---|---|---|---|
+| `PhysicalPlan` 承载大量 EXPLAIN-only 字段（`partition_names`/`partition_access`/`stats_pseudo`/`filter_est`/`range_scan`/`data_limit`/`IndexScanRange.text` 等） | `physical_plans.rs:48-82,206-236` | S2/S3 / D1,D8 | P1 | E1（AU-028） |
+| 展示专用变体 `StarOrderProjection`（执行存在、EXPLAIN 不渲染） | `physical_plans.rs:160-163`；`explain.rs:6774` | S2/S3 / D8 | P1 | E1 |
+| 优化器规则读取 `pushed` 中的展示标记反推基数（跨模块耦合） | `rule_having_push_down.rs:281-334` | S2 / D2,D8 | P2 | E1（AU-029） |
+| 计划 `Serialize` 暴露展示字段为外部契约 | `physical_plans.rs:4（derive Serialize）` | S2 / D1 | P3 | E1 |
+
+## 5. 结论
+
+- **模块结论**：`simplified`（枚举化本身 S1，但展示/执行混合字段使计划 IR 偏离 TiDB）
+- **置信度**：高
+- **未覆盖分支 / 下一步**：统计 `PhysicalPlan` 各变体中仅展示字段数量与执行器读取情况；评估“展示字段回算/外移”重构工作量。

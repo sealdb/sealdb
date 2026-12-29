@@ -6,6 +6,9 @@ use sealdb_kv::TxnHandle;
 use sealdb_meta::{ColumnInfo, TableInfo};
 use sealdb_parser::ast::{PrivilegeType, ShowStmt, ShowStmtKind, TableName};
 use sealdb_types::Datum;
+use sealdb_types::field_type::{
+    TYPE_DATE, TYPE_DATETIME, TYPE_DOUBLE, TYPE_DURATION, TYPE_FLOAT, TYPE_TIMESTAMP,
+};
 use sealdb_util::chunk::Chunk;
 use std::sync::Arc;
 
@@ -35,6 +38,19 @@ impl ShowExec {
     pub(crate) fn with_txn(mut self, txn: Arc<TxnHandle>) -> Self {
         self.txn = Some(txn);
         self
+    }
+
+    /// Row count for `ADMIN SHOW DDL JOBS`: TiDB reads the table's statistics
+    /// metadata; only an unanalyzed table falls back to a physical scan.
+    /// `add_modify` creates a metadata entry with `count == 0` for tables that
+    /// have never been analyzed, so require a real analyzed count/timestamp.
+    fn table_row_count(&self, db: &str, table: &TableInfo) -> i64 {
+        if let Some(stats) = self.domain.stats().table(db, table.name.o())
+            && (stats.count > 0 || stats.updated_at > 0)
+        {
+            return stats.count as i64;
+        }
+        self.count_table_rows(table)
     }
 
     fn count_table_rows(&self, table: &TableInfo) -> i64 {
@@ -835,6 +851,13 @@ impl Executor for ShowExec {
                     .into_iter()
                     .filter(|t| show_like_ok(t.name.o(), self.stmt.pattern.as_deref()))
                     .map(|t| {
+                        let table_stats = is.stats().and_then(|h| h.table(&db, t.name.o()));
+                        let (row_count, avg_row_length, data_length, index_length) = if t.is_view()
+                        {
+                            (0, 0, 0, 0)
+                        } else {
+                            sealdb_infoschema::tables::estimate_row_lengths(t, table_stats.as_ref())
+                        };
                         let auto_increment = if t.columns.iter().any(|c| c.auto_increment) {
                             let next = self.domain.peek_auto_id(t.id);
                             if next > 0 {
@@ -860,11 +883,11 @@ impl Executor for ShowExec {
                             Datum::Bytes(b"InnoDB".to_vec()),
                             Datum::I64(10),
                             Datum::Bytes(b"Compact".to_vec()),
+                            Datum::I64(row_count as i64),
+                            Datum::I64(avg_row_length as i64),
+                            Datum::I64(data_length as i64),
                             Datum::I64(0),
-                            Datum::I64(0),
-                            Datum::I64(0),
-                            Datum::I64(0),
-                            Datum::I64(0),
+                            Datum::I64(index_length as i64),
                             Datum::I64(0),
                             auto_increment,
                             Datum::I64(1),
@@ -917,7 +940,7 @@ impl Executor for ShowExec {
                         let table_id = table_info.as_ref().map(|table| table.id).unwrap_or(0);
                         let row_count = table_info
                             .as_ref()
-                            .map(|table| self.count_table_rows(table))
+                            .map(|table| self.table_row_count(&job.schema_name, table))
                             .unwrap_or(0);
                         let create_time = job.create_time.or(job.start_time).unwrap_or(0);
                         vec![
@@ -1226,6 +1249,8 @@ impl Executor for ShowExec {
                                     &table_name,
                                     "global",
                                     table,
+                                    table_stats.count,
+                                    table_stats.updated_at,
                                     &table_stats.columns,
                                     &table_stats.indices,
                                     true,
@@ -1238,12 +1263,20 @@ impl Executor for ShowExec {
                                         .find(|stats| stats.id == def.id);
                                     let empty_columns = Vec::new();
                                     let empty_indices = Vec::new();
+                                    let partition_count = table_stats
+                                        .part_counts
+                                        .iter()
+                                        .find(|(id, _)| *id == def.id)
+                                        .map(|(_, count)| *count)
+                                        .unwrap_or(0);
                                     push_stats_histogram_rows(
                                         &mut rows,
                                         &db_name,
                                         &table_name,
                                         &partition_name,
                                         table,
+                                        partition_count,
+                                        table_stats.updated_at,
                                         partition_stats
                                             .map(|stats| &stats.columns)
                                             .unwrap_or(&empty_columns),
@@ -1262,6 +1295,8 @@ impl Executor for ShowExec {
                                 &table_name,
                                 "",
                                 table,
+                                table_stats.count,
+                                table_stats.updated_at,
                                 &table_stats.columns,
                                 &table_stats.indices,
                                 true,
@@ -2248,20 +2283,22 @@ fn push_stats_histogram_rows(
     table: &str,
     partition: &str,
     info: &TableInfo,
+    row_count: u64,
+    updated_at: i64,
     columns: &[(String, sealdb_statistics::ColumnStats)],
     indices: &[(String, sealdb_statistics::IndexStats)],
     include_special: bool,
 ) {
     for (name, column) in columns {
+        let column_info = info
+            .columns
+            .iter()
+            .find(|col| col.name.o().eq_ignore_ascii_case(name));
+        let eval = column_info.map(|col| col.field_type.eval_type());
         let topn_mem = column
             .topn
             .as_ref()
             .map(|topn| {
-                let eval = info
-                    .columns
-                    .iter()
-                    .find(|col| col.name.o().eq_ignore_ascii_case(name))
-                    .map(|col| col.field_type.eval_type());
                 32 + topn
                     .items
                     .iter()
@@ -2269,16 +2306,29 @@ fn push_stats_histogram_rows(
                     .sum::<i64>()
             })
             .unwrap_or(0);
+        let hist_mem = column_histogram_memory(column.histogram.as_ref(), eval);
+        let cms_mem = column
+            .cm_sketch
+            .as_ref()
+            .map(sealdb_statistics::cmsketch::CmSketch::memory_usage)
+            .unwrap_or(0);
+        let avg_col_size = column_info
+            .map(|col| stats_avg_col_size(info, col, column, row_count))
+            .unwrap_or(0.0);
         rows.push(stats_histogram_row(
             db,
             table,
             partition,
             name,
             0,
+            updated_at,
             column.ndv,
             column.null_count,
+            avg_col_size,
             column.correlation,
+            hist_mem,
             topn_mem,
+            cms_mem,
         ));
     }
     for index in &info.indices {
@@ -2302,16 +2352,26 @@ fn push_stats_histogram_rows(
                     .iter()
                     .map(|(key, _)| 32 + key.len() as i64)
                     .sum::<i64>();
+            let hist_mem = index_histogram_memory(stats.histogram.as_ref());
+            let cms_mem = stats
+                .cm_sketch
+                .as_ref()
+                .map(sealdb_statistics::cmsketch::CmSketch::memory_usage)
+                .unwrap_or(0);
             rows.push(stats_histogram_row(
                 db,
                 table,
                 partition,
                 index.name.o(),
                 1,
+                updated_at,
                 stats.ndv,
                 stats.null_count,
                 0.0,
+                0.0,
+                hist_mem,
                 topn_mem,
+                cms_mem,
             ));
             continue;
         }
@@ -2348,16 +2408,26 @@ fn push_stats_histogram_rows(
                     .sum::<i64>()
             })
             .unwrap_or(0);
+        let hist_mem = column_histogram_memory(column_stats.histogram.as_ref(), Some(eval));
+        let cms_mem = column_stats
+            .cm_sketch
+            .as_ref()
+            .map(sealdb_statistics::cmsketch::CmSketch::memory_usage)
+            .unwrap_or(0);
         rows.push(stats_histogram_row(
             db,
             table,
             partition,
             index.name.o(),
             1,
+            updated_at,
             column_stats.ndv,
             column_stats.null_count,
             0.0,
+            0.0,
+            hist_mem,
             topn_mem,
+            cms_mem,
         ));
     }
 }
@@ -2611,6 +2681,109 @@ fn datum_encoded_size(value: &str, eval: Option<sealdb_types::field_type::EvalTy
     }
 }
 
+/// TiDB `EmptyHistogramSize` / `EmptyBucketSize` (`statistics/histogram.go`):
+/// a Go `Histogram` is 112 bytes and a `Bucket` is 24 bytes.
+const EMPTY_HISTOGRAM_SIZE: i64 = 112;
+const EMPTY_BUCKET_SIZE: i64 = 24;
+
+fn column_histogram_memory(
+    histogram: Option<&sealdb_statistics::table::Histogram>,
+    eval: Option<sealdb_types::field_type::EvalType>,
+) -> i64 {
+    let Some(histogram) = histogram else {
+        return 0;
+    };
+    // TiDB `Histogram.MemoryUsage` reports 0 for an empty histogram.
+    if histogram.buckets.is_empty() {
+        return 0;
+    }
+    // SealDB stores each bucket's two bounds inline as text; charge the same
+    // fixed histogram/bucket headers plus the encoded bound payload (TiDB's
+    // `Bounds` chunk is a single column of the bound datums).
+    EMPTY_HISTOGRAM_SIZE
+        + histogram.buckets.capacity() as i64 * EMPTY_BUCKET_SIZE
+        + histogram
+            .buckets
+            .iter()
+            .map(|bucket| {
+                datum_encoded_size(&bucket.lower, eval) + datum_encoded_size(&bucket.upper, eval)
+            })
+            .sum::<i64>()
+}
+
+fn index_histogram_memory(histogram: Option<&sealdb_statistics::table::IndexHistogram>) -> i64 {
+    let Some(histogram) = histogram else {
+        return 0;
+    };
+    if histogram.buckets.is_empty() {
+        return 0;
+    }
+    EMPTY_HISTOGRAM_SIZE
+        + histogram.buckets.capacity() as i64 * EMPTY_BUCKET_SIZE
+        + histogram
+            .buckets
+            .iter()
+            .map(|bucket| bucket.lower.len() as i64 + bucket.upper.len() as i64)
+            .sum::<i64>()
+}
+
+/// TiDB `cardinality.AvgColSize(col, count, false)`. Index rows always report
+/// 0 (`show_stats.go` passes 0 for indices).
+fn stats_avg_col_size(
+    info: &TableInfo,
+    column_info: &ColumnInfo,
+    column: &sealdb_statistics::ColumnStats,
+    row_count: u64,
+) -> f64 {
+    if row_count == 0 {
+        return 0.0;
+    }
+    let count = row_count as f64;
+    // Handle columns are encoded as varints in the row value; TiDB uses the
+    // fixed 8-byte approximation.
+    if info.pk_is_handle
+        && info
+            .handle_column()
+            .is_some_and(|handle| handle.name.o().eq_ignore_ascii_case(column_info.name.o()))
+    {
+        return 8.0;
+    }
+    let hist_not_null = column
+        .histogram
+        .as_ref()
+        .map(|histogram| histogram.not_null_count())
+        .unwrap_or(0.0);
+    let mut hist_count = hist_not_null + column.null_count as f64;
+    if column.stats_ver >= 2 {
+        hist_count += column
+            .topn
+            .as_ref()
+            .map(|topn| {
+                topn.items
+                    .iter()
+                    .map(|(_, count)| *count as f64)
+                    .sum::<f64>()
+            })
+            .unwrap_or(0.0);
+    }
+    let not_null_ratio = if hist_count > 0.0 {
+        (1.0 - column.null_count as f64 / hist_count).max(0.0)
+    } else {
+        1.0
+    };
+    if matches!(
+        column_info.field_type.tp,
+        TYPE_FLOAT | TYPE_DOUBLE | TYPE_DURATION | TYPE_DATE | TYPE_DATETIME | TYPE_TIMESTAMP
+    ) {
+        // `isKey=false`: float and temporal types always report their fixed
+        // 8-byte width scaled by the non-null ratio; integer-like types fall
+        // through to `tot_col_size / count`.
+        return 8.0 * not_null_ratio;
+    }
+    let average = column.tot_col_size as f64 / count;
+    (average * 100.0).round().max(0.0) / 100.0
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stats_histogram_row(
     db: &str,
@@ -2618,28 +2791,33 @@ fn stats_histogram_row(
     partition: &str,
     name: &str,
     is_index: i64,
+    updated_at: i64,
     distinct: u64,
     null_count: u64,
+    avg_col_size: f64,
     correlation: f64,
+    hist_mem: i64,
     topn_mem: i64,
+    cms_mem: i64,
 ) -> Vec<Datum> {
-    // Empty histograms and sketches: SealDB keeps every distinct value in the
-    // TopN (version 2 without a CMSketch), so those two parts stay at zero.
-    let hist_mem = 0;
-    let cms_mem = 0;
+    let update_time = if updated_at > 0 {
+        Datum::Time(sealdb_types::Time::from_unix_secs(
+            updated_at,
+            sealdb_types::TimeType::Datetime,
+        ))
+    } else {
+        Datum::Null
+    };
     vec![
         Datum::Bytes(db.as_bytes().to_vec()),
         Datum::Bytes(table.as_bytes().to_vec()),
         Datum::Bytes(partition.as_bytes().to_vec()),
         Datum::Bytes(name.as_bytes().to_vec()),
         Datum::I64(is_index),
-        // `update_time` comes from the statistics timestamp; SealDB reports
-        // NULL (test goldens replace the column).
-        Datum::Null,
+        update_time,
         Datum::I64(distinct as i64),
         Datum::I64(null_count as i64),
-        // `avg_col_size` needs per-column byte totals; goldens replace it.
-        Datum::F64(0.0),
+        Datum::F64(avg_col_size),
         Datum::F64(correlation),
         Datum::Bytes(b"allLoaded".to_vec()),
         Datum::I64(hist_mem + topn_mem + cms_mem),

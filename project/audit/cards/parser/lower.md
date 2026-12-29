@@ -1,0 +1,70 @@
+# 审计卡：pkg/parser/sqlparser_bridge/lower.rs
+
+- **包/层级**：T1 · `sealdb-parser`
+- **审计日期**：2026-12-29
+- **审计人**：agent（E1 精读 + E2 扫描，Phase 2 / Wave 4）
+- **抽样依据**：Wave 4 队列；25,778 行；**126 处 `__sealdb` 合成符号**；`SEALDB_DBG_STMT`
+- **关联账本**：AU-004, AU-025
+
+## 1. 上游对照
+
+| 项 | TiDB v8.5.8 | SealDB |
+|---|---|---|
+| 入口文件 | `pkg/parser/parser.y`（goyacc 生成的完整 TiDB/MySQL 文法）+ `pkg/parser/ast/*.go` | `pkg/parser/sqlparser_bridge/lower.rs`（25,778 行，`sqlparser-rs` 方言 → 自建 `ast::*` 的降级桥） |
+| 关键函数 | yacc 文法规则直接构建 AST；`parser.Parse` | `parse_sql`（:814）→ **88 个生产 `fn rewrite_*`（另 1 个测试函数；含少量非字符串辅助）与约 75 处流水线调用** → `sqlparser::parse_sql` → `lower_statement`（:2076）→ 从线程局部取回被剥离信息补齐 AST |
+| 语法覆盖 | 完整 MySQL 8 / TiDB 扩展语法 | 依赖 sqlparser-rs 支持面，缺失处通过**字符串改写/占位语句/哨兵标记**补齐 |
+
+## 2. 结构与算法对照
+
+| 维度 | TiDB 做法 | SealDB 做法 | 判定 | 说明 |
+|---|---|---|---|---|
+| 解析架构 | 单一 LR 文法，语法规则与 AST 构造一体化 | 前置文本改写流水线（88 个生产函数）+ 第三方 parser + lowering + 后补丁 | **S2**（解析器桥接替代，非等价移植）/ D3 | 架构级替换；文本改写绕过文法，正确性依赖手写扫描器 |
+| 文本改写规模 | — | `parse_sql` 流水线约 75 处改写调用（:849-960+）：`rewrite_begin_pessimistic`、`rewrite_numeric_prefixed_identifiers`、`quote_definer_accounts`、`rewrite_set_assign_operator`、`rewrite_tidb_clustered_comment`、`rewrite_mysql_version_comments`、`rewrite_integer_type_aliases`、`rewrite_national_types`（:2640）、`rewrite_zerofill`、`rewrite_binary_column_attribute`、`rewrite_real_type_precision`、`rewrite_mysql_bit_literals`、`rewrite_charset_function`、`rewrite_char_using_charset`、`rewrite_mod_operator`、`rewrite_interval_function`、`rewrite_qualified_column_names`、`rewrite_enum_set_double_quotes`、`rewrite_comment_double_quotes`、`rewrite_alter_table_comment`、`rewrite_hypo_ddl`、`rewrite_mysql_cast_charset`、`rewrite_alter_index_visibility`、`rewrite_alter_constraint`、`rewrite_alter_drop_key`、`rewrite_auto_random_option`、`rewrite_primary_key_nonclustered`、`strip_tidb_create_table_options`、`rewrite_insert_partition_columns`、`rewrite_foreign_key_expression_columns`、`rewrite_mysql_bang`、`rewrite_next_value_for`、`rewrite_extract_composite_units`、`rewrite_weight_string_padding`、`rewrite_mysql_paren_from`、`rewrite_dml_ignore` 等 | **S2 / D11** | 每个函数是独立的引号/注释感知扫描器；多处重复实现同类词法扫描（如 `rewrite_national_types`、`rewrite_integer_type_aliases` 各自维护 quote 状态机） |
+| 语法缺口补齐 | 文法原生支持 | 把 sqlparser 不支持的语句改写为 `SET NAMES __sealdb_role__`/`__sealdb_user__`/`__sealdb_binding__`/`__sealdb_misc__`/`__sealdb_seq__`/`__sealdb_load__` 占位，随后 `is_placeholder`（:2068）替换回真实 `Statement`（:1254-1288）；`SHOW GRANT` 等 16 个显式 `SHOW_*_SCHEMA` 标记 schema（`__sealdb_*__`，:2613-2629；含 grant/其他标记共 20+，:2608-2630）；`ADMIN` 降为 `DO 0` + `PENDING_ADMIN_OP` | **S2/S3 边界** | 占位语句/伪 schema 充当“解析协议”，依赖规范化后的 AST 形状；`SHOW` 各种形式经伪 schema 识别 |
+| 跨阶段隐式状态 | parser 返回值即全部语法信息 | **2 个 `thread_local!` 块共 16 个静态状态**（:43-105 共 14 个 + :265 的 2 个 `ORACLE_*`；其中 12 个 `PENDING_*`）：`ALLOW_ARRAY_CAST`、`PENDING_SHARD_ROW_ID_BITS`、`PENDING_PRE_SPLIT_REGIONS`、`PENDING_AUTO_ID_CACHE`、`PENDING_AUTO_RANDOM_BASE`、`PENDING_SHOW_OPEN_TABLES`、`PENDING_PARTIAL_INDEX_PREDICATES`、`PENDING_GROUP_BY_ORDER`、`PENDING_ADMIN_RELOAD`、`PENDING_ADMIN_OP`、`PENDING_CREATE_CHECKS`、`PENDING_DROP_GLOBAL_TEMP`、`PROJECTION_TEXT_SOURCE`、`PENDING_SHOW_NEXT_ROW_ID`；DDL/session 通过 `take_pending_*` 取回 | **S2 / D2,D7** | 解析产出的语义一部分寄存在线程局部，调用方必须按序消费；并发/嵌套解析或异常路径若未清理将串味（`parse_sql` 开头重置部分缓冲） |
+| 合成函数 | 内置函数表固定 | `__sealdb_bang`（:7346）、`__sealdb_charset`（:7348）、`__sealdb_cast_charset`（:7350）、`__sealdb_char_using`（:7353）、`__sealdb_interval_fn`（:2805）、`__sealdb_interval`（:23223）、`__sealdb_interval_composite`（:22856/:24122）、`__sealdb_default_expr__`（:21818/:22010） | S2 / D1 | 属 AU-004/AU-008 合成符号族；改写后解析再靠下游识别 |
+| 错误位置还原 | 文法给出精确位置 | `parser_error_offset`（:444）、`parser_error_found_token`（:494）等基于**改写后文本**反推原始文本偏移；多处提前在原始文本上校验（`reject_describe_column_syntax`、`reject_overflow_limit_offset`、`validate_create_table_clustered_suffix`、`reject_dot_numeric_alias_trailing`、`validate_temporal_precision_calls`） | S2 / D9 | 文本被多次改写后，错误列号/提示需专门还原逻辑，脆弱 |
+| 投影名重算 | TiDB `Field.Text()` 来自原始投影文本 | `capture_select_projections(&name_sql)`（:829 注释）与 `PROJECTION_TEXT_SOURCE` 保存原始 SQL 文本，lowering 后 `attach_projection_texts`（:1290+）回填 `SelectField::orig_text` | S2 / D1 | 与 AST 字段耦合（见 AST 卡） |
+| 调试开关 | — | `SEALDB_DBG_STMT`（:2598）在 unsupported 错误中附带 Debug 文本 | S1 / D11 | P3 |
+
+### 2.1 关键信号核实（E1）
+
+- `parse_sql`（:814-960+）线性串联改写函数；`rewrite_*` 共 89 个定义（88 生产 + 1 测试）。
+- 2 个 `thread_local!` 块共 16 个静态状态（14 个定义于 :43-105 + 2 个 `ORACLE_*` 于 :265），取用函数 `take_pending_create_checks`（:117）、`take_admin_*`、`take_group_by_order_seen`、`take_partial_index_predicate` 等。
+- `SHOW_*_SCHEMA` 常量 16 个显式定义（:2613-2629，命名 `__sealdb_*__`；含 grant/其他标记共 20+）。
+- `is_placeholder`（:2068-2074）：匹配 `SET NAMES <marker>`。
+- 文件内共 126 处 `__sealdb` 提及：含 16 个显式 `SHOW_*_SCHEMA` 伪 schema 常量（`__sealdb_*__`）、多个 DDL/索引标记常量（`DEFAULT_EXPR_MARKER`、`CLUSTERED_MARKER`、`NONCLUSTERED_MARKER`、`AUTO_RANDOM_MARKER_PREFIX`、`ALTER_INDEX_MARKER`、`ALTER_CHECK_MARKER`、`ADD_COLUMN_IF_NOT_EXISTS_MARKER`、`DESC_COL_MARKER`、`INTO_OUTFILE_MARKER`、`GLOBAL_INDEX_MARKER`、`INVISIBLE_INDEX_MARKER`、`HYPO_INDEX_MARKER`、`LOCK_OF_MARKER`、`RENAME_INDEX_MARKER`、`BINARY_ATTR_COMMENT_MARKER`、`ZEROFILL_COMMENT_MARKER` 等）与 7 个合成函数名。
+
+## 3. 性能设计评述（非语言本身）
+
+- **解析 O(文本长度 × 改写次数)**：每条 SQL 在真正解析前被约 75 处改写器各遍历一遍（多数先 `to_ascii_lowercase()` 再全文扫），即使简单 `SELECT 1` 也串行扫描全文本数遍——常数因子显著高于单次 yacc 解析。
+- **内存**：每步改写生成新的 `String`（`rewrite_*` 返回 `String`），短生命周期分配压力大；`PROJECTION_TEXT_SOURCE` 复制整条 SQL。
+- **实测建议**：Phase 4 对比 `SELECT 1` / 典型点查的解析延迟与 TiDB parser 基准；统计空载解析吞吐。
+- **可预测性**：文本改写与注释/引号边界处理需自证正确，性能不是主要矛盾，正确性与维护成本更高。
+
+## 4. 简化与模拟账本
+
+| 发现 | 位置 | 分类 | 严重度 | 证据等级 |
+|---|---|---|---|---|
+| 解析器桥接采用 88 个生产 `rewrite_*`（含辅助）+ 第三方 parser + lowering，而非 TiDB 文法移植 | `lower.rs:814-960+`、89 个 `fn rewrite_*`（含 1 测试） | S2 / D3 | P1 | E1（AU-025） |
+| 16 个显式 `SHOW_*_SCHEMA` 伪 schema 常量（`__sealdb_*__`）等标记与 6 个 `SET NAMES __sealdb_*__` 占位语句作为解析协议 | `lower.rs:1254-1288,2068-2074,2608-2630` | S2 / D1,D8 | P1 | E1（AU-025） |
+| 2 块 16 个 `thread_local!` 静态状态（12 个 `PENDING_*`）携带被剥离语法信息，下游按序 `take_pending_*` 取回 | `lower.rs:43-105,117-232` | S2 / D2,D7 | P1 | E1 |
+| 合成函数 `__sealdb_bang/charset/cast_charset/char_using/interval*` 改写后交由表达式层识别 | `lower.rs:2805,7346-7353,22856,23223,24122` | S2 / D1 | P2 | E1 |
+| 错误位置基于改写文本反推 + 多处原始文本前置校验 | `lower.rs:444-520,829-846` | S2 / D9 | P2 | E1 |
+| 每条 SQL 预处理多次全文扫描/分配（性能常数因子） | `lower.rs:849-960+` | S2 / D5 | P2 | E1 |
+| `SEALDB_DBG_STMT` 调试分支 | `lower.rs:2598` | S1 / D11 | P3 | E1 |
+
+## 5. 结论
+
+- **模块结论**：`simplified`（架构级替换 + 文本改写桥接）
+- **置信度**：高（架构与机制 E1 确认；25,778 行中逐改写器语义未全量逐行核）
+- **未覆盖分支 / 下一步**：
+  1. 抽取代表性 TiDB 语法（`/*!50100 */` 版本注释、`NEXT VALUE FOR`、`INTERVAL` 复合单位、CTE 物化提示、窗口函数等）验证改写器边界。
+  2. 检测文本改写是否可能在字符串/注释上下文误触发（如 `rewrite_*` 引号状态机遗漏反引号/双引号转义）。
+  3. Phase 4：解析吞吐与错误位置精确度基准。
+
+## 6. 修复记录（2026-12-30，AU-007 / AU-008 / AU-025 部分）
+
+- 已删除 `SEALDB_DBG_STMT` 调试分支（unsupported 错误不再附带环境变量控制的 Debug 文本）。
+- **AU-008（已修复）**：新增 `pkg/parser/ast/internal.rs` 合成函数注册表（`REWRITER_FUNCTIONS`/`LOWERING_FUNCTIONS`/`FOLD_BARRIERS` 与查询辅助）；`lower.rs` 的 `parse_sql`/`parse_expr` 前置 `reject_internal_function_calls` 并在 `lower_function` 双重拦截，用户直接调用任意内部合成函数（含反引号/双引号/库限定/内联注释/空白变体）返回 TiDB 兼容 1305 `ER_UNKNOWN_FUNCTION`；`FuncCallExpr::restore` 补齐 `TRIM(... FROM ...)`、`LIKE ... ESCAPE`、`CHAR(... USING ...)`、`INTERVAL`、`@v`、`@v := expr` 还原，不再泄漏合成名；原 7 个合成函数名常量全部迁入注册表并由 lowering/rewriter 经 `internal::*` 引用。
+- AU-025 的解析器桥接架构改造（88 个 `rewrite_*`、伪 schema 协议、thread_local 状态）仍 open。

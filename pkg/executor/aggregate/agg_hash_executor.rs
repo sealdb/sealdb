@@ -1,6 +1,8 @@
-// core path: in-memory HashAgg for COUNT/SUM/AVG/MIN/MAX + GROUP BY + HAVING.
-// Completeness wave / not this feature: sorted GROUP BY StreamAgg,
-// recursive spill / parallel workers, GROUP BY expressions, ROLLUP/CUBE, AVG decimal scale.
+// core path: HashAgg for COUNT/SUM/AVG/MIN/MAX + GROUP BY + HAVING, including
+// inline `WITH ROLLUP` grouping sets and single/multi-round spill partitioning.
+// Completeness wave / not this feature: sorted GROUP BY StreamAgg, parallel
+// partial-aggregation workers (AggFunc partial states are not serialized),
+// GROUP BY expression pushdown, AVG decimal scale.
 use crate::aggfuncs::{build_agg_func, is_agg_name};
 use crate::aggregate::agg_spill::{add_to_partition, new_partitions};
 use crate::internal::exec::Executor;
@@ -227,18 +229,6 @@ impl HashAggExec {
             })
             .collect();
         let agg_collations = vec![Vec::new(); agg_specs.len()];
-        if std::env::var("SEALDB_DEBUG_AGG").is_ok() {
-            eprintln!(
-                "AGGDBG [{}] child={child_schema:?} group_by={group_by:?} fields={:?} any={any_exprs:?} inputs={agg_inputs:?} nout={}",
-                select.text,
-                select
-                    .fields
-                    .iter()
-                    .map(|f| restore_expr(&f.expr))
-                    .collect::<Vec<_>>(),
-                outputs.len(),
-            );
-        }
         let rollup_levels = if select.with_rollup {
             group_by.len()
         } else {
@@ -376,16 +366,6 @@ impl HashAggExec {
                 // column names.
                 let _ = names.next();
                 let star_cols = expand_star_fields(self.child.schema(), table.as_deref());
-                if std::env::var("SEALDB_DEBUG_AGG").is_ok() {
-                    eprintln!(
-                        "STARDBG table={table:?} child={:?} cols={:?}",
-                        self.child.schema(),
-                        star_cols
-                            .iter()
-                            .map(|(e, n)| format!("{} => {n}", restore_expr(e)))
-                            .collect::<Vec<_>>()
-                    );
-                }
                 for (expr, col_name) in &star_cols {
                     schema.push(col_name.clone());
                     let idx = self.any_exprs.len();
@@ -472,11 +452,8 @@ impl Executor for HashAggExec {
         if let Some(mut files) = parts {
             for file in &mut files {
                 file.finish_write()?;
-                let rows = file.read_all()?;
-                if !rows.is_empty() {
-                    self.aggregate_rows(&input_schema, rows, false)?;
-                }
             }
+            self.aggregate_finished_partitions(files, &input_schema, 0)?;
         } else {
             self.aggregate_rows(&input_schema, buf, true)?;
         }
@@ -514,6 +491,29 @@ struct GroupState {
     aggs: Vec<Box<dyn crate::aggfuncs::AggFunc>>,
 }
 
+/// Incremental grouping state: rows can be fed one at a time (chunk streaming
+/// and partition files) instead of materializing the whole input first.
+/// TiDB's HashAgg emits groups in first-seen (insertion) order, which matters
+/// for unsorted `GROUP BY` goldens.
+struct AggState {
+    groups: Vec<GroupState>,
+    group_index: HashMap<Vec<u8>, usize>,
+}
+
+impl AggState {
+    fn new() -> Self {
+        Self {
+            groups: Vec::new(),
+            group_index: HashMap::new(),
+        }
+    }
+}
+
+/// Maximum re-partition rounds for one spilled HashAgg partition. A single
+/// group key cannot be split further, so recursion also stops early when a
+/// re-partition makes no progress.
+const MAX_AGG_SPILL_ROUNDS: usize = 4;
+
 impl HashAggExec {
     fn write_partition(
         &mut self,
@@ -535,84 +535,91 @@ impl HashAggExec {
         rows: Vec<Vec<Datum>>,
         emit_empty_scalar: bool,
     ) -> Result<()> {
-        // TiDB's HashAgg emits groups in first-seen (insertion) order, which
-        // matters for unsorted `GROUP BY` goldens (e.g. nullable keys over an
-        // index scan vs a table scan).
-        let mut groups: Vec<GroupState> = Vec::new();
-        let mut group_index: HashMap<String, usize> = HashMap::new();
+        let mut state = AggState::new();
+        for row in &rows {
+            self.feed_row(&mut state, input_schema, row)?;
+        }
+        self.flush_agg_state(state, emit_empty_scalar)
+    }
+
+    /// Feed one input row into the persistent grouping state.
+    fn feed_row(
+        &mut self,
+        state: &mut AggState,
+        input_schema: &[String],
+        row: &[Datum],
+    ) -> Result<()> {
         let group_by = self.group_by.clone();
         let any_exprs = self.any_exprs.clone();
         let agg_inputs = self.agg_inputs.clone();
         let agg_collations = self.agg_collations.clone();
+        let base_keys = group_by
+            .iter()
+            .map(|expr| self.eval(expr, input_schema, row))
+            .collect::<Result<Vec<_>>>()?;
+        let inputs: Vec<Vec<Datum>> = agg_inputs
+            .iter()
+            .map(|exprs| {
+                exprs
+                    .iter()
+                    .map(|expr| self.eval(expr, input_schema, row))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
         // `WITH ROLLUP` feeds every row into each of the `rollup_levels + 1`
-        // grouping sets; a leading level byte keeps equal-looking keys from
+        // grouping sets; a leading level prefix keeps equal-looking keys from
         // different levels (`(NULL)`, `(1, NULL)`) in separate groups.
         let levels = self.rollup_levels + 1;
-        for row in rows {
-            let base_keys = group_by
-                .iter()
-                .map(|expr| self.eval(expr, input_schema, &row))
-                .collect::<Result<Vec<_>>>()?;
-            let inputs: Vec<Vec<Datum>> = agg_inputs
-                .iter()
-                .map(|exprs| {
-                    exprs
+        for level in 0..levels {
+            let mut keys = base_keys.clone();
+            for key in keys.iter_mut().rev().take(level) {
+                *key = Datum::Null;
+            }
+            let map_key =
+                encode_group_level_key(level, &keys, &self.group_collations, self.rollup_levels);
+            let idx = if let Some(&idx) = state.group_index.get(&map_key) {
+                idx
+            } else {
+                let any_vals = any_exprs
+                    .iter()
+                    .map(|expr| {
+                        // SELECT-list subqueries are evaluated once the
+                        // group's aggregate results are finalized below, so
+                        // they can reference hidden correlated aggregates.
+                        if expr.has_subquery() {
+                            Ok(Datum::Null)
+                        } else {
+                            self.eval(expr, input_schema, row)
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let idx = state.groups.len();
+                state.groups.push(GroupState {
+                    keys,
+                    first_keys: base_keys.clone(),
+                    any_vals,
+                    aggs: self
+                        .agg_specs
                         .iter()
-                        .map(|expr| self.eval(expr, input_schema, &row))
-                        .collect::<Result<Vec<_>>>()
-                })
-                .collect::<Result<Vec<_>>>()?;
-            for level in 0..levels {
-                let mut keys = base_keys.clone();
-                for key in keys.iter_mut().rev().take(level) {
-                    *key = Datum::Null;
-                }
-                let map_key = if self.rollup_levels == 0 {
-                    encode_group_key(&keys, &self.group_collations)
-                } else {
-                    format!(
-                        "{level}\u{1e}{}",
-                        encode_group_key(&keys, &self.group_collations)
-                    )
-                };
-                let idx = if let Some(&idx) = group_index.get(&map_key) {
-                    idx
-                } else {
-                    let any_vals = any_exprs
-                        .iter()
-                        .map(|expr| {
-                            // SELECT-list subqueries are evaluated once the
-                            // group's aggregate results are finalized below, so
-                            // they can reference hidden correlated aggregates.
-                            if expr.has_subquery() {
-                                Ok(Datum::Null)
-                            } else {
-                                self.eval(expr, input_schema, &row)
-                            }
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let idx = groups.len();
-                    groups.push(GroupState {
-                        keys,
-                        first_keys: base_keys.clone(),
-                        any_vals,
-                        aggs: self
-                            .agg_specs
-                            .iter()
-                            .zip(agg_collations.iter())
-                            .map(|(spec, collations)| build_agg_func(spec, collations))
-                            .collect::<Result<Vec<_>>>()?,
-                    });
-                    group_index.insert(map_key, idx);
-                    idx
-                };
-                let group = &mut groups[idx];
-                for (values, agg) in inputs.iter().zip(group.aggs.iter_mut()) {
-                    agg.update_row(values)?;
-                }
+                        .zip(agg_collations.iter())
+                        .map(|(spec, collations)| build_agg_func(spec, collations))
+                        .collect::<Result<Vec<_>>>()?,
+                });
+                state.group_index.insert(map_key, idx);
+                idx
+            };
+            let group = &mut state.groups[idx];
+            for (values, agg) in inputs.iter().zip(group.aggs.iter_mut()) {
+                agg.update_row(values)?;
             }
         }
-        if groups.is_empty() {
+        Ok(())
+    }
+
+    /// Finalize grouped rows into the output buffer, preserving first-seen
+    /// group order.
+    fn flush_agg_state(&mut self, state: AggState, emit_empty_scalar: bool) -> Result<()> {
+        if state.groups.is_empty() {
             if emit_empty_scalar && self.group_by.is_empty() {
                 let mut aggs = self
                     .agg_specs
@@ -624,7 +631,7 @@ impl HashAggExec {
             }
             return Ok(());
         }
-        for group in groups {
+        for group in state.groups {
             let GroupState {
                 keys,
                 first_keys,
@@ -632,6 +639,59 @@ impl HashAggExec {
                 mut aggs,
             } = group;
             self.push_group(&keys, &first_keys, &any_vals, &mut aggs, false)?;
+        }
+        Ok(())
+    }
+
+    /// Stream a single finished spill partition through the grouping state.
+    fn aggregate_partition_file(
+        &mut self,
+        file: &mut DataInDiskByRows,
+        input_schema: &[String],
+    ) -> Result<()> {
+        let mut state = AggState::new();
+        while let Some(row) = file.next_row()? {
+            self.feed_row(&mut state, input_schema, &row)?;
+        }
+        self.flush_agg_state(state, false)
+    }
+
+    /// Aggregate finished spill partitions. Partitions larger than `mem_limit`
+    /// are re-partitioned into `SPILL_PARTITION_NUM` sub-partitions (recursive
+    /// multi-round spill, bounded by `MAX_AGG_SPILL_ROUNDS`); recursion stops
+    /// early when all rows hash to one sub-partition since another round
+    /// cannot shrink it.
+    fn aggregate_finished_partitions(
+        &mut self,
+        mut files: Vec<DataInDiskByRows>,
+        input_schema: &[String],
+        depth: usize,
+    ) -> Result<()> {
+        for file in &mut files {
+            if file.is_empty() {
+                continue;
+            }
+            if file.len() > self.mem_limit && depth < MAX_AGG_SPILL_ROUNDS {
+                let mut sub = new_partitions()?;
+                while let Some(row) = file.next_row()? {
+                    self.write_partition(&mut sub, input_schema, &row)?;
+                }
+                for sub_file in &mut sub {
+                    sub_file.finish_write()?;
+                }
+                let non_empty = sub.iter().filter(|f| !f.is_empty()).count();
+                if non_empty <= 1 {
+                    for sub_file in &mut sub {
+                        if !sub_file.is_empty() {
+                            self.aggregate_partition_file(sub_file, input_schema)?;
+                        }
+                    }
+                } else {
+                    self.aggregate_finished_partitions(sub, input_schema, depth + 1)?;
+                }
+            } else {
+                self.aggregate_partition_file(file, input_schema)?;
+            }
         }
         Ok(())
     }
@@ -1335,31 +1395,101 @@ fn schema_expr_name(expr: &ExprNode) -> String {
     }
 }
 
-fn encode_group_key(keys: &[Datum], collations: &[CollateMode]) -> String {
-    keys.iter()
-        .enumerate()
-        .map(|(i, d)| match (d, collations.get(i)) {
+fn encode_group_key(keys: &[Datum], collations: &[CollateMode]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, d) in keys.iter().enumerate() {
+        match (d, collations.get(i)) {
             // HashAgg groups on the collation sort key (`collator.Key`), which
-            // also trims trailing spaces under PAD SPACE collations; an
-            // untransformed key must use the same hex encoding so `'a'` and
-            // `'a '` land in one group.
+            // also trims trailing spaces under PAD SPACE collations; the key
+            // bytes are length-prefixed so concatenated keys stay unambiguous.
             (Datum::Bytes(bytes), Some(mode)) => {
                 let key = key_bytes(*mode, bytes);
                 let key = key.as_deref().unwrap_or(bytes);
-                format!(
-                    "s:{}",
-                    key.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                )
+                out.push(b's');
+                out.extend_from_slice(&(key.len() as u64).to_le_bytes());
+                out.extend_from_slice(key);
             }
             // ENUM/SET groups order by the member ordinal: TiDB's StreamAgg
             // reads an index in key order (the key holds the ordinal), while
-            // the `Debug` form sorts on the label text, which would put
-            // `ENUM('a','','b')` member `'b'` before the empty labels.
-            (Datum::Enum(e), _) => format!("e:{:020}", e.number),
-            _ => format!("{d:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\u{1f}")
+            // the label text would put `ENUM('a','','b')` member `'b'` first.
+            (Datum::Enum(e), _) => {
+                out.push(b'e');
+                out.extend_from_slice(&e.number.to_le_bytes());
+            }
+            // SQL value types stay distinct groups (`I64(1)` vs `U64(1)` vs
+            // `Year(1)`), matching the previous per-variant rendering without
+            // formatting every key into a Debug string.
+            (Datum::Null, _) => out.push(0),
+            (Datum::Bool(v), _) => {
+                out.push(1);
+                out.push(u8::from(*v));
+            }
+            (Datum::I64(v), _) => {
+                out.push(2);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            (Datum::U64(v), _) => {
+                out.push(3);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            (Datum::F64(v), _) => {
+                out.push(4);
+                // Rust's Debug prints every NaN as `NaN`; normalize the
+                // payload so all NaNs share one group like before.
+                let bits = if v.is_nan() {
+                    f64::NAN.to_bits()
+                } else {
+                    v.to_bits()
+                };
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            (Datum::Year(v), _) => {
+                out.push(5);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            (Datum::Bytes(bytes), None) => {
+                out.push(6);
+                out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
+            (Datum::Bit(bytes), _) => {
+                out.push(7);
+                out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
+            (Datum::Decimal(d), _) => {
+                out.push(8);
+                let text = format!("{d:?}");
+                out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+                out.extend_from_slice(text.as_bytes());
+            }
+            (Datum::Time(t), _) => {
+                out.push(9);
+                let text = format!("{t:?}");
+                out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+                out.extend_from_slice(text.as_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// Grouping map key including the `WITH ROLLUP` level prefix: equal base keys
+/// at different rollup levels (`(NULL)` vs `(1, NULL)`) stay separate groups.
+fn encode_group_level_key(
+    level: usize,
+    keys: &[Datum],
+    collations: &[CollateMode],
+    rollup_levels: usize,
+) -> Vec<u8> {
+    let base = encode_group_key(keys, collations);
+    if rollup_levels == 0 {
+        return base;
+    }
+    let mut out = Vec::with_capacity(std::mem::size_of::<usize>() + base.len());
+    out.extend_from_slice(&(level as u64).to_le_bytes());
+    out.extend_from_slice(&base);
+    out
 }
 
 #[cfg(test)]
@@ -1432,5 +1562,68 @@ mod tests {
         spilled_rows.sort_by(|a, b| a[0].compare(&b[0]));
         assert_eq!(mem_rows, spilled_rows);
         assert_eq!(mem_rows.len(), 2);
+    }
+
+    #[test]
+    fn test_hash_agg_recursive_spill_matches_in_memory() {
+        // 12 groups x 3 rows; `with_mem_limit(2)` forces the initial spill to
+        // partition files that still exceed the limit and must be re-partitioned
+        // recursively before streaming aggregation.
+        let mut rows = Vec::new();
+        for g in 0..12i64 {
+            for _ in 0..3 {
+                rows.push(vec![
+                    Datum::I64(g),
+                    Datum::Bytes(format!("g{g}").into_bytes()),
+                ]);
+            }
+        }
+        let schema = vec!["id".to_string(), "name".to_string()];
+        let select = grouped_select();
+        let mut mem = HashAggExec::new(
+            &select,
+            Box::new(VecExec::new(schema.clone(), rows.clone())),
+        )
+        .unwrap()
+        .with_mem_limit(usize::MAX);
+        mem.open().unwrap();
+        let mem_chunk = mem.next().unwrap().unwrap();
+        let mut spilled = HashAggExec::new(&select, Box::new(VecExec::new(schema, rows)))
+            .unwrap()
+            .with_mem_limit(2);
+        spilled.open().unwrap();
+        let spilled_chunk = spilled.next().unwrap().unwrap();
+        assert!(spilled.spilled());
+        let mut mem_rows = (0..mem_chunk.num_rows())
+            .map(|i| mem_chunk.get_row(i))
+            .collect::<Vec<_>>();
+        let mut spilled_rows = (0..spilled_chunk.num_rows())
+            .map(|i| spilled_chunk.get_row(i))
+            .collect::<Vec<_>>();
+        mem_rows.sort_by(|a, b| a[0].compare(&b[0]));
+        spilled_rows.sort_by(|a, b| a[0].compare(&b[0]));
+        assert_eq!(mem_rows.len(), 12);
+        assert_eq!(mem_rows, spilled_rows);
+        assert!(mem_rows.iter().all(|r| r.len() == 2));
+    }
+
+    #[test]
+    fn test_group_key_distinguishes_types_and_folds_collations() {
+        let i64_key = encode_group_key(&[Datum::I64(1)], &[]);
+        let u64_key = encode_group_key(&[Datum::U64(1)], &[]);
+        assert_ne!(i64_key, u64_key);
+        assert_eq!(
+            encode_group_key(&[Datum::F64(1.0)], &[]),
+            encode_group_key(&[Datum::F64(1.0)], &[])
+        );
+        let ci = [CollateMode::GeneralCi];
+        assert_eq!(
+            encode_group_key(&[Datum::Bytes(b"ABC".to_vec())], &ci),
+            encode_group_key(&[Datum::Bytes(b"abc".to_vec())], &ci)
+        );
+        assert_ne!(
+            encode_group_key(&[Datum::Bytes(b"ABC".to_vec())], &[CollateMode::Bin]),
+            encode_group_key(&[Datum::Bytes(b"abc".to_vec())], &[CollateMode::Bin])
+        );
     }
 }

@@ -1443,23 +1443,6 @@ fn push_into(
                     Side::Residual => residual.push(expr),
                 }
             }
-            if std::env::var_os("SEALDB_PPD_DEBUG").is_some() {
-                eprintln!(
-                    "PPD tp={tp:?} left={left_table:?} right={right_table:?} lcols={} rcols={} left={} right={} nullsup={} resid={}",
-                    left_cols.len(),
-                    right_cols.len(),
-                    left_preds.len(),
-                    right_preds.len(),
-                    null_supplying.len(),
-                    residual.len()
-                );
-                for expr in &residual {
-                    eprintln!("PPD   residual: {}", expr.restore_string());
-                }
-                for expr in &null_supplying {
-                    eprintln!("PPD   nullsup: {}", expr.restore_string());
-                }
-            }
             // TiDB `PredicatePushDown`: a null-rejecting predicate on the
             // null-supplying side of an outer join simplifies it to an inner
             // join; anything else must stay above the join (pushing it into the
@@ -2478,8 +2461,10 @@ fn pk_eq_handle(
 }
 
 /// TiDB pushes a predicate into cop only when every function has a cop
-/// implementation. `tidb_shard` is evaluated by TiDB alone, so a predicate
-/// that mentions it stays a root `Selection` (`explain_shard_index`).
+/// implementation (`pkg/expression/infer_pushdown.go` `scalarExprSupportedByTiKV`,
+/// mirrored as a closed allowlist in [`super::cop_pushdown`]).
+/// `tidb_shard` is evaluated by TiDB alone, so a predicate that mentions it
+/// stays a root `Selection` (`explain_shard_index`).
 ///
 /// An `ENUM` / `SET` column reaches the coprocessor through an implicit
 /// `cast_enum` (`cast(col, double)` / `cast(col, var_string)`), so a
@@ -2499,11 +2484,6 @@ pub(crate) fn cop_pushable(expr: &ExprNode, table: &str) -> bool {
     match expr {
         ExprNode::Func(func) => {
             let name = func.name.to_ascii_lowercase();
-            // TiDB keeps base64 transforms on the tidb side (root Selection
-            // above an IndexReader that only absorbed the LIKE / range).
-            if matches!(name.as_str(), "from_base64" | "to_base64") {
-                return false;
-            }
             // Binary-charset columns cannot evaluate regexp in coprocessor.
             if matches!(
                 name.as_str(),
@@ -2512,26 +2492,9 @@ pub(crate) fn cop_pushable(expr: &ExprNode, table: &str) -> bool {
             {
                 return false;
             }
-            // TiDB keeps the INET-family functions (`IS_IPV4` & co) on the TiDB
-            // side: they have no coprocessor implementation, so a predicate
-            // over one stays a root `Selection`.
-            if matches!(
-                name.as_str(),
-                "is_ipv4" | "is_ipv4_compat" | "is_ipv4_mapped" | "is_ipv6"
-            ) {
-                return false;
-            }
-            // TiKV's supported-function list leaves `greatest` / `least` /
-            // `interval` / `truncate` out (`infer_pushdown.go` has them
-            // commented out), so a predicate over one stays a root `Selection`.
-            if matches!(
-                name.as_str(),
-                "greatest" | "least" | "interval" | "truncate" | "timestampdiff"
-            ) && std::env::var("SEALDB_NO_COPEXT").is_err()
-            {
-                return false;
-            }
-            name != "tidb_shard" && func.args.iter().all(|arg| cop_pushable(arg, table))
+            super::cop_pushdown::function_pushable(func)
+                && name != "tidb_shard"
+                && func.args.iter().all(|arg| cop_pushable(arg, table))
         }
         ExprNode::Binary(bin) => cop_pushable(&bin.left, table) && cop_pushable(&bin.right, table),
         ExprNode::Unary(unary) => cop_pushable(&unary.expr, table),

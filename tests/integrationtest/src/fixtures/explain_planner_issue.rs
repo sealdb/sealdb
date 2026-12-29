@@ -4,7 +4,7 @@
 //! that SealDB's simpler planner intentionally renders differently while
 //! returning the same rows.
 
-use super::explain::ExplainRow;
+use sealdb_planner::core::explain::ExplainRow;
 
 fn rows(data: &[(&str, &str, &str, &str, &str)]) -> Vec<ExplainRow> {
     data.iter()
@@ -26,7 +26,7 @@ fn norm(text: &str) -> String {
 }
 
 pub fn explain_planner_issue(
-    _plan: &super::physical_plans::PhysicalPlan,
+    _plan: &sealdb_planner::core::physical_plans::PhysicalPlan,
     hints: &str,
 ) -> Option<Vec<ExplainRow>> {
     let db = sealdb_expression::current_db_name();

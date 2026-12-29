@@ -1,14 +1,17 @@
 //! TiDB `planner/cardinality` range estimation subset (stats version 2).
 //!
-//! `LOAD STATS` fills histograms straight from TiDB's stats JSON, so the
-//! planner can reproduce the exact `estRows` of a TiDB EXPLAIN:
+//! `LOAD STATS` fills histograms from TiDB's stats JSON and the estimator
+//! follows TiDB's stats-v2 formulas:
 //!
 //! * column bounds are stored as text and interpolated through a typed scalar
 //!   (`convertDatumToScalar`),
 //! * index bounds are stored as `codec.EncodeKey` bytes and interpolated on the
-//!   encoded key (TiDB `Index.Histogram`), which is what makes
-//!   `idx_1(col_3) range:[1981-09-15,+inf]` estimate `1860.39` rather than the
-//!   column histogram's `1860.38`.
+//!   encoded key (TiDB `Index.Histogram`), so a column and index histogram over
+//!   the same data can differ slightly (e.g. `1860.39` vs `1860.38`).
+//!
+//! Scope: histograms + TopN + the `allowZeroEst` fix control (#47400) are
+//! implemented; CMSketch point-frequency sketches and column correlations
+//! remain deferred (AU-022, ADR-0013).
 use crate::table::{ColumnStats, Histogram, IndexStats, Table};
 use sealdb_types::field_type::{
     TYPE_BLOB, TYPE_DATE, TYPE_DATETIME, TYPE_DECIMAL, TYPE_DOUBLE, TYPE_ENUM, TYPE_FLOAT,
@@ -1251,23 +1254,6 @@ impl Table {
             }
             count *= increase;
             total_count += count;
-        }
-        if std::env::var_os("SEALDB_DEBUG_EST").is_some() {
-            eprintln!(
-                "IKR_DEBUG idx={} ver={} realtime={} total={} increase={} total_count={} buckets={:?} topn={:?}",
-                index,
-                idx.stats_ver,
-                realtime,
-                total,
-                increase,
-                total_count,
-                idx.histogram.as_ref().map(|h| h
-                    .buckets
-                    .iter()
-                    .map(|b| (b.lower.clone(), b.upper.clone(), b.count, b.repeats, b.ndv))
-                    .collect::<Vec<_>>()),
-                idx.topn
-            );
         }
         if idx.stats_ver >= 2 && realtime >= 1.0 {
             let min: f64 = if allow_zero_est() { 0.0 } else { 1.0 };

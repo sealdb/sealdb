@@ -103,11 +103,6 @@ pub fn consume_query_mem(bytes: u64) -> Result<()> {
     if quota <= 0 || used <= quota as u64 {
         return Ok(());
     }
-    if std::env::var_os("SEALDB_MEM_DEBUG").is_some() && bytes > 1 << 20 {
-        eprintln!("[mem] used={used} quota={quota} charge={bytes}");
-        let bt = std::backtrace::Backtrace::force_capture();
-        eprintln!("{bt}");
-    }
     match ACTION.with(Cell::get) {
         OomAction::Cancel => Err(memory_exceeded_error()),
         OomAction::Log | OomAction::None => Ok(()),

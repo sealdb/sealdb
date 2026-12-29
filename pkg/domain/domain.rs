@@ -9,7 +9,7 @@ use sealdb_meta::{Job, JobState, Mutator, SequenceInfo, TableInfo};
 use sealdb_parser::ast::Statement;
 use sealdb_planner::InstancePlanCache;
 use sealdb_privilege::{Manager, PRIVILEGE_STORAGE_KEY};
-use sealdb_statistics::{Handle, STATS_STORAGE_KEY};
+use sealdb_statistics::{Handle, STATS_STORAGE_KEY, STATS_TABLE_KEY_PREFIX, stats_table_scan_end};
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -64,6 +64,9 @@ pub struct Domain {
     storage: Arc<dyn Storage>,
     privilege: Arc<Manager>,
     stats: Arc<Handle>,
+    /// Serializes incremental stats persistence (drain + commit) across
+    /// sessions so concurrent drains cannot reorder per-table writes.
+    stats_persist: Mutex<()>,
     /// Domain-shared SQL bindings (`CREATE BINDING` / `SHOW BINDINGS`).
     bind_handle: SessionBindingHandle,
     /// Domain-shared prepared plan cache (TiDB instance plan cache, MVB).
@@ -97,9 +100,6 @@ pub struct Domain {
     resource_control: AtomicBool,
     /// `tidb_analyze_skip_column_types`: column type names ANALYZE ignores.
     analyze_skip_column_types: Mutex<Vec<String>>,
-    /// `tidb_analyze_version` (session-scoped in TiDB; the executor sees only
-    /// the domain, so the last assignment is kept here).
-    analyze_version: AtomicU64,
     /// Statistics version stored with each table's last full ANALYZE, keyed by
     /// `schema.table` (TiDB keeps it in `mysql.stats_meta.version`).
     analyze_stats_versions: Mutex<HashMap<String, i32>>,
@@ -287,6 +287,7 @@ impl Domain {
             storage,
             privilege: Arc::new(privilege),
             stats,
+            stats_persist: Mutex::new(()),
             bind_handle: SessionBindingHandle::new(),
             plan_cache: Arc::new(InstancePlanCache::new()),
             global_vars: Mutex::new(GlobalSysVars::default()),
@@ -306,7 +307,6 @@ impl Domain {
             resource_groups: Mutex::new(HashMap::new()),
             resource_control: AtomicBool::new(true),
             analyze_skip_column_types: Mutex::new(Vec::new()),
-            analyze_version: AtomicU64::new(2),
             analyze_stats_versions: Mutex::new(HashMap::new()),
             planner_blacklist: Mutex::new(None),
             split_boundaries: Mutex::new(HashSet::new()),
@@ -842,11 +842,22 @@ impl Domain {
         txn.commit()
     }
 
-    /// Persist table statistics (TiDB mysql.stats_* equivalent).
+    /// Persist dirty table statistics incrementally (TiDB mysql.stats_* rows):
+    /// one KV key per changed/deleted table in a single transaction, instead of
+    /// rewriting the whole stats snapshot blob.
     pub fn persist_stats(&self) -> Result<()> {
-        let bytes = self.stats.encode()?;
+        let _guard = self.stats_persist.lock().expect("stats persist lock");
+        let changes = self.stats.drain_changes()?;
+        if changes.is_empty() {
+            return Ok(());
+        }
         let mut txn = self.storage.begin()?;
-        txn.set(STATS_STORAGE_KEY, &bytes)?;
+        for (key, value) in changes {
+            match value {
+                Some(bytes) => txn.set(&key, &bytes)?,
+                None => txn.delete(&key)?,
+            }
+        }
         txn.commit()
     }
 
@@ -875,15 +886,6 @@ impl Domain {
             .lock()
             .expect("analyze skip column types lock")
             .clone()
-    }
-
-    /// Session `tidb_analyze_version` (1 or 2) seen by the analyzer.
-    pub fn analyze_version(&self) -> i32 {
-        self.analyze_version.load(Ordering::SeqCst) as i32
-    }
-
-    pub fn set_analyze_version(&self, version: i32) {
-        self.analyze_version.store(version as u64, Ordering::SeqCst);
     }
 
     /// Statistics version stored with a table's statistics (`mysql.stats_meta`
@@ -1526,11 +1528,21 @@ fn load_privileges(storage: &dyn Storage, privilege: &Manager) -> Result<()> {
 
 fn load_stats(storage: &dyn Storage, stats: &Handle) -> Result<()> {
     let mut txn = storage.begin()?;
-    let raw = txn.get(STATS_STORAGE_KEY)?;
-    txn.rollback()?;
-    if let Some(bytes) = raw {
+    // One-time migration: a legacy whole-snapshot blob is rewritten as
+    // per-table keys and removed in the same transaction.
+    if let Some(bytes) = txn.get(STATS_STORAGE_KEY)? {
         stats.decode(&bytes)?;
+        let entries = stats.snapshot_table_entries()?;
+        for (key, value) in entries {
+            txn.set(&key, &value)?;
+        }
+        txn.delete(STATS_STORAGE_KEY)?;
+        txn.commit()?;
+        return Ok(());
     }
+    let entries = txn.scan(STATS_TABLE_KEY_PREFIX, &stats_table_scan_end())?;
+    txn.rollback()?;
+    stats.decode_table_entries(&entries)?;
     Ok(())
 }
 
@@ -1737,5 +1749,60 @@ mod meta_lock_tests {
         let _ = child.kill();
         let _ = child.wait();
         std::fs::remove_file(&path).ok();
+    }
+}
+
+#[cfg(test)]
+mod stats_persistence_tests {
+    use super::*;
+    use sealdb_statistics::{Table, stats_table_key};
+
+    #[test]
+    fn stats_persist_per_table_and_migrate_legacy_blob() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
+        let legacy = Handle::new();
+        let t1 = Table {
+            count: 9,
+            ..Default::default()
+        };
+        legacy.update("db1", "t1", t1);
+        let bytes = legacy.encode().unwrap();
+        {
+            let mut txn = storage.begin().unwrap();
+            txn.set(STATS_STORAGE_KEY, &bytes).unwrap();
+            txn.commit().unwrap();
+        }
+
+        // Legacy blob is migrated to per-table keys and removed on load.
+        let domain = Domain::with_storage(Arc::clone(&storage)).unwrap();
+        assert_eq!(domain.stats().table("db1", "t1").unwrap().count, 9);
+        {
+            let mut txn = storage.begin().unwrap();
+            assert!(txn.get(STATS_STORAGE_KEY).unwrap().is_none());
+            assert!(txn.get(&stats_table_key("db1", "t1")).unwrap().is_some());
+            txn.rollback().unwrap();
+        }
+
+        // Incremental writes only touch changed tables; reload sees them.
+        let t2 = Table {
+            count: 4,
+            ..Default::default()
+        };
+        domain.stats().update("db1", "t2", t2);
+        domain.persist_stats().unwrap();
+        let reloaded = Domain::with_storage(Arc::clone(&storage)).unwrap();
+        assert_eq!(reloaded.stats().table("db1", "t1").unwrap().count, 9);
+        assert_eq!(reloaded.stats().table("db1", "t2").unwrap().count, 4);
+
+        // Deleting a table removes its per-table key on the next persist.
+        reloaded.stats().delete("db1", "t2");
+        reloaded.persist_stats().unwrap();
+        let mut txn = storage.begin().unwrap();
+        assert!(txn.get(&stats_table_key("db1", "t2")).unwrap().is_none());
+        assert!(txn.get(&stats_table_key("db1", "t1")).unwrap().is_some());
+        txn.rollback().unwrap();
+        let again = Domain::with_storage(Arc::clone(&storage)).unwrap();
+        assert!(again.stats().table("db1", "t2").is_none());
+        assert_eq!(again.stats().table("db1", "t1").unwrap().count, 9);
     }
 }

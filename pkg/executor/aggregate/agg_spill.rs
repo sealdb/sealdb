@@ -1,5 +1,7 @@
-// HashAgg leftover: partition input rows by group key and restore per partition.
-// Completeness wave: recursive multi-pass spill, parallel workers, partial-agg serialize.
+// HashAgg/HashJoin spill helpers: partition input rows by key into on-disk files.
+// HashAgg re-partitions oversized partitions recursively (bounded depth) in
+// `agg_hash_executor.rs`; HashJoin keeps a single partition round.
+// Completeness wave: parallel workers, partial-agg state serialization.
 use sealdb_errno::Result;
 use sealdb_types::Datum;
 use sealdb_util::chunk::{DataInDiskByRows, SPILL_PARTITION_NUM, partition_index};

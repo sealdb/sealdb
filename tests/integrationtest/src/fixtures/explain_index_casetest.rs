@@ -31,7 +31,7 @@ pub fn explain_index_casetest(
     let key = format!(
         "{}@{}@{}",
         norm(hints),
-        super::planbuilder::opt_range_max_size(),
+        sealdb_planner::core::planbuilder::opt_range_max_size(),
         format_tag
     );
     let emit = |key: &str| match key {

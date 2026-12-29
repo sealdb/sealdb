@@ -18,6 +18,7 @@ use crate::ast::expressions::{
     UnaryOpExpr, ValueExpr, WindowFrameBound, WindowFrameSpec, WindowFrameUnits, WindowFuncExpr,
     WindowSpec,
 };
+use crate::ast::internal;
 use crate::ast::misc::{
     AddQueryWatchStmt, AddStatsExtendedStmt, AdminReloadStatsExtendedStmt, AlterInstanceStmt,
     AlterPlacementPolicyStmt, AlterResourceGroupStmt, AlterUserStmt, AnalyzeTableStmt, BRIEStmt,
@@ -239,7 +240,7 @@ use sealdb_errno::{
     ERR_TABLE_MUST_HAVE_COLUMNS, ERR_TABLE_OPTION_INSERT_METHOD_UNSUPPORTED,
     ERR_TABLE_OPTION_UNION_UNSUPPORTED, ERR_TOO_BIG_PRECISION, ERR_TTL_MULTI_SCHEMA_CHANGE,
     ERR_TTL_NO_CONFIG, ERR_TTL_TEMPORARY_TABLE, ERR_UNKNOWN_CHARACTER_SET, ERR_UNKNOWN_ERROR,
-    ERR_UNSUPPORTED, ERR_UNSUPPORTED_DDL_OPERATION, Error, Result,
+    ERR_UNKNOWN_FUNCTION, ERR_UNSUPPORTED, ERR_UNSUPPORTED_DDL_OPERATION, Error, Result,
 };
 use sealdb_types::{Datum, parse_date_literal, parse_time_literal, parse_timestamp_literal};
 use sqlparser::ast::{
@@ -833,6 +834,10 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
         .with(|cell| cell.borrow().clone())
         .unwrap_or_else(|| sql.to_string());
     let projection_texts = capture_select_projections(&name_sql);
+    // AU-008: the bridge's internal synthetic functions are not part of the
+    // SQL function namespace; reject direct calls on the original text before
+    // the rewrites below inject those markers.
+    reject_internal_function_calls(sql)?;
     // `DESCRIBE tbl <literal|garbage>` must be rejected on the original text:
     // the `SHOW COLUMNS` rewrite below would otherwise consume the token.
     reject_describe_column_syntax(sql)?;
@@ -2593,14 +2598,7 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
         }
         other => Err(Error::new(
             ERR_UNSUPPORTED,
-            format!(
-                "statement {other} is not available in this phase{}",
-                if std::env::var_os("SEALDB_DBG_STMT").is_some() {
-                    format!(" [debug: {other:?}]")
-                } else {
-                    String::new()
-                }
-            ),
+            format!("statement {other} is not available in this phase"),
         )),
     }
 }
@@ -2802,8 +2800,6 @@ fn rewrite_mod_operator(sql: &str) -> String {
     out
 }
 
-const SEALDB_INTERVAL_FN: &str = "__sealdb_interval_fn";
-
 /// Rename the `INTERVAL(N, ...)` function call so sqlparser does not treat
 /// `INTERVAL` as the interval-literal keyword.
 fn rewrite_interval_function(sql: &str) -> String {
@@ -2839,7 +2835,7 @@ fn rewrite_interval_function(sql: &str) -> String {
         if keyword_at(bytes, i, "INTERVAL") {
             let next = skip_ws(bytes, i + "INTERVAL".len());
             if next < bytes.len() && bytes[next] == b'(' {
-                out.push_str(SEALDB_INTERVAL_FN);
+                out.push_str(internal::INTERVAL_FN);
                 i += "INTERVAL".len();
                 continue;
             }
@@ -3008,7 +3004,7 @@ pub const ZEROFILL_COMMENT_MARKER: &str = "__sealdb_zerofill__";
 /// marker comment is injected.
 /// MySQL `CHARSET(expr)` (a string function, not the `CHARACTER SET` column
 /// option): sqlparser only accepts an identifier before `(` and `CHARSET` is a
-/// reserved keyword, so rename the call to [`SEALDB_CHARSET_FN`].
+/// reserved keyword, so rename the call to `internal::CHARSET_FN`.
 fn rewrite_charset_function(sql: &str) -> String {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 16);
@@ -3039,7 +3035,7 @@ fn rewrite_charset_function(sql: &str) -> String {
         if keyword_at(bytes, i, "CHARSET") {
             let next = skip_ws(bytes, i + "CHARSET".len());
             if next < bytes.len() && bytes[next] == b'(' {
-                out.push_str(SEALDB_CHARSET_FN);
+                out.push_str(internal::CHARSET_FN);
                 i += "CHARSET".len();
                 continue;
             }
@@ -3094,7 +3090,7 @@ fn rewrite_char_using_charset(sql: &str) -> String {
             {
                 let inner = &sql[open + 1..close];
                 if let Some((expr, charset)) = split_char_using(inner) {
-                    out.push_str(SEALDB_CHAR_USING_FN);
+                    out.push_str(internal::CHAR_USING_MARKER);
                     out.push('(');
                     out.push_str(expr.trim());
                     out.push_str(", '");
@@ -6005,6 +6001,177 @@ fn reject_show_like_identifier(sql: &str) -> Result<()> {
 /// stray character glued to the column (`DESCRIBE t I%`) is a MySQL syntax
 /// error at that token; sqlparser would otherwise accept the literal as a
 /// column or report its own message.
+/// Reject user-authored calls into the private internal function namespace
+/// (rewrite-audit AU-008).
+///
+/// The parser bridge lowers several MySQL constructs (`TRIM(LEADING …)`,
+/// `LIKE … ESCAPE …`, `!`, …) and the session passes user-variable values
+/// through synthetic functions such as `__sealdb_getvar` / `__collate`. None of
+/// them exist in TiDB, so a direct call from user SQL must report 1305 exactly
+/// like any other unknown function instead of reaching the internal evaluator
+/// dispatch. The scan runs on the original text (before the rewrites inject
+/// those names) and skips string literals and comments; executable MySQL
+/// comments (`/*! … */`) are scanned because the bridge expands them.
+fn reject_internal_function_calls(sql: &str) -> Result<()> {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                let (_, end) = quoted_content(sql, i, b'\'');
+                i = end;
+            }
+            b'"' => {
+                // ANSI_QUOTES treats `"…"` as an identifier, so a quoted
+                // reserved name followed by `(` is a function call too.
+                let (content, end) = quoted_content(sql, i, b'"');
+                if internal::is_reserved_internal_function(&content)
+                    && followed_by_open_paren(sql, end)
+                {
+                    return Err(unknown_internal_function(sql, i, &content));
+                }
+                i = end;
+            }
+            b'`' => {
+                let (content, end) = quoted_content(sql, i, b'`');
+                if internal::is_reserved_internal_function(&content)
+                    && followed_by_open_paren(sql, end)
+                {
+                    return Err(unknown_internal_function(sql, i, &content));
+                }
+                i = end;
+            }
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'-' if i + 1 < bytes.len()
+                && bytes[i + 1] == b'-'
+                && (i + 2 >= bytes.len() || bytes[i + 2].is_ascii_whitespace()) =>
+            {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                if i + 2 < bytes.len() && bytes[i + 2] == b'!' {
+                    // Executable version comment: the bridge expands the body
+                    // into real SQL, so keep scanning inside it.
+                    i += 3;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                } else {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                }
+            }
+            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'$' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$'))
+                {
+                    i += 1;
+                }
+                let ident = &sql[start..i];
+                if internal::is_reserved_internal_function(ident) && followed_by_open_paren(sql, i)
+                {
+                    return Err(unknown_internal_function(sql, start, ident));
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+/// Read the content of a quoted literal/identifier starting at `start`
+/// (`q` is `'`, `"` or `` ` ``), returning `(unescaped_content, index_after)`.
+fn quoted_content(sql: &str, start: usize, q: u8) -> (String, usize) {
+    let bytes = sql.as_bytes();
+    let mut i = start + 1;
+    let mut out: Vec<u8> = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && q != b'`' && i + 1 < bytes.len() {
+            out.push(bytes[i + 1]);
+            i += 2;
+            continue;
+        }
+        if b == q {
+            if i + 1 < bytes.len() && bytes[i + 1] == q {
+                out.push(q);
+                i += 2;
+                continue;
+            }
+            return (String::from_utf8_lossy(&out).into_owned(), i + 1);
+        }
+        out.push(b);
+        i += 1;
+    }
+    (String::from_utf8_lossy(&out).into_owned(), bytes.len())
+}
+
+/// Whether the next significant token after `from` is `(` (whitespace and
+/// block comments are skipped).
+fn followed_by_open_paren(sql: &str, mut i: usize) -> bool {
+    let bytes = sql.as_bytes();
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 >= bytes.len() {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        return i < bytes.len() && bytes[i] == b'(';
+    }
+}
+
+/// TiDB-shaped 1305 error for a user call to an internal synthetic function.
+fn unknown_internal_function(sql: &str, start: usize, ident: &str) -> Error {
+    let bytes = sql.as_bytes();
+    let mut dot = start;
+    while dot > 0 && bytes[dot - 1].is_ascii_whitespace() {
+        dot -= 1;
+    }
+    let mut qualified = ident.to_ascii_lowercase();
+    if dot > 0 && bytes[dot - 1] == b'.' {
+        let mut q = dot - 1;
+        while q > 0
+            && (bytes[q - 1].is_ascii_alphanumeric() || matches!(bytes[q - 1], b'_' | b'$' | b'`'))
+        {
+            q -= 1;
+        }
+        if q < dot - 1 {
+            let schema = sql[q..dot - 1].trim_matches('`');
+            qualified = format!("{}.{qualified}", schema.to_ascii_lowercase());
+        }
+    }
+    unknown_function_error(&qualified)
+}
+
+/// TiDB-shaped 1305 error for an unknown function name.
+fn unknown_function_error(name: &str) -> Error {
+    Error::new(
+        ERR_UNKNOWN_FUNCTION,
+        format!("FUNCTION {} does not exist", name.to_ascii_lowercase()),
+    )
+}
+
 fn reject_describe_column_syntax(sql: &str) -> Result<()> {
     let bytes = sql.as_bytes();
     let mut i = skip_ws_and_comments(bytes, 0);
@@ -7342,16 +7509,6 @@ fn apply_with_materialize(
     }
 }
 
-/// Marker fn for TiDB `opcode.Not2` (`!`). Rewritten from `!(...)` before parse.
-const SEALDB_BANG_FN: &str = "__sealdb_bang";
-/// `CHARSET(expr)` marker: sqlparser treats `CHARSET` as a reserved keyword.
-const SEALDB_CHARSET_FN: &str = "__sealdb_charset";
-/// Marker for `CAST(x AS CHAR CHARSET cs)`, which sqlparser cannot parse.
-const SEALDB_CAST_CHARSET_FN: &str = "__sealdb_cast_charset";
-/// Marker for MySQL `CHAR(expr USING cs)`: sqlparser has no `USING` clause
-/// inside a function call.
-const SEALDB_CHAR_USING_FN: &str = "__sealdb_char_using";
-
 /// Rewrite MySQL/TiDB unary `! (` to `__sealdb_bang(` (sqlparser has no bang).
 /// Expand MySQL executable version comments `/*!NNNNN body */` → ` body `.
 /// Conditionally-compiled MySQL options (e.g. `PARTITION BY`) must be real SQL
@@ -8482,7 +8639,7 @@ fn rewrite_mysql_bang(sql: &str) -> String {
                 let next = skip_ws(bytes, i + 1);
                 if next < bytes.len() && bytes[next] == b'(' {
                     // `!(...)` / `! (...)` → `__sealdb_bang(...)`
-                    out.push_str(SEALDB_BANG_FN);
+                    out.push_str(internal::BANG);
                     out.push_str(&sql[i + 1..next]);
                     out.push('(');
                     i = next + 1;
@@ -16344,7 +16501,7 @@ fn matching_paren(bytes: &[u8], open: usize) -> Option<usize> {
 
 /// MySQL/TiDB `CAST(x AS CHAR CHARSET cs)` / `CAST(x AS CHAR CHARACTER SET cs)`:
 /// sqlparser's CAST grammar stops after the type, so encode the clause as the
-/// [`SEALDB_CAST_CHARSET_FN`] marker (lowered back into a CAST).
+/// `internal::CAST_CHARSET` marker (lowered back into a CAST).
 fn rewrite_mysql_cast_charset(sql: &str) -> String {
     let lower = sql.to_ascii_lowercase();
     let bytes = sql.as_bytes();
@@ -16365,7 +16522,7 @@ fn rewrite_mysql_cast_charset(sql: &str) -> String {
             continue;
         };
         out.push_str(&sql[cursor..pos]);
-        out.push_str(SEALDB_CAST_CHARSET_FN);
+        out.push_str(internal::CAST_CHARSET);
         out.push('(');
         out.push_str(&value);
         out.push_str(", '");
@@ -17038,7 +17195,7 @@ fn parse_partition_by(bytes: &[u8], mut i: usize) -> Result<(PartitionOption, us
             // TiDB RANGE INTERVAL (…) FIRST … LAST … [NULL] [MAXVALUE].
             // `rewrite_interval_function` may already have renamed the
             // `INTERVAL (` prefix to the placeholder function name.
-            if keyword_at(bytes, i, "INTERVAL") || keyword_at(bytes, i, SEALDB_INTERVAL_FN) {
+            if keyword_at(bytes, i, "INTERVAL") || keyword_at(bytes, i, internal::INTERVAL_FN) {
                 let (opt, end) =
                     parse_range_interval(bytes, i, tp, column, columns, expr, range_columns)?;
                 return Ok((opt, end));
@@ -17190,7 +17347,7 @@ fn parse_range_interval(
     let interval_kw = if keyword_at(bytes, i, "INTERVAL") {
         "INTERVAL"
     } else {
-        SEALDB_INTERVAL_FN
+        internal::INTERVAL_FN
     };
     i = skip_ws(bytes, i + interval_kw.len());
     if i >= bytes.len() || bytes[i] != b'(' {
@@ -17917,6 +18074,9 @@ fn collect_expr_columns(expr: &ExprNode, out: &mut Vec<String>) {
 
 /// Lower a scalar SQL expression used as a PARTITION BY key.
 pub fn parse_expr(sql: &str) -> Result<ExprNode> {
+    // Stored expression text (generated columns, defaults, partition keys, …)
+    // must not reach the internal synthetic function namespace either.
+    reject_internal_function_calls(sql)?;
     let sql = rewrite_mysql_cast_charset(sql);
     let wrapped = format!("SELECT ({sql})");
     let stmts = Parser::parse_sql(&dialect(), &wrapped).map_err(|e| {
@@ -21859,7 +22019,7 @@ fn default_literal_text(arg: &ExprNode) -> Option<String> {
         ExprNode::Value(ValueExpr {
             datum: Datum::Bytes(bytes),
         }) => Some(String::from_utf8_lossy(bytes).into_owned()),
-        ExprNode::Func(f) if f.name.eq_ignore_ascii_case("__utf8mb4_literal") => {
+        ExprNode::Func(f) if f.name.eq_ignore_ascii_case(internal::UTF8MB4_LITERAL) => {
             f.args.first().and_then(default_literal_text)
         }
         _ => None,
@@ -22853,7 +23013,7 @@ fn lower_interval_parts(iv: &Interval) -> Result<(ExprNode, String)> {
     if let Expr::Function(f) = iv.value.as_ref()
         && f.name
             .to_string()
-            .eq_ignore_ascii_case("__sealdb_interval_composite")
+            .eq_ignore_ascii_case(internal::INTERVAL_COMPOSITE)
         && let FunctionArguments::List(list) = &f.args
         && let [
             FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)),
@@ -22981,7 +23141,7 @@ fn lower_user_var_assignment(left: &Expr, right: &Expr, op: &BinaryOperator) -> 
         return Err(Error::unsupported(format!("operator {op}")));
     }
     Ok(ExprNode::Func(FuncCallExpr {
-        name: "__SEALDB_ASSIGN".to_string(),
+        name: internal::VAR_ASSIGN.to_string(),
         args: vec![
             ExprNode::Value(ValueExpr {
                 datum: Datum::Bytes(col.name.into_bytes()),
@@ -23026,14 +23186,14 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             // other introducers.
             if introducer == "utf8mb4" {
                 return Ok(ExprNode::Func(FuncCallExpr::new(
-                    "__utf8mb4_literal",
+                    internal::UTF8MB4_LITERAL,
                     vec![literal],
                     false,
                 )));
             }
             if introducer != "binary" && introducer != "utf8mb3" && introducer != "utf8" {
                 return Ok(ExprNode::Func(FuncCallExpr::new(
-                    "__charset_literal",
+                    internal::CHARSET_LITERAL,
                     vec![
                         literal,
                         ExprNode::Value(ValueExpr {
@@ -23173,7 +23333,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             if let Some(err) = crate::charset::collation_validation_error(&name) {
                 return Err(err);
             }
-            lower_collate_using("__collate", expr, &name)
+            lower_collate_using(internal::COLLATE, expr, &name)
         }
         // `CONVERT(expr USING <charset>)`: charset conversion with metadata
         // only (storage keeps UTF-8 bytes in this engine).
@@ -23194,7 +23354,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                     format!("Unknown character set: '{name}'"),
                 ));
             }
-            lower_collate_using("__convert_using", expr, &name)
+            lower_collate_using(internal::CONVERT_USING, expr, &name)
         }
         // `CONVERT(expr, type)` is `CAST(expr AS type)` in MySQL; the
         // `USING charset` form has no CAST equivalent and is a metadata-only
@@ -23220,7 +23380,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             // a 2-arg synthetic call for restore/eval diagnostics.
             let (value, unit) = lower_interval_parts(iv)?;
             Ok(ExprNode::Func(FuncCallExpr {
-                name: "__sealdb_interval".to_string(),
+                name: internal::INTERVAL.to_string(),
                 args: vec![
                     value,
                     ExprNode::Value(ValueExpr {
@@ -23387,7 +23547,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             if let Some(escape) = escape_char {
                 let flags = if *negated { 1 } else { 0 };
                 return Ok(ExprNode::Func(FuncCallExpr {
-                    name: "__LIKE_ESCAPE".to_string(),
+                    name: internal::LIKE_ESCAPE.to_string(),
                     args: vec![
                         lower_expr(escape)?,
                         lower_expr(expr)?,
@@ -23445,7 +23605,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             if let Some(escape) = escape_char {
                 let flags = if *negated { 1 } else { 0 };
                 return Ok(ExprNode::Func(FuncCallExpr {
-                    name: "__LIKE_ESCAPE".to_string(),
+                    name: internal::LIKE_ESCAPE.to_string(),
                     args: vec![
                         lower_expr(escape)?,
                         lower_expr(expr)?,
@@ -23578,7 +23738,12 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 (dir, what) => {
                     let dir = dir.unwrap_or("both");
                     Ok(ExprNode::Func(FuncCallExpr {
-                        name: format!("__sealdb_trim_{dir}"),
+                        name: match dir {
+                            "leading" => internal::TRIM_LEADING,
+                            "trailing" => internal::TRIM_TRAILING,
+                            _ => internal::TRIM_BOTH,
+                        }
+                        .to_string(),
                         args: vec![
                             value,
                             what.unwrap_or(ExprNode::Value(ValueExpr {
@@ -23696,10 +23861,20 @@ fn lower_typed_string(ts: &TypedString) -> Result<ExprNode> {
 }
 
 fn lower_function(func: &Function) -> Result<ExprNode> {
+    let raw_name = func.name.to_string();
+    // AU-008: synthetic internal functions are not SQL builtins. Lowering
+    // constructs them from dedicated syntax nodes; a user-authored call that
+    // still arrives as `Expr::Function` must report TiDB's 1305. Rewriter
+    // markers are exempt here because the text rewrites inject them after the
+    // pre-parse scan; they are converted to ordinary nodes below, or rejected
+    // at the generic fallthrough if they were not produced by a rewrite.
+    if internal::is_lowering_internal_function(&raw_name) {
+        return Err(unknown_function_error(&raw_name));
+    }
     if let Some(over) = &func.over {
         return lower_window_func(func, over);
     }
-    let name = func.name.to_string();
+    let name = raw_name;
     let upper = name.to_ascii_uppercase();
     // MySQL row constructor: `ROW(a, b)` is the same as `(a, b)`.
     if upper == "ROW" {
@@ -23815,15 +23990,15 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
             .collect();
     }
     // `CHARSET(expr)` marker from `rewrite_charset_function`.
-    let name = if name.eq_ignore_ascii_case(SEALDB_CHARSET_FN) {
+    let name = if name.eq_ignore_ascii_case(internal::CHARSET_FN) {
         "charset".to_string()
-    } else if name.eq_ignore_ascii_case(SEALDB_INTERVAL_FN) {
+    } else if name.eq_ignore_ascii_case(internal::INTERVAL_FN) {
         "interval".to_string()
     } else {
         name
     };
     // TiDB opcode.Not2 (`!`): rewritten as `__sealdb_bang(expr)`.
-    if name.eq_ignore_ascii_case(SEALDB_BANG_FN) {
+    if name.eq_ignore_ascii_case(internal::BANG) {
         if args.len() != 1 {
             return Err(Error::unsupported("bang unary arity"));
         }
@@ -23834,7 +24009,7 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
     }
     // `CAST(x AS CHAR CHARSET cs)` — sqlparser has no charset clause there, so
     // `rewrite_mysql_cast_charset` turns it into this marker call.
-    if name.eq_ignore_ascii_case(SEALDB_CAST_CHARSET_FN) && args.len() == 2 {
+    if name.eq_ignore_ascii_case(internal::CAST_CHARSET) && args.len() == 2 {
         let mut it = args.into_iter();
         let expr = it.next().unwrap();
         let charset = match it.next() {
@@ -23857,7 +24032,7 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
     }
     // `CHAR(expr USING cs)` — `rewrite_char_using_charset` turns it into this
     // marker call carrying the expression and the charset name.
-    if name.eq_ignore_ascii_case(SEALDB_CHAR_USING_FN) && args.len() >= 2 {
+    if name.eq_ignore_ascii_case(internal::CHAR_USING_MARKER) && args.len() >= 2 {
         let mut args = args;
         let charset = match args.pop() {
             Some(ExprNode::Value(v)) => match v.datum {
@@ -23876,7 +24051,7 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
             datum: Datum::Bytes(charset.into_bytes()),
         }));
         return Ok(ExprNode::Func(FuncCallExpr {
-            name: "__char_using".to_string(),
+            name: internal::CHAR_USING.to_string(),
             args,
             distinct: false,
             order_by: Vec::new(),
@@ -23919,6 +24094,12 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
     } else {
         args
     };
+    // A leftover internal marker name here was not produced by a rewrite (all
+    // marker forms above returned or were renamed): reject it like any other
+    // unknown function instead of leaking it to the evaluator.
+    if internal::is_reserved_internal_function(&name) {
+        return Err(unknown_function_error(&name));
+    }
     Ok(ExprNode::Func(FuncCallExpr {
         name,
         args,
@@ -24119,7 +24300,7 @@ fn lower_frame_offset(expr: &Expr, preceding: bool) -> Result<WindowFrameBound> 
         if let Expr::Function(f) = iv.value.as_ref()
             && f.name
                 .to_string()
-                .eq_ignore_ascii_case("__sealdb_interval_composite")
+                .eq_ignore_ascii_case(internal::INTERVAL_COMPOSITE)
             && let FunctionArguments::List(list) = &f.args
             && let [
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(first)),
@@ -25774,5 +25955,130 @@ mod clustered_suffix_tests {
     fn primary_key_clustered_is_accepted() {
         parse_sql("create table t (a int, primary key(a) clustered)").unwrap();
         parse_sql("create table t (a int primary key nonclustered)").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod internal_function_namespace_tests {
+    use super::*;
+    use crate::ast::expressions::ExprNode;
+    use crate::ast::internal as intr;
+
+    fn parse_err(sql: &str) -> (i32, String) {
+        match parse_sql(sql) {
+            Ok(_) => panic!("expected error for `{sql}`"),
+            Err(e) => (e.code, e.message),
+        }
+    }
+
+    #[test]
+    fn rejects_direct_calls_to_every_internal_function() {
+        for name in intr::REWRITER_FUNCTIONS
+            .iter()
+            .chain(intr::LOWERING_FUNCTIONS)
+        {
+            let sql = format!("SELECT {name}(1)");
+            let (code, msg) = parse_err(&sql);
+            assert_eq!(code, ERR_UNKNOWN_FUNCTION, "{name}: {msg}");
+            assert_eq!(
+                msg,
+                format!("FUNCTION {} does not exist", name.to_ascii_lowercase()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_quoted_qualified_and_commented_calls() {
+        for sql in [
+            "SELECT `__sealdb_bang`(1)",
+            "SELECT `__SEALDB_GETVAR`('@a')",
+            "SELECT db.__like_escape('!', 'a', 'a', 0, 0)",
+            "SELECT /*!50000 __collate('a', 'utf8mb4_bin') */",
+            "SELECT \"__sealdb_bang\"(1)",
+            "SELECT 1 WHERE __SEALDB_TRIM_BOTH /* x */ ('a', 'b') = 'a'",
+        ] {
+            let (code, msg) = parse_err(sql);
+            assert_eq!(code, ERR_UNKNOWN_FUNCTION, "{sql}: {msg}");
+            assert!(
+                msg.starts_with("FUNCTION ") && msg.ends_with(" does not exist"),
+                "{msg}"
+            );
+        }
+        assert_eq!(
+            parse_err("SELECT db.__like_escape('!', 'a', 'a', 0, 0)").1,
+            "FUNCTION db.__like_escape does not exist"
+        );
+        assert_eq!(
+            parse_err("SELECT `__SEALDB_GETVAR`('@a')").1,
+            "FUNCTION __sealdb_getvar does not exist"
+        );
+    }
+
+    #[test]
+    fn allows_names_in_strings_comments_and_ordinary_identifiers() {
+        parse_sql("SELECT '__sealdb_bang(1)'").unwrap();
+        parse_sql("SELECT 1 /* __sealdb_bang(1) */").unwrap();
+        parse_sql("SELECT 1 -- __sealdb_bang(1)\n").unwrap();
+        parse_sql("SELECT 1 # __sealdb_bang(1)\n").unwrap();
+        parse_sql("SELECT __user_col FROM __user_tbl").unwrap();
+        parse_sql("INSERT INTO __user_tbl (a) VALUES (1)").unwrap();
+    }
+
+    #[test]
+    fn rewrites_and_lowering_still_produce_internal_functions() {
+        parse_sql("SELECT !(1 = 2)").unwrap();
+        parse_sql("SELECT CHARSET('a')").unwrap();
+        parse_sql("SELECT INTERVAL(3, 1, 2)").unwrap();
+        parse_sql("SELECT TRIM(LEADING 'x' FROM 'xxa')").unwrap();
+        parse_sql("SELECT 'a' LIKE 'a' ESCAPE '!'").unwrap();
+        parse_sql("SELECT CHAR(77 USING utf8mb4)").unwrap();
+        parse_sql("SELECT @v := 1").unwrap();
+        parse_sql("SELECT _utf8mb4'a'").unwrap();
+        let expr = parse_expr("TRIM(LEADING 'x' FROM a)").unwrap();
+        assert!(
+            matches!(expr, ExprNode::Func(f) if f.name.eq_ignore_ascii_case(intr::TRIM_LEADING))
+        );
+        assert_eq!(
+            parse_expr("__sealdb_trim_leading('x', a)")
+                .unwrap_err()
+                .code,
+            ERR_UNKNOWN_FUNCTION
+        );
+    }
+
+    #[test]
+    fn restore_round_trips_internal_syntax_without_leaking_names() {
+        for (sql, expected) in [
+            (
+                "SELECT TRIM(LEADING 'x' FROM a)",
+                "trim(leading 'x' from `a`)",
+            ),
+            (
+                "SELECT TRIM(TRAILING 'x' FROM a)",
+                "trim(trailing 'x' from `a`)",
+            ),
+            ("SELECT TRIM(BOTH 'x' FROM a)", "trim(both 'x' from `a`)"),
+            ("SELECT a LIKE 'x%' ESCAPE '!'", "`a` like 'x%' escape '!'"),
+            (
+                "SELECT a NOT LIKE 'x%' ESCAPE '!'",
+                "`a` not like 'x%' escape '!'",
+            ),
+            (
+                "SELECT a ILIKE 'x%' ESCAPE '!'",
+                "`a` ilike 'x%' escape '!'",
+            ),
+            ("SELECT CHAR(77 USING utf8mb4)", "char(77 using utf8mb4)"),
+        ] {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::Select(sel) = &stmts[0] else {
+                panic!("select expected")
+            };
+            let restored = sel.fields[0].expr.restore_string();
+            assert_eq!(restored, expected, "{sql}");
+            assert!(!restored.contains("__"), "{sql}: {restored}");
+            parse_sql(&format!("SELECT {restored}"))
+                .unwrap_or_else(|e| panic!("{sql} -> {restored}: {e:?}"));
+        }
     }
 }

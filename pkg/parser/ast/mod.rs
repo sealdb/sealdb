@@ -6,6 +6,7 @@ pub mod cte_scope;
 pub mod ddl;
 pub mod dml;
 pub mod expressions;
+pub mod internal;
 pub mod misc;
 
 pub use ast::{ExplainFormat, ExplainStmt, Node, Statement, StmtNode};

@@ -7,10 +7,8 @@ pub mod brie_gcs;
 pub mod brie_hdfs;
 pub mod brie_s3;
 mod default_function;
-mod hint_casetest;
 pub mod import_into;
-mod integration_casetest;
-mod join_reorder_through_projection;
-mod rule_join_reorder_casetest;
 pub mod session;
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks;
 pub use session::Session;

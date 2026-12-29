@@ -1,0 +1,289 @@
+{
+  "label": "sealdb-v0.1.0-au033",
+  "port": 4002,
+  "rows": 20000,
+  "host": "MacBook-Pro-2.local",
+  "python": "Python 3.14.6",
+  "pymysql": "2.2.8",
+  "rss_marker": "",
+  "server_version": "ERROR: (1305, 'FUNCTION audit_bench.version does not exist')",
+  "load_s": 1.758,
+  "load_rows_per_s": 11376.6,
+  "queries": {
+    "select_1_roundtrip": {
+      "repeat": 200,
+      "total_ms": 68.596,
+      "mean_ms": 0.343,
+      "median_ms": 0.3259,
+      "p95_ms": 0.4254,
+      "min_ms": 0.3145,
+      "max_ms": 0.5877,
+      "qps": 2915.64,
+      "sample_value": "(('1',),)"
+    },
+    "point_select_pk": {
+      "repeat": 500,
+      "total_ms": 566.412,
+      "mean_ms": 1.1328,
+      "median_ms": 1.096,
+      "p95_ms": 1.4033,
+      "min_ms": 1.039,
+      "max_ms": 2.034,
+      "qps": 882.75,
+      "sample_value": "(('3649', '648', '648xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    "update_pk": {
+      "repeat": 200,
+      "total_ms": 8597.893,
+      "mean_ms": 42.9895,
+      "median_ms": 42.2834,
+      "p95_ms": 45.0589,
+      "min_ms": 40.7635,
+      "max_ms": 86.0463,
+      "qps": 23.26,
+      "sample_value": "None"
+    },
+    "index_range_count": {
+      "repeat": 30,
+      "total_ms": 94.684,
+      "mean_ms": 3.1561,
+      "median_ms": 2.9609,
+      "p95_ms": 3.9593,
+      "min_ms": 2.852,
+      "max_ms": 5.5428,
+      "qps": 316.84,
+      "sample_value": "(('2020', '303022'),)"
+    },
+    "index_eq_lookup": {
+      "repeat": 50,
+      "total_ms": 88.034,
+      "mean_ms": 1.7607,
+      "median_ms": 1.6544,
+      "p95_ms": 2.085,
+      "min_ms": 1.5847,
+      "max_ms": 2.3792,
+      "qps": 567.96,
+      "sample_value": "(('501', '500'), ('1501', '500'), ('2501', '500'), ('3501', '500'), ('4501', '500'), ('5501', '500'), ('6501', '500'), ("
+    },
+    "full_scan_agg": {
+      "repeat": 10,
+      "total_ms": 286.316,
+      "mean_ms": 28.6316,
+      "median_ms": 28.6251,
+      "p95_ms": 29.5004,
+      "min_ms": 27.9517,
+      "max_ms": 29.5004,
+      "qps": 34.93,
+      "sample_value": "(('20000', '9990200'),)"
+    },
+    "group_by": {
+      "repeat": 10,
+      "total_ms": 226.583,
+      "mean_ms": 22.6583,
+      "median_ms": 22.6198,
+      "p95_ms": 23.0681,
+      "min_ms": 22.1781,
+      "max_ms": 23.0681,
+      "qps": 44.13,
+      "sample_value": "(('0', '20'), ('1', '20'), ('2', '20'), ('3', '20'), ('4', '20'), ('5', '20'), ('6', '20'), ('7', '20'), ('8', '19'), ('"
+    },
+    "order_by_limit": {
+      "repeat": 20,
+      "total_ms": 207.812,
+      "mean_ms": 10.3906,
+      "median_ms": 10.288,
+      "p95_ms": 11.2105,
+      "min_ms": 9.9722,
+      "max_ms": 11.2105,
+      "qps": 96.24,
+      "sample_value": "(('1', '0'), ('1001', '0'), ('2001', '0'), ('3001', '0'), ('4001', '0'), ('5001', '0'), ('6001', '0'), ('7001', '0'), ('"
+    },
+    "hash_join": {
+      "repeat": 10,
+      "total_ms": 476.569,
+      "mean_ms": 47.6569,
+      "median_ms": 47.393,
+      "p95_ms": 50.4678,
+      "min_ms": 45.9465,
+      "max_ms": 50.4678,
+      "qps": 20.98,
+      "sample_value": "(('20000',),)"
+    },
+    "in_subquery": {
+      "repeat": 10,
+      "total_ms": 418.495,
+      "mean_ms": 41.8495,
+      "median_ms": 41.6179,
+      "p95_ms": 44.1063,
+      "min_ms": 40.4012,
+      "max_ms": 44.1063,
+      "qps": 23.9,
+      "sample_value": "(('20000',),)"
+    },
+    "insert_autocommit": {
+      "repeat": 200,
+      "total_ms": 225.269,
+      "mean_ms": 1.1263,
+      "median_ms": 1.0952,
+      "p95_ms": 1.4133,
+      "min_ms": 1.028,
+      "max_ms": 1.7782,
+      "qps": 887.83,
+      "sample_value": "None"
+    },
+    "concurrent_point_8t": {
+      "threads": 8,
+      "elapsed_s": 2.009,
+      "queries": 2663,
+      "errors": 0,
+      "qps": 1325.5
+    }
+  },
+  "explain": {
+    "point": [
+      [
+        "Point_Get_1",
+        "1.00",
+        "root",
+        "table:sbtest",
+        "handle:1"
+      ]
+    ],
+    "range": [
+      [
+        "StreamAgg_1",
+        "1.00",
+        "root",
+        "",
+        "funcs:count(Column#6)->Column#4"
+      ],
+      [
+        "└─IndexReader_2",
+        "1.00",
+        "root",
+        "",
+        "index:StreamAgg_3"
+      ],
+      [
+        "  └─StreamAgg_3",
+        "1.00",
+        "cop[tikv]",
+        "",
+        "funcs:count(1)->Column#6"
+      ],
+      [
+        "    └─IndexRangeScan_4",
+        "250.00",
+        "cop[tikv]",
+        "table:sbtest, index:idx_k(k)",
+        "range:[100,200], keep order:false, stats:pseudo"
+      ]
+    ],
+    "full_scan": [
+      [
+        "StreamAgg_1",
+        "1.00",
+        "root",
+        "",
+        "funcs:count(Column#12)->Column#4"
+      ],
+      [
+        "└─TableReader_2",
+        "1.00",
+        "root",
+        "",
+        "data:StreamAgg_3"
+      ],
+      [
+        "  └─StreamAgg_3",
+        "1.00",
+        "cop[tikv]",
+        "",
+        "funcs:count(1)->Column#12"
+      ],
+      [
+        "    └─TableFullScan_4",
+        "10000.00",
+        "cop[tikv]",
+        "table:sbtest",
+        "keep order:false, stats:pseudo"
+      ]
+    ],
+    "join": [
+      [
+        "HashAgg_1",
+        "1.00",
+        "root",
+        "",
+        "funcs:count(1)->Column#6"
+      ],
+      [
+        "└─HashJoin_2",
+        "12500.00",
+        "root",
+        "",
+        "inner join, equal:[eq(audit_bench.sbtest.k, audit_bench.dim.id)]"
+      ],
+      [
+        "  ├─TableReader_3(Build)",
+        "10000.00",
+        "root",
+        "",
+        "data:TableFullScan_4"
+      ],
+      [
+        "  │ └─TableFullScan_4",
+        "10000.00",
+        "cop[tikv]",
+        "table:d",
+        "keep order:false, stats:pseudo"
+      ],
+      [
+        "  └─TableReader_5(Probe)",
+        "10000.00",
+        "root",
+        "",
+        "data:TableFullScan_6"
+      ],
+      [
+        "    └─TableFullScan_6",
+        "10000.00",
+        "cop[tikv]",
+        "table:s",
+        "keep order:false, stats:pseudo"
+      ]
+    ],
+    "order_by": [
+      [
+        "Limit_1",
+        "10.00",
+        "root",
+        "",
+        "offset:0, count:10"
+      ],
+      [
+        "└─IndexReader_2",
+        "10.00",
+        "root",
+        "",
+        "index:Limit_3"
+      ],
+      [
+        "  └─Limit_3",
+        "10.00",
+        "cop[tikv]",
+        "",
+        "offset:0, count:10"
+      ],
+      [
+        "    └─IndexFullScan_4",
+        "10.00",
+        "cop[tikv]",
+        "table:sbtest, index:idx_k(k)",
+        "keep order:true, stats:pseudo"
+      ]
+    ]
+  },
+  "rss_kb_end": null,
+  "finished_at": "2026-12-29T23:22:26+0800"
+}

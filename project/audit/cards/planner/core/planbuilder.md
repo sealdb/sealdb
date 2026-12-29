@@ -1,0 +1,75 @@
+# 审计卡：pkg/planner/core/planbuilder.rs
+
+- **包/层级**：T1 · `sealdb-planner`（core）
+- **审计日期**：2026-12-29
+- **审计人**：agent（E1 精读 + E2 扫描，Phase 2 / Wave 1）
+- **抽样依据**：文件大小（63,946 行，Top 2）、风险信号（16 个 ≥300 行函数、47 处 `SEALDB_*`、3 处 `__sealdb` 合成符号）
+- **关联账本**：AU-003, AU-005, AU-006, AU-007
+
+> 说明：本文件体量极大（63,946 行 / 1,025 个 `fn`），本卡为 **Wave 1 首轮定向精读**（风险信号路径 + 规划主入口），非全文件逐行覆盖；完整对照卡将在 Wave 1 后续或拆分到子卡补充。
+
+## 1. 上游对照
+
+| 项 | TiDB v8.5.8 | SealDB |
+|---|---|---|
+| 入口文件 | `pkg/planner/core/planbuilder.go` + `optimizer.go` + `rule_*.go` | `pkg/planner/core/planbuilder.rs`（单文件，含规则编排与大量算子构造） |
+| 行数（非测试） | TiDB 对应职责分散在多个包/文件 | 63,946 行（单文件，占 `pkg/planner/core` 相当大比例） |
+| 关键类型 | `PlanBuilder`、`LogicalPlan`、`base.LogicalPlan` | `PhysicalPlan`（直接构造物理计划）、`SelectStmt` 等 AST |
+| 关键函数 | `buildSelect` → logical plan → `optimize`（Cascades）→ `physicalOptimize` | `build_select` 主链（单函数/整文件内长流程：规则依次 inline 调用；`maybe_optimize("select")` 在 :1620） |
+| 调用链 | `session → planner.Build → logical optimize rules → Cascades → physical plan → executor builder` | `session → planbuilder 构造 PhysicalPlan → 内联 RBO 规则序列 → executor builder`（Cascades 分支为空壳，见 `cascades/optimize.md`） |
+
+## 2. 结构与算法对照
+
+| 维度 | TiDB 做法 | SealDB 做法 | 判定 | 说明 |
+|---|---|---|---|---|
+| 数据结构 | 逻辑计划 + 表达式树 + 代价/统计属性 | 直接构造 `PhysicalPlan` 枚举；部分节点用 `est_rows` 等展示字段 | S1/S2 | 逻辑层缺失使规则组合与代价模型扩展受限 |
+| 主流程/控制流 | 分阶段：rule-based logical opt → Cascades → physical impl | 单函数内串联 RBO 规则：`push_limit_into_cop` :1595、`refresh_having_agg_est` :1607、`sort_above_subquery_projection` :1614、`finalize_recursive_lateral_cte_output` :1617、`fix_leading_hash_join_shape` :1634 等 | S2 | 规则顺序硬编码在 builder，无规则注册表/代价比较 |
+| 错误分支 | 规则失败上报/回退 | 大量 `Option`/`?` 回退；env 开关可绕过部分逻辑 | S1/S2 | 见 §4 |
+| 边界语义 | 语义由通用规则保证 | 存在按表/列/语句形态的特化修正（`fix_*`、`patch_*`、`*_shape` 等函数名） | S2 | 部分为对齐 TiDB 展示形状的定向修补 |
+| 算法复杂度 | 规则遍历 + memo DP 搜索（CBO） | 线性规则序列 + 模式特化 | S2 | 无 CBO 搜索（AU-003） |
+
+### 2.1 关键信号核实（E1/E2）
+
+- **规模**：63,946 行 / 1,025 个 `fn`；多个函数 ≥300 行（扫描器口径 16 个）。单文件承载 plan builder + 规则编排 + 多种 `fix_*` 形状修补。
+- **Cascades 接入**：:1619-1620 注释 `Optional Cascades identity pass (SEALDB_CASCADES=1); RBO plan kept.`，调用 `let _ = crate::cascades::maybe_optimize("select")?;` —— 结果被丢弃，计划仍为 RBO 产物。
+- **行为型环境变量开关**（非调试打印，改变规划结果）：
+  - `SEALDB_NO_TEMPBAIL` :30836 —— 跳过 temporary table 禁用 IndexMerge 的规则；
+  - `SEALDB_NO_RESIDSPLIT` :30979 —— 残留条件不拆分到 root Selection；
+  - `SEALDB_NO_GATE` :31008 —— 跳过自动 index merge 的索引数量门控。
+  这些开关在正常生产环境默认关闭（走带门控路径），但属于未文档化的行为旁路，且暗示规则仍有对齐调试依赖。
+- **其余 44 处 `SEALDB_*`**：基本为 `SEALDB_DEBUG_*` 调试打印（如 `SEALDB_DEBUG_PLAN`、`SEALDB_DEBUG_MV`、`SEALDB_DEBUG_IM`），在规划热路径中直接 `std::env::var(...)` 检查（每次规划/每次调用一次，非逐行，但污染生产路径）。
+- **`__sealdb` 合成符号**：扫描命中 3 处；其中一处位于 `explain_table_schema(...).unwrap_or_else(sealdb_expression::current_db_name)` :21253 的展示名拼接（S1），其余需后续子卡定位。
+
+## 3. 性能设计评述（非语言本身）
+
+- **算法/数据结构**：无 Cascades DP 搜索、无代价模型驱动的 access path/join 选择；为规则序列 + 形态特化。复杂查询的计划质量可能显著低于 TiDB CBO。
+- **执行模型**：规划阶段单遍构造 `PhysicalPlan`，无逻辑→物理转换开销（快），但以计划最优性为代价；规则应用内联，难以做多规则互斥/代价比较。
+- **资源与退化风险**：
+  - 单文件 63,946 行、1,025 函数，编译/维护/冲突成本高；
+  - 热路径读取 `SEALDB_DEBUG_*` 环境变量（每个 plan 构造多次 `var` 系统调用），在高并发点查下是可观的固定开销（Phase 4 可量化）；
+  - 规则无注册/优先级机制，新增能力易侵入主流程。
+- **实测证据**：待 Phase 4（TPC-H / sysbench 点查 + `perf`/profile 对比）。
+
+## 4. 简化与模拟账本
+
+| 发现 | 位置 | 分类 | 严重度 | 证据等级 |
+|---|---|---|---|---|
+| 单文件 63,946 行 / 1,025 函数承担规划主流程与大量定向修补 | `planbuilder.rs` 全文 | S2 / D11,D12 | P2 | E1+E2 |
+| Cascades 调用结果被丢弃，生产走 RBO（与 AU-003 同源） | `planbuilder.rs:1619-1620` | S2 / D3,D4 | P1 | E1 |
+| 行为型 env 开关 `SEALDB_NO_TEMPBAIL` / `SEALDB_NO_RESIDSPLIT` / `SEALDB_NO_GATE` | `planbuilder.rs:30836,30979,31008` | S2 / D8,D11 | P2 | E1 |
+| 47 处 `SEALDB_*` 读取（多数 `SEALDB_DEBUG_*`）位于规划路径 | `planbuilder.rs`（见 §2.1） | S1 / D11,D7 | P3 | E2+E1（抽样） |
+
+## 5. 结论
+
+- **模块结论**：`simplified`
+- **置信度**：中（主入口、Cascades 接入、env 开关已 E1 确认；63,946 行未逐行覆盖，`fix_*` 修补对计划正确性的影响待拆分子卡）
+- **未覆盖分支 / 下一步**：
+  1. 拆分 Wave 1 后续子卡：`build_select` 主链、IndexMerge 选择 :30800-31050、join 优化/重排调用点、`fix_*` 形状修补清单。
+  2. 统计与 TiDB `planbuilder.go` / `optimizer.go` / `rule_*.go` 的规则覆盖对照表。
+  3. Phase 4 量化规划路径 `env::var` 开销与 RBO 计划退化案例。
+
+## 6. 修复记录（2026-12-30，AU-006 / AU-007 / AU-010 / AU-011）
+
+- 已删除全部规划热路径 `SEALDB_DEBUG_*`/`SEALDB_DBG_*`/`SEALDB_*_DEBUG` 读取与 stderr 打印（含 `SEALDB_DEBUG_MV`/`IM`/`IM2`/`SORT`/`FOLD`/`PLAN`/`SETOP`/`MEP`/`CAST`/`IDS`/`COERCE`/`GC`/`EXPRJOIN`/`REPART`/`PROJ`/`SCHEMA`/`HINT`/`COL`/`TZ`/`CORR`/`UNION`/`SEMI_INDEX` 等）。
+- 已删除行为型 env 旁路：`SEALDB_NO_TEMPBAIL`、`SEALDB_NO_RESIDSPLIT`、`SEALDB_NO_GATE`（AU-006）、`SEALDB_NO_IMWARN`；IndexMerge 门控/残留条件拆分/临时表回退固定走生产默认路径。
+- AU-003 的 Cascades 假入口与 `SEALDB_CASCADES` 已在 ADR-0012 中移除；`planbuilder.rs` 不再读取上述环境变量。AU-005 单体规模问题仍 open。

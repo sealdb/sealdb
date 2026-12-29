@@ -2353,7 +2353,7 @@ fn inner_filter_index_plan(
     // becomes an `IndexMerge` on a standalone subquery, so the semi-join build
     // side must plan the inner select the same way instead of falling back to
     // a full table scan with root `Selection`s.
-    let plan = plan.or_else(|| {
+    plan.or_else(|| {
         let hinted = select
             .text
             .to_ascii_lowercase()
@@ -2374,23 +2374,7 @@ fn inner_filter_index_plan(
             super::rule_partition_processor::PartitionPruneMode::Static,
         );
         matches!(plan, PhysicalPlan::IndexMerge { .. }).then_some(plan)
-    });
-    if std::env::var("SEALDB_DEBUG_SEMI_INDEX").is_ok() {
-        let idx = info
-            .indices
-            .iter()
-            .find(|idx| super::expr_index::has_expression_part(info, idx));
-        eprintln!(
-            "semi inner filter={} eqkey={:?} parts={:?} ranges={:?} plan={:?}",
-            filter.restore_string(),
-            filter.eq_key_const().map(|(k, v)| (k, format!("{v:?}"))),
-            idx.map(|i| super::expr_index::part_keys(info, i)),
-            idx.and_then(|i| super::access_range::index_key_ranges(info, i, &filter.split_cnf()))
-                .map(|r| r.ranges.len()),
-            plan.as_ref().map(|p| p.explain())
-        );
-    }
-    plan
+    })
 }
 
 /// `outer_col IN (SELECT inner_col FROM t [WHERE …])`.

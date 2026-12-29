@@ -3,8 +3,25 @@ use sealdb_errno::{
     ERR_LOCK_DEADLOCK, ERR_LOCK_NOWAIT, ERR_LOCK_WAIT_TIMEOUT, ERR_UNKNOWN_FUNCTION, Error, Result,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
+
+/// Committed version chains keyed by user key. Shared between the store and
+/// every transaction: a transaction reads its snapshot by filtering this map
+/// on `commit_ts` / `commit_millis` instead of deep-cloning it at begin.
+type DataMap = BTreeMap<Vec<u8>, Vec<VersionedValue>>;
+
+/// How a transaction projects its snapshot out of the shared version chains.
+#[derive(Clone, Copy)]
+enum SnapshotMode {
+    /// Repeatable Read at `read_ts` (also Read Committed after a
+    /// `refresh_snapshot`, which advances `read_ts`).
+    ReadTs,
+    /// `AS OF TIMESTAMP` stale read pinned at a wall clock (unix millis).
+    StaleMillis { millis: u64, max_ts: u64 },
+    /// Stale read pinned at a logical timestamp (`tidb_external_ts`).
+    StaleTs(u64),
+}
 
 #[derive(Clone, Default)]
 struct VersionedValue {
@@ -50,7 +67,6 @@ impl KeyLock {
 #[derive(Default)]
 struct Store {
     next_ts: u64,
-    data: BTreeMap<Vec<u8>, Vec<VersionedValue>>,
     locks: HashMap<Vec<u8>, KeyLock>,
     /// Waiter start_ts → lock-holder start_ts (wait-for graph).
     wait_for: HashMap<u64, HashSet<u64>>,
@@ -59,6 +75,9 @@ struct Store {
 #[derive(Clone)]
 pub struct MemStorage {
     store: Arc<Mutex<Store>>,
+    /// Committed version chains, guarded separately from `store` so
+    /// concurrent snapshot readers share it without cloning (AU-033).
+    data: Arc<RwLock<DataMap>>,
     wait: Arc<Condvar>,
 }
 
@@ -66,6 +85,7 @@ impl Default for MemStorage {
     fn default() -> Self {
         Self {
             store: Arc::new(Mutex::new(Store::default())),
+            data: Arc::new(RwLock::new(DataMap::new())),
             wait: Arc::new(Condvar::new()),
         }
     }
@@ -82,10 +102,11 @@ impl MemStorage {
         let start_ts = store.next_ts;
         Ok(Box::new(MemTransaction {
             store: Arc::clone(&self.store),
+            data: Arc::clone(&self.data),
             wait: Arc::clone(&self.wait),
             start_ts,
             read_ts: start_ts,
-            snapshot: store.data.clone(),
+            mode: SnapshotMode::ReadTs,
             writes: BTreeMap::new(),
             deletes: HashSet::new(),
             locked: HashSet::new(),
@@ -95,24 +116,24 @@ impl MemStorage {
         }))
     }
 
-    /// Stale-read snapshot: keep only versions committed before `unix_millis`.
-    /// Millisecond-resolution commits at exactly the stale timestamp stay
-    /// invisible, matching TiDB's TSO ordering (`ts = ms << 18 | logical`).
+    /// Stale-read snapshot: only versions committed before `unix_millis`
+    /// are visible. Millisecond-resolution commits at exactly the stale
+    /// timestamp stay invisible, matching TiDB's TSO ordering
+    /// (`ts = ms << 18 | logical`).
     fn begin_stale(&self, unix_millis: u64) -> Result<Box<dyn Transaction>> {
         let mut store = self.store.lock().expect("mem kv");
         store.next_ts += 1;
         let start_ts = store.next_ts;
-        let mut snapshot = store.data.clone();
-        for versions in snapshot.values_mut() {
-            versions.retain(|v| v.commit_millis < unix_millis && v.commit_ts <= start_ts);
-        }
-        snapshot.retain(|_, versions| !versions.is_empty());
         Ok(Box::new(MemTransaction {
             store: Arc::clone(&self.store),
+            data: Arc::clone(&self.data),
             wait: Arc::clone(&self.wait),
             start_ts,
             read_ts: start_ts,
-            snapshot,
+            mode: SnapshotMode::StaleMillis {
+                millis: unix_millis,
+                max_ts: start_ts,
+            },
             writes: BTreeMap::new(),
             deletes: HashSet::new(),
             locked: HashSet::new(),
@@ -129,17 +150,13 @@ impl MemStorage {
         let mut store = self.store.lock().expect("mem kv");
         store.next_ts += 1;
         let start_ts = store.next_ts;
-        let mut snapshot = store.data.clone();
-        for versions in snapshot.values_mut() {
-            versions.retain(|v| v.commit_ts <= ts);
-        }
-        snapshot.retain(|_, versions| !versions.is_empty());
         Ok(Box::new(MemTransaction {
             store: Arc::clone(&self.store),
+            data: Arc::clone(&self.data),
             wait: Arc::clone(&self.wait),
             start_ts,
             read_ts: start_ts,
-            snapshot,
+            mode: SnapshotMode::StaleTs(ts.min(start_ts)),
             writes: BTreeMap::new(),
             deletes: HashSet::new(),
             locked: HashSet::new(),
@@ -191,12 +208,15 @@ struct Savepoint {
 /// wait-for cycle (errno 1213).
 struct MemTransaction {
     store: Arc<Mutex<Store>>,
+    /// Shared committed version chains; the snapshot is a read-time filter
+    /// (`read_ts` / `mode`) rather than a private deep clone.
+    data: Arc<RwLock<DataMap>>,
     wait: Arc<Condvar>,
     start_ts: u64,
     /// Read timestamp for snapshot reads. `READ COMMITTED` advances it per
     /// statement (`refresh_snapshot`); write-conflict checks keep `start_ts`.
     read_ts: u64,
-    snapshot: BTreeMap<Vec<u8>, Vec<VersionedValue>>,
+    mode: SnapshotMode,
     writes: BTreeMap<Vec<u8>, Vec<u8>>,
     deletes: HashSet<Vec<u8>>,
     locked: HashSet<Vec<u8>>,
@@ -209,7 +229,7 @@ struct MemTransaction {
 
 impl MemTransaction {
     fn latest_value(
-        store: &Store,
+        data: &DataMap,
         writes: &BTreeMap<Vec<u8>, Vec<u8>>,
         deletes: &HashSet<Vec<u8>>,
         key: &[u8],
@@ -220,7 +240,21 @@ impl MemTransaction {
         if let Some(v) = writes.get(key) {
             return Some(v.clone());
         }
-        store.data.get(key).and_then(|v| latest_committed(v))
+        data.get(key).and_then(|v| latest_committed(v))
+    }
+
+    /// Project this transaction's snapshot view out of one key's version
+    /// chain. Equivalent to filtering a private clone at begin time.
+    fn visible_in(&self, versions: &[VersionedValue]) -> Option<Vec<u8>> {
+        match self.mode {
+            SnapshotMode::ReadTs => value_at(versions, self.read_ts),
+            SnapshotMode::StaleMillis { millis, max_ts } => versions
+                .iter()
+                .rev()
+                .find(|v| v.commit_millis < millis && v.commit_ts <= max_ts)
+                .and_then(|v| v.value.clone()),
+            SnapshotMode::StaleTs(ts) => value_at(versions, ts),
+        }
     }
 
     /// Current-read scan used by optimistic locking reads: latest committed
@@ -228,8 +262,8 @@ impl MemTransaction {
     fn scan_latest(&self, start: &[u8], end: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut out = BTreeMap::new();
         {
-            let store = self.store.lock().expect("mem kv");
-            for (k, versions) in store.data.range(start.to_vec()..end.to_vec()) {
+            let data = self.data.read().expect("mem kv");
+            for (k, versions) in data.range(start.to_vec()..end.to_vec()) {
                 if self.deletes.contains(k) {
                     continue;
                 }
@@ -256,9 +290,8 @@ impl MemTransaction {
         if let Some(v) = self.writes.get(key) {
             return Some(v.clone());
         }
-        self.snapshot
-            .get(key)
-            .and_then(|versions| value_at(versions, self.read_ts))
+        let data = self.data.read().expect("mem kv");
+        data.get(key).and_then(|versions| self.visible_in(versions))
     }
 
     fn lock_wait_timeout() -> Duration {
@@ -454,9 +487,9 @@ impl MemTransaction {
         wait: LockWait,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut keys = {
-            let store = self.store.lock().expect("mem kv");
+            let data = self.data.read().expect("mem kv");
             let mut keys = Vec::new();
-            for (k, versions) in store.data.range(start.to_vec()..end.to_vec()) {
+            for (k, versions) in data.range(start.to_vec()..end.to_vec()) {
                 if self.deletes.contains(k) {
                     continue;
                 }
@@ -476,8 +509,8 @@ impl MemTransaction {
             if !self.lock_key(&key, exclusive, wait)? {
                 continue;
             }
-            let store = self.store.lock().expect("mem kv");
-            if let Some(value) = Self::latest_value(&store, &self.writes, &self.deletes, &key) {
+            let data = self.data.read().expect("mem kv");
+            if let Some(value) = Self::latest_value(&data, &self.writes, &self.deletes, &key) {
                 out.push((key, value));
             }
         }
@@ -522,36 +555,38 @@ impl Transaction for MemTransaction {
     }
 
     fn scan(&mut self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut out = Vec::new();
-        for (k, versions) in self.snapshot.range(start.to_vec()..end.to_vec()) {
-            if self.deletes.contains(k) {
-                continue;
-            }
-            let value = self
-                .writes
-                .get(k)
-                .cloned()
-                .or_else(|| value_at(versions, self.read_ts));
-            if let Some(value) = value {
-                out.push((k.clone(), value));
+        let mut out = BTreeMap::new();
+        {
+            let data = self.data.read().expect("mem kv");
+            for (k, versions) in data.range(start.to_vec()..end.to_vec()) {
+                if self.deletes.contains(k) {
+                    continue;
+                }
+                let value = self
+                    .writes
+                    .get(k)
+                    .cloned()
+                    .or_else(|| self.visible_in(versions));
+                if let Some(value) = value {
+                    out.insert(k.clone(), value);
+                }
             }
         }
         for (k, v) in self.writes.range(start.to_vec()..end.to_vec()) {
-            if !out.iter().any(|(ek, _)| ek == k) {
-                out.push((k.clone(), v.clone()));
+            if !self.deletes.contains(k) {
+                out.insert(k.clone(), v.clone());
             }
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(out)
+        Ok(out.into_iter().collect())
     }
 
     fn scan_first(&mut self, start: &[u8], end: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         if end <= start {
             return Ok(None);
         }
-        let snapshot_first =
-            self.snapshot
-                .range(start.to_vec()..end.to_vec())
+        let snapshot_first = {
+            let data = self.data.read().expect("mem kv");
+            data.range(start.to_vec()..end.to_vec())
                 .find_map(|(k, versions)| {
                     if self.deletes.contains(k) {
                         return None;
@@ -560,9 +595,10 @@ impl Transaction for MemTransaction {
                         .writes
                         .get(k)
                         .cloned()
-                        .or_else(|| value_at(versions, self.read_ts));
+                        .or_else(|| self.visible_in(versions));
                     value.map(|value| (k.clone(), value))
-                });
+                })
+        };
         let write_first = self
             .writes
             .range(start.to_vec()..end.to_vec())
@@ -583,9 +619,10 @@ impl Transaction for MemTransaction {
     }
 
     fn scan_snapshot(&mut self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let data = self.data.read().expect("mem kv");
         let mut out = Vec::new();
-        for (k, versions) in self.snapshot.range(start.to_vec()..end.to_vec()) {
-            if let Some(value) = value_at(versions, self.read_ts) {
+        for (k, versions) in data.range(start.to_vec()..end.to_vec()) {
+            if let Some(value) = self.visible_in(versions) {
                 out.push((k.clone(), value));
             }
         }
@@ -622,14 +659,14 @@ impl Transaction for MemTransaction {
             self.for_update.insert(key.to_vec());
             // Locking reads return the latest committed version even inside
             // an optimistic transaction's repeatable-read snapshot.
-            let store = self.store.lock().expect("mem kv");
-            return Ok(Self::latest_value(&store, &self.writes, &self.deletes, key));
+            let data = self.data.read().expect("mem kv");
+            return Ok(Self::latest_value(&data, &self.writes, &self.deletes, key));
         }
         if !self.lock_key(key, lock == RowLock::Exclusive, wait)? {
             return Ok(None);
         }
-        let store = self.store.lock().expect("mem kv");
-        Ok(Self::latest_value(&store, &self.writes, &self.deletes, key))
+        let data = self.data.read().expect("mem kv");
+        Ok(Self::latest_value(&data, &self.writes, &self.deletes, key))
     }
 
     fn scan_locked(
@@ -678,7 +715,10 @@ impl Transaction for MemTransaction {
     }
 
     fn commit(&mut self) -> Result<()> {
+        // Lock order: `store` (timestamps / row locks) then `data` (version
+        // chains). Readers only take `data`, so they never invert it.
         let mut store = self.store.lock().expect("mem kv");
+        let mut data = self.data.write().expect("mem kv");
         for key in self
             .writes
             .keys()
@@ -688,7 +728,7 @@ impl Transaction for MemTransaction {
             if self.locked.contains(key) {
                 continue;
             }
-            if let Some(current) = store.data.get(key).and_then(|versions| versions.last())
+            if let Some(current) = data.get(key).and_then(|versions| versions.last())
                 && current.commit_ts > self.start_ts
             {
                 return Err(super::kv::write_conflict_error(
@@ -701,19 +741,20 @@ impl Transaction for MemTransaction {
         let commit_ts = store.next_ts;
         let commit_millis = now_millis();
         for k in std::mem::take(&mut self.deletes) {
-            store.data.entry(k).or_default().push(VersionedValue {
+            data.entry(k).or_default().push(VersionedValue {
                 commit_ts,
                 commit_millis,
                 value: None,
             });
         }
         for (k, v) in std::mem::take(&mut self.writes) {
-            store.data.entry(k).or_default().push(VersionedValue {
+            data.entry(k).or_default().push(VersionedValue {
                 commit_ts,
                 commit_millis,
                 value: Some(v),
             });
         }
+        drop(data);
         for key in self.locked.drain() {
             Self::release_one(&mut store, self.start_ts, &key);
         }
@@ -797,7 +838,7 @@ impl Transaction for MemTransaction {
         let mut store = self.store.lock().expect("mem kv");
         store.next_ts += 1;
         self.read_ts = store.next_ts;
-        self.snapshot = store.data.clone();
+        self.mode = SnapshotMode::ReadTs;
         Ok(())
     }
 }
@@ -999,6 +1040,117 @@ mod tests {
             deadlock(&ra) || deadlock(&rb),
             "expected a deadlock, got {ra:?} {rb:?}"
         );
+    }
+
+    #[test]
+    fn test_shared_version_chain_snapshot_isolation() {
+        let storage = MemStorage::new();
+        let mut setup = storage.begin().unwrap();
+        setup.set(b"a", b"v1").unwrap();
+        setup.set(b"b", b"v1").unwrap();
+        setup.set(b"c", b"v1").unwrap();
+        setup.commit().unwrap();
+
+        // Snapshot transaction starts before later commits/deletes.
+        let mut snap = storage.begin().unwrap();
+        assert_eq!(snap.get(b"a").unwrap(), Some(b"v1".to_vec()));
+
+        let mut update = storage.begin().unwrap();
+        update.set(b"a", b"v2").unwrap();
+        update.delete(b"b").unwrap();
+        update.set(b"d", b"new").unwrap();
+        update.commit().unwrap();
+
+        // The old snapshot still sees its begin-time view over the shared map.
+        assert_eq!(snap.get(b"a").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(snap.get(b"b").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(snap.get(b"d").unwrap(), None);
+        assert_eq!(
+            snap.scan(b"", b"z").unwrap(),
+            vec![
+                (b"a".to_vec(), b"v1".to_vec()),
+                (b"b".to_vec(), b"v1".to_vec()),
+                (b"c".to_vec(), b"v1".to_vec()),
+            ]
+        );
+        assert_eq!(
+            snap.scan_first(b"", b"z").unwrap(),
+            Some((b"a".to_vec(), b"v1".to_vec()))
+        );
+
+        // Own uncommitted writes overlay the snapshot; scan_snapshot ignores them.
+        snap.set(b"e", b"own").unwrap();
+        snap.delete(b"c").unwrap();
+        assert_eq!(snap.get(b"e").unwrap(), Some(b"own".to_vec()));
+        assert_eq!(snap.get(b"c").unwrap(), None);
+        assert_eq!(
+            snap.scan(b"", b"z").unwrap(),
+            vec![
+                (b"a".to_vec(), b"v1".to_vec()),
+                (b"b".to_vec(), b"v1".to_vec()),
+                (b"e".to_vec(), b"own".to_vec()),
+            ]
+        );
+        assert_eq!(
+            snap.scan_snapshot(b"", b"z").unwrap(),
+            vec![
+                (b"a".to_vec(), b"v1".to_vec()),
+                (b"b".to_vec(), b"v1".to_vec()),
+                (b"c".to_vec(), b"v1".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_refresh_snapshot_sees_new_commit() {
+        let storage = MemStorage::new();
+        let mut setup = storage.begin().unwrap();
+        setup.set(b"k", b"v1").unwrap();
+        setup.commit().unwrap();
+
+        let mut txn = storage.begin().unwrap();
+        assert_eq!(txn.get(b"k").unwrap(), Some(b"v1".to_vec()));
+
+        let mut writer = storage.begin().unwrap();
+        writer.set(b"k", b"v2").unwrap();
+        writer.commit().unwrap();
+
+        assert_eq!(txn.get(b"k").unwrap(), Some(b"v1".to_vec()));
+        txn.refresh_snapshot().unwrap();
+        assert_eq!(txn.get(b"k").unwrap(), Some(b"v2".to_vec()));
+        assert_eq!(
+            txn.scan(b"", b"z").unwrap(),
+            vec![(b"k".to_vec(), b"v2".to_vec())]
+        );
+    }
+
+    #[test]
+    fn test_stale_read_after_delete_and_recreate() {
+        let storage = MemStorage::new();
+        let mut setup = storage.begin().unwrap();
+        setup.set(b"k", b"v1").unwrap();
+        setup.commit().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let between = now_millis();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        let mut del = storage.begin().unwrap();
+        del.delete(b"k").unwrap();
+        del.commit().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        let mut recreate = storage.begin().unwrap();
+        recreate.set(b"k", b"v3").unwrap();
+        recreate.commit().unwrap();
+
+        let mut stale = storage.begin_stale_read(between).unwrap();
+        assert_eq!(stale.get(b"k").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(
+            stale.scan(b"", b"z").unwrap(),
+            vec![(b"k".to_vec(), b"v1".to_vec())]
+        );
+        let mut latest = storage.begin().unwrap();
+        assert_eq!(latest.get(b"k").unwrap(), Some(b"v3".to_vec()));
     }
 
     #[test]

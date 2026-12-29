@@ -22,6 +22,8 @@ jobs:
           components: rustfmt, clippy
       - name: Extract integrationtest stats fixtures
         run: unzip -q -o tests/integrationtest/s.zip -d tests/integrationtest
+      - name: audit de-simulation gate
+        run: python3 project/scripts/audit_gate.py
       - name: fmt
         run: cargo fmt --all --check
       - name: clippy

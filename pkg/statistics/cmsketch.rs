@@ -40,6 +40,13 @@ impl CmSketch {
         })
     }
 
+    /// TiDB `CMSketch.MemoryUsage`: the `depth * width` counter grid, four
+    /// bytes per cell. TiDB ignores the small TopN metadata here because the
+    /// column/index TopN memory is reported separately.
+    pub fn memory_usage(&self) -> i64 {
+        (self.depth.saturating_mul(self.width).saturating_mul(4)) as i64
+    }
+
     /// TiDB `CMSketch.QueryBytes`: hash the encoded key, drop the per-row noise
     /// floor, then take the median of the remaining counters.
     pub fn query_bytes(&self, key: &[u8]) -> u64 {

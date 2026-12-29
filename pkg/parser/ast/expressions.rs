@@ -1,4 +1,5 @@
 use super::dml::{ByItem, ResultSetNode, SelectStmt};
+use super::internal;
 use crate::format::RestoreCtx;
 use crate::opcode::Op;
 use sealdb_errno::Result;
@@ -1284,6 +1285,94 @@ impl FuncCallExpr {
             ctx.write_str("')");
             return Ok(());
         }
+        // `TRIM(BOTH|LEADING|TRAILING <what> FROM <value>)` is stored as a
+        // marker call; restore the user syntax so stored/view SQL round-trips
+        // and never exposes the synthetic name (AU-008).
+        if let Some(direction) = trim_direction(&self.name)
+            && self.args.len() == 2
+        {
+            ctx.write_str("trim(");
+            ctx.write_str(direction);
+            ctx.write_str(" ");
+            self.args[1].restore(ctx)?;
+            ctx.write_str(" from ");
+            self.args[0].restore(ctx)?;
+            ctx.write_str(")");
+            return Ok(());
+        }
+        // `expr [NOT] LIKE|ILIKE pattern ESCAPE esc`.
+        if self.name.eq_ignore_ascii_case(internal::LIKE_ESCAPE) && self.args.len() == 5 {
+            let flags = int_arg(&self.args[3]);
+            let kind = int_arg(&self.args[4]);
+            let not = flags & 1 == 1;
+            let ilike = kind & 2 == 2;
+            self.args[1].restore(ctx)?;
+            ctx.write_str(match (ilike, not) {
+                (true, true) => " not ilike ",
+                (true, false) => " ilike ",
+                (false, true) => " not like ",
+                (false, false) => " like ",
+            });
+            self.args[2].restore(ctx)?;
+            ctx.write_str(" escape ");
+            return self.args[0].restore(ctx);
+        }
+        // `CHAR(args … USING charset)`.
+        if self.name.eq_ignore_ascii_case(internal::CHAR_USING)
+            && self.args.len() >= 2
+            && let Some(ExprNode::Value(v)) = self.args.last()
+            && let Datum::Bytes(charset) = &v.datum
+        {
+            ctx.write_str("char(");
+            for (i, arg) in self.args[..self.args.len() - 1].iter().enumerate() {
+                if i > 0 {
+                    ctx.write_str(", ");
+                }
+                arg.restore(ctx)?;
+            }
+            ctx.write_str(" using ");
+            ctx.write_str(&String::from_utf8_lossy(charset).to_ascii_lowercase());
+            ctx.write_str(")");
+            return Ok(());
+        }
+        // Bare `INTERVAL value unit`.
+        if internal::is_interval_function(&self.name)
+            && self.args.len() == 2
+            && let ExprNode::Value(v) = &self.args[1]
+            && let Datum::Bytes(unit) = &v.datum
+        {
+            ctx.write_str("interval ");
+            self.args[0].restore(ctx)?;
+            ctx.write_str(" ");
+            ctx.write_str(&String::from_utf8_lossy(unit).to_ascii_lowercase());
+            return Ok(());
+        }
+        // User-variable markers: `@v`, `@v := expr` and the collation carrier.
+        if self.name.eq_ignore_ascii_case(internal::VAR_COLLATION)
+            && self.args.len() == 3
+            && let Some(arg) = self.args.first()
+        {
+            return arg.restore(ctx);
+        }
+        if self.name.eq_ignore_ascii_case(internal::VAR_READ)
+            && self.args.len() == 1
+            && let ExprNode::Value(v) = &self.args[0]
+            && let Datum::Bytes(name) = &v.datum
+        {
+            ctx.write_str(&String::from_utf8_lossy(name));
+            return Ok(());
+        }
+        if self.name.eq_ignore_ascii_case(internal::VAR_ASSIGN) && self.args.len() == 2 {
+            match &self.args[0] {
+                ExprNode::Value(v) => match &v.datum {
+                    Datum::Bytes(name) => ctx.write_str(&String::from_utf8_lossy(name)),
+                    _ => self.args[0].restore(ctx)?,
+                },
+                other => other.restore(ctx)?,
+            }
+            ctx.write_str(" := ");
+            return self.args[1].restore(ctx);
+        }
         // Hidden collation-derived comparison markers restore as the original
         // `left <op> right` / `expr BETWEEN …` / `expr LIKE …` text.
         if self.name.eq_ignore_ascii_case("__STR_CMP") && self.args.len() == 4 {
@@ -1414,6 +1503,31 @@ impl FuncCallExpr {
         }
         ctx.write_str(")");
         Ok(())
+    }
+}
+
+/// Direction word of a synthetic directional `TRIM` marker call.
+fn trim_direction(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case(internal::TRIM_BOTH) {
+        Some("both")
+    } else if name.eq_ignore_ascii_case(internal::TRIM_LEADING) {
+        Some("leading")
+    } else if name.eq_ignore_ascii_case(internal::TRIM_TRAILING) {
+        Some("trailing")
+    } else {
+        None
+    }
+}
+
+/// Integer literal argument of a synthetic marker call (0 when absent).
+fn int_arg(expr: &ExprNode) -> i64 {
+    match expr {
+        ExprNode::Value(v) => match v.datum {
+            Datum::I64(n) => n,
+            Datum::U64(n) => n as i64,
+            _ => 0,
+        },
+        _ => 0,
     }
 }
 

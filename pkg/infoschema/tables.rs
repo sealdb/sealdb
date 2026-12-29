@@ -1848,7 +1848,7 @@ fn data_and_index_length(
 /// TiDB `StatsTableRowCache.EstimateDataLength` for `information_schema.tables`:
 /// a partitioned table's rows and data live under its partitions, while GLOBAL
 /// indexes are charged at the table level.
-fn estimate_row_lengths(
+pub fn estimate_row_lengths(
     info: &TableInfo,
     stats: Option<&sealdb_statistics::table::Table>,
 ) -> (u64, u64, u64, u64) {

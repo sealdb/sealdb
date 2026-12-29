@@ -21,3 +21,9 @@ snap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[features]
+test-hooks = []
+# Compiles the Cascades reference scaffold (pkg/planner/cascades) outside crate
+# tests. Production builds are RBO-only (ADR-0012).
+cascades-scaffold = []

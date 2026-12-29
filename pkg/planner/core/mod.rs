@@ -1,15 +1,9 @@
 pub mod access_range;
 pub mod apply;
 pub mod blacklist;
+pub mod cop_pushdown;
 pub mod cte;
 pub mod explain;
-pub mod explain_cascades_integration;
-pub mod explain_index_casetest;
-pub mod explain_join_reorder2;
-pub mod explain_physical_plan;
-pub mod explain_planner_integration;
-pub mod explain_planner_issue;
-pub mod explain_tpch;
 pub mod expr_index;
 pub mod foreign_key;
 pub mod memtable_extractor;
@@ -33,6 +27,8 @@ pub mod rule_partition_processor;
 pub mod rule_predicate_push_down;
 pub mod rule_result_reorder;
 pub mod rule_semi_join;
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks;
 pub mod union;
 pub mod window;
 

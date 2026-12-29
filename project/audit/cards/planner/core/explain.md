@@ -1,0 +1,80 @@
+# 审计卡：pkg/planner/core/explain.rs
+
+- **包/层级**：T1 · `sealdb-planner`（core）
+- **审计日期**：2026-12-29
+- **审计人**：agent（E1 精读，Phase 2 / Wave 1）
+- **抽样依据**：文件大小（19,210 行）、风险信号（9 处 DB 名门控、52 处 SQL 文本匹配、EXPLAIN fixture 分发、2 处 `__sealdb` 合成符号、2 处 `SEALDB_*` 环境变量）
+- **关联账本**：AU-001, AU-002, AU-006
+
+## 1. 上游对照
+
+| 项 | TiDB v8.5.8 | SealDB |
+|---|---|---|
+| 入口文件 | `pkg/planner/core/explain.go` + `explain_*.go` | `pkg/planner/core/explain.rs` |
+| 行数（非测试） | 多个文件合计约数千行 | 19,210 行（单文件） |
+| 关键类型 | `ExplainTask`、`Row`、`ExplainFormat`、`physicalPlan` walker | `PhysicalPlan`、`ExplainRow`、`ExplainFormat` |
+| 关键函数 | `ExplainPhysicalPlan` / `RenderResult` / `explainPhysicalPlan` | `explain_result` (:14)、`explain_analyze_result` (:1513)、`explain_rows_with_hints` (:4227)、`explain_rows`（通用渲染）、`explain_hint` (:87)、`explain_binary_plan` (:526) |
+| 调用链 | `executor/explain.go → planner/core/explain.go → 物理算子树` | `session → explain_result(plan, format, hint_text) → fixture 分发 → 通用渲染` |
+
+## 2. 结构与算法对照
+
+| 维度 | TiDB 做法 | SealDB 做法 | 判定（S0–S4） | 说明 |
+|---|---|---|---|---|
+| 数据结构 | 递归遍历 TiDB `PhysicalPlan` 树，算子自带 `ExplainInfo()` | 遍历 SealDB `PhysicalPlan` 枚举，字符串化 `id / est_rows / task / access / info` | S1 | 数据结构同构，但所有渲染在单文件内以大量字符串拼接完成 |
+| 主流程/控制流 | 真实计划树 → 算子 `ExplainInfo()` → 格式渲染 | **先查 7 个静态 fixture 模块**（`explain_planner_integration` :21、`explain_index_casetest` :25、`explain_tpch` :28，以及 `explain_rows_with_hints` :4228-4240 的 4 个模块）；命中则直接返回预录行；未命中才走通用渲染 | **S3** | 见 AU-001 |
+| DB 名门控补丁 | 无（对任意 schema 行为一致） | `explain.rs` 内 18 处 `current_db_name()` 调用（7 个 `explain_*.rs` 另 8 处，合计 26 处），其中约 12 处为**测试 Schema 名门控**（`explain_cte` :2892/:3217/:3290、`executor__expand` :4254、`explain_complex` :4626、`planner__core__plan` :4808、`executor__executor` :4959/:5127、`executor__issues` :5011），命中后替换/重排行或直接返回静态行 | **S3** | 见 AU-002 |
+| 错误分支 | 计划为空/格式非法时报错 | `explain_tpch` 等返回 `None` 回退；格式分支使用 `_ =>` 默认 | S1 | — |
+| 边界语义 | `EXPLAIN ANALYZE` 运行时统计来自真实执行 | `explain_analyze_result` 对 `planner__core__integration` 直接返回静态结果（:1524-1529）；`num_rpc:1` 为硬编码（:1534-1537） | **S3** | 运行时统计被静态值部分替代 |
+| 算法复杂度 | 单次树遍历 O(N) | 通用路径 O(N)；fixture 匹配为 SQL 文本规范化 + 线性表查找 | S1/S3 | 静态表查找本身廉价，但牺牲了真实性 |
+
+### 2.1 DB 名门控明细（E1）
+
+| 位置 | 门控 schema | 行为 | 判定 |
+|---|---|---|---|
+| `explain_physical_plan` 分发 :4228 | `planner__core__casetest__physicalplantest__physical_plan` | 预录物理计划 EXPLAIN 行 | S3 |
+| `explain_cascades_integration` 分发 :4232 | `planner__cascades__integration` | 预录 Cascades 套件计划行 | S3 |
+| `explain_planner_issue` 分发 :4236 | `planner__core__issuetest__planner_issue` / `test` | 预录 issue 套件计划行 | S3 |
+| `explain_join_reorder2` 分发 :4239 | `planner__core__join_reorder2` | 预录 join reorder 计划行 | S3 |
+| `explain_expand_rollup` :4253 | `executor__expand` + SQL 含 `with rollup` | 执行走 `HashAgg`，EXPLAIN 却渲染 `Expand` 节点 | S3 |
+| `explain_cte_year_total` :2891 | `explain_cte` | TPC-DS Q7 静态 `cte_static_rows` | S3 |
+| `explain_cte_all_data_join` :3216 | `explain_cte` | 静态行 | S3 |
+| `explain_cte_derived_dml` :3289 | `explain_cte` | 静态行 | S3 |
+| `patch_explain_complex_left_outer_join` :4622 | `explain_complex` | 截断通用行后追加静态 join 计划 | S3 |
+| `patch_planner_core_plan_ids` :4807 | `planner__core__plan` | 按行 stem 模式重编号复现 TiDB plan id | S3 |
+| `patch_executor_suite_explain_rows` :4958 | `executor__executor` | 按行 stem 改写列名 / 标记 | S3 |
+| `patch_executor_suite_analyze_rows` :5010 | `executor__issues` / `executor__executor` | 静态改写 ANALYZE id 与 runtime stats | S3 |
+| `explain_issue_60080_scalar_subquery_apply` :5270 | 内部 SQL 形状匹配 | 固定 Apply/Selection 形状 | S3 风险 |
+| `explain_hint` :91 / `explain_binary_plan` :529 | — | 仅用当前 schema 拼 `schema.table.col` 与 plan id 基准 | S1（合理） |
+| `explain_exists_recursive_cte_apply` :2511 / `explain_in_materialized_cte_semi_join` :2678 | — | 用 schema 名拼 EXPLAIN info 字符串 | S1（字符串上下文） |
+| `walk_with_parent` :7170/:7189、`emit_cop_children` :12074、`emit_cte_recursive_part` :8396、`column_schema` :13673 | — | 默认回退到 `current_db_name()` 以补全未限定表名 | S1 |
+
+## 3. 性能设计评述（非语言本身）
+
+- **算法/数据结构**：通用路径是计划树单遍遍历 + 行字符串生成，复杂度 O(N)，与 TiDB 渲染阶段同阶。
+- **执行模型**：EXPLAIN 渲染为纯同步内存操作，不涉及批式/并发差异。
+- **资源与退化风险**：fixture 表在 `explain_tpch` 中通过 `OnceLock` 缓存解析结果（`explain_tpch.rs:34-44`），不构成运行时性能瓶颈；主要风险是**正确性/可观测性**——EXPLAIN 输出无法作为计划真实性的证据。
+- **实测证据**：本轮无；待 Phase 4 用 `EXPLAIN FORMAT='verbose'`/`EXPLAIN ANALYZE` 对非测试 schema 做差分。
+
+## 4. 简化与模拟账本
+
+| 发现 | 位置 | 分类 | 严重度 | 证据等级 |
+|---|---|---|---|---|
+| 7 个静态 EXPLAIN fixture 模块从生产分发路径可达 | `explain.rs:21,25,28,1524,4228-4240` + 7 个 `explain_*.rs` | S3 / D8 | P0 | E1 |
+| 通用渲染中的 DB 名 + SQL 文本门控静态补丁 | `explain.rs:4253,4622,4807,4958,5010,5270` 等 | S3 / D8 | P0 | E1 |
+| `EXPLAIN ANALYZE` 静态覆盖与硬编码 `num_rpc:1` | `explain.rs:1524-1537` | S3 / D8,D10 | P1 | E1 |
+| fixture 匹配依赖规范化 SQL 文本，非计划结构 | `explain_*.rs::norm` | S3 / D11 | P1 | E1 |
+| 调试环境变量在渲染路径读取（`SEALDB_DEBUG_HINT`/`SEALDB_DEBUG_EST`） | `explain.rs:89,17386` | S1 / D11 | P3 | E1 |
+
+## 5. 结论
+
+- **模块结论**：`simulated`
+- **置信度**：高（E1 直接读到门控条件、静态数据表及生产调用点；EXPLAIN 分发位于 `explain_result` 公共入口，无 `#[cfg(test)]` 或环境变量保护）。
+- **未覆盖分支 / 下一步**：
+  1. 逐条核对 7 个 fixture 模块命中键的完整清单，统计生产可达性（任意用户创建同名 DB 即可触发）。
+  2. 记录去模拟化方案：将 fixture 移入测试特性（`cfg(test)`/feature gate），用真实渲染 + 通用差异容忍规则替代。
+  3. 补 `EXPLAIN` 去模拟回归测试：同一 SQL 在任意 schema 下输出必须随计划变化。
+
+## 6. 修复记录（2026-12-30，AU-007）
+
+- 已删除渲染路径的 `SEALDB_DEBUG_HINT`、`SEALDB_DEBUG_EST` 等调试 env 读取与 stderr 打印。
+- 前置 P0 去模拟化（AU-001/AU-002，ADR-0008）已完成：schema/SQL 文本门控与静态 fixture 已移出生产路径。

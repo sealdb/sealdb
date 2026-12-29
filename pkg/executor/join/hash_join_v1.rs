@@ -1,9 +1,14 @@
 // core path: left-deep Inner/Left/Right/Semi/Anti HashJoin on equality,
 // plus CROSS JOIN. Semi emits each left row once on match; Anti emits a left
-// row when no match exists. Completeness wave / not this feature: full outer,
-// USING/NATURAL, recursive spill/parallel workers, merge/index join,
-// non-equality ON. CROSS JOIN materializes both sides in memory (no join-key
-// partition spill).
+// row when no match exists.
+//
+// Execution model: equality joins materialize only the build (hashed) side
+// and stream the probe side chunk by chunk, emitting one output chunk per
+// probe chunk (plus a trailing unmatched-build chunk for outer joins whose
+// preserved side is the build). A spilled join partitions both sides once and
+// falls back to materialized probe. CROSS JOIN and non-equality ON still
+// materialize both sides. Not implemented: full outer, merge/index join
+// executors, recursive multi-round spill, parallel probe workers.
 use crate::internal::exec::Executor;
 use crate::join::hash_join_spill::{partition_count, partition_rows};
 use sealdb_errno::{ERR_BAD_FIELD, Error, Result};
@@ -20,10 +25,14 @@ use std::collections::HashMap;
 /// spill-partitions (no join key).
 pub struct HashJoinV1Exec {
     join: Join,
-    left: Box<dyn Executor>,
-    right: Box<dyn Executor>,
+    left: Option<Box<dyn Executor>>,
+    right: Option<Box<dyn Executor>>,
     schema: Vec<String>,
+    /// Materialized output rows (CROSS/non-equality ON/spilled join paths).
     rows: Vec<Vec<Datum>>,
+    /// Incremental equality-join probe state (build side in memory, probe
+    /// side pulled from its child one chunk at a time).
+    stream: Option<JoinStream>,
     mem_limit: usize,
     spilled: bool,
     emitted: bool,
@@ -44,14 +53,82 @@ pub struct HashJoinV1Exec {
     merge_join: bool,
 }
 
+/// Equality-join probe state. The build side is hashed once in memory; the
+/// probe child is consumed one chunk per `next()` call.
+struct JoinStream {
+    probe: Box<dyn Executor>,
+    /// Qualified schema of the probe / build sides.
+    probe_schema: Vec<String>,
+    build_schema: Vec<String>,
+    build_rows: Vec<Vec<Datum>>,
+    index: HashMap<String, Vec<usize>>,
+    /// Outer join whose preserved side is the build side: rows with a match.
+    matched_build: Vec<bool>,
+    left_width: usize,
+    right_width: usize,
+    /// Precomputed USING-coalesce output column projection over a raw pair
+    /// row (`[left_raw…, right_raw…]`), including hidden raw columns.
+    project_idx: Option<Vec<usize>>,
+    kind: StreamKind,
+    done: bool,
+}
+
+enum StreamKind {
+    Inner {
+        probe_key: ExprNode,
+        build_key: ExprNode,
+        residual: Vec<ExprNode>,
+        pair_schema: Vec<String>,
+    },
+    Semi {
+        probe_key: ExprNode,
+        build_key: ExprNode,
+        residual: Vec<ExprNode>,
+        pair_schema: Vec<String>,
+    },
+    Anti {
+        probe_key: ExprNode,
+        build_key: ExprNode,
+        residual: Vec<ExprNode>,
+        pair_schema: Vec<String>,
+    },
+    /// Outer join whose preserved side is the probe side; each unmatched probe
+    /// row is null-padded immediately.
+    OuterProbe {
+        probe_key: ExprNode,
+        build_key: ExprNode,
+        residual: Vec<ExprNode>,
+        pair_schema: Vec<String>,
+        outer_is_left: bool,
+    },
+    /// Outer join whose preserved side is the build side; matched rows come
+    /// out as the probe streams, unmatched build rows are emitted last.
+    OuterBuildPreserved {
+        probe_key: ExprNode,
+        build_key: ExprNode,
+        residual: Vec<ExprNode>,
+        pair_schema: Vec<String>,
+        build_is_left: bool,
+    },
+    /// `NOT IN` anti join (three-valued semantics): probe rows whose pairs all
+    /// evaluate to FALSE are kept.
+    AntiNotIn {
+        on: ExprNode,
+        pair_schema: Vec<String>,
+        left_schema: Vec<String>,
+        right_schema: Vec<String>,
+    },
+}
+
 impl HashJoinV1Exec {
     pub fn new(join: Join, left: Box<dyn Executor>, right: Box<dyn Executor>) -> Self {
         Self {
             join,
-            left,
-            right,
+            left: Some(left),
+            right: Some(right),
             schema: Vec::new(),
             rows: Vec::new(),
+            stream: None,
             mem_limit: mem_row_limit(),
             spilled: false,
             emitted: false,
@@ -94,12 +171,241 @@ impl HashJoinV1Exec {
     }
 }
 
+impl HashJoinV1Exec {
+    fn left_exec(&mut self) -> &mut dyn Executor {
+        self.left
+            .as_mut()
+            .expect("hash join left executor")
+            .as_mut()
+    }
+
+    fn right_exec(&mut self) -> &mut dyn Executor {
+        self.right
+            .as_mut()
+            .expect("hash join right executor")
+            .as_mut()
+    }
+
+    fn take_child(&mut self, left: bool) -> Box<dyn Executor> {
+        if left {
+            self.left.take().expect("hash join left executor")
+        } else {
+            self.right.take().expect("hash join right executor")
+        }
+    }
+
+    fn collect_child(&mut self, left: bool) -> Result<Vec<Vec<Datum>>> {
+        if left {
+            collect_rows(self.left_exec())
+        } else {
+            collect_rows(self.right_exec())
+        }
+    }
+
+    /// Switch the equi-join path to incremental probing: the build side is
+    /// already materialized in `build_rows`, the probe child stays open and is
+    /// consumed chunk by chunk from `next()`.
+    #[allow(clippy::too_many_arguments)]
+    fn open_stream(
+        &mut self,
+        probe_is_left: bool,
+        build_rows: Vec<Vec<Datum>>,
+        left_schema: &[String],
+        right_schema: &[String],
+        left_raw: &[String],
+        right_raw: &[String],
+        left_width: usize,
+        right_width: usize,
+        left_key: ExprNode,
+        right_key: ExprNode,
+        residual: Vec<ExprNode>,
+        hidden_idx: &[usize],
+        coalesce_right: bool,
+    ) -> Result<()> {
+        let build_is_left = !probe_is_left;
+        let (build_schema, probe_schema) = if build_is_left {
+            (left_schema.to_vec(), right_schema.to_vec())
+        } else {
+            (right_schema.to_vec(), left_schema.to_vec())
+        };
+        let (build_key, probe_key) = if build_is_left {
+            (left_key, right_key)
+        } else {
+            (right_key, left_key)
+        };
+        let pair_schema: Vec<String> = if build_is_left {
+            build_schema
+                .iter()
+                .chain(probe_schema.iter())
+                .cloned()
+                .collect()
+        } else {
+            probe_schema
+                .iter()
+                .chain(build_schema.iter())
+                .cloned()
+                .collect()
+        };
+        let index = build_index(&build_rows, &build_schema, &build_key)?;
+        // Which outer joins match `probe_outer_build_preserved`: LEFT JOIN with
+        // the preserved left side hashed, RIGHT JOIN with the preserved right
+        // side hashed. The opposite choices hash the non-preserved side and use
+        // `probe_outer`.
+        let preserve_build = match self.join.tp {
+            JoinType::LeftOuter => self.build_left == Some(true),
+            JoinType::RightOuter => self.build_left == Some(false),
+            _ => false,
+        };
+        let kind = match self.join.tp {
+            JoinType::Inner => StreamKind::Inner {
+                probe_key,
+                build_key,
+                residual,
+                pair_schema,
+            },
+            JoinType::Semi => StreamKind::Semi {
+                probe_key,
+                build_key,
+                residual,
+                pair_schema,
+            },
+            JoinType::Anti => StreamKind::Anti {
+                probe_key,
+                build_key,
+                residual,
+                pair_schema,
+            },
+            JoinType::LeftOuter | JoinType::RightOuter if preserve_build => {
+                StreamKind::OuterBuildPreserved {
+                    probe_key,
+                    build_key,
+                    residual,
+                    pair_schema,
+                    build_is_left,
+                }
+            }
+            JoinType::LeftOuter | JoinType::RightOuter => StreamKind::OuterProbe {
+                probe_key,
+                build_key,
+                residual,
+                pair_schema,
+                outer_is_left: probe_is_left,
+            },
+            JoinType::Cross => unreachable!("cross join is materialized"),
+        };
+        let matched_build = match kind {
+            StreamKind::OuterBuildPreserved { .. } => vec![false; build_rows.len()],
+            _ => Vec::new(),
+        };
+        // TiDB tracks the hash-join build side (the materialized table),
+        // not the streaming probe output.
+        consume_query_mem(rows_mem_size(&build_rows))?;
+        let probe = self.take_child(probe_is_left);
+        let project_idx = using_project_indices(
+            left_width,
+            left_raw,
+            right_raw,
+            &self.join.using_cols,
+            hidden_idx,
+            coalesce_right,
+            self.coalesce_using,
+        );
+        self.stream = Some(JoinStream {
+            probe,
+            probe_schema,
+            build_schema,
+            build_rows,
+            index,
+            matched_build,
+            left_width,
+            right_width,
+            project_idx,
+            kind,
+            done: false,
+        });
+        Ok(())
+    }
+
+    /// Single-round spill fallback: partition both sides and join partition by
+    /// partition, then coalesce USING columns.
+    #[allow(clippy::too_many_arguments)]
+    fn spilled_join(
+        &mut self,
+        left_rows: &[Vec<Datum>],
+        right_rows: &[Vec<Datum>],
+        left_schema: &[String],
+        right_schema: &[String],
+        left_raw: &[String],
+        right_raw: &[String],
+        left_key: &ExprNode,
+        right_key: &ExprNode,
+        residual: &[&ExprNode],
+        hidden_idx: &[usize],
+        left_width: usize,
+        right_width: usize,
+        coalesce_right: bool,
+        build_left: bool,
+    ) -> Result<()> {
+        let mut left_parts =
+            partition_rows(left_rows.to_vec(), left_schema, left_key, partition_count())?;
+        let mut right_parts = partition_rows(
+            right_rows.to_vec(),
+            right_schema,
+            right_key,
+            partition_count(),
+        )?;
+        let mut out = Vec::new();
+        for (left_part, right_part) in left_parts.iter_mut().zip(right_parts.iter_mut()) {
+            let part_left = left_part.read_all()?;
+            let part_right = right_part.read_all()?;
+            out.extend(probe_join(
+                self.join.tp,
+                &part_left,
+                &part_right,
+                left_schema,
+                right_schema,
+                left_key,
+                right_key,
+                residual,
+                left_width,
+                right_width,
+                build_left,
+            )?);
+        }
+        self.rows = out;
+        if self.coalesce_using && !self.join.using_cols.is_empty() {
+            self.rows = if coalesce_right {
+                project_using_rows_right(
+                    std::mem::take(&mut self.rows),
+                    left_raw,
+                    right_raw,
+                    &self.join.using_cols,
+                    hidden_idx,
+                )
+            } else {
+                project_using_rows(
+                    std::mem::take(&mut self.rows),
+                    left_width,
+                    right_raw,
+                    &self.join.using_cols,
+                    hidden_idx,
+                )
+            };
+        }
+        Ok(())
+    }
+}
+
 impl Executor for HashJoinV1Exec {
     fn open(&mut self) -> Result<()> {
-        self.left.open()?;
-        self.right.open()?;
-        let left_raw = self.left.schema().to_vec();
-        let right_raw = self.right.schema().to_vec();
+        self.rows.clear();
+        self.stream = None;
+        self.spilled = false;
+        self.emitted = false;
+        self.left_exec().open()?;
+        self.right_exec().open()?;
+        let left_raw = self.left_exec().schema().to_vec();
+        let right_raw = self.right_exec().schema().to_vec();
         // Qualified copies are only for join-key / ON expression eval.
         let left_schema = qualify_schema(&left_raw, &self.join.left.name);
         let right_schema = qualify_schema(&right_raw, &self.join.right.name);
@@ -152,30 +458,51 @@ impl Executor for HashJoinV1Exec {
                 }
             }
         }
-        let left_rows = collect_rows(self.left.as_mut())?;
-        let right_rows = collect_rows(self.right.as_mut())?;
-        self.spilled = false;
         // `NOT IN` anti join: three-valued semantics — a NULL on either side
-        // never proves the row absent (unlike NOT EXISTS anti joins).
+        // never proves the row absent (unlike NOT EXISTS anti joins). The right
+        // side is hashed and the left probe streams.
         if self.join.tp == JoinType::Anti && contains_not_in_marker(&self.join.on) {
             let on = strip_not_in_marker(self.join.on.clone());
+            let right_rows = self.collect_child(false)?;
             let mut pair_schema = left_schema.clone();
             pair_schema.extend(right_schema.iter().cloned());
-            self.rows = probe_anti_not_in(
-                &left_rows,
-                &right_rows,
-                &left_schema,
-                &right_schema,
-                &pair_schema,
-                &on,
-            )?;
+            let project_idx = using_project_indices(
+                left_width,
+                &left_raw,
+                &right_raw,
+                &self.join.using_cols,
+                &hidden_idx,
+                coalesce_right,
+                self.coalesce_using,
+            );
+            let probe = self.take_child(true);
+            self.stream = Some(JoinStream {
+                probe,
+                probe_schema: left_schema.clone(),
+                build_schema: right_schema.clone(),
+                build_rows: right_rows,
+                index: HashMap::new(),
+                matched_build: Vec::new(),
+                left_width,
+                right_width,
+                project_idx,
+                kind: StreamKind::AntiNotIn {
+                    on,
+                    pair_schema,
+                    left_schema: left_schema.clone(),
+                    right_schema: right_schema.clone(),
+                },
+                done: false,
+            });
             return Ok(());
         }
         // CROSS JOIN / non-equality ON (e.g. `ON (sub.col)` truthiness) →
-        // cartesian product then filter; no hash keys.
+        // cartesian product then filter; no hash keys, both sides materialized.
         if self.join.tp == JoinType::Cross
             || !join_on_is_equijoin(&self.join.on, &left_schema, &right_schema)
         {
+            let left_rows = self.collect_child(true)?;
+            let right_rows = self.collect_child(false)?;
             let full_schema: Vec<String> = left_schema
                 .iter()
                 .cloned()
@@ -250,7 +577,7 @@ impl Executor for HashJoinV1Exec {
         // (`a.pk > b.pk`, single-side `t.a != 3`, ...) is a residual that must
         // hold for each candidate pair — otherwise an outer join would report
         // key-only matches.
-        let (left_key, right_key, residual) = split_on_conditions(
+        let (left_key, right_key, residual_refs) = split_on_conditions(
             &self.join.on,
             &self.join.left.name,
             &self.join.right.name,
@@ -258,9 +585,81 @@ impl Executor for HashJoinV1Exec {
             &right_schema,
             self.join.tp,
         )?;
+        let residual: Vec<ExprNode> = residual_refs.into_iter().cloned().collect();
+        // Probe/build roles under the same ordering rules as `probe_join`:
+        // inner/semi/anti always probe the left side and hash the right;
+        // outer joins depend on the build-side choice (a `None` choice needs
+        // both row counts to match TiDB's smaller-side build, so it falls back
+        // to the materializing path).
+        let probe_is_left = match self.join.tp {
+            JoinType::Inner | JoinType::Semi | JoinType::Anti => Some(true),
+            JoinType::LeftOuter | JoinType::RightOuter => match self.build_left {
+                Some(true) => Some(false),
+                Some(false) => Some(true),
+                None => None,
+            },
+            JoinType::Cross => None,
+        };
+        if let Some(probe_is_left) = probe_is_left {
+            let build_is_left = !probe_is_left;
+            let build_rows = self.collect_child(build_is_left)?;
+            if build_rows.len() < self.mem_limit {
+                self.open_stream(
+                    probe_is_left,
+                    build_rows,
+                    &left_schema,
+                    &right_schema,
+                    &left_raw,
+                    &right_raw,
+                    left_width,
+                    right_width,
+                    left_key,
+                    right_key,
+                    residual,
+                    &hidden_idx,
+                    coalesce_right,
+                )?;
+                return Ok(());
+            }
+            // Build side exceeds the spill threshold: materialize the probe
+            // side and partition both sides (single-round spill fallback).
+            let probe_rows = self.collect_child(probe_is_left)?;
+            let (left_rows, right_rows) = if probe_is_left {
+                (probe_rows, build_rows)
+            } else {
+                (build_rows, probe_rows)
+            };
+            let residual_refs: Vec<&ExprNode> = residual.iter().collect();
+            self.spilled = true;
+            let build_left = self
+                .build_left
+                .unwrap_or(left_rows.len() < right_rows.len());
+            self.spilled_join(
+                &left_rows,
+                &right_rows,
+                &left_schema,
+                &right_schema,
+                &left_raw,
+                &right_raw,
+                &left_key,
+                &right_key,
+                &residual_refs,
+                &hidden_idx,
+                left_width,
+                right_width,
+                coalesce_right,
+                build_left,
+            )?;
+            return Ok(());
+        }
+        // Outer join without an explicit build-side choice: row order depends
+        // on which side is smaller, so both sides are materialized as before.
+        let left_rows = self.collect_child(true)?;
+        let right_rows = self.collect_child(false)?;
         let build_left = self
             .build_left
             .unwrap_or(left_rows.len() < right_rows.len());
+        let residual_refs: Vec<&ExprNode> = residual.iter().collect();
         if left_rows.len() < self.mem_limit && right_rows.len() < self.mem_limit {
             self.rows = probe_join(
                 self.join.tp,
@@ -270,7 +669,7 @@ impl Executor for HashJoinV1Exec {
                 &right_schema,
                 &left_key,
                 &right_key,
-                &residual,
+                &residual_refs,
                 left_width,
                 right_width,
                 build_left,
@@ -300,70 +699,340 @@ impl Executor for HashJoinV1Exec {
             return Ok(());
         }
         self.spilled = true;
-        let mut left_parts = partition_rows(left_rows, &left_schema, &left_key, partition_count())?;
-        let mut right_parts =
-            partition_rows(right_rows, &right_schema, &right_key, partition_count())?;
-        let mut out = Vec::new();
-        for (left_part, right_part) in left_parts.iter_mut().zip(right_parts.iter_mut()) {
-            let part_left = left_part.read_all()?;
-            let part_right = right_part.read_all()?;
-            out.extend(probe_join(
-                self.join.tp,
-                &part_left,
-                &part_right,
-                &left_schema,
-                &right_schema,
-                &left_key,
-                &right_key,
-                &residual,
-                left_width,
-                right_width,
-                build_left,
-            )?);
-        }
-        self.rows = out;
-        if self.coalesce_using && !self.join.using_cols.is_empty() {
-            self.rows = if coalesce_right {
-                project_using_rows_right(
-                    std::mem::take(&mut self.rows),
-                    &left_raw,
-                    &right_raw,
-                    &self.join.using_cols,
-                    &hidden_idx,
-                )
-            } else {
-                project_using_rows(
-                    std::mem::take(&mut self.rows),
-                    left_width,
-                    &right_raw,
-                    &self.join.using_cols,
-                    &hidden_idx,
-                )
-            };
-        }
+        self.spilled_join(
+            &left_rows,
+            &right_rows,
+            &left_schema,
+            &right_schema,
+            &left_raw,
+            &right_raw,
+            &left_key,
+            &right_key,
+            &residual_refs,
+            &hidden_idx,
+            left_width,
+            right_width,
+            coalesce_right,
+            build_left,
+        )?;
         Ok(())
     }
 
     fn next(&mut self) -> Result<Option<Chunk>> {
+        if let Some(stream) = self.stream.as_mut() {
+            return stream.next_chunk(self.schema.len());
+        }
         if self.emitted {
             return Ok(None);
         }
         self.emitted = true;
-        let mut chunk = Chunk::new(self.schema.len(), self.rows.len());
-        for row in self.rows.drain(..) {
-            chunk.append_row(row);
-        }
-        Ok(Some(chunk))
+        let rows = std::mem::take(&mut self.rows);
+        Ok(Some(chunk_from_rows(self.schema.len(), rows)))
     }
 
     fn close(&mut self) -> Result<()> {
-        self.left.close()?;
-        self.right.close()
+        if let Some(mut stream) = self.stream.take() {
+            stream.probe.close()?;
+        }
+        if let Some(mut exec) = self.left.take() {
+            exec.close()?;
+        }
+        if let Some(mut exec) = self.right.take() {
+            exec.close()?;
+        }
+        Ok(())
     }
 
     fn schema(&self) -> &[String] {
         &self.schema
     }
+}
+
+impl JoinStream {
+    fn next_chunk(&mut self, schema_len: usize) -> Result<Option<Chunk>> {
+        if self.done {
+            return Ok(None);
+        }
+        loop {
+            let Some(input) = self.probe.next()? else {
+                self.done = true;
+                return match self.take_tail()? {
+                    Some(rows) if !rows.is_empty() => Ok(Some(chunk_from_rows(schema_len, rows))),
+                    _ => Ok(None),
+                };
+            };
+            let mut out = Vec::new();
+            for i in 0..input.num_rows() {
+                let row = input.get_row(i);
+                self.probe_row(&row, &mut out)?;
+            }
+            if !out.is_empty() {
+                return Ok(Some(chunk_from_rows(schema_len, out)));
+            }
+        }
+    }
+
+    fn probe_row(&mut self, probe: &[Datum], out: &mut Vec<Vec<Datum>>) -> Result<()> {
+        let JoinStream {
+            probe_schema,
+            build_schema,
+            build_rows,
+            index,
+            matched_build,
+            left_width,
+            right_width,
+            project_idx,
+            kind,
+            ..
+        } = self;
+        match kind {
+            StreamKind::Inner {
+                probe_key,
+                build_key,
+                residual,
+                pair_schema,
+            } => {
+                let key = eval_expr_with_row(probe_key, probe_schema, probe)?;
+                if key.is_null() {
+                    return Ok(());
+                }
+                for bi in matched_ids(index, &key, build_rows, build_schema, build_key)? {
+                    let build = &build_rows[bi];
+                    if residual_passes_owned(residual, pair_schema, probe, build)? {
+                        emit_row(out, project_idx, concat_row(probe, build));
+                    }
+                }
+            }
+            StreamKind::Semi {
+                probe_key,
+                build_key,
+                residual,
+                pair_schema,
+            } => {
+                let key = eval_expr_with_row(probe_key, probe_schema, probe)?;
+                if key.is_null() {
+                    return Ok(());
+                }
+                let mut matched = false;
+                for bi in matched_ids(index, &key, build_rows, build_schema, build_key)? {
+                    let build = &build_rows[bi];
+                    if residual_passes_owned(residual, pair_schema, probe, build)? {
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    emit_row(out, project_idx, probe.to_vec());
+                }
+            }
+            StreamKind::Anti {
+                probe_key,
+                build_key,
+                residual,
+                pair_schema,
+            } => {
+                let key = eval_expr_with_row(probe_key, probe_schema, probe)?;
+                let mut matched = false;
+                if !key.is_null() {
+                    for bi in matched_ids(index, &key, build_rows, build_schema, build_key)? {
+                        let build = &build_rows[bi];
+                        if residual_passes_owned(residual, pair_schema, probe, build)? {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if !matched {
+                    emit_row(out, project_idx, probe.to_vec());
+                }
+            }
+            StreamKind::OuterProbe {
+                probe_key,
+                build_key,
+                residual,
+                pair_schema,
+                outer_is_left,
+            } => {
+                let key = eval_expr_with_row(probe_key, probe_schema, probe)?;
+                let mut matched = false;
+                if !key.is_null() {
+                    for bi in matched_ids(index, &key, build_rows, build_schema, build_key)? {
+                        let build = &build_rows[bi];
+                        let (left, right): (&[Datum], &[Datum]) = if *outer_is_left {
+                            (probe, build.as_slice())
+                        } else {
+                            (build.as_slice(), probe)
+                        };
+                        if !residual_passes_owned(residual, pair_schema, left, right)? {
+                            continue;
+                        }
+                        matched = true;
+                        emit_row(out, project_idx, concat_row(left, right));
+                    }
+                }
+                if !matched {
+                    let row = if *outer_is_left {
+                        concat_row(probe, &vec![Datum::Null; *right_width])
+                    } else {
+                        concat_row(&vec![Datum::Null; *left_width], probe)
+                    };
+                    emit_row(out, project_idx, row);
+                }
+            }
+            StreamKind::OuterBuildPreserved {
+                probe_key,
+                build_key,
+                residual,
+                pair_schema,
+                build_is_left,
+            } => {
+                let key = eval_expr_with_row(probe_key, probe_schema, probe)?;
+                if key.is_null() {
+                    return Ok(());
+                }
+                for bi in matched_ids(index, &key, build_rows, build_schema, build_key)? {
+                    let build = &build_rows[bi];
+                    let (left, right): (&[Datum], &[Datum]) = if *build_is_left {
+                        (build.as_slice(), probe)
+                    } else {
+                        (probe, build.as_slice())
+                    };
+                    if !residual_passes_owned(residual, pair_schema, left, right)? {
+                        continue;
+                    }
+                    if let Some(flag) = matched_build.get_mut(bi) {
+                        *flag = true;
+                    }
+                    emit_row(out, project_idx, concat_row(left, right));
+                }
+            }
+            StreamKind::AntiNotIn {
+                on,
+                pair_schema,
+                left_schema,
+                right_schema,
+            } => {
+                let mut keep = true;
+                for right in build_rows.iter() {
+                    let mut pair = probe.to_vec();
+                    pair.extend(right.iter().cloned());
+                    let v = eval_not_in_pair(
+                        on,
+                        left_schema,
+                        right_schema,
+                        probe,
+                        right,
+                        pair_schema,
+                        &pair,
+                    )?;
+                    let trueish = match &v {
+                        Datum::Null => true,
+                        Datum::I64(n) => *n != 0,
+                        Datum::U64(n) => *n != 0,
+                        Datum::F64(f) => *f != 0.0,
+                        Datum::Bool(b) => *b,
+                        Datum::Bytes(b) => !b.is_empty(),
+                        _ => false,
+                    };
+                    if trueish {
+                        keep = false;
+                        break;
+                    }
+                }
+                if keep {
+                    emit_row(out, project_idx, probe.to_vec());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn take_tail(&mut self) -> Result<Option<Vec<Vec<Datum>>>> {
+        let JoinStream {
+            build_rows,
+            matched_build,
+            left_width,
+            right_width,
+            project_idx,
+            kind,
+            ..
+        } = self;
+        let StreamKind::OuterBuildPreserved { build_is_left, .. } = kind else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        for (bi, build) in build_rows.iter().enumerate() {
+            if matched_build.get(bi).copied().unwrap_or(false) {
+                continue;
+            }
+            let row = if *build_is_left {
+                concat_row(build, &vec![Datum::Null; *right_width])
+            } else {
+                concat_row(&vec![Datum::Null; *left_width], build)
+            };
+            emit_row(&mut out, project_idx, row);
+        }
+        Ok(Some(out))
+    }
+}
+
+fn chunk_from_rows(schema_len: usize, rows: Vec<Vec<Datum>>) -> Chunk {
+    let mut chunk = Chunk::new(schema_len, rows.len());
+    for row in rows {
+        chunk.append_row(row);
+    }
+    chunk
+}
+
+/// Apply the precomputed USING-coalesce projection to a raw pair row.
+fn emit_row(out: &mut Vec<Vec<Datum>>, project_idx: &Option<Vec<usize>>, row: Vec<Datum>) {
+    match project_idx {
+        Some(idx) => out.push(
+            idx.iter()
+                .map(|&i| row.get(i).cloned().unwrap_or(Datum::Null))
+                .collect(),
+        ),
+        None => out.push(row),
+    }
+}
+
+/// Column projection of a raw `[left_raw…, right_raw…]` pair row for a
+/// coalesced USING join, followed by any hidden raw columns.
+#[allow(clippy::too_many_arguments)]
+fn using_project_indices(
+    left_width: usize,
+    left_raw: &[String],
+    right_raw: &[String],
+    using_cols: &[String],
+    hidden_idx: &[usize],
+    coalesce_right: bool,
+    coalesce_using: bool,
+) -> Option<Vec<usize>> {
+    if !coalesce_using || using_cols.is_empty() {
+        return None;
+    }
+    let mut idx = Vec::new();
+    if coalesce_right {
+        let drop_left: std::collections::HashSet<String> =
+            using_cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+        idx.extend((0..right_raw.len()).map(|i| left_width + i));
+        for (i, col) in left_raw.iter().enumerate() {
+            if !drop_left.contains(&bare_col(col).to_ascii_lowercase()) {
+                idx.push(i);
+            }
+        }
+    } else {
+        let drop_right: std::collections::HashSet<String> =
+            using_cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+        idx.extend(0..left_width);
+        for (i, col) in right_raw.iter().enumerate() {
+            if !drop_right.contains(&bare_col(col).to_ascii_lowercase()) {
+                idx.push(left_width + i);
+            }
+        }
+    }
+    idx.extend(hidden_idx.iter().copied());
+    Some(idx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -476,18 +1145,6 @@ fn probe_semi(
     residual: &[&ExprNode],
 ) -> Result<Vec<Vec<Datum>>> {
     let index = build_index(right_rows, right_schema, right_key)?;
-    if std::env::var_os("SEALDB_DBG_JOIN").is_some() {
-        eprintln!("SEMI left_schema={left_schema:?} right_schema={right_schema:?}");
-        eprintln!("SEMI left_key={left_key:?}");
-        eprintln!("SEMI right_key={right_key:?}");
-        for row in right_rows.iter().take(8) {
-            eprintln!(
-                "SEMI build row={row:?} key={:?}",
-                eval_expr_with_row(right_key, right_schema, row)?
-            );
-        }
-        eprintln!("SEMI index keys={:?}", index.keys().collect::<Vec<_>>());
-    }
     let mut pair_schema = left_schema.to_vec();
     pair_schema.extend(right_schema.iter().cloned());
     let mut out = Vec::new();
@@ -563,52 +1220,6 @@ fn keep_marker(expr: &ExprNode) -> Option<ExprNode> {
     } else {
         Some(expr.clone())
     }
-}
-
-/// `NOT IN` anti join: keep the left row only when every candidate pair
-/// evaluates to FALSE (a NULL comparison or TRUE match drops it).
-fn probe_anti_not_in(
-    left_rows: &[Vec<Datum>],
-    right_rows: &[Vec<Datum>],
-    left_schema: &[String],
-    right_schema: &[String],
-    pair_schema: &[String],
-    on: &ExprNode,
-) -> Result<Vec<Vec<Datum>>> {
-    let mut out = Vec::new();
-    for left in left_rows {
-        let mut keep = true;
-        for right in right_rows {
-            let mut row = left.clone();
-            row.extend(right.iter().cloned());
-            let v = eval_not_in_pair(
-                on,
-                left_schema,
-                right_schema,
-                left,
-                right,
-                pair_schema,
-                &row,
-            )?;
-            let trueish = match &v {
-                Datum::Null => true,
-                Datum::I64(n) => *n != 0,
-                Datum::U64(n) => *n != 0,
-                Datum::F64(f) => *f != 0.0,
-                Datum::Bool(b) => *b,
-                Datum::Bytes(b) => !b.is_empty(),
-                _ => false,
-            };
-            if trueish {
-                keep = false;
-                break;
-            }
-        }
-        if keep {
-            out.push(left.clone());
-        }
-    }
-    Ok(out)
 }
 
 /// Evaluate the `NOT IN` ON condition for one candidate pair. Outer and inner
@@ -1148,6 +1759,25 @@ fn on_conjuncts<'a>(on: &'a ExprNode, out: &mut Vec<&'a ExprNode>) {
         return;
     }
     out.push(on);
+}
+
+/// Owned variant of [`residual_passes`] for streamed probe state.
+fn residual_passes_owned(
+    residual: &[ExprNode],
+    schema: &[String],
+    left: &[Datum],
+    right: &[Datum],
+) -> Result<bool> {
+    if residual.is_empty() {
+        return Ok(true);
+    }
+    let row = concat_row(left, right);
+    for expr in residual {
+        if !row_passes_on(&row, schema, expr)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Every residual conjunct must evaluate to true for the candidate pair.
@@ -1924,6 +2554,242 @@ mod tests {
         assert_eq!(
             chunk.get_row(0),
             vec![Datum::I64(2), Datum::Bytes(b"b".to_vec())]
+        );
+    }
+
+    struct ChunkedExec {
+        schema: Vec<String>,
+        chunks: Vec<Vec<Vec<Datum>>>,
+        idx: usize,
+    }
+
+    impl ChunkedExec {
+        fn new(schema: Vec<String>, rows: Vec<Vec<Datum>>, chunk_size: usize) -> Self {
+            Self {
+                schema,
+                chunks: rows.chunks(chunk_size).map(|c| c.to_vec()).collect(),
+                idx: 0,
+            }
+        }
+    }
+
+    impl Executor for ChunkedExec {
+        fn open(&mut self) -> Result<()> {
+            self.idx = 0;
+            Ok(())
+        }
+
+        fn next(&mut self) -> Result<Option<Chunk>> {
+            if self.idx >= self.chunks.len() {
+                return Ok(None);
+            }
+            let rows = &self.chunks[self.idx];
+            self.idx += 1;
+            let mut chunk = Chunk::new(self.schema.len(), rows.len());
+            for row in rows {
+                chunk.append_row(row.clone());
+            }
+            Ok(Some(chunk))
+        }
+
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn schema(&self) -> &[String] {
+            &self.schema
+        }
+    }
+
+    fn drain_rows(exec: &mut dyn Executor) -> Vec<Vec<Datum>> {
+        let mut rows = Vec::new();
+        while let Some(chunk) = exec.next().unwrap() {
+            for i in 0..chunk.num_rows() {
+                rows.push(chunk.get_row(i));
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn test_stream_probe_emits_one_chunk_per_probe_chunk() {
+        let left_schema = vec!["id".to_string(), "name".to_string()];
+        let right_schema = vec!["id".to_string(), "tag".to_string()];
+        let left_rows = vec![
+            vec![Datum::I64(1), Datum::Bytes(b"a".to_vec())],
+            vec![Datum::I64(2), Datum::Bytes(b"b".to_vec())],
+            vec![Datum::I64(3), Datum::Bytes(b"c".to_vec())],
+            vec![Datum::I64(4), Datum::Bytes(b"d".to_vec())],
+        ];
+        let right_rows = vec![
+            vec![Datum::I64(1), Datum::Bytes(b"x".to_vec())],
+            vec![Datum::I64(1), Datum::Bytes(b"y".to_vec())],
+            vec![Datum::I64(3), Datum::Bytes(b"z".to_vec())],
+        ];
+        let mut join = HashJoinV1Exec::new(
+            inner_join(),
+            Box::new(ChunkedExec::new(left_schema, left_rows, 2)),
+            Box::new(VecExec::new(right_schema, right_rows)),
+        );
+        join.open().unwrap();
+        let c1 = join.next().unwrap().unwrap();
+        assert_eq!(c1.num_rows(), 2);
+        assert_eq!(
+            c1.get_row(0),
+            vec![
+                Datum::I64(1),
+                Datum::Bytes(b"a".to_vec()),
+                Datum::I64(1),
+                Datum::Bytes(b"x".to_vec())
+            ]
+        );
+        assert_eq!(
+            c1.get_row(1),
+            vec![
+                Datum::I64(1),
+                Datum::Bytes(b"a".to_vec()),
+                Datum::I64(1),
+                Datum::Bytes(b"y".to_vec())
+            ]
+        );
+        let c2 = join.next().unwrap().unwrap();
+        assert_eq!(c2.num_rows(), 1);
+        assert_eq!(
+            c2.get_row(0),
+            vec![
+                Datum::I64(3),
+                Datum::Bytes(b"c".to_vec()),
+                Datum::I64(3),
+                Datum::Bytes(b"z".to_vec())
+            ]
+        );
+        assert!(join.next().unwrap().is_none());
+        assert!(!join.spilled());
+    }
+
+    #[test]
+    fn test_stream_left_outer_preserved_build_and_tail() {
+        let left_schema = vec!["id".to_string(), "name".to_string()];
+        let right_schema = vec!["id".to_string(), "tag".to_string()];
+        let left_rows = vec![
+            vec![Datum::I64(1), Datum::Bytes(b"a".to_vec())],
+            vec![Datum::I64(2), Datum::Bytes(b"b".to_vec())],
+            vec![Datum::I64(3), Datum::Bytes(b"c".to_vec())],
+        ];
+        let right_rows = vec![
+            vec![Datum::I64(2), Datum::Bytes(b"x".to_vec())],
+            vec![Datum::I64(1), Datum::Bytes(b"y".to_vec())],
+        ];
+        let mut join = HashJoinV1Exec::new(
+            join_of(JoinType::LeftOuter),
+            Box::new(ChunkedExec::new(left_schema, left_rows, 1)),
+            Box::new(ChunkedExec::new(right_schema, right_rows, 1)),
+        )
+        .with_build_left(Some(true));
+        join.open().unwrap();
+        let rows = drain_rows(&mut join);
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    Datum::I64(2),
+                    Datum::Bytes(b"b".to_vec()),
+                    Datum::I64(2),
+                    Datum::Bytes(b"x".to_vec())
+                ],
+                vec![
+                    Datum::I64(1),
+                    Datum::Bytes(b"a".to_vec()),
+                    Datum::I64(1),
+                    Datum::Bytes(b"y".to_vec())
+                ],
+                vec![
+                    Datum::I64(3),
+                    Datum::Bytes(b"c".to_vec()),
+                    Datum::Null,
+                    Datum::Null
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn test_stream_semi_and_anti_match_materialized() {
+        let left_schema = vec!["id".to_string(), "name".to_string()];
+        let right_schema = vec!["id".to_string(), "tag".to_string()];
+        let left_rows = vec![
+            vec![Datum::I64(1), Datum::Bytes(b"a".to_vec())],
+            vec![Datum::I64(2), Datum::Bytes(b"b".to_vec())],
+            vec![Datum::Null, Datum::Bytes(b"n".to_vec())],
+        ];
+        let right_rows = vec![
+            vec![Datum::I64(1), Datum::Bytes(b"x".to_vec())],
+            vec![Datum::I64(1), Datum::Bytes(b"y".to_vec())],
+            vec![Datum::I64(9), Datum::Bytes(b"z".to_vec())],
+        ];
+        for tp in [JoinType::Semi, JoinType::Anti] {
+            let schema = left_schema.clone();
+            let rows = left_rows.clone();
+            let mut streamed = HashJoinV1Exec::new(
+                join_of(tp),
+                Box::new(ChunkedExec::new(schema.clone(), rows.clone(), 1)),
+                Box::new(VecExec::new(right_schema.clone(), right_rows.clone())),
+            );
+            streamed.open().unwrap();
+            let streamed_rows = drain_rows(&mut streamed);
+            let mut materialized = HashJoinV1Exec::new(
+                join_of(tp),
+                Box::new(VecExec::new(schema, rows)),
+                Box::new(VecExec::new(right_schema.clone(), right_rows.clone())),
+            )
+            .with_mem_limit(1);
+            materialized.open().unwrap();
+            let materialized_rows = drain_rows(&mut materialized);
+            // Spill partitions reorder rows; compare as multisets.
+            let mut a = streamed_rows;
+            let mut b = materialized_rows;
+            a.sort_by(|x, y| x[0].compare(&y[0]));
+            b.sort_by(|x, y| x[0].compare(&y[0]));
+            assert_eq!(a, b, "{tp:?}");
+        }
+    }
+
+    #[test]
+    fn test_stream_right_outer_null_pads_probe() {
+        let left_schema = vec!["id".to_string(), "name".to_string()];
+        let right_schema = vec!["id".to_string(), "tag".to_string()];
+        let left_rows = vec![
+            vec![Datum::I64(1), Datum::Bytes(b"a".to_vec())],
+            vec![Datum::I64(2), Datum::Bytes(b"b".to_vec())],
+        ];
+        let right_rows = vec![
+            vec![Datum::I64(1), Datum::Bytes(b"x".to_vec())],
+            vec![Datum::I64(3), Datum::Bytes(b"y".to_vec())],
+        ];
+        let mut join = HashJoinV1Exec::new(
+            join_of(JoinType::RightOuter),
+            Box::new(ChunkedExec::new(left_schema, left_rows, 1)),
+            Box::new(ChunkedExec::new(right_schema, right_rows, 1)),
+        )
+        .with_build_left(Some(true));
+        join.open().unwrap();
+        let rows = drain_rows(&mut join);
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    Datum::I64(1),
+                    Datum::Bytes(b"a".to_vec()),
+                    Datum::I64(1),
+                    Datum::Bytes(b"x".to_vec())
+                ],
+                vec![
+                    Datum::Null,
+                    Datum::Null,
+                    Datum::I64(3),
+                    Datum::Bytes(b"y".to_vec())
+                ],
+            ]
         );
     }
 }

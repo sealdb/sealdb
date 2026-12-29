@@ -1048,6 +1048,58 @@ impl Manager {
             .flatten()
     }
 
+    /// Complete account auth state for handshake verification:
+    /// `None` = unknown account, `Some(None)` = account with no password,
+    /// `Some(Some(auth))` = encoded auth string.
+    pub fn account_auth(&self, user: &UserIdentity) -> Option<Option<String>> {
+        self.inner
+            .lock()
+            .expect("privilege lock")
+            .users
+            .get(&user_key(user))
+            .cloned()
+    }
+
+    /// Authentication plugin configured for `user` (`mysql_native_password`
+    /// when unspecified).
+    pub fn auth_plugin(&self, user: &UserIdentity) -> String {
+        let inner = self.inner.lock().expect("privilege lock");
+        let plugin = inner
+            .password_options
+            .get(&user_key(user))
+            .map(|opts| opts.plugin.as_str())
+            .unwrap_or("");
+        normalize_plugin(plugin).to_string()
+    }
+
+    /// Verify a `mysql_native_password` handshake response (`auth_response`)
+    /// for `user` against the randomized `scramble` sent in the handshake.
+    /// Unknown accounts fail; passwordless accounts accept only an empty
+    /// response; non-native plugin accounts are rejected because the server
+    /// only completes the `mysql_native_password` exchange.
+    pub fn verify_password(
+        &self,
+        user: &UserIdentity,
+        scramble: &[u8],
+        auth_response: &[u8],
+    ) -> bool {
+        if self.skip_grant_table {
+            return true;
+        }
+        let Some(stored) = self.account_auth(user) else {
+            return false;
+        };
+        let plugin = self.auth_plugin(user);
+        if !plugin.eq_ignore_ascii_case("mysql_native_password") {
+            return false;
+        }
+        match stored {
+            None => auth_response.is_empty(),
+            Some(auth) if auth.is_empty() => auth_response.is_empty(),
+            Some(auth) => verify_native_password(&auth, scramble, auth_response),
+        }
+    }
+
     pub fn user_exists(&self, user: &UserIdentity) -> bool {
         if self.skip_grant_table {
             return true;
@@ -3071,6 +3123,73 @@ fn encode_native_password(password: &str) -> String {
     out
 }
 
+/// Client-side `mysql_native_password` scramble response for `password`:
+/// `SHA1(password) XOR SHA1(scramble || SHA1(SHA1(password)))`.
+/// Empty passwords send an empty response.
+pub fn native_password_auth_response(password: &str, scramble: &[u8]) -> Vec<u8> {
+    if password.is_empty() {
+        return Vec::new();
+    }
+    let stage1 = sha1_digest(password.as_bytes());
+    let stage2 = sha1_digest(&stage1);
+    let mut msg = Vec::with_capacity(scramble.len() + 20);
+    msg.extend_from_slice(scramble);
+    msg.extend_from_slice(&stage2);
+    let mask = sha1_digest(&msg);
+    stage1.iter().zip(mask.iter()).map(|(a, b)| a ^ b).collect()
+}
+
+/// Verify a `mysql_native_password` handshake response against the stored auth
+/// string. Handles both `*`-prefixed `SHA1(SHA1(password))` hashes and legacy
+/// plaintext values.
+pub fn verify_native_password(stored: &str, scramble: &[u8], response: &[u8]) -> bool {
+    if stored.is_empty() {
+        return response.is_empty();
+    }
+    if response.len() != 20 {
+        return false;
+    }
+    if let Some(stage2) = parse_native_hash(stored) {
+        let mut msg = Vec::with_capacity(scramble.len() + 20);
+        msg.extend_from_slice(scramble);
+        msg.extend_from_slice(&stage2);
+        let mask = sha1_digest(&msg);
+        let stage1: Vec<u8> = response
+            .iter()
+            .zip(mask.iter())
+            .map(|(a, b)| a ^ b)
+            .collect();
+        let computed = sha1_digest(&stage1);
+        constant_time_eq(&computed, &stage2)
+    } else {
+        let expected = native_password_auth_response(stored, scramble);
+        constant_time_eq(response, &expected)
+    }
+}
+
+fn parse_native_hash(stored: &str) -> Option<[u8; 20]> {
+    let hex = stored.strip_prefix('*')?;
+    if hex.len() != 40 {
+        return None;
+    }
+    let mut out = [0u8; 20];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Minimal SHA-1 (mysql_native_password storage hash).
 fn sha1_digest(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [
@@ -3249,4 +3368,56 @@ pub fn thread_user() -> Option<UserIdentity> {
 
 pub fn thread_active_roles() -> Vec<UserIdentity> {
     ACTIVE_ROLES.with(|cell| cell.borrow().clone())
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    #[test]
+    fn native_password_roundtrip() {
+        let scramble = *b"12345678901234567890";
+        let response = native_password_auth_response("s3cret", &scramble);
+        assert_eq!(response.len(), 20);
+        let stored = encode_native_password("s3cret");
+        assert!(verify_native_password(&stored, &scramble, &response));
+        assert!(!verify_native_password(
+            &stored,
+            b"aaaaaaaaaaaaaaaaaaaa",
+            &response
+        ));
+        let wrong = native_password_auth_response("wrong", &scramble);
+        assert!(!verify_native_password(&stored, &scramble, &wrong));
+        // Legacy plaintext storage.
+        assert!(verify_native_password("s3cret", &scramble, &response));
+        // Empty password: empty response accepted, non-empty rejected.
+        assert!(verify_native_password("", &scramble, &[]));
+        assert!(!verify_native_password("", &scramble, &response));
+        assert!(!verify_native_password(&stored, &scramble, &[]));
+    }
+
+    #[test]
+    fn manager_verify_password_respects_account_state() {
+        let mgr = Manager::with_grant_table();
+        let scramble = b"01234567890123456789";
+        let root = UserIdentity::root();
+        assert!(mgr.verify_password(&root, scramble, &[]));
+        assert!(!mgr.verify_password(&root, scramble, &[1u8; 20]));
+        let nobody = UserIdentity::new("nobody", "%");
+        assert!(!mgr.verify_password(&nobody, scramble, &[]));
+        {
+            let mut inner = mgr.inner.lock().expect("privilege lock");
+            inner.users.insert(
+                ("alice".to_string(), "%".to_string()),
+                Some(encode_native_password("pw")),
+            );
+        }
+        let alice = UserIdentity::new("alice", "%");
+        let response = native_password_auth_response("pw", scramble);
+        assert!(mgr.verify_password(&alice, scramble, &response));
+        assert!(!mgr.verify_password(&alice, scramble, &[]));
+        // skip-grant-table bypasses authentication like TiDB.
+        let skip = Manager::skip_with_grant();
+        assert!(skip.verify_password(&nobody, scramble, &[1u8; 20]));
+    }
 }

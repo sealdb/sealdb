@@ -1,10 +1,31 @@
 #![forbid(unsafe_code)]
 
 use sealdb_errno::{ERR_UNKNOWN_ERROR, Error, Result};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 pub const DEFAULT_PD_ENDPOINTS: &str = "127.0.0.1:2379";
 pub const ENV_STORE: &str = "SEALDB_STORE";
 pub const ENV_PD_ENDPOINTS: &str = "SEALDB_PD_ENDPOINTS";
+
+/// Store backend opened by this process (`config.GetGlobalConfig().Store` in
+/// TiDB), recorded by `sealdb_store::open` so diagnostics such as
+/// `TIDB_VERSION()` can report it without re-reading configuration.
+static ACTIVE_STORE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_active_store_kind(kind: StoreKind) {
+    let code = match kind {
+        StoreKind::Memory => 0,
+        StoreKind::Tikv => 1,
+    };
+    ACTIVE_STORE.store(code, Ordering::Relaxed);
+}
+
+pub fn active_store_kind() -> StoreKind {
+    match ACTIVE_STORE.load(Ordering::Relaxed) {
+        1 => StoreKind::Tikv,
+        _ => StoreKind::Memory,
+    }
+}
 
 /// Storage backend selected by `--store` / `SEALDB_STORE`.
 /// Completeness wave: toml config file, unistore, TiFlash.

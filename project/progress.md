@@ -2,7 +2,7 @@
 
 > **唯一进度事实来源 = `project/regression/manifest.json` 中 suite `green`。**  
 > 功能波 `core-ported` / 包级 parity **不再**计为生产对齐进度。  
-> 最后更新：2026-12-28（green 246 + local 9 = 255 套双引擎零跳过；clippy 0 告警、CI 门禁恢复；整体进展快照见 [status-report.md](./status-report.md)）
+> 最后更新：2026-12-30（green 246 + local 9 = 255 套双引擎零跳过；AU-008 合成函数命名空间注册表化与用户直调 1305 拦截、AST restore 补齐、常量折叠屏障统一；完成审计修复路线 §5.4 第 1 步 P0 去模拟化/ADR-0008、第 2 步 AU-029/ADR-0011、第 3 步 AU-003/ADR-0012 RBO-only 决策与 AU-022/ADR-0013 统计分表持久化、AU-010 cop 可下推闭集白名单与签名级判定、AU-030 HashJoin 等值路径 probe 流式化（build 侧物化 + probe chunk 输出，残余并行/多轮 spill/merge-index join）、AU-015 HashAgg 增量分组/流式分区/多轮递归 spill 与字节分组键、AU-016 Apply 外层 chunk 流式化、AU-014 IndexLookUp 流式回表与 distsql 分块输出、AU-035 IMPORT INTO 本地 CSV 真实导入、AU-017 统计类 SHOW 去占位/去全表扫描、AU-007 热路径调试/行为环境变量清理（并收口 AU-006/011，部分推进 AU-010/021/025），见 [decisions/0008-no-production-golden-gates.md](./decisions/0008-no-production-golden-gates.md)、[decisions/0011-having-pushdown-structured-estimation.md](./decisions/0011-having-pushdown-structured-estimation.md)、[decisions/0012-rbo-only-physical-planning.md](./decisions/0012-rbo-only-physical-planning.md)、[decisions/0013-per-table-stats-persistence.md](./decisions/0013-per-table-stats-persistence.md)；整体进展快照见 [status-report.md](./status-report.md)）
 > 测试规范：[testing.md](./testing.md) · 对齐纪律：[parity-discipline.md](./parity-discipline.md) · 波次：[regression/waves/README.md](./regression/waves/README.md)
 
 ---
@@ -6516,3 +6516,191 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - **TiKV/PD spike**：`tools/spikes/tikv-client` 扩充为全清单并针对本地 PD/TiKV v8.5.0 实跑全部 PASS：PD TSO 单调、乐观 put/get/commit、Snapshot 读、悲观 `get_for_update`/put/commit、悲观锁冲突 `PessimisticLockError(ResolveLockError)`、乐观写冲突 `MultipleKeyErrors([KeyError(WriteConflict)])`；`RawClient::coprocessor` 仅返回 `Coprocessor plugin is disabled!`（插件 RPC，非 tipb DAG，DAG 继续走 `pkg/store/copr` 的 kvproto+tonic）；结论写入 `project/decisions/0004-tikv-client-strategy.md`。
 - **parity `--strict`**：`project/scripts/parity_check.py` 支持 manifest `rust_only` 节（显式登记无 1:1 上游文件的 Rust 拆分/辅助模块，并校验文件存在/状态合法）；`project/parity/status.json` 补齐 10 个缺失 Go 文件条目（`bdr`/`func_group_concat`/`trace`/`vectorized`/`foreign_key`/3 个 planner rule/`cmsketch`/`general_ci`）并登记 61 个 `rust_only` 文件；`parity_check.py --strict` → EXIT 0（`Entries: 188`, `Rust-only: 61`, 无 invalid/extra）。
 - 路线图 Phase 0 三项 checkbox 全部勾选。
+
+
+### 2026-12-29 — 重写保真审计（Rewrite Audit）Phase 0–5 收口（只读，未改业务代码）
+
+- **规范与产物**：按 [rewrite-audit.md](./rewrite-audit.md) 完成 Phase 0–5。
+  - `project/audit/ledger.md`：35 条发现 AU-001~AU-035（P0 3 / P1 14 / P2 14 / P3 4），每条含 SealDB `file:line`、TiDB 对照、S 级与证据等级。
+  - `project/audit/cards/`：53 张对照卡（45 个 >1000 生产行文件 100% 覆盖）+ 25 个包级 README（覆盖全部基线包）。
+  - `project/audit/gaps.md`：T2/T3 缺口矩阵、扫描器命中确认、剩余 84 文件加权抽样 27 个 / 9,447 行（62.7% 行覆盖）、22 个 manifest `stub` 闭环。
+  - `project/reports/rewrite-audit/phase-0/{summary.md,baseline.json}`：`project/scripts/audit_scan.py` 全量扫描（新增 `schema_const_gates` 12 处、`include_str_files` 5 文件 / 12,848 行规则）。
+  - `project/reports/rewrite-audit/phase-4/benchmark-report.md` + `project/scripts/perf_bench.py`：同环境统一语料 TiDB vs SealDB 基准与 CPU profile。
+  - `project/reports/rewrite-audit/rewrite-audit-report.md`：最终报告（双轴结论 + D1–D12 评分 20/48 + S0–S4 分布/S3 面积 + P0/P1 修复表 + 5 步去模拟化路线 + 验收 6/6）。
+- **关键结论**：
+  - 行为对齐轴 3/4（有条件）：255 套件 246 green 可运行，但 explain/casetest 相关结果由 S3 生产拦截器提供，且认证不校验密码（AU-031）、`SELECT VERSION()` 缺失（AU-034）。
+  - 实现保真轴 1.67/4：S3 生产可达金样伪装（AU-018 4 个 session 拦截器 + 1.19 MB 内嵌数据；AU-001/002 7 个 `explain_*.rs` + `explain.rs` schema/SQL 门控）；S2 系统形态为单机内存全量物化（16/31 执行器 `emitted`、HashAgg/HashJoin 全内存、DDL 同步单锁、Cop/MPP 默认关闭）；Cascades 仅骨架（AU-003）。
+  - Phase 4 实测：点查慢 33.1×，8 线程并发 87.1 vs 12,169 QPS（139.7×），profile ~79% 采样落在 `pkg/kv/mem.rs:79-99` 每事务整库 `store.data.clone()`（AU-033）。
+  - 核查新增发现：AU-035 `IMPORT INTO` 仅校验后 no-op 返回成功。
+- **复核**：第二人 subagent 独立核验 AU-001/002/012/015/018/020/025/030/031/033，核心事实全部成立；已修正 6 处计数/措辞细节并记录于 `ledger.md`。
+- **下一步（另行开任务）**：按报告 §5.4 第 1 步移除 Session/EXPLAIN 生产金样门控（AU-001/002/018）；第 2 步修复 `MemStorage` 快照 clone（AU-033）、认证/多语句/参数化（AU-031）与 `VERSION()` 等函数缺口（AU-034）。
+
+### 2026-12-29 — 修复 AU-033：`MemStorage` 共享版本链 + 读时过滤快照（ADR-0009）
+
+- **改动**：`pkg/kv/mem.rs` 将已提交版本链移至 `MemStorage.data: RwLock<BTreeMap<Vec<u8>, Vec<VersionedValue>>>`，事务不再克隆整库；`MemTransaction` 以 `read_ts` + `SnapshotMode`（`ReadTs` / `StaleMillis` / `StaleTs`）在读时过滤版本，覆盖 `get` / `scan` / `scan_first` / `scan_snapshot` 与加锁读；`commit` 固定锁序 `store → data`；`refresh_snapshot` 仅推进 `read_ts`。
+- **新增单测**：`test_shared_version_chain_snapshot_isolation`、`test_refresh_snapshot_sees_new_commit`、`test_stale_read_after_delete_and_recreate`；`cargo test -p sealdb-kv` 11/11 通过。
+- **回归**：`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+- **复测**（`project/reports/rewrite-audit/phase-4/sealdb_after_au033.json`）：主键点查 13.01 ms → 1.13 ms（11.5×），单行插入 14.14 ms → 1.13 ms（12.5×），索引等值 14.03 ms → 1.76 ms，8 线程并发点查 87.1 → 1,325.5 QPS（15.2×），批量导入 2.285 s → 1.758 s。
+- **新 profile**：`begin_txn` 克隆热点消失；并发剩余热点为 `Domain::global_override` 互斥（sysvar 解析）、parser `keyword_at`、`ColumnInfo` clone 与分配器路径；单行更新仍 43 ms 待定位。
+- **决策/账本**：新增 `project/decisions/0009-mem-kv-shared-version-chains.md`（accepted）；`ledger.md` AU-033 标记 `fixed`；`phase-4/benchmark-report.md` 新增 §8 复测；证据文件 `sealdb_after_au033.json` / `sealdb_point_sample_after_au033.txt`。
+
+### 2026-12-29 — 修复 AU-034：`VERSION()` / `TIDB_VERSION()` / `@@version` 系统信息缺口
+
+- **改动**：
+  - `pkg/expression/evaluator.rs` 实现 `VERSION()`（返回握手 `SERVER_VERSION` = `8.0.11-SealDB-0.1.0`）与 `TIDB_VERSION()`（9 行 `Key: value` 构建信息，`Store:` 取 `sealdb_config::active_store_kind()`）；超参返回 1582。
+  - `pkg/expression/funcs.rs` 登记 `VERSION`/`TIDB_VERSION`（Info, 0/0, implemented）。
+  - coercibility SYSTEM 名单（evaluator + `builder.rs is_system_const_func`）补齐 `TIDB_VERSION`/`SCHEMA`/`SESSION_USER`/`SYSTEM_USER`/`CURRENT_RESOURCE_GROUP`，移除 TiDB v8.5.8 不存在的 `current_role_json`。
+  - `pkg/config/lib.rs` 新增 `set_active_store_kind`/`active_store_kind`，`pkg/store/lib.rs::open` 记录当前 store；`pkg/expression` 新增 `sealdb-config` 依赖。
+  - `pkg/session/session.rs` `SHOW_VARIABLE_DEFAULTS` 补 `version`（`SERVER_VERSION`）与 `version_comment`（SealDB Community 文本），使 `@@version`、`SHOW VARIABLES LIKE 'version%'` 可用。
+- **验证**：单测 `test_version_and_tidb_version`（含 coercibility=3、1582、9 行结构）；`sealdb-expression` 28/28；目标集成套件 `expression/charset_and_collation`、`ddl/constraint`、`session/variable`、`executor/show`、`expression/misc` 全 PASS；MySQL 协议实测 `SELECT VERSION()` / `TIDB_VERSION()` / `@@version` / `@@version_comment` / `SHOW VARIABLES LIKE 'version%'` 正常。
+- **账本**：`ledger.md` AU-034 标记 `fixed`；`phase-4/benchmark-report.md` §4 同步。
+
+### 2026-12-29 — 修复 AU-031：服务端认证与 MySQL 协议加固（ADR-0010）
+
+- **改动**：
+  - `pkg/server/conn.rs`：每连接以 `splitmix64`（纳秒时间+PID+连接号）生成 20 字节握手 scramble；`finish_handshake` 按 `mysql.user` host 模式解析登录账号，非 `mysql_native_password` 客户端发 AuthSwitchRequest；`authenticate` 校验原生密码响应（无密码账号与 `skip-grant-table` 兼容），失败按客户端响应输出 `using password: YES/NO` 的 1045 错误。
+  - `pkg/privilege/privilege.rs` / `lib.rs`：新增 `account_auth`/`auth_plugin`/`verify_password`、`native_password_auth_response`、`verify_native_password`（`SHA1(password) ^ SHA1(scramble || SHA1(SHA1(password)))`）。
+  - `pkg/parser/prepare.rs`（新增）并导出：实现忽略单/双引号、反引号、`#`、`-- `、`/* */` 的顶层分号切分 `split_statements`/`first_statement`、占位符计数 `count_placeholders`、参数绑定 `bind_placeholders` 与覆盖全部 `Datum` 变体的 `datum_sql_literal`（二进制走 `X'…'`、文本走转义字符串）。
+  - `pkg/server/conn.rs`：无 `CLIENT_MULTI_STATEMENTS` 时仅执行 `first_statement`（不再截断含分号字符串），多语句走 `Session::execute_all` 并正确置 `SERVER_MORE_RESULTS_EXISTS`；`COM_STMT_EXECUTE` 补齐整数/浮点/DECIMAL/时间/BIT/YEAR/字符串等二进制参数解析与 unsigned 标志、`new-params-bound-flag=0` 参数类型缓存；二进制结果集按列实际值选择列元数据类型（signed/unsigned long、double、var-string）并编码二进制行。
+  - `pkg/server/server.rs`：新增 `ConnTracker` 实施 `max_connections`（超限返回 1040）、`with_drain_timeout` 实现 SHUTDOWN graceful drain、`with_status_addr` 提供 `GET /status` JSON（连接数/上限/关机标志/运行秒数）。
+- **验证**：`cargo test -p sealdb-parser` 85/85、`-p sealdb-privilege` 2/2、`-p sealdb-server` 18/18（新增 `test_password_auth_verification`、`test_semicolon_in_string_without_multi_statements`、`test_binary_params_typed_and_cached`、`test_max_connections_limit`、`test_status_http_endpoint`、`test_shutdown_drains_and_stops_server`）；PyMySQL 实测错误密码拒绝、`SELECT 'a;b' AS s`、多语句多结果集；`cargo fmt --all -- --check` 与目标 crate `clippy -D warnings` 通过。
+- **残留**：预编译仍为类型化 SQL 字面量绑定 + 未绑定 SQL 计划缓存（非真正参数化计划绑定），`COM_FIELD_LIST` 等边缘命令与二进制 DECIMAL/时间列编码仍不完整。
+- **决策/账本**：新增 `project/decisions/0010-server-auth-protocol-hardening.md`（accepted）；`project/decisions/README.md` 索引同步；`ledger.md` AU-031 标记 `fixed`；`phase-4/benchmark-report.md` D7 同步。
+
+### 2026-12-29 — 修复 P0 去模拟化（ADR-0008，AU-001/AU-002/AU-018）
+
+- **移除 Session 金样拦截器（AU-018）**：
+  - `pkg/session` 删除 `hint_casetest.rs`、`integration_casetest.rs`、`rule_join_reorder_casetest.rs`、`join_reorder_through_projection.rs` 及 4 个 `*_data.txt`（12,441 行 / ~1.19 MB，原经 `include_str!` 编入生产二进制）。
+  - 新增 `pkg/session/test_hooks.rs`：`QueryFixtureHook` trait 与 `install_query_fixture_hook`，仅在 Cargo feature `test-hooks` 下编译；`Session::execute_one_inner` 在规划前仅当 hook 已安装时查询预录 EXPLAIN/伪造错误/警告覆盖。
+- **移除 Planner EXPLAIN/Plan schema 门控（AU-001/AU-002）**：
+  - `pkg/planner/core` 删除 7 个 `explain_*.rs` 模块（`explain_cascades_integration`、`explain_index_casetest`、`explain_join_reorder2`、`explain_physical_plan`、`explain_planner_integration`、`explain_planner_issue`、`explain_tpch`）及 `explain_tpch_data.txt`。
+  - `pkg/planner/core/planbuilder.rs` 移除 2,326 行按 suite schema 命中返回的静态计划覆盖（`complex_stats_union_agg_plan`、`explain_union_scan_plan`、`hash_join_hint_plan`、`index_lookup_join_suite_plan`、`indexjoin_multi_pattern_suite_plan`、`explain_complex_*`、`index_join_suite_plan` 等），改为通过 `PlanFixtureHook` 扩展点调用；`explain.rs` 移除 `current_db_name()` 分支与静态 schema 覆盖。
+  - 新增 `pkg/planner/core/test_hooks.rs`：`ExplainFixtureHook`/`PlanFixtureHook` trait 与安装入口，仅 `test-hooks` feature 启用。
+- **夹具测试专用化**：
+  - 历史 casetest 模块与数据、7 个 explain 夹具、`explain_schema_patches.rs`、`plan_overrides.rs` 全部迁入 `tests/integrationtest/src/fixtures/`；`tests/integrationtest/src/fixtures/mod.rs` 注册 module 并在测试 harness 中安装 `ExplainHook` + `PlanHook`。
+  - `sealdb-integrationtest` 增加 `sealdb-infoschema` 依赖以构造夹具所需 `InfoSchema`；`pkg/planner`/`pkg/session` 的 `test-hooks` feature 仅由集成测试 crate 开启。
+- **审计门禁**：
+  - `project/scripts/audit_scan.py` 的 `schema_const_gates` 过滤非 schema 门控常量（`SEALDB_*` 解析标记、`DB_PREFIX`、`__sealdb_*` 内部伪 schema）。
+  - 新增 `project/scripts/audit_gate.py` 并接入 `.github/workflows/ci.yml` `audit de-simulation gate` 步骤，断言 `db_gates=0 schema_const_gates=0 include_str_files=0`。
+- **验证**：
+  - `python3 project/scripts/audit_gate.py` → `PASS: db_gates=0 schema_const_gates=0 include_str_files=0`
+  - `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings` 通过
+  - `cargo test --workspace --exclude sealdb-integrationtest` 全绿（49 个测试 binary）
+  - `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`
+- **决策/账本**：`project/decisions/0008-no-production-golden-gates.md` 状态改为 `accepted` 并补充实现结果；`decisions/README.md` 索引同步；`audit/ledger.md` AU-001/AU-002/AU-018 标记 `fixed`。
+
+### 2026-12-30 — 修复 AU-029：HAVING 下推估算与 EXPLAIN 文本解耦（ADR-0011）
+
+- **改动**（`pkg/planner/core/rule_having_push_down.rs`）：
+  - 删除规则内私有 `filter_selectivity` / `cmp_selectivity` / `is_cmp_op` / `cmp_column_name` 近似；`pushable_sel` 保留 covering-OR 的 ranger 合并语义（9990/10000），其余复用 `explain::filter_selectivity`（布尔折叠/cast/JSON/IN）与 `sealdb_statistics::pseudo::selectivity`（列范围/DNF 合并）共享伪统计模型。
+  - `agg_over_join_est(info, child)` 不再 `split("group by:")` 解析 EXPLAIN `info`，改为 `agg_over_join_est(group_count, child)`，分组数由 `SelectStmt.group_by.len()` 显式传入；`apply_having_push_down` 的硬编码 `0.8` 改为共享常量 `GROUP_NDV_RATE = sealdb_statistics::pseudo::SELECTION_FACTOR`；`refresh_having_agg_est(plan, group_count)` 签名同步更新（`planbuilder.rs:1610` 调用点）。
+  - `inject_avg_group_projection` 的聚合函数名从 `SelectStmt` SELECT 列表聚合表达式读取，不再 `old_info.contains("funcs:avg")` 字符串探测。
+  - 移除规则内按 TiDB EXPLAIN 展示顺序的 `sort_by_key`、OR 右结合 `normalize_or_right`、`compose_cnf_right` / `compose_dnf_right`；展示排序与右结合继续由渲染器 `explain_selection_info_on` / `explain_or_chain` / `explain_and_chain` 保证。
+  - 新增规则单测 `pushable_selectivity_reuses_pseudo_model`、`agg_over_join_est_uses_structural_group_count`。
+- **验证**：`cargo fmt --all`；`cargo test -p sealdb-planner` 66/66；`cargo clippy -p sealdb-planner --all-targets -- -D warnings` 通过；`./tests/integrationtest/run-tests.sh -s memory -t agg_predicate_pushdown` → `PASS: memory=1 tikv=0 skipped=254`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+- **残留**：`pushed` 中 EXPLAIN Bytes 标记识别（`is_reader_marker`）与 `aggregate_output_columns` 从 `funcs:` 文本解析输出列号仍存在，归入 AU-013/AU-028 跟踪；`PhysicalPlan` 展示字段与 `StarOrderProjection` 外移未在本轮展开。
+- **决策/账本**：新增 `project/decisions/0011-having-pushdown-structured-estimation.md`（accepted）；`decisions/README.md` 索引同步；`audit/ledger.md` AU-029 标记 `fixed`、AU-028 追加部分推进说明；`audit/cards/planner/core/rule_having_push_down.md` 与 `reports/rewrite-audit/rewrite-audit-report.md` §5.4 同步。
+
+### 2026-12-30 — 明确 RBO-only 并移除 Cascades 假入口（ADR-0012，AU-003）
+
+- **改动**：
+  - `pkg/planner/core/planbuilder.rs`：删除全部 28 处 `let _ = crate::cascades::maybe_optimize("select")?;`（其中 1 处连同前导注释）——原调用结果即被丢弃、不改变任何 RBO 计划。
+  - `pkg/planner/cascades/optimize.rs`：删除 `maybe_optimize`、`cascades_enabled` 及 `SEALDB_CASCADES` 环境变量读取（同步消除一处规划热路径 `std::env::var`，AU-007 同族）；文件头改为 RBO-only reference scaffold 并引用 ADR-0012；删除 `test_maybe_optimize_respects_flag`，保留 `optimize("select")` memo 种子与规则单测。
+  - `pkg/planner/cascades/mod.rs`：导出列表移除 `cascades_enabled` / `maybe_optimize`。
+  - `pkg/planner/lib.rs`：`pub mod cascades;` 改为 `#[cfg(any(test, feature = "cascades-scaffold"))] pub mod cascades;`；`pkg/planner/Cargo.toml` 新增默认关闭的 `cascades-scaffold = []` feature，默认生产构建不编译/导出空壳优化器 API。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`（含 `-p sealdb-planner --features cascades-scaffold --all-targets`）通过；`cargo test --workspace --exclude sealdb-integrationtest` 全绿；`cargo test -p sealdb-planner` 65/65；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` → `PASS: db_gates=0 schema_const_gates=0 include_str_files=0`；`rg -n "maybe_optimize|cascades_enabled|SEALDB_CASCADES" pkg tests --glob '*.rs'` 无生产命中。
+- **边界/残留**：本 ADR 接受 RBO-only 设计边界（复杂多表连接/多索引场景无代价驱动全局搜索，见审计报告 §4）；未来真实 CBO 需以新 ADR supersede ADR-0012，前置条件为统计 v2/持久化（AU-022）、代价模型接入与真实 memo/规则集，禁止继续扩展空壳 stub。
+- **决策/账本**：新增 `project/decisions/0012-rbo-only-physical-planning.md`（accepted）；`decisions/README.md` 索引同步；`audit/ledger.md` AU-003 标记 `fixed`；`audit/cards/planner/cascades/optimize.md` 追加 §6；`reports/rewrite-audit/rewrite-audit-report.md` §5.4 第 3 步与 `status-report.md` 同步。
+
+### 2026-12-30 — 统计分表持久化与会话隔离（ADR-0013，AU-022）
+
+- **改动**：
+  - `pkg/statistics/handle/mod.rs`：新增每表 KV 键 `mtabstats:<db>\0<table>`（`STATS_TABLE_KEY_PREFIX` / `stats_table_key` / `stats_table_scan_end`，db/table 小写）；`PersistTable` 增加 `dropped` 标记；`Handle` 增加 `changes: Mutex<StatsChanges>` dirty/removed 队列，在 `update`/`update_merge`/`add_modify`/`soft_delete`/`delete`/`delete_database` 中维护；新增 `drain_changes()`（返回 `(key, Option<payload>)` 并清空队列）、`snapshot_table_entries()`、`decode_table_entries()`；旧 `encode()`/`decode()` 保留为 `mstats` 迁移兼容。
+  - `pkg/domain/domain.rs`：`persist_stats()` 改为在 `stats_persist` 互斥锁下取增量队列并在同一 KV 事务 `set`/`delete`；`load_stats()` 启动时若读到旧 `mstats` 快照则在同一事务改写为分表键并删除旧键，否则前缀扫描 `mtabstats:` 恢复 live/dropped 表；删除 `Domain.analyze_version` / `set_analyze_version` 全局原子状态。
+  - `pkg/expression/evaluator.rs` / `lib.rs`：新增线程局部 `ANALYZE_VERSION`（`DEFAULT_ANALYZE_VERSION=2`、`set_analyze_version`/`analyze_version`）；`pkg/executor/analyze.rs` 改读 `sealdb_expression::analyze_version()`；`pkg/session/session.rs` 在 `execute_one_inner` 从本会话 `read_session_sysvar("tidb_analyze_version")` 发布线程局部，`SET` 分支不再写域级状态。
+  - `tests/integrationtest/src/lib.rs`：`reset_tikv_schemas` 扫描并删除 `mtabstats:` 前缀键及旧 `mstats` 键。
+  - 清理 `SEALDB_DEBUG_EST` 三处热路径 env 读取与 stderr 输出（`range_est.rs` / `explain.rs` / `planbuilder.rs`）；`range_est.rs` 文件头与 `table.rs` 注释改述 stats v2 公式对齐及 CMSketch/相关性延后边界。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-statistics`（7/7，含 2 个新增增量/软删除持久化单测）；`cargo test -p sealdb-domain`（8/8，含旧 blob 迁移与增量读写/删除恢复单测）；`cargo test --workspace --exclude sealdb-integrationtest` 全绿；统计套件 `statistics/handle`、`statistics/integration`、`statistics/lock_table_stats`、`executor/analyze` 与全量 memory 回归通过；`rg -n "SEALDB_DEBUG_EST" pkg --glob '*.rs'` 无命中；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：CMSketch / 列相关性等 stats v2 完整估计子集仍延后；`LOCK STATS` / extended stats / FM sketch 元数据本轮未纳入分表持久化（保持内存态，后续按 ADR-0013 小键迁移策略处理）；范围估计数值行为不变。
+- **决策/账本**：新增 `project/decisions/0013-per-table-stats-persistence.md`（accepted）；`decisions/README.md` 索引同步；`audit/ledger.md` AU-022 标记 `fixed`；`audit/cards/domain/domain.md`、`audit/cards/statistics/README.md`、`audit/cards/statistics/range_est.md` 追加修复记录；`reports/rewrite-audit/rewrite-audit-report.md` §5.4 第 3 步与 `status-report.md` 同步。
+
+
+### 2026-12-30 — HashJoin 等值路径 probe 流式化（AU-030 部分修复）
+
+- **改动**：
+  - `pkg/executor/join/hash_join_v1.rs`：`HashJoinV1Exec` 不再在 `open()` 全量物化两侧；等值 Inner/Left/Right/Semi/Anti 与 `NOT IN` anti 路径仅物化 build 侧并一次构建哈希索引（`JoinStream` / `StreamKind`），probe 子执行器移入 `JoinStream.probe`，`next()` 按 probe chunk 流式拉取并输出对应 chunk；`OuterProbe` 未匹配 probe 行即时 NULL 补齐，`OuterBuildPreserved` 在 probe 耗尽后输出未匹配 build 尾块；USING coalesce 投影预计算为 `project_idx` 逐行应用；probe 子执行器由 `close()` 关闭；`CROSS`/非等值 ON/外连接 `build_left=None`/超阈值 spill 仍走物化回退（`spilled_join` 收拢原 spill 代码）。
+  - 删除 `probe_semi` 中 `SEALDB_DBG_JOIN` 热路径 env 读取与 stderr 调试；删除已无调用方的 `probe_anti_not_in`（流式 `AntiNotIn` 复用 `eval_not_in_pair`）。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-executor join::`（5/5，新增 4 个流式 chunk 边界/外连接尾块/RIGHT JOIN NULL 补齐/Semi-Anti 对照单测）；`cargo test --workspace --exclude sealdb-integrationtest` 全绿；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS；`rg -n "SEALDB_DBG_JOIN" pkg --glob '*.rs'` 无生产命中。
+- **边界/残留**：AU-030 仍为 `open`——并行 probe worker、多轮递归 spill、full outer、独立 Merge/Index/NL Join 执行器、非等值 ON 的 O(n×m) 未变；`with_merge_join` 形状模拟、`__NOT_IN__` 哨兵（AU-004）与 `\u{1}` 隐藏 USING 列归入计划-执行边界重构（AU-004/AU-013）。
+- **决策/账本**：`audit/ledger.md` AU-030 摘要追加“部分修复”与残余项（状态保持 `open`）；`audit/cards/executor/join/hash_join_v1.md` 追加 §6；`reports/rewrite-audit/rewrite-audit-report.md` §5.4 第 3 步与 `status-report.md` 同步；无新增 ADR（沿用现有执行器流式改造路径）。
+
+### 2026-12-30 — HashAgg 增量分组/多轮递归 spill 与结构化键（AU-015 部分修复）
+
+- **改动**：
+  - `pkg/executor/aggregate/agg_hash_executor.rs`：新增 `AggState`（`groups` + `group_index`）与 `feed_row`/`flush_agg_state`，分组从“先物化全部行再聚合”改为逐行增量入组；`aggregate_partition_file` 用 `DataInDiskByRows::next_row` 流式读取单个 spill 分区（不再 `read_all`）；`aggregate_finished_partitions` 对超过 `mem_limit` 的分区递归再切 16 个子分区（`MAX_AGG_SPILL_ROUNDS=4`，若重分区无进展/达上限则直接流式聚合，避免同键死循环）；`encode_group_key` 由 `String` Debug 拼接改为结构化 `Vec<u8>` 字节键（变体标签 + 长度前缀，collation/枚举/NaN 语义保持），`encode_group_level_key` 承载 ROLLUP level 前缀，分组表为 `HashMap<Vec<u8>, usize>`。
+  - `pkg/util/chunk/row_in_disk.rs`：`partition_index` 改为 `hash_datum` 结构化哈希（与 spill 文件编码 tag 对齐，无 `format!("{key:?}")` 分配），HashAgg/HashJoin spill 共用。
+  - 删除 `SEALDB_DEBUG_AGG` 热路径 env 读取与 stderr 调试（`agg_hash_executor.rs` 2 处、`builder.rs` 1 处）；更新 `agg_hash_executor.rs`/`agg_spill.rs` 文件头注释。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-executor aggregate::`（4/4，新增多轮 spill 对照与分组键语义单测）；`cargo test -p sealdb-util chunk::`（4/4，新增结构化分区哈希单测）；`cargo test --workspace --exclude sealdb-integrationtest` 全绿；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`rg -n "SEALDB_DEBUG_AGG" pkg --glob '*.rs'` 无命中；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-015 仍为 `open`——无并行 partial aggregation worker（`AggFunc` 部分状态未序列化）、spill 默认仍关闭（`SEALDB_SPILL_MEM_ROWS` 缺省 `usize::MAX`）、无有序 GROUP BY StreamAgg、ROLLUP 仍内联无独立 Expand。
+- **决策/账本**：`audit/ledger.md` AU-015 摘要追加“部分修复”与残余项（状态保持 `open`）；`audit/cards/executor/aggregate/agg_hash_executor.md` 追加 §6；`reports/rewrite-audit/rewrite-audit-report.md` §5.4 第 3 步与 `status-report.md` 同步；无新增 ADR。
+
+### 2026-12-30 — IndexLookUp 流式回表与 distsql 分块输出（AU-014 部分修复）
+
+- **改动**：
+  - `pkg/executor/distsql.rs`：`IndexLookUpExecutor` 新增 `ProbeStream` 与 `DISTSQL_CHUNK_ROWS=1024`；无序 batch-probe 路径（`!keep_order`、非 common handle、无 `order_by`）在 `open()` 只扫描并排序 `(physical_id, handle)` 列表，`next()` 每批回表 1,024 行、经 `with_index_dst_double` + `filter_rows` 应用下推过滤后输出 Chunk；其余物化路径与 `IndexMergeExecutor::next()` 改为按 1,024 行分批 drain 输出（移除 `emitted` 单次标记）；删除 `SEALDB_IM_DEBUG` 热路径 env 读取与 stderr 调试。
+  - `pkg/executor/builder.rs`：删除 IndexMerge 构建处的 `SEALDB_IM_DEBUG` env 读取与调试打印。
+  - `pkg/session/session.rs`：新增 `test_index_lookup_streams_probe_rows`（1,500 行索引回表跨 chunk 验证完整性与 handle 顺序）。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest` 全绿（含新单测）；`cargo test -p sealdb-executor` 30/30；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`rg -n "SEALDB_IM_DEBUG" pkg --glob '*.rs'` 无命中；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-014 仍为 `open`——无 Build/Probe 并行 worker；覆盖索引、`keep order`、GLOBAL index `merge_order`、`order_by` 与 common-handle 排序路径仍全量物化；`IndexMergeExecutor::open()` 仍全量物化且仅 OR union 无 intersection；表达式索引/损失性 collation 键降级回表但保留 `IndexReader` 计划形状；执行去重 range 与 EXPLAIN 文本分叉。
+- **决策/账本**：`audit/ledger.md` AU-014 摘要追加“部分修复”与残余项（状态保持 `open`）；`audit/cards/executor/distsql.md` 追加 §6；`reports/rewrite-audit/rewrite-audit-report.md` §5.4 第 3 步与 `status-report.md` 同步；无新增 ADR。
+
+### 2026-12-30 — Apply 外层 chunk 流式化（AU-016 部分修复）
+
+- **改动**：
+  - `pkg/executor/join/apply.rs`：`NestedLoopApplyExec` 移除 `open()` 全量物化外行（`rows`/`emitted` 字段删除），`open()` 仅打开子执行器并记录 schema，`next()` 每次拉取一个外层 chunk、经 `filter_outer_rows` 过滤后立即输出一个结果 chunk（空结果继续拉取下一外层 chunk）；`LateralApplyExec` 同样改为逐外层 chunk 的 `next()`（`open()` 解析外层投影索引与内层列名、初始化跨 chunk 子查询缓存，新增 `outer_schema` 字段）；删除 `eval_scalar_subquery` 两处 `SEALDB_DEBUG_SUBQ` 热路径 env 读取与 stderr 调试；更新文件头能力/缺口注释。
+  - `SEALDB_APPLY_CONCURRENCY` 仍保留（默认 1），>1 时按“每个外层 chunk 内行”分片 `thread::spawn` 并按分片顺序合并，保持行序；未引入持久 worker 池/未接入 `tidb_executor_concurrency`。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-executor join::apply::`（3/3，新增 `test_apply_streams_outer_chunks`、`test_apply_filters_out_all_rows_returns_none`、`test_lateral_apply_streams_outer_chunks`）；`cargo test --workspace --exclude sealdb-integrationtest` 全绿；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`rg -n "SEALDB_DEBUG_SUBQ" pkg --glob '*.rs'` 无命中；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-016 仍为 `open`——默认单线程 + 行为型 env `SEALDB_APPLY_CONCURRENCY`（无持久 worker 池、未接 `tidb_executor_concurrency`、worker 线程 TLS 上下文需显式传递）；执行层反向依赖 `sealdb_planner::PlanBuilder` 构建子查询；子查询 JOIN 不支持/派生表 flatten 为 CTE。
+- **决策/账本**：`audit/ledger.md` AU-016 摘要追加“部分修复”与残余项（状态保持 `open`）；`audit/cards/executor/join/apply.md` 追加 §6；`reports/rewrite-audit/rewrite-audit-report.md` §5.4 第 3 步与 `status-report.md` 同步；无新增 ADR。
+
+### 2026-12-30 — IMPORT INTO 本地 CSV 真实导入与显式拒绝（AU-035 修复）
+
+- **改动**：
+  - `pkg/session/import_into.rs`：`ParsedImport` 新增列目标列表（`ColumnTarget::Column`/`Variable`，支持 `(col, @var, …)`）、`PARTITION` 列表与 `has_set` 解析；新增 `CsvOptions`/`CsvField` 与 `parse_csv_records`（自定义 `FIELDS/LINES TERMINATED/ENCLOSED/ESCAPED`、双写引号转义、`\N` 空值、`\n`/`\r\n` 行尾、跳过空行）；新增 `next_job_id` 与 `format_byte_size`（`B`/`KiB`/`MiB` 等）；补 3 个解析/CSV 单测。
+  - `pkg/session/session.rs`：`Session::execute_import_into` 移除合法语句 `Ok(empty_result())` no-op，改为真实执行链路：显式事务/临时表/缓存表拒绝；未实现选项与模式（`SET`、`DETACHED`、`CLOUD_STORAGE_URI`、远端存储/通配符、压缩文件、非 CSV 格式、未知字符集）返回 `ER_NOT_SUPPORTED_YET`（1235）；校验绝对路径与 `.csv` 后缀（8158）、文件存在可读（8160）与非空（8173）；新增 `import_target_has_rows`（各分区物理 ID 的 `scan_first`）做目标表非空预检（8173）；读取并按 CSV 选项解析后逐行映射为 `InsertStmt` 经 `execute_one` 执行；返回 TiDB 13 列 job-info `QueryResult`（`Job_ID`/`Data_Source`/`Target_Table`/`Table_ID`/`Phase`/`Status=finished`/`Source_File_Size`/`Imported_Rows`/`Result_Message`/`Create_Time`/`Start_Time`/`End_Time`/`Created_By`）；新增 `test_import_into_csv_import`（端到端导入、非空表预检、`@skip` 列映射与 1235/8160/8173 错误）。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest` 全绿；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：无并行/断点续传导入任务与 lightning/disttask 调度（job-info 为同步完成后返回）；压缩文件、Parquet/SQL、云存储与远端 URI、`DETACHED` 任务表未实现但显式返回 1235，不再静默成功。
+- **决策/账本**：`audit/ledger.md` AU-035 标记 `fixed`；`audit/cards/session/session.md` 追加 §6；`reports/rewrite-audit/rewrite-audit-report.md` §5.3/§5.4/§6.1 与 `status-report.md` 同步；无新增 ADR。
+
+### 2026-12-30 — 热路径调试/行为环境变量清理（AU-007 修复；AU-006/011 修复、AU-010/021/025 部分）
+
+- **改动**：
+  - `pkg/planner/core/planbuilder.rs`：删除 47+ 处 `SEALDB_DEBUG_*`/`SEALDB_DBG_*`/`SEALDB_*_DEBUG` 热路径读取与 stderr 打印；移除行为型旁路 `SEALDB_NO_TEMPBAIL`/`SEALDB_NO_RESIDSPLIT`/`SEALDB_NO_GATE`（固定走生产默认路径：临时表回退 IndexLookUp、cop 可下推条件残留拆分、自动 union 门控）与 `SEALDB_NO_IMWARN`。
+  - `pkg/planner/core/rule_constant_fold.rs`：删除 `SEALDB_NO_FOLD_PRUNE`，常量 true 过滤裁剪恢复统一判定 `before = conjuncts.len()`（AU-011 修复）。
+  - `pkg/planner/core/rule_predicate_push_down.rs`：删除 `SEALDB_PPD_DEBUG` 与 `SEALDB_NO_COPEXT`，`cop_pushable` 固定按生产黑名单（AU-010 部分，静态能力名单仍 open）。
+  - 其他热路径清理：`pkg/executor/builder.rs`（`DEBUG_PROJ/SORT/UNION`、`DBG_SETOP`、`DEBUG_SCHEMA`、`DEBUG_IM` 等）、`pkg/executor/sortexec/sort.rs`（`DEBUG_SORT`）、`pkg/expression/evaluator.rs`（`DEBUG_COL`、`SEQ_DEBUG`、`DEBUG_TZ`）、`pkg/expression/memquota.rs`（`MEM_DEBUG`）、`pkg/planner/core/{access_range,explain,rule_semi_join}.rs`（`RANGE_DEBUG`、`DEBUG_HINT`/`DEBUG_EST`、`DEBUG_SEMI_INDEX`）、`pkg/ddl/partition.rs`（`DEBUG_REPART`）、`pkg/session/session.rs`（`DBG_PLAN`/`DBG_SETOP`/`DEBUG_PLAN`/`DEBUG_CORR`/`SEQ_DEBUG`/`ITEST_TRACE`）、`pkg/store/copr/pd.rs`（`PD_TRACE`）、`pkg/parser/sqlparser_bridge/lower.rs`（`DBG_STMT`）。
+- **验证**：`rg -n "SEALDB_(DEBUG|DBG|NO_|SEQ_DEBUG|MEM_DEBUG|RANGE_DEBUG|PPD_DEBUG|WRAP_DBG|PD_TRACE|ITEST_TRACE)" pkg --glob '*.rs'` 零命中（保留配置/运行期参数与 `tests/integrationtest` harness 的 `SEALDB_ITEST_TRACE`）；`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest` 全绿；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-010 `cop_pushable` 静态名单近似 TiKV 能力表、AU-021 DDL 完整性缺口、AU-025 解析器桥接架构改造仍 open；配置/运行期参数（`SEALDB_*` store、并发、spill、S3/GCS/HDFS、`SEALDB_USE_COP_RPC` 等）按设计保留。
+- **决策/账本**：`audit/ledger.md` AU-007/AU-006/AU-011 标记 `fixed`，AU-010/AU-021/AU-025 追加部分修复说明；`audit/cards/{executor/builder,expression/evaluator,planner/core/{planbuilder,access_range,rule_predicate_push_down,rule_constant_fold,rule_semi_join,explain},ddl/{partition.rs,alter},parser/lower,session/session}.md` 追加 §6；`reports/rewrite-audit/rewrite-audit-report.md` §5.4 与 `status-report.md` 同步；无新增 ADR。
+
+### 2026-12-30 — 统计类 SHOW 去占位与去全表扫描（AU-017 修复）
+
+- **改动**：
+  - `pkg/infoschema/tables.rs`：导出 `estimate_row_lengths(info, stats)` 供 `ShowExec` 复用（统计元数据估算 `Rows`/`Avg_row_length`/`Data_length`/`Index_length`）。
+  - `pkg/executor/show.rs`：`ShowStmtKind::TableStatus` 改用 `estimate_row_lengths`（视图全 0，不再 `count_table_rows` 全表 KV 扫描）；新增 `table_row_count` 供 `ADMIN SHOW DDL JOBS` 优先读统计行数、未分析表才回退物理扫描；`push_stats_histogram_rows`/`stats_histogram_row` 输出真实 `Update_time`、`Avg_col_size`、`Hist_mem_usage`、`Topn_mem_usage`、`Cms_mem_usage`；新增 `column_histogram_memory`/`index_histogram_memory`（TiDB `EmptyHistogramSize`=112、`EmptyBucketSize`=24 + 编码边界载荷）、`stats_avg_col_size`（TiDB `cardinality.AvgColSize`：float/时间 `8 * not_null_ratio`，其余 `round(tot_col_size/count*100)/100`，索引行 0）。
+  - `pkg/statistics/table.rs` / `handle/mod.rs` / `json.rs`：`Table` 新增 `updated_at: i64`，`PersistTable` 序列化/反序列化并合并，JSON 导入缺省 0。
+  - `pkg/statistics/cmsketch.rs`：新增 `CmSketch::memory_usage()` = `depth * width * 4`。
+  - `pkg/executor/analyze.rs` / `pkg/session/session.rs`：`ANALYZE TABLE` 与 `LOAD STATS` 记录 `updated_at` Unix 秒；`stored_value_size` 改为变长值 `len + varint_len`、定宽类型 8 字节/编码宽度，全局与分区同时累计 `tot_col_size`；`sealdb_expression::analyze_version()` 保持 AU-022 线程发布会话变量。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest` 全绿；统计/分析/EXPLAIN 统计相关集成套件（`executor/show`、`executor/analyze`、`globalindex/analyze`、`statistics/{handle,integration,lock_table_stats}`、`explain_complex_stats`/`explain_stats`/`explain_easy_stats`/`explain_indexmerge_stats`/`explain_join_stats`）及 `executor/executor` 回归全部 PASS；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：`ShowExec` 仍全量物化结果行到 `Vec` 后 `next()` 一次性输出（P3 小结果集路径，大结果集流式化随执行器统一 Chunk 改造）；`__sealdb_temporary` 显示名映射仍在（P3，AU-004 同族）。
+- **决策/账本**：`audit/ledger.md` AU-017 标记 `fixed`；`audit/cards/executor/show.md` 追加 §6；`reports/rewrite-audit/rewrite-audit-report.md` §5.4 第 3 步与 `status-report.md` 同步；无新增 ADR。
+
+### 2026-12-30 — cop 可下推能力白名单与签名级判定（AU-010 修复）
+
+- **改动**：
+  - `pkg/planner/core/cop_pushdown.rs`：新增 TiKV coprocessor 能力表镜像，`is_tikv_supported_function` 以闭集白名单列出 TiDB `scalarExprSupportedByTiKV` 支持的全部函数（op/compare/arith/math/control/string/json/vector/date/encryption/misc）；`function_pushable` 处理 TiDB 签名特例：`round` 仅 `args.len() <= 1`（无 `RoundWithFrac*`）、`rand` 仅 `args.len() == 1` 且非常量 seed（`RandWithSeedFirstGen`）、`conv` 拒绝首参为 bit/enum 字面量 cast，并识别透明包装 `__collate`/`__utf8mb4_literal`/`__charset_literal`/`__like_escape` 与 `isnottrue`/`isnotfalse`/`isunknown`/`isnotunknown`。
+  - `pkg/planner/core/rule_predicate_push_down.rs`：`cop_pushable` 由手工黑名单（`from_base64`/`to_base64`、INET 族、`greatest`/`least`/`interval`/`truncate`/`timestampdiff`、`Case` 等）改为调用 `function_pushable`，对白名单外函数默认不下推，保留既有 `mysql.expr_pushdown_blacklist`、`enum` 检查与 binary charset regexp 限制；`pkg/planner/core/mod.rs` 导出 `cop_pushdown` 模块。
+  - 新增 4 组单测覆盖白名单命中/排除、`round`/`rand`/`conv` 签名特例、内部包装函数与 `cop_pushable` 谓词行为。
+- **验证**：`cargo test -p sealdb-planner --lib` → 69 passed；`cargo test --workspace --exclude sealdb-integrationtest`、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：能力表与 TiDB v8.5.8 `infer_pushdown.go` 静态镜像，不随 TiKV 运行时版本动态协商；binary charset 列判定仍依赖 planner schema 信息，留在 `rule_predicate_push_down.rs`。
+- **决策/账本**：`audit/ledger.md` AU-010 标记 `fixed`；`audit/cards/planner/core/rule_predicate_push_down.md` 追加 §6；`reports/rewrite-audit/rewrite-audit-report.md` §2/§3.2/§5.4 与 `status-report.md` 同步；无新增 ADR。

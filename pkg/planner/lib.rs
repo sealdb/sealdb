@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+/// Cascades reference scaffold; not part of production plan building (ADR-0012).
+#[cfg(any(test, feature = "cascades-scaffold"))]
 pub mod cascades;
 pub mod core;
 pub mod implementation;

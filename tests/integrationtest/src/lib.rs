@@ -13,6 +13,8 @@
 //! SealDB `--record` requires `SEALDB_ITEST_ALLOW_SEALDB_RECORD=1` and refuses
 //! non-`local/` suites.
 
+mod fixtures;
+
 use sealdb_config::Config;
 use sealdb_domain::Domain;
 use sealdb_errno::{Error, Result};
@@ -866,6 +868,7 @@ fn new_session(storage: Arc<dyn sealdb_kv::Storage>) -> Session {
             .expect("domain meta load"),
     ));
     init_driver_session(&session);
+    fixtures::install_session_hook(&session);
     session
 }
 
@@ -943,6 +946,7 @@ pub fn run_suite(suite: &Suite, storage: Arc<dyn sealdb_kv::Storage>) -> Result<
                     sessions.entry(name.clone()).or_insert_with(|| {
                         let session = Session::with_domain(Arc::clone(&domain));
                         init_driver_session(&session);
+                        fixtures::install_session_hook(&session);
                         if !user.is_empty() {
                             session.set_current_user(domain.privilege().resolve_login(user, host));
                             // The mysql client dials 127.0.0.1 for `localhost`;
@@ -1410,8 +1414,15 @@ fn reset_tikv_schemas(storage: Arc<dyn sealdb_kv::Storage>) -> Result<()> {
         let mut txn = storage.begin()?;
         txn.delete(sealdb_privilege::PRIVILEGE_STORAGE_KEY)?;
         // Each suite starts on a fresh TiDB instance, which has no table
-        // statistics. Clearing the persisted stats blob also drops stale rows
-        // from earlier runs whose schemas no longer exist in the catalog.
+        // statistics. Clearing the persisted per-table stats keys (and the
+        // legacy whole-snapshot key) drops stale rows from earlier runs whose
+        // schemas no longer exist in the catalog.
+        for (key, _) in txn.scan(
+            sealdb_statistics::STATS_TABLE_KEY_PREFIX,
+            &sealdb_statistics::stats_table_scan_end(),
+        )? {
+            txn.delete(&key)?;
+        }
         txn.delete(sealdb_statistics::STATS_STORAGE_KEY)?;
         txn.commit()?;
     }
@@ -1554,6 +1565,7 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 }
 
 pub fn run_all(root: &Path, opts: &RunOptions) -> Result<RunReport> {
+    fixtures::install_explain_hook();
     let suites = load_suites(root)?;
     let stores = if opts.stores.is_empty() {
         vec![StoreBackend::Memory, StoreBackend::Tikv]

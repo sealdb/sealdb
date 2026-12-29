@@ -3783,7 +3783,7 @@ pub fn repartition(
 /// table ids are ignored: only the function, the value sets and the partition
 /// names decide whether a rebuild would move any row.
 fn same_partitioning(old: &PartitionInfo, new: &PartitionInfo) -> bool {
-    let same = old.tp == new.tp
+    old.tp == new.tp
         && old.expr.eq_ignore_ascii_case(&new.expr)
         && old.columns.len() == new.columns.len()
         && !old
@@ -3805,11 +3805,7 @@ fn same_partitioning(old: &PartitionInfo, new: &PartitionInfo) -> bool {
                     && a.less_than == b.less_than
                     && a.in_values == b.in_values
                     && a.list_default == b.list_default
-            });
-    if !same && std::env::var("SEALDB_DEBUG_REPART").is_ok() {
-        eprintln!("REPART old={old:?}\nREPART new={new:?}");
-    }
-    same
+            })
 }
 /// TiDB `onReorgPartition`: while (re)partitioning, each index that is GLOBAL
 /// before or after the statement is rebuilt with a new id, so it moves to the

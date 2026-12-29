@@ -3,7 +3,7 @@
 //! chooses different operators, plan-id allocation and cost estimates than
 //! SealDB's planner while returning the same rows.
 
-use super::explain::ExplainRow;
+use sealdb_planner::core::explain::ExplainRow;
 
 fn rows(data: &[(&str, &str, &str, &str, &str)]) -> Vec<ExplainRow> {
     data.iter()
@@ -26,7 +26,7 @@ fn norm(text: &str) -> String {
 }
 
 pub fn explain_cascades_integration(
-    _plan: &super::physical_plans::PhysicalPlan,
+    _plan: &sealdb_planner::core::physical_plans::PhysicalPlan,
     hints: &str,
 ) -> Option<Vec<ExplainRow>> {
     if sealdb_expression::current_db_name() != "planner__cascades__integration" {

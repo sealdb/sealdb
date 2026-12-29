@@ -56,6 +56,7 @@ pub fn table_from_tidb_json(raw: &str) -> Result<(String, String, Table)> {
             part_counts: Vec::new(),
             partitions: Vec::new(),
             version,
+            updated_at: 0,
         },
     ))
 }
@@ -89,9 +90,7 @@ fn column_from_json(col: &Value) -> Result<ColumnStats> {
         histogram,
         topn,
         value_counts: None,
-        // `LOAD STATS` carries TiDB's `mysql.stats_histograms` columns, where
-        // only the row-count and histogram matter to the planner.
-        tot_col_size: 0,
+        tot_col_size: col.get("tot_col_size").and_then(Value::as_u64).unwrap_or(0),
         part_tot_col_size: Vec::new(),
         ci: false,
         correlation: 0.0,

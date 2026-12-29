@@ -8,6 +8,7 @@ pub mod model;
 pub mod mysql;
 pub mod opcode;
 pub mod parser;
+pub mod prepare;
 pub mod sqlparser_bridge;
 pub mod terror;
 pub mod types;

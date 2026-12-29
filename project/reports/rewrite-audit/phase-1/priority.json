@@ -1,0 +1,537 @@
+{
+  "summary": {
+    "generated_from": "project/reports/rewrite-audit/phase-0/baseline.json",
+    "candidate_count": 34,
+    "waves": {
+      "Wave 1": {
+        "files": 15,
+        "prod_lines": 124237,
+        "top": [
+          "pkg/planner/core/explain.rs",
+          "pkg/planner/core/planbuilder.rs",
+          "pkg/planner/core/explain_planner_issue.rs",
+          "pkg/planner/core/explain_planner_integration.rs",
+          "pkg/expression/evaluator.rs",
+          "pkg/planner/core/explain_physical_plan.rs",
+          "pkg/planner/core/explain_cascades_integration.rs",
+          "pkg/planner/core/explain_join_reorder2.rs",
+          "pkg/planner/core/explain_index_casetest.rs",
+          "pkg/planner/core/explain_tpch.rs"
+        ]
+      },
+      "Wave 3": {
+        "files": 9,
+        "prod_lines": 53033,
+        "top": [
+          "pkg/session/session.rs",
+          "pkg/ddl/alter.rs",
+          "pkg/ddl/partition.rs",
+          "pkg/ddl/create_table.rs",
+          "pkg/infoschema/metric_tables.rs",
+          "pkg/session/brie_s3.rs",
+          "pkg/infoschema/tables.rs",
+          "pkg/domain/domain.rs",
+          "pkg/statistics/range_est.rs"
+        ]
+      },
+      "Wave 4": {
+        "files": 3,
+        "prod_lines": 30721,
+        "top": [
+          "pkg/parser/sqlparser_bridge/lower.rs",
+          "pkg/parser/ast/ddl.rs",
+          "pkg/privilege/privilege.rs"
+        ]
+      },
+      "Wave 2": {
+        "files": 7,
+        "prod_lines": 22175,
+        "top": [
+          "pkg/executor/builder.rs",
+          "pkg/executor/insert.rs",
+          "pkg/executor/show.rs",
+          "pkg/executor/join/apply.rs",
+          "pkg/executor/cop_client.rs",
+          "pkg/executor/distsql.rs",
+          "pkg/executor/aggregate/agg_hash_executor.rs"
+        ]
+      }
+    }
+  },
+  "rows": [
+    {
+      "file": "pkg/planner/core/explain.rs",
+      "package": "pkg/planner",
+      "wave": "Wave 1",
+      "score": 169.2,
+      "prod_lines": 19210,
+      "reasons": [
+        "19210 生产行",
+        "10 个 >=300 行函数",
+        "9 处 DB 名门控",
+        "EXPLAIN fixture 模块",
+        "52 处 SQL 文本匹配",
+        "60 处 ExplainRow 字面量",
+        "2 处 __sealdb 合成符号",
+        "2 处 SEALDB_* 环境变量",
+        "未登记 manifest"
+      ],
+      "rank": 1
+    },
+    {
+      "file": "pkg/planner/core/planbuilder.rs",
+      "package": "pkg/planner",
+      "wave": "Wave 1",
+      "score": 71.8,
+      "prod_lines": 63946,
+      "reasons": [
+        "63946 生产行",
+        "16 个 >=300 行函数",
+        "3 处 __sealdb 合成符号",
+        "47 处 SEALDB_* 环境变量",
+        "未登记 manifest"
+      ],
+      "rank": 2
+    },
+    {
+      "file": "pkg/planner/core/explain_planner_issue.rs",
+      "package": "pkg/planner",
+      "wave": "Wave 1",
+      "score": 49.9,
+      "prod_lines": 1039,
+      "reasons": [
+        "1039 生产行",
+        "1 个 >=300 行函数",
+        "2 处 DB 名门控",
+        "EXPLAIN fixture 模块",
+        "37 处 SQL 文本匹配",
+        "4 处 ExplainRow 字面量"
+      ],
+      "rank": 3
+    },
+    {
+      "file": "pkg/session/session.rs",
+      "package": "pkg/session",
+      "wave": "Wave 3",
+      "score": 47.0,
+      "prod_lines": 28595,
+      "reasons": [
+        "28595 生产行",
+        "5 个 >=300 行函数",
+        "20 处 __sealdb 合成符号",
+        "13 处 SEALDB_* 环境变量",
+        "未登记 manifest"
+      ],
+      "rank": 4
+    },
+    {
+      "file": "pkg/parser/sqlparser_bridge/lower.rs",
+      "package": "pkg/parser",
+      "wave": "Wave 4",
+      "score": 47.0,
+      "prod_lines": 25463,
+      "reasons": [
+        "25463 生产行",
+        "7 个 >=300 行函数",
+        "126 处 __sealdb 合成符号",
+        "1 处 SEALDB_* 环境变量",
+        "未登记 manifest"
+      ],
+      "rank": 5
+    },
+    {
+      "file": "pkg/planner/core/explain_planner_integration.rs",
+      "package": "pkg/planner",
+      "wave": "Wave 1",
+      "score": 41.9,
+      "prod_lines": 1871,
+      "reasons": [
+        "1871 生产行",
+        "1 个 >=300 行函数",
+        "2 处 DB 名门控",
+        "EXPLAIN fixture 模块",
+        "4 处 SQL 文本匹配"
+      ],
+      "rank": 6
+    },
+    {
+      "file": "pkg/expression/evaluator.rs",
+      "package": "pkg/expression",
+      "wave": "Wave 1",
+      "score": 37.0,
+      "prod_lines": 15400,
+      "reasons": [
+        "15400 生产行",
+        "3 个 >=300 行函数",
+        "10 处 __sealdb 合成符号",
+        "5 处 SEALDB_* 环境变量",
+        "未登记 manifest"
+      ],
+      "rank": 7
+    },
+    {
+      "file": "pkg/planner/core/explain_physical_plan.rs",
+      "package": "pkg/planner",
+      "wave": "Wave 1",
+      "score": 32.4,
+      "prod_lines": 3577,
+      "reasons": [
+        "3577 生产行",
+        "1 个 >=300 行函数",
+        "1 处 DB 名门控",
+        "EXPLAIN fixture 模块",
+        "1 处 ExplainRow 字面量"
+      ],
+      "rank": 8
+    },
+    {
+      "file": "pkg/executor/builder.rs",
+      "package": "pkg/executor",
+      "wave": "Wave 2",
+      "score": 32.2,
+      "prod_lines": 8822,
+      "reasons": [
+        "8822 生产行",
+        "3 个 >=300 行函数",
+        "2 处 __sealdb 合成符号",
+        "10 处 SEALDB_* 环境变量",
+        "未登记 manifest"
+      ],
+      "rank": 9
+    },
+    {
+      "file": "pkg/planner/core/explain_cascades_integration.rs",
+      "package": "pkg/planner",
+      "wave": "Wave 1",
+      "score": 30.5,
+      "prod_lines": 2631,
+      "reasons": [
+        "2631 生产行",
+        "1 个 >=300 行函数",
+        "1 处 DB 名门控",
+        "EXPLAIN fixture 模块",
+        "1 处 ExplainRow 字面量"
+      ],
+      "rank": 10
+    },
+    {
+      "file": "pkg/planner/core/explain_join_reorder2.rs",
+      "package": "pkg/planner",
+      "wave": "Wave 1",
+      "score": 30.2,
+      "prod_lines": 1196,
+      "reasons": [
+        "1196 生产行",
+        "1 处 DB 名门控",
+        "EXPLAIN fixture 模块",
+        "7 处 SQL 文本匹配",
+        "1 处 ExplainRow 字面量"
+      ],
+      "rank": 11
+    },
+    {
+      "file": "pkg/planner/core/explain_index_casetest.rs",
+      "package": "pkg/planner",
+      "wave": "Wave 1",
+      "score": 25.0,
+      "prod_lines": 753,
+      "reasons": [
+        "1 个 >=300 行函数",
+        "1 处 DB 名门控",
+        "EXPLAIN fixture 模块"
+      ],
+      "rank": 12
+    },
+    {
+      "file": "pkg/ddl/alter.rs",
+      "package": "pkg/ddl",
+      "wave": "Wave 3",
+      "score": 22.2,
+      "prod_lines": 5278,
+      "reasons": [
+        "5278 生产行",
+        "3 个 >=300 行函数",
+        "1 处 __sealdb 合成符号",
+        "未登记 manifest"
+      ],
+      "rank": 13
+    },
+    {
+      "file": "pkg/planner/core/explain_tpch.rs",
+      "package": "pkg/planner",
+      "wave": "Wave 1",
+      "score": 22.0,
+      "prod_lines": 65,
+      "reasons": [
+        "1 处 DB 名门控",
+        "EXPLAIN fixture 模块"
+      ],
+      "rank": 14
+    },
+    {
+      "file": "pkg/planner/core/rule_predicate_push_down.rs",
+      "package": "pkg/planner",
+      "wave": "Wave 1",
+      "score": 19.3,
+      "prod_lines": 5156,
+      "reasons": [
+        "5156 生产行",
+        "1 个 >=300 行函数",
+        "2 处 SEALDB_* 环境变量",
+        "未登记 manifest"
+      ],
+      "rank": 15
+    },
+    {
+      "file": "pkg/executor/insert.rs",
+      "package": "pkg/executor",
+      "wave": "Wave 2",
+      "score": 17.1,
+      "prod_lines": 4569,
+      "reasons": [
+        "4569 生产行",
+        "2 个 >=300 行函数",
+        "未登记 manifest"
+      ],
+      "rank": 16
+    },
+    {
+      "file": "pkg/executor/show.rs",
+      "package": "pkg/executor",
+      "wave": "Wave 2",
+      "score": 15.6,
+      "prod_lines": 3224,
+      "reasons": [
+        "3224 生产行",
+        "2 个 >=300 行函数",
+        "2 处 __sealdb 合成符号",
+        "未登记 manifest"
+      ],
+      "rank": 17
+    },
+    {
+      "file": "pkg/planner/core/access_range.rs",
+      "package": "pkg/planner",
+      "wave": "Wave 1",
+      "score": 15.0,
+      "prod_lines": 1988,
+      "reasons": [
+        "1988 生产行",
+        "2 个 >=300 行函数",
+        "1 处 SEALDB_* 环境变量",
+        "manifest=partial"
+      ],
+      "rank": 18
+    },
+    {
+      "file": "pkg/ddl/partition.rs",
+      "package": "pkg/ddl",
+      "wave": "Wave 3",
+      "score": 14.9,
+      "prod_lines": 3953,
+      "reasons": [
+        "3953 生产行",
+        "1 个 >=300 行函数",
+        "1 处 SEALDB_* 环境变量",
+        "未登记 manifest"
+      ],
+      "rank": 19
+    },
+    {
+      "file": "pkg/ddl/create_table.rs",
+      "package": "pkg/ddl",
+      "wave": "Wave 3",
+      "score": 14.3,
+      "prod_lines": 4342,
+      "reasons": [
+        "4342 生产行",
+        "1 个 >=300 行函数",
+        "1 处 __sealdb 合成符号",
+        "未登记 manifest"
+      ],
+      "rank": 20
+    },
+    {
+      "file": "pkg/planner/core/rule_semi_join.rs",
+      "package": "pkg/planner",
+      "wave": "Wave 1",
+      "score": 12.0,
+      "prod_lines": 3712,
+      "reasons": [
+        "3712 生产行",
+        "1 处 __sealdb 合成符号",
+        "1 处 SEALDB_* 环境变量",
+        "未登记 manifest"
+      ],
+      "rank": 21
+    },
+    {
+      "file": "pkg/infoschema/metric_tables.rs",
+      "package": "pkg/infoschema",
+      "wave": "Wave 3",
+      "score": 11.9,
+      "prod_lines": 4465,
+      "reasons": [
+        "4465 生产行",
+        "manifest=partial"
+      ],
+      "rank": 22
+    },
+    {
+      "file": "pkg/executor/join/apply.rs",
+      "package": "pkg/executor",
+      "wave": "Wave 2",
+      "score": 11.6,
+      "prod_lines": 1777,
+      "reasons": [
+        "1777 生产行",
+        "3 处 SEALDB_* 环境变量",
+        "未登记 manifest"
+      ],
+      "rank": 23
+    },
+    {
+      "file": "pkg/executor/cop_client.rs",
+      "package": "pkg/executor",
+      "wave": "Wave 2",
+      "score": 11.3,
+      "prod_lines": 1173,
+      "reasons": [
+        "1173 生产行",
+        "3 处 SEALDB_* 环境变量",
+        "manifest=partial"
+      ],
+      "rank": 24
+    },
+    {
+      "file": "pkg/session/brie_s3.rs",
+      "package": "pkg/session",
+      "wave": "Wave 3",
+      "score": 11.0,
+      "prod_lines": 205,
+      "reasons": [
+        "4 处 SEALDB_* 环境变量",
+        "manifest=partial"
+      ],
+      "rank": 25
+    },
+    {
+      "file": "pkg/infoschema/tables.rs",
+      "package": "pkg/infoschema",
+      "wave": "Wave 3",
+      "score": 10.9,
+      "prod_lines": 2926,
+      "reasons": [
+        "2926 生产行",
+        "1 个 >=300 行函数",
+        "未登记 manifest"
+      ],
+      "rank": 26
+    },
+    {
+      "file": "pkg/planner/core/rule_constant_fold.rs",
+      "package": "pkg/planner",
+      "wave": "Wave 1",
+      "score": 10.9,
+      "prod_lines": 2045,
+      "reasons": [
+        "2045 生产行",
+        "3 处 __sealdb 合成符号",
+        "1 处 SEALDB_* 环境变量",
+        "manifest=partial"
+      ],
+      "rank": 27
+    },
+    {
+      "file": "pkg/executor/distsql.rs",
+      "package": "pkg/executor",
+      "wave": "Wave 2",
+      "score": 9.5,
+      "prod_lines": 1246,
+      "reasons": [
+        "1246 生产行",
+        "1 个 >=300 行函数",
+        "1 处 SEALDB_* 环境变量",
+        "未登记 manifest"
+      ],
+      "rank": 28
+    },
+    {
+      "file": "pkg/domain/domain.rs",
+      "package": "pkg/domain",
+      "wave": "Wave 3",
+      "score": 9.2,
+      "prod_lines": 1674,
+      "reasons": [
+        "1674 生产行",
+        "unwrap 密度 38.8/k 行（65 次）",
+        "未登记 manifest"
+      ],
+      "rank": 29
+    },
+    {
+      "file": "pkg/parser/ast/ddl.rs",
+      "package": "pkg/parser",
+      "wave": "Wave 4",
+      "score": 9.0,
+      "prod_lines": 2006,
+      "reasons": [
+        "2006 生产行",
+        "1 个 >=300 行函数",
+        "未登记 manifest"
+      ],
+      "rank": 30
+    },
+    {
+      "file": "pkg/executor/aggregate/agg_hash_executor.rs",
+      "package": "pkg/executor",
+      "wave": "Wave 2",
+      "score": 8.7,
+      "prod_lines": 1364,
+      "reasons": [
+        "1364 生产行",
+        "2 处 SEALDB_* 环境变量",
+        "未登记 manifest"
+      ],
+      "rank": 31
+    },
+    {
+      "file": "pkg/privilege/privilege.rs",
+      "package": "pkg/privilege",
+      "wave": "Wave 4",
+      "score": 8.5,
+      "prod_lines": 3252,
+      "reasons": [
+        "3252 生产行",
+        "未登记 manifest"
+      ],
+      "rank": 32
+    },
+    {
+      "file": "pkg/types/datum.rs",
+      "package": "pkg/types",
+      "wave": "Wave 1",
+      "score": 8.3,
+      "prod_lines": 1648,
+      "reasons": [
+        "1648 生产行",
+        "1 个 >=300 行函数",
+        "未登记 manifest"
+      ],
+      "rank": 33
+    },
+    {
+      "file": "pkg/statistics/range_est.rs",
+      "package": "pkg/statistics",
+      "wave": "Wave 3",
+      "score": 8.2,
+      "prod_lines": 1595,
+      "reasons": [
+        "1595 生产行",
+        "1 处 SEALDB_* 环境变量",
+        "manifest=partial"
+      ],
+      "rank": 34
+    }
+  ]
+}

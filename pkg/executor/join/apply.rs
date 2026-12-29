@@ -1,8 +1,13 @@
-// core path: NestedLoopApplyExec for EXISTS / IN / scalar / ANY/ALL.
-// Parallel apply: SEALDB_APPLY_CONCURRENCY workers (default 1). Subquery
-// bodies are ResultSetNode so UNION/EXCEPT/INTERSECT run through UnionExec.
-// Completeness wave / not this feature: subquery JOIN. Derived tables
-// flatten to CTEs. SELECT-list scalar subqueries reuse SubqueryEvalCtx.
+// core path: NestedLoopApplyExec for EXISTS / IN / scalar / ANY/ALL, and
+// LateralApplyExec for `FROM t, LATERAL (SELECT …)`. Both stream outer rows
+// chunk by chunk: `next()` filters/projects one outer chunk at a time instead
+// of materializing the whole outer side in `open()`.
+// Optional parallel apply: `SEALDB_APPLY_CONCURRENCY` workers (default 1,
+// row order preserved). Subquery bodies are ResultSetNode so
+// UNION/EXCEPT/INTERSECT run through UnionExec.
+// Completeness wave / not this feature: parallel apply worker pool wired to
+// `tidb_executor_concurrency`; subquery JOIN; derived tables flatten to CTEs.
+// SELECT-list scalar subqueries reuse SubqueryEvalCtx.
 use crate::builder::ExecutorBuilder;
 use crate::cte::with_isolated_shared_ctes;
 use crate::internal::exec::{Executor, QueryResult};
@@ -40,8 +45,6 @@ pub struct NestedLoopApplyExec {
     /// Outer SELECT WITH — EXISTS/IN bodies that reference those CTEs need it.
     outer_with: Option<WithClause>,
     schema: Vec<String>,
-    rows: Vec<Vec<Datum>>,
-    emitted: bool,
 }
 
 impl NestedLoopApplyExec {
@@ -63,8 +66,6 @@ impl NestedLoopApplyExec {
             outer_table,
             outer_with,
             schema: Vec::new(),
-            rows: Vec::new(),
-            emitted: false,
         }
     }
 }
@@ -73,35 +74,37 @@ impl Executor for NestedLoopApplyExec {
     fn open(&mut self) -> Result<()> {
         self.child.open()?;
         self.schema = self.child.schema().to_vec();
-        let mut outer = Vec::new();
-        while let Some(chunk) = self.child.next()? {
-            for i in 0..chunk.num_rows() {
-                outer.push(chunk.get_row(i));
-            }
-        }
-        self.rows = filter_outer_rows(
-            outer,
-            &self.filter,
-            &self.schema,
-            &self.domain,
-            &self.current_db,
-            &self.txn,
-            &self.outer_table,
-            self.outer_with.as_ref(),
-        )?;
         Ok(())
     }
 
     fn next(&mut self) -> Result<Option<Chunk>> {
-        if self.emitted {
-            return Ok(None);
+        loop {
+            let Some(input) = self.child.next()? else {
+                return Ok(None);
+            };
+            let mut outer = Vec::with_capacity(input.num_rows());
+            for i in 0..input.num_rows() {
+                outer.push(input.get_row(i));
+            }
+            let kept = filter_outer_rows(
+                outer,
+                &self.filter,
+                &self.schema,
+                &self.domain,
+                &self.current_db,
+                &self.txn,
+                &self.outer_table,
+                self.outer_with.as_ref(),
+            )?;
+            if kept.is_empty() {
+                continue;
+            }
+            let mut chunk = Chunk::new(self.schema.len(), kept.len());
+            for row in kept {
+                chunk.append_row(row);
+            }
+            return Ok(Some(chunk));
         }
-        self.emitted = true;
-        let mut chunk = Chunk::new(self.schema.len(), self.rows.len());
-        for row in self.rows.drain(..) {
-            chunk.append_row(row);
-        }
-        Ok(Some(chunk))
     }
 
     fn close(&mut self) -> Result<()> {
@@ -130,8 +133,12 @@ pub struct LateralApplyExec {
     current_db: String,
     txn: Arc<TxnHandle>,
     schema: Vec<String>,
-    rows: Vec<Vec<Datum>>,
-    emitted: bool,
+    /// Outer output schema (before the lateral inner columns are appended).
+    outer_schema: Vec<String>,
+    /// Projection indices from `outer_raw_schema` to the outer row schema.
+    outer_indices: Option<Vec<usize>>,
+    /// Shared subquery result cache across lateral rows.
+    cache: HashMap<String, QueryResult>,
 }
 
 impl LateralApplyExec {
@@ -158,8 +165,9 @@ impl LateralApplyExec {
             current_db: current_db.into(),
             txn,
             schema: Vec::new(),
-            rows: Vec::new(),
-            emitted: false,
+            outer_schema: Vec::new(),
+            outer_indices: None,
+            cache: HashMap::new(),
         }
     }
 }
@@ -182,13 +190,7 @@ impl Executor for LateralApplyExec {
     fn open(&mut self) -> Result<()> {
         self.child.open()?;
         let raw_schema: Vec<String> = self.child.schema().to_vec();
-        let mut raw_rows = Vec::new();
-        while let Some(chunk) = self.child.next()? {
-            for i in 0..chunk.num_rows() {
-                raw_rows.push(chunk.get_row(i));
-            }
-        }
-        let (outer_schema, outer_rows) = if let Some(proj) = &self.outer_projection {
+        let outer_schema = if let Some(proj) = &self.outer_projection {
             let mut indices = Vec::with_capacity(proj.len());
             for want in proj {
                 let want_suffix = table_col_suffix(want);
@@ -207,18 +209,11 @@ impl Executor for LateralApplyExec {
                     })?;
                 indices.push(idx);
             }
-            let rows = raw_rows
-                .into_iter()
-                .map(|row| {
-                    indices
-                        .iter()
-                        .map(|&i| row.get(i).cloned().unwrap_or(Datum::Null))
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
-            (proj.clone(), rows)
+            self.outer_indices = Some(indices);
+            proj.clone()
         } else {
-            let schema: Vec<String> = raw_schema
+            self.outer_indices = None;
+            raw_schema
                 .iter()
                 .map(|raw| {
                     let clean = strip_hidden_schema(raw);
@@ -230,15 +225,14 @@ impl Executor for LateralApplyExec {
                         clean.to_string()
                     }
                 })
-                .collect();
-            (schema, raw_rows)
+                .collect()
         };
-        let mut inner_names: Vec<String> = if !self.cte_columns.is_empty() {
+        let inner_names: Vec<String> = if !self.cte_columns.is_empty() {
             self.cte_columns.clone()
         } else {
             cte_output_names_for_select(&self.inner_select)
         };
-        inner_names = inner_names
+        let mut inner_names = inner_names
             .into_iter()
             .map(|c| {
                 if c.contains('.') {
@@ -247,51 +241,73 @@ impl Executor for LateralApplyExec {
                     format!("{}.{}", self.alias, c)
                 }
             })
-            .collect();
-        self.schema = outer_schema.clone();
-        self.schema.extend(inner_names.clone());
-        let mut cache = HashMap::new();
-        let mut out = Vec::new();
-        for outer_row in outer_rows {
-            let ctx = ApplyCtx {
-                domain: Arc::clone(&self.domain),
-                current_db: self.current_db.clone(),
-                txn: Arc::clone(&self.txn),
-                outer_table: self.outer_aliases.first().cloned(),
-                outer_with: None,
-                outer_schema: outer_schema.clone(),
-                outer_row: outer_row.clone(),
-                enclosing_tables: Vec::new(),
-                enclosing_cols: Vec::new(),
-            };
-            let bound = bind_select_with_cte_schemas(&self.inner_select, &ctx, &HashMap::new())?;
-            let result = run_result_set(&ResultSetNode::Select(bound), &ctx, &mut cache)?;
-            if !self.cte_columns.is_empty() && result.columns.len() != self.cte_columns.len() {
-                return Err(Error::new(
-                    ERR_VIEW_WRONG_LIST,
-                    "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts",
-                ));
-            }
-            for inner_row in result.rows.into_iter() {
-                let mut row = outer_row.clone();
-                row.extend(inner_row);
-                out.push(row);
-            }
-        }
-        self.rows = out;
+            .collect::<Vec<_>>();
+        self.outer_schema = outer_schema.clone();
+        self.schema = outer_schema;
+        self.schema.append(&mut inner_names);
+        self.cache.clear();
         Ok(())
     }
 
     fn next(&mut self) -> Result<Option<Chunk>> {
-        if self.emitted {
-            return Ok(None);
+        loop {
+            let Some(input) = self.child.next()? else {
+                return Ok(None);
+            };
+            let mut raw_rows = Vec::with_capacity(input.num_rows());
+            for i in 0..input.num_rows() {
+                raw_rows.push(input.get_row(i));
+            }
+            let outer_schema = self.outer_schema.clone();
+            let outer_rows = match &self.outer_indices {
+                Some(indices) => raw_rows
+                    .into_iter()
+                    .map(|row| {
+                        indices
+                            .iter()
+                            .map(|&i| row.get(i).cloned().unwrap_or(Datum::Null))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>(),
+                None => raw_rows,
+            };
+            let mut out = Vec::new();
+            for outer_row in outer_rows {
+                let ctx = ApplyCtx {
+                    domain: Arc::clone(&self.domain),
+                    current_db: self.current_db.clone(),
+                    txn: Arc::clone(&self.txn),
+                    outer_table: self.outer_aliases.first().cloned(),
+                    outer_with: None,
+                    outer_schema: outer_schema.clone(),
+                    outer_row: outer_row.clone(),
+                    enclosing_tables: Vec::new(),
+                    enclosing_cols: Vec::new(),
+                };
+                let bound =
+                    bind_select_with_cte_schemas(&self.inner_select, &ctx, &HashMap::new())?;
+                let result = run_result_set(&ResultSetNode::Select(bound), &ctx, &mut self.cache)?;
+                if !self.cte_columns.is_empty() && result.columns.len() != self.cte_columns.len() {
+                    return Err(Error::new(
+                        ERR_VIEW_WRONG_LIST,
+                        "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts",
+                    ));
+                }
+                for inner_row in result.rows.into_iter() {
+                    let mut row = outer_row.clone();
+                    row.extend(inner_row);
+                    out.push(row);
+                }
+            }
+            if out.is_empty() {
+                continue;
+            }
+            let mut chunk = Chunk::new(self.schema.len(), out.len());
+            for row in out {
+                chunk.append_row(row);
+            }
+            return Ok(Some(chunk));
         }
-        self.emitted = true;
-        let mut chunk = Chunk::new(self.schema.len(), self.rows.len());
-        for row in self.rows.drain(..) {
-            chunk.append_row(row);
-        }
-        Ok(Some(chunk))
     }
 
     fn close(&mut self) -> Result<()> {
@@ -918,28 +934,7 @@ fn eval_scalar_subquery(
     cache: &mut HashMap<String, QueryResult>,
 ) -> Result<Datum> {
     let inner = bind_result_set(&sub.query, ctx)?;
-    if std::env::var_os("SEALDB_DEBUG_SUBQ").is_some() {
-        eprintln!(
-            "SUBQ outer_schema={:?} outer_row={:?} bound={:?}",
-            ctx.outer_schema,
-            ctx.outer_row
-                .iter()
-                .map(|d| d.display())
-                .collect::<Vec<_>>(),
-            restore_result_set(&inner)
-        );
-    }
     let result = run_result_set(&inner, ctx, cache)?;
-    if std::env::var_os("SEALDB_DEBUG_SUBQ").is_some() {
-        eprintln!(
-            "SUBQ result rows={:?}",
-            result
-                .rows
-                .iter()
-                .map(|r| r.iter().map(|d| d.display()).collect::<Vec<_>>())
-                .collect::<Vec<_>>()
-        );
-    }
     if result.rows.len() > 1 {
         return Err(Error::new(
             ERR_SUBQUERY_NO_1_ROW,
@@ -1774,4 +1769,150 @@ fn restore_result_set(query: &ResultSetNode) -> Result<String> {
 
 fn bool_datum(v: bool) -> Datum {
     Datum::I64(i64::from(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::internal::exec::Executor;
+    use sealdb_kv::Storage;
+    use sealdb_parser::Parser;
+
+    struct ChunkedExec {
+        schema: Vec<String>,
+        chunks: Vec<Vec<Vec<Datum>>>,
+        idx: usize,
+    }
+
+    impl ChunkedExec {
+        fn new(schema: Vec<String>, rows: Vec<Vec<Datum>>, chunk_size: usize) -> Self {
+            Self {
+                schema,
+                chunks: rows.chunks(chunk_size).map(|c| c.to_vec()).collect(),
+                idx: 0,
+            }
+        }
+    }
+
+    impl Executor for ChunkedExec {
+        fn open(&mut self) -> Result<()> {
+            self.idx = 0;
+            Ok(())
+        }
+
+        fn next(&mut self) -> Result<Option<Chunk>> {
+            if self.idx >= self.chunks.len() {
+                return Ok(None);
+            }
+            let rows = &self.chunks[self.idx];
+            self.idx += 1;
+            let mut chunk = Chunk::new(self.schema.len(), rows.len());
+            for row in rows {
+                chunk.append_row(row.clone());
+            }
+            Ok(Some(chunk))
+        }
+
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn schema(&self) -> &[String] {
+            &self.schema
+        }
+    }
+
+    fn chunk_rows(chunk: &Chunk) -> Vec<Vec<Datum>> {
+        (0..chunk.num_rows()).map(|i| chunk.get_row(i)).collect()
+    }
+
+    fn selection_of(sql: &str) -> ExprNode {
+        let stmt = Parser::new().parse_one_stmt(sql).unwrap();
+        stmt.as_select().unwrap().selection.clone().unwrap()
+    }
+
+    #[test]
+    fn test_apply_streams_outer_chunks() {
+        let domain = Arc::new(Domain::new());
+        let txn = Arc::new(TxnHandle::new(domain.begin().unwrap()));
+        let schema = vec!["t.id".to_string(), "t.name".to_string()];
+        let rows = vec![
+            vec![Datum::I64(1), Datum::Bytes(b"a".to_vec())],
+            vec![Datum::I64(2), Datum::Bytes(b"b".to_vec())],
+            vec![Datum::I64(3), Datum::Bytes(b"c".to_vec())],
+        ];
+        let mut apply = NestedLoopApplyExec::new(
+            selection_of("SELECT * FROM t WHERE EXISTS (SELECT 1)"),
+            Box::new(ChunkedExec::new(schema.clone(), rows.clone(), 2)),
+            Arc::clone(&domain),
+            "test",
+            Arc::clone(&txn),
+            Some("t".to_string()),
+            None,
+        );
+        apply.open().unwrap();
+        // Outer child produces 2 rows + 1 row chunks; each is filtered and
+        // returned immediately instead of accumulating in `open()`.
+        let first = apply.next().unwrap().unwrap();
+        assert_eq!(first.num_rows(), 2);
+        let second = apply.next().unwrap().unwrap();
+        assert_eq!(second.num_rows(), 1);
+        assert!(apply.next().unwrap().is_none());
+        assert_eq!(chunk_rows(&first)[0][0], Datum::I64(1));
+        assert_eq!(chunk_rows(&second)[0][0], Datum::I64(3));
+    }
+
+    #[test]
+    fn test_apply_filters_out_all_rows_returns_none() {
+        let domain = Arc::new(Domain::new());
+        let txn = Arc::new(TxnHandle::new(domain.begin().unwrap()));
+        let schema = vec!["t.id".to_string()];
+        let rows = vec![vec![Datum::I64(1)], vec![Datum::I64(2)]];
+        let mut apply = NestedLoopApplyExec::new(
+            selection_of("SELECT * FROM t WHERE EXISTS (SELECT 1 WHERE 1 = 0)"),
+            Box::new(ChunkedExec::new(schema, rows, 1)),
+            Arc::clone(&domain),
+            "test",
+            Arc::clone(&txn),
+            Some("t".to_string()),
+            None,
+        );
+        apply.open().unwrap();
+        assert!(apply.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_lateral_apply_streams_outer_chunks() {
+        let domain = Arc::new(Domain::new());
+        let txn = Arc::new(TxnHandle::new(domain.begin().unwrap()));
+        let schema = vec!["t.id".to_string(), "t.name".to_string()];
+        let rows = vec![
+            vec![Datum::I64(1), Datum::Bytes(b"a".to_vec())],
+            vec![Datum::I64(2), Datum::Bytes(b"b".to_vec())],
+            vec![Datum::I64(3), Datum::Bytes(b"c".to_vec())],
+        ];
+        let stmt = Parser::new().parse_one_stmt("SELECT 1").unwrap();
+        let inner_select = stmt.as_select().cloned().unwrap();
+        let mut lateral = LateralApplyExec::new(
+            Box::new(ChunkedExec::new(schema, rows, 2)),
+            inner_select,
+            "lat".to_string(),
+            Vec::new(),
+            None,
+            vec!["t".to_string()],
+            Arc::clone(&domain),
+            "test",
+            Arc::clone(&txn),
+        );
+        lateral.open().unwrap();
+        assert_eq!(lateral.schema().len(), 3);
+        let first = lateral.next().unwrap().unwrap();
+        assert_eq!(first.num_rows(), 2);
+        let second = lateral.next().unwrap().unwrap();
+        assert_eq!(second.num_rows(), 1);
+        assert!(lateral.next().unwrap().is_none());
+        assert_eq!(chunk_rows(&first)[0][0], Datum::I64(1));
+        assert_eq!(chunk_rows(&first)[0][2], Datum::I64(1));
+        assert_eq!(chunk_rows(&second)[0][0], Datum::I64(3));
+    }
 }

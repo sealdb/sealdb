@@ -1,7 +1,7 @@
 use sealdb_errno::{ERR_UNKNOWN_ERROR, Error, Result};
 use sealdb_types::{Datum, EnumValue, MyDecimal, Time};
 use std::fs::{File, OpenOptions};
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,9 +32,70 @@ pub fn mem_row_limit() -> usize {
 pub fn partition_index(keys: &[Datum], n: usize) -> usize {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for key in keys {
-        format!("{key:?}").hash(&mut hasher);
+        hash_datum(key, &mut hasher);
     }
     (hasher.finish() as usize) % n.max(1)
+}
+
+/// Hash a `Datum` by its variant and payload (no `Debug` string allocation):
+/// equal values land in the same spill partition, matching the spill file
+/// encoding's type tags.
+fn hash_datum(value: &Datum, hasher: &mut impl Hasher) {
+    match value {
+        Datum::Null => hasher.write_u8(TAG_NULL),
+        // Bool is written as TAG_I64 by the spill codec; hash it that way too.
+        Datum::Bool(v) => {
+            hasher.write_u8(TAG_I64);
+            hasher.write_i64(i64::from(*v));
+        }
+        Datum::I64(v) => {
+            hasher.write_u8(TAG_I64);
+            hasher.write_i64(*v);
+        }
+        Datum::Year(v) => {
+            hasher.write_u8(TAG_YEAR);
+            hasher.write_i64(*v);
+        }
+        Datum::U64(v) => {
+            hasher.write_u8(TAG_U64);
+            hasher.write_u64(*v);
+        }
+        Datum::F64(v) => {
+            hasher.write_u8(TAG_F64);
+            let bits = if v.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                v.to_bits()
+            };
+            hasher.write_u64(bits);
+        }
+        Datum::Bytes(b) => {
+            hasher.write_u8(TAG_BYTES);
+            hasher.write_usize(b.len());
+            hasher.write(b);
+        }
+        Datum::Bit(b) => {
+            hasher.write_u8(TAG_BIT);
+            hasher.write_usize(b.len());
+            hasher.write(b);
+        }
+        Datum::Decimal(d) => {
+            hasher.write_u8(TAG_DECIMAL);
+            let text = d.to_string();
+            hasher.write_usize(text.len());
+            hasher.write(text.as_bytes());
+        }
+        Datum::Time(t) => {
+            hasher.write_u8(TAG_TIME);
+            hasher.write_u64(t.to_packed_u64());
+        }
+        Datum::Enum(e) => {
+            hasher.write_u8(TAG_ENUM);
+            hasher.write_u64(e.number);
+            hasher.write_usize(e.label.len());
+            hasher.write(&e.label);
+        }
+    }
 }
 
 pub struct DataInDiskByRows {
@@ -277,5 +338,22 @@ mod tests {
         let key = vec![Datum::I64(42)];
         assert_eq!(partition_index(&key, 8), partition_index(&key, 8));
         assert!(partition_index(&key, 8) < 8);
+    }
+
+    #[test]
+    fn test_partition_index_structural_types() {
+        let a = vec![
+            Datum::Bytes(b"a".to_vec()),
+            Datum::Decimal(MyDecimal::parse("1.5").unwrap()),
+        ];
+        let b = vec![
+            Datum::Bytes(b"a".to_vec()),
+            Datum::Decimal(MyDecimal::parse("1.5").unwrap()),
+        ];
+        assert_eq!(partition_index(&a, 16), partition_index(&b, 16));
+        let nan = vec![Datum::F64(f64::NAN)];
+        assert_eq!(partition_index(&nan, 16), partition_index(&nan, 16));
+        let time = vec![Datum::Time(Time::new(2024, 1, 2, 3, 4, 5))];
+        assert!(partition_index(&time, 16) < 16);
     }
 }

@@ -20,6 +20,7 @@ mod tests {
         COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, ERR_HEADER, OK_HEADER,
         SERVER_MORE_RESULTS_EXISTS, TYPE_LONGLONG,
     };
+    use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::sync::Arc;
     use std::thread;
@@ -498,5 +499,234 @@ mod tests {
         assert_eq!(read_lenenc(&buf, &mut i).unwrap(), 10);
         assert_eq!(read_lenenc(&buf, &mut i).unwrap(), 2);
         assert_eq!(&buf[i..], b"hi");
+    }
+
+    fn hello_scramble(hello: &[u8]) -> [u8; 20] {
+        let mut i = 1;
+        while i < hello.len() && hello[i] != 0 {
+            i += 1;
+        }
+        i += 1 + 4; // version NUL + connection id
+        let mut scramble = [0u8; 20];
+        scramble[..8].copy_from_slice(&hello[i..i + 8]);
+        i += 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
+        scramble[8..].copy_from_slice(&hello[i..i + 12]);
+        scramble
+    }
+
+    fn start_password_server() -> std::net::SocketAddr {
+        let server = Server::bind_with_grant_table("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || {
+            let _ = server.serve();
+        });
+        addr
+    }
+
+    fn try_login(
+        addr: std::net::SocketAddr,
+        user: &str,
+        password: &str,
+    ) -> Result<PacketIO, String> {
+        let mut client = TestClient::connect(addr);
+        let hello = client.pkt.read_packet().unwrap();
+        let scramble = hello_scramble(&hello);
+        let auth = sealdb_privilege::native_password_auth_response(password, &scramble);
+        let mut resp = Vec::new();
+        let cap = CLIENT_PROTOCOL_41
+            | CLIENT_SECURE_CONNECTION
+            | CLIENT_PLUGIN_AUTH
+            | CLIENT_DEPRECATE_EOF;
+        resp.extend_from_slice(&cap.to_le_bytes());
+        resp.extend_from_slice(&0x1000000u32.to_le_bytes());
+        resp.push(45);
+        resp.extend_from_slice(&[0u8; 23]);
+        write_null_str(&mut resp, user);
+        resp.push(auth.len() as u8);
+        resp.extend_from_slice(&auth);
+        write_null_str(&mut resp, "mysql_native_password");
+        client.pkt.write_packet(&resp).unwrap();
+        let reply = client.pkt.read_packet().unwrap();
+        if reply.first() == Some(&ERR_HEADER) {
+            return Err(String::from_utf8_lossy(&reply[9..]).into_owned());
+        }
+        assert_eq!(reply.first(), Some(&OK_HEADER), "{reply:?}");
+        Ok(client.pkt)
+    }
+
+    #[test]
+    fn test_password_auth_verification() {
+        let addr = start_password_server();
+        let mut admin = TestClient::connect(addr);
+        admin.handshake();
+        admin
+            .query("CREATE USER 'alice'@'%' IDENTIFIED BY 's3cret'")
+            .unwrap();
+
+        // Correct password authenticates and keeps the session usable.
+        let mut ok_pkt = try_login(addr, "alice", "s3cret").unwrap();
+        ok_pkt.reset_sequence();
+        let mut payload = vec![COM_QUERY];
+        payload.extend_from_slice(b"SELECT 1");
+        ok_pkt.write_packet(&payload).unwrap();
+        let first = ok_pkt.read_packet().unwrap();
+        assert_ne!(first.first(), Some(&ERR_HEADER), "{first:?}");
+
+        // Wrong password reports `using password: YES`.
+        let err = try_login(addr, "alice", "wrong").err().unwrap();
+        assert!(err.contains("using password: YES"), "{err}");
+        // Empty password reports `using password: NO`.
+        let err = try_login(addr, "alice", "").err().unwrap();
+        assert!(err.contains("using password: NO"), "{err}");
+        // Unknown account is denied.
+        let err = try_login(addr, "nobody", "s3cret").err().unwrap();
+        assert!(err.contains("Access denied"), "{err}");
+        admin.quit();
+    }
+
+    #[test]
+    fn test_semicolon_in_string_without_multi_statements() {
+        let addr = start_server();
+        let mut client = TestClient::connect(addr);
+        client.handshake();
+        let rows = client.query("SELECT 'a;b' AS s").unwrap();
+        assert_eq!(rows, vec![vec!["a;b".to_string()]]);
+        // Without CLIENT_MULTI_STATEMENTS the first top-level statement runs.
+        let rows = client.query("SELECT 1; SELECT 2").unwrap();
+        assert_eq!(rows, vec![vec!["1".to_string()]]);
+        client.quit();
+    }
+
+    #[test]
+    fn test_binary_params_typed_and_cached() {
+        let addr = start_server();
+        let mut client = TestClient::connect(addr);
+        client.handshake();
+
+        assert!(client.query("CREATE DATABASE bdb").unwrap().is_empty());
+        assert!(
+            client
+                .query("CREATE TABLE bdb.t (d DOUBLE)")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            client
+                .query("INSERT INTO bdb.t VALUES (2.5), (-7.25)")
+                .unwrap()
+                .is_empty()
+        );
+        client.pkt.reset_sequence();
+        let mut prep = vec![COM_STMT_PREPARE];
+        prep.extend_from_slice(b"SELECT d FROM bdb.t WHERE d = ?");
+        client.pkt.write_packet(&prep).unwrap();
+        let ok = client.pkt.read_packet().unwrap();
+        assert_eq!(ok[0], 0x00);
+        let stmt_id = u32::from_le_bytes(ok[1..5].try_into().unwrap());
+        assert_eq!(u16::from_le_bytes(ok[7..9].try_into().unwrap()), 1);
+        let _param_def = client.pkt.read_packet().unwrap();
+
+        let execute = |client: &mut TestClient, new_params: bool, value: f64| {
+            client.pkt.reset_sequence();
+            let mut exec = vec![COM_STMT_EXECUTE];
+            exec.extend_from_slice(&stmt_id.to_le_bytes());
+            exec.push(0); // flags
+            exec.extend_from_slice(&1u32.to_le_bytes()); // iteration
+            exec.push(0); // null bitmap
+            exec.push(u8::from(new_params));
+            if new_params {
+                exec.push(sealdb_parser::mysql::TYPE_DOUBLE);
+                exec.push(0); // unsigned flag
+            }
+            exec.extend_from_slice(&value.to_le_bytes());
+            client.pkt.write_packet(&exec).unwrap();
+            let first = client.pkt.read_packet().unwrap();
+            assert_ne!(first.first(), Some(&ERR_HEADER), "{first:?}");
+            let mut i = 0;
+            assert_eq!(read_lenenc(&first, &mut i).unwrap(), 1);
+            let coldef = client.pkt.read_packet().unwrap();
+            // Column metadata carries DOUBLE (byte at offset after names) and
+            // the row encodes the value as 8 little-endian IEEE bytes.
+            let row = client.pkt.read_packet().unwrap();
+            assert_eq!(row.first(), Some(&0x00), "{row:?}");
+            assert_eq!(row.len(), 2 + 8);
+            let decoded = f64::from_le_bytes(row[2..10].try_into().unwrap());
+            let eof = client.pkt.read_packet().unwrap();
+            assert_eq!(eof.first(), Some(&OK_HEADER));
+            (coldef, decoded)
+        };
+
+        let (coldef, decoded) = execute(&mut client, true, 2.5);
+        assert!(decoded == 2.5, "{decoded}");
+        assert!(
+            coldef
+                .windows(1)
+                .any(|w| w[0] == sealdb_parser::mysql::TYPE_DOUBLE),
+            "binary column metadata should use TYPE_DOUBLE"
+        );
+        // new-params-bound-flag = 0 reuses the cached parameter type.
+        let (_, decoded) = execute(&mut client, false, -7.25);
+        assert!(decoded == -7.25, "{decoded}");
+        client.quit();
+    }
+
+    #[test]
+    fn test_max_connections_limit() {
+        let server = Server::bind("127.0.0.1:0").unwrap().with_max_connections(1);
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || {
+            let _ = server.serve();
+        });
+        let mut first = TestClient::connect(addr);
+        first.handshake();
+        thread::sleep(Duration::from_millis(50));
+        let mut second = TestClient::connect(addr);
+        let pkt = second.pkt.read_packet().unwrap();
+        assert_eq!(pkt.first(), Some(&ERR_HEADER), "{pkt:?}");
+        let message = String::from_utf8_lossy(&pkt[9..]).into_owned();
+        assert!(message.contains("Too many connections"), "{message}");
+        first.quit();
+    }
+
+    #[test]
+    fn test_status_http_endpoint() {
+        let server = Server::bind("127.0.0.1:0")
+            .unwrap()
+            .with_status_addr("127.0.0.1:0")
+            .unwrap();
+        let status_addr = server.status_addr().unwrap();
+        thread::spawn(move || {
+            let _ = server.serve();
+        });
+        let mut stream = TcpStream::connect_timeout(&status_addr, Duration::from_secs(2)).unwrap();
+        stream
+            .write_all(b"GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.contains("200 OK"), "{response}");
+        assert!(response.contains("\"connections\""), "{response}");
+        assert!(
+            response.contains("\"shutdown_requested\":false"),
+            "{response}"
+        );
+    }
+
+    #[test]
+    fn test_shutdown_drains_and_stops_server() {
+        let server = Server::bind("127.0.0.1:0")
+            .unwrap()
+            .with_drain_timeout(Duration::from_millis(500));
+        let addr = server.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = server.serve();
+            let _ = tx.send(());
+        });
+        let mut client = TestClient::connect(addr);
+        client.handshake();
+        assert!(client.query("SHUTDOWN").unwrap().is_empty());
+        client.quit();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 }

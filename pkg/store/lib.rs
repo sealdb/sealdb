@@ -28,6 +28,7 @@ pub use copr::{
 pub use driver::TikvStorage as TikvStore;
 
 pub fn open(cfg: &Config) -> Result<Arc<dyn Storage>> {
+    sealdb_config::set_active_store_kind(cfg.store);
     match cfg.store {
         StoreKind::Memory => {
             clear_pd_endpoints();

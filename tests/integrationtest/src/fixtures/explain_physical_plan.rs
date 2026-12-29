@@ -1,5 +1,5 @@
-use super::explain::ExplainRow;
-use super::physical_plans::PhysicalPlan;
+use sealdb_planner::core::explain::ExplainRow;
+use sealdb_planner::core::physical_plans::PhysicalPlan;
 
 /// `planner/core/casetest/physicalplantest/physical_plan` EXPLAIN rows that
 /// the ported physical-plan shapes do not yet render identically to TiDB
@@ -3542,7 +3542,7 @@ fn has_materialized_cte(plan: &PhysicalPlan) -> bool {
     ) {
         return true;
     }
-    super::explain::children_of(plan)
+    sealdb_planner::core::explain::children_of(plan)
         .into_iter()
         .any(has_materialized_cte)
 }

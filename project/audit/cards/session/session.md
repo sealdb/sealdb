@@ -1,0 +1,71 @@
+# 审计卡：pkg/session/session.rs
+
+- **包/层级**：T1 · `sealdb-session`
+- **审计日期**：2026-12-29
+- **审计人**：agent（E1 精读 + E2 扫描，Phase 2 / Wave 3）
+- **抽样依据**：文件大小（34,571 行；`pkg/session` 共 13 文件 37,681 行）、风险信号（20 处 `__sealdb` 合成符号、13 处 `SEALDB_*`、casetest 拦截器、未登记 manifest）
+- **关联账本**：AU-004, AU-007, AU-018, AU-019, AU-035
+
+> 说明：34,571 行体量，本卡为 **Wave 3 定向精读**（主执行入口、golden 拦截路径、EXPLAIN/会话态、合成符号、env 开关）。
+
+## 1. 上游对照
+
+| 项 | TiDB v8.5.8 | SealDB |
+|---|---|---|
+| 入口文件 | `pkg/session/session.go`（`Session`、`ExecuteStmt`、`executeStmt`）+ `sessionctx/variable` | `pkg/session/session.rs`（34,571 行）+ `lib.rs` 等 12 个文件 |
+| 行数（非测试） | 职责分散于 session / sessionctx / executor / variable | 37,681 行（单文件 34,571） |
+| 关键类型 | `session`、`SessionVars`、`Context`、`StmtCtx`、`PlanCtx` | `Session`（大结构体，大量 `Mutex<...>` 字段：sysvar_overrides、stmt_sysvar_overrides、temp_tables、casetest seq 等） |
+| 关键函数 | `ExecuteStmt`、`executeStmt`、`preprocess`、`GetSessionVars` | `execute_one_inner`、`execute_stmt`、`read_session_sysvar`、`integration_casetest_state` :21631 |
+| 调用链 | `server → Session.ExecuteStmt → parser → planner → executor` | `server → Session.execute_stmt → parse → execute_one_inner（先查 4 个 golden 拦截器）→ planner → executor` |
+
+## 2. 结构与算法对照
+
+| 维度 | TiDB 做法 | SealDB 做法 | 判定 | 说明 |
+|---|---|---|---|---|
+| 会话状态 | `SessionVars`/`StmtCtx` 显式结构体，随执行上下文传递 | `Session` 内大量 `Mutex<...>` 字段 + 将部分会话态发布到 `sealdb_expression`/`sealdb_privilege` 的**线程局部**（collation、charset、week_format、block_encryption_mode、window/merge concurrency、current user/role 等，见 :1940-2010） | S2 | 隐式线程局部状态要求“每语句钉在同线程”；多线程/并行执行器无法可靠继承（见 AU-016 MPP/Apply worker 风险） |
+| 主流程 | 预处理 → 权限 → 规划 → 执行 → 后处理 | `execute_one_inner` 前插 4 个 golden 拦截器（AU-018）；之后展开 `GROUP BY` 序号、发布会话态、权限检查、schema lease 检查、`IMPORT INTO`/临时表/TRUNCATE 分支、DDL 走 `domain.execute_ddl`、DML/查询走 planner+executor | S2/S3 | 见 AU-018/AU-019 |
+| 合成符号 | 无 | 11 处 `__sealdb_*`/`__SEALDB_*`：`__sealdb_temporary`（:29 临时表 schema）、`__sealdb_stale_txn`（:2820/:3191/:3193/:3239/:3274，用 sysvar_overrides 夹带内部标记）、`__sealdb_batch_where`（:8797）、`__sealdb_corr_agg_`（:14822）、`__sealdb_character_set__`（:18291）、`__SEALDB_VARCOLL`/`__SEALDB_ASSIGN`/`__SEALDB_GETVAR` | S2 / D1,D8 | 属 AU-004 哨兵模式 |
+| DDL | DDL 通过 job 队列异步执行（owner 调度、多 schema state） | 会话内直接调用 `domain.execute_ddl`（同步、单 schema state，见 `ddl/*.md`） | S2 | 见 AU-020 |
+| 错误分支 | errno + warnings 累积在 `StmtCtx` | 本地 `last_warnings`/`last_error`；**执行后被 golden `override_warnings` 覆盖**（:867-883） | S2/S3 | 见 AU-018 |
+| 边界语义 | 系统变量按作用域（GLOBAL/SESSION/会话态）分层 | `sysvar_overrides` + `stmt_sysvar_overrides`（`SET_VAR` 提示）+ 类型化 getter 三级回退（:21652-21675） | S1 | 对齐语义较细致 |
+
+### 2.1 关键信号核实（E1）
+
+- **golden 拦截器**：见 `casetest_fixtures.md` 与 AU-018。
+- **环境变量**：`SEALDB_DBG_PLAN`（6 处）、`SEALDB_DEBUG_CORR` :3709、`SEALDB_SEQ_DEBUG` :816、`SEALDB_ITEST_TRACE` :8504 —— 调试/跟踪打印（P3）；`SEALDB_TIKV` :31238 仅在 `#[cfg(test)]` 测试中使用（非生产路径）。
+- **会话态线程局部发布**：:1940-2010 连续 `sealdb_expression::set_*` / `sealdb_privilege::set_thread_*` 调用，是执行期依赖隐式线程上下文的核心来源。
+- **`sysvar_overrides` 夹带内部标记**：`"__sealdb_stale_txn"` 以系统变量覆盖表项形式保存事务过期状态（:2820-2822, :3191-3274, :27604 读取），把内部控制状态混入用户可见 `SHOW VARIABLES` 的底层映射。
+- 规模：`pkg/session` 共 13 个 `.rs` 文件、37,681 行；单文件 34,571 行。
+
+## 3. 性能设计评述（非语言本身）
+
+- **每语句固定开销**：golden 拦截器对每条语句做 4 次 SQL 规范化（去空白+小写）与哈希查找（无关是否套件库）；随后一系列 `set_*` 线程局部写入与十余次 `Mutex` 锁定读取。
+- **并发/线程模型**：会话态发布在 thread-local 意味着跨线程并行算子（MPP、并发 Apply、并行 cop worker）若引入，需要显式重新发布会话态，否则 collation/charset/current_user 等会丢失（设计约束，D7）。
+- **架构**：`session.rs` 单文件 34,571 行，承担解析前处理、权限、DDL/DML 分派、系统变量读写、临时表、绑定提示等，扩展与维护成本高。
+- **实测证据**：待 Phase 4（`SELECT 1` 等点查路径的每语句固定开销 profile）。
+
+## 4. 简化与模拟账本
+
+| 发现 | 位置 | 分类 | 严重度 | 证据等级 |
+|---|---|---|---|---|
+| 4 个 golden 拦截器接入 `execute_one_inner` + warning 覆盖 | `session.rs:1883-1913,862-883` | S3 / D8 | P0 | E1（AU-018） |
+| 会话态经线程局部隐式广播（collation/charset/user/week_format/并发度等） | `session.rs:1940-2010,21652-21675` | S2 / D2,D7 | P1 | E1 |
+| `__sealdb_*` 内部标记（stale_txn 混入 sysvar_overrides、batch_where、corr_agg、temporary schema） | `session.rs:29,2820,3191-3274,8797,14822,18291` | S2 / D1,D8 | P2 | E1 |
+| 单文件 34,571 行（包 37,681 行）承担过多职责 | `session.rs` 全文 | S2 / D11,D12 | P2 | E1+E2 |
+| 调试/跟踪 env 读取（`SEALDB_DBG_PLAN` 等） | `session.rs:816,3709,4097,4116,4220,4893,8504,9679-9764` | S1 / D11 | P3 | E1 |
+
+## 5. 结论
+
+- **模块结论**：`simulated`（核心入口内嵌 golden 拦截器；其余部分为 S2 简化）
+- **置信度**：中高（拦截器、线程局部、标记集合、env 开关已 E1 定位；34,571 行中系统变量矩阵与绑定/缓存逻辑未逐条对照）
+- **未覆盖分支 / 下一步**：
+  1. 逐类对照 `SHOW VARIABLES` 变量表与 TiDB `sessionctx/variable` 覆盖度。
+  2. 验证并行执行路径下线程局部会话态的完整性。
+  3. 评估把 golden 拦截器移出生产二进制的影响面。
+
+## 6. 复核与修复（2026-12-30）
+
+- **已修复（AU-035）**：`Session::execute_import_into` 移除合法 `IMPORT INTO` 的静默 `Ok(empty_result())` no-op。`pkg/session/import_into.rs` 解析列映射（`ColumnTarget::Column`/`Variable`）、`PARTITION` 列表及自定义 `FIELDS/LINES` 选项（`parse_csv_records` 支持双写引号、转义、`\N`、`\r\n` 与空行跳过）；执行路径校验文件路径/后缀（8158）、存在可读（8160）、非空（8173）并用 `scan_first` 检查目标表各分区物理 ID 非空（8173），逐行映射为 `InsertStmt` 经正常 DML 写入，返回 TiDB 13 列 job-info 结果集；`SET`/`DETACHED`/云存储/远端/Parquet/SQL/压缩/未知字符集显式返回 1235。
+- **验证**：新增 `test_import_into_csv_import` 及 CSV/列映射单测；全 workspace 单测、`./tests/integrationtest/run-tests.sh -s memory`（`PASS: memory=255 tikv=0 skipped=0`）、fmt、clippy 与 `audit_gate.py` 通过。
+- **残余**：同步执行、无并行/断点续传 job 调度与 lightning/disttask；无压缩/Parquet/SQL/云存储/远端 URI/`DETACHED` 任务表（均显式 1235）。
+- **已修复（AU-007）**：`session.rs` 已删除 `SEALDB_DBG_PLAN`、`SEALDB_DBG_SETOP`、`SEALDB_DEBUG_PLAN`、`SEALDB_DEBUG_CORR`、`SEALDB_SEQ_DEBUG`、`SEALDB_ITEST_TRACE` 等调试/跟踪 env 读取与 stderr 打印（集成测试 harness 自身的 `SEALDB_ITEST_TRACE` 保留在 `tests/integrationtest`）。

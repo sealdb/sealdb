@@ -143,6 +143,8 @@ const FUNCS: &[FuncMeta] = &[
     // info
     meta("DATABASE", FuncCategory::Info, 0, 0, true),
     meta("SCHEMA", FuncCategory::Info, 0, 0, true),
+    meta("VERSION", FuncCategory::Info, 0, 0, true),
+    meta("TIDB_VERSION", FuncCategory::Info, 0, 0, true),
     meta("TIDB_DECODE_BINARY_PLAN", FuncCategory::Info, 1, 1, true),
     meta("TIDB_DECODE_SQL_DIGESTS", FuncCategory::Info, 1, 2, true),
     meta("TIDB_DECODE_PLAN", FuncCategory::Info, 1, 1, true),

@@ -11,6 +11,7 @@ use sealdb_parser::ast::expressions::{
     BetweenExpr, BinaryOpExpr, CaseExpr, ColumnNameExpr, ExprNode, FuncCallExpr, FuncCastExpr,
     InListExpr, InSubqueryExpr, IsNullExpr, PatternLikeExpr, UnaryOpExpr, ValueExpr,
 };
+use sealdb_parser::ast::internal;
 use sealdb_parser::opcode::Op;
 use sealdb_parser::sqlparser_bridge::parse_expr;
 use sealdb_types::Datum;
@@ -577,6 +578,21 @@ thread_local! {
     static WINDOW_CONCURRENCY: Cell<u64> = const { Cell::new(DEFAULT_WINDOW_CONCURRENCY) };
     /// TiDB `tidb_merge_join_concurrency` (default 1; suite sets 4).
     static MERGE_JOIN_CONCURRENCY: Cell<u64> = const { Cell::new(DEFAULT_MERGE_JOIN_CONCURRENCY) };
+    /// Session `tidb_analyze_version` (1 or 2, default 2). Published per
+    /// statement thread so concurrent sessions cannot overwrite each other
+    /// through a Domain-global value.
+    static ANALYZE_VERSION: Cell<i32> = const { Cell::new(DEFAULT_ANALYZE_VERSION) };
+}
+
+/// TiDB `tidb_analyze_version` default.
+pub const DEFAULT_ANALYZE_VERSION: i32 = 2;
+
+pub fn set_analyze_version(version: i32) {
+    ANALYZE_VERSION.with(|c| c.set(if version == 1 { 1 } else { 2 }));
+}
+
+pub fn analyze_version() -> i32 {
+    ANALYZE_VERSION.with(|c| c.get())
 }
 
 /// TiDB `tidb_window_concurrency` default.
@@ -1235,11 +1251,11 @@ fn expr_charset_of(expr: &ExprNode) -> Option<String> {
         // wrappers that keep the operand's value but carry `cs` as their
         // declared charset.
         ExprNode::Func(f)
-            if f.name.eq_ignore_ascii_case("__convert_using")
-                || f.name.eq_ignore_ascii_case("__char_using")
-                || f.name.eq_ignore_ascii_case("__charset_literal") =>
+            if f.name.eq_ignore_ascii_case(internal::CONVERT_USING)
+                || f.name.eq_ignore_ascii_case(internal::CHAR_USING)
+                || f.name.eq_ignore_ascii_case(internal::CHARSET_LITERAL) =>
         {
-            let cs_arg = if f.name.eq_ignore_ascii_case("__charset_literal") {
+            let cs_arg = if f.name.eq_ignore_ascii_case(internal::CHARSET_LITERAL) {
                 f.args.last()
             } else {
                 f.args.get(1)
@@ -1950,10 +1966,6 @@ fn resolve_column(col: &ColumnNameExpr, schema: &[String], row: &[Datum]) -> Res
         found = fallback;
     }
     let idx = found.ok_or_else(|| {
-        if std::env::var("SEALDB_DEBUG_COL").is_ok() {
-            eprintln!("DEBUG unbound column {:?} schema={schema:?}", col);
-            eprintln!("{}", std::backtrace::Backtrace::force_capture());
-        }
         let display = match &col.table {
             Some(table) => format!("{table}.{}", col.name),
             None => col.name.clone(),
@@ -2789,9 +2801,6 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
         "NEXTVAL" | "LASTVAL" | "SETVAL"
             if crate::sequence::hooks_available() && !func.args.is_empty() =>
         {
-            if std::env::var_os("SEALDB_SEQ_DEBUG").is_some() {
-                eprintln!("[seq-debug] eval {}", func.name);
-            }
             let upper = func.name.to_ascii_uppercase();
             let (seq_schema, seq_name) = sequence_call_target(&func.args[0])?;
             match upper.as_str() {
@@ -2941,6 +2950,29 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
                 .unwrap_or_else(|| "default".to_string())
                 .into_bytes(),
         )),
+        // `VERSION()`: the server version advertised in the handshake
+        // (`mysql.ServerVersion` in TiDB).
+        "VERSION" => {
+            if !func.args.is_empty() {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+                    "Incorrect parameter count in the call to native function 'version'",
+                ));
+            }
+            Ok(Datum::Bytes(
+                sealdb_parser::mysql::SERVER_VERSION.as_bytes().to_vec(),
+            ))
+        }
+        // `TIDB_VERSION()`: build information (`printer.GetTiDBInfo`).
+        "TIDB_VERSION" => {
+            if !func.args.is_empty() {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+                    "Incorrect parameter count in the call to native function 'tidb_version'",
+                ));
+            }
+            Ok(Datum::Bytes(tidb_version_info().into_bytes()))
+        }
         // `DATABASE()` / `SCHEMA()`: the session's current database.
         "DATABASE" | "SCHEMA" => {
             let db = current_db_name();
@@ -5614,13 +5646,6 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
         }
         other => {
             let _ = other;
-            if std::env::var_os("SEALDB_SEQ_DEBUG").is_some() {
-                eprintln!(
-                    "[seq-debug] fallback {} hooks={}",
-                    func.name,
-                    crate::sequence::hooks_available()
-                );
-            }
             // TiDB resolves a function name like a table name: a qualified
             // name (`t.upper`, `db.fn`) is used as written, an unqualified one
             // takes the current database as its prefix, and with no database
@@ -5641,6 +5666,28 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             ))
         }
     }
+}
+
+/// `TIDB_VERSION()` build information, shaped like TiDB's
+/// `printer.GetTiDBInfo`: one `Key: value` line per field.
+fn tidb_version_info() -> String {
+    format!(
+        "Release Version: v{}\n\
+         Edition: Community\n\
+         Git Commit Hash: {}\n\
+         Git Branch: {}\n\
+         UTC Build Time: {}\n\
+         RustVersion: {}\n\
+         Race Enabled: false\n\
+         Check Table Before Drop: false\n\
+         Store: {}",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("SEALDB_GIT_HASH").unwrap_or("unknown"),
+        option_env!("SEALDB_GIT_BRANCH").unwrap_or("unknown"),
+        option_env!("SEALDB_BUILD_TIME").unwrap_or("unknown"),
+        option_env!("SEALDB_RUSTC_VERSION").unwrap_or("unknown"),
+        sealdb_config::active_store_kind().as_str(),
+    )
 }
 
 /// TiDB `isIPv4`: four dot-separated decimal segments in `0..=255`.
@@ -6084,7 +6131,7 @@ fn expr_binary_json_type_code(expr: &ExprNode) -> Option<u8> {
             }
         }
         ExprNode::Func(f)
-            if f.name.eq_ignore_ascii_case("__convert_using")
+            if f.name.eq_ignore_ascii_case(internal::CONVERT_USING)
                 || f.name.eq_ignore_ascii_case("CHAR") =>
         {
             if expr_charset_of(expr).as_deref() == Some("binary") {
@@ -9039,7 +9086,7 @@ fn explicit_collation_mode(arg: &ExprNode) -> Option<CollateMode> {
     let ExprNode::Func(func) = arg else {
         return None;
     };
-    if !func.name.eq_ignore_ascii_case("__collate") {
+    if !func.name.eq_ignore_ascii_case(internal::COLLATE) {
         return None;
     }
     match func.args.get(1) {
@@ -10398,7 +10445,7 @@ fn interval_parts(expr: &ExprNode) -> Option<(&ExprNode, String)> {
     let ExprNode::Func(func) = expr else {
         return None;
     };
-    if !func.name.eq_ignore_ascii_case("__sealdb_interval") || func.args.len() != 2 {
+    if !internal::is_interval_function(&func.name) || func.args.len() != 2 {
         return None;
     }
     let ExprNode::Value(unit) = &func.args[1] else {
@@ -11523,9 +11570,6 @@ pub fn utc_to_session_local(mut t: Time) -> Result<Time> {
     };
     match minutes {
         Some(minutes) => {
-            if std::env::var("SEALDB_DEBUG_TZ").is_ok() {
-                eprintln!("DEBUG utc_to_local tz={tz} minutes={minutes} in={t}");
-            }
             shift_minutes(&mut t, minutes)?;
             Ok(t)
         }
@@ -11547,9 +11591,6 @@ pub fn session_local_to_utc(mut t: Time) -> Result<Time> {
     };
     match minutes {
         Some(minutes) => {
-            if std::env::var("SEALDB_DEBUG_TZ").is_ok() {
-                eprintln!("DEBUG local_to_utc tz={tz} minutes={minutes} in={t}");
-            }
             shift_minutes(&mut t, -minutes)?;
             Ok(t)
         }
@@ -13421,7 +13462,16 @@ fn static_coercibility(expr: &ExprNode) -> i64 {
                 "BINARY" => IMPLICIT,
                 // `CONVERT(expr USING cs)` explicitly sets `CoercibilityImplicit`.
                 "__CONVERT_USING" | "__CHAR_USING" => IMPLICIT,
-                "VERSION" | "USER" | "DATABASE" | "CURRENT_USER" | "CURRENT_ROLE"
+                "VERSION"
+                | "TIDB_VERSION"
+                | "USER"
+                | "DATABASE"
+                | "SCHEMA"
+                | "SESSION_USER"
+                | "SYSTEM_USER"
+                | "CURRENT_USER"
+                | "CURRENT_ROLE"
+                | "CURRENT_RESOURCE_GROUP"
                 | "CURRENT_USER()" => SYSTEM,
                 "NOW" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" | "UTC_TIMESTAMP"
                 | "CURDATE" | "CURRENT_DATE" | "UTC_DATE" | "CURTIME" | "CURRENT_TIME"
@@ -13509,7 +13559,16 @@ fn coercibility_of(expr: &ExprNode, schema: &[String], row: &[Datum]) -> Result<
             let name = f.name.to_ascii_uppercase();
             match name.as_str() {
                 "BINARY" => Ok(IMPLICIT),
-                "VERSION" | "USER" | "DATABASE" | "CURRENT_USER" | "CURRENT_ROLE"
+                "VERSION"
+                | "TIDB_VERSION"
+                | "USER"
+                | "DATABASE"
+                | "SCHEMA"
+                | "SESSION_USER"
+                | "SYSTEM_USER"
+                | "CURRENT_USER"
+                | "CURRENT_ROLE"
+                | "CURRENT_RESOURCE_GROUP"
                 | "CURRENT_USER()" => Ok(SYSTEM),
                 "NOW" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" | "UTC_TIMESTAMP"
                 | "CURDATE" | "CURRENT_DATE" | "UTC_DATE" | "CURTIME" | "CURRENT_TIME"
@@ -15429,6 +15488,30 @@ mod tests {
         );
         assert_eq!(eval_sql_expr("IF(1, 10, 20)"), Datum::I64(10));
         assert_eq!(eval_sql_expr("IFNULL(NULL, 7)"), Datum::I64(7));
+    }
+
+    #[test]
+    fn test_version_and_tidb_version() {
+        assert_eq!(
+            eval_sql_expr("VERSION()"),
+            Datum::Bytes(sealdb_parser::mysql::SERVER_VERSION.as_bytes().to_vec())
+        );
+        assert_eq!(eval_sql_expr("COERCIBILITY(VERSION())"), Datum::I64(3));
+        assert_eq!(eval_sql_expr("COERCIBILITY(TIDB_VERSION())"), Datum::I64(3));
+        let Datum::Bytes(bytes) = eval_sql_expr("TIDB_VERSION()") else {
+            panic!("tidb_version should return a string");
+        };
+        let info = String::from_utf8(bytes).unwrap();
+        let lines: Vec<&str> = info.lines().collect();
+        assert_eq!(lines.len(), 9, "{info}");
+        assert!(lines[0].starts_with("Release Version: v"), "{info}");
+        assert_eq!(lines[1], "Edition: Community");
+        assert!(lines.contains(&"Store: memory"), "{info}");
+
+        let stmt = Parser::new().parse_one_stmt("select version(1)").unwrap();
+        let select = stmt.as_select().unwrap();
+        let err = eval_expr(&select.fields[0].expr).unwrap_err();
+        assert_eq!(err.code, sealdb_errno::ERR_WRONG_PARAMCOUNT_TO_NATIVE_FCT);
     }
 
     #[test]

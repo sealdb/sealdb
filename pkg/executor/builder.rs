@@ -240,12 +240,6 @@ impl ExecutorBuilder {
                         }
                     }
                 }
-                if std::env::var("SEALDB_DEBUG_PROJ").is_ok() {
-                    eprintln!(
-                        "PROJDBG [{}] from_cols={from_cols:?} names={names:?}",
-                        select.text
-                    );
-                }
                 // InjectProjBelowSort puts the SELECT list plus the ORDER BY
                 // scalar keys in the projection under Sort/TopN; the top
                 // projection must re-emit those already-computed columns
@@ -314,12 +308,6 @@ impl ExecutorBuilder {
                     && let Some(select) = stmt.as_select()
                 {
                     rewrite_window_order_keys(select, built.schema(), &mut by);
-                }
-                if std::env::var("SEALDB_DEBUG_SORT").is_ok() {
-                    eprintln!(
-                        "SORTDBG by_info={by_info:?} by={by:?} order_by={:?}",
-                        stmt.as_select().map(|s| &s.order_by)
-                    );
                 }
                 let sort = SortExec::with_collations_and_json(by, collations, json_keys, built);
                 Ok(trim_order_columns(Box::new(sort)))
@@ -796,16 +784,6 @@ impl ExecutorBuilder {
                     .clone()
                     .ok_or_else(|| Error::unsupported("index merge without FROM"))?;
                 let row_lock = select_row_lock_for_table(select, &from);
-                if std::env::var_os("SEALDB_IM_DEBUG").is_some() {
-                    eprintln!(
-                        "[imb] text={} keep={} order_col={:?} desc={} descs={:?}",
-                        select.text,
-                        keep_order,
-                        order_column,
-                        order_desc,
-                        paths.iter().map(|p| p.desc).collect::<Vec<_>>()
-                    );
-                }
                 Ok(Box::new(IndexMergeExecutor::new(
                     domain,
                     from,
@@ -1539,17 +1517,6 @@ impl ExecutorBuilder {
                 Self::build(child, stmt, domain, current_db, txn)
             }
             PhysicalPlan::Union { op, children } => {
-                if std::env::var_os("SEALDB_DEBUG_UNION").is_some() {
-                    eprintln!(
-                        "UNIONDBG plan children={} stmt={}",
-                        children.len(),
-                        match stmt {
-                            Statement::Select(s) => s.text.clone(),
-                            Statement::SetOpr(s) => format!("SETOP {}", s.text),
-                            _ => "OTHER".to_string(),
-                        }
-                    );
-                }
                 let matches_stmt = matches!(
                     stmt,
                     Statement::SetOpr(set) if children.len() == set.rest.len() + 1
@@ -1571,13 +1538,6 @@ impl ExecutorBuilder {
                         with.set_rest(&from.name).ok()?,
                     ))
                 }) {
-                    if std::env::var_os("SEALDB_DEBUG_UNION").is_some() {
-                        eprintln!(
-                            "UNIONDBG derived first={:?} rest={}",
-                            first.text,
-                            rest.len()
-                        );
-                    }
                     // A derived table holding a set operation is flattened into
                     // a synthetic CTE; each arm must execute with its own
                     // SELECT list rather than the outer `SELECT *` statement.
@@ -2140,13 +2100,6 @@ impl ExecutorBuilder {
         current_db: &str,
         txn: Arc<TxnHandle>,
     ) -> Result<Box<dyn Executor>> {
-        if std::env::var_os("SEALDB_DEBUG_UNION").is_some() {
-            eprintln!(
-                "SETOPDBG first={:?} rest={}",
-                set.first.text,
-                set.rest.len()
-            );
-        }
         let infoschema = domain.infoschema();
         let mut first = set.first.clone();
         if first.with.is_none() {
@@ -2313,9 +2266,6 @@ fn fold_mixed_set_execs(
     let mut iter = plans.into_iter();
     let (mut exec, mut exec_types) = iter.next().expect("set op arm");
     for (op, (right, right_types)) in ops.into_iter().zip(iter) {
-        if std::env::var_os("SEALDB_DBG_SETOP").is_some() {
-            eprintln!("SETOP fold op={op:?}");
-        }
         let combined_types = combine_set_op_types(op, &exec_types, &right_types);
         let mut union = UnionExec::new(exec, right, op);
         if let (Some(lt), Some(rt)) = (&exec_types, &right_types) {
@@ -2380,9 +2330,6 @@ impl ExecutorBuilder {
         with_shared_ctes(|| {
             crate::internal::reset_dml_summary();
             exec.open()?;
-            if std::env::var("SEALDB_DEBUG_SCHEMA").is_ok() {
-                eprintln!("SCHEMADBG {:?}", exec.schema());
-            }
             // Join schemas may keep `alias.col` for ORDER BY/WHERE; TiDB SELECT *
             // result headers are bare (duplicates allowed). Only strip a real
             // `alias.col` suffix — expressions like `t.c1 + t.c2` or `1.23`
@@ -2602,9 +2549,6 @@ fn take_order_agg_specs(
 ) -> Vec<sealdb_parser::ast::expressions::FuncCallExpr> {
     if !ORDER_COLUMNS_WANTED.get() {
         return Vec::new();
-    }
-    if std::env::var("SEALDB_DEBUG_AGG").is_ok() {
-        eprintln!("ORDERAGGDBG {select:?}");
     }
     let mut out = Vec::new();
     for item in &select.order_by {
@@ -4072,11 +4016,8 @@ fn remap_ambiguous_alias_keys(
                 Some((col.name.clone(), expr.clone()))
             }
         };
-        if let Some((name, expr)) = replacement {
+        if let Some((_, expr)) = replacement {
             item.expr = expr;
-            if std::env::var("SEALDB_DEBUG_SORT").is_ok() {
-                eprintln!("SORTDBG remap alias {name} -> {:?}", item.expr);
-            }
         }
     }
 }
@@ -4585,7 +4526,7 @@ fn resolve_collation_exprs(
 
 /// User variable marker (`__SEALDB_VARCOLL(value, collation, charset)`): the
 /// value keeps the collation of the expression it was assigned from.
-const SEALDB_VARCOLL_FN: &str = "__SEALDB_VARCOLL";
+const SEALDB_VARCOLL_FN: &str = sealdb_parser::ast::internal::VAR_COLLATION;
 
 /// Collation of a standalone expression (no table scope), used to remember
 /// the collation a user variable was assigned with.
@@ -6348,7 +6289,6 @@ fn is_system_const_func(name: &str) -> bool {
             | "database"
             | "schema"
             | "current_role"
-            | "current_role_json"
             | "current_resource_group"
     )
 }

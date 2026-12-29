@@ -1,10 +1,12 @@
-//! TiDB `pkg/planner/cascades/optimize.go` — Cascades entry.
+//! TiDB `pkg/planner/cascades/optimize.go` — Cascades reference scaffold.
 //!
-//! Production plans still come from RBO (`pkg/planner/core`). When
-//! `SEALDB_CASCADES=1`, PlanBuilder invokes this pass as an identity hook that
-//! seeds a memo, runs the task scheduler, and applies transformation rules
-//! (EliminateTrue/FalseSelection, DeduplicateGroupExprs, JoinToApply stubs,
-//! plus ImplementationRules / EnforcerRules fingerprint MVB).
+//! Per ADR-0012, SealDB's physical plan selection is RBO-only (`pkg/planner/core`).
+//! This module is a compile-gated research scaffold (`cascades-scaffold`
+//! feature, or crate tests): it seeds a one-group memo, runs the task scheduler,
+//! and applies the placeholder transformation/implementation/enforcer rules. It
+//! is not wired into `PlanBuilder`, has no runtime environment switch, and does
+//! not rewrite any production plan. Replace it only with a real cost-based
+//! search backed by statistics and a `cost` model (see ADR-0012 迁移路径).
 
 use super::enforcer_rules::EnforcerRules;
 use super::implementation_rules::ImplementationRules;
@@ -23,17 +25,9 @@ pub struct OptimizeResult {
     pub scheduled_tasks: usize,
 }
 
-/// Whether PlanBuilder should invoke the Cascades identity pass.
-pub fn cascades_enabled() -> bool {
-    std::env::var("SEALDB_CASCADES")
-        .ok()
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
-
-/// Cascades optimize entry: seed memo from `root` label, explore, apply rules.
+/// Cascades scaffold entry: seed memo from `root` label, explore, apply rules.
 ///
-/// Does not rewrite the RBO physical plan returned to callers.
+/// Reference-only: no production caller invokes this (ADR-0012).
 pub fn optimize(root: &str) -> Result<OptimizeResult> {
     let mut memo = Memo::default();
     let fingerprint = fingerprint_label(root);
@@ -53,14 +47,6 @@ pub fn optimize(root: &str) -> Result<OptimizeResult> {
         memo_groups: memo.groups.len(),
         scheduled_tasks,
     })
-}
-
-/// Optional Cascades pass used by PlanBuilder.
-pub fn maybe_optimize(root: &str) -> Result<OptimizeResult> {
-    if !cascades_enabled() {
-        return Ok(OptimizeResult::default());
-    }
-    optimize(root)
 }
 
 fn fingerprint_label(root: &str) -> u64 {
@@ -101,17 +87,5 @@ mod tests {
         let applied = TransformationRules.apply_all(&mut memo);
         assert_eq!(applied, 1);
         assert!(memo.groups[0].exprs.is_empty());
-    }
-
-    #[test]
-    fn test_maybe_optimize_respects_flag() {
-        if cascades_enabled() {
-            let out = maybe_optimize("select").unwrap();
-            assert_eq!(out.memo_groups, 1);
-        } else {
-            let out = maybe_optimize("select").unwrap();
-            assert_eq!(out.memo_groups, 0);
-            assert_eq!(out.scheduled_tasks, 0);
-        }
     }
 }

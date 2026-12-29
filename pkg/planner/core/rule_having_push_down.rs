@@ -1,7 +1,9 @@
 //! HAVING predicate pushdown (TiDB PushSelDownAggregation): group-by column
 //! predicates (and DNF-extractable arms) go below HashAgg; aggregate predicates
-//! stay as Selection above. Also injects TiDB avg cast Projection + output
-//! remapping Projection for EXPLAIN parity (`agg_predicate_pushdown` suite).
+//! stay as Selection above. Cardinality comes from the shared pseudo-statistics
+//! model and the statement's structured GROUP BY, not from rendered EXPLAIN
+//! text (ADR-0011). Also injects TiDB avg cast Projection + output remapping
+//! Projection for EXPLAIN parity (`agg_predicate_push_down` suite).
 
 use super::physical_plans::PhysicalPlan;
 use super::rule_predicate_push_down::predicate_push_down;
@@ -29,15 +31,6 @@ pub fn apply_having_push_down(
     if select.distinct && !select.group_by.is_empty() {
         pushable.clear();
     }
-    // TiDB EXPLAIN lists simple comparisons before OR conjuncts.
-    pushable.sort_by_key(|e| match e {
-        ExprNode::Binary(b) if matches!(b.op, Op::LogicOr | Op::LogicAnd) => 1,
-        _ => 0,
-    });
-    // Right-associate OR for TiDB `or(a, or(b, c))` ExplainInfo.
-    for p in &mut pushable {
-        *p = normalize_or_right(p.clone());
-    }
 
     // Keep unrounded cardinalities; EXPLAIN formats with `{:.2}` (TiDB: Selection
     // is `below*0.8*0.8` → 2126.93, not rounded-HashAgg*0.8 → 2126.94). The rows
@@ -46,7 +39,8 @@ pub fn apply_having_push_down(
     // by the pushed HAVING predicates.
     let below_est = merged_reader_est(&plan, &pushable)
         .unwrap_or_else(|| agg_input_est(&plan) * pushable_sel(&pushable));
-    let agg_est = below_est * 0.8;
+    let group_count = select.group_by.len();
+    let agg_est = below_est * GROUP_NDV_RATE;
 
     // The injected cast/Projection below the aggregate only exists when an
     // aggregate function is actually computed above it. A plain
@@ -65,7 +59,6 @@ pub fn apply_having_push_down(
         matches!(&plan, PhysicalPlan::HashAgg { cop_info, .. } if !cop_info.is_empty())
             .then_some(agg_est);
     if let Some(filter) = ExprNode::compose_cnf(pushable) {
-        let filter = normalize_or_right(filter);
         plan = push_through_agg(plan, &filter, is, current_db);
     }
     // A two-phase aggregate keeps the reader's own filtered estimate (TiDB
@@ -75,7 +68,7 @@ pub fn apply_having_push_down(
     if cop_agg_est.is_none() {
         plan = set_reader_filtered_est(plan, below_est);
     }
-    plan = set_agg_est(plan, agg_est);
+    plan = set_agg_est(plan, agg_est, group_count);
 
     // The Selection above the aggregate resolves residual HAVING aggregates by
     // their select-list output name (`Column#N`); only build it when HAVING
@@ -86,9 +79,9 @@ pub fn apply_having_push_down(
     let residual_supported =
         residual.iter().any(expr_has_agg) && residual_aggs_projected(&residual, select);
     let has_residual = !residual.is_empty();
-    if residual_supported && let Some(filter) = compose_cnf_right(residual) {
+    if residual_supported && let Some(filter) = ExprNode::compose_cnf(residual) {
         plan = PhysicalPlan::Selection {
-            filter: rewrite_having_agg_refs(normalize_or_right(filter), select, &plan),
+            filter: rewrite_having_agg_refs(filter, select, &plan),
             child: Box::new(plan),
             est_rows: None,
         };
@@ -331,11 +324,26 @@ fn merged_reader_est(plan: &PhysicalPlan, pushable: &[ExprNode]) -> Option<f64> 
 }
 
 /// Pseudo selectivity of the pushed HAVING conjuncts (1.0 when none).
+///
+/// Reuses the shared TiDB pseudo-selectivity model instead of a private
+/// approximation, so HAVING pushdown agrees with the rest of the planner on
+/// equality/range/DNF factors (AU-029).
 fn pushable_sel(pushable: &[ExprNode]) -> f64 {
     let Some(filter) = ExprNode::compose_cnf(pushable.to_vec()) else {
         return 1.0;
     };
-    filter_selectivity(&filter)
+    // Covering OR on one column (`a > 1 OR a < 3`) merges to the full
+    // `(MinNotNull, MaxValue)` range in TiDB's ranger (9990/10000 rows).
+    if is_covering_column_or(&filter) {
+        return 0.999;
+    }
+    // The planner's selection estimator handles boolean folding, casts and
+    // JSON/IN shapes; unmodeled conjuncts fall back to the pseudo range model
+    // (`getPseudoRowCountByColumnRanges`, DNF merge).
+    if let Some(sel) = super::explain::filter_selectivity(&filter) {
+        return sel;
+    }
+    sealdb_statistics::pseudo::selectivity(&filter.split_cnf(), 10_000.0, None).unwrap_or(1.0 / 3.0)
 }
 
 /// True when TiDB wraps an aggregate argument in a decimal cast
@@ -354,68 +362,6 @@ fn agg_needs_arg_cast(select: &SelectStmt) -> bool {
     }
     matches!(func.name.to_ascii_lowercase().as_str(), "sum" | "avg")
         && matches!(func.args.first(), Some(ExprNode::Column(_)))
-}
-
-fn cmp_selectivity(op: Op) -> f64 {
-    match op {
-        // getPseudoRowCountByColumnRanges: LT/LE from MinNotNull → lessCount - nullCount.
-        Op::Lt | Op::Le => (10_000.0 / 3.0 - 10.0) / 10_000.0,
-        // GT/GE to MaxValue → tableRowCount / pseudoLessRate.
-        Op::Gt | Op::Ge | Op::Eq | Op::Ne => 1.0 / 3.0,
-        _ => 1.0 / 3.0,
-    }
-}
-
-fn is_cmp_op(op: Op) -> bool {
-    matches!(op, Op::Gt | Op::Ge | Op::Lt | Op::Le | Op::Eq | Op::Ne)
-}
-
-fn filter_selectivity(expr: &ExprNode) -> f64 {
-    // Covering OR on one column (e.g. a>1 OR a<3) → MinNotNull..MaxValue → 9990/10000.
-    if is_covering_column_or(expr) {
-        return 0.999;
-    }
-    let cnf = expr.split_cnf();
-    if cnf.len() > 1 {
-        // Same-column comparisons collapse (min sel); cross-column / OR multiply.
-        let mut col_sel: std::collections::BTreeMap<String, f64> =
-            std::collections::BTreeMap::new();
-        let mut other = 1.0_f64;
-        for c in &cnf {
-            if let ExprNode::Binary(b) = c
-                && is_cmp_op(b.op)
-                && let Some(col) = cmp_column_name(b)
-            {
-                let s = cmp_selectivity(b.op);
-                col_sel
-                    .entry(col)
-                    .and_modify(|e| *e = e.min(s))
-                    .or_insert(s);
-                continue;
-            }
-            other *= filter_selectivity(c);
-        }
-        return col_sel.values().copied().product::<f64>() * other;
-    }
-    match expr {
-        ExprNode::Binary(b) if matches!(b.op, Op::LogicAnd) => {
-            filter_selectivity(&b.left) * filter_selectivity(&b.right)
-        }
-        ExprNode::Binary(b) if matches!(b.op, Op::LogicOr) => {
-            let s1 = filter_selectivity(&b.left);
-            let s2 = filter_selectivity(&b.right);
-            s1 + s2 - s1 * s2
-        }
-        ExprNode::Binary(b) if is_cmp_op(b.op) => cmp_selectivity(b.op),
-        _ => 1.0 / 3.0,
-    }
-}
-
-fn cmp_column_name(b: &BinaryOpExpr) -> Option<String> {
-    match (b.left.as_ref(), b.right.as_ref()) {
-        (ExprNode::Column(c), _) | (_, ExprNode::Column(c)) => Some(c.name.to_ascii_lowercase()),
-        _ => None,
-    }
 }
 
 fn is_covering_column_or(expr: &ExprNode) -> bool {
@@ -449,51 +395,6 @@ fn is_covering_column_or(expr: &ExprNode) -> bool {
         }
     }
     has_gt && has_lt
-}
-
-fn compose_cnf_right(exprs: Vec<ExprNode>) -> Option<ExprNode> {
-    let mut iter = exprs.into_iter().rev();
-    let mut acc = iter.next()?;
-    for e in iter {
-        acc = ExprNode::Binary(BinaryOpExpr {
-            op: Op::LogicAnd,
-            left: Box::new(e),
-            right: Box::new(acc),
-            single_cnf_item: false,
-        });
-    }
-    Some(acc)
-}
-
-fn compose_dnf_right(exprs: Vec<ExprNode>) -> Option<ExprNode> {
-    let mut iter = exprs.into_iter().rev();
-    let mut acc = iter.next()?;
-    for e in iter {
-        acc = ExprNode::Binary(BinaryOpExpr {
-            op: Op::LogicOr,
-            left: Box::new(e),
-            right: Box::new(acc),
-            single_cnf_item: false,
-        });
-    }
-    Some(acc)
-}
-
-/// Right-associate OR trees so EXPLAIN matches TiDB `or(a, or(b, c))`.
-fn normalize_or_right(expr: ExprNode) -> ExprNode {
-    let arms = expr.split_dnf();
-    if arms.len() <= 1 {
-        return match expr {
-            ExprNode::Binary(mut b) if matches!(b.op, Op::LogicAnd) => {
-                b.left = Box::new(normalize_or_right(*b.left));
-                b.right = Box::new(normalize_or_right(*b.right));
-                ExprNode::Binary(b)
-            }
-            other => other,
-        };
-    }
-    let arms: Vec<_> = arms.into_iter().map(normalize_or_right).collect();
-    compose_dnf_right(arms).unwrap_or(expr)
 }
 
 fn split_having(having: &ExprNode, select: &SelectStmt) -> (Vec<ExprNode>, Vec<ExprNode>) {
@@ -596,7 +497,7 @@ fn extract_pushable_dnf(expr: &ExprNode) -> Option<ExprNode> {
             if let Some(r) = extract_pushable_dnf(&b.right) {
                 arms.push(r);
             }
-            compose_cnf_right(arms)
+            ExprNode::compose_cnf(arms)
         }
         _ if expr_has_agg(expr) => None,
         other => Some(other.clone()),
@@ -687,26 +588,21 @@ fn inject_avg_group_projection(
         other => return other,
     };
 
-    let agg_fn = if old_info.contains("funcs:avg") {
-        "avg"
-    } else if old_info.contains("funcs:sum") {
-        "sum"
-    } else if old_info.contains("funcs:min") {
-        "min"
-    } else if old_info.contains("funcs:max") {
-        "max"
-    } else {
-        "count"
-    };
+    // The aggregate function comes from the statement's select list, not from
+    // scraping the rendered `funcs:` EXPLAIN text.
+    let agg_field = select.fields.iter().find_map(|f| match &f.expr {
+        ExprNode::Func(func) if is_agg_name(&func.name) => Some(func),
+        _ => None,
+    });
+    let agg_fn = agg_field
+        .map(|func| func.name.to_ascii_lowercase())
+        .filter(|name| matches!(name.as_str(), "sum" | "avg" | "min" | "max"))
+        .unwrap_or_else(|| "count".to_string());
 
     // The aggregate's output column already exists in the builder's hash-agg
     // info (`funcs:avg(Column#N)->Column#M`); TiDB allocates it in
     // `buildAggregation` before it ever injects the cast projection, so reuse
     // `M` instead of assuming a fixed id.
-    let agg_field = select.fields.iter().find_map(|f| match &f.expr {
-        ExprNode::Func(func) if is_agg_name(&func.name) => Some(func),
-        _ => None,
-    });
     let agg_distinct = agg_field.is_some_and(|func| func.distinct);
     let arg_expr = agg_field.and_then(|func| func.args.first());
     let avg_arg = match arg_expr {
@@ -735,7 +631,7 @@ fn inject_avg_group_projection(
         13
     };
     let (cast_ty, cast_unsigned) =
-        super::planbuilder::agg_int_decimal_cast(agg_fn, arg_expr, select, current_db, is)
+        super::planbuilder::agg_int_decimal_cast(&agg_fn, arg_expr, select, current_db, is)
             .unwrap_or(("decimal(10,0)".to_string(), false));
     let unsigned = if cast_unsigned { " UNSIGNED" } else { "" };
     exprs.push(format!(
@@ -864,10 +760,16 @@ fn push_through_agg(
     }
 }
 
+/// Group-by NDV step TiDB applies per grouping operand when sizing the
+/// aggregate over a join (`GROUP BY <join cols> HAVING …`).
+pub(crate) const GROUP_NDV_RATE: f64 = sealdb_statistics::pseudo::SELECTION_FACTOR;
+
 /// `GROUP BY <join cols> HAVING …` (no aggregate function): TiDB estimates the
-/// aggregate after HAVING has been pushed below it, at one 0.8 NDV step per
-/// group-by operand, from the join's final cardinality.
-fn agg_over_join_est(info: &str, child: &PhysicalPlan) -> Option<f64> {
+/// aggregate after HAVING has been pushed below it, at one NDV step per
+/// group-by operand, from the join's final cardinality. The grouping operand
+/// count is the statement's structured `GROUP BY` list, not the rendered
+/// `group by:` EXPLAIN text.
+fn agg_over_join_est(group_count: usize, child: &PhysicalPlan) -> Option<f64> {
     if !matches!(
         child,
         PhysicalPlan::HashJoin { .. }
@@ -876,15 +778,9 @@ fn agg_over_join_est(info: &str, child: &PhysicalPlan) -> Option<f64> {
     ) {
         return None;
     }
-    let groups = info
-        .split("group by:")
-        .nth(1)
-        .and_then(|rest| rest.split(", funcs:").next())
-        .map(|g| g.split(", ").count())
-        .unwrap_or(1) as i32;
     let mut est = super::explain::est_rows(child);
-    for _ in 0..groups {
-        est *= 0.8;
+    for _ in 0..group_count.max(1) {
+        est *= GROUP_NDV_RATE;
     }
     Some(est)
 }
@@ -892,7 +788,7 @@ fn agg_over_join_est(info: &str, child: &PhysicalPlan) -> Option<f64> {
 /// Re-derive the cardinality HAVING pushdown captured before the join/scan
 /// estimates settled (predicate pushdown and the null-reject injection below
 /// the aggregate run after it). Called at the end of the statement build.
-pub fn refresh_having_agg_est(plan: PhysicalPlan) -> PhysicalPlan {
+pub fn refresh_having_agg_est(plan: PhysicalPlan, group_count: usize) -> PhysicalPlan {
     match plan {
         PhysicalPlan::HashAgg {
             info,
@@ -901,8 +797,8 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan) -> PhysicalPlan {
             child,
             pushed_partial,
         } => {
-            let child = refresh_having_agg_est(*child);
-            let est_rows = agg_over_join_est(&info, &child).unwrap_or(est_rows);
+            let child = refresh_having_agg_est(*child, group_count);
+            let est_rows = agg_over_join_est(group_count, &child).unwrap_or(est_rows);
             PhysicalPlan::HashAgg {
                 info,
                 cop_info,
@@ -920,7 +816,7 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan) -> PhysicalPlan {
             info,
             cop_info,
             est_rows,
-            child: Box::new(refresh_having_agg_est(*child)),
+            child: Box::new(refresh_having_agg_est(*child, group_count)),
         },
         PhysicalPlan::Selection {
             filter,
@@ -928,7 +824,7 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan) -> PhysicalPlan {
             est_rows,
         } => PhysicalPlan::Selection {
             filter,
-            child: Box::new(refresh_having_agg_est(*child)),
+            child: Box::new(refresh_having_agg_est(*child, group_count)),
             est_rows,
         },
         PhysicalPlan::Projection {
@@ -937,11 +833,11 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan) -> PhysicalPlan {
             est_rows,
         } => PhysicalPlan::Projection {
             exprs,
-            child: Box::new(refresh_having_agg_est(*child)),
+            child: Box::new(refresh_having_agg_est(*child, group_count)),
             est_rows,
         },
         PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
-            child: Box::new(refresh_having_agg_est(*child)),
+            child: Box::new(refresh_having_agg_est(*child, group_count)),
             by_info,
         },
         PhysicalPlan::TopN {
@@ -950,7 +846,7 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan) -> PhysicalPlan {
             offset,
             count,
         } => PhysicalPlan::TopN {
-            child: Box::new(refresh_having_agg_est(*child)),
+            child: Box::new(refresh_having_agg_est(*child, group_count)),
             by_info,
             offset,
             count,
@@ -960,7 +856,7 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan) -> PhysicalPlan {
             offset,
             count,
         } => PhysicalPlan::Limit {
-            child: Box::new(refresh_having_agg_est(*child)),
+            child: Box::new(refresh_having_agg_est(*child, group_count)),
             offset,
             count,
         },
@@ -968,7 +864,7 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan) -> PhysicalPlan {
     }
 }
 
-fn set_agg_est(plan: PhysicalPlan, est: f64) -> PhysicalPlan {
+fn set_agg_est(plan: PhysicalPlan, est: f64, group_count: usize) -> PhysicalPlan {
     match plan {
         PhysicalPlan::HashAgg {
             info,
@@ -977,7 +873,7 @@ fn set_agg_est(plan: PhysicalPlan, est: f64) -> PhysicalPlan {
             pushed_partial,
             ..
         } => {
-            let est = agg_over_join_est(&info, &child).unwrap_or(est);
+            let est = agg_over_join_est(group_count, &child).unwrap_or(est);
             PhysicalPlan::HashAgg {
                 info,
                 cop_info,
@@ -1003,12 +899,12 @@ fn set_agg_est(plan: PhysicalPlan, est: f64) -> PhysicalPlan {
             est_rows,
         } => PhysicalPlan::Selection {
             filter,
-            child: Box::new(set_agg_est(*child, est)),
+            child: Box::new(set_agg_est(*child, est, group_count)),
             est_rows,
         },
         PhysicalPlan::Projection { exprs, child, .. } => PhysicalPlan::Projection {
             exprs,
-            child: Box::new(set_agg_est(*child, est)),
+            child: Box::new(set_agg_est(*child, est, group_count)),
             est_rows: None,
         },
         other => other,
@@ -1257,5 +1153,39 @@ mod tests {
         ));
         assert_eq!(resid.len(), 1);
         assert!(expr_has_agg(&resid[0]));
+    }
+
+    #[test]
+    fn pushable_selectivity_reuses_pseudo_model() {
+        let (sel_stmt, having) = parse_having(
+            "select a, b, avg(c) from t group by a, b, c having (a > 1) and (a > 2) and (b > 2)",
+        );
+        let (push, _) = split_having(&having, &sel_stmt);
+        // Same-column ranges intersect, distinct columns multiply: 1/3 * 1/3.
+        let sel = pushable_sel(&push);
+        assert!((sel - 1.0 / 9.0).abs() < 1e-9, "sel={sel}");
+
+        let (_, covering) =
+            parse_having("select a, count(*) from t group by a having (a > 1 or a < 3)");
+        // Covering OR merges into the full (MinNotNull, MaxValue) range: 9990.
+        let sel = pushable_sel(&covering.split_cnf());
+        assert!((sel - 0.999).abs() < 1e-9, "sel={sel}");
+
+        let (_, eq) = parse_having("select a, count(*) from t group by a having a = 1");
+        let sel = pushable_sel(&eq.split_cnf());
+        assert!((sel - 0.001).abs() < 1e-9, "sel={sel}");
+    }
+
+    #[test]
+    fn agg_over_join_est_uses_structural_group_count() {
+        let join = PhysicalPlan::IndexJoin {
+            info: "inner join".into(),
+            est_rows: 100.0,
+            outer: Box::new(PhysicalPlan::TableDual { row_count: 1 }),
+            inner: Box::new(PhysicalPlan::TableDual { row_count: 1 }),
+        };
+        let est = agg_over_join_est(2, &join).expect("join aggregate estimate");
+        assert!((est - 100.0 * 0.8 * 0.8).abs() < 1e-9, "est={est}");
+        assert!(agg_over_join_est(2, &PhysicalPlan::TableDual { row_count: 1 }).is_none());
     }
 }

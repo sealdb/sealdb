@@ -35,3 +35,9 @@
 | [0005](./0005-oracle-differential-testing.md) | 以参考实现为 Oracle 的差分测试 | accepted |
 | [0006](./0006-toolchain-edition-msrv.md) | Rust 1.99.1 / Edition 2024 | accepted |
 | [0007](./0007-legacy-code-disposition.md) | 旧 Rust 脚手架归档后删除 | accepted |
+| [0008](./0008-no-production-golden-gates.md) | 生产路径禁止金样门控（去模拟化基线） | accepted |
+| [0009](./0009-mem-kv-shared-version-chains.md) | 内存 KV 共享版本链 + 读时过滤快照 | accepted |
+| [0010](./0010-server-auth-protocol-hardening.md) | 服务端认证与 MySQL 协议加固（AU-031） | accepted |
+| [0011](./0011-having-pushdown-structured-estimation.md) | HAVING 下推估算与 EXPLAIN 文本解耦（AU-029） | accepted |
+| [0012](./0012-rbo-only-physical-planning.md) | 物理计划选择明确为 RBO-only（Cascades 骨架退出生产入口，AU-003） | accepted |
+| [0013](./0013-per-table-stats-persistence.md) | 统计按表持久化 + `tidb_analyze_version` 会话隔离（AU-022） | accepted |

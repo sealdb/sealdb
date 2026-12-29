@@ -1209,16 +1209,6 @@ pub fn index_access_range(
     let parts = index_key_parts(info, index)?;
     let key_len = parts.len();
     let key_ranges = key_access.ranges;
-    if std::env::var_os("SEALDB_RANGE_DEBUG").is_some() {
-        eprintln!(
-            "RANGE_DEBUG idx={} cols={} key_len={} unique={} ranges={}",
-            index.name.o(),
-            index.columns.len(),
-            key_len,
-            index.unique,
-            pseudo::key_ranges_text(&key_ranges)
-        );
-    }
     // A multi-column point seek (`(a, b) IN ((1, 2), …)`) is an exact lookup of
     // the whole index key, so TiDB sizes it from the composite-key statistics
     // (`GetRowCountByIndexRanges` over the ranger's ranges). The leading-column

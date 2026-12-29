@@ -15,12 +15,19 @@
 use sealdb_expression::{eval_expr, truthy};
 use sealdb_infoschema::InfoSchema;
 use sealdb_parser::ast::expressions::ValueExpr;
+use sealdb_parser::ast::internal;
 use sealdb_parser::ast::{ExprNode, SelectStmt};
 use sealdb_types::Datum;
 
 /// Functions whose result depends on session state, time or randomness;
 /// TiDB keeps them unfolded in the plan (`now()` must stay `now()`).
 fn is_volatile_func(name: &str) -> bool {
+    // Internal synthetic calls: user-variable state (`@v := expr`, eval-time
+    // `@v` read) and collation/charset metadata wrappers must stay unfolded;
+    // folding would duplicate the side effect or drop the metadata (AU-008).
+    if internal::is_fold_barrier(name) {
+        return true;
+    }
     matches!(
         name.to_ascii_lowercase().as_str(),
         "rand"
@@ -56,20 +63,6 @@ fn is_volatile_func(name: &str) -> bool {
             | "release_lock"
             | "default"
             | "values"
-            // `@v := expr` / eval-time `@v` read: the read must see the row's
-            // own assignment, so folding would double the side effect.
-            | "__sealdb_assign"
-            | "__sealdb_getvar"
-            // `expr COLLATE name`: the wrapper is collation metadata that
-            // pruning, statistics and the coprocessor filter read; folding it
-            // into a plain literal would silently fall back to the column's
-            // collation.
-            | "__collate"
-            | "__convert_using"
-            // `_utf8mb4'…'` introducer carries literal collation metadata.
-            | "__utf8mb4_literal"
-            // Other charset introducers (`_ascii'…'`, `_latin1'…'`).
-            | "__charset_literal"
     )
 }
 
@@ -112,7 +105,7 @@ fn is_constant(expr: &ExprNode) -> bool {
             // An `INTERVAL 'XXX' unit` amount has no numeric prefix: keep it
             // unfolded so an INSERT under strict mode raises 1292 at execution
             // instead of folding the warning away at plan time.
-            if f.name.eq_ignore_ascii_case("__sealdb_interval")
+            if internal::is_interval_function(&f.name)
                 && let Some(ExprNode::Value(v)) = f.args.first()
                 && let Datum::Bytes(bytes) = &v.datum
                 && !bytes.iter().any(u8::is_ascii_digit)
@@ -1990,11 +1983,7 @@ pub fn fold_constant_select_opts(
             };
             // TiDB `FoldConstant` drops a constant-true CNF item: `a = 1 AND 1`
             // keeps only `a = 1`, and `WHERE pi()` is no filter at all.
-            let before = if std::env::var("SEALDB_NO_FOLD_PRUNE").is_ok() {
-                0
-            } else {
-                conjuncts.len()
-            };
+            let before = conjuncts.len();
             let conjuncts: Vec<ExprNode> = conjuncts
                 .into_iter()
                 .filter(|conjunct| {
@@ -2078,6 +2067,25 @@ mod tests {
     fn folds_constant_arithmetic() {
         let select = fold_sql("select 1 + 2 * 3");
         assert!(matches!(first_expr(&select), ExprNode::Value(v) if v.datum == Datum::I64(7)));
+    }
+
+    #[test]
+    fn keeps_internal_state_and_metadata_wrappers_unfolded() {
+        let parser = sealdb_parser::Parser::new();
+        for sql in [
+            "select @v := 1",
+            "select _utf8mb4'a'",
+            "select 'a' collate utf8mb4_bin",
+        ] {
+            let sealdb_parser::ast::Statement::Select(select) = parser.parse_one_stmt(sql).unwrap()
+            else {
+                panic!("expected select for {sql}");
+            };
+            assert!(
+                fold_constant_select(&select, None, "").is_none(),
+                "internal wrapper must stay unfolded: {sql}"
+            );
+        }
     }
 
     #[test]

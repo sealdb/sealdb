@@ -24,28 +24,11 @@ fn pd_http_client() -> reqwest::Result<reqwest::blocking::Client> {
 
 fn pd_http_get(url: &str) -> reqwest::Result<reqwest::blocking::Response> {
     let client = pd_http_client()?;
-    let trace = std::env::var("SEALDB_PD_TRACE").is_ok();
     let mut last = None;
     for attempt in 0..3 {
-        let started = std::time::Instant::now();
         match client.get(url).send() {
-            Ok(resp) => {
-                if trace {
-                    eprintln!(
-                        "[pd] {url} -> {} in {}ms",
-                        resp.status(),
-                        started.elapsed().as_millis()
-                    );
-                }
-                return Ok(resp);
-            }
+            Ok(resp) => return Ok(resp),
             Err(e) => {
-                if trace {
-                    eprintln!(
-                        "[pd] {url} err after {}ms: {e}",
-                        started.elapsed().as_millis()
-                    );
-                }
                 last = Some(e);
                 if attempt + 1 < 3 {
                     std::thread::sleep(Duration::from_millis(50 * (attempt + 1) as u64));

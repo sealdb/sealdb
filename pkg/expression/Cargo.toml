@@ -14,6 +14,7 @@ chrono.workspace = true
 chrono-tz.workspace = true
 flate2 = "1"
 regex.workspace = true
+sealdb-config.workspace = true
 sealdb-errno.workspace = true
 sealdb-meta.workspace = true
 sealdb-parser.workspace = true

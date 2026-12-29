@@ -123,7 +123,7 @@ impl AnalyzeExec {
         // migrate a table whose stored version differs from the session's, so
         // it warns and keeps the existing version (only a full analyze can
         // switch it).
-        let session_version = self.domain.analyze_version();
+        let session_version = sealdb_expression::analyze_version();
         let stored_version = self.domain.table_analyze_version(&schema, &name);
         let incompatible =
             !indexes.is_empty() && stored_version.is_some_and(|version| version != session_version);
@@ -244,6 +244,10 @@ impl AnalyzeExec {
         } else {
             Vec::new()
         };
+        let updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
         let stats = if let Some(mut prev) = self.domain.stats().table(&schema, &name) {
             if index_only {
                 prev.count = count;
@@ -330,6 +334,7 @@ impl AnalyzeExec {
                     indices,
                     part_counts,
                     partitions: partition_stats,
+                    updated_at,
                     version: prev.version + 1,
                 }
             }
@@ -341,6 +346,7 @@ impl AnalyzeExec {
                 indices: index_stats,
                 part_counts,
                 partitions: partition_stats,
+                updated_at,
                 version: 1,
             }
         };
@@ -845,18 +851,20 @@ fn collect_column_stats(
         // rows of the task (nulls included), used by `calcCorrelation`.
         let mut samples: Vec<(usize, String)> = Vec::new();
         let mut freq: HashMap<String, u64> = HashMap::new();
-        // TiDB `stats_histograms.tot_col_size`: bytes one value takes in a row,
-        // a varint length byte plus the content, summed per physical table id.
-        // Only variable-length columns consume it (`StorageLength` wins for
-        // fixed types), but the collector records it for every column.
-        let var_len = col.field_type.storage_length().is_none();
+        // TiDB `stats_histograms.tot_col_size`: bytes one value takes in a
+        // row, summed per physical table id. Variable-length values carry a
+        // varint length byte plus content; fixed-width values use their
+        // encoded payload width. `AvgColSize` and variable-length
+        // `DATA_LENGTH` read this in `information_schema` and
+        // `SHOW STATS_HISTOGRAMS`.
+        let partitioned = info.partition.as_ref().is_some_and(|part| part.enable);
         let mut tot_col_size = 0u64;
         let mut part_tot_col_size: Vec<(i64, u64)> = Vec::new();
         for (row_pos, row) in rows.iter().enumerate() {
             let value = row.values.get(idx).unwrap_or(&Datum::Null);
-            if var_len {
-                let size = stored_value_size(value);
-                tot_col_size += size;
+            let size = stored_value_size(value);
+            tot_col_size += size;
+            if partitioned {
                 match part_tot_col_size
                     .iter_mut()
                     .find(|(id, _)| *id == row.physical_id)
@@ -939,14 +947,30 @@ fn collect_column_stats(
 }
 
 /// TiDB's per-value row size for `tot_col_size`: a varint length byte plus the
-/// value content (TiDB `update_test` documents `2 + 1` for `'ss'`).
+/// value content for variable-length strings (TiDB `update_test` documents
+/// `2 + 1` for `'ss'`), and the encoded payload width for fixed-width values.
 fn stored_value_size(value: &Datum) -> u64 {
     match value {
         Datum::Null => 0,
-        Datum::Bytes(bytes) => bytes.len() as u64 + 1,
-        Datum::I64(_) | Datum::U64(_) | Datum::F64(_) => 9,
-        Datum::Time(_) => 1 + 8,
-        other => datum_key(other).len() as u64 + 1,
+        Datum::Bytes(bytes) => {
+            let len = bytes.len();
+            let bits = 64 - (len as u64).leading_zeros();
+            let varint = bits.div_ceil(7).max(1) as u64;
+            len as u64 + varint
+        }
+        Datum::I64(_)
+        | Datum::U64(_)
+        | Datum::F64(_)
+        | Datum::Time(_)
+        | Datum::Year(_)
+        | Datum::Bool(_)
+        | Datum::Bit(_)
+        | Datum::Enum(_) => 8,
+        other => {
+            let mut buf = Vec::new();
+            sealdb_util::codec::encode_value(&mut buf, other);
+            buf.len().saturating_sub(1) as u64
+        }
     }
 }
 

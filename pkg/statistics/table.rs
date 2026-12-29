@@ -1,4 +1,4 @@
-/// TiDB `statistics.Table` / `HistColl` fields for .
+/// TiDB `statistics.Table` / `HistColl` fields for SealDB.
 /// Histograms + TopN feed selectivity; CMSketch / correlation deferred.
 use std::cmp::Ordering;
 
@@ -500,6 +500,11 @@ pub struct Table {
     /// partition. Empty for a non-partitioned table.
     pub partitions: Vec<PartitionStats>,
     pub version: u64,
+    /// Unix seconds of the last `ANALYZE` / `LOAD STATS`, used by
+    /// `SHOW STATS_HISTOGRAMS.Update_time` (TiDB derives it from the TSO in
+    /// `LastUpdateVersion`; SealDB versions are counters, so the wall clock is
+    /// recorded explicitly). 0 means unknown.
+    pub updated_at: i64,
 }
 
 /// One partition's column and index statistics (TiDB's partition-level

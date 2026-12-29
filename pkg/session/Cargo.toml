@@ -35,3 +35,6 @@ hmac.workspace = true
 hex.workspace = true
 time.workspace = true
 thiserror.workspace = true
+
+[features]
+test-hooks = []

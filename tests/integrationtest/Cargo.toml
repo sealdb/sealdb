@@ -23,6 +23,11 @@ sealdb-errno.workspace = true
 sealdb-kv.workspace = true
 sealdb-parser.workspace = true
 sealdb-privilege.workspace = true
-sealdb-session.workspace = true
+sealdb-session = { workspace = true, features = ["test-hooks"] }
+sealdb-planner = { workspace = true, features = ["test-hooks"] }
+sealdb-expression.workspace = true
+sealdb-executor.workspace = true
+sealdb-infoschema.workspace = true
+sealdb-types.workspace = true
 sealdb-statistics.workspace = true
 sealdb-store.workspace = true

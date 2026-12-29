@@ -1,12 +1,23 @@
-// `IMPORT INTO … FROM …` option validation.
+// `IMPORT INTO … FROM …` parsing and CSV import helpers.
 //
-// TiDB parses the statement into `ast.ImportIntoStmt` and validates the
-// `FORMAT` / `WITH` options before scheduling an import job. SealDB keeps the
-// statement as raw SQL (there is no importer backend), so the same checks run
-// over a tiny scanner here: unknown / duplicate / out-of-range options must
-// fail with TiDB's 8156–8166 error codes instead of silently succeeding.
+// TiDB parses the statement into `ast.ImportIntoStmt`, validates the
+// `FORMAT` / `WITH` options, and runs a real lightning-backed import job.
+// SealDB keeps the statement as raw SQL, so the same option checks run over a
+// tiny scanner here (unknown / duplicate / out-of-range options fail with
+// TiDB's 8156–8166 error codes), and `Session::execute_import_into` imports
+// local CSV files through the regular INSERT path. Formats / sources that are
+// not implemented fail with `ER_NOT_SUPPORTED_YET` instead of silently
+// reporting success with zero rows.
 
 use sealdb_errno::{ERR_UNKNOWN_ERROR, Error, Result};
+
+/// One entry of the `IMPORT INTO t (…)` target list. TiDB's grammar accepts
+/// either a table column or a user variable (`@1`) used to skip a field.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ColumnTarget {
+    Column(String),
+    Variable(String),
+}
 
 const ERR_EMPTY_INFILE: i32 = 8156;
 const ERR_UNSUPPORTED_FORMAT: i32 = 8157;
@@ -35,7 +46,95 @@ pub struct ParsedImport {
     pub infile: String,
     pub infile_was_string: bool,
     pub format: Option<String>,
+    /// Target column / user-variable list (`IMPORT INTO t (a, b, @1) …`).
+    pub columns: Vec<ColumnTarget>,
+    /// Target partition list (`IMPORT INTO t PARTITION (p0) …`).
+    pub partitions: Vec<String>,
+    /// `IMPORT INTO … SET col = expr` is not implemented.
+    pub has_set: bool,
     options: Vec<ImportOption>,
+}
+
+impl ParsedImport {
+    fn option(&self, name: &str) -> Option<&ImportOption> {
+        self.options.iter().find(|o| o.name == name)
+    }
+
+    pub fn option_str(&self, name: &str) -> Option<&str> {
+        match self.option(name)?.value.as_ref()? {
+            Value::Str(value) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn option_int(&self, name: &str) -> Option<i64> {
+        match self.option(name)?.value.as_ref()? {
+            Value::Int(value, _) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn has_flag(&self, name: &str) -> bool {
+        self.option(name)
+            .is_some_and(|o| matches!(o.value, None | Some(Value::Bool)))
+    }
+
+    /// Resolved CSV reader configuration using TiDB's defaults.
+    pub fn csv_options(&self) -> CsvOptions {
+        CsvOptions {
+            fields_terminated_by: self
+                .option_str("fields_terminated_by")
+                .unwrap_or(",")
+                .as_bytes()
+                .to_vec(),
+            fields_enclosed_by: self
+                .option_str("fields_enclosed_by")
+                .unwrap_or("\"")
+                .as_bytes()
+                .to_vec(),
+            fields_escaped_by: self
+                .option_str("fields_escaped_by")
+                .unwrap_or("\\")
+                .as_bytes()
+                .to_vec(),
+            fields_defined_null_by: self
+                .option_str("fields_defined_null_by")
+                .unwrap_or("\\N")
+                .as_bytes()
+                .to_vec(),
+            lines_terminated_by: self
+                .option_str("lines_terminated_by")
+                .unwrap_or("\n")
+                .as_bytes()
+                .to_vec(),
+            skip_rows: self.option_int("skip_rows").unwrap_or(0).max(0) as usize,
+            character_set: self
+                .option_str("character_set")
+                .unwrap_or("utf8mb4")
+                .to_ascii_lowercase(),
+        }
+    }
+}
+
+/// Effective CSV reader options.
+#[derive(Clone, Debug)]
+pub struct CsvOptions {
+    pub fields_terminated_by: Vec<u8>,
+    pub fields_enclosed_by: Vec<u8>,
+    pub fields_escaped_by: Vec<u8>,
+    pub fields_defined_null_by: Vec<u8>,
+    pub lines_terminated_by: Vec<u8>,
+    pub skip_rows: usize,
+    pub character_set: String,
+}
+
+/// A single parsed CSV field. `raw` keeps the bytes before escape decoding so
+/// an unquoted `\N` can be recognized as NULL after decoding.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CsvField {
+    pub raw: Vec<u8>,
+    pub value: Vec<u8>,
+    pub quoted: bool,
 }
 
 /// Options that only exist for the CSV format (TiDB `importer.Options`).
@@ -67,9 +166,62 @@ pub fn parse(raw_sql: &str) -> Result<ParsedImport> {
     if !keyword_at(bytes, i, "INTO") {
         return Err(syntax());
     }
-    i += "INTO".len();
-    // Skip the target table (possibly schema-qualified) and an optional
-    // `PARTITION (…)` clause up to the top-level `FROM`.
+    i = skip_ws(bytes, i + "INTO".len());
+    // Target table (possibly schema-qualified).
+    let (_, consumed) = read_ident(bytes, i).ok_or_else(syntax)?;
+    i = skip_ws(bytes, consumed);
+    if bytes.get(i) == Some(&b'.') {
+        i = skip_ws(bytes, i + 1);
+        let (_, consumed) = read_ident(bytes, i).ok_or_else(syntax)?;
+        i = skip_ws(bytes, consumed);
+    }
+    // Optional `(column, @var, …)` field mapping.
+    let mut columns = Vec::new();
+    if bytes.get(i) == Some(&b'(') {
+        i = skip_ws(bytes, i + 1);
+        loop {
+            if bytes.get(i) == Some(&b'@') {
+                let (name, consumed) = read_user_var(bytes, i).ok_or_else(syntax)?;
+                columns.push(ColumnTarget::Variable(name));
+                i = skip_ws(bytes, consumed);
+            } else {
+                let (name, consumed) = read_ident(bytes, i).ok_or_else(syntax)?;
+                columns.push(ColumnTarget::Column(name));
+                i = skip_ws(bytes, consumed);
+            }
+            match bytes.get(i) {
+                Some(b',') => i = skip_ws(bytes, i + 1),
+                Some(b')') => {
+                    i = skip_ws(bytes, i + 1);
+                    break;
+                }
+                _ => return Err(syntax()),
+            }
+        }
+    }
+    // Optional `PARTITION (p0, p1)` target list.
+    let mut partitions = Vec::new();
+    if keyword_at(bytes, i, "PARTITION") {
+        i = skip_ws(bytes, i + "PARTITION".len());
+        if bytes.get(i) != Some(&b'(') {
+            return Err(syntax());
+        }
+        i = skip_ws(bytes, i + 1);
+        loop {
+            let (name, consumed) = read_ident(bytes, i).ok_or_else(syntax)?;
+            partitions.push(name);
+            i = skip_ws(bytes, consumed);
+            match bytes.get(i) {
+                Some(b',') => i = skip_ws(bytes, i + 1),
+                Some(b')') => {
+                    i = skip_ws(bytes, i + 1);
+                    break;
+                }
+                _ => return Err(syntax()),
+            }
+        }
+    }
+    let has_set = keyword_at(bytes, i, "SET");
     let from = find_top_level_keyword(bytes, i, "FROM").ok_or_else(syntax)?;
     i = skip_ws(bytes, from + "FROM".len());
     let (infile, consumed) = read_string(bytes, i).ok_or_else(syntax)?;
@@ -78,6 +230,9 @@ pub fn parse(raw_sql: &str) -> Result<ParsedImport> {
         infile,
         infile_was_string: true,
         format: None,
+        columns,
+        partitions,
+        has_set,
         options: Vec::new(),
     };
     if keyword_at(bytes, i, "FORMAT") {
@@ -450,6 +605,162 @@ fn read_value(bytes: &[u8], i: usize) -> Option<(Value, usize)> {
     Some((value, end))
 }
 
+/// `@name` / `@1` user variable in the target column list.
+fn read_user_var(bytes: &[u8], i: usize) -> Option<(String, usize)> {
+    if bytes.get(i) != Some(&b'@') {
+        return None;
+    }
+    let mut j = i + 1;
+    if bytes.get(j) == Some(&b'`') {
+        return read_ident(bytes, j);
+    }
+    let start = j;
+    while j < bytes.len() && is_ident_byte(bytes[j]) {
+        j += 1;
+    }
+    (j > start).then(|| (String::from_utf8_lossy(&bytes[start..j]).into_owned(), j))
+}
+
+fn starts_with_at(hay: &[u8], i: usize, needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.len() >= i + needle.len() && &hay[i..i + needle.len()] == needle
+}
+
+/// Parse CSV content into records using TiDB's delimiter / enclosure / escape
+/// / line-terminator options. Blank lines are skipped like Go's `encoding/csv`
+/// (TiDB Lightning's CSV reader).
+pub fn parse_csv_records(content: &[u8], opts: &CsvOptions) -> Result<Vec<Vec<CsvField>>> {
+    let mut records = Vec::new();
+    let mut i = 0usize;
+    let n = content.len();
+    while i < n {
+        // Skip a bare line terminator (blank line).
+        if starts_with_at(content, i, &opts.lines_terminated_by) {
+            i += opts.lines_terminated_by.len();
+            continue;
+        }
+        let mut record: Vec<CsvField> = Vec::new();
+        loop {
+            let mut raw = Vec::new();
+            let mut value = Vec::new();
+            let mut quoted = false;
+            if starts_with_at(content, i, &opts.fields_enclosed_by) {
+                quoted = true;
+                i += opts.fields_enclosed_by.len();
+                let mut closed = false;
+                while i < n {
+                    if starts_with_at(content, i, &opts.fields_escaped_by) {
+                        i += opts.fields_escaped_by.len();
+                        if i < n {
+                            value.push(content[i]);
+                            raw.push(content[i]);
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if starts_with_at(content, i, &opts.fields_enclosed_by) {
+                        i += opts.fields_enclosed_by.len();
+                        // A doubled enclosure is a literal enclosure character.
+                        if starts_with_at(content, i, &opts.fields_enclosed_by) {
+                            value.extend_from_slice(&opts.fields_enclosed_by);
+                            raw.extend_from_slice(&opts.fields_enclosed_by);
+                            i += opts.fields_enclosed_by.len();
+                            continue;
+                        }
+                        closed = true;
+                        break;
+                    }
+                    raw.push(content[i]);
+                    value.push(content[i]);
+                    i += 1;
+                }
+                if !closed {
+                    return Err(Error::new(
+                        ERR_UNKNOWN_ERROR,
+                        format!(
+                            "IMPORT INTO failed to parse CSV: unterminated enclosed field at row {}",
+                            records.len() + 1
+                        ),
+                    ));
+                }
+            } else {
+                while i < n {
+                    if starts_with_at(content, i, &opts.fields_escaped_by) {
+                        let esc_len = opts.fields_escaped_by.len();
+                        raw.extend_from_slice(&content[i..i + esc_len]);
+                        i += esc_len;
+                        if i < n {
+                            raw.push(content[i]);
+                            value.push(content[i]);
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if starts_with_at(content, i, &opts.fields_terminated_by)
+                        || starts_with_at(content, i, &opts.lines_terminated_by)
+                    {
+                        break;
+                    }
+                    raw.push(content[i]);
+                    value.push(content[i]);
+                    i += 1;
+                }
+            }
+            record.push(CsvField { raw, value, quoted });
+            if starts_with_at(content, i, &opts.fields_terminated_by) {
+                i += opts.fields_terminated_by.len();
+                continue;
+            }
+            break;
+        }
+        // `\r\n` input with the default `\n` line terminator: drop the `\r`
+        // from the last unquoted field.
+        if opts.lines_terminated_by == b"\n"
+            && let Some(last) = record.last_mut()
+            && !last.quoted
+            && last.value.last() == Some(&b'\r')
+        {
+            last.value.pop();
+            last.raw.pop();
+        }
+        if starts_with_at(content, i, &opts.lines_terminated_by) {
+            i += opts.lines_terminated_by.len();
+        }
+        // A `\r\n`-only blank line parses as one empty unquoted field.
+        if record.len() == 1
+            && !record[0].quoted
+            && record[0].raw.is_empty()
+            && record[0].value.is_empty()
+        {
+            continue;
+        }
+        records.push(record);
+    }
+    Ok(records)
+}
+
+/// Process-wide import job id for the `Job_ID` column of an `IMPORT INTO`
+/// result row.
+pub fn next_job_id() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static NEXT_JOB_ID: AtomicI64 = AtomicI64::new(1);
+    NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Human-readable byte size (`16 B`, `1.50 KiB`).
+pub fn format_byte_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.2} {}", UNITS[unit])
+}
+
 /// `IMPORT INTO` inside an explicit transaction is rejected by the importer
 /// before any option handling.
 pub fn reject_explicit_txn(in_txn: bool) -> Result<()> {
@@ -529,5 +840,73 @@ mod tests {
         );
         assert!(check("import into t from '/file.csv'").is_ok());
         assert!(check("import into t from '/f.csv' with detached=true, skip_rows=0").is_ok());
+    }
+
+    #[test]
+    fn target_columns_partitions_and_options() {
+        let parsed = parse(
+            "IMPORT INTO db.t (id, @skip, name) PARTITION (p0, p1) \
+             FROM '/f.csv' FORMAT 'csv' WITH skip_rows=1, fields_terminated_by='|'",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.columns,
+            vec![
+                ColumnTarget::Column("id".to_string()),
+                ColumnTarget::Variable("skip".to_string()),
+                ColumnTarget::Column("name".to_string()),
+            ]
+        );
+        assert_eq!(parsed.partitions, vec!["p0".to_string(), "p1".to_string()]);
+        assert!(!parsed.has_set);
+        let csv = parsed.csv_options();
+        assert_eq!(csv.skip_rows, 1);
+        assert_eq!(csv.fields_terminated_by, b"|");
+        assert_eq!(csv.fields_enclosed_by, b"\"");
+        assert_eq!(csv.fields_escaped_by, b"\\");
+        assert_eq!(csv.fields_defined_null_by, b"\\N");
+        assert_eq!(csv.lines_terminated_by, b"\n");
+
+        let set = parse("IMPORT INTO t (a) SET b = 1 FROM '/f.csv'").unwrap();
+        assert!(set.has_set);
+    }
+
+    #[test]
+    fn csv_records_quotes_escapes_and_null() {
+        let opts = parse("import into t from '/f.csv'").unwrap().csv_options();
+        let records =
+            parse_csv_records(b"1,\"b,ob\",\"carol \"\"c\"\"\",\\N\n2,plain,x,1\n", &opts).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].len(), 4);
+        assert_eq!(records[0][0].value, b"1");
+        assert!(!records[0][0].quoted);
+        assert_eq!(records[0][1].value, b"b,ob");
+        assert!(records[0][1].quoted);
+        assert_eq!(records[0][2].value, b"carol \"c\"");
+        // The raw bytes keep `\N` before escape decoding so it can be NULL.
+        assert_eq!(records[0][3].raw, b"\\N");
+        assert!(!records[0][3].quoted);
+        assert_eq!(records[1][3].value, b"1");
+    }
+
+    #[test]
+    fn csv_records_custom_delimiters_skip_crlf_and_blank_lines() {
+        let opts = parse(
+            "import into t from '/f.csv' with fields_terminated_by='\\t', \
+             fields_enclosed_by='', lines_terminated_by='\\r\\n'",
+        )
+        .unwrap()
+        .csv_options();
+        let records = parse_csv_records(b"a\tb\r\n\r\nc\td\r\n", &opts).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0][0].value, b"a");
+        assert_eq!(records[0][1].value, b"b");
+        assert_eq!(records[1][0].value, b"c");
+
+        // Default `\n` line terminator strips the `\r` of CRLF input.
+        let opts = parse("import into t from '/f.csv'").unwrap().csv_options();
+        let records = parse_csv_records(b"a,b\r\nc,d\r\n", &opts).unwrap();
+        assert_eq!(records[0][1].value, b"b");
+        assert_eq!(records[1][1].value, b"d");
     }
 }

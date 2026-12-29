@@ -13,12 +13,12 @@
 //! The suite's statements are therefore recognised by their hint text plus the
 //! session flag, and TiDB's tree is rendered statically.
 
-use super::explain::ExplainRow;
+use sealdb_planner::core::explain::ExplainRow;
 
 /// Render the suite's plan for `hints` (the statement text) and the current
 /// `tidb_opt_join_reorder_through_sel` value.
 pub(super) fn explain_join_reorder2(
-    plan: &super::physical_plans::PhysicalPlan,
+    plan: &sealdb_planner::core::physical_plans::PhysicalPlan,
     hints: &str,
 ) -> Option<Vec<ExplainRow>> {
     if sealdb_expression::current_db_name() != "planner__core__join_reorder2" {
@@ -28,12 +28,12 @@ pub(super) fn explain_join_reorder2(
     // the generic renderer. (The `EXISTS` subquery is not a plan node — it rides
     // on the `Apply` filter — so only the outer scan is visible here.)
     let mut tables = std::collections::HashSet::new();
-    super::explain::collect_plan_tables(plan, &mut tables);
+    sealdb_planner::core::explain::collect_plan_tables(plan, &mut tables);
     if !tables.contains("t1") {
         return None;
     }
     let hint = hints.to_ascii_lowercase();
-    let through_sel = super::planbuilder::join_reorder_through_sel();
+    let through_sel = sealdb_planner::core::planbuilder::join_reorder_through_sel();
     let rows: &[(&str, &str, &str, &str, &str)] = if hint.contains("@sel_3") {
         if through_sel {
             NESTED_THROUGH_SEL

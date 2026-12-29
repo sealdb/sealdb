@@ -1,0 +1,63 @@
+# 审计卡：pkg/planner/core/rule_semi_join.rs
+
+- **包/层级**：T1 · `sealdb-planner`（core）
+- **审计日期**：2026-12-29
+- **审计人**：agent（E1 精读，Phase 2 / Wave 1）
+- **抽样依据**：文件大小（3,712 行）、风险信号（`current_db_name` 3 处、`__sealdb` 1 处、`SEALDB_*` 1 处）
+- **关联账本**：无（确认 S0/S1；不登记为 S3）
+
+## 1. 上游对照
+
+| 项 | TiDB v8.5.8 | SealDB |
+|---|---|---|
+| 入口文件 | `pkg/planner/core/rule_semi_join.go`（及 decorrelate 相关规则） | `pkg/planner/core/rule_semi_join.rs` |
+| 行数（非测试） | — | 3,712 |
+| 关键类型 | `LogicalPlan`、`LogicalApply`、`LogicalSemiJoin` | `PhysicalPlan`（Apply / HashJoin / Selection 等）、`QuantifiedCmpExpr`、`ExistsExpr` |
+| 关键函数 | `decorrelateSemiJoin`、`buildSemiJoin` | 递归 CTE / 量化比较 / EXISTS 子查询去相关构造（如 `build_recursive_arm_plan`、`explain_*` 辅助） |
+| 调用链 | `planbuilder → 子查询去相关规则 → semi/anti join 逻辑计划 → 物理实现` | `planbuilder → rule_semi_join → PhysicalPlan（直接带 est_rows 与 explain info）` |
+
+## 2. 结构与算法对照
+
+| 维度 | TiDB 做法 | SealDB 做法 | 判定 | 说明 |
+|---|---|---|---|---|
+| 数据结构 | 逻辑计划节点 + 表达式树 | 直接构造含展示信息的 `PhysicalPlan` 枚举 | S1 | RBO 直接产物理计划（与 Cascades 卡一致） |
+| 主流程/控制流 | 子查询去相关 → Apply → Semi/Anti Join 重写 + 代价比较 | 针对 EXISTS/IN/量化比较/递归 CTE 的模式化构造 | S2 风险（待后续 E1 全量精读） | 本轮确认 `current_db_name()` 三处仅用于 EXPLAIN 字符串 |
+| 错误分支 | 不满足去相关条件回退 Apply | 多个 `?` 返回 `None` 回退 | S1 | — |
+| 边界语义 | 空值/相关列语义由 Apply 语义保证 | `corr_in_rec` 等分支区分递归/相关输出列 `Column#11..20` | S1/S2 | 输出列编号硬编码依赖 TiDB 固定规划顺序，见 §4 |
+| 算法复杂度 | 规则遍历计划树 | 模式匹配 + 计划构造 | S1 | — |
+
+### 2.1 风险信号核实（E1）
+
+- `current_db_name()` 出现在 :1277、:1592、:3261：均为拼接 EXPLAIN 中的 `{schema}.{table}.{column}` 字符串（如 :1277-1279 的 `info` 文本、:1592 的 `seed_plan` Projection 名称、:3261-3267 的列显示名），**不是行为门控**，不构成 S3。
+- 硬编码 `Column#11/12/13`（非递归）、`14/15/16`（递归）、`18/19/20`（相关递归）依赖 TiDB 逻辑计划 id/列分配顺序（:1288-1295），属于对 TiDB 内部编号的固定假设，存在 S2 简化风险：当 SealDB 实际列编号不同时，EXPLAIN 字符串可能与计划不一致。
+- 文件内未发现 DB 名/SQL 文本门控分支；`SEALDB_DEBUG_SEMI_INDEX`（:2378）是调试打印开关，不影响结果。
+- **EXPLAIN 字符串塞入表达式 AST**：多处把 EXPLAIN `info` 字符串作为 `ExprNode::Value(Datum::Bytes(...))` 放入 `HashJoin.on`（:397, :1181, :1934, :2225, :2511, :2562, :2678）或 `Selection.filter`（:1201）等可执行字段；`explain.rs:19195` 与 `executor/builder.rs:7783` 再按字节内容识别/剥离。同时 `IN_REWRITE_MARKER = "__SEALDB_IN_REWRITE__"`（:1661）与 `NOT_IN_MARKER = "__NOT_IN__"`（:1656）是跨 planner→executor 的合成哨兵。这类“展示层数据混入执行 IR”的设计使物理计划的表达语义依赖字符串哨兵，属于 D1/D2/D8 的显著结构偏差（见 AU-004）。
+
+## 3. 性能设计评述（非语言本身）
+
+- **算法/数据结构**：子查询去相关（惰性物化 CTE、semi join、Apply 消除）与 TiDB `decorrelateSemiJoin` 的规则思路同类；SealDB 直接构造物理计划，省去逻辑→物理两阶段，但失去代价选择。
+- **执行模型**：生成 `PhysicalPlan::HashJoin` / `Apply` 等节点由后续 executor 执行，本文件不涉及批式/并发差异。
+- **资源与退化风险**：硬编码列编号是展示层风险而非执行风险；去相关覆盖面（递归 CTE 特化路径）是否覆盖 TiDB 泛化规则需后续精读确认。
+- **实测证据**：无（Phase 4 待做）。
+
+## 4. 简化与模拟账本
+
+| 发现 | 位置 | 分类 | 严重度 | 证据等级 |
+|---|---|---|---|---|
+| `current_db_name()` 仅用于 EXPLAIN 字符串拼接（S1，不登记 S3） | `rule_semi_join.rs:1277,1592,3261` | S1 / D1,D8 | P3（备注） | E1 |
+| 递归/相关子查询输出列硬编码 `Column#11..20`，依赖 TiDB 编号假设 | `rule_semi_join.rs:1288-1295` | S2 风险 / D8,D11 | P2 | E1 |
+| 展示信息（EXPLAIN info）以 `Value(Bytes)` 塞入 `HashJoin.on` / `Selection.filter` 等执行字段，并由 executor 识别哨兵 | `rule_semi_join.rs:397,1181,1191-1194,1201,1934,2225,2511,2562,2678`；`explain.rs:19195`；`executor/builder.rs:7783` | S2/S3 / D1,D2,D8 | P1 | E1 |
+| 跨层合成哨兵常量 `__SEALDB_IN_REWRITE__` / `__NOT_IN__` 承担执行语义标记 | `rule_semi_join.rs:1656-1661`；`executor/builder.rs:7783` | S2 / D1,D8 | P2 | E1 |
+
+## 5. 结论
+
+- **模块结论**：`simplified`（局部列编号硬编码；行为门控式 S3 未发现）
+- **置信度**：中（已精读风险信号周边与递归 CTE 分支；3,712 行未逐行覆盖，`__sealdb`/`SEALDB_*` 命中位置待补）
+- **未覆盖分支 / 下一步**：
+  1. 定位文件中 `__sealdb` 与 `SEALDB_*` 命中行并判断是否影响规划结果。
+  2. 与 TiDB `rule_semi_join.go` / `decorrelate.go` 做完整规则清单对照（去相关覆盖面）。
+
+## 6. 修复记录（2026-12-30，AU-007）
+
+- 已删除 `SEALDB_DEBUG_SEMI_INDEX` 调试打印开关；文件不再读取调试 env。
+- AU-004 的 EXPLAIN 字符串塞入 `HashJoin.on`/`Selection.filter` 与哨兵常量仍 open。

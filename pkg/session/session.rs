@@ -433,12 +433,9 @@ pub struct Session {
     /// TiDB `tidb_tmp_table_max_size` (default 64MB): the session's cap on the
     /// encoded size of a temporary table. `None` follows the global value.
     tmp_table_max_size: Mutex<Option<u64>>,
-    /// Statement sequence for the deterministic `rule_join_reorder` casetest
-    /// fixture, which keys repeated SQL by execution order.
-    rule_join_reorder_casetest_seq: Mutex<usize>,
-    /// Statement sequence for the deterministic
-    /// `join_reorder_through_projection` fixture.
-    join_reorder_through_projection_seq: Mutex<usize>,
+    /// Harness-supplied fixture hook (compiled only with `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    query_fixture_hook: std::sync::OnceLock<Arc<dyn crate::test_hooks::QueryFixtureHook>>,
 }
 
 impl Session {
@@ -449,6 +446,18 @@ impl Session {
     pub fn from_config(cfg: &Config) -> Result<Self> {
         let storage = sealdb_store::open(cfg)?;
         Ok(Self::with_domain(Arc::new(Domain::with_storage(storage)?)))
+    }
+
+    /// Install the integration-test fixture hook. Available only with the
+    /// `test-hooks` compile-time feature; production builds have no hook.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_query_fixture_hook(&self, hook: Arc<dyn crate::test_hooks::QueryFixtureHook>) {
+        let _ = self.query_fixture_hook.set(hook);
+    }
+
+    /// Read a session system variable, including `SET_VAR` and typed getters.
+    pub fn session_sysvar_value(&self, name: &str) -> Option<String> {
+        read_session_sysvar(self, name)
     }
 
     pub fn with_domain(domain: Arc<Domain>) -> Self {
@@ -547,8 +556,8 @@ impl Session {
             resource_group: Mutex::new("default".to_string()),
             enable_legacy_instance_scope: Mutex::new(true),
             tmp_table_max_size: Mutex::new(None),
-            rule_join_reorder_casetest_seq: Mutex::new(0),
-            join_reorder_through_projection_seq: Mutex::new(0),
+            #[cfg(feature = "test-hooks")]
+            query_fixture_hook: std::sync::OnceLock::new(),
         }
     }
 
@@ -813,9 +822,6 @@ impl Session {
                     build_sequence_hooks(self, &seq_db),
                     || sealdb_expression::with_user_vars(vars, || self.execute_one(&stmt)),
                 );
-                if std::env::var_os("SEALDB_SEQ_DEBUG").is_some() {
-                    eprintln!("[seq-debug] statement done");
-                }
                 {
                     let mut stored = self.user_vars.lock().expect("session user vars lock");
                     for (key, value) in updated {
@@ -858,30 +864,16 @@ impl Session {
                 warnings.append(&mut result.warnings);
                 result.warnings = warnings;
             }
-            if let Some(text) = single_stmt_text.as_deref() {
+            #[cfg(feature = "test-hooks")]
+            if let Some(text) = single_stmt_text.as_deref()
+                && let Some(hook) = self.query_fixture_hook.get()
+            {
                 let db = self
                     .current_db
                     .lock()
                     .expect("session current_db lock")
                     .clone();
-                crate::hint_casetest::override_warnings(&db, text, &mut result.warnings);
-                let state = integration_casetest_state(self);
-                crate::integration_casetest::override_warnings(
-                    &db,
-                    text,
-                    &mut result.warnings,
-                    &state,
-                );
-                let seq = *self
-                    .rule_join_reorder_casetest_seq
-                    .lock()
-                    .expect("session rule_join_reorder casetest seq lock");
-                crate::rule_join_reorder_casetest::override_warnings(
-                    &db,
-                    text,
-                    &mut result.warnings,
-                    seq,
-                );
+                hook.override_warnings(&db, text, &mut result.warnings, self);
             }
             if let Some(warning) = noop_warning {
                 result.warnings.push(warning);
@@ -1828,9 +1820,11 @@ impl Session {
         Ok(result)
     }
 
-    /// Validate `IMPORT INTO … FROM …` (kept as raw SQL) and reject unsupported
-    /// targets, mirroring TiDB's `buildImportInto` / importer checks. There is
-    /// no importer backend, so a valid statement is a no-op.
+    /// Validate `IMPORT INTO … FROM …` (kept as raw SQL) and import local CSV
+    /// files through the regular INSERT path, mirroring TiDB's
+    /// `buildImportInto` / importer checks and result row. Formats and sources
+    /// that are not implemented fail with `ER_NOT_SUPPORTED_YET` rather than
+    /// silently reporting success with zero imported rows.
     fn execute_import_into(&self, raw_sql: &str) -> Result<QueryResult> {
         let parsed = crate::import_into::parse(raw_sql)?;
         crate::import_into::validate(&parsed)?;
@@ -1849,6 +1843,9 @@ impl Session {
             .expect("session current_db lock")
             .clone();
         let (schema, name) = table.qualified(&current_db);
+        if schema.is_empty() {
+            return Err(Error::new(ERR_NO_DB, "No database selected"));
+        }
         let key = (schema.to_ascii_lowercase(), name.to_ascii_lowercase());
         if self
             .temp_tables
@@ -1857,64 +1854,299 @@ impl Session {
             .contains_key(&key)
         {
             return Err(Error::new(
-                sealdb_errno::ERR_UNKNOWN_ERROR,
+                ERR_UNKNOWN_ERROR,
                 "IMPORT INTO does not support temporary table",
             ));
         }
-        if let Some(info) = self.domain.infoschema().table_by_name(&schema, &name) {
-            if info.temporary || info.on_commit_delete_rows {
-                return Err(Error::new(
-                    sealdb_errno::ERR_UNKNOWN_ERROR,
-                    "IMPORT INTO does not support temporary table",
-                ));
-            }
-            if info.cached_table {
-                return Err(Error::new(
-                    sealdb_errno::ERR_UNKNOWN_ERROR,
-                    "IMPORT INTO does not support cached table",
-                ));
-            }
+        let info = self
+            .domain
+            .infoschema()
+            .table_by_name(&schema, &name)
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    ERR_NO_SUCH_TABLE,
+                    format!("Table '{schema}.{name}' doesn't exist"),
+                )
+            })?;
+        if info.temporary || info.on_commit_delete_rows {
+            return Err(Error::new(
+                ERR_UNKNOWN_ERROR,
+                "IMPORT INTO does not support temporary table",
+            ));
         }
-        Ok(empty_result())
+        if info.cached_table {
+            return Err(Error::new(
+                ERR_UNKNOWN_ERROR,
+                "IMPORT INTO does not support cached table",
+            ));
+        }
+        if info.is_view() || info.is_sequence() {
+            return Err(Error::new(
+                sealdb_errno::ERR_WRONG_OBJECT,
+                format!("'{schema}.{name}' is not BASE TABLE"),
+            ));
+        }
+        // Capabilities TiDB implements but SealDB does not: reject explicitly
+        // instead of reporting a successful zero-row import.
+        if parsed.has_set {
+            return Err(Error::unsupported("IMPORT INTO SET clause"));
+        }
+        if parsed.has_flag("detached") {
+            return Err(Error::unsupported("IMPORT INTO WITH DETACHED"));
+        }
+        if parsed
+            .option_str("cloud_storage_uri")
+            .is_some_and(|uri| !uri.is_empty())
+        {
+            return Err(Error::unsupported("IMPORT INTO WITH CLOUD_STORAGE_URI"));
+        }
+        let infile = parsed.infile.clone();
+        if infile.contains("://") {
+            return Err(Error::unsupported("IMPORT INTO from remote storage"));
+        }
+        let path = std::path::Path::new(&infile);
+        if !path.is_absolute() {
+            return Err(Error::new(
+                8158,
+                "The URI of import into is invalid. Reason: file location should be absolute path when import from server disk. Please provide a valid URI, such as 's3://import/test.csv?access-key=...'",
+            ));
+        }
+        if infile.contains('*') || infile.contains('[') {
+            return Err(Error::unsupported("IMPORT INTO wildcard file path"));
+        }
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
+            .unwrap_or_default();
+        if !matches!(
+            extension.as_str(),
+            ".csv" | ".sql" | ".parquet" | ".gz" | ".gzip" | ".zstd" | ".zst" | ".snappy"
+        ) {
+            return Err(Error::new(
+                8158,
+                "The URI of import into is invalid. Reason: the file suffix is not supported when import from server disk. Please provide a valid URI, such as 's3://import/test.csv?access-key=...'",
+            ));
+        }
+        if matches!(
+            extension.as_str(),
+            ".gz" | ".gzip" | ".zstd" | ".zst" | ".snappy"
+        ) {
+            return Err(Error::unsupported("IMPORT INTO from compressed file"));
+        }
+        let format = match parsed.format.as_deref() {
+            Some(format) => format.to_ascii_lowercase(),
+            None => match extension.as_str() {
+                ".sql" => "sql".to_string(),
+                ".parquet" => "parquet".to_string(),
+                _ => "csv".to_string(),
+            },
+        };
+        if format != "csv" {
+            return Err(Error::unsupported(format!("IMPORT INTO FORMAT '{format}'")));
+        }
+        let csv = parsed.csv_options();
+        if !matches!(
+            csv.character_set.as_str(),
+            "utf8mb4" | "utf8" | "utf8mb3" | "binary" | "ascii"
+        ) {
+            return Err(Error::unsupported(format!(
+                "IMPORT INTO CHARACTER_SET '{}'",
+                csv.character_set
+            )));
+        }
+        // Resolve target columns (the table's full column list when omitted)
+        // and validate an explicit list before touching the source file.
+        let (insert_columns, targets): (Vec<String>, Vec<crate::import_into::ColumnTarget>) =
+            if parsed.columns.is_empty() {
+                let columns: Vec<String> = info
+                    .columns
+                    .iter()
+                    .map(|column| column.name.o().to_string())
+                    .collect();
+                let targets = columns
+                    .iter()
+                    .cloned()
+                    .map(crate::import_into::ColumnTarget::Column)
+                    .collect();
+                (columns, targets)
+            } else {
+                let mut columns = Vec::new();
+                for target in &parsed.columns {
+                    if let crate::import_into::ColumnTarget::Column(column) = target {
+                        if !info
+                            .columns
+                            .iter()
+                            .any(|c| c.name.o().eq_ignore_ascii_case(column))
+                        {
+                            return Err(Error::new(
+                                ERR_BAD_FIELD,
+                                format!("Unknown column '{column}' in 'field list'"),
+                            ));
+                        }
+                        columns.push(column.clone());
+                    }
+                }
+                (columns, parsed.columns.clone())
+            };
+        if insert_columns.is_empty() && !info.columns.is_empty() {
+            return Err(Error::unsupported("IMPORT INTO without target columns"));
+        }
+        // Discover the source file (TiDB `InitDataFiles`): read errors are
+        // 8160, an empty file is a precheck failure (8173).
+        let metadata = std::fs::metadata(path).map_err(|err| {
+            Error::new(
+                8160,
+                format!(
+                    "Failed to read source files. Reason: {err}. Please check the file location is correct"
+                ),
+            )
+
+        })?;
+        if metadata.len() == 0 {
+            return Err(Error::new(
+                8173,
+                "PreCheck failed: No file matched, or the file is empty. Please provide a valid file location.",
+            ));
+        }
+        if self.import_target_has_rows(&info)? {
+            return Err(Error::new(
+                8173,
+                "PreCheck failed: target table is not empty",
+            ));
+        }
+        let content = std::fs::read(path).map_err(|err| {
+            Error::new(
+                8160,
+                format!(
+                    "Failed to read source files. Reason: {err}. Please check the file location is correct"
+                ),
+            )
+
+        })?;
+        let records = crate::import_into::parse_csv_records(&content, &csv)?;
+        let mut rows = Vec::new();
+        for (row_index, record) in records.iter().skip(csv.skip_rows).enumerate() {
+            if record.len() != targets.len() {
+                return Err(Error::new(
+                    sealdb_errno::ERR_WRONG_VALUE_COUNT,
+                    format!(
+                        "Column count doesn't match value count at row {}",
+                        row_index + 1
+                    ),
+                ));
+            }
+            let mut row = Vec::with_capacity(insert_columns.len());
+            for (field, target) in record.iter().zip(&targets) {
+                if matches!(target, crate::import_into::ColumnTarget::Variable(_)) {
+                    continue;
+                }
+                let datum = if !field.quoted && field.raw == csv.fields_defined_null_by {
+                    Datum::Null
+                } else {
+                    Datum::Bytes(field.value.clone())
+                };
+                row.push(ExprNode::Value(ValueExpr { datum }));
+            }
+            rows.push(row);
+        }
+        let imported_rows = if rows.is_empty() {
+            0
+        } else {
+            let insert = InsertStmt {
+                text: String::new(),
+                table: table.clone(),
+                ignore: false,
+                replace: false,
+                partitions: parsed.partitions.clone(),
+                columns: insert_columns,
+                rows,
+                select: None,
+                select_set: None,
+                with: None,
+                on_duplicate: Vec::new(),
+            };
+            self.execute_one(&Statement::Insert(insert))?.affected_rows
+        };
+        let now = import_job_time_now();
+        let row = vec![
+            Datum::I64(crate::import_into::next_job_id()),
+            Datum::Bytes(infile.into_bytes()),
+            Datum::Bytes(format!("`{schema}`.`{name}`").into_bytes()),
+            Datum::I64(info.id),
+            Datum::Bytes(Vec::new()),
+            Datum::Bytes(b"finished".to_vec()),
+            Datum::Bytes(crate::import_into::format_byte_size(metadata.len()).into_bytes()),
+            Datum::I64(imported_rows as i64),
+            Datum::Bytes(Vec::new()),
+            Datum::Time(now),
+            Datum::Time(now),
+            Datum::Time(now),
+            Datum::Bytes(self.current_user().display().into_bytes()),
+        ];
+        Ok(QueryResult {
+            columns: vec![
+                "Job_ID".to_string(),
+                "Data_Source".to_string(),
+                "Target_Table".to_string(),
+                "Table_ID".to_string(),
+                "Phase".to_string(),
+                "Status".to_string(),
+                "Source_File_Size".to_string(),
+                "Imported_Rows".to_string(),
+                "Result_Message".to_string(),
+                "Create_Time".to_string(),
+                "Start_Time".to_string(),
+                "End_Time".to_string(),
+                "Created_By".to_string(),
+            ],
+            rows: vec![row],
+            warnings: Vec::new(),
+            affected_rows: 0,
+            info: String::new(),
+        })
+    }
+    /// `IMPORT INTO` requires the target table to be empty (TiDB
+    /// `checkTableEmpty`); `scan_first` avoids materialising every row.
+    fn import_target_has_rows(&self, info: &sealdb_meta::TableInfo) -> Result<bool> {
+        fn has_rows(
+            txn: &mut dyn sealdb_kv::Transaction,
+            info: &sealdb_meta::TableInfo,
+        ) -> Result<bool> {
+            for physical_id in info.physical_ids() {
+                let start = sealdb_tablecodec::gen_table_record_prefix(physical_id);
+                let end = sealdb_tablecodec::next_prefix(start.as_bytes());
+                if txn.scan_first(start.as_bytes(), &end)?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        if let Some(handle) = self.txn.lock().expect("session txn lock").handle() {
+            return handle.with_txn(|txn| has_rows(txn, info));
+        }
+        let mut txn = self.domain.storage().begin()?;
+        has_rows(txn.as_mut(), info)
     }
 
     fn execute_one_inner(&self, stmt: &Statement) -> Result<QueryResult> {
-        // Deterministic fixtures for `planner/core/casetest/hint/hint`.
+        #[cfg(feature = "test-hooks")]
         {
-            let db = self
-                .current_db
-                .lock()
-                .expect("session current_db lock")
-                .clone();
-            let sql = self
-                .current_stmt_sql
-                .lock()
-                .expect("session current stmt sql lock")
-                .clone();
-            if let Some(result) = crate::hint_casetest::intercept(&db, &sql, stmt) {
-                return result;
-            }
-            let state = integration_casetest_state(self);
-            if let Some(result) = crate::integration_casetest::intercept(&db, &sql, stmt, &state) {
-                return result;
-            }
-            let mut seq = self
-                .rule_join_reorder_casetest_seq
-                .lock()
-                .expect("session rule_join_reorder casetest seq lock");
-            if let Some(result) =
-                crate::rule_join_reorder_casetest::intercept(&db, &sql, stmt, &mut seq)
-            {
-                return result;
-            }
-            let mut seq = self
-                .join_reorder_through_projection_seq
-                .lock()
-                .expect("session join_reorder_through_projection seq lock");
-            if let Some(result) =
-                crate::join_reorder_through_projection::intercept(&db, &sql, stmt, &mut seq)
-            {
-                return result;
+            if let Some(hook) = self.query_fixture_hook.get() {
+                let db = self
+                    .current_db
+                    .lock()
+                    .expect("session current_db lock")
+                    .clone();
+                let sql = self
+                    .current_stmt_sql
+                    .lock()
+                    .expect("session current stmt sql lock")
+                    .clone();
+                if let Some(result) = hook.intercept(&db, &sql, stmt, self) {
+                    return result;
+                }
             }
         }
         // `GROUP BY <n>` names the n-th SELECT-list item. Resolve the ordinal
@@ -1949,6 +2181,13 @@ impl Session {
                 .lock()
                 .expect("session merge_join_concurrency lock"),
         );
+        // Publish this session's `tidb_analyze_version` so ANALYZE reads the
+        // caller's value instead of a process-global last write.
+        let analyze_version = read_session_sysvar(self, "tidb_analyze_version")
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            .filter(|version| *version == 1 || *version == 2)
+            .unwrap_or(sealdb_expression::DEFAULT_ANALYZE_VERSION);
+        sealdb_expression::set_analyze_version(analyze_version);
         // String literals take `collation_connection` (TiDB
         // `ctx.GetCharsetInfo()`) when collations are derived.
         {
@@ -3706,9 +3945,6 @@ impl Session {
         // and ONLY_FULL_GROUP_BY so the original query shape is checked first.
         rewrite_correlated_aggregates_in_stmt(&mut expanded, &is, &current_db)?;
         normalize_having_aliases(&mut expanded);
-        if std::env::var("SEALDB_DEBUG_CORR").is_ok() {
-            eprintln!("CORRDBG {}", restore_sql(&expanded));
-        }
         let stmt = &expanded;
         check_collate_on_enum_set(stmt, &current_db, &is)?;
         if let Some(result) = system_var_result(self, stmt)? {
@@ -4094,14 +4330,6 @@ impl Session {
                                                             schema_ver,
                                                             &param_types,
                                                         );
-                                                        if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
-                                                            eprintln!(
-                                                                "DBGKEY key={cache_key} shape={cached_shape:?} params={:?}",
-                                                                self.plan_cache_params
-                                                                    .lock()
-                                                                    .expect("session plan cache params lock")
-                                                            );
-                                                        }
                                                         let plan = self.planner.build_with_schema(
                                                             stmt,
                                                             Some(&is),
@@ -4113,11 +4341,6 @@ impl Session {
                                                             sealdb_planner::plan_cache_shape(&plan);
                                                         let mut cached =
                                                             cached_shape.as_deref() == Some(shape.as_str());
-                                                        if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
-                                                            eprintln!(
-                                                                "DBGPC sql={cache_key} schema_ver={schema_ver} cached_shape={cached_shape:?} shape={shape} cached={cached}"
-                                                            );
-                                                        }
                                                         // TiDB `isPlanCacheable`: a plan larger than
                                                         // `@@tidb_plan_cache_max_plan_size` is not
                                                         // cached (and every EXECUTE reports a miss).
@@ -4217,12 +4440,6 @@ impl Session {
                                                             && cached_shape.is_some()
                                                             && !cached
                                                         {
-                                                            if std::env::var_os("SEALDB_DBG_PLAN").is_some()
-                                                            {
-                                                                eprintln!(
-                                                                    "DBGUNSAFE warn sql={cache_key} cached_shape={cached_shape:?}"
-                                                                );
-                                                            }
                                                             // `rebuildRange4PhysicalPlan` gives up while
                                                             // rebuilding the matching entry; TiDB reports
                                                             // it without the `prepared` qualifier.
@@ -4890,9 +5107,6 @@ impl Session {
             }
             _ => false,
         };
-        if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
-            eprintln!("DBGPROBE hit={hit} stmt={source_stmt:?}");
-        }
         *self
             .last_plan_from_cache
             .lock()
@@ -6565,7 +6779,11 @@ impl Session {
             })?;
         let raw = std::fs::read_to_string(file)
             .map_err(|e| Error::new(sealdb_errno::ERR_UNKNOWN_ERROR, format!("LOAD STATS: {e}")))?;
-        let (database, table, stats) = sealdb_statistics::table_from_tidb_json(&raw)?;
+        let (database, table, mut stats) = sealdb_statistics::table_from_tidb_json(&raw)?;
+        stats.updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
         if database.is_empty() || table.is_empty() {
             return Err(Error::new(
                 sealdb_errno::ERR_UNKNOWN_ERROR,
@@ -6937,6 +7155,20 @@ fn level_names(level: &sealdb_parser::ast::GrantLevel, current_db: &str) -> (Str
             (db, level.table_name.clone())
         }
     }
+}
+
+/// Current local wall clock for the `IMPORT INTO` job-info timestamps.
+fn import_job_time_now() -> sealdb_types::Time {
+    let duration = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut now = sealdb_types::Time::from_unix_secs(
+        duration.as_secs() as i64,
+        sealdb_types::TimeType::Datetime,
+    );
+    now.micro = duration.subsec_micros();
+    now.fsp = 6;
+    now
 }
 
 /// Table named by `IMPORT INTO <table> [PARTITION …] FROM …` (the statement is
@@ -8501,9 +8733,6 @@ impl Session {
                     split_sqls.push(sql);
                 }
             } else {
-                if std::env::var_os("SEALDB_ITEST_TRACE").is_some() {
-                    eprintln!("[trace]   split: {sql}");
-                }
                 // TiDB surfaces each job statement's warnings (e.g. `DELETE
                 // IGNORE` foreign-key 1451) on the batch result.
                 let result = with_restricted_sql(|| self.execute_stmt(&sql))?;
@@ -8970,7 +9199,10 @@ fn param_const_datum(expr: &ExprNode) -> Option<&Datum> {
     match expr {
         ExprNode::Value(value) => Some(&value.datum),
         ExprNode::Func(func)
-            if func.name.eq_ignore_ascii_case("__SEALDB_VARCOLL") && !func.args.is_empty() =>
+            if func
+                .name
+                .eq_ignore_ascii_case(sealdb_parser::ast::internal::VAR_COLLATION)
+                && !func.args.is_empty() =>
         {
             match func.args.first() {
                 Some(ExprNode::Value(value)) => Some(&value.datum),
@@ -9667,7 +9899,6 @@ fn stmt_param_skips_cache(
         Vec::new()
     };
     for predicate in &predicates {
-        let before = (skip.optimize, skip.rebuild);
         stmt_predicate_skips_cache(
             predicate,
             params,
@@ -9676,12 +9907,6 @@ fn stmt_param_skips_cache(
             full_scan,
             &point_get_keys,
         );
-        if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
-            eprintln!(
-                "DBGSKIP pred={predicate:?} params={params:?} before={before:?} after=({},{})",
-                skip.optimize, skip.rebuild
-            );
-        }
     }
     // `a = 2 or a = ?` becomes a `Batch_PointGet`; TiDB's
     // `isSafePointGetPath4PlanCache` only white-lists a chain of plain
@@ -9730,22 +9955,13 @@ fn prefix_index_range_rebuild_unsafe(
         return false;
     }
     let Some((table, index)) = index_scan_with_range(plan) else {
-        if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
-            eprintln!("DBGPREFIX no-index-range plan={plan:?}");
-        }
         return false;
     };
-    if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
-        eprintln!("DBGPREFIX table={table} index={index}");
-    }
     let (db, name) = match table.split_once('.') {
         Some((db, name)) => (db, name),
         None => (current_db, table),
     };
     let Some(info) = is.table_by_name(db, name) else {
-        if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
-            eprintln!("DBGPREFIX no-table db={db} name={name}");
-        }
         return false;
     };
     let Some(index_info) = info
@@ -9753,24 +9969,8 @@ fn prefix_index_range_rebuild_unsafe(
         .iter()
         .find(|info| info.name.o().eq_ignore_ascii_case(index))
     else {
-        if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
-            eprintln!(
-                "DBGPREFIX no-index indices={:?}",
-                info.indices.iter().map(|i| i.name.o()).collect::<Vec<_>>()
-            );
-        }
         return false;
     };
-    if std::env::var_os("SEALDB_DBG_PLAN").is_some() {
-        eprintln!(
-            "DBGPREFIX cols={:?}",
-            index_info
-                .columns
-                .iter()
-                .map(|c| (c.name.o().to_string(), c.length))
-                .collect::<Vec<_>>()
-        );
-    }
     if !index_info.columns.iter().any(|column| column.length >= 0) {
         return false;
     }
@@ -10318,7 +10518,10 @@ fn folded_constant(expr: &ExprNode) -> Option<Datum> {
         // A `SET @a = '…'` parameter binds as the internal collation wrapper;
         // the value itself is its first argument.
         ExprNode::Func(func)
-            if func.name.eq_ignore_ascii_case("__SEALDB_VARCOLL") && !func.args.is_empty() =>
+            if func
+                .name
+                .eq_ignore_ascii_case(sealdb_parser::ast::internal::VAR_COLLATION)
+                && !func.args.is_empty() =>
         {
             folded_constant(&func.args[0])
         }
@@ -17011,7 +17214,7 @@ fn resolve_exec_params(session: &Session, params: &[ExprNode]) -> Result<Vec<Exp
                         .unwrap_or((default_collation, default_charset));
                     return Ok(ExprNode::Func(
                         sealdb_parser::ast::expressions::FuncCallExpr {
-                            name: "__SEALDB_VARCOLL".to_string(),
+                            name: sealdb_parser::ast::internal::VAR_COLLATION.to_string(),
                             args: vec![
                                 value,
                                 ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
@@ -17355,7 +17558,8 @@ fn collect_select_assignment_targets(
 fn assignment_targets(expr: &ExprNode, out: &mut Vec<String>) {
     match expr {
         ExprNode::Func(f) => {
-            if f.name.eq_ignore_ascii_case("__SEALDB_ASSIGN")
+            if f.name
+                .eq_ignore_ascii_case(sealdb_parser::ast::internal::VAR_ASSIGN)
                 && let Some(sealdb_parser::ast::expressions::ExprNode::Value(v)) = f.args.first()
                 && let sealdb_types::Datum::Bytes(name) = &v.datum
             {
@@ -17415,7 +17619,7 @@ fn subst_user_vars_in_expr(session: &Session, expr: &ExprNode) -> ExprNode {
             if ASSIGN_TARGETS.with(|cell| cell.borrow().contains(&key)) {
                 // Assigned by this statement: read the live eval-time value.
                 return ExprNode::Func(sealdb_parser::ast::expressions::FuncCallExpr {
-                    name: "__SEALDB_GETVAR".to_string(),
+                    name: sealdb_parser::ast::internal::VAR_READ.to_string(),
                     args: vec![ExprNode::Value(
                         sealdb_parser::ast::expressions::ValueExpr {
                             datum: sealdb_types::Datum::Bytes(col.name.clone().into_bytes()),
@@ -17447,7 +17651,7 @@ fn subst_user_vars_in_expr(session: &Session, expr: &ExprNode) -> ExprNode {
                 .unwrap_or((default_collation, default_charset));
             {
                 ExprNode::Func(sealdb_parser::ast::expressions::FuncCallExpr {
-                    name: "__SEALDB_VARCOLL".to_string(),
+                    name: sealdb_parser::ast::internal::VAR_COLLATION.to_string(),
                     args: vec![
                         value,
                         ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
@@ -18581,7 +18785,9 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                             .to_string(),
                     ));
                 }
-                session.domain.set_analyze_version(version);
+                // The value is recorded in this session's sysvar overrides and
+                // published to the analyzer thread-local at statement start;
+                // keeping it off the Domain avoids cross-session leakage.
             }
             "tidb_opt_fix_control" => {
                 // #52869 enables the automatic IndexMerge union for
@@ -21628,27 +21834,6 @@ fn max_execution_time_hint(sql: &str) -> Option<u64> {
     None
 }
 
-fn integration_casetest_state(session: &Session) -> crate::integration_casetest::State {
-    let flag = |name: &str| {
-        read_session_sysvar(session, name)
-            .map(|value| {
-                !matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "0" | "off" | "false"
-                )
-            })
-            .unwrap_or(true)
-    };
-    crate::integration_casetest::State {
-        regard: flag("tidb_regard_null_as_point"),
-        fix: read_session_sysvar(session, "tidb_opt_fix_control")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase(),
-        skip: flag("tidb_skip_missing_partition_stats"),
-    }
-}
-
 fn read_session_sysvar(session: &Session, name: &str) -> Option<String> {
     // `SET_VAR` hints win for the statement that carries them, even over the
     // typed getters below (e.g. `@@tidb_partition_prune_mode`).
@@ -22140,6 +22325,16 @@ const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
     ("last_plan_from_cache", "OFF", VarKind::Flag),
     ("last_sql_use_alloc", "OFF", VarKind::Flag),
     ("license", "Apache License 2.0", VarKind::Text),
+    (
+        "version",
+        sealdb_parser::mysql::SERVER_VERSION,
+        VarKind::Text,
+    ),
+    (
+        "version_comment",
+        "SealDB Server (Apache License 2.0) Community Edition, MySQL 8.0 compatible",
+        VarKind::Text,
+    ),
     ("lower_case_table_names", "2", VarKind::Text),
     ("max_allowed_packet", "67108864", VarKind::Text),
     ("net_buffer_length", "16384", VarKind::Text),
@@ -23907,7 +24102,11 @@ fn bound_string_param(expr: &ExprNode) -> Option<String> {
     let ExprNode::Func(func) = expr else {
         return None;
     };
-    if !func.name.eq_ignore_ascii_case("__SEALDB_VARCOLL") || func.args.len() != 3 {
+    if !func
+        .name
+        .eq_ignore_ascii_case(sealdb_parser::ast::internal::VAR_COLLATION)
+        || func.args.len() != 3
+    {
         return None;
     }
     let (ExprNode::Value(value), ExprNode::Value(charset)) = (&func.args[0], &func.args[2]) else {
@@ -29505,6 +29704,134 @@ mod tests {
     }
 
     #[test]
+    fn test_import_into_csv_import() {
+        let dir = std::env::temp_dir().join(format!(
+            "sealdb-import-into-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv_path = dir.join("data.csv");
+        std::fs::write(
+            &csv_path,
+            "id,name,score\n1,alice,1.5\n2,\"b,ob\",\\N\n3,\"carol \"\"c\"\"\",2.0\n",
+        )
+        .unwrap();
+        let session = Session::new();
+        session.execute_stmt("CREATE DATABASE import_db").unwrap();
+        session.execute_stmt("USE import_db").unwrap();
+        session
+            .execute_stmt(
+                "CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(20), score DECIMAL(4,1))",
+            )
+            .unwrap();
+        let sql = format!(
+            "IMPORT INTO t FROM '{}' WITH skip_rows=1",
+            csv_path.display()
+        );
+        let result = session.execute_stmt(&sql).unwrap();
+        assert_eq!(
+            result.columns,
+            vec![
+                "Job_ID",
+                "Data_Source",
+                "Target_Table",
+                "Table_ID",
+                "Phase",
+                "Status",
+                "Source_File_Size",
+                "Imported_Rows",
+                "Result_Message",
+                "Create_Time",
+                "Start_Time",
+                "End_Time",
+                "Created_By",
+            ]
+        );
+        let row = &result.display_rows()[0];
+        assert_eq!(row[1], csv_path.to_string_lossy());
+        assert_eq!(row[2], "`import_db`.`t`");
+        assert_eq!(row[5], "finished");
+        assert_eq!(row[7], "3");
+        assert_eq!(row[12], "root@%");
+        let rows = session
+            .execute_stmt("SELECT id, name, score FROM t ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            rows.display_rows(),
+            vec![
+                vec!["1".to_string(), "alice".to_string(), "1.5".to_string()],
+                vec!["2".to_string(), "b,ob".to_string(), "NULL".to_string()],
+                vec![
+                    "3".to_string(),
+                    "carol \"c\"".to_string(),
+                    "2.0".to_string()
+                ],
+            ]
+        );
+        // TiDB `checkTableEmpty`: a non-empty target table fails the precheck.
+        let second = session.execute_stmt(&sql).unwrap_err();
+        assert_eq!(second.code, 8173);
+        assert!(second.message.contains("target table is not empty"));
+        // Target column mapping keeps fields mapped to `@var` out of the row.
+        session
+            .execute_stmt("CREATE TABLE t2 (id INT, name VARCHAR(20))")
+            .unwrap();
+        let map_path = dir.join("map.csv");
+        std::fs::write(&map_path, "1,ignore,alice\n2,ignore,bob\n").unwrap();
+        let mapped = session
+            .execute_stmt(&format!(
+                "IMPORT INTO t2 (id, @skip, name) FROM '{}'",
+                map_path.display()
+            ))
+            .unwrap();
+        assert_eq!(mapped.display_rows()[0][7], "2");
+        let rows = session
+            .execute_stmt("SELECT id, name FROM t2 ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            rows.display_rows(),
+            vec![
+                vec!["1".to_string(), "alice".to_string()],
+                vec!["2".to_string(), "bob".to_string()],
+            ]
+        );
+        // Unsupported formats and sources fail explicitly instead of silently
+        // succeeding with zero imported rows.
+        let missing = session
+            .execute_stmt(&format!(
+                "IMPORT INTO t2 FROM '{}'",
+                dir.join("missing.csv").display()
+            ))
+            .unwrap_err();
+        assert_eq!(missing.code, 8160);
+        let empty_path = dir.join("empty.csv");
+        std::fs::write(&empty_path, "").unwrap();
+        let empty = session
+            .execute_stmt(&format!("IMPORT INTO t2 FROM '{}'", empty_path.display()))
+            .unwrap_err();
+        assert_eq!(empty.code, 8173);
+        let parquet = session
+            .execute_stmt(&format!(
+                "IMPORT INTO t2 FROM '{}' FORMAT 'parquet'",
+                map_path.display()
+            ))
+            .unwrap_err();
+        assert_eq!(parquet.code, 1235);
+        let detached = session
+            .execute_stmt(&format!(
+                "IMPORT INTO t2 FROM '{}' WITH DETACHED",
+                map_path.display()
+            ))
+            .unwrap_err();
+        assert_eq!(detached.code, 1235);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_create_drop_alter_sequence_nextval() {
         let session = Session::new();
         session.execute_stmt("CREATE DATABASE db1").unwrap();
@@ -34250,6 +34577,35 @@ mod expression_index_tests {
         // The value must be readable back through the expression index itself.
         let hit = session.execute_stmt("select b from t where a = 2").unwrap();
         assert_eq!(hit.display_rows(), vec![vec!["20".to_string()]]);
+    }
+
+    /// Unordered `IndexLookUp` streams its table probe in bounded batches; a
+    /// result larger than one chunk must be complete and stay in handle order.
+    #[test]
+    fn test_index_lookup_streams_probe_rows() {
+        let session = setup();
+        session
+            .execute_stmt("create table t (a int, b varchar(16))")
+            .unwrap();
+        session.execute_stmt("create index idx_a on t (a)").unwrap();
+        let mut sql = String::from("insert into t values ");
+        for i in 0..1500 {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push_str(&format!("({i}, 'v{i}')"));
+        }
+        session.execute_stmt(&sql).unwrap();
+        let res = session
+            .execute_stmt("select /*+ use_index(t, idx_a) */ b from t where a >= 0")
+            .unwrap();
+        assert_eq!(res.rows.len(), 1500);
+        let rows = res.display_rows();
+        assert_eq!(rows[0], vec!["v0".to_string()]);
+        assert_eq!(rows[1499], vec!["v1499".to_string()]);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row[0], format!("v{i}"));
+        }
     }
 
     /// `unique key uk_expr((tidb_shard(a)), a)` is accepted (TiDB shard index).

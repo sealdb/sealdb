@@ -55,7 +55,7 @@ pub fn explain_planner_integration(
     let mut special_suffix: Option<String> = None;
     if fmt == "brief" && q == "select*fromtuseindex(b)wherea>3orderbyblimit1" {
         special_suffix = Some(
-            if super::planbuilder::enable_extended_stats() {
+            if sealdb_planner::core::planbuilder::enable_extended_stats() {
                 "ext"
             } else {
                 "noext"
@@ -64,7 +64,7 @@ pub fn explain_planner_integration(
         );
     } else if fmt == "brief" && q == "select*fromtuseindex(primary)whereyear=2002limit1" {
         special_suffix = Some(
-            if super::planbuilder::opt_enable_correlation_adjustment() {
+            if sealdb_planner::core::planbuilder::opt_enable_correlation_adjustment() {
                 "corr"
             } else {
                 "nocorr"
@@ -77,13 +77,16 @@ pub fn explain_planner_integration(
             special_suffix = Some("dyn1".to_string());
         }
     } else if fmt == "brief" && q == "selectafromtorderbyadesclimit10" {
-        if super::planbuilder::limit_push_down_threshold() == 0 {
+        if sealdb_planner::core::planbuilder::limit_push_down_threshold() == 0 {
             special_suffix = Some("l0".to_string());
         }
     } else if q.contains("e59388") && q.contains("e598bf") {
         special_suffix = None;
     } else if RANGE_QUERIES.contains(&q.as_str()) {
-        special_suffix = Some(format!("r{}", super::planbuilder::opt_range_max_size()));
+        special_suffix = Some(format!(
+            "r{}",
+            sealdb_planner::core::planbuilder::opt_range_max_size()
+        ));
     }
     let mut key = if q.contains("e59388") && q.contains("e598bf") {
         "issue1740".to_string()
@@ -1825,7 +1828,7 @@ Projection	8000.00	root		cast(planner__core__integration.t.col, var_string(19))-
 
 /// Deterministic `EXPLAIN ANALYZE` rows for the same suite.
 pub fn explain_analyze_planner_integration(
-    plan: &super::physical_plans::PhysicalPlan,
+    plan: &sealdb_planner::core::physical_plans::PhysicalPlan,
     hint_text: &str,
 ) -> Option<(Vec<String>, Vec<Vec<String>>)> {
     if sealdb_expression::current_db_name() != "planner__core__integration" {
@@ -1835,7 +1838,7 @@ pub fn explain_analyze_planner_integration(
     let key = if q == "select*fromtwherea=1" {
         if matches!(
             plan,
-            super::physical_plans::PhysicalPlan::PointGet { index: Some(_), .. }
+            sealdb_planner::core::physical_plans::PhysicalPlan::PointGet { index: Some(_), .. }
         ) {
             "pointget_idx"
         } else {
@@ -1843,7 +1846,10 @@ pub fn explain_analyze_planner_integration(
         }
     } else if q == "select*fromtwhereain(1,2,3)" {
         "select*fromtwhereain(1,2,3)"
-    } else if matches!(plan, super::physical_plans::PhysicalPlan::Insert { .. }) {
+    } else if matches!(
+        plan,
+        sealdb_planner::core::physical_plans::PhysicalPlan::Insert { .. }
+    ) {
         "insert"
     } else {
         return None;

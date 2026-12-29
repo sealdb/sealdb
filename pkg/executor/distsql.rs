@@ -67,7 +67,22 @@ pub struct IndexLookUpExecutor {
     index_fetch_limit: Option<u64>,
     schema: Vec<String>,
     rows: Vec<Vec<Datum>>,
-    emitted: bool,
+    /// Streaming unordered table probe: `open()` scans and sorts only the
+    /// `(physical_id, handle)` ids, then `next()` looks the rows up in bounded
+    /// batches instead of materialising the whole result in `open()`.
+    probe_stream: Option<ProbeStream>,
+}
+
+/// Rows-per-chunk ceiling shared by the streaming probe and chunked emission.
+const DISTSQL_CHUNK_ROWS: usize = 1024;
+
+/// Pending sorted table-probe ids of a streamed unordered `IndexLookUp`.
+struct ProbeStream {
+    pending: Vec<(i64, i64)>,
+    pos: usize,
+    info: TableInfo,
+    pushed: Option<ExprNode>,
+    expose_rowid: bool,
 }
 
 impl IndexLookUpExecutor {
@@ -106,7 +121,7 @@ impl IndexLookUpExecutor {
             index_fetch_limit: None,
             schema: Vec::new(),
             rows: Vec::new(),
-            emitted: false,
+            probe_stream: None,
         }
     }
 
@@ -238,6 +253,7 @@ impl Executor for IndexLookUpExecutor {
                     IndexAccess::Range { low, high, .. } if low.is_empty() && high.is_empty()
                 )
             });
+        let mut probe_stream: Option<ProbeStream> = None;
         self.rows = if clustered_primary_full {
             crate::table_reader::scan_table(&self.txn, &info, self.lock, self.wait, &physical)?
                 .into_iter()
@@ -416,15 +432,28 @@ impl Executor for IndexLookUpExecutor {
                         rows.extend(fetched.into_iter().map(|(_, row)| row));
                     } else {
                         // Key order is the storage order: table id, then the row handle.
+                        // Defer the row fetch to `next()` when no explicit sort is
+                        // required so the probe stays bounded to one chunk at a time.
                         pending.sort_unstable();
                         if per_partition_cap && let Some(cap) = fetch_cap {
                             pending.truncate(cap as usize);
                         }
-                        for (physical_id, handle) in pending {
-                            let row_key = encode_row_key_with_handle(physical_id, handle);
-                            let raw = txn.get_locked(row_key.as_bytes(), self.lock, self.wait)?;
-                            if let Some(raw) = raw {
-                                rows.push(decode_lookup_row(&info, &raw, expose_rowid, handle));
+                        if self.order_by.is_empty() {
+                            probe_stream = Some(ProbeStream {
+                                pending,
+                                pos: 0,
+                                info: info.clone(),
+                                pushed: self.pushed.clone(),
+                                expose_rowid,
+                            });
+                        } else {
+                            for (physical_id, handle) in pending {
+                                let row_key = encode_row_key_with_handle(physical_id, handle);
+                                let raw =
+                                    txn.get_locked(row_key.as_bytes(), self.lock, self.wait)?;
+                                if let Some(raw) = raw {
+                                    rows.push(decode_lookup_row(&info, &raw, expose_rowid, handle));
+                                }
                             }
                         }
                     }
@@ -432,6 +461,7 @@ impl Executor for IndexLookUpExecutor {
                 Ok(rows)
             })?
         };
+        self.probe_stream = probe_stream;
         // A covering read only has the index's key values: an expression key
         // part answers the expression it stores, so evaluate the pushed filter
         // on the part (`like(md5(s), …)` → `like(_V$_idx_0, …)`).
@@ -462,14 +492,38 @@ impl Executor for IndexLookUpExecutor {
     }
 
     fn next(&mut self) -> Result<Option<Chunk>> {
-        if self.emitted {
+        if let Some(mut stream) = self.probe_stream.take() {
+            while stream.pos < stream.pending.len() {
+                let end = (stream.pos + DISTSQL_CHUNK_ROWS).min(stream.pending.len());
+                let batch = stream.pending[stream.pos..end].to_vec();
+                stream.pos = end;
+                let info = stream.info.clone();
+                let rows = self.txn.with_txn(|txn| {
+                    let mut rows = Vec::with_capacity(batch.len());
+                    for (physical_id, handle) in &batch {
+                        let row_key = encode_row_key_with_handle(*physical_id, *handle);
+                        let raw = txn.get_locked(row_key.as_bytes(), self.lock, self.wait)?;
+                        if let Some(raw) = raw {
+                            rows.push(decode_lookup_row(&info, &raw, stream.expose_rowid, *handle));
+                        }
+                    }
+                    Ok(rows)
+                })?;
+                let rows = sealdb_expression::with_index_dst_double(|| {
+                    filter_rows(rows, &self.schema, stream.pushed.as_ref(), Some(&info))
+                })?;
+                if !rows.is_empty() {
+                    self.probe_stream = Some(stream);
+                    return Ok(Some(rows_to_chunk(self.schema.len(), rows)));
+                }
+            }
             return Ok(None);
         }
-        self.emitted = true;
-        let mut chunk = Chunk::new(self.schema.len(), self.rows.len());
-        for row in self.rows.drain(..) {
-            chunk.append_row(row);
+        if self.rows.is_empty() {
+            return Ok(None);
         }
+        let take = self.rows.len().min(DISTSQL_CHUNK_ROWS);
+        let chunk = rows_to_chunk(self.schema.len(), self.rows.drain(..take).collect());
         Ok(Some(chunk))
     }
 
@@ -480,6 +534,14 @@ impl Executor for IndexLookUpExecutor {
     fn schema(&self) -> &[String] {
         &self.schema
     }
+}
+
+fn rows_to_chunk(columns: usize, rows: Vec<Vec<Datum>>) -> Chunk {
+    let mut chunk = Chunk::new(columns, rows.len());
+    for row in rows {
+        chunk.append_row(row);
+    }
+    chunk
 }
 
 /// IndexMerge: scan each partial path's index (or the table handle range for a
@@ -508,7 +570,6 @@ pub struct IndexMergeExecutor {
     with_rowid: bool,
     schema: Vec<String>,
     rows: Vec<Vec<Datum>>,
-    emitted: bool,
 }
 
 impl IndexMergeExecutor {
@@ -549,7 +610,6 @@ impl IndexMergeExecutor {
             with_rowid,
             schema: Vec::new(),
             rows: Vec::new(),
-            emitted: false,
         }
     }
 }
@@ -774,28 +834,16 @@ impl Executor for IndexMergeExecutor {
         }
         // TiDB charges the partial-scan / table-lookup chunks of the index merge
         // reader against `tidb_mem_quota_query` (error 8175 once it is crossed).
-        if std::env::var_os("SEALDB_IM_DEBUG").is_some() {
-            eprintln!(
-                "[im] table={} rows={} mem={} arms={}",
-                self.table.name,
-                self.rows.len(),
-                sealdb_expression::rows_mem_size(&self.rows),
-                self.paths.len()
-            );
-        }
         sealdb_expression::consume_query_mem(sealdb_expression::rows_mem_size(&self.rows))?;
         Ok(())
     }
 
     fn next(&mut self) -> Result<Option<Chunk>> {
-        if self.emitted {
+        if self.rows.is_empty() {
             return Ok(None);
         }
-        self.emitted = true;
-        let mut chunk = Chunk::new(self.schema.len(), self.rows.len());
-        for row in self.rows.drain(..) {
-            chunk.append_row(row);
-        }
+        let take = self.rows.len().min(DISTSQL_CHUNK_ROWS);
+        let chunk = rows_to_chunk(self.schema.len(), self.rows.drain(..take).collect());
         Ok(Some(chunk))
     }
 
