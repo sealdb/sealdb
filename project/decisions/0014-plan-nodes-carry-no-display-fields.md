@@ -73,6 +73,16 @@
 - 验证：`sealdb-planner` 73/73、`sealdb-executor` 30/30、`sealdb-session` 139/139、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 - **未完成（保持 open）**：shaped/EXPLAIN-only 计划仍可能把 Bytes 展示文本放进 `HashJoin.on`/`Selection.filter`（`planbuilder` 的 `bytes_info(...)` 形状构造与 `rule_semi_join` 的 `SemiSpec.on` 展示覆盖）；`Selection.filter` 展示 Bytes 哨兵仍在；`pushed` 标记家族仍驻留执行字段；`PhysicalPlan` 展示字段与 `StarOrderProjection` 外移；AU-013② 执行器重推索引范围。
 
+## 实现结果（2026-12-30，第二批 b：Selection 展示哨兵结构化）
+
+- `PhysicalPlan::Selection` 新增 `filter_info: Option<String>`（`#[serde(skip)]`），EXPLAIN 展示文案与可执行谓词分离。
+- `rule_semi_join.rs` `rewrite_or_in_left_outer_semi`：OR-IN 形状的 Selection 不再把 `or(..., Column#N)` 文本写入 `filter` Bytes 哨兵；渲染文案保存到 `filter_info`，`filter` 改为可执行 AST（外层 OR 分支与 marker 列的逻辑 OR）。
+- `planbuilder.rs`：`eliminate_max_one_row_plan` / `scalar_max_eq_plan` 的 shaped EXPLAIN-only Selection 构造把 `not(isnull(...))` 文案迁入 `filter_info`，`filter` 改为布尔真值占位，不再使用 `bytes_info(...)`/`Datum::Bytes` 展示哨兵。
+- 所有重建 `Selection` 的转换点（`planbuilder`、`rule_semi_join`、`rule_having_push_down`、`rule_predicate_push_down`、`explain`、测试 fixture）透传 `filter_info`。
+- `explain.rs` `node_meta` 优先使用 `filter_info` 渲染 Selection 文案；`explain_selection_info` 的 Bytes 回退仅保留给尚未迁移的 `pushed`/shaped `HashJoin.on` 家族。
+- 验证：`sealdb-planner` 73/73、`sealdb-executor` 30/30、`sealdb-session` 139/139、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；fmt/clippy/audit_gate 通过。
+- **未完成（保持 open）**：shaped plan 的 `HashJoin.on`/`SemiSpec.on` 展示 Bytes（CTE EXISTS/CARTESIAN semi-anti/quantified compare）、`pushed` 标记家族、`PhysicalPlan` 展示字段与 `StarOrderProjection` 外移、AU-013② 执行器重推索引范围。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

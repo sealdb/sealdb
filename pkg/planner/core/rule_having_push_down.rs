@@ -81,6 +81,7 @@ pub fn apply_having_push_down(
     let has_residual = !residual.is_empty();
     if residual_supported && let Some(filter) = ExprNode::compose_cnf(residual) {
         plan = PhysicalPlan::Selection {
+            filter_info: None,
             filter: rewrite_having_agg_refs(filter, select, &plan),
             child: Box::new(plan),
             est_rows: None,
@@ -746,7 +747,9 @@ fn push_through_agg(
             filter: outer,
             child,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             filter: outer,
             child: Box::new(push_through_agg(*child, filter, is, current_db)),
             est_rows,
@@ -822,7 +825,9 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan, group_count: usize) -> Physica
             filter,
             child,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             filter,
             child: Box::new(refresh_having_agg_est(*child, group_count)),
             est_rows,
@@ -897,7 +902,9 @@ fn set_agg_est(plan: PhysicalPlan, est: f64, group_count: usize) -> PhysicalPlan
             filter,
             child,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             filter,
             child: Box::new(set_agg_est(*child, est, group_count)),
             est_rows,
@@ -939,7 +946,9 @@ fn set_reader_filtered_est(plan: PhysicalPlan, below_est: f64) -> PhysicalPlan {
             filter,
             child,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             filter,
             child: Box::new(set_reader_filtered_est(*child, below_est)),
             est_rows,

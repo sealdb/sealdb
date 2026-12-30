@@ -73,3 +73,7 @@
 - 已删除全部规划热路径 `SEALDB_DEBUG_*`/`SEALDB_DBG_*`/`SEALDB_*_DEBUG` 读取与 stderr 打印（含 `SEALDB_DEBUG_MV`/`IM`/`IM2`/`SORT`/`FOLD`/`PLAN`/`SETOP`/`MEP`/`CAST`/`IDS`/`COERCE`/`GC`/`EXPRJOIN`/`REPART`/`PROJ`/`SCHEMA`/`HINT`/`COL`/`TZ`/`CORR`/`UNION`/`SEMI_INDEX` 等）。
 - 已删除行为型 env 旁路：`SEALDB_NO_TEMPBAIL`、`SEALDB_NO_RESIDSPLIT`、`SEALDB_NO_GATE`（AU-006）、`SEALDB_NO_IMWARN`；IndexMerge 门控/残留条件拆分/临时表回退固定走生产默认路径。
 - AU-003 的 Cascades 假入口与 `SEALDB_CASCADES` 已在 ADR-0012 中移除；`planbuilder.rs` 不再读取上述环境变量。AU-005 单体规模问题仍 open。
+
+### 修复记录（2026-12-30，ADR-0014 第二批 b）
+
+- `eliminate_max_one_row_plan` / `scalar_max_eq_plan` 的 shaped EXPLAIN-only `Selection` 将 `not(isnull(...))` 文案迁入 `filter_info`，`filter` 改为布尔真值占位，移除 `bytes_info`/`Datum::Bytes` 展示哨兵；所有重建 `Selection` 的递归/改写点透传 `filter_info`。

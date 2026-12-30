@@ -1646,7 +1646,9 @@ fn rewrite_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Phy
             filter,
             child,
             est_rows,
+            ..
         } => PhysicalPlan::Selection {
+            filter_info: None,
             filter,
             child: Box::new(rewrite_pseudo_index_join(*child, kind)),
             est_rows,

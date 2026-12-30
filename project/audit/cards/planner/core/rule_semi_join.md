@@ -66,3 +66,8 @@
 
 - `rewrite_apply` 构造 `HashJoin` 时不再向 `on` 追加 `Bytes(NOT_IN_MARKER)`、`Bytes("__SEALDB_IN_REWRITE__")` 或 `semi_join_explain_info` 展示文本；`NOT_IN_MARKER` 仅在内部 `SemiSpec.on` 上持有，规划出口剥离后写入 `HashJoin.not_in`，`in_rewrite` 与 `join_info` 同步结构化；删除 `pub const IN_REWRITE_MARKER`。
 - 仍 open：`SemiSpec.on` 的展示 Bytes 覆盖（CTE EXISTS、CARTESIAN semi/anti、quantified compare）、OR-IN 形状的 `Selection.filter` 展示 Bytes 与其余 shaped plan 构造。
+
+### 修复记录（2026-12-30，ADR-0014 第二批 b）
+
+- `rewrite_or_in_left_outer_semi` 的 marker `Selection` 不再把 `or(..., Column#N)` 文本写入 `filter` Bytes 哨兵：渲染文案写入 `filter_info`，`filter` 改为可执行 AST（outer 分支与 marker 列的逻辑 OR）；`rewrite_semi_join_ctx`/`rewrite_semi_join_agg`/`with_scan_count` 重建 `Selection` 时透传 `filter_info`。
+- 仍 open：`SemiSpec.on` 的展示 Bytes 覆盖（CTE EXISTS、CARTESIAN semi/anti、quantified compare）、`pushed` 标记家族与其余展示字段外移。

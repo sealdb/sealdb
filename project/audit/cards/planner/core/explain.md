@@ -78,3 +78,7 @@
 
 - 已删除渲染路径的 `SEALDB_DEBUG_HINT`、`SEALDB_DEBUG_EST` 等调试 env 读取与 stderr 打印。
 - 前置 P0 去模拟化（AU-001/AU-002，ADR-0008）已完成：schema/SQL 文本门控与静态 fixture 已移出生产路径。
+
+### 修复记录（2026-12-30，ADR-0014 第二批 b）
+
+- `node_meta` 渲染 `PhysicalPlan::Selection` 时优先消费结构化 `filter_info`，回退到 `filter` 表达式渲染；`set_filter_est` 重建 `Selection` 时透传 `filter_info`。

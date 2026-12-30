@@ -70,7 +70,9 @@ pub fn rewrite_semi_join_ctx(
             child,
             filter,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
             filter,
             est_rows,
@@ -1109,6 +1111,7 @@ fn wrap_leftover(plan: PhysicalPlan, leftover: Vec<ExprNode>) -> PhysicalPlan {
         }
     } else {
         PhysicalPlan::Selection {
+            filter_info: None,
             child: Box::new(plan),
             filter,
             est_rows: None,
@@ -1205,14 +1208,36 @@ fn rewrite_or_in_left_outer_semi(
     } else {
         format!("or({})", or_arms.join(", "))
     };
+    // Executable filter mirrors the rendered marker predicate: the outer
+    // (non-IN) disjuncts OR the semi join's match marker column. The rendered
+    // text is kept separately as display metadata (ADR-0014).
+    let marker_col = ExprNode::Column(ColumnNameExpr {
+        schema: None,
+        table: None,
+        name: format!("Column#{marker}"),
+    });
+    let executable_filter = other_arms
+        .iter()
+        .cloned()
+        .chain(std::iter::once(marker_col))
+        .reduce(|acc, arm| {
+            ExprNode::Binary(BinaryOpExpr {
+                op: Op::LogicOr,
+                left: Box::new(acc),
+                right: Box::new(arm),
+                single_cnf_item: false,
+            })
+        })
+        .unwrap_or(ExprNode::Value(ValueExpr {
+            datum: Datum::Bool(true),
+        }));
     // TiDB applies the marker Selection's `selectionFactor` (0.8) on top of
     // the semi join's cardinality.
     let selection_est = super::explain::est_rows(&join) * 0.8;
     let selection = PhysicalPlan::Selection {
+        filter_info: Some(sel_info),
         child: Box::new(join),
-        filter: ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(sel_info.into_bytes()),
-        }),
+        filter: executable_filter,
         est_rows: Some(selection_est),
     };
     // Project away the marker: TiDB keeps a named Projection of the outer
@@ -1391,6 +1416,7 @@ fn build_recursive_all_probe(
         PhysicalPlan::Projection {
             exprs: vec![format!("{schema}.{}.{seed_col}", seed_from.name)],
             child: Box::new(PhysicalPlan::Selection {
+                filter_info: None,
                 child: Box::new(PhysicalPlan::table_reader(
                     seed_from.name.clone(),
                     Vec::new(),
@@ -1521,6 +1547,7 @@ fn build_recursive_arm_plan(
     }
     let child = if let Some(sel) = &rec.selection {
         PhysicalPlan::Selection {
+            filter_info: None,
             child: Box::new(scan),
             filter: sel.clone(),
             est_rows: None,
@@ -1569,6 +1596,7 @@ fn no_decorrelate_exists_apply(
     }
     let probe = match &query.selection {
         Some(sel) => PhysicalPlan::Selection {
+            filter_info: None,
             child: Box::new(PhysicalPlan::table_reader(from.name.clone(), Vec::new())),
             filter: sel.clone(),
             est_rows: None,
@@ -1613,6 +1641,7 @@ fn recursive_exists_cte_apply(
         PhysicalPlan::Projection {
             exprs: vec![format!("{schema}.{}.{seed_col}", seed_from.name)],
             child: Box::new(PhysicalPlan::Selection {
+                filter_info: None,
                 child: Box::new(PhysicalPlan::table_reader(
                     seed_from.name.clone(),
                     Vec::new(),
@@ -1648,6 +1677,7 @@ fn recursive_exists_cte_apply(
     let probe = match &query.selection {
         Some(sel) => PhysicalPlan::Limit {
             child: Box::new(PhysicalPlan::Selection {
+                filter_info: None,
                 child: Box::new(cte_plan),
                 filter: sel.clone(),
                 est_rows: None,
@@ -2994,7 +3024,9 @@ fn with_scan_count(plan: PhysicalPlan, count: Option<f64>) -> PhysicalPlan {
             child,
             filter,
             est_rows,
+            filter_info,
         } => P::Selection {
+            filter_info,
             child: Box::new(with_scan_count(*child, count)),
             filter,
             est_rows,
@@ -3027,6 +3059,7 @@ fn build_spec(
     let mut right = inner_table_reader(inner, inner_filter.as_ref(), is, current_db);
     if let Some(filter) = inner_filter {
         right = PhysicalPlan::Selection {
+            filter_info: None,
             child: Box::new(right),
             filter,
             est_rows: None,
@@ -3105,6 +3138,7 @@ fn push_isnull_filter(plan: PhysicalPlan, filter: ExprNode) -> PhysicalPlan {
             },
         },
         other => PhysicalPlan::Selection {
+            filter_info: None,
             child: Box::new(other),
             filter,
             est_rows: None,
@@ -3506,7 +3540,9 @@ pub fn rewrite_semi_join_agg(
             child,
             filter,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
             filter,
             est_rows,

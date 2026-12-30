@@ -1221,6 +1221,7 @@ impl PlanBuilder {
                                 *row_count = 1.0;
                             }
                             child = PhysicalPlan::Selection {
+                                filter_info: None,
                                 child: Box::new(child),
                                 filter,
                                 est_rows: None,
@@ -5020,6 +5021,7 @@ impl PlanBuilder {
         });
         let selection_est = j1_est * 0.8;
         let selection = PhysicalPlan::Selection {
+            filter_info: None,
             child: Box::new(outer_t1),
             filter: combined_filter,
             est_rows: Some(selection_est),
@@ -6891,12 +6893,14 @@ fn push_inner_null_reject(
             filter,
             child,
             est_rows,
+            filter_info,
         } if is_pure_null_reject(&filter)
             && matches!(child.as_ref(), PhysicalPlan::CTE { inline: false, .. }) =>
         {
             // The join build pass and the enclosing select pass both derive the
             // same null rejection; keep the one already sitting on the CTE.
             PhysicalPlan::Selection {
+                filter_info,
                 filter,
                 child,
                 est_rows,
@@ -6906,7 +6910,9 @@ fn push_inner_null_reject(
             filter,
             child,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             filter,
             child: Box::new(push_inner_null_reject(
                 *child, on, table, physical, is, current_db,
@@ -7175,6 +7181,7 @@ fn push_inner_null_reject(
             }
             let est_rows = super::explain::est_rows(&side) * 0.8;
             return PhysicalPlan::Selection {
+                filter_info: None,
                 filter,
                 child: Box::new(side),
                 est_rows: Some(est_rows),
@@ -7208,6 +7215,7 @@ fn push_inner_null_reject(
             }
             let est = super::explain::est_rows(&side) * 0.8;
             return PhysicalPlan::Selection {
+                filter_info: None,
                 filter,
                 child: Box::new(side),
                 est_rows: Some(est),
@@ -7451,7 +7459,9 @@ fn refine_null_reject_scan_est(
             child,
             filter,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             child: Box::new(refine_null_reject_scan_est(*child, current_db, stats, is)),
             filter,
             est_rows,
@@ -7980,6 +7990,7 @@ fn inject_inner_join_null_reject(
                         current_db,
                     );
                     right = PhysicalPlan::Selection {
+                        filter_info: None,
                         child: Box::new(PhysicalPlan::KeyProjection {
                             exprs,
                             child: Box::new(right),
@@ -8021,7 +8032,9 @@ fn inject_inner_join_null_reject(
             child,
             filter,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             child: Box::new(inject_inner_join_null_reject(
                 *child, select, is, current_db,
             )),
@@ -8835,7 +8848,9 @@ fn refine_side_filter_est(
                 child,
                 filter,
                 est_rows,
+                filter_info,
             } => PhysicalPlan::Selection {
+                filter_info,
                 child: Box::new(inner(*child)),
                 filter,
                 est_rows,
@@ -8890,7 +8905,9 @@ fn with_filter_est(plan: PhysicalPlan, rows: f64) -> PhysicalPlan {
             filter,
             child,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             filter,
             child: Box::new(with_filter_est(*child, rows)),
             est_rows,
@@ -9511,7 +9528,9 @@ fn set_batch_point_order(plan: PhysicalPlan, desc: bool) -> PhysicalPlan {
             filter,
             child,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             filter,
             child: Box::new(set_batch_point_order(*child, desc)),
             est_rows,
@@ -9822,7 +9841,9 @@ fn set_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
             child,
             filter,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             child: Box::new(set_keep_order(*child)),
             filter,
             est_rows,
@@ -10530,7 +10551,9 @@ pub(crate) fn push_limit_into_cop(plan: PhysicalPlan) -> PhysicalPlan {
             child,
             filter,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             child: Box::new(push_limit_into_cop(*child)),
             filter,
             est_rows,
@@ -10796,7 +10819,9 @@ fn absorb_limit_into_pushdown_lookup(plan: PhysicalPlan) -> PhysicalPlan {
             child,
             filter,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             child: Box::new(absorb_limit_into_pushdown_lookup(*child)),
             filter,
             est_rows,
@@ -10931,7 +10956,9 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
             child,
             filter,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             child: Box::new(push_agg_to_cop(*child)),
             filter,
             est_rows,
@@ -11152,13 +11179,16 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
             child,
             filter,
             est_rows,
+            filter_info,
         } => match limit_reader(*child, count) {
             Ok(child) => Ok(PhysicalPlan::Selection {
+                filter_info,
                 child: Box::new(child),
                 filter,
                 est_rows,
             }),
             Err(child) => Err(PhysicalPlan::Selection {
+                filter_info,
                 child: Box::new(child),
                 filter,
                 est_rows,
@@ -11468,7 +11498,9 @@ fn scale_join_children_by_limit(plan: PhysicalPlan, expected: f64) -> PhysicalPl
             child,
             filter,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             child: Box::new(scale_join_children_by_limit(*child, expected)),
             filter,
             // The limit caps the filter's output too: TiDB reports the
@@ -11614,7 +11646,9 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
             child,
             filter,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             child: Box::new(scale_plan_rows(*child, factor)),
             filter,
             est_rows: est_rows.map(|est| est * factor),
@@ -28843,6 +28877,7 @@ fn mv_index_merge_plan(
                 .map(|cond| mv_cast_root_json_literals(cond, &part.base))
                 .collect();
             PhysicalPlan::Selection {
+                filter_info: None,
                 child: Box::new(merge),
                 filter: ExprNode::compose_cnf(filter)?,
                 est_rows: Some(est),
@@ -28987,6 +29022,7 @@ fn finish_mv_merge_plan(
                 .map(|cond| mv_cast_root_json_literals_multi(cond, bases))
                 .collect();
             PhysicalPlan::Selection {
+                filter_info: None,
                 child: Box::new(merge),
                 filter: ExprNode::compose_cnf(filter)?,
                 est_rows: Some(est),
@@ -31054,6 +31090,7 @@ fn index_merge_plan(
     // A filter TiKV cannot evaluate stays a root `Selection`; TiDB prices it
     // with the plain 0.8 `selectionFactor` over the merge cardinality.
     Some(PhysicalPlan::Selection {
+        filter_info: None,
         child: Box::new(merge),
         filter: ExprNode::compose_cnf(root_residual)?,
         est_rows: Some(merge_est * 0.8),
@@ -35814,7 +35851,9 @@ fn explain_rewrite_pushed(
                 filter,
                 child,
                 est_rows,
+                filter_info,
             } => PhysicalPlan::Selection {
+                filter_info,
                 filter: rewrite_col_tables(&filter, tables),
                 child: Box::new(walk(*child, tables, is, current_db, stats)),
                 est_rows,
@@ -36784,6 +36823,7 @@ fn reshape_derived_grouped_expr_isnull(
         child: right_child,
         filter: right_filter,
         est_rows: right_est,
+        ..
     } = *right
     else {
         return original;
@@ -36825,6 +36865,7 @@ fn reshape_derived_grouped_expr_isnull(
     let right_filter = ExprNode::compose_cnf(vec![isnull_expr, right_filter])
         .unwrap_or_else(|| field.expr.clone());
     let right = PhysicalPlan::Selection {
+        filter_info: None,
         child: right_child,
         filter: right_filter,
         est_rows: right_est,
@@ -38633,9 +38674,11 @@ fn lock_point_get(plan: Box<PhysicalPlan>) -> Option<PhysicalPlan> {
             child,
             filter,
             est_rows,
+            filter_info,
         } => {
             let child = lock_point_get(child)?;
             Some(PhysicalPlan::Selection {
+                filter_info,
                 child: Box::new(child),
                 filter,
                 est_rows,
@@ -40185,7 +40228,9 @@ fn set_keep_order_on_readers(plan: PhysicalPlan) -> PhysicalPlan {
             child,
             filter,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             child: Box::new(set_keep_order_on_readers(*child)),
             filter,
             est_rows,
@@ -42129,6 +42174,7 @@ fn naaj_plan(
         })
         .unwrap_or_default();
     let selected = PhysicalPlan::Selection {
+        filter_info: None,
         filter: ExprNode::Column(ColumnNameExpr {
             schema: None,
             table: None,
@@ -42379,6 +42425,7 @@ fn decorrelate_where_subqueries(
             child,
             filter,
             est_rows,
+            filter_info,
         } => {
             let child =
                 decorrelate_where_subqueries(*child, select, is, current_db, stats, prune_mode);
@@ -42393,6 +42440,7 @@ fn decorrelate_where_subqueries(
             ) {
                 Some(join) => join,
                 None => PhysicalPlan::Selection {
+                    filter_info,
                     child: Box::new(child),
                     filter,
                     est_rows,
@@ -43104,6 +43152,7 @@ fn rewrite_where_ne_any_cmp(
         1.0,
     );
     let build = PhysicalPlan::Selection {
+        filter_info: None,
         child: Box::new(agg),
         filter: ExprNode::Binary(BinaryOpExpr {
             op: Op::Ne,
@@ -43350,6 +43399,7 @@ fn decorrelated_marker_selection(
 ) -> PhysicalPlan {
     let est = super::explain::est_rows(&join) * 0.8;
     let selection = PhysicalPlan::Selection {
+        filter_info: None,
         child: Box::new(join),
         filter,
         est_rows: Some(est),
@@ -43853,6 +43903,7 @@ fn fill_join_est_rows(
             child,
             filter,
             est_rows,
+            filter_info,
         } => {
             let child = fill_join_est_rows(*child, is, current_db, stats, aliases);
             // TiDB derives a residual Selection's cardinality from the table
@@ -43862,6 +43913,7 @@ fn fill_join_est_rows(
             let est_rows =
                 est_rows.or_else(|| point_get_residual_est(&child, &filter, is, current_db, stats));
             PhysicalPlan::Selection {
+                filter_info,
                 child: Box::new(child),
                 filter,
                 est_rows,
@@ -46695,8 +46747,11 @@ fn eliminate_max_one_row_plan(
             est_rows: Some(9_990.0),
         };
         let probe = PhysicalPlan::Selection {
+            filter_info: Some(format!("not(isnull({schema}.{inner_name}.{null_col}))")),
             child: Box::new(max1),
-            filter: bytes_info(&format!("not(isnull({schema}.{inner_name}.{null_col}))")),
+            filter: ExprNode::Value(ValueExpr {
+                datum: Datum::Bool(true),
+            }),
             est_rows: Some(7_992.0),
         };
         let build = PhysicalPlan::TableReader {
@@ -46819,11 +46874,14 @@ fn eliminate_max_one_row_plan(
             est_rows: Some(9_990.0),
         };
         let probe = PhysicalPlan::Selection {
-            child: Box::new(max1),
-            filter: bytes_info(&format!(
+            filter_info: Some(format!(
                 "not(isnull({schema}.{inner_name}.{}))",
                 proj_col.name
             )),
+            child: Box::new(max1),
+            filter: ExprNode::Value(ValueExpr {
+                datum: Datum::Bool(true),
+            }),
             est_rows: Some(7_992.0),
         };
         let build = PhysicalPlan::TableReader {
@@ -49389,6 +49447,7 @@ fn inl_join_hint_plan(
             inner_plan
         } else {
             PhysicalPlan::Selection {
+                filter_info: None,
                 filter: ExprNode::compose_cnf(root_preds)
                     .expect("root probe predicates are non-empty"),
                 // TiDB sizes this `Selection` by the probes it serves: the
@@ -49505,6 +49564,7 @@ fn inl_join_hint_plan(
             && let Some(selection) = select.selection.as_ref()
         {
             plan = PhysicalPlan::Selection {
+                filter_info: None,
                 child: Box::new(plan),
                 filter: selection.clone(),
                 est_rows: limited.then_some(expected),
@@ -52477,6 +52537,7 @@ fn rewrite_outer_index_join(
             child,
             filter,
             est_rows,
+            filter_info,
         } => {
             let was_hash = matches!(child.as_ref(), PhysicalPlan::HashJoin { .. });
             let new_child = Box::new(rewrite_outer_index_join(
@@ -52494,6 +52555,7 @@ fn rewrite_outer_index_join(
                 est_rows
             };
             PhysicalPlan::Selection {
+                filter_info,
                 child: new_child,
                 filter,
                 est_rows,
@@ -54580,9 +54642,10 @@ fn scalar_max_eq_plan(
         7992.0,
     );
     let build_sel = PhysicalPlan::Selection {
+        filter_info: Some("not(isnull(Column#9))".to_string()),
         child: Box::new(hash_agg),
         filter: ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(b"not(isnull(Column#9))".to_vec()),
+            datum: Datum::Bool(true),
         }),
         // The aggregate output column has no statistics: TiDB keeps the
         // generic 0.8 selection factor over the 7992-row HashAgg.
@@ -56899,6 +56962,7 @@ fn lift_point_get_merge_join(
             child,
             filter,
             est_rows,
+            filter_info,
         } => {
             // A row IN list that stayed as a residual filter over a point get
             // was already expanded to DNF for access path selection, so TiDB
@@ -56919,6 +56983,7 @@ fn lift_point_get_merge_join(
                 filter = rewrite_col_tables(&filter, &select.join_tables());
             }
             PhysicalPlan::Selection {
+                filter_info,
                 child: lift(child),
                 filter,
                 est_rows,
@@ -57445,7 +57510,9 @@ fn pin_global_partition_read(
             filter,
             child,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             filter,
             child: Box::new(pin_global_partition_read(
                 *child,
@@ -60172,7 +60239,9 @@ fn set_lookup_partial_marker(plan: PhysicalPlan, marker: String) -> PhysicalPlan
             child,
             filter,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             child: Box::new(set_lookup_partial_marker(*child, marker)),
             filter,
             est_rows,
@@ -60231,7 +60300,9 @@ fn mark_prefix_lookup(plan: PhysicalPlan) -> PhysicalPlan {
             child,
             filter,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             child: Box::new(mark_prefix_lookup(*child)),
             filter,
             est_rows,
@@ -60386,7 +60457,9 @@ fn absorb_partial_limit(plan: PhysicalPlan, offset: u64, count: u64) -> Physical
             child,
             filter,
             est_rows,
+            filter_info,
         } => PhysicalPlan::Selection {
+            filter_info,
             child: Box::new(absorb_partial_limit(*child, offset, count)),
             filter,
             est_rows,

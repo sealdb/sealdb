@@ -65,3 +65,8 @@
 - `PhysicalPlan::HashJoin` 新增 `not_in: bool`、`in_rewrite: bool`、`join_info: Option<String>`（均 `#[serde(skip)]`）：NOT IN 三值语义、IN 改写标记从 `on` 表达式树剥离为结构化字段，半连接等值 ExplainInfo 文案与执行条件分离。
 - `planbuilder.rs` / `rule_predicate_push_down.rs` 所有重建 `HashJoin` 的改写点透传三字段；`rule_semi_join` 删除 `IN_REWRITE_MARKER` 与 `__NOT_IN__` 标记追加，`explain.rs` 优先消费 `join_info`。
 - 仍 open：`Selection.filter` 展示 Bytes 哨兵、shaped plan 的 `HashJoin.on` 展示 Bytes、`pushed` 标记家族、其余展示字段与 `StarOrderProjection` 外移。
+
+### 第二批 b：Selection 展示哨兵结构化（2026-12-30）
+
+- `PhysicalPlan::Selection` 新增 `filter_info: Option<String>`（`#[serde(skip)]`），Selection 展示文案与可执行 `filter` 分离；OR-IN 形状与 MAXONEROW/scalar-max shaped Selection 不再写 `Value(Bytes)` 展示哨兵，所有重建点透传该字段，`explain.rs` 优先消费 `filter_info`。
+- 仍 open：shaped plan 的 `HashJoin.on`/`SemiSpec.on` 展示 Bytes、`pushed` 标记家族、其余展示字段与 `StarOrderProjection` 外移。
