@@ -169,12 +169,12 @@ fn push_into(
             partition_names,
 
             row_count,
-            range_scan,
             pushed,
             explain_meta:
                 ExplainMeta {
                     data_limit,
                     partition_access,
+                    range_scan,
                     filtered_est: filter_est,
                     stats_pseudo,
                     ..
@@ -458,12 +458,12 @@ fn push_into(
 
                     row_count,
                     // Newer conjuncts first (TiDB: pushed ON/like before view WHERE).
-                    range_scan,
                     keep_order: false,
                     pushed,
                     explain_meta: ExplainMeta {
                         data_limit,
                         partition_access,
+                        range_scan,
                         filtered_est: filter_est,
                         stats_pseudo,
                         ..Default::default()

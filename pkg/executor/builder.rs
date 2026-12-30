@@ -1022,11 +1022,11 @@ impl ExecutorBuilder {
                 table,
                 partitions,
                 pushed,
-                range_scan,
                 keep_order,
                 explain_meta,
                 ..
             } => {
+                let range_scan = explain_meta.range_scan.as_deref();
                 let from = resolve_reader_table(stmt, table)?;
                 if let Some(exec) = mysql_priv_mem_exec(&from, current_db, stmt, &domain) {
                     return Ok(exec);
@@ -1057,9 +1057,7 @@ impl ExecutorBuilder {
                     .as_select()
                     .map(|select| {
                         if *keep_order
-                            && (range_scan
-                                .as_ref()
-                                .is_some_and(|range| range_text_has_multiple(range))
+                            && (range_scan.is_some_and(range_text_has_multiple)
                                 || select.order_by.iter().any(|item| item.desc))
                         {
                             select.order_by.clone()

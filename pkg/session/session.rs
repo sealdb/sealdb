@@ -9875,7 +9875,10 @@ fn stmt_param_skips_cache(
     let full_scan = matches!(
         plan,
         PhysicalPlan::TableReader {
-            range_scan: None,
+            explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
+                range_scan: None,
+                ..
+            },
             ..
         }
     );
@@ -11024,7 +11027,11 @@ fn or_equalities_point_get_unsafe(
     // (`a > 2`) stays a plain range scan and caches like TiDB's.
     let PhysicalPlan::TableReader {
         table,
-        range_scan: Some(_),
+        explain_meta:
+            sealdb_planner::core::physical_plans::ExplainMeta {
+                range_scan: Some(_),
+                ..
+            },
         ..
     } = plan
     else {

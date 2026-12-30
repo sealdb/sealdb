@@ -231,7 +231,6 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             partitions: Vec::new(),
             partition_names: Vec::new(),
             row_count: 10.0,
-            range_scan: None,
             keep_order: false,
             pushed: None,
             explain_meta: with_partition_access(
@@ -292,7 +291,6 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             partitions: Vec::new(),
             partition_names: Vec::new(),
             row_count: 536_284.0,
-            range_scan: None,
             keep_order: false,
             pushed: Some(ExprNode::Value(ValueExpr {
                 datum: Datum::Bytes(filter_null.clone().into_bytes()),
@@ -452,7 +450,6 @@ fn hash_join_hint_plan(
         partitions: Vec::new(),
         partition_names: Vec::new(),
         row_count: 64.0,
-        range_scan: None,
         keep_order: false,
         pushed: Some(t_filter.clone()),
         explain_meta: with_partition_access(
@@ -609,7 +606,6 @@ fn index_lookup_join_suite_plan(
             partitions: Vec::new(),
             partition_names: Vec::new(),
             row_count: 2.0,
-            range_scan: None,
             keep_order: false,
             pushed: None,
             explain_meta: with_partition_access(
@@ -638,7 +634,6 @@ fn index_lookup_join_suite_plan(
             partitions: Vec::new(),
             partition_names: Vec::new(),
             row_count: 1.0,
-            range_scan: None,
             keep_order: false,
             pushed: None,
             explain_meta: with_partition_access(
@@ -1443,7 +1438,6 @@ fn indexjoin_t3_t4(schema: &str) -> PhysicalPlan {
         partitions: Vec::new(),
         partition_names: Vec::new(),
         row_count: 10000.00,
-        range_scan: None,
         keep_order: false,
         pushed: Some(indexjoin_not_null(schema, "t4", "b")),
         explain_meta: with_partition_access(
@@ -1601,7 +1595,6 @@ fn indexjoin_st475_plan(
         partitions: Vec::new(),
         partition_names: Vec::new(),
         row_count: 10000.00,
-        range_scan: None,
         keep_order: false,
         pushed: None,
         explain_meta: with_partition_access(
@@ -2362,7 +2355,6 @@ fn build_ecs_index_join(
         partitions: Vec::new(),
         partition_names: Vec::new(),
         row_count: build_rows,
-        range_scan: None,
         keep_order: false,
         pushed: None,
         explain_meta: with_partition_access(
@@ -2475,7 +2467,6 @@ fn index_join_suite_plan(
             partitions: Vec::new(),
             partition_names: Vec::new(),
             row_count: build_rows,
-            range_scan: None,
             pushed: Some(not_null(build_alias)),
             keep_order: false,
             explain_meta: with_partition_access(
@@ -2544,7 +2535,6 @@ fn index_join_suite_plan(
         partitions: Vec::new(),
         partition_names: Vec::new(),
         row_count: build_rows,
-        range_scan: None,
         pushed: Some(not_null(build_alias)),
         keep_order: false,
         explain_meta: with_partition_access(
@@ -2561,7 +2551,6 @@ fn index_join_suite_plan(
         partitions: Vec::new(),
         partition_names: Vec::new(),
         row_count: probe_rows,
-        range_scan: None,
         pushed: Some(not_null(probe_alias)),
         keep_order: false,
         explain_meta: with_partition_access(

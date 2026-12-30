@@ -105,6 +105,10 @@ pub struct ExplainMeta {
     /// `(offset, count)` for max/min elimination or pushed plain `LIMIT`.
     /// Formerly `TableReader.data_limit`.
     pub data_limit: Option<(u64, u64)>,
+    /// EXPLAIN-only handle range (`[lo,hi]`) with optional cop shape suffix
+    /// for a widened clustered-PK scan; execution still filters via `pushed`.
+    /// Formerly `TableReader.range_scan`.
+    pub range_scan: Option<String>,
 }
 
 /// Structured `DATA_LIMIT_SEL|<selection>|<scan rows>` metadata for a
@@ -440,10 +444,6 @@ pub enum PhysicalPlan {
         partition_names: Vec<String>,
         /// Scan cardinality (pseudo 10000 or analyzed count).
         row_count: f64,
-        /// EXPLAIN-only handle range (`[lo,hi]`) when a clustered PK scan was
-        /// widened from a range predicate; execution still filters via `pushed`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        range_scan: Option<String>,
         /// `ORDER BY` the handle: TiDB scans the table in handle order
         /// (`keep order:true`) and drops the Sort.
         #[serde(default)]
@@ -1217,7 +1217,6 @@ impl PhysicalPlan {
             partitions,
             partition_names: Vec::new(),
             row_count: 10_000.0,
-            range_scan: None,
             keep_order: false,
             pushed: None,
             explain_meta: ExplainMeta {
@@ -1242,7 +1241,6 @@ impl PhysicalPlan {
             partitions,
             partition_names,
             row_count,
-            range_scan: None,
             keep_order: false,
             pushed: None,
             explain_meta: ExplainMeta {

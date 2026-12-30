@@ -301,6 +301,16 @@
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；单元测试（planner 72、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`audit_gate.py` 通过。
 - **未完成（保持 open）**：`TableReader`/`IndexReader` 其余展示字段（`range_scan`）、`IndexScanRange`/`IndexMergePath` 展示字段与 `pushed` 残留仍待迁移。
 
+## 实现结果（2026-12-31，第四批 m：`TableReader.range_scan` 迁入 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：`TableReader` 移除展示字段 `range_scan: Option<String>`；`ExplainMeta` 新增 `range_scan: Option<String>`，`Serialize` 不再输出该字段。
+- `pkg/planner/core/planbuilder.rs`、`rule_having_push_down.rs`、`rule_inject_extra_projection.rs`、`rule_predicate_push_down.rs`、`rule_semi_join.rs`、`window.rs`、`explain.rs`：全部 `TableReader` 构造/模式匹配、规则重建、EXPLAIN 渲染与范围扫描元数据读写迁移到 `explain_meta.range_scan`。
+- `pkg/executor/builder.rs`：`TableReaderExec` 从 `explain_meta.range_scan` 读取范围扫描元数据，执行语义不变。
+- `pkg/session/session.rs`：计划缓存 `plan_cache_skip` / `or_equalities_point_get_unsafe` 改读 `explain_meta.range_scan`。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`、`explain_schema_patches.rs`：shaped 夹具构造与 EXPLAIN schema patch 同步迁移到 `explain_meta.range_scan`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner、executor、session）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+- **未完成（保持 open）**：`IndexReader`/`IndexLookUpReader` 的 `range_scan`、`IndexScanRange`/`IndexMergePath` 展示字段与 `pushed` 残留仍待迁移。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

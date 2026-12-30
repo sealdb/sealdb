@@ -736,7 +736,7 @@ fn maybe_index_for_window(
             partitions,
             row_count,
             pushed,
-            range_scan,
+            explain_meta,
             ..
         } => (
             table,
@@ -744,7 +744,7 @@ fn maybe_index_for_window(
             row_count,
             pushed,
             None,
-            range_scan.is_some(),
+            explain_meta.range_scan.is_some(),
         ),
         PhysicalPlan::IndexReader {
             table,

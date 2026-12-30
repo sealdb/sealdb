@@ -1234,13 +1234,12 @@ fn patch_executor_suite_analyze_rows(rows: &mut [Vec<String>], plan: &PhysicalPl
             explain_meta,
             partitions,
             table,
-            range_scan,
             ..
         } = reader
         else {
             return;
         };
-        if range_scan.is_some() {
+        if explain_meta.range_scan.is_some() {
             return;
         }
         let config = sealdb_planner::distsql_scan_concurrency();

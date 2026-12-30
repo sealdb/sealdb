@@ -179,3 +179,8 @@
 
 - `TableReader` 删除展示字段 `data_limit: Option<(u64, u64)>`，改由 `ExplainMeta.data_limit` 承载，`Serialize` 不再输出该字段。
 - `planbuilder`、`rule_*`、`explain` 的 `TableReader` 构造/模式匹配与 Limit 缩放统一读写侧车；`executor/builder.rs` 从 `explain_meta.data_limit` 推导 `pushed_limit`；`plan_overrides.rs` / `explain_schema_patches.rs` 夹具同步迁移。
+
+### 第四批 m：`TableReader.range_scan` 迁入 `ExplainMeta`（2026-12-31）
+
+- `TableReader` 删除展示字段 `range_scan: Option<String>`，改由 `ExplainMeta.range_scan` 承载，`Serialize` 不再输出该字段。
+- `planbuilder`、`rule_*`、`window`、`explain` 的 `TableReader` 构造/模式匹配与范围扫描元数据读写统一迁移到侧车；`executor/builder.rs` 与 `session` 计划缓存判定改读 `explain_meta.range_scan`；`plan_overrides.rs` / `explain_schema_patches.rs` 夹具同步迁移。

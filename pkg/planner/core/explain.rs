@@ -1882,7 +1882,9 @@ fn explain_agg_push_union_join(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> {
     // Probe side must be a plain full scan of the lookup table.
     let PhysicalPlan::TableReader {
         table: b_alias,
-        range_scan: None,
+        explain_meta: ExplainMeta {
+            range_scan: None, ..
+        },
         ..
     } = right.as_ref()
     else {
@@ -5045,8 +5047,8 @@ impl DotIds {
         self.skip(1); // logical Projection (the `select` list)
         self.skip(1); // physical Projection
         match plan {
-            PhysicalPlan::TableReader { range_scan, .. } => {
-                let name = if range_scan.is_some() {
+            PhysicalPlan::TableReader { explain_meta, .. } => {
+                let name = if explain_meta.range_scan.is_some() {
                     "TableRangeScan"
                 } else {
                     "TableFullScan"
@@ -5136,12 +5138,11 @@ impl DotIds {
         self.skip(lead);
         let (scan_name, reader_name, has_filter) = match plan {
             PhysicalPlan::TableReader {
-                range_scan,
                 pushed,
                 explain_meta,
                 ..
             } => (
-                if range_scan.is_some() {
+                if explain_meta.range_scan.is_some() {
                     "TableRangeScan"
                 } else {
                     "TableFullScan"
@@ -6277,7 +6278,10 @@ fn walk_with_parent(
         *probe_est
     } else if let PhysicalPlan::TableReader {
         row_count,
-        range_scan: Some(shape),
+        explain_meta: ExplainMeta {
+            range_scan: Some(shape),
+            ..
+        },
         ..
     } = plan
         && shape.contains("\u{1}PREADER")
@@ -7832,12 +7836,12 @@ fn emit_cop_children(
             table,
             partition_names,
             row_count,
-            range_scan,
             keep_order,
             pushed,
             explain_meta:
                 explain_meta @ ExplainMeta {
                     data_limit,
+                    range_scan,
                     filtered_est: _,
                     stats_pseudo,
                     ..
@@ -14194,10 +14198,11 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         PhysicalPlan::TableReader {
             pushed,
 
-            range_scan,
             explain_meta:
                 explain_meta @ ExplainMeta {
-                    partition_access, ..
+                    partition_access,
+                    range_scan,
+                    ..
                 },
             ..
         } => (
@@ -16010,13 +16015,13 @@ pub fn set_filter_est(plan: &PhysicalPlan, est: f64) -> Option<PhysicalPlan> {
             partition_names,
 
             row_count,
-            range_scan,
             keep_order,
             pushed,
             explain_meta:
                 ExplainMeta {
                     data_limit,
                     partition_access,
+                    range_scan,
                     stats_pseudo,
                     ..
                 },
@@ -16027,12 +16032,12 @@ pub fn set_filter_est(plan: &PhysicalPlan, est: f64) -> Option<PhysicalPlan> {
             partition_names: partition_names.clone(),
 
             row_count: *row_count,
-            range_scan: range_scan.clone(),
             keep_order: *keep_order,
             pushed: pushed.clone(),
             explain_meta: ExplainMeta {
                 data_limit: *data_limit,
                 partition_access: partition_access.clone(),
+                range_scan: range_scan.clone(),
                 filtered_est: Some(est),
                 stats_pseudo: *stats_pseudo,
                 ..Default::default()
@@ -16280,9 +16285,9 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         PhysicalPlan::TableReader {
             pushed,
             row_count,
-            range_scan,
             explain_meta:
                 ExplainMeta {
+                    range_scan,
                     filtered_est: Some(est),
                     stats_pseudo,
                     ..

@@ -138,12 +138,12 @@ pub fn inject_proj_below_sort(
             partition_names,
 
             row_count,
-            range_scan,
             keep_order,
             pushed,
             explain_meta:
                 explain_meta @ ExplainMeta {
                     partition_access,
+                    range_scan: _,
                     filtered_est: filter_est,
                     stats_pseudo,
                     ..
@@ -169,7 +169,6 @@ pub fn inject_proj_below_sort(
             partition_names: partition_names.clone(),
 
             row_count: *row_count,
-            range_scan: range_scan.clone(),
             keep_order: *keep_order,
             pushed: None,
             explain_meta: ExplainMeta {
