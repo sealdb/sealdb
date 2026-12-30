@@ -41,3 +41,4 @@
 | [0011](./0011-having-pushdown-structured-estimation.md) | HAVING 下推估算与 EXPLAIN 文本解耦（AU-029） | accepted |
 | [0012](./0012-rbo-only-physical-planning.md) | 物理计划选择明确为 RBO-only（Cascades 骨架退出生产入口，AU-003） | accepted |
 | [0013](./0013-per-table-stats-persistence.md) | 统计按表持久化 + `tidb_analyze_version` 会话隔离（AU-022） | accepted |
+| [0014](./0014-plan-nodes-carry-no-display-fields.md) | 计划层不承载展示字段（AU-004/AU-013/AU-028） | accepted |

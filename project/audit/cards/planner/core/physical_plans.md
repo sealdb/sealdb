@@ -53,3 +53,9 @@
 - **模块结论**：`simplified`（枚举化本身 S1，但展示/执行混合字段使计划 IR 偏离 TiDB）
 - **置信度**：高
 - **未覆盖分支 / 下一步**：统计 `PhysicalPlan` 各变体中仅展示字段数量与执行器读取情况；评估“展示字段回算/外移”重构工作量。
+
+## 6. 修复记录（2026-12-30，AU-004 / AU-013 / AU-028，ADR-0014）
+
+- 新增 `pkg/planner/core/explain_marker.rs` 作为 EXPLAIN-only 标记协议唯一定义（`ExplainMarkerKind` 19 变体、`parse`、`marker_text`、`is_explain_marker`/`is_explain_marker_text`/`is_keep_order_marker` 及家族谓词），`pkg/planner/core/mod.rs` 导出 `explain_marker`。
+- `pkg/executor/builder.rs`（删除本地前缀表/字符串判断）、`pkg/planner/core/explain.rs`（keep-order/cop-limit/prefix-index 判定）、`pkg/planner/core/planbuilder.rs`（`plan_marker_text`、keep-order 家族判断、`COP_LIMIT_SEL` 与 `plain_pushed_selection` 判定）改用共享类型化分类。
+- ADR-0014 记录“计划层不承载展示字段”目标与按家族增量外移路线。`PhysicalPlan` 展示字段、`StarOrderProjection`、`Serialize` 展示字段、`HashJoin.on`/`Selection.filter` 哨兵与 `pushed` 标记家族的结构化外移仍 open（下一批：HashJoin 哨兵）。

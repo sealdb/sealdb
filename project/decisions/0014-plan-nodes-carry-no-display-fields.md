@@ -1,0 +1,71 @@
+# ADR-0014: 计划层不承载展示字段（AU-004 / AU-013 / AU-028）
+
+- 状态：accepted
+- 日期：2026-12-30
+- 决策者：SealDB 审计修复
+- 关联：`reports/rewrite-audit/rewrite-audit-report.md` §5.3（P1-S3/S2 AU-004/AU-013/AU-028）、§5.4 第 2 步剩余项；`audit/ledger.md` AU-004/AU-013/AU-028；`audit/cards/planner/core/physical_plans.md`；ADR-0008 决策 4、ADR-0011 决策 4
+
+## 背景
+
+重写保真审计确认了计划层的一类跨层耦合（TiDB 对照：`pkg/planner/core/physicalplans.go` 的字段只承载可执行语义，展示信息由 `ExplainInfo()` 实时计算）：
+
+1. **展示字段混入执行 IR（AU-028）**：`PhysicalPlan` 的多个变体携带 EXPLAIN-only 字段——`TableReader.partition_names`/`partition_access`/`stats_pseudo`/`filter_est`/`range_scan`/`data_limit`、`IndexScanRange.text`/`rows`/`filter_rows`/`pseudo`/`partial`、`IndexMergePath.range`/`limit`/`topn`/`tid_selection`、`StarOrderProjection`（仅为了让 EXPLAIN 不渲染重排投影）等；`Serialize` 也一并暴露这些字段（`plan_cache.rs` 还把 JSON 长度计入内存估算）。
+2. **EXPLAIN 排版标记塞入执行字段（AU-013①）**：`PhysicalPlan.pushed`（reader 的下推谓词槽）与 `HashJoin.on` / `Selection.filter` 里以 `Value(Datum::Bytes("<PREFIX>…"))` 哨兵携带展示元数据，共有 `KEEP_ORDER*`、`COP_LIMIT|`、`COP_LIMIT_SEL|`、`COP_PROJ|`、`COP_PROJ_SEL|`、`RANGE_SEL|`、`FILTER_EST|`、`PARTIAL_SEL|`、`TID_SEL|`、`TID_SEL_INFO|`、`MINMAX_SEL|`、`MINMAX_TOPN|`、`TOPN_PUSH|`、`PREFIX_INDEX|` 等家族。执行器（`pkg/executor/builder.rs`）用独立前缀列表 `is_explain_marker` 剥离，并在 keep-order 场景从 AST 重新推导残差过滤（与 AU-013② 的“执行器重推索引范围”同源）。
+3. **哨兵承担执行语义（AU-004）**：`HashJoin.on` 的 `__NOT_IN__`（三值语义）、`__SEALDB_IN_REWRITE__`（IN 改写标记）与半连接展示文本同处 `on` 表达式树；`Selection.filter` 也有纯展示 Bytes 哨兵（如 OR-IN 形状的 `or(…, Column#9)`）。
+4. **规则读取展示标记（AU-028 残余）**：`rule_having_push_down.rs` 判别 `pushed` Bytes 标记、`planbuilder.rs` 多处 `starts_with("KEEP_ORDER")` 判别、`explain.rs` 与 `executor/builder.rs` 各自维护一份前缀表。
+
+## 决策
+
+1. **目标形态**：`PhysicalPlan` 只保留执行语义字段；展示所需的估算/文案/范围文本通过独立的展示层（`ExplainInfo` 计算或结构化 `ExplainMeta` 侧车）在 EXPLAIN 渲染时得到，执行器不再解析任何展示哨兵。
+2. **迁移期单一协议定义**：在彻底外移展示字段前，所有 EXPLAIN-only 标记由 `pkg/planner/core/explain_marker.rs` 唯一定义与分类（`ExplainMarkerKind::parse`、`marker_text`、`is_explain_marker`、`is_explain_marker_text`、`is_keep_order_marker` 及家族谓词）。`explain.rs`、`planbuilder.rs`、`executor/builder.rs` 不得再各自硬编码前缀名单。
+3. **按家族增量外移**：每次只迁移一个标记家族或一类哨兵，保持 255 套件 EXPLAIN/执行回归全绿；优先级：
+   - a. `HashJoin.on` 的 `__NOT_IN__` / `__SEALDB_IN_REWRITE__` / 半连接展示文本 → 结构化字段（`not_in: bool`、`in_rewrite: bool`、展示文案与执行条件分离）；
+   - b. `Selection.filter` 展示 Bytes 哨兵 → 结构化展示文案字段；
+   - c. `pushed` 标记家族（keep-order/cop-limit/range/filter-est/partial/tid/minmax/topn）→ 结构化 `ExplainMeta`；
+   - d. `PhysicalPlan` 展示字段与 `StarOrderProjection` 外移；`Serialize` 不再暴露展示字段。
+4. **禁止新增哨兵**：新代码不得再向执行字段写入 `Value(Bytes(…))` 展示哨兵或合成函数名；规则不得解析展示文本（延续 ADR-0011）。
+5. **执行器反向依赖收敛**：AU-013② 的“执行器从 AST + infoschema 重推索引范围”（`index_access`/`select_with_join_on_filters`/`foreign_collation_conflict`）随执行计划结构化字段（预计算 ranges/filter）逐步迁回 planner，本 ADR 只定方向与边界。
+
+## 后果
+
+### 正面
+
+- 标记前缀不再在 `explain.rs`（~19k 行）、`planbuilder.rs`（~63k 行）、`executor/builder.rs` 三处重复维护；新增/变更标记只会改一个模块，并由单测覆盖全家族分类。
+- 为后续把展示字段从 `PhysicalPlan` 外移建立了稳定接缝：迁移一个家族后只需在 `explain_marker` 中删除对应类型。
+- 明确禁止新增哨兵，防止 AU-004/AU-013/AU-028 类问题复发。
+
+### 负面 / 代价
+
+- 迁移期仍是“旧协议 + 新类型”：`pushed` 仍承载标记，只是判别统一；AU-013/AU-028/AU-004 保持 `open` 直至家族外移完成。
+- `PhysicalPlan` 变体新增结构化字段会触碰大量构造点（如 `Selection` 217 处、`HashJoin` 178 处），需分批机械修改并逐批回归，短期编译成本上升。
+
+## 备选方案
+
+| 方案 | 结论 |
+|---|---|
+| 一次性重写 `PhysicalPlan` 删除全部展示字段 | 触碰数百构造点/匹配点，单次改动无法可靠回归，拒绝；改为按家族增量迁移 |
+| 保留三处前缀表，仅加注释说明 | 重复维护与漂移风险仍在，拒绝 |
+| 把标记改存为独立的 `HashMap<NodeId, ExplainMeta>` 侧车 | 需要节点 ID 贯穿规划与渲染，作为目标形态的一部分评估，但不作为第一步；先统一协议再逐家族外移 |
+
+## 验证方式
+
+- `pkg/planner/core/explain_marker.rs` 单测：`classifies_every_marker_family`（20 种标记全分类）、`ordinary_predicates_are_not_markers`（普通谓词不被误判）、`keep_order_and_cop_limit_families`（家族谓词语义）。
+- `cargo test -p sealdb-planner`、`cargo test -p sealdb-executor`、`cargo test -p sealdb-session`。
+- `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`（EXPLAIN 文本不变）。
+- `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`python3 project/scripts/audit_gate.py`。
+
+## 实现结果（2026-12-30，第一批）
+
+- 新增 `pkg/planner/core/explain_marker.rs`：定义 `ExplainMarkerKind`（19 变体，覆盖 `KEEP_ORDER*`/`COP_LIMIT*`/`COP_PROJ*`/`RANGE_SEL`/`FILTER_EST`/`PARTIAL_SEL`/`TID_SEL*`/`MINMAX_SEL`/`MINMAX_TOPN`/`TOPN_PUSH`/`PREFIX_INDEX`）与 `parse`/`marker_text`/`is_explain_marker`/`is_explain_marker_text`/`is_keep_order_marker` 及家族谓词；`pkg/planner/core/mod.rs` 导出 `explain_marker`。
+- `pkg/executor/builder.rs`：删除本地 `is_explain_marker` 前缀表与 `keep_order_pushed` 字符串判断，改为委托共享模块；`pushed_marker_text` 委托 `explain_marker::marker_text`。
+- `pkg/planner/core/explain.rs`：`cop_limit_keeps_order`、`keep_order_pushed`、`prefix_index_marker`、`keep_order_pseudo_pushed`、`keep_order_desc_pushed` 改用 `ExplainMarkerKind` 分类。
+- `pkg/planner/core/planbuilder.rs`：`plan_marker_text` 委托共享模块；6 处 `starts_with("KEEP_ORDER")` 判断改为 `is_keep_order_marker`；`COP_LIMIT_SEL|` 判断与 `plain_pushed_selection` 的标记判定改用 `ExplainMarkerKind`/`is_explain_marker_text`。
+- 验证：`sealdb-planner` 73/73、`sealdb-executor`/`sealdb-session` 单测与 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；fmt/clippy/audit_gate 通过。
+- **未完成（保持 open）**：AU-004 的 `__NOT_IN__`/`__SEALDB_IN_REWRITE__`/半连接展示文本仍在 `HashJoin.on`；`Selection.filter` 展示 Bytes 哨兵仍在；`pushed` 标记家族仍驻留执行字段；`PhysicalPlan` 展示字段与 `StarOrderProjection` 外移；AU-013② 执行器重推索引范围。
+
+## 参考
+
+- `project/audit/ledger.md`（AU-004、AU-013、AU-028）
+- `project/audit/cards/planner/core/physical_plans.md`
+- `project/reports/rewrite-audit/rewrite-audit-report.md` §5.3、§5.4
+- `pkg/planner/core/explain_marker.rs`、`pkg/planner/core/explain.rs`、`pkg/planner/core/planbuilder.rs`、`pkg/executor/builder.rs`

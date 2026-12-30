@@ -3297,38 +3297,15 @@ fn range_text_has_multiple(text: &str) -> bool {
 }
 
 fn keep_order_pushed(pushed: Option<&ExprNode>) -> bool {
-    let Some(ExprNode::Value(value)) = pushed else {
-        return false;
-    };
-    match &value.datum {
-        sealdb_types::Datum::Bytes(bytes) => std::str::from_utf8(bytes)
-            .map(|text| text.starts_with("KEEP_ORDER"))
-            .unwrap_or(false),
-        _ => false,
-    }
+    pushed.is_some_and(sealdb_planner::core::explain_marker::is_keep_order_marker)
 }
 
 /// EXPLAIN-only markers stored in a reader's `pushed` filter slot. They carry
 /// formatting facts for EXPLAIN (cop TopN/Projection/Limit, keep-order flags,
-/// range text) and are never predicates.
+/// range text) and are never predicates. The prefix catalogue lives in
+/// `sealdb_planner::core::explain_marker` (ADR-0014).
 fn is_explain_marker(expr: &ExprNode) -> bool {
-    let Some(text) = pushed_marker_text(Some(expr)) else {
-        return false;
-    };
-    const PREFIXES: &[&str] = &[
-        "KEEP_ORDER",
-        "COP_LIMIT",
-        "COP_PROJ",
-        "RANGE_SEL|",
-        "FILTER_EST|",
-        "PARTIAL_SEL|",
-        "TID_SEL|",
-        "TID_SEL_INFO|",
-        "MINMAX_SEL|",
-        "MINMAX_TOPN|",
-        "TOPN_PUSH|",
-    ];
-    PREFIXES.iter().any(|prefix| text.starts_with(prefix))
+    sealdb_planner::core::explain_marker::is_explain_marker(expr)
 }
 
 /// The marker is EXPLAIN-only bookkeeping, never a row filter.
@@ -3357,13 +3334,7 @@ fn keep_order_filter(pushed: &Option<ExprNode>) -> Option<ExprNode> {
 
 /// Raw marker text carried by an EXPLAIN-only `pushed` value.
 fn pushed_marker_text(pushed: Option<&ExprNode>) -> Option<&str> {
-    match pushed {
-        Some(ExprNode::Value(value)) => match &value.datum {
-            sealdb_types::Datum::Bytes(bytes) => std::str::from_utf8(bytes).ok(),
-            _ => None,
-        },
-        _ => None,
-    }
+    sealdb_planner::core::explain_marker::marker_text(pushed?)
 }
 
 /// Add join `ON` conjuncts that reference only this table to the table's

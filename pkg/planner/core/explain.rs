@@ -12417,19 +12417,19 @@ fn build_limit_marker_est(child: &PhysicalPlan) -> Option<f64> {
 /// `COP_LIMIT|…|KEEP_ORDER`: the cop `Limit` was pushed into a scan that still
 /// delivers the Window's index order (`IndexFullScan keep order:true`).
 fn cop_limit_keeps_order(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
-    bytes_marker(pushed)
-        .is_some_and(|marker| marker.starts_with("COP_LIMIT|") && marker.ends_with("|KEEP_ORDER"))
+    use super::explain_marker::ExplainMarkerKind;
+    bytes_marker(pushed).is_some_and(|marker| {
+        ExplainMarkerKind::parse(marker) == Some(ExplainMarkerKind::CopLimit)
+            && marker.ends_with("|KEEP_ORDER")
+    })
 }
 
 /// `KEEP_ORDER` marker: IndexFullScan keeps order for MergeJoin/IndexHashJoin.
 fn keep_order_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
-    matches!(
-        bytes_marker(pushed),
-        Some("KEEP_ORDER")
-            | Some("KEEP_ORDER_PSEUDO")
-            | Some("KEEP_ORDER_DESC")
-            | Some("KEEP_ORDER_PSEUDO_DESC")
-    ) || bytes_marker(pushed).is_some_and(|marker| marker.starts_with("KEEP_ORDER_PARTIAL|"))
+    use super::explain_marker::ExplainMarkerKind;
+    bytes_marker(pushed)
+        .and_then(ExplainMarkerKind::parse)
+        .is_some_and(ExplainMarkerKind::is_keep_order_flag)
 }
 
 /// `KEEP_ORDER_PARTIAL|<desc>|<qualified col>|<len>`: a prefix index supplying
@@ -12461,23 +12461,26 @@ fn partial_order_from_plan(plan: &PhysicalPlan) -> Option<(String, i64)> {
 }
 
 fn prefix_index_marker(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
-    bytes_marker(pushed).is_some_and(|marker| marker == "PREFIX_INDEX|")
+    use super::explain_marker::ExplainMarkerKind;
+    bytes_marker(pushed).and_then(ExplainMarkerKind::parse) == Some(ExplainMarkerKind::PrefixIndex)
 }
 
 /// `KEEP_ORDER_PSEUDO`: an ordered IndexFullScan whose rows were scaled under
 /// a `LIMIT`, so the pseudo-stats suffix is not derivable from the row count.
 fn keep_order_pseudo_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
+    use super::explain_marker::ExplainMarkerKind;
     matches!(
-        bytes_marker(pushed),
-        Some("KEEP_ORDER_PSEUDO") | Some("KEEP_ORDER_PSEUDO_DESC")
+        bytes_marker(pushed).and_then(ExplainMarkerKind::parse),
+        Some(ExplainMarkerKind::KeepOrderPseudo | ExplainMarkerKind::KeepOrderPseudoDesc)
     )
 }
 
 /// `KEEP_ORDER_DESC` / `KEEP_ORDER_PSEUDO_DESC`: descending ordered IndexFullScan.
 fn keep_order_desc_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
+    use super::explain_marker::ExplainMarkerKind;
     matches!(
-        bytes_marker(pushed),
-        Some("KEEP_ORDER_DESC") | Some("KEEP_ORDER_PSEUDO_DESC")
+        bytes_marker(pushed).and_then(ExplainMarkerKind::parse),
+        Some(ExplainMarkerKind::KeepOrderDesc | ExplainMarkerKind::KeepOrderPseudoDesc)
     )
 }
 

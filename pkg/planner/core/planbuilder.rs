@@ -10543,8 +10543,7 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
                 && !range_scan.as_ref().is_some_and(|range| range.keep_order)
                 && !pushed
                     .as_ref()
-                    .and_then(plan_marker_text)
-                    .is_some_and(|marker| marker.starts_with("KEEP_ORDER")) =>
+                    .is_some_and(super::explain_marker::is_keep_order_marker) =>
             {
                 PhysicalPlan::Limit {
                     offset,
@@ -10997,8 +10996,7 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
         } if pushed.is_none()
             || pushed
                 .as_ref()
-                .and_then(plan_marker_text)
-                .is_some_and(|marker| marker.starts_with("KEEP_ORDER")) =>
+                .is_some_and(super::explain_marker::is_keep_order_marker) =>
         {
             // A window-ordered scan keeps its `KEEP_ORDER` marker so the pushed
             // cop `Limit` still prints `IndexFullScan keep order:true`.
@@ -11008,8 +11006,7 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
             // filter stays a cop `Selection` under the pushed Limit.
             let keeps_order = pushed
                 .as_ref()
-                .and_then(plan_marker_text)
-                .is_some_and(|marker| marker.starts_with("KEEP_ORDER"))
+                .is_some_and(super::explain_marker::is_keep_order_marker)
                 || range_scan.as_ref().is_some_and(|range| range.keep_order);
             let marker = if let Some(sel) = pushed
                 .as_ref()
@@ -19862,8 +19859,7 @@ fn inject_inner_lookup_filter_projection(
     let keep_order = range_scan.as_ref().is_some_and(|range| range.keep_order)
         || pushed
             .as_ref()
-            .and_then(plan_marker_text)
-            .is_some_and(|marker| marker.starts_with("KEEP_ORDER"));
+            .is_some_and(super::explain_marker::is_keep_order_marker);
     if !keep_order || !probe_selection_has_filter(probe_selection_info.as_deref()) {
         return None;
     }
@@ -33119,9 +33115,7 @@ fn plain_pushed_selection(pushed: Option<&ExprNode>) -> Option<Option<String>> {
                 return None;
             };
             let text = String::from_utf8_lossy(bytes).into_owned();
-            let marker = text.contains('|')
-                || text.eq_ignore_ascii_case("KEEP_ORDER")
-                || text.eq_ignore_ascii_case("KEEP_ORDER_PSEUDO");
+            let marker = text.contains('|') || super::explain_marker::is_explain_marker_text(&text);
             (!marker).then_some(Some(text))
         }
         other => Some(Some(other.restore_string())),
@@ -48109,15 +48103,10 @@ pub(crate) fn bytes_info(text: &str) -> ExprNode {
 }
 
 /// The marker text carried by an EXPLAIN-only `pushed` value (`KEEP_ORDER`,
-/// `TID_SEL|tidN`, `KEEP_ORDER_SEL|…`).
+/// `TID_SEL|tidN`, `KEEP_ORDER_SEL|…`). The typed marker catalogue lives in
+/// `super::explain_marker` (ADR-0014).
 fn plan_marker_text(pushed: &ExprNode) -> Option<&str> {
-    match pushed {
-        ExprNode::Value(value) => match &value.datum {
-            Datum::Bytes(bytes) => std::str::from_utf8(bytes).ok(),
-            _ => None,
-        },
-        _ => None,
-    }
+    super::explain_marker::marker_text(pushed)
 }
 
 /// `/*+ INL_JOIN(t) */` (TiDB also accepts `TIDB_INLJ(t)`) pins an index
@@ -60910,7 +60899,10 @@ fn ordered_join_build(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
         return None;
     };
     let marker = plan_marker_text(pushed)?;
-    (marker.starts_with("COP_LIMIT_SEL|") && range.keep_order).then_some(child.as_ref())
+    (super::explain_marker::ExplainMarkerKind::parse(marker)
+        == Some(super::explain_marker::ExplainMarkerKind::CopLimitSel)
+        && range.keep_order)
+        .then_some(child.as_ref())
 }
 
 fn plan_provides_order(
