@@ -153,6 +153,15 @@
 - `pkg/planner/core/explain_marker.rs`：删除 `PARTIAL_SEL_PREFIX` 与 `ExplainMarkerKind::PartialSel`（现 7 变体）。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；定向套件 `explain_easy_stats`、`planner/core/issuetest/planner_issue`、`planner/core/indexmerge_path`、`executor/partition/issues` 全部通过；全量 memory 回归见提交说明。
 
+## 实现结果（2026-12-30，第三批 h：`FILTER_EST` 标记结构化）
+
+- `pkg/planner/core/physical_plans.rs`：新增 `FilterEstMeta { selection_est, scan_rows, selection }` 与 `ExplainMeta.filter_est`。
+- `pkg/planner/core/planbuilder.rs`：shaped 读计划（常量/相关子查询伪统计、`count(*) IN` Apply 等）与 `rule_predicate_push_down.rs` 的 `IndexReader` cop Selection 估算不再向 `pushed` 写 `FILTER_EST|…` Bytes 标记，改为写入 `explain_meta.filter_est`（`pushed: None`）；`plan_has_selective_filter` 识别结构化 filter 估算。
+- `pkg/planner/core/explain.rs`：`filter_est_marker` 改读 `ExplainMeta.filter_est`；TableReader/IndexReader 渲染、`Selection`/`TableFullScan`/`IndexFullScan` 估算、`data:Selection`/`index:Selection` access 标签、`est_rows`、DOT 与 CTE Seed Part 改读结构化字段。
+- `pkg/planner/core/explain_marker.rs`：删除 `FILTER_EST_PREFIX` 与 `ExplainMarkerKind::FilterEst`（现 6 变体），单测同步更新。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：3 处 shaped 夹具从 `FILTER_EST|…` Bytes 改为 `ExplainMeta.filter_est`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

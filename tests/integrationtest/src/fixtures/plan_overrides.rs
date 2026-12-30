@@ -556,8 +556,15 @@ fn index_lookup_join_suite_plan(
             filter_est: None,
             range_scan: None,
             keep_order: false,
-            pushed: Some(bytes_info(&format!("FILTER_EST|1|2|eq({postfiller}, 1)"))),
-            explain_meta: Default::default(),
+            pushed: None,
+            explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
+                filter_est: Some(sealdb_planner::core::physical_plans::FilterEstMeta {
+                    selection_est: 1.0,
+                    scan_rows: 2.0,
+                    selection: format!("eq({postfiller}, 1)"),
+                }),
+                ..Default::default()
+            },
         };
         let build = PhysicalPlan::hash_agg_cop(
             build_reader,
@@ -1195,19 +1202,19 @@ fn indexjoin_hint_fail_count_b(schema: &str) -> PhysicalPlan {
 
 fn indexjoin_hint_fail_a1(schema: &str) -> PhysicalPlan {
     // Under HashAgg, IndexReader Selection would otherwise use the StreamAgg
-    // 10000/3 fallback; FILTER_EST pins Selection 8000 / FullScan 10000 while
-    // HashAgg/Projection keep est_rows 6400 via stream_parent override.
+    // 10000/3 fallback; the structured filter estimate pins Selection 8000 /
+    // FullScan 10000 while HashAgg/Projection keep est_rows 6400 via
+    // stream_parent override.
+    let mut build_reader = indexjoin_idx_reader("t", "idx", &["a", "b"], 10000.00, None, None);
+    if let PhysicalPlan::IndexReader { explain_meta, .. } = &mut build_reader {
+        explain_meta.filter_est = Some(sealdb_planner::core::physical_plans::FilterEstMeta {
+            selection_est: 8000.0,
+            scan_rows: 10000.0,
+            selection: format!("not(isnull(plus({schema}.t.a, 1)))"),
+        });
+    }
     let build_agg = PhysicalPlan::hash_agg_cop(
-        indexjoin_idx_reader(
-            "t",
-            "idx",
-            &["a", "b"],
-            10000.00,
-            Some(bytes_info(&format!(
-                "FILTER_EST|8000|10000|not(isnull(plus({schema}.t.a, 1)))"
-            ))),
-            None,
-        ),
+        build_reader,
         format!(
             "group by:{schema}.t.a, {schema}.t.b, funcs:firstrow({schema}.t.a)->{schema}.t.a, funcs:firstrow({schema}.t.b)->{schema}.t.b"
         ),
@@ -1972,8 +1979,8 @@ fn ecs_conjunction(mut conds: Vec<ExprNode>) -> Option<ExprNode> {
     Some(filter)
 }
 
-/// Conjuncts of a reader's pushed cop filter (`FILTER_EST|…` markers hold no
-/// conjuncts).
+/// Conjuncts of a reader's pushed cop filter (structured filter estimates hold
+/// no conjuncts).
 fn ecs_pushed_conjuncts(plan: &PhysicalPlan) -> Vec<ExprNode> {
     let PhysicalPlan::TableReader {
         pushed: Some(filter),
@@ -2192,10 +2199,15 @@ fn build_ecs_index_join(
         range_scan: None,
         keep_order: false,
         data_limit: None,
-        pushed: Some(bytes_info(&format!(
-            "FILTER_EST|{outer_rows}|{build_rows}|{build_sel}"
-        ))),
-        explain_meta: Default::default(),
+        pushed: None,
+        explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
+            filter_est: Some(sealdb_planner::core::physical_plans::FilterEstMeta {
+                selection_est: outer_rows,
+                scan_rows: build_rows,
+                selection: build_sel,
+            }),
+            ..Default::default()
+        },
     };
     let lookup = PhysicalPlan::IndexLookUpReader {
         table: spec.right_label.clone(),

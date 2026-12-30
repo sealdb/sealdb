@@ -32,6 +32,22 @@ pub struct ExplainMeta {
     /// the last `ANALYZE` (TiDB `stats:partial[…]`; formerly the pushed
     /// `PARTIAL_SEL|…` marker).
     pub partial_sel: Option<PartialSelMeta>,
+    /// Reader whose pushed cop Selection has a hand-computed estimate
+    /// (formerly the pushed `FILTER_EST|…` marker).
+    pub filter_est: Option<FilterEstMeta>,
+}
+
+/// Structured Selection/scan cardinality split for a reader with a
+/// hand-computed cop filter estimate (ADR-0014). Replaces the
+/// `FILTER_EST|<selection est>|<scan rows>|<sel info>` marker.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FilterEstMeta {
+    /// Cop `Selection` cardinality.
+    pub selection_est: f64,
+    /// Scan cardinality under the Selection.
+    pub scan_rows: f64,
+    /// Rendered cop `Selection` info.
+    pub selection: String,
 }
 
 /// Structured `stats:partial[…]` metadata for a `TableReader` Selection

@@ -4992,9 +4992,16 @@ impl DotIds {
     /// Single-table read: `TableReader` / `IndexReader`.
     fn dot_single_scan(&mut self, plan: &PhysicalPlan) -> DotTask {
         let has_filter = match plan {
-            PhysicalPlan::TableReader { pushed, .. } | PhysicalPlan::IndexReader { pushed, .. } => {
-                pushed.is_some()
+            PhysicalPlan::TableReader {
+                pushed,
+                explain_meta,
+                ..
             }
+            | PhysicalPlan::IndexReader {
+                pushed,
+                explain_meta,
+                ..
+            } => pushed.is_some() || explain_meta.filter_est.is_some(),
             _ => false,
         };
         self.skip(1); // DataSource
@@ -5095,7 +5102,10 @@ impl DotIds {
         self.skip(lead);
         let (scan_name, reader_name, has_filter) = match plan {
             PhysicalPlan::TableReader {
-                range_scan, pushed, ..
+                range_scan,
+                pushed,
+                explain_meta,
+                ..
             } => (
                 if range_scan.is_some() {
                     "TableRangeScan"
@@ -5103,10 +5113,13 @@ impl DotIds {
                     "TableFullScan"
                 },
                 "TableReader",
-                pushed.is_some(),
+                pushed.is_some() || explain_meta.filter_est.is_some(),
             ),
             PhysicalPlan::IndexReader {
-                range_scan, pushed, ..
+                range_scan,
+                pushed,
+                explain_meta,
+                ..
             } => (
                 if range_scan.is_some() {
                     "IndexRangeScan"
@@ -5114,7 +5127,7 @@ impl DotIds {
                     "IndexFullScan"
                 },
                 "IndexReader",
-                pushed.is_some(),
+                pushed.is_some() || explain_meta.filter_est.is_some(),
             ),
             _ => {
                 let task = self.dot_generic(plan);
@@ -5148,20 +5161,28 @@ impl DotIds {
 
     fn dot_children_into(&mut self, plan: &PhysicalPlan, task: &mut DotTask, id: u32) {
         match plan {
-            PhysicalPlan::TableReader { pushed, .. } => {
+            PhysicalPlan::TableReader {
+                pushed,
+                explain_meta,
+                ..
+            } => {
                 let scan = self.alloc("TableFullScan");
                 let mut cop = DotTask::new(scan, false);
-                if pushed.is_some() {
+                if pushed.is_some() || explain_meta.filter_est.is_some() {
                     let sel = self.alloc("Selection");
                     cop.edges.push((sel, scan));
                     cop.id = sel;
                 }
                 task.children.push((id, cop));
             }
-            PhysicalPlan::IndexReader { pushed, .. } => {
+            PhysicalPlan::IndexReader {
+                pushed,
+                explain_meta,
+                ..
+            } => {
                 let scan = self.alloc("IndexFullScan");
                 let mut cop = DotTask::new(scan, false);
-                if pushed.is_some() {
+                if pushed.is_some() || explain_meta.filter_est.is_some() {
                     let sel = self.alloc("Selection");
                     cop.edges.push((sel, scan));
                     cop.id = sel;
@@ -6783,6 +6804,7 @@ fn emit_cte_seed_part(
         partition_names,
         stats_pseudo,
         pushed,
+        explain_meta,
         row_count,
         ..
     } = reader
@@ -6837,7 +6859,7 @@ fn emit_cte_seed_part(
     *next_id += 1;
     let data = if proj_exprs.is_some() {
         "data:Projection"
-    } else if selection.is_some() || pushed.is_some() {
+    } else if selection.is_some() || pushed.is_some() || explain_meta.filter_est.is_some() {
         "data:Selection"
     } else {
         "data:TableFullScan"
@@ -7747,7 +7769,7 @@ fn emit_cop_children(
             ..
         } => {
             let scan_access = table_access(table, partition_names);
-            let filter_marker = filter_est_marker(pushed.as_ref());
+            let filter_marker = filter_est_marker(explain_meta);
             // Negative row_count encodes HAVING-push filtered est (|row_count|);
             // TableFullScan stays at the pseudo/analyzed scan cardinality.
             let scan_est = if let Some((_, _, scan)) = &filter_marker {
@@ -8440,6 +8462,8 @@ fn emit_cop_children(
                         est_rows(plan) * apply_factor.max(1.0),
                     ),
                 })
+            } else if let Some((sel, est, _)) = &filter_marker {
+                Some((sel.clone(), *est))
             } else {
                 partial.map(|partial| {
                     (
@@ -9158,7 +9182,7 @@ fn emit_cop_children(
                 );
                 return true;
             }
-            if let Some((sel, sel_est, scan)) = filter_est_marker(pushed.as_ref()) {
+            if let Some((sel, sel_est, scan)) = filter_est_marker(explain_meta) {
                 let cop_owned = bushy_cop_spine(spine, scan_depth, under_bushy, _parent_last);
                 let cop_spine = cop_owned.as_slice();
                 let mut leaf_spine = cop_spine.to_vec();
@@ -12563,14 +12587,17 @@ fn range_sel_pushed(
     Some((sel.to_string(), range.to_string(), scan_rows))
 }
 
-/// `FILTER_EST|<selection est>|<scan rows>|<sel info>`: EXPLAIN-only reader
-/// whose pushed filter has a hand-computed estimate (pseudo join correlation
-/// where the scan cardinality and the filtered cardinality are decoupled).
-fn filter_est_marker(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<(String, f64, f64)> {
-    let rest = bytes_marker(pushed)?.strip_prefix("FILTER_EST|")?;
-    let (est, rest) = rest.split_once('|')?;
-    let (scan, sel) = rest.split_once('|')?;
-    Some((sel.to_string(), est.parse().ok()?, scan.parse().ok()?))
+/// Structured filter estimate on an EXPLAIN-only reader whose pushed filter has
+/// a hand-computed estimate (pseudo join correlation where the scan cardinality
+/// and the filtered cardinality are decoupled). Returns `(sel info, est, scan)`.
+fn filter_est_marker(meta: &super::physical_plans::ExplainMeta) -> Option<(String, f64, f64)> {
+    meta.filter_est.as_ref().map(|filter| {
+        (
+            filter.selection.clone(),
+            filter.selection_est,
+            filter.scan_rows,
+        )
+    })
 }
 
 /// `MINMAX_SEL|<est>|<sel info>`: cop `Selection` below the TopN that a scalar
@@ -14170,7 +14197,10 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
                 "data:Projection".to_string()
             } else if minmax_topn_pushed(pushed.as_ref()).is_some() {
                 "data:TopN".to_string()
-            } else if pushed.is_some() || explain_meta.partial_sel.is_some() {
+            } else if pushed.is_some()
+                || explain_meta.partial_sel.is_some()
+                || explain_meta.filter_est.is_some()
+            {
                 "data:Selection".to_string()
             } else {
                 "data:TableFullScan".to_string()
@@ -14317,7 +14347,10 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             } else if range_pushed(pushed.as_ref()).is_some() {
                 "index:IndexRangeScan".to_string()
             } else if range_scan.is_some() {
-                if pushed.is_some() || explain_meta.tid_sel_info.is_some() {
+                if pushed.is_some()
+                    || explain_meta.tid_sel_info.is_some()
+                    || explain_meta.filter_est.is_some()
+                {
                     "index:Selection".to_string()
                 } else {
                     "index:IndexRangeScan".to_string()
@@ -14332,7 +14365,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             }) {
                 // The null rejection folds into the full index scan range.
                 "index:IndexFullScan".to_string()
-            } else if pushed.is_some() {
+            } else if pushed.is_some() || explain_meta.filter_est.is_some() {
                 // Only index columns reach a covering reader, so the filter is
                 // always an index-side cop Selection.
                 "index:Selection".to_string()
@@ -16215,11 +16248,11 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         }
         // Each equality on a *distinct* column contributes its own 1/1000
         // pseudo factor (`a = 1 AND b = 2` estimates 0.01, not one match).
-        PhysicalPlan::TableReader {
-            pushed: Some(filter),
-            row_count,
-            ..
-        } if let Some((_, est, _)) = filter_est_marker(Some(filter)) => est,
+        PhysicalPlan::TableReader { explain_meta, .. }
+            if let Some((_, est, _)) = filter_est_marker(explain_meta) =>
+        {
+            est
+        }
         PhysicalPlan::TableReader {
             pushed: Some(filter),
             row_count,
@@ -16337,6 +16370,11 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             range_scan: Some(_),
             ..
         } => *row_count,
+        PhysicalPlan::IndexReader { explain_meta, .. }
+            if let Some((_, est, _)) = filter_est_marker(explain_meta) =>
+        {
+            est
+        }
         PhysicalPlan::IndexReader {
             row_count,
             pushed: None,
@@ -16419,11 +16457,6 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
                 *row_count
             }
         }
-        // Hand-tuned Selection/scan split for EXPLAIN-only suite shapes.
-        PhysicalPlan::IndexReader {
-            pushed: Some(filter),
-            ..
-        } if let Some((_, est, _)) = filter_est_marker(Some(filter)) => est,
         // A covering reader over a full index scan sizes the cop Selection from
         // the filter's pseudo selectivity (`10000 * 0.8` / DNF combination).
         // Under real stats the reader already carries the analyzed index row

@@ -21,8 +21,6 @@ pub const COP_PROJ_PREFIX: &str = "COP_PROJ|";
 pub const COP_PROJ_SEL_PREFIX: &str = "COP_PROJ_SEL|";
 /// Prefix of `RANGE_SEL|<sel info>|<range>[|<scan rows>]`.
 pub const RANGE_SEL_PREFIX: &str = "RANGE_SEL|";
-/// Prefix of `FILTER_EST|<selection est>|<scan rows>|<sel info>`.
-pub const FILTER_EST_PREFIX: &str = "FILTER_EST|";
 /// Prefix of `MINMAX_SEL|<est>|<sel info>`.
 pub const MINMAX_SEL_PREFIX: &str = "MINMAX_SEL|";
 /// Prefix of `MINMAX_TOPN|<by info>|<est>|<sel info>`.
@@ -36,7 +34,6 @@ pub enum ExplainMarkerKind {
     CopProj,
     CopProjSel,
     RangeSel,
-    FilterEst,
     MinMaxSel,
     MinMaxTopn,
     TopnPush,
@@ -51,8 +48,6 @@ impl ExplainMarkerKind {
             Self::CopProj
         } else if text.starts_with(RANGE_SEL_PREFIX) {
             Self::RangeSel
-        } else if text.starts_with(FILTER_EST_PREFIX) {
-            Self::FilterEst
         } else if text.starts_with(MINMAX_SEL_PREFIX) {
             Self::MinMaxSel
         } else if text.starts_with(MINMAX_TOPN_PREFIX) {
@@ -106,7 +101,6 @@ mod tests {
                 ExplainMarkerKind::CopProjSel,
             ),
             ("RANGE_SEL|gt(t.a, 0)|[1,3)", ExplainMarkerKind::RangeSel),
-            ("FILTER_EST|10|100|gt(t.a, 0)", ExplainMarkerKind::FilterEst),
             ("MINMAX_SEL|5|gt(t.a, 0)", ExplainMarkerKind::MinMaxSel),
             (
                 "MINMAX_TOPN|t.a|5|gt(t.a, 0)",

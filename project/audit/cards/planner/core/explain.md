@@ -98,3 +98,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 g）
 
 - TableReader 渲染、`stats:partial[…]` 扫描标注、Selection 行与 `data:Selection` access 标签改读 `ExplainMeta.partial_sel`；删除 `partial_sel_pushed` 与 `marker_sel_info` 的 partial 分支。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 h）
+
+- `filter_est_marker` 改读 `ExplainMeta.filter_est`；TableReader/IndexReader 渲染、Selection/IndexFullScan 估算、`data:Selection`/`index:Selection` access 标签、`est_rows`、DOT 与 CTE Seed Part 改读结构化字段。

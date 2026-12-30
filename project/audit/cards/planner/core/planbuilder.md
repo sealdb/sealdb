@@ -109,3 +109,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 g）
 
 - `annotate_partial_stats` 改为 `partial_stats_meta` 返回结构化 `PartialSelMeta`；`rewrite_col_tables` 与 index-join 外部访问覆盖不再写 `PARTIAL_SEL|…` Bytes 标记，改为填入 `TableReader.explain_meta.partial_sel`（`pushed: None`）；`TableReader` 字面量构造补齐 `explain_meta` 并透传。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 h）
+
+- shaped 读计划与 `rule_predicate_push_down` 的 IndexReader 推算不再写 `FILTER_EST|…` Bytes 标记，改为填入 `explain_meta.filter_est`（`pushed: None`）；`plan_has_selective_filter` 识别结构化 filter 估算。

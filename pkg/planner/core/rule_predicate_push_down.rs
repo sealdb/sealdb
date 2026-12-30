@@ -1017,9 +1017,9 @@ fn push_into(
             partition_names,
             partition_access,
             row_count,
-            mut pushed,
+            pushed,
             range_scan,
-            explain_meta,
+            mut explain_meta,
         } => {
             let table_info = statement_table_info(is, current_db, &table);
             let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts.into_iter().partition(|expr| {
@@ -1083,6 +1083,7 @@ fn push_into(
             // pseudo 10000-row estimate.
             if range_scan.is_none()
                 && pushed.is_none()
+                && explain_meta.filter_est.is_none()
                 && let Some(info) = table_info.as_ref()
                 && let Some(table_stats) = super::planbuilder::statement_stats(&table)
                 && let Some(filter) = ExprNode::compose_cnf(
@@ -1102,9 +1103,11 @@ fn push_into(
                     let sel_rows = (scan_rows * sel).clamp(1.0, scan_rows);
                     let sel_info = super::explain::explain_pushed_filter(&table, &filter);
                     row_count = sel_rows;
-                    pushed = Some(super::planbuilder::bytes_info(&format!(
-                        "FILTER_EST|{sel_rows:.2}|{scan_rows:.2}|{sel_info}"
-                    )));
+                    explain_meta.filter_est = Some(super::physical_plans::FilterEstMeta {
+                        selection_est: sel_rows,
+                        scan_rows,
+                        selection: sel_info,
+                    });
                     pushable.clear();
                 }
             }

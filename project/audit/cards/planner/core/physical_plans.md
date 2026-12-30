@@ -101,3 +101,7 @@
 ### 第三批 g：TableReader `ExplainMeta` 与 `PARTIAL_SEL` 标记结构化（2026-12-30）
 
 - `TableReader` 新增 `#[serde(skip)] explain_meta` 展示侧车；新增 `PartialSelMeta { missing, selection }` 与 `ExplainMeta.partial_sel`；`PARTIAL_SEL|…` 不再写入 `pushed`，`explain_marker` 删除 `PartialSel` 变体（现 7 变体）。
+
+### 第三批 h：`FILTER_EST` 标记结构化（2026-12-30）
+
+- 新增 `FilterEstMeta { selection_est, scan_rows, selection }` 与 `ExplainMeta.filter_est`；`FILTER_EST|…` 不再写入 `TableReader`/`IndexReader.pushed`，`explain_marker` 删除 `FilterEst` 变体（现 6 变体）。

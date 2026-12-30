@@ -2807,8 +2807,15 @@ impl PlanBuilder {
             filter_est: None,
             range_scan: None,
             keep_order: false,
-            pushed: Some(bytes_info(&format!("FILTER_EST|10|10000|{selection_info}"))),
-            explain_meta: Default::default(),
+            pushed: None,
+            explain_meta: super::physical_plans::ExplainMeta {
+                filter_est: Some(super::physical_plans::FilterEstMeta {
+                    selection_est: 10.0,
+                    scan_rows: 10_000.0,
+                    selection: selection_info,
+                }),
+                ..Default::default()
+            },
         };
         let inner_reader = reader(inner_table, format!("eq({constant}, {t2_col})"));
         let agg = PhysicalPlan::HashAgg {
@@ -7271,8 +7278,8 @@ fn push_inner_null_reject(
 /// buckets, so the null count still applies even though no histogram exists.
 ///
 /// The scan keeps its own cardinality (`TableFullScan` stays at the table
-/// count); only the `Selection` above it shrinks, which is what the
-/// `FILTER_EST|sel|scan|info` marker encodes.
+/// count); only the `Selection` above it shrinks, which is what the structured
+/// filter estimate on `explain_meta` encodes.
 fn refine_null_reject_scan_est(
     plan: PhysicalPlan,
     current_db: &str,
@@ -44977,6 +44984,12 @@ fn reader_is_pseudo(plan: &PhysicalPlan) -> bool {
 /// rejection whose cardinality comes from the column statistics.
 fn plan_has_selective_filter(plan: &PhysicalPlan) -> bool {
     let filters = match plan {
+        PhysicalPlan::TableReader { explain_meta, .. }
+        | PhysicalPlan::IndexReader { explain_meta, .. }
+            if explain_meta.filter_est.is_some() =>
+        {
+            return true;
+        }
         PhysicalPlan::TableReader {
             pushed, range_scan, ..
         } if range_scan.is_some() => return pushed.is_some(),
@@ -46836,10 +46849,15 @@ fn eliminate_max_one_row_plan(
             filter_est: Some(9_990.0),
             range_scan: None,
             keep_order: false,
-            pushed: Some(bytes_info(&format!(
-                "FILTER_EST|9990|10000|not(isnull({schema}.{outer_name}.{outer_col_name}))"
-            ))),
-            explain_meta: Default::default(),
+            pushed: None,
+            explain_meta: super::physical_plans::ExplainMeta {
+                filter_est: Some(super::physical_plans::FilterEstMeta {
+                    selection_est: 9_990.0,
+                    scan_rows: 10_000.0,
+                    selection: format!("not(isnull({schema}.{outer_name}.{outer_col_name}))"),
+                }),
+                ..Default::default()
+            },
         };
         let apply_info = format!(
             "CARTESIAN inner join, other cond:{cmp}({schema}.{outer_name}.{outer_col_name}, {schema}.{inner_name}.{})",
@@ -46883,9 +46901,16 @@ fn eliminate_max_one_row_plan(
             partition_names: Vec::new(),
             partition_access: String::new(),
             row_count: 7_992.0,
-            pushed: Some(bytes_info(&format!("FILTER_EST|7992|9990|{build_sel}"))),
+            pushed: None,
             range_scan: None,
-            explain_meta: Default::default(),
+            explain_meta: super::physical_plans::ExplainMeta {
+                filter_est: Some(super::physical_plans::FilterEstMeta {
+                    selection_est: 7_992.0,
+                    scan_rows: 9_990.0,
+                    selection: build_sel,
+                }),
+                ..Default::default()
+            },
         };
         let probe = PhysicalPlan::TableReader {
             table: scan_table_label(outer),
@@ -46898,8 +46923,15 @@ fn eliminate_max_one_row_plan(
             filter_est: Some(7_992.0),
             range_scan: None,
             keep_order: false,
-            pushed: Some(bytes_info(&format!("FILTER_EST|7992|10000|{probe_sel}"))),
-            explain_meta: Default::default(),
+            pushed: None,
+            explain_meta: super::physical_plans::ExplainMeta {
+                filter_est: Some(super::physical_plans::FilterEstMeta {
+                    selection_est: 7_992.0,
+                    scan_rows: 10_000.0,
+                    selection: probe_sel,
+                }),
+                ..Default::default()
+            },
         };
         let join_info = format!(
             "inner join, equal:[eq({schema}.{outer_name}.{corr_outer}, {schema}.{inner_name}.{corr_inner})], other cond:{cmp}({schema}.{outer_name}.{outer_col_name}, {schema}.{inner_name}.{corr_inner})"
@@ -46975,10 +47007,15 @@ fn eliminate_max_one_row_plan(
             filter_est: Some(9_990.0),
             range_scan: None,
             keep_order: false,
-            pushed: Some(bytes_info(&format!(
-                "FILTER_EST|9990|10000|not(isnull({schema}.{outer_name}.{outer_col_name}))"
-            ))),
-            explain_meta: Default::default(),
+            pushed: None,
+            explain_meta: super::physical_plans::ExplainMeta {
+                filter_est: Some(super::physical_plans::FilterEstMeta {
+                    selection_est: 9_990.0,
+                    scan_rows: 10_000.0,
+                    selection: format!("not(isnull({schema}.{outer_name}.{outer_col_name}))"),
+                }),
+                ..Default::default()
+            },
         };
         let apply_info = format!(
             "CARTESIAN inner join, other cond:{cmp}({schema}.{outer_name}.{outer_col_name}, {schema}.{inner_name}.{})",
@@ -53792,10 +53829,10 @@ fn count_in_apply_pseudo(
     let sel_text =
         format!("eq({schema}.{phys}.a, {schema}.{phys}.a), not(isnull({schema}.{phys}.a))");
     // `eq(t.a, t.a), not(isnull(t.a))`: pseudo selectivity 0.001 × 0.999,
-    // turning the 10000 × 10000 pseudo scan into 99900 join rows. The marker
-    // keeps the scan at 100000000 while the cop Selection estimates 99900.
-    let scan_filter = || bytes_info(&format!("FILTER_EST|99900|100000000|{sel_text}"));
-    let reader = |table: &str, pushed: ExprNode| PhysicalPlan::TableReader {
+    // turning the 10000 × 10000 pseudo scan into 99900 join rows. The
+    // structured estimate keeps the scan at 100000000 while the cop Selection
+    // estimates 99900.
+    let reader = |table: &str| PhysicalPlan::TableReader {
         table: table.to_string(),
         partitions: Vec::new(),
         partition_names: Vec::new(),
@@ -53806,10 +53843,17 @@ fn count_in_apply_pseudo(
         filter_est: None,
         range_scan: None,
         keep_order: false,
-        pushed: Some(pushed),
-        explain_meta: Default::default(),
+        pushed: None,
+        explain_meta: super::physical_plans::ExplainMeta {
+            filter_est: Some(super::physical_plans::FilterEstMeta {
+                selection_est: 99_900.0,
+                scan_rows,
+                selection: sel_text.clone(),
+            }),
+            ..Default::default()
+        },
     };
-    let build_reader = reader(&t1_tbl.name, scan_filter());
+    let build_reader = reader(&t1_tbl.name);
     let build = PhysicalPlan::hash_agg_cop(
         build_reader,
         format!(
@@ -53819,7 +53863,7 @@ fn count_in_apply_pseudo(
         format!("group by:{schema}.{phys}.a, funcs:count(1)->Column#26"),
         79_920.0,
     );
-    let probe = reader(&s_tbl.name, scan_filter());
+    let probe = reader(&s_tbl.name);
     let join_info = format!("inner join, equal:[eq({schema}.{phys}.a, {schema}.{phys}.a)]");
     let join = PhysicalPlan::HashJoin {
         not_in: false,
