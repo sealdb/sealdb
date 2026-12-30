@@ -75,3 +75,8 @@
 
 - `SemiSpec.explain_info`、shaped `HashJoin.join_info` 与 shaped `MergeJoin.info` 接管半连接/CARTESIAN 展示文本；`HashJoin.on`/`MergeJoin.on` 不再携带展示 Bytes（执行语义保持不变）。
 - 仍 open：`pushed` 标记家族、`PhysicalPlan` 展示字段与 `StarOrderProjection` 外移、`Serialize` 清理。
+
+### 第三批 a：IndexLookUpReader 前缀索引元数据结构化（2026-12-30）
+
+- `physical_plans.rs` 新增 `ExplainMeta { prefix_index: bool }` 结构化展示侧车（`#[serde(skip)]`），挂在 `PhysicalPlan::IndexLookUpReader.explain_meta`；`PREFIX_INDEX|` pushed 哨兵迁入 `explain_meta.prefix_index`，`planbuilder::mark_prefix_lookup` 不再写标记，`explain.rs` 直接读取结构字段；`explain_marker.rs` 删除 `PrefixIndex` 变体（现 18 变体）。
+- 仍 open：其余 `pushed` 标记家族、`PhysicalPlan` 展示字段与 `StarOrderProjection` 外移、`Serialize` 清理。

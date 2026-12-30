@@ -1003,6 +1003,7 @@ fn push_into(
                                 .collect(),
                         ),
                     ),
+                    explain_meta: Default::default(),
                 },
                 residual,
             )

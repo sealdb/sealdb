@@ -9598,6 +9598,7 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
             push_down,
             handle_offsets,
             pushed,
+            explain_meta,
         } => PhysicalPlan::IndexLookUpReader {
             table,
             index,
@@ -9616,6 +9617,7 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
             push_down,
             handle_offsets,
             pushed,
+            explain_meta,
         },
         PhysicalPlan::IndexReader {
             table,
@@ -9723,6 +9725,7 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
             push_down: _,
             handle_offsets: _,
             pushed,
+            explain_meta,
         } => {
             let range_scan = range_scan.map(|mut range| {
                 range.keep_order = true;
@@ -9772,6 +9775,7 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
                 push_down: false,
                 handle_offsets: Vec::new(),
                 pushed,
+                explain_meta,
             }
         }
         // A dirty read wraps the ordered index read in a `UnionScan`; the
@@ -10646,6 +10650,7 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
                 push_down,
                 handle_offsets,
                 pushed,
+                explain_meta,
             } if !sel.starts_with("PROBE_LIMIT|")
                 && !sel.is_empty()
                 && !selection_info
@@ -10683,6 +10688,7 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
                         push_down,
                         handle_offsets,
                         pushed,
+                        explain_meta,
                     }),
                 }
             }
@@ -10724,6 +10730,7 @@ fn absorb_limit_into_pushdown_lookup(plan: PhysicalPlan) -> PhysicalPlan {
                 push_down,
                 handle_offsets,
                 pushed,
+                explain_meta,
             } if selection_info
                     .as_deref()
                     .is_none_or(|sel| !sel.starts_with("LIMIT|"))
@@ -10793,6 +10800,7 @@ fn absorb_limit_into_pushdown_lookup(plan: PhysicalPlan) -> PhysicalPlan {
                     push_down,
                     handle_offsets,
                     pushed,
+                    explain_meta,
                 };
                 PhysicalPlan::Limit {
                     offset,
@@ -11330,6 +11338,7 @@ fn apply_limit_scan_scale(
                     push_down,
                     handle_offsets,
                     pushed,
+                    explain_meta,
                 } if range.rows > 0.0 => {
                     // TiDB `AdjustRowCountForIndexScanByLimit` sizes the
                     // analyzed index range from the range's own selectivity:
@@ -11358,6 +11367,7 @@ fn apply_limit_scan_scale(
                         push_down,
                         handle_offsets,
                         pushed,
+                        explain_meta,
                     }
                 }
                 other => other,
@@ -11622,6 +11632,7 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
             push_down,
             handle_offsets,
             pushed,
+            explain_meta,
         } => PhysicalPlan::IndexLookUpReader {
             table,
             index,
@@ -11641,6 +11652,7 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
             push_down,
             handle_offsets,
             pushed,
+            explain_meta,
         },
         PhysicalPlan::Selection {
             child,
@@ -11824,6 +11836,7 @@ fn scale_reader_by_limit(
             push_down,
             handle_offsets,
             pushed,
+            explain_meta,
         } => {
             // An embedded `LIMIT` already shaped the lookup (`limit embedded`).
             if selection_info
@@ -11845,6 +11858,7 @@ fn scale_reader_by_limit(
                     push_down,
                     handle_offsets,
                     pushed,
+                    explain_meta,
                 };
             }
             let Some(mut range) = range_scan else {
@@ -11883,6 +11897,7 @@ fn scale_reader_by_limit(
                     push_down,
                     handle_offsets,
                     pushed,
+                    explain_meta,
                 };
             };
             if !range.pseudo {
@@ -11901,6 +11916,7 @@ fn scale_reader_by_limit(
                     push_down,
                     handle_offsets,
                     pushed,
+                    explain_meta,
                 };
             }
             let Some(index_info) = info
@@ -11923,6 +11939,7 @@ fn scale_reader_by_limit(
                     push_down,
                     handle_offsets,
                     pushed,
+                    explain_meta,
                 };
             };
             let Some(access) =
@@ -11943,6 +11960,7 @@ fn scale_reader_by_limit(
                     push_down,
                     handle_offsets,
                     pushed,
+                    explain_meta,
                 };
             };
             let access_rows = access.range.rows;
@@ -11962,6 +11980,7 @@ fn scale_reader_by_limit(
                     push_down,
                     handle_offsets,
                     pushed,
+                    explain_meta,
                 };
             }
             let keys = index_key_column_names(info, index_info);
@@ -12017,6 +12036,7 @@ fn scale_reader_by_limit(
                 push_down,
                 handle_offsets,
                 pushed,
+                explain_meta,
             }
         }
         // Covering keep-order IndexFullScan + residual Selection under LIMIT:
@@ -27413,6 +27433,7 @@ fn index_reader_or_lookup(
             push_down,
             handle_offsets,
             pushed: None,
+            explain_meta: Default::default(),
         }
     }
 }
@@ -33217,6 +33238,7 @@ fn with_pushed(plan: PhysicalPlan, pushed: Option<ExprNode>) -> PhysicalPlan {
             push_down,
             handle_offsets,
             pushed,
+            explain_meta,
         } => PhysicalPlan::IndexLookUpReader {
             table,
             index,
@@ -33232,6 +33254,7 @@ fn with_pushed(plan: PhysicalPlan, pushed: Option<ExprNode>) -> PhysicalPlan {
             push_down,
             handle_offsets,
             pushed,
+            explain_meta,
         },
         other => other,
     }
@@ -46742,6 +46765,7 @@ fn eliminate_max_one_row_plan(
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: None,
+            explain_meta: Default::default(),
         };
         let max1 = PhysicalPlan::Projection {
             exprs: vec!["MAXONEROW".into()],
@@ -47281,6 +47305,7 @@ fn correlated_sum_ilp_apply_plan(
         push_down: true,
         handle_offsets,
         pushed,
+        explain_meta: Default::default(),
     };
     let probe = PhysicalPlan::hash_agg_cop(
         lookup,
@@ -47965,6 +47990,7 @@ fn temp_table_ordered_lookup_plan(
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: Some(bytes_info("KEEP_ORDER")),
+        explain_meta: Default::default(),
     };
     let union_scan = PhysicalPlan::UnionScan {
         info: super::explain::explain_union_scan_filter(&table_label, selection),
@@ -48194,6 +48220,7 @@ fn scalar_order_limit_apply_plan(
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: Some(range_push(&range)),
+            explain_meta: Default::default(),
         };
         PhysicalPlan::TopN {
             child: Box::new(lookup),
@@ -48219,6 +48246,7 @@ fn scalar_order_limit_apply_plan(
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: Some(range_push(&range)),
+            explain_meta: Default::default(),
         };
         PhysicalPlan::Projection {
             exprs: info
@@ -49441,6 +49469,7 @@ fn inl_join_hint_plan(
                 push_down: false,
                 handle_offsets: Vec::new(),
                 pushed: None,
+                explain_meta: Default::default(),
             }
         };
         // A predicate the coprocessor cannot evaluate filters the lookup's
@@ -51845,6 +51874,7 @@ fn topn_outer_join_index_plan(
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
+        explain_meta: Default::default(),
     };
     let mid_reader = PhysicalPlan::IndexLookUpReader {
         table: mid_alias.clone(),
@@ -51869,6 +51899,7 @@ fn topn_outer_join_index_plan(
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
+        explain_meta: Default::default(),
     };
     let right_reader = PhysicalPlan::IndexReader {
         table: right_alias.clone(),
@@ -52192,6 +52223,7 @@ fn global_index_join_plan(
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: Some(range_push(&range_info)),
+            explain_meta: Default::default(),
         }
     };
     let inner_reader = if covering {
@@ -54060,6 +54092,7 @@ fn count_in_apply_index_join_pseudo(
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: None,
+            explain_meta: Default::default(),
         }
     };
     let join_est = if covered { 125_000.0 } else { 124_875.0 };
@@ -57414,6 +57447,7 @@ fn pin_global_partition_read(
             push_down,
             handle_offsets,
             pushed,
+            explain_meta,
         } => {
             let global = info
                 .indices
@@ -57454,6 +57488,7 @@ fn pin_global_partition_read(
                 push_down,
                 handle_offsets,
                 pushed,
+                explain_meta,
             }
         }
         PhysicalPlan::IndexReader {
@@ -60229,6 +60264,7 @@ fn set_lookup_partial_marker(plan: PhysicalPlan, marker: String) -> PhysicalPlan
             push_down,
             handle_offsets,
             pushed: _,
+            explain_meta,
         } => PhysicalPlan::IndexLookUpReader {
             table,
             index,
@@ -60244,6 +60280,7 @@ fn set_lookup_partial_marker(plan: PhysicalPlan, marker: String) -> PhysicalPlan
             push_down,
             handle_offsets,
             pushed: Some(bytes_info(&marker)),
+            explain_meta,
         },
         PhysicalPlan::Selection {
             child,
@@ -60294,10 +60331,13 @@ fn set_lookup_partial_marker(plan: PhysicalPlan, marker: String) -> PhysicalPlan
     }
 }
 
-fn mark_prefix_lookup(plan: PhysicalPlan) -> PhysicalPlan {
+fn mark_prefix_lookup(mut plan: PhysicalPlan) -> PhysicalPlan {
     match plan {
         PhysicalPlan::IndexLookUpReader { pushed: None, .. } => {
-            set_lookup_partial_marker(plan, "PREFIX_INDEX|".to_string())
+            if let PhysicalPlan::IndexLookUpReader { explain_meta, .. } = &mut plan {
+                explain_meta.prefix_index = true;
+            }
+            plan
         }
         PhysicalPlan::IndexLookUpReader {
             pushed: Some(ref p),
@@ -60536,6 +60576,7 @@ fn ordered_index_plan(
         push_down,
         handle_offsets,
         pushed,
+        explain_meta,
     } = plan
     else {
         return plan;
@@ -60559,6 +60600,7 @@ fn ordered_index_plan(
             push_down,
             handle_offsets,
             pushed,
+            explain_meta,
         };
     }
     let (push_down, handle_offsets) =
@@ -60583,6 +60625,7 @@ fn ordered_index_plan(
         } else {
             pushed
         },
+        explain_meta,
     }
 }
 

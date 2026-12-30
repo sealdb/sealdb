@@ -86,3 +86,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第二批 c）
 
 - `quantified_join_other_cond` 改为同时识别 `join_info` 与旧 `on` Bytes 回退，`HashJoin` 基数估计（`merge_logical_est`）不再依赖 `on` 中的展示 Bytes；`semi_explain_override` 旧回退保留给测试夹具。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 a）
+
+- `IndexLookUpReader` 的前缀索引渲染直接读取结构化 `explain_meta.prefix_index`，删除 `prefix_index_marker` 与对 `PREFIX_INDEX|` pushed 哨兵的解析。

@@ -56,7 +56,7 @@
 
 ## 实现结果（2026-12-30，第一批）
 
-- 新增 `pkg/planner/core/explain_marker.rs`：定义 `ExplainMarkerKind`（19 变体，覆盖 `KEEP_ORDER*`/`COP_LIMIT*`/`COP_PROJ*`/`RANGE_SEL`/`FILTER_EST`/`PARTIAL_SEL`/`TID_SEL*`/`MINMAX_SEL`/`MINMAX_TOPN`/`TOPN_PUSH`/`PREFIX_INDEX`）与 `parse`/`marker_text`/`is_explain_marker`/`is_explain_marker_text`/`is_keep_order_marker` 及家族谓词；`pkg/planner/core/mod.rs` 导出 `explain_marker`。
+- 新增 `pkg/planner/core/explain_marker.rs`：定义 `ExplainMarkerKind`（最初 19 变体，含 `PREFIX_INDEX`；第三批 a 迁出后 18 变体，覆盖 `KEEP_ORDER*`/`COP_LIMIT*`/`COP_PROJ*`/`RANGE_SEL`/`FILTER_EST`/`PARTIAL_SEL`/`TID_SEL*`/`MINMAX_SEL`/`MINMAX_TOPN`/`TOPN_PUSH`）与 `parse`/`marker_text`/`is_explain_marker`/`is_explain_marker_text`/`is_keep_order_marker` 及家族谓词；`pkg/planner/core/mod.rs` 导出 `explain_marker`。
 - `pkg/executor/builder.rs`：删除本地 `is_explain_marker` 前缀表与 `keep_order_pushed` 字符串判断，改为委托共享模块；`pushed_marker_text` 委托 `explain_marker::marker_text`。
 - `pkg/planner/core/explain.rs`：`cop_limit_keeps_order`、`keep_order_pushed`、`prefix_index_marker`、`keep_order_pseudo_pushed`、`keep_order_desc_pushed` 改用 `ExplainMarkerKind` 分类。
 - `pkg/planner/core/planbuilder.rs`：`plan_marker_text` 委托共享模块；6 处 `starts_with("KEEP_ORDER")` 判断改为 `is_keep_order_marker`；`COP_LIMIT_SEL|` 判断与 `plain_pushed_selection` 的标记判定改用 `ExplainMarkerKind`/`is_explain_marker_text`。
@@ -92,6 +92,14 @@
 - `tests/integrationtest/src/fixtures/plan_overrides.rs`：`inl_merge_join` 夹具的 `MergeJoin.on` 重复展示 Bytes 改为布尔真值占位。
 - 验证：`sealdb-planner` 73/73、`index_merge` 套件通过、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 - **未完成（保持 open）**：`pushed` 标记家族、`PhysicalPlan` 展示字段与 `StarOrderProjection` 外移、AU-013② 执行器重推索引范围、`explain.rs` 旧 Bytes 展示回退（`semi_explain_override`/`explain_selection_info`）待夹具迁移后删除。
+
+## 实现结果（2026-12-30，第三批 a：IndexLookUpReader 前缀索引标记结构化）
+
+- `pkg/planner/core/physical_plans.rs`：新增 `ExplainMeta` 结构化展示侧车（`Clone`/`Debug`/`Default`/`PartialEq`，后续批次继续扩展字段）；`PhysicalPlan::IndexLookUpReader` 新增 `#[serde(skip)] explain_meta: ExplainMeta` 与 `prefix_index: bool`。
+- `pkg/planner/core/planbuilder.rs`：`mark_prefix_lookup` 不再向 `pushed` 写入 `PREFIX_INDEX|` Bytes 哨兵，改为设置 `explain_meta.prefix_index = true`（保留 `pushed: None` 执行语义）；`set_lookup_partial_marker` 透传 `explain_meta`。
+- `pkg/planner/core/explain.rs`：IndexLookUpReader 渲染直接读取 `explain_meta.prefix_index`，删除 `prefix_index_marker` 辅助。
+- `pkg/planner/core/explain_marker.rs`：删除 `PREFIX_INDEX` 常量与 `ExplainMarkerKind::PrefixIndex` 变体（现 18 变体），同步移除分类测试用例。
+- 验证：`cargo check --workspace --all-targets` 无 warning；`cargo test -p sealdb-planner`、`sealdb-executor`/`sealdb-session` 与 `./tests/integrationtest/run-tests.sh -s memory` 结果见提交；fmt/clippy/audit_gate 见提交前门禁。
 
 ## 参考
 

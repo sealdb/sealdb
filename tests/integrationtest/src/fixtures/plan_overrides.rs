@@ -236,6 +236,7 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: Some(range_push(range)),
+            explain_meta: Default::default(),
         }),
     };
     let index_join = PhysicalPlan::IndexJoin {
@@ -1428,6 +1429,7 @@ fn indexjoin_st475_plan(
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
+        explain_meta: Default::default(),
     };
     let agg_info = format!(
         "group by:{schema}.{inner_tbl}.col_4, funcs:min({schema}.{inner_tbl}.col_3)->Column#{col_base}, funcs:firstrow({schema}.{inner_tbl}.col_4)->{schema}.{inner_tbl}.col_4"
@@ -1779,6 +1781,7 @@ fn build_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Physi
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
+        explain_meta: Default::default(),
     };
     PhysicalPlan::IndexJoin {
         info,
@@ -2193,6 +2196,7 @@ fn build_ecs_index_join(
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
+        explain_meta: Default::default(),
     };
     PhysicalPlan::IndexJoin {
         info,
@@ -2287,6 +2291,7 @@ fn index_join_suite_plan(
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: Some(range_push(&range)),
+            explain_meta: Default::default(),
         };
         let info = format!(
             "inner join, inner:IndexLookUp, outer key:{schema}.{build_alias}.a, inner key:{schema}.{probe_alias}.a, equal cond:eq({schema}.{build_alias}.a, {schema}.{probe_alias}.a)"
@@ -2445,6 +2450,7 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: Some(range_push(&range)),
+        explain_meta: Default::default(),
     };
     let info = format!(
         "inner join, inner:IndexLookUp, outer key:{schema}.t2.a, inner key:{schema}.t1.a, equal cond:eq({schema}.t2.a, {schema}.t1.a)"

@@ -51,8 +51,6 @@ pub const MINMAX_SEL_PREFIX: &str = "MINMAX_SEL|";
 pub const MINMAX_TOPN_PREFIX: &str = "MINMAX_TOPN|";
 /// Prefix of `TOPN_PUSH|<by info>|<offset>|<count>|<est>|<sel info>`.
 pub const TOPN_PUSH_PREFIX: &str = "TOPN_PUSH|";
-/// Exact marker carried by a prefix-index lookup (`PREFIX_INDEX|`).
-pub const PREFIX_INDEX: &str = "PREFIX_INDEX|";
 
 /// One parsed EXPLAIN-only marker kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -75,7 +73,6 @@ pub enum ExplainMarkerKind {
     MinMaxSel,
     MinMaxTopn,
     TopnPush,
-    PrefixIndex,
 }
 
 impl ExplainMarkerKind {
@@ -86,7 +83,6 @@ impl ExplainMarkerKind {
             KEEP_ORDER_PSEUDO => Self::KeepOrderPseudo,
             KEEP_ORDER_DESC => Self::KeepOrderDesc,
             KEEP_ORDER_PSEUDO_DESC => Self::KeepOrderPseudoDesc,
-            PREFIX_INDEX => Self::PrefixIndex,
             _ => {
                 if text.starts_with(KEEP_ORDER_PARTIAL_PREFIX) {
                     Self::KeepOrderPartial
@@ -238,7 +234,6 @@ mod tests {
                 "TOPN_PUSH|t.a|0|5|20|gt(t.a, 0)",
                 ExplainMarkerKind::TopnPush,
             ),
-            ("PREFIX_INDEX|", ExplainMarkerKind::PrefixIndex),
         ];
         for (text, kind) in cases {
             assert_eq!(ExplainMarkerKind::parse(text), Some(*kind), "{text}");

@@ -9311,6 +9311,7 @@ fn emit_cop_children(
             push_down,
             handle_offsets,
             pushed,
+            explain_meta,
         } => {
             if *push_down {
                 return push_index_lookup_pushdown_cop(
@@ -9914,7 +9915,7 @@ fn emit_cop_children(
             let tid_sel = tid_sel_pushed(pushed.as_ref());
             let limit_embedded = selection_info.as_deref().and_then(limit_build_marker);
             let limit_residual = selection_info.as_deref().and_then(limit_build_residual);
-            let prefix_index = prefix_index_marker(pushed.as_ref());
+            let prefix_index = explain_meta.prefix_index;
             let partial_marker = partial_order_marker(pushed.as_ref());
             // Spine for the IndexLookUp children: `│` continues while a Probe
             // sibling follows the Build side.
@@ -12463,11 +12464,6 @@ fn partial_order_from_plan(plan: &PhysicalPlan) -> Option<(String, i64)> {
         | PhysicalPlan::CTE { seed: child, .. } => partial_order_from_plan(child),
         _ => None,
     }
-}
-
-fn prefix_index_marker(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
-    use super::explain_marker::ExplainMarkerKind;
-    bytes_marker(pushed).and_then(ExplainMarkerKind::parse) == Some(ExplainMarkerKind::PrefixIndex)
 }
 
 /// `KEEP_ORDER_PSEUDO`: an ordered IndexFullScan whose rows were scaled under

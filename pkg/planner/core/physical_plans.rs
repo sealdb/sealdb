@@ -3,6 +3,17 @@ use sealdb_parser::ast::ExprNode;
 use sealdb_parser::ast::SetOprType;
 use serde::Serialize;
 
+/// Structured EXPLAIN-only metadata carried beside execution fields
+/// (ADR-0014). Fields here are never read by execution; they replace the
+/// legacy `Value(Bytes("<PREFIX>…"))` display sentinels incrementally.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExplainMeta {
+    /// Prefix-index lookup: `IndexLookUpReader` over a prefix index renders
+    /// `keep order:false` instead of `pushed:…` and skips build-side TopN
+    /// (formerly the pushed `PREFIX_INDEX|` marker).
+    pub prefix_index: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub enum DdlKind {
     CreateDatabase,
@@ -344,6 +355,9 @@ pub enum PhysicalPlan {
         handle_offsets: Vec<u32>,
         #[serde(skip)]
         pushed: Option<ExprNode>,
+        /// Structured EXPLAIN-only metadata (ADR-0014).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     IndexReader {
         table: String,
