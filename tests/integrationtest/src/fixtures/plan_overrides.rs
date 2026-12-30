@@ -345,6 +345,7 @@ fn hash_join_hint_plan(
             row_count: 9_990.0,
             pushed: Some(bytes_info("KEEP_ORDER")),
             range_scan: None,
+            explain_meta: Default::default(),
         };
         let probe_sel = format!("not(isnull({schema}.s.a))");
         let probe = PhysicalPlan::IndexReader {
@@ -359,6 +360,7 @@ fn hash_join_hint_plan(
                 "RANGE_SEL|{probe_sel}|decided by [eq({schema}.s.a, {schema}.t.a)]"
             ))),
             range_scan: None,
+            explain_meta: Default::default(),
         };
         let info = format!(
             "IndexHashJoin|inner join, inner:IndexReader, outer key:{schema}.t.a, inner key:{schema}.s.a, equal cond:eq({schema}.t.a, {schema}.s.a)"
@@ -391,6 +393,7 @@ fn hash_join_hint_plan(
         row_count: 64.0,
         pushed: Some(bytes_info(&format!("RANGE_SEL|{probe_sel}|{range}"))),
         range_scan: None,
+        explain_meta: Default::default(),
     };
     let build_t = || PhysicalPlan::TableReader {
         table: "t".into(),
@@ -425,6 +428,7 @@ fn hash_join_hint_plan(
                 "KEEP_ORDER_SEL|not(isnull({schema}.s.b))"
             ))),
             range_scan: None,
+            explain_meta: Default::default(),
         };
         let join = PhysicalPlan::MergeJoin {
             est_rows: None,
@@ -492,6 +496,7 @@ fn index_lookup_join_suite_plan(
             row_count: 10_000.0,
             pushed: None,
             range_scan: None,
+            explain_meta: Default::default(),
         };
         let probe_sel = format!("not(isnull({schema}.t2.a))");
         let range = format!("decided by [eq({schema}.t2.a, {schema}.t1.a)]");
@@ -508,6 +513,7 @@ fn index_lookup_join_suite_plan(
             row_count: 12_500.0,
             pushed: Some(bytes_info(&format!("RANGE_SEL|{probe_sel}|{range}"))),
             range_scan: None,
+            explain_meta: Default::default(),
         };
         let info = format!(
             "left outer join, inner:IndexReader, outer key:{schema}.t1.a, \
@@ -665,6 +671,7 @@ fn indexjoin_idx_reader(
         row_count: est,
         pushed,
         range_scan: range,
+        explain_meta: Default::default(),
     }
 }
 
@@ -2406,6 +2413,7 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
             row_count: 12_500.0,
             pushed: Some(range_push(&range)),
             range_scan: None,
+            explain_meta: Default::default(),
         };
         let info = format!(
             "semi join, inner:IndexReader, outer key:{schema}.t1.a, inner key:{schema}.t2.a, equal cond:eq({schema}.t1.a, {schema}.t2.a)"
@@ -2429,6 +2437,7 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
             row_count: 10_000.0,
             pushed: None,
             range_scan: None,
+            explain_meta: Default::default(),
         },
         format!("group by:{schema}.t2.a, funcs:firstrow({schema}.t2.a)->{schema}.t2.a"),
         "",

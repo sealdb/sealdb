@@ -5487,6 +5487,7 @@ impl PlanBuilder {
             row_count: index_rows,
             pushed: Some(bytes_info("KEEP_ORDER")),
             range_scan: None,
+            explain_meta: Default::default(),
         };
         let mut right_plan = PhysicalPlan::table_reader_parts(
             join.right.name.clone(),
@@ -9208,6 +9209,7 @@ fn merge_join_ordered_index_side(
         row_count: effective_rows,
         pushed: Some(bytes_info("KEEP_ORDER_PSEUDO")),
         range_scan: None,
+        explain_meta: Default::default(),
     })
 }
 
@@ -9629,6 +9631,7 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
             row_count,
             pushed,
             range_scan,
+            explain_meta,
         } => PhysicalPlan::IndexReader {
             table,
             index,
@@ -9642,6 +9645,7 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
                 range.keep_order_desc = true;
                 range
             }),
+            explain_meta,
         },
         PhysicalPlan::Projection {
             exprs,
@@ -9671,6 +9675,7 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
             row_count,
             pushed,
             range_scan,
+            explain_meta,
         } => {
             let range_scan = range_scan.map(|mut range| {
                 range.keep_order = true;
@@ -9708,6 +9713,7 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
                 row_count,
                 pushed,
                 range_scan,
+                explain_meta,
             }
         }
         PhysicalPlan::IndexLookUpReader {
@@ -10386,6 +10392,7 @@ fn rewrite_lateral_probe_to_index(
             keep_order: spec.keep_order,
             keep_order_desc: false,
         }),
+        explain_meta: Default::default(),
     };
     let new_child = if spec.keep_order {
         PhysicalPlan::Limit {
@@ -11125,6 +11132,7 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
             row_count,
             range_scan,
             pushed,
+            explain_meta,
         } if pushed.is_none()
             || pushed
                 .as_ref()
@@ -11134,24 +11142,32 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
             // cop `Limit` still prints `IndexFullScan keep order:true`.
             // A keep-order IndexRangeScan carries the flag on `range_scan`
             // rather than a `KEEP_ORDER` pushed marker.
-            // `KEEP_ORDER_SEL|<sel>` becomes `COP_LIMIT_SEL|…` so the residual
-            // filter stays a cop `Selection` under the pushed Limit.
+            // `KEEP_ORDER_SEL|<sel>` becomes a structured cop-limit Selection
+            // so the residual filter stays a cop `Selection` under the Limit.
             let keeps_order = pushed
                 .as_ref()
                 .is_some_and(super::explain_marker::is_keep_order_marker)
                 || range_scan.as_ref().is_some_and(|range| range.keep_order);
-            let marker = if let Some(sel) = pushed
+            let cop_limit = if let Some(sel) = pushed
                 .as_ref()
                 .and_then(plan_marker_text)
                 .and_then(|marker| marker.strip_prefix("KEEP_ORDER_SEL|"))
             {
                 let sel_est = (count as f64).min(row_count);
                 let limit_est = sel_est;
-                format!("COP_LIMIT_SEL|{sel_est}|{limit_est}|0|{count}|{sel}")
-            } else if keeps_order {
-                format!("COP_LIMIT|0|{count}|KEEP_ORDER")
+                super::physical_plans::CopLimitMeta::Selection {
+                    sel_est,
+                    limit_est,
+                    offset: 0,
+                    count,
+                    sel_info: sel.to_string(),
+                }
             } else {
-                format!("COP_LIMIT|0|{count}")
+                super::physical_plans::CopLimitMeta::Limit {
+                    offset: 0,
+                    count,
+                    keep_order: keeps_order,
+                }
             };
             Ok(PhysicalPlan::IndexReader {
                 table,
@@ -11162,7 +11178,11 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
                 partition_access,
                 row_count,
                 range_scan,
-                pushed: Some(bytes_info(&marker)),
+                pushed: None,
+                explain_meta: super::physical_plans::ExplainMeta {
+                    cop_limit: Some(cop_limit),
+                    ..explain_meta
+                },
             })
         }
         // Trivial SELECT-list Projection sits between Limit and the reader in
@@ -11606,6 +11626,7 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
             row_count,
             pushed,
             range_scan,
+            explain_meta,
         } => PhysicalPlan::IndexReader {
             table,
             index,
@@ -11616,6 +11637,7 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
             row_count: row_count * factor,
             pushed,
             range_scan: range_scan.map(|range| scale_range_rows(range, factor)),
+            explain_meta,
         },
         PhysicalPlan::IndexLookUpReader {
             table,
@@ -12053,6 +12075,7 @@ fn scale_reader_by_limit(
             row_count,
             pushed,
             range_scan: None,
+            explain_meta,
         } => {
             let access_rows = total.max(row_count);
             if access_rows <= 0.0 || filtered <= 0.0 {
@@ -12066,6 +12089,7 @@ fn scale_reader_by_limit(
                     row_count,
                     pushed,
                     range_scan: None,
+                    explain_meta,
                 };
             }
             let scan = (expected * access_rows / filtered).min(access_rows);
@@ -12079,6 +12103,7 @@ fn scale_reader_by_limit(
                 row_count: scan,
                 pushed,
                 range_scan: None,
+                explain_meta,
             }
         }
         other => other,
@@ -12359,6 +12384,7 @@ fn rewrite_ordered_union_explain_arms(
             row_count: *row_count,
             pushed: None,
             range_scan: None,
+            explain_meta: Default::default(),
         };
     }
     let t1_c3 = tidb_scalar_explain_for_table(&first.fields[1].expr, true, from1.resolve_name());
@@ -27416,6 +27442,7 @@ fn index_reader_or_lookup(
             row_count: 10_000.0,
             pushed: None,
             range_scan: None,
+            explain_meta: Default::default(),
         }
     } else {
         PhysicalPlan::IndexLookUpReader {
@@ -32028,6 +32055,7 @@ fn group_by_index_plan(
                 row_count: table_row_count(stats, from, current_db),
                 pushed: None,
                 range_scan: None,
+                explain_meta: Default::default(),
             };
             return Some(set_index_range_keep_order(reader));
         }
@@ -32368,6 +32396,7 @@ fn count_star_unique_join_plan(
         row_count: table_row_count(stats, from, current_db),
         pushed: None,
         range_scan: None,
+        explain_meta: Default::default(),
     };
     Some(PhysicalPlan::stream_agg(
         reader,
@@ -33211,6 +33240,7 @@ fn with_pushed(plan: PhysicalPlan, pushed: Option<ExprNode>) -> PhysicalPlan {
             partition_access,
             row_count,
             range_scan,
+            explain_meta,
             ..
         } => PhysicalPlan::IndexReader {
             table,
@@ -33222,6 +33252,7 @@ fn with_pushed(plan: PhysicalPlan, pushed: Option<ExprNode>) -> PhysicalPlan {
             row_count,
             range_scan,
             pushed,
+            explain_meta,
         },
         PhysicalPlan::IndexLookUpReader {
             table,
@@ -35927,6 +35958,7 @@ fn explain_rewrite_pushed(
                 row_count,
                 pushed,
                 range_scan,
+                explain_meta,
             } => PhysicalPlan::IndexReader {
                 table,
                 index,
@@ -35937,6 +35969,7 @@ fn explain_rewrite_pushed(
                 row_count,
                 range_scan,
                 pushed: pushed.as_ref().map(|p| rewrite_col_tables(p, tables)),
+                explain_meta,
             },
             PhysicalPlan::HashJoin {
                 est_rows,
@@ -42976,6 +43009,7 @@ fn rewrite_where_quantified_cmp(
         row_count: table_row_count(stats, inner_tbl, current_db),
         pushed: None,
         range_scan: None,
+        explain_meta: Default::default(),
     };
     // A SELECT-list scalar subquery is planned before the WHERE quantifier, so
     // its ids precede the quantifier aggregate's (and the cop partial lands
@@ -45190,6 +45224,7 @@ fn correlated_decided_index_topn(
             keep_order: false,
             keep_order_desc: false,
         }),
+        explain_meta: Default::default(),
     };
     PhysicalPlan::TopN {
         child: Box::new(reader),
@@ -45804,6 +45839,7 @@ fn scalar_order_limit_index_merge_apply_plan(
         row_count: 10_000.0,
         pushed: Some(bytes_info("KEEP_ORDER")),
         range_scan: None,
+        explain_meta: Default::default(),
     };
     let apply = PhysicalPlan::Apply {
         child: Box::new(build),
@@ -46835,6 +46871,7 @@ fn eliminate_max_one_row_plan(
             row_count: 7_992.0,
             pushed: Some(bytes_info(&format!("FILTER_EST|7992|9990|{build_sel}"))),
             range_scan: None,
+            explain_meta: Default::default(),
         };
         let probe = PhysicalPlan::TableReader {
             table: scan_table_label(outer),
@@ -46894,6 +46931,7 @@ fn eliminate_max_one_row_plan(
                 keep_order: false,
                 keep_order_desc: false,
             }),
+            explain_meta: Default::default(),
         };
         let max1 = PhysicalPlan::Projection {
             exprs: vec!["MAXONEROW".into()],
@@ -47688,6 +47726,7 @@ fn index_merge_correlated_avg_apply_plan(
                 keep_order: true,
                 keep_order_desc: false,
             }),
+            explain_meta: Default::default(),
         };
         let agg = PhysicalPlan::stream_agg(
             reader,
@@ -49042,6 +49081,7 @@ fn inl_join_hint_plan(
                 ExprNode::compose_cnf(outer_filter.clone())
             },
             range_scan: None,
+            explain_meta: Default::default(),
         }
     } else {
         // The outer side is planned like any single-table query: TiDB runs the
@@ -49455,6 +49495,7 @@ fn inl_join_hint_plan(
                 // index-side cop `Selection`.
                 pushed: ExprNode::compose_cnf(cop_preds.clone()),
                 range_scan: Some(scan_range),
+                explain_meta: Default::default(),
             }
         } else {
             PhysicalPlan::IndexLookUpReader {
@@ -51922,6 +51963,7 @@ fn topn_outer_join_index_plan(
             keep_order: false,
             keep_order_desc: false,
         }),
+        explain_meta: Default::default(),
     };
     let left_q = super::explain::explain_join_col(&left_key);
     let mid_q = super::explain::explain_join_col(&mid_key);
@@ -52209,6 +52251,7 @@ fn global_index_join_plan(
             row_count: est,
             pushed: Some(range_sel_push(&sel, &range_info)),
             range_scan: None,
+            explain_meta: Default::default(),
         }
     } else {
         PhysicalPlan::IndexLookUpReader {
@@ -53252,6 +53295,7 @@ fn try_outer_index_join(
             row_count: sel_per_probe * probe_cnt,
             pushed: Some(pushed),
             range_scan: None,
+            explain_meta: Default::default(),
         }
     } else {
         PhysicalPlan::TableReader {
@@ -53445,9 +53489,7 @@ fn push_ordered_join_limit(
         partition_names: Vec::new(),
         partition_access: String::new(),
         row_count: sel_est,
-        pushed: Some(bytes_info(&format!(
-            "COP_LIMIT_SEL|{sel_est}|{limit_est}|0|{count}|{sel_text}"
-        ))),
+        pushed: None,
         range_scan: Some(super::physical_plans::IndexScanRange {
             text: range.text.clone(),
             rows: scan_rows,
@@ -53457,6 +53499,16 @@ fn push_ordered_join_limit(
             keep_order: true,
             keep_order_desc: false,
         }),
+        explain_meta: super::physical_plans::ExplainMeta {
+            cop_limit: Some(super::physical_plans::CopLimitMeta::Selection {
+                sel_est,
+                limit_est,
+                offset: 0,
+                count,
+                sel_info: sel_text,
+            }),
+            ..Default::default()
+        },
     };
     let build = PhysicalPlan::Limit {
         offset: 0,
@@ -54071,6 +54123,7 @@ fn count_in_apply_index_join_pseudo(
             row_count: 100_000.0,
             pushed: Some(range_push(&decided)),
             range_scan: None,
+            explain_meta: Default::default(),
         }
     } else {
         PhysicalPlan::IndexLookUpReader {
@@ -54181,6 +54234,7 @@ fn count_in_apply_merge_join_analyzed(
             keep_order: true,
             keep_order_desc: false,
         }),
+        explain_meta: Default::default(),
     };
     let info = format!("inner join, left key:{schema}.{phys}.a, right key:{schema}.{phys}.a");
     let merge = PhysicalPlan::MergeJoin {
@@ -54262,6 +54316,7 @@ fn count_in_apply_stream_agg(
             keep_order: false,
             keep_order_desc: false,
         }),
+        explain_meta: Default::default(),
     };
     let agg = PhysicalPlan::stream_agg(
         reader,
@@ -54369,6 +54424,7 @@ fn count_in_apply_index_join_analyzed(
         row_count: outer_rows,
         pushed: Some(range_push(&idx_range)),
         range_scan: None,
+        explain_meta: Default::default(),
     };
     let t1_range = format!("decided by [{schema}.{phys}.a]");
     let t1_reader = PhysicalPlan::TableReader {
@@ -54442,6 +54498,7 @@ fn count_in_apply_hash_join_analyzed(
         row_count: join_rows,
         pushed: None,
         range_scan: None,
+        explain_meta: Default::default(),
     };
     let s_reader = PhysicalPlan::IndexReader {
         table: s_alias.to_string(),
@@ -54453,6 +54510,7 @@ fn count_in_apply_hash_join_analyzed(
         row_count: join_rows,
         pushed: Some(range_push(&idx_range)),
         range_scan: None,
+        explain_meta: Default::default(),
     };
     let join_info = format!("inner join, equal:[eq({schema}.{phys}.a, {schema}.{phys}.a)]");
     // HashJoin EXPLAIN prints right as (Build) and left as (Probe). TiDB builds
@@ -56364,6 +56422,7 @@ fn rewrite_dirty_hash_join_covering_index(
             row_count: est,
             pushed: None,
             range_scan: None,
+            explain_meta: Default::default(),
         };
         PhysicalPlan::UnionScan {
             info: String::new(),
@@ -57496,6 +57555,7 @@ fn pin_global_partition_read(
             row_count,
             pushed,
             range_scan,
+            explain_meta,
         } => {
             let global = info
                 .indices
@@ -57544,6 +57604,7 @@ fn pin_global_partition_read(
                 row_count,
                 pushed,
                 range_scan,
+                explain_meta,
             }
         }
         PhysicalPlan::Selection {
@@ -61291,18 +61352,19 @@ fn ordered_join_build(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
         return None;
     };
     let PhysicalPlan::IndexReader {
-        pushed: Some(pushed),
+        explain_meta,
         range_scan: Some(range),
         ..
     } = child.as_ref()
     else {
         return None;
     };
-    let marker = plan_marker_text(pushed)?;
-    (super::explain_marker::ExplainMarkerKind::parse(marker)
-        == Some(super::explain_marker::ExplainMarkerKind::CopLimitSel)
-        && range.keep_order)
-        .then_some(child.as_ref())
+    matches!(
+        explain_meta.cop_limit,
+        Some(super::physical_plans::CopLimitMeta::Selection { .. })
+    )
+    .then_some(range.keep_order.then_some(child.as_ref()))
+    .flatten()
 }
 
 fn plan_provides_order(

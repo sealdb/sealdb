@@ -12,6 +12,29 @@ pub struct ExplainMeta {
     /// `keep order:false` instead of `pushed:…` and skips build-side TopN
     /// (formerly the pushed `PREFIX_INDEX|` marker).
     pub prefix_index: bool,
+    /// Coprocessor `Limit` pushed into an `IndexReader` (formerly the pushed
+    /// `COP_LIMIT|…` / `COP_LIMIT_SEL|…` markers).
+    pub cop_limit: Option<CopLimitMeta>,
+}
+
+/// Structured form of a pushed cop `Limit` on an `IndexReader` (ADR-0014).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CopLimitMeta {
+    /// `Limit(Build)` over a plain index scan (`IndexFullScan` / range scan).
+    /// `keep_order` preserves the Window/MergeJoin index order.
+    Limit {
+        offset: u64,
+        count: u64,
+        keep_order: bool,
+    },
+    /// `Limit(Build)` over a cop `Selection` above an indexed range scan.
+    Selection {
+        sel_est: f64,
+        limit_est: f64,
+        offset: u64,
+        count: u64,
+        sel_info: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -380,6 +403,9 @@ pub enum PhysicalPlan {
         /// its estRows.
         #[serde(default)]
         range_scan: Option<IndexScanRange>,
+        /// Structured EXPLAIN-only metadata (ADR-0014).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     /// Union / intersection of partial index scans, then table lookup.
     /// TiDB `PhysicalIndexMergeReader` (EXPLAIN `type: union` / `type: intersection`).

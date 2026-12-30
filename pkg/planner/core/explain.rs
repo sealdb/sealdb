@@ -4881,14 +4881,7 @@ impl DotIds {
         };
         let reader = dot_scan_base(child.as_ref());
         let (scan_name, reader_name) = match reader {
-            PhysicalPlan::TableReader { pushed, .. }
-                if cop_limit_pushed(pushed.as_ref()).is_some() =>
-            {
-                ("TableFullScan", "TableReader")
-            }
-            PhysicalPlan::IndexReader { pushed, .. }
-                if cop_limit_pushed(pushed.as_ref()).is_some() =>
-            {
+            PhysicalPlan::IndexReader { explain_meta, .. } if explain_meta.cop_limit.is_some() => {
                 ("IndexFullScan", "IndexReader")
             }
             _ => return None,
@@ -7854,7 +7847,6 @@ fn emit_cop_children(
                             if pushed_is_bytes_info(filter)
                                 || range_pushed(Some(filter)).is_some()
                                 || range_sel_pushed(Some(filter)).is_some()
-                                || cop_limit_pushed(Some(filter)).is_some()
                                 || minmax_topn_pushed(Some(filter)).is_some()
                             {
                                 return None;
@@ -8327,7 +8319,7 @@ fn emit_cop_children(
                         est: sel_est,
                         task: scan_task,
                         access: String::new(),
-                        info: sel,
+                        info: sel.to_string(),
                     },
                     if under_bushy { cop_spine } else { &[] },
                 );
@@ -8395,7 +8387,7 @@ fn emit_cop_children(
                         est: sel_est,
                         task: scan_task,
                         access: String::new(),
-                        info: sel,
+                        info: sel.to_string(),
                     },
                     if under_bushy { cop_spine } else { &[] },
                 );
@@ -8503,6 +8495,7 @@ fn emit_cop_children(
             partition_access,
             pushed,
             range_scan,
+            explain_meta,
         } => {
             // Prefer static partition names (`partition:p0`); fall back to raw
             // ids only when names were never filled. GLOBAL `partition_access`
@@ -8539,7 +8532,7 @@ fn emit_cop_children(
             // pushed cop Limit (`TestLimitToCop`).
             if range_scan.is_none()
                 && let Some((sel_est, _limit_est, limit_offset, limit_count, sel)) =
-                    cop_limit_sel_pushed(pushed.as_ref())
+                    cop_limit_sel(explain_meta)
             {
                 let mut child_spine = spine.to_vec();
                 child_spine.push(!_parent_last);
@@ -8571,7 +8564,7 @@ fn emit_cop_children(
                         est: sel_est,
                         task: "cop[tikv]",
                         access: String::new(),
-                        info: sel,
+                        info: sel.to_string(),
                     },
                     &sel_spine,
                 );
@@ -8624,7 +8617,7 @@ fn emit_cop_children(
                             est: sel_est,
                             task: "cop[tikv]",
                             access: String::new(),
-                            info: sel,
+                            info: sel.to_string(),
                         },
                         &child_spine,
                     );
@@ -8682,7 +8675,7 @@ fn emit_cop_children(
                         est: sel_est,
                         task: "cop[tikv]",
                         access: String::new(),
-                        info: sel,
+                        info: sel.to_string(),
                     },
                     &child_spine,
                 );
@@ -8848,7 +8841,7 @@ fn emit_cop_children(
                     scan_spine.push(false);
                 }
                 if let Some((sel_est, _limit_est, limit_offset, limit_count, sel)) =
-                    cop_limit_sel_pushed(pushed.as_ref())
+                    cop_limit_sel(explain_meta)
                 {
                     // Ordered index read under a pushed build-side `LIMIT`: the
                     // residual filter stays a cop `Selection` between the cop
@@ -8879,7 +8872,7 @@ fn emit_cop_children(
                             est: sel_est,
                             task: "cop[tikv]",
                             access: String::new(),
-                            info: sel,
+                            info: sel.to_string(),
                         },
                         if under_bushy { cop_spine } else { &[] },
                     );
@@ -8897,8 +8890,7 @@ fn emit_cop_children(
                         },
                         if under_bushy { &scan_spine } else { &[] },
                     );
-                } else if let Some((limit_offset, limit_count)) = cop_limit_pushed(pushed.as_ref())
-                {
+                } else if let Some((limit_offset, limit_count, _)) = cop_limit_meta(explain_meta) {
                     // TiDB `PushLimitToCop` over a single index read: the scan
                     // only reads what the limit needs (`Limit → IndexRangeScan`).
                     let limit_est = limit_count as f64;
@@ -9058,10 +9050,10 @@ fn emit_cop_children(
                 .unwrap_or(1.0);
             let cop_owned = bushy_cop_spine(spine, scan_depth, under_bushy, _parent_last);
             let cop_spine = cop_owned.as_slice();
-            if let Some((limit_offset, limit_count)) = cop_limit_pushed(pushed.as_ref()) {
+            if let Some((limit_offset, limit_count, keeps_order)) = cop_limit_meta(explain_meta) {
                 // TiDB `PushLimitToCop` over a full index read:
                 // `Limit → IndexFullScan`.
-                if cop_limit_keeps_order(pushed.as_ref()) {
+                if keeps_order {
                     scan_info = if *row_count >= 9_000.0 {
                         "keep order:true, stats:pseudo".to_string()
                     } else {
@@ -9125,7 +9117,7 @@ fn emit_cop_children(
                         est: sel_est,
                         task: scan_task,
                         access: String::new(),
-                        info: sel,
+                        info: sel.to_string(),
                     },
                     if under_bushy { cop_spine } else { &[] },
                 );
@@ -12376,58 +12368,45 @@ fn cop_proj_sel_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<
     Some((proj.to_string(), sel.to_string()))
 }
 
-/// `COP_LIMIT|<offset>|<count>`: the planner pushed a `Limit` into a single
-/// index read's cop task (`Limit → IndexReader(index:Limit) → Limit(cop) →
-/// scan`). EXPLAIN-only: execution keeps the `Limit` above the reader, so the
-/// executor drops the marker instead of filtering with it.
-pub fn cop_limit_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<(u64, u64)> {
-    let rest = bytes_marker(pushed)?.strip_prefix("COP_LIMIT|")?;
-    let (offset, remainder) = rest.split_once('|')?;
-    let count = remainder.split('|').next()?;
-    Some((offset.parse().ok()?, count.parse().ok()?))
-}
-
-/// `COP_LIMIT_SEL|<sel est>|<limit est>|<offset>|<count>|<sel info>`: a `Limit`
-/// pushed into an ordered index read whose residual filter stays a cop
-/// `Selection` below it (`IndexReader(index:Limit) → Limit(cop) → Selection →
-/// IndexRangeScan keep order:true`). Both estimates are carried because the
-/// build-side `Limit` and the cop `Selection` size differently in TiDB.
-fn cop_limit_sel_pushed(
-    pushed: Option<&sealdb_parser::ast::ExprNode>,
-) -> Option<(f64, f64, u64, u64, String)> {
-    let rest = bytes_marker(pushed)?.strip_prefix("COP_LIMIT_SEL|")?;
-    let (sel_est, rest) = rest.split_once('|')?;
-    let (limit_est, rest) = rest.split_once('|')?;
-    let (offset, rest) = rest.split_once('|')?;
-    let (count, sel) = rest.split_once('|')?;
-    Some((
-        sel_est.parse().ok()?,
-        limit_est.parse().ok()?,
-        offset.parse().ok()?,
-        count.parse().ok()?,
-        sel.to_string(),
-    ))
-}
-
-/// Build-side `Limit` over an ordered index read: the pushed-limit estimate
-/// carried by the `COP_LIMIT_SEL` marker.
-fn build_limit_marker_est(child: &PhysicalPlan) -> Option<f64> {
-    match child {
-        PhysicalPlan::IndexReader { pushed, .. } => {
-            cop_limit_sel_pushed(pushed.as_ref()).map(|(_, limit_est, _, _, _)| limit_est)
-        }
+/// Pushed cop `Limit` over a plain index scan:
+/// `(offset, count, keep_order)`.
+fn cop_limit_meta(meta: &super::physical_plans::ExplainMeta) -> Option<(u64, u64, bool)> {
+    match &meta.cop_limit {
+        Some(super::physical_plans::CopLimitMeta::Limit {
+            offset,
+            count,
+            keep_order,
+        }) => Some((*offset, *count, *keep_order)),
         _ => None,
     }
 }
 
-/// `COP_LIMIT|…|KEEP_ORDER`: the cop `Limit` was pushed into a scan that still
-/// delivers the Window's index order (`IndexFullScan keep order:true`).
-fn cop_limit_keeps_order(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
-    use super::explain_marker::ExplainMarkerKind;
-    bytes_marker(pushed).is_some_and(|marker| {
-        ExplainMarkerKind::parse(marker) == Some(ExplainMarkerKind::CopLimit)
-            && marker.ends_with("|KEEP_ORDER")
-    })
+/// A `Limit` pushed into an ordered index read whose residual filter stays a
+/// cop `Selection` below it (`IndexReader(index:Limit) → Limit(cop) →
+/// Selection → IndexRangeScan keep order:true`). Both estimates are carried
+/// because the build-side `Limit` and the cop `Selection` size differently.
+fn cop_limit_sel(meta: &super::physical_plans::ExplainMeta) -> Option<(f64, f64, u64, u64, &str)> {
+    match &meta.cop_limit {
+        Some(super::physical_plans::CopLimitMeta::Selection {
+            sel_est,
+            limit_est,
+            offset,
+            count,
+            sel_info,
+        }) => Some((*sel_est, *limit_est, *offset, *count, sel_info.as_str())),
+        _ => None,
+    }
+}
+
+/// Build-side `Limit` over an ordered index read: the pushed-limit estimate
+/// carried by `CopLimitMeta::Selection`.
+fn build_limit_marker_est(child: &PhysicalPlan) -> Option<f64> {
+    match child {
+        PhysicalPlan::IndexReader { explain_meta, .. } => {
+            cop_limit_sel(explain_meta).map(|(_, limit_est, _, _, _)| limit_est)
+        }
+        _ => None,
+    }
 }
 
 /// `KEEP_ORDER` marker: IndexFullScan keeps order for MergeJoin/IndexHashJoin.
@@ -14286,6 +14265,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             pushed,
             range_scan,
             row_count,
+            explain_meta,
             ..
         } => (
             "IndexReader".to_string(),
@@ -14294,9 +14274,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             } else {
                 format!("partition:{partition_access}")
             },
-            if cop_limit_pushed(pushed.as_ref()).is_some()
-                || cop_limit_sel_pushed(pushed.as_ref()).is_some()
-            {
+            if explain_meta.cop_limit.is_some() {
                 "index:Limit".to_string()
             } else if cop_projection_pending().is_some() {
                 "index:Projection".to_string()

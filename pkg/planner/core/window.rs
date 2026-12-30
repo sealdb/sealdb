@@ -926,6 +926,7 @@ fn index_reader(
         row_count,
         pushed,
         range_scan: None,
+        explain_meta: Default::default(),
     }
 }
 

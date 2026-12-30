@@ -89,3 +89,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 b）
 
 - 13 处 shaped `Apply` 的展示 Bytes（`apply`/`apply_info`）从 `filter` 移除，改为布尔真值占位，展示文案由 `info: Some(String)` 承载；3 处 shaped `HashJoin` 的 `on` 展示 Bytes 迁入 `join_info: Some(String)`，`on` 保留可执行等值/真值占位。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 c）
+
+- `limit_reader` 与有序 index-join build 不再写 `COP_LIMIT|…`/`COP_LIMIT_SEL|…` pushed 标记，改为 `IndexReader.explain_meta.cop_limit`（`CopLimitMeta::Limit`/`Selection`）；`ordered_join_build` 改读结构字段，所有 `IndexReader` 重建路径透传 `explain_meta`。

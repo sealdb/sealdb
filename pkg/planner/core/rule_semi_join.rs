@@ -664,6 +664,7 @@ fn null_aware_covering_build(
         row_count: *row_count,
         pushed: None,
         range_scan: None,
+        explain_meta: Default::default(),
     })
 }
 
@@ -917,6 +918,7 @@ fn natural_index_merge_spec_join(
         row_count: scan_rows,
         pushed: None,
         range_scan: None,
+        explain_meta: Default::default(),
     };
     let col = ExprNode::Column(ColumnNameExpr {
         schema: None,

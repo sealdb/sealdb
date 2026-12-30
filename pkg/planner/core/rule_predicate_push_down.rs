@@ -1018,6 +1018,7 @@ fn push_into(
             row_count,
             mut pushed,
             range_scan,
+            explain_meta,
         } => {
             let table_info = statement_table_info(is, current_db, &table);
             let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts.into_iter().partition(|expr| {
@@ -1125,6 +1126,7 @@ fn push_into(
                         ),
                     ),
                     range_scan,
+                    explain_meta,
                 },
                 residual,
             )

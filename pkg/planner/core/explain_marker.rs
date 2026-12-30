@@ -27,10 +27,6 @@ pub const KEEP_ORDER_PSEUDO_DESC: &str = "KEEP_ORDER_PSEUDO_DESC";
 pub const KEEP_ORDER_PARTIAL_PREFIX: &str = "KEEP_ORDER_PARTIAL|";
 /// Prefix of `KEEP_ORDER_SEL|<sel info>`.
 pub const KEEP_ORDER_SEL_PREFIX: &str = "KEEP_ORDER_SEL|";
-/// Prefix of `COP_LIMIT|<offset>|<count>[|KEEP_ORDER]`.
-pub const COP_LIMIT_PREFIX: &str = "COP_LIMIT|";
-/// Prefix of `COP_LIMIT_SEL|<sel est>|<limit est>|<offset>|<count>|<sel info>`.
-pub const COP_LIMIT_SEL_PREFIX: &str = "COP_LIMIT_SEL|";
 /// Prefix of `COP_PROJ|<expr list>`.
 pub const COP_PROJ_PREFIX: &str = "COP_PROJ|";
 /// Prefix of `COP_PROJ_SEL|<proj exprs>|<sel info>`.
@@ -61,8 +57,6 @@ pub enum ExplainMarkerKind {
     KeepOrderPseudoDesc,
     KeepOrderPartial,
     KeepOrderSel,
-    CopLimit,
-    CopLimitSel,
     CopProj,
     CopProjSel,
     RangeSel,
@@ -88,10 +82,6 @@ impl ExplainMarkerKind {
                     Self::KeepOrderPartial
                 } else if text.starts_with(KEEP_ORDER_SEL_PREFIX) {
                     Self::KeepOrderSel
-                } else if text.starts_with(COP_LIMIT_SEL_PREFIX) {
-                    Self::CopLimitSel
-                } else if text.starts_with(COP_LIMIT_PREFIX) {
-                    Self::CopLimit
                 } else if text.starts_with(COP_PROJ_SEL_PREFIX) {
                     Self::CopProjSel
                 } else if text.starts_with(COP_PROJ_PREFIX) {
@@ -144,11 +134,6 @@ impl ExplainMarkerKind {
                 | Self::KeepOrderPseudoDesc
                 | Self::KeepOrderPartial
         )
-    }
-
-    /// `true` for `COP_LIMIT|…` / `COP_LIMIT_SEL|…`.
-    pub fn is_cop_limit_family(self) -> bool {
-        matches!(self, Self::CopLimit | Self::CopLimitSel)
     }
 }
 
@@ -206,12 +191,6 @@ mod tests {
                 ExplainMarkerKind::KeepOrderPartial,
             ),
             ("KEEP_ORDER_SEL|gt(t.a, 0)", ExplainMarkerKind::KeepOrderSel),
-            ("COP_LIMIT|0|5", ExplainMarkerKind::CopLimit),
-            ("COP_LIMIT|0|5|KEEP_ORDER", ExplainMarkerKind::CopLimit),
-            (
-                "COP_LIMIT_SEL|5|5|0|5|gt(t.a, 0)",
-                ExplainMarkerKind::CopLimitSel,
-            ),
             ("COP_PROJ|plus(t.a, 1)", ExplainMarkerKind::CopProj),
             (
                 "COP_PROJ_SEL|plus(t.a, 1)|gt(t.b, 0)",
@@ -255,15 +234,12 @@ mod tests {
     }
 
     #[test]
-    fn keep_order_and_cop_limit_families() {
+    fn keep_order_families() {
         assert!(ExplainMarkerKind::KeepOrder.is_keep_order_family());
         assert!(ExplainMarkerKind::KeepOrder.is_keep_order_flag());
         assert!(ExplainMarkerKind::KeepOrderSel.is_keep_order_family());
         assert!(!ExplainMarkerKind::KeepOrderSel.is_keep_order_flag());
         assert!(ExplainMarkerKind::KeepOrderPartial.is_keep_order_flag());
-        assert!(ExplainMarkerKind::CopLimit.is_cop_limit_family());
-        assert!(ExplainMarkerKind::CopLimitSel.is_cop_limit_family());
-        assert!(!ExplainMarkerKind::CopProj.is_cop_limit_family());
         assert!(is_keep_order_marker(&bytes_expr(
             "KEEP_ORDER_PARTIAL|0|t.a|4"
         )));

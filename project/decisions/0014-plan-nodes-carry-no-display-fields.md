@@ -108,6 +108,16 @@
   - 3 处 shaped `HashJoin`（`exists_limit_explain_plan`、`eliminate_max_one_row_plan`、`scalar_max_eq_plan`）的 `on` 不再混入 `Value(Bytes(展示文本))`：展示文案迁入已有 `join_info: Some(String)`，`on` 保留可执行等值条件或布尔真值占位。
 - 验证：`cargo check --workspace --all-targets` 无 warning；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` 通过；单元测试 73/30/139 全通过；`./tests/integrationtest/run-tests.sh -s memory` 回归 `PASS: memory=255 tikv=0 skipped=0`；`audit_gate.py` 通过。
 
+## 实现结果（2026-12-30，第三批 c：IndexReader cop Limit 标记结构化）
+
+- `pkg/planner/core/physical_plans.rs`：`ExplainMeta` 新增 `cop_limit: Option<CopLimitMeta>`；新增 `CopLimitMeta::{Limit { offset, count, keep_order }, Selection { sel_est, limit_est, offset, count, sel_info }}`；`PhysicalPlan::IndexReader` 新增 `#[serde(skip)] explain_meta`。
+- `pkg/planner/core/planbuilder.rs`：`limit_reader` 与有序 index-join build 构造把 `COP_LIMIT|…` / `COP_LIMIT_SEL|…` 写入 `explain_meta.cop_limit`（`pushed: None`）；所有重建/变换 `IndexReader` 的路径透传 `explain_meta`；`ordered_join_build` 改读 `CopLimitMeta::Selection`。
+- `pkg/planner/core/explain.rs`：删除 `cop_limit_pushed`/`cop_limit_sel_pushed`/`cop_limit_keeps_order` 字符串解析，改由 `cop_limit_meta`/`cop_limit_sel`/`build_limit_marker_est` 读取结构字段。
+- `pkg/planner/core/explain_marker.rs`：删除 `COP_LIMIT`/`COP_LIMIT_SEL` 常量与 `ExplainMarkerKind::{CopLimit, CopLimitSel}` 变体及 `is_cop_limit_family`（现 16 变体）。
+- `pkg/executor/builder.rs`：`keep_order_filter` 不再检测 `cop_limit_pushed`；`IndexReader` 执行器从 `explain_meta.cop_limit` 保留 keep-order 语义。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：补齐 `IndexReader.explain_meta` 构造点。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；单元测试 73/30/139 全通过；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`audit_gate.py` 通过。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

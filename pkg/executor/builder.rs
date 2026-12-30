@@ -711,10 +711,18 @@ impl ExecutorBuilder {
                 partitions,
                 pushed,
                 range_scan,
+                explain_meta,
                 ..
             } => {
                 let keep_order = range_scan.as_ref().is_some_and(|range| range.keep_order)
-                    || keep_order_pushed(pushed.as_ref());
+                    || keep_order_pushed(pushed.as_ref())
+                    || matches!(
+                        explain_meta.cop_limit,
+                        Some(sealdb_planner::core::physical_plans::CopLimitMeta::Limit {
+                            keep_order: true,
+                            ..
+                        })
+                    );
                 let select = stmt
                     .as_select()
                     .ok_or_else(|| Error::unsupported("index lookup without select"))?;
@@ -3320,9 +3328,7 @@ fn is_explain_marker(expr: &ExprNode) -> bool {
 
 /// The marker is EXPLAIN-only bookkeeping, never a row filter.
 fn keep_order_filter(pushed: &Option<ExprNode>) -> Option<ExprNode> {
-    if keep_order_pushed(pushed.as_ref())
-        || sealdb_planner::core::explain::cop_limit_pushed(pushed.as_ref()).is_some()
-    {
+    if keep_order_pushed(pushed.as_ref()) {
         return None;
     }
     let pushed = pushed.as_ref()?;
