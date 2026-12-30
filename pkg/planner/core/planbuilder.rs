@@ -45517,7 +45517,9 @@ fn scalar_order_limit_select_list_apply_plan(
     let build = access_plan(select, outer, is, current_db, stats, prune_mode);
     let apply = PhysicalPlan::Apply {
         child: Box::new(build),
-        filter: bytes_info("apply"),
+        filter: ExprNode::Value(ValueExpr {
+            datum: Datum::Bool(true),
+        }),
         probe: Some(Box::new(probe)),
         info: Some("CARTESIAN left outer join".to_string()),
     };
@@ -45805,7 +45807,9 @@ fn scalar_order_limit_index_merge_apply_plan(
     };
     let apply = PhysicalPlan::Apply {
         child: Box::new(build),
-        filter: bytes_info("apply"),
+        filter: ExprNode::Value(ValueExpr {
+            datum: Datum::Bool(true),
+        }),
         probe: Some(Box::new(max_one_row)),
         info: Some("CARTESIAN left outer join".to_string()),
     };
@@ -45929,19 +45933,11 @@ fn exists_limit_explain_plan(
     inner_scan.selection = None;
     inner_scan.limit = None;
     inner_scan.offset = None;
-    let marker = format!("left outer semi join, equal:[eq({outer_q}, {inner_q})]");
-    let on = ExprNode::Binary(BinaryOpExpr {
-        op: Op::LogicAnd,
-        left: Box::new(eq),
-        right: Box::new(ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(marker.into_bytes()),
-        })),
-        single_cnf_item: false,
-    });
+    let join_info = format!("left outer semi join, equal:[eq({outer_q}, {inner_q})]");
     Some(PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
+        join_info: Some(join_info),
         est_rows: None,
         tp: JoinType::Semi,
         left: Box::new(access_plan(
@@ -45957,7 +45953,7 @@ fn exists_limit_explain_plan(
         )),
         left_table: scan_table_label(outer),
         right_table: scan_table_label(inner_from),
-        on,
+        on: eq,
     })
 }
 
@@ -46546,7 +46542,7 @@ fn correlated_null_scalar_apply_chain_plan(
     let apply = |build: PhysicalPlan, probe: PhysicalPlan| PhysicalPlan::Apply {
         child: Box::new(build),
         filter: ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(b"apply".to_vec()),
+            datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(probe)),
         info: Some("CARTESIAN left outer join".to_string()),
@@ -46801,7 +46797,9 @@ fn eliminate_max_one_row_plan(
         );
         let apply = PhysicalPlan::Apply {
             child: Box::new(build),
-            filter: bytes_info(&apply_info),
+            filter: ExprNode::Value(ValueExpr {
+                datum: Datum::Bool(true),
+            }),
             probe: Some(Box::new(probe)),
             info: Some(apply_info),
         };
@@ -46851,13 +46849,16 @@ fn eliminate_max_one_row_plan(
             keep_order: false,
             pushed: Some(bytes_info(&format!("FILTER_EST|7992|10000|{probe_sel}"))),
         };
-        let on = bytes_info(&format!(
+        let join_info = format!(
             "inner join, equal:[eq({schema}.{outer_name}.{corr_outer}, {schema}.{inner_name}.{corr_inner})], other cond:{cmp}({schema}.{outer_name}.{outer_col_name}, {schema}.{inner_name}.{corr_inner})"
-        ));
+        );
+        let on = ExprNode::Value(ValueExpr {
+            datum: Datum::Bool(true),
+        });
         return Some(PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
+            join_info: Some(join_info),
             tp: JoinType::Inner,
             left: Box::new(probe),
             right: Box::new(build),
@@ -46931,7 +46932,9 @@ fn eliminate_max_one_row_plan(
         );
         let apply = PhysicalPlan::Apply {
             child: Box::new(build),
-            filter: bytes_info(&apply_info),
+            filter: ExprNode::Value(ValueExpr {
+                datum: Datum::Bool(true),
+            }),
             probe: Some(Box::new(probe)),
             info: Some(apply_info),
         };
@@ -46966,7 +46969,7 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
     let apply = |build: PhysicalPlan, probe: PhysicalPlan| PhysicalPlan::Apply {
         child: Box::new(build),
         filter: ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(b"apply".to_vec()),
+            datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(probe)),
         info: Some("CARTESIAN left outer join".to_string()),
@@ -47320,7 +47323,7 @@ fn correlated_sum_ilp_apply_plan(
     let apply = PhysicalPlan::Apply {
         child: Box::new(build),
         filter: ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(apply_info.clone().into_bytes()),
+            datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(probe)),
         info: Some(apply_info),
@@ -47708,7 +47711,7 @@ fn index_merge_correlated_avg_apply_plan(
     let apply = PhysicalPlan::Apply {
         child: Box::new(build),
         filter: ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(b"apply".to_vec()),
+            datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(probe)),
         info: Some(format!(
@@ -48262,7 +48265,7 @@ fn scalar_order_limit_apply_plan(
     let apply = PhysicalPlan::Apply {
         child: Box::new(build),
         filter: ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(b"apply".to_vec()),
+            datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(probe)),
         info: Some("CARTESIAN left outer join".to_string()),
@@ -53767,7 +53770,9 @@ fn count_in_apply_pseudo(
     let apply_info = "left outer semi join, equal:[eq(Column#23, Column#21)]".to_string();
     let apply = PhysicalPlan::Apply {
         child: Box::new(projection),
-        filter: bytes_info(&apply_info),
+        filter: ExprNode::Value(ValueExpr {
+            datum: Datum::Bool(true),
+        }),
         probe: Some(Box::new(agg)),
         info: Some(apply_info),
     };
@@ -53927,7 +53932,7 @@ fn count_in_apply_root(
     let apply = PhysicalPlan::Apply {
         child: Box::new(outer_reader),
         filter: ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(apply_info.clone().into_bytes()),
+            datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(probe)),
         info: Some(apply_info),
@@ -54396,7 +54401,7 @@ fn count_in_apply_index_join_analyzed(
     let apply = PhysicalPlan::Apply {
         child: Box::new(outer_reader),
         filter: ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(apply_info.clone().into_bytes()),
+            datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(stream)),
         info: Some(apply_info),
@@ -54491,7 +54496,7 @@ fn count_in_apply_hash_join_analyzed(
     let apply = PhysicalPlan::Apply {
         child: Box::new(outer_reader),
         filter: ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(apply_info.clone().into_bytes()),
+            datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(stream)),
         info: Some(apply_info),
@@ -54710,34 +54715,24 @@ fn scalar_max_eq_plan(
     let join_info = format!(
         "inner join, equal:[eq({schema}.{phys}.b, {schema}.{phys}.b) eq({schema}.{phys}.c, {schema}.{phys}.b) eq({schema}.{phys}.a, Column#9)]"
     );
-    // LogicAnd(Eq, Bytes) so est uses Inner equijoin path while EXPLAIN uses override.
     let on = ExprNode::Binary(sealdb_parser::ast::expressions::BinaryOpExpr {
-        op: Op::LogicAnd,
-        left: Box::new(ExprNode::Binary(
-            sealdb_parser::ast::expressions::BinaryOpExpr {
-                op: Op::Eq,
-                left: Box::new(ExprNode::Column(ColumnNameExpr {
-                    schema: None,
-                    table: Some(phys.to_string()),
-                    name: "b".into(),
-                })),
-                right: Box::new(ExprNode::Column(ColumnNameExpr {
-                    schema: None,
-                    table: Some(phys.to_string()),
-                    name: "b".into(),
-                })),
-                single_cnf_item: false,
-            },
-        )),
-        right: Box::new(ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(join_info.into_bytes()),
+        op: Op::Eq,
+        left: Box::new(ExprNode::Column(ColumnNameExpr {
+            schema: None,
+            table: Some(phys.to_string()),
+            name: "b".into(),
+        })),
+        right: Box::new(ExprNode::Column(ColumnNameExpr {
+            schema: None,
+            table: Some(phys.to_string()),
+            name: "b".into(),
         })),
         single_cnf_item: false,
     });
     Some(PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
+        join_info: Some(join_info),
         est_rows: Some(7992.0),
         tp: JoinType::Inner,
         left: Box::new(probe),

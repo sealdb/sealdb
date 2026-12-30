@@ -101,6 +101,13 @@
 - `pkg/planner/core/explain_marker.rs`：删除 `PREFIX_INDEX` 常量与 `ExplainMarkerKind::PrefixIndex` 变体（现 18 变体），同步移除分类测试用例。
 - 验证：`cargo check --workspace --all-targets` 无 warning；`cargo test -p sealdb-planner`、`sealdb-executor`/`sealdb-session` 与 `./tests/integrationtest/run-tests.sh -s memory` 结果见提交；fmt/clippy/audit_gate 见提交前门禁。
 
+## 实现结果（2026-12-30，第三批 b：shaped Apply/HashJoin 残留展示哨兵清理）
+
+- `pkg/planner/core/planbuilder.rs`：
+  - 13 处 shaped `Apply` 构造把展示文本重复写入 `filter`（`bytes_info("apply")` / `Datum::Bytes(b"apply")` / `Datum::Bytes(apply_info)`）改为布尔真值占位，EXPLAIN 文案继续由已有结构化 `info: Some(String)` 承载；`Apply` 执行语义不变（占位真值）。
+  - 3 处 shaped `HashJoin`（`exists_limit_explain_plan`、`eliminate_max_one_row_plan`、`scalar_max_eq_plan`）的 `on` 不再混入 `Value(Bytes(展示文本))`：展示文案迁入已有 `join_info: Some(String)`，`on` 保留可执行等值条件或布尔真值占位。
+- 验证：`cargo check --workspace --all-targets` 无 warning；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` 通过；单元测试 73/30/139 全通过；`./tests/integrationtest/run-tests.sh -s memory` 回归 `PASS: memory=255 tikv=0 skipped=0`；`audit_gate.py` 通过。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

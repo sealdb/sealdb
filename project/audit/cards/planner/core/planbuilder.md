@@ -85,3 +85,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 a）
 
 - `mark_prefix_lookup` 不再向 `IndexLookUpReader.pushed` 写入 `PREFIX_INDEX|` Bytes 哨兵，改为设置 `explain_meta.prefix_index = true`；`set_lookup_partial_marker` 透传 `explain_meta`。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 b）
+
+- 13 处 shaped `Apply` 的展示 Bytes（`apply`/`apply_info`）从 `filter` 移除，改为布尔真值占位，展示文案由 `info: Some(String)` 承载；3 处 shaped `HashJoin` 的 `on` 展示 Bytes 迁入 `join_info: Some(String)`，`on` 保留可执行等值/真值占位。
