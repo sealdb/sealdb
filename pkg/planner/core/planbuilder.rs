@@ -45973,16 +45973,14 @@ fn exists_limit_explain_plan(
                 range_scan: None,
                 keep_order: false,
                 data_limit: Some((0, limit)),
-                pushed: Some(ExprNode::Value(ValueExpr {
-                    datum: Datum::Bytes(
-                        format!(
-                            "DATA_LIMIT_SEL|{}|2000",
-                            super::rule_semi_join::explain_semi_pred(&conjuncts[0])
-                        )
-                        .into_bytes(),
-                    ),
-                })),
-                explain_meta: Default::default(),
+                pushed: None,
+                explain_meta: super::physical_plans::ExplainMeta {
+                    data_limit_sel: Some(super::physical_plans::DataLimitSelMeta {
+                        selection: super::rule_semi_join::explain_semi_pred(&conjuncts[0]),
+                        scan_rows: 2000.0,
+                    }),
+                    ..Default::default()
+                },
             }),
             offset: 0,
             count: limit,
@@ -46660,17 +46658,17 @@ fn correlated_null_scalar_apply_chain_plan(
             data_limit,
             pushed,
             filter_est,
+            explain_meta,
             ..
         } = &mut reader
         {
             *data_limit = Some((0, 1));
-            *pushed = Some(ExprNode::Value(ValueExpr {
-                datum: Datum::Bytes(
-                    format!("DATA_LIMIT_SEL|eq({schema}.test.a, {schema}.test.a)|1000")
-                        .into_bytes(),
-                ),
-            }));
+            *pushed = None;
             *filter_est = Some(1.0);
+            explain_meta.data_limit_sel = Some(super::physical_plans::DataLimitSelMeta {
+                selection: format!("eq({schema}.test.a, {schema}.test.a)"),
+                scan_rows: 1000.0,
+            });
         }
         PhysicalPlan::Projection {
             exprs: vec![format!("<nil>->Column#{out_col}")],
@@ -57936,10 +57934,11 @@ fn access_plan_inner(
                 range_scan: None,
                 keep_order: false,
                 data_limit: None,
-                pushed: Some(ExprNode::Value(ValueExpr {
-                    datum: Datum::Bytes(b"HYPO_MPP_TIFLASH".to_vec()),
-                })),
-                explain_meta: Default::default(),
+                pushed: None,
+                explain_meta: super::physical_plans::ExplainMeta {
+                    hypo_mpp_tiflash: true,
+                    ..Default::default()
+                },
             };
         }
         // EXPLAIN v2 TableReader net cost uses the pruned output row width

@@ -5700,8 +5700,12 @@ fn walk_with_parent(
     {
         *next_id += 2;
     }
-    if let PhysicalPlan::TableReader { table, pushed, .. } = plan
-        && bytes_marker(pushed.as_ref()) == Some("HYPO_MPP_TIFLASH")
+    if let PhysicalPlan::TableReader {
+        table,
+        explain_meta,
+        ..
+    } = plan
+        && explain_meta.hypo_mpp_tiflash
     {
         let p0 = tree_prefix_with_spine(spine, depth, last);
         let mut spine1 = spine.to_vec();
@@ -7967,8 +7971,7 @@ fn emit_cop_children(
                     // keep-order Limit push (`ORDER BY pk LIMIT n`) scans forward
                     // and keeps a residual cop Selection when the filter is not a
                     // handle range.
-                    let probe_sel = bytes_marker(pushed.as_ref())
-                        .is_some_and(|raw| raw.starts_with("DATA_LIMIT_SEL|"));
+                    let probe_sel = explain_meta.data_limit_sel.is_some();
                     let has_filter = probe_sel
                         || pushed
                             .as_ref()
@@ -8029,10 +8032,7 @@ fn emit_cop_children(
                     // A correlated `EXISTS … LIMIT n` probe keeps a cop Selection
                     // under the pushed Limit (`Limit(Probe) → Limit → Selection → scan`).
                     let mut scan_depth = scan_depth + 1;
-                    if let Some(raw) = bytes_marker(pushed.as_ref())
-                        && let Some(rest) = raw.strip_prefix("DATA_LIMIT_SEL|")
-                        && let Some((sel, scan_base)) = rest.split_once('|')
-                    {
+                    if let Some(data_limit_sel) = explain_meta.data_limit_sel.as_ref() {
                         let sel_est = limit_count as f64 * apply_factor.max(1.0);
                         let mut deep_spine = scan_spine.clone();
                         if under_bushy {
@@ -8048,13 +8048,12 @@ fn emit_cop_children(
                                 est: sel_est,
                                 task: scan_task,
                                 access: String::new(),
-                                info: sel.to_string(),
+                                info: data_limit_sel.selection.clone(),
                             },
                             if under_bushy { &scan_spine } else { &[] },
                         );
                         scan_depth += 1;
-                        let scan_rows = scan_base.parse::<f64>().unwrap_or(limit_count as f64)
-                            * apply_factor.max(1.0);
+                        let scan_rows = data_limit_sel.scan_rows * apply_factor.max(1.0);
                         push_explain_row_spine(
                             rows,
                             scan_depth,
@@ -12393,13 +12392,12 @@ fn split_range_scan(raw: &str) -> RangeScanShape<'_> {
     shape
 }
 
-/// `DATA_LIMIT_SEL|…` marker on a probe scan: a correlated `EXISTS … LIMIT n`
-/// whose cardinality TiDB scales by the Apply outer row count.
+/// Structured `data_limit_sel` metadata on a probe scan: a correlated
+/// `EXISTS … LIMIT n` whose cardinality TiDB scales by the Apply outer row
+/// count.
 fn has_data_limit_sel(plan: &PhysicalPlan) -> bool {
     match plan {
-        PhysicalPlan::TableReader { pushed, .. } => {
-            bytes_marker(pushed.as_ref()).is_some_and(|raw| raw.starts_with("DATA_LIMIT_SEL|"))
-        }
+        PhysicalPlan::TableReader { explain_meta, .. } => explain_meta.data_limit_sel.is_some(),
         PhysicalPlan::Limit { child, .. } => has_data_limit_sel(child),
         _ => false,
     }
@@ -16282,7 +16280,12 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             explain_meta,
             row_count,
             ..
-        } if explain_meta.range.is_some() => *row_count,
+        } if explain_meta.range.is_some()
+            || explain_meta.data_limit_sel.is_some()
+            || explain_meta.hypo_mpp_tiflash =>
+        {
+            *row_count
+        }
         PhysicalPlan::TableReader {
             pushed: Some(filter),
             row_count,

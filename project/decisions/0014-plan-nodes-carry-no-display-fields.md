@@ -179,6 +179,13 @@
 - `tests/integrationtest/src/fixtures/plan_overrides.rs`：shaped 夹具 `range_push`/`RANGE_SEL|…` 改为 `RangeMeta::Decided`/`RangeMeta::Selection` 结构化元数据。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；定向套件 `executor/index_lookup_join`、`executor/index_lookup_merge_join`、`globalindex/index_join`、`util/ranger`、`explain_easy`、`physical_plan`、`collation_agg_func`、`planner/core/casetest/integration` 通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 
+## 实现结果（2026-12-30，第三批 k：`DATA_LIMIT_SEL`/`HYPO_MPP_TIFLASH` 残留 pushed 哨兵结构化）
+
+- `pkg/planner/core/physical_plans.rs`：新增 `DataLimitSelMeta { selection, scan_rows }` 与 `ExplainMeta.data_limit_sel`/`ExplainMeta.hypo_mpp_tiflash`。
+- `pkg/planner/core/planbuilder.rs`：相关子查询 `EXISTS … LIMIT` probe 与标量子查询 shaped 读计划不再向 `TableReader.pushed` 写 `DATA_LIMIT_SEL|…` Bytes 标记，改为填充 `explain_meta.data_limit_sel`（`pushed: None`）；假想 TiFlash 副本 shaped 读计划不再写 `HYPO_MPP_TIFLASH` Bytes 标记，改为 `explain_meta.hypo_mpp_tiflash = true`。
+- `pkg/planner/core/explain.rs`：`has_data_limit_sel`、TableReader 的 Limit/Selection 渲染与假想 TiFlash MPP 静态行分支改读 `ExplainMeta`；TableReader `est_rows` 对结构化 data-limit/hypo 标记保持 `row_count`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；定向套件 `cte`、`bindinfo/bind`、`planner/core/plan`、`planner/core/grouped_ranges_order_by`、`planner/core/casetest/physicalplantest/physical_plan` 通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

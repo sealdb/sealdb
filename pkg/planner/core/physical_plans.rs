@@ -45,6 +45,22 @@ pub struct ExplainMeta {
     /// Cop `Projection` over a pushed `Selection` (formerly the pushed
     /// `COP_PROJ_SEL|…` marker).
     pub cop_proj_sel: Option<CopProjSelMeta>,
+    /// Correlated `EXISTS … LIMIT n` probe scan with a cop `Selection` below
+    /// the pushed Limit (formerly the pushed `DATA_LIMIT_SEL|…` marker).
+    pub data_limit_sel: Option<DataLimitSelMeta>,
+    /// Hypothetical TiFlash replica rendered as an MPP `ExchangeSender` scan
+    /// (formerly the pushed `HYPO_MPP_TIFLASH` marker).
+    pub hypo_mpp_tiflash: bool,
+}
+
+/// Structured `DATA_LIMIT_SEL|<selection>|<scan rows>` metadata for a
+/// `TableReader` probe under a correlated `EXISTS … LIMIT` (ADR-0014).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DataLimitSelMeta {
+    /// Rendered cop `Selection` info below the pushed Limit.
+    pub selection: String,
+    /// Scan cardinality under the Selection, before Apply scaling.
+    pub scan_rows: f64,
 }
 
 /// Structured decided/probed range metadata for an EXPLAIN-only reader
