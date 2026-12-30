@@ -1410,6 +1410,9 @@ fn push_into(
             left_table,
             right_table,
             on,
+            not_in,
+            in_rewrite,
+            join_info,
         } => {
             // A chained join (`a LJ b LJ c`) carries only the *last* join's
             // sides in `left_table` / `right_table`; a preserved-side filter
@@ -1842,6 +1845,9 @@ fn push_into(
             }
             wrap_residual(
                 PhysicalPlan::HashJoin {
+                    not_in,
+                    in_rewrite,
+                    join_info,
                     est_rows: None,
                     tp,
                     left: Box::new(push_into(*left, left_preds, is, current_db, aliases)),
@@ -5158,6 +5164,9 @@ mod tests {
     #[test]
     fn test_inner_join_splits_predicates() {
         let join = PhysicalPlan::HashJoin {
+            not_in: false,
+            in_rewrite: false,
+            join_info: None,
             est_rows: None,
             tp: JoinType::Inner,
             left: Box::new(PhysicalPlan::table_reader("t1", Vec::new())),
@@ -5216,6 +5225,9 @@ mod tests {
 
     fn right_join() -> PhysicalPlan {
         PhysicalPlan::HashJoin {
+            not_in: false,
+            in_rewrite: false,
+            join_info: None,
             est_rows: None,
             tp: JoinType::RightOuter,
             left: Box::new(PhysicalPlan::table_reader("t1", Vec::new())),

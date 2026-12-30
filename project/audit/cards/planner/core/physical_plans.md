@@ -59,3 +59,9 @@
 - 新增 `pkg/planner/core/explain_marker.rs` 作为 EXPLAIN-only 标记协议唯一定义（`ExplainMarkerKind` 19 变体、`parse`、`marker_text`、`is_explain_marker`/`is_explain_marker_text`/`is_keep_order_marker` 及家族谓词），`pkg/planner/core/mod.rs` 导出 `explain_marker`。
 - `pkg/executor/builder.rs`（删除本地前缀表/字符串判断）、`pkg/planner/core/explain.rs`（keep-order/cop-limit/prefix-index 判定）、`pkg/planner/core/planbuilder.rs`（`plan_marker_text`、keep-order 家族判断、`COP_LIMIT_SEL` 与 `plain_pushed_selection` 判定）改用共享类型化分类。
 - ADR-0014 记录“计划层不承载展示字段”目标与按家族增量外移路线。`PhysicalPlan` 展示字段、`StarOrderProjection`、`Serialize` 展示字段、`HashJoin.on`/`Selection.filter` 哨兵与 `pushed` 标记家族的结构化外移仍 open（下一批：HashJoin 哨兵）。
+
+### 第二批 a：HashJoin 哨兵结构化（2026-12-30）
+
+- `PhysicalPlan::HashJoin` 新增 `not_in: bool`、`in_rewrite: bool`、`join_info: Option<String>`（均 `#[serde(skip)]`）：NOT IN 三值语义、IN 改写标记从 `on` 表达式树剥离为结构化字段，半连接等值 ExplainInfo 文案与执行条件分离。
+- `planbuilder.rs` / `rule_predicate_push_down.rs` 所有重建 `HashJoin` 的改写点透传三字段；`rule_semi_join` 删除 `IN_REWRITE_MARKER` 与 `__NOT_IN__` 标记追加，`explain.rs` 优先消费 `join_info`。
+- 仍 open：`Selection.filter` 展示 Bytes 哨兵、shaped plan 的 `HashJoin.on` 展示 Bytes、`pushed` 标记家族、其余展示字段与 `StarOrderProjection` 外移。

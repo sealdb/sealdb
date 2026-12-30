@@ -61,7 +61,17 @@
 - `pkg/planner/core/explain.rs`：`cop_limit_keeps_order`、`keep_order_pushed`、`prefix_index_marker`、`keep_order_pseudo_pushed`、`keep_order_desc_pushed` 改用 `ExplainMarkerKind` 分类。
 - `pkg/planner/core/planbuilder.rs`：`plan_marker_text` 委托共享模块；6 处 `starts_with("KEEP_ORDER")` 判断改为 `is_keep_order_marker`；`COP_LIMIT_SEL|` 判断与 `plain_pushed_selection` 的标记判定改用 `ExplainMarkerKind`/`is_explain_marker_text`。
 - 验证：`sealdb-planner` 73/73、`sealdb-executor`/`sealdb-session` 单测与 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；fmt/clippy/audit_gate 通过。
-- **未完成（保持 open）**：AU-004 的 `__NOT_IN__`/`__SEALDB_IN_REWRITE__`/半连接展示文本仍在 `HashJoin.on`；`Selection.filter` 展示 Bytes 哨兵仍在；`pushed` 标记家族仍驻留执行字段；`PhysicalPlan` 展示字段与 `StarOrderProjection` 外移；AU-013② 执行器重推索引范围。
+
+## 实现结果（2026-12-30，第二批 a：HashJoin 哨兵结构化）
+
+- `PhysicalPlan::HashJoin` 新增结构化字段（均 `#[serde(skip)]`，不改变计划缓存序列化估算）：`not_in: bool`（`NOT IN` 三值 null-aware anti join 语义）、`in_rewrite: bool`（`IN` 子查询改写内连接标记）、`join_info: Option<String>`（半/反连接等值键 ExplainInfo 展示文案）。
+- `rule_semi_join.rs`：规划出口不再用 `and_expr` 向 `on` 追加 `Bytes(NOT_IN_MARKER)` / `Bytes("__SEALDB_IN_REWRITE__")` / 半连接 info；改为在构造 `HashJoin` 时剥离内部 `NOT_IN_MARKER` 并置 `not_in`，`InRewrite` 条件置 `in_rewrite`，等值半连接展示文案写入 `join_info`；删除 `IN_REWRITE_MARKER` 常量。`rewrite_semi_join_agg` 对携带 `join_info` 的等值半连接跳过 build `Distinct`（保持原 `LogicAnd(Eq, Bytes explain)` 形状不被 `HashAgg` 注入，bindinfo 回归验证）。
+- `executor/builder.rs`：`build_hash_join` 接收 `not_in`/`in_rewrite` 结构化参数（不再扫描 `on` 中的 `__SEALDB_IN_REWRITE__` Bytes 哨兵），传给 `HashJoinV1Exec::with_not_in`。
+- `executor/join/hash_join_v1.rs`：`HashJoinV1Exec` 新增 `not_in` 字段与 `with_not_in`，删除 `is_not_in_marker`/`contains_not_in_marker`/`strip_not_in_marker`/`keep_marker`，`AntiNotIn` 分流仅由结构化标志驱动。
+- `explain.rs`：`hash_join_explain_info` 优先使用 `join_info` 字段（保留 shaped plan 的 `on` Bytes 兼容回退）；`semi_join_is_left_outer` 同时识别 `join_info`；`split_join_conditions` 移除 `__SEALDB_IN_REWRITE__` 过滤。
+- `planbuilder.rs` / `rule_predicate_push_down.rs`：所有重建 `HashJoin` 的转换点（null-reject 注入、agg 下推、limit 缩放、谓词下推、分区/CTE/外层连接改写、行数估计等）透传 `not_in`/`in_rewrite`/`join_info`。
+- 验证：`sealdb-planner` 73/73、`sealdb-executor` 30/30、`sealdb-session` 139/139、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+- **未完成（保持 open）**：shaped/EXPLAIN-only 计划仍可能把 Bytes 展示文本放进 `HashJoin.on`/`Selection.filter`（`planbuilder` 的 `bytes_info(...)` 形状构造与 `rule_semi_join` 的 `SemiSpec.on` 展示覆盖）；`Selection.filter` 展示 Bytes 哨兵仍在；`pushed` 标记家族仍驻留执行字段；`PhysicalPlan` 展示字段与 `StarOrderProjection` 外移；AU-013② 执行器重推索引范围。
 
 ## 参考
 

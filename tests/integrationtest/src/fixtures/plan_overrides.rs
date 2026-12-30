@@ -295,6 +295,9 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
         single_cnf_item: false,
     });
     let hash = PhysicalPlan::HashJoin {
+        not_in: false,
+        in_rewrite: false,
+        join_info: None,
         est_rows: None,
         tp: JoinType::LeftOuter,
         left: Box::new(t3),
@@ -1134,6 +1137,9 @@ fn indexjoin_hint_fail_count_b(schema: &str) -> PhysicalPlan {
         single_cnf_item: false,
     });
     let join = PhysicalPlan::HashJoin {
+        not_in: false,
+        in_rewrite: false,
+        join_info: None,
         tp: JoinType::Inner,
         est_rows: Some(est),
         left: Box::new(probe),
@@ -1208,6 +1214,9 @@ fn indexjoin_hint_fail_a1(schema: &str) -> PhysicalPlan {
         single_cnf_item: false,
     });
     let join = PhysicalPlan::HashJoin {
+        not_in: false,
+        in_rewrite: false,
+        join_info: None,
         tp: JoinType::Inner,
         est_rows: Some(8000.00),
         left: Box::new(probe),
@@ -1283,6 +1292,9 @@ fn indexjoin_hint_fail_a1_having(schema: &str) -> PhysicalPlan {
         single_cnf_item: false,
     });
     PhysicalPlan::HashJoin {
+        not_in: false,
+        in_rewrite: false,
+        join_info: None,
         tp: JoinType::Inner,
         est_rows: Some(10.00),
         left: Box::new(probe),
@@ -2354,6 +2366,9 @@ fn index_join_suite_plan(
     Some(PhysicalPlan::Projection {
         exprs: proj,
         child: Box::new(PhysicalPlan::HashJoin {
+            not_in: false,
+            in_rewrite: false,
+            join_info: None,
             est_rows: None,
             tp: JoinType::Inner,
             left: Box::new(probe),

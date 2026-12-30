@@ -69,3 +69,5 @@
 - 已删除构造路径全部调试 env 读取与 stderr 打印：`SEALDB_DEBUG_PROJ`、`SEALDB_DEBUG_SORT`、`SEALDB_DEBUG_UNION`、`SEALDB_DBG_SETOP`、`SEALDB_DEBUG_SCHEMA`、`SEALDB_DEBUG_IM`/`SEALDB_IM_DEBUG`、`SEALDB_DEBUG_AGG`、`SEALDB_DBG_PLAN` 等；`pkg/executor` 生产代码不再读取 `SEALDB_DEBUG_*`/`SEALDB_DBG_*`。
 - AU-004/AU-013 的 EXPLAIN 标记混入执行字段、执行器从 AST 重建索引范围仍 open，未在本轮改变。
 - **AU-013（部分，2026-12-30，ADR-0014）**：`is_explain_marker`、`keep_order_pushed`、`pushed_marker_text` 不再维护本地前缀表/字符串判断，统一委托 `sealdb_planner::core::explain_marker`；执行器从 AST 重建索引范围（`index_access`/`select_with_join_on_filters`/`foreign_collation_conflict`）仍 open。
+
+- **AU-004（部分，2026-12-30，ADR-0014 第二批 a）**：`build_hash_join` 不再通过 `join_on_has_in_rewrite_marker` 扫描 `HashJoin.on` 中的 `__SEALDB_IN_REWRITE__` Bytes 哨兵，改由 `PhysicalPlan::HashJoin` 的结构化 `in_rewrite`/`not_in` 字段传入；`HashJoinV1Exec::with_not_in` 驱动 NOT IN 三值路径。

@@ -1889,7 +1889,7 @@ fn explain_agg_push_union_join(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> {
     }
     let (stat_date, show_date, region_id, registration_num) = (cols[0], cols[1], cols[2], cols[3]);
     let sel_info = explain_selection_info(reader_filter(scan_arm)?);
-    let join_info = hash_join_explain_info(JoinType::LeftOuter, on, left, right);
+    let join_info = hash_join_explain_info(JoinType::LeftOuter, None, on, left, right);
     // Inner key of the equijoin: `… equal:[eq(<outer>, <db>.<table>.<pk>)]`.
     let inner_key = join_info
         .split_once("equal:[eq(")?
@@ -3912,8 +3912,13 @@ fn explain_issue_60080_scalar_subquery_apply(plan: &PhysicalPlan) -> Option<Vec<
     } else {
         schema
     };
-    let outer_join_info =
-        hash_join_explain_info(JoinType::RightOuter, outer_on, outer_left, outer_right);
+    let outer_join_info = hash_join_explain_info(
+        JoinType::RightOuter,
+        None,
+        outer_on,
+        outer_left,
+        outer_right,
+    );
     let probe_notnull = outer_join_info
         .split_once("equal:[eq(")
         .and_then(|(_, rest)| rest.split_once(", "))
@@ -14418,9 +14423,10 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             left,
             right,
             on,
+            join_info,
             ..
         } => {
-            let mut info = hash_join_explain_info(*tp, on, left, right);
+            let mut info = hash_join_explain_info(*tp, join_info.as_deref(), on, left, right);
             // Join keys over CTE references (materialised or MERGE-inlined)
             // print the seed OrigTblName (`eq(tc.a, te.c)`, not `eq(cte1.a, cte2.c)`).
             let mut cte_names = Vec::new();
@@ -16585,6 +16591,7 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             left,
             right,
             on,
+            join_info,
             ..
         } => {
             let l = est_rows(left);
@@ -16624,7 +16631,7 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             } else if matches!(
                 tp,
                 super::physical_plans::JoinType::Semi | super::physical_plans::JoinType::Anti
-            ) && !semi_join_is_left_outer(on)
+            ) && !semi_join_is_left_outer(join_info.as_deref(), on)
             {
                 // TiDB semi/anti selectivity ≈ 0.8 of the outer (Probe) side.
                 l * 0.8
@@ -17072,8 +17079,12 @@ fn join_side_is_pseudo(plan: &PhysicalPlan) -> bool {
     }
 }
 
-pub(crate) fn semi_join_is_left_outer(on: &sealdb_parser::ast::ExprNode) -> bool {
-    semi_explain_override(on).is_some_and(|s| s.contains("left outer semi"))
+pub(crate) fn semi_join_is_left_outer(
+    join_info: Option<&str>,
+    on: &sealdb_parser::ast::ExprNode,
+) -> bool {
+    join_info.is_some_and(|s| s.contains("left outer semi"))
+        || semi_explain_override(on).is_some_and(|s| s.contains("left outer semi"))
 }
 
 /// Bytes marker with a full TiDB join ExplainInfo, possibly AND'd with Eq.
@@ -17195,14 +17206,20 @@ fn cte_unique_self_join(
 
 fn hash_join_explain_info(
     tp: super::physical_plans::JoinType,
+    join_info: Option<&str>,
     on: &sealdb_parser::ast::ExprNode,
     _left: &PhysicalPlan,
     _right: &PhysicalPlan,
 ) -> String {
     use super::physical_plans::JoinType;
     use sealdb_parser::ast::expressions::ExprNode;
-    // Marker: Value(Bytes) holding a full TiDB ExplainInfo override
-    // (alone or AND'd with the executable equijoin key).
+    // Structured display metadata frozen while the alias → physical table
+    // scope was open (ADR-0014).
+    if let Some(s) = join_info {
+        return s.to_string();
+    }
+    // Legacy shaped plans still carry a Value(Bytes) ExplainInfo override in
+    // `on` (alone or AND'd with the executable equijoin key).
     if let Some(s) = semi_explain_override(on) {
         return s;
     }
@@ -17707,21 +17724,11 @@ fn explain_join_cond(on: &sealdb_parser::ast::ExprNode) -> String {
 /// `Column = Column` conjuncts become the space-separated `equal:[…]` key list,
 /// everything else is the comma-separated `other cond:` payload.
 fn split_join_conditions(on: &sealdb_parser::ast::ExprNode) -> (Vec<String>, Vec<String>) {
-    use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
+    use sealdb_parser::ast::expressions::ExprNode;
     use sealdb_parser::opcode::Op;
-    use sealdb_types::Datum;
     let mut equal_keys = Vec::new();
     let mut others = Vec::new();
     for conjunct in on.split_cnf() {
-        // The `IN`-rewrite marker is an execution-only hint.
-        if matches!(
-            &conjunct,
-            ExprNode::Value(ValueExpr {
-                datum: Datum::Bytes(b),
-            }) if b.as_slice() == super::rule_semi_join::IN_REWRITE_MARKER.as_bytes()
-        ) {
-            continue;
-        }
         match &conjunct {
             ExprNode::Binary(bin)
                 if matches!(bin.op, Op::Eq | Op::NullSafeEq) && join_eq_is_key(&conjunct) =>

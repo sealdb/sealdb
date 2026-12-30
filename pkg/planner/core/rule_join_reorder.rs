@@ -59,6 +59,9 @@ pub fn reorder_hash_join_with_row_sizes(
         // The probe builder and the join cardinality formula are not wired yet,
         // so every outer join keeps the `HashJoin` shape here.
         return PhysicalPlan::HashJoin {
+            not_in: false,
+            in_rewrite: false,
+            join_info: None,
             est_rows: None,
             tp,
             // Outer joins keep the (from, join) operand order TiDB prints.
@@ -74,6 +77,9 @@ pub fn reorder_hash_join_with_row_sizes(
     // operand order (TiDB builds the SQL-left side there).
     if is_point_side(&left) && is_point_side(&right) {
         return PhysicalPlan::HashJoin {
+            not_in: false,
+            in_rewrite: false,
+            join_info: None,
             est_rows: None,
             tp,
             left: Box::new(left),
@@ -107,6 +113,9 @@ pub fn reorder_hash_join_with_row_sizes(
     };
     if swap {
         PhysicalPlan::HashJoin {
+            not_in: false,
+            in_rewrite: false,
+            join_info: None,
             est_rows: None,
             tp,
             left: Box::new(right),
@@ -117,6 +126,9 @@ pub fn reorder_hash_join_with_row_sizes(
         }
     } else {
         PhysicalPlan::HashJoin {
+            not_in: false,
+            in_rewrite: false,
+            join_info: None,
             est_rows: None,
             tp,
             left: Box::new(left),

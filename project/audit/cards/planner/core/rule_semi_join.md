@@ -61,3 +61,8 @@
 
 - 已删除 `SEALDB_DEBUG_SEMI_INDEX` 调试打印开关；文件不再读取调试 env。
 - AU-004 的 EXPLAIN 字符串塞入 `HashJoin.on`/`Selection.filter` 与哨兵常量仍 open。
+
+### 修复记录（2026-12-30，ADR-0014 第二批 a）
+
+- `rewrite_apply` 构造 `HashJoin` 时不再向 `on` 追加 `Bytes(NOT_IN_MARKER)`、`Bytes("__SEALDB_IN_REWRITE__")` 或 `semi_join_explain_info` 展示文本；`NOT_IN_MARKER` 仅在内部 `SemiSpec.on` 上持有，规划出口剥离后写入 `HashJoin.not_in`，`in_rewrite` 与 `join_info` 同步结构化；删除 `pub const IN_REWRITE_MARKER`。
+- 仍 open：`SemiSpec.on` 的展示 Bytes 覆盖（CTE EXISTS、CARTESIAN semi/anti、quantified compare）、OR-IN 形状的 `Selection.filter` 展示 Bytes 与其余 shaped plan 构造。

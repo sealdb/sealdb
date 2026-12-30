@@ -147,7 +147,13 @@ pub fn rewrite_semi_join_ctx(
             left_table,
             right_table,
             on,
+            not_in,
+            in_rewrite,
+            join_info,
         } => PhysicalPlan::HashJoin {
+            not_in,
+            in_rewrite,
+            join_info,
             est_rows,
             tp,
             left: Box::new(rewrite_semi_join_ctx(*left, is, current_db, stats)),
@@ -382,35 +388,36 @@ fn rewrite_apply(
                 {
                     plan = with_null_rejection_est(plan, &keys, &left_table, current_db, stats);
                 }
+                // `NOT IN` three-valued semantics travel as a structured flag,
+                // never as a Bytes sentinel in the executable ON (ADR-0014).
+                let mut on = spec.on;
+                let not_in = tp == JoinType::Anti && on.split_cnf().iter().any(is_not_in_marker);
+                if not_in {
+                    on = ExprNode::compose_cnf(
+                        on.split_cnf()
+                            .into_iter()
+                            .filter(|part| !is_not_in_marker(part))
+                            .collect(),
+                    )
+                    .unwrap_or(on);
+                }
                 // TiDB `ExplainInfo` labels an equal-key semi/anti join with the
                 // tables' OrigTblName (`FROM t t1` prints `t`, not `t1`). The
-                // alias→physical scope is only alive while planning, so freeze
-                // the rendered text in a Bytes marker next to the executable ON.
-                let mut on = spec.on;
-                if matches!(tp, JoinType::Semi | JoinType::Anti)
-                    && let Some(info) =
-                        semi_join_explain_info(tp, &on, &spec.right_table, &spec.right_physical)
-                {
-                    on = and_expr(
-                        on,
-                        ExprNode::Value(ValueExpr {
-                            datum: Datum::Bytes(info.into_bytes()),
-                        }),
-                    );
-                }
+                // alias→physical scope is only alive while planning, so keep
+                // the rendered text in display metadata (`join_info`) instead
+                // of mixing it into the executable ON.
+                let join_info = if matches!(tp, JoinType::Semi | JoinType::Anti) {
+                    semi_join_explain_info(tp, &on, &spec.right_table, &spec.right_physical)
+                } else {
+                    None
+                };
                 // Mark an `IN` subquery rewritten to an inner join so the
                 // executor keeps emitting only the outer side's columns even
                 // when a unique inner key let the build de-dup aggregate be
                 // elided (`idx` on the build side would otherwise print the
                 // inner columns too).
-                if tp == JoinType::Inner && spec.dedup_in && super::insubq_to_join_and_agg() {
-                    on = and_expr(
-                        on,
-                        ExprNode::Value(ValueExpr {
-                            datum: Datum::Bytes(IN_REWRITE_MARKER.as_bytes().to_vec()),
-                        }),
-                    );
-                }
+                let in_rewrite =
+                    tp == JoinType::Inner && spec.dedup_in && super::insubq_to_join_and_agg();
                 // TiDB sizes the `IN`-rewritten inner join from the probe rows:
                 // the de-duplicated build keeps at most one match per probe
                 // row, so a row-constructor join never multiplies the probe.
@@ -420,6 +427,9 @@ fn rewrite_apply(
                     None
                 };
                 plan = PhysicalPlan::HashJoin {
+                    not_in,
+                    in_rewrite,
+                    join_info,
                     est_rows,
                     tp,
                     left: Box::new(plan),
@@ -1171,6 +1181,9 @@ fn rewrite_or_in_left_outer_semi(
     );
     let left_table = outer_table.clone();
     let join = PhysicalPlan::HashJoin {
+        not_in: false,
+        in_rewrite: false,
+        join_info: None,
         est_rows: Some(super::explain::est_rows(&plan)),
         tp: JoinType::Semi,
         left: Box::new(plan),
@@ -1654,11 +1667,6 @@ fn recursive_exists_cte_apply(
 
 /// Names the executor recognizes as the `NOT IN` null-aware anti marker.
 pub const NOT_IN_MARKER: &str = "__NOT_IN__";
-
-/// `Bytes(IN_REWRITE_MARKER)`: tags an inner join rewritten from a non-correlated
-/// `IN` subquery so the executor keeps only the outer side's columns even when
-/// the build side was left un-aggregated (unique key).
-pub const IN_REWRITE_MARKER: &str = "__SEALDB_IN_REWRITE__";
 
 /// `Bytes(NOT_IN_MARKER)`: tags an anti join as `NOT IN` (three-valued logic).
 fn not_in_marker() -> ExprNode {
@@ -3435,17 +3443,26 @@ pub fn rewrite_semi_join_agg(
             left_table,
             right_table,
             on,
+            not_in,
+            in_rewrite,
+            join_info,
         } => {
             let left = rewrite_semi_join_agg(*left, is, current_db, stats);
             let right = rewrite_semi_join_agg(*right, is, current_db, stats);
-            // LogicAnd(Eq, Bytes explain) — used by CTE EXISTS — skips Distinct
-            // (join_key_on_table only matches bare Eq); TiDB has no HashAgg here.
+            // Equal-key semi/anti joins carry `join_info`; TiDB has no build
+            // HashAgg for them (the old `LogicAnd(Eq, Bytes explain)` shape
+            // skipped Distinct, and that behaviour must survive the move of
+            // the display text out of `on`).
             if tp == JoinType::Semi
+                && join_info.is_none()
                 && let Some(mut keys) = join_keys_on_table(&on, &right_table)
                 && keys.len() == 1
             {
                 let key = keys.pop().expect("one key");
                 PhysicalPlan::HashJoin {
+                    not_in,
+                    in_rewrite,
+                    join_info,
                     est_rows,
                     tp,
                     left: Box::new(left),
@@ -3461,6 +3478,9 @@ pub fn rewrite_semi_join_agg(
                 }
             } else {
                 PhysicalPlan::HashJoin {
+                    not_in,
+                    in_rewrite,
+                    join_info,
                     est_rows,
                     tp,
                     left: Box::new(left),

@@ -51,6 +51,9 @@ pub struct HashJoinV1Exec {
     /// Executor stands in for a `MergeJoin` plan, whose hash buckets prepend
     /// build rows even for cartesian joins.
     merge_join: bool,
+    /// `NOT IN` anti join: three-valued null-aware semantics (structured
+    /// `HashJoin.not_in` flag, ADR-0014 / AU-004).
+    not_in: bool,
 }
 
 /// Equality-join probe state. The build side is hashed once in memory; the
@@ -136,7 +139,13 @@ impl HashJoinV1Exec {
             coalesce_using: true,
             build_left: None,
             merge_join: false,
+            not_in: false,
         }
+    }
+
+    pub fn with_not_in(mut self, not_in: bool) -> Self {
+        self.not_in = not_in;
+        self
     }
 
     pub fn with_build_left(mut self, build_left: Option<bool>) -> Self {
@@ -461,8 +470,8 @@ impl Executor for HashJoinV1Exec {
         // `NOT IN` anti join: three-valued semantics — a NULL on either side
         // never proves the row absent (unlike NOT EXISTS anti joins). The right
         // side is hashed and the left probe streams.
-        if self.join.tp == JoinType::Anti && contains_not_in_marker(&self.join.on) {
-            let on = strip_not_in_marker(self.join.on.clone());
+        if self.join.tp == JoinType::Anti && self.not_in {
+            let on = self.join.on.clone();
             let right_rows = self.collect_child(false)?;
             let mut pair_schema = left_schema.clone();
             pair_schema.extend(right_schema.iter().cloned());
@@ -1169,57 +1178,6 @@ fn probe_semi(
         }
     }
     Ok(out)
-}
-
-/// `Bytes(NOT_IN_MARKER)` conjunct tagging an anti join as `NOT IN`.
-fn is_not_in_marker(expr: &ExprNode) -> bool {
-    matches!(
-        expr,
-        ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(b),
-        }) if b.as_slice() == sealdb_planner::core::rule_semi_join::NOT_IN_MARKER.as_bytes()
-    )
-}
-
-fn contains_not_in_marker(expr: &ExprNode) -> bool {
-    match expr {
-        ExprNode::Binary(bin) if bin.op == Op::LogicAnd => {
-            contains_not_in_marker(&bin.left) || contains_not_in_marker(&bin.right)
-        }
-        _ => is_not_in_marker(expr),
-    }
-}
-
-/// Drop the `NOT IN` marker conjuncts, keeping the executable predicate.
-fn strip_not_in_marker(expr: ExprNode) -> ExprNode {
-    match expr {
-        ExprNode::Binary(bin) if bin.op == Op::LogicAnd => {
-            let left = strip_not_in_marker(*bin.left);
-            let right = strip_not_in_marker(*bin.right);
-            match (keep_marker(&left), keep_marker(&right)) {
-                (None, None) => ExprNode::Value(ValueExpr {
-                    datum: Datum::I64(1),
-                }),
-                (None, Some(r)) => r,
-                (Some(l), None) => l,
-                (Some(l), Some(r)) => ExprNode::Binary(BinaryOpExpr {
-                    op: Op::LogicAnd,
-                    left: Box::new(l),
-                    right: Box::new(r),
-                    single_cnf_item: false,
-                }),
-            }
-        }
-        other => other,
-    }
-}
-
-fn keep_marker(expr: &ExprNode) -> Option<ExprNode> {
-    if is_not_in_marker(expr) {
-        None
-    } else {
-        Some(expr.clone())
-    }
 }
 
 /// Evaluate the `NOT IN` ON condition for one candidate pair. Outer and inner

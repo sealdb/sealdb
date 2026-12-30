@@ -62,3 +62,8 @@
 - **清理**：删除 `probe_semi` 的 `SEALDB_DBG_JOIN` 热路径 env 读取与 stderr 调试；删除不再使用的 `probe_anti_not_in`（流式 `StreamKind::AntiNotIn` 复用 `eval_not_in_pair`）。
 - **测试**：新增 `test_stream_probe_emits_one_chunk_per_probe_chunk`、`test_stream_left_outer_preserved_build_and_tail`、`test_stream_right_outer_null_pads_probe`、`test_stream_semi_and_anti_match_materialized`（`ChunkedExec` 固定大小 chunk 验证 chunk 边界/尾块/行序）。`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --exclude sealdb-integrationtest` 与 `./tests/integrationtest/run-tests.sh -s memory`（`PASS: memory=255 tikv=0 skipped=0`）通过。
 - **仍为 open 的残余**：并行 probe worker / 多轮递归 spill / full outer / 独立 Merge/Index/NL Join 执行器 / 非等值 ON 的 O(n×m)；`with_merge_join` 仍以 HashJoin 模拟 MergeJoin 输出形状；`__NOT_IN__` 哨兵（AU-004）与 `\u{1}` 隐藏 USING 列仍待计划层/执行层边界重构处理。
+
+### 修复记录（2026-12-30，ADR-0014 第二批 a）
+
+- `HashJoinV1Exec` 新增 `not_in: bool`（`with_not_in`），`open()` 的 `AntiNotIn` 分流由结构化标志驱动；删除 `is_not_in_marker`/`contains_not_in_marker`/`strip_not_in_marker`/`keep_marker`。`__NOT_IN__` 哨兵不再存在于执行侧。
+- 仍 open：`with_merge_join` 形状模拟、`\u{1}` 隐藏 USING 列、并行 probe/多轮 spill/full outer/独立 Join 执行器。

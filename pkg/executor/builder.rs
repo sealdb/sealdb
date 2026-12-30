@@ -1744,6 +1744,9 @@ impl ExecutorBuilder {
                 left_table,
                 right_table,
                 est_rows: _,
+                not_in,
+                in_rewrite,
+                join_info: _,
                 on,
             } => Self::build_hash_join(
                 *tp,
@@ -1752,6 +1755,8 @@ impl ExecutorBuilder {
                 left_table,
                 right_table,
                 on,
+                *not_in,
+                *in_rewrite,
                 false,
                 stmt,
                 domain,
@@ -1774,6 +1779,8 @@ impl ExecutorBuilder {
                 left_table,
                 right_table,
                 on,
+                false,
+                false,
                 true,
                 stmt,
                 domain,
@@ -1931,6 +1938,8 @@ impl ExecutorBuilder {
         left_table: &str,
         right_table: &str,
         on: &ExprNode,
+        not_in: bool,
+        in_rewrite_flag: bool,
         straight: bool,
         stmt: &Statement,
         domain: Arc<Domain>,
@@ -1964,7 +1973,7 @@ impl ExecutorBuilder {
         // (TiDB prunes them), and the de-dup keeps at most one build row per
         // key, so the join behaves exactly like the semi join it replaced.
         let in_rewrite = matches!(tp, JoinType::Inner)
-            && (join_on_has_in_rewrite_marker(on)
+            && (in_rewrite_flag
                 || matches!(
                     right,
                     PhysicalPlan::HashAgg { info, .. } if dedup_from_agg_info(info).is_some()
@@ -2090,6 +2099,7 @@ impl ExecutorBuilder {
                 .with_hidden_using(hidden_using)
                 .with_coalesce_using(!has_qualified_star)
                 .with_build_left(build_left)
+                .with_not_in(not_in)
                 .with_merge_join(straight),
         ))
     }
@@ -7685,21 +7695,6 @@ struct DedupAgg {
 /// function is `firstrow(<key>)` returning that key, so the aggregate output
 /// is exactly the distinct group keys. Anything else (real aggregates such as
 /// `max`) returns `None` and the statement-driven path keeps handling it.
-/// Does the join `ON` carry the marker left by an `IN` subquery rewritten to
-/// an inner join? The build side may have been left un-aggregated when its key
-/// is unique, so the executor still needs to prune the inner columns.
-fn join_on_has_in_rewrite_marker(expr: &ExprNode) -> bool {
-    match expr {
-        ExprNode::Value(value) => {
-            matches!(&value.datum, sealdb_types::Datum::Bytes(bytes) if bytes.as_slice() == sealdb_planner::core::rule_semi_join::IN_REWRITE_MARKER.as_bytes())
-        }
-        ExprNode::Binary(bin) => {
-            join_on_has_in_rewrite_marker(&bin.left) || join_on_has_in_rewrite_marker(&bin.right)
-        }
-        _ => false,
-    }
-}
-
 /// Execution folds a partial aggregate pushed into a join side by
 /// `tidb_opt_agg_push_down` back into the final aggregate above the join: the
 /// final `HashAgg`/`Projection` evaluates the outer SELECT against the raw join

@@ -481,6 +481,22 @@ pub enum PhysicalPlan {
         /// `None` falls back to the pseudo heuristics in `explain::est_rows`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         est_rows: Option<f64>,
+        /// `NOT IN` anti join: three-valued null-aware semantics (TiDB
+        /// `NullAwareAntiJoin`). Replaces the old `__NOT_IN__` Bytes sentinel
+        /// inside `on` (AU-004).
+        #[serde(skip)]
+        not_in: bool,
+        /// Inner join rewritten from a non-correlated `IN` subquery whose
+        /// build side may stay un-aggregated (unique key): only the outer
+        /// side's columns are visible downstream. Replaces the old
+        /// `__SEALDB_IN_REWRITE__` Bytes sentinel inside `on` (AU-004).
+        #[serde(skip)]
+        in_rewrite: bool,
+        /// Pre-rendered equal-key semi/anti join ExplainInfo: the alias →
+        /// physical table scope only exists while planning. Display-only
+        /// metadata, never an execution condition (ADR-0014, AU-028).
+        #[serde(skip)]
+        join_info: Option<String>,
         #[serde(skip)]
         on: ExprNode,
     },
