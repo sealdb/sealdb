@@ -6,6 +6,22 @@ use serde::Serialize;
 /// Structured EXPLAIN-only metadata carried beside execution fields
 /// (ADR-0014). Fields here are never read by execution; they replace the
 /// legacy `Value(Bytes("<PREFIX>…"))` display sentinels incrementally.
+/// Structural classification of a `PhysicalPlan::Apply` node's logical
+/// semantics (ADR-0014). Consumers branch on this enum instead of matching
+/// rendered display text in [`ExplainMeta::info`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ApplyForm {
+    /// Other Apply shapes (left outer joins, markers, undecorrelated filters).
+    #[default]
+    Other,
+    /// Lateral correlated `Apply(CARTESIAN inner join)`.
+    CartesianInner,
+    /// Uncorrelated semi `Apply(CARTESIAN semi join)`.
+    CartesianSemi,
+    /// Decorrelated `ANY`/`ALL` `Apply(CARTESIAN inner join, other cond:…)`.
+    CartesianInnerOtherCond,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExplainMeta {
     /// Pre-rendered operator ExplainInfo for shape-only variants whose
@@ -64,6 +80,9 @@ pub struct ExplainMeta {
     /// Hypothetical TiFlash replica rendered as an MPP `ExchangeSender` scan
     /// (formerly the pushed `HYPO_MPP_TIFLASH` marker).
     pub hypo_mpp_tiflash: bool,
+    /// Structural `Apply` classification consumed by planner rewrites,
+    /// EXPLAIN heuristics, and executor dispatch (ADR-0014).
+    pub apply_form: ApplyForm,
 }
 
 /// Structured `DATA_LIMIT_SEL|<selection>|<scan rows>` metadata for a

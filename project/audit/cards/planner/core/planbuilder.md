@@ -158,3 +158,12 @@
 ### 修复记录（2026-12-30，ADR-0014 第四批 f）
 
 - 所有 `Sort`/`TopN` 构造与重建点（排序/窗口/分页/聚合与 union 包装、行数缩放/填充、隐藏/注入排序键、semi-join 与谓词下推重建、max/min 消除等）改为写入或透传 `explain_meta`（`info` 保存原 `by_info` 文案）；shaped Sort/TopN 夹具同步改造。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 g）
+
+- 构造 `CARTESIAN inner join` / `CARTESIAN semi join` / `CARTESIAN inner join, other cond:` 的 `Apply` 时设置对应 `ApplyForm`；`wrap_quantified_all_projection`、`recursive_lateral_cte_name` 与 `has_lateral_apply` 改按 `ApplyForm` 判别；Apply 透传重建改为整体传递 `explain_meta`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 g·半连接与谓词下推）
+
+- `rule_semi_join.rs`：量化比较/递归 ALL/无去相关 EXISTS 的 `Apply` 构造设置 `ApplyForm`，`rewrite_semi_join_ctx`/`rewrite_semi_join_agg` 透传完整 `explain_meta`。
+- `rule_predicate_push_down.rs`：lateral `Apply` 下推匹配改用 `ApplyForm::CartesianInner`，重建保留完整 `explain_meta`。

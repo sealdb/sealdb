@@ -97,3 +97,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第四批 f）
 
 - `rewrite_semi_join_ctx` 重建 `Sort`/`TopN` 时从 `explain_meta.info` 取出 `by_info`，递归改写子节点后回填 `ExplainMeta { info: Some(by_info), ..Default::default() }`；shaped semi/quantified 计划中的 `Sort`/`TopN` 构造同步改为 `ExplainMeta`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 g）
+
+- `rewrite_semi_join_ctx`/`rewrite_semi_join_agg` 改为整体透传 `explain_meta`；量化比较/递归 ALL/无去相关 EXISTS 的 `Apply` 构造设置 `ApplyForm::CartesianInnerOtherCond`/`CartesianSemi`。

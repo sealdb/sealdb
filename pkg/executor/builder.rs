@@ -31,8 +31,8 @@ use sealdb_parser::ast::{
     ByItem, ResultSetNode, SelectLock, SelectLockWait, SelectStmt, SetOprStmt, Statement, TableName,
 };
 use sealdb_planner::{
-    JoinType, PhysicalPlan, PlanBuilder, select_output_field_types, unify_setop_field_types,
-    unify_union_field_type,
+    ApplyForm, JoinType, PhysicalPlan, PlanBuilder, select_output_field_types,
+    unify_setop_field_types, unify_union_field_type,
 };
 use sealdb_types::FieldType;
 use sealdb_util::collate::CollateMode;
@@ -1613,7 +1613,7 @@ impl ExecutorBuilder {
                 let select = stmt
                     .as_select()
                     .ok_or_else(|| Error::unsupported("apply without select"))?;
-                if explain_meta.info.as_deref() == Some("CARTESIAN inner join")
+                if explain_meta.apply_form == ApplyForm::CartesianInner
                     && probe.is_some()
                     && let Some(lateral_idx) = select.joins.iter().position(|j| j.right.lateral)
                 {

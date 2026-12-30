@@ -4,7 +4,7 @@
 /// `semi-anti-rewrite` then wraps the Semi inner side with Distinct
 /// on the join key (TiDB SemiJoinRewriter: semi → inner + agg). Anti stays
 /// as HashJoin Anti. NOT IN stays Apply.
-use super::physical_plans::{ExplainMeta, JoinType, PhysicalPlan};
+use super::physical_plans::{ApplyForm, ExplainMeta, JoinType, PhysicalPlan};
 use sealdb_parser::ast::expressions::{
     BinaryOpExpr, ColumnNameExpr, ExistsExpr, ExprNode, IsNullExpr, QuantifiedCmpExpr, UnaryOpExpr,
     ValueExpr,
@@ -50,20 +50,17 @@ pub fn rewrite_semi_join_ctx(
             child,
             filter,
             probe,
-            explain_meta: ExplainMeta { info, .. },
+            explain_meta,
         } => {
             let child = rewrite_semi_join_ctx(*child, is, current_db, stats);
             let probe = probe.map(|p| Box::new(rewrite_semi_join_ctx(*p, is, current_db, stats)));
             // Dual-child Apply (count IN IndexJoin) keeps its shape.
-            if probe.is_some() || info.is_some() {
+            if probe.is_some() || explain_meta.info.is_some() {
                 PhysicalPlan::Apply {
                     child: Box::new(child),
                     filter,
                     probe,
-                    explain_meta: ExplainMeta {
-                        info,
-                        ..Default::default()
-                    },
+                    explain_meta,
                 }
             } else {
                 rewrite_apply(child, filter, is, current_db, stats)
@@ -1343,6 +1340,7 @@ fn quantified_gt_all_apply(
         probe: Some(Box::new(probe)),
         explain_meta: ExplainMeta {
             info: Some(info),
+            apply_form: ApplyForm::CartesianInnerOtherCond,
             ..Default::default()
         },
     })
@@ -1615,6 +1613,7 @@ fn no_decorrelate_exists_apply(
         })),
         explain_meta: ExplainMeta {
             info: Some("CARTESIAN semi join".into()),
+            apply_form: ApplyForm::CartesianSemi,
             ..Default::default()
         },
     })
@@ -1698,6 +1697,7 @@ fn recursive_exists_cte_apply(
         probe: Some(Box::new(probe)),
         explain_meta: ExplainMeta {
             info: Some("CARTESIAN semi join".into()),
+            apply_form: ApplyForm::CartesianSemi,
             ..Default::default()
         },
     })
@@ -3511,15 +3511,12 @@ pub fn rewrite_semi_join_agg(
             child,
             filter,
             probe,
-            explain_meta: ExplainMeta { info, .. },
+            explain_meta,
         } => PhysicalPlan::Apply {
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
             filter,
             probe: probe.map(|p| Box::new(rewrite_semi_join_agg(*p, is, current_db, stats))),
-            explain_meta: ExplainMeta {
-                info,
-                ..Default::default()
-            },
+            explain_meta,
         },
         PhysicalPlan::Selection {
             child,

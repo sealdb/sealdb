@@ -251,6 +251,14 @@
 - `pkg/executor/builder.rs`：Sort/TopN 执行构建从 `explain_meta.info` 恢复缺失的 ORDER BY 键（`order_by_from_plan_info`），不再访问 `by_info` 执行字段；`ExplainMeta` 由 `sealdb-planner` 根模块导出。
 - **未完成（保持 open）**：`StarOrderProjection` 展示专用变体、`TableReader`/`IndexReader` 其余 EXPLAIN 字段、`pushed` 残留与 Apply 形态文本判别仍待迁移。
 
+## 实现结果（2026-12-31，第四批 g：`Apply` 形态结构化，去除展示文案判别）
+
+- `pkg/planner/core/physical_plans.rs`：新增 `ApplyForm`（`Other`/`CartesianInner`/`CartesianSemi`/`CartesianInnerOtherCond`）与 `ExplainMeta.apply_form`；planner 在构造 `Apply` 时写入语义形态，消费者不再通过 `explain_meta.info` 文本判别。
+- `pkg/planner/core/planbuilder.rs`、`pkg/planner/core/rule_semi_join.rs`：构造 `CARTESIAN inner join`、`CARTESIAN semi join`、`CARTESIAN inner join, other cond:` 的 `Apply` 时显式设置 `ApplyForm`；Apply 透传重建点改为整体传递 `explain_meta`，不再丢失结构化字段；`wrap_quantified_all_projection` 与 `recursive_lateral_cte_name` 改按 `ApplyForm` 判别。
+- `pkg/planner/core/rule_predicate_push_down.rs`、`pkg/planner/core/explain.rs`、`pkg/executor/builder.rs`：lateral 谓词下推、`is_lateral_apply`、递归 CTE lateral Apply 探测/基数估算、递归 EXISTS Apply 渲染与执行器 lateral 路径改读 `ApplyForm`，不再匹配 `explain_meta.info` 文本。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner/executor/session）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+- **未完成（保持 open）**：`StarOrderProjection` 展示专用变体、`TableReader`/`IndexReader` 其余 EXPLAIN 字段、`pushed` 残留仍待迁移。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

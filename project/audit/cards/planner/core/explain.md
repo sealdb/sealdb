@@ -150,3 +150,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第四批 f）
 
 - `node_meta` 的 Sort/TopN 渲染改读 `explain_meta.info`（缺失时渲染空文案）；TopN 相关的窗口/分区 TopN 探测、TableReader cop TopN 判定、慢日志 cop Limit 判定、投影列改写与 shaped 夹具匹配改读 `explain_meta.info`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 g）
+
+- `is_lateral_apply`、递归 CTE lateral Apply 探测与 `est_rows`、递归 EXISTS Apply 渲染及 `recursive_lateral_apply_parts`/`recursive_part_est` 改读 `ExplainMeta.apply_form`，不再比较 `explain_meta.info` 文本。

@@ -77,3 +77,5 @@
 - **AU-028（部分，2026-12-30，ADR-0014 第四批 e）**：`Apply` 执行路径的 `CARTESIAN inner join` lateral 判定改读 `explain_meta.info`，不再访问已移除的执行字段 `info`。
 
 - **AU-028（部分，2026-12-30，ADR-0014 第四批 f）**：`ExecutorBuilder::build` 的 `Sort`/`TopN` 路径改从 `explain_meta.info` 恢复缺失的 ORDER BY 键（`order_by_from_plan_info`），不再访问已移除的执行字段 `by_info`。
+
+- **AU-028（部分，2026-12-31，ADR-0014 第四批 g）**：`ExecutorBuilder::build` 的 lateral `Apply` 判定改读 `ExplainMeta.apply_form == ApplyForm::CartesianInner`，不再比较 `explain_meta.info` 文案。

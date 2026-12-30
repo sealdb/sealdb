@@ -3,7 +3,7 @@
 /// IndexReader (coprocessor-filter analog). Join-local predicates push to each side;
 /// outer-join inner-side filters stay residual. Completeness wave: TiKV
 /// Coprocessor DAG / CopClient.
-use super::physical_plans::{ExplainMeta, JoinType, PhysicalPlan};
+use super::physical_plans::{ApplyForm, ExplainMeta, JoinType, PhysicalPlan};
 use crate::core::planbuilder::pins_unique_key;
 use sealdb_infoschema::InfoSchema;
 use sealdb_parser::ast::ExprNode;
@@ -120,8 +120,8 @@ fn push_into(
             child,
             filter: apply_filter,
             probe: Some(probe),
-            explain_meta: ExplainMeta { info, .. },
-        } if info.as_deref() == Some("CARTESIAN inner join") => {
+            explain_meta,
+        } if explain_meta.apply_form == ApplyForm::CartesianInner => {
             let mut probe_tables = std::collections::HashSet::new();
             super::explain::collect_plan_tables(&probe, &mut probe_tables);
             let (pushable, residual): (Vec<ExprNode>, Vec<ExprNode>) =
@@ -140,10 +140,7 @@ fn push_into(
                 child: Box::new(child),
                 filter: apply_filter,
                 probe: Some(probe),
-                explain_meta: ExplainMeta {
-                    info,
-                    ..Default::default()
-                },
+                explain_meta,
             };
             if residual.is_empty() {
                 apply

@@ -1,4 +1,4 @@
-use super::physical_plans::{ExplainMeta, JoinType, PhysicalPlan};
+use super::physical_plans::{ApplyForm, ExplainMeta, JoinType, PhysicalPlan};
 use sealdb_parser::ast::ExplainFormat;
 use serde_json::json;
 use std::time::Duration;
@@ -2522,12 +2522,12 @@ fn explain_exists_recursive_cte_apply(plan: &PhysicalPlan) -> Option<Vec<Explain
         child,
         filter: ExprNode::Exists(exists),
         probe: Some(probe),
-        explain_meta: ExplainMeta { info, .. },
+        explain_meta,
     } = plan
     else {
         return None;
     };
-    if exists.not || info.as_deref() != Some("CARTESIAN semi join") {
+    if exists.not || explain_meta.apply_form != ApplyForm::CartesianSemi {
         return None;
     }
     let ResultSetNode::Select(inner) = exists.query.as_ref() else {
@@ -4528,9 +4528,9 @@ fn is_lateral_apply(plan: &PhysicalPlan) -> bool {
         plan,
         PhysicalPlan::Apply {
             probe: Some(_),
-            explain_meta: ExplainMeta { info: Some(info), .. },
+            explain_meta,
             ..
-        } if info == "CARTESIAN inner join"
+        } if explain_meta.apply_form == ApplyForm::CartesianInner
     )
 }
 
@@ -6783,11 +6783,9 @@ fn recursive_lateral_apply_parts(plan: &PhysicalPlan, cte_name: &str) -> Option<
         PhysicalPlan::Apply {
             child,
             probe: Some(probe),
-            explain_meta: ExplainMeta {
-                info: Some(info), ..
-            },
+            explain_meta,
             ..
-        } if info == "CARTESIAN inner join" => apply_parts(child, probe),
+        } if explain_meta.apply_form == ApplyForm::CartesianInner => apply_parts(child, probe),
         _ => children_of(plan)
             .into_iter()
             .find_map(|child| recursive_lateral_apply_parts(child, cte_name)),
@@ -6798,12 +6796,10 @@ fn recursive_part_est(plan: &PhysicalPlan, cte_name: &str, seed_est: f64) -> f64
     fn has_lateral_apply(plan: &PhysicalPlan) -> bool {
         if let PhysicalPlan::Apply {
             probe: Some(_),
-            explain_meta: ExplainMeta {
-                info: Some(info), ..
-            },
+            explain_meta,
             ..
         } = plan
-            && info == "CARTESIAN inner join"
+            && explain_meta.apply_form == ApplyForm::CartesianInner
         {
             return true;
         }
@@ -7048,11 +7044,10 @@ fn emit_cte_recursive_part(
         && let PhysicalPlan::Apply {
             child: build,
             probe: Some(probe),
-            explain_meta: ExplainMeta {
-                info: apply_info, ..
-            },
+            explain_meta,
             ..
         } = child.as_ref()
+        && explain_meta.apply_form == ApplyForm::CartesianInner
         && cte_table_rows(build, cte_name).is_some()
         && let probe_inner = match probe.as_ref() {
             PhysicalPlan::Projection { child, .. }
@@ -7105,7 +7100,8 @@ fn emit_cte_recursive_part(
             est_rows: format!("{apply_est:.2}"),
             task: "root".into(),
             access: String::new(),
-            info: apply_info
+            info: explain_meta
+                .info
                 .clone()
                 .unwrap_or_else(|| "CARTESIAN inner join".into()),
         });
@@ -16869,11 +16865,9 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         PhysicalPlan::Apply {
             child,
             probe: Some(probe),
-            explain_meta: ExplainMeta {
-                info: Some(info), ..
-            },
+            explain_meta,
             ..
-        } if info == "CARTESIAN inner join" => {
+        } if explain_meta.apply_form == ApplyForm::CartesianInner => {
             // LogicalApply.DeriveStats: a lateral Apply with correlated columns
             // divides by the outer correlated column NDV. Unanalyzed columns use
             // TiDB's default NDV 8000; a recursive working table has NDV 1.

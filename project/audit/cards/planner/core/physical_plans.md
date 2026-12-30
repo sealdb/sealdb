@@ -151,3 +151,8 @@
 ### 第四批 f：`Sort`/`TopN` 的 `by_info` 外移（2026-12-30）
 
 - `Sort`/`TopN` 移除执行字段 `by_info: String`，改挂 `#[serde(skip)] explain_meta: ExplainMeta`，TiDB ExplainInfo（`Column#4`/`select.t.a`）迁入 `explain_meta.info`；`PhysicalPlan::explain()` 改读侧车；`Serialize` 不再暴露 `by_info`。
+
+### 第四批 g：`Apply` 形态结构化（2026-12-31）
+
+- `ExplainMeta` 新增 `apply_form: ApplyForm`（`Other`/`CartesianInner`/`CartesianSemi`/`CartesianInnerOtherCond`）；`Apply` 的语义形态由 planner 构造时写入，消费者不再依赖 `explain_meta.info` 展示文案。
+- Apply 透传重建点统一整体传递 `explain_meta`，避免丢失 `apply_form` 等结构化字段。

@@ -1,5 +1,5 @@
 use super::physical_plans::{
-    DdlKind, ExplainMeta, IndexMergePath, IndexScanRange, JoinType, PhysicalPlan,
+    ApplyForm, DdlKind, ExplainMeta, IndexMergePath, IndexScanRange, JoinType, PhysicalPlan,
 };
 use super::plan_cost::{
     eq_row_count_value, has_real_stats, index_lookup_cost, partition_filter_rows, point_get_cost,
@@ -3670,6 +3670,7 @@ impl PlanBuilder {
             probe: Some(Box::new(probe)),
             explain_meta: ExplainMeta {
                 info: Some("CARTESIAN inner join".into()),
+                apply_form: ApplyForm::CartesianInner,
                 ..Default::default()
             },
         };
@@ -11108,15 +11109,12 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
             child,
             filter,
             probe,
-            explain_meta: ExplainMeta { info, .. },
+            explain_meta,
         } => PhysicalPlan::Apply {
             child: Box::new(push_agg_to_cop(*child)),
             filter,
             probe: probe.map(|p| Box::new(push_agg_to_cop(*p))),
-            explain_meta: ExplainMeta {
-                info,
-                ..Default::default()
-            },
+            explain_meta,
         },
         PhysicalPlan::Projection {
             exprs,
@@ -18184,16 +18182,10 @@ fn wrap_quantified_all_projection(
     if !is_star_select(select) || matches!(plan, PhysicalPlan::Projection { .. }) {
         return plan;
     }
-    let PhysicalPlan::Apply {
-        explain_meta: ExplainMeta {
-            info: Some(info), ..
-        },
-        ..
-    } = &plan
-    else {
+    let PhysicalPlan::Apply { explain_meta, .. } = &plan else {
         return plan;
     };
-    if !info.contains("CARTESIAN inner join, other cond:") {
+    if explain_meta.apply_form != ApplyForm::CartesianInnerOtherCond {
         return plan;
     }
     let Some(from) = &select.from else {
@@ -43032,6 +43024,7 @@ fn rewrite_where_subquery(
             probe: Some(Box::new(inner_plan)),
             explain_meta: ExplainMeta {
                 info: Some("CARTESIAN semi join".into()),
+                apply_form: ApplyForm::CartesianSemi,
                 ..Default::default()
             },
         });
@@ -44500,15 +44493,12 @@ fn fill_join_est_rows(
             child,
             filter,
             probe,
-            explain_meta: ExplainMeta { info, .. },
+            explain_meta,
         } => PhysicalPlan::Apply {
             child: Box::new(fill_join_est_rows(*child, is, current_db, stats, aliases)),
             filter,
             probe: probe.map(|p| Box::new(fill_join_est_rows(*p, is, current_db, stats, aliases))),
-            explain_meta: ExplainMeta {
-                info,
-                ..Default::default()
-            },
+            explain_meta,
         },
         PhysicalPlan::RowProjection {
             explain_meta,
@@ -45876,6 +45866,7 @@ fn exists_order_limit_index_apply_plan(
         probe: Some(Box::new(probe)),
         explain_meta: ExplainMeta {
             info: Some("CARTESIAN semi join".to_string()),
+            apply_form: ApplyForm::CartesianSemi,
             ..Default::default()
         },
     })
@@ -47346,6 +47337,7 @@ fn eliminate_max_one_row_plan(
             probe: Some(Box::new(probe)),
             explain_meta: ExplainMeta {
                 info: Some(apply_info),
+                apply_form: ApplyForm::CartesianInnerOtherCond,
                 ..Default::default()
             },
         };
@@ -47507,6 +47499,7 @@ fn eliminate_max_one_row_plan(
             probe: Some(Box::new(probe)),
             explain_meta: ExplainMeta {
                 info: Some(apply_info),
+                apply_form: ApplyForm::CartesianInnerOtherCond,
                 ..Default::default()
             },
         };
@@ -47909,6 +47902,7 @@ fn correlated_sum_ilp_apply_plan(
         probe: Some(Box::new(probe)),
         explain_meta: ExplainMeta {
             info: Some(apply_info),
+            apply_form: ApplyForm::CartesianInnerOtherCond,
             ..Default::default()
         },
     };
@@ -52988,12 +52982,9 @@ fn recursive_lateral_cte_name(plan: &PhysicalPlan) -> Option<&str> {
         match plan {
             PhysicalPlan::Apply {
                 probe: Some(_),
-                explain_meta:
-                    ExplainMeta {
-                        info: Some(info), ..
-                    },
+                explain_meta,
                 ..
-            } if info == "CARTESIAN inner join" => true,
+            } if explain_meta.apply_form == ApplyForm::CartesianInner => true,
             _ => plan_children(plan).iter().any(|c| has_lateral_apply(c)),
         }
     }
