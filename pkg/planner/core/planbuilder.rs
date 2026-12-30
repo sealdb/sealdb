@@ -33327,7 +33327,7 @@ fn col_type_of(is: Option<&InfoSchema>, db: &str, table: &str, column: &str) -> 
 /// Peel a scan's EXPLAIN-only `pushed` marker:
 /// * `None` when the scan carries no pushed predicate,
 /// * `Some(Some(text))` when `text` is a real selection the cop task evaluates,
-/// * `None` when the value is a planning marker (`MINMAX_SEL\|…`,
+/// * `None` when the value is a planning marker (`COP_PROJ_SEL\|…`,
 ///   `RANGE_SEL\|…`, …) whose text is not a predicate — such a scan is not a
 ///   candidate for elimination.
 fn plain_pushed_selection(pushed: Option<&ExprNode>) -> Option<Option<String>> {
@@ -33377,6 +33377,7 @@ fn max_min_elimination(
         range_scan,
         keep_order,
         pushed,
+        explain_meta,
         ..
     } = plan
     else {
@@ -33425,8 +33426,16 @@ fn max_min_elimination(
     // The merged cop `Selection` is EXPLAIN-only bookkeeping; a real execution
     // plan must hand the reader an evaluable predicate (the marker text is not
     // a filter, the scan would otherwise fold every row).
+    let mut reader_meta = explain_meta.clone();
     let pushed = if in_explain_build() {
-        Some(bytes_info(&format!("MINMAX_SEL|{sel_est}|{pushed_sel}")))
+        reader_meta.topn_push = Some(super::physical_plans::TopnPushMeta {
+            by_info: None,
+            offset: 0,
+            count: 0,
+            selection_est: sel_est,
+            selection: pushed_sel,
+        });
+        None
     } else {
         // `JSON` rejects nulls through its string form, so the aggregate folds
         // `not(isnull(cast(d, var_string)))`; build the AST directly because
@@ -33469,7 +33478,7 @@ fn max_min_elimination(
         keep_order: *keep_order,
         data_limit: None,
         pushed,
-        explain_meta: Default::default(),
+        explain_meta: reader_meta,
     };
     let desc = if fn_name == "max" { ":desc" } else { "" };
     Some((
@@ -33556,6 +33565,7 @@ fn max_min_collate_elimination(
         range_scan,
         keep_order,
         pushed,
+        explain_meta,
         ..
     } = plan
     else {
@@ -33575,6 +33585,14 @@ fn max_min_collate_elimination(
     let sel = format!("not(isnull({cast_expr}))");
     let sel_est = scan_rows * 0.8;
     let desc = if fn_name == "max" { ":desc" } else { "" };
+    let mut reader_meta = explain_meta.clone();
+    reader_meta.topn_push = Some(super::physical_plans::TopnPushMeta {
+        by_info: Some(format!("{cast_expr}{desc}")),
+        offset: 0,
+        count: 1,
+        selection_est: sel_est,
+        selection: sel,
+    });
     let reader = PhysicalPlan::TableReader {
         table: scan_table.clone(),
         partitions: partitions.clone(),
@@ -33588,10 +33606,8 @@ fn max_min_collate_elimination(
         data_limit: None,
         // The pushed cop `TopN` sorts by the cast, while the root `TopN`
         // references the sort-key column the projection materialises.
-        pushed: Some(bytes_info(&format!(
-            "MINMAX_TOPN|{cast_expr}{desc}|{sel_est}|{sel}"
-        ))),
-        explain_meta: Default::default(),
+        pushed: None,
+        explain_meta: reader_meta,
     };
     let key_id = out_col + 1;
     let cast_id = out_col + 2;

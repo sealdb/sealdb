@@ -113,3 +113,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 h）
 
 - shaped 读计划与 `rule_predicate_push_down` 的 IndexReader 推算不再写 `FILTER_EST|…` Bytes 标记，改为填入 `explain_meta.filter_est`（`pushed: None`）；`plan_has_selective_filter` 识别结构化 filter 估算。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 i）
+
+- `max_min_elimination`/`max_min_collate_elimination` 与 `InjectProjBelowSort` 不再写 `MINMAX_SEL|…`/`MINMAX_TOPN|…`/`TOPN_PUSH|…` Bytes 标记，改为填入 `explain_meta.topn_push`（`pushed: None`）；前两者保留既有 `explain_meta`。

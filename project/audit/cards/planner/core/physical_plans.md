@@ -105,3 +105,7 @@
 ### 第三批 h：`FILTER_EST` 标记结构化（2026-12-30）
 
 - 新增 `FilterEstMeta { selection_est, scan_rows, selection }` 与 `ExplainMeta.filter_est`；`FILTER_EST|…` 不再写入 `TableReader`/`IndexReader.pushed`，`explain_marker` 删除 `FilterEst` 变体（现 6 变体）。
+
+### 第三批 i：`MINMAX_SEL`/`MINMAX_TOPN`/`TOPN_PUSH` 标记结构化（2026-12-30）
+
+- 新增 `TopnPushMeta { by_info, offset, count, selection_est, selection }` 与 `ExplainMeta.topn_push`；三个标记不再写入 `TableReader.pushed`，`explain_marker` 删除对应变体（现 3 变体）。

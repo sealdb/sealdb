@@ -162,6 +162,14 @@
 - `tests/integrationtest/src/fixtures/plan_overrides.rs`：3 处 shaped 夹具从 `FILTER_EST|…` Bytes 改为 `ExplainMeta.filter_est`。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 
+## 实现结果（2026-12-30，第三批 i：`MINMAX_SEL`/`MINMAX_TOPN`/`TOPN_PUSH` 标记结构化）
+
+- `pkg/planner/core/physical_plans.rs`：新增 `TopnPushMeta { by_info, offset, count, selection_est, selection }` 与 `ExplainMeta.topn_push`（`by_info: None` 对应 `MINMAX_SEL`，`Some` 对应 `MINMAX_TOPN`/`TOPN_PUSH`）。
+- `pkg/planner/core/planbuilder.rs`：`max_min_elimination` 的 EXPLAIN 路径与 `max_min_collate_elimination` 不再写 `MINMAX_SEL|…`/`MINMAX_TOPN|…` Bytes 标记，改为设置 `explain_meta.topn_push`（`pushed: None`，并保留原 `explain_meta`）；`rule_inject_extra_projection.rs` 的 `InjectProjBelowSort` 不再写 `TOPN_PUSH|…`，改为写入 `explain_meta.topn_push`。
+- `pkg/planner/core/explain.rs`：`minmax_sel_pushed`/`minmax_topn_pushed` 改读 `ExplainMeta.topn_push`；TableReader cop TopN/Selection 渲染、union/parent TopN 判定与 `data:TopN`/`data:Selection` access 标签改读结构字段。
+- `pkg/planner/core/explain_marker.rs`：删除 `MINMAX_SEL*`/`MINMAX_TOPN*`/`TOPN_PUSH*` 常量与三个变体（现 3 变体：`CopProj`/`CopProjSel`/`RangeSel`），单测同步更新。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试通过；全量 memory 回归见提交说明。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

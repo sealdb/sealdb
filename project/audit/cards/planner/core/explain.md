@@ -102,3 +102,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 h）
 
 - `filter_est_marker` 改读 `ExplainMeta.filter_est`；TableReader/IndexReader 渲染、Selection/IndexFullScan 估算、`data:Selection`/`index:Selection` access 标签、`est_rows`、DOT 与 CTE Seed Part 改读结构化字段。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 i）
+
+- `minmax_sel_pushed`/`minmax_topn_pushed` 改读 `ExplainMeta.topn_push`；TableReader cop TopN/Selection 渲染、union/parent TopN 判定与 `data:TopN`/`data:Selection` access 标签改读结构化字段。

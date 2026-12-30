@@ -35,6 +35,10 @@ pub struct ExplainMeta {
     /// Reader whose pushed cop Selection has a hand-computed estimate
     /// (formerly the pushed `FILTER_EST|…` marker).
     pub filter_est: Option<FilterEstMeta>,
+    /// Reader whose cop task has a pushed `TopN` and/or Selection estimated by
+    /// a `MIN`/`MAX` elimination or `InjectProjBelowSort` (formerly the
+    /// `MINMAX_SEL|…`/`MINMAX_TOPN|…`/`TOPN_PUSH|…` markers).
+    pub topn_push: Option<TopnPushMeta>,
 }
 
 /// Structured Selection/scan cardinality split for a reader with a
@@ -47,6 +51,24 @@ pub struct FilterEstMeta {
     /// Scan cardinality under the Selection.
     pub scan_rows: f64,
     /// Rendered cop `Selection` info.
+    pub selection: String,
+}
+
+/// Structured cop `TopN`/`Selection` metadata for an EXPLAIN-only reader under
+/// a scalar `MIN`/`MAX` elimination or pushed `TopN` (ADR-0014).
+///
+/// `by_info = None` represents `MINMAX_SEL|…` (the reader's direct parent
+/// already supplies the cop `TopN`); `by_info = Some(_)` represents
+/// `MINMAX_TOPN|…` (offset 0, count 1) or `TOPN_PUSH|…`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TopnPushMeta {
+    /// Cop `TopN` sort keys, or `None` for `MINMAX_SEL`.
+    pub by_info: Option<String>,
+    pub offset: u64,
+    pub count: u64,
+    /// Cop `Selection` cardinality below the `TopN`.
+    pub selection_est: f64,
+    /// Rendered cop `Selection` info (empty when none).
     pub selection: String,
 }
 

@@ -147,13 +147,19 @@ pub fn inject_proj_below_sort(
             explain_meta,
         } = &child
         && pushed.is_none()
+        && explain_meta.topn_push.is_none()
     {
         // TiDB pushes the `TopN` into the cop task as well; the reader keeps
-        // the marker so EXPLAIN prints `data:TopN` with the cop sort key.
-        let marker = super::planbuilder::bytes_info(&format!(
-            "TOPN_PUSH|{}|0|{count}|{row_count}|",
-            cop_by_parts.join(", ")
-        ));
+        // the structured metadata so EXPLAIN prints `data:TopN` with the cop
+        // sort key.
+        let mut reader_meta = explain_meta.clone();
+        reader_meta.topn_push = Some(super::physical_plans::TopnPushMeta {
+            by_info: Some(cop_by_parts.join(", ")),
+            offset: 0,
+            count,
+            selection_est: *row_count,
+            selection: String::new(),
+        });
         child = PhysicalPlan::TableReader {
             table: table.clone(),
             partitions: partitions.clone(),
@@ -165,8 +171,8 @@ pub fn inject_proj_below_sort(
             range_scan: range_scan.clone(),
             keep_order: *keep_order,
             data_limit: *data_limit,
-            pushed: Some(marker),
-            explain_meta: explain_meta.clone(),
+            pushed: None,
+            explain_meta: reader_meta,
         };
     }
     let bottom = PhysicalPlan::Projection {

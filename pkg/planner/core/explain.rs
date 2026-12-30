@@ -6056,13 +6056,13 @@ fn walk_with_parent(
     // still pushes `TopN(1)` into the reader, so the reader's cardinality is
     // the limit even though the root `TopN` is not its direct parent.
     let pushed_topn = match plan {
-        PhysicalPlan::TableReader { pushed, .. } => minmax_topn_pushed(pushed.as_ref()),
+        PhysicalPlan::TableReader { explain_meta, .. } => minmax_topn_pushed(explain_meta),
         _ => None,
     };
     let sort_key_projection = match plan {
         PhysicalPlan::Projection { child, .. } => match child.as_ref() {
-            PhysicalPlan::TableReader { pushed, .. } => {
-                minmax_topn_pushed(pushed.as_ref()).is_some()
+            PhysicalPlan::TableReader { explain_meta, .. } => {
+                minmax_topn_pushed(explain_meta).is_some()
             }
             _ => false,
         },
@@ -7826,7 +7826,7 @@ fn emit_cop_children(
             // marker instead of coming from the direct parent.
             // TableReader always pushes a parent TopN into the cop task
             // (minmax + table-column sorts); IndexReader is gated separately.
-            let topn_shape: Option<(String, u64, u64)> = minmax_topn_pushed(pushed.as_ref())
+            let topn_shape: Option<(String, u64, u64)> = minmax_topn_pushed(explain_meta)
                 .map(|(by_info, offset, count, _, _)| (by_info, offset, count))
                 .or_else(|| {
                     topn_parent.map(|(by_info, offset, count)| (by_info.to_string(), offset, count))
@@ -7868,9 +7868,9 @@ fn emit_cop_children(
                 // `StreamAgg → TopN → TableReader` from a `MIN`/`MAX`
                 // elimination keeps the null-reject `Selection` inside the cop
                 // task, below the pushed TopN.
-                if let Some((sel_est, sel_info)) = minmax_sel_pushed(pushed.as_ref())
+                if let Some((sel_est, sel_info)) = minmax_sel_pushed(explain_meta)
                     .or_else(|| {
-                        minmax_topn_pushed(pushed.as_ref())
+                        minmax_topn_pushed(explain_meta)
                             .map(|(_, _, _, est, sel)| (est, sel))
                             .filter(|(_, sel)| !sel.is_empty())
                     })
@@ -7886,7 +7886,6 @@ fn emit_cop_children(
                             if pushed_is_bytes_info(filter)
                                 || range_pushed(Some(filter)).is_some()
                                 || range_sel_pushed(Some(filter)).is_some()
-                                || minmax_topn_pushed(Some(filter)).is_some()
                             {
                                 return None;
                             }
@@ -12600,49 +12599,32 @@ fn filter_est_marker(meta: &super::physical_plans::ExplainMeta) -> Option<(Strin
     })
 }
 
-/// `MINMAX_SEL|<est>|<sel info>`: cop `Selection` below the TopN that a scalar
-/// `MIN`/`MAX` elimination pushed into the reader
-/// (`StreamAgg → TopN → TableReader → TopN → Selection → scan`).
-fn minmax_sel_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<(f64, String)> {
-    let rest = bytes_marker(pushed)?.strip_prefix("MINMAX_SEL|")?;
-    let (est, sel) = rest.split_once('|')?;
-    Some((est.parse().ok()?, sel.to_string()))
+/// Cop `Selection` below the TopN that a scalar `MIN`/`MAX` elimination pushed
+/// into the reader (`StreamAgg → TopN → TableReader → TopN → Selection → scan`).
+fn minmax_sel_pushed(meta: &super::physical_plans::ExplainMeta) -> Option<(f64, String)> {
+    meta.topn_push
+        .as_ref()
+        .filter(|topn| topn.by_info.is_none())
+        .map(|topn| (topn.selection_est, topn.selection.clone()))
 }
 
-/// `MINMAX_TOPN|<by info>|<est>|<sel info>`: reader under a `MIN`/`MAX`
-/// elimination whose sort materialises in a root `Projection`, so the pushed
-/// cop `TopN` is not the reader's direct parent
-/// (`TopN → Projection(col, cast) → TableReader`).
-///
-/// `TOPN_PUSH|<by info>|<offset>|<count>|<est>|<sel info>`: a root `TopN` from
-/// `InjectProjBelowSort` pushed through the same projection shape.
+/// Reader under a `MIN`/`MAX` elimination whose sort materialises in a root
+/// `Projection`, or a root `TopN` from `InjectProjBelowSort` pushed through
+/// the same projection shape. Returns `(by info, offset, count, est, sel)`.
 fn minmax_topn_pushed(
-    pushed: Option<&sealdb_parser::ast::ExprNode>,
+    meta: &super::physical_plans::ExplainMeta,
 ) -> Option<(String, u64, u64, f64, String)> {
-    let rest = bytes_marker(pushed)?;
-    if let Some(rest) = rest.strip_prefix("MINMAX_TOPN|") {
-        let (by_info, rest) = rest.split_once('|')?;
-        let (est, sel) = rest.split_once('|')?;
-        return Some((
-            by_info.to_string(),
-            0,
-            1,
-            est.parse().ok()?,
-            sel.to_string(),
-        ));
-    }
-    let rest = rest.strip_prefix("TOPN_PUSH|")?;
-    let (by_info, rest) = rest.split_once('|')?;
-    let (offset, rest) = rest.split_once('|')?;
-    let (count, rest) = rest.split_once('|')?;
-    let (est, sel) = rest.split_once('|')?;
-    Some((
-        by_info.to_string(),
-        offset.parse().ok()?,
-        count.parse().ok()?,
-        est.parse().ok()?,
-        sel.to_string(),
-    ))
+    meta.topn_push.as_ref().and_then(|topn| {
+        topn.by_info.as_ref().map(|by_info| {
+            (
+                by_info.clone(),
+                topn.offset,
+                topn.count,
+                topn.selection_est,
+                topn.selection.clone(),
+            )
+        })
+    })
 }
 
 /// TiDB keeps `not(isnull(..))` selectivity on real stats; pseudo stats scale
@@ -14195,11 +14177,15 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
                 "data:TableRangeScan".to_string()
             } else if cop_proj_sel_pushed(pushed.as_ref()).is_some() {
                 "data:Projection".to_string()
-            } else if minmax_topn_pushed(pushed.as_ref()).is_some() {
+            } else if minmax_topn_pushed(explain_meta).is_some() {
                 "data:TopN".to_string()
             } else if pushed.is_some()
                 || explain_meta.partial_sel.is_some()
                 || explain_meta.filter_est.is_some()
+                || explain_meta
+                    .topn_push
+                    .as_ref()
+                    .is_some_and(|topn| topn.by_info.is_none())
             {
                 "data:Selection".to_string()
             } else {

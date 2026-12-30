@@ -21,12 +21,6 @@ pub const COP_PROJ_PREFIX: &str = "COP_PROJ|";
 pub const COP_PROJ_SEL_PREFIX: &str = "COP_PROJ_SEL|";
 /// Prefix of `RANGE_SEL|<sel info>|<range>[|<scan rows>]`.
 pub const RANGE_SEL_PREFIX: &str = "RANGE_SEL|";
-/// Prefix of `MINMAX_SEL|<est>|<sel info>`.
-pub const MINMAX_SEL_PREFIX: &str = "MINMAX_SEL|";
-/// Prefix of `MINMAX_TOPN|<by info>|<est>|<sel info>`.
-pub const MINMAX_TOPN_PREFIX: &str = "MINMAX_TOPN|";
-/// Prefix of `TOPN_PUSH|<by info>|<offset>|<count>|<est>|<sel info>`.
-pub const TOPN_PUSH_PREFIX: &str = "TOPN_PUSH|";
 
 /// One parsed EXPLAIN-only marker kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,9 +28,6 @@ pub enum ExplainMarkerKind {
     CopProj,
     CopProjSel,
     RangeSel,
-    MinMaxSel,
-    MinMaxTopn,
-    TopnPush,
 }
 
 impl ExplainMarkerKind {
@@ -48,12 +39,6 @@ impl ExplainMarkerKind {
             Self::CopProj
         } else if text.starts_with(RANGE_SEL_PREFIX) {
             Self::RangeSel
-        } else if text.starts_with(MINMAX_SEL_PREFIX) {
-            Self::MinMaxSel
-        } else if text.starts_with(MINMAX_TOPN_PREFIX) {
-            Self::MinMaxTopn
-        } else if text.starts_with(TOPN_PUSH_PREFIX) {
-            Self::TopnPush
         } else {
             return None;
         })
@@ -101,15 +86,6 @@ mod tests {
                 ExplainMarkerKind::CopProjSel,
             ),
             ("RANGE_SEL|gt(t.a, 0)|[1,3)", ExplainMarkerKind::RangeSel),
-            ("MINMAX_SEL|5|gt(t.a, 0)", ExplainMarkerKind::MinMaxSel),
-            (
-                "MINMAX_TOPN|t.a|5|gt(t.a, 0)",
-                ExplainMarkerKind::MinMaxTopn,
-            ),
-            (
-                "TOPN_PUSH|t.a|0|5|20|gt(t.a, 0)",
-                ExplainMarkerKind::TopnPush,
-            ),
         ];
         for (text, kind) in cases {
             assert_eq!(ExplainMarkerKind::parse(text), Some(*kind), "{text}");
