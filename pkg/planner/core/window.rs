@@ -2,7 +2,7 @@
 //! Prefer IndexReader when the window order is an index prefix; skip Shuffle
 //! when `tidb_window_concurrency <= 1` or no Sort is required.
 
-use super::physical_plans::PhysicalPlan;
+use super::physical_plans::{ExplainMeta, PhysicalPlan};
 use sealdb_expression::window_concurrency;
 use sealdb_infoschema::InfoSchema;
 use sealdb_parser::ast::SelectStmt;
@@ -190,22 +190,31 @@ pub fn build_window_plan(
             // `TopN` (TiDB `PhysicalWindow` keeps it).
             child = PhysicalPlan::TopN {
                 child: Box::new(child),
-                by_info: format!(
-                    "partition by {} order by {}",
-                    plan_shape.part_qual.join(", "),
-                    plan_shape.topn_by_info
-                ),
+                explain_meta: ExplainMeta {
+                    info: Some(format!(
+                        "partition by {} order by {}",
+                        plan_shape.part_qual.join(", "),
+                        plan_shape.topn_by_info
+                    )),
+                    ..Default::default()
+                },
                 offset: 0,
                 count,
             };
             child = PhysicalPlan::Sort {
-                by_info: plan_shape.sort_by.clone(),
+                explain_meta: ExplainMeta {
+                    info: Some(plan_shape.sort_by.clone()),
+                    ..Default::default()
+                },
                 child: Box::new(child),
             };
         } else if plan_shape.has_order && count > 1 {
             child = PhysicalPlan::TopN {
                 child: Box::new(child),
-                by_info: plan_shape.topn_by_info.clone(),
+                explain_meta: ExplainMeta {
+                    info: Some(plan_shape.topn_by_info.clone()),
+                    ..Default::default()
+                },
                 offset: 0,
                 count,
             };
@@ -219,7 +228,10 @@ pub fn build_window_plan(
             };
         }
         child = PhysicalPlan::Sort {
-            by_info: plan_shape.sort_by.clone(),
+            explain_meta: ExplainMeta {
+                info: Some(plan_shape.sort_by.clone()),
+                ..Default::default()
+            },
             child: Box::new(child),
         };
     }
@@ -341,7 +353,10 @@ fn build_multi_window_plan(
                     child: Box::new(plan),
                 };
                 plan = PhysicalPlan::Sort {
-                    by_info: shape.sort_by.clone(),
+                    explain_meta: ExplainMeta {
+                        info: Some(shape.sort_by.clone()),
+                        ..Default::default()
+                    },
                     child: Box::new(plan),
                 };
             }
@@ -529,14 +544,20 @@ fn apply_window_outer_order(
         {
             return PhysicalPlan::TopN {
                 child: Box::new(plan),
-                by_info,
+                explain_meta: ExplainMeta {
+                    info: Some(by_info),
+                    ..Default::default()
+                },
                 offset: 0,
                 count: lim,
             };
         }
         plan = PhysicalPlan::Sort {
             child: Box::new(plan),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
         };
     }
     if let Some(lim) = limit {

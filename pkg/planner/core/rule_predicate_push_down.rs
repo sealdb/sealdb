@@ -1365,8 +1365,18 @@ fn push_into(
         // A filter above a Sort (MergeJoin input sorts are built before the
         // WHERE pushdown) belongs below it, where the reader can absorb it as
         // a coprocessor filter.
-        PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
-            by_info,
+        PhysicalPlan::Sort {
+            child,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+        } => PhysicalPlan::Sort {
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             child: Box::new(push_into(*child, conjuncts, is, current_db, aliases)),
         },
         PhysicalPlan::ShuffleReceiver { child } => {

@@ -75,3 +75,5 @@
 - **AU-028（部分，2026-12-30，ADR-0014 第四批 d）**：`HashAgg`/`StreamAgg` 的 dedup 与 `in_rewrite` 判定改从 `explain_meta.info` 读取，执行器不再访问已移除的 `info`/`cop_info` 执行字段。
 
 - **AU-028（部分，2026-12-30，ADR-0014 第四批 e）**：`Apply` 执行路径的 `CARTESIAN inner join` lateral 判定改读 `explain_meta.info`，不再访问已移除的执行字段 `info`。
+
+- **AU-028（部分，2026-12-30，ADR-0014 第四批 f）**：`ExecutorBuilder::build` 的 `Sort`/`TopN` 路径改从 `explain_meta.info` 恢复缺失的 ORDER BY 键（`order_by_from_plan_info`），不再访问已移除的执行字段 `by_info`。

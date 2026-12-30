@@ -93,3 +93,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第四批 e）
 
 - `rewrite_semi_join_ctx`/`rewrite_semi_join_agg` 透传 `MergeJoin`/`Apply` 的 `explain_meta`；量化比较/无去相关 EXISTS/递归 EXISTS Apply 与 merge join 构造改为 `ExplainMeta { info: Some(..), .. }`。
+
+### 修复记录（2026-12-30，ADR-0014 第四批 f）
+
+- `rewrite_semi_join_ctx` 重建 `Sort`/`TopN` 时从 `explain_meta.info` 取出 `by_info`，递归改写子节点后回填 `ExplainMeta { info: Some(by_info), ..Default::default() }`；shaped semi/quantified 计划中的 `Sort`/`TopN` 构造同步改为 `ExplainMeta`。

@@ -243,6 +243,14 @@
 - `pkg/planner/core/explain.rs`：`node_meta` 的 MergeJoin/Apply 渲染、`is_lateral_apply`、递归 CTE 的 lateral Apply 探测与基数估算、DML 去相关标记读取改读 `explain_meta.info`；`pkg/executor/builder.rs` 的 lateral 执行路径改读 `explain_meta.info`。
 - **未完成（保持 open）**：规则/执行器/渲染器仍以 `explain_meta.info` 文案判别 `CARTESIAN inner join`/`CARTESIAN semi join` 等 Apply 形态（后续改为结构化 Apply 形态枚举）；`Sort`/`TopN.by_info`、`StarOrderProjection`、reader 展示字段与 `pushed` 残留仍待迁移。
 
+## 实现结果（2026-12-30，第四批 f：`Sort`/`TopN` 的 `by_info` 外移到 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：`PhysicalPlan::Sort`、`PhysicalPlan::TopN` 移除执行/展示字段 `by_info: String`，各新增 `#[serde(skip)] explain_meta: ExplainMeta`，TiDB ExplainInfo（`Column#4`/`select.t.a`）存入 `explain_meta.info`；`PhysicalPlan::explain()` 改读侧车；`Serialize` 不再暴露 `by_info`。
+- `pkg/planner/core/planbuilder.rs`、`pkg/planner/core/rule_having_push_down.rs`、`pkg/planner/core/rule_predicate_push_down.rs`、`pkg/planner/core/rule_semi_join.rs`、`pkg/planner/core/rule_inject_extra_projection.rs`、`pkg/planner/core/window.rs`、`tests/integrationtest/src/fixtures/plan_overrides.rs`：全部 Sort/TopN 构造、重建、透传与 shaped 夹具改为 `ExplainMeta { info: Some(..), ..Default::default() }`，保留原 ORDER BY 展示文案与执行语义。
+- `pkg/planner/core/explain.rs`：`node_meta` 的 Sort/TopN 渲染、TopN 与窗口/TableReader/慢日志 cop TopN 探测、投影与基数判定改读 `explain_meta.info`（缺失时回退空文案）。
+- `pkg/executor/builder.rs`：Sort/TopN 执行构建从 `explain_meta.info` 恢复缺失的 ORDER BY 键（`order_by_from_plan_info`），不再访问 `by_info` 执行字段；`ExplainMeta` 由 `sealdb-planner` 根模块导出。
+- **未完成（保持 open）**：`StarOrderProjection` 展示专用变体、`TableReader`/`IndexReader` 其余 EXPLAIN 字段、`pushed` 残留与 Apply 形态文本判别仍待迁移。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

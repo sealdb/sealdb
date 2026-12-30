@@ -72,3 +72,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第四批 e）
 
 - `push_into` 中 `Apply`/`MergeJoin` 的匹配、重建与 residual 包装改为 `explain_meta`（`info` 绑定自 `ExplainMeta`，改写 `new_info` 后回填 `explain_meta.info`）。
+
+### 修复记录（2026-12-30，ADR-0014 第四批 f）
+
+- `push_into` 的 `Sort` 下推 arm 从 `explain_meta.info` 取出 `by_info` 重建 `Sort`，并保留既有“过滤条件下推到 Sort 之下”的行为。

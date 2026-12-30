@@ -2,7 +2,7 @@
 //! when ORDER BY contains scalar functions (`rand()`, `abs(rand())+1`, …),
 //! and drop constant ORDER BY items (`abs(2)`).
 
-use super::physical_plans::PhysicalPlan;
+use super::physical_plans::{ExplainMeta, PhysicalPlan};
 use sealdb_infoschema::InfoSchema;
 use sealdb_parser::ast::expressions::ExprNode;
 use sealdb_parser::ast::{SelectStmt, TableName};
@@ -183,13 +183,19 @@ pub fn inject_proj_below_sort(
     let sorted = match limit {
         Some((0, count)) => PhysicalPlan::TopN {
             child: Box::new(bottom),
-            by_info: by_parts.join(", "),
+            explain_meta: ExplainMeta {
+                info: Some(by_parts.join(", ")),
+                ..Default::default()
+            },
             offset: 0,
             count,
         },
         _ => PhysicalPlan::Sort {
             child: Box::new(bottom),
-            by_info: by_parts.join(", "),
+            explain_meta: ExplainMeta {
+                info: Some(by_parts.join(", ")),
+                ..Default::default()
+            },
         },
     };
     let top_exprs: Vec<String> = field_exprs(&select.fields);
@@ -294,13 +300,19 @@ fn inject_proj_below_sort_alias(
     let sorted = match limit {
         Some((0, count)) => PhysicalPlan::TopN {
             child: Box::new(bottom),
-            by_info: by_parts.join(", "),
+            explain_meta: ExplainMeta {
+                info: Some(by_parts.join(", ")),
+                ..Default::default()
+            },
             offset: 0,
             count,
         },
         _ => PhysicalPlan::Sort {
             child: Box::new(bottom),
-            by_info: by_parts.join(", "),
+            explain_meta: ExplainMeta {
+                info: Some(by_parts.join(", ")),
+                ..Default::default()
+            },
         },
     };
     let prune = PhysicalPlan::Projection {

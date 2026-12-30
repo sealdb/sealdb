@@ -292,9 +292,18 @@ impl ExecutorBuilder {
                 }
                 Ok(Box::new(exec))
             }
-            PhysicalPlan::Sort { child, by_info } => {
+            PhysicalPlan::Sort {
+                child,
+                explain_meta,
+                ..
+            } => {
                 let mut by = stmt_order_by(stmt)
-                    .or_else(|| order_by_from_plan_info(by_info))
+                    .or_else(|| {
+                        explain_meta
+                            .info
+                            .as_deref()
+                            .and_then(order_by_from_plan_info)
+                    })
                     .ok_or_else(|| Error::unsupported("sort without ORDER BY"))?;
                 remap_injected_sort_keys(child, stmt, &mut by);
                 let collations = order_by_collations(&domain, stmt, current_db, &by);
@@ -314,7 +323,7 @@ impl ExecutorBuilder {
             }
             PhysicalPlan::TopN {
                 child,
-                by_info,
+                explain_meta,
                 offset,
                 count,
             } => {
@@ -322,7 +331,12 @@ impl ExecutorBuilder {
                 // clone, so an EXECUTE (or a plan-cache hit) may build a TopN
                 // whose keys are only recorded in the plan.
                 let mut by = stmt_order_by(stmt)
-                    .or_else(|| order_by_from_plan_info(by_info))
+                    .or_else(|| {
+                        explain_meta
+                            .info
+                            .as_deref()
+                            .and_then(order_by_from_plan_info)
+                    })
                     .ok_or_else(|| Error::unsupported("topn without ORDER BY"))?;
                 remap_injected_sort_keys(child, stmt, &mut by);
                 let collations = order_by_collations(&domain, stmt, current_db, &by);

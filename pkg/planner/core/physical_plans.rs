@@ -639,13 +639,17 @@ pub enum PhysicalPlan {
     },
     Sort {
         child: Box<PhysicalPlan>,
-        /// TiDB ExplainInfo (`Column#4` or `select.t.a`).
-        by_info: String,
+        /// Structured EXPLAIN-only metadata (ADR-0014): `info` carries TiDB
+        /// ExplainInfo (`Column#4` or `select.t.a`).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     TopN {
         child: Box<PhysicalPlan>,
-        /// TiDB ExplainInfo: `select.t.a, offset:0, count:5`.
-        by_info: String,
+        /// Structured EXPLAIN-only metadata (ADR-0014): `info` carries TiDB
+        /// ExplainInfo (`select.t.a`).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
         offset: u64,
         count: u64,
     },
@@ -1031,18 +1035,25 @@ impl PhysicalPlan {
             PhysicalPlan::SelectLock { child, .. } => {
                 format!("SelectLock -> {}", child.explain())
             }
-            PhysicalPlan::Sort { child, by_info } => {
-                format!("Sort({by_info}) -> {}", child.explain())
+            PhysicalPlan::Sort {
+                child,
+                explain_meta,
+            } => {
+                let info = explain_meta.info.as_deref().unwrap_or_default();
+                format!("Sort({info}) -> {}", child.explain())
             }
             PhysicalPlan::TopN {
                 child,
-                by_info,
+                explain_meta,
                 offset,
                 count,
-            } => format!(
-                "TopN({by_info},offset:{offset},count:{count}) -> {}",
-                child.explain()
-            ),
+            } => {
+                let info = explain_meta.info.as_deref().unwrap_or_default();
+                format!(
+                    "TopN({info},offset:{offset},count:{count}) -> {}",
+                    child.explain()
+                )
+            }
             PhysicalPlan::Limit {
                 child,
                 offset,

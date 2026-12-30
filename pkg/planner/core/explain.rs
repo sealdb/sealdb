@@ -5396,7 +5396,14 @@ fn walk_with_parent(
     // A per-partition `TopN` derived from a window is pushed into the table
     // reader's cop task: TiDB renders `TableReader data:TopN` with the cop
     // `TopN` below it and keeps no separate root `TopN`.
-    if let PhysicalPlan::TopN { child, by_info, .. } = plan
+    if let PhysicalPlan::TopN {
+        child,
+        explain_meta: ExplainMeta {
+            info: Some(by_info),
+            ..
+        },
+        ..
+    } = plan
         && by_info.starts_with("partition by ")
         && matches!(child.as_ref(), PhysicalPlan::TableReader { .. })
     {
@@ -5931,7 +5938,11 @@ fn walk_with_parent(
     // StreamAgg → IndexReader: `index:StreamAgg` + cop StreamAgg keep order:true.
     let immediate_topn = match parent {
         Some(PhysicalPlan::TopN {
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
             ..
@@ -7142,7 +7153,11 @@ fn emit_cte_recursive_part(
             ),
             PhysicalPlan::TopN {
                 child,
-                by_info,
+                explain_meta:
+                    ExplainMeta {
+                        info: Some(by_info),
+                        ..
+                    },
                 offset,
                 count,
             } => {
@@ -14444,7 +14459,15 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
                 }
             })
         }
-        PhysicalPlan::Sort { by_info, child, .. } => {
+        PhysicalPlan::Sort {
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+            child,
+            ..
+        } => {
             let info = match deepest_infoschema_table(child) {
                 Some(table) => rewrite_memtable_order_info(table, by_info),
                 None => by_info.clone(),
@@ -14453,7 +14476,11 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         }
         PhysicalPlan::TopN {
             child,
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
         } => {
@@ -14463,6 +14490,24 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             }
             ("TopN".to_string(), String::new(), info)
         }
+        PhysicalPlan::Sort { explain_meta, .. } => (
+            "Sort".to_string(),
+            String::new(),
+            explain_meta.info.clone().unwrap_or_default(),
+        ),
+        PhysicalPlan::TopN {
+            explain_meta,
+            offset,
+            count,
+            ..
+        } => (
+            "TopN".to_string(),
+            String::new(),
+            format!(
+                "{}, offset:{offset}, count:{count}",
+                explain_meta.info.as_deref().unwrap_or_default()
+            ),
+        ),
         PhysicalPlan::Limit { offset, count, .. } => (
             "Limit".to_string(),
             String::new(),
@@ -15086,9 +15131,15 @@ fn emit_cluster_mem_table(
     // limit into the cop task as `Limit(offset, count)`; TiDB only does this
     // when the single sort key is the scan's `time` handle.
     let limit = match parent {
-        Some(PhysicalPlan::TopN { count, by_info, .. }) if slow_log_order_by_time(by_info) => {
-            Some(*count)
-        }
+        Some(PhysicalPlan::TopN {
+            count,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+            ..
+        }) if slow_log_order_by_time(by_info) => Some(*count),
         _ => None,
     };
     let residual_info = residual

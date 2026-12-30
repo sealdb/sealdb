@@ -146,3 +146,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第四批 e）
 
 - `node_meta` 的 MergeJoin/Apply 渲染、`is_lateral_apply`、递归 CTE lateral Apply 探测/基数估算、DML 去相关标记与 `est_rows` 形态判定改读 `explain_meta.info`；shaped `Apply` 夹具同步改造。
+
+### 修复记录（2026-12-30，ADR-0014 第四批 f）
+
+- `node_meta` 的 Sort/TopN 渲染改读 `explain_meta.info`（缺失时渲染空文案）；TopN 相关的窗口/分区 TopN 探测、TableReader cop TopN 判定、慢日志 cop Limit 判定、投影列改写与 shaped 夹具匹配改读 `explain_meta.info`。

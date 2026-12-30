@@ -85,18 +85,35 @@ pub fn rewrite_semi_join_ctx(
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
             est_rows: None,
         },
-        PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
+        PhysicalPlan::Sort {
+            child,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+        } => PhysicalPlan::Sort {
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
         },
         PhysicalPlan::TopN {
             child,
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
         } => PhysicalPlan::TopN {
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             offset,
             count,
         },
@@ -3520,18 +3537,35 @@ pub fn rewrite_semi_join_agg(
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
             est_rows: None,
         },
-        PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
+        PhysicalPlan::Sort {
+            child,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+        } => PhysicalPlan::Sort {
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
         },
         PhysicalPlan::TopN {
             child,
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
         } => PhysicalPlan::TopN {
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             offset,
             count,
         },

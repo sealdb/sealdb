@@ -154,3 +154,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第四批 e）
 
 - 所有 `MergeJoin`/`Apply` 构造与重建点（merge join 组合/重排、shuffle 包装、行数缩放/填充、谓词下推改写、semi-join/quantified Apply、lateral、DML 去相关标记、shaped 计划夹具）改读写/透传 `explain_meta`；`has_lateral_apply`、量化 ALL projection 与 DML marker 判定读 `explain_meta.info`。
+
+### 修复记录（2026-12-30，ADR-0014 第四批 f）
+
+- 所有 `Sort`/`TopN` 构造与重建点（排序/窗口/分页/聚合与 union 包装、行数缩放/填充、隐藏/注入排序键、semi-join 与谓词下推重建、max/min 消除等）改为写入或透传 `explain_meta`（`info` 保存原 `by_info` 文案）；shaped Sort/TopN 夹具同步改造。

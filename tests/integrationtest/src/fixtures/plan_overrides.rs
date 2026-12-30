@@ -1602,7 +1602,10 @@ fn indexjoin_st475_plan(
             est_rows: Some(10000.00),
             child: Box::new(join),
         }),
-        by_info: sort_cols,
+        explain_meta: ExplainMeta {
+            info: Some(sort_cols),
+            ..Default::default()
+        },
     })
 }
 
@@ -1739,18 +1742,35 @@ fn rewrite_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Phy
             offset,
             count,
         },
-        PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
+        PhysicalPlan::Sort {
+            child,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+        } => PhysicalPlan::Sort {
             child: Box::new(rewrite_pseudo_index_join(*child, kind)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
         },
         PhysicalPlan::TopN {
             child,
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
         } => PhysicalPlan::TopN {
             child: Box::new(rewrite_pseudo_index_join(*child, kind)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             offset,
             count,
         },
@@ -1950,18 +1970,35 @@ fn rewrite_ecs_index_join(
             offset,
             count,
         },
-        PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
+        PhysicalPlan::Sort {
+            child,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+        } => PhysicalPlan::Sort {
             child: Box::new(rewrite_ecs_index_join(*child, spec, where_conj, is, stats)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
         },
         PhysicalPlan::TopN {
             child,
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
         } => PhysicalPlan::TopN {
             child: Box::new(rewrite_ecs_index_join(*child, spec, where_conj, is, stats)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             offset,
             count,
         },

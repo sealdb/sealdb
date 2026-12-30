@@ -9,9 +9,9 @@ pub mod property;
 pub mod util;
 
 pub use core::{
-    DdlKind, ILP_POLICY_AFFINITY_FORCE, ILP_POLICY_FORCE, ILP_POLICY_HINT_ONLY, InstancePlanCache,
-    JoinType, LRUPlanCache, ParamTypeSig, PartitionPruneMode, PhysicalPlan, PlanBuilder,
-    PlanCacheValue, PlannerBlacklist, agg_push_down, cost_model_version, derive_topn,
+    DdlKind, ExplainMeta, ILP_POLICY_AFFINITY_FORCE, ILP_POLICY_FORCE, ILP_POLICY_HINT_ONLY,
+    InstancePlanCache, JoinType, LRUPlanCache, ParamTypeSig, PartitionPruneMode, PhysicalPlan,
+    PlanBuilder, PlanCacheValue, PlannerBlacklist, agg_push_down, cost_model_version, derive_topn,
     distsql_scan_concurrency, enable_extended_stats, expand_natural_joins,
     fix_control_47400_enabled, fix_control_52869_enabled, hashagg_cpu_amortized,
     hint_semantic_warnings, index_join_double_read_penalty_rate, index_merge_hint_table_warnings,

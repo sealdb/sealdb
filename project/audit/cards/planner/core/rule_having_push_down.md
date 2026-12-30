@@ -68,3 +68,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第四批 d）
 
 - `HashAgg`/`StreamAgg` 的重建/估算路径（`push_through_agg`、`refresh_having_agg_est`、`set_agg_est`、`set_reader_filtered_est`）改为透传 `explain_meta`；cop 聚合判定改用 `explain_meta.cop_info.is_some()`；`aggregate_output_columns` 与 `inject_avg_group_projection` 改从 `explain_meta.info` 读取聚合文案（文本解析待后续结构化）。
+
+### 修复记录（2026-12-30，ADR-0014 第四批 f）
+
+- `refresh_having_agg_est` 重建 `Sort`/`TopN` 时从 `explain_meta.info` 取出 `by_info`，递归刷新子节点后写回 `ExplainMeta { info: Some(by_info), ..Default::default() }`，保留原排序展示文案。

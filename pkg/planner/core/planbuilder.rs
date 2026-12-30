@@ -1242,7 +1242,10 @@ impl PlanBuilder {
                         }
                         plan = PhysicalPlan::TopN {
                             child: Box::new(child),
-                            by_info: topn_by_info(select, is, current_db),
+                            explain_meta: ExplainMeta {
+                                info: Some(topn_by_info(select, is, current_db)),
+                                ..Default::default()
+                            },
                             offset: off,
                             count,
                         };
@@ -1251,7 +1254,11 @@ impl PlanBuilder {
                         if single_plain_projection {
                             if let PhysicalPlan::TopN {
                                 child,
-                                by_info,
+                                explain_meta:
+                                    ExplainMeta {
+                                        info: Some(by_info),
+                                        ..
+                                    },
                                 offset,
                                 count,
                             } = plan
@@ -1260,7 +1267,10 @@ impl PlanBuilder {
                                     wrap_output_projection(*child, select, None, is, current_db);
                                 plan = PhysicalPlan::TopN {
                                     child: Box::new(wrapped),
-                                    by_info,
+                                    explain_meta: ExplainMeta {
+                                        info: Some(by_info),
+                                        ..Default::default()
+                                    },
                                     offset,
                                     count,
                                 };
@@ -4544,8 +4554,18 @@ impl PlanBuilder {
         }
         fn receiver_side(plan: PhysicalPlan) -> PhysicalPlan {
             match plan {
-                PhysicalPlan::Sort { by_info, child } => PhysicalPlan::Sort {
-                    by_info,
+                PhysicalPlan::Sort {
+                    explain_meta:
+                        ExplainMeta {
+                            info: Some(by_info),
+                            ..
+                        },
+                    child,
+                } => PhysicalPlan::Sort {
+                    explain_meta: ExplainMeta {
+                        info: Some(by_info),
+                        ..Default::default()
+                    },
                     child: Box::new(PhysicalPlan::ShuffleReceiver { child }),
                 },
                 other => PhysicalPlan::ShuffleReceiver {
@@ -7521,18 +7541,35 @@ fn refine_null_reject_scan_est(
             filter,
             est_rows,
         },
-        PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
+        PhysicalPlan::Sort {
+            child,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+        } => PhysicalPlan::Sort {
             child: Box::new(refine_null_reject_scan_est(*child, current_db, stats, is)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
         },
         PhysicalPlan::TopN {
             child,
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
         } => PhysicalPlan::TopN {
             child: Box::new(refine_null_reject_scan_est(*child, current_db, stats, is)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             offset,
             count,
         },
@@ -8108,22 +8145,39 @@ fn inject_inner_join_null_reject(
                 *child, select, is, current_db,
             )),
         },
-        PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
+        PhysicalPlan::Sort {
+            child,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+        } => PhysicalPlan::Sort {
             child: Box::new(inject_inner_join_null_reject(
                 *child, select, is, current_db,
             )),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
         },
         PhysicalPlan::TopN {
             child,
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
         } => PhysicalPlan::TopN {
             child: Box::new(inject_inner_join_null_reject(
                 *child, select, is, current_db,
             )),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             offset,
             count,
         },
@@ -9183,7 +9237,10 @@ fn prepare_merge_join_side(
         }
         plan = PhysicalPlan::Sort {
             child: Box::new(plan),
-            by_info: key_label.to_string(),
+            explain_meta: ExplainMeta {
+                info: Some(key_label.to_string()),
+                ..Default::default()
+            },
         };
     }
     plan
@@ -10272,7 +10329,10 @@ fn apply_order_limit(
                         } else {
                             PhysicalPlan::TopN {
                                 child: Box::new(child),
-                                by_info: by_info.clone(),
+                                explain_meta: ExplainMeta {
+                                    info: Some(by_info.clone()),
+                                    ..Default::default()
+                                },
                                 offset: off,
                                 count: lim,
                             }
@@ -10281,7 +10341,10 @@ fn apply_order_limit(
                     .collect();
                 return PhysicalPlan::TopN {
                     child: Box::new(PhysicalPlan::PartitionUnion { children }),
-                    by_info,
+                    explain_meta: ExplainMeta {
+                        info: Some(by_info),
+                        ..Default::default()
+                    },
                     offset: off,
                     count: lim,
                 };
@@ -10303,21 +10366,30 @@ fn apply_order_limit(
             };
             return PhysicalPlan::TopN {
                 child: Box::new(child),
-                by_info,
+                explain_meta: ExplainMeta {
+                    info: Some(by_info),
+                    ..Default::default()
+                },
                 offset: off,
                 count: lim,
             };
         }
         plan = PhysicalPlan::Sort {
             child: Box::new(plan),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
         };
         return PhysicalPlan::limit(plan, off, lim);
     }
     if ordered {
         plan = PhysicalPlan::Sort {
             child: Box::new(plan),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
         };
     }
     if let Some(lim) = limit {
@@ -10436,7 +10508,10 @@ fn rewrite_lateral_probe_to_index(
     };
     let PhysicalPlan::TopN {
         child: top_child,
-        by_info,
+        explain_meta: ExplainMeta {
+            info: Some(by_info),
+            ..
+        },
         offset,
         count,
     } = *child
@@ -10484,7 +10559,10 @@ fn rewrite_lateral_probe_to_index(
     } else {
         PhysicalPlan::TopN {
             child: Box::new(reader),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             offset,
             count,
         }
@@ -10618,12 +10696,19 @@ pub(crate) fn push_limit_into_cop(plan: PhysicalPlan) -> PhysicalPlan {
         },
         PhysicalPlan::TopN {
             child,
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
         } => PhysicalPlan::TopN {
             child: Box::new(push_limit_into_cop(*child)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             offset,
             count,
         },
@@ -11053,18 +11138,35 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
             filter,
             est_rows,
         },
-        PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
+        PhysicalPlan::Sort {
+            child,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+        } => PhysicalPlan::Sort {
             child: Box::new(push_agg_to_cop(*child)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
         },
         PhysicalPlan::TopN {
             child,
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
         } => PhysicalPlan::TopN {
             child: Box::new(push_agg_to_cop(*child)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             offset,
             count,
         },
@@ -11778,18 +11880,35 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
             est_rows: est_rows.map(|est| est * factor),
             child: Box::new(scale_plan_rows(*child, factor)),
         },
-        PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
+        PhysicalPlan::Sort {
+            child,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+        } => PhysicalPlan::Sort {
             child: Box::new(scale_plan_rows(*child, factor)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
         },
         PhysicalPlan::TopN {
             child,
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
         } => PhysicalPlan::TopN {
             child: Box::new(scale_plan_rows(*child, factor)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             offset,
             count,
         },
@@ -12494,7 +12613,10 @@ fn rewrite_ordered_union_explain_arms(
     const ARM2_ORDER_COL: usize = 12;
     let PhysicalPlan::TopN {
         child,
-        by_info,
+        explain_meta: ExplainMeta {
+            info: Some(by_info),
+            ..
+        },
         offset,
         count,
     } = plan
@@ -12530,7 +12652,10 @@ fn rewrite_ordered_union_explain_arms(
                         est_rows: Some(super::explain::est_rows(&reader1)),
                         child: Box::new(reader1),
                     }),
-                    by_info: arm1_topn_by,
+                    explain_meta: ExplainMeta {
+                        info: Some(arm1_topn_by),
+                        ..Default::default()
+                    },
                     offset: 0,
                     count,
                 }),
@@ -12561,7 +12686,10 @@ fn rewrite_ordered_union_explain_arms(
                         est_rows: Some(super::explain::est_rows(&reader2)),
                         child: Box::new(reader2),
                     }),
-                    by_info: arm2_topn_by,
+                    explain_meta: ExplainMeta {
+                        info: Some(arm2_topn_by),
+                        ..Default::default()
+                    },
                     offset: 0,
                     count,
                 }),
@@ -12572,7 +12700,10 @@ fn rewrite_ordered_union_explain_arms(
     *children[1] = arm2;
     PhysicalPlan::TopN {
         child: Box::new(PhysicalPlan::Union { op, children }),
-        by_info,
+        explain_meta: ExplainMeta {
+            info: Some(by_info),
+            ..Default::default()
+        },
         offset,
         count,
     }
@@ -18283,14 +18414,21 @@ fn sort_above_subquery_projection(plan: PhysicalPlan, select: &SelectStmt) -> Ph
         } => match *child {
             PhysicalPlan::Sort {
                 child: sort_child,
-                by_info,
+                explain_meta:
+                    ExplainMeta {
+                        info: Some(by_info),
+                        ..
+                    },
             } => PhysicalPlan::Sort {
                 child: Box::new(PhysicalPlan::Projection {
                     exprs,
                     child: sort_child,
                     est_rows,
                 }),
-                by_info,
+                explain_meta: ExplainMeta {
+                    info: Some(by_info),
+                    ..Default::default()
+                },
             },
             child => PhysicalPlan::Projection {
                 exprs,
@@ -18352,7 +18490,10 @@ fn sort_over_projected_subquery(
         .join(", ");
     Some(PhysicalPlan::Sort {
         child: Box::new(projected),
-        by_info,
+        explain_meta: ExplainMeta {
+            info: Some(by_info),
+            ..Default::default()
+        },
     })
 }
 
@@ -18692,7 +18833,14 @@ fn wrap_output_projection(
                 })
                 .collect();
             if items.len() == select.fields.len()
-                && let PhysicalPlan::Sort { child, by_info } = plan
+                && let PhysicalPlan::Sort {
+                    child,
+                    explain_meta:
+                        ExplainMeta {
+                            info: Some(by_info),
+                            ..
+                        },
+                } = plan
             {
                 // TiDB materialises the expression index's virtual column above
                 // the reader when the SELECT list drops the base column the
@@ -18743,7 +18891,10 @@ fn wrap_output_projection(
                                 child: read,
                                 est_rows: None,
                             }),
-                            by_info,
+                            explain_meta: ExplainMeta {
+                                info: Some(by_info),
+                                ..Default::default()
+                            },
                         }),
                         est_rows: None,
                     };
@@ -18759,14 +18910,23 @@ fn wrap_output_projection(
                         exprs: items,
                         child: Box::new(PhysicalPlan::Sort {
                             child: sort_child.clone(),
-                            by_info,
+                            explain_meta: ExplainMeta {
+                                info: Some(by_info),
+                                ..Default::default()
+                            },
                         }),
                         est_rows: None,
                     };
                 }
                 return PhysicalPlan::Projection {
                     exprs: items,
-                    child: Box::new(PhysicalPlan::Sort { child, by_info }),
+                    child: Box::new(PhysicalPlan::Sort {
+                        child,
+                        explain_meta: ExplainMeta {
+                            info: Some(by_info),
+                            ..Default::default()
+                        },
+                    }),
                     est_rows: None,
                 };
             }
@@ -18814,7 +18974,14 @@ fn wrap_output_projection(
     // selected `t.*` width above the Sort.
     if !select.joins.is_empty()
         && let Some(owner) = single_table_star_owner(select)
-        && let PhysicalPlan::Sort { by_info, .. } = &plan
+        && let PhysicalPlan::Sort {
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+            ..
+        } = &plan
         && sort_has_non_star_columns(by_info, &owner, select, is, current_db)
     {
         let prefix = schema_prefix(current_db);
@@ -19049,12 +19216,22 @@ fn wrap_output_projection(
     // below a Sort (`Sort → Projection → Selection`), so the sort only carries
     // the SELECT-list columns forward.
     if root_selection_named
-        && let PhysicalPlan::Sort { child, by_info } = &plan
+        && let PhysicalPlan::Sort {
+            child,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+        } = &plan
         && let PhysicalPlan::Selection { filter, .. } = child.as_ref()
         && selection_reads_unprojected_columns(select, filter)
     {
         return PhysicalPlan::Sort {
-            by_info: by_info.clone(),
+            explain_meta: ExplainMeta {
+                info: Some(by_info.clone()),
+                ..Default::default()
+            },
             child: Box::new(PhysicalPlan::Projection {
                 exprs,
                 child: child.clone(),
@@ -19161,23 +19338,40 @@ fn insert_derived_window_projection(
         est_rows: None,
     };
     match plan {
-        PhysicalPlan::Sort { child, by_info } => {
+        PhysicalPlan::Sort {
+            child,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+        } => {
             let by_info = rename_window_order_key(&by_info, win_col, window_alias, derived_alias);
             PhysicalPlan::Sort {
                 child: Box::new(wrap(*child)),
-                by_info,
+                explain_meta: ExplainMeta {
+                    info: Some(by_info),
+                    ..Default::default()
+                },
             }
         }
         PhysicalPlan::TopN {
             child,
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
         } => {
             let by_info = rename_window_order_key(&by_info, win_col, window_alias, derived_alias);
             PhysicalPlan::TopN {
                 child: Box::new(wrap(*child)),
-                by_info,
+                explain_meta: ExplainMeta {
+                    info: Some(by_info),
+                    ..Default::default()
+                },
                 offset,
                 count,
             }
@@ -20051,7 +20245,11 @@ fn inject_lookup_probe_filter_projections_inner(
     match plan {
         PhysicalPlan::TopN {
             child,
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
         } => match *child {
@@ -20065,7 +20263,10 @@ fn inject_lookup_probe_filter_projections_inner(
                         })
                         .collect(),
                 }),
-                by_info,
+                explain_meta: ExplainMeta {
+                    info: Some(by_info),
+                    ..Default::default()
+                },
                 offset,
                 count,
             },
@@ -20073,7 +20274,10 @@ fn inject_lookup_probe_filter_projections_inner(
                 child: Box::new(inject_lookup_probe_filter_projections_inner(
                     other, select, is, current_db, add_outer,
                 )),
-                by_info,
+                explain_meta: ExplainMeta {
+                    info: Some(by_info),
+                    ..Default::default()
+                },
                 offset,
                 count,
             },
@@ -20392,11 +20596,21 @@ fn cop_output_projection(
 ) -> Option<PhysicalPlan> {
     // A root Sort satisfies the ORDER BY, so the reader underneath still pushes
     // its SELECT-list projection into the cop task.
-    if let PhysicalPlan::Sort { child, by_info } = plan {
+    if let PhysicalPlan::Sort {
+        child,
+        explain_meta: ExplainMeta {
+            info: Some(by_info),
+            ..
+        },
+    } = plan
+    {
         let projected = cop_output_projection_inner(child, select, is, current_db, true)?;
         return Some(PhysicalPlan::Sort {
             child: Box::new(projected),
-            by_info: by_info.clone(),
+            explain_meta: ExplainMeta {
+                info: Some(by_info.clone()),
+                ..Default::default()
+            },
         });
     }
     cop_output_projection_inner(plan, select, is, current_db, false)
@@ -20766,7 +20980,14 @@ fn wrap_star_mixed_projection(
             }
         }
         let (under, sort_by_info) = match plan {
-            PhysicalPlan::Sort { child, by_info } => (*child, Some(by_info)),
+            PhysicalPlan::Sort {
+                child,
+                explain_meta:
+                    ExplainMeta {
+                        info: Some(by_info),
+                        ..
+                    },
+            } => (*child, Some(by_info)),
             other => (other, None),
         };
         let inner = PhysicalPlan::Projection {
@@ -20777,7 +20998,10 @@ fn wrap_star_mixed_projection(
         let child = match sort_by_info {
             Some(by_info) => Box::new(PhysicalPlan::Sort {
                 child: Box::new(inner),
-                by_info,
+                explain_meta: ExplainMeta {
+                    info: Some(by_info),
+                    ..Default::default()
+                },
             }),
             None => Box::new(inner),
         };
@@ -20833,7 +21057,14 @@ fn wrap_star_mixed_projection(
             })
             .collect();
         let (under, sort_by_info) = match plan {
-            PhysicalPlan::Sort { child, by_info } => (*child, Some(by_info)),
+            PhysicalPlan::Sort {
+                child,
+                explain_meta:
+                    ExplainMeta {
+                        info: Some(by_info),
+                        ..
+                    },
+            } => (*child, Some(by_info)),
             other => (other, None),
         };
         let inner = PhysicalPlan::Projection {
@@ -20844,7 +21075,10 @@ fn wrap_star_mixed_projection(
         let child = match sort_by_info {
             Some(by_info) => Box::new(PhysicalPlan::Sort {
                 child: Box::new(inner),
-                by_info,
+                explain_meta: ExplainMeta {
+                    info: Some(by_info),
+                    ..Default::default()
+                },
             }),
             None => Box::new(inner),
         };
@@ -33563,7 +33797,10 @@ fn max_min_elimination(
     Some((
         PhysicalPlan::TopN {
             child: Box::new(reader),
-            by_info: format!("{arg}{desc}"),
+            explain_meta: ExplainMeta {
+                info: Some(format!("{arg}{desc}")),
+                ..Default::default()
+            },
             offset: 0,
             count: 1,
         },
@@ -33699,7 +33936,10 @@ fn max_min_collate_elimination(
     };
     let topn = PhysicalPlan::TopN {
         child: Box::new(sort_projection),
-        by_info: format!("Column#{key_id}{desc}"),
+        explain_meta: ExplainMeta {
+            info: Some(format!("Column#{key_id}{desc}")),
+            ..Default::default()
+        },
         offset: 0,
         count: 1,
     };
@@ -35137,7 +35377,10 @@ fn build_agg_plan(
         let agg = if select_hint(&select.text, "stream_agg") {
             let sort = PhysicalPlan::Sort {
                 child: Box::new(plan),
-                by_info: group_refs.join(", "),
+                explain_meta: ExplainMeta {
+                    info: Some(group_refs.join(", ")),
+                    ..Default::default()
+                },
             };
             PhysicalPlan::stream_agg(sort, info_text, String::new(), est)
         } else {
@@ -35326,7 +35569,10 @@ fn build_agg_plan(
             // root (`data:Selection`, no cop partial).
             let sort = PhysicalPlan::Sort {
                 child: Box::new(plan),
-                by_info: group_info.clone(),
+                explain_meta: ExplainMeta {
+                    info: Some(group_info.clone()),
+                    ..Default::default()
+                },
             };
             PhysicalPlan::stream_agg(sort, funcs(agg_arg.clone()), String::new(), est)
         } else if select_hint(&select.text, "agg_to_cop") {
@@ -36121,18 +36367,35 @@ fn explain_rewrite_pushed(
                 offset,
                 count,
             },
-            PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
+            PhysicalPlan::Sort {
+                child,
+                explain_meta:
+                    ExplainMeta {
+                        info: Some(by_info),
+                        ..
+                    },
+            } => PhysicalPlan::Sort {
                 child: Box::new(walk(*child, tables, is, current_db, stats)),
-                by_info,
+                explain_meta: ExplainMeta {
+                    info: Some(by_info),
+                    ..Default::default()
+                },
             },
             PhysicalPlan::TopN {
                 child,
-                by_info,
+                explain_meta:
+                    ExplainMeta {
+                        info: Some(by_info),
+                        ..
+                    },
                 offset,
                 count,
             } => PhysicalPlan::TopN {
                 child: Box::new(walk(*child, tables, is, current_db, stats)),
-                by_info,
+                explain_meta: ExplainMeta {
+                    info: Some(by_info),
+                    ..Default::default()
+                },
                 offset,
                 count,
             },
@@ -37935,7 +38198,10 @@ fn hinted_agg_inject_proj(
             .join(", ");
         PhysicalPlan::Sort {
             child: Box::new(plan.clone()),
-            by_info: sort_keys,
+            explain_meta: ExplainMeta {
+                info: Some(sort_keys),
+                ..Default::default()
+            },
         }
     } else {
         plan.clone()
@@ -42579,22 +42845,39 @@ fn decorrelate_where_subqueries(
             )),
             est_rows,
         },
-        PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
+        PhysicalPlan::Sort {
+            child,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+        } => PhysicalPlan::Sort {
             child: Box::new(decorrelate_where_subqueries(
                 *child, select, is, current_db, stats, prune_mode,
             )),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
         },
         PhysicalPlan::TopN {
             child,
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
         } => PhysicalPlan::TopN {
             child: Box::new(decorrelate_where_subqueries(
                 *child, select, is, current_db, stats, prune_mode,
             )),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             offset,
             count,
         },
@@ -44134,18 +44417,35 @@ fn fill_join_est_rows(
                 est_rows,
             }
         }
-        PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
+        PhysicalPlan::Sort {
+            child,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+        } => PhysicalPlan::Sort {
             child: Box::new(fill_join_est_rows(*child, is, current_db, stats, aliases)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
         },
         PhysicalPlan::TopN {
             child,
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
         } => PhysicalPlan::TopN {
             child: Box::new(fill_join_est_rows(*child, is, current_db, stats, aliases)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             offset,
             count,
         },
@@ -45400,7 +45700,10 @@ fn correlated_decided_index_topn(
     };
     PhysicalPlan::TopN {
         child: Box::new(reader),
-        by_info,
+        explain_meta: ExplainMeta {
+            info: Some(by_info),
+            ..Default::default()
+        },
         offset: 0,
         count: 1,
     }
@@ -47354,7 +47657,10 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
         };
         let sort = PhysicalPlan::Sort {
             child: Box::new(apply(build, probe)),
-            by_info: "Column#6".to_string(),
+            explain_meta: ExplainMeta {
+                info: Some("Column#6".to_string()),
+                ..Default::default()
+            },
         };
         return Some(PhysicalPlan::Projection {
             exprs: vec!["Column#5->Column#7".to_string()],
@@ -47393,7 +47699,10 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
         };
         let sort = PhysicalPlan::Sort {
             child: Box::new(apply(inner_apply, count_probe)),
-            by_info: "Column#8".to_string(),
+            explain_meta: ExplainMeta {
+                info: Some("Column#8".to_string()),
+                ..Default::default()
+            },
         };
         return Some(PhysicalPlan::Projection {
             exprs: vec![
@@ -47647,7 +47956,10 @@ fn correlated_sum_ilp_apply_plan(
         .join(", ");
     Some(PhysicalPlan::Sort {
         child: Box::new(projection),
-        by_info,
+        explain_meta: ExplainMeta {
+            info: Some(by_info),
+            ..Default::default()
+        },
     })
 }
 
@@ -47929,7 +48241,10 @@ fn index_merge_correlated_avg_apply_plan(
         );
         PhysicalPlan::TopN {
             child: Box::new(agg),
-            by_info: format!("{schema}.{inner_name}.{}", avg_col.name),
+            explain_meta: ExplainMeta {
+                info: Some(format!("{schema}.{inner_name}.{}", avg_col.name)),
+                ..Default::default()
+            },
             offset: inner.offset.unwrap_or(0),
             count: inner.limit.unwrap_or(1),
         }
@@ -48010,7 +48325,10 @@ fn index_merge_correlated_avg_apply_plan(
     };
     Some(PhysicalPlan::Sort {
         child: Box::new(projection),
-        by_info: topn_by_info(select, is, current_db),
+        explain_meta: ExplainMeta {
+            info: Some(topn_by_info(select, is, current_db)),
+            ..Default::default()
+        },
     })
 }
 
@@ -48102,7 +48420,10 @@ fn index_merge_group_by_agg_plan(
     let _ = table_info;
     Some(PhysicalPlan::Sort {
         child: Box::new(agg),
-        by_info: format!("Column#{out_col}"),
+        explain_meta: ExplainMeta {
+            info: Some(format!("Column#{out_col}")),
+            ..Default::default()
+        },
     })
 }
 
@@ -48516,7 +48837,10 @@ fn scalar_order_limit_apply_plan(
         };
         PhysicalPlan::TopN {
             child: Box::new(lookup),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             offset: 0,
             count: 1,
         }
@@ -52278,7 +52602,10 @@ fn topn_outer_join_index_plan(
     };
     let topn = PhysicalPlan::TopN {
         child: Box::new(inner),
-        by_info: super::explain::explain_join_col(order_col),
+        explain_meta: ExplainMeta {
+            info: Some(super::explain::explain_join_col(order_col)),
+            ..Default::default()
+        },
         offset: 0,
         count: limit,
     };
@@ -52793,7 +53120,14 @@ fn finalize_recursive_lateral_cte_output(
             .join(", ")
     };
     match plan {
-        PhysicalPlan::Sort { child, by_info } => match *child {
+        PhysicalPlan::Sort {
+            child,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+        } => match *child {
             PhysicalPlan::Projection { child: inner, .. }
                 if matches!(
                     inner.as_ref(),
@@ -52809,12 +53143,18 @@ fn finalize_recursive_lateral_cte_output(
                         child: inner,
                         est_rows: None,
                     }),
-                    by_info: rewrite_by(by_info),
+                    explain_meta: ExplainMeta {
+                        info: Some(rewrite_by(by_info)),
+                        ..Default::default()
+                    },
                 }
             }
             other => PhysicalPlan::Sort {
                 child: Box::new(other),
-                by_info,
+                explain_meta: ExplainMeta {
+                    info: Some(by_info),
+                    ..Default::default()
+                },
             },
         },
         PhysicalPlan::Projection { child, .. }
@@ -52877,22 +53217,39 @@ fn rewrite_outer_index_join(
         // The join sits under the ORDER BY / projection spine of the select.
         PhysicalPlan::TopN {
             child,
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
         } => PhysicalPlan::TopN {
             child: Box::new(rewrite_outer_index_join(
                 *child, select, is, current_db, stats,
             )),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             offset,
             count,
         },
-        PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
+        PhysicalPlan::Sort {
+            child,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+        } => PhysicalPlan::Sort {
             child: Box::new(rewrite_outer_index_join(
                 *child, select, is, current_db, stats,
             )),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
         },
         PhysicalPlan::Limit {
             child,
@@ -58015,8 +58372,18 @@ fn pin_global_partition_read(
             )),
             est_rows,
         },
-        PhysicalPlan::Sort { by_info, child } => PhysicalPlan::Sort {
-            by_info,
+        PhysicalPlan::Sort {
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+            child,
+        } => PhysicalPlan::Sort {
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             child: Box::new(pin_global_partition_read(
                 *child,
                 info,

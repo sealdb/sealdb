@@ -5,7 +5,7 @@
 //! text (ADR-0011). Also injects TiDB avg cast Projection + output remapping
 //! Projection for EXPLAIN parity (`agg_predicate_push_down` suite).
 
-use super::physical_plans::PhysicalPlan;
+use super::physical_plans::{ExplainMeta, PhysicalPlan};
 use super::rule_predicate_push_down::predicate_push_down;
 use sealdb_infoschema::InfoSchema;
 use sealdb_parser::ast::SelectStmt;
@@ -837,18 +837,35 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan, group_count: usize) -> Physica
             child: Box::new(refresh_having_agg_est(*child, group_count)),
             est_rows,
         },
-        PhysicalPlan::Sort { child, by_info } => PhysicalPlan::Sort {
+        PhysicalPlan::Sort {
+            child,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
+        } => PhysicalPlan::Sort {
             child: Box::new(refresh_having_agg_est(*child, group_count)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
         },
         PhysicalPlan::TopN {
             child,
-            by_info,
+            explain_meta:
+                ExplainMeta {
+                    info: Some(by_info),
+                    ..
+                },
             offset,
             count,
         } => PhysicalPlan::TopN {
             child: Box::new(refresh_having_agg_est(*child, group_count)),
-            by_info,
+            explain_meta: ExplainMeta {
+                info: Some(by_info),
+                ..Default::default()
+            },
             offset,
             count,
         },

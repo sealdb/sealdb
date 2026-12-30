@@ -147,3 +147,7 @@
 ### 第四批 e：`MergeJoin`/`Apply` 的 `info` 外移（2026-12-30）
 
 - `MergeJoin`/`Apply` 移除执行字段 `info: Option<String>`，改挂 `#[serde(skip)] explain_meta: ExplainMeta`，预渲染 ExplainInfo（含 `Apply` 的 shaped DML 去相关标记）迁入 `explain_meta.info`；`Serialize` 不再暴露 `Apply.info`。
+
+### 第四批 f：`Sort`/`TopN` 的 `by_info` 外移（2026-12-30）
+
+- `Sort`/`TopN` 移除执行字段 `by_info: String`，改挂 `#[serde(skip)] explain_meta: ExplainMeta`，TiDB ExplainInfo（`Column#4`/`select.t.a`）迁入 `explain_meta.info`；`PhysicalPlan::explain()` 改读侧车；`Serialize` 不再暴露 `by_info`。
