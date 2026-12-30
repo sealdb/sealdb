@@ -4642,24 +4642,33 @@ fn cop_projection_pending() -> Option<String> {
 /// under dynamic pruning also labels its reader `partition:pN`, so the access
 /// label alone cannot tell the two apart: a pinned GLOBAL read additionally
 /// filters cop rows on `_tidb_tid` (`Selection(Build) in(_tidb_tid, tidN)`,
-/// carried as a `TID_SEL`/`RANGE_SEL` marker or in `selection_info`).
+/// carried in `explain_meta` or in `selection_info`).
 fn plan_reads_pinned_global_index(plan: &PhysicalPlan) -> bool {
     match plan {
         PhysicalPlan::IndexReader {
             partition_access,
             pushed,
+            explain_meta,
             ..
-        } => reader_pins_global_partition(partition_access, pushed.as_ref(), None),
+        } => {
+            reader_pins_global_partition(partition_access, pushed.as_ref(), None)
+                || explain_meta.tid_sel.is_some()
+                || explain_meta.tid_sel_info.is_some()
+        }
         PhysicalPlan::IndexLookUpReader {
             partition_access,
             selection_info,
             pushed,
+            explain_meta,
             ..
-        } => reader_pins_global_partition(
-            partition_access,
-            pushed.as_ref(),
-            selection_info.as_deref(),
-        ),
+        } => {
+            reader_pins_global_partition(
+                partition_access,
+                pushed.as_ref(),
+                selection_info.as_deref(),
+            ) || explain_meta.tid_sel.is_some()
+                || explain_meta.tid_sel_info.is_some()
+        }
         PhysicalPlan::IndexMerge {
             partition_access,
             paths,
@@ -4681,9 +4690,9 @@ fn pinned_global_access(partition_access: &str) -> bool {
 
 /// Whether one reader is a GLOBAL index read pinned to named partitions.
 ///
-/// The pin rides in the `pushed` marker as `TID_SEL|tidN` (or as the rendered
-/// `in(_tidb_tid, tidN)` in `selection_info`); the literal column name is not
-/// in the marker, so both spellings count.
+/// The pin rides in `explain_meta` (`tid_sel` / `tid_sel_info`) or in
+/// `selection_info` as the rendered `in(_tidb_tid, tidN)` (keep-order and
+/// range markers may also carry `_tidb_tid` in `pushed`).
 fn reader_pins_global_partition(
     partition_access: &str,
     pushed: Option<&sealdb_parser::ast::ExprNode>,
@@ -4693,8 +4702,7 @@ fn reader_pins_global_partition(
         return false;
     }
     selection_info.is_some_and(|info| info.contains("_tidb_tid"))
-        || bytes_marker(pushed)
-            .is_some_and(|marker| marker.contains("_tidb_tid") || marker.starts_with("TID_SEL|"))
+        || bytes_marker(pushed).is_some_and(|marker| marker.contains("_tidb_tid"))
 }
 
 pub fn explain_json(plan: &PhysicalPlan) -> String {
@@ -8768,7 +8776,7 @@ fn emit_cop_children(
                 }
             }
             // Pinned GLOBAL index read: cop Selection on `_tidb_tid`.
-            if let Some(tid) = tid_sel_pushed(pushed.as_ref()) {
+            if let Some(tid) = explain_meta.tid_sel.as_deref() {
                 let cop_owned = bushy_cop_spine(spine, scan_depth, under_bushy, _parent_last);
                 let cop_spine = cop_owned.as_slice();
                 let mut leaf_spine = cop_spine.to_vec();
@@ -8939,6 +8947,40 @@ fn emit_cop_children(
                             task: "cop[tikv]",
                             access: String::new(),
                             info: explain_pushed_filter(table, filter),
+                        },
+                        if under_bushy { cop_spine } else { &[] },
+                    );
+                    push_explain_row_spine(
+                        rows,
+                        scan_depth + 1,
+                        true,
+                        next_id,
+                        CopRow {
+                            name: "IndexRangeScan",
+                            est: range.rows,
+                            task: "cop[tikv]",
+                            access,
+                            info: keep,
+                        },
+                        if under_bushy { &scan_spine } else { &[] },
+                    );
+                } else if let Some(info) = explain_meta.tid_sel_info.as_deref() {
+                    let sel_est = if range.filter_rows > 0.0 {
+                        range.filter_rows
+                    } else {
+                        *row_count
+                    };
+                    push_explain_row_spine(
+                        rows,
+                        scan_depth,
+                        true,
+                        next_id,
+                        CopRow {
+                            name: "Selection",
+                            est: sel_est,
+                            task: "cop[tikv]",
+                            access: String::new(),
+                            info: info.to_string(),
                         },
                         if under_bushy { cop_spine } else { &[] },
                     );
@@ -9904,7 +9946,7 @@ fn emit_cop_children(
             }
             // Full index scan IndexLookUp (USE INDEX without range): TiDB shows
             // IndexFullScan(Build) + [HashAgg(Probe) →] TableRowIDScan(Probe).
-            let tid_sel = tid_sel_pushed(pushed.as_ref());
+            let tid_sel = explain_meta.tid_sel.clone();
             let limit_embedded = selection_info.as_deref().and_then(limit_build_marker);
             let limit_residual = selection_info.as_deref().and_then(limit_build_residual);
             let prefix_index = explain_meta.prefix_index;
@@ -12151,10 +12193,7 @@ pub fn explain_selection_info_on(table: &str, filter: &sealdb_parser::ast::ExprN
     }) = filter
     {
         let text = String::from_utf8_lossy(b);
-        return match text.strip_prefix("TID_SEL_INFO|") {
-            Some(info) => info.to_string(),
-            None => text.into_owned(),
-        };
+        return text.into_owned();
     }
     // TiDB `SortedExplainExpressionList`: CNF items print in sorted order.
     let mut parts: Vec<String> = filter
@@ -12524,13 +12563,6 @@ fn partial_sel_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<(
     let rest = bytes_marker(pushed)?.strip_prefix("PARTIAL_SEL|")?;
     let (missing, sel) = rest.split_once('|')?;
     Some((missing.to_string(), sel.to_string()))
-}
-
-/// `TID_SEL|<tid>`: pinned GLOBAL index read filters cop rows by `_tidb_tid`.
-fn tid_sel_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<String> {
-    bytes_marker(pushed)?
-        .strip_prefix("TID_SEL|")
-        .map(|s| s.to_string())
 }
 
 /// `MINMAX_SEL|<est>|<sel info>`: cop `Selection` below the TopN that a scalar
@@ -13581,10 +13613,7 @@ pub fn explain_pushed_filter(table: &str, filter: &sealdb_parser::ast::ExprNode)
     }) = filter
     {
         let text = String::from_utf8_lossy(b);
-        return match text.strip_prefix("TID_SEL_INFO|") {
-            Some(info) => info.to_string(),
-            None => text.into_owned(),
-        };
+        return text.into_owned();
     }
     if is_not_isnull(filter) {
         return explain_selection_info(filter);
@@ -14281,7 +14310,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             } else if range_pushed(pushed.as_ref()).is_some() {
                 "index:IndexRangeScan".to_string()
             } else if range_scan.is_some() {
-                if pushed.is_some() {
+                if pushed.is_some() || explain_meta.tid_sel_info.is_some() {
                     "index:Selection".to_string()
                 } else {
                     "index:IndexRangeScan".to_string()

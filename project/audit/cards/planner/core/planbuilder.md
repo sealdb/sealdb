@@ -97,3 +97,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 d）
 
 - `set_lookup_partial_marker` 改为把 `(desc, prefix_col, prefix_len)` 写入 `IndexLookUpReader.explain_meta.partial_order`，不再写 `KEEP_ORDER_PARTIAL|…` Bytes 哨兵；递归改写 Selection/Projection/SelectLock/CTE 时透传。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 e）
+
+- `global_index_agg_plan`/`pin_global_partition_read` 不再生成 `TID_SEL|…`/`TID_SEL_INFO|…` pushed 标记：写入 `IndexReader.explain_meta.tid_sel`（或 `tid_sel_info`），删除闲置 `with_pushed`；`set_index_range_keep_order` 读取结构化 `tid_sel` 后转 `KEEP_ORDER_SEL`。

@@ -126,6 +126,14 @@
 - `pkg/planner/core/explain_marker.rs`：删除 `KEEP_ORDER_PARTIAL_PREFIX` 与 `ExplainMarkerKind::KeepOrderPartial`（现 15 变体），`is_keep_order_flag` 收敛为其余 4 个 keep-order 变体，单测同步删除该变体用例。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；单元测试 73/30/139 全通过；`./tests/integrationtest/run-tests.sh -s memory -t planner/core/partial_order_topn` → `PASS: memory=1 tikv=0 skipped=254`（修正 `est_rows`/`keep_order`/执行器 keep-order 对结构化 `partial_order` 的读取后，此前全量运行唯一失配套件通过）；`audit_gate.py` 通过。
 
+## 实现结果（2026-12-30，第三批 e：GLOBAL 分区索引 `_tidb_tid` 标记结构化）
+
+- `pkg/planner/core/physical_plans.rs`：`ExplainMeta` 新增 `tid_sel: Option<String>`（原 `TID_SEL|<tid>` 的 tid 列表）与 `tid_sel_info: Option<String>`（原 `TID_SEL_INFO|<rendered info>` 的完整 cop Selection 文案）。
+- `pkg/planner/core/planbuilder.rs`：`global_index_agg_plan` 不再构造 `TID_SEL|tidN` Bytes 标记，改由 `with_tid_sel` 写入 `explain_meta.tid_sel`（删除已无调用者的 `with_pushed`）；`pin_global_partition_read` 的 IndexReader 分支把无范围的 pin 写入 `explain_meta.tid_sel`、有决定范围时写入 `explain_meta.tid_sel_info`（保持 `pushed: None`）；`already_pinned` 读取结构化字段；`set_index_range_keep_order` 从 `explain_meta.tid_sel` 生成 `KEEP_ORDER_SEL` 并清空 `tid_sel`。
+- `pkg/planner/core/explain.rs`：`plan_reads_pinned_global_index` 识别 `tid_sel`/`tid_sel_info`；IndexReader/IndexLookUp 渲染改用 `explain_meta.tid_sel`，IndexReader 有范围路径新增 `tid_sel_info` 的 cop Selection 渲染；删除 `tid_sel_pushed` 与两处 `TID_SEL_INFO|` 前缀剥离。
+- `pkg/planner/core/explain_marker.rs`：删除 `TID_SEL_PREFIX`/`TID_SEL_INFO_PREFIX` 与 `ExplainMarkerKind::{TidSel, TidSelInfo}`（现 13 变体），单测同步更新。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；单元测试 73/30/139 全通过；8 个 globalindex 相关套件（`mem_index_reader`/`aggregate`/`misc`/`index_join`/`expression_index`/`mem_index_lookup`/`mem_index_merge`/`mem_index_merge_non_unique`）全部通过；全量 memory 运行唯一失配 `globalindex/mem_index_reader`（有范围 pin 的 IndexReader access 标签需识别 `tid_sel_info`）修复后复跑 `PASS: memory=1 tikv=0 skipped=254`；`audit_gate.py` 通过。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

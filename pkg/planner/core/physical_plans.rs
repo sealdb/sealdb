@@ -19,6 +19,12 @@ pub struct ExplainMeta {
     /// `(desc, qualified column, prefix length)` (formerly the pushed
     /// `KEEP_ORDER_PARTIAL|…` marker).
     pub partial_order: Option<(bool, String, i64)>,
+    /// Pinned GLOBAL partition index read filtered cop rows by `_tidb_tid`
+    /// (formerly the pushed `TID_SEL|…` marker): bare tid list (e.g. `tid0`).
+    pub tid_sel: Option<String>,
+    /// Pinned GLOBAL partition index read over a decided range (formerly the
+    /// pushed `TID_SEL_INFO|…` marker): rendered cop Selection info.
+    pub tid_sel_info: Option<String>,
 }
 
 /// Structured form of a pushed cop `Limit` on an `IndexReader` (ADR-0014).

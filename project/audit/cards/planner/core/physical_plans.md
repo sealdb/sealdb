@@ -89,3 +89,7 @@
 ### 第三批 d：IndexLookUpReader 前缀部分序标记结构化（2026-12-30）
 
 - `ExplainMeta` 新增 `partial_order: Option<(bool, String, i64)>`；`KEEP_ORDER_PARTIAL|…` 不再写入 `IndexLookUpReader.pushed`，改由 `explain_meta.partial_order` 承载；`explain.rs` 读取结构字段；`explain_marker` 删除 `KeepOrderPartial` 变体（现 15 变体）。
+
+### 第三批 e：GLOBAL 分区索引 `_tidb_tid` 标记结构化（2026-12-30）
+
+- `ExplainMeta` 新增 `tid_sel`/`tid_sel_info`；`TID_SEL|…`/`TID_SEL_INFO|…` 不再写入 `IndexReader.pushed`/`IndexLookUpReader.pushed`，改由结构字段承载；`explain_marker` 删除对应两个变体（现 13 变体）。

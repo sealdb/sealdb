@@ -35,10 +35,6 @@ pub const RANGE_SEL_PREFIX: &str = "RANGE_SEL|";
 pub const FILTER_EST_PREFIX: &str = "FILTER_EST|";
 /// Prefix of `PARTIAL_SEL|<missing cols>|<sel info>`.
 pub const PARTIAL_SEL_PREFIX: &str = "PARTIAL_SEL|";
-/// Prefix of `TID_SEL|<tid>`.
-pub const TID_SEL_PREFIX: &str = "TID_SEL|";
-/// Prefix of `TID_SEL_INFO|<tid qualified column>`.
-pub const TID_SEL_INFO_PREFIX: &str = "TID_SEL_INFO|";
 /// Prefix of `MINMAX_SEL|<est>|<sel info>`.
 pub const MINMAX_SEL_PREFIX: &str = "MINMAX_SEL|";
 /// Prefix of `MINMAX_TOPN|<by info>|<est>|<sel info>`.
@@ -59,8 +55,6 @@ pub enum ExplainMarkerKind {
     RangeSel,
     FilterEst,
     PartialSel,
-    TidSel,
-    TidSelInfo,
     MinMaxSel,
     MinMaxTopn,
     TopnPush,
@@ -87,10 +81,6 @@ impl ExplainMarkerKind {
                     Self::FilterEst
                 } else if text.starts_with(PARTIAL_SEL_PREFIX) {
                     Self::PartialSel
-                } else if text.starts_with(TID_SEL_PREFIX) {
-                    Self::TidSel
-                } else if text.starts_with(TID_SEL_INFO_PREFIX) {
-                    Self::TidSelInfo
                 } else if text.starts_with(MINMAX_SEL_PREFIX) {
                     Self::MinMaxSel
                 } else if text.starts_with(MINMAX_TOPN_PREFIX) {
@@ -104,7 +94,7 @@ impl ExplainMarkerKind {
         })
     }
 
-    /// `true` for every `KEEP_ORDER*` kind (including `_SEL` / `_PARTIAL`).
+    /// `true` for every `KEEP_ORDER*` kind (including `_SEL`).
     pub fn is_keep_order_family(self) -> bool {
         matches!(
             self,
@@ -191,8 +181,6 @@ mod tests {
                 "PARTIAL_SEL|new_col|gt(t.a, 0)",
                 ExplainMarkerKind::PartialSel,
             ),
-            ("TID_SEL|tid1", ExplainMarkerKind::TidSel),
-            ("TID_SEL_INFO|tid1._tidb_tid", ExplainMarkerKind::TidSelInfo),
             ("MINMAX_SEL|5|gt(t.a, 0)", ExplainMarkerKind::MinMaxSel),
             (
                 "MINMAX_TOPN|t.a|5|gt(t.a, 0)",

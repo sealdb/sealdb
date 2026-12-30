@@ -9684,19 +9684,22 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
             // filter must stay as `KEEP_ORDER_SEL|<sel>` so
             // `Limit → Selection → IndexFullScan keep order:true` can form
             // (`TestLimitToCop`).
-            let pushed = match pushed.as_ref().and_then(|p| plan_marker_text(p)) {
-                Some(marker) => match marker.strip_prefix("TID_SEL|") {
-                    Some(tid) => Some(bytes_info(&format!("KEEP_ORDER_SEL|in(_tidb_tid, {tid})"))),
-                    None => pushed,
-                },
-                None if range_scan.is_none() => match pushed.as_ref() {
-                    Some(filter) => {
-                        let sel = super::explain::explain_pushed_filter(&table, filter);
-                        Some(bytes_info(&format!("KEEP_ORDER_SEL|{sel}")))
-                    }
-                    None => Some(bytes_info("KEEP_ORDER")),
-                },
-                None => pushed,
+            let mut explain_meta = explain_meta;
+            let pushed = if let Some(tid) = explain_meta.tid_sel.take() {
+                Some(bytes_info(&format!("KEEP_ORDER_SEL|in(_tidb_tid, {tid})")))
+            } else if range_scan.is_none() {
+                match pushed.as_ref().and_then(|p| plan_marker_text(p)) {
+                    Some(_) => pushed,
+                    None => match pushed.as_ref() {
+                        Some(filter) => {
+                            let sel = super::explain::explain_pushed_filter(&table, filter);
+                            Some(bytes_info(&format!("KEEP_ORDER_SEL|{sel}")))
+                        }
+                        None => Some(bytes_info("KEEP_ORDER")),
+                    },
+                }
+            } else {
+                pushed
             };
             PhysicalPlan::IndexReader {
                 table,
@@ -9736,6 +9739,7 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
             // filters live in `selection_info` (`Selection(Build)` / absorb
             // `LIMIT|…|<sel>`); do not leave them only on `pushed` or the
             // keep-order marker never lands (`a + 1 > 10 ORDER BY a`).
+            let mut explain_meta = explain_meta;
             let (pushed, selection_info) = if range_scan.is_none() {
                 let selection_info = match selection_info {
                     Some(sel) => Some(sel),
@@ -9746,15 +9750,13 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
                         _ => None,
                     },
                 };
-                let pushed = match pushed.as_ref().and_then(plan_marker_text) {
-                    Some(marker) if marker.starts_with("KEEP_ORDER") => pushed,
-                    Some(marker) => match marker.strip_prefix("TID_SEL|") {
-                        Some(tid) => {
-                            Some(bytes_info(&format!("KEEP_ORDER_SEL|in(_tidb_tid, {tid})")))
-                        }
-                        None => Some(bytes_info("KEEP_ORDER")),
-                    },
-                    None => Some(bytes_info("KEEP_ORDER")),
+                let pushed = if let Some(tid) = explain_meta.tid_sel.take() {
+                    Some(bytes_info(&format!("KEEP_ORDER_SEL|in(_tidb_tid, {tid})")))
+                } else {
+                    match pushed.as_ref().and_then(plan_marker_text) {
+                        Some(marker) if marker.starts_with("KEEP_ORDER") => pushed,
+                        _ => Some(bytes_info("KEEP_ORDER")),
+                    }
                 };
                 (pushed, selection_info)
             } else {
@@ -32536,7 +32538,7 @@ fn global_index_agg_plan(
 
     let qual = |name: &str| format!("{db}.{table}.{name}");
     // TiDB pins a named-partition GLOBAL read with `in(_tidb_tid, tidN)`.
-    let pushed = if partition_access.is_empty() || partition_access == "all" {
+    let tid_sel = if partition_access.is_empty() || partition_access == "all" {
         None
     } else {
         let first = partition_access.split(',').next().unwrap_or_default();
@@ -32549,7 +32551,7 @@ fn global_index_agg_plan(
                     .position(|def| def.name.o().eq_ignore_ascii_case(first))
             })
             .unwrap_or(0);
-        Some(bytes_info(&format!("TID_SEL|tid{ordinal}")))
+        Some(format!("tid{ordinal}"))
     };
 
     // TiDB allocates the aggregate outputs right after the table columns and
@@ -32588,7 +32590,7 @@ fn global_index_agg_plan(
                 next += 1;
             }
         }
-        let child = with_pushed(plan.clone(), pushed);
+        let child = with_tid_sel(plan.clone(), tid_sel);
         return Some(PhysicalPlan::hash_agg_cop(
             child,
             format!("funcs:{}", root.join(", funcs:")),
@@ -32693,7 +32695,7 @@ fn global_index_agg_plan(
         return Some(PhysicalPlan::hash_agg(
             PhysicalPlan::Projection {
                 exprs,
-                child: Box::new(with_pushed(plan.clone(), pushed)),
+                child: Box::new(with_tid_sel(plan.clone(), tid_sel)),
                 est_rows: None,
             },
             format!("group by:{group_ids}, funcs:{proj_funcs}"),
@@ -32702,7 +32704,7 @@ fn global_index_agg_plan(
     }
 
     Some(PhysicalPlan::hash_agg_cop(
-        with_pushed(plan.clone(), pushed),
+        with_tid_sel(plan.clone(), tid_sel),
         root_info,
         cop_info,
         est,
@@ -33223,8 +33225,10 @@ fn agg_input_cardinality(plan: &PhysicalPlan) -> Option<(f64, bool)> {
     }
 }
 
-/// Attach an EXPLAIN-only `pushed` marker to an index reader.
-fn with_pushed(plan: PhysicalPlan, pushed: Option<ExprNode>) -> PhysicalPlan {
+/// Attach a pinned GLOBAL partition tid filter to an index reader. The
+/// marker used to ride in `pushed` (`TID_SEL|…`); it now lives in
+/// `explain_meta.tid_sel` (ADR-0014).
+fn with_tid_sel(plan: PhysicalPlan, tid_sel: Option<String>) -> PhysicalPlan {
     match plan {
         PhysicalPlan::IndexReader {
             table,
@@ -33235,53 +33239,23 @@ fn with_pushed(plan: PhysicalPlan, pushed: Option<ExprNode>) -> PhysicalPlan {
             partition_access,
             row_count,
             range_scan,
-            explain_meta,
+            mut explain_meta,
             ..
-        } => PhysicalPlan::IndexReader {
-            table,
-            index,
-            index_columns,
-            partitions,
-            partition_names,
-            partition_access,
-            row_count,
-            range_scan,
-            pushed,
-            explain_meta,
-        },
-        PhysicalPlan::IndexLookUpReader {
-            table,
-            index,
-            index_columns,
-            partitions,
-            partition_names,
-            partition_access,
-            row_count,
-            selection_info,
-            probe_selection_info,
-            probe_est,
-            range_scan,
-            push_down,
-            handle_offsets,
-            pushed,
-            explain_meta,
-        } => PhysicalPlan::IndexLookUpReader {
-            table,
-            index,
-            index_columns,
-            partitions,
-            partition_names,
-            partition_access,
-            row_count,
-            selection_info,
-            probe_selection_info,
-            probe_est,
-            range_scan,
-            push_down,
-            handle_offsets,
-            pushed,
-            explain_meta,
-        },
+        } => {
+            explain_meta.tid_sel = tid_sel;
+            PhysicalPlan::IndexReader {
+                table,
+                index,
+                index_columns,
+                partitions,
+                partition_names,
+                partition_access,
+                row_count,
+                pushed: None,
+                range_scan,
+                explain_meta,
+            }
+        }
         other => other,
     }
 }
@@ -48432,7 +48406,7 @@ pub(crate) fn bytes_info(text: &str) -> ExprNode {
 }
 
 /// The marker text carried by an EXPLAIN-only `pushed` value (`KEEP_ORDER`,
-/// `TID_SEL|tidN`, `KEEP_ORDER_SEL|…`). The typed marker catalogue lives in
+/// `KEEP_ORDER_SEL|…`). The typed marker catalogue lives in
 /// `super::explain_marker` (ADR-0014).
 fn plan_marker_text(pushed: &ExprNode) -> Option<&str> {
     super::explain_marker::marker_text(pushed)
@@ -57560,8 +57534,10 @@ fn pin_global_partition_read(
                 Some(pushed) => plan_marker_text(pushed),
                 None => None,
             };
-            let already_pinned =
-                marker.is_some_and(|m| m.contains("_tidb_tid") || m.starts_with("TID_SEL|"));
+            let mut explain_meta = explain_meta;
+            let already_pinned = explain_meta.tid_sel.is_some()
+                || explain_meta.tid_sel_info.is_some()
+                || marker.is_some_and(|m| m.contains("_tidb_tid"));
             let pinned = global
                 && (reader_partition_access.eq_ignore_ascii_case(&access)
                     || reader_partition_access.eq_ignore_ascii_case(pin_access))
@@ -57577,9 +57553,13 @@ fn pin_global_partition_read(
                     // A decided range keeps the scan estimate and only gains
                     // the cop Selection (`index:Selection_<n>`).
                     None if range_scan.is_some() => {
-                        Some(bytes_info(&format!("TID_SEL_INFO|{}", tid_qualified())))
+                        explain_meta.tid_sel_info = Some(tid_qualified());
+                        None
                     }
-                    None => tid_name().map(|name| bytes_info(&format!("TID_SEL|{name}"))),
+                    None => {
+                        explain_meta.tid_sel = tid_name();
+                        None
+                    }
                 }
             } else {
                 pushed
