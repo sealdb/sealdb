@@ -437,7 +437,9 @@ fn hash_join_hint_plan(
             info: Some(format!(
                 "inner join, left key:{schema}.t.a, right key:{schema}.s.a, {other}"
             )),
-            on: bytes_info(&other),
+            on: ExprNode::Value(ValueExpr {
+                datum: sealdb_types::Datum::Bool(true),
+            }),
         };
         return Some(agg(join));
     }

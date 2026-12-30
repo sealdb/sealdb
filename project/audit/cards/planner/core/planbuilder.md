@@ -77,3 +77,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第二批 b）
 
 - `eliminate_max_one_row_plan` / `scalar_max_eq_plan` 的 shaped EXPLAIN-only `Selection` 将 `not(isnull(...))` 文案迁入 `filter_info`，`filter` 改为布尔真值占位，移除 `bytes_info`/`Datum::Bytes` 展示哨兵；所有重建 `Selection` 的递归/改写点透传 `filter_info`。
+
+### 修复记录（2026-12-30，ADR-0014 第二批 c）
+
+- 8 处 shaped/EXPLAIN-only `HashJoin`（`nested_in_dedup_join`、`rewrite_where_quantified_cmp`、`rewrite_where_ne_any_cmp`、`select_list_in_semi_plan`、`exists_having_agg_semi_plan`、`scalar_agg_subquery_apply_plan`、`in_subquery_select_plan`、`count_in_apply_pseudo`/`count_in_apply_hash_join_analyzed`）将 `bytes_info(...)` 展示文本从 `on` 迁入 `join_info`，`on` 改为布尔真值占位；2 处 shaped `MergeJoin` 移除 `on` 的重复展示 Bytes（`info` 字段承载）。

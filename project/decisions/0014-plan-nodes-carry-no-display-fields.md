@@ -83,6 +83,16 @@
 - 验证：`sealdb-planner` 73/73、`sealdb-executor` 30/30、`sealdb-session` 139/139、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；fmt/clippy/audit_gate 通过。
 - **未完成（保持 open）**：shaped plan 的 `HashJoin.on`/`SemiSpec.on` 展示 Bytes（CTE EXISTS/CARTESIAN semi-anti/quantified compare）、`pushed` 标记家族、`PhysicalPlan` 展示字段与 `StarOrderProjection` 外移、AU-013② 执行器重推索引范围。
 
+## 实现结果（2026-12-30，第二批 c：SemiSpec / shaped HashJoin.On 展示哨兵结构化）
+
+- `rule_semi_join.rs`：`SemiSpec` 新增内部结构化展示字段 `explain_info: Option<String>`；5 处构造（`cartesian_exists_spec`、`from_exists_cte`、`from_in` 的 CARTESIAN/常量 other-cond/通用路径）不再把 `Bytes(info)` 以 `LogicAnd` 追加到 `SemiSpec.on`，`on` 只保留可执行谓词；`rewrite_apply` 构造 `HashJoin` 时优先把 `spec.explain_info` 写入 `join_info`（否则回退到等值键 `semi_join_explain_info`）。同步删除 `natural_handle_merge_spec_join`/`natural_index_merge_spec_join`/`not_in_keys_not_null` 中跳过 `Datum::Bytes` 展示哨兵的分支。
+- `rule_semi_join.rs` `rewrite_or_in_left_outer_semi`：OR-IN 形状的 `HashJoin` 展示文案写入 `join_info`，`on` 改为布尔真值占位（执行语义与此前剥离哨兵后一致：marker Selection 负责过滤）。
+- `planbuilder.rs`：8 处 shaped/EXPLAIN-only `HashJoin` 构造（`nested_in_dedup_join`、`rewrite_where_quantified_cmp`、`rewrite_where_ne_any_cmp`、`select_list_in_semi_plan`、`exists_having_agg_semi_plan`、`scalar_agg_subquery_apply_plan`、`in_subquery_select_plan`、`count_in_apply_*`）将 `bytes_info(...)` 从 `on` 移入 `join_info`，`on` 改为布尔真值占位；2 处 shaped `MergeJoin`（`count_in_apply_ignore_index`、`count_in_apply_merge_join_analyzed`）同步移除 `on` 的重复展示 Bytes（`info` 字段已承载文案）。
+- `explain.rs`：`quantified_join_other_cond` 改为同时识别 `join_info` 与旧 `on` Bytes 回退（修复 quantified `ANY/ALL` join 基数退化：`index_merge` 5098.44 → 2825.66）；`semi_explain_override` 回退保留给测试夹具。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：`inl_merge_join` 夹具的 `MergeJoin.on` 重复展示 Bytes 改为布尔真值占位。
+- 验证：`sealdb-planner` 73/73、`index_merge` 套件通过、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+- **未完成（保持 open）**：`pushed` 标记家族、`PhysicalPlan` 展示字段与 `StarOrderProjection` 外移、AU-013② 执行器重推索引范围、`explain.rs` 旧 Bytes 展示回退（`semi_explain_override`/`explain_selection_info`）待夹具迁移后删除。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

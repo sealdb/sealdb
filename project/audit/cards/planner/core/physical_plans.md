@@ -70,3 +70,8 @@
 
 - `PhysicalPlan::Selection` 新增 `filter_info: Option<String>`（`#[serde(skip)]`），Selection 展示文案与可执行 `filter` 分离；OR-IN 形状与 MAXONEROW/scalar-max shaped Selection 不再写 `Value(Bytes)` 展示哨兵，所有重建点透传该字段，`explain.rs` 优先消费 `filter_info`。
 - 仍 open：shaped plan 的 `HashJoin.on`/`SemiSpec.on` 展示 Bytes、`pushed` 标记家族、其余展示字段与 `StarOrderProjection` 外移。
+
+### 第二批 c：SemiSpec / shaped Join 展示哨兵结构化（2026-12-30）
+
+- `SemiSpec.explain_info`、shaped `HashJoin.join_info` 与 shaped `MergeJoin.info` 接管半连接/CARTESIAN 展示文本；`HashJoin.on`/`MergeJoin.on` 不再携带展示 Bytes（执行语义保持不变）。
+- 仍 open：`pushed` 标记家族、`PhysicalPlan` 展示字段与 `StarOrderProjection` 外移、`Serialize` 清理。

@@ -255,6 +255,10 @@ struct SemiSpec {
     /// Keep a plain anti semi join because the `NOT IN` subquery projects a
     /// constant literal, which TiDB does not lower to a null-aware anti join.
     plain_anti: bool,
+    /// Pre-rendered EXPLAIN-only join description when it must be computed
+    /// while the alias→physical table scope is alive. Display metadata only;
+    /// execution never reads this (ADR-0014).
+    explain_info: Option<String>,
 }
 
 fn rewrite_apply(
@@ -409,7 +413,9 @@ fn rewrite_apply(
                 // the rendered text in display metadata (`join_info`) instead
                 // of mixing it into the executable ON.
                 let join_info = if matches!(tp, JoinType::Semi | JoinType::Anti) {
-                    semi_join_explain_info(tp, &on, &spec.right_table, &spec.right_physical)
+                    spec.explain_info.clone().or_else(|| {
+                        semi_join_explain_info(tp, &on, &spec.right_table, &spec.right_physical)
+                    })
                 } else {
                     None
                 };
@@ -470,14 +476,7 @@ fn not_in_keys_not_null(
         .unwrap_or_else(|| outer_table.to_string());
     let mut saw_key = false;
     for part in on.split_cnf() {
-        if is_not_in_marker(&part)
-            || matches!(
-                &part,
-                ExprNode::Value(ValueExpr {
-                    datum: Datum::Bytes(_)
-                })
-            )
-        {
+        if is_not_in_marker(&part) {
             continue;
         }
         let ExprNode::Binary(bin) = &part else {
@@ -533,14 +532,7 @@ fn null_aware_anti_from_spec(
     let mut keys: Vec<(ExprNode, ExprNode)> = Vec::new();
     let mut residual: Vec<ExprNode> = Vec::new();
     for part in spec.on.split_cnf() {
-        if is_not_in_marker(&part)
-            || matches!(
-                &part,
-                ExprNode::Value(ValueExpr {
-                    datum: Datum::Bytes(_)
-                })
-            )
-        {
+        if is_not_in_marker(&part) {
             continue;
         }
         let mut as_key = None;
@@ -718,9 +710,6 @@ fn natural_handle_merge_spec_join(
     // Exactly one executable cross-table equality must remain in ON.
     let mut key_pair: Option<(String, String)> = None;
     for cond in spec.on.split_cnf_all() {
-        if matches!(&cond, ExprNode::Value(v) if matches!(v.datum, Datum::Bytes(_))) {
-            continue;
-        }
         let ExprNode::Binary(bin) = cond else {
             return None;
         };
@@ -827,9 +816,6 @@ fn natural_index_merge_spec_join(
     let left_key = single_int_clustered_key(left_info)?;
     let mut key_pair: Option<(String, String)> = None;
     for cond in spec.on.split_cnf_all() {
-        if matches!(&cond, ExprNode::Value(v) if matches!(v.datum, Datum::Bytes(_))) {
-            continue;
-        }
         let ExprNode::Binary(bin) = cond else {
             return None;
         };
@@ -1186,15 +1172,17 @@ fn rewrite_or_in_left_outer_semi(
     let join = PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
+        join_info: Some(info),
         est_rows: Some(super::explain::est_rows(&plan)),
         tp: JoinType::Semi,
         left: Box::new(plan),
         right: Box::new(spec.right),
         left_table: left_table.clone(),
         right_table: spec.right_table,
+        // The rendered `other cond:eq(...)` is display metadata; execution
+        // matches the cartesian pair as before (the marker Selection filters).
         on: ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(info.into_bytes()),
+            datum: Datum::Bool(true),
         }),
     };
     // Marker column id: outer schema width + inner schema width + 1.
@@ -1964,15 +1952,7 @@ fn cartesian_exists_spec(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let cond = ExprNode::compose_cnf(other)?;
-    let on = ExprNode::Binary(BinaryOpExpr {
-        op: Op::LogicAnd,
-        left: Box::new(cond),
-        right: Box::new(ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(info.into_bytes()),
-        })),
-        single_cnf_item: false,
-    });
+    let on = ExprNode::compose_cnf(other)?;
     Some(SemiSpec {
         tp: join_tp,
         right_table: inner.name.clone(),
@@ -1982,6 +1962,7 @@ fn cartesian_exists_spec(
         dedup_in: false,
         right_physical: inner_physical.to_string(),
         plain_anti: false,
+        explain_info: Some(info),
     })
 }
 
@@ -2209,6 +2190,7 @@ fn from_exists_semi_join_rewrite(
         dedup_in: false,
         right_physical: inner_physical,
         plain_anti: false,
+        explain_info: None,
     })
 }
 
@@ -2256,14 +2238,7 @@ fn from_exists_cte(not: bool, query: &SelectStmt, outer_table: Option<&str>) -> 
     let join_label = if not { "anti semi join" } else { "semi join" };
     let equal = explain_semi_eq_outer_first(&eq, &inner_physical);
     let info = format!("{join_label}, equal:[{equal}]");
-    let on = ExprNode::Binary(BinaryOpExpr {
-        op: Op::LogicAnd,
-        left: Box::new(eq.clone()),
-        right: Box::new(ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(info.into_bytes()),
-        })),
-        single_cnf_item: false,
-    });
+    let on = eq.clone();
     let right_nulls = not_isnull_for_eq(&eq, &inner.name);
     let left_nulls = not_isnull_for_eq(&eq, outer_tbl);
     let mut right = PhysicalPlan::table_reader(inner.name.clone(), Vec::new());
@@ -2279,6 +2254,7 @@ fn from_exists_cte(not: bool, query: &SelectStmt, outer_table: Option<&str>) -> 
         dedup_in: false,
         right_physical: inner_physical.to_string(),
         plain_anti: false,
+        explain_info: Some(info),
     })
 }
 
@@ -2525,15 +2501,7 @@ fn from_in(
         // Executable equality under the ExplainInfo marker: the executor has
         // no index key here, so it probes the cartesian product and filters
         // with the real predicate (semi/anti-aware).
-        let key = eq_expr(outer_expr.clone(), inner_expr.clone());
-        let on = ExprNode::Binary(BinaryOpExpr {
-            op: Op::LogicAnd,
-            left: Box::new(key),
-            right: Box::new(ExprNode::Value(ValueExpr {
-                datum: Datum::Bytes(info.into_bytes()),
-            })),
-            single_cnf_item: false,
-        });
+        let on = eq_expr(outer_expr.clone(), inner_expr.clone());
         return Some(SemiSpec {
             tp: join_tp,
             right_table: inner.name.clone(),
@@ -2543,6 +2511,7 @@ fn from_in(
             dedup_in: false,
             right_physical: inner_physical.to_string(),
             plain_anti: false,
+            explain_info: Some(info),
         });
     }
     // `name NOT IN (SELECT const FROM exam WHERE exam.stu_id = stu.id)`:
@@ -2578,12 +2547,6 @@ fn from_in(
         // The outer operand compared to the projected literal is executable
         // join work, not just part of the ExplainInfo string.
         on = and_expr(on, eq_expr(outer_expr.clone(), inner_expr.clone()));
-        on = and_expr(
-            on,
-            ExprNode::Value(ValueExpr {
-                datum: Datum::Bytes(info.into_bytes()),
-            }),
-        );
         return Some(SemiSpec {
             tp: join_tp,
             right_table: inner.name.clone(),
@@ -2593,6 +2556,7 @@ fn from_in(
             dedup_in: false,
             right_physical: inner_physical.to_string(),
             plain_anti: true,
+            explain_info: Some(info),
         });
     }
     if !matches!(inner_expr, ExprNode::Column(_)) || !matches!(outer_expr, ExprNode::Column(_)) {
@@ -2694,12 +2658,6 @@ fn from_in(
     if !residual.is_empty() {
         on = and_expr(on, ExprNode::compose_cnf(residual)?);
     }
-    on = and_expr(
-        on,
-        ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(info.into_bytes()),
-        }),
-    );
     Some(SemiSpec {
         tp: join_tp,
         right_table: inner.name.clone(),
@@ -2709,6 +2667,7 @@ fn from_in(
         dedup_in: false,
         right_physical: inner_physical.to_string(),
         plain_anti: false,
+        explain_info: Some(info),
     })
 }
 
@@ -2757,6 +2716,7 @@ fn from_in_row(
         dedup_in: !not,
         right_physical: inner_physical.to_string(),
         plain_anti: false,
+        explain_info: None,
     })
 }
 
@@ -3074,6 +3034,7 @@ fn build_spec(
         dedup_in,
         right_physical: right_table,
         plain_anti: false,
+        explain_info: None,
     }
 }
 

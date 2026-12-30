@@ -42831,7 +42831,7 @@ fn nested_in_dedup_join(
     let join = PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
+        join_info: Some(format!("inner join, equal:[eq({probe_q}, {list_q})]")),
         est_rows: Some(kept),
         tp: JoinType::Inner,
         // EXPLAIN lists an inner join's build side (the de-duplicated list)
@@ -42840,7 +42840,9 @@ fn nested_in_dedup_join(
         right: Box::new(dedup),
         left_table: probe_name,
         right_table: list_name,
-        on: bytes_info(&format!("inner join, equal:[eq({probe_q}, {list_q})]")),
+        on: ExprNode::Value(ValueExpr {
+            datum: Datum::Bool(true),
+        }),
     };
     Some((join, Vec::new()))
 }
@@ -42981,7 +42983,7 @@ fn rewrite_where_quantified_cmp(
     Some(PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
+        join_info: Some(join_info),
         est_rows: None,
         tp: JoinType::Cross,
         left: Box::new(probe),
@@ -42989,7 +42991,7 @@ fn rewrite_where_quantified_cmp(
         left_table: scan_table_label(outer_tbl),
         right_table: scan_table_label(inner_tbl),
         on: ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(join_info.into_bytes()),
+            datum: Datum::Bool(true),
         }),
     })
 }
@@ -43170,7 +43172,7 @@ fn rewrite_where_ne_any_cmp(
     Some(PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
+        join_info: Some(other),
         est_rows: Some(3.2),
         tp: JoinType::Cross,
         left: Box::new(probe),
@@ -43178,7 +43180,7 @@ fn rewrite_where_ne_any_cmp(
         left_table: scan_table_label(outer_tbl),
         right_table: scan_table_label(inner_tbl),
         on: ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(other.into_bytes()),
+            datum: Datum::Bool(true),
         }),
     })
 }
@@ -46104,7 +46106,7 @@ fn select_list_in_semi_plan(
             PhysicalPlan::HashJoin {
                 not_in: false,
                 in_rewrite: false,
-                join_info: None,
+                join_info: Some(info),
                 est_rows: None,
                 tp: JoinType::Semi,
                 left: Box::new(access_plan(
@@ -46116,7 +46118,7 @@ fn select_list_in_semi_plan(
                 left_table: scan_table_label(outer),
                 right_table: scan_table_label(inner_from),
                 on: ExprNode::Value(ValueExpr {
-                    datum: Datum::Bytes(info.into_bytes()),
+                    datum: Datum::Bool(true),
                 }),
             }
         }
@@ -46296,7 +46298,7 @@ fn exists_having_agg_semi_plan(
     Some(PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
+        join_info: Some("semi join, equal:[eq(Column#13, Column#11)]".to_string()),
         est_rows: None,
         tp: JoinType::Semi,
         left: Box::new(probe),
@@ -46304,7 +46306,7 @@ fn exists_having_agg_semi_plan(
         left_table: scan_table_label(outer),
         right_table: scan_table_label(inner_table),
         on: ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(b"semi join, equal:[eq(Column#13, Column#11)]".to_vec()),
+            datum: Datum::Bool(true),
         }),
     })
 }
@@ -47001,7 +47003,7 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
         let join = PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
+            join_info: Some("CARTESIAN left outer join".to_string()),
             tp: JoinType::Cross,
             left: Box::new(dual(1)),
             right: Box::new(sum_agg),
@@ -47009,7 +47011,7 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
             right_table: String::new(),
             est_rows: Some(1.0),
             on: ExprNode::Value(ValueExpr {
-                datum: Datum::Bytes(b"CARTESIAN left outer join".to_vec()),
+                datum: Datum::Bool(true),
             }),
         };
         let probe = PhysicalPlan::hash_agg(join, "funcs:sum(Column#12)->Column#7", 1.0);
@@ -48338,7 +48340,7 @@ fn in_subquery_select_plan(
     Some(PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
+        join_info: Some(info),
         est_rows: None,
         tp: JoinType::Semi,
         left: Box::new(left),
@@ -48346,7 +48348,7 @@ fn in_subquery_select_plan(
         left_table: scan_table_label(outer),
         right_table: scan_table_label(inner),
         on: ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(info.into_bytes()),
+            datum: Datum::Bool(true),
         }),
     })
 }
@@ -53699,14 +53701,16 @@ fn count_in_apply_pseudo(
     let join = PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
+        join_info: Some(join_info),
         est_rows: Some(99_900.0),
         tp: JoinType::Inner,
         left: Box::new(probe),
         right: Box::new(build),
         left_table: scan_table_label(s_tbl),
         right_table: scan_table_label(t1_tbl),
-        on: bytes_info(&join_info),
+        on: ExprNode::Value(ValueExpr {
+            datum: Datum::Bool(true),
+        }),
     };
     let agg = PhysicalPlan::hash_agg(join, "funcs:count(Column#25)->Column#21", 10_000.0);
     let outer_reader = PhysicalPlan::table_reader_parts(
@@ -53940,7 +53944,9 @@ fn count_in_apply_ignore_index(
         right_key: format!("{schema}.{phys}.a"),
         tp: JoinType::Inner,
         info: Some(info.clone()),
-        on: bytes_info(&info),
+        on: ExprNode::Value(ValueExpr {
+            datum: Datum::Bool(true),
+        }),
     };
     let agg = PhysicalPlan::stream_agg(merge, "funcs:count(1)->Column#16", "", 10_000.0);
     let outer_reader = PhysicalPlan::TableReader {
@@ -54149,7 +54155,9 @@ fn count_in_apply_merge_join_analyzed(
         right_key: format!("{schema}.{phys}.a"),
         tp: JoinType::Inner,
         info: Some(info.clone()),
-        on: bytes_info(&info),
+        on: ExprNode::Value(ValueExpr {
+            datum: Datum::Bool(true),
+        }),
     };
     let agg = PhysicalPlan::stream_agg(merge, "funcs:count(1)->Column#16", "", 5.0);
     let outer_reader = PhysicalPlan::TableReader {
@@ -54414,14 +54422,16 @@ fn count_in_apply_hash_join_analyzed(
     let hash_join = PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
+        join_info: Some(join_info),
         est_rows: Some(join_rows),
         tp: JoinType::Inner,
         left: Box::new(s_reader),
         right: Box::new(t1_reader),
         left_table: s_alias.to_string(),
         right_table: t1_alias.to_string(),
-        on: bytes_info(&join_info),
+        on: ExprNode::Value(ValueExpr {
+            datum: Datum::Bool(true),
+        }),
     };
     // Extra physical column (`e`) on the ranger table shifts the agg marker to
     // Column#26 / Projection Column#27; the narrower subquery table stays at

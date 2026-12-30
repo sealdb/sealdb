@@ -71,3 +71,9 @@
 
 - `rewrite_or_in_left_outer_semi` 的 marker `Selection` 不再把 `or(..., Column#N)` 文本写入 `filter` Bytes 哨兵：渲染文案写入 `filter_info`，`filter` 改为可执行 AST（outer 分支与 marker 列的逻辑 OR）；`rewrite_semi_join_ctx`/`rewrite_semi_join_agg`/`with_scan_count` 重建 `Selection` 时透传 `filter_info`。
 - 仍 open：`SemiSpec.on` 的展示 Bytes 覆盖（CTE EXISTS、CARTESIAN semi/anti、quantified compare）、`pushed` 标记家族与其余展示字段外移。
+
+### 修复记录（2026-12-30，ADR-0014 第二批 c）
+
+- `SemiSpec` 新增 display-only 字段 `explain_info: Option<String>`；`cartesian_exists_spec`/`from_exists_cte`/`from_in`（CARTESIAN、常量 other-cond、通用路径）不再把展示 Bytes 以 `LogicAnd` 追加到 `on`，改为写入 `explain_info`；`rewrite_apply` 构造 `HashJoin` 时将其写入 `join_info`（否则回退等值键渲染）。
+- `rewrite_or_in_left_outer_semi` 的 `HashJoin` 展示文案写入 `join_info`，`on` 改为布尔真值占位；删除 merge-join / null-aware / `not_in_keys_not_null` 中跳过展示 Bytes 的分支。
+- 仍 open：`pushed` 标记家族与其余展示字段外移。

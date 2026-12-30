@@ -82,3 +82,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第二批 b）
 
 - `node_meta` 渲染 `PhysicalPlan::Selection` 时优先消费结构化 `filter_info`，回退到 `filter` 表达式渲染；`set_filter_est` 重建 `Selection` 时透传 `filter_info`。
+
+### 修复记录（2026-12-30，ADR-0014 第二批 c）
+
+- `quantified_join_other_cond` 改为同时识别 `join_info` 与旧 `on` Bytes 回退，`HashJoin` 基数估计（`merge_logical_est`）不再依赖 `on` 中的展示 Bytes；`semi_explain_override` 旧回退保留给测试夹具。

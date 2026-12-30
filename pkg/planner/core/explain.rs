@@ -16655,7 +16655,7 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
                 // DataSource with a one-row aggregate: TiDB sizes it from the
                 // outer's *logical* cardinality (the merge's arm-inclusive
                 // estimate), not the residual-filtered probe rows.
-                if quantified_join_other_cond(on).is_some()
+                if quantified_join_other_cond(join_info.as_deref(), on).is_some()
                     && let Some(est) = merge_logical_est(left)
                 {
                     est
@@ -16816,18 +16816,28 @@ pub(crate) fn merge_logical_est(plan: &PhysicalPlan) -> Option<f64> {
 }
 
 /// The residual `other cond:` text of a decorrelated `ANY` / `ALL` quantifier
-/// join (see `planbuilder::rewrite_where_quantified_cmp`), when `on` carries it.
-fn quantified_join_other_cond(on: &sealdb_parser::ast::ExprNode) -> Option<&[u8]> {
+/// join (see `planbuilder::rewrite_where_quantified_cmp`), carried by
+/// `join_info` (or a legacy `Value(Bytes)` marker in `on`).
+fn quantified_join_other_cond<'a>(
+    join_info: Option<&'a str>,
+    on: &'a sealdb_parser::ast::ExprNode,
+) -> Option<&'a str> {
     use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
     use sealdb_types::Datum;
+    if let Some(info) = join_info
+        && info.starts_with("CARTESIAN inner join, other cond:")
+    {
+        return Some(info);
+    }
     let ExprNode::Value(ValueExpr {
         datum: Datum::Bytes(b),
     }) = on
     else {
         return None;
     };
-    b.starts_with(b"CARTESIAN inner join, other cond:")
-        .then_some(b)
+    let s = std::str::from_utf8(b).ok()?;
+    s.starts_with("CARTESIAN inner join, other cond:")
+        .then_some(s)
 }
 
 /// CTE name + original seed table under a plan (for ExplainInfo qualification).
