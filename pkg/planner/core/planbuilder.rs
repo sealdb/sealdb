@@ -10643,27 +10643,18 @@ fn partition_arm_is_table_reader(plan: &PhysicalPlan) -> bool {
 }
 
 /// True when `probe_selection_info` carries a residual table filter (not just
-/// a bare `PROBE_LIMIT|offset|count|` from limit scan scaling).
+/// a bare `explain_meta.probe_limit` from limit scan scaling).
 fn probe_selection_has_filter(probe_selection_info: Option<&str>) -> bool {
-    let Some(s) = probe_selection_info.filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    if let Some(rest) = s.strip_prefix("PROBE_LIMIT|") {
-        // `PROBE_LIMIT|<o>|<c>|<sel>` — empty `<sel>` is not a probe filter.
-        let mut parts = rest.splitn(3, '|');
-        let _ = parts.next();
-        let _ = parts.next();
-        return parts.next().is_some_and(|sel| !sel.is_empty());
-    }
-    true
+    probe_selection_info.is_some_and(|s| !s.is_empty())
 }
 
-/// Push `Limit` into a double-read IndexLookUp probe as `PROBE_LIMIT|…|sel`.
+/// Push `Limit` into a double-read IndexLookUp probe as a cop `Limit(Probe)`
+/// via `explain_meta.probe_limit`.
 ///
 /// TiDB always places a cop `Limit(Probe)` above the residual table-side
 /// Selection when the lookup cannot absorb the limit into `limit embedded`
 /// (unordered double-read with probe filters). Scan-scale may have already
-/// written the marker; leave an existing `PROBE_LIMIT|` alone.
+/// recorded the limit; leave an existing `explain_meta.probe_limit` alone.
 fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
     match plan {
         PhysicalPlan::Limit {
@@ -10687,8 +10678,7 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
                 handle_offsets,
                 pushed,
                 explain_meta,
-            } if !sel.starts_with("PROBE_LIMIT|")
-                && !sel.is_empty()
+            } if !sel.is_empty()
                 && !selection_info
                     .as_deref()
                     .is_some_and(|s| s.starts_with("LIMIT|"))
@@ -10696,8 +10686,17 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
                 // Keep-order double-reads keep a root Limit and a plain
                 // `Selection(Probe)` — no cop `Limit(Probe)` (TiDB).
                 && !range_scan.as_ref().is_some_and(|range| range.keep_order)
-                && explain_meta.keep_order.is_none() =>
+                && explain_meta.keep_order.is_none()
+                && explain_meta.probe_limit.is_none() =>
             {
+                let mut explain_meta = explain_meta;
+                // TiDB pushes the absolute fetch (`offset + count`) as a
+                // probe cop Limit with offset 0, keeping the root Limit
+                // for the OFFSET trim.
+                explain_meta.probe_limit = Some(super::physical_plans::ProbeLimitMeta {
+                    offset: 0,
+                    count: offset + count,
+                });
                 PhysicalPlan::Limit {
                     offset,
                     count,
@@ -10710,13 +10709,7 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
                         partition_access,
                         row_count,
                         selection_info,
-                        // TiDB pushes the absolute fetch (`offset + count`) as a
-                        // probe cop Limit with offset 0, keeping the root Limit
-                        // for the OFFSET trim.
-                        probe_selection_info: Some(format!(
-                            "PROBE_LIMIT|0|{}|{sel}",
-                            offset + count
-                        )),
+                        probe_selection_info: Some(sel),
                         probe_est,
                         range_scan,
                         push_down,
@@ -10770,7 +10763,7 @@ fn absorb_limit_into_pushdown_lookup(plan: PhysicalPlan) -> PhysicalPlan {
                     .is_none_or(|sel| !sel.starts_with("LIMIT|"))
                 // Real probe residual keeps a root `Limit` (TiDB wraps Limit
                 // above Selection/LocalIndexLookUp on Build and Probe — no
-                // `limit embedded`). A bare `PROBE_LIMIT|…|` from scan scaling
+                // `limit embedded`). A bare probe cop Limit from scan scaling
                 // is not a probe filter and is replaced by `LIMIT|`.
                 && !probe_selection_has_filter(probe_selection_info.as_deref()) =>
             {
@@ -12069,13 +12062,16 @@ fn scale_reader_by_limit(
             let out_rows = expected.min(filtered);
             // Keep-order lookups keep the residual probe Selection as-is; TiDB
             // does not wrap it in a cop `Limit(Probe)`.
+            let mut explain_meta = explain_meta;
             let probe_selection_info = if range.keep_order {
                 probe_selection_info
             } else {
-                Some(match probe_selection_info.as_deref() {
-                    Some(sel) => format!("PROBE_LIMIT|{offset}|{count}|{sel}"),
-                    None => format!("PROBE_LIMIT|{offset}|{count}|"),
-                })
+                explain_meta.probe_limit =
+                    Some(super::physical_plans::ProbeLimitMeta { offset, count });
+                // Keep the field `Some` (possibly empty) so incidental
+                // `probe_selection_info.is_some()` guards match the prior
+                // marker encoding without carrying any display text.
+                Some(probe_selection_info.unwrap_or_default())
             };
             PhysicalPlan::IndexLookUpReader {
                 table,

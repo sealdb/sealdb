@@ -117,3 +117,7 @@
 ### 第三批 k：`DATA_LIMIT_SEL`/`HYPO_MPP_TIFLASH` 残留 pushed 哨兵结构化（2026-12-30）
 
 - 新增 `DataLimitSelMeta { selection, scan_rows }` 与 `ExplainMeta.data_limit_sel`/`ExplainMeta.hypo_mpp_tiflash`；两类 shaped 读计划标记不再写入 `TableReader.pushed`。
+
+### 第三批 l：`PROBE_LIMIT` 内嵌编码结构化（2026-12-30）
+
+- 新增 `ProbeLimitMeta { offset, count }` 与 `ExplainMeta.probe_limit`；`IndexLookUpReader` 的 probe cop Limit 不再编码进 `probe_selection_info`，残余 Selection 保持原文。

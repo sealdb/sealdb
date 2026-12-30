@@ -186,6 +186,13 @@
 - `pkg/planner/core/explain.rs`：`has_data_limit_sel`、TableReader 的 Limit/Selection 渲染与假想 TiFlash MPP 静态行分支改读 `ExplainMeta`；TableReader `est_rows` 对结构化 data-limit/hypo 标记保持 `row_count`。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；定向套件 `cte`、`bindinfo/bind`、`planner/core/plan`、`planner/core/grouped_ranges_order_by`、`planner/core/casetest/physicalplantest/physical_plan` 通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 
+## 实现结果（2026-12-30，第三批 l：`PROBE_LIMIT` 内嵌编码结构化）
+
+- `pkg/planner/core/physical_plans.rs`：新增 `ProbeLimitMeta { offset, count }` 与 `ExplainMeta.probe_limit`。
+- `pkg/planner/core/planbuilder.rs`：`push_limit_into_lookup_probe` 与 `apply_limit_scan_scale` 不再把 `PROBE_LIMIT|offset|count|sel` 编码进 `probe_selection_info`，改为填入 `explain_meta.probe_limit`；残余 probe Selection 原样保留在 `probe_selection_info`，`probe_selection_has_filter` 简化为非空判断。
+- `pkg/planner/core/explain.rs`：删除 `probe_limit_marker` 文本解析；IndexLookUpReader 渲染与 `push_index_lookup_pushdown_cop` 改读 `ExplainMeta.probe_limit`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

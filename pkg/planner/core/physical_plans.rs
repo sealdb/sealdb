@@ -45,6 +45,9 @@ pub struct ExplainMeta {
     /// Cop `Projection` over a pushed `Selection` (formerly the pushed
     /// `COP_PROJ_SEL|…` marker).
     pub cop_proj_sel: Option<CopProjSelMeta>,
+    /// Cop `Limit` pushed into a double-read `IndexLookUpReader` probe
+    /// (formerly encoded into `probe_selection_info` as `PROBE_LIMIT|…`).
+    pub probe_limit: Option<ProbeLimitMeta>,
     /// Correlated `EXISTS … LIMIT n` probe scan with a cop `Selection` below
     /// the pushed Limit (formerly the pushed `DATA_LIMIT_SEL|…` marker).
     pub data_limit_sel: Option<DataLimitSelMeta>,
@@ -91,6 +94,15 @@ pub enum RangeMeta {
 pub struct CopProjSelMeta {
     pub projection: String,
     pub selection: String,
+}
+
+/// Structured cop `Limit` pushed into an `IndexLookUpReader` probe
+/// (ADR-0014). Replaces the `PROBE_LIMIT|<offset>|<count>|<selection>`
+/// encoding; any residual probe filter stays in `probe_selection_info`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProbeLimitMeta {
+    pub offset: u64,
+    pub count: u64,
 }
 
 /// Structured Selection/scan cardinality split for a reader with a

@@ -9410,6 +9410,7 @@ fn emit_cop_children(
                     *row_count,
                     selection_info.as_ref(),
                     probe_selection_info.as_ref(),
+                    explain_meta.probe_limit.as_ref(),
                     *probe_est,
                     range_scan.as_ref(),
                     handle_offsets,
@@ -9623,9 +9624,7 @@ fn emit_cop_children(
                     partial_order_marker(explain_meta).is_none()
                         && !range.keep_order
                         && limit_embedded.is_none()
-                        && probe_selection_info
-                            .as_deref()
-                            .is_none_or(|sel| probe_limit_marker(sel).is_none())
+                        && explain_meta.probe_limit.is_none()
                 });
                 if let Some((by_info, offset, count)) = range_probe_topn {
                     push_explain_row_spine(
@@ -9652,10 +9651,11 @@ fn emit_cop_children(
                 // TiDB pushes a `LIMIT` above a double-read probe as a cop
                 // `Limit` (`Limit(Probe)`), unless it merged it into the reader
                 // (`limit embedded`) or the probe keeps the index order.
-                let probe_limit = probe_selection_info
+                let probe_limit = explain_meta
+                    .probe_limit
                     .as_ref()
-                    .and_then(|sel| probe_limit_marker(sel));
-                if let Some((offset, count, _)) = probe_limit {
+                    .map(|limit| (limit.offset, limit.count));
+                if let Some((offset, count)) = probe_limit {
                     push_explain_row_spine(
                         rows,
                         depth,
@@ -9677,11 +9677,8 @@ fn emit_cop_children(
                     probe_spine.push(false);
                     probe_spine_locked = true;
                 }
-                if let Some(probe_sel) = probe_selection_info.as_ref() {
-                    let probe_sel = probe_limit
-                        .map(|(_, _, rest)| rest)
-                        .filter(|rest| !rest.is_empty())
-                        .unwrap_or(probe_sel);
+                if let Some(probe_sel) = probe_selection_info.as_ref().filter(|sel| !sel.is_empty())
+                {
                     push_explain_row_spine(
                         rows,
                         probe_depth,
@@ -9935,7 +9932,8 @@ fn emit_cop_children(
                         last.id.push_str("(Build)");
                     }
                 }
-                if let Some(probe_sel) = probe_selection_info.as_ref() {
+                if let Some(probe_sel) = probe_selection_info.as_ref().filter(|sel| !sel.is_empty())
+                {
                     push_explain_row_spine(
                         rows,
                         depth,
@@ -10100,7 +10098,10 @@ fn emit_cop_children(
                     info.push_str(", stats:pseudo");
                 }
                 info
-            } else if probe_selection_info.is_some() || selection_info.is_some() {
+            } else if probe_selection_info.is_some()
+                || explain_meta.probe_limit.is_some()
+                || selection_info.is_some()
+            {
                 // Probe-side filters display as `Selection(Probe)`, not scan
                 // pushdown; Build-side filters become `Selection(Build)`.
                 if *row_count >= 9_000.0 {
@@ -10346,7 +10347,7 @@ fn emit_cop_children(
             }
             // Probe-side filter for a full index scan: `a = 1` cannot be pushed
             // into `index:bb(b, c)`, so TiDB filters table rows with Selection.
-            if let Some(probe_sel) = probe_selection_info.as_ref() {
+            if let Some(probe_sel) = probe_selection_info.as_ref().filter(|sel| !sel.is_empty()) {
                 push_explain_row_spine(
                     rows,
                     probe_depth,
@@ -10387,6 +10388,7 @@ fn emit_cop_children(
             );
             if probe_agg.is_none()
                 && probe_selection_info.is_none()
+                && explain_meta.probe_limit.is_none()
                 && probe_topn.is_none()
                 && let Some(last) = rows.last_mut()
             {
@@ -10980,6 +10982,7 @@ fn push_index_lookup_pushdown_cop(
     row_count: f64,
     selection_info: Option<&String>,
     probe_selection_info: Option<&String>,
+    probe_limit: Option<&super::physical_plans::ProbeLimitMeta>,
     probe_est: f64,
     range_scan: Option<&super::physical_plans::IndexScanRange>,
     handle_offsets: &[u32],
@@ -11021,9 +11024,7 @@ fn push_index_lookup_pushdown_cop(
         row_count
     };
     let limit_embedded = selection_info.and_then(|s| limit_build_marker(s));
-    let has_probe_filter = probe_selection_info.is_some_and(|s| {
-        !s.is_empty() && probe_limit_marker(s).is_none_or(|(_, _, rest)| !rest.is_empty())
-    });
+    let has_probe_filter = probe_selection_info.is_some_and(|s| !s.is_empty());
     // Static single-partition ILP puts TopN outside LocalIndexLookUp as
     // IndexLookUp's Build/Probe (TiDB). Dynamic / non-partition keep TopN
     // inside LocalIndexLookUp.
@@ -11071,12 +11072,8 @@ fn push_index_lookup_pushdown_cop(
     let root_limit = if has_probe_filter && !has_agg {
         // Outer root Limit is separate; IndexLookUp may still carry an embedded
         // limit on the build/probe mirrors when a Limit was merged into the
-        // lookup. Prefer explicit PROBE_LIMIT / LIMIT markers.
-        limit_embedded.or_else(|| {
-            probe_selection_info
-                .and_then(|s| probe_limit_marker(s))
-                .map(|(o, c, _)| (o, c))
-        })
+        // lookup. Prefer the structured probe Limit / embedded Limit metadata.
+        limit_embedded.or_else(|| probe_limit.map(|limit| (limit.offset, limit.count)))
     } else {
         None
     };
@@ -11112,11 +11109,8 @@ fn push_index_lookup_pushdown_cop(
 
     if has_probe_filter {
         let probe_sel = probe_selection_info.unwrap();
-        let (sel_text, sel_est) = if let Some((_, _, rest)) = probe_limit_marker(probe_sel) {
-            (rest.to_string(), probe_row_est.min(row_count).max(0.0))
-        } else {
-            (probe_sel.clone(), probe_row_est.min(row_count).max(0.0))
-        };
+        let sel_text = probe_sel.clone();
+        let sel_est = probe_row_est.min(row_count).max(0.0);
         // Probe residual sits above LocalIndexLookUp: its est is the
         // table-side selectivity (`probe_est`, e.g. 1111.11) while the local
         // lookup keeps the index-side card (`row_count` / 3333.33). Prefer
@@ -11572,9 +11566,7 @@ fn push_index_lookup_pushdown_cop(
     }
     if has_probe_filter {
         let probe_sel = probe_selection_info.unwrap();
-        let sel_text = probe_limit_marker(probe_sel)
-            .map(|(_, _, rest)| rest.to_string())
-            .unwrap_or_else(|| probe_sel.clone());
+        let sel_text = probe_sel.clone();
         push_explain_row_spine(
             rows,
             root_probe_depth,
@@ -11593,11 +11585,8 @@ fn push_index_lookup_pushdown_cop(
         root_probe_spine.push(false);
     } else if has_agg {
         // HashAgg(Probe) → Selection → TableRowIDScan for agg_to_cop with probe filter.
-        if let Some(probe_sel) = probe_selection_info {
-            let sel_text = probe_limit_marker(probe_sel)
-                .map(|(_, _, rest)| rest.to_string())
-                .filter(|r| !r.is_empty())
-                .unwrap_or_else(|| probe_sel.clone());
+        if let Some(probe_sel) = probe_selection_info.filter(|s| !s.is_empty()) {
+            let sel_text = probe_sel.clone();
             if !sel_text.is_empty() {
                 push_explain_row_spine(
                     rows,
@@ -12401,15 +12390,6 @@ fn has_data_limit_sel(plan: &PhysicalPlan) -> bool {
         PhysicalPlan::Limit { child, .. } => has_data_limit_sel(child),
         _ => false,
     }
-}
-
-/// `PROBE_LIMIT|<offset>|<count>|<selection info>`: a cop `Limit(Probe)` pushed
-/// above the double-read probe's `Selection`.
-fn probe_limit_marker(probe_selection_info: &str) -> Option<(u64, u64, &str)> {
-    let rest = probe_selection_info.strip_prefix("PROBE_LIMIT|")?;
-    let (offset, rest) = rest.split_once('|')?;
-    let (count, sel) = rest.split_once('|')?;
-    Some((offset.parse().ok()?, count.parse().ok()?, sel))
 }
 
 /// Bare decided range metadata: `(info, pseudo)`.

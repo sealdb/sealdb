@@ -114,3 +114,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 k）
 
 - `has_data_limit_sel`、TableReader 的 Limit/Selection 渲染、假想 TiFlash MPP 静态行分支与 `est_rows` 改读 `ExplainMeta.data_limit_sel`/`ExplainMeta.hypo_mpp_tiflash`。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 l）
+
+- 删除 `probe_limit_marker`；IndexLookUpReader 渲染与 `push_index_lookup_pushdown_cop` 改读结构化 `ExplainMeta.probe_limit`，`probe_selection_info` 仅承载残余 Selection 文本。

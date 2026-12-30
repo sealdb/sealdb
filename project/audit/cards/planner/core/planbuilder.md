@@ -125,3 +125,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 k）
 
 - 相关子查询 `EXISTS … LIMIT` probe 与标量子查询 shaped 读计划不再写 `DATA_LIMIT_SEL|…` Bytes 标记，改为填充 `explain_meta.data_limit_sel`（`pushed: None`）；假想 TiFlash shaped 读计划不再写 `HYPO_MPP_TIFLASH` Bytes 标记，改为 `explain_meta.hypo_mpp_tiflash = true`。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 l）
+
+- `push_limit_into_lookup_probe` 与 `apply_limit_scan_scale` 不再向 `probe_selection_info` 编码 `PROBE_LIMIT|offset|count|sel`，改为写入 `explain_meta.probe_limit`；残余 probe Selection 保持原样，`probe_selection_has_filter` 简化为非空判断。
