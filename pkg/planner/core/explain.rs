@@ -6864,9 +6864,8 @@ fn emit_cte_seed_part(
     let PhysicalPlan::TableReader {
         table,
         partition_names,
-        stats_pseudo,
         pushed,
-        explain_meta,
+        explain_meta: explain_meta @ ExplainMeta { stats_pseudo, .. },
         row_count,
         ..
     } = reader
@@ -7827,13 +7826,12 @@ fn emit_cop_children(
             table,
             partition_names,
             row_count,
-            stats_pseudo,
             range_scan,
             keep_order,
             data_limit,
             filter_est: _,
             pushed,
-            explain_meta,
+            explain_meta: explain_meta @ ExplainMeta { stats_pseudo, .. },
             ..
         } => {
             let scan_access = table_access(table, partition_names);
@@ -15987,11 +15985,11 @@ pub fn set_filter_est(plan: &PhysicalPlan, est: f64) -> Option<PhysicalPlan> {
             partition_names,
             partition_access,
             row_count,
-            stats_pseudo,
             range_scan,
             keep_order,
             data_limit,
             pushed,
+            explain_meta: ExplainMeta { stats_pseudo, .. },
             ..
         } => Some(PhysicalPlan::TableReader {
             table: table.clone(),
@@ -15999,13 +15997,15 @@ pub fn set_filter_est(plan: &PhysicalPlan, est: f64) -> Option<PhysicalPlan> {
             partition_names: partition_names.clone(),
             partition_access: partition_access.clone(),
             row_count: *row_count,
-            stats_pseudo: *stats_pseudo,
             filter_est: Some(est),
             range_scan: range_scan.clone(),
             keep_order: *keep_order,
             data_limit: *data_limit,
             pushed: pushed.clone(),
-            explain_meta: Default::default(),
+            explain_meta: ExplainMeta {
+                stats_pseudo: *stats_pseudo,
+                ..Default::default()
+            },
         }),
         PhysicalPlan::Selection {
             child,
@@ -16250,8 +16250,8 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             filter_est: Some(est),
             pushed,
             row_count,
-            stats_pseudo,
             range_scan,
+            explain_meta: ExplainMeta { stats_pseudo, .. },
             ..
         } => {
             // A decided range with residual cop filters carries its filtered
@@ -16312,7 +16312,7 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         PhysicalPlan::TableReader {
             pushed: Some(filter),
             row_count,
-            stats_pseudo,
+            explain_meta: ExplainMeta { stats_pseudo, .. },
             ..
         } if is_not_isnull(filter) => {
             // Pseudo stats deduct `row_count / pseudoEqualRate` per rejected
@@ -17217,7 +17217,10 @@ fn bushy_cop_spine(
 /// True when the subtree's base scan is an unanalyzed pseudo scan.
 pub fn is_pseudo_plan(plan: &PhysicalPlan) -> bool {
     match plan {
-        PhysicalPlan::TableReader { stats_pseudo, .. } => *stats_pseudo,
+        PhysicalPlan::TableReader {
+            explain_meta: ExplainMeta { stats_pseudo, .. },
+            ..
+        } => *stats_pseudo,
         PhysicalPlan::Selection { child, .. }
         | PhysicalPlan::Projection { child, .. }
         | PhysicalPlan::Limit { child, .. }

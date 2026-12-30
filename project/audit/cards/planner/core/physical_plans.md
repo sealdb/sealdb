@@ -161,3 +161,7 @@
 
 - 删除展示专用变体 `StarOrderProjection`；`ExplainMeta` 新增 `hidden: bool`，标准 `Projection` 新增 `#[serde(skip)] explain_meta: ExplainMeta`。执行期列重排投影仍存在，EXPLAIN 对 `explain_meta.hidden` 的 `Projection` 直接渲染子计划，`Serialize` 不再暴露隐藏标记。
 - `planbuilder` 的隐藏星号列重排构造点改用 `ExplainMeta { hidden: true, .. }`，所有 `Projection` 构造/重建/透传点保留 `explain_meta`；`explain.rs`/`executor/builder.rs`/`session.rs` 合并原 `Projection | StarOrderProjection` 匹配；`rule_*` 与 shaped 夹具重建 Projection 时透传侧车。
+
+### 第四批 i：`TableReader.stats_pseudo` 迁入 `ExplainMeta`（2026-12-31）
+
+- `TableReader` 删除执行展示字段 `stats_pseudo: bool`，改由 `ExplainMeta.stats_pseudo` 承载；`Serialize` 不再输出该字段；`table_reader`/helper 构造与 `planbuilder`/`rule_*`/`explain` 的读写、模式匹配统一迁移到侧车（匹配臂嵌套绑定或整体透传 `explain_meta`）。

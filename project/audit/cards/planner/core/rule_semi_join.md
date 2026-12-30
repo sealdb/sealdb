@@ -105,3 +105,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 h）
 
 - 删除 `StarOrderProjection` 变体匹配；`Projection` 重建臂改为绑定并透传 `explain_meta`，半连接改写不再丢失隐藏投影标记。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 i）
+
+- `TableReader` 的 `stats_pseudo` 改读/写 `explain_meta.stats_pseudo`；重建臂通过嵌套模式绑定或整体透传 `explain_meta`，保留伪统计基数路径。

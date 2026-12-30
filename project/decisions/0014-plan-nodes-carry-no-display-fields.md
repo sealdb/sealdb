@@ -268,6 +268,14 @@
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 72、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 - **未完成（保持 open）**：`TableReader`/`IndexReader` 其余 EXPLAIN 字段（`stats_pseudo`/`partition_access`/`range_scan`/`data_limit`/`filter_est`）、`IndexScanRange`/`IndexMergePath` 展示字段与 `pushed` 残留仍待迁移。
 
+## 实现结果（2026-12-31，第四批 i：`TableReader.stats_pseudo` 迁入 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：`TableReader` 移除 `stats_pseudo: bool` 执行字段；`ExplainMeta` 新增 `stats_pseudo: bool`；`table_reader`/helper 构造改写入侧车，`Serialize` 不再输出该展示字段。
+- `pkg/planner/core/planbuilder.rs`、`pkg/planner/core/rule_predicate_push_down.rs`、`pkg/planner/core/rule_having_push_down.rs`、`pkg/planner/core/rule_inject_extra_projection.rs`、`pkg/planner/core/rule_semi_join.rs`、`pkg/planner/core/explain.rs`：全部 `TableReader` 构造/模式匹配改为读写 `explain_meta.stats_pseudo`（匹配臂通过嵌套模式保留局部绑定或整体 `explain_meta` 透传），重建路径不再丢失该标志；`explain.rs` 的扫描伪统计判定与 `is_pseudo_plan` 改读侧车。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：shaped `TableReader` 夹具同步写入 `explain_meta.stats_pseudo`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner/executor/session）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+- **未完成（保持 open）**：`TableReader`/`IndexReader` 其余 EXPLAIN 字段（`partition_access`/`range_scan`/`data_limit`/`filter_est`）、`IndexScanRange`/`IndexMergePath` 展示字段与 `pushed` 残留仍待迁移。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

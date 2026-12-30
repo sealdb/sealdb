@@ -87,6 +87,10 @@ pub struct ExplainMeta {
     /// `Projection` that only restores TiDB's join schema order after the
     /// executor's probe ++ build output (formerly `StarOrderProjection`).
     pub hidden: bool,
+    /// Reader scan over unanalyzed (pseudo) statistics: EXPLAIN renders
+    /// `stats:pseudo` on the cop scan and sizes it at the pseudo row count
+    /// (formerly `TableReader.stats_pseudo`).
+    pub stats_pseudo: bool,
 }
 
 /// Structured `DATA_LIMIT_SEL|<selection>|<scan rows>` metadata for a
@@ -424,8 +428,6 @@ pub enum PhysicalPlan {
         partition_access: String,
         /// Scan cardinality (pseudo 10000 or analyzed count).
         row_count: f64,
-        /// When true, EXPLAIN shows `stats:pseudo` on the cop scan.
-        stats_pseudo: bool,
         /// Filtered cardinality from exact stats (TiDB partition-prune est).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filter_est: Option<f64>,
@@ -1219,13 +1221,15 @@ impl PhysicalPlan {
             partition_names: Vec::new(),
             partition_access: String::new(),
             row_count: 10_000.0,
-            stats_pseudo: true,
             data_limit: None,
             filter_est: None,
             range_scan: None,
             keep_order: false,
             pushed: None,
-            explain_meta: Default::default(),
+            explain_meta: ExplainMeta {
+                stats_pseudo: true,
+                ..Default::default()
+            },
         }
     }
 
@@ -1243,13 +1247,15 @@ impl PhysicalPlan {
             partition_names,
             partition_access: partition_access.into(),
             row_count,
-            stats_pseudo,
             data_limit: None,
             filter_est: None,
             range_scan: None,
             keep_order: false,
             pushed: None,
-            explain_meta: Default::default(),
+            explain_meta: ExplainMeta {
+                stats_pseudo,
+                ..Default::default()
+            },
         }
     }
 

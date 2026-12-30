@@ -169,11 +169,11 @@ fn push_into(
             partition_names,
             partition_access,
             row_count,
-            stats_pseudo,
             data_limit,
             filter_est,
             range_scan,
             pushed,
+            explain_meta: ExplainMeta { stats_pseudo, .. },
             ..
         } => {
             let table_info = statement_table_info(is, current_db, &table);
@@ -452,14 +452,16 @@ fn push_into(
                     partition_names,
                     partition_access,
                     row_count,
-                    stats_pseudo,
                     data_limit,
                     filter_est,
                     // Newer conjuncts first (TiDB: pushed ON/like before view WHERE).
                     range_scan,
                     keep_order: false,
                     pushed,
-                    explain_meta: Default::default(),
+                    explain_meta: ExplainMeta {
+                        stats_pseudo,
+                        ..Default::default()
+                    },
                 },
                 residual,
             )

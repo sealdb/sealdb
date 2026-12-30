@@ -158,3 +158,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 h）
 
 - `walk_with_parent` 对 `Projection { explain_meta: ExplainMeta { hidden: true, .. }, .. }` 直接递归子计划，替代原 `StarOrderProjection` 剥离分支；其余遍历/估算/单表识别/伪统计判定中的 `Projection | StarOrderProjection` 合并为 `Projection`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 i）
+
+- `walk_with_parent` 及伪统计判定、`is_pseudo_plan` 改读 `TableReader` 的 `explain_meta.stats_pseudo`；`table_reader`/cop 扫描渲染不再依赖已移除的执行字段。

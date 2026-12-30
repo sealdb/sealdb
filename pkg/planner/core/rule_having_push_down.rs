@@ -247,8 +247,8 @@ fn reader_input_est(plan: &PhysicalPlan) -> f64 {
         PhysicalPlan::TableReader {
             row_count,
             filter_est,
-            stats_pseudo,
             pushed,
+            explain_meta: ExplainMeta { stats_pseudo, .. },
             ..
         } => {
             if let Some(est) = filter_est {
@@ -290,8 +290,8 @@ fn merged_reader_est(plan: &PhysicalPlan, pushable: &[ExprNode]) -> Option<f64> 
         | PhysicalPlan::StreamAgg { child, .. }
         | PhysicalPlan::Projection { child, .. } => merged_reader_est(child, pushable),
         PhysicalPlan::TableReader {
-            stats_pseudo,
             pushed,
+            explain_meta: ExplainMeta { stats_pseudo, .. },
             ..
         } => {
             if !*stats_pseudo {
@@ -988,8 +988,8 @@ fn set_reader_filtered_est(plan: PhysicalPlan, below_est: f64) -> PhysicalPlan {
             partitions,
             partition_names,
             partition_access,
-            stats_pseudo,
             pushed,
+            explain_meta: ExplainMeta { stats_pseudo, .. },
             ..
         } => PhysicalPlan::TableReader {
             table,
@@ -999,13 +999,15 @@ fn set_reader_filtered_est(plan: PhysicalPlan, below_est: f64) -> PhysicalPlan {
             // Negative marker: -below_est means "use |row_count| as filtered est;
             // scan est is still 10000 when stats_pseudo".
             row_count: -below_est,
-            stats_pseudo,
             data_limit: None,
             filter_est: None,
             range_scan: None,
             keep_order: false,
             pushed,
-            explain_meta: Default::default(),
+            explain_meta: ExplainMeta {
+                stats_pseudo,
+                ..Default::default()
+            },
         },
         other => other,
     }

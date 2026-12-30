@@ -172,3 +172,7 @@
 
 - 删除 `StarOrderProjection` 变体后，原隐藏星号列重排投影构造点改为 `Projection { est_rows: None, explain_meta: ExplainMeta { hidden: true, .. } }`；`remap_union_arm_projection` 合并单一 `Projection` 分支并透传 `explain_meta`；静态/动态分区 dropped-INL 合并按 `explain_meta.hidden` 剥离隐藏投影；`self_join_star_projection` 的可见投影剥离增加 `!explain_meta.hidden` 守卫，空等值 `MergeJoin(TableDual×2)` 的隐藏星号投影不再被剥后重包为可见去重 Projection。
 - 所有 `Projection` 构造点补齐并透传 `explain_meta`，NULL 拒绝注入、join 估算填充、agg 消除、缩窄/回填等重建路径保留侧车；其余 `Projection | StarOrderProjection` 合并匹配与 session/explain 遍历统一为 `Projection`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 i）
+
+- 所有 `TableReader` 构造/重建点将 `stats_pseudo` 写入 `explain_meta.stats_pseudo` 并整体透传 `explain_meta`；`rule_predicate_push_down`/`rule_having_push_down`/`rule_inject_extra_projection`/`rule_semi_join` 的 `TableReader` 模式匹配通过嵌套 `ExplainMeta { stats_pseudo, .. }` 保留原局部绑定与基数估算行为。
