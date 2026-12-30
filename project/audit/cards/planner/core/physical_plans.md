@@ -121,3 +121,7 @@
 ### 第三批 l：`PROBE_LIMIT` 内嵌编码结构化（2026-12-30）
 
 - 新增 `ProbeLimitMeta { offset, count }` 与 `ExplainMeta.probe_limit`；`IndexLookUpReader` 的 probe cop Limit 不再编码进 `probe_selection_info`，残余 Selection 保持原文。
+
+### 第三批 m：`COP_PROJ` 标记结构化（2026-12-30）
+
+- 新增 `ExplainMeta.cop_projection`；reader 的 cop Projection 列表不再写入包装 `Projection.exprs`，`COP_PROJ|` 标记目录清空。

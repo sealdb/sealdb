@@ -129,3 +129,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 l）
 
 - `push_limit_into_lookup_probe` 与 `apply_limit_scan_scale` 不再向 `probe_selection_info` 编码 `PROBE_LIMIT|offset|count|sel`，改为写入 `explain_meta.probe_limit`；残余 probe Selection 保持原样，`probe_selection_has_filter` 简化为非空判断。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 m）
+
+- `cop_output_projection_inner` 与 JSON cop Projection 路径不再向包装 `Projection.exprs` 写入 `COP_PROJ|…`，改为把列表挂到 reader 的 `explain_meta.cop_projection`；删除 `cop_projection_marker`，`explain_marker` 标记目录归零。

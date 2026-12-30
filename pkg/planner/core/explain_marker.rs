@@ -1,38 +1,16 @@
-//! EXPLAIN-only marker protocol (rewrite-audit AU-013 / AU-028, ADR-0014).
+//! Retired EXPLAIN-only marker protocol (rewrite-audit AU-013 / AU-028,
+//! ADR-0014).
 //!
-//! Several physical plan fields (`pushed`, join `on`) used to carry display
-//! metadata as `Value(Bytes("<PREFIX>…"))` sentinels. The prefix catalogue
-//! was duplicated between `pkg/planner/core/explain.rs`,
-//! `pkg/planner/core/planbuilder.rs` and `pkg/executor/builder.rs`, and the
-//! executor stripped them with its own ad-hoc prefix list.
-//!
-//! This module is the single typed definition of the remaining marker
-//! protocol. ADR-0014 records the target state — planning nodes must not carry
-//! display-only fields — and this seam lets the last marker family be
-//! migrated out without re-deriving magic strings at every call site.
+//! Every marker family that used to travel as `Value(Bytes("<PREFIX>…"))`
+//! sentinels (`KEEP_ORDER*`, `COP_LIMIT*`, `COP_PROJ*`, `COP_PROJ_SEL`,
+//! `RANGE_SEL`, `FILTER_EST`, `PARTIAL_SEL`, `TID_SEL*`, `MINMAX_*`,
+//! `TOPN_PUSH`, `PREFIX_INDEX`, `DATA_LIMIT_SEL`, `HYPO_MPP_TIFLASH`, and the
+//! embedded `PROBE_LIMIT` encoding) has moved into structured plan fields.
+//! No marker prefix remains, so the helpers stay only as a compatibility
+//! shim until the remaining `pushed` bytes-text plumbing is retired.
 
 use sealdb_parser::ast::expressions::ExprNode;
 use sealdb_types::Datum;
-
-/// Prefix of `COP_PROJ|<expr list>`.
-pub const COP_PROJ_PREFIX: &str = "COP_PROJ|";
-
-/// One parsed EXPLAIN-only marker kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ExplainMarkerKind {
-    CopProj,
-}
-
-impl ExplainMarkerKind {
-    /// Classify marker text. Returns `None` for ordinary predicates.
-    pub fn parse(text: &str) -> Option<Self> {
-        if text.starts_with(COP_PROJ_PREFIX) {
-            Some(Self::CopProj)
-        } else {
-            None
-        }
-    }
-}
 
 /// The raw text of a `Value(Bytes(…))` expression, if it is one.
 pub fn marker_text(expr: &ExprNode) -> Option<&str> {
@@ -45,14 +23,14 @@ pub fn marker_text(expr: &ExprNode) -> Option<&str> {
     }
 }
 
-/// `true` when `text` is an EXPLAIN-only marker rather than a predicate.
-pub fn is_explain_marker_text(text: &str) -> bool {
-    ExplainMarkerKind::parse(text).is_some()
+/// No EXPLAIN-only marker prefixes remain (ADR-0014).
+pub fn is_explain_marker_text(_text: &str) -> bool {
+    false
 }
 
-/// `true` when `expr` is an EXPLAIN-only marker value.
-pub fn is_explain_marker(expr: &ExprNode) -> bool {
-    marker_text(expr).is_some_and(is_explain_marker_text)
+/// No EXPLAIN-only marker values remain (ADR-0014).
+pub fn is_explain_marker(_expr: &ExprNode) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -67,27 +45,23 @@ mod tests {
     }
 
     #[test]
-    fn classifies_every_marker_family() {
-        let cases: &[(&str, ExplainMarkerKind)] =
-            &[("COP_PROJ|plus(t.a, 1)", ExplainMarkerKind::CopProj)];
-        for (text, kind) in cases {
-            assert_eq!(ExplainMarkerKind::parse(text), Some(*kind), "{text}");
-            assert!(is_explain_marker_text(text), "{text}");
-            assert!(is_explain_marker(&bytes_expr(text)), "{text}");
+    fn former_marker_prefixes_are_no_longer_markers() {
+        for text in [
+            "COP_PROJ|plus(t.a, 1)",
+            "COP_PROJ_SEL|plus(t.a, 1)|gt(t.b, 0)",
+            "KEEP_ORDER_FOO",
+            "RANGE_SEL|gt(t.a, 0)|[1,3)",
+            "DATA_LIMIT_SEL|gt(t.a, 0)|10",
+            "HYPO_MPP_TIFLASH",
+        ] {
+            assert!(!is_explain_marker_text(text), "{text}");
+            assert!(!is_explain_marker(&bytes_expr(text)), "{text}");
         }
     }
 
     #[test]
     fn ordinary_predicates_are_not_markers() {
-        for text in [
-            "gt(t.a, 0)",
-            "1",
-            "keep_order",
-            "",
-            "KEEP_ORDER_FOO",
-            "RANGE_SEL|gt(t.a, 0)|[1,3)",
-        ] {
-            assert_eq!(ExplainMarkerKind::parse(text), None, "{text}");
+        for text in ["gt(t.a, 0)", "1", "keep_order", ""] {
             assert!(!is_explain_marker_text(text), "{text}");
         }
         assert!(!is_explain_marker(&ExprNode::Value(ValueExpr {

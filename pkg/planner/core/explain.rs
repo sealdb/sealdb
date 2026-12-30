@@ -2099,13 +2099,11 @@ fn unwrap_cte(plan: &PhysicalPlan) -> &PhysicalPlan {
 }
 
 /// Four-column projection of a `UNION ALL` arm that reads real columns. TiDB
-/// keeps a cop projection inside the reader, which the planner stores as a
-/// `COP_PROJ|` marker on a single-expression projection.
+/// keeps a cop projection inside the reader, recorded on the reader's
+/// `explain_meta.cop_projection`.
 fn union_arm_projection(plan: &PhysicalPlan) -> Option<Vec<String>> {
-    if let PhysicalPlan::Projection { exprs, .. } = plan {
-        if let [only] = exprs.as_slice()
-            && let Some(list) = only.strip_prefix("COP_PROJ|")
-        {
+    if let PhysicalPlan::Projection { exprs, child, .. } = plan {
+        if let Some(list) = reader_cop_projection(child) {
             let list: Vec<String> = list.split(", ").map(str::to_string).collect();
             if list.len() == 4 {
                 return Some(list);
@@ -4616,19 +4614,22 @@ fn measured_act_rows(
         .unwrap_or(root_rows)
 }
 
-/// `COP_PROJ|<exprs>` marker on a top-level projection that TiDB pushes into
-/// the cop task (`data:Projection` / `index:Projection`).
+/// Cop `Projection` list attached to a reader's `explain_meta`.
+fn reader_cop_projection(plan: &PhysicalPlan) -> Option<&str> {
+    match plan {
+        PhysicalPlan::TableReader { explain_meta, .. }
+        | PhysicalPlan::IndexReader { explain_meta, .. } => explain_meta.cop_projection.as_deref(),
+        _ => None,
+    }
+}
+
+/// Cop `Projection` pushed into a reader's cop task, wrapped by a top-level
+/// projection (`data:Projection` / `index:Projection`).
 fn cop_projection_marker(plan: &PhysicalPlan) -> Option<&str> {
-    let PhysicalPlan::Projection { exprs, child, .. } = plan else {
+    let PhysicalPlan::Projection { child, .. } = plan else {
         return None;
     };
-    if !matches!(
-        child.as_ref(),
-        PhysicalPlan::TableReader { .. } | PhysicalPlan::IndexReader { .. }
-    ) {
-        return None;
-    }
-    exprs.iter().find_map(|e| e.strip_prefix("COP_PROJ|"))
+    reader_cop_projection(child)
 }
 
 /// Active cop projection text, consumed by the reader currently being emitted.
@@ -14131,6 +14132,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             } else if range_scan
                 .as_deref()
                 .is_some_and(|raw| split_range_scan(raw).projection.is_some())
+                || explain_meta.cop_projection.is_some()
                 || cop_projection_pending().is_some()
             {
                 "data:Projection".to_string()
@@ -14293,7 +14295,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             },
             if explain_meta.cop_limit.is_some() {
                 "index:Limit".to_string()
-            } else if cop_projection_pending().is_some() {
+            } else if explain_meta.cop_projection.is_some() || cop_projection_pending().is_some() {
                 "index:Projection".to_string()
             } else if keep_order_sel_pushed(explain_meta).is_some() {
                 "index:Selection".to_string()

@@ -193,6 +193,14 @@
 - `pkg/planner/core/explain.rs`：删除 `probe_limit_marker` 文本解析；IndexLookUpReader 渲染与 `push_index_lookup_pushdown_cop` 改读 `ExplainMeta.probe_limit`。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 
+## 实现结果（2026-12-30，第三批 m：`COP_PROJ` 标记结构化，标记目录清空）
+
+- `pkg/planner/core/physical_plans.rs`：新增 `ExplainMeta.cop_projection: Option<String>`。
+- `pkg/planner/core/planbuilder.rs`：`cop_output_projection_inner` 与 JSON cop Projection 路径不再把 `COP_PROJ|…` 写入包装 `Projection.exprs`，改为写入底层 reader 的 `explain_meta.cop_projection`；删除 `cop_projection_marker`。
+- `pkg/planner/core/explain.rs`：`cop_projection_marker`/`union_arm_projection`/reader access 标签改读 `explain_meta.cop_projection`，删除 `COP_PROJ|` 前缀解析。
+- `pkg/planner/core/explain_marker.rs`：删除最后的 `ExplainMarkerKind::CopProj` 与 `COP_PROJ_PREFIX`，标记目录归零；保留 `marker_text` 与恒 false 的兼容判定作为过渡垫片。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；`cargo test -p sealdb-planner --lib` 72/72；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

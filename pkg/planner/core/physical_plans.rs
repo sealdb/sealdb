@@ -45,6 +45,9 @@ pub struct ExplainMeta {
     /// Cop `Projection` over a pushed `Selection` (formerly the pushed
     /// `COP_PROJ_SEL|…` marker).
     pub cop_proj_sel: Option<CopProjSelMeta>,
+    /// Cop `Projection` pushed into the reader's cop task (formerly the
+    /// `COP_PROJ|…` marker in a wrapper `Projection` expression list).
+    pub cop_projection: Option<String>,
     /// Cop `Limit` pushed into a double-read `IndexLookUpReader` probe
     /// (formerly encoded into `probe_selection_info` as `PROBE_LIMIT|…`).
     pub probe_limit: Option<ProbeLimitMeta>,

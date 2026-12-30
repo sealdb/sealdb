@@ -19011,8 +19011,10 @@ fn wrap_output_projection(
             .all(|f| json_cop_pushable_expr(&f.expr))
     {
         let joined = exprs.join(", ");
+        let mut child = child;
+        attach_reader_cop_projection(&mut child, &joined);
         return PhysicalPlan::Projection {
-            exprs: vec![cop_projection_marker(&joined)],
+            exprs: vec![joined],
             child: Box::new(child),
             est_rows: None,
         };
@@ -20433,17 +20435,24 @@ fn cop_output_projection_inner(
         .map(|c| format!("{db}.{table}.{c}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let mut projected = plan.clone();
+    attach_reader_cop_projection(&mut projected, &list);
     Some(PhysicalPlan::Projection {
-        exprs: vec![cop_projection_marker(&list)],
-        child: Box::new(plan.clone()),
+        exprs: vec![list],
+        child: Box::new(projected),
         est_rows: None,
     })
 }
 
-/// EXPLAIN-only marker: the cop `Projection` lives inside the reader;
-/// `COP_PROJ|<exprs>` carries the TiDB `ExplainExpressionList` text.
-pub(crate) fn cop_projection_marker(list: &str) -> String {
-    format!("COP_PROJ|{list}")
+/// Record a cop `Projection` inside the reader the wrapper projection sits on.
+fn attach_reader_cop_projection(plan: &mut PhysicalPlan, list: &str) {
+    match plan {
+        PhysicalPlan::TableReader { explain_meta, .. }
+        | PhysicalPlan::IndexReader { explain_meta, .. } => {
+            explain_meta.cop_projection = Some(list.to_string());
+        }
+        _ => {}
+    }
 }
 
 /// TiDB restores a string literal with the charset it was parsed with, so an
