@@ -174,3 +174,8 @@
 
 - `TableReader`/`IndexLookUpReader`/`IndexReader`/`IndexMerge` 删除执行展示字段 `partition_access: String`，改由 `ExplainMeta.partition_access` 承载；`IndexMerge` 新增 `#[serde(skip)] explain_meta: ExplainMeta`，`Serialize` 不再输出该字段。
 - 构造、规则重建、模式匹配与 EXPLAIN/access 渲染统一读写侧车；shaped 夹具（`plan_overrides.rs`）与 EXPLAIN schema patch（`explain_schema_patches.rs`）同步迁移。
+
+### 第四批 l：`TableReader.data_limit` 迁入 `ExplainMeta`（2026-12-31）
+
+- `TableReader` 删除展示字段 `data_limit: Option<(u64, u64)>`，改由 `ExplainMeta.data_limit` 承载，`Serialize` 不再输出该字段。
+- `planbuilder`、`rule_*`、`explain` 的 `TableReader` 构造/模式匹配与 Limit 缩放统一读写侧车；`executor/builder.rs` 从 `explain_meta.data_limit` 推导 `pushed_limit`；`plan_overrides.rs` / `explain_schema_patches.rs` 夹具同步迁移。

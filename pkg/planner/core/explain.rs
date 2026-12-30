@@ -7834,10 +7834,10 @@ fn emit_cop_children(
             row_count,
             range_scan,
             keep_order,
-            data_limit,
             pushed,
             explain_meta:
                 explain_meta @ ExplainMeta {
+                    data_limit,
                     filtered_est: _,
                     stats_pseudo,
                     ..
@@ -14195,7 +14195,6 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             pushed,
 
             range_scan,
-            data_limit,
             explain_meta:
                 explain_meta @ ExplainMeta {
                     partition_access, ..
@@ -14208,7 +14207,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             } else {
                 format!("partition:{partition_access}")
             },
-            if data_limit.is_some()
+            if explain_meta.data_limit.is_some()
                 || range_scan
                     .as_deref()
                     .is_some_and(|raw| split_range_scan(raw).cop_limit.is_some())
@@ -16013,10 +16012,10 @@ pub fn set_filter_est(plan: &PhysicalPlan, est: f64) -> Option<PhysicalPlan> {
             row_count,
             range_scan,
             keep_order,
-            data_limit,
             pushed,
             explain_meta:
                 ExplainMeta {
+                    data_limit,
                     partition_access,
                     stats_pseudo,
                     ..
@@ -16030,9 +16029,9 @@ pub fn set_filter_est(plan: &PhysicalPlan, est: f64) -> Option<PhysicalPlan> {
             row_count: *row_count,
             range_scan: range_scan.clone(),
             keep_order: *keep_order,
-            data_limit: *data_limit,
             pushed: pushed.clone(),
             explain_meta: ExplainMeta {
+                data_limit: *data_limit,
                 partition_access: partition_access.clone(),
                 filtered_est: Some(est),
                 stats_pseudo: *stats_pseudo,

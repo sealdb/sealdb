@@ -1008,7 +1008,6 @@ fn set_reader_filtered_est(plan: PhysicalPlan, below_est: f64) -> PhysicalPlan {
             // Negative marker: -below_est means "use |row_count| as filtered est;
             // scan est is still 10000 when stats_pseudo".
             row_count: -below_est,
-            data_limit: None,
             range_scan: None,
             keep_order: false,
             pushed,

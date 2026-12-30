@@ -140,7 +140,6 @@ pub fn inject_proj_below_sort(
             row_count,
             range_scan,
             keep_order,
-            data_limit,
             pushed,
             explain_meta:
                 explain_meta @ ExplainMeta {
@@ -172,7 +171,6 @@ pub fn inject_proj_below_sort(
             row_count: *row_count,
             range_scan: range_scan.clone(),
             keep_order: *keep_order,
-            data_limit: *data_limit,
             pushed: None,
             explain_meta: ExplainMeta {
                 partition_access: partition_access.clone(),

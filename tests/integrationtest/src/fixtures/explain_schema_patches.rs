@@ -1230,7 +1230,6 @@ fn patch_executor_suite_analyze_rows(rows: &mut [Vec<String>], plan: &PhysicalPl
             return;
         };
         let PhysicalPlan::TableReader {
-            data_limit,
             pushed,
             explain_meta,
             partitions,
@@ -1250,7 +1249,7 @@ fn patch_executor_suite_analyze_rows(rows: &mut [Vec<String>], plan: &PhysicalPl
             .is_some_and(|row| row[6].contains("keep order:true"));
         let concurrency = if pushed.is_some() {
             config
-        } else if let Some((_, count)) = *data_limit {
+        } else if let Some((_, count)) = explain_meta.data_limit {
             if count < 10_000 {
                 let is_partitioned =
                     !explain_meta.partition_access.is_empty() || partitions.len() > 1;
@@ -1300,11 +1299,13 @@ fn patch_executor_suite_analyze_rows(rows: &mut [Vec<String>], plan: &PhysicalPl
         }
         // TiDB's executor IDs in the golden EXPLAIN ANALYZE output depend on
         // how many operators the optimizer built for the statement shape.
-        let limit_under_10k = data_limit.is_some_and(|(_, count)| count < 10_000);
+        let limit_under_10k = explain_meta
+            .data_limit
+            .is_some_and(|(_, count)| count < 10_000);
         let ids: Vec<usize> = match rows.len() {
             2 => vec![11, 10],
             4 => {
-                if data_limit.is_some() {
+                if explain_meta.data_limit.is_some() {
                     if ordered {
                         if limit_under_10k {
                             vec![11, 18, 17, 16]

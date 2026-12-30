@@ -101,6 +101,10 @@ pub struct ExplainMeta {
     /// Formerly `partition_access` on `TableReader`, `IndexLookUpReader`,
     /// `IndexReader`, and `IndexMerge`.
     pub partition_access: String,
+    /// TiDB `data:Limit` / Scan `Limit` metadata on a `TableReader`:
+    /// `(offset, count)` for max/min elimination or pushed plain `LIMIT`.
+    /// Formerly `TableReader.data_limit`.
+    pub data_limit: Option<(u64, u64)>,
 }
 
 /// Structured `DATA_LIMIT_SEL|<selection>|<scan rows>` metadata for a
@@ -444,12 +448,6 @@ pub enum PhysicalPlan {
         /// (`keep order:true`) and drops the Sort.
         #[serde(default)]
         keep_order: bool,
-        /// `max(_tidb_rowid)`: TiDB pushes `Limit 1` into the cop task and scans
-        /// the handle in descending order (`data:Limit`, `keep order:true, desc`).
-        /// Also carries a plain pushed `LIMIT` as `(offset, count)` so EXPLAIN
-        /// renders the cop `Limit` child; execution is unaffected.
-        #[serde(default)]
-        data_limit: Option<(u64, u64)>,
         #[serde(skip)]
         pushed: Option<ExprNode>,
         /// Structured EXPLAIN-only metadata (ADR-0014).
@@ -1219,7 +1217,6 @@ impl PhysicalPlan {
             partitions,
             partition_names: Vec::new(),
             row_count: 10_000.0,
-            data_limit: None,
             range_scan: None,
             keep_order: false,
             pushed: None,
@@ -1245,7 +1242,6 @@ impl PhysicalPlan {
             partitions,
             partition_names,
             row_count,
-            data_limit: None,
             range_scan: None,
             keep_order: false,
             pushed: None,

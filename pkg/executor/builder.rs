@@ -1024,7 +1024,7 @@ impl ExecutorBuilder {
                 pushed,
                 range_scan,
                 keep_order,
-                data_limit,
+                explain_meta,
                 ..
             } => {
                 let from = resolve_reader_table(stmt, table)?;
@@ -1091,7 +1091,9 @@ impl ExecutorBuilder {
                 let pushed_limit = if *keep_order {
                     None
                 } else {
-                    data_limit.map(|(offset, count)| offset.saturating_add(count))
+                    explain_meta
+                        .data_limit
+                        .map(|(offset, count)| offset.saturating_add(count))
                 };
                 Ok(Box::new(
                     TableReaderExec::new(
