@@ -134,3 +134,8 @@
 ### 第四批 b：`DistinctUnion`/`Window`/`Shuffle` 的 `info` 外移（2026-12-30）
 
 - `DistinctUnion`、`Window`、`Shuffle` 移除执行字段 `info: String`，改挂 `#[serde(skip)] explain_meta: ExplainMeta`，预渲染 ExplainInfo 存入 `explain_meta.info`；`Serialize` 不再暴露这些展示字段。
+
+### 第四批 c：`IndexJoin`/`UnionScan`/`SelectLock` 的 `info` 外移（2026-12-30）
+
+- `IndexJoin`、`UnionScan`、`SelectLock` 移除执行字段 `info: String`，改挂 `#[serde(skip)] explain_meta: ExplainMeta`，预渲染 ExplainInfo（`IndexJoin` 的 `IndexHashJoin|` 前缀仍在文案内）存入 `explain_meta.info`；`Serialize` 不再暴露这些展示字段。
+- `IndexJoin`/`UnionScan`/`SelectLock` 的所有构造/重建/透传点（`planbuilder`、`rule_predicate_push_down`、`rule_semi_join`、`explain` 夹具）改为结构化侧车。

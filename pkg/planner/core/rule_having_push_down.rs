@@ -1189,10 +1189,13 @@ mod tests {
     #[test]
     fn agg_over_join_est_uses_structural_group_count() {
         let join = PhysicalPlan::IndexJoin {
-            info: "inner join".into(),
             est_rows: 100.0,
             outer: Box::new(PhysicalPlan::TableDual { row_count: 1 }),
             inner: Box::new(PhysicalPlan::TableDual { row_count: 1 }),
+            explain_meta: crate::core::physical_plans::ExplainMeta {
+                info: Some("inner join".into()),
+                ..Default::default()
+            },
         };
         let est = agg_over_join_est(2, &join).expect("join aggregate estimate");
         assert!((est - 100.0 * 0.8 * 0.8).abs() < 1e-9, "est={est}");

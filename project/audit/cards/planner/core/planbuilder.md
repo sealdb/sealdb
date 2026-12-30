@@ -123,6 +123,10 @@
 - `InfoSchema`/`NullAwareAntiJoin`/`RowProjection`/`KeyProjection` 的预渲染展示文案与表达式列表从计划执行字段迁入 `explain_meta.info`；所有构造点、重建点（`push_inner_null_reject`/`refine_null_reject_scan_est`/`inject_inner_join_null_reject`/`fill_join_est_rows` 等）与 EXPLAIN 夹具同步更新。
 - `InfoSchema.skip_rows` 在构造点显式初始化为 `false`，`pushed` 展示文本不再由执行器解析。
 
+### 修复记录（2026-12-30，ADR-0014 第四批 c）
+
+- `IndexJoin`/`UnionScan`/`SelectLock` 的构造与重建点（join 提示/分片/有序/半连接/EXPLAIN 形状构造、NULL 拒绝注入、行数缩放与填充、dirty-read UnionScan 包装与谓词追加、global pin 透传、`push_agg_to_cop`/`decorrelate_where_subqueries`/`set_lookup_partial_marker`、`apply_lock`）不再写入计划节点的 `info` 字段，改为传入 `explain_meta: ExplainMeta { info: Some(..), .. }`；`UnionScan` 的 filter 文本读取改用 `explain_meta.info`。
+
 ### 修复记录（2026-12-30，ADR-0014 第三批 i）
 
 - `max_min_elimination`/`max_min_collate_elimination` 与 `InjectProjBelowSort` 不再写 `MINMAX_SEL|…`/`MINMAX_TOPN|…`/`TOPN_PUSH|…` Bytes 标记，改为填入 `explain_meta.topn_push`（`pushed: None`）；前两者保留既有 `explain_meta`。

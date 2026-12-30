@@ -498,8 +498,10 @@ pub enum PhysicalPlan {
     /// Row lock above a scan (`SELECT … FOR UPDATE`).
     SelectLock {
         child: Box<PhysicalPlan>,
+        /// Structured EXPLAIN-only metadata (ADR-0014): `info` carries
         /// `for update 0` / `for share 0`.
-        info: String,
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     IndexLookUpReader {
         table: String,
@@ -748,17 +750,22 @@ pub enum PhysicalPlan {
     },
     /// Index nested-loop join (TiDB PhysicalIndexJoin). Outer listed first (Build).
     IndexJoin {
-        info: String,
         est_rows: f64,
         outer: Box<PhysicalPlan>,
         inner: Box<PhysicalPlan>,
+        /// Structured EXPLAIN-only metadata (ADR-0014): `info` carries the
+        /// rendered join ExplainInfo (`IndexHashJoin|…` / `IndexJoin|…`).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     /// Dirty-read gather over snapshot + uncommitted writes (TiDB PhysicalUnionScan).
     UnionScan {
-        /// ExplainInfo (filters); empty for Build-side bare UnionScan.
-        info: String,
         est_rows: f64,
         child: Box<PhysicalPlan>,
+        /// Structured EXPLAIN-only metadata (ADR-0014): `info` carries the
+        /// rendered filters (empty for a Build-side bare UnionScan).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     /// TiDB `PhysicalUnionAll`: n-ary children. `op` keeps the set-operator
     /// semantics for the executor; EXPLAIN always prints empty info.
@@ -1064,13 +1071,22 @@ impl PhysicalPlan {
                 None => format!("Apply -> {}", child.explain()),
             },
             PhysicalPlan::IndexJoin {
-                outer, inner, info, ..
+                outer,
+                inner,
+                explain_meta,
+                ..
             } => format!(
-                "IndexJoin({info}, {}, {})",
+                "IndexJoin({}, {}, {})",
+                explain_meta.info.as_deref().unwrap_or_default(),
                 outer.explain(),
                 inner.explain()
             ),
-            PhysicalPlan::UnionScan { child, info, .. } => {
+            PhysicalPlan::UnionScan {
+                child,
+                explain_meta,
+                ..
+            } => {
+                let info = explain_meta.info.as_deref().unwrap_or_default();
                 format!("UnionScan({info}) -> {}", child.explain())
             }
             PhysicalPlan::Union { op, children } => {

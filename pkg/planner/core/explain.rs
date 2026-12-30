@@ -246,9 +246,17 @@ fn collect_plan_hints(
         | PhysicalPlan::IndexLookUpReader { table, index, .. } => {
             named(block, table, Some(index.as_str()));
         }
-        PhysicalPlan::IndexJoin { info, inner, .. } => {
+        PhysicalPlan::IndexJoin {
+            explain_meta,
+            inner,
+            ..
+        } => {
             if let Some(table) = plan_leaf_table(inner) {
-                let hint = if info.starts_with("IndexHashJoin|") {
+                let hint = if explain_meta
+                    .info
+                    .as_deref()
+                    .is_some_and(|info| info.starts_with("IndexHashJoin|"))
+                {
                     "inl_hash_join"
                 } else {
                     "inl_join"
@@ -14085,9 +14093,11 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         PhysicalPlan::StarOrderProjection { exprs, .. } => {
             ("Projection".to_string(), String::new(), exprs.join(", "))
         }
-        PhysicalPlan::SelectLock { info, .. } => {
-            ("SelectLock".to_string(), String::new(), info.clone())
-        }
+        PhysicalPlan::SelectLock { explain_meta, .. } => (
+            "SelectLock".to_string(),
+            String::new(),
+            explain_meta.info.clone().unwrap_or_default(),
+        ),
         PhysicalPlan::DDL { kind } => ("DDL".to_string(), String::new(), format!("{kind:?}")),
         PhysicalPlan::Show { kind } => ("Show".to_string(), String::new(), kind.clone()),
         // EXPLAIN-only TableDual whose estRows is the Apply-scaled cardinality
@@ -14492,16 +14502,19 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             let info = info.clone().unwrap_or_else(|| filter.restore_string());
             ("Apply".to_string(), String::new(), info)
         }
-        PhysicalPlan::IndexJoin { info, .. } => {
+        PhysicalPlan::IndexJoin { explain_meta, .. } => {
+            let info = explain_meta.info.as_deref().unwrap_or_default();
             // Index hash join shares the executor shape; EXPLAIN differs by name.
             match info.strip_prefix("IndexHashJoin|") {
                 Some(rest) => ("IndexHashJoin".to_string(), String::new(), rest.to_string()),
-                None => ("IndexJoin".to_string(), String::new(), info.clone()),
+                None => ("IndexJoin".to_string(), String::new(), info.to_string()),
             }
         }
-        PhysicalPlan::UnionScan { info, .. } => {
-            ("UnionScan".to_string(), String::new(), info.clone())
-        }
+        PhysicalPlan::UnionScan { explain_meta, .. } => (
+            "UnionScan".to_string(),
+            String::new(),
+            explain_meta.info.clone().unwrap_or_default(),
+        ),
         // TiDB `PhysicalUnionAll` ExplainInfo is always empty (distinct UNION
         // dedup lives in the HashAgg above it).
         PhysicalPlan::Union { .. } => ("Union".to_string(), String::new(), String::new()),

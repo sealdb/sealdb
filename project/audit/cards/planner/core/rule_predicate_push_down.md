@@ -64,3 +64,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第四批 a）
 
 - `InfoSchema` 下推改为读写 `explain_meta.info`（展示文案）与 `skip_rows`（由 `Extracted.skip_rows` 结构化传入，后续重写保留），不再把展示文本放入独立 `pushed` 执行字段。
+
+### 修复记录（2026-12-30，ADR-0014 第四批 c）
+
+- `UnionScan` 下推 arm 改读/重建 `explain_meta`（filter 文本来源为 `explain_meta.info`），保留原有“追加 not-isnull 文本、不拆分已合并列表”的逻辑。

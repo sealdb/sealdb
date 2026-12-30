@@ -81,3 +81,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 n）
 
 - `SemiSpec` 新增 `not_in: bool` 结构化标志；`try_semi_spec` 不再向 `SemiSpec.on` 追加 `Bytes("__NOT_IN__")`，`rewrite_apply`/`not_in_keys_not_null`/`null_aware_anti_from_spec` 改读标志；删除 `NOT_IN_MARKER`、`is_not_in_marker`、`not_in_marker`，规划层不再生成 `__NOT_IN__` 哨兵。
+
+### 修复记录（2026-12-30，ADR-0014 第四批 c）
+
+- `rewrite_semi_join_ctx`/`rewrite_semi_join_agg` 重建 `IndexJoin` 时改为透传 `explain_meta`，不再直接复制 `info` 执行字段。

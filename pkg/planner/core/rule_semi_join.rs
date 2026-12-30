@@ -171,12 +171,12 @@ pub fn rewrite_semi_join_ctx(
             on,
         },
         PhysicalPlan::IndexJoin {
-            info,
+            explain_meta,
             est_rows,
             outer,
             inner,
         } => PhysicalPlan::IndexJoin {
-            info,
+            explain_meta,
             est_rows,
             outer: Box::new(rewrite_semi_join_ctx(*outer, is, current_db, stats)),
             inner: Box::new(rewrite_semi_join_ctx(*inner, is, current_db, stats)),
@@ -3538,12 +3538,12 @@ pub fn rewrite_semi_join_agg(
             pushed_partial,
         },
         PhysicalPlan::IndexJoin {
-            info,
+            explain_meta,
             est_rows,
             outer,
             inner,
         } => PhysicalPlan::IndexJoin {
-            info,
+            explain_meta,
             est_rows,
             outer: Box::new(rewrite_semi_join_agg(*outer, is, current_db, stats)),
             inner: Box::new(rewrite_semi_join_agg(*inner, is, current_db, stats)),

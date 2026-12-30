@@ -471,12 +471,16 @@ fn push_into(
         // table's conjuncts still reach the access path below it (the merge's
         // probe `Selection`); the UnionScan keeps re-applying them to the
         // uncommitted rows it merges in.
-        PhysicalPlan::UnionScan { info, child, .. } => {
+        PhysicalPlan::UnionScan {
+            explain_meta,
+            child,
+            ..
+        } => {
             // TiDB builds `PhysicalUnionScan` *after* predicate pushdown, so
             // the scan's filter shows the conjuncts pushed into this side
             // (including the join's `not(isnull(key))` on the null-supplying
             // build side). Keep the original `NOT BETWEEN` rendering.
-            let mut info = info;
+            let mut info = explain_meta.info.unwrap_or_default();
             let extra: Vec<String> = conjuncts
                 .iter()
                 .filter(|conjunct| {
@@ -508,9 +512,12 @@ fn push_into(
             let child = push_into(*child, conjuncts, is, current_db, aliases);
             let est_rows = super::explain::est_rows(&child);
             PhysicalPlan::UnionScan {
-                info,
                 est_rows,
                 child: Box::new(child),
+                explain_meta: super::physical_plans::ExplainMeta {
+                    info: Some(info),
+                    ..Default::default()
+                },
             }
         }
         PhysicalPlan::IndexLookUpReader {

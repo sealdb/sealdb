@@ -221,6 +221,14 @@
 - `pkg/planner/core/explain.rs`：HashAgg/Window/Shuffle 渲染、窗口 `partition by` 判定与 `PhysicalPlan::explain()` 调试渲染改读 `explain_meta.info`。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；`cargo test -p sealdb-planner --lib` 72/72；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 
+## 实现结果（2026-12-30，第四批 c：`IndexJoin`/`UnionScan`/`SelectLock` 的 `info` 外移到 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：`PhysicalPlan::IndexJoin`、`PhysicalPlan::UnionScan`、`PhysicalPlan::SelectLock` 移除执行字段 `info: String`，各新增 `#[serde(skip)] explain_meta: ExplainMeta`，预渲染 ExplainInfo（含 `IndexHashJoin|` 前缀）存入 `explain_meta.info`；`Serialize` 不再暴露这些展示字段。
+- `pkg/planner/core/planbuilder.rs`、`pkg/planner/core/rule_predicate_push_down.rs`、`pkg/planner/core/rule_semi_join.rs`：所有构造与重建点（IndexJoin 迭代重建、NULL 拒绝注入、行数缩放/填充、semi-join 改写、dirty-read UnionScan 谓词追加、global pin 透传、push_agg_to_cop/decorrelate/partial marker、SelectLock 包装）改为构造/透传 `explain_meta`。
+- `pkg/planner/core/explain.rs`：IndexJoin（含 `IndexHashJoin|` 前缀拆分与 hint 提示判定）、UnionScan、SelectLock 的渲染改读 `explain_meta.info`。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：shape 夹具构造点补齐 `explain_meta`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 72、executor、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）
