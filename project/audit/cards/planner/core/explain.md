@@ -142,3 +142,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第四批 a）
 
 - `InfoSchema`、`NullAwareAntiJoin`、`RowProjection`、`KeyProjection` 的渲染改读 `explain_meta.info`；InfoSchema 的 memtable 形状判定（PromQL / pattern / predicate）改读结构化元数据，不再读取已移除的 `pushed` 字段。
+
+### 修复记录（2026-12-30，ADR-0014 第四批 e）
+
+- `node_meta` 的 MergeJoin/Apply 渲染、`is_lateral_apply`、递归 CTE lateral Apply 探测/基数估算、DML 去相关标记与 `est_rows` 形态判定改读 `explain_meta.info`；shaped `Apply` 夹具同步改造。

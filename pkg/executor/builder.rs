@@ -1594,12 +1594,12 @@ impl ExecutorBuilder {
                 child,
                 filter,
                 probe,
-                info,
+                explain_meta,
             } => {
                 let select = stmt
                     .as_select()
                     .ok_or_else(|| Error::unsupported("apply without select"))?;
-                if info.as_deref() == Some("CARTESIAN inner join")
+                if explain_meta.info.as_deref() == Some("CARTESIAN inner join")
                     && probe.is_some()
                     && let Some(lateral_idx) = select.joins.iter().position(|j| j.right.lateral)
                 {

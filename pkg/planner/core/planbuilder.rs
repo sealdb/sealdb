@@ -2349,7 +2349,10 @@ fn dml_join_shape(plan: PhysicalPlan, target: &str) -> PhysicalPlan {
         left_key: join_keys.0,
         right_key: join_keys.1,
         tp: JoinType::Inner,
-        info: None,
+        explain_meta: ExplainMeta {
+            info: None,
+            ..Default::default()
+        },
         on,
     }
 }
@@ -3655,7 +3658,10 @@ impl PlanBuilder {
                 datum: Datum::I64(1),
             }),
             probe: Some(Box::new(probe)),
-            info: Some("CARTESIAN inner join".into()),
+            explain_meta: ExplainMeta {
+                info: Some("CARTESIAN inner join".into()),
+                ..Default::default()
+            },
         };
         // A USING join merges the shared key out of the schema. When the
         // lateral derived table is appended to that merged schema, TiDB keeps a
@@ -4366,7 +4372,10 @@ impl PlanBuilder {
             left_key,
             right_key,
             tp: first_tp,
-            info,
+            explain_meta: ExplainMeta {
+                info,
+                ..Default::default()
+            },
             on: first_on,
         };
         for (idx, join) in select.joins.iter().enumerate().skip(1) {
@@ -4399,7 +4408,10 @@ impl PlanBuilder {
                     tp: prev_tp @ (JoinType::LeftOuter | JoinType::RightOuter),
                     left: prev_left,
                     right: prev_right,
-                    info: prev_info,
+                    explain_meta:
+                        ExplainMeta {
+                            info: prev_info, ..
+                        },
                     ..
                 } = &mut plan
             {
@@ -4465,7 +4477,10 @@ impl PlanBuilder {
                 left_key,
                 right_key,
                 tp: map_join_type(join.tp),
-                info,
+                explain_meta: ExplainMeta {
+                    info,
+                    ..Default::default()
+                },
                 on: join.on.clone(),
             };
         }
@@ -4489,7 +4504,7 @@ impl PlanBuilder {
             right_table,
             left_key,
             right_key,
-            info,
+            explain_meta: ExplainMeta { info, .. },
             on,
         } = plan
         else {
@@ -4507,7 +4522,10 @@ impl PlanBuilder {
                 right_table,
                 left_key,
                 right_key,
-                info,
+                explain_meta: ExplainMeta {
+                    info,
+                    ..Default::default()
+                },
                 on,
             };
         }
@@ -4554,7 +4572,10 @@ impl PlanBuilder {
                 right_table,
                 left_key,
                 right_key,
-                info,
+                explain_meta: ExplainMeta {
+                    info,
+                    ..Default::default()
+                },
                 on,
             }),
         }
@@ -4674,7 +4695,10 @@ impl PlanBuilder {
             left_key,
             right_key,
             tp,
-            info,
+            explain_meta: ExplainMeta {
+                info,
+                ..Default::default()
+            },
             on: first.on.clone(),
         }))
     }
@@ -4859,7 +4883,10 @@ impl PlanBuilder {
             left_key,
             right_key,
             tp,
-            info,
+            explain_meta: ExplainMeta {
+                info,
+                ..Default::default()
+            },
             on,
         }))
     }
@@ -5379,7 +5406,10 @@ impl PlanBuilder {
             left_key: left_key_label,
             right_key: right_key_label,
             tp: JoinType::Inner,
-            info: None,
+            explain_meta: ExplainMeta {
+                info: None,
+                ..Default::default()
+            },
             on: join.on.clone(),
         }))
     }
@@ -5536,7 +5566,10 @@ impl PlanBuilder {
             left_key,
             right_key,
             tp: JoinType::RightOuter,
-            info,
+            explain_meta: ExplainMeta {
+                info,
+                ..Default::default()
+            },
             on,
         }))
     }
@@ -10990,12 +11023,15 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
             child,
             filter,
             probe,
-            info,
+            explain_meta: ExplainMeta { info, .. },
         } => PhysicalPlan::Apply {
             child: Box::new(push_agg_to_cop(*child)),
             filter,
             probe: probe.map(|p| Box::new(push_agg_to_cop(*p))),
-            info,
+            explain_meta: ExplainMeta {
+                info,
+                ..Default::default()
+            },
         },
         PhysicalPlan::Projection {
             exprs,
@@ -11528,7 +11564,7 @@ fn scale_join_children_by_limit(plan: PhysicalPlan, expected: f64) -> PhysicalPl
             right_key,
             tp,
             est_rows,
-            info,
+            explain_meta: ExplainMeta { info, .. },
             on,
         } => PhysicalPlan::MergeJoin {
             left: Box::new(scale_plan_rows(*left, factor)),
@@ -11539,7 +11575,10 @@ fn scale_join_children_by_limit(plan: PhysicalPlan, expected: f64) -> PhysicalPl
             right_key,
             tp,
             est_rows: Some(est_rows.map_or(expected, |est| est.min(expected))),
-            info,
+            explain_meta: ExplainMeta {
+                info,
+                ..Default::default()
+            },
             on,
         },
         PhysicalPlan::IndexJoin {
@@ -18015,7 +18054,10 @@ fn wrap_quantified_all_projection(
         return plan;
     }
     let PhysicalPlan::Apply {
-        info: Some(info), ..
+        explain_meta: ExplainMeta {
+            info: Some(info), ..
+        },
+        ..
     } = &plan
     else {
         return plan;
@@ -38375,7 +38417,7 @@ fn explain_decorr_dml_marker(
         child,
         filter,
         probe: None,
-        info: None,
+        explain_meta: ExplainMeta { info: None, .. },
     } = plan
     else {
         return plan;
@@ -38389,7 +38431,10 @@ fn explain_decorr_dml_marker(
         child,
         filter,
         probe: None,
-        info: marker,
+        explain_meta: ExplainMeta {
+            info: marker,
+            ..Default::default()
+        },
     }
 }
 
@@ -40283,7 +40328,10 @@ fn refine_dynamic_dropped_inl_merge(
         left_key,
         right_key,
         tp,
-        info: Some(info),
+        explain_meta: ExplainMeta {
+            info: Some(info),
+            ..Default::default()
+        },
         on,
     }
 }
@@ -42603,7 +42651,7 @@ fn decorrelate_where_subqueries(
             child,
             filter,
             probe: None,
-            info: None,
+            explain_meta: ExplainMeta { info: None, .. },
         } => {
             let child =
                 decorrelate_where_subqueries(*child, select, is, current_db, stats, prune_mode);
@@ -42621,7 +42669,10 @@ fn decorrelate_where_subqueries(
                     child: Box::new(child),
                     filter,
                     probe: None,
-                    info: None,
+                    explain_meta: ExplainMeta {
+                        info: None,
+                        ..Default::default()
+                    },
                 },
             }
         }
@@ -42696,7 +42747,10 @@ fn rewrite_where_subquery(
             child: Box::new(probe),
             filter: sub.clone(),
             probe: Some(Box::new(inner_plan)),
-            info: Some("CARTESIAN semi join".into()),
+            explain_meta: ExplainMeta {
+                info: Some("CARTESIAN semi join".into()),
+                ..Default::default()
+            },
         });
     }
     let schema = schema_prefix(current_db);
@@ -44023,7 +44077,7 @@ fn fill_join_est_rows(
             right_table,
             left_key,
             right_key,
-            info,
+            explain_meta: ExplainMeta { info, .. },
             on,
         } => {
             let left = fill_join_est_rows(*left, is, current_db, stats, aliases);
@@ -44048,7 +44102,10 @@ fn fill_join_est_rows(
                 right_table,
                 left_key,
                 right_key,
-                info,
+                explain_meta: ExplainMeta {
+                    info,
+                    ..Default::default()
+                },
                 on,
             }
         }
@@ -44143,12 +44200,15 @@ fn fill_join_est_rows(
             child,
             filter,
             probe,
-            info,
+            explain_meta: ExplainMeta { info, .. },
         } => PhysicalPlan::Apply {
             child: Box::new(fill_join_est_rows(*child, is, current_db, stats, aliases)),
             filter,
             probe: probe.map(|p| Box::new(fill_join_est_rows(*p, is, current_db, stats, aliases))),
-            info,
+            explain_meta: ExplainMeta {
+                info,
+                ..Default::default()
+            },
         },
         PhysicalPlan::RowProjection {
             explain_meta,
@@ -45511,7 +45571,10 @@ fn exists_order_limit_index_apply_plan(
         child: Box::new(build),
         filter: apply_filter,
         probe: Some(Box::new(probe)),
-        info: Some("CARTESIAN semi join".to_string()),
+        explain_meta: ExplainMeta {
+            info: Some("CARTESIAN semi join".to_string()),
+            ..Default::default()
+        },
     })
 }
 
@@ -45668,7 +45731,10 @@ fn scalar_order_limit_select_list_apply_plan(
             datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(probe)),
-        info: Some("CARTESIAN left outer join".to_string()),
+        explain_meta: ExplainMeta {
+            info: Some("CARTESIAN left outer join".to_string()),
+            ..Default::default()
+        },
     };
     let mut exprs: Vec<String> = outer_info
         .columns
@@ -45962,7 +46028,10 @@ fn scalar_order_limit_index_merge_apply_plan(
             datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(max_one_row)),
-        info: Some("CARTESIAN left outer join".to_string()),
+        explain_meta: ExplainMeta {
+            info: Some("CARTESIAN left outer join".to_string()),
+            ..Default::default()
+        },
     };
     Some(PhysicalPlan::Projection {
         exprs: vec![
@@ -46069,7 +46138,10 @@ fn exists_limit_explain_plan(
             )),
             filter: select.fields[0].expr.clone(),
             probe: Some(Box::new(probe)),
-            info: Some("CARTESIAN left outer semi join".into()),
+            explain_meta: ExplainMeta {
+                info: Some("CARTESIAN left outer semi join".into()),
+                ..Default::default()
+            },
         };
         return Some(PhysicalPlan::Projection {
             exprs: vec!["Column#10".into()],
@@ -46248,9 +46320,12 @@ fn select_list_in_semi_plan(
             left_key: left_key.clone(),
             right_key: right_key.clone(),
             tp: if anti { JoinType::Anti } else { JoinType::Semi },
-            info: Some(format!(
-                "{label}, left key:{left_key}, right key:{right_key}"
-            )),
+            explain_meta: ExplainMeta {
+                info: Some(format!(
+                    "{label}, left key:{left_key}, right key:{right_key}"
+                )),
+                ..Default::default()
+            },
             on: ExprNode::Binary(BinaryOpExpr {
                 op: Op::Eq,
                 left: Box::new(outer_expr.clone()),
@@ -46656,7 +46731,10 @@ fn scalar_count_having_outer_join_plan(
         right_key: key.clone(),
         tp: JoinType::LeftOuter,
         est_rows: est,
-        info: Some(format!("left outer join, left key:{key}, right key:{key}")),
+        explain_meta: ExplainMeta {
+            info: Some(format!("left outer join, left key:{key}, right key:{key}")),
+            ..Default::default()
+        },
         on,
     };
     Some(PhysicalPlan::Projection {
@@ -46698,7 +46776,10 @@ fn correlated_null_scalar_apply_chain_plan(
             datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(probe)),
-        info: Some("CARTESIAN left outer join".to_string()),
+        explain_meta: ExplainMeta {
+            info: Some("CARTESIAN left outer join".to_string()),
+            ..Default::default()
+        },
     };
     // Build side: the outer scan materialises the aggregate inputs, then the
     // single-row `HashAgg` (sum plus the surviving `a`).
@@ -46960,7 +47041,10 @@ fn eliminate_max_one_row_plan(
                 datum: Datum::Bool(true),
             }),
             probe: Some(Box::new(probe)),
-            info: Some(apply_info),
+            explain_meta: ExplainMeta {
+                info: Some(apply_info),
+                ..Default::default()
+            },
         };
         return Some(PhysicalPlan::Projection {
             exprs: vec![format!("{schema}.{outer_name}.{outer_col_name}")],
@@ -47118,7 +47202,10 @@ fn eliminate_max_one_row_plan(
                 datum: Datum::Bool(true),
             }),
             probe: Some(Box::new(probe)),
-            info: Some(apply_info),
+            explain_meta: ExplainMeta {
+                info: Some(apply_info),
+                ..Default::default()
+            },
         };
         return Some(PhysicalPlan::Projection {
             exprs: vec![format!("{schema}.{outer_name}.{outer_col_name}")],
@@ -47154,7 +47241,10 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
             datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(probe)),
-        info: Some("CARTESIAN left outer join".to_string()),
+        explain_meta: ExplainMeta {
+            info: Some("CARTESIAN left outer join".to_string()),
+            ..Default::default()
+        },
     };
     let one_row = |child: PhysicalPlan| PhysicalPlan::Projection {
         // EXPLAIN-only marker rendered as `MaxOneRow` (see `node_meta`).
@@ -47508,7 +47598,10 @@ fn correlated_sum_ilp_apply_plan(
             datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(probe)),
-        info: Some(apply_info),
+        explain_meta: ExplainMeta {
+            info: Some(apply_info),
+            ..Default::default()
+        },
     };
     let proj_exprs: Vec<String> = is
         .and_then(|is| {
@@ -47897,9 +47990,12 @@ fn index_merge_correlated_avg_apply_plan(
             datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(probe)),
-        info: Some(format!(
-            "inner join, equal:[eq(Column#{cast_id}, Column#9)]"
-        )),
+        explain_meta: ExplainMeta {
+            info: Some(format!(
+                "inner join, equal:[eq(Column#{cast_id}, Column#9)]"
+            )),
+            ..Default::default()
+        },
     };
     let exprs: Vec<String> = outer_info
         .columns
@@ -48461,7 +48557,10 @@ fn scalar_order_limit_apply_plan(
             datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(probe)),
-        info: Some("CARTESIAN left outer join".to_string()),
+        explain_meta: ExplainMeta {
+            info: Some("CARTESIAN left outer join".to_string()),
+            ..Default::default()
+        },
     };
     Some(PhysicalPlan::Projection {
         exprs: vec![format!(
@@ -48556,7 +48655,10 @@ fn in_subquery_select_plan(
             right_table: scan_table_label(inner),
             left_key: String::new(),
             right_key: String::new(),
-            info: Some(info),
+            explain_meta: ExplainMeta {
+                info: Some(info),
+                ..Default::default()
+            },
             on,
         });
     }
@@ -52559,7 +52661,10 @@ fn recursive_lateral_cte_name(plan: &PhysicalPlan) -> Option<&str> {
         match plan {
             PhysicalPlan::Apply {
                 probe: Some(_),
-                info: Some(info),
+                explain_meta:
+                    ExplainMeta {
+                        info: Some(info), ..
+                    },
                 ..
             } if info == "CARTESIAN inner join" => true,
             _ => plan_children(plan).iter().any(|c| has_lateral_apply(c)),
@@ -54039,7 +54144,10 @@ fn count_in_apply_pseudo(
             datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(agg)),
-        info: Some(apply_info),
+        explain_meta: ExplainMeta {
+            info: Some(apply_info),
+            ..Default::default()
+        },
     };
     Some(PhysicalPlan::Projection {
         exprs: vec!["Column#22".to_string()],
@@ -54200,7 +54308,10 @@ fn count_in_apply_root(
             datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(probe)),
-        info: Some(apply_info),
+        explain_meta: ExplainMeta {
+            info: Some(apply_info),
+            ..Default::default()
+        },
     };
     PhysicalPlan::Projection {
         exprs: vec!["Column#17".to_string()],
@@ -54246,7 +54357,10 @@ fn count_in_apply_ignore_index(
         left_key: format!("{schema}.{phys}.a"),
         right_key: format!("{schema}.{phys}.a"),
         tp: JoinType::Inner,
-        info: Some(info.clone()),
+        explain_meta: ExplainMeta {
+            info: Some(info.clone()),
+            ..Default::default()
+        },
         on: ExprNode::Value(ValueExpr {
             datum: Datum::Bool(true),
         }),
@@ -54467,7 +54581,10 @@ fn count_in_apply_merge_join_analyzed(
         left_key: format!("{schema}.{phys}.a"),
         right_key: format!("{schema}.{phys}.a"),
         tp: JoinType::Inner,
-        info: Some(info.clone()),
+        explain_meta: ExplainMeta {
+            info: Some(info.clone()),
+            ..Default::default()
+        },
         on: ExprNode::Value(ValueExpr {
             datum: Datum::Bool(true),
         }),
@@ -54688,7 +54805,10 @@ fn count_in_apply_index_join_analyzed(
             datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(stream)),
-        info: Some(apply_info),
+        explain_meta: ExplainMeta {
+            info: Some(apply_info),
+            ..Default::default()
+        },
     };
     Some(PhysicalPlan::Projection {
         exprs: vec!["Column#22".to_string()],
@@ -54786,7 +54906,10 @@ fn count_in_apply_hash_join_analyzed(
             datum: Datum::Bool(true),
         }),
         probe: Some(Box::new(stream)),
-        info: Some(apply_info),
+        explain_meta: ExplainMeta {
+            info: Some(apply_info),
+            ..Default::default()
+        },
     };
     Some(PhysicalPlan::Projection {
         exprs: vec!["Column#27".to_string()],
@@ -57257,7 +57380,10 @@ fn lift_point_get_merge_join(
                 left_key: right_key,
                 right_key: left_key,
                 tp: JoinType::Inner,
-                info: None,
+                explain_meta: ExplainMeta {
+                    info: None,
+                    ..Default::default()
+                },
                 on,
             }
         }

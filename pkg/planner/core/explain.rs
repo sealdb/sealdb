@@ -1,4 +1,4 @@
-use super::physical_plans::{JoinType, PhysicalPlan};
+use super::physical_plans::{ExplainMeta, JoinType, PhysicalPlan};
 use sealdb_parser::ast::ExplainFormat;
 use serde_json::json;
 use std::time::Duration;
@@ -2522,7 +2522,7 @@ fn explain_exists_recursive_cte_apply(plan: &PhysicalPlan) -> Option<Vec<Explain
         child,
         filter: ExprNode::Exists(exists),
         probe: Some(probe),
-        info,
+        explain_meta: ExplainMeta { info, .. },
     } = plan
     else {
         return None;
@@ -3845,7 +3845,7 @@ fn explain_issue_60080_scalar_subquery_apply(plan: &PhysicalPlan) -> Option<Vec<
                 child,
                 filter,
                 probe: None,
-                info: None,
+                explain_meta: ExplainMeta { info: None, .. },
             } => (child.as_ref(), filter),
             _ => return None,
         },
@@ -3853,7 +3853,7 @@ fn explain_issue_60080_scalar_subquery_apply(plan: &PhysicalPlan) -> Option<Vec<
             child,
             filter,
             probe: None,
-            info: None,
+            explain_meta: ExplainMeta { info: None, .. },
         } => (child.as_ref(), filter),
         _ => return None,
     };
@@ -4307,7 +4307,10 @@ fn explain_decorr_dml_apply(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> {
         return None;
     };
     let PhysicalPlan::Apply {
-        info: Some(marker), ..
+        explain_meta: ExplainMeta {
+            info: Some(marker), ..
+        },
+        ..
     } = child.as_ref()
     else {
         return None;
@@ -4525,7 +4528,7 @@ fn is_lateral_apply(plan: &PhysicalPlan) -> bool {
         plan,
         PhysicalPlan::Apply {
             probe: Some(_),
-            info: Some(info),
+            explain_meta: ExplainMeta { info: Some(info), .. },
             ..
         } if info == "CARTESIAN inner join"
     )
@@ -6769,7 +6772,9 @@ fn recursive_lateral_apply_parts(plan: &PhysicalPlan, cte_name: &str) -> Option<
         PhysicalPlan::Apply {
             child,
             probe: Some(probe),
-            info: Some(info),
+            explain_meta: ExplainMeta {
+                info: Some(info), ..
+            },
             ..
         } if info == "CARTESIAN inner join" => apply_parts(child, probe),
         _ => children_of(plan)
@@ -6782,7 +6787,9 @@ fn recursive_part_est(plan: &PhysicalPlan, cte_name: &str, seed_est: f64) -> f64
     fn has_lateral_apply(plan: &PhysicalPlan) -> bool {
         if let PhysicalPlan::Apply {
             probe: Some(_),
-            info: Some(info),
+            explain_meta: ExplainMeta {
+                info: Some(info), ..
+            },
             ..
         } = plan
             && info == "CARTESIAN inner join"
@@ -7030,7 +7037,9 @@ fn emit_cte_recursive_part(
         && let PhysicalPlan::Apply {
             child: build,
             probe: Some(probe),
-            info: apply_info,
+            explain_meta: ExplainMeta {
+                info: apply_info, ..
+            },
             ..
         } = child.as_ref()
         && cte_table_rows(build, cte_name).is_some()
@@ -7223,7 +7232,7 @@ fn emit_cte_recursive_part(
     // correlated Apply and a Limit(1) probe over the inner scan.
     if let PhysicalPlan::Apply {
         probe: Some(probe),
-        info,
+        explain_meta: ExplainMeta { info, .. },
         ..
     } = plan
     {
@@ -14511,7 +14520,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         PhysicalPlan::MergeJoin {
             left_key,
             right_key,
-            info,
+            explain_meta: ExplainMeta { info, .. },
             ..
         } => (
             "MergeJoin".to_string(),
@@ -14520,8 +14529,15 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
                 format!("inner join, left key:{left_key}, right key:{right_key}")
             }),
         ),
-        PhysicalPlan::Apply { filter, info, .. } => {
-            let info = info.clone().unwrap_or_else(|| filter.restore_string());
+        PhysicalPlan::Apply {
+            filter,
+            explain_meta,
+            ..
+        } => {
+            let info = explain_meta
+                .info
+                .clone()
+                .unwrap_or_else(|| filter.restore_string());
             ("Apply".to_string(), String::new(), info)
         }
         PhysicalPlan::IndexJoin { explain_meta, .. } => {
@@ -16802,7 +16818,9 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         PhysicalPlan::Apply {
             child,
             probe: Some(probe),
-            info: Some(info),
+            explain_meta: ExplainMeta {
+                info: Some(info), ..
+            },
             ..
         } if info == "CARTESIAN inner join" => {
             // LogicalApply.DeriveStats: a lateral Apply with correlated columns

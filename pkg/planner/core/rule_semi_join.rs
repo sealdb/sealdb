@@ -4,7 +4,7 @@
 /// `semi-anti-rewrite` then wraps the Semi inner side with Distinct
 /// on the join key (TiDB SemiJoinRewriter: semi → inner + agg). Anti stays
 /// as HashJoin Anti. NOT IN stays Apply.
-use super::physical_plans::{JoinType, PhysicalPlan};
+use super::physical_plans::{ExplainMeta, JoinType, PhysicalPlan};
 use sealdb_parser::ast::expressions::{
     BinaryOpExpr, ColumnNameExpr, ExistsExpr, ExprNode, IsNullExpr, QuantifiedCmpExpr, UnaryOpExpr,
     ValueExpr,
@@ -50,7 +50,7 @@ pub fn rewrite_semi_join_ctx(
             child,
             filter,
             probe,
-            info,
+            explain_meta: ExplainMeta { info, .. },
         } => {
             let child = rewrite_semi_join_ctx(*child, is, current_db, stats);
             let probe = probe.map(|p| Box::new(rewrite_semi_join_ctx(*p, is, current_db, stats)));
@@ -60,7 +60,10 @@ pub fn rewrite_semi_join_ctx(
                     child: Box::new(child),
                     filter,
                     probe,
-                    info,
+                    explain_meta: ExplainMeta {
+                        info,
+                        ..Default::default()
+                    },
                 }
             } else {
                 rewrite_apply(child, filter, is, current_db, stats)
@@ -747,7 +750,10 @@ fn natural_handle_merge_spec_join(
         left_key: left_q.clone(),
         right_key: right_q.clone(),
         tp,
-        info: Some(format!("{label}, left key:{left_q}, right key:{right_q}")),
+        explain_meta: ExplainMeta {
+            info: Some(format!("{label}, left key:{left_q}, right key:{right_q}")),
+            ..Default::default()
+        },
         on: spec.on.clone(),
     })
 }
@@ -918,9 +924,12 @@ fn natural_index_merge_spec_join(
         left_key: left_q.clone(),
         right_key: right_q.clone(),
         tp,
-        info: Some(format!(
-            "inner join, left key:{left_q}, right key:{right_q}"
-        )),
+        explain_meta: ExplainMeta {
+            info: Some(format!(
+                "inner join, left key:{left_q}, right key:{right_q}"
+            )),
+            ..Default::default()
+        },
         on: spec.on.clone(),
     })
 }
@@ -1073,7 +1082,10 @@ fn wrap_leftover(plan: PhysicalPlan, leftover: Vec<ExprNode>) -> PhysicalPlan {
             child: Box::new(plan),
             filter,
             probe: None,
-            info: None,
+            explain_meta: ExplainMeta {
+                info: None,
+                ..Default::default()
+            },
         }
     } else {
         PhysicalPlan::Selection {
@@ -1312,7 +1324,10 @@ fn quantified_gt_all_apply(
         child: Box::new(outer),
         filter,
         probe: Some(Box::new(probe)),
-        info: Some(info),
+        explain_meta: ExplainMeta {
+            info: Some(info),
+            ..Default::default()
+        },
     })
 }
 
@@ -1581,7 +1596,10 @@ fn no_decorrelate_exists_apply(
             offset: 0,
             count: 1,
         })),
-        info: Some("CARTESIAN semi join".into()),
+        explain_meta: ExplainMeta {
+            info: Some("CARTESIAN semi join".into()),
+            ..Default::default()
+        },
     })
 }
 
@@ -1661,7 +1679,10 @@ fn recursive_exists_cte_apply(
         child: Box::new(outer),
         filter,
         probe: Some(Box::new(probe)),
-        info: Some("CARTESIAN semi join".into()),
+        explain_meta: ExplainMeta {
+            info: Some("CARTESIAN semi join".into()),
+            ..Default::default()
+        },
     })
 }
 
@@ -3473,12 +3494,15 @@ pub fn rewrite_semi_join_agg(
             child,
             filter,
             probe,
-            info,
+            explain_meta: ExplainMeta { info, .. },
         } => PhysicalPlan::Apply {
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
             filter,
             probe: probe.map(|p| Box::new(rewrite_semi_join_agg(*p, is, current_db, stats))),
-            info,
+            explain_meta: ExplainMeta {
+                info,
+                ..Default::default()
+            },
         },
         PhysicalPlan::Selection {
             child,

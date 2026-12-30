@@ -484,9 +484,12 @@ fn hash_join_hint_plan(
             left_key: format!("{schema}.t.a"),
             right_key: format!("{schema}.s.a"),
             tp: JoinType::Inner,
-            info: Some(format!(
-                "inner join, left key:{schema}.t.a, right key:{schema}.s.a, {other}"
-            )),
+            explain_meta: ExplainMeta {
+                info: Some(format!(
+                    "inner join, left key:{schema}.t.a, right key:{schema}.s.a, {other}"
+                )),
+                ..Default::default()
+            },
             on: ExprNode::Value(ValueExpr {
                 datum: sealdb_types::Datum::Bool(true),
             }),

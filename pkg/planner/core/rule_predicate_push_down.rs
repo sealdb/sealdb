@@ -3,7 +3,7 @@
 /// IndexReader (coprocessor-filter analog). Join-local predicates push to each side;
 /// outer-join inner-side filters stay residual. Completeness wave: TiKV
 /// Coprocessor DAG / CopClient.
-use super::physical_plans::{JoinType, PhysicalPlan};
+use super::physical_plans::{ExplainMeta, JoinType, PhysicalPlan};
 use crate::core::planbuilder::pins_unique_key;
 use sealdb_infoschema::InfoSchema;
 use sealdb_parser::ast::ExprNode;
@@ -46,7 +46,10 @@ pub fn predicate_push_down_with_aliases(
                 child: Box::new(plan),
                 filter,
                 probe: None,
-                info: None,
+                explain_meta: ExplainMeta {
+                    info: None,
+                    ..Default::default()
+                },
             }
         } else {
             PhysicalPlan::Selection {
@@ -117,7 +120,7 @@ fn push_into(
             child,
             filter: apply_filter,
             probe: Some(probe),
-            info,
+            explain_meta: ExplainMeta { info, .. },
         } if info.as_deref() == Some("CARTESIAN inner join") => {
             let mut probe_tables = std::collections::HashSet::new();
             super::explain::collect_plan_tables(&probe, &mut probe_tables);
@@ -137,7 +140,10 @@ fn push_into(
                 child: Box::new(child),
                 filter: apply_filter,
                 probe: Some(probe),
-                info,
+                explain_meta: ExplainMeta {
+                    info,
+                    ..Default::default()
+                },
             };
             if residual.is_empty() {
                 apply
@@ -2160,7 +2166,7 @@ fn push_into(
             right_table,
             left_key,
             right_key,
-            info,
+            explain_meta: ExplainMeta { info, .. },
             on,
         } if matches!(left.as_ref(), PhysicalPlan::TableDual { row_count: 0 })
             && matches!(right.as_ref(), PhysicalPlan::TableDual { row_count: 0 })
@@ -2178,7 +2184,10 @@ fn push_into(
                 right_table,
                 left_key,
                 right_key,
-                info,
+                explain_meta: ExplainMeta {
+                    info,
+                    ..Default::default()
+                },
                 on,
             }
         }
@@ -2195,7 +2204,7 @@ fn push_into(
             right_table,
             left_key,
             right_key,
-            info,
+            explain_meta: ExplainMeta { info, .. },
             on,
         } => {
             let outer_tp = tp;
@@ -2449,7 +2458,10 @@ fn push_into(
                 right_table,
                 left_key,
                 right_key,
-                info: new_info,
+                explain_meta: ExplainMeta {
+                    info: new_info,
+                    ..Default::default()
+                },
                 on,
             };
             wrap_residual(plan, residual)
@@ -3203,7 +3215,10 @@ fn wrap_residual(plan: PhysicalPlan, residual: Vec<ExprNode>) -> PhysicalPlan {
             child: Box::new(plan),
             filter,
             probe: None,
-            info: None,
+            explain_meta: ExplainMeta {
+                info: None,
+                ..Default::default()
+            },
         }
     } else {
         // A conjunct the expression blacklist kept out of the coprocessor never

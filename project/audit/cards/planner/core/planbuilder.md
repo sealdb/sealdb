@@ -150,3 +150,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 m）
 
 - `cop_output_projection_inner` 与 JSON cop Projection 路径不再向包装 `Projection.exprs` 写入 `COP_PROJ|…`，改为把列表挂到 reader 的 `explain_meta.cop_projection`；删除 `cop_projection_marker`，`explain_marker` 标记目录归零。
+
+### 修复记录（2026-12-30，ADR-0014 第四批 e）
+
+- 所有 `MergeJoin`/`Apply` 构造与重建点（merge join 组合/重排、shuffle 包装、行数缩放/填充、谓词下推改写、semi-join/quantified Apply、lateral、DML 去相关标记、shaped 计划夹具）改读写/透传 `explain_meta`；`has_lateral_apply`、量化 ALL projection 与 DML marker 判定读 `explain_meta.info`。

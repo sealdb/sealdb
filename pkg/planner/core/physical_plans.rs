@@ -725,9 +725,10 @@ pub enum PhysicalPlan {
         /// `None` falls back to the pseudo heuristics in `explain::est_rows`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         est_rows: Option<f64>,
-        /// Full EXPLAIN info when `tp` / residual conds decorate it.
+        /// Structured EXPLAIN-only metadata (ADR-0014): `info` carries the
+        /// rendered join ExplainInfo when `tp` / residual conds decorate it.
         #[serde(skip)]
-        info: Option<String>,
+        explain_meta: ExplainMeta,
         #[serde(skip)]
         on: ExprNode,
     },
@@ -749,8 +750,11 @@ pub enum PhysicalPlan {
         filter: ExprNode,
         /// Probe side when dual-child Apply (TiDB correlated left outer semi).
         probe: Option<Box<PhysicalPlan>>,
-        /// ExplainInfo override (CARTESIAN left outer semi join, …).
-        info: Option<String>,
+        /// Structured EXPLAIN-only metadata (ADR-0014): `info` carries the
+        /// ExplainInfo override (CARTESIAN left outer semi join, …) and the
+        /// shaped DML decorrelation marker.
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     /// Index nested-loop join (TiDB PhysicalIndexJoin). Outer listed first (Build).
     IndexJoin {

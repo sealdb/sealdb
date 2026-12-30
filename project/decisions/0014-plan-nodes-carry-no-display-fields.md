@@ -236,6 +236,13 @@
 - `tests/integrationtest/src/fixtures/plan_overrides.rs`：HashAgg 夹具补齐 `explain_meta`。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 72、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 
+## 实现结果（2026-12-30，第四批 e：`MergeJoin`/`Apply` 的 `info` 外移到 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：`PhysicalPlan::MergeJoin`、`PhysicalPlan::Apply` 移除执行字段 `info: Option<String>`，各新增 `#[serde(skip)] explain_meta: ExplainMeta`，预渲染 ExplainInfo（含 `Apply` 的 shaped DML 去相关标记）存入 `explain_meta.info`；`Serialize` 不再暴露 `Apply.info`。
+- `pkg/planner/core/planbuilder.rs`、`pkg/planner/core/rule_semi_join.rs`、`pkg/planner/core/rule_predicate_push_down.rs`、`pkg/planner/core/explain.rs`、`pkg/executor/builder.rs`、`tests/integrationtest/src/fixtures/plan_overrides.rs`：全部构造、匹配、重建与透传点改为 `explain_meta`（`explain.rs` shaped 夹具同步改造）；行数缩放、谓词下推改写 join info、半连接/量化比较 Apply 构造均保留原语义。
+- `pkg/planner/core/explain.rs`：`node_meta` 的 MergeJoin/Apply 渲染、`is_lateral_apply`、递归 CTE 的 lateral Apply 探测与基数估算、DML 去相关标记读取改读 `explain_meta.info`；`pkg/executor/builder.rs` 的 lateral 执行路径改读 `explain_meta.info`。
+- **未完成（保持 open）**：规则/执行器/渲染器仍以 `explain_meta.info` 文案判别 `CARTESIAN inner join`/`CARTESIAN semi join` 等 Apply 形态（后续改为结构化 Apply 形态枚举）；`Sort`/`TopN.by_info`、`StarOrderProjection`、reader 展示字段与 `pushed` 残留仍待迁移。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

@@ -89,3 +89,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第四批 d）
 
 - `rewrite_semi_join_ctx`/`rewrite_semi_join_agg` 重建 `HashAgg`/`StreamAgg` 时改为透传 `explain_meta`，不再复制 `info`/`cop_info` 执行字段。
+
+### 修复记录（2026-12-30，ADR-0014 第四批 e）
+
+- `rewrite_semi_join_ctx`/`rewrite_semi_join_agg` 透传 `MergeJoin`/`Apply` 的 `explain_meta`；量化比较/无去相关 EXISTS/递归 EXISTS Apply 与 merge join 构造改为 `ExplainMeta { info: Some(..), .. }`。

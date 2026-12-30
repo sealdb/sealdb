@@ -73,3 +73,5 @@
 - **AU-004（部分，2026-12-30，ADR-0014 第二批 a）**：`build_hash_join` 不再通过 `join_on_has_in_rewrite_marker` 扫描 `HashJoin.on` 中的 `__SEALDB_IN_REWRITE__` Bytes 哨兵，改由 `PhysicalPlan::HashJoin` 的结构化 `in_rewrite`/`not_in` 字段传入；`HashJoinV1Exec::with_not_in` 驱动 NOT IN 三值路径。
 - **AU-013（部分，2026-12-30，ADR-0014 第三批 f）**：IndexLookUp/IndexReader 的 keep-order 执行语义改读 `ExplainMeta.keep_order`；`keep_order_residual_filter` 以结构化 keep-order 标志恢复残留 WHERE；删除 `keep_order_pushed` 与 `pushed_marker_text`。
 - **AU-028（部分，2026-12-30，ADR-0014 第四批 d）**：`HashAgg`/`StreamAgg` 的 dedup 与 `in_rewrite` 判定改从 `explain_meta.info` 读取，执行器不再访问已移除的 `info`/`cop_info` 执行字段。
+
+- **AU-028（部分，2026-12-30，ADR-0014 第四批 e）**：`Apply` 执行路径的 `CARTESIAN inner join` lateral 判定改读 `explain_meta.info`，不再访问已移除的执行字段 `info`。

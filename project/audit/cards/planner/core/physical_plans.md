@@ -143,3 +143,7 @@
 ### 第四批 d：`HashAgg`/`StreamAgg` 的 `info`/`cop_info` 外移（2026-12-30）
 
 - `ExplainMeta` 新增 `cop_info: Option<String>`（`Some` 表示聚合已下推到 cop task，等价原 non-empty `cop_info`）；`HashAgg`/`StreamAgg` 移除执行字段 `info`/`cop_info`，改挂 `#[serde(skip)] explain_meta: ExplainMeta`；`hash_agg`/`hash_agg_cop`/`stream_agg` 构造函数与 `PhysicalPlan::explain()` 改读写侧车；`Serialize` 不再暴露聚合展示字段。
+
+### 第四批 e：`MergeJoin`/`Apply` 的 `info` 外移（2026-12-30）
+
+- `MergeJoin`/`Apply` 移除执行字段 `info: Option<String>`，改挂 `#[serde(skip)] explain_meta: ExplainMeta`，预渲染 ExplainInfo（含 `Apply` 的 shaped DML 去相关标记）迁入 `explain_meta.info`；`Serialize` 不再暴露 `Apply.info`。
