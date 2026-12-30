@@ -176,3 +176,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 i）
 
 - 所有 `TableReader` 构造/重建点将 `stats_pseudo` 写入 `explain_meta.stats_pseudo` 并整体透传 `explain_meta`；`rule_predicate_push_down`/`rule_having_push_down`/`rule_inject_extra_projection`/`rule_semi_join` 的 `TableReader` 模式匹配通过嵌套 `ExplainMeta { stats_pseudo, .. }` 保留原局部绑定与基数估算行为。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 j）
+
+- 所有 `TableReader` 构造/重建点将过滤基数写入 `explain_meta.filtered_est` 并透传完整 `explain_meta`；`apply_outer_access` 与空值拒绝估计直接读写侧车字段，模式匹配臂通过嵌套 `ExplainMeta { filtered_est, .. }` 保留原局部绑定。

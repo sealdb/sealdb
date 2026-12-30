@@ -2442,9 +2442,13 @@ fn dml_delete_rowid_projection(
         partition_access,
         row_count,
         data_limit,
-        filter_est,
         pushed,
-        explain_meta: mut explain_meta @ ExplainMeta { stats_pseudo, .. },
+        explain_meta:
+            mut explain_meta @ ExplainMeta {
+                filtered_est: filter_est,
+                stats_pseudo,
+                ..
+            },
         ..
     } = plan.clone()
     else {
@@ -2472,11 +2476,11 @@ fn dml_delete_rowid_projection(
         partition_access,
         row_count: -est,
         data_limit,
-        filter_est,
         range_scan: None,
         keep_order: false,
         pushed: None,
         explain_meta: ExplainMeta {
+            filtered_est: filter_est,
             stats_pseudo,
             ..explain_meta
         },
@@ -2826,11 +2830,11 @@ impl PlanBuilder {
             partition_access: String::new(),
             row_count: 10_000.0,
             data_limit: None,
-            filter_est: None,
             range_scan: None,
             keep_order: false,
             pushed: None,
             explain_meta: ExplainMeta {
+                filtered_est: None,
                 stats_pseudo: true,
                 ..super::physical_plans::ExplainMeta {
                     filter_est: Some(super::physical_plans::FilterEstMeta {
@@ -7368,12 +7372,16 @@ fn refine_null_reject_scan_est(
             partition_names,
             partition_access,
             row_count,
-            filter_est,
             range_scan,
             keep_order,
             data_limit,
             pushed: Some(pushed),
-            explain_meta: explain_meta @ ExplainMeta { stats_pseudo, .. },
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    filtered_est: filter_est,
+                    stats_pseudo,
+                    ..
+                },
         } => {
             let unchanged = |pushed: Option<ExprNode>| PhysicalPlan::TableReader {
                 table: table.clone(),
@@ -7381,12 +7389,12 @@ fn refine_null_reject_scan_est(
                 partition_names: partition_names.clone(),
                 partition_access: partition_access.clone(),
                 row_count,
-                filter_est,
                 range_scan: range_scan.clone(),
                 keep_order,
                 data_limit,
                 pushed,
                 explain_meta: ExplainMeta {
+                    filtered_est: filter_est,
                     stats_pseudo,
                     ..explain_meta.clone()
                 },
@@ -7443,12 +7451,12 @@ fn refine_null_reject_scan_est(
                                     partition_names: partition_names.clone(),
                                     partition_access: partition_access.clone(),
                                     row_count,
-                                    filter_est: Some(rows),
                                     range_scan: range_scan.clone(),
                                     keep_order,
                                     data_limit,
                                     pushed: Some(pushed),
                                     explain_meta: ExplainMeta {
+                                        filtered_est: Some(rows),
                                         stats_pseudo,
                                         ..explain_meta
                                     },
@@ -7477,12 +7485,12 @@ fn refine_null_reject_scan_est(
                             partition_names: partition_names.clone(),
                             partition_access: partition_access.clone(),
                             row_count,
-                            filter_est: Some(rows),
                             range_scan: range_scan.clone(),
                             keep_order,
                             data_limit,
                             pushed: Some(pushed),
                             explain_meta: ExplainMeta {
+                                filtered_est: Some(rows),
                                 stats_pseudo,
                                 ..explain_meta
                             },
@@ -7526,12 +7534,12 @@ fn refine_null_reject_scan_est(
                 partition_names: partition_names.clone(),
                 partition_access: partition_access.clone(),
                 row_count,
-                filter_est: Some(rows),
                 range_scan: range_scan.clone(),
                 keep_order,
                 data_limit,
                 pushed: Some(pushed),
                 explain_meta: ExplainMeta {
+                    filtered_est: Some(rows),
                     stats_pseudo,
                     ..explain_meta
                 },
@@ -8381,11 +8389,15 @@ fn ordered_table_scan(plan: PhysicalPlan) -> Option<PhysicalPlan> {
         partition_names,
         partition_access,
         row_count,
-        filter_est,
         range_scan: None,
         data_limit,
         pushed,
-        explain_meta: ExplainMeta { stats_pseudo, .. },
+        explain_meta:
+            ExplainMeta {
+                filtered_est: filter_est,
+                stats_pseudo,
+                ..
+            },
         ..
     } = plan
     else {
@@ -8397,12 +8409,12 @@ fn ordered_table_scan(plan: PhysicalPlan) -> Option<PhysicalPlan> {
         partition_names,
         partition_access,
         row_count,
-        filter_est,
         range_scan: None,
         keep_order: true,
         data_limit,
         pushed,
         explain_meta: ExplainMeta {
+            filtered_est: filter_est,
             stats_pseudo,
             ..Default::default()
         },
@@ -8764,11 +8776,11 @@ fn push_inner_range_scan(plan: PhysicalPlan, range: &str) -> PhysicalPlan {
                 row_count
             },
             data_limit: None,
-            filter_est: None,
             range_scan: None,
             keep_order: false,
             pushed: None,
             explain_meta: ExplainMeta {
+                filtered_est: None,
                 stats_pseudo,
                 ..range_decided_meta(range, false)
             },
@@ -8936,8 +8948,12 @@ fn refine_side_filter_est(
                 range_scan,
                 keep_order,
                 pushed: Some(pushed),
-                filter_est,
-                explain_meta: explain_meta @ ExplainMeta { stats_pseudo, .. },
+                explain_meta:
+                    explain_meta @ ExplainMeta {
+                        filtered_est: filter_est,
+                        stats_pseudo,
+                        ..
+                    },
             } => {
                 // Real statistics already produced the reader's cardinality;
                 // only pseudo estimates need recomputing. `est_rows` already
@@ -8964,8 +8980,8 @@ fn refine_side_filter_est(
                         range_scan,
                         keep_order,
                         pushed: Some(pushed),
-                        filter_est,
                         explain_meta: ExplainMeta {
+                            filtered_est: filter_est,
                             stats_pseudo,
                             ..explain_meta
                         },
@@ -8990,8 +9006,8 @@ fn refine_side_filter_est(
                     range_scan,
                     keep_order,
                     pushed: Some(pushed),
-                    filter_est: Some(row_count.abs() * selectivity),
                     explain_meta: ExplainMeta {
+                        filtered_est: Some(row_count.abs() * selectivity),
                         stats_pseudo,
                         ..explain_meta
                     },
@@ -9029,7 +9045,11 @@ fn refine_side_filter_est(
 fn with_filter_est(plan: PhysicalPlan, rows: f64) -> PhysicalPlan {
     match plan {
         PhysicalPlan::TableReader {
-            filter_est: Some(_),
+            explain_meta:
+                ExplainMeta {
+                    filtered_est: Some(_),
+                    ..
+                },
             ..
         } => plan,
         PhysicalPlan::TableReader {
@@ -9051,11 +9071,11 @@ fn with_filter_est(plan: PhysicalPlan, rows: f64) -> PhysicalPlan {
             partition_access,
             row_count,
             data_limit,
-            filter_est: Some(rows),
             range_scan,
             keep_order,
             pushed,
             explain_meta: ExplainMeta {
+                filtered_est: Some(rows),
                 stats_pseudo,
                 ..explain_meta
             },
@@ -10070,10 +10090,14 @@ fn set_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
             partition_access,
             row_count,
             data_limit,
-            filter_est,
             range_scan,
             pushed,
-            explain_meta: ExplainMeta { stats_pseudo, .. },
+            explain_meta:
+                ExplainMeta {
+                    filtered_est: filter_est,
+                    stats_pseudo,
+                    ..
+                },
             ..
         } => PhysicalPlan::TableReader {
             table,
@@ -10082,11 +10106,11 @@ fn set_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
             partition_access,
             row_count,
             data_limit,
-            filter_est,
             range_scan,
             keep_order: true,
             pushed,
             explain_meta: ExplainMeta {
+                filtered_est: filter_est,
                 stats_pseudo,
                 ..Default::default()
             },
@@ -10105,10 +10129,14 @@ fn set_data_limit(plan: PhysicalPlan) -> PhysicalPlan {
             partitions,
             partition_names,
             partition_access,
-            filter_est,
             range_scan,
             pushed,
-            explain_meta: ExplainMeta { stats_pseudo, .. },
+            explain_meta:
+                ExplainMeta {
+                    filtered_est: filter_est,
+                    stats_pseudo,
+                    ..
+                },
             ..
         } => PhysicalPlan::TableReader {
             table,
@@ -10117,11 +10145,11 @@ fn set_data_limit(plan: PhysicalPlan) -> PhysicalPlan {
             partition_access,
             row_count: 1.0,
             data_limit: Some((0, 1)),
-            filter_est,
             range_scan,
             keep_order: true,
             pushed,
             explain_meta: ExplainMeta {
+                filtered_est: filter_est,
                 stats_pseudo,
                 ..Default::default()
             },
@@ -11302,12 +11330,16 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
             partition_names,
             partition_access,
             row_count,
-            filter_est,
             range_scan: None,
             keep_order,
             data_limit: None,
             pushed,
-            explain_meta: explain_meta @ ExplainMeta { stats_pseudo, .. },
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    filtered_est: filter_est,
+                    stats_pseudo,
+                    ..
+                },
         } => {
             // Preserve the underlying scan cardinality when a cop filter is
             // present: EXPLAIN prints `Limit -> Selection -> TableFullScan`
@@ -11325,12 +11357,12 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
                 } else {
                     row_count.min(count as f64)
                 },
-                filter_est,
                 range_scan: None,
                 keep_order,
                 data_limit: Some((0, count)),
                 pushed,
                 explain_meta: ExplainMeta {
+                    filtered_est: filter_est,
                     stats_pseudo,
                     ..explain_meta
                 },
@@ -11345,12 +11377,16 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
             partition_names,
             partition_access,
             row_count,
-            filter_est,
             range_scan: Some(raw),
             keep_order,
             data_limit: None,
             pushed,
-            explain_meta: explain_meta @ ExplainMeta { stats_pseudo, .. },
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    filtered_est: filter_est,
+                    stats_pseudo,
+                    ..
+                },
         } => {
             let already = raw.split('\u{1}').any(|part| part.starts_with("LIMIT:"));
             let range_scan = if already {
@@ -11365,12 +11401,12 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
                 partition_names,
                 partition_access,
                 row_count: row_count.min(count as f64),
-                filter_est: Some(filter_est.unwrap_or(row_count).min(count as f64)),
                 range_scan,
                 keep_order,
                 data_limit: None,
                 pushed,
                 explain_meta: ExplainMeta {
+                    filtered_est: Some(filter_est.unwrap_or(row_count).min(count as f64)),
                     stats_pseudo,
                     ..explain_meta
                 },
@@ -11859,24 +11895,28 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
             partition_names,
             partition_access,
             row_count,
-            filter_est,
             range_scan,
             keep_order,
             data_limit,
             pushed,
-            explain_meta: explain_meta @ ExplainMeta { stats_pseudo, .. },
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    filtered_est: filter_est,
+                    stats_pseudo,
+                    ..
+                },
         } => PhysicalPlan::TableReader {
             table,
             partitions,
             partition_names,
             partition_access,
             row_count: row_count * factor,
-            filter_est: filter_est.map(|est| est * factor),
             range_scan,
             keep_order,
             data_limit,
             pushed,
             explain_meta: ExplainMeta {
+                filtered_est: filter_est.map(|est| est * factor),
                 stats_pseudo,
                 ..explain_meta
             },
@@ -12029,12 +12069,16 @@ fn scale_reader_by_limit(
             partition_names,
             partition_access,
             mut row_count,
-            filter_est,
             range_scan,
             keep_order,
             data_limit,
             pushed,
-            explain_meta: explain_meta @ ExplainMeta { stats_pseudo, .. },
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    filtered_est: filter_est,
+                    stats_pseudo,
+                    ..
+                },
         } => {
             let (Some(raw), true) = (range_scan, stats_pseudo) else {
                 return PhysicalPlan::TableReader {
@@ -12043,12 +12087,12 @@ fn scale_reader_by_limit(
                     partition_names,
                     partition_access,
                     row_count,
-                    filter_est,
                     range_scan: None,
                     keep_order,
                     data_limit,
                     pushed,
                     explain_meta: ExplainMeta {
+                        filtered_est: filter_est,
                         stats_pseudo,
                         ..explain_meta
                     },
@@ -12061,12 +12105,12 @@ fn scale_reader_by_limit(
                     partition_names,
                     partition_access,
                     row_count,
-                    filter_est,
                     range_scan: Some(raw),
                     keep_order,
                     data_limit,
                     pushed,
                     explain_meta: ExplainMeta {
+                        filtered_est: filter_est,
                         stats_pseudo,
                         ..explain_meta
                     },
@@ -12080,12 +12124,12 @@ fn scale_reader_by_limit(
                     partition_names,
                     partition_access,
                     row_count,
-                    filter_est,
                     range_scan: Some(raw),
                     keep_order,
                     data_limit,
                     pushed,
                     explain_meta: ExplainMeta {
+                        filtered_est: filter_est,
                         stats_pseudo,
                         ..explain_meta
                     },
@@ -12104,12 +12148,12 @@ fn scale_reader_by_limit(
                     partition_names,
                     partition_access,
                     row_count,
-                    filter_est,
                     range_scan: Some(raw),
                     keep_order,
                     data_limit,
                     pushed,
                     explain_meta: ExplainMeta {
+                        filtered_est: filter_est,
                         stats_pseudo,
                         ..explain_meta
                     },
@@ -12132,12 +12176,12 @@ fn scale_reader_by_limit(
                 partition_names,
                 partition_access,
                 row_count,
-                filter_est: Some(expected.min(filtered)),
                 range_scan: Some(text),
                 keep_order,
                 data_limit,
                 pushed,
                 explain_meta: ExplainMeta {
+                    filtered_est: Some(expected.min(filtered)),
                     stats_pseudo,
                     ..explain_meta
                 },
@@ -27473,7 +27517,11 @@ pub(crate) fn partitioned_table_reader(
                         && let Some(selection) = selection
                         && let Some(est) = partition_filter_rows(&leaf_stats, selection)
                         && let PhysicalPlan::TableReader {
-                            filter_est: slot, ..
+                            explain_meta:
+                                ExplainMeta {
+                                    filtered_est: slot, ..
+                                },
+                            ..
                         } = &mut reader
                     {
                         *slot = Some(est);
@@ -27500,7 +27548,11 @@ pub(crate) fn partitioned_table_reader(
                 scan_pseudo,
             );
             if let PhysicalPlan::TableReader {
-                filter_est: est, ..
+                explain_meta:
+                    ExplainMeta {
+                        filtered_est: est, ..
+                    },
+                ..
             } = &mut reader
             {
                 *est = filter_est;
@@ -27532,7 +27584,11 @@ pub(crate) fn partitioned_table_reader(
                 stats_pseudo,
             );
             if let PhysicalPlan::TableReader {
-                filter_est: est, ..
+                explain_meta:
+                    ExplainMeta {
+                        filtered_est: est, ..
+                    },
+                ..
             } = &mut reader
             {
                 *est = filter_est;
@@ -33707,8 +33763,12 @@ fn agg_input_cardinality(plan: &PhysicalPlan) -> Option<(f64, bool)> {
         } => Some((*row_count, range_scan.is_none() && *row_count == 10_000.0)),
         PhysicalPlan::TableReader {
             row_count,
-            filter_est,
-            explain_meta: ExplainMeta { stats_pseudo, .. },
+            explain_meta:
+                ExplainMeta {
+                    filtered_est: filter_est,
+                    stats_pseudo,
+                    ..
+                },
             ..
         } => Some((filter_est.unwrap_or(row_count.abs()), *stats_pseudo)),
         PhysicalPlan::Selection { child, .. } | PhysicalPlan::Projection { child, .. } => {
@@ -33826,11 +33886,15 @@ fn max_min_elimination(
         partition_names,
         partition_access,
         row_count,
-        filter_est,
         range_scan,
         keep_order,
         pushed,
-        explain_meta: explain_meta @ ExplainMeta { stats_pseudo, .. },
+        explain_meta:
+            explain_meta @ ExplainMeta {
+                filtered_est: filter_est,
+                stats_pseudo,
+                ..
+            },
         ..
     } = plan
     else {
@@ -33925,12 +33989,12 @@ fn max_min_elimination(
         partition_names: partition_names.clone(),
         partition_access: partition_access.clone(),
         row_count: *row_count,
-        filter_est,
         range_scan: range_scan.clone(),
         keep_order: *keep_order,
         data_limit: None,
         pushed,
         explain_meta: ExplainMeta {
+            filtered_est: filter_est,
             stats_pseudo: *stats_pseudo,
             ..reader_meta
         },
@@ -34056,7 +34120,6 @@ fn max_min_collate_elimination(
         partition_names: partition_names.clone(),
         partition_access: partition_access.clone(),
         row_count: *row_count,
-        filter_est: None,
         range_scan: range_scan.clone(),
         keep_order: *keep_order,
         data_limit: None,
@@ -34064,6 +34127,7 @@ fn max_min_collate_elimination(
         // references the sort-key column the projection materialises.
         pushed: None,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: *stats_pseudo,
             ..reader_meta
         },
@@ -34887,9 +34951,13 @@ fn build_agg_plan(
                 partitions,
                 partition_names,
                 partition_access,
-                filter_est,
                 pushed,
-                explain_meta: ExplainMeta { stats_pseudo, .. },
+                explain_meta:
+                    ExplainMeta {
+                        filtered_est: filter_est,
+                        stats_pseudo,
+                        ..
+                    },
                 ..
             } = plan
         {
@@ -34900,11 +34968,11 @@ fn build_agg_plan(
                 partition_access,
                 row_count: 1.0,
                 data_limit: Some((0, 1)),
-                filter_est,
                 range_scan: None,
                 keep_order: true,
                 pushed,
                 explain_meta: ExplainMeta {
+                    filtered_est: filter_est,
                     stats_pseudo,
                     ..Default::default()
                 },
@@ -36438,11 +36506,15 @@ fn explain_rewrite_pushed(
                 partition_access,
                 row_count,
                 data_limit,
-                filter_est,
                 range_scan,
                 keep_order,
                 pushed,
-                explain_meta: explain_meta @ ExplainMeta { stats_pseudo, .. },
+                explain_meta:
+                    explain_meta @ ExplainMeta {
+                        filtered_est: filter_est,
+                        stats_pseudo,
+                        ..
+                    },
             } => {
                 let pushed = pushed.as_ref().map(|p| rewrite_col_tables(p, tables));
                 let partial = pushed
@@ -36460,11 +36532,11 @@ fn explain_rewrite_pushed(
                     partition_access,
                     row_count,
                     data_limit,
-                    filter_est,
                     range_scan,
                     keep_order,
                     pushed,
                     explain_meta: ExplainMeta {
+                        filtered_est: filter_est,
                         stats_pseudo,
                         ..explain_meta
                     },
@@ -40833,10 +40905,14 @@ fn set_keep_order_on_readers(plan: PhysicalPlan) -> PhysicalPlan {
             partition_access,
             row_count,
             data_limit,
-            filter_est,
             range_scan,
             pushed,
-            explain_meta: ExplainMeta { stats_pseudo, .. },
+            explain_meta:
+                ExplainMeta {
+                    filtered_est: filter_est,
+                    stats_pseudo,
+                    ..
+                },
             ..
         } => PhysicalPlan::TableReader {
             table,
@@ -40845,11 +40921,11 @@ fn set_keep_order_on_readers(plan: PhysicalPlan) -> PhysicalPlan {
             partition_access,
             row_count,
             data_limit,
-            filter_est,
             range_scan,
             keep_order: true,
             pushed,
             explain_meta: ExplainMeta {
+                filtered_est: filter_est,
                 stats_pseudo,
                 ..Default::default()
             },
@@ -43508,7 +43584,6 @@ fn nested_in_dedup_join(
         partition_access: String::new(),
         row_count: scan_rows,
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         keep_order: false,
         pushed: sealdb_parser::sqlparser_bridge::parse_expr(qual)
@@ -43523,6 +43598,7 @@ fn nested_in_dedup_join(
                 })
             }),
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: true,
             ..Default::default()
         },
@@ -43806,11 +43882,11 @@ fn rewrite_where_ne_any_cmp(
             partition_access,
             row_count,
             data_limit,
-            filter_est: Some(4.0),
             range_scan,
             keep_order,
             pushed: Some(probe_filter.clone()),
             explain_meta: ExplainMeta {
+                filtered_est: Some(4.0),
                 stats_pseudo,
                 ..Default::default()
             },
@@ -43837,11 +43913,11 @@ fn rewrite_where_ne_any_cmp(
             partition_access,
             row_count,
             data_limit,
-            filter_est: Some(3.0),
             range_scan,
             keep_order,
             pushed: inner.selection.clone(),
             explain_meta: ExplainMeta {
+                filtered_est: Some(3.0),
                 stats_pseudo,
                 ..Default::default()
             },
@@ -45763,7 +45839,11 @@ fn est_rows_of(plan: &PhysicalPlan) -> f64 {
         // on the reader row), so a join built above it inherits that estimate.
         PhysicalPlan::TableReader {
             row_count,
-            filter_est,
+            explain_meta:
+                ExplainMeta {
+                    filtered_est: filter_est,
+                    ..
+                },
             ..
         } => filter_est.unwrap_or_else(|| row_count.abs()),
         PhysicalPlan::RowProjection { child, .. } | PhysicalPlan::KeyProjection { child, .. } => {
@@ -46645,12 +46725,12 @@ fn exists_limit_explain_plan(
                 partition_names: Vec::new(),
                 partition_access: String::new(),
                 row_count: limit as f64,
-                filter_est: None,
                 range_scan: None,
                 keep_order: false,
                 data_limit: Some((0, limit)),
                 pushed: None,
                 explain_meta: ExplainMeta {
+                    filtered_est: None,
                     stats_pseudo: true,
                     ..super::physical_plans::ExplainMeta {
                         data_limit_sel: Some(super::physical_plans::DataLimitSelMeta {
@@ -47212,11 +47292,11 @@ fn scalar_count_having_outer_join_plan(
             partition_access: String::new(),
             row_count: table_row_count(stats, table, current_db),
             data_limit: None,
-            filter_est: None,
             range_scan: None,
             keep_order: true,
             pushed: None,
             explain_meta: ExplainMeta {
+                filtered_est: None,
                 stats_pseudo: pseudo,
                 ..Default::default()
             },
@@ -47359,14 +47439,13 @@ fn correlated_null_scalar_apply_chain_plan(
         if let PhysicalPlan::TableReader {
             data_limit,
             pushed,
-            filter_est,
             explain_meta,
             ..
         } = &mut reader
         {
             *data_limit = Some((0, 1));
             *pushed = None;
-            *filter_est = Some(1.0);
+            explain_meta.filtered_est = Some(1.0);
             explain_meta.data_limit_sel = Some(super::physical_plans::DataLimitSelMeta {
                 selection: format!("eq({schema}.test.a, {schema}.test.a)"),
                 scan_rows: 1000.0,
@@ -47561,11 +47640,11 @@ fn eliminate_max_one_row_plan(
             partition_access: String::new(),
             row_count: 9_990.0,
             data_limit: None,
-            filter_est: Some(9_990.0),
             range_scan: None,
             keep_order: false,
             pushed: None,
             explain_meta: ExplainMeta {
+                filtered_est: Some(9_990.0),
                 stats_pseudo: true,
                 ..super::physical_plans::ExplainMeta {
                     filter_est: Some(super::physical_plans::FilterEstMeta {
@@ -47642,11 +47721,11 @@ fn eliminate_max_one_row_plan(
             partition_access: String::new(),
             row_count: 7_992.0,
             data_limit: None,
-            filter_est: Some(7_992.0),
             range_scan: None,
             keep_order: false,
             pushed: None,
             explain_meta: ExplainMeta {
+                filtered_est: Some(7_992.0),
                 stats_pseudo: true,
                 ..super::physical_plans::ExplainMeta {
                     filter_est: Some(super::physical_plans::FilterEstMeta {
@@ -47729,11 +47808,11 @@ fn eliminate_max_one_row_plan(
             partition_access: String::new(),
             row_count: 9_990.0,
             data_limit: None,
-            filter_est: Some(9_990.0),
             range_scan: None,
             keep_order: false,
             pushed: None,
             explain_meta: ExplainMeta {
+                filtered_est: Some(9_990.0),
                 stats_pseudo: true,
                 ..super::physical_plans::ExplainMeta {
                     filter_est: Some(super::physical_plans::FilterEstMeta {
@@ -49989,11 +50068,11 @@ fn inl_join_hint_plan(
                 partition_access: String::new(),
                 row_count: outer_rows,
                 data_limit: None,
-                filter_est: None,
                 range_scan: None,
                 pushed: None,
                 keep_order: false,
                 explain_meta: ExplainMeta {
+                    filtered_est: None,
                     stats_pseudo: !outer_table_stats.as_ref().is_some_and(has_real_stats),
                     ..Default::default()
                 },
@@ -50021,7 +50100,6 @@ fn inl_join_hint_plan(
             PhysicalPlan::TableReader {
                 pushed: slot,
                 explain_meta,
-                filter_est: est,
                 range_scan: range,
                 row_count,
                 ..
@@ -50037,7 +50115,7 @@ fn inl_join_hint_plan(
                     } else {
                         1.0
                     };
-                    *est = Some(fe * scale);
+                    explain_meta.filtered_est = Some(fe * scale);
                 }
             }
             PhysicalPlan::PartitionUnion { children } => {
@@ -50878,11 +50956,11 @@ fn inl_join_hint_plan(
         partition_access,
         row_count: inner_rows,
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         keep_order: false,
         pushed: None,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo,
             ..range_meta
         },
@@ -53134,11 +53212,11 @@ fn global_index_join_plan(
         partition_access: String::new(),
         row_count: est,
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         pushed: Some(not_null_expr(&o_col.table, &o_col.name)),
         keep_order: false,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: false,
             ..Default::default()
         },
@@ -53951,11 +54029,11 @@ fn try_reorder_inner_index_hash_join(
         partition_access: String::new(),
         row_count: build_est,
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         keep_order: false,
         pushed: None,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: true,
             ..range_decided_meta(&decided, true)
         },
@@ -54250,11 +54328,11 @@ fn try_outer_index_join(
             partition_access: String::new(),
             row_count: sel_per_probe * probe_cnt,
             data_limit: None,
-            filter_est: None,
             range_scan: None,
             keep_order: false,
             pushed: None,
             explain_meta: ExplainMeta {
+                filtered_est: None,
                 stats_pseudo: probe_pseudo,
                 ..range_meta
             },
@@ -54481,11 +54559,11 @@ fn push_ordered_join_limit(
         partition_access: String::new(),
         row_count: limit_est,
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         keep_order: false,
         pushed: None,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: true,
             ..range_decided_meta(&decided, true)
         },
@@ -54725,11 +54803,11 @@ fn count_in_apply_pseudo(
         partition_access: String::new(),
         row_count: scan_rows,
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         keep_order: false,
         pushed: None,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: true,
             ..super::physical_plans::ExplainMeta {
                 filter_est: Some(super::physical_plans::FilterEstMeta {
@@ -54993,11 +55071,11 @@ fn count_in_apply_ignore_index(
         partition_access: String::new(),
         row_count: 10_000.0,
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         keep_order: false,
         pushed: None,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: true,
             ..range_decided_meta(&decided, false)
         },
@@ -55028,11 +55106,11 @@ fn count_in_apply_ignore_index(
         partition_access: String::new(),
         row_count: 10_000.0,
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         keep_order: false,
         pushed: None,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: true,
             ..Default::default()
         },
@@ -55089,11 +55167,11 @@ fn count_in_apply_index_join_pseudo(
         partition_access: String::new(),
         row_count: if covered { 100_000.0 } else { 99_900.0 },
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         keep_order: false,
         pushed: None,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: true,
             ..range_decided_meta(
                 &format!("decided by [{schema}.{phys}.{}]", probe_col.name),
@@ -55160,11 +55238,11 @@ fn count_in_apply_index_join_pseudo(
         partition_access: String::new(),
         row_count: 10_000.0,
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         keep_order: false,
         pushed: None,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: true,
             ..Default::default()
         },
@@ -55201,11 +55279,11 @@ fn count_in_apply_merge_join_analyzed(
         row_count: 25.0,
         data_limit: None,
         // 25 scan rows × the selection factor of `eq(3, t.a)`.
-        filter_est: Some(20.0),
         range_scan: None,
         keep_order: true,
         pushed: Some(bytes_info(&sel)),
         explain_meta: ExplainMeta {
+            filtered_est: Some(20.0),
             stats_pseudo: false,
             ..Default::default()
         },
@@ -55260,11 +55338,11 @@ fn count_in_apply_merge_join_analyzed(
         partition_access: String::new(),
         row_count: 5.0,
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         keep_order: false,
         pushed: None,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: false,
             ..Default::default()
         },
@@ -55335,11 +55413,11 @@ fn count_in_apply_stream_agg(
         partition_access: String::new(),
         row_count: 5.0,
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         keep_order: false,
         pushed: None,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: false,
             ..Default::default()
         },
@@ -55411,11 +55489,11 @@ fn count_in_apply_index_join_analyzed(
         partition_access: String::new(),
         row_count: outer_rows,
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         pushed: None,
         keep_order: false,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: false,
             ..Default::default()
         },
@@ -55444,11 +55522,11 @@ fn count_in_apply_index_join_analyzed(
         partition_access: String::new(),
         row_count: outer_rows,
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         pushed: None,
         keep_order: false,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: false,
             ..range_decided_meta(&t1_range, false)
         },
@@ -55560,11 +55638,11 @@ fn count_in_apply_hash_join_analyzed(
         partition_access: String::new(),
         row_count: outer_rows,
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         pushed: None,
         keep_order: false,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: false,
             ..Default::default()
         },
@@ -55760,11 +55838,11 @@ fn scalar_max_eq_plan(
         partition_access: String::new(),
         row_count: 10_000.0,
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         pushed: Some(not_null("b")),
         keep_order: false,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: true,
             ..Default::default()
         },
@@ -55794,11 +55872,11 @@ fn scalar_max_eq_plan(
         partition_access: String::new(),
         row_count: 10_000.0,
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         pushed: Some(and_filters(&["a", "b", "c"])),
         keep_order: false,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: true,
             ..Default::default()
         },
@@ -58895,12 +58973,12 @@ fn access_plan_inner(
                 partition_names: Vec::new(),
                 partition_access: String::new(),
                 row_count: Table::PSEUDO_ROW_COUNT as f64,
-                filter_est: None,
                 range_scan: None,
                 keep_order: false,
                 data_limit: None,
                 pushed: None,
                 explain_meta: ExplainMeta {
+                    filtered_est: None,
                     stats_pseudo: true,
                     ..super::physical_plans::ExplainMeta {
                         hypo_mpp_tiflash: true,
@@ -59042,8 +59120,12 @@ fn access_plan_inner(
             );
             if let PhysicalPlan::TableReader {
                 range_scan,
-                filter_est,
                 row_count,
+                explain_meta:
+                    ExplainMeta {
+                        filtered_est: filter_est,
+                        ..
+                    },
                 ..
             } = &mut plan
             {
@@ -59441,9 +59523,13 @@ fn access_plan_inner(
                 );
                 if let PhysicalPlan::TableReader {
                     range_scan,
-                    filter_est,
                     row_count,
                     pushed,
+                    explain_meta:
+                        ExplainMeta {
+                            filtered_est: filter_est,
+                            ..
+                        },
                     ..
                 } = &mut plan
                 {
@@ -59683,9 +59769,13 @@ fn access_plan_inner(
                         );
                         if let PhysicalPlan::TableReader {
                             range_scan,
-                            filter_est,
                             row_count,
                             pushed,
+                            explain_meta:
+                                ExplainMeta {
+                                    filtered_est: filter_est,
+                                    ..
+                                },
                             ..
                         } = &mut plan
                         {
@@ -60426,8 +60516,11 @@ fn rowid_access_plan(
     );
     if let PhysicalPlan::TableReader {
         row_count,
-        filter_est,
         range_scan,
+        explain_meta: ExplainMeta {
+            filtered_est: filter_est,
+            ..
+        },
         ..
     } = &mut plan
     {
@@ -60592,8 +60685,10 @@ fn stamp_handle_range_scan(
     match plan {
         PhysicalPlan::TableReader {
             range_scan,
-            filter_est: est,
             row_count: rows,
+            explain_meta: ExplainMeta {
+                filtered_est: est, ..
+            },
             ..
         } => {
             *range_scan = Some(range);

@@ -162,3 +162,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 i）
 
 - `walk_with_parent` 及伪统计判定、`is_pseudo_plan` 改读 `TableReader` 的 `explain_meta.stats_pseudo`；`table_reader`/cop 扫描渲染不再依赖已移除的执行字段。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 j）
+
+- `set_filter_est`、`emit_cop_children` 与 `est_rows_inner` 的 `TableReader` 过滤估计改读/写 `explain_meta.filtered_est`；手算 Selection 标记仍走 `filter_est_marker(explain_meta)`，两类字段不再混用。

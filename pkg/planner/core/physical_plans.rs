@@ -91,6 +91,11 @@ pub struct ExplainMeta {
     /// `stats:pseudo` on the cop scan and sizes it at the pseudo row count
     /// (formerly `TableReader.stats_pseudo`).
     pub stats_pseudo: bool,
+    /// Filtered cardinality of a `TableReader` scan from exact statistics
+    /// (TiDB partition-prune estimate; formerly `TableReader.filter_est`).
+    /// Distinct from [`ExplainMeta::filter_est`], which carries hand-computed
+    /// cop Selection metadata.
+    pub filtered_est: Option<f64>,
 }
 
 /// Structured `DATA_LIMIT_SEL|<selection>|<scan rows>` metadata for a
@@ -428,9 +433,6 @@ pub enum PhysicalPlan {
         partition_access: String,
         /// Scan cardinality (pseudo 10000 or analyzed count).
         row_count: f64,
-        /// Filtered cardinality from exact stats (TiDB partition-prune est).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        filter_est: Option<f64>,
         /// EXPLAIN-only handle range (`[lo,hi]`) when a clustered PK scan was
         /// widened from a range predicate; execution still filters via `pushed`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1222,11 +1224,11 @@ impl PhysicalPlan {
             partition_access: String::new(),
             row_count: 10_000.0,
             data_limit: None,
-            filter_est: None,
             range_scan: None,
             keep_order: false,
             pushed: None,
             explain_meta: ExplainMeta {
+                filtered_est: None,
                 stats_pseudo: true,
                 ..Default::default()
             },
@@ -1248,11 +1250,11 @@ impl PhysicalPlan {
             partition_access: partition_access.into(),
             row_count,
             data_limit: None,
-            filter_est: None,
             range_scan: None,
             keep_order: false,
             pushed: None,
             explain_meta: ExplainMeta {
+                filtered_est: None,
                 stats_pseudo,
                 ..Default::default()
             },

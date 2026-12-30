@@ -246,9 +246,13 @@ fn reader_input_est(plan: &PhysicalPlan) -> f64 {
     match plan {
         PhysicalPlan::TableReader {
             row_count,
-            filter_est,
             pushed,
-            explain_meta: ExplainMeta { stats_pseudo, .. },
+            explain_meta:
+                ExplainMeta {
+                    filtered_est: filter_est,
+                    stats_pseudo,
+                    ..
+                },
             ..
         } => {
             if let Some(est) = filter_est {
@@ -1000,11 +1004,11 @@ fn set_reader_filtered_est(plan: PhysicalPlan, below_est: f64) -> PhysicalPlan {
             // scan est is still 10000 when stats_pseudo".
             row_count: -below_est,
             data_limit: None,
-            filter_est: None,
             range_scan: None,
             keep_order: false,
             pushed,
             explain_meta: ExplainMeta {
+                filtered_est: None,
                 stats_pseudo,
                 ..Default::default()
             },

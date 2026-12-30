@@ -276,6 +276,14 @@
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner/executor/session）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 - **未完成（保持 open）**：`TableReader`/`IndexReader` 其余 EXPLAIN 字段（`partition_access`/`range_scan`/`data_limit`/`filter_est`）、`IndexScanRange`/`IndexMergePath` 展示字段与 `pushed` 残留仍待迁移。
 
+## 实现结果（2026-12-31，第四批 j：`TableReader.filter_est` 迁入 `ExplainMeta.filtered_est`）
+
+- `pkg/planner/core/physical_plans.rs`：`TableReader` 移除 `filter_est: Option<f64>` 展示字段；`ExplainMeta` 新增 `filtered_est: Option<f64>`（与承载手算 cop Selection 元数据的 `filter_est: Option<FilterEstMeta>` 区分），`Serialize` 不再输出该字段。
+- `pkg/planner/core/planbuilder.rs`、`pkg/planner/core/rule_predicate_push_down.rs`、`pkg/planner/core/rule_having_push_down.rs`、`pkg/planner/core/rule_inject_extra_projection.rs`、`pkg/planner/core/rule_semi_join.rs`、`pkg/planner/core/explain.rs`：全部 `TableReader` 构造/模式匹配迁移到 `explain_meta.filtered_est`；`set_filter_est`、HAVING 过滤估计、Apply/外访问缩放与空值拒绝估计等路径保留原基数语义；`table_reader` 构造与 `apply_outer_access` 可变匹配改为直接读写 `explain_meta.filtered_est`。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：shaped `TableReader` 夹具与 `ecs_reader_rows` 读取器估计函数同步迁移到 `explain_meta.filtered_est`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 72、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+- **未完成（保持 open）**：`TableReader`/`IndexReader` 其余 EXPLAIN 字段（`partition_access`/`range_scan`/`data_limit`）、`IndexScanRange`/`IndexMergePath` 展示字段与 `pushed` 残留仍待迁移。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

@@ -165,3 +165,7 @@
 ### 第四批 i：`TableReader.stats_pseudo` 迁入 `ExplainMeta`（2026-12-31）
 
 - `TableReader` 删除执行展示字段 `stats_pseudo: bool`，改由 `ExplainMeta.stats_pseudo` 承载；`Serialize` 不再输出该字段；`table_reader`/helper 构造与 `planbuilder`/`rule_*`/`explain` 的读写、模式匹配统一迁移到侧车（匹配臂嵌套绑定或整体透传 `explain_meta`）。
+
+### 第四批 j：`TableReader.filter_est` 迁入 `ExplainMeta.filtered_est`（2026-12-31）
+
+- `TableReader` 删除执行展示字段 `filter_est: Option<f64>`，改由 `ExplainMeta.filtered_est` 承载（与手算 cop Selection 的 `ExplainMeta.filter_est: Option<FilterEstMeta>` 分离）；`Serialize` 不再输出该字段；构造、缩放、模式匹配与夹具同步迁移。

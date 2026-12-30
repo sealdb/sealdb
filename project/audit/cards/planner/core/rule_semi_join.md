@@ -109,3 +109,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 i）
 
 - `TableReader` 的 `stats_pseudo` 改读/写 `explain_meta.stats_pseudo`；重建臂通过嵌套模式绑定或整体透传 `explain_meta`，保留伪统计基数路径。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 j）
+
+- `TableReader` 的 `filter_est` 改读/写 `explain_meta.filtered_est`；重建与缩放路径保留过滤基数估计。

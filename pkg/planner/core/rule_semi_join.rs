@@ -964,10 +964,14 @@ fn clean_ordered_handle_reader(plan: &PhysicalPlan) -> Option<PhysicalPlan> {
         partition_access,
         row_count,
         data_limit,
-        filter_est,
         range_scan,
         pushed,
-        explain_meta: ExplainMeta { stats_pseudo, .. },
+        explain_meta:
+            ExplainMeta {
+                filtered_est: filter_est,
+                stats_pseudo,
+                ..
+            },
         ..
     } = plan
     else {
@@ -993,11 +997,11 @@ fn clean_ordered_handle_reader(plan: &PhysicalPlan) -> Option<PhysicalPlan> {
         partition_access: partition_access.clone(),
         row_count: *row_count,
         data_limit: *data_limit,
-        filter_est: *filter_est,
         range_scan: range_scan.clone(),
         keep_order: true,
         pushed: None,
         explain_meta: ExplainMeta {
+            filtered_est: *filter_est,
             stats_pseudo: *stats_pseudo,
             ..Default::default()
         },
@@ -1386,11 +1390,11 @@ fn build_nonrecursive_all_probe(
                 partition_access,
                 row_count,
                 data_limit: None,
-                filter_est: None,
                 range_scan: None,
                 keep_order: false,
                 pushed: Some(sel.clone()),
                 explain_meta: ExplainMeta {
+                    filtered_est: None,
                     stats_pseudo,
                     ..Default::default()
                 },
@@ -1542,11 +1546,11 @@ fn build_recursive_arm_plan(
         // self-scan starts from the seed's row count.
         row_count: seed_rows.max(1.0),
         data_limit: None,
-        filter_est: None,
         range_scan: None,
         pushed: None,
         keep_order: false,
         explain_meta: ExplainMeta {
+            filtered_est: None,
             stats_pseudo: true,
             ..Default::default()
         },
@@ -2993,11 +2997,15 @@ fn with_scan_count(plan: PhysicalPlan, count: Option<f64>) -> PhysicalPlan {
             partition_access,
             row_count,
             data_limit,
-            filter_est,
             range_scan,
             pushed,
             keep_order,
-            explain_meta: explain_meta @ ExplainMeta { stats_pseudo, .. },
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    filtered_est: filter_est,
+                    stats_pseudo,
+                    ..
+                },
         } => P::TableReader {
             table,
             partitions,
@@ -3005,11 +3013,11 @@ fn with_scan_count(plan: PhysicalPlan, count: Option<f64>) -> PhysicalPlan {
             partition_access,
             row_count: count.unwrap_or(row_count),
             data_limit,
-            filter_est,
             range_scan,
             pushed,
             keep_order,
             explain_meta: ExplainMeta {
+                filtered_est: filter_est,
                 stats_pseudo: match count {
                     Some(_) => false,
                     None => stats_pseudo,
@@ -3115,10 +3123,14 @@ fn push_isnull_filter(plan: PhysicalPlan, filter: ExprNode) -> PhysicalPlan {
             partition_access,
             row_count,
             data_limit,
-            filter_est,
             range_scan,
             pushed,
-            explain_meta: ExplainMeta { stats_pseudo, .. },
+            explain_meta:
+                ExplainMeta {
+                    filtered_est: filter_est,
+                    stats_pseudo,
+                    ..
+                },
             ..
         } => PhysicalPlan::TableReader {
             table,
@@ -3127,7 +3139,6 @@ fn push_isnull_filter(plan: PhysicalPlan, filter: ExprNode) -> PhysicalPlan {
             partition_access,
             row_count,
             data_limit,
-            filter_est,
             range_scan,
             keep_order: false,
             pushed: match pushed {
@@ -3135,6 +3146,7 @@ fn push_isnull_filter(plan: PhysicalPlan, filter: ExprNode) -> PhysicalPlan {
                 None => Some(filter),
             },
             explain_meta: ExplainMeta {
+                filtered_est: filter_est,
                 stats_pseudo,
                 ..Default::default()
             },

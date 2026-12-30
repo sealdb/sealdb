@@ -7829,9 +7829,13 @@ fn emit_cop_children(
             range_scan,
             keep_order,
             data_limit,
-            filter_est: _,
             pushed,
-            explain_meta: explain_meta @ ExplainMeta { stats_pseudo, .. },
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    filtered_est: _,
+                    stats_pseudo,
+                    ..
+                },
             ..
         } => {
             let scan_access = table_access(table, partition_names);
@@ -15997,12 +16001,12 @@ pub fn set_filter_est(plan: &PhysicalPlan, est: f64) -> Option<PhysicalPlan> {
             partition_names: partition_names.clone(),
             partition_access: partition_access.clone(),
             row_count: *row_count,
-            filter_est: Some(est),
             range_scan: range_scan.clone(),
             keep_order: *keep_order,
             data_limit: *data_limit,
             pushed: pushed.clone(),
             explain_meta: ExplainMeta {
+                filtered_est: Some(est),
                 stats_pseudo: *stats_pseudo,
                 ..Default::default()
             },
@@ -16247,11 +16251,15 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             }
         }
         PhysicalPlan::TableReader {
-            filter_est: Some(est),
             pushed,
             row_count,
             range_scan,
-            explain_meta: ExplainMeta { stats_pseudo, .. },
+            explain_meta:
+                ExplainMeta {
+                    filtered_est: Some(est),
+                    stats_pseudo,
+                    ..
+                },
             ..
         } => {
             // A decided range with residual cop filters carries its filtered
