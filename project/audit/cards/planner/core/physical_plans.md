@@ -85,3 +85,7 @@
 
 - `ExplainMeta` 新增 `cop_limit: Option<CopLimitMeta>`（`Limit` / `Selection` 两态），`IndexReader` 新增 `explain_meta` 侧车；`COP_LIMIT|…`/`COP_LIMIT_SEL|…` 不再进入 `pushed`，`explain_marker` 删除对应两个变体（现 16 变体）。
 - 仍 open：其余 `pushed` 标记家族、`PhysicalPlan` 展示字段与 `StarOrderProjection` 外移、`Serialize` 清理。
+
+### 第三批 d：IndexLookUpReader 前缀部分序标记结构化（2026-12-30）
+
+- `ExplainMeta` 新增 `partial_order: Option<(bool, String, i64)>`；`KEEP_ORDER_PARTIAL|…` 不再写入 `IndexLookUpReader.pushed`，改由 `explain_meta.partial_order` 承载；`explain.rs` 读取结构字段；`explain_marker` 删除 `KeepOrderPartial` 变体（现 15 变体）。

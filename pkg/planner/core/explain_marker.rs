@@ -23,8 +23,6 @@ pub const KEEP_ORDER_PSEUDO: &str = "KEEP_ORDER_PSEUDO";
 pub const KEEP_ORDER_DESC: &str = "KEEP_ORDER_DESC";
 /// Descending ordered full scan whose rows were scaled under a `LIMIT`.
 pub const KEEP_ORDER_PSEUDO_DESC: &str = "KEEP_ORDER_PSEUDO_DESC";
-/// Prefix of `KEEP_ORDER_PARTIAL|<desc>|<qualified col>|<len>`.
-pub const KEEP_ORDER_PARTIAL_PREFIX: &str = "KEEP_ORDER_PARTIAL|";
 /// Prefix of `KEEP_ORDER_SEL|<sel info>`.
 pub const KEEP_ORDER_SEL_PREFIX: &str = "KEEP_ORDER_SEL|";
 /// Prefix of `COP_PROJ|<expr list>`.
@@ -55,7 +53,6 @@ pub enum ExplainMarkerKind {
     KeepOrderPseudo,
     KeepOrderDesc,
     KeepOrderPseudoDesc,
-    KeepOrderPartial,
     KeepOrderSel,
     CopProj,
     CopProjSel,
@@ -78,9 +75,7 @@ impl ExplainMarkerKind {
             KEEP_ORDER_DESC => Self::KeepOrderDesc,
             KEEP_ORDER_PSEUDO_DESC => Self::KeepOrderPseudoDesc,
             _ => {
-                if text.starts_with(KEEP_ORDER_PARTIAL_PREFIX) {
-                    Self::KeepOrderPartial
-                } else if text.starts_with(KEEP_ORDER_SEL_PREFIX) {
+                if text.starts_with(KEEP_ORDER_SEL_PREFIX) {
                     Self::KeepOrderSel
                 } else if text.starts_with(COP_PROJ_SEL_PREFIX) {
                     Self::CopProjSel
@@ -117,14 +112,13 @@ impl ExplainMarkerKind {
                 | Self::KeepOrderPseudo
                 | Self::KeepOrderDesc
                 | Self::KeepOrderPseudoDesc
-                | Self::KeepOrderPartial
                 | Self::KeepOrderSel
         )
     }
 
-    /// `true` for the bare `KEEP_ORDER` flag family: the four exact spellings
-    /// plus `KEEP_ORDER_PARTIAL|…` (what an ordered scan prints as
-    /// `keep order:true`; `KEEP_ORDER_SEL` carries a selection separately).
+    /// `true` for the bare `KEEP_ORDER` flag family (what an ordered scan
+    /// prints as `keep order:true`; `KEEP_ORDER_SEL` carries a selection
+    /// separately).
     pub fn is_keep_order_flag(self) -> bool {
         matches!(
             self,
@@ -132,7 +126,6 @@ impl ExplainMarkerKind {
                 | Self::KeepOrderPseudo
                 | Self::KeepOrderDesc
                 | Self::KeepOrderPseudoDesc
-                | Self::KeepOrderPartial
         )
     }
 }
@@ -186,10 +179,6 @@ mod tests {
                 "KEEP_ORDER_PSEUDO_DESC",
                 ExplainMarkerKind::KeepOrderPseudoDesc,
             ),
-            (
-                "KEEP_ORDER_PARTIAL|1|t.a|3",
-                ExplainMarkerKind::KeepOrderPartial,
-            ),
             ("KEEP_ORDER_SEL|gt(t.a, 0)", ExplainMarkerKind::KeepOrderSel),
             ("COP_PROJ|plus(t.a, 1)", ExplainMarkerKind::CopProj),
             (
@@ -239,10 +228,6 @@ mod tests {
         assert!(ExplainMarkerKind::KeepOrder.is_keep_order_flag());
         assert!(ExplainMarkerKind::KeepOrderSel.is_keep_order_family());
         assert!(!ExplainMarkerKind::KeepOrderSel.is_keep_order_flag());
-        assert!(ExplainMarkerKind::KeepOrderPartial.is_keep_order_flag());
-        assert!(is_keep_order_marker(&bytes_expr(
-            "KEEP_ORDER_PARTIAL|0|t.a|4"
-        )));
         assert!(is_keep_order_marker(&bytes_expr("KEEP_ORDER_SEL|gt(a, 0)")));
     }
 }

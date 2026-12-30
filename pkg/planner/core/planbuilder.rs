@@ -1146,12 +1146,7 @@ impl PlanBuilder {
                         None
                     };
                     if need_sort && let Some((prefix_col, prefix_len, desc)) = partial_spec {
-                        let marker = format!(
-                            "KEEP_ORDER_PARTIAL|{}|{}|{}",
-                            if desc { 1 } else { 0 },
-                            prefix_col,
-                            prefix_len
-                        );
+                        let partial_order = (desc, prefix_col, prefix_len);
                         let off = select.offset.unwrap_or(0);
                         let count = select.limit.unwrap_or(0);
                         let fetch = off.saturating_add(count);
@@ -1192,7 +1187,7 @@ impl PlanBuilder {
                             }),
                             _ => None,
                         };
-                        let mut child = set_lookup_partial_marker(plan, marker);
+                        let mut child = set_lookup_partial_marker(plan, partial_order);
                         if let Some(filter) = hoisted_selection {
                             if let PhysicalPlan::Selection { child: inner, .. } = child {
                                 child = *inner;
@@ -60303,7 +60298,10 @@ fn lookup_full_scan_plan(plan: &PhysicalPlan) -> Option<(&str, &str)> {
     }
 }
 
-fn set_lookup_partial_marker(plan: PhysicalPlan, marker: String) -> PhysicalPlan {
+fn set_lookup_partial_marker(
+    plan: PhysicalPlan,
+    partial_order: (bool, String, i64),
+) -> PhysicalPlan {
     match plan {
         PhysicalPlan::IndexLookUpReader {
             table,
@@ -60335,8 +60333,11 @@ fn set_lookup_partial_marker(plan: PhysicalPlan, marker: String) -> PhysicalPlan
             range_scan,
             push_down,
             handle_offsets,
-            pushed: Some(bytes_info(&marker)),
-            explain_meta,
+            pushed: None,
+            explain_meta: super::physical_plans::ExplainMeta {
+                partial_order: Some(partial_order),
+                ..explain_meta
+            },
         },
         PhysicalPlan::Selection {
             child,
@@ -60345,7 +60346,7 @@ fn set_lookup_partial_marker(plan: PhysicalPlan, marker: String) -> PhysicalPlan
             filter_info,
         } => PhysicalPlan::Selection {
             filter_info,
-            child: Box::new(set_lookup_partial_marker(*child, marker)),
+            child: Box::new(set_lookup_partial_marker(*child, partial_order.clone())),
             filter,
             est_rows,
         },
@@ -60355,11 +60356,11 @@ fn set_lookup_partial_marker(plan: PhysicalPlan, marker: String) -> PhysicalPlan
             child,
         } => PhysicalPlan::Projection {
             exprs,
-            child: Box::new(set_lookup_partial_marker(*child, marker)),
+            child: Box::new(set_lookup_partial_marker(*child, partial_order.clone())),
             est_rows,
         },
         PhysicalPlan::SelectLock { child, info } => PhysicalPlan::SelectLock {
-            child: Box::new(set_lookup_partial_marker(*child, marker)),
+            child: Box::new(set_lookup_partial_marker(*child, partial_order.clone())),
             info,
         },
         PhysicalPlan::CTE {
@@ -60376,7 +60377,7 @@ fn set_lookup_partial_marker(plan: PhysicalPlan, marker: String) -> PhysicalPlan
             name,
             alias,
             columns,
-            seed: Box::new(set_lookup_partial_marker(*seed, marker)),
+            seed: Box::new(set_lookup_partial_marker(*seed, partial_order.clone())),
             recursive_plan,
             inline,
             recursive,

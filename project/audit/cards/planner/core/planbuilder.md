@@ -93,3 +93,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 c）
 
 - `limit_reader` 与有序 index-join build 不再写 `COP_LIMIT|…`/`COP_LIMIT_SEL|…` pushed 标记，改为 `IndexReader.explain_meta.cop_limit`（`CopLimitMeta::Limit`/`Selection`）；`ordered_join_build` 改读结构字段，所有 `IndexReader` 重建路径透传 `explain_meta`。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 d）
+
+- `set_lookup_partial_marker` 改为把 `(desc, prefix_col, prefix_len)` 写入 `IndexLookUpReader.explain_meta.partial_order`，不再写 `KEEP_ORDER_PARTIAL|…` Bytes 哨兵；递归改写 Selection/Projection/SelectLock/CTE 时透传。

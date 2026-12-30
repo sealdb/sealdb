@@ -9532,7 +9532,7 @@ fn emit_cop_children(
                 // An unordered range lookup whose sort keys cannot be
                 // satisfied by the build range pushes the TopN into the probe.
                 let range_probe_topn = topn_parent.filter(|_| {
-                    partial_order_marker(pushed.as_ref()).is_none()
+                    partial_order_marker(explain_meta).is_none()
                         && !range.keep_order
                         && limit_embedded.is_none()
                         && probe_selection_info
@@ -9908,7 +9908,7 @@ fn emit_cop_children(
             let limit_embedded = selection_info.as_deref().and_then(limit_build_marker);
             let limit_residual = selection_info.as_deref().and_then(limit_build_residual);
             let prefix_index = explain_meta.prefix_index;
-            let partial_marker = partial_order_marker(pushed.as_ref());
+            let partial_marker = partial_order_marker(explain_meta);
             // Spine for the IndexLookUp children: `│` continues while a Probe
             // sibling follows the Build side.
             let mut build_spine = ancestors_spine(spine, depth);
@@ -9990,6 +9990,7 @@ fn emit_cop_children(
             }
             let keep_order = keep_order_pushed(pushed.as_ref())
                 || keep_order_sel_pushed(pushed.as_ref()).is_some()
+                || partial_marker.is_some()
                 || limit_embedded.is_some();
             let info = if tid_sel.is_some() && limit_embedded.is_none() {
                 "keep order:false, stats:pseudo".to_string()
@@ -12417,24 +12418,17 @@ fn keep_order_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
         .is_some_and(ExplainMarkerKind::is_keep_order_flag)
 }
 
-/// `KEEP_ORDER_PARTIAL|<desc>|<qualified col>|<len>`: a prefix index supplying
-/// partial order for `ORDER BY … LIMIT` (root TopN finishes the truncated key).
-fn partial_order_marker(
-    pushed: Option<&sealdb_parser::ast::ExprNode>,
-) -> Option<(bool, String, i64)> {
-    let rest = bytes_marker(pushed)?.strip_prefix("KEEP_ORDER_PARTIAL|")?;
-    let mut parts = rest.splitn(3, '|');
-    let desc = parts.next()? == "1";
-    let col = parts.next()?.to_string();
-    let len = parts.next()?.parse::<i64>().ok()?;
-    Some((desc, col, len))
+/// A prefix index supplying partial order for `ORDER BY … LIMIT` (root TopN
+/// finishes the truncated key).
+fn partial_order_marker(meta: &super::physical_plans::ExplainMeta) -> Option<(bool, String, i64)> {
+    meta.partial_order.clone()
 }
 
 /// Find a partial-order marker under a root TopN's child.
 fn partial_order_from_plan(plan: &PhysicalPlan) -> Option<(String, i64)> {
     match plan {
-        PhysicalPlan::IndexLookUpReader { pushed, .. } => {
-            let (_, col, len) = partial_order_marker(pushed.as_ref())?;
+        PhysicalPlan::IndexLookUpReader { explain_meta, .. } => {
+            let (_, col, len) = partial_order_marker(explain_meta)?;
             Some((col, len))
         }
         PhysicalPlan::Selection { child, .. }
@@ -14237,7 +14231,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         PhysicalPlan::IndexLookUpReader {
             partition_access,
             selection_info,
-            pushed,
+            explain_meta,
             ..
         } => (
             "IndexLookUp".to_string(),
@@ -14248,7 +14242,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             },
             // TiDB IndexLookUp root info is empty unless a `LIMIT` was merged
             // into the reader; Build/Probe children carry the rest of the shape.
-            if partial_order_marker(pushed.as_ref()).is_some() {
+            if partial_order_marker(explain_meta).is_some() {
                 String::new()
             } else {
                 match selection_info.as_deref().and_then(limit_build_marker) {
@@ -16309,6 +16303,19 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             pushed: None,
             ..
         } => *row_count,
+        // A partial-order lookup (prefix index under root TopN) sizes like an
+        // ordered lookup: probe selection estimate, else the build card.
+        PhysicalPlan::IndexLookUpReader {
+            probe_est,
+            probe_selection_info: Some(_),
+            explain_meta,
+            ..
+        } if explain_meta.partial_order.is_some() && *probe_est > 0.0 => *probe_est,
+        PhysicalPlan::IndexLookUpReader {
+            row_count,
+            explain_meta,
+            ..
+        } if explain_meta.partial_order.is_some() => *row_count,
         // A keep-order lookup that still filters in the probe: TiDB sizes the
         // lookup by the probe `Selection` output, not by the unfiltered index
         // scan that feeds it.

@@ -118,6 +118,14 @@
 - `tests/integrationtest/src/fixtures/plan_overrides.rs`：补齐 `IndexReader.explain_meta` 构造点。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；单元测试 73/30/139 全通过；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`audit_gate.py` 通过。
 
+## 实现结果（2026-12-30，第三批 d：IndexLookUpReader 前缀部分序标记结构化）
+
+- `pkg/planner/core/physical_plans.rs`：`ExplainMeta` 新增 `partial_order: Option<(bool, String, i64)>`（`desc`、限定列名、前缀长度）。
+- `pkg/planner/core/planbuilder.rs`：`set_lookup_partial_marker` 改为写入 `explain_meta.partial_order`（`pushed: None`），不再构造 `KEEP_ORDER_PARTIAL|…` Bytes 哨兵；递归改写 Selection/Projection/SelectLock/CTE 时透传。
+- `pkg/planner/core/explain.rs`：`partial_order_marker` 读取 `ExplainMeta.partial_order` 并克隆，`partial_order_from_plan` 从 `IndexLookUpReader.explain_meta` 取列/长度；IndexLookUp 根节点不再扫描 `pushed`。
+- `pkg/planner/core/explain_marker.rs`：删除 `KEEP_ORDER_PARTIAL_PREFIX` 与 `ExplainMarkerKind::KeepOrderPartial`（现 15 变体），`is_keep_order_flag` 收敛为其余 4 个 keep-order 变体，单测同步删除该变体用例。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；单元测试 73/30/139 全通过；`./tests/integrationtest/run-tests.sh -s memory -t planner/core/partial_order_topn` → `PASS: memory=1 tikv=0 skipped=254`（修正 `est_rows`/`keep_order`/执行器 keep-order 对结构化 `partial_order` 的读取后，此前全量运行唯一失配套件通过）；`audit_gate.py` 通过。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

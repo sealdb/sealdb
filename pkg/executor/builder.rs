@@ -615,6 +615,7 @@ impl ExecutorBuilder {
                 range_scan,
                 selection_info,
                 push_down,
+                explain_meta,
                 ..
             } => {
                 let select = stmt
@@ -629,7 +630,8 @@ impl ExecutorBuilder {
                 // into one `BatchGet` (key order) unless the read must keep the
                 // index-key order (`keep order:true`) for an ORDER BY.
                 let keep_order = range_scan.as_ref().is_some_and(|range| range.keep_order)
-                    || keep_order_pushed(pushed.as_ref());
+                    || keep_order_pushed(pushed.as_ref())
+                    || explain_meta.partial_order.is_some();
                 // The reader may belong to any table of a joined SELECT (index
                 // join / applied subquery), not only the leading FROM factor.
                 let effective_select =

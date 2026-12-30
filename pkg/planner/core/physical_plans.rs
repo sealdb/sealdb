@@ -15,6 +15,10 @@ pub struct ExplainMeta {
     /// Coprocessor `Limit` pushed into an `IndexReader` (formerly the pushed
     /// `COP_LIMIT|…` / `COP_LIMIT_SEL|…` markers).
     pub cop_limit: Option<CopLimitMeta>,
+    /// Prefix index supplying partial order for `ORDER BY … LIMIT`:
+    /// `(desc, qualified column, prefix length)` (formerly the pushed
+    /// `KEEP_ORDER_PARTIAL|…` marker).
+    pub partial_order: Option<(bool, String, i64)>,
 }
 
 /// Structured form of a pushed cop `Limit` on an `IndexReader` (ADR-0014).
