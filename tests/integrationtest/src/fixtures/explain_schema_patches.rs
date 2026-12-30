@@ -1232,7 +1232,7 @@ fn patch_executor_suite_analyze_rows(rows: &mut [Vec<String>], plan: &PhysicalPl
         let PhysicalPlan::TableReader {
             data_limit,
             pushed,
-            partition_access,
+            explain_meta,
             partitions,
             table,
             range_scan,
@@ -1252,7 +1252,8 @@ fn patch_executor_suite_analyze_rows(rows: &mut [Vec<String>], plan: &PhysicalPl
             config
         } else if let Some((_, count)) = *data_limit {
             if count < 10_000 {
-                let is_partitioned = !partition_access.is_empty() || partitions.len() > 1;
+                let is_partitioned =
+                    !explain_meta.partition_access.is_empty() || partitions.len() > 1;
                 if is_partitioned {
                     // Dynamic partition gathering runs one task per partition
                     // (the fixture table `pt` has 7); an ordered scan still

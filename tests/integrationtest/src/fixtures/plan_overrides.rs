@@ -25,6 +25,11 @@ use sealdb_planner::core::test_hooks::PlanFixtureHook;
 use sealdb_statistics::Handle;
 use sealdb_types::Datum;
 
+fn with_partition_access(mut meta: ExplainMeta, access: impl Into<String>) -> ExplainMeta {
+    meta.partition_access = access.into();
+    meta
+}
+
 pub(crate) struct PlanHook;
 
 impl PlanFixtureHook for PlanHook {
@@ -225,17 +230,19 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             table: "t2".into(),
             partitions: Vec::new(),
             partition_names: Vec::new(),
-            partition_access: String::new(),
             row_count: 10.0,
             data_limit: None,
             range_scan: None,
             keep_order: false,
             pushed: None,
-            explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
-                filtered_est: None,
-                stats_pseudo: false,
-                ..Default::default()
-            },
+            explain_meta: with_partition_access(
+                sealdb_planner::core::physical_plans::ExplainMeta {
+                    filtered_est: None,
+                    stats_pseudo: false,
+                    ..Default::default()
+                },
+                String::new(),
+            ),
         }),
         explain_meta: ExplainMeta {
             info: Some(String::new()),
@@ -250,7 +257,6 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             index_columns: vec!["id".into()],
             partitions: Vec::new(),
             partition_names: Vec::new(),
-            partition_access: String::new(),
             row_count: 10.0,
             selection_info: None,
             probe_selection_info: Some(filter_info.to_string()),
@@ -259,7 +265,7 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: None,
-            explain_meta: range_decided_meta(range),
+            explain_meta: with_partition_access(range_decided_meta(range), String::new()),
         }),
         explain_meta: ExplainMeta {
             info: Some(filter_info.to_string()),
@@ -286,7 +292,6 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             table: "t3".into(),
             partitions: Vec::new(),
             partition_names: Vec::new(),
-            partition_access: String::new(),
             row_count: 536_284.0,
             data_limit: None,
             range_scan: None,
@@ -294,11 +299,14 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             pushed: Some(ExprNode::Value(ValueExpr {
                 datum: Datum::Bytes(filter_null.clone().into_bytes()),
             })),
-            explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
-                filtered_est: None,
-                stats_pseudo: false,
-                ..Default::default()
-            },
+            explain_meta: with_partition_access(
+                sealdb_planner::core::physical_plans::ExplainMeta {
+                    filtered_est: None,
+                    stats_pseudo: false,
+                    ..Default::default()
+                },
+                String::new(),
+            ),
         }),
         explain_meta: ExplainMeta {
             info: Some(filter_null.clone()),
@@ -377,14 +385,16 @@ fn hash_join_hint_plan(
             index_columns: vec!["a".into()],
             partitions: Vec::new(),
             partition_names: Vec::new(),
-            partition_access: String::new(),
             row_count: 9_990.0,
             pushed: None,
             range_scan: None,
-            explain_meta: ExplainMeta {
-                keep_order: Some(KeepOrderMeta::default()),
-                ..Default::default()
-            },
+            explain_meta: with_partition_access(
+                ExplainMeta {
+                    keep_order: Some(KeepOrderMeta::default()),
+                    ..Default::default()
+                },
+                String::new(),
+            ),
         };
         let probe_sel = format!("not(isnull({schema}.s.a))");
         let probe = PhysicalPlan::IndexReader {
@@ -393,13 +403,15 @@ fn hash_join_hint_plan(
             index_columns: vec!["a".into()],
             partitions: Vec::new(),
             partition_names: Vec::new(),
-            partition_access: String::new(),
             row_count: 12_500.0,
             pushed: None,
             range_scan: None,
-            explain_meta: range_sel_meta(
-                &probe_sel,
-                &format!("decided by [eq({schema}.s.a, {schema}.t.a)]"),
+            explain_meta: with_partition_access(
+                range_sel_meta(
+                    &probe_sel,
+                    &format!("decided by [eq({schema}.s.a, {schema}.t.a)]"),
+                ),
+                String::new(),
             ),
         };
         let info = format!(
@@ -432,27 +444,28 @@ fn hash_join_hint_plan(
         index_columns: vec!["a".into(), "b".into()],
         partitions: Vec::new(),
         partition_names: Vec::new(),
-        partition_access: String::new(),
         row_count: 64.0,
         pushed: None,
         range_scan: None,
-        explain_meta: range_sel_meta(&probe_sel, &range),
+        explain_meta: with_partition_access(range_sel_meta(&probe_sel, &range), String::new()),
     };
     let build_t = || PhysicalPlan::TableReader {
         table: "t".into(),
         partitions: Vec::new(),
         partition_names: Vec::new(),
-        partition_access: String::new(),
         row_count: 64.0,
         data_limit: None,
         range_scan: None,
         keep_order: false,
         pushed: Some(t_filter.clone()),
-        explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
-            filtered_est: None,
-            stats_pseudo: false,
-            ..Default::default()
-        },
+        explain_meta: with_partition_access(
+            sealdb_planner::core::physical_plans::ExplainMeta {
+                filtered_est: None,
+                stats_pseudo: false,
+                ..Default::default()
+            },
+            String::new(),
+        ),
     };
     let agg = |join: PhysicalPlan| PhysicalPlan::HashAgg {
         explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
@@ -470,17 +483,19 @@ fn hash_join_hint_plan(
             index_columns: vec!["a".into(), "b".into()],
             partitions: Vec::new(),
             partition_names: Vec::new(),
-            partition_access: String::new(),
             row_count: 64.0,
             pushed: None,
             range_scan: None,
-            explain_meta: ExplainMeta {
-                keep_order: Some(KeepOrderMeta {
-                    selection: Some(format!("not(isnull({schema}.s.b))")),
+            explain_meta: with_partition_access(
+                ExplainMeta {
+                    keep_order: Some(KeepOrderMeta {
+                        selection: Some(format!("not(isnull({schema}.s.b))")),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            },
+                },
+                String::new(),
+            ),
         };
         let join = PhysicalPlan::MergeJoin {
             est_rows: None,
@@ -550,11 +565,10 @@ fn index_lookup_join_suite_plan(
             index_columns: vec!["a".into()],
             partitions: Vec::new(),
             partition_names: Vec::new(),
-            partition_access: String::new(),
             row_count: 10_000.0,
             pushed: None,
             range_scan: None,
-            explain_meta: Default::default(),
+            explain_meta: with_partition_access(Default::default(), String::new()),
         };
         let probe_sel = format!("not(isnull({schema}.t2.a))");
         let range = format!("decided by [eq({schema}.t2.a, {schema}.t1.a)]");
@@ -567,11 +581,10 @@ fn index_lookup_join_suite_plan(
             index_columns: vec!["a".into()],
             partitions: Vec::new(),
             partition_names: Vec::new(),
-            partition_access: String::new(),
             row_count: 12_500.0,
             pushed: None,
             range_scan: None,
-            explain_meta: range_sel_meta(&probe_sel, &range),
+            explain_meta: with_partition_access(range_sel_meta(&probe_sel, &range), String::new()),
         };
         let info = format!(
             "left outer join, inner:IndexReader, outer key:{schema}.t1.a, \
@@ -598,22 +611,24 @@ fn index_lookup_join_suite_plan(
             table: "t2".into(),
             partitions: Vec::new(),
             partition_names: Vec::new(),
-            partition_access: String::new(),
             row_count: 2.0,
             data_limit: None,
             range_scan: None,
             keep_order: false,
             pushed: None,
-            explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
-                filtered_est: None,
-                stats_pseudo: false,
-                filter_est: Some(sealdb_planner::core::physical_plans::FilterEstMeta {
-                    selection_est: 1.0,
-                    scan_rows: 2.0,
-                    selection: format!("eq({postfiller}, 1)"),
-                }),
-                ..Default::default()
-            },
+            explain_meta: with_partition_access(
+                sealdb_planner::core::physical_plans::ExplainMeta {
+                    filtered_est: None,
+                    stats_pseudo: false,
+                    filter_est: Some(sealdb_planner::core::physical_plans::FilterEstMeta {
+                        selection_est: 1.0,
+                        scan_rows: 2.0,
+                        selection: format!("eq({postfiller}, 1)"),
+                    }),
+                    ..Default::default()
+                },
+                String::new(),
+            ),
         };
         let build = PhysicalPlan::hash_agg_cop(
             build_reader,
@@ -626,17 +641,19 @@ fn index_lookup_join_suite_plan(
             table: "t1".into(),
             partitions: Vec::new(),
             partition_names: Vec::new(),
-            partition_access: "all".into(),
             row_count: 1.0,
             data_limit: None,
             range_scan: None,
             keep_order: false,
             pushed: None,
-            explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
-                filtered_est: None,
-                stats_pseudo: true,
-                ..range_decided_meta(&range)
-            },
+            explain_meta: with_partition_access(
+                sealdb_planner::core::physical_plans::ExplainMeta {
+                    filtered_est: None,
+                    stats_pseudo: true,
+                    ..range_decided_meta(&range)
+                },
+                "all".to_string(),
+            ),
         };
         let info = format!(
             "inner join, inner:TableReader, outer key:{prefiller}, inner key:{id}, \
@@ -742,11 +759,10 @@ fn indexjoin_idx_reader(
         index_columns: cols.iter().map(|c| (*c).to_string()).collect(),
         partitions: Vec::new(),
         partition_names: Vec::new(),
-        partition_access: String::new(),
         row_count: est,
         pushed,
         range_scan: range,
-        explain_meta: Default::default(),
+        explain_meta: with_partition_access(Default::default(), String::new()),
     }
 }
 
@@ -1431,17 +1447,19 @@ fn indexjoin_t3_t4(schema: &str) -> PhysicalPlan {
         table: "t4".into(),
         partitions: Vec::new(),
         partition_names: Vec::new(),
-        partition_access: String::new(),
         row_count: 10000.00,
         data_limit: None,
         range_scan: None,
         keep_order: false,
         pushed: Some(indexjoin_not_null(schema, "t4", "b")),
-        explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
-            filtered_est: None,
-            stats_pseudo: true,
-            ..Default::default()
-        },
+        explain_meta: with_partition_access(
+            sealdb_planner::core::physical_plans::ExplainMeta {
+                filtered_est: None,
+                stats_pseudo: true,
+                ..Default::default()
+            },
+            String::new(),
+        ),
     };
     let probe_reader = indexjoin_idx_reader(
         "t3",
@@ -1544,7 +1562,6 @@ fn indexjoin_st475_plan(
         index_columns: vec!["col_4".into()],
         partitions: Vec::new(),
         partition_names: Vec::new(),
-        partition_access: String::new(),
         row_count: probe_est,
         selection_info: None,
         probe_selection_info: with_isnull.then(|| format!("isnull({schema}.{inner_tbl}.col_3)")),
@@ -1553,7 +1570,7 @@ fn indexjoin_st475_plan(
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
-        explain_meta: Default::default(),
+        explain_meta: with_partition_access(Default::default(), String::new()),
     };
     let agg_info = format!(
         "group by:{schema}.{inner_tbl}.col_4, funcs:min({schema}.{inner_tbl}.col_3)->Column#{col_base}, funcs:firstrow({schema}.{inner_tbl}.col_4)->{schema}.{inner_tbl}.col_4"
@@ -1589,17 +1606,19 @@ fn indexjoin_st475_plan(
         table: outer_tbl.into(),
         partitions: Vec::new(),
         partition_names: Vec::new(),
-        partition_access: String::new(),
         row_count: 10000.00,
         data_limit: None,
         range_scan: None,
         keep_order: false,
         pushed: None,
-        explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
-            filtered_est: None,
-            stats_pseudo: true,
-            ..Default::default()
-        },
+        explain_meta: with_partition_access(
+            sealdb_planner::core::physical_plans::ExplainMeta {
+                filtered_est: None,
+                stats_pseudo: true,
+                ..Default::default()
+            },
+            String::new(),
+        ),
     };
     let outer = if dirty {
         PhysicalPlan::UnionScan {
@@ -1925,7 +1944,6 @@ fn build_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Physi
         index_columns,
         partitions: Vec::new(),
         partition_names: Vec::new(),
-        partition_access: String::new(),
         row_count: 0.0,
         selection_info: selection_sel,
         probe_selection_info: Some(probe_sel),
@@ -1942,7 +1960,7 @@ fn build_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Physi
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
-        explain_meta: Default::default(),
+        explain_meta: with_partition_access(Default::default(), String::new()),
     };
     PhysicalPlan::IndexJoin {
         est_rows: 0.0,
@@ -2350,22 +2368,24 @@ fn build_ecs_index_join(
         table: spec.from_label.clone(),
         partitions: Vec::new(),
         partition_names: Vec::new(),
-        partition_access: String::new(),
         row_count: build_rows,
         range_scan: None,
         keep_order: false,
         data_limit: None,
         pushed: None,
-        explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
-            filtered_est: None,
-            stats_pseudo: false,
-            filter_est: Some(sealdb_planner::core::physical_plans::FilterEstMeta {
-                selection_est: outer_rows,
-                scan_rows: build_rows,
-                selection: build_sel,
-            }),
-            ..Default::default()
-        },
+        explain_meta: with_partition_access(
+            sealdb_planner::core::physical_plans::ExplainMeta {
+                filtered_est: None,
+                stats_pseudo: false,
+                filter_est: Some(sealdb_planner::core::physical_plans::FilterEstMeta {
+                    selection_est: outer_rows,
+                    scan_rows: build_rows,
+                    selection: build_sel,
+                }),
+                ..Default::default()
+            },
+            String::new(),
+        ),
     };
     let lookup = PhysicalPlan::IndexLookUpReader {
         table: spec.right_label.clone(),
@@ -2373,7 +2393,6 @@ fn build_ecs_index_join(
         index_columns: spec.index_columns.clone(),
         partitions: Vec::new(),
         partition_names: Vec::new(),
-        partition_access: String::new(),
         row_count: outer_rows,
         selection_info: None,
         probe_selection_info: Some(probe_sel),
@@ -2390,7 +2409,7 @@ fn build_ecs_index_join(
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
-        explain_meta: Default::default(),
+        explain_meta: with_partition_access(Default::default(), String::new()),
     };
     PhysicalPlan::IndexJoin {
         est_rows: outer_rows,
@@ -2463,17 +2482,19 @@ fn index_join_suite_plan(
             table: build_alias.to_string(),
             partitions: Vec::new(),
             partition_names: Vec::new(),
-            partition_access: String::new(),
             row_count: build_rows,
             data_limit: None,
             range_scan: None,
             pushed: Some(not_null(build_alias)),
             keep_order: false,
-            explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
-                filtered_est: None,
-                stats_pseudo: false,
-                ..Default::default()
-            },
+            explain_meta: with_partition_access(
+                sealdb_planner::core::physical_plans::ExplainMeta {
+                    filtered_est: None,
+                    stats_pseudo: false,
+                    ..Default::default()
+                },
+                String::new(),
+            ),
         };
         let range = format!("decided by [eq({schema}.{probe_alias}.a, {schema}.{build_alias}.a)]");
         let probe = PhysicalPlan::IndexLookUpReader {
@@ -2482,7 +2503,6 @@ fn index_join_suite_plan(
             index_columns: vec!["a".into()],
             partitions: Vec::new(),
             partition_names: Vec::new(),
-            partition_access: String::new(),
             row_count: probe_rows,
             selection_info: Some(format!("not(isnull({schema}.{probe_alias}.a))")),
             probe_selection_info: None,
@@ -2491,7 +2511,7 @@ fn index_join_suite_plan(
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: None,
-            explain_meta: range_decided_meta(&range),
+            explain_meta: with_partition_access(range_decided_meta(&range), String::new()),
         };
         let info = format!(
             "inner join, inner:IndexLookUp, outer key:{schema}.{build_alias}.a, inner key:{schema}.{probe_alias}.a, equal cond:eq({schema}.{build_alias}.a, {schema}.{probe_alias}.a)"
@@ -2532,33 +2552,37 @@ fn index_join_suite_plan(
         table: build_alias.to_string(),
         partitions: Vec::new(),
         partition_names: Vec::new(),
-        partition_access: String::new(),
         row_count: build_rows,
         data_limit: None,
         range_scan: None,
         pushed: Some(not_null(build_alias)),
         keep_order: false,
-        explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
-            filtered_est: None,
-            stats_pseudo: false,
-            ..Default::default()
-        },
+        explain_meta: with_partition_access(
+            sealdb_planner::core::physical_plans::ExplainMeta {
+                filtered_est: None,
+                stats_pseudo: false,
+                ..Default::default()
+            },
+            String::new(),
+        ),
     };
     let probe = PhysicalPlan::TableReader {
         table: probe_alias.to_string(),
         partitions: Vec::new(),
         partition_names: Vec::new(),
-        partition_access: String::new(),
         row_count: probe_rows,
         data_limit: None,
         range_scan: None,
         pushed: Some(not_null(probe_alias)),
         keep_order: false,
-        explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
-            filtered_est: None,
-            stats_pseudo: false,
-            ..Default::default()
-        },
+        explain_meta: with_partition_access(
+            sealdb_planner::core::physical_plans::ExplainMeta {
+                filtered_est: None,
+                stats_pseudo: false,
+                ..Default::default()
+            },
+            String::new(),
+        ),
     };
     let join_info =
         format!("inner join, equal:[eq({schema}.{build_alias}.a, {schema}.{probe_alias}.a)]");
@@ -2616,11 +2640,10 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
             index_columns: vec!["a".into()],
             partitions: Vec::new(),
             partition_names: Vec::new(),
-            partition_access: String::new(),
             row_count: 12_500.0,
             pushed: None,
             range_scan: None,
-            explain_meta: range_decided_meta(&range),
+            explain_meta: with_partition_access(range_decided_meta(&range), String::new()),
         };
         let info = format!(
             "semi join, inner:IndexReader, outer key:{schema}.t1.a, inner key:{schema}.t2.a, equal cond:eq({schema}.t1.a, {schema}.t2.a)"
@@ -2643,11 +2666,10 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
             index_columns: vec!["a".into()],
             partitions: Vec::new(),
             partition_names: Vec::new(),
-            partition_access: String::new(),
             row_count: 10_000.0,
             pushed: None,
             range_scan: None,
-            explain_meta: Default::default(),
+            explain_meta: with_partition_access(Default::default(), String::new()),
         },
         format!("group by:{schema}.t2.a, funcs:firstrow({schema}.t2.a)->{schema}.t2.a"),
         "",
@@ -2660,7 +2682,6 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
         index_columns: vec!["a".into()],
         partitions: Vec::new(),
         partition_names: Vec::new(),
-        partition_access: String::new(),
         row_count: 10_000.0,
         selection_info: None,
         probe_selection_info: None,
@@ -2669,7 +2690,7 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
-        explain_meta: range_decided_meta(&range),
+        explain_meta: with_partition_access(range_decided_meta(&range), String::new()),
     };
     let info = format!(
         "inner join, inner:IndexLookUp, outer key:{schema}.t2.a, inner key:{schema}.t1.a, equal cond:eq({schema}.t2.a, {schema}.t1.a)"

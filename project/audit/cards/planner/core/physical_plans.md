@@ -169,3 +169,8 @@
 ### 第四批 j：`TableReader.filter_est` 迁入 `ExplainMeta.filtered_est`（2026-12-31）
 
 - `TableReader` 删除执行展示字段 `filter_est: Option<f64>`，改由 `ExplainMeta.filtered_est` 承载（与手算 cop Selection 的 `ExplainMeta.filter_est: Option<FilterEstMeta>` 分离）；`Serialize` 不再输出该字段；构造、缩放、模式匹配与夹具同步迁移。
+
+### 第四批 k：reader `partition_access` 迁入 `ExplainMeta`（2026-12-31）
+
+- `TableReader`/`IndexLookUpReader`/`IndexReader`/`IndexMerge` 删除执行展示字段 `partition_access: String`，改由 `ExplainMeta.partition_access` 承载；`IndexMerge` 新增 `#[serde(skip)] explain_meta: ExplainMeta`，`Serialize` 不再输出该字段。
+- 构造、规则重建、模式匹配与 EXPLAIN/access 渲染统一读写侧车；shaped 夹具（`plan_overrides.rs`）与 EXPLAIN schema patch（`explain_schema_patches.rs`）同步迁移。

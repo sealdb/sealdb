@@ -96,6 +96,11 @@ pub struct ExplainMeta {
     /// Distinct from [`ExplainMeta::filter_est`], which carries hand-computed
     /// cop Selection metadata.
     pub filtered_est: Option<f64>,
+    /// TiDB `partition:all` / `partition:pN` access label printed on the
+    /// reader's EXPLAIN access object (`all` / `p1,p2`; empty = omit).
+    /// Formerly `partition_access` on `TableReader`, `IndexLookUpReader`,
+    /// `IndexReader`, and `IndexMerge`.
+    pub partition_access: String,
 }
 
 /// Structured `DATA_LIMIT_SEL|<selection>|<scan rows>` metadata for a
@@ -429,8 +434,6 @@ pub enum PhysicalPlan {
         partitions: Vec<i64>,
         /// Static EXPLAIN names on TableFullScan (`partition:p2`).
         partition_names: Vec<String>,
-        /// Dynamic EXPLAIN access on TableReader (`all` / `p1,p2`). Empty = omit.
-        partition_access: String,
         /// Scan cardinality (pseudo 10000 or analyzed count).
         row_count: f64,
         /// EXPLAIN-only handle range (`[lo,hi]`) when a clustered PK scan was
@@ -539,9 +542,6 @@ pub enum PhysicalPlan {
         /// Partition names read by this lookup (`partition:p0` in EXPLAIN).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         partition_names: Vec<String>,
-        /// TiDB `partition:all` / `partition:p0` label for a GLOBAL index read.
-        #[serde(default)]
-        partition_access: String,
         /// Analyzed / pseudo cardinality for EXPLAIN estRows.
         row_count: f64,
         /// When set, EXPLAIN Selection(Build) wraps IndexRangeScan.
@@ -578,9 +578,6 @@ pub enum PhysicalPlan {
         /// Partition names read by this index reader (`partition:p0` in EXPLAIN).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         partition_names: Vec<String>,
-        /// TiDB `partition:all` / `partition:p0` label for a GLOBAL index read.
-        #[serde(default)]
-        partition_access: String,
         /// Analyzed / pseudo cardinality for EXPLAIN estRows.
         row_count: f64,
         #[serde(skip)]
@@ -640,10 +637,10 @@ pub enum PhysicalPlan {
         /// `ORDER BY <order_column> DESC`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         order_desc: bool,
-        /// TiDB `partition:all` / `partition:pN` label: a partitioned table's
-        /// merge still names the partitions its arms scan.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        partition_access: String,
+        /// Structured EXPLAIN-only metadata (ADR-0014): `partition_access`
+        /// carries the TiDB `partition:all` / `partition:pN` label.
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     Selection {
         child: Box<PhysicalPlan>,
@@ -1221,7 +1218,6 @@ impl PhysicalPlan {
             table: table.into(),
             partitions,
             partition_names: Vec::new(),
-            partition_access: String::new(),
             row_count: 10_000.0,
             data_limit: None,
             range_scan: None,
@@ -1230,6 +1226,7 @@ impl PhysicalPlan {
             explain_meta: ExplainMeta {
                 filtered_est: None,
                 stats_pseudo: true,
+                partition_access: String::new(),
                 ..Default::default()
             },
         }
@@ -1247,7 +1244,6 @@ impl PhysicalPlan {
             table: table.into(),
             partitions,
             partition_names,
-            partition_access: partition_access.into(),
             row_count,
             data_limit: None,
             range_scan: None,
@@ -1256,6 +1252,7 @@ impl PhysicalPlan {
             explain_meta: ExplainMeta {
                 filtered_est: None,
                 stats_pseudo,
+                partition_access: partition_access.into(),
                 ..Default::default()
             },
         }

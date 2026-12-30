@@ -624,11 +624,14 @@ fn null_aware_covering_build(
         table,
         partitions,
         partition_names,
-        partition_access,
+
         row_count,
         pushed: None,
         range_scan: None,
         data_limit: None,
+        explain_meta: ExplainMeta {
+            partition_access, ..
+        },
         ..
     } = right
     else {
@@ -660,11 +663,14 @@ fn null_aware_covering_build(
         index_columns: super::planbuilder::index_key_column_names(info, index),
         partitions: Vec::new(),
         partition_names: Vec::new(),
-        partition_access: partition_access.clone(),
+
         row_count: *row_count,
         pushed: None,
         range_scan: None,
-        explain_meta: Default::default(),
+        explain_meta: ExplainMeta {
+            partition_access: partition_access.clone(),
+            ..Default::default()
+        },
     })
 }
 
@@ -917,11 +923,14 @@ fn natural_index_merge_spec_join(
         index_columns: super::planbuilder::index_key_column_names(right_info, index),
         partitions: Vec::new(),
         partition_names: Vec::new(),
-        partition_access: String::new(),
+
         row_count: scan_rows,
         pushed: None,
         range_scan: None,
-        explain_meta: Default::default(),
+        explain_meta: ExplainMeta {
+            partition_access: String::new(),
+            ..Default::default()
+        },
     };
     let col = ExprNode::Column(ColumnNameExpr {
         schema: None,
@@ -961,13 +970,14 @@ fn clean_ordered_handle_reader(plan: &PhysicalPlan) -> Option<PhysicalPlan> {
         table,
         partitions,
         partition_names,
-        partition_access,
+
         row_count,
         data_limit,
         range_scan,
         pushed,
         explain_meta:
             ExplainMeta {
+                partition_access,
                 filtered_est: filter_est,
                 stats_pseudo,
                 ..
@@ -994,13 +1004,14 @@ fn clean_ordered_handle_reader(plan: &PhysicalPlan) -> Option<PhysicalPlan> {
         table: table.clone(),
         partitions: partitions.clone(),
         partition_names: partition_names.clone(),
-        partition_access: partition_access.clone(),
+
         row_count: *row_count,
         data_limit: *data_limit,
         range_scan: range_scan.clone(),
         keep_order: true,
         pushed: None,
         explain_meta: ExplainMeta {
+            partition_access: partition_access.clone(),
             filtered_est: *filter_est,
             stats_pseudo: *stats_pseudo,
             ..Default::default()
@@ -1379,21 +1390,27 @@ fn build_nonrecursive_all_probe(
                 table,
                 partitions,
                 partition_names,
-                partition_access,
+
                 row_count,
-                explain_meta: ExplainMeta { stats_pseudo, .. },
+                explain_meta:
+                    ExplainMeta {
+                        partition_access,
+                        stats_pseudo,
+                        ..
+                    },
                 ..
             } => PhysicalPlan::TableReader {
                 table,
                 partitions,
                 partition_names,
-                partition_access,
+
                 row_count,
                 data_limit: None,
                 range_scan: None,
                 keep_order: false,
                 pushed: Some(sel.clone()),
                 explain_meta: ExplainMeta {
+                    partition_access,
                     filtered_est: None,
                     stats_pseudo,
                     ..Default::default()
@@ -1541,7 +1558,7 @@ fn build_recursive_arm_plan(
         table: "CTE_0".to_string(),
         partitions: Vec::new(),
         partition_names: Vec::new(),
-        partition_access: String::new(),
+
         // `LogicalCTETable` reuses the seed statistics (`SeedStat`), so the
         // self-scan starts from the seed's row count.
         row_count: seed_rows.max(1.0),
@@ -1550,6 +1567,7 @@ fn build_recursive_arm_plan(
         pushed: None,
         keep_order: false,
         explain_meta: ExplainMeta {
+            partition_access: String::new(),
             filtered_est: None,
             stats_pseudo: true,
             ..Default::default()
@@ -2994,7 +3012,7 @@ fn with_scan_count(plan: PhysicalPlan, count: Option<f64>) -> PhysicalPlan {
             table,
             partitions,
             partition_names,
-            partition_access,
+
             row_count,
             data_limit,
             range_scan,
@@ -3006,25 +3024,29 @@ fn with_scan_count(plan: PhysicalPlan, count: Option<f64>) -> PhysicalPlan {
                     stats_pseudo,
                     ..
                 },
-        } => P::TableReader {
-            table,
-            partitions,
-            partition_names,
-            partition_access,
-            row_count: count.unwrap_or(row_count),
-            data_limit,
-            range_scan,
-            pushed,
-            keep_order,
-            explain_meta: ExplainMeta {
-                filtered_est: filter_est,
-                stats_pseudo: match count {
-                    Some(_) => false,
-                    None => stats_pseudo,
+        } => {
+            let partition_access = explain_meta.partition_access.clone();
+            P::TableReader {
+                table,
+                partitions,
+                partition_names,
+
+                row_count: count.unwrap_or(row_count),
+                data_limit,
+                range_scan,
+                pushed,
+                keep_order,
+                explain_meta: ExplainMeta {
+                    partition_access,
+                    filtered_est: filter_est,
+                    stats_pseudo: match count {
+                        Some(_) => false,
+                        None => stats_pseudo,
+                    },
+                    ..explain_meta
                 },
-                ..explain_meta
-            },
-        },
+            }
+        }
         P::Selection {
             child,
             filter,
@@ -3120,13 +3142,14 @@ fn push_isnull_filter(plan: PhysicalPlan, filter: ExprNode) -> PhysicalPlan {
             table,
             partitions,
             partition_names,
-            partition_access,
+
             row_count,
             data_limit,
             range_scan,
             pushed,
             explain_meta:
                 ExplainMeta {
+                    partition_access,
                     filtered_est: filter_est,
                     stats_pseudo,
                     ..
@@ -3136,7 +3159,7 @@ fn push_isnull_filter(plan: PhysicalPlan, filter: ExprNode) -> PhysicalPlan {
             table,
             partitions,
             partition_names,
-            partition_access,
+
             row_count,
             data_limit,
             range_scan,
@@ -3146,6 +3169,7 @@ fn push_isnull_filter(plan: PhysicalPlan, filter: ExprNode) -> PhysicalPlan {
                 None => Some(filter),
             },
             explain_meta: ExplainMeta {
+                partition_access,
                 filtered_est: filter_est,
                 stats_pseudo,
                 ..Default::default()

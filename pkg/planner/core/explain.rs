@@ -4670,9 +4670,11 @@ fn cop_projection_pending() -> Option<String> {
 fn plan_reads_pinned_global_index(plan: &PhysicalPlan) -> bool {
     match plan {
         PhysicalPlan::IndexReader {
-            partition_access,
             pushed,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    partition_access, ..
+                },
             ..
         } => {
             reader_pins_global_partition(partition_access, pushed.as_ref(), None, explain_meta)
@@ -4680,10 +4682,12 @@ fn plan_reads_pinned_global_index(plan: &PhysicalPlan) -> bool {
                 || explain_meta.tid_sel_info.is_some()
         }
         PhysicalPlan::IndexLookUpReader {
-            partition_access,
             selection_info,
             pushed,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    partition_access, ..
+                },
             ..
         } => {
             reader_pins_global_partition(
@@ -4695,8 +4699,10 @@ fn plan_reads_pinned_global_index(plan: &PhysicalPlan) -> bool {
                 || explain_meta.tid_sel_info.is_some()
         }
         PhysicalPlan::IndexMerge {
-            partition_access,
             paths,
+            explain_meta: ExplainMeta {
+                partition_access, ..
+            },
             ..
         } => {
             pinned_global_access(partition_access)
@@ -8607,10 +8613,13 @@ fn emit_cop_children(
             partitions,
             partition_names,
             row_count,
-            partition_access,
+
             pushed,
             range_scan,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    partition_access, ..
+                },
         } => {
             // Prefer static partition names (`partition:p0`); fall back to raw
             // ids only when names were never filled. GLOBAL `partition_access`
@@ -9444,7 +9453,7 @@ fn emit_cop_children(
             index_columns,
             partitions,
             partition_names,
-            partition_access,
+
             row_count,
             selection_info,
             probe_selection_info,
@@ -9453,7 +9462,10 @@ fn emit_cop_children(
             push_down,
             handle_offsets,
             pushed,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    partition_access, ..
+                },
         } => {
             if *push_down {
                 return push_index_lookup_pushdown_cop(
@@ -14181,10 +14193,13 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         PhysicalPlan::Delete { .. } => ("Delete".to_string(), String::new(), "N/A".to_string()),
         PhysicalPlan::TableReader {
             pushed,
-            partition_access,
+
             range_scan,
             data_limit,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    partition_access, ..
+                },
             ..
         } => (
             "TableReader".to_string(),
@@ -14324,9 +14339,11 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             ),
         ),
         PhysicalPlan::IndexLookUpReader {
-            partition_access,
             selection_info,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    partition_access, ..
+                },
             ..
         } => (
             "IndexLookUp".to_string(),
@@ -14349,12 +14366,14 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             },
         ),
         PhysicalPlan::IndexReader {
-            partition_access,
             index_columns,
             pushed,
             range_scan,
             row_count,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    partition_access, ..
+                },
             ..
         } => (
             "IndexReader".to_string(),
@@ -14405,7 +14424,10 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         PhysicalPlan::IndexMerge {
             intersection,
             limit,
-            partition_access,
+
+            explain_meta: ExplainMeta {
+                partition_access, ..
+            },
             ..
         } => {
             let kind = if *intersection {
@@ -15987,25 +16009,31 @@ pub fn set_filter_est(plan: &PhysicalPlan, est: f64) -> Option<PhysicalPlan> {
             table,
             partitions,
             partition_names,
-            partition_access,
+
             row_count,
             range_scan,
             keep_order,
             data_limit,
             pushed,
-            explain_meta: ExplainMeta { stats_pseudo, .. },
+            explain_meta:
+                ExplainMeta {
+                    partition_access,
+                    stats_pseudo,
+                    ..
+                },
             ..
         } => Some(PhysicalPlan::TableReader {
             table: table.clone(),
             partitions: partitions.clone(),
             partition_names: partition_names.clone(),
-            partition_access: partition_access.clone(),
+
             row_count: *row_count,
             range_scan: range_scan.clone(),
             keep_order: *keep_order,
             data_limit: *data_limit,
             pushed: pushed.clone(),
             explain_meta: ExplainMeta {
+                partition_access: partition_access.clone(),
                 filtered_est: Some(est),
                 stats_pseudo: *stats_pseudo,
                 ..Default::default()

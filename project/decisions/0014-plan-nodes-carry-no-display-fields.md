@@ -284,6 +284,14 @@
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 72、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 - **未完成（保持 open）**：`TableReader`/`IndexReader` 其余 EXPLAIN 字段（`partition_access`/`range_scan`/`data_limit`）、`IndexScanRange`/`IndexMergePath` 展示字段与 `pushed` 残留仍待迁移。
 
+## 实现结果（2026-12-31，第四批 k：reader `partition_access` 迁入 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：`TableReader`/`IndexLookUpReader`/`IndexReader`/`IndexMerge` 移除执行字段 `partition_access: String`，改由 `ExplainMeta.partition_access: String` 承载；`IndexMerge` 新增 `#[serde(skip)] explain_meta: ExplainMeta`，`Serialize` 不再输出该展示字段。
+- `pkg/planner/core/planbuilder.rs`、`pkg/planner/core/rule_having_push_down.rs`、`pkg/planner/core/rule_inject_extra_projection.rs`、`pkg/planner/core/rule_predicate_push_down.rs`、`pkg/planner/core/rule_semi_join.rs`、`pkg/planner/core/window.rs`、`pkg/planner/core/explain.rs`：所有 reader 构造、模式匹配、重建与 EXPLAIN/access 渲染统一改为读写 `explain_meta.partition_access`；匹配臂保留局部 `partition_access` 绑定以维持原独立字段语义。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`、`tests/integrationtest/src/fixtures/explain_schema_patches.rs`：shaped 夹具构造与 EXPLAIN schema patch 读取同步迁移至 `explain_meta.partition_access`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 72、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+- **未完成（保持 open）**：`TableReader`/`IndexReader` 其余展示字段（`range_scan`/`data_limit`）、`IndexScanRange`/`IndexMergePath` 展示字段与 `pushed` 残留仍待迁移。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

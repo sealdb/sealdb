@@ -991,15 +991,20 @@ fn set_reader_filtered_est(plan: PhysicalPlan, below_est: f64) -> PhysicalPlan {
             table,
             partitions,
             partition_names,
-            partition_access,
+
             pushed,
-            explain_meta: ExplainMeta { stats_pseudo, .. },
+            explain_meta:
+                ExplainMeta {
+                    partition_access,
+                    stats_pseudo,
+                    ..
+                },
             ..
         } => PhysicalPlan::TableReader {
             table,
             partitions,
             partition_names,
-            partition_access,
+
             // Negative marker: -below_est means "use |row_count| as filtered est;
             // scan est is still 10000 when stats_pseudo".
             row_count: -below_est,
@@ -1008,6 +1013,7 @@ fn set_reader_filtered_est(plan: PhysicalPlan, below_est: f64) -> PhysicalPlan {
             keep_order: false,
             pushed,
             explain_meta: ExplainMeta {
+                partition_access,
                 filtered_est: None,
                 stats_pseudo,
                 ..Default::default()

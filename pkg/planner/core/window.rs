@@ -961,11 +961,14 @@ fn index_reader(
         index_columns,
         partitions: partitions.to_vec(),
         partition_names: Vec::new(),
-        partition_access: String::new(),
+
         row_count,
         pushed,
         range_scan: None,
-        explain_meta: Default::default(),
+        explain_meta: ExplainMeta {
+            partition_access: String::new(),
+            ..Default::default()
+        },
     }
 }
 

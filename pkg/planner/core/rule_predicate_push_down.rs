@@ -167,13 +167,14 @@ fn push_into(
             table,
             partitions,
             partition_names,
-            partition_access,
+
             row_count,
             data_limit,
             range_scan,
             pushed,
             explain_meta:
                 ExplainMeta {
+                    partition_access,
                     filtered_est: filter_est,
                     stats_pseudo,
                     ..
@@ -454,7 +455,7 @@ fn push_into(
                     table,
                     partitions,
                     partition_names,
-                    partition_access,
+
                     row_count,
                     data_limit,
                     // Newer conjuncts first (TiDB: pushed ON/like before view WHERE).
@@ -462,6 +463,7 @@ fn push_into(
                     keep_order: false,
                     pushed,
                     explain_meta: ExplainMeta {
+                        partition_access,
                         filtered_est: filter_est,
                         stats_pseudo,
                         ..Default::default()
@@ -535,7 +537,7 @@ fn push_into(
             index_columns,
             partitions,
             partition_names,
-            partition_access,
+
             row_count,
             selection_info,
             probe_selection_info,
@@ -543,6 +545,9 @@ fn push_into(
             handle_offsets,
             pushed,
             range_scan,
+            explain_meta: ExplainMeta {
+                partition_access, ..
+            },
             ..
         } => {
             // `c BETWEEN T::MIN AND T::MAX` covers the whole domain of a NOT
@@ -995,7 +1000,7 @@ fn push_into(
                     index_columns,
                     partitions,
                     partition_names,
-                    partition_access,
+
                     row_count,
                     selection_info,
                     probe_selection_info,
@@ -1020,7 +1025,10 @@ fn push_into(
                                 .collect(),
                         ),
                     ),
-                    explain_meta: Default::default(),
+                    explain_meta: ExplainMeta {
+                        partition_access,
+                        ..Default::default()
+                    },
                 },
                 residual,
             )
@@ -1031,12 +1039,13 @@ fn push_into(
             index_columns,
             partitions,
             partition_names,
-            partition_access,
+
             row_count,
             pushed,
             range_scan,
-            mut explain_meta,
+            explain_meta: mut explain_meta @ ExplainMeta { .. },
         } => {
+            let partition_access = explain_meta.partition_access.clone();
             let table_info = statement_table_info(is, current_db, &table);
             let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts.into_iter().partition(|expr| {
                 !expr.has_subquery()
@@ -1134,7 +1143,7 @@ fn push_into(
                     index_columns,
                     partitions,
                     partition_names,
-                    partition_access,
+
                     row_count,
                     pushed: and_opt(
                         pushed,
@@ -1146,7 +1155,10 @@ fn push_into(
                         ),
                     ),
                     range_scan,
-                    explain_meta,
+                    explain_meta: ExplainMeta {
+                        partition_access,
+                        ..explain_meta
+                    },
                 },
                 residual,
             )
@@ -1166,7 +1178,9 @@ fn push_into(
             keep_order,
             order_column,
             order_desc,
-            partition_access,
+            explain_meta: ExplainMeta {
+                partition_access, ..
+            },
         } => {
             let table_info = statement_table_info(is, current_db, &table);
             let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts.into_iter().partition(|expr| {
@@ -1201,7 +1215,10 @@ fn push_into(
                     keep_order,
                     order_column,
                     order_desc,
-                    partition_access,
+                    explain_meta: ExplainMeta {
+                        partition_access,
+                        ..Default::default()
+                    },
                 },
                 residual,
             )
