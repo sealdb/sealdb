@@ -448,8 +448,10 @@ fn hash_join_hint_plan(
         explain_meta: Default::default(),
     };
     let agg = |join: PhysicalPlan| PhysicalPlan::HashAgg {
-        info: "funcs:count(1)->Column#6".into(),
-        cop_info: String::new(),
+        explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
+            info: Some("funcs:count(1)->Column#6".into()),
+            ..Default::default()
+        },
         est_rows: 1.0,
         pushed_partial: false,
         child: Box::new(join),

@@ -64,3 +64,7 @@
   - 规则内 EXPLAIN 展示排序（`sort_by_key`）与 OR/AND 右结合化（`normalize_or_right`/`compose_*_right`）删除，展示顺序统一由 `explain_selection_info_on`/`explain_or_chain`/`explain_and_chain` 渲染。
 - **仍残留（转 AU-013/AU-028 跟踪）**：`is_reader_marker` 对 `pushed` Bytes 展示标记的识别；`aggregate_output_columns` 从 `funcs:` 文本解析聚合输出列号；avg cast/输出重映射 Projection 的 EXPLAIN 形状对齐逻辑仍在本规则内。
 - **验证**：新增 2 个规则单测（`pushable_selectivity_reuses_pseudo_model`、`agg_over_join_est_uses_structural_group_count`）；`sealdb-planner` 66/66、`agg_predicate_pushdown` 与 memory 全量 255/255 通过；`ledger.md` AU-029 标记 `fixed`。
+
+### 修复记录（2026-12-30，ADR-0014 第四批 d）
+
+- `HashAgg`/`StreamAgg` 的重建/估算路径（`push_through_agg`、`refresh_having_agg_est`、`set_agg_est`、`set_reader_filtered_est`）改为透传 `explain_meta`；cop 聚合判定改用 `explain_meta.cop_info.is_some()`；`aggregate_output_columns` 与 `inject_avg_group_projection` 改从 `explain_meta.info` 读取聚合文案（文本解析待后续结构化）。

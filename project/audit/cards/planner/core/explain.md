@@ -135,6 +135,10 @@
 
 - `IndexJoin`/`UnionScan`/`SelectLock` 的渲染（含 `IndexHashJoin|` 前缀拆分）与 `collect_plan_hints` 的 `inl_hash_join` 提示判定改读 `explain_meta.info`。
 
+### 修复记录（2026-12-30，ADR-0014 第四批 d）
+
+- `HashAgg`/`StreamAgg` 的渲染、`stream_parent` 的 cop 聚合判定（`explain_meta.cop_info.is_some()`）、`lateral_probe_output_columns`、`stream_agg_has_order_firstrow` 与派生 HashAgg 判定改读 `explain_meta.info`/`cop_info`。
+
 ### 修复记录（2026-12-30，ADR-0014 第四批 a）
 
 - `InfoSchema`、`NullAwareAntiJoin`、`RowProjection`、`KeyProjection` 的渲染改读 `explain_meta.info`；InfoSchema 的 memtable 形状判定（PromQL / pattern / predicate）改读结构化元数据，不再读取已移除的 `pushed` 字段。

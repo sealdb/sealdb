@@ -127,6 +127,10 @@
 
 - `IndexJoin`/`UnionScan`/`SelectLock` 的构造与重建点（join 提示/分片/有序/半连接/EXPLAIN 形状构造、NULL 拒绝注入、行数缩放与填充、dirty-read UnionScan 包装与谓词追加、global pin 透传、`push_agg_to_cop`/`decorrelate_where_subqueries`/`set_lookup_partial_marker`、`apply_lock`）不再写入计划节点的 `info` 字段，改为传入 `explain_meta: ExplainMeta { info: Some(..), .. }`；`UnionScan` 的 filter 文本读取改用 `explain_meta.info`。
 
+### 修复记录（2026-12-30，ADR-0014 第四批 d）
+
+- `HashAgg`/`StreamAgg` 的构造/重建/透传点（`push_inner_null_reject`、`push_agg_to_cop`、`walk` 估算、CTE seed 展开、lateral probe 列号改写、`lateral_probe_output_columns`、`HashAgg` 字面量构造）改读写 `explain_meta`（`info`/`cop_info`）；cop 聚合判定改用 `explain_meta.cop_info.is_some()`。
+
 ### 修复记录（2026-12-30，ADR-0014 第三批 i）
 
 - `max_min_elimination`/`max_min_collate_elimination` 与 `InjectProjBelowSort` 不再写 `MINMAX_SEL|…`/`MINMAX_TOPN|…`/`TOPN_PUSH|…` Bytes 标记，改为填入 `explain_meta.topn_push`（`pushed: None`）；前两者保留既有 `explain_meta`。

@@ -229,6 +229,13 @@
 - `tests/integrationtest/src/fixtures/plan_overrides.rs`：shape 夹具构造点补齐 `explain_meta`。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 72、executor、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 
+## 实现结果（2026-12-30，第四批 d：`HashAgg`/`StreamAgg` 的 `info`/`cop_info` 外移到 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：`ExplainMeta` 新增 `cop_info: Option<String>`（`Some` 表示聚合已下推到 cop task）；`HashAgg`/`StreamAgg` 移除执行字段 `info: String`、`cop_info: String`，各新增 `#[serde(skip)] explain_meta: ExplainMeta`；`hash_agg`/`hash_agg_cop`/`stream_agg` 构造函数与 `PhysicalPlan::explain()` 改读写侧车；`Serialize` 不再暴露聚合展示文案。
+- `pkg/planner/core/planbuilder.rs`、`pkg/planner/core/rule_semi_join.rs`、`pkg/planner/core/rule_having_push_down.rs`、`pkg/planner/core/explain.rs`、`pkg/executor/builder.rs`：所有构造/重建/透传点改为结构化侧车；cop 聚合判定改用 `explain_meta.cop_info.is_some()`；`aggregate_output_columns` 与执行器 dedup 解析暂读侧车 `info`（后续结构化）。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：HashAgg 夹具补齐 `explain_meta`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 72、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

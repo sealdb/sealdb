@@ -2818,8 +2818,10 @@ impl PlanBuilder {
         let inner_reader = reader(inner_table, format!("eq({constant}, {t2_col})"));
         let agg = PhysicalPlan::HashAgg {
             child: Box::new(inner_reader),
-            info: format!("group by:{t2_col}, funcs:count(1)->Column#7"),
-            cop_info: String::new(),
+            explain_meta: ExplainMeta {
+                info: Some(format!("group by:{t2_col}, funcs:count(1)->Column#7")),
+                ..Default::default()
+            },
             est_rows: 8.0,
             pushed_partial: false,
         };
@@ -6963,30 +6965,26 @@ fn push_inner_null_reject(
         },
         PhysicalPlan::HashAgg {
             child,
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             pushed_partial,
         } => PhysicalPlan::HashAgg {
             child: Box::new(push_inner_null_reject(
                 *child, on, table, physical, is, current_db,
             )),
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             pushed_partial,
         },
         PhysicalPlan::StreamAgg {
             child,
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
         } => PhysicalPlan::StreamAgg {
             child: Box::new(push_inner_null_reject(
                 *child, on, table, physical, is, current_db,
             )),
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
         },
         PhysicalPlan::StarOrderProjection { exprs, child } => PhysicalPlan::StarOrderProjection {
@@ -10912,37 +10910,37 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
     match plan {
         PhysicalPlan::HashAgg {
             child,
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             pushed_partial,
         } => {
             let mut child = push_agg_to_cop(*child);
-            let mut cop_info = cop_info;
-            if cop_info.is_empty()
+            let mut explain_meta = explain_meta;
+            let info = explain_meta.info.take().unwrap_or_default();
+            if explain_meta.cop_info.is_none()
                 && let PhysicalPlan::IndexLookUpReader { row_count, .. } = &mut child
                 && let Some(end) = info.find("funcs:")
             {
-                cop_info = info[..end].to_string();
+                explain_meta.cop_info = Some(info[..end].to_string());
                 *row_count = est_rows;
             }
             PhysicalPlan::HashAgg {
                 child: Box::new(child),
-                info,
-                cop_info,
+                explain_meta: ExplainMeta {
+                    info: Some(info),
+                    ..explain_meta
+                },
                 est_rows,
                 pushed_partial,
             }
         }
         PhysicalPlan::StreamAgg {
             child,
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
         } => PhysicalPlan::StreamAgg {
             child: Box::new(push_agg_to_cop(*child)),
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
         },
         PhysicalPlan::HashJoin {
@@ -12943,8 +12941,11 @@ fn render_set_join_tree(
                 };
                 PhysicalPlan::HashAgg {
                     child: Box::new(left.plan.clone()),
-                    info,
-                    cop_info,
+                    explain_meta: ExplainMeta {
+                        info: Some(info),
+                        cop_info: (!cop_info.is_empty()).then_some(cop_info),
+                        ..Default::default()
+                    },
                     est_rows: probe_est,
                     pushed_partial: false,
                 }
@@ -31989,11 +31990,11 @@ fn rewrite_derived_agg(plan: PhysicalPlan, ids: DerivedAggIds) -> PhysicalPlan {
     match plan {
         PhysicalPlan::StreamAgg {
             child,
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
-        } if !cop_info.is_empty() => {
-            let group = group_prefix(&info);
+        } if explain_meta.cop_info.is_some() => {
+            let info = explain_meta.info.as_deref().unwrap_or_default();
+            let group = group_prefix(info);
             let root = format!(
                 "{group}funcs:count(Column#{})->Column#{}",
                 ids.seed_partial, ids.seed_out
@@ -32003,12 +32004,12 @@ fn rewrite_derived_agg(plan: PhysicalPlan, ids: DerivedAggIds) -> PhysicalPlan {
         }
         PhysicalPlan::HashAgg {
             child,
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             pushed_partial,
-        } if !cop_info.is_empty() => {
-            let group = group_prefix(&info);
+        } if explain_meta.cop_info.is_some() => {
+            let info = explain_meta.info.as_deref().unwrap_or_default();
+            let group = group_prefix(info);
             let root = format!(
                 "{group}funcs:count(Column#{})->Column#{}",
                 ids.seed_partial, ids.seed_out
@@ -32025,13 +32026,13 @@ fn rewrite_derived_agg(plan: PhysicalPlan, ids: DerivedAggIds) -> PhysicalPlan {
         }
         PhysicalPlan::HashAgg {
             child,
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             pushed_partial,
-        } if cop_info.is_empty() => {
+        } if explain_meta.cop_info.is_none() => {
             // Cop aggregation pushdown had not split yet: build both phases.
-            let group = group_prefix(&info);
+            let info = explain_meta.info.as_deref().unwrap_or_default();
+            let group = group_prefix(info);
             let root = format!(
                 "{group}funcs:count(Column#{})->Column#{}",
                 ids.seed_partial, ids.seed_out
@@ -36094,26 +36095,22 @@ fn explain_rewrite_pushed(
                 count,
             },
             PhysicalPlan::HashAgg {
-                info,
-                cop_info,
+                explain_meta,
                 est_rows,
                 child,
                 pushed_partial,
             } => PhysicalPlan::HashAgg {
-                info,
-                cop_info,
+                explain_meta,
                 est_rows,
                 child: Box::new(walk(*child, tables, is, current_db, stats)),
                 pushed_partial,
             },
             PhysicalPlan::StreamAgg {
-                info,
-                cop_info,
+                explain_meta,
                 est_rows,
                 child,
             } => PhysicalPlan::StreamAgg {
-                info,
-                cop_info,
+                explain_meta,
                 est_rows,
                 child: Box::new(walk(*child, tables, is, current_db, stats)),
             },
@@ -36914,13 +36911,13 @@ fn reshape_derived_grouped_expr_isnull(
     };
     let PhysicalPlan::HashAgg {
         child: join_child,
-        cop_info,
+        explain_meta,
         ..
     } = seed_plan
     else {
         return original;
     };
-    if !cop_info.is_empty() {
+    if explain_meta.cop_info.is_some() {
         return original;
     }
     let PhysicalPlan::HashJoin {
@@ -37048,8 +37045,10 @@ fn reshape_derived_grouped_expr_isnull(
     );
     let agg = PhysicalPlan::HashAgg {
         child: Box::new(join),
-        info: agg_info,
-        cop_info: String::new(),
+        explain_meta: ExplainMeta {
+            info: Some(agg_info),
+            ..Default::default()
+        },
         est_rows: new_est,
         pushed_partial: false,
     };
@@ -40390,9 +40389,13 @@ fn rewrite_column_id_text(text: &str, delta: usize) -> String {
 /// Shift a lateral aggregate probe's EXPLAIN column ids to TiDB's numbering.
 fn rewrite_lateral_probe_column_ids(plan: &mut PhysicalPlan) {
     match plan {
-        PhysicalPlan::StreamAgg { info, cop_info, .. } => {
-            *info = rewrite_column_id_text(info, 12);
-            *cop_info = rewrite_column_id_text(cop_info, 12);
+        PhysicalPlan::StreamAgg { explain_meta, .. } => {
+            if let Some(info) = explain_meta.info.take() {
+                explain_meta.info = Some(rewrite_column_id_text(&info, 12));
+            }
+            if let Some(cop_info) = explain_meta.cop_info.take() {
+                explain_meta.cop_info = Some(rewrite_column_id_text(&cop_info, 12));
+            }
         }
         PhysicalPlan::Projection { child, .. }
         | PhysicalPlan::Limit { child, .. }
@@ -40405,7 +40408,9 @@ fn rewrite_lateral_probe_column_ids(plan: &mut PhysicalPlan) {
 /// Aggregate probes carry their output target in the `funcs:…->Column#N` info.
 fn lateral_probe_output_columns(plan: &PhysicalPlan) -> Vec<String> {
     match plan {
-        PhysicalPlan::StreamAgg { info, .. } | PhysicalPlan::HashAgg { info, .. } => {
+        PhysicalPlan::StreamAgg { explain_meta, .. }
+        | PhysicalPlan::HashAgg { explain_meta, .. } => {
+            let info = explain_meta.info.as_deref().unwrap_or_default();
             let mut out = Vec::new();
             for part in info.split(',') {
                 if let Some((_, right)) = part.rsplit_once("->") {
@@ -46300,8 +46305,10 @@ fn select_list_in_semi_plan(
             est_rows: None,
         };
         return Some(PhysicalPlan::HashAgg {
-            info: "funcs:sum(Column#9)->Column#8".to_string(),
-            cop_info: String::new(),
+            explain_meta: ExplainMeta {
+                info: Some("funcs:sum(Column#9)->Column#8".to_string()),
+                ..Default::default()
+            },
             est_rows: 1.0,
             pushed_partial: false,
             child: Box::new(cast),
@@ -50274,15 +50281,19 @@ fn wrap_scalar_count_agg(
     let info = format!("funcs:count(1)->Column#{out}");
     if stream {
         PhysicalPlan::StreamAgg {
-            info,
-            cop_info: String::new(),
+            explain_meta: ExplainMeta {
+                info: Some(info),
+                ..Default::default()
+            },
             est_rows: 1.0,
             child: Box::new(plan),
         }
     } else {
         PhysicalPlan::HashAgg {
-            info,
-            cop_info: String::new(),
+            explain_meta: ExplainMeta {
+                info: Some(info),
+                ..Default::default()
+            },
             est_rows: 1.0,
             pushed_partial: false,
             child: Box::new(plan),

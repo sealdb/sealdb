@@ -1835,13 +1835,14 @@ fn explain_agg_push_union_join(plan: &PhysicalPlan) -> Option<Vec<ExplainRow>> {
         return None;
     };
     let PhysicalPlan::HashAgg {
-        info: mid_info,
+        explain_meta,
         child,
         ..
     } = unwrap_cte(child.as_ref())
     else {
         return None;
     };
+    let mid_info = explain_meta.info.as_deref().unwrap_or_default();
     let PhysicalPlan::Selection { child, .. } = unwrap_cte(child.as_ref()) else {
         return None;
     };
@@ -3642,9 +3643,15 @@ fn patch_derived_grouped_format_projection(
     else {
         return rows;
     };
-    let PhysicalPlan::HashAgg { child, info, .. } = child.as_ref() else {
+    let PhysicalPlan::HashAgg {
+        child,
+        explain_meta,
+        ..
+    } = child.as_ref()
+    else {
         return rows;
     };
+    let info = explain_meta.info.as_deref().unwrap_or_default();
     if !top_exprs.iter().any(|e| e.contains("Column#10"))
         || !inner_exprs.iter().any(|e| e.contains("Column#9"))
         || !info.contains("funcs:firstrow(")
@@ -5953,19 +5960,25 @@ fn walk_with_parent(
     };
     let stream_parent = match parent {
         Some(PhysicalPlan::StreamAgg {
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             ..
-        }) => Some(("StreamAgg", info.as_str(), cop_info.as_str(), *est_rows)),
+        }) => Some((
+            "StreamAgg",
+            explain_meta.info.as_deref().unwrap_or_default(),
+            explain_meta.cop_info.as_deref().unwrap_or_default(),
+            *est_rows,
+        )),
         Some(PhysicalPlan::HashAgg {
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             ..
-        }) if !cop_info.is_empty() => {
-            Some(("HashAgg", info.as_str(), cop_info.as_str(), *est_rows))
-        }
+        }) if explain_meta.cop_info.is_some() => Some((
+            "HashAgg",
+            explain_meta.info.as_deref().unwrap_or_default(),
+            explain_meta.cop_info.as_deref().unwrap_or_default(),
+            *est_rows,
+        )),
         _ => None,
     };
     let window_keep_order = match parent {
@@ -11824,7 +11837,11 @@ fn stream_agg_has_order_firstrow(plan: &PhysicalPlan) -> bool {
     match plan {
         // ORDER BY keeps firstrow of a real column (`funcs:firstrow(select.t.a)`);
         // DISTINCT partials use `firstrow(Column#N)` and must not inject Projection.
-        PhysicalPlan::StreamAgg { info, .. } => info.contains("funcs:firstrow(select."),
+        PhysicalPlan::StreamAgg { explain_meta, .. } => explain_meta
+            .info
+            .as_deref()
+            .unwrap_or_default()
+            .contains("funcs:firstrow(select."),
         PhysicalPlan::Limit { child, .. } => stream_agg_has_order_firstrow(child),
         _ => false,
     }
@@ -14442,13 +14459,18 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             String::new(),
             format!("offset:{offset}, count:{count}"),
         ),
-        PhysicalPlan::HashAgg { info, .. } => ("HashAgg".to_string(), String::new(), info.clone()),
-        PhysicalPlan::StreamAgg { info, .. } => {
+        PhysicalPlan::HashAgg { explain_meta, .. } => (
+            "HashAgg".to_string(),
+            String::new(),
+            explain_meta.info.clone().unwrap_or_default(),
+        ),
+        PhysicalPlan::StreamAgg { explain_meta, .. } => {
+            let info = explain_meta.info.as_deref().unwrap_or_default();
             let info = if info.is_empty() {
                 // Scalar StreamAgg fallback (empty-table path).
                 "funcs:count(Column#13)->Column#5".to_string()
             } else {
-                info.clone()
+                info.to_string()
             };
             ("StreamAgg".to_string(), String::new(), info)
         }
@@ -17407,8 +17429,15 @@ fn hash_join_explain_info(
             | PhysicalPlan::Projection { child, .. }
             | PhysicalPlan::Selection { child, .. } => build_reorderable(child, derived),
             PhysicalPlan::TopN { child, .. } => derived && build_reorderable(child, derived),
-            PhysicalPlan::HashAgg { child, info, .. } => {
-                let has_real_agg = info
+            PhysicalPlan::HashAgg {
+                child,
+                explain_meta,
+                ..
+            } => {
+                let has_real_agg = explain_meta
+                    .info
+                    .as_deref()
+                    .unwrap_or_default()
                     .split("funcs:")
                     .skip(1)
                     .any(|part| !part.trim_start().starts_with("firstrow("));

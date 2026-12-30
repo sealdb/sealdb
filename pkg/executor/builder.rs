@@ -1134,7 +1134,12 @@ impl ExecutorBuilder {
                 }
                 Ok(Box::new(TableDualExec::new(*row_count, schema)))
             }
-            PhysicalPlan::HashAgg { child, info, .. } => {
+            PhysicalPlan::HashAgg {
+                child,
+                explain_meta,
+                ..
+            } => {
+                let info = explain_meta.info.as_deref().unwrap_or_default();
                 let Some(select) = stmt.as_select() else {
                     // Set operations (`INTERSECT` / `EXCEPT`) lower to a
                     // `HashAgg(group by …, firstrow(…))` dedup over the set
@@ -1402,7 +1407,7 @@ impl ExecutorBuilder {
                 // outer statement has no aggregate of its own, so execute the
                 // dedup from the plan info instead of the outer SELECT list.
                 if let Some(info) = match plan {
-                    PhysicalPlan::StreamAgg { info, .. } => Some(info.as_str()),
+                    PhysicalPlan::StreamAgg { explain_meta, .. } => explain_meta.info.as_deref(),
                     _ => None,
                 } && let Some(dedup) = dedup_from_agg_info(info)
                     && !select.distinct
@@ -1985,7 +1990,11 @@ impl ExecutorBuilder {
             && (in_rewrite_flag
                 || matches!(
                     right,
-                    PhysicalPlan::HashAgg { info, .. } if dedup_from_agg_info(info).is_some()
+                    PhysicalPlan::HashAgg { explain_meta, .. }
+                        if explain_meta
+                            .info
+                            .as_deref()
+                            .is_some_and(|info| dedup_from_agg_info(info).is_some())
                 ));
         let semi_rewrite_inner = matches!(tp, JoinType::Inner)
             && stmt.as_select().is_some_and(|select| {

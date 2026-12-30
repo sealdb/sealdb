@@ -56,7 +56,7 @@ pub fn apply_having_push_down(
         plan
     };
     let cop_agg_est =
-        matches!(&plan, PhysicalPlan::HashAgg { cop_info, .. } if !cop_info.is_empty())
+        matches!(&plan, PhysicalPlan::HashAgg { explain_meta, .. } if explain_meta.cop_info.is_some())
             .then_some(agg_est);
     if let Some(filter) = ExprNode::compose_cnf(pushable) {
         plan = push_through_agg(plan, &filter, is, current_db);
@@ -585,7 +585,11 @@ fn inject_avg_group_projection(
     };
 
     let (old_info, child) = match plan {
-        PhysicalPlan::HashAgg { info, child, .. } => (info, *child),
+        PhysicalPlan::HashAgg {
+            explain_meta,
+            child,
+            ..
+        } => (explain_meta.info.unwrap_or_default(), *child),
         other => return other,
     };
 
@@ -720,26 +724,22 @@ fn push_through_agg(
 ) -> PhysicalPlan {
     match plan {
         PhysicalPlan::HashAgg {
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             child,
             pushed_partial,
         } => PhysicalPlan::HashAgg {
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             pushed_partial,
             child: Box::new(predicate_push_down(*child, filter, is, current_db)),
         },
         PhysicalPlan::StreamAgg {
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             child,
         } => PhysicalPlan::StreamAgg {
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             child: Box::new(predicate_push_down(*child, filter, is, current_db)),
         },
@@ -794,8 +794,7 @@ fn agg_over_join_est(group_count: usize, child: &PhysicalPlan) -> Option<f64> {
 pub fn refresh_having_agg_est(plan: PhysicalPlan, group_count: usize) -> PhysicalPlan {
     match plan {
         PhysicalPlan::HashAgg {
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             child,
             pushed_partial,
@@ -803,21 +802,18 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan, group_count: usize) -> Physica
             let child = refresh_having_agg_est(*child, group_count);
             let est_rows = agg_over_join_est(group_count, &child).unwrap_or(est_rows);
             PhysicalPlan::HashAgg {
-                info,
-                cop_info,
+                explain_meta,
                 est_rows,
                 pushed_partial,
                 child: Box::new(child),
             }
         }
         PhysicalPlan::StreamAgg {
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             child,
         } => PhysicalPlan::StreamAgg {
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             child: Box::new(refresh_having_agg_est(*child, group_count)),
         },
@@ -872,29 +868,25 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan, group_count: usize) -> Physica
 fn set_agg_est(plan: PhysicalPlan, est: f64, group_count: usize) -> PhysicalPlan {
     match plan {
         PhysicalPlan::HashAgg {
-            info,
-            cop_info,
+            explain_meta,
             child,
             pushed_partial,
             ..
         } => {
             let est = agg_over_join_est(group_count, &child).unwrap_or(est);
             PhysicalPlan::HashAgg {
-                info,
-                cop_info,
+                explain_meta,
                 est_rows: est,
                 child,
                 pushed_partial,
             }
         }
         PhysicalPlan::StreamAgg {
-            info,
-            cop_info,
+            explain_meta,
             child,
             ..
         } => PhysicalPlan::StreamAgg {
-            info,
-            cop_info,
+            explain_meta,
             est_rows: est,
             child,
         },
@@ -925,14 +917,12 @@ fn set_agg_est(plan: PhysicalPlan, est: f64, group_count: usize) -> PhysicalPlan
 fn set_reader_filtered_est(plan: PhysicalPlan, below_est: f64) -> PhysicalPlan {
     match plan {
         PhysicalPlan::HashAgg {
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             child,
             pushed_partial,
         } => PhysicalPlan::HashAgg {
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             pushed_partial,
             child: Box::new(set_reader_filtered_est(*child, below_est)),
@@ -1046,7 +1036,10 @@ fn rewrite_having_agg_refs(expr: ExprNode, select: &SelectStmt, plan: &PhysicalP
 /// list order. Parses `funcs:count(Column#5)->Column#4` segments.
 fn aggregate_output_columns(plan: &PhysicalPlan, _select: &SelectStmt) -> Vec<(String, u32)> {
     let info = match plan {
-        PhysicalPlan::HashAgg { info, .. } | PhysicalPlan::StreamAgg { info, .. } => info,
+        PhysicalPlan::HashAgg { explain_meta, .. }
+        | PhysicalPlan::StreamAgg { explain_meta, .. } => {
+            explain_meta.info.as_deref().unwrap_or_default()
+        }
         _ => return Vec::new(),
     };
     let entries: Vec<(String, u32)> = info

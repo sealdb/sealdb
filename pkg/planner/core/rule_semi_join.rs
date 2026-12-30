@@ -108,26 +108,22 @@ pub fn rewrite_semi_join_ctx(
         },
         PhysicalPlan::HashAgg {
             child,
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             pushed_partial,
         } => PhysicalPlan::HashAgg {
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             pushed_partial,
         },
         PhysicalPlan::StreamAgg {
             child,
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
         } => PhysicalPlan::StreamAgg {
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
         },
         PhysicalPlan::Window {
@@ -3526,14 +3522,12 @@ pub fn rewrite_semi_join_agg(
         },
         PhysicalPlan::HashAgg {
             child,
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             pushed_partial,
         } => PhysicalPlan::HashAgg {
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
             pushed_partial,
         },
@@ -3550,13 +3544,11 @@ pub fn rewrite_semi_join_agg(
         },
         PhysicalPlan::StreamAgg {
             child,
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
         } => PhysicalPlan::StreamAgg {
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
-            info,
-            cop_info,
+            explain_meta,
             est_rows,
         },
         PhysicalPlan::Window {

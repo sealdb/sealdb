@@ -139,3 +139,7 @@
 
 - `IndexJoin`、`UnionScan`、`SelectLock` 移除执行字段 `info: String`，改挂 `#[serde(skip)] explain_meta: ExplainMeta`，预渲染 ExplainInfo（`IndexJoin` 的 `IndexHashJoin|` 前缀仍在文案内）存入 `explain_meta.info`；`Serialize` 不再暴露这些展示字段。
 - `IndexJoin`/`UnionScan`/`SelectLock` 的所有构造/重建/透传点（`planbuilder`、`rule_predicate_push_down`、`rule_semi_join`、`explain` 夹具）改为结构化侧车。
+
+### 第四批 d：`HashAgg`/`StreamAgg` 的 `info`/`cop_info` 外移（2026-12-30）
+
+- `ExplainMeta` 新增 `cop_info: Option<String>`（`Some` 表示聚合已下推到 cop task，等价原 non-empty `cop_info`）；`HashAgg`/`StreamAgg` 移除执行字段 `info`/`cop_info`，改挂 `#[serde(skip)] explain_meta: ExplainMeta`；`hash_agg`/`hash_agg_cop`/`stream_agg` 构造函数与 `PhysicalPlan::explain()` 改读写侧车；`Serialize` 不再暴露聚合展示字段。

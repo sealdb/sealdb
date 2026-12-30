@@ -85,3 +85,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第四批 c）
 
 - `rewrite_semi_join_ctx`/`rewrite_semi_join_agg` 重建 `IndexJoin` 时改为透传 `explain_meta`，不再直接复制 `info` 执行字段。
+
+### 修复记录（2026-12-30，ADR-0014 第四批 d）
+
+- `rewrite_semi_join_ctx`/`rewrite_semi_join_agg` 重建 `HashAgg`/`StreamAgg` 时改为透传 `explain_meta`，不再复制 `info`/`cop_info` 执行字段。

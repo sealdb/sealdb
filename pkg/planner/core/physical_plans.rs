@@ -11,6 +11,10 @@ pub struct ExplainMeta {
     /// Pre-rendered operator ExplainInfo for shape-only variants whose
     /// display string was lifted off execution fields (ADR-0014).
     pub info: Option<String>,
+    /// Coprocessor partial aggregate ExplainInfo under a reader
+    /// (`data:HashAgg` / `data:StreamAgg`). `Some(_)` means the aggregate was
+    /// pushed into the cop task (formerly `HashAgg.cop_info`/`StreamAgg.cop_info`).
+    pub cop_info: Option<String>,
     /// Prefix-index lookup: `IndexLookUpReader` over a prefix index renders
     /// `keep order:false` instead of `pushed:…` and skips build-side TopN
     /// (formerly the pushed `PREFIX_INDEX|` marker).
@@ -652,11 +656,11 @@ pub enum PhysicalPlan {
     },
     HashAgg {
         child: Box<PhysicalPlan>,
-        /// TiDB ExplainInfo (`group by:…, funcs:…`).
-        info: String,
-        /// Coprocessor partial HashAgg ExplainInfo under TableReader (`data:HashAgg`).
-        /// Empty = no cop push.
-        cop_info: String,
+        /// Pre-rendered EXPLAIN-only aggregate info (`group by:…, funcs:…`
+        /// plus optional cop partial info) lifted off execution fields
+        /// (ADR-0014, AU-028).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
         est_rows: f64,
         /// Partial aggregate pushed into one side of a join by
         /// `tidb_opt_agg_push_down`. EXPLAIN renders it normally, but execution
@@ -667,10 +671,10 @@ pub enum PhysicalPlan {
     },
     StreamAgg {
         child: Box<PhysicalPlan>,
-        /// TiDB ExplainInfo (`group by:…, funcs:…`).
-        info: String,
-        /// Coprocessor partial StreamAgg ExplainInfo under IndexReader/TableReader.
-        cop_info: String,
+        /// Pre-rendered EXPLAIN-only aggregate info lifted off execution fields
+        /// (ADR-0014, AU-028).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
         est_rows: f64,
     },
     /// Left-deep hash join. `on` is skipped in explain JSON; `Cross` has no
@@ -1043,10 +1047,20 @@ impl PhysicalPlan {
                 "Limit(offset:{offset},count:{count}) -> {}",
                 child.explain()
             ),
-            PhysicalPlan::HashAgg { child, info, .. } => {
+            PhysicalPlan::HashAgg {
+                child,
+                explain_meta,
+                ..
+            } => {
+                let info = explain_meta.info.as_deref().unwrap_or_default();
                 format!("HashAgg({info}) -> {}", child.explain())
             }
-            PhysicalPlan::StreamAgg { child, info, .. } => {
+            PhysicalPlan::StreamAgg {
+                child,
+                explain_meta,
+                ..
+            } => {
+                let info = explain_meta.info.as_deref().unwrap_or_default();
                 format!("StreamAgg({info}) -> {}", child.explain())
             }
             PhysicalPlan::HashJoin {
@@ -1212,8 +1226,10 @@ impl PhysicalPlan {
     pub fn hash_agg(child: PhysicalPlan, info: impl Into<String>, est_rows: f64) -> Self {
         PhysicalPlan::HashAgg {
             child: Box::new(child),
-            info: info.into(),
-            cop_info: String::new(),
+            explain_meta: ExplainMeta {
+                info: Some(info.into()),
+                ..Default::default()
+            },
             est_rows,
             pushed_partial: false,
         }
@@ -1225,10 +1241,14 @@ impl PhysicalPlan {
         cop_info: impl Into<String>,
         est_rows: f64,
     ) -> Self {
+        let cop_info = cop_info.into();
         PhysicalPlan::HashAgg {
             child: Box::new(child),
-            info: info.into(),
-            cop_info: cop_info.into(),
+            explain_meta: ExplainMeta {
+                info: Some(info.into()),
+                cop_info: (!cop_info.is_empty()).then_some(cop_info),
+                ..Default::default()
+            },
             est_rows,
             pushed_partial: false,
         }
@@ -1240,10 +1260,14 @@ impl PhysicalPlan {
         cop_info: impl Into<String>,
         est_rows: f64,
     ) -> Self {
+        let cop_info = cop_info.into();
         PhysicalPlan::StreamAgg {
             child: Box::new(child),
-            info: info.into(),
-            cop_info: cop_info.into(),
+            explain_meta: ExplainMeta {
+                info: Some(info.into()),
+                cop_info: (!cop_info.is_empty()).then_some(cop_info),
+                ..Default::default()
+            },
             est_rows,
         }
     }
