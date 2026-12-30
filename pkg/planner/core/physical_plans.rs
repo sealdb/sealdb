@@ -83,6 +83,10 @@ pub struct ExplainMeta {
     /// Structural `Apply` classification consumed by planner rewrites,
     /// EXPLAIN heuristics, and executor dispatch (ADR-0014).
     pub apply_form: ApplyForm,
+    /// EXPLAIN renders the child directly: set on a column-reordering
+    /// `Projection` that only restores TiDB's join schema order after the
+    /// executor's probe ++ build output (formerly `StarOrderProjection`).
+    pub hidden: bool,
 }
 
 /// Structured `DATA_LIMIT_SEL|<selection>|<scan rows>` metadata for a
@@ -358,15 +362,12 @@ pub enum PhysicalPlan {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         est_rows: Option<f64>,
         child: Box<PhysicalPlan>,
-    },
-    /// Real projection that only restores the `SELECT *` column order a
-    /// HashJoin build/probe swap reversed. TiDB's join schema keeps the
-    /// logical (FROM) order, so its EXPLAIN has no Projection here; SealDB's
-    /// join executor emits probe ++ build, so the reorder must stay for
-    /// execution while EXPLAIN renders the child directly.
-    StarOrderProjection {
-        exprs: Vec<String>,
-        child: Box<PhysicalPlan>,
+        /// Structured EXPLAIN-only metadata (ADR-0014): `hidden` marks a
+        /// column-reordering projection that only restores the logical FROM
+        /// order the HashJoin build/probe swap reversed. It stays in the plan
+        /// for execution while EXPLAIN renders the child directly.
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     DDL {
         kind: DdlKind,
@@ -937,11 +938,6 @@ impl PhysicalPlan {
         match self {
             PhysicalPlan::TableDual { row_count } => format!("TableDual_{row_count}"),
             PhysicalPlan::Projection { exprs, child, .. } => {
-                format!("Projection({}) -> {}", exprs.join(","), child.explain())
-            }
-            // Elided from EXPLAIN (see the variant docs), but shown in the
-            // compact internal rendering so plan logs stay faithful.
-            PhysicalPlan::StarOrderProjection { exprs, child } => {
                 format!("Projection({}) -> {}", exprs.join(","), child.explain())
             }
             PhysicalPlan::DDL { kind } => format!("DDL_{kind:?}"),

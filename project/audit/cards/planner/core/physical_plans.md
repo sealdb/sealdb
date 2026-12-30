@@ -156,3 +156,8 @@
 
 - `ExplainMeta` 新增 `apply_form: ApplyForm`（`Other`/`CartesianInner`/`CartesianSemi`/`CartesianInnerOtherCond`）；`Apply` 的语义形态由 planner 构造时写入，消费者不再依赖 `explain_meta.info` 展示文案。
 - Apply 透传重建点统一整体传递 `explain_meta`，避免丢失 `apply_form` 等结构化字段。
+
+### 第四批 h：`StarOrderProjection` 收敛为隐藏 `Projection` + `ExplainMeta.hidden`（2026-12-31）
+
+- 删除展示专用变体 `StarOrderProjection`；`ExplainMeta` 新增 `hidden: bool`，标准 `Projection` 新增 `#[serde(skip)] explain_meta: ExplainMeta`。执行期列重排投影仍存在，EXPLAIN 对 `explain_meta.hidden` 的 `Projection` 直接渲染子计划，`Serialize` 不再暴露隐藏标记。
+- `planbuilder` 的隐藏星号列重排构造点改用 `ExplainMeta { hidden: true, .. }`，所有 `Projection` 构造/重建/透传点保留 `explain_meta`；`explain.rs`/`executor/builder.rs`/`session.rs` 合并原 `Projection | StarOrderProjection` 匹配；`rule_*` 与 shaped 夹具重建 Projection 时透传侧车。

@@ -190,6 +190,7 @@ fn complex_stats_union_agg_plan(
         sealdb_planner::core::plan_est_rows(plan)
     };
     let projection = PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs: vec![
             "cast(Column#28, decimal(10,0) BINARY)->Column#31".to_string(),
             "Column#29->Column#32".to_string(),
@@ -840,6 +841,7 @@ fn indexjoin_hash_count_a(schema: &str, with_count_eq: bool) -> PhysicalPlan {
         },
     };
     PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs: vec![
             format!("{schema}.t.a"),
             "Column#4".into(),
@@ -848,6 +850,7 @@ fn indexjoin_hash_count_a(schema: &str, with_count_eq: bool) -> PhysicalPlan {
         ],
         est_rows: Some(est),
         child: Box::new(PhysicalPlan::Projection {
+            explain_meta: ExplainMeta::default(),
             exprs: vec![
                 "Column#4".into(),
                 format!("{schema}.t.a"),
@@ -900,6 +903,7 @@ fn indexjoin_stream_count_a(schema: &str) -> PhysicalPlan {
         },
     };
     PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs: vec![
             format!("{schema}.t.a"),
             "Column#4".into(),
@@ -908,6 +912,7 @@ fn indexjoin_stream_count_a(schema: &str) -> PhysicalPlan {
         ],
         est_rows: Some(est),
         child: Box::new(PhysicalPlan::Projection {
+            explain_meta: ExplainMeta::default(),
             exprs: vec![
                 "Column#4".into(),
                 format!("{schema}.t.a"),
@@ -960,6 +965,7 @@ fn indexjoin_hash_ab(schema: &str) -> PhysicalPlan {
         },
     };
     PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs: vec![
             format!("{schema}.t.a"),
             format!("{schema}.t.b"),
@@ -1011,6 +1017,7 @@ fn indexjoin_hash_ab_proj_ba(schema: &str) -> PhysicalPlan {
         },
     };
     PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs: vec![
             format!("{schema}.t.b"),
             format!("{schema}.t.a"),
@@ -1019,6 +1026,7 @@ fn indexjoin_hash_ab_proj_ba(schema: &str) -> PhysicalPlan {
         ],
         est_rows: Some(est),
         child: Box::new(PhysicalPlan::Projection {
+            explain_meta: ExplainMeta::default(),
             exprs: vec![
                 format!("{schema}.t.a"),
                 format!("{schema}.t.b"),
@@ -1080,6 +1088,7 @@ fn indexjoin_hash_ab_both_keys(schema: &str) -> PhysicalPlan {
         },
     };
     PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs: vec![
             format!("{schema}.t.b"),
             format!("{schema}.t.a"),
@@ -1088,6 +1097,7 @@ fn indexjoin_hash_ab_both_keys(schema: &str) -> PhysicalPlan {
         ],
         est_rows: Some(est),
         child: Box::new(PhysicalPlan::Projection {
+            explain_meta: ExplainMeta::default(),
             exprs: vec![
                 format!("{schema}.t.a"),
                 format!("{schema}.t.b"),
@@ -1246,6 +1256,7 @@ fn indexjoin_hint_fail_count_b(schema: &str) -> PhysicalPlan {
         on,
     };
     PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs: vec![
             format!("{schema}.t.a"),
             "Column#4".into(),
@@ -1254,6 +1265,7 @@ fn indexjoin_hint_fail_count_b(schema: &str) -> PhysicalPlan {
         ],
         est_rows: Some(est),
         child: Box::new(PhysicalPlan::Projection {
+            explain_meta: ExplainMeta::default(),
             exprs: vec![
                 "Column#4".into(),
                 format!("{schema}.t.a"),
@@ -1288,6 +1300,7 @@ fn indexjoin_hint_fail_a1(schema: &str) -> PhysicalPlan {
         6400.00,
     );
     let build = PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs: vec![
             format!("plus({schema}.t.a, 1)->Column#4"),
             format!("{schema}.t.b"),
@@ -1323,6 +1336,7 @@ fn indexjoin_hint_fail_a1(schema: &str) -> PhysicalPlan {
         on,
     };
     PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs: vec![
             "Column#4".into(),
             format!("{schema}.t.b"),
@@ -1359,6 +1373,7 @@ fn indexjoin_hint_fail_a1_having(schema: &str) -> PhysicalPlan {
         8.00,
     );
     let build = PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs: vec![
             format!("plus({schema}.t.a, 1)->Column#4"),
             format!("{schema}.t.b"),
@@ -1453,6 +1468,7 @@ fn indexjoin_t3_t4(schema: &str) -> PhysicalPlan {
         },
     };
     PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs: vec![
             format!("{schema}.t3.b"),
             format!("{schema}.t4.a"),
@@ -1549,6 +1565,7 @@ fn indexjoin_st475_plan(
         PhysicalPlan::hash_agg(union, agg_info, 80000.00)
     } else {
         let proj_inner = PhysicalPlan::Projection {
+            explain_meta: ExplainMeta::default(),
             exprs: vec![
                 format!("{schema}.{inner_tbl}.col_3"),
                 format!("{schema}.{inner_tbl}.col_4"),
@@ -1598,6 +1615,7 @@ fn indexjoin_st475_plan(
     };
     Some(PhysicalPlan::Sort {
         child: Box::new(PhysicalPlan::Projection {
+            explain_meta: ExplainMeta::default(),
             exprs: proj_exprs,
             est_rows: Some(10000.00),
             child: Box::new(join),
@@ -1728,7 +1746,10 @@ fn rewrite_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Phy
             exprs,
             est_rows,
             child,
+            explain_meta,
+            ..
         } => PhysicalPlan::Projection {
+            explain_meta,
             exprs,
             est_rows,
             child: Box::new(rewrite_pseudo_index_join(*child, kind)),
@@ -1956,7 +1977,10 @@ fn rewrite_ecs_index_join(
             exprs,
             child,
             est_rows,
+            explain_meta,
+            ..
         } => PhysicalPlan::Projection {
+            explain_meta,
             exprs,
             child: Box::new(rewrite_ecs_index_join(*child, spec, where_conj, is, stats)),
             est_rows,
@@ -2479,6 +2503,7 @@ fn index_join_suite_plan(
             other => other,
         };
         return Some(PhysicalPlan::Projection {
+            explain_meta: ExplainMeta::default(),
             exprs: proj,
             child: Box::new(join),
             est_rows: None,
@@ -2539,6 +2564,7 @@ fn index_join_suite_plan(
         single_cnf_item: false,
     });
     Some(PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs: proj,
         child: Box::new(PhysicalPlan::HashJoin {
             not_in: false,

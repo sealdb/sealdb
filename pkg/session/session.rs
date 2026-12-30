@@ -10000,7 +10000,6 @@ fn index_scan_with_range(plan: &PhysicalPlan) -> Option<(&str, &str)> {
             ..
         } => Some((table, index)),
         PhysicalPlan::Projection { child, .. }
-        | PhysicalPlan::StarOrderProjection { child, .. }
         | PhysicalPlan::Selection { child, .. }
         | PhysicalPlan::Sort { child, .. }
         | PhysicalPlan::TopN { child, .. }
@@ -10811,9 +10810,9 @@ fn in_list_item_constant(item: &ExprNode) -> bool {
 /// for its extra predicates.
 fn fast_plan_root(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
     match plan {
-        PhysicalPlan::Selection { child, .. }
-        | PhysicalPlan::Projection { child, .. }
-        | PhysicalPlan::StarOrderProjection { child, .. } => fast_plan_root(child),
+        PhysicalPlan::Selection { child, .. } | PhysicalPlan::Projection { child, .. } => {
+            fast_plan_root(child)
+        }
         PhysicalPlan::PointGet { .. } | PhysicalPlan::BatchPointGet { .. } => Some(plan),
         _ => None,
     }

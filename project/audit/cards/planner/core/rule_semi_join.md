@@ -101,3 +101,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 g）
 
 - `rewrite_semi_join_ctx`/`rewrite_semi_join_agg` 改为整体透传 `explain_meta`；量化比较/递归 ALL/无去相关 EXISTS 的 `Apply` 构造设置 `ApplyForm::CartesianInnerOtherCond`/`CartesianSemi`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 h）
+
+- 删除 `StarOrderProjection` 变体匹配；`Projection` 重建臂改为绑定并透传 `explain_meta`，半连接改写不再丢失隐藏投影标记。

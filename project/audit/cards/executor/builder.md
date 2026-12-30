@@ -79,3 +79,5 @@
 - **AU-028（部分，2026-12-30，ADR-0014 第四批 f）**：`ExecutorBuilder::build` 的 `Sort`/`TopN` 路径改从 `explain_meta.info` 恢复缺失的 ORDER BY 键（`order_by_from_plan_info`），不再访问已移除的执行字段 `by_info`。
 
 - **AU-028（部分，2026-12-31，ADR-0014 第四批 g）**：`ExecutorBuilder::build` 的 lateral `Apply` 判定改读 `ExplainMeta.apply_form == ApplyForm::CartesianInner`，不再比较 `explain_meta.info` 文案。
+
+- **AU-028（部分，2026-12-31，ADR-0014 第四批 h）**：`ExecutorBuilder::build` 删除对已移除 `StarOrderProjection` 变体的匹配，执行投影（含隐藏列重排投影）统一走 `PhysicalPlan::Projection`；EXPLAIN 对隐藏投影的剥离改由 `ExplainMeta.hidden` 在渲染层完成。

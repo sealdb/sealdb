@@ -5376,10 +5376,16 @@ fn walk_with_parent(
     deferred: &mut Vec<PhysicalPlan>,
     apply_factor: f64,
 ) {
-    // The star-order projection only reverses the executor's probe ++ build
-    // columns back to FROM order; TiDB's join schema already has that order, so
-    // EXPLAIN renders the child directly.
-    if let PhysicalPlan::StarOrderProjection { child, .. } = plan {
+    // The hidden column-reorder projection only reverses the executor's
+    // probe ++ build columns back to FROM order; TiDB's join schema already
+    // has that order, so EXPLAIN renders the child directly.
+    if let PhysicalPlan::Projection {
+        explain_meta,
+        child,
+        ..
+    } = plan
+        && explain_meta.hidden
+    {
         return walk_with_parent(
             child,
             parent,
@@ -14091,9 +14097,9 @@ pub fn children_of(plan: &PhysicalPlan) -> Vec<&PhysicalPlan> {
         PhysicalPlan::NullAwareAntiJoin { probe, build, .. } => {
             vec![build.as_ref(), probe.as_ref()]
         }
-        PhysicalPlan::RowProjection { child, .. }
-        | PhysicalPlan::KeyProjection { child, .. }
-        | PhysicalPlan::StarOrderProjection { child, .. } => vec![child.as_ref()],
+        PhysicalPlan::RowProjection { child, .. } | PhysicalPlan::KeyProjection { child, .. } => {
+            vec![child.as_ref()]
+        }
         PhysicalPlan::Union { children, .. } => children.iter().map(|c| c.as_ref()).collect(),
         PhysicalPlan::DistinctUnion { child, .. } => vec![child.as_ref()],
         PhysicalPlan::PartitionUnion { children } => children.iter().collect(),
@@ -14125,10 +14131,6 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
                 None => exprs.join(", "),
             };
             ("Projection".to_string(), String::new(), info)
-        }
-        // Elided by `walk_with_parent`; this arm keeps the match exhaustive.
-        PhysicalPlan::StarOrderProjection { exprs, .. } => {
-            ("Projection".to_string(), String::new(), exprs.join(", "))
         }
         PhysicalPlan::SelectLock { explain_meta, .. } => (
             "SelectLock".to_string(),
@@ -16906,7 +16908,6 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             None => est_rows(child),
         },
         PhysicalPlan::Projection { child, .. }
-        | PhysicalPlan::StarOrderProjection { child, .. }
         | PhysicalPlan::Apply { child, .. }
         | PhysicalPlan::Window { child, .. }
         | PhysicalPlan::Shuffle { child, .. }
@@ -16958,7 +16959,6 @@ pub(crate) fn merge_logical_est(plan: &PhysicalPlan) -> Option<f64> {
         PhysicalPlan::IndexMerge { logical_est, .. } => *logical_est,
         PhysicalPlan::Selection { child, .. }
         | PhysicalPlan::Projection { child, .. }
-        | PhysicalPlan::StarOrderProjection { child, .. }
         | PhysicalPlan::UnionScan { child, .. } => merge_logical_est(child),
         // An inlined non-recursive CTE resolves to its seed body; a recursive
         // CTE keeps its own `seed + recursive` estimate.
@@ -17079,8 +17079,7 @@ fn single_table_orig_name(plan: &PhysicalPlan) -> Option<&str> {
         | PhysicalPlan::UnionScan { child, .. }
         | PhysicalPlan::HashAgg { child, .. }
         | PhysicalPlan::StreamAgg { child, .. }
-        | PhysicalPlan::Distinct { child, .. }
-        | PhysicalPlan::StarOrderProjection { child, .. } => single_table_orig_name(child),
+        | PhysicalPlan::Distinct { child, .. } => single_table_orig_name(child),
         // Derived tables are planned as CTE seeds (`(select … from t) tt`).
         PhysicalPlan::CTE { seed, .. } => single_table_orig_name(seed),
         _ => None,
@@ -17246,9 +17245,9 @@ fn join_side_is_pseudo(plan: &PhysicalPlan) -> bool {
     }
     match plan {
         PhysicalPlan::CTE { seed, .. } => join_side_is_pseudo(seed),
-        PhysicalPlan::Projection { child, .. }
-        | PhysicalPlan::Selection { child, .. }
-        | PhysicalPlan::StarOrderProjection { child, .. } => join_side_is_pseudo(child),
+        PhysicalPlan::Projection { child, .. } | PhysicalPlan::Selection { child, .. } => {
+            join_side_is_pseudo(child)
+        }
         PhysicalPlan::IndexLookUpReader {
             range_scan: Some(range),
             ..

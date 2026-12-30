@@ -679,6 +679,7 @@ fn inject_avg_group_projection(
     let info = format!("group by:{group_info}, {}", funcs.join(", "));
 
     let proj = PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs,
         child: Box::new(child),
         est_rows: None,
@@ -710,6 +711,7 @@ fn wrap_having_output_projection(
         }
     }
     PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs,
         child: Box::new(plan),
         est_rows: None,
@@ -754,7 +756,13 @@ fn push_through_agg(
             child: Box::new(push_through_agg(*child, filter, is, current_db)),
             est_rows,
         },
-        PhysicalPlan::Projection { exprs, child, .. } => PhysicalPlan::Projection {
+        PhysicalPlan::Projection {
+            exprs,
+            child,
+            explain_meta,
+            ..
+        } => PhysicalPlan::Projection {
+            explain_meta,
             exprs,
             child: Box::new(push_through_agg(*child, filter, is, current_db)),
             est_rows: None,
@@ -832,7 +840,10 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan, group_count: usize) -> Physica
             exprs,
             child,
             est_rows,
+            explain_meta,
+            ..
         } => PhysicalPlan::Projection {
+            explain_meta,
             exprs,
             child: Box::new(refresh_having_agg_est(*child, group_count)),
             est_rows,
@@ -918,7 +929,13 @@ fn set_agg_est(plan: PhysicalPlan, est: f64, group_count: usize) -> PhysicalPlan
             child: Box::new(set_agg_est(*child, est, group_count)),
             est_rows,
         },
-        PhysicalPlan::Projection { exprs, child, .. } => PhysicalPlan::Projection {
+        PhysicalPlan::Projection {
+            exprs,
+            child,
+            explain_meta,
+            ..
+        } => PhysicalPlan::Projection {
+            explain_meta,
             exprs,
             child: Box::new(set_agg_est(*child, est, group_count)),
             est_rows: None,
@@ -944,7 +961,13 @@ fn set_reader_filtered_est(plan: PhysicalPlan, below_est: f64) -> PhysicalPlan {
             pushed_partial,
             child: Box::new(set_reader_filtered_est(*child, below_est)),
         },
-        PhysicalPlan::Projection { exprs, child, .. } => PhysicalPlan::Projection {
+        PhysicalPlan::Projection {
+            exprs,
+            child,
+            explain_meta,
+            ..
+        } => PhysicalPlan::Projection {
+            explain_meta,
             exprs,
             child: Box::new(set_reader_filtered_est(*child, below_est)),
             est_rows: None,

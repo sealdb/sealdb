@@ -259,6 +259,15 @@
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner/executor/session）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 - **未完成（保持 open）**：`StarOrderProjection` 展示专用变体、`TableReader`/`IndexReader` 其余 EXPLAIN 字段、`pushed` 残留仍待迁移。
 
+## 实现结果（2026-12-31，第四批 h：`StarOrderProjection` 收敛为隐藏 `Projection` + `ExplainMeta.hidden`）
+
+- `pkg/planner/core/physical_plans.rs`：删除展示专用变体 `StarOrderProjection`；`ExplainMeta` 新增 `hidden: bool`；标准 `Projection` 新增 `#[serde(skip)] explain_meta: ExplainMeta`。执行期仍保留列重排投影，EXPLAIN 通过 `explain_meta.hidden` 跳过该节点直接渲染子计划，`Serialize` 不再输出隐藏标记。
+- `pkg/planner/core/planbuilder.rs`：HashJoin/MergeJoin 列顺序修复、派生表与半连接星号投影构造改为 `Projection { est_rows: None, explain_meta: ExplainMeta { hidden: true, .. } }`；union arm 重映射与静态/动态分区 dropped-INL 合并保留 `explain_meta`，隐藏投影按 `explain_meta.hidden` 剥离；`self_join_star_projection` 仅剥离可见列重排投影、不对隐藏投影做自连接去重包裹（保持空等值 MergeJoin 的裸节点形状）；所有 `Projection` 构造与改写点（含 NULL 拒绝注入、join 估算填充、agg 消除、缩窄/回填）显式构造或整体透传 `explain_meta`。
+- `pkg/planner/core/explain.rs`、`pkg/executor/builder.rs`、`pkg/session/session.rs`：`walk_with_parent` 对 `explain_meta.hidden` 的 `Projection` 透明下钻；其余遍历/执行器/快速路径对原 `Projection | StarOrderProjection` 合并匹配，行为不变。
+- `pkg/planner/core/rule_having_push_down.rs`、`pkg/planner/core/rule_predicate_push_down.rs`、`pkg/planner/core/rule_semi_join.rs`、`pkg/planner/core/rule_inject_extra_projection.rs`、`pkg/planner/core/window.rs`、`tests/integrationtest/src/fixtures/plan_overrides.rs`：Projection 重建/透传点改为保留 `explain_meta`（不再重建默认侧车丢失 `hidden`）。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 72、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+- **未完成（保持 open）**：`TableReader`/`IndexReader` 其余 EXPLAIN 字段（`stats_pseudo`/`partition_access`/`range_scan`/`data_limit`/`filter_est`）、`IndexScanRange`/`IndexMergePath` 展示字段与 `pushed` 残留仍待迁移。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

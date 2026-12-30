@@ -77,7 +77,13 @@ pub fn rewrite_semi_join_ctx(
             filter,
             est_rows,
         },
-        PhysicalPlan::Projection { exprs, child, .. } => PhysicalPlan::Projection {
+        PhysicalPlan::Projection {
+            exprs,
+            child,
+            explain_meta,
+            ..
+        } => PhysicalPlan::Projection {
+            explain_meta,
             exprs,
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
             est_rows: None,
@@ -1249,6 +1255,7 @@ fn rewrite_or_in_left_outer_semi(
         return Some(selection);
     }
     Some(PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs,
         child: Box::new(selection),
         est_rows: None,
@@ -1413,6 +1420,7 @@ fn build_recursive_all_probe(
     // multi-col seed stays TableFullScan (TiDB cte suite).
     let seed_plan = if let Some(sel) = &seed.selection {
         PhysicalPlan::Projection {
+            explain_meta: ExplainMeta::default(),
             exprs: vec![format!("{schema}.{}.{seed_col}", seed_from.name)],
             child: Box::new(PhysicalPlan::Selection {
                 filter_info: None,
@@ -1449,6 +1457,7 @@ fn build_recursive_all_probe(
         (19, 14, 15, 16)
     };
     let proj = PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs: vec![
             format!("{schema}.{}.{seed_col}->Column#{src}", seed_from.name),
             format!(
@@ -1556,6 +1565,7 @@ fn build_recursive_arm_plan(
         scan
     };
     PhysicalPlan::Projection {
+        explain_meta: ExplainMeta::default(),
         exprs,
         child: Box::new(child),
         est_rows: None,
@@ -1643,6 +1653,7 @@ fn recursive_exists_cte_apply(
     };
     let seed_plan = if let Some(sel) = &seed.selection {
         PhysicalPlan::Projection {
+            explain_meta: ExplainMeta::default(),
             exprs: vec![format!("{schema}.{}.{seed_col}", seed_from.name)],
             child: Box::new(PhysicalPlan::Selection {
                 filter_info: None,
@@ -3529,7 +3540,13 @@ pub fn rewrite_semi_join_agg(
             filter,
             est_rows,
         },
-        PhysicalPlan::Projection { exprs, child, .. } => PhysicalPlan::Projection {
+        PhysicalPlan::Projection {
+            exprs,
+            child,
+            explain_meta,
+            ..
+        } => PhysicalPlan::Projection {
+            explain_meta,
             exprs,
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
             est_rows: None,

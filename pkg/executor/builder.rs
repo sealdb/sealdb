@@ -75,8 +75,7 @@ impl ExecutorBuilder {
                 true,
                 true,
             ))),
-            PhysicalPlan::Projection { exprs, child, .. }
-            | PhysicalPlan::StarOrderProjection { exprs, child } => {
+            PhysicalPlan::Projection { exprs, child, .. } => {
                 // A Projection re-emits only the SELECT list, so ORDER BY-only
                 // aggregate outputs could not survive it: cancel the request.
                 let order_columns_wanted = ORDER_COLUMNS_WANTED.replace(false);
@@ -3957,10 +3956,7 @@ fn remap_ambiguous_alias_keys(
     let Some(select) = stmt.as_select() else {
         return;
     };
-    let projected = matches!(
-        select_child,
-        PhysicalPlan::Projection { .. } | PhysicalPlan::StarOrderProjection { .. }
-    );
+    let projected = matches!(select_child, PhysicalPlan::Projection { .. });
     for item in by {
         let replacement = {
             let ExprNode::Column(col) = &item.expr else {

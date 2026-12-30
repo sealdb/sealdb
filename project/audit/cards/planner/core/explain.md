@@ -154,3 +154,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 g）
 
 - `is_lateral_apply`、递归 CTE lateral Apply 探测与 `est_rows`、递归 EXISTS Apply 渲染及 `recursive_lateral_apply_parts`/`recursive_part_est` 改读 `ExplainMeta.apply_form`，不再比较 `explain_meta.info` 文本。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 h）
+
+- `walk_with_parent` 对 `Projection { explain_meta: ExplainMeta { hidden: true, .. }, .. }` 直接递归子计划，替代原 `StarOrderProjection` 剥离分支；其余遍历/估算/单表识别/伪统计判定中的 `Projection | StarOrderProjection` 合并为 `Projection`。

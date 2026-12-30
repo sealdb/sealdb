@@ -80,3 +80,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 g）
 
 - `push_into` 的 lateral `Apply` 分支改用 `ExplainMeta.apply_form == ApplyForm::CartesianInner` 判定，重建时整体保留 `explain_meta`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 h）
+
+- 删除 `StarOrderProjection` 专用下推分支，合并后的 `Projection` 下推臂改为透传 `explain_meta`（保留隐藏投影标记）。

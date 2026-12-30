@@ -1354,7 +1354,13 @@ fn push_into(
                 residual,
             )
         }
-        PhysicalPlan::Projection { exprs, child, .. } => PhysicalPlan::Projection {
+        PhysicalPlan::Projection {
+            exprs,
+            child,
+            explain_meta,
+            ..
+        } => PhysicalPlan::Projection {
+            explain_meta,
             exprs,
             child: Box::new(push_into(*child, conjuncts, is, current_db, aliases)),
             est_rows: None,
@@ -1423,12 +1429,6 @@ fn push_into(
                 },
             }
         }
-        // The star-order projection only restores column order; filters still
-        // belong to the join below it.
-        PhysicalPlan::StarOrderProjection { exprs, child } => PhysicalPlan::StarOrderProjection {
-            exprs,
-            child: Box::new(push_into(*child, conjuncts, is, current_db, aliases)),
-        },
         PhysicalPlan::Distinct {
             keys,
             fields,

@@ -167,3 +167,8 @@
 
 - `rule_semi_join.rs`：量化比较/递归 ALL/无去相关 EXISTS 的 `Apply` 构造设置 `ApplyForm`，`rewrite_semi_join_ctx`/`rewrite_semi_join_agg` 透传完整 `explain_meta`。
 - `rule_predicate_push_down.rs`：lateral `Apply` 下推匹配改用 `ApplyForm::CartesianInner`，重建保留完整 `explain_meta`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 h）
+
+- 删除 `StarOrderProjection` 变体后，原隐藏星号列重排投影构造点改为 `Projection { est_rows: None, explain_meta: ExplainMeta { hidden: true, .. } }`；`remap_union_arm_projection` 合并单一 `Projection` 分支并透传 `explain_meta`；静态/动态分区 dropped-INL 合并按 `explain_meta.hidden` 剥离隐藏投影；`self_join_star_projection` 的可见投影剥离增加 `!explain_meta.hidden` 守卫，空等值 `MergeJoin(TableDual×2)` 的隐藏星号投影不再被剥后重包为可见去重 Projection。
+- 所有 `Projection` 构造点补齐并透传 `explain_meta`，NULL 拒绝注入、join 估算填充、agg 消除、缩窄/回填等重建路径保留侧车；其余 `Projection | StarOrderProjection` 合并匹配与 session/explain 遍历统一为 `Projection`。

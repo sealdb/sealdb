@@ -72,3 +72,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第四批 f）
 
 - `refresh_having_agg_est` 重建 `Sort`/`TopN` 时从 `explain_meta.info` 取出 `by_info`，递归刷新子节点后写回 `ExplainMeta { info: Some(by_info), ..Default::default() }`，保留原排序展示文案。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 h）
+
+- 删除 `StarOrderProjection` 变体匹配；4 处 `Projection` 重建臂改为绑定并透传 `explain_meta`。
