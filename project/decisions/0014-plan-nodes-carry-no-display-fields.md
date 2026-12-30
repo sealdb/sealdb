@@ -145,6 +145,14 @@
 - `tests/integrationtest/src/fixtures/plan_overrides.rs`：`INL_HASH_JOIN` / `INL_MERGE_JOIN` 夹具从旧 `KEEP_ORDER*` Bytes 改为 `ExplainMeta.keep_order`。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试通过；7 个定向套件（hash_join/globalindex/window/merge_join/partial_order_topn）与全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0` 通过。
 
+## 实现结果（2026-12-30，第三批 g：TableReader `ExplainMeta` 与 `PARTIAL_SEL` 标记结构化）
+
+- `pkg/planner/core/physical_plans.rs`：`PhysicalPlan::TableReader` 新增 `#[serde(skip)] explain_meta: ExplainMeta` 展示侧车；新增 `PartialSelMeta { missing, selection }` 与 `ExplainMeta.partial_sel`。
+- `pkg/planner/core/planbuilder.rs`：`annotate_partial_stats` 改为 `partial_stats_meta` 返回结构化 `PartialSelMeta`，`rewrite_col_tables` 与 index-join 外部访问覆盖不再向 `pushed` 写 `PARTIAL_SEL|…` Bytes 标记（`pushed: None`）；`TableReader` 字面量构造统一补齐 `explain_meta`，关键重建/变换路径透传该侧车。
+- `pkg/planner/core/explain.rs`：TableReader 渲染、`stats:partial[…]` 扫描标注、`Selection` 行输出与 `data:Selection` access 标签改读 `ExplainMeta.partial_sel`；删除 `partial_sel_pushed` 与 `marker_sel_info` 的 partial 分支。
+- `pkg/planner/core/explain_marker.rs`：删除 `PARTIAL_SEL_PREFIX` 与 `ExplainMarkerKind::PartialSel`（现 7 变体）。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；定向套件 `explain_easy_stats`、`planner/core/issuetest/planner_issue`、`planner/core/indexmerge_path`、`executor/partition/issues` 全部通过；全量 memory 回归见提交说明。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

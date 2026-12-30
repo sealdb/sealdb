@@ -144,6 +144,7 @@ pub fn inject_proj_below_sort(
             keep_order,
             data_limit,
             pushed,
+            explain_meta,
         } = &child
         && pushed.is_none()
     {
@@ -165,6 +166,7 @@ pub fn inject_proj_below_sort(
             keep_order: *keep_order,
             data_limit: *data_limit,
             pushed: Some(marker),
+            explain_meta: explain_meta.clone(),
         };
     }
     let bottom = PhysicalPlan::Projection {

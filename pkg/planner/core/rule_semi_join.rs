@@ -992,6 +992,7 @@ fn clean_ordered_handle_reader(plan: &PhysicalPlan) -> Option<PhysicalPlan> {
         range_scan: range_scan.clone(),
         keep_order: true,
         pushed: None,
+        explain_meta: Default::default(),
     })
 }
 
@@ -1374,6 +1375,7 @@ fn build_nonrecursive_all_probe(
                 range_scan: None,
                 keep_order: false,
                 pushed: Some(sel.clone()),
+                explain_meta: Default::default(),
             },
             other => other,
         };
@@ -1525,6 +1527,7 @@ fn build_recursive_arm_plan(
         range_scan: None,
         pushed: None,
         keep_order: false,
+        explain_meta: Default::default(),
     };
     // Marker table name "CTE_0" — explain recursive part maps CTETable.
     // `… where exists (select /*+ no_decorrelate() */ … from t …)` keeps a
@@ -2966,6 +2969,7 @@ fn with_scan_count(plan: PhysicalPlan, count: Option<f64>) -> PhysicalPlan {
             range_scan,
             pushed,
             keep_order,
+            explain_meta,
         } => P::TableReader {
             table,
             partitions,
@@ -2981,6 +2985,7 @@ fn with_scan_count(plan: PhysicalPlan, count: Option<f64>) -> PhysicalPlan {
             range_scan,
             pushed,
             keep_order,
+            explain_meta,
         },
         P::Selection {
             child,
@@ -3099,6 +3104,7 @@ fn push_isnull_filter(plan: PhysicalPlan, filter: ExprNode) -> PhysicalPlan {
                 Some(prev) => ExprNode::compose_cnf(vec![prev, filter]),
                 None => Some(filter),
             },
+            explain_meta: Default::default(),
         },
         other => PhysicalPlan::Selection {
             filter_info: None,

@@ -7743,6 +7743,7 @@ fn emit_cop_children(
             data_limit,
             filter_est: _,
             pushed,
+            explain_meta,
             ..
         } => {
             let scan_access = table_access(table, partition_names);
@@ -8293,10 +8294,11 @@ fn emit_cop_children(
             };
             // TiDB `stats:partial[…]`: columns analyzed after the last ANALYZE
             // keep a pseudo selectivity and are listed on the scan.
-            let partial = partial_sel_pushed(pushed.as_ref());
-            let scan_info = match &partial {
-                Some((missing, _)) => {
-                    let cols = missing
+            let partial = explain_meta.partial_sel.as_ref();
+            let scan_info = match partial {
+                Some(partial) => {
+                    let cols = partial
+                        .missing
                         .split(',')
                         .map(|c| format!("{}:missing", c.trim()))
                         .collect::<Vec<_>>()
@@ -8427,17 +8429,26 @@ fn emit_cop_children(
                 );
                 return true;
             }
-            if let Some(filter) = pushed.as_ref() {
-                let (sel_info, sel_est) = match &filter_marker {
+            let selection = if let Some(filter) = pushed.as_ref() {
+                Some(match &filter_marker {
                     Some((sel, est, _)) => (sel.clone(), *est),
                     None => (
-                        match &partial {
-                            Some((_, sel)) => sel.clone(),
+                        match partial {
+                            Some(partial) => partial.selection.clone(),
                             None => explain_pushed_filter(table, filter),
                         },
                         est_rows(plan) * apply_factor.max(1.0),
                     ),
-                };
+                })
+            } else {
+                partial.map(|partial| {
+                    (
+                        partial.selection.clone(),
+                        est_rows(plan) * apply_factor.max(1.0),
+                    )
+                })
+            };
+            if let Some((sel_info, sel_est)) = selection {
                 push_explain_row_spine(
                     rows,
                     scan_depth,
@@ -12562,14 +12573,6 @@ fn filter_est_marker(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<(S
     Some((sel.to_string(), est.parse().ok()?, scan.parse().ok()?))
 }
 
-/// `PARTIAL_SEL|<missing cols>|<sel info>`: TableReader whose pushed Selection
-/// references columns that postdate the last ANALYZE (TiDB `stats:partial[…]`).
-fn partial_sel_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<(String, String)> {
-    let rest = bytes_marker(pushed)?.strip_prefix("PARTIAL_SEL|")?;
-    let (missing, sel) = rest.split_once('|')?;
-    Some((missing.to_string(), sel.to_string()))
-}
-
 /// `MINMAX_SEL|<est>|<sel info>`: cop `Selection` below the TopN that a scalar
 /// `MIN`/`MAX` elimination pushed into the reader
 /// (`StreamAgg → TopN → TableReader → TopN → Selection → scan`).
@@ -12633,11 +12636,9 @@ pub(crate) fn keep_order_est(row_count: f64, sel_info: &str) -> f64 {
     }
 }
 
-/// Selection info carried by `RANGE_SEL` / `PARTIAL_SEL` markers.
+/// Selection info carried by a `RANGE_SEL` marker.
 pub(crate) fn marker_sel_info(filter: &sealdb_parser::ast::ExprNode) -> Option<String> {
-    range_sel_pushed(Some(filter))
-        .map(|(sel, _, _)| sel)
-        .or_else(|| partial_sel_pushed(Some(filter)).map(|(_, sel)| sel))
+    range_sel_pushed(Some(filter)).map(|(sel, _, _)| sel)
 }
 
 /// TiDB prints `range:(3,+inf]` but `range: decided by [...]`.
@@ -14133,6 +14134,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             partition_access,
             range_scan,
             data_limit,
+            explain_meta,
             ..
         } => (
             "TableReader".to_string(),
@@ -14168,7 +14170,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
                 "data:Projection".to_string()
             } else if minmax_topn_pushed(pushed.as_ref()).is_some() {
                 "data:TopN".to_string()
-            } else if pushed.is_some() {
+            } else if pushed.is_some() || explain_meta.partial_sel.is_some() {
                 "data:Selection".to_string()
             } else {
                 "data:TableFullScan".to_string()
@@ -15876,6 +15878,7 @@ pub fn set_filter_est(plan: &PhysicalPlan, est: f64) -> Option<PhysicalPlan> {
             keep_order: *keep_order,
             data_limit: *data_limit,
             pushed: pushed.clone(),
+            explain_meta: Default::default(),
         }),
         PhysicalPlan::Selection {
             child,

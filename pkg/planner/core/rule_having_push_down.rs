@@ -975,6 +975,7 @@ fn set_reader_filtered_est(plan: PhysicalPlan, below_est: f64) -> PhysicalPlan {
             range_scan: None,
             keep_order: false,
             pushed,
+            explain_meta: Default::default(),
         },
         other => other,
     }

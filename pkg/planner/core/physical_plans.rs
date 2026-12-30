@@ -28,6 +28,20 @@ pub struct ExplainMeta {
     /// Ordered full index scan (`IndexFullScan keep order:true`; formerly the
     /// pushed `KEEP_ORDER*` markers).
     pub keep_order: Option<KeepOrderMeta>,
+    /// Table scan whose pushed cop Selection references columns added after
+    /// the last `ANALYZE` (TiDB `stats:partial[…]`; formerly the pushed
+    /// `PARTIAL_SEL|…` marker).
+    pub partial_sel: Option<PartialSelMeta>,
+}
+
+/// Structured `stats:partial[…]` metadata for a `TableReader` Selection
+/// (ADR-0014). Replaces the `PARTIAL_SEL|<missing cols>|<sel info>` marker.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PartialSelMeta {
+    /// Comma-separated lowercase column names missing from table statistics.
+    pub missing: String,
+    /// Rendered cop `Selection` info.
+    pub selection: String,
 }
 
 /// Structured form of an ordered full index scan's EXPLAIN metadata
@@ -295,6 +309,9 @@ pub enum PhysicalPlan {
         data_limit: Option<(u64, u64)>,
         #[serde(skip)]
         pushed: Option<ExprNode>,
+        /// Structured EXPLAIN-only metadata (ADR-0014).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     /// Static-mode multi-partition gather (TiDB `PartitionUnion`).
     PartitionUnion {
@@ -1005,6 +1022,7 @@ impl PhysicalPlan {
             range_scan: None,
             keep_order: false,
             pushed: None,
+            explain_meta: Default::default(),
         }
     }
 
@@ -1028,6 +1046,7 @@ impl PhysicalPlan {
             range_scan: None,
             keep_order: false,
             pushed: None,
+            explain_meta: Default::default(),
         }
     }
 

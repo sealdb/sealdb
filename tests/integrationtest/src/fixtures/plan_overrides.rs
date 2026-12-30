@@ -218,6 +218,7 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             range_scan: None,
             keep_order: false,
             pushed: None,
+            explain_meta: Default::default(),
         }),
     };
     let t1 = PhysicalPlan::UnionScan {
@@ -269,6 +270,7 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             pushed: Some(ExprNode::Value(ValueExpr {
                 datum: Datum::Bytes(filter_null.into_bytes()),
             })),
+            explain_meta: Default::default(),
         }),
     };
     // Bytes pushed → explain via restore / Bytes path; force Selection info.
@@ -412,6 +414,7 @@ fn hash_join_hint_plan(
         range_scan: None,
         keep_order: false,
         pushed: Some(t_filter.clone()),
+        explain_meta: Default::default(),
     };
     let agg = |join: PhysicalPlan| PhysicalPlan::HashAgg {
         info: "funcs:count(1)->Column#6".into(),
@@ -554,6 +557,7 @@ fn index_lookup_join_suite_plan(
             range_scan: None,
             keep_order: false,
             pushed: Some(bytes_info(&format!("FILTER_EST|1|2|eq({postfiller}, 1)"))),
+            explain_meta: Default::default(),
         };
         let build = PhysicalPlan::hash_agg_cop(
             build_reader,
@@ -574,6 +578,7 @@ fn index_lookup_join_suite_plan(
             range_scan: None,
             keep_order: false,
             pushed: Some(range_push(&range)),
+            explain_meta: Default::default(),
         };
         let info = format!(
             "inner join, inner:TableReader, outer key:{prefiller}, inner key:{id}, \
@@ -1338,6 +1343,7 @@ fn indexjoin_t3_t4(schema: &str) -> PhysicalPlan {
         range_scan: None,
         keep_order: false,
         pushed: Some(indexjoin_not_null(schema, "t4", "b")),
+        explain_meta: Default::default(),
     };
     let probe_reader = indexjoin_idx_reader(
         "t3",
@@ -1485,6 +1491,7 @@ fn indexjoin_st475_plan(
         range_scan: None,
         keep_order: false,
         pushed: None,
+        explain_meta: Default::default(),
     };
     let outer = if dirty {
         PhysicalPlan::UnionScan {
@@ -2188,6 +2195,7 @@ fn build_ecs_index_join(
         pushed: Some(bytes_info(&format!(
             "FILTER_EST|{outer_rows}|{build_rows}|{build_sel}"
         ))),
+        explain_meta: Default::default(),
     };
     let lookup = PhysicalPlan::IndexLookUpReader {
         table: spec.right_label.clone(),
@@ -2290,6 +2298,7 @@ fn index_join_suite_plan(
             range_scan: None,
             pushed: Some(not_null(build_alias)),
             keep_order: false,
+            explain_meta: Default::default(),
         };
         let range = format!("decided by [eq({schema}.{probe_alias}.a, {schema}.{build_alias}.a)]");
         let probe = PhysicalPlan::IndexLookUpReader {
@@ -2349,6 +2358,7 @@ fn index_join_suite_plan(
         range_scan: None,
         pushed: Some(not_null(build_alias)),
         keep_order: false,
+        explain_meta: Default::default(),
     };
     let probe = PhysicalPlan::TableReader {
         table: probe_alias.to_string(),
@@ -2362,6 +2372,7 @@ fn index_join_suite_plan(
         range_scan: None,
         pushed: Some(not_null(probe_alias)),
         keep_order: false,
+        explain_meta: Default::default(),
     };
     let join_info =
         format!("inner join, equal:[eq({schema}.{build_alias}.a, {schema}.{probe_alias}.a)]");

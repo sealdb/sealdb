@@ -94,3 +94,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 f）
 
 - keep-order 判定（`keep_order_pushed`/`keep_order_pseudo_pushed`/`keep_order_desc_pushed`/`keep_order_sel_pushed`）改读 `ExplainMeta.keep_order`；`est_rows`、IndexReader/IndexLookUp 渲染、access 标签与 GLOBAL pin 检测（含 `keep_order.selection` 的 `_tidb_tid`）改读结构化字段。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 g）
+
+- TableReader 渲染、`stats:partial[…]` 扫描标注、Selection 行与 `data:Selection` access 标签改读 `ExplainMeta.partial_sel`；删除 `partial_sel_pushed` 与 `marker_sel_info` 的 partial 分支。

@@ -105,3 +105,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 f）
 
 - 4 处 shaped 读计划与 `set_index_range_keep_order`/窗口索引有序路径不再写 `KEEP_ORDER*` Bytes 哨兵，改为设置 `explain_meta.keep_order`（含 `pseudo`/`desc`/`selection`）；`set_merge_join_keep_order_desc` 翻转结构化 `desc`；GLOBAL pin 有序读将 `_tidb_tid` 选择写入 `keep_order.selection`；limit/cop-limit/filter-projection 判定改读结构字段。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 g）
+
+- `annotate_partial_stats` 改为 `partial_stats_meta` 返回结构化 `PartialSelMeta`；`rewrite_col_tables` 与 index-join 外部访问覆盖不再写 `PARTIAL_SEL|…` Bytes 标记，改为填入 `TableReader.explain_meta.partial_sel`（`pushed: None`）；`TableReader` 字面量构造补齐 `explain_meta` 并透传。

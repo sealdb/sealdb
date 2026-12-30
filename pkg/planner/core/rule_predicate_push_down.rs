@@ -456,6 +456,7 @@ fn push_into(
                     range_scan,
                     keep_order: false,
                     pushed,
+                    explain_meta: Default::default(),
                 },
                 residual,
             )

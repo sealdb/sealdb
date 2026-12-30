@@ -2459,6 +2459,7 @@ fn dml_delete_rowid_projection(
         range_scan: None,
         keep_order: false,
         pushed: Some(cop_proj_sel_push(&proj, &sel_info)),
+        explain_meta: Default::default(),
     }
 }
 
@@ -2807,6 +2808,7 @@ impl PlanBuilder {
             range_scan: None,
             keep_order: false,
             pushed: Some(bytes_info(&format!("FILTER_EST|10|10000|{selection_info}"))),
+            explain_meta: Default::default(),
         };
         let inner_reader = reader(inner_table, format!("eq({constant}, {t2_col})"));
         let agg = PhysicalPlan::HashAgg {
@@ -7290,6 +7292,7 @@ fn refine_null_reject_scan_est(
             keep_order,
             data_limit,
             pushed: Some(pushed),
+            explain_meta,
         } => {
             let unchanged = |pushed: Option<ExprNode>| PhysicalPlan::TableReader {
                 table: table.clone(),
@@ -7303,6 +7306,7 @@ fn refine_null_reject_scan_est(
                 keep_order,
                 data_limit,
                 pushed,
+                explain_meta: explain_meta.clone(),
             };
             if filter_est.is_some() {
                 // TiDB derives the reader's cardinality from the *whole* cop
@@ -7362,6 +7366,7 @@ fn refine_null_reject_scan_est(
                                     keep_order,
                                     data_limit,
                                     pushed: Some(pushed),
+                                    explain_meta,
                                 };
                             }
                         }
@@ -7393,6 +7398,7 @@ fn refine_null_reject_scan_est(
                             keep_order,
                             data_limit,
                             pushed: Some(pushed),
+                            explain_meta,
                         };
                     }
                 }
@@ -7439,6 +7445,7 @@ fn refine_null_reject_scan_est(
                 keep_order,
                 data_limit,
                 pushed: Some(pushed),
+                explain_meta,
             }
         }
         PhysicalPlan::Projection {
@@ -8261,6 +8268,7 @@ fn ordered_table_scan(plan: PhysicalPlan) -> Option<PhysicalPlan> {
         keep_order: true,
         data_limit,
         pushed,
+        explain_meta: Default::default(),
     })
 }
 
@@ -8624,6 +8632,7 @@ fn push_inner_range_scan(plan: PhysicalPlan, range: &str) -> PhysicalPlan {
             range_scan: None,
             keep_order: false,
             pushed: Some(range_push(range)),
+            explain_meta: Default::default(),
         },
         other => other,
     }
@@ -8790,6 +8799,7 @@ fn refine_side_filter_est(
                 keep_order,
                 pushed: Some(pushed),
                 filter_est,
+                explain_meta,
             } => {
                 // Real statistics already produced the reader's cardinality;
                 // only pseudo estimates need recomputing. `est_rows` already
@@ -8818,6 +8828,7 @@ fn refine_side_filter_est(
                         keep_order,
                         pushed: Some(pushed),
                         filter_est,
+                        explain_meta,
                     };
                 }
                 // Merge the conjuncts the way TiDB derives access ranges: a
@@ -8841,6 +8852,7 @@ fn refine_side_filter_est(
                     keep_order,
                     pushed: Some(pushed),
                     filter_est: Some(row_count.abs() * selectivity),
+                    explain_meta,
                 }
             }
             PhysicalPlan::Selection {
@@ -8886,6 +8898,7 @@ fn with_filter_est(plan: PhysicalPlan, rows: f64) -> PhysicalPlan {
             range_scan,
             keep_order,
             pushed,
+            explain_meta,
             ..
         } => PhysicalPlan::TableReader {
             table,
@@ -8899,6 +8912,7 @@ fn with_filter_est(plan: PhysicalPlan, rows: f64) -> PhysicalPlan {
             range_scan,
             keep_order,
             pushed,
+            explain_meta,
         },
         PhysicalPlan::Selection {
             filter,
@@ -9901,6 +9915,7 @@ fn set_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
             range_scan,
             keep_order: true,
             pushed,
+            explain_meta: Default::default(),
         },
         other => other,
     }
@@ -9933,6 +9948,7 @@ fn set_data_limit(plan: PhysicalPlan) -> PhysicalPlan {
             range_scan,
             keep_order: true,
             pushed,
+            explain_meta: Default::default(),
         },
         other => other,
     }
@@ -11064,6 +11080,7 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
             keep_order,
             data_limit: None,
             pushed,
+            explain_meta,
         } => {
             // Preserve the underlying scan cardinality when a cop filter is
             // present: EXPLAIN prints `Limit -> Selection -> TableFullScan`
@@ -11087,6 +11104,7 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
                 keep_order,
                 data_limit: Some((0, count)),
                 pushed,
+                explain_meta,
             })
         }
         // Clustered handle range already on the reader: encode the pushed cop
@@ -11104,6 +11122,7 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
             keep_order,
             data_limit: None,
             pushed,
+            explain_meta,
         } => {
             let already = raw.split('\u{1}').any(|part| part.starts_with("LIMIT:"));
             let range_scan = if already {
@@ -11124,6 +11143,7 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
                 keep_order,
                 data_limit: None,
                 pushed,
+                explain_meta,
             })
         }
         // TiDB `PushLimitToCop` over a single index read: the limit runs in the
@@ -11606,6 +11626,7 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
             keep_order,
             data_limit,
             pushed,
+            explain_meta,
         } => PhysicalPlan::TableReader {
             table,
             partitions,
@@ -11618,6 +11639,7 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
             keep_order,
             data_limit,
             pushed,
+            explain_meta,
         },
         PhysicalPlan::IndexReader {
             table,
@@ -11753,6 +11775,7 @@ fn scale_reader_by_limit(
             keep_order,
             data_limit,
             pushed,
+            explain_meta,
         } => {
             let (Some(raw), true) = (range_scan, stats_pseudo) else {
                 return PhysicalPlan::TableReader {
@@ -11767,6 +11790,7 @@ fn scale_reader_by_limit(
                     keep_order,
                     data_limit,
                     pushed,
+                    explain_meta,
                 };
             };
             let Some(handle) = info.handle_column() else {
@@ -11782,6 +11806,7 @@ fn scale_reader_by_limit(
                     keep_order,
                     data_limit,
                     pushed,
+                    explain_meta,
                 };
             };
             let access = access_conjuncts(selection, handle);
@@ -11798,6 +11823,7 @@ fn scale_reader_by_limit(
                     keep_order,
                     data_limit,
                     pushed,
+                    explain_meta,
                 };
             }
             let _ = conjuncts;
@@ -11819,6 +11845,7 @@ fn scale_reader_by_limit(
                     keep_order,
                     data_limit,
                     pushed,
+                    explain_meta,
                 };
             }
             let scan = (expected * access_rows / filtered).min(access_rows);
@@ -11844,6 +11871,7 @@ fn scale_reader_by_limit(
                 keep_order,
                 data_limit,
                 pushed,
+                explain_meta,
             }
         }
         PhysicalPlan::IndexLookUpReader {
@@ -33434,6 +33462,7 @@ fn max_min_elimination(
         keep_order: *keep_order,
         data_limit: None,
         pushed,
+        explain_meta: Default::default(),
     };
     let desc = if fn_name == "max" { ":desc" } else { "" };
     Some((
@@ -33555,6 +33584,7 @@ fn max_min_collate_elimination(
         pushed: Some(bytes_info(&format!(
             "MINMAX_TOPN|{cast_expr}{desc}|{sel_est}|{sel}"
         ))),
+        explain_meta: Default::default(),
     };
     let key_id = out_col + 1;
     let cast_id = out_col + 2;
@@ -34377,6 +34407,7 @@ fn build_agg_plan(
                 range_scan: None,
                 keep_order: true,
                 pushed,
+                explain_meta: Default::default(),
             };
             let limit = PhysicalPlan::Limit {
                 child: Box::new(reader),
@@ -35897,16 +35928,17 @@ fn explain_rewrite_pushed(
                 range_scan,
                 keep_order,
                 pushed,
+                explain_meta,
             } => {
-                let pushed = pushed.as_ref().map(|p| {
-                    annotate_partial_stats(
-                        &table,
-                        rewrite_col_tables(p, tables),
-                        is,
-                        current_db,
-                        stats,
-                    )
-                });
+                let pushed = pushed.as_ref().map(|p| rewrite_col_tables(p, tables));
+                let partial = pushed
+                    .as_ref()
+                    .and_then(|filter| partial_stats_meta(&table, filter, is, current_db, stats));
+                let pushed = if partial.is_some() { None } else { pushed };
+                let mut explain_meta = explain_meta;
+                if partial.is_some() {
+                    explain_meta.partial_sel = partial;
+                }
                 PhysicalPlan::TableReader {
                     table,
                     partitions,
@@ -35919,6 +35951,7 @@ fn explain_rewrite_pushed(
                     range_scan,
                     keep_order,
                     pushed,
+                    explain_meta,
                 }
             }
             PhysicalPlan::IndexReader {
@@ -36035,35 +36068,30 @@ fn explain_rewrite_pushed(
 /// but some referenced column does not (`LOAD STATS` recorded before the column
 /// was analyzed). EXPLAIN keeps the Selection text and marks the missing
 /// columns on the scan; the estimate already comes from the scan row count.
-fn annotate_partial_stats(
+fn partial_stats_meta(
     table: &str,
-    filter: ExprNode,
+    filter: &ExprNode,
     is: Option<&InfoSchema>,
     current_db: &str,
     stats: Option<&Handle>,
-) -> ExprNode {
+) -> Option<super::physical_plans::PartialSelMeta> {
     // Bytes carry an EXPLAIN marker from an earlier rewrite.
     if matches!(
-        &filter,
+        filter,
         ExprNode::Value(ValueExpr {
             datum: Datum::Bytes(_)
         })
     ) {
-        return filter;
+        return None;
     }
-    let Some(info) = is.and_then(|schema| {
+    let info = is.and_then(|schema| {
         let db = statement_table_db(table).unwrap_or_else(|| current_db.to_string());
         schema.table_by_name(&db, table)
-    }) else {
-        return filter;
-    };
+    })?;
     let db = statement_table_db(table).unwrap_or_else(|| current_db.to_string());
-    let Some(table_stats) = stats
+    let table_stats = stats
         .and_then(|handle| handle.table(&db, table))
-        .filter(super::plan_cost::has_real_stats)
-    else {
-        return filter;
-    };
+        .filter(super::plan_cost::has_real_stats)?;
     let mut missing: Vec<String> = filter
         .split_cnf()
         .iter()
@@ -36077,7 +36105,7 @@ fn annotate_partial_stats(
         .map(|(_, name)| name.to_ascii_lowercase())
         .collect();
     if missing.is_empty() {
-        return filter;
+        return None;
     }
     missing.sort();
     missing.dedup();
@@ -36088,7 +36116,10 @@ fn annotate_partial_stats(
         .map(|conjunct| super::explain::explain_pushed_filter(table, conjunct))
         .collect::<Vec<_>>()
         .join(", ");
-    bytes_info(&format!("PARTIAL_SEL|{}|{}", missing.join(","), sel_info))
+    Some(super::physical_plans::PartialSelMeta {
+        missing: missing.join(","),
+        selection: sel_info,
+    })
 }
 
 fn resolve_join_side_physical(
@@ -40252,6 +40283,7 @@ fn set_keep_order_on_readers(plan: PhysicalPlan) -> PhysicalPlan {
             range_scan,
             keep_order: true,
             pushed,
+            explain_meta: Default::default(),
         },
         PhysicalPlan::Selection {
             child,
@@ -42851,6 +42883,7 @@ fn nested_in_dedup_join(
                     })),
                 })
             }),
+        explain_meta: Default::default(),
     };
     let dedup = PhysicalPlan::hash_agg(
         reader(scan_table_label(list_tbl), &list_q),
@@ -43136,6 +43169,7 @@ fn rewrite_where_ne_any_cmp(
             range_scan,
             keep_order,
             pushed: Some(probe_filter.clone()),
+            explain_meta: Default::default(),
         },
         other => other,
     };
@@ -43164,6 +43198,7 @@ fn rewrite_where_ne_any_cmp(
             range_scan,
             keep_order,
             pushed: inner.selection.clone(),
+            explain_meta: Default::default(),
         },
         other => other,
     };
@@ -45921,6 +45956,7 @@ fn exists_limit_explain_plan(
                         .into_bytes(),
                     ),
                 })),
+                explain_meta: Default::default(),
             }),
             offset: 0,
             count: limit,
@@ -46466,6 +46502,7 @@ fn scalar_count_having_outer_join_plan(
             range_scan: None,
             keep_order: true,
             pushed: None,
+            explain_meta: Default::default(),
         }
     };
     // The join key is the *original* table column: `s.c1` of `t1 s` is reported
@@ -46802,6 +46839,7 @@ fn eliminate_max_one_row_plan(
             pushed: Some(bytes_info(&format!(
                 "FILTER_EST|9990|10000|not(isnull({schema}.{outer_name}.{outer_col_name}))"
             ))),
+            explain_meta: Default::default(),
         };
         let apply_info = format!(
             "CARTESIAN inner join, other cond:{cmp}({schema}.{outer_name}.{outer_col_name}, {schema}.{inner_name}.{})",
@@ -46861,6 +46899,7 @@ fn eliminate_max_one_row_plan(
             range_scan: None,
             keep_order: false,
             pushed: Some(bytes_info(&format!("FILTER_EST|7992|10000|{probe_sel}"))),
+            explain_meta: Default::default(),
         };
         let join_info = format!(
             "inner join, equal:[eq({schema}.{outer_name}.{corr_outer}, {schema}.{inner_name}.{corr_inner})], other cond:{cmp}({schema}.{outer_name}.{outer_col_name}, {schema}.{inner_name}.{corr_inner})"
@@ -46939,6 +46978,7 @@ fn eliminate_max_one_row_plan(
             pushed: Some(bytes_info(&format!(
                 "FILTER_EST|9990|10000|not(isnull({schema}.{outer_name}.{outer_col_name}))"
             ))),
+            explain_meta: Default::default(),
         };
         let apply_info = format!(
             "CARTESIAN inner join, other cond:{cmp}({schema}.{outer_name}.{outer_col_name}, {schema}.{inner_name}.{})",
@@ -48899,8 +48939,8 @@ fn inl_join_hint_plan(
             }
         }
     }
-    let outer_pushed = if missing.is_empty() {
-        ExprNode::compose_cnf(outer_filter.clone())
+    let outer_partial = if missing.is_empty() {
+        None
     } else {
         let sel = ExprNode::compose_cnf(outer_filter.clone())?;
         let mut cnf = sel.split_cnf();
@@ -48910,11 +48950,15 @@ fn inl_join_hint_plan(
             .map(|e| super::explain::explain_pushed_filter(&outer_name, e))
             .collect::<Vec<_>>()
             .join(", ");
-        Some(bytes_info(&format!(
-            "PARTIAL_SEL|{}|{}",
-            missing.join(","),
-            info
-        )))
+        Some(super::physical_plans::PartialSelMeta {
+            missing: missing.join(","),
+            selection: info,
+        })
+    };
+    let outer_pushed = if missing.is_empty() {
+        ExprNode::compose_cnf(outer_filter.clone())
+    } else {
+        None
     };
     // TiDB's pseudo selectivity for a column missing from stats is 0.8.
     let mut filter_est = (!missing.is_empty()).then(|| {
@@ -49092,6 +49136,7 @@ fn inl_join_hint_plan(
                 range_scan: None,
                 pushed: None,
                 keep_order: false,
+                explain_meta: Default::default(),
             },
             other => other,
         }
@@ -49107,6 +49152,7 @@ fn inl_join_hint_plan(
     fn apply_outer_access(
         plan: &mut PhysicalPlan,
         pushed: &Option<ExprNode>,
+        partial: Option<&super::physical_plans::PartialSelMeta>,
         filter_est: Option<f64>,
         range_scan: &Option<String>,
         total_rows: f64,
@@ -49114,12 +49160,16 @@ fn inl_join_hint_plan(
         match plan {
             PhysicalPlan::TableReader {
                 pushed: slot,
+                explain_meta,
                 filter_est: est,
                 range_scan: range,
                 row_count,
                 ..
             } => {
                 *slot = pushed.clone();
+                if let Some(partial) = partial {
+                    explain_meta.partial_sel = Some(partial.clone());
+                }
                 *range = range_scan.clone();
                 if let Some(fe) = filter_est {
                     let scale = if total_rows > 0.0 {
@@ -49132,7 +49182,7 @@ fn inl_join_hint_plan(
             }
             PhysicalPlan::PartitionUnion { children } => {
                 for child in children {
-                    apply_outer_access(child, pushed, filter_est, range_scan, total_rows);
+                    apply_outer_access(child, pushed, partial, filter_est, range_scan, total_rows);
                 }
             }
             _ => {}
@@ -49142,6 +49192,7 @@ fn inl_join_hint_plan(
         apply_outer_access(
             &mut outer_plan,
             &outer_pushed,
+            outer_partial.as_ref(),
             filter_est,
             &range_scan,
             outer_rows,
@@ -49974,6 +50025,7 @@ fn inl_join_hint_plan(
         range_scan: None,
         keep_order: false,
         pushed: Some(pushed),
+        explain_meta: Default::default(),
     };
     let outer_plan = wrap_inl_dirty_union_scan(outer_plan, &outer_info, String::new(), outer_est);
     inner_plan = wrap_inl_dirty_union_scan(inner_plan, &inner_info, String::new(), inner_rows);
@@ -52207,6 +52259,7 @@ fn global_index_join_plan(
         range_scan: None,
         pushed: Some(not_null_expr(&o_col.table, &o_col.name)),
         keep_order: false,
+        explain_meta: Default::default(),
     };
     let range_info = format!(
         "decided by [eq({p_name}.{}, {o_name}.{})]",
@@ -52991,6 +53044,7 @@ fn try_reorder_inner_index_hash_join(
         range_scan: None,
         keep_order: false,
         pushed: Some(bytes_info(&format!("RANGE_PSEUDO:{decided}"))),
+        explain_meta: Default::default(),
     };
     let outer_refs: Vec<&str> = outer_keys.iter().map(String::as_str).collect();
     let inner_refs: Vec<&str> = inner_keys.iter().map(String::as_str).collect();
@@ -53289,6 +53343,7 @@ fn try_outer_index_join(
             range_scan: None,
             keep_order: false,
             pushed: Some(pushed),
+            explain_meta: Default::default(),
         }
     };
     let outer_refs: Vec<&str> = equal_outer.iter().map(|s| s.as_str()).collect();
@@ -53514,6 +53569,7 @@ fn push_ordered_join_limit(
         range_scan: None,
         keep_order: false,
         pushed: Some(bytes_info(&format!("RANGE_PSEUDO:{decided}"))),
+        explain_meta: Default::default(),
     };
     // The build residual was pushed above the probe's own filters, so TiDB
     // prints it as the join's `other cond` with the join key substituted.
@@ -53751,6 +53807,7 @@ fn count_in_apply_pseudo(
         range_scan: None,
         keep_order: false,
         pushed: Some(pushed),
+        explain_meta: Default::default(),
     };
     let build_reader = reader(&t1_tbl.name, scan_filter());
     let build = PhysicalPlan::hash_agg_cop(
@@ -54000,6 +54057,7 @@ fn count_in_apply_ignore_index(
         range_scan: None,
         keep_order: false,
         pushed: Some(range_push(&decided)),
+        explain_meta: Default::default(),
     };
     let info = format!("inner join, left key:{schema}.{phys}.a, right key:{schema}.{phys}.a");
     let merge = PhysicalPlan::MergeJoin {
@@ -54029,6 +54087,7 @@ fn count_in_apply_ignore_index(
         range_scan: None,
         keep_order: false,
         pushed: None,
+        explain_meta: Default::default(),
     };
     Some(count_in_apply_root(
         outer_reader,
@@ -54090,6 +54149,7 @@ fn count_in_apply_index_join_pseudo(
             "decided by [{schema}.{phys}.{}]",
             probe_col.name
         ))),
+        explain_meta: Default::default(),
     };
     let build = if covered {
         PhysicalPlan::IndexReader {
@@ -54152,6 +54212,7 @@ fn count_in_apply_index_join_pseudo(
         range_scan: None,
         keep_order: false,
         pushed: None,
+        explain_meta: Default::default(),
     };
     Some(count_in_apply_root(
         outer_reader,
@@ -54190,6 +54251,7 @@ fn count_in_apply_merge_join_analyzed(
         range_scan: None,
         keep_order: true,
         pushed: Some(bytes_info(&sel)),
+        explain_meta: Default::default(),
     };
     let probe = PhysicalPlan::IndexReader {
         table: scan_table_label(s_tbl),
@@ -54243,6 +54305,7 @@ fn count_in_apply_merge_join_analyzed(
         range_scan: None,
         keep_order: false,
         pushed: None,
+        explain_meta: Default::default(),
     };
     Some(count_in_apply_root(
         outer_reader,
@@ -54315,6 +54378,7 @@ fn count_in_apply_stream_agg(
         range_scan: None,
         keep_order: false,
         pushed: None,
+        explain_meta: Default::default(),
     };
     Some(count_in_apply_root(
         outer_reader,
@@ -54388,6 +54452,7 @@ fn count_in_apply_index_join_analyzed(
         range_scan: None,
         pushed: None,
         keep_order: false,
+        explain_meta: Default::default(),
     };
 
     let idx_range = format!(
@@ -54418,6 +54483,7 @@ fn count_in_apply_index_join_analyzed(
         range_scan: None,
         pushed: Some(range_push(&t1_range)),
         keep_order: false,
+        explain_meta: Default::default(),
     };
     let index_join = PhysicalPlan::IndexJoin {
         info: format!(
@@ -54524,6 +54590,7 @@ fn count_in_apply_hash_join_analyzed(
         range_scan: None,
         pushed: None,
         keep_order: false,
+        explain_meta: Default::default(),
     };
     let apply_info = format!(
         "CARTESIAN left outer semi join, other cond:eq({schema}.{}.{}, Column#26)",
@@ -54717,6 +54784,7 @@ fn scalar_max_eq_plan(
         range_scan: None,
         pushed: Some(not_null("b")),
         keep_order: false,
+        explain_meta: Default::default(),
     };
     let hash_agg = PhysicalPlan::hash_agg_cop(
         build_scan,
@@ -54748,6 +54816,7 @@ fn scalar_max_eq_plan(
         range_scan: None,
         pushed: Some(and_filters(&["a", "b", "c"])),
         keep_order: false,
+        explain_meta: Default::default(),
     };
     let join_info = format!(
         "inner join, equal:[eq({schema}.{phys}.b, {schema}.{phys}.b) eq({schema}.{phys}.c, {schema}.{phys}.b) eq({schema}.{phys}.a, Column#9)]"
@@ -57809,6 +57878,7 @@ fn access_plan_inner(
                 pushed: Some(ExprNode::Value(ValueExpr {
                     datum: Datum::Bytes(b"HYPO_MPP_TIFLASH".to_vec()),
                 })),
+                explain_meta: Default::default(),
             };
         }
         // EXPLAIN v2 TableReader net cost uses the pruned output row width

@@ -97,3 +97,7 @@
 ### 第三批 f：`KEEP_ORDER*` 标记结构化（2026-12-30）
 
 - 新增 `KeepOrderMeta { pseudo, desc, selection }` 与 `ExplainMeta.keep_order`；`KEEP_ORDER`/`KEEP_ORDER_PSEUDO`/`KEEP_ORDER_DESC`/`KEEP_ORDER_PSEUDO_DESC`/`KEEP_ORDER_SEL|…` 不再写入 `IndexReader.pushed`/`IndexLookUpReader.pushed`；`explain_marker` 删除 5 个 keep-order 变体（现 8 变体）。
+
+### 第三批 g：TableReader `ExplainMeta` 与 `PARTIAL_SEL` 标记结构化（2026-12-30）
+
+- `TableReader` 新增 `#[serde(skip)] explain_meta` 展示侧车；新增 `PartialSelMeta { missing, selection }` 与 `ExplainMeta.partial_sel`；`PARTIAL_SEL|…` 不再写入 `pushed`，`explain_marker` 删除 `PartialSel` 变体（现 7 变体）。
