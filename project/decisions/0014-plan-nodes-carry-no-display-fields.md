@@ -201,6 +201,12 @@
 - `pkg/planner/core/explain_marker.rs`：删除最后的 `ExplainMarkerKind::CopProj` 与 `COP_PROJ_PREFIX`，标记目录归零；保留 `marker_text` 与恒 false 的兼容判定作为过渡垫片。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；`cargo test -p sealdb-planner --lib` 72/72；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 
+## 实现结果（2026-12-30，第三批 n：`__NOT_IN__` 瞬态哨兵改为 `SemiSpec.not_in` 标志）
+
+- `pkg/planner/core/rule_semi_join.rs`：`SemiSpec` 新增 `not_in: bool`；`try_semi_spec` 不再把 `Bytes("__NOT_IN__")` 追加进 `SemiSpec.on`，改为设置标志；`rewrite_apply`、`not_in_keys_not_null`、`null_aware_anti_from_spec` 改读标志；删除 `NOT_IN_MARKER`、`is_not_in_marker`、`not_in_marker`。
+- `pkg/planner/core/explain.rs`：删除 `is_not_in_marker_expr`/`contains_not_in_marker` 及 `explain_join_cond` 的遗留哨兵过滤分支。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；`cargo test -p sealdb-planner --lib` 72/72；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

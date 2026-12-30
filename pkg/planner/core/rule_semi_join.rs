@@ -255,6 +255,9 @@ struct SemiSpec {
     /// Keep a plain anti semi join because the `NOT IN` subquery projects a
     /// constant literal, which TiDB does not lower to a null-aware anti join.
     plain_anti: bool,
+    /// `NOT IN` needs three-valued null-aware anti-join semantics. Carried as
+    /// a flag instead of a `Bytes` marker in `on` (ADR-0014).
+    not_in: bool,
     /// Pre-rendered EXPLAIN-only join description when it must be computed
     /// while the alias→physical table scope is alive. Display metadata only;
     /// execution never reads this (ADR-0014).
@@ -287,7 +290,7 @@ fn rewrite_apply(
                 // When every key column on both sides is NOT NULL the three-
                 // valued marker is unnecessary: TiDB simplifies the predicate
                 // to an ordinary anti semi join.
-                if spec.tp == JoinType::Anti && spec.on.split_cnf().iter().any(is_not_in_marker) {
+                if spec.tp == JoinType::Anti && spec.not_in {
                     if not_in_keys_not_null(
                         &spec.on,
                         &left_table,
@@ -296,14 +299,7 @@ fn rewrite_apply(
                         is,
                         current_db,
                     ) {
-                        spec.on = ExprNode::compose_cnf(
-                            spec.on
-                                .split_cnf()
-                                .into_iter()
-                                .filter(|part| !is_not_in_marker(part))
-                                .collect(),
-                        )
-                        .unwrap_or(spec.on);
+                        spec.not_in = false;
                     } else if !spec.plain_anti
                         && let Some(naaj) = null_aware_anti_from_spec(
                             plan.clone(),
@@ -396,17 +392,8 @@ fn rewrite_apply(
                 }
                 // `NOT IN` three-valued semantics travel as a structured flag,
                 // never as a Bytes sentinel in the executable ON (ADR-0014).
-                let mut on = spec.on;
-                let not_in = tp == JoinType::Anti && on.split_cnf().iter().any(is_not_in_marker);
-                if not_in {
-                    on = ExprNode::compose_cnf(
-                        on.split_cnf()
-                            .into_iter()
-                            .filter(|part| !is_not_in_marker(part))
-                            .collect(),
-                    )
-                    .unwrap_or(on);
-                }
+                let on = spec.on;
+                let not_in = tp == JoinType::Anti && spec.not_in;
                 // TiDB `ExplainInfo` labels an equal-key semi/anti join with the
                 // tables' OrigTblName (`FROM t t1` prints `t`, not `t1`). The
                 // alias→physical scope is only alive while planning, so keep
@@ -453,17 +440,9 @@ fn rewrite_apply(
     wrap_leftover(plan, leftover)
 }
 
-fn is_not_in_marker(expr: &ExprNode) -> bool {
-    matches!(
-        expr,
-        ExprNode::Value(ValueExpr { datum: Datum::Bytes(bytes) })
-            if bytes.as_slice() == NOT_IN_MARKER.as_bytes()
-    )
-}
-
 /// Whether every equality key of a `NOT IN` anti join is a plain column on
-/// both sides and declared NOT NULL. Only then can the null-aware marker be
-/// dropped without changing three-valued semantics.
+/// both sides and declared NOT NULL. Only then can null-aware `NOT IN`
+/// semantics be simplified without changing three-valued behavior.
 fn not_in_keys_not_null(
     on: &ExprNode,
     outer_table: &str,
@@ -476,9 +455,6 @@ fn not_in_keys_not_null(
         .unwrap_or_else(|| outer_table.to_string());
     let mut saw_key = false;
     for part in on.split_cnf() {
-        if is_not_in_marker(&part) {
-            continue;
-        }
         let ExprNode::Binary(bin) = &part else {
             return false;
         };
@@ -520,8 +496,7 @@ fn not_in_keys_not_null(
 }
 
 /// Convert a `NOT IN` anti-join spec into TiDB's null-aware anti semi join:
-/// equality conjuncts become hash keys, remaining predicates `other cond`, and
-/// the internal marker/ExplainInfo `Bytes` conjuncts are dropped.
+/// equality conjuncts become hash keys and remaining predicates `other cond`.
 fn null_aware_anti_from_spec(
     probe: PhysicalPlan,
     spec: &SemiSpec,
@@ -532,9 +507,6 @@ fn null_aware_anti_from_spec(
     let mut keys: Vec<(ExprNode, ExprNode)> = Vec::new();
     let mut residual: Vec<ExprNode> = Vec::new();
     for part in spec.on.split_cnf() {
-        if is_not_in_marker(&part) {
-            continue;
-        }
         let mut as_key = None;
         if let ExprNode::Binary(bin) = &part
             && bin.op == Op::Eq
@@ -1688,16 +1660,6 @@ fn recursive_exists_cte_apply(
     })
 }
 
-/// Names the executor recognizes as the `NOT IN` null-aware anti marker.
-pub const NOT_IN_MARKER: &str = "__NOT_IN__";
-
-/// `Bytes(NOT_IN_MARKER)`: tags an anti join as `NOT IN` (three-valued logic).
-fn not_in_marker() -> ExprNode {
-    ExprNode::Value(ValueExpr {
-        datum: Datum::Bytes(NOT_IN_MARKER.as_bytes().to_vec()),
-    })
-}
-
 fn and_expr(left: ExprNode, right: ExprNode) -> ExprNode {
     ExprNode::Binary(BinaryOpExpr {
         op: Op::LogicAnd,
@@ -1776,7 +1738,7 @@ fn try_semi_spec(
                     // `NOT IN` needs three-valued anti-join semantics: a NULL on
                     // either side yields UNKNOWN (row filtered), unlike NOT EXISTS.
                     if sub.not {
-                        spec.on = and_expr(spec.on, not_in_marker());
+                        spec.not_in = true;
                     }
                     spec
                 })
@@ -1967,6 +1929,7 @@ fn cartesian_exists_spec(
         dedup_in: false,
         right_physical: inner_physical.to_string(),
         plain_anti: false,
+        not_in: false,
         explain_info: Some(info),
     })
 }
@@ -2195,6 +2158,7 @@ fn from_exists_semi_join_rewrite(
         dedup_in: false,
         right_physical: inner_physical,
         plain_anti: false,
+        not_in: false,
         explain_info: None,
     })
 }
@@ -2259,6 +2223,7 @@ fn from_exists_cte(not: bool, query: &SelectStmt, outer_table: Option<&str>) -> 
         dedup_in: false,
         right_physical: inner_physical.to_string(),
         plain_anti: false,
+        not_in: false,
         explain_info: Some(info),
     })
 }
@@ -2516,6 +2481,7 @@ fn from_in(
             dedup_in: false,
             right_physical: inner_physical.to_string(),
             plain_anti: false,
+            not_in: false,
             explain_info: Some(info),
         });
     }
@@ -2561,6 +2527,7 @@ fn from_in(
             dedup_in: false,
             right_physical: inner_physical.to_string(),
             plain_anti: true,
+            not_in: false,
             explain_info: Some(info),
         });
     }
@@ -2672,6 +2639,7 @@ fn from_in(
         dedup_in: false,
         right_physical: inner_physical.to_string(),
         plain_anti: false,
+        not_in: false,
         explain_info: Some(info),
     })
 }
@@ -2721,6 +2689,7 @@ fn from_in_row(
         dedup_in: !not,
         right_physical: inner_physical.to_string(),
         plain_anti: false,
+        not_in: false,
         explain_info: None,
     })
 }
@@ -3041,6 +3010,7 @@ fn build_spec(
         dedup_in,
         right_physical: right_table,
         plain_anti: false,
+        not_in: false,
         explain_info: None,
     }
 }

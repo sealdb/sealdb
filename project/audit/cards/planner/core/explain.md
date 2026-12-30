@@ -122,3 +122,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 m）
 
 - `cop_projection_marker`/`union_arm_projection`/TableReader 与 IndexReader 的 access 标签改读 `ExplainMeta.cop_projection`；删除 `COP_PROJ|` 前缀解析。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 n）
+
+- 删除 `is_not_in_marker_expr`/`contains_not_in_marker` 与 `explain_join_cond` 的 `__NOT_IN__` 遗留哨兵过滤分支，join `on` 直接用可执行谓词渲染。

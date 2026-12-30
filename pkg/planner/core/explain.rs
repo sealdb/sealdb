@@ -17705,42 +17705,10 @@ pub(crate) fn explain_join_col(col: &sealdb_parser::ast::expressions::ColumnName
     }
 }
 
-/// `Bytes(NOT_IN_MARKER)` conjunct tagging an anti join as `NOT IN`.
-fn is_not_in_marker_expr(expr: &sealdb_parser::ast::ExprNode) -> bool {
-    use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
-    use sealdb_types::Datum;
-    matches!(
-        expr,
-        ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(b),
-        }) if b.as_slice() == super::rule_semi_join::NOT_IN_MARKER.as_bytes()
-    )
-}
-
-fn contains_not_in_marker(expr: &sealdb_parser::ast::ExprNode) -> bool {
-    use sealdb_parser::ast::expressions::ExprNode;
-    match expr {
-        ExprNode::Binary(bin) if bin.op == sealdb_parser::opcode::Op::LogicAnd => {
-            contains_not_in_marker(&bin.left) || contains_not_in_marker(&bin.right)
-        }
-        _ => is_not_in_marker_expr(expr),
-    }
-}
-
 fn explain_join_cond(on: &sealdb_parser::ast::ExprNode) -> String {
     use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
     use sealdb_parser::opcode::Op;
     use sealdb_types::Datum;
-    // `NOT IN` marker conjuncts are execution hints, never shown in EXPLAIN.
-    if contains_not_in_marker(on) {
-        let parts: Vec<String> = on
-            .split_cnf()
-            .into_iter()
-            .filter(|c| !is_not_in_marker_expr(c))
-            .map(|c| explain_join_cond(&c))
-            .collect();
-        return parts.join(", ");
-    }
     match on {
         ExprNode::Binary(bin) if bin.op == Op::Eq => {
             let left = match bin.left.as_ref() {
