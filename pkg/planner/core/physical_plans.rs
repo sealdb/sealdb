@@ -39,6 +39,42 @@ pub struct ExplainMeta {
     /// a `MIN`/`MAX` elimination or `InjectProjBelowSort` (formerly the
     /// `MINMAX_SEL|…`/`MINMAX_TOPN|…`/`TOPN_PUSH|…` markers).
     pub topn_push: Option<TopnPushMeta>,
+    /// Decided/range-probed reader metadata (formerly the pushed `RANGE:` /
+    /// `RANGE_PSEUDO:` / `RANGE_SEL|…` markers).
+    pub range: Option<RangeMeta>,
+    /// Cop `Projection` over a pushed `Selection` (formerly the pushed
+    /// `COP_PROJ_SEL|…` marker).
+    pub cop_proj_sel: Option<CopProjSelMeta>,
+}
+
+/// Structured decided/probed range metadata for an EXPLAIN-only reader
+/// (ADR-0014). Replaces the `RANGE:`, `RANGE_PSEUDO:`, and `RANGE_SEL|…`
+/// markers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RangeMeta {
+    /// Bare decided range (`RANGE:<info>` / `RANGE_PSEUDO:<info>`) with no
+    /// cop Selection above the range scan.
+    Decided {
+        info: String,
+        /// `RANGE_PSEUDO:` — rows were scaled below the pseudo threshold while
+        /// the scan is still unanalyzed.
+        pseudo: bool,
+    },
+    /// Decided range with a cop `Selection` above it (`RANGE_SEL|…`).
+    Selection {
+        selection: String,
+        info: String,
+        /// Optional scan cardinality when it differs from the Selection's.
+        scan_rows: Option<f64>,
+    },
+}
+
+/// Structured cop `Projection` above a pushed `Selection` on a reader
+/// (ADR-0014). Replaces the `COP_PROJ_SEL|<proj>|<sel>` marker.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CopProjSelMeta {
+    pub projection: String,
+    pub selection: String,
 }
 
 /// Structured Selection/scan cardinality split for a reader with a

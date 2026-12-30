@@ -1986,15 +1986,6 @@ impl PlanBuilder {
     }
 }
 
-/// Byte marker on a TableReader `pushed` that carries an EXPLAIN-only cop
-/// `Projection` above the pushed `Selection` (`data:Projection`).
-/// Format: `COP_PROJ_SEL|<proj exprs>|<selection info>`.
-pub(crate) fn cop_proj_sel_push(proj: &str, sel: &str) -> ExprNode {
-    ExprNode::Value(ValueExpr {
-        datum: Datum::Bytes(format!("COP_PROJ_SEL|{proj}|{sel}").into_bytes()),
-    })
-}
-
 /// `SELECT *` over the DML target table, used for the DML root's EXPLAIN child.
 fn dml_scan_select(
     table: &TableName,
@@ -2431,6 +2422,7 @@ fn dml_delete_rowid_projection(
         data_limit,
         filter_est,
         pushed,
+        mut explain_meta,
         ..
     } = plan.clone()
     else {
@@ -2447,6 +2439,10 @@ fn dml_delete_rowid_projection(
     };
     let sel_info = super::explain::explain_pushed_filter(&table, &filter);
     let proj = format!("{}.{}._tidb_rowid", schema_prefix(current_db), table);
+    explain_meta.cop_proj_sel = Some(super::physical_plans::CopProjSelMeta {
+        projection: proj,
+        selection: sel_info,
+    });
     PhysicalPlan::TableReader {
         table,
         partitions,
@@ -2458,8 +2454,8 @@ fn dml_delete_rowid_projection(
         filter_est,
         range_scan: None,
         keep_order: false,
-        pushed: Some(cop_proj_sel_push(&proj, &sel_info)),
-        explain_meta: Default::default(),
+        pushed: None,
+        explain_meta,
     }
 }
 
@@ -8638,8 +8634,8 @@ fn push_inner_range_scan(plan: PhysicalPlan, range: &str) -> PhysicalPlan {
             filter_est: None,
             range_scan: None,
             keep_order: false,
-            pushed: Some(range_push(range)),
-            explain_meta: Default::default(),
+            pushed: None,
+            explain_meta: range_decided_meta(range, false),
         },
         other => other,
     }
@@ -45006,6 +45002,16 @@ fn plan_has_selective_filter(plan: &PhysicalPlan) -> bool {
         {
             return true;
         }
+        PhysicalPlan::TableReader { explain_meta, .. }
+        | PhysicalPlan::IndexReader { explain_meta, .. }
+        | PhysicalPlan::IndexLookUpReader { explain_meta, .. }
+            if matches!(
+                explain_meta.range,
+                Some(super::physical_plans::RangeMeta::Selection { .. })
+            ) =>
+        {
+            return true;
+        }
         PhysicalPlan::TableReader {
             pushed, range_scan, ..
         } if range_scan.is_some() => return pushed.is_some(),
@@ -45039,16 +45045,7 @@ fn plan_has_selective_filter(plan: &PhysicalPlan) -> bool {
         }
         _ => return false,
     };
-    filters.len() > 1
-        || filters.iter().any(|c| {
-            not_isnull_column(c).is_none()
-                && !matches!(
-                    c,
-                    ExprNode::Value(sealdb_parser::ast::expressions::ValueExpr {
-                        datum: sealdb_types::Datum::Bytes(b)
-                    }) if b.starts_with(b"RANGE:")
-                )
-        })
+    filters.len() > 1 || filters.iter().any(|c| not_isnull_column(c).is_none())
 }
 
 /// Re-derive a join's cardinality from its (possibly rewritten) children.
@@ -48333,8 +48330,8 @@ fn scalar_order_limit_apply_plan(
             range_scan: None,
             push_down: false,
             handle_offsets: Vec::new(),
-            pushed: Some(range_push(&range)),
-            explain_meta: Default::default(),
+            pushed: None,
+            explain_meta: range_decided_meta(&range, false),
         };
         PhysicalPlan::TopN {
             child: Box::new(lookup),
@@ -48359,8 +48356,8 @@ fn scalar_order_limit_apply_plan(
             range_scan: None,
             push_down: false,
             handle_offsets: Vec::new(),
-            pushed: Some(range_push(&range)),
-            explain_meta: Default::default(),
+            pushed: None,
+            explain_meta: range_decided_meta(&range, false),
         };
         PhysicalPlan::Projection {
             exprs: info
@@ -48495,10 +48492,31 @@ fn in_subquery_select_plan(
     })
 }
 
-fn range_push(info: &str) -> ExprNode {
-    ExprNode::Value(ValueExpr {
-        datum: Datum::Bytes(format!("RANGE:{info}").into_bytes()),
-    })
+/// Structured EXPLAIN-only metadata for a bare decided range reader.
+fn range_decided_meta(info: &str, pseudo: bool) -> super::physical_plans::ExplainMeta {
+    super::physical_plans::ExplainMeta {
+        range: Some(super::physical_plans::RangeMeta::Decided {
+            info: info.to_string(),
+            pseudo,
+        }),
+        ..Default::default()
+    }
+}
+
+/// Structured EXPLAIN-only metadata for a decided range under a cop Selection.
+fn range_sel_meta(
+    selection: &str,
+    info: &str,
+    scan_rows: Option<f64>,
+) -> super::physical_plans::ExplainMeta {
+    super::physical_plans::ExplainMeta {
+        range: Some(super::physical_plans::RangeMeta::Selection {
+            selection: selection.to_string(),
+            info: info.to_string(),
+            scan_rows,
+        }),
+        ..Default::default()
+    }
 }
 
 /// Bytes `pushed` marker carrying EXPLAIN-only scan info.
@@ -50045,19 +50063,14 @@ fn inl_join_hint_plan(
     let sel_per_probe = avg_inner.min(probe_sel);
     let stats_pseudo = !inner_table_stats.as_ref().is_some_and(has_real_stats);
     // Bare decided range: no empty Selection above the TableRangeScan.
-    let pushed = if cop_info.is_empty() {
-        if stats_pseudo {
-            bytes_info(&format!("RANGE_PSEUDO:{decided}"))
-        } else {
-            bytes_info(&format!("RANGE:{decided}"))
-        }
+    let range_meta = if cop_info.is_empty() {
+        range_decided_meta(&decided, stats_pseudo)
     } else {
-        bytes_info(&format!(
-            "RANGE_SEL|{}|{}|{}",
-            cop_info.join(", "),
-            decided,
-            scan_per_probe * probe_cnt
-        ))
+        range_sel_meta(
+            &cop_info.join(", "),
+            &decided,
+            Some(scan_per_probe * probe_cnt),
+        )
     };
     // Dirty-read UnionScan keeps the probe at the outer driver's card (no
     // per-probe scaling): TiDB prints `UnionScan(Probe) 10000` over the range.
@@ -50077,8 +50090,8 @@ fn inl_join_hint_plan(
         filter_est: None,
         range_scan: None,
         keep_order: false,
-        pushed: Some(pushed),
-        explain_meta: Default::default(),
+        pushed: None,
+        explain_meta: range_meta,
     };
     let outer_plan = wrap_inl_dirty_union_scan(outer_plan, &outer_info, String::new(), outer_est);
     inner_plan = wrap_inl_dirty_union_scan(inner_plan, &inner_info, String::new(), inner_rows);
@@ -52334,9 +52347,9 @@ fn global_index_join_plan(
             partition_names: Vec::new(),
             partition_access,
             row_count: est,
-            pushed: Some(range_sel_push(&sel, &range_info)),
+            pushed: None,
             range_scan: None,
-            explain_meta: Default::default(),
+            explain_meta: range_sel_meta(&sel, &range_info, None),
         }
     } else {
         PhysicalPlan::IndexLookUpReader {
@@ -52353,8 +52366,8 @@ fn global_index_join_plan(
             range_scan: None,
             push_down: false,
             handle_offsets: Vec::new(),
-            pushed: Some(range_push(&range_info)),
-            explain_meta: Default::default(),
+            pushed: None,
+            explain_meta: range_decided_meta(&range_info, false),
         }
     };
     let inner_reader = if covering {
@@ -52429,13 +52442,6 @@ fn not_null_expr(table: &Option<String>, name: &str) -> ExprNode {
             })),
             not: false,
         })),
-    })
-}
-
-/// `RANGE_SEL|<sel info>|<range>` marker (real range decided at execution).
-fn range_sel_push(sel: &str, range: &str) -> ExprNode {
-    ExprNode::Value(ValueExpr {
-        datum: Datum::Bytes(format!("RANGE_SEL|{sel}|{range}").into_bytes()),
     })
 }
 
@@ -53096,8 +53102,8 @@ fn try_reorder_inner_index_hash_join(
         filter_est: None,
         range_scan: None,
         keep_order: false,
-        pushed: Some(bytes_info(&format!("RANGE_PSEUDO:{decided}"))),
-        explain_meta: Default::default(),
+        pushed: None,
+        explain_meta: range_decided_meta(&decided, true),
     };
     let outer_refs: Vec<&str> = outer_keys.iter().map(String::as_str).collect();
     let inner_refs: Vec<&str> = inner_keys.iter().map(String::as_str).collect();
@@ -53356,19 +53362,14 @@ fn try_outer_index_join(
         &schema, build_name, &outer_key, probe_name, &inner_key, key_kind,
     );
     // No residual probe filters: a bare decided range (no empty Selection).
-    let pushed = if cop_info.is_empty() {
-        if probe_pseudo {
-            bytes_info(&format!("RANGE_PSEUDO:{decided}"))
-        } else {
-            bytes_info(&format!("RANGE:{decided}"))
-        }
+    let range_meta = if cop_info.is_empty() {
+        range_decided_meta(&decided, probe_pseudo)
     } else {
-        bytes_info(&format!(
-            "RANGE_SEL|{}|{}|{}",
-            cop_info.join(", "),
-            decided,
-            scan_per_probe * probe_cnt
-        ))
+        range_sel_meta(
+            &cop_info.join(", "),
+            &decided,
+            Some(scan_per_probe * probe_cnt),
+        )
     };
     let probe = if let Some(index) = seek_index {
         PhysicalPlan::IndexReader {
@@ -53379,9 +53380,9 @@ fn try_outer_index_join(
             partition_names: Vec::new(),
             partition_access: String::new(),
             row_count: sel_per_probe * probe_cnt,
-            pushed: Some(pushed),
+            pushed: None,
             range_scan: None,
-            explain_meta: Default::default(),
+            explain_meta: range_meta.clone(),
         }
     } else {
         PhysicalPlan::TableReader {
@@ -53395,8 +53396,8 @@ fn try_outer_index_join(
             filter_est: None,
             range_scan: None,
             keep_order: false,
-            pushed: Some(pushed),
-            explain_meta: Default::default(),
+            pushed: None,
+            explain_meta: range_meta,
         }
     };
     let outer_refs: Vec<&str> = equal_outer.iter().map(|s| s.as_str()).collect();
@@ -53621,8 +53622,8 @@ fn push_ordered_join_limit(
         filter_est: None,
         range_scan: None,
         keep_order: false,
-        pushed: Some(bytes_info(&format!("RANGE_PSEUDO:{decided}"))),
-        explain_meta: Default::default(),
+        pushed: None,
+        explain_meta: range_decided_meta(&decided, true),
     };
     // The build residual was pushed above the probe's own filters, so TiDB
     // prints it as the join's `other cond` with the join key substituted.
@@ -54116,8 +54117,8 @@ fn count_in_apply_ignore_index(
         filter_est: None,
         range_scan: None,
         keep_order: false,
-        pushed: Some(range_push(&decided)),
-        explain_meta: Default::default(),
+        pushed: None,
+        explain_meta: range_decided_meta(&decided, false),
     };
     let info = format!("inner join, left key:{schema}.{phys}.a, right key:{schema}.{phys}.a");
     let merge = PhysicalPlan::MergeJoin {
@@ -54205,11 +54206,11 @@ fn count_in_apply_index_join_pseudo(
         filter_est: None,
         range_scan: None,
         keep_order: false,
-        pushed: Some(range_push(&format!(
-            "decided by [{schema}.{phys}.{}]",
-            probe_col.name
-        ))),
-        explain_meta: Default::default(),
+        pushed: None,
+        explain_meta: range_decided_meta(
+            &format!("decided by [{schema}.{phys}.{}]", probe_col.name),
+            false,
+        ),
     };
     let build = if covered {
         PhysicalPlan::IndexReader {
@@ -54220,9 +54221,9 @@ fn count_in_apply_index_join_pseudo(
             partition_names: Vec::new(),
             partition_access: String::new(),
             row_count: 100_000.0,
-            pushed: Some(range_push(&decided)),
+            pushed: None,
             range_scan: None,
-            explain_meta: Default::default(),
+            explain_meta: range_decided_meta(&decided, false),
         }
     } else {
         PhysicalPlan::IndexLookUpReader {
@@ -54526,9 +54527,9 @@ fn count_in_apply_index_join_analyzed(
         partition_names: Vec::new(),
         partition_access: String::new(),
         row_count: outer_rows,
-        pushed: Some(range_push(&idx_range)),
+        pushed: None,
         range_scan: None,
-        explain_meta: Default::default(),
+        explain_meta: range_decided_meta(&idx_range, false),
     };
     let t1_range = format!("decided by [{schema}.{phys}.a]");
     let t1_reader = PhysicalPlan::TableReader {
@@ -54541,9 +54542,9 @@ fn count_in_apply_index_join_analyzed(
         data_limit: None,
         filter_est: None,
         range_scan: None,
-        pushed: Some(range_push(&t1_range)),
+        pushed: None,
         keep_order: false,
-        explain_meta: Default::default(),
+        explain_meta: range_decided_meta(&t1_range, false),
     };
     let index_join = PhysicalPlan::IndexJoin {
         info: format!(
@@ -54613,9 +54614,9 @@ fn count_in_apply_hash_join_analyzed(
         partition_names: Vec::new(),
         partition_access: String::new(),
         row_count: join_rows,
-        pushed: Some(range_push(&idx_range)),
+        pushed: None,
         range_scan: None,
-        explain_meta: Default::default(),
+        explain_meta: range_decided_meta(&idx_range, false),
     };
     let join_info = format!("inner join, equal:[eq({schema}.{phys}.a, {schema}.{phys}.a)]");
     // HashJoin EXPLAIN prints right as (Build) and left as (Probe). TiDB builds

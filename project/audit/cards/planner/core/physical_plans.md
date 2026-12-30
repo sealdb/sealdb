@@ -109,3 +109,7 @@
 ### 第三批 i：`MINMAX_SEL`/`MINMAX_TOPN`/`TOPN_PUSH` 标记结构化（2026-12-30）
 
 - 新增 `TopnPushMeta { by_info, offset, count, selection_est, selection }` 与 `ExplainMeta.topn_push`；三个标记不再写入 `TableReader.pushed`，`explain_marker` 删除对应变体（现 3 变体）。
+
+### 第三批 j：`RANGE:`/`RANGE_PSEUDO:`/`RANGE_SEL`/`COP_PROJ_SEL` 文本元数据化（2026-12-30）
+
+- 新增 `RangeMeta`（`Decided { info, pseudo }` / `Selection { selection, info, scan_rows }`）、`CopProjSelMeta { projection, selection }` 与 `ExplainMeta.range`/`ExplainMeta.cop_proj_sel`；四类 range/cop projection 文本不再写入 `pushed`，`explain_marker` 删除 `RangeSel`/`CopProjSel` 变体（现 1 变体：`CopProj`）。

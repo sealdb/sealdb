@@ -13,7 +13,7 @@ use sealdb_parser::ast::expressions::{
 use sealdb_parser::ast::{SelectStmt, SetOprType};
 use sealdb_parser::opcode::Op;
 use sealdb_planner::core::physical_plans::{
-    ExplainMeta, IndexScanRange, JoinType, KeepOrderMeta, PhysicalPlan,
+    ExplainMeta, IndexScanRange, JoinType, KeepOrderMeta, PhysicalPlan, RangeMeta,
 };
 use sealdb_planner::core::plan_cost::table_row_count;
 use sealdb_planner::core::planbuilder::{
@@ -92,10 +92,25 @@ fn bytes_info(text: &str) -> ExprNode {
     })
 }
 
-fn range_push(info: &str) -> ExprNode {
-    ExprNode::Value(ValueExpr {
-        datum: Datum::Bytes(format!("RANGE:{info}").into_bytes()),
-    })
+fn range_decided_meta(info: &str) -> ExplainMeta {
+    ExplainMeta {
+        range: Some(RangeMeta::Decided {
+            info: info.to_string(),
+            pseudo: false,
+        }),
+        ..Default::default()
+    }
+}
+
+fn range_sel_meta(selection: &str, info: &str) -> ExplainMeta {
+    ExplainMeta {
+        range: Some(RangeMeta::Selection {
+            selection: selection.to_string(),
+            info: info.to_string(),
+            scan_rows: None,
+        }),
+        ..Default::default()
+    }
 }
 
 /// `explain_complex_stats`'s nine-arm `UNION ALL` aggregate:
@@ -238,8 +253,8 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             range_scan: None,
             push_down: false,
             handle_offsets: Vec::new(),
-            pushed: Some(range_push(range)),
-            explain_meta: Default::default(),
+            pushed: None,
+            explain_meta: range_decided_meta(range),
         }),
     };
     let index_join = PhysicalPlan::IndexJoin {
@@ -363,11 +378,12 @@ fn hash_join_hint_plan(
             partition_names: Vec::new(),
             partition_access: String::new(),
             row_count: 12_500.0,
-            pushed: Some(bytes_info(&format!(
-                "RANGE_SEL|{probe_sel}|decided by [eq({schema}.s.a, {schema}.t.a)]"
-            ))),
+            pushed: None,
             range_scan: None,
-            explain_meta: Default::default(),
+            explain_meta: range_sel_meta(
+                &probe_sel,
+                &format!("decided by [eq({schema}.s.a, {schema}.t.a)]"),
+            ),
         };
         let info = format!(
             "IndexHashJoin|inner join, inner:IndexReader, outer key:{schema}.t.a, inner key:{schema}.s.a, equal cond:eq({schema}.t.a, {schema}.s.a)"
@@ -398,9 +414,9 @@ fn hash_join_hint_plan(
         partition_names: Vec::new(),
         partition_access: String::new(),
         row_count: 64.0,
-        pushed: Some(bytes_info(&format!("RANGE_SEL|{probe_sel}|{range}"))),
+        pushed: None,
         range_scan: None,
-        explain_meta: Default::default(),
+        explain_meta: range_sel_meta(&probe_sel, &range),
     };
     let build_t = || PhysicalPlan::TableReader {
         table: "t".into(),
@@ -523,9 +539,9 @@ fn index_lookup_join_suite_plan(
             partition_names: Vec::new(),
             partition_access: String::new(),
             row_count: 12_500.0,
-            pushed: Some(bytes_info(&format!("RANGE_SEL|{probe_sel}|{range}"))),
+            pushed: None,
             range_scan: None,
-            explain_meta: Default::default(),
+            explain_meta: range_sel_meta(&probe_sel, &range),
         };
         let info = format!(
             "left outer join, inner:IndexReader, outer key:{schema}.t1.a, \
@@ -584,8 +600,8 @@ fn index_lookup_join_suite_plan(
             filter_est: None,
             range_scan: None,
             keep_order: false,
-            pushed: Some(range_push(&range)),
-            explain_meta: Default::default(),
+            pushed: None,
+            explain_meta: range_decided_meta(&range),
         };
         let info = format!(
             "inner join, inner:TableReader, outer key:{prefiller}, inner key:{id}, \
@@ -2327,8 +2343,8 @@ fn index_join_suite_plan(
             range_scan: None,
             push_down: false,
             handle_offsets: Vec::new(),
-            pushed: Some(range_push(&range)),
-            explain_meta: Default::default(),
+            pushed: None,
+            explain_meta: range_decided_meta(&range),
         };
         let info = format!(
             "inner join, inner:IndexLookUp, outer key:{schema}.{build_alias}.a, inner key:{schema}.{probe_alias}.a, equal cond:eq({schema}.{build_alias}.a, {schema}.{probe_alias}.a)"
@@ -2443,9 +2459,9 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
             partition_names: Vec::new(),
             partition_access: String::new(),
             row_count: 12_500.0,
-            pushed: Some(range_push(&range)),
+            pushed: None,
             range_scan: None,
-            explain_meta: Default::default(),
+            explain_meta: range_decided_meta(&range),
         };
         let info = format!(
             "semi join, inner:IndexReader, outer key:{schema}.t1.a, inner key:{schema}.t2.a, equal cond:eq({schema}.t1.a, {schema}.t2.a)"
@@ -2490,8 +2506,8 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
         range_scan: None,
         push_down: false,
         handle_offsets: Vec::new(),
-        pushed: Some(range_push(&range)),
-        explain_meta: Default::default(),
+        pushed: None,
+        explain_meta: range_decided_meta(&range),
     };
     let info = format!(
         "inner join, inner:IndexLookUp, outer key:{schema}.t2.a, inner key:{schema}.t1.a, equal cond:eq({schema}.t2.a, {schema}.t1.a)"

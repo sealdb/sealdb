@@ -117,3 +117,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 i）
 
 - `max_min_elimination`/`max_min_collate_elimination` 与 `InjectProjBelowSort` 不再写 `MINMAX_SEL|…`/`MINMAX_TOPN|…`/`TOPN_PUSH|…` Bytes 标记，改为填入 `explain_meta.topn_push`（`pushed: None`）；前两者保留既有 `explain_meta`。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 j）
+
+- decided range 探测、Range/Index Selection 包装与 DML cop Projection+Selection 不再写 `RANGE:`/`RANGE_PSEUDO:`/`RANGE_SEL|…`/`COP_PROJ_SEL|…` Bytes 标记，改为填入 `explain_meta.range`/`explain_meta.cop_proj_sel`（`pushed: None`）；`plan_has_selective_filter` 改读结构化 range 字段。

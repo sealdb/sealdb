@@ -4711,6 +4711,10 @@ fn reader_pins_global_partition(
             .as_ref()
             .and_then(|keep_order| keep_order.selection.as_deref())
             .is_some_and(|selection| selection.contains("_tidb_tid"))
+        || range_sel(explain_meta).is_some_and(|(selection, info, _)| {
+            selection.contains("_tidb_tid") || info.contains("_tidb_tid")
+        })
+        || range_decided(explain_meta).is_some_and(|(info, _)| info.contains("_tidb_tid"))
 }
 
 pub fn explain_json(plan: &PhysicalPlan) -> String {
@@ -7884,8 +7888,8 @@ fn emit_cop_children(
                         }
                         pushed.as_ref().and_then(|filter| {
                             if pushed_is_bytes_info(filter)
-                                || range_pushed(Some(filter)).is_some()
-                                || range_sel_pushed(Some(filter)).is_some()
+                                || range_decided(explain_meta).is_some()
+                                || range_sel(explain_meta).is_some()
                             {
                                 return None;
                             }
@@ -8255,8 +8259,8 @@ fn emit_cop_children(
                 );
                 return true;
             }
-            // RANGE: marker → TableRangeScan (no Selection row).
-            if let Some(range_info) = range_pushed(pushed.as_ref()) {
+            // Decided range → TableRangeScan (no Selection row).
+            if let Some((range_info, _)) = range_decided(explain_meta) {
                 let cop_owned = bushy_cop_spine(spine, scan_depth, under_bushy, _parent_last);
                 let cop_spine = cop_owned.as_slice();
                 let mut scan_spine = cop_spine.to_vec();
@@ -8266,13 +8270,13 @@ fn emit_cop_children(
                 let keep = if *stats_pseudo {
                     format!(
                         "{range}, keep order:{order}, stats:pseudo",
-                        range = range_prefix(&range_info),
+                        range = range_prefix(range_info),
                         order = if under_merge_join { "true" } else { "false" }
                     )
                 } else {
                     format!(
                         "{range}, keep order:{order}",
-                        range = range_prefix(&range_info),
+                        range = range_prefix(range_info),
                         order = if under_merge_join { "true" } else { "false" }
                     )
                 };
@@ -8330,9 +8334,9 @@ fn emit_cop_children(
             };
             let cop_owned = bushy_cop_spine(spine, scan_depth, under_bushy, _parent_last);
             let cop_spine = cop_owned.as_slice();
-            // COP_PROJ_SEL: EXPLAIN-only cop Projection above the pushed Selection
+            // Cop Projection above the pushed Selection
             // (`DELETE` on a `_tidb_rowid` table).
-            if let Some((proj, sel)) = cop_proj_sel_pushed(pushed.as_ref()) {
+            if let Some((proj, sel)) = cop_proj_sel(explain_meta) {
                 let sel_est = est_rows(plan) * apply_factor.max(1.0);
                 push_explain_row_spine(
                     rows,
@@ -8344,7 +8348,7 @@ fn emit_cop_children(
                         est: sel_est,
                         task: scan_task,
                         access: String::new(),
-                        info: proj,
+                        info: proj.to_string(),
                     },
                     if under_bushy { cop_spine } else { &[] },
                 );
@@ -8386,13 +8390,13 @@ fn emit_cop_children(
             // per outer row: a cop Selection above a decided range scan. An empty
             // `<sel>` means the range alone (no Selection), matching a bare
             // `RANGE:` / `RANGE_PSEUDO:` marker.
-            if let Some((sel, range_info, scan_rows)) = range_sel_pushed(pushed.as_ref()) {
+            if let Some((sel, range_info, scan_rows)) = range_sel(explain_meta) {
                 // A marker carrying the scan estimate keeps the cop Selection at
                 // the reader's row count (TiDB already scaled it by the filters)
                 // and prints that estimate on the scan itself.
                 let sel_est = match scan_rows {
                     Some(_) => *row_count,
-                    None => keep_order_est(*row_count, &sel),
+                    None => keep_order_est(*row_count, sel),
                 };
                 let scan_est = scan_rows.unwrap_or(sel_est);
                 let mut keep = format!("range: {range_info}, keep order:false");
@@ -8560,8 +8564,7 @@ fn emit_cop_children(
             );
             let (mut scan_est, mut scan_info) = index_scan_meta(pushed.as_ref());
             // Explicit IndexReader.row_count / RANGE overrides pseudo est.
-            if range_pushed(pushed.as_ref()).is_some()
-                || (*row_count - 10_000.0).abs() > f64::EPSILON
+            if range_decided(explain_meta).is_some() || (*row_count - 10_000.0).abs() > f64::EPSILON
             {
                 scan_est = *row_count;
                 // Analyzed covering IndexFullScan drops `stats:pseudo` once the
@@ -8706,9 +8709,9 @@ fn emit_cop_children(
                 return true;
             }
             // IndexJoin probe: index-side Selection above the decided range.
-            if let Some((sel, range_info, _)) = range_sel_pushed(pushed.as_ref()) {
+            if let Some((sel, range_info, _)) = range_sel(explain_meta) {
                 let pseudo = *row_count >= 9_000.0;
-                let sel_est = keep_order_est(*row_count, &sel);
+                let sel_est = keep_order_est(*row_count, sel);
                 let mut keep = format!("range: {range_info}, keep order:false");
                 if pseudo {
                     keep.push_str(", stats:pseudo");
@@ -9071,13 +9074,13 @@ fn emit_cop_children(
             // RANGE: marker → IndexRangeScan with decided-by info.
             // TiDB labels DistSQL index scans `cop[tikv]` under joins/Apply
             // (same rule as IndexLookUp's decided-by path below).
-            if let Some(range_info) = range_pushed(pushed.as_ref()) {
+            if let Some((range_info, range_pseudo)) = range_decided(explain_meta) {
                 let task = if under_index_join || under_stream_agg || under_bushy {
                     "cop[tikv]"
                 } else {
                     "cop"
                 };
-                let keep = if *row_count >= 9_000.0 || range_pseudo_pushed(pushed.as_ref()) {
+                let keep = if *row_count >= 9_000.0 || range_pseudo {
                     format!("range: {range_info}, keep order:false, stats:pseudo")
                 } else {
                     format!("range: {range_info}, keep order:false")
@@ -9426,7 +9429,7 @@ fn emit_cop_children(
                 partition_access,
             );
             let (mut scan_est, _) = index_scan_meta(pushed.as_ref());
-            if range_pushed(pushed.as_ref()).is_some() || *row_count < 9_000.0 {
+            if range_decided(explain_meta).is_some() || *row_count < 9_000.0 {
                 scan_est = *row_count;
             }
             // Planner-built access range: `Selection(Build)` (residual index
@@ -9730,7 +9733,7 @@ fn emit_cop_children(
                 return true;
             }
             // IndexJoin/UnionScan IndexLookUp: RANGE + optional Selection sides.
-            if let Some(range_info) = range_pushed(pushed.as_ref()) {
+            if let Some((range_info, _)) = range_decided(explain_meta) {
                 let task = if under_index_join || under_bushy {
                     "cop[tikv]"
                 } else {
@@ -9755,7 +9758,9 @@ fn emit_cop_children(
                     selection_info.as_deref().and_then(limit_build_marker)
                 {
                     let task = "cop[tikv]";
-                    let range_info = range_pushed(pushed.as_ref()).unwrap_or_default();
+                    let range_info = range_decided(explain_meta)
+                        .map(|(info, _)| info)
+                        .unwrap_or_default();
                     let mut build_spine = cop_spine.to_vec();
                     while build_spine.len() < depth.saturating_sub(1) {
                         build_spine.push(false);
@@ -12409,27 +12414,14 @@ fn probe_limit_marker(probe_selection_info: &str) -> Option<(u64, u64, &str)> {
     Some((offset.parse().ok()?, count.parse().ok()?, sel))
 }
 
-fn range_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<String> {
-    use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
-    use sealdb_types::Datum;
-    match pushed? {
-        ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(b),
-        }) => {
-            let s = String::from_utf8_lossy(b);
-            s.strip_prefix("RANGE:")
-                .or_else(|| s.strip_prefix("RANGE_PSEUDO:"))
-                .map(|rest| rest.to_string())
+/// Bare decided range metadata: `(info, pseudo)`.
+fn range_decided(meta: &super::physical_plans::ExplainMeta) -> Option<(&str, bool)> {
+    match meta.range.as_ref()? {
+        super::physical_plans::RangeMeta::Decided { info, pseudo } => {
+            Some((info.as_str(), *pseudo))
         }
         _ => None,
     }
-}
-
-/// `RANGE_PSEUDO:<decided by …>`: decided range whose reader rows are scaled
-/// below the 9000-row threshold (the join build side caps the probe) while the
-/// scan is still unanalyzed (`stats:pseudo`).
-fn range_pseudo_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
-    bytes_marker(pushed).is_some_and(|marker| marker.starts_with("RANGE_PSEUDO:"))
 }
 
 /// Bytes marker text on an EXPLAIN-only `pushed` field.
@@ -12444,11 +12436,11 @@ fn bytes_marker(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<&str> {
     }
 }
 
-/// `COP_PROJ_SEL|<proj exprs>|<sel info>`: cop Projection above a Selection.
-fn cop_proj_sel_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<(String, String)> {
-    let rest = bytes_marker(pushed)?.strip_prefix("COP_PROJ_SEL|")?;
-    let (proj, sel) = rest.split_once('|')?;
-    Some((proj.to_string(), sel.to_string()))
+/// Cop `Projection` above a pushed `Selection`: `(projection, selection)`.
+fn cop_proj_sel(meta: &super::physical_plans::ExplainMeta) -> Option<(&str, &str)> {
+    meta.cop_proj_sel
+        .as_ref()
+        .map(|entry| (entry.projection.as_str(), entry.selection.as_str()))
 }
 
 /// Pushed cop `Limit` over a plain index scan:
@@ -12571,19 +12563,18 @@ fn build_side_has_sort_keys(
         })
 }
 
-/// `RANGE_SEL|<sel info>|<range>[|<scan rows>]`: index Selection above a
-/// decided range. The optional scan estimate separates the range's own
-/// cardinality (scaled by the join keys' null-rejects) from the Selection.
-fn range_sel_pushed(
-    pushed: Option<&sealdb_parser::ast::ExprNode>,
-) -> Option<(String, String, Option<f64>)> {
-    let rest = bytes_marker(pushed)?.strip_prefix("RANGE_SEL|")?;
-    let (sel, rest) = rest.split_once('|')?;
-    let (range, scan_rows) = match rest.rsplit_once('|') {
-        Some((range, rows)) => (range, rows.parse::<f64>().ok()),
-        None => (rest, None),
-    };
-    Some((sel.to_string(), range.to_string(), scan_rows))
+/// Index Selection above a decided range: `(selection, info, scan rows)`.
+/// The optional scan estimate separates the range's own cardinality (scaled by
+/// the join keys' null-rejects) from the Selection.
+fn range_sel(meta: &super::physical_plans::ExplainMeta) -> Option<(&str, &str, Option<f64>)> {
+    match meta.range.as_ref()? {
+        super::physical_plans::RangeMeta::Selection {
+            selection,
+            info,
+            scan_rows,
+        } => Some((selection.as_str(), info.as_str(), *scan_rows)),
+        _ => None,
+    }
 }
 
 /// Structured filter estimate on an EXPLAIN-only reader whose pushed filter has
@@ -12645,9 +12636,9 @@ pub(crate) fn keep_order_est(row_count: f64, sel_info: &str) -> f64 {
     }
 }
 
-/// Selection info carried by a `RANGE_SEL` marker.
-pub(crate) fn marker_sel_info(filter: &sealdb_parser::ast::ExprNode) -> Option<String> {
-    range_sel_pushed(Some(filter)).map(|(sel, _, _)| sel)
+/// Selection info carried by a range-probed cop Selection.
+fn range_sel_info(meta: &super::physical_plans::ExplainMeta) -> Option<&str> {
+    range_sel(meta).map(|(sel, _, _)| sel)
 }
 
 /// TiDB prints `range:(3,+inf]` but `range: decided by [...]`.
@@ -12661,8 +12652,9 @@ fn range_prefix(info: &str) -> String {
 
 fn range_marker(plan: &PhysicalPlan) -> Option<String> {
     match plan {
-        PhysicalPlan::TableReader { pushed, .. } | PhysicalPlan::IndexReader { pushed, .. } => {
-            range_pushed(pushed.as_ref())
+        PhysicalPlan::TableReader { explain_meta, .. }
+        | PhysicalPlan::IndexReader { explain_meta, .. } => {
+            range_decided(explain_meta).map(|(info, _)| info.to_string())
         }
         _ => None,
     }
@@ -14171,15 +14163,16 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
                 // A cop `Selection` above the range is the reader's cop root.
                 "data:Selection".to_string()
             } else if range_scan.is_some()
-                || range_pushed(pushed.as_ref()).is_some()
-                || range_sel_pushed(pushed.as_ref()).is_some_and(|(sel, _, _)| sel.is_empty())
+                || range_decided(explain_meta).is_some()
+                || range_sel(explain_meta).is_some_and(|(sel, _, _)| sel.is_empty())
             {
                 "data:TableRangeScan".to_string()
-            } else if cop_proj_sel_pushed(pushed.as_ref()).is_some() {
+            } else if cop_proj_sel(explain_meta).is_some() {
                 "data:Projection".to_string()
             } else if minmax_topn_pushed(explain_meta).is_some() {
                 "data:TopN".to_string()
             } else if pushed.is_some()
+                || range_sel(explain_meta).is_some()
                 || explain_meta.partial_sel.is_some()
                 || explain_meta.filter_est.is_some()
                 || explain_meta
@@ -14328,9 +14321,9 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
                 "index:Selection".to_string()
             } else if keep_order_pushed(explain_meta) {
                 "index:IndexFullScan".to_string()
-            } else if range_sel_pushed(pushed.as_ref()).is_some() {
+            } else if range_sel(explain_meta).is_some() {
                 "index:Selection".to_string()
-            } else if range_pushed(pushed.as_ref()).is_some() {
+            } else if range_decided(explain_meta).is_some() {
                 "index:IndexRangeScan".to_string()
             } else if range_scan.is_some() {
                 if pushed.is_some()
@@ -16286,10 +16279,15 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             }
         }
         PhysicalPlan::TableReader {
+            explain_meta,
+            row_count,
+            ..
+        } if explain_meta.range.is_some() => *row_count,
+        PhysicalPlan::TableReader {
             pushed: Some(filter),
             row_count,
             ..
-        } if range_pushed(Some(filter)).is_some() || pushed_is_bytes_info(filter) => *row_count,
+        } if pushed_is_bytes_info(filter) => *row_count,
         // DNF/OR selection factors (`or(ifnull(a,1), isnull(a))` →
         // `0.8 + 0.001 × 0.2 = 0.8002`).
         PhysicalPlan::TableReader {
@@ -16338,17 +16336,17 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             &keep_order_sel_pushed(explain_meta).unwrap_or_default(),
         ),
         PhysicalPlan::IndexReader {
-            pushed: Some(filter),
+            explain_meta,
             row_count,
             ..
-        } if marker_sel_info(filter).is_some() => {
-            keep_order_est(*row_count, &marker_sel_info(filter).unwrap_or_default())
+        } if range_sel_info(explain_meta).is_some() => {
+            keep_order_est(*row_count, range_sel_info(explain_meta).unwrap_or_default())
         }
         PhysicalPlan::IndexReader {
-            pushed: Some(filter),
+            explain_meta,
             row_count,
             ..
-        } if range_pushed(Some(filter)).is_some() => *row_count,
+        } if range_decided(explain_meta).is_some() => *row_count,
         // Planner-built access range: row_count already holds the range ×
         // residual-Selection estimate computed by the detacher.
         PhysicalPlan::IndexReader {
@@ -16395,10 +16393,10 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             ..
         } if keep_order_pushed(explain_meta) => *row_count,
         PhysicalPlan::IndexLookUpReader {
-            pushed: Some(filter),
+            explain_meta,
             row_count,
             ..
-        } if range_pushed(Some(filter)).is_some() => *row_count,
+        } if range_decided(explain_meta).is_some() => *row_count,
         // The probe `Selection` shrinks the lookup's output below what the
         // index range produced, so its estimate wins over the build-side
         // `row_count` when both exist.

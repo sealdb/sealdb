@@ -170,6 +170,15 @@
 - `pkg/planner/core/explain_marker.rs`：删除 `MINMAX_SEL*`/`MINMAX_TOPN*`/`TOPN_PUSH*` 常量与三个变体（现 3 变体：`CopProj`/`CopProjSel`/`RangeSel`），单测同步更新。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试通过；全量 memory 回归见提交说明。
 
+## 实现结果（2026-12-30，第三批 j：`RANGE:`/`RANGE_PSEUDO:`/`RANGE_SEL`/`COP_PROJ_SEL` 标记结构化）
+
+- `pkg/planner/core/physical_plans.rs`：新增 `RangeMeta`（`Decided { info, pseudo }` / `Selection { selection, info, scan_rows }`）、`CopProjSelMeta { projection, selection }` 与 `ExplainMeta.range`/`ExplainMeta.cop_proj_sel`。
+- `pkg/planner/core/planbuilder.rs`：decided range 探测、Range/Index Selection 包装与 DML cop Projection+Selection 不再向 `pushed` 写 `RANGE:`/`RANGE_PSEUDO:`/`RANGE_SEL|…`/`COP_PROJ_SEL|…` Bytes 标记，改为填入 `explain_meta.range`/`explain_meta.cop_proj_sel`（`pushed: None`）；`plan_has_selective_filter` 改读 `explain_meta.range`。
+- `pkg/planner/core/explain.rs`：`range_decided`/`range_sel`/`range_sel_info`/`cop_proj_sel` 改读结构化字段；TableReader/IndexReader/IndexLookUpReader 渲染、access 标签（`data:TableRangeScan`/`data:Selection`/`data:Projection`/`index:IndexRangeScan`/`index:Selection`）与 `est_rows` 改读结构字段。
+- `pkg/planner/core/explain_marker.rs`：删除 `RANGE_SEL_PREFIX`/`COP_PROJ_SEL_PREFIX` 与 `ExplainMarkerKind::RangeSel`/`CopProjSel`（现仅剩 1 变体：`CopProj`），单测同步更新。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：shaped 夹具 `range_push`/`RANGE_SEL|…` 改为 `RangeMeta::Decided`/`RangeMeta::Selection` 结构化元数据。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；定向套件 `executor/index_lookup_join`、`executor/index_lookup_merge_join`、`globalindex/index_join`、`util/ranger`、`explain_easy`、`physical_plan`、`collation_agg_func`、`planner/core/casetest/integration` 通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

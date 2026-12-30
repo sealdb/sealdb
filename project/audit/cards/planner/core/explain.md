@@ -106,3 +106,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 i）
 
 - `minmax_sel_pushed`/`minmax_topn_pushed` 改读 `ExplainMeta.topn_push`；TableReader cop TopN/Selection 渲染、union/parent TopN 判定与 `data:TopN`/`data:Selection` access 标签改读结构化字段。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 j）
+
+- `range_decided`/`range_sel`/`range_sel_info`/`cop_proj_sel` 改读 `ExplainMeta.range`/`explain_meta.cop_proj_sel`；TableReader/IndexReader/IndexLookUpReader 渲染、`data:TableRangeScan`/`data:Selection`/`data:Projection`/`index:IndexRangeScan`/`index:Selection` access 标签与 `est_rows` 改读结构化字段统一迁移完成。
