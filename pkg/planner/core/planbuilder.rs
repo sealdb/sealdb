@@ -6935,20 +6935,23 @@ fn push_inner_null_reject(
             est_rows,
         },
         PhysicalPlan::RowProjection {
-            info,
+            explain_meta,
             exprs,
             names,
             child,
         } => PhysicalPlan::RowProjection {
-            info,
+            explain_meta,
             exprs,
             names,
             child: Box::new(push_inner_null_reject(
                 *child, on, table, physical, is, current_db,
             )),
         },
-        PhysicalPlan::KeyProjection { exprs, child } => PhysicalPlan::KeyProjection {
-            exprs,
+        PhysicalPlan::KeyProjection {
+            explain_meta,
+            child,
+        } => PhysicalPlan::KeyProjection {
+            explain_meta,
             child: Box::new(push_inner_null_reject(
                 *child, on, table, physical, is, current_db,
             )),
@@ -7460,8 +7463,11 @@ fn refine_null_reject_scan_est(
             child: Box::new(refine_null_reject_scan_est(*child, current_db, stats, is)),
             est_rows,
         },
-        PhysicalPlan::KeyProjection { exprs, child } => PhysicalPlan::KeyProjection {
-            exprs,
+        PhysicalPlan::KeyProjection {
+            explain_meta,
+            child,
+        } => PhysicalPlan::KeyProjection {
+            explain_meta,
             child: Box::new(refine_null_reject_scan_est(*child, current_db, stats, is)),
         },
         PhysicalPlan::Selection {
@@ -8001,7 +8007,10 @@ fn inject_inner_join_null_reject(
                     right = PhysicalPlan::Selection {
                         filter_info: None,
                         child: Box::new(PhysicalPlan::KeyProjection {
-                            exprs,
+                            explain_meta: super::physical_plans::ExplainMeta {
+                                info: Some(exprs.join(", ")),
+                                ..Default::default()
+                            },
                             child: Box::new(right),
                         }),
                         filter,
@@ -8031,8 +8040,11 @@ fn inject_inner_join_null_reject(
             )),
             est_rows: None,
         },
-        PhysicalPlan::KeyProjection { exprs, child } => PhysicalPlan::KeyProjection {
-            exprs,
+        PhysicalPlan::KeyProjection {
+            explain_meta,
+            child,
+        } => PhysicalPlan::KeyProjection {
+            explain_meta,
             child: Box::new(inject_inner_join_null_reject(
                 *child, select, is, current_db,
             )),
@@ -41775,8 +41787,14 @@ fn having_row_in_explain_plan(
         }
         let est_rows = probe_est * 0.8;
         return Some(PhysicalPlan::NullAwareAntiJoin {
-            info: format!("Null-aware anti semi join, equal:[{}]", eqs.join(" ")),
             est_rows,
+            explain_meta: super::physical_plans::ExplainMeta {
+                info: Some(format!(
+                    "Null-aware anti semi join, equal:[{}]",
+                    eqs.join(" ")
+                )),
+                ..Default::default()
+            },
             left_outer: false,
             bool_only: false,
             null_aware: true,
@@ -42077,7 +42095,10 @@ fn naaj_plan(
             names.push(format!("Column#{id}"));
         }
         probe = PhysicalPlan::RowProjection {
-            info: info.join(", "),
+            explain_meta: super::physical_plans::ExplainMeta {
+                info: Some(info.join(", ")),
+                ..Default::default()
+            },
             exprs,
             names,
             child: Box::new(probe),
@@ -42096,7 +42117,10 @@ fn naaj_plan(
             names.push(format!("Column#{id}"));
         }
         build = PhysicalPlan::RowProjection {
-            info: info.join(", "),
+            explain_meta: super::physical_plans::ExplainMeta {
+                info: Some(info.join(", ")),
+                ..Default::default()
+            },
             exprs,
             names,
             child: Box::new(build),
@@ -42184,8 +42208,11 @@ fn naaj_plan(
         None
     };
     let join = PhysicalPlan::NullAwareAntiJoin {
-        info,
         est_rows,
+        explain_meta: super::physical_plans::ExplainMeta {
+            info: Some(info),
+            ..Default::default()
+        },
         left_outer,
         bool_only: select_list,
         null_aware,
@@ -42235,7 +42262,10 @@ fn naaj_plan(
             return child;
         }
         PhysicalPlan::RowProjection {
-            info: info.join(", "),
+            explain_meta: super::physical_plans::ExplainMeta {
+                info: Some(info.join(", ")),
+                ..Default::default()
+            },
             exprs,
             names,
             child: Box::new(child),
@@ -42803,8 +42833,11 @@ fn rewrite_where_subquery(
     };
     let probe_est = super::explain::est_rows(&probe);
     let join = PhysicalPlan::NullAwareAntiJoin {
-        info,
         est_rows: probe_est,
+        explain_meta: super::physical_plans::ExplainMeta {
+            info: Some(info),
+            ..Default::default()
+        },
         left_outer: true,
         bool_only: false,
         null_aware,
@@ -44081,18 +44114,21 @@ fn fill_join_est_rows(
             info,
         },
         PhysicalPlan::RowProjection {
-            info,
+            explain_meta,
             exprs,
             names,
             child,
         } => PhysicalPlan::RowProjection {
-            info,
+            explain_meta,
             exprs,
             names,
             child: Box::new(fill_join_est_rows(*child, is, current_db, stats, aliases)),
         },
-        PhysicalPlan::KeyProjection { exprs, child } => PhysicalPlan::KeyProjection {
-            exprs,
+        PhysicalPlan::KeyProjection {
+            explain_meta,
+            child,
+        } => PhysicalPlan::KeyProjection {
+            explain_meta,
             child: Box::new(fill_join_est_rows(*child, is, current_db, stats, aliases)),
         },
         PhysicalPlan::StarOrderProjection { exprs, child } => PhysicalPlan::StarOrderProjection {
@@ -48004,9 +48040,10 @@ fn memtable_derived_count_plan(
     let seed_out = n_cols + 1;
     let scan = PhysicalPlan::InfoSchema {
         table,
-        pushed: None,
         ranges: Vec::new(),
         patterns: Vec::new(),
+        skip_rows: false,
+        explain_meta: super::physical_plans::ExplainMeta::default(),
     };
     let inner =
         PhysicalPlan::stream_agg(scan, format!("funcs:count(1)->Column#{seed_out}"), "", 1.0);
@@ -57894,9 +57931,13 @@ fn access_plan_inner(
         };
         return PhysicalPlan::InfoSchema {
             table,
-            pushed,
             ranges: Vec::new(),
             patterns: Vec::new(),
+            skip_rows: false,
+            explain_meta: super::physical_plans::ExplainMeta {
+                info: pushed,
+                ..Default::default()
+            },
         };
     }
     if from.tablesample_regions {

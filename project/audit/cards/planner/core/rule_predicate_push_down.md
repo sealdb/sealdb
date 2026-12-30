@@ -60,3 +60,7 @@
 
 - 已删除下推路径的 `SEALDB_PPD_DEBUG` 调试打印与 `SEALDB_NO_COPEXT` 行为型 env 旁路；`cop_pushable` 固定按生产黑名单处理 `greatest/least/interval/truncate/timestampdiff`。
 - **AU-010 已修复**：新增 `pkg/planner/core/cop_pushdown.rs`，以 TiDB `scalarExprSupportedByTiKV` 的闭集白名单替代原黑名单，并对 `round`/`rand`/`conv` 做签名级检查，透明包装与否定谓词按 TiDB 语义映射；`cop_pushable` 仅对白名单内函数且参数全部可下推时才下推，未知函数默认留在 TiDB 侧；binary charset `regexp` 与 `mysql.expr_pushdown_blacklist` 仍由 `rule_predicate_push_down.rs` / `blacklist.rs` 处理。
+
+### 修复记录（2026-12-30，ADR-0014 第四批 a）
+
+- `InfoSchema` 下推改为读写 `explain_meta.info`（展示文案）与 `skip_rows`（由 `Extracted.skip_rows` 结构化传入，后续重写保留），不再把展示文本放入独立 `pushed` 执行字段。

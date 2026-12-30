@@ -114,6 +114,11 @@
 
 - shaped 读计划与 `rule_predicate_push_down` 的 IndexReader 推算不再写 `FILTER_EST|…` Bytes 标记，改为填入 `explain_meta.filter_est`（`pushed: None`）；`plan_has_selective_filter` 识别结构化 filter 估算。
 
+### 修复记录（2026-12-30，ADR-0014 第四批 a）
+
+- `InfoSchema`/`NullAwareAntiJoin`/`RowProjection`/`KeyProjection` 的预渲染展示文案与表达式列表从计划执行字段迁入 `explain_meta.info`；所有构造点、重建点（`push_inner_null_reject`/`refine_null_reject_scan_est`/`inject_inner_join_null_reject`/`fill_join_est_rows` 等）与 EXPLAIN 夹具同步更新。
+- `InfoSchema.skip_rows` 在构造点显式初始化为 `false`，`pushed` 展示文本不再由执行器解析。
+
 ### 修复记录（2026-12-30，ADR-0014 第三批 i）
 
 - `max_min_elimination`/`max_min_collate_elimination` 与 `InjectProjBelowSort` 不再写 `MINMAX_SEL|…`/`MINMAX_TOPN|…`/`TOPN_PUSH|…` Bytes 标记，改为填入 `explain_meta.topn_push`（`pushed: None`）；前两者保留既有 `explain_meta`。

@@ -505,8 +505,8 @@ impl ExecutorBuilder {
             PhysicalPlan::InfoSchema {
                 table,
                 ranges: pushed_ranges,
-                pushed,
                 patterns: pushed_patterns,
+                skip_rows,
                 ..
             } => {
                 let (columns, rows) = if table.eq_ignore_ascii_case("bind_info") {
@@ -570,14 +570,7 @@ impl ExecutorBuilder {
                 };
                 // Contradictory extractors (`skip_request` / `skip_inspection`)
                 // keep a MemTableScan shape for EXPLAIN but yield no rows.
-                let rows = if pushed
-                    .as_deref()
-                    .is_some_and(|p| p.contains("skip_request") || p.contains("skip_inspection"))
-                {
-                    Vec::new()
-                } else {
-                    rows
-                };
+                let rows = if *skip_rows { Vec::new() } else { rows };
                 let mut exec = MemTableExec::new(columns, rows);
                 exec.filter_ranges(pushed_ranges);
                 exec.filter_patterns(pushed_patterns);

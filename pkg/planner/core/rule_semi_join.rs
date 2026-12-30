@@ -565,7 +565,6 @@ fn null_aware_anti_from_spec(
     };
     let est_rows = super::explain::est_rows(&probe) * 0.8;
     Some(PhysicalPlan::NullAwareAntiJoin {
-        info,
         est_rows,
         left_outer: false,
         bool_only: false,
@@ -579,6 +578,10 @@ fn null_aware_anti_from_spec(
         probe_width: None,
         probe: Box::new(probe),
         build: Box::new(build),
+        explain_meta: super::physical_plans::ExplainMeta {
+            info: Some(info),
+            ..Default::default()
+        },
     })
 }
 

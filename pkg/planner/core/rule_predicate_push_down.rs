@@ -1986,10 +1986,12 @@ fn push_into(
         // estimate stays, and answered conjuncts leave no `Selection`.
         PhysicalPlan::InfoSchema {
             table,
-            pushed,
+            explain_meta,
             ranges: already,
             patterns: already_patterns,
+            skip_rows: prior_skip_rows,
         } => {
+            let pushed = explain_meta.info;
             // TiDB folds `LIKE` / `RLIKE` predicates over infoschema columns
             // into the memory table as `<col>_pattern:[…]`: no `Selection`
             // remains and the 10000-row scan estimate stays.
@@ -2057,9 +2059,13 @@ fn push_into(
                 return wrap_residual(
                     PhysicalPlan::InfoSchema {
                         table,
-                        pushed: (!text.is_empty()).then_some(text),
                         ranges,
                         patterns,
+                        skip_rows: extracted.skip_rows,
+                        explain_meta: super::physical_plans::ExplainMeta {
+                            info: (!text.is_empty()).then_some(text),
+                            ..Default::default()
+                        },
                     },
                     extracted.residual,
                 );
@@ -2120,9 +2126,13 @@ fn push_into(
             wrap_residual(
                 PhysicalPlan::InfoSchema {
                     table,
-                    pushed: (!text.is_empty()).then_some(text),
                     ranges,
                     patterns,
+                    skip_rows: prior_skip_rows,
+                    explain_meta: super::physical_plans::ExplainMeta {
+                        info: (!text.is_empty()).then_some(text),
+                        ..Default::default()
+                    },
                 },
                 residual,
             )

@@ -207,6 +207,13 @@
 - `pkg/planner/core/explain.rs`：删除 `is_not_in_marker_expr`/`contains_not_in_marker` 及 `explain_join_cond` 的遗留哨兵过滤分支。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；`cargo test -p sealdb-planner --lib` 72/72；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 
+## 实现结果（2026-12-30，第四批 a：形状算子预渲染 `info` 外移到 `ExplainMeta`，InfoSchema 跳过行结构化）
+
+- `pkg/planner/core/physical_plans.rs`：`ExplainMeta` 新增通用 `info: Option<String>`（`#[serde(skip)]`）；`InfoSchema.pushed`、`NullAwareAntiJoin.info`、`RowProjection.info` 与 `KeyProjection.exprs` 从执行字段移除，改由各变体的 `explain_meta.info` 承载；`InfoSchema` 新增结构化执行字段 `skip_rows: bool`，不再由执行器解析 `pushed` 文本中的 `skip_request`/`skip_inspection`。
+- `pkg/planner/core/memtable_extractor.rs`：`Extracted` 新增 `skip_rows: bool`，4 处矛盾谓词提取器显式返回 `true`；`rule_predicate_push_down` 将其写入 `InfoSchema.skip_rows` 并在后续下推保留。
+- `pkg/planner/core/planbuilder.rs`、`pkg/planner/core/explain.rs`、`pkg/executor/builder.rs`：构造、重建与 EXPLAIN/执行器读取全部迁移至结构化字段；`PhysicalPlan::explain()` 调试渲染同步改读 `explain_meta.info`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；`cargo test -p sealdb-planner --lib` 72/72；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

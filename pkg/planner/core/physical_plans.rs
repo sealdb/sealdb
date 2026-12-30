@@ -8,6 +8,9 @@ use serde::Serialize;
 /// legacy `Value(Bytes("<PREFIX>…"))` display sentinels incrementally.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExplainMeta {
+    /// Pre-rendered operator ExplainInfo for shape-only variants whose
+    /// display string was lifted off execution fields (ADR-0014).
+    pub info: Option<String>,
     /// Prefix-index lookup: `IndexLookUpReader` over a prefix index renders
     /// `keep order:false` instead of `pushed:…` and skips build-side TopN
     /// (formerly the pushed `PREFIX_INDEX|` marker).
@@ -359,10 +362,7 @@ pub enum PhysicalPlan {
     },
     InfoSchema {
         table: String,
-        /// Pushed equality ranges: `column_name:["c1"], table_name:["t1"]`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pushed: Option<String>,
-        /// The same ranges in structured form: the memtable scan applies them
+        /// Pushed equality ranges in structured form: the memtable scan applies them
         /// to its rows (TiDB `MemTableScan` ranges), so no `Selection` prints.
         #[serde(skip)]
         ranges: Vec<(String, String)>,
@@ -371,6 +371,13 @@ pub enum PhysicalPlan {
         /// rows inside the memory table.
         #[serde(skip)]
         patterns: Vec<(String, String, bool)>,
+        /// Contradictory extractors keep the MemTableScan shape but yield no
+        /// rows (execution semantics, formerly parsed from `pushed` text).
+        #[serde(skip)]
+        skip_rows: bool,
+        /// Structured EXPLAIN-only metadata (ADR-0014).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     /// `UPDATE`: `child` reads the rows to update.
     Update {
@@ -815,8 +822,6 @@ pub enum PhysicalPlan {
     /// `(a, b) != ALL (…)`. `left_outer` emits `probe row + bool` (anti left
     /// outer semi), otherwise only the matching probe rows (anti semi).
     NullAwareAntiJoin {
-        /// TiDB ExplainInfo (`Null-aware anti semi join, equal:[…]`).
-        info: String,
         est_rows: f64,
         /// Emit `probe row + bool` instead of probe rows only.
         left_outer: bool,
@@ -845,24 +850,31 @@ pub enum PhysicalPlan {
         probe_width: Option<usize>,
         probe: Box<PhysicalPlan>,
         build: Box<PhysicalPlan>,
+        /// Structured EXPLAIN-only metadata (ADR-0014).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     /// Plan-level Projection that computes row-constructor operands under a
     /// null-aware anti join (TiDB `injectExtraProjection`). `info` is the
     /// EXPLAIN rendering; `exprs`/`names` feed the real projection executor so
     /// the injected `Column#N` operands exist at runtime.
     RowProjection {
-        info: String,
         #[serde(skip)]
         exprs: Vec<ExprNode>,
         names: Vec<String>,
         child: Box<PhysicalPlan>,
+        /// Structured EXPLAIN-only metadata (ADR-0014).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     /// EXPLAIN-only projection above a join build side: TiDB computes the
     /// expression join key (`t1.a + 1`) there, while SealDB evaluates the key
     /// directly from the child row, so execution passes the row through.
     KeyProjection {
-        exprs: Vec<String>,
         child: Box<PhysicalPlan>,
+        /// Structured EXPLAIN-only metadata (ADR-0014).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
 }
 
@@ -1097,19 +1109,33 @@ impl PhysicalPlan {
                 format!("Distinct({}) -> {}", keys.join(","), child.explain())
             }
             PhysicalPlan::NullAwareAntiJoin {
-                info, probe, build, ..
+                explain_meta,
+                probe,
+                build,
+                ..
             } => {
+                let info = explain_meta.info.as_deref().unwrap_or_default();
                 format!(
                     "NullAwareAntiJoin({info}, {}, {})",
                     probe.explain(),
                     build.explain()
                 )
             }
-            PhysicalPlan::RowProjection { info, child, .. } => {
+            PhysicalPlan::RowProjection {
+                child,
+                explain_meta,
+                ..
+            } => {
+                let info = explain_meta.info.as_deref().unwrap_or_default();
                 format!("RowProjection({info}) -> {}", child.explain())
             }
-            PhysicalPlan::KeyProjection { exprs, child } => {
-                format!("Projection({}) -> {}", exprs.join(", "), child.explain())
+            PhysicalPlan::KeyProjection {
+                child,
+                explain_meta,
+                ..
+            } => {
+                let info = explain_meta.info.as_deref().unwrap_or_default();
+                format!("Projection({info}) -> {}", child.explain())
             }
         }
     }

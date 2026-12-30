@@ -3470,15 +3470,20 @@ fn mem_table_plan_first_id(plan: &PhysicalPlan) -> Option<usize> {
                 has_predicate = true;
                 node = child;
             }
-            PhysicalPlan::InfoSchema { table, pushed, .. } => {
+            PhysicalPlan::InfoSchema {
+                table,
+                explain_meta,
+                ..
+            } => {
                 if is_cluster_mem_table(table)
-                    || pushed
+                    || explain_meta
+                        .info
                         .as_deref()
                         .is_some_and(|text| text.starts_with("PromQL:"))
                 {
                     return None;
                 }
-                if pushed.is_some() {
+                if explain_meta.info.is_some() {
                     has_predicate = true;
                 }
                 break;
@@ -5548,7 +5553,11 @@ fn walk_with_parent(
         // a scan answered by equality ranges only loses it.
         let memtable_patterns = matches!(
             child.as_ref(),
-            PhysicalPlan::InfoSchema { pushed: Some(text), .. } if text.contains("_pattern:[")
+            PhysicalPlan::InfoSchema { explain_meta, .. }
+                if explain_meta
+                    .info
+                    .as_deref()
+                    .is_some_and(|text| text.contains("_pattern:["))
         );
         // `PERFORMANCE_SCHEMA` memtables have no OrigName on their schema
         // columns, so TiDB's projection elimination keeps the bare
@@ -11982,7 +11991,7 @@ fn emit_kcu_rc_memtable_join(
 
 fn memtable_pushed_text(plan: &PhysicalPlan) -> Option<String> {
     match plan {
-        PhysicalPlan::InfoSchema { pushed, .. } => pushed.clone(),
+        PhysicalPlan::InfoSchema { explain_meta, .. } => explain_meta.info.clone(),
         PhysicalPlan::Selection { child, .. } => memtable_pushed_text(child),
         _ => deepest_infoschema_table(plan).and(None),
     }
@@ -14093,8 +14102,15 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
 
         // TiDB `MemTableScan`: infoschema tables use the canonical upper-case
         // name; `METRICS_SCHEMA` keeps the lowercase metric table name.
-        PhysicalPlan::InfoSchema { table, pushed, .. } => {
-            let access = if pushed.as_deref().is_some_and(|p| p.starts_with("PromQL:"))
+        PhysicalPlan::InfoSchema {
+            table,
+            explain_meta,
+            ..
+        } => {
+            let access = if explain_meta
+                .info
+                .as_deref()
+                .is_some_and(|p| p.starts_with("PromQL:"))
                 || sealdb_infoschema::tables::is_performance_schema_table(table)
             {
                 format!("table:{}", table.to_ascii_lowercase())
@@ -14104,7 +14120,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             (
                 "MemTableScan".to_string(),
                 access,
-                pushed.clone().unwrap_or_default(),
+                explain_meta.info.clone().unwrap_or_default(),
             )
         }
         PhysicalPlan::Update { .. } => ("Update".to_string(), String::new(), "N/A".to_string()),
@@ -14442,15 +14458,21 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             }
             ("HashJoin".to_string(), String::new(), info)
         }
-        PhysicalPlan::NullAwareAntiJoin { info, .. } => {
-            ("HashJoin".to_string(), String::new(), info.clone())
-        }
-        PhysicalPlan::RowProjection { info, .. } => {
-            ("Projection".to_string(), String::new(), info.clone())
-        }
-        PhysicalPlan::KeyProjection { exprs, .. } => {
-            ("Projection".to_string(), String::new(), exprs.join(", "))
-        }
+        PhysicalPlan::NullAwareAntiJoin { explain_meta, .. } => (
+            "HashJoin".to_string(),
+            String::new(),
+            explain_meta.info.clone().unwrap_or_default(),
+        ),
+        PhysicalPlan::RowProjection { explain_meta, .. } => (
+            "Projection".to_string(),
+            String::new(),
+            explain_meta.info.clone().unwrap_or_default(),
+        ),
+        PhysicalPlan::KeyProjection { explain_meta, .. } => (
+            "Projection".to_string(),
+            String::new(),
+            explain_meta.info.clone().unwrap_or_default(),
+        ),
         PhysicalPlan::MergeJoin {
             left_key,
             right_key,

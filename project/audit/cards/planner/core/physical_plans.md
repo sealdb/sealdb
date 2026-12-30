@@ -125,3 +125,8 @@
 ### 第三批 m：`COP_PROJ` 标记结构化（2026-12-30）
 
 - 新增 `ExplainMeta.cop_projection`；reader 的 cop Projection 列表不再写入包装 `Projection.exprs`，`COP_PROJ|` 标记目录清空。
+
+### 第四批 a：形状算子 `info` 外移与 `InfoSchema.skip_rows` 结构化（2026-12-30）
+
+- `ExplainMeta` 新增通用 `info: Option<String>`（`#[serde(skip)]`）；`InfoSchema.pushed`、`NullAwareAntiJoin.info`、`RowProjection.info`、`KeyProjection.exprs` 不再作为执行字段保存在 `PhysicalPlan` 上，统一迁入 `explain_meta.info`，`Serialize` 不再暴露这些展示文本。
+- `InfoSchema` 新增执行语义字段 `skip_rows: bool`（`#[serde(skip)]`）；执行器不再从 `pushed` 展示文本解析 `skip_request`/`skip_inspection`，改由 `memtable_extractor::Extracted.skip_rows` 经 `rule_predicate_push_down` 显式传递。

@@ -16,6 +16,9 @@ pub struct Extracted {
     pub replace_pushed: bool,
     /// Equality ranges applied by `MemTableExec::filter_ranges` (column, value).
     pub ranges: Vec<(String, String)>,
+    /// Contradictory predicates (`skip_request` / `skip_inspection`) keep the
+    /// MemTableScan shape for EXPLAIN but must produce no rows.
+    pub skip_rows: bool,
 }
 
 /// Fold memtable predicates for `table` into EXPLAIN operator-info fragments.
@@ -40,6 +43,7 @@ pub fn extract_memtable_predicates(table: &str, conjuncts: Vec<ExprNode>) -> Ext
             parts: Vec::new(),
             residual: conjuncts,
             replace_pushed: false,
+            skip_rows: false,
             ranges: Vec::new(),
         },
     }
@@ -109,6 +113,7 @@ fn extract_metrics(conjuncts: Vec<ExprNode>) -> Extracted {
         parts,
         residual,
         replace_pushed: false,
+        skip_rows: false,
         ranges: Vec::new(),
     }
 }
@@ -176,6 +181,7 @@ fn extract_cluster_log(conjuncts: Vec<ExprNode>) -> Extracted {
         parts,
         residual,
         replace_pushed: false,
+        skip_rows: false,
         ranges: Vec::new(),
     }
 }
@@ -187,6 +193,7 @@ fn extract_slow_query(conjuncts: Vec<ExprNode>) -> Extracted {
             parts: Vec::new(),
             residual,
             replace_pushed: false,
+            skip_rows: false,
             ranges: Vec::new(),
         };
     }
@@ -201,6 +208,7 @@ fn extract_slow_query(conjuncts: Vec<ExprNode>) -> Extracted {
         parts,
         residual,
         replace_pushed: true,
+        skip_rows: false,
         ranges: Vec::new(),
     }
 }
@@ -252,6 +260,7 @@ fn extract_cluster_config(conjuncts: Vec<ExprNode>) -> Extracted {
         parts,
         residual,
         replace_pushed: false,
+        skip_rows: false,
         ranges,
     }
 }
@@ -288,6 +297,7 @@ fn extract_inspection_result(conjuncts: Vec<ExprNode>) -> Extracted {
             parts: vec!["skip_inspection:true".to_string()],
             residual,
             replace_pushed: true,
+            skip_rows: true,
             ranges: Vec::new(),
         };
     }
@@ -305,6 +315,7 @@ fn extract_inspection_result(conjuncts: Vec<ExprNode>) -> Extracted {
             parts: Vec::new(),
             residual,
             replace_pushed: false,
+            skip_rows: false,
             ranges: Vec::new(),
         };
     }
@@ -332,6 +343,7 @@ fn extract_inspection_result(conjuncts: Vec<ExprNode>) -> Extracted {
         parts,
         residual,
         replace_pushed: true,
+        skip_rows: false,
         ranges,
     }
 }
@@ -364,6 +376,7 @@ fn extract_inspection_rules(conjuncts: Vec<ExprNode>) -> Extracted {
             parts: vec!["skip_request: true".to_string()],
             residual,
             replace_pushed: true,
+            skip_rows: true,
             ranges: Vec::new(),
         };
     }
@@ -376,6 +389,7 @@ fn extract_inspection_rules(conjuncts: Vec<ExprNode>) -> Extracted {
             parts: Vec::new(),
             residual,
             replace_pushed: false,
+            skip_rows: false,
             ranges: Vec::new(),
         };
     }
@@ -394,6 +408,7 @@ fn extract_inspection_rules(conjuncts: Vec<ExprNode>) -> Extracted {
         )],
         residual,
         replace_pushed: true,
+        skip_rows: false,
         ranges,
     }
 }
@@ -443,6 +458,7 @@ fn extract_table_storage_stats(conjuncts: Vec<ExprNode>) -> Extracted {
         parts,
         residual,
         replace_pushed: false,
+        skip_rows: false,
         ranges,
     }
 }
@@ -481,6 +497,7 @@ fn extract_inspection_summary(conjuncts: Vec<ExprNode>) -> Extracted {
             parts: vec!["skip_inspection: true".to_string()],
             residual,
             replace_pushed: true,
+            skip_rows: true,
             ranges: Vec::new(),
         };
     }
@@ -519,6 +536,7 @@ fn extract_inspection_summary(conjuncts: Vec<ExprNode>) -> Extracted {
         parts,
         residual,
         replace_pushed: false,
+        skip_rows: false,
         ranges: Vec::new(),
     }
 }
@@ -583,6 +601,7 @@ fn extract_cluster_info_table(conjuncts: Vec<ExprNode>) -> Extracted {
             parts: vec!["skip_request:true".to_string()],
             residual,
             replace_pushed: true,
+            skip_rows: true,
             ranges: Vec::new(),
         };
     }
@@ -590,6 +609,7 @@ fn extract_cluster_info_table(conjuncts: Vec<ExprNode>) -> Extracted {
         parts,
         residual,
         replace_pushed: false,
+        skip_rows: false,
         ranges,
     }
 }
@@ -759,6 +779,7 @@ fn extract_tiflash(conjuncts: Vec<ExprNode>) -> Extracted {
         parts,
         residual,
         replace_pushed: false,
+        skip_rows: false,
         ranges,
     }
 }
