@@ -5480,9 +5480,12 @@ impl PlanBuilder {
             partition_names: Vec::new(),
             partition_access: String::new(),
             row_count: index_rows,
-            pushed: Some(bytes_info("KEEP_ORDER")),
+            pushed: None,
             range_scan: None,
-            explain_meta: Default::default(),
+            explain_meta: super::physical_plans::ExplainMeta {
+                keep_order: Some(super::physical_plans::KeepOrderMeta::default()),
+                ..Default::default()
+            },
         };
         let mut right_plan = PhysicalPlan::table_reader_parts(
             join.right.name.clone(),
@@ -9202,9 +9205,15 @@ fn merge_join_ordered_index_side(
         partition_names: Vec::new(),
         partition_access: String::new(),
         row_count: effective_rows,
-        pushed: Some(bytes_info("KEEP_ORDER_PSEUDO")),
+        pushed: None,
         range_scan: None,
-        explain_meta: Default::default(),
+        explain_meta: super::physical_plans::ExplainMeta {
+            keep_order: Some(super::physical_plans::KeepOrderMeta {
+                pseudo: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
     })
 }
 
@@ -9677,26 +9686,34 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
                 range
             });
             // A full index scan (no decided range) keeps key order without a
-            // range: the EXPLAIN-only `KEEP_ORDER` marker is the only carrier,
-            // and the executor reads it to avoid re-sorting by handle. A pinned
-            // GLOBAL partition read keeps its cop Selection on `_tidb_tid`
-            // *above* the ordered scan (`KEEP_ORDER_SEL`). A residual index
-            // filter must stay as `KEEP_ORDER_SEL|<sel>` so
+            // range: `explain_meta.keep_order` is the only carrier, and the
+            // executor reads it to avoid re-sorting by handle. A pinned GLOBAL
+            // partition read keeps its cop Selection on `_tidb_tid` *above* the
+            // ordered scan (`keep_order.selection`). A residual index filter
+            // must stay as the selection so
             // `Limit → Selection → IndexFullScan keep order:true` can form
             // (`TestLimitToCop`).
             let mut explain_meta = explain_meta;
             let pushed = if let Some(tid) = explain_meta.tid_sel.take() {
-                Some(bytes_info(&format!("KEEP_ORDER_SEL|in(_tidb_tid, {tid})")))
+                explain_meta.keep_order = Some(super::physical_plans::KeepOrderMeta {
+                    selection: Some(format!("in(_tidb_tid, {tid})")),
+                    ..Default::default()
+                });
+                None
             } else if range_scan.is_none() {
-                match pushed.as_ref().and_then(|p| plan_marker_text(p)) {
-                    Some(_) => pushed,
-                    None => match pushed.as_ref() {
-                        Some(filter) => {
-                            let sel = super::explain::explain_pushed_filter(&table, filter);
-                            Some(bytes_info(&format!("KEEP_ORDER_SEL|{sel}")))
-                        }
-                        None => Some(bytes_info("KEEP_ORDER")),
-                    },
+                let marker = pushed.as_ref().and_then(|p| plan_marker_text(p));
+                if marker.is_some() || explain_meta.keep_order.is_some() {
+                    pushed
+                } else if let Some(filter) = pushed.as_ref() {
+                    let sel = super::explain::explain_pushed_filter(&table, filter);
+                    explain_meta.keep_order = Some(super::physical_plans::KeepOrderMeta {
+                        selection: Some(sel),
+                        ..Default::default()
+                    });
+                    None
+                } else {
+                    explain_meta.keep_order = Some(super::physical_plans::KeepOrderMeta::default());
+                    None
                 }
             } else {
                 pushed
@@ -9735,10 +9752,11 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
                 range.keep_order = true;
                 range
             });
-            // Full index scan: stamp `KEEP_ORDER` for EXPLAIN. Residual index
-            // filters live in `selection_info` (`Selection(Build)` / absorb
-            // `LIMIT|…|<sel>`); do not leave them only on `pushed` or the
-            // keep-order marker never lands (`a + 1 > 10 ORDER BY a`).
+            // Full index scan: stamp `explain_meta.keep_order` for EXPLAIN.
+            // Residual index filters live in `selection_info`
+            // (`Selection(Build)` / absorb `LIMIT|…|<sel>`); do not leave them
+            // only on `pushed` or the keep-order metadata never lands
+            // (`a + 1 > 10 ORDER BY a`).
             let mut explain_meta = explain_meta;
             let (pushed, selection_info) = if range_scan.is_none() {
                 let selection_info = match selection_info {
@@ -9751,12 +9769,16 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
                     },
                 };
                 let pushed = if let Some(tid) = explain_meta.tid_sel.take() {
-                    Some(bytes_info(&format!("KEEP_ORDER_SEL|in(_tidb_tid, {tid})")))
+                    explain_meta.keep_order = Some(super::physical_plans::KeepOrderMeta {
+                        selection: Some(format!("in(_tidb_tid, {tid})")),
+                        ..Default::default()
+                    });
+                    None
+                } else if explain_meta.keep_order.is_some() {
+                    pushed
                 } else {
-                    match pushed.as_ref().and_then(plan_marker_text) {
-                        Some(marker) if marker.starts_with("KEEP_ORDER") => pushed,
-                        _ => Some(bytes_info("KEEP_ORDER")),
-                    }
+                    explain_meta.keep_order = Some(super::physical_plans::KeepOrderMeta::default());
+                    None
                 };
                 (pushed, selection_info)
             } else {
@@ -10069,24 +10091,15 @@ fn merge_join_nominal_sort(select: &SelectStmt, plan: &PhysicalPlan) -> Option<b
     }
 }
 
-/// Flip `KEEP_ORDER` / `KEEP_ORDER_PSEUDO` markers on a `MergeJoin`'s
-/// `IndexReader` children to their `*_DESC` variants.
+/// Flip a bare keep-order flag on a `MergeJoin`'s `IndexReader` children to
+/// descending order (retaining the pseudo suffix).
 fn set_merge_join_keep_order_desc(mut plan: PhysicalPlan) -> PhysicalPlan {
     fn flip_side(side: &mut PhysicalPlan) {
-        if let PhysicalPlan::IndexReader { pushed, .. } = side {
-            let next = match pushed.as_ref() {
-                Some(ExprNode::Value(v)) => match &v.datum {
-                    Datum::Bytes(b) if b == b"KEEP_ORDER" => Some(bytes_info("KEEP_ORDER_DESC")),
-                    Datum::Bytes(b) if b == b"KEEP_ORDER_PSEUDO" => {
-                        Some(bytes_info("KEEP_ORDER_PSEUDO_DESC"))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(m) = next {
-                *pushed = Some(m);
-            }
+        if let PhysicalPlan::IndexReader { explain_meta, .. } = side
+            && let Some(keep_order) = explain_meta.keep_order.as_mut()
+            && keep_order.selection.is_none()
+        {
+            keep_order.desc = true;
         }
     }
     if let PhysicalPlan::MergeJoin { left, right, .. } = &mut plan {
@@ -10664,9 +10677,7 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
                 // Keep-order double-reads keep a root Limit and a plain
                 // `Selection(Probe)` — no cop `Limit(Probe)` (TiDB).
                 && !range_scan.as_ref().is_some_and(|range| range.keep_order)
-                && !pushed
-                    .as_ref()
-                    .is_some_and(super::explain_marker::is_keep_order_marker) =>
+                && explain_meta.keep_order.is_none() =>
             {
                 PhysicalPlan::Limit {
                     offset,
@@ -11130,25 +11141,20 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
             range_scan,
             pushed,
             explain_meta,
-        } if pushed.is_none()
-            || pushed
-                .as_ref()
-                .is_some_and(super::explain_marker::is_keep_order_marker) =>
-        {
-            // A window-ordered scan keeps its `KEEP_ORDER` marker so the pushed
-            // cop `Limit` still prints `IndexFullScan keep order:true`.
+        } if pushed.is_none() || explain_meta.keep_order.is_some() => {
+            // A window-ordered scan keeps its structured keep-order flag so the
+            // pushed cop `Limit` still prints `IndexFullScan keep order:true`.
             // A keep-order IndexRangeScan carries the flag on `range_scan`
-            // rather than a `KEEP_ORDER` pushed marker.
-            // `KEEP_ORDER_SEL|<sel>` becomes a structured cop-limit Selection
-            // so the residual filter stays a cop `Selection` under the Limit.
-            let keeps_order = pushed
-                .as_ref()
-                .is_some_and(super::explain_marker::is_keep_order_marker)
+            // rather than a pushed marker.
+            // An ordered scan with a cop Selection becomes a structured
+            // cop-limit Selection so the residual filter stays a cop `Selection`
+            // under the Limit.
+            let keeps_order = explain_meta.keep_order.is_some()
                 || range_scan.as_ref().is_some_and(|range| range.keep_order);
-            let cop_limit = if let Some(sel) = pushed
+            let cop_limit = if let Some(sel) = explain_meta
+                .keep_order
                 .as_ref()
-                .and_then(plan_marker_text)
-                .and_then(|marker| marker.strip_prefix("KEEP_ORDER_SEL|"))
+                .and_then(|keep_order| keep_order.selection.clone())
             {
                 let sel_est = (count as f64).min(row_count);
                 let limit_est = sel_est;
@@ -11157,7 +11163,7 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
                     limit_est,
                     offset: 0,
                     count,
-                    sel_info: sel.to_string(),
+                    sel_info: sel,
                 }
             } else {
                 super::physical_plans::CopLimitMeta::Limit {
@@ -20054,16 +20060,14 @@ fn inject_inner_lookup_filter_projection(
     let PhysicalPlan::IndexLookUpReader {
         probe_selection_info,
         range_scan,
-        pushed,
+        explain_meta,
         ..
     } = lookup
     else {
         return None;
     };
     let keep_order = range_scan.as_ref().is_some_and(|range| range.keep_order)
-        || pushed
-            .as_ref()
-            .is_some_and(super::explain_marker::is_keep_order_marker);
+        || explain_meta.keep_order.is_some();
     if !keep_order || !probe_selection_has_filter(probe_selection_info.as_deref()) {
         return None;
     }
@@ -33288,9 +33292,9 @@ fn col_type_of(is: Option<&InfoSchema>, db: &str, table: &str, column: &str) -> 
 /// Peel a scan's EXPLAIN-only `pushed` marker:
 /// * `None` when the scan carries no pushed predicate,
 /// * `Some(Some(text))` when `text` is a real selection the cop task evaluates,
-/// * `Some(None)`-less (`None`) when the value is a planning marker
-///   (`MINMAX_SEL\|…`, `RANGE_SEL\|…`, `KEEP_ORDER`, …) whose text is not a
-///   predicate — such a scan is not a candidate for elimination.
+/// * `None` when the value is a planning marker (`MINMAX_SEL\|…`,
+///   `RANGE_SEL\|…`, …) whose text is not a predicate — such a scan is not a
+///   candidate for elimination.
 fn plain_pushed_selection(pushed: Option<&ExprNode>) -> Option<Option<String>> {
     let Some(pushed) = pushed else {
         return Some(None);
@@ -45806,9 +45810,12 @@ fn scalar_order_limit_index_merge_apply_plan(
         partition_names: Vec::new(),
         partition_access: String::new(),
         row_count: 10_000.0,
-        pushed: Some(bytes_info("KEEP_ORDER")),
+        pushed: None,
         range_scan: None,
-        explain_meta: Default::default(),
+        explain_meta: super::physical_plans::ExplainMeta {
+            keep_order: Some(super::physical_plans::KeepOrderMeta::default()),
+            ..Default::default()
+        },
     };
     let apply = PhysicalPlan::Apply {
         child: Box::new(build),
@@ -48000,8 +48007,11 @@ fn temp_table_ordered_lookup_plan(
         range_scan: None,
         push_down: false,
         handle_offsets: Vec::new(),
-        pushed: Some(bytes_info("KEEP_ORDER")),
-        explain_meta: Default::default(),
+        pushed: None,
+        explain_meta: super::physical_plans::ExplainMeta {
+            keep_order: Some(super::physical_plans::KeepOrderMeta::default()),
+            ..Default::default()
+        },
     };
     let union_scan = PhysicalPlan::UnionScan {
         info: super::explain::explain_union_scan_filter(&table_label, selection),
@@ -48405,8 +48415,8 @@ pub(crate) fn bytes_info(text: &str) -> ExprNode {
     })
 }
 
-/// The marker text carried by an EXPLAIN-only `pushed` value (`KEEP_ORDER`,
-/// `KEEP_ORDER_SEL|…`). The typed marker catalogue lives in
+/// The marker text carried by an EXPLAIN-only `pushed` value
+/// (`RANGE_SEL|…`, …). The typed marker catalogue lives in
 /// `super::explain_marker` (ADR-0014).
 fn plan_marker_text(pushed: &ExprNode) -> Option<&str> {
     super::explain_marker::marker_text(pushed)
@@ -57543,22 +57553,27 @@ fn pin_global_partition_read(
                     || reader_partition_access.eq_ignore_ascii_case(pin_access))
                 && !already_pinned;
             let pushed = if pinned && has_tid {
-                match marker {
-                    // Ordered read: the cop Selection on `_tidb_tid` rides in
-                    // the keep-order marker so EXPLAIN keeps `keep order:true`.
-                    Some(m) if m.starts_with("KEEP_ORDER") => {
-                        Some(bytes_info(&format!("KEEP_ORDER_SEL|{}", tid_qualified())))
-                    }
-                    Some(_) => pushed,
-                    // A decided range keeps the scan estimate and only gains
-                    // the cop Selection (`index:Selection_<n>`).
-                    None if range_scan.is_some() => {
-                        explain_meta.tid_sel_info = Some(tid_qualified());
-                        None
-                    }
-                    None => {
-                        explain_meta.tid_sel = tid_name();
-                        None
+                if explain_meta.keep_order.is_some() {
+                    // Ordered read: the cop Selection on `_tidb_tid` becomes
+                    // the keep-order selection so EXPLAIN keeps `keep order:true`.
+                    explain_meta.keep_order = Some(super::physical_plans::KeepOrderMeta {
+                        selection: Some(tid_qualified()),
+                        ..Default::default()
+                    });
+                    None
+                } else {
+                    match marker {
+                        Some(_) => pushed,
+                        // A decided range keeps the scan estimate and only gains
+                        // the cop Selection (`index:Selection_<n>`).
+                        None if range_scan.is_some() => {
+                            explain_meta.tid_sel_info = Some(tid_qualified());
+                            None
+                        }
+                        None => {
+                            explain_meta.tid_sel = tid_name();
+                            None
+                        }
                     }
                 }
             } else {
@@ -60618,6 +60633,7 @@ fn ordered_index_plan(
     else {
         return plan;
     };
+    let mut explain_meta = explain_meta;
     if range_scan.is_some() {
         // A decided range keeps its own access path / order flag.
         let (push_down, handle_offsets) =
@@ -60642,6 +60658,9 @@ fn ordered_index_plan(
     }
     let (push_down, handle_offsets) =
         clear_pushdown_for_keep_order(push_down, handle_offsets, from);
+    if pushed.is_none() && explain_meta.keep_order.is_none() {
+        explain_meta.keep_order = Some(super::physical_plans::KeepOrderMeta::default());
+    }
     PhysicalPlan::IndexLookUpReader {
         table,
         index: index_name,
@@ -60657,11 +60676,7 @@ fn ordered_index_plan(
         range_scan,
         push_down,
         handle_offsets,
-        pushed: if pushed.is_none() {
-            Some(bytes_info("KEEP_ORDER"))
-        } else {
-            pushed
-        },
+        pushed,
         explain_meta,
     }
 }
@@ -60805,14 +60820,15 @@ fn order_by_index_plan(
         row_count,
         push_down,
         handle_offsets,
+        explain_meta,
         ..
     } = &mut plan
     {
         // The index read scans every key, so the cop task sizes the scan (and
         // the table probe) at the table's row count.
         *row_count = table_row_count(stats, from, current_db);
-        if pushed.is_none() {
-            *pushed = Some(bytes_info("KEEP_ORDER"));
+        if pushed.is_none() && explain_meta.keep_order.is_none() {
+            explain_meta.keep_order = Some(super::physical_plans::KeepOrderMeta::default());
         }
         if *push_down {
             let (cleared, offsets) =
@@ -60837,9 +60853,9 @@ fn order_by_index_plan(
             *row_count = table_row_count(stats, from, current_db);
         }
         // Residual WHERE is attached later by `predicate_push_down`. Stamping
-        // `KEEP_ORDER` here would `and_opt` with the filter into
-        // `KEEP_ORDER, intdiv(…)` (`TestLimitToCop`). The post-pushdown
-        // `index_order` path calls `set_index_range_keep_order` instead.
+        // keep-order metadata here would race with the filter (`TestLimitToCop`).
+        // The post-pushdown `index_order` path calls
+        // `set_index_range_keep_order` instead.
         if select.selection.is_some() {
             return Some(plan);
         }
@@ -61291,21 +61307,22 @@ fn point_range_datums(inner: &str) -> Option<usize> {
     Some(count)
 }
 
-/// Does this index read keep its key order (explicit range flag or the
-/// EXPLAIN-only `KEEP_ORDER` marker on a full scan)?
+/// Does this index read keep its key order (explicit range flag or structured
+/// `explain_meta.keep_order` on a full scan)?
 fn index_read_keeps_order(plan: &PhysicalPlan) -> bool {
     match plan {
         PhysicalPlan::IndexLookUpReader {
-            range_scan, pushed, ..
+            range_scan,
+            explain_meta,
+            ..
         }
         | PhysicalPlan::IndexReader {
-            range_scan, pushed, ..
+            range_scan,
+            explain_meta,
+            ..
         } => {
             range_scan.as_ref().is_some_and(|range| range.keep_order)
-                || pushed.as_ref().is_some_and(|pushed| {
-                    matches!(pushed, ExprNode::Value(value)
-                        if matches!(&value.datum, Datum::Bytes(bytes) if bytes.starts_with(b"KEEP_ORDER")))
-                })
+                || explain_meta.keep_order.is_some()
         }
         _ => false,
     }

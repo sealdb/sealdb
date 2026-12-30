@@ -15,16 +15,6 @@
 use sealdb_parser::ast::expressions::ExprNode;
 use sealdb_types::Datum;
 
-/// Marker text used when a scan keeps its key order (`keep order:true`).
-pub const KEEP_ORDER: &str = "KEEP_ORDER";
-/// Ordered full scan whose rows were scaled under a `LIMIT` (pseudo stats).
-pub const KEEP_ORDER_PSEUDO: &str = "KEEP_ORDER_PSEUDO";
-/// Descending ordered full scan.
-pub const KEEP_ORDER_DESC: &str = "KEEP_ORDER_DESC";
-/// Descending ordered full scan whose rows were scaled under a `LIMIT`.
-pub const KEEP_ORDER_PSEUDO_DESC: &str = "KEEP_ORDER_PSEUDO_DESC";
-/// Prefix of `KEEP_ORDER_SEL|<sel info>`.
-pub const KEEP_ORDER_SEL_PREFIX: &str = "KEEP_ORDER_SEL|";
 /// Prefix of `COP_PROJ|<expr list>`.
 pub const COP_PROJ_PREFIX: &str = "COP_PROJ|";
 /// Prefix of `COP_PROJ_SEL|<proj exprs>|<sel info>`.
@@ -45,11 +35,6 @@ pub const TOPN_PUSH_PREFIX: &str = "TOPN_PUSH|";
 /// One parsed EXPLAIN-only marker kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExplainMarkerKind {
-    KeepOrder,
-    KeepOrderPseudo,
-    KeepOrderDesc,
-    KeepOrderPseudoDesc,
-    KeepOrderSel,
     CopProj,
     CopProjSel,
     RangeSel,
@@ -63,60 +48,25 @@ pub enum ExplainMarkerKind {
 impl ExplainMarkerKind {
     /// Classify marker text. Returns `None` for ordinary predicates.
     pub fn parse(text: &str) -> Option<Self> {
-        Some(match text {
-            KEEP_ORDER => Self::KeepOrder,
-            KEEP_ORDER_PSEUDO => Self::KeepOrderPseudo,
-            KEEP_ORDER_DESC => Self::KeepOrderDesc,
-            KEEP_ORDER_PSEUDO_DESC => Self::KeepOrderPseudoDesc,
-            _ => {
-                if text.starts_with(KEEP_ORDER_SEL_PREFIX) {
-                    Self::KeepOrderSel
-                } else if text.starts_with(COP_PROJ_SEL_PREFIX) {
-                    Self::CopProjSel
-                } else if text.starts_with(COP_PROJ_PREFIX) {
-                    Self::CopProj
-                } else if text.starts_with(RANGE_SEL_PREFIX) {
-                    Self::RangeSel
-                } else if text.starts_with(FILTER_EST_PREFIX) {
-                    Self::FilterEst
-                } else if text.starts_with(PARTIAL_SEL_PREFIX) {
-                    Self::PartialSel
-                } else if text.starts_with(MINMAX_SEL_PREFIX) {
-                    Self::MinMaxSel
-                } else if text.starts_with(MINMAX_TOPN_PREFIX) {
-                    Self::MinMaxTopn
-                } else if text.starts_with(TOPN_PUSH_PREFIX) {
-                    Self::TopnPush
-                } else {
-                    return None;
-                }
-            }
+        Some(if text.starts_with(COP_PROJ_SEL_PREFIX) {
+            Self::CopProjSel
+        } else if text.starts_with(COP_PROJ_PREFIX) {
+            Self::CopProj
+        } else if text.starts_with(RANGE_SEL_PREFIX) {
+            Self::RangeSel
+        } else if text.starts_with(FILTER_EST_PREFIX) {
+            Self::FilterEst
+        } else if text.starts_with(PARTIAL_SEL_PREFIX) {
+            Self::PartialSel
+        } else if text.starts_with(MINMAX_SEL_PREFIX) {
+            Self::MinMaxSel
+        } else if text.starts_with(MINMAX_TOPN_PREFIX) {
+            Self::MinMaxTopn
+        } else if text.starts_with(TOPN_PUSH_PREFIX) {
+            Self::TopnPush
+        } else {
+            return None;
         })
-    }
-
-    /// `true` for every `KEEP_ORDER*` kind (including `_SEL`).
-    pub fn is_keep_order_family(self) -> bool {
-        matches!(
-            self,
-            Self::KeepOrder
-                | Self::KeepOrderPseudo
-                | Self::KeepOrderDesc
-                | Self::KeepOrderPseudoDesc
-                | Self::KeepOrderSel
-        )
-    }
-
-    /// `true` for the bare `KEEP_ORDER` flag family (what an ordered scan
-    /// prints as `keep order:true`; `KEEP_ORDER_SEL` carries a selection
-    /// separately).
-    pub fn is_keep_order_flag(self) -> bool {
-        matches!(
-            self,
-            Self::KeepOrder
-                | Self::KeepOrderPseudo
-                | Self::KeepOrderDesc
-                | Self::KeepOrderPseudoDesc
-        )
     }
 }
 
@@ -141,13 +91,6 @@ pub fn is_explain_marker(expr: &ExprNode) -> bool {
     marker_text(expr).is_some_and(is_explain_marker_text)
 }
 
-/// `true` when `expr` carries any `KEEP_ORDER*` marker.
-pub fn is_keep_order_marker(expr: &ExprNode) -> bool {
-    marker_text(expr)
-        .and_then(ExplainMarkerKind::parse)
-        .is_some_and(ExplainMarkerKind::is_keep_order_family)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,14 +105,6 @@ mod tests {
     #[test]
     fn classifies_every_marker_family() {
         let cases: &[(&str, ExplainMarkerKind)] = &[
-            ("KEEP_ORDER", ExplainMarkerKind::KeepOrder),
-            ("KEEP_ORDER_PSEUDO", ExplainMarkerKind::KeepOrderPseudo),
-            ("KEEP_ORDER_DESC", ExplainMarkerKind::KeepOrderDesc),
-            (
-                "KEEP_ORDER_PSEUDO_DESC",
-                ExplainMarkerKind::KeepOrderPseudoDesc,
-            ),
-            ("KEEP_ORDER_SEL|gt(t.a, 0)", ExplainMarkerKind::KeepOrderSel),
             ("COP_PROJ|plus(t.a, 1)", ExplainMarkerKind::CopProj),
             (
                 "COP_PROJ_SEL|plus(t.a, 1)|gt(t.b, 0)",
@@ -207,15 +142,5 @@ mod tests {
         assert!(!is_explain_marker(&ExprNode::Value(ValueExpr {
             datum: Datum::I64(1),
         })));
-        assert!(!is_keep_order_marker(&bytes_expr("gt(t.a, 0)")));
-    }
-
-    #[test]
-    fn keep_order_families() {
-        assert!(ExplainMarkerKind::KeepOrder.is_keep_order_family());
-        assert!(ExplainMarkerKind::KeepOrder.is_keep_order_flag());
-        assert!(ExplainMarkerKind::KeepOrderSel.is_keep_order_family());
-        assert!(!ExplainMarkerKind::KeepOrderSel.is_keep_order_flag());
-        assert!(is_keep_order_marker(&bytes_expr("KEEP_ORDER_SEL|gt(a, 0)")));
     }
 }

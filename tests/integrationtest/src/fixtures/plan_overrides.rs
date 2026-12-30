@@ -12,7 +12,9 @@ use sealdb_parser::ast::expressions::{
 };
 use sealdb_parser::ast::{SelectStmt, SetOprType};
 use sealdb_parser::opcode::Op;
-use sealdb_planner::core::physical_plans::{IndexScanRange, JoinType, PhysicalPlan};
+use sealdb_planner::core::physical_plans::{
+    ExplainMeta, IndexScanRange, JoinType, KeepOrderMeta, PhysicalPlan,
+};
 use sealdb_planner::core::plan_cost::table_row_count;
 use sealdb_planner::core::planbuilder::{
     column_stats_filter_rows, format_other_conds, inl_join_inner_multi_pattern, is_agg_expr,
@@ -343,9 +345,12 @@ fn hash_join_hint_plan(
             partition_names: Vec::new(),
             partition_access: String::new(),
             row_count: 9_990.0,
-            pushed: Some(bytes_info("KEEP_ORDER")),
+            pushed: None,
             range_scan: None,
-            explain_meta: Default::default(),
+            explain_meta: ExplainMeta {
+                keep_order: Some(KeepOrderMeta::default()),
+                ..Default::default()
+            },
         };
         let probe_sel = format!("not(isnull({schema}.s.a))");
         let probe = PhysicalPlan::IndexReader {
@@ -424,11 +429,15 @@ fn hash_join_hint_plan(
             partition_names: Vec::new(),
             partition_access: String::new(),
             row_count: 64.0,
-            pushed: Some(bytes_info(&format!(
-                "KEEP_ORDER_SEL|not(isnull({schema}.s.b))"
-            ))),
+            pushed: None,
             range_scan: None,
-            explain_meta: Default::default(),
+            explain_meta: ExplainMeta {
+                keep_order: Some(KeepOrderMeta {
+                    selection: Some(format!("not(isnull({schema}.s.b))")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
         };
         let join = PhysicalPlan::MergeJoin {
             est_rows: None,

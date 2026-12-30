@@ -101,3 +101,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 e）
 
 - `global_index_agg_plan`/`pin_global_partition_read` 不再生成 `TID_SEL|…`/`TID_SEL_INFO|…` pushed 标记：写入 `IndexReader.explain_meta.tid_sel`（或 `tid_sel_info`），删除闲置 `with_pushed`；`set_index_range_keep_order` 读取结构化 `tid_sel` 后转 `KEEP_ORDER_SEL`。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 f）
+
+- 4 处 shaped 读计划与 `set_index_range_keep_order`/窗口索引有序路径不再写 `KEEP_ORDER*` Bytes 哨兵，改为设置 `explain_meta.keep_order`（含 `pseudo`/`desc`/`selection`）；`set_merge_join_keep_order_desc` 翻转结构化 `desc`；GLOBAL pin 有序读将 `_tidb_tid` 选择写入 `keep_order.selection`；limit/cop-limit/filter-projection 判定改读结构字段。

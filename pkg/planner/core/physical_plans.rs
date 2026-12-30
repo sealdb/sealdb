@@ -25,6 +25,24 @@ pub struct ExplainMeta {
     /// Pinned GLOBAL partition index read over a decided range (formerly the
     /// pushed `TID_SEL_INFO|…` marker): rendered cop Selection info.
     pub tid_sel_info: Option<String>,
+    /// Ordered full index scan (`IndexFullScan keep order:true`; formerly the
+    /// pushed `KEEP_ORDER*` markers).
+    pub keep_order: Option<KeepOrderMeta>,
+}
+
+/// Structured form of an ordered full index scan's EXPLAIN metadata
+/// (ADR-0014). Replaces the `KEEP_ORDER` / `KEEP_ORDER_PSEUDO` /
+/// `KEEP_ORDER_DESC` / `KEEP_ORDER_PSEUDO_DESC` / `KEEP_ORDER_SEL|…` markers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KeepOrderMeta {
+    /// Stats are pseudo/scaled (`stats:pseudo` suffix even when row count is
+    /// below the pseudo threshold).
+    pub pseudo: bool,
+    /// Descending key order (`desc` suffix).
+    pub desc: bool,
+    /// Cop `Selection` above the ordered full index scan (formerly
+    /// `KEEP_ORDER_SEL|<sel>`); `None` means the bare keep-order flag.
+    pub selection: Option<String>,
 }
 
 /// Structured form of a pushed cop `Limit` on an `IndexReader` (ADR-0014).

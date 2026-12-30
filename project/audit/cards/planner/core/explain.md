@@ -90,3 +90,7 @@
 ### 修复记录（2026-12-30，ADR-0014 第三批 a）
 
 - `IndexLookUpReader` 的前缀索引渲染直接读取结构化 `explain_meta.prefix_index`，删除 `prefix_index_marker` 与对 `PREFIX_INDEX|` pushed 哨兵的解析。
+
+### 修复记录（2026-12-30，ADR-0014 第三批 f）
+
+- keep-order 判定（`keep_order_pushed`/`keep_order_pseudo_pushed`/`keep_order_desc_pushed`/`keep_order_sel_pushed`）改读 `ExplainMeta.keep_order`；`est_rows`、IndexReader/IndexLookUp 渲染、access 标签与 GLOBAL pin 检测（含 `keep_order.selection` 的 `_tidb_tid`）改读结构化字段。

@@ -7,7 +7,7 @@ use sealdb_expression::window_concurrency;
 use sealdb_infoschema::InfoSchema;
 use sealdb_parser::ast::SelectStmt;
 use sealdb_parser::ast::expressions::{
-    ExprNode, ValueExpr, WindowFrameBound, WindowFrameUnits, WindowFuncExpr,
+    ExprNode, WindowFrameBound, WindowFrameUnits, WindowFuncExpr,
 };
 use sealdb_parser::opcode::Op;
 use sealdb_statistics::Handle;
@@ -128,14 +128,17 @@ pub fn build_window_plan(
         .collect();
     let (mut child, index_ordered) = maybe_index_for_window(child, select, is, current_db, &keys);
     if index_ordered
-        && let PhysicalPlan::IndexReader { pushed, .. } = &mut child
+        && let PhysicalPlan::IndexReader {
+            pushed,
+            explain_meta,
+            ..
+        } = &mut child
         && pushed.is_none()
+        && explain_meta.keep_order.is_none()
     {
         // The window's `Sort` is elided because the index delivers the keys:
         // mark the scan keep-order for EXPLAIN (`IndexFullScan keep order:true`).
-        *pushed = Some(ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(b"KEEP_ORDER".to_vec()),
-        }));
+        explain_meta.keep_order = Some(super::physical_plans::KeepOrderMeta::default());
     }
     if let Some(items) = expr_projection {
         child = PhysicalPlan::Projection {
@@ -827,8 +830,8 @@ fn maybe_index_for_window(
     }
 }
 
-/// Bytes values are EXPLAIN-only markers (`KEEP_ORDER`, `RANGE_SEL|…`), never
-/// row filters.
+/// Bytes values are EXPLAIN-only markers (`RANGE_SEL|…`, …), never row
+/// filters.
 fn is_real_filter(expr: &ExprNode) -> bool {
     !matches!(
         expr,

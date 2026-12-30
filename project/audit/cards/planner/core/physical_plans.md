@@ -93,3 +93,7 @@
 ### 第三批 e：GLOBAL 分区索引 `_tidb_tid` 标记结构化（2026-12-30）
 
 - `ExplainMeta` 新增 `tid_sel`/`tid_sel_info`；`TID_SEL|…`/`TID_SEL_INFO|…` 不再写入 `IndexReader.pushed`/`IndexLookUpReader.pushed`，改由结构字段承载；`explain_marker` 删除对应两个变体（现 13 变体）。
+
+### 第三批 f：`KEEP_ORDER*` 标记结构化（2026-12-30）
+
+- 新增 `KeepOrderMeta { pseudo, desc, selection }` 与 `ExplainMeta.keep_order`；`KEEP_ORDER`/`KEEP_ORDER_PSEUDO`/`KEEP_ORDER_DESC`/`KEEP_ORDER_PSEUDO_DESC`/`KEEP_ORDER_SEL|…` 不再写入 `IndexReader.pushed`/`IndexLookUpReader.pushed`；`explain_marker` 删除 5 个 keep-order 变体（现 8 变体）。

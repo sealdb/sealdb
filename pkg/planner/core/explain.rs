@@ -4651,7 +4651,7 @@ fn plan_reads_pinned_global_index(plan: &PhysicalPlan) -> bool {
             explain_meta,
             ..
         } => {
-            reader_pins_global_partition(partition_access, pushed.as_ref(), None)
+            reader_pins_global_partition(partition_access, pushed.as_ref(), None, explain_meta)
                 || explain_meta.tid_sel.is_some()
                 || explain_meta.tid_sel_info.is_some()
         }
@@ -4666,6 +4666,7 @@ fn plan_reads_pinned_global_index(plan: &PhysicalPlan) -> bool {
                 partition_access,
                 pushed.as_ref(),
                 selection_info.as_deref(),
+                explain_meta,
             ) || explain_meta.tid_sel.is_some()
                 || explain_meta.tid_sel_info.is_some()
         }
@@ -4690,19 +4691,26 @@ fn pinned_global_access(partition_access: &str) -> bool {
 
 /// Whether one reader is a GLOBAL index read pinned to named partitions.
 ///
-/// The pin rides in `explain_meta` (`tid_sel` / `tid_sel_info`) or in
-/// `selection_info` as the rendered `in(_tidb_tid, tidN)` (keep-order and
-/// range markers may also carry `_tidb_tid` in `pushed`).
+/// The pin rides in `explain_meta` (`tid_sel` / `tid_sel_info` /
+/// `keep_order.selection`) or in `selection_info` as the rendered
+/// `in(_tidb_tid, tidN)` (range markers may also carry `_tidb_tid` in
+/// `pushed`).
 fn reader_pins_global_partition(
     partition_access: &str,
     pushed: Option<&sealdb_parser::ast::ExprNode>,
     selection_info: Option<&str>,
+    explain_meta: &super::physical_plans::ExplainMeta,
 ) -> bool {
     if !pinned_global_access(partition_access) {
         return false;
     }
     selection_info.is_some_and(|info| info.contains("_tidb_tid"))
         || bytes_marker(pushed).is_some_and(|marker| marker.contains("_tidb_tid"))
+        || explain_meta
+            .keep_order
+            .as_ref()
+            .and_then(|keep_order| keep_order.selection.as_deref())
+            .is_some_and(|selection| selection.contains("_tidb_tid"))
 }
 
 pub fn explain_json(plan: &PhysicalPlan) -> String {
@@ -8597,10 +8605,12 @@ fn emit_cop_children(
             }
             // MergeJoin / IndexHashJoin ordered input: `IndexFullScan` keeps
             // order (optionally under an index-side Selection).
-            let keep_order_sel = keep_order_sel_pushed(pushed.as_ref());
-            if keep_order_pushed(pushed.as_ref()) || keep_order_sel.is_some() {
-                let pseudo = *row_count >= 9_000.0 || keep_order_pseudo_pushed(pushed.as_ref());
-                let desc = keep_order_desc_pushed(pushed.as_ref());
+            let keep_order_sel = keep_order_sel_pushed(explain_meta);
+            if explain_meta.cop_limit.is_none()
+                && (keep_order_pushed(explain_meta) || keep_order_sel.is_some())
+            {
+                let pseudo = *row_count >= 9_000.0 || keep_order_pseudo_pushed(explain_meta);
+                let desc = keep_order_desc_pushed(explain_meta);
                 let scan_keep = match (desc, pseudo) {
                     (true, true) => "keep order:true, desc, stats:pseudo",
                     (true, false) => "keep order:true, desc",
@@ -10030,8 +10040,7 @@ fn emit_cop_children(
                 build_spine.push(true);
                 build_depth = depth + 1;
             }
-            let keep_order = keep_order_pushed(pushed.as_ref())
-                || keep_order_sel_pushed(pushed.as_ref()).is_some()
+            let keep_order = explain_meta.keep_order.is_some()
                 || partial_marker.is_some()
                 || limit_embedded.is_some();
             let info = if tid_sel.is_some() && limit_embedded.is_none() {
@@ -12449,12 +12458,12 @@ fn build_limit_marker_est(child: &PhysicalPlan) -> Option<f64> {
     }
 }
 
-/// `KEEP_ORDER` marker: IndexFullScan keeps order for MergeJoin/IndexHashJoin.
-fn keep_order_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
-    use super::explain_marker::ExplainMarkerKind;
-    bytes_marker(pushed)
-        .and_then(ExplainMarkerKind::parse)
-        .is_some_and(ExplainMarkerKind::is_keep_order_flag)
+/// Bare keep-order flag on an ordered full `IndexFullScan`: IndexFullScan
+/// keeps order for MergeJoin/IndexHashJoin/Window/root Limit.
+fn keep_order_pushed(meta: &super::physical_plans::ExplainMeta) -> bool {
+    meta.keep_order
+        .as_ref()
+        .is_some_and(|keep_order| keep_order.selection.is_none())
 }
 
 /// A prefix index supplying partial order for `ORDER BY … LIMIT` (root TopN
@@ -12478,30 +12487,26 @@ fn partial_order_from_plan(plan: &PhysicalPlan) -> Option<(String, i64)> {
     }
 }
 
-/// `KEEP_ORDER_PSEUDO`: an ordered IndexFullScan whose rows were scaled under
-/// a `LIMIT`, so the pseudo-stats suffix is not derivable from the row count.
-fn keep_order_pseudo_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
-    use super::explain_marker::ExplainMarkerKind;
-    matches!(
-        bytes_marker(pushed).and_then(ExplainMarkerKind::parse),
-        Some(ExplainMarkerKind::KeepOrderPseudo | ExplainMarkerKind::KeepOrderPseudoDesc)
-    )
+/// Pseudo-stats keep-order flag: an ordered IndexFullScan whose rows were
+/// scaled under a `LIMIT`, so the pseudo suffix is not derivable from row count.
+fn keep_order_pseudo_pushed(meta: &super::physical_plans::ExplainMeta) -> bool {
+    meta.keep_order
+        .as_ref()
+        .is_some_and(|keep_order| keep_order.selection.is_none() && keep_order.pseudo)
 }
 
-/// `KEEP_ORDER_DESC` / `KEEP_ORDER_PSEUDO_DESC`: descending ordered IndexFullScan.
-fn keep_order_desc_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> bool {
-    use super::explain_marker::ExplainMarkerKind;
-    matches!(
-        bytes_marker(pushed).and_then(ExplainMarkerKind::parse),
-        Some(ExplainMarkerKind::KeepOrderDesc | ExplainMarkerKind::KeepOrderPseudoDesc)
-    )
+/// Descending ordered IndexFullScan (`keep order:true, desc`).
+fn keep_order_desc_pushed(meta: &super::physical_plans::ExplainMeta) -> bool {
+    meta.keep_order
+        .as_ref()
+        .is_some_and(|keep_order| keep_order.selection.is_none() && keep_order.desc)
 }
 
-/// `KEEP_ORDER_SEL|<sel info>`: ordered IndexFullScan under an index Selection.
-fn keep_order_sel_pushed(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<String> {
-    bytes_marker(pushed)?
-        .strip_prefix("KEEP_ORDER_SEL|")
-        .map(|s| s.to_string())
+/// Ordered IndexFullScan under an index Selection.
+fn keep_order_sel_pushed(meta: &super::physical_plans::ExplainMeta) -> Option<String> {
+    meta.keep_order
+        .as_ref()
+        .and_then(|keep_order| keep_order.selection.clone())
 }
 
 /// Whether every TopN sort key is available on an `IndexLookUp` build side:
@@ -12628,10 +12633,10 @@ pub(crate) fn keep_order_est(row_count: f64, sel_info: &str) -> f64 {
     }
 }
 
-/// Selection info carried by `KEEP_ORDER_SEL` / `RANGE_SEL` markers.
+/// Selection info carried by `RANGE_SEL` / `PARTIAL_SEL` markers.
 pub(crate) fn marker_sel_info(filter: &sealdb_parser::ast::ExprNode) -> Option<String> {
-    keep_order_sel_pushed(Some(filter))
-        .or_else(|| range_sel_pushed(Some(filter)).map(|(sel, _, _)| sel))
+    range_sel_pushed(Some(filter))
+        .map(|(sel, _, _)| sel)
         .or_else(|| partial_sel_pushed(Some(filter)).map(|(_, sel)| sel))
 }
 
@@ -14301,9 +14306,9 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
                 "index:Limit".to_string()
             } else if cop_projection_pending().is_some() {
                 "index:Projection".to_string()
-            } else if keep_order_sel_pushed(pushed.as_ref()).is_some() {
+            } else if keep_order_sel_pushed(explain_meta).is_some() {
                 "index:Selection".to_string()
-            } else if keep_order_pushed(pushed.as_ref()) {
+            } else if keep_order_pushed(explain_meta) {
                 "index:IndexFullScan".to_string()
             } else if range_sel_pushed(pushed.as_ref()).is_some() {
                 "index:Selection".to_string()
@@ -16298,16 +16303,18 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         PhysicalPlan::TableReader { row_count, .. } => *row_count,
         PhysicalPlan::PartitionUnion { children } => children.iter().map(est_rows).sum(),
         PhysicalPlan::IndexReader {
-            pushed: Some(filter),
             row_count,
+            explain_meta,
             ..
-        } if keep_order_pushed(Some(filter)) => {
-            if *row_count >= 9_000.0 && filter_has_like(filter) {
-                str_match_filter_est(filter, *row_count).unwrap_or(*row_count * 0.8)
-            } else {
-                *row_count
-            }
-        }
+        } if keep_order_pushed(explain_meta) => *row_count,
+        PhysicalPlan::IndexReader {
+            row_count,
+            explain_meta,
+            ..
+        } if keep_order_sel_pushed(explain_meta).is_some() => keep_order_est(
+            *row_count,
+            &keep_order_sel_pushed(explain_meta).unwrap_or_default(),
+        ),
         PhysicalPlan::IndexReader {
             pushed: Some(filter),
             row_count,
@@ -16349,17 +16356,17 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         // lookup by the probe `Selection` output, not by the unfiltered index
         // scan that feeds it.
         PhysicalPlan::IndexLookUpReader {
-            pushed: Some(filter),
             row_count,
             probe_est,
             probe_selection_info: Some(_),
+            explain_meta,
             ..
-        } if keep_order_pushed(Some(filter)) && *probe_est > 0.0 => *probe_est,
+        } if keep_order_pushed(explain_meta) && *probe_est > 0.0 => *probe_est,
         PhysicalPlan::IndexLookUpReader {
-            pushed: Some(filter),
             row_count,
+            explain_meta,
             ..
-        } if keep_order_pushed(Some(filter)) => *row_count,
+        } if keep_order_pushed(explain_meta) => *row_count,
         PhysicalPlan::IndexLookUpReader {
             pushed: Some(filter),
             row_count,
@@ -16394,7 +16401,8 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             ..
         } => *row_count,
         // Pseudo null-reject on a covering IndexFullScan: each `not(isnull)`
-        // multiplies by 0.999 (same rule as TableReader / KEEP_ORDER_SEL).
+        // multiplies by 0.999 (same rule as TableReader / structured
+        // keep-order selection).
         PhysicalPlan::IndexReader {
             pushed: Some(filter),
             row_count,

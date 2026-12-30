@@ -134,6 +134,17 @@
 - `pkg/planner/core/explain_marker.rs`：删除 `TID_SEL_PREFIX`/`TID_SEL_INFO_PREFIX` 与 `ExplainMarkerKind::{TidSel, TidSelInfo}`（现 13 变体），单测同步更新。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；单元测试 73/30/139 全通过；8 个 globalindex 相关套件（`mem_index_reader`/`aggregate`/`misc`/`index_join`/`expression_index`/`mem_index_lookup`/`mem_index_merge`/`mem_index_merge_non_unique`）全部通过；全量 memory 运行唯一失配 `globalindex/mem_index_reader`（有范围 pin 的 IndexReader access 标签需识别 `tid_sel_info`）修复后复跑 `PASS: memory=1 tikv=0 skipped=254`；`audit_gate.py` 通过。
 
+## 实现结果（2026-12-30，第三批 f：`KEEP_ORDER*` 标记结构化）
+
+- `pkg/planner/core/physical_plans.rs`：新增 `KeepOrderMeta { pseudo, desc, selection }`（`Option<String>` 承载原 `KEEP_ORDER_SEL|<sel>`），`ExplainMeta` 新增 `keep_order: Option<KeepOrderMeta>`。
+- `pkg/planner/core/planbuilder.rs`：4 处 shaped 读计划与 `set_index_range_keep_order` 不再写 `KEEP_ORDER`/`KEEP_ORDER_PSEUDO`/`KEEP_ORDER_SEL|…` Bytes 哨兵，改为设置 `explain_meta.keep_order`（`pushed: None`）；`set_merge_join_keep_order_desc` 直接翻转结构化 `desc`；GLOBAL pin 的有序读把 `_tidb_tid` 选择写入 `keep_order.selection`；窗口/limit/cop-limit/filter-projection 判定改读结构字段。
+- `pkg/planner/core/window.rs`：索引有序窗口不再向 `pushed` 写入 `KEEP_ORDER` Bytes，改为设置 `explain_meta.keep_order`。
+- `pkg/planner/core/explain.rs`：`keep_order_pushed`/`keep_order_pseudo_pushed`/`keep_order_desc_pushed`/`keep_order_sel_pushed` 改读 `ExplainMeta.keep_order`；`est_rows`、IndexReader/IndexLookUp 渲染、access 标签、`plan_reads_pinned_global_index`（含 `keep_order.selection` 的 `_tidb_tid` 识别）改读结构字段。
+- `pkg/planner/core/explain_marker.rs`：删除 `KEEP_ORDER*` 常量、`ExplainMarkerKind::{KeepOrder,KeepOrderPseudo,KeepOrderDesc,KeepOrderPseudoDesc,KeepOrderSel}` 及 keep-order 家族谓词（现 8 变体）。
+- `pkg/executor/builder.rs`：IndexLookUp/IndexReader keep-order 执行语义读取 `explain_meta.keep_order`；`keep_order_residual_filter` 改以结构化 keep-order 标志恢复残留 WHERE；删除 `keep_order_pushed`（标记识别）与 `pushed_marker_text`。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：`INL_HASH_JOIN` / `INL_MERGE_JOIN` 夹具从旧 `KEEP_ORDER*` Bytes 改为 `ExplainMeta.keep_order`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试通过；7 个定向套件（hash_join/globalindex/window/merge_join/partial_order_topn）与全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0` 通过。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

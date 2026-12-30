@@ -630,7 +630,10 @@ impl ExecutorBuilder {
                 // into one `BatchGet` (key order) unless the read must keep the
                 // index-key order (`keep order:true`) for an ORDER BY.
                 let keep_order = range_scan.as_ref().is_some_and(|range| range.keep_order)
-                    || keep_order_pushed(pushed.as_ref())
+                    || explain_meta
+                        .keep_order
+                        .as_ref()
+                        .is_some_and(|keep_order| keep_order.selection.is_none())
                     || explain_meta.partial_order.is_some();
                 // The reader may belong to any table of a joined SELECT (index
                 // join / applied subquery), not only the leading FROM factor.
@@ -669,7 +672,7 @@ impl ExecutorBuilder {
                         select.selection.clone()
                     } else {
                         keep_order_residual_filter(
-                            pushed.as_ref(),
+                            explain_meta.keep_order.is_some(),
                             select,
                             &domain,
                             current_db,
@@ -717,7 +720,10 @@ impl ExecutorBuilder {
                 ..
             } => {
                 let keep_order = range_scan.as_ref().is_some_and(|range| range.keep_order)
-                    || keep_order_pushed(pushed.as_ref())
+                    || explain_meta
+                        .keep_order
+                        .as_ref()
+                        .is_some_and(|keep_order| keep_order.selection.is_none())
                     || matches!(
                         explain_meta.cop_limit,
                         Some(sealdb_planner::core::physical_plans::CopLimitMeta::Limit {
@@ -744,7 +750,13 @@ impl ExecutorBuilder {
                 )
                 .ok_or_else(|| Error::unsupported("index lookup without access path"))?;
                 let lookup_filter = keep_order_filter(pushed).or_else(|| {
-                    keep_order_residual_filter(pushed.as_ref(), select, &domain, current_db, &from)
+                    keep_order_residual_filter(
+                        explain_meta.keep_order.is_some(),
+                        select,
+                        &domain,
+                        current_db,
+                        &from,
+                    )
                 });
                 let order_by = if range_scan
                     .as_ref()
@@ -1023,13 +1035,7 @@ impl ExecutorBuilder {
                 let pushed = match stmt.as_select() {
                     Some(select) => {
                         let filter = keep_order_filter(pushed).or_else(|| {
-                            keep_order_residual_filter(
-                                pushed.as_ref(),
-                                select,
-                                &domain,
-                                current_db,
-                                &from,
-                            )
+                            keep_order_residual_filter(false, select, &domain, current_db, &from)
                         });
                         match filter {
                             Some(filter) => {
@@ -3310,19 +3316,14 @@ fn index_reader_table(
         .or_else(|| select.joins.first().map(|j| j.right.clone()))
 }
 
-/// TiDB `keep order` markers replace the pushed filter when the index read
-/// already yields the query's `ORDER BY` order (`keep order:true`).
+/// Whether a rendered key range spans multiple intervals.
 fn range_text_has_multiple(text: &str) -> bool {
     text.contains("], [") || text.contains("], (") || text.contains("), [") || text.contains("), (")
 }
 
-fn keep_order_pushed(pushed: Option<&ExprNode>) -> bool {
-    pushed.is_some_and(sealdb_planner::core::explain_marker::is_keep_order_marker)
-}
-
 /// EXPLAIN-only markers stored in a reader's `pushed` filter slot. They carry
-/// formatting facts for EXPLAIN (cop TopN/Projection/Limit, keep-order flags,
-/// range text) and are never predicates. The prefix catalogue lives in
+/// formatting facts for EXPLAIN (cop TopN/Projection/Limit, range text) and are
+/// never predicates. The prefix catalogue lives in
 /// `sealdb_planner::core::explain_marker` (ADR-0014).
 fn is_explain_marker(expr: &ExprNode) -> bool {
     sealdb_planner::core::explain_marker::is_explain_marker(expr)
@@ -3330,9 +3331,6 @@ fn is_explain_marker(expr: &ExprNode) -> bool {
 
 /// The marker is EXPLAIN-only bookkeeping, never a row filter.
 fn keep_order_filter(pushed: &Option<ExprNode>) -> Option<ExprNode> {
-    if keep_order_pushed(pushed.as_ref()) {
-        return None;
-    }
     let pushed = pushed.as_ref()?;
     if is_explain_marker(pushed) {
         return None;
@@ -3348,11 +3346,6 @@ fn keep_order_filter(pushed: &Option<ExprNode>) -> Option<ExprNode> {
         return ExprNode::compose_cnf(remaining);
     }
     Some(pushed.clone())
-}
-
-/// Raw marker text carried by an EXPLAIN-only `pushed` value.
-fn pushed_marker_text(pushed: Option<&ExprNode>) -> Option<&str> {
-    sealdb_planner::core::explain_marker::marker_text(pushed?)
 }
 
 /// Add join `ON` conjuncts that reference only this table to the table's
@@ -3408,20 +3401,19 @@ fn select_with_join_on_filters(
     effective
 }
 
-/// Recover the residual `WHERE` predicate when the planner replaced a
-/// keep-order reader's pushed filter with an EXPLAIN-only marker
-/// (`KEEP_ORDER_SEL|<sel info>`), so execution still evaluates it on the read
-/// rows. Only conjuncts whose columns belong to the table are kept: the
-/// statement selection may also name outer join inputs.
+/// Recover the residual `WHERE` predicate when the planner moved a keep-order
+/// reader's pushed filter out of `pushed` into `explain_meta.keep_order`, so
+/// execution still evaluates it on the read rows. Only conjuncts whose columns
+/// belong to the table are kept: the statement selection may also name outer
+/// join inputs.
 fn keep_order_residual_filter(
-    pushed: Option<&ExprNode>,
+    keep_order: bool,
     select: &SelectStmt,
     domain: &Domain,
     current_db: &str,
     from: &TableName,
 ) -> Option<ExprNode> {
-    let marker = pushed_marker_text(pushed)?;
-    if !marker.starts_with("KEEP_ORDER") {
+    if !keep_order {
         return None;
     }
     let selection = select.selection.as_ref()?;
