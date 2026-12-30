@@ -214,6 +214,13 @@
 - `pkg/planner/core/planbuilder.rs`、`pkg/planner/core/explain.rs`、`pkg/executor/builder.rs`：构造、重建与 EXPLAIN/执行器读取全部迁移至结构化字段；`PhysicalPlan::explain()` 调试渲染同步改读 `explain_meta.info`。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；`cargo test -p sealdb-planner --lib` 72/72；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 
+## 实现结果（2026-12-30，第四批 b：`DistinctUnion`/`Window`/`Shuffle` 的 `info` 外移到 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：`DistinctUnion`/`Window`/`Shuffle` 移除执行字段 `info: String`，各新增 `#[serde(skip)] explain_meta: ExplainMeta`，预渲染文案存入 `explain_meta.info`；`Serialize` 不再暴露这些展示字段。
+- `pkg/planner/core/window.rs`、`pkg/planner/core/planbuilder.rs`、`pkg/planner/core/rule_semi_join.rs`、`pkg/planner/core/rule_predicate_push_down.rs`：相关构造与重建点全部改为 `ExplainMeta { info: Some(..), .. }` 并透传 `explain_meta`。
+- `pkg/planner/core/explain.rs`：HashAgg/Window/Shuffle 渲染、窗口 `partition by` 判定与 `PhysicalPlan::explain()` 调试渲染改读 `explain_meta.info`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；`cargo test -p sealdb-planner --lib` 72/72；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

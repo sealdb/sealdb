@@ -5961,7 +5961,10 @@ fn walk_with_parent(
         _ => None,
     };
     let window_keep_order = match parent {
-        Some(PhysicalPlan::Window { info, .. }) => info.contains("partition by"),
+        Some(PhysicalPlan::Window { explain_meta, .. }) => explain_meta
+            .info
+            .as_deref()
+            .is_some_and(|info| info.contains("partition by")),
         _ => false,
     };
     let under_window = matches!(parent, Some(PhysicalPlan::Window { .. }));
@@ -14502,11 +14505,21 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         // TiDB `PhysicalUnionAll` ExplainInfo is always empty (distinct UNION
         // dedup lives in the HashAgg above it).
         PhysicalPlan::Union { .. } => ("Union".to_string(), String::new(), String::new()),
-        PhysicalPlan::DistinctUnion { info, .. } => {
-            ("HashAgg".to_string(), String::new(), info.clone())
-        }
-        PhysicalPlan::Window { info, .. } => ("Window".to_string(), String::new(), info.clone()),
-        PhysicalPlan::Shuffle { info, .. } => ("Shuffle".to_string(), String::new(), info.clone()),
+        PhysicalPlan::DistinctUnion { explain_meta, .. } => (
+            "HashAgg".to_string(),
+            String::new(),
+            explain_meta.info.clone().unwrap_or_default(),
+        ),
+        PhysicalPlan::Window { explain_meta, .. } => (
+            "Window".to_string(),
+            String::new(),
+            explain_meta.info.clone().unwrap_or_default(),
+        ),
+        PhysicalPlan::Shuffle { explain_meta, .. } => (
+            "Shuffle".to_string(),
+            String::new(),
+            explain_meta.info.clone().unwrap_or_default(),
+        ),
         PhysicalPlan::ShuffleReceiver { .. } => {
             ("ShuffleReceiver".to_string(), String::new(), String::new())
         }

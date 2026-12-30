@@ -130,3 +130,7 @@
 
 - `ExplainMeta` 新增通用 `info: Option<String>`（`#[serde(skip)]`）；`InfoSchema.pushed`、`NullAwareAntiJoin.info`、`RowProjection.info`、`KeyProjection.exprs` 不再作为执行字段保存在 `PhysicalPlan` 上，统一迁入 `explain_meta.info`，`Serialize` 不再暴露这些展示文本。
 - `InfoSchema` 新增执行语义字段 `skip_rows: bool`（`#[serde(skip)]`）；执行器不再从 `pushed` 展示文本解析 `skip_request`/`skip_inspection`，改由 `memtable_extractor::Extracted.skip_rows` 经 `rule_predicate_push_down` 显式传递。
+
+### 第四批 b：`DistinctUnion`/`Window`/`Shuffle` 的 `info` 外移（2026-12-30）
+
+- `DistinctUnion`、`Window`、`Shuffle` 移除执行字段 `info: String`，改挂 `#[serde(skip)] explain_meta: ExplainMeta`，预渲染 ExplainInfo 存入 `explain_meta.info`；`Serialize` 不再暴露这些展示字段。

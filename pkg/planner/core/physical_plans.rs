@@ -770,20 +770,24 @@ pub enum PhysicalPlan {
     /// (`buildDistinct` over `LogicalUnionAll`). EXPLAIN prints `HashAgg` →
     /// child `Union`.
     DistinctUnion {
-        /// `group by:…, funcs:firstrow(…)`.
-        info: String,
         est_rows: f64,
         child: Box<PhysicalPlan>,
+        /// Structured EXPLAIN-only metadata (ADR-0014).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     Window {
-        /// TiDB Window ExplainInfo (`row_number()->Column#5 over(…)`).
-        info: String,
         child: Box<PhysicalPlan>,
+        /// Structured EXPLAIN-only metadata (ADR-0014).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     /// Parallel window/stream-agg shuffle (TiDB `PhysicalShuffle`).
     Shuffle {
-        info: String,
         child: Box<PhysicalPlan>,
+        /// Structured EXPLAIN-only metadata (ADR-0014).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     /// Receiver stub under Shuffle (TiDB `PhysicalShuffleReceiverStub`).
     ShuffleReceiver {
@@ -1076,10 +1080,18 @@ impl PhysicalPlan {
             PhysicalPlan::DistinctUnion { child, .. } => {
                 format!("DistinctUnion -> {}", child.explain())
             }
-            PhysicalPlan::Window { info, child } => {
+            PhysicalPlan::Window {
+                explain_meta,
+                child,
+            } => {
+                let info = explain_meta.info.as_deref().unwrap_or_default();
                 format!("Window({info}) -> {}", child.explain())
             }
-            PhysicalPlan::Shuffle { info, child } => {
+            PhysicalPlan::Shuffle {
+                explain_meta,
+                child,
+            } => {
+                let info = explain_meta.info.as_deref().unwrap_or_default();
                 format!("Shuffle({info}) -> {}", child.explain())
             }
             PhysicalPlan::ShuffleReceiver { child } => {

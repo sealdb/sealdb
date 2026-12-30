@@ -1378,9 +1378,10 @@ fn push_into(
         // `tidb_merge_join_concurrency > 1`. Push into the join and keep any
         // residual Selection above the Shuffle (TiDB `Selection → Shuffle →
         // MergeJoin`).
-        PhysicalPlan::Shuffle { info, child }
-            if matches!(child.as_ref(), PhysicalPlan::MergeJoin { .. }) =>
-        {
+        PhysicalPlan::Shuffle {
+            explain_meta,
+            child,
+        } if matches!(child.as_ref(), PhysicalPlan::MergeJoin { .. }) => {
             match push_into(*child, conjuncts, is, current_db, aliases) {
                 PhysicalPlan::Selection {
                     child,
@@ -1389,12 +1390,15 @@ fn push_into(
                     filter_info,
                 } => PhysicalPlan::Selection {
                     filter_info,
-                    child: Box::new(PhysicalPlan::Shuffle { info, child }),
+                    child: Box::new(PhysicalPlan::Shuffle {
+                        explain_meta,
+                        child,
+                    }),
                     filter,
                     est_rows,
                 },
                 other => PhysicalPlan::Shuffle {
-                    info,
+                    explain_meta,
                     child: Box::new(other),
                 },
             }

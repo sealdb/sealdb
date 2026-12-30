@@ -114,6 +114,10 @@
 
 - shaped 读计划与 `rule_predicate_push_down` 的 IndexReader 推算不再写 `FILTER_EST|…` Bytes 标记，改为填入 `explain_meta.filter_est`（`pushed: None`）；`plan_has_selective_filter` 识别结构化 filter 估算。
 
+### 修复记录（2026-12-30，ADR-0014 第四批 b）
+
+- `DistinctUnion`/`Window`/`Shuffle` 构造与重建点（集合去重聚合、窗口入口、并发 shuffle、join 重排、谓词下推）改为写入并透传 `explain_meta.info`，不再在计划节点保存展示 `info` 字段。
+
 ### 修复记录（2026-12-30，ADR-0014 第四批 a）
 
 - `InfoSchema`/`NullAwareAntiJoin`/`RowProjection`/`KeyProjection` 的预渲染展示文案与表达式列表从计划执行字段迁入 `explain_meta.info`；所有构造点、重建点（`push_inner_null_reject`/`refine_null_reject_scan_est`/`inject_inner_join_null_reject`/`fill_join_est_rows` 等）与 EXPLAIN 夹具同步更新。

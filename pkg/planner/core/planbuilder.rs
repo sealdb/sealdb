@@ -4535,9 +4535,12 @@ impl PlanBuilder {
         let left = receiver_side(*left);
         let right = receiver_side(*right);
         PhysicalPlan::Shuffle {
-            info: format!(
-                "execution info: concurrency:{concurrency}, data sources:[{data_sources}]"
-            ),
+            explain_meta: super::physical_plans::ExplainMeta {
+                info: Some(format!(
+                    "execution info: concurrency:{concurrency}, data sources:[{data_sources}]"
+                )),
+                ..Default::default()
+            },
             child: Box::new(PhysicalPlan::MergeJoin {
                 est_rows,
                 tp,
@@ -11058,11 +11061,11 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
             child: Box::new(push_agg_to_cop(*child)),
         },
         PhysicalPlan::DistinctUnion {
-            info,
+            explain_meta,
             est_rows,
             child,
         } => PhysicalPlan::DistinctUnion {
-            info,
+            explain_meta,
             est_rows,
             child: Box::new(push_agg_to_cop(*child)),
         },
@@ -12882,7 +12885,10 @@ fn render_set_join_tree(
                 let est = raw_est * DISTINCT_UNION_EST_FACTOR;
                 return Some(RenderedSetNode {
                     plan: PhysicalPlan::DistinctUnion {
-                        info,
+                        explain_meta: super::physical_plans::ExplainMeta {
+                            info: Some(info),
+                            ..Default::default()
+                        },
                         est_rows: est,
                         child: Box::new(union),
                     },
@@ -13196,7 +13202,10 @@ fn build_set_op_plan(
                 children,
             };
             Some(PhysicalPlan::DistinctUnion {
-                info,
+                explain_meta: super::physical_plans::ExplainMeta {
+                    info: Some(info),
+                    ..Default::default()
+                },
                 est_rows,
                 child: Box::new(union),
             })
@@ -44067,8 +44076,11 @@ fn fill_join_est_rows(
             offset,
             count,
         },
-        PhysicalPlan::Shuffle { info, child } => PhysicalPlan::Shuffle {
-            info,
+        PhysicalPlan::Shuffle {
+            explain_meta,
+            child,
+        } => PhysicalPlan::Shuffle {
+            explain_meta,
             child: Box::new(fill_join_est_rows(*child, is, current_db, stats, aliases)),
         },
         PhysicalPlan::UnionScan {

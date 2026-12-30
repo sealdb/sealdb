@@ -130,12 +130,18 @@ pub fn rewrite_semi_join_ctx(
             cop_info,
             est_rows,
         },
-        PhysicalPlan::Window { info, child } => PhysicalPlan::Window {
-            info,
+        PhysicalPlan::Window {
+            explain_meta,
+            child,
+        } => PhysicalPlan::Window {
+            explain_meta,
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
         },
-        PhysicalPlan::Shuffle { info, child } => PhysicalPlan::Shuffle {
-            info,
+        PhysicalPlan::Shuffle {
+            explain_meta,
+            child,
+        } => PhysicalPlan::Shuffle {
+            explain_meta,
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
         },
         PhysicalPlan::ShuffleReceiver { child } => PhysicalPlan::ShuffleReceiver {
@@ -183,11 +189,11 @@ pub fn rewrite_semi_join_ctx(
                 .collect(),
         },
         PhysicalPlan::DistinctUnion {
-            info,
+            explain_meta,
             est_rows,
             child,
         } => PhysicalPlan::DistinctUnion {
-            info,
+            explain_meta,
             est_rows,
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
         },
@@ -3553,12 +3559,18 @@ pub fn rewrite_semi_join_agg(
             cop_info,
             est_rows,
         },
-        PhysicalPlan::Window { info, child } => PhysicalPlan::Window {
-            info,
+        PhysicalPlan::Window {
+            explain_meta,
+            child,
+        } => PhysicalPlan::Window {
+            explain_meta,
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
         },
-        PhysicalPlan::Shuffle { info, child } => PhysicalPlan::Shuffle {
-            info,
+        PhysicalPlan::Shuffle {
+            explain_meta,
+            child,
+        } => PhysicalPlan::Shuffle {
+            explain_meta,
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
         },
         PhysicalPlan::ShuffleReceiver { child } => PhysicalPlan::ShuffleReceiver {
@@ -3572,11 +3584,11 @@ pub fn rewrite_semi_join_agg(
                 .collect(),
         },
         PhysicalPlan::DistinctUnion {
-            info,
+            explain_meta,
             est_rows,
             child,
         } => PhysicalPlan::DistinctUnion {
-            info,
+            explain_meta,
             est_rows,
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
         },

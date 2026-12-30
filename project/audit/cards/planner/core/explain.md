@@ -127,6 +127,10 @@
 
 - 删除 `is_not_in_marker_expr`/`contains_not_in_marker` 与 `explain_join_cond` 的 `__NOT_IN__` 遗留哨兵过滤分支，join `on` 直接用可执行谓词渲染。
 
+### 修复记录（2026-12-30，ADR-0014 第四批 b）
+
+- HashAgg（DistinctUnion）/Window/Shuffle 的 ExplainInfo 渲染与窗口 `partition by` 判定改读 `explain_meta.info`，不再读取计划节点的展示字段。
+
 ### 修复记录（2026-12-30，ADR-0014 第四批 a）
 
 - `InfoSchema`、`NullAwareAntiJoin`、`RowProjection`、`KeyProjection` 的渲染改读 `explain_meta.info`；InfoSchema 的 memtable 形状判定（PromQL / pattern / predicate）改读结构化元数据，不再读取已移除的 `pushed` 字段。

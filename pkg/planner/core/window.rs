@@ -225,16 +225,22 @@ pub fn build_window_plan(
     }
 
     let window = PhysicalPlan::Window {
-        info: plan_shape.window_info,
+        explain_meta: super::physical_plans::ExplainMeta {
+            info: Some(plan_shape.window_info),
+            ..Default::default()
+        },
         child: Box::new(child),
     };
 
     let body = if needs_sort && use_shuffle {
         PhysicalPlan::Shuffle {
-            info: format!(
-                "execution info: concurrency:{concurrency}, data sources:[{}]",
-                shuffle_data_source(&window)
-            ),
+            explain_meta: super::physical_plans::ExplainMeta {
+                info: Some(format!(
+                    "execution info: concurrency:{concurrency}, data sources:[{}]",
+                    shuffle_data_source(&window)
+                )),
+                ..Default::default()
+            },
             child: Box::new(window),
         }
     } else {
@@ -341,15 +347,21 @@ fn build_multi_window_plan(
             }
         } else {
             plan = PhysicalPlan::Shuffle {
-                info: format!(
-                    "execution info: concurrency:{concurrency}, data sources:[{}]",
-                    shuffle_data_source(&plan)
-                ),
+                explain_meta: super::physical_plans::ExplainMeta {
+                    info: Some(format!(
+                        "execution info: concurrency:{concurrency}, data sources:[{}]",
+                        shuffle_data_source(&plan)
+                    )),
+                    ..Default::default()
+                },
                 child: Box::new(plan),
             };
         }
         plan = PhysicalPlan::Window {
-            info: shape.window_info,
+            explain_meta: super::physical_plans::ExplainMeta {
+                info: Some(shape.window_info),
+                ..Default::default()
+            },
             child: Box::new(plan),
         };
     }
