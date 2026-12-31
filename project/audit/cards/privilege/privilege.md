@@ -18,7 +18,7 @@
 
 | 维度 | TiDB 做法 | SealDB 做法 | 判定 | 说明 |
 |---|---|---|---|---|
-| 存储与持久化 | 系统表 `mysql.user` / `mysql.db` / `mysql.tables_priv` / `mysql.columns_priv` / `mysql.global_grants` / `mysql.role_edges` / `mysql.default_roles`，经 SQL 事务写入 TiKV | **单 KV 键 `mprivilege` 全量 blob**（`PRIVILEGE_STORAGE_KEY` :20），`Manager::encode`（:1884）序列化整个 `Store` 快照，`decode`（:2012）整块加载；`Domain::persist_privileges`（`domain.rs:835`）在每次变更后全量写回 | **S2 / D5,D10** | 无 SQL 事务内可见性/回滚；大用户量写放大；`mysql.*` 授权表是虚拟行投影（`table_priv_rows` :1717、`column_priv_rows` :1757、`global_grant_rows` :1808、`privilege_rows` :1828、`user_rows` :2289 等） |
+| 存储与持久化 | 系统表 `mysql.user` / `mysql.db` / `mysql.tables_priv` / `mysql.columns_priv` / `mysql.global_grants` / `mysql.role_edges` / `mysql.default_roles`，经 SQL 事务写入 TiKV | **按账号 KV 键增量 + 单键 `mprivilege` 仅用于旧快照迁移**（ADR-0024）：`Manager::encode_entries`/`decode_entries` 按账号 `mpriv:a:<user><host>` 与全局 `mpriv:g` 读写，`pending_persist_changes`/`commit_persist_changes` 与持久化基线比较后只写变更/删除键；`Domain::persist_privileges` 在 `privilege_persist` 锁内事务提交并推进基线；旧键 `PRIVILEGE_STORAGE_KEY` 仍可读取并在 `load_privileges` 同事务迁移删除 | **S1 / D5,D10**（已部分修复：仍无 SQL 事务内可见性/回滚；`mysql.*` 授权表是虚拟行投影） | `mysql.*` 授权表行由内存 `Store` 物化（`table_priv_rows`/`column_priv_rows`/`global_grant_rows`/`privilege_rows`/`user_rows` 等） |
 | 权限检查上下文 | `sessionctx.Context` 显式传入 `RequestVerification(ctx, ...)` | **线程局部** `CURRENT_USER`/`ACTIVE_ROLES`/`NO_AUTO_CREATE_USER`（:3212-3251），由 `Session` 每语句发布；executor 直接读线程局部 | S2 / D2,D7 | 并行执行器/跨线程场景无法可靠继承（同 AU-019） |
 | 权限模型覆盖 | 全局/库/表/列/动态权限、角色继承与默认角色、`SET ROLE`、`GRANT OPTION`、`REQUIRE`、`PASSWORD EXPIRE`、账号锁定、口令历史、资源组等 | 列权限、动态权限（`GlobalGrantRow`、`has_dynamic_priv` :2159）、`GRANT OPTION`、角色图 `role_graph`、默认角色、口令历史/策略（`PasswordPolicy` :73、`validate_password_policy` :2753）、`REQUIRE`、属性 JSON（`UserAttributes`）、`SHOW GRANTS` 文本（:1441）、`mysql.user` 同步钩子（`pending_user_privs`）均实现 | S1 | 覆盖面较广；文件头 :4 自述 “Completeness wave: dynamic privileges, column grants, LDAP, auth plugins”，但代码已含动态/列权限（注释可能滞后，需核对 LDAP/auth 插件实际实现） |
 | 认证插件 | 完整插件框架（native/caching_sha2/sm3/auth_socket/tidb_auth_token/LDAP simple/sasl） | `KNOWN_AUTH_PLUGINS`（:2720-2727）仅做**名称白名单校验**（未知返回 1524）；`encode_password_for_plugin`（:2802）按插件名选择编码；LDAP 无后端连接/认证逻辑 | **S2** / D8,D9 | 接受 `authentication_ldap_*` 等插件名但无 LDAP 校验/认证执行路径（需确认 server 登录是否真校验） |
@@ -45,7 +45,7 @@
 
 | 发现 | 位置 | 分类 | 严重度 | 证据等级 |
 |---|---|---|---|---|
-| 权限状态以单 KV blob（`mprivilege`）全量持久化，无 SQL 事务可见性/增量写 | `privilege.rs:20,1884,2012`；`domain.rs:835-844` | S2 / D5,D10 | P2 | E1（AU-027） |
+| 权限状态原以单 KV blob（`mprivilege`）全量持久化；**已修复（2027-01-01，ADR-0024）**：改为按账号键增量提交 + 持久化基线，旧键启动时迁移；仍无 SQL 事务内可见性/回滚 | `privilege.rs`、`domain.rs` `persist_privileges`/`load_privileges` | S1 / D5,D10 | P2 | E1（AU-027 partial） |
 | 权限检查依赖线程局部用户/角色，而非显式 Context | `privilege.rs:3212-3251`；`session.rs` 每语句发布 | S2 / D2,D7 | P2 | E1 |
 | 认证插件仅名称白名单 + 密码编码，无 LDAP/auth_socket/token 等后端认证实现 | `privilege.rs:2720-2735,2802` | S2 / D8,D9 | P2 | E1 |
 | `Manager.inner` 读写单锁保护，检查与变更互斥 | `privilege.rs:316,1263-1411` | S2 / D7 | P3 | E1 |

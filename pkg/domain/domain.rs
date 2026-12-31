@@ -8,7 +8,7 @@ use sealdb_kv::{MemStorage, Storage};
 use sealdb_meta::{Job, JobState, Mutator, SequenceInfo, TableInfo};
 use sealdb_parser::ast::Statement;
 use sealdb_planner::InstancePlanCache;
-use sealdb_privilege::{Manager, PRIVILEGE_STORAGE_KEY};
+use sealdb_privilege::{Manager, PRIVILEGE_KEY_PREFIX, PRIVILEGE_STORAGE_KEY, privilege_scan_end};
 use sealdb_statistics::{Handle, STATS_STORAGE_KEY, STATS_TABLE_KEY_PREFIX, stats_table_scan_end};
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
@@ -70,6 +70,8 @@ pub struct Domain {
     /// Serializes incremental stats persistence (drain + commit) across
     /// sessions so concurrent drains cannot reorder per-table writes.
     stats_persist: Mutex<()>,
+    /// Serializes incremental privilege persistence (diff + commit).
+    privilege_persist: Mutex<()>,
     /// Domain-shared SQL bindings (`CREATE BINDING` / `SHOW BINDINGS`).
     bind_handle: SessionBindingHandle,
     /// Domain-shared prepared plan cache (TiDB instance plan cache, MVB).
@@ -293,6 +295,7 @@ impl Domain {
             privilege: Arc::new(privilege),
             stats,
             stats_persist: Mutex::new(()),
+            privilege_persist: Mutex::new(()),
             bind_handle: SessionBindingHandle::new(),
             plan_cache: Arc::new(InstancePlanCache::new()),
             global_vars: Mutex::new(GlobalSysVars::default()),
@@ -847,15 +850,30 @@ impl Domain {
         self.plan_cache.hit_count()
     }
 
-    /// Persist grant tables (TiDB mysql.user / db / tables_priv) to Storage.
+    /// Persist grant tables (TiDB mysql.user / db / tables_priv) to Storage
+    /// incrementally: one KV key per changed account plus the global record.
     pub fn persist_privileges(&self) -> Result<()> {
         if self.privilege.skip_grant_table() {
             return Ok(());
         }
-        let bytes = self.privilege.encode()?;
+        let _guard = self
+            .privilege_persist
+            .lock()
+            .expect("privilege persist lock");
+        let changes = self.privilege.pending_persist_changes()?;
+        if changes.is_empty() {
+            return Ok(());
+        }
         let mut txn = self.storage.begin()?;
-        txn.set(PRIVILEGE_STORAGE_KEY, &bytes)?;
-        txn.commit()
+        for (key, value) in &changes {
+            match value {
+                Some(bytes) => txn.set(key, bytes)?,
+                None => txn.delete(key)?,
+            }
+        }
+        txn.commit()?;
+        self.privilege.commit_persist_changes(&changes);
+        Ok(())
     }
 
     /// Persist dirty table statistics incrementally (TiDB mysql.stats_* rows):
@@ -1553,11 +1571,23 @@ fn load_meta(storage: &dyn Storage) -> Result<Mutator> {
 
 fn load_privileges(storage: &dyn Storage, privilege: &Manager) -> Result<()> {
     let mut txn = storage.begin()?;
-    let raw = txn.get(PRIVILEGE_STORAGE_KEY)?;
-    txn.rollback()?;
-    if let Some(bytes) = raw {
+    // One-time migration: a legacy whole-snapshot blob is rewritten as
+    // per-account/global keys and removed in the same transaction.
+    if let Some(bytes) = txn.get(PRIVILEGE_STORAGE_KEY)? {
         privilege.decode(&bytes)?;
+        let entries = privilege.encode_entries()?;
+        for (key, value) in &entries {
+            txn.set(key, value)?;
+        }
+        txn.delete(PRIVILEGE_STORAGE_KEY)?;
+        txn.commit()?;
+        privilege.set_persisted_entries(&entries);
+        return Ok(());
     }
+    let entries = txn.scan(PRIVILEGE_KEY_PREFIX, &privilege_scan_end())?;
+    txn.rollback()?;
+    privilege.decode_entries(&entries)?;
+    privilege.set_persisted_entries(&entries);
     Ok(())
 }
 
@@ -1786,6 +1816,93 @@ mod meta_lock_tests {
         let _ = child.kill();
         let _ = child.wait();
         std::fs::remove_file(&path).ok();
+    }
+}
+
+#[cfg(test)]
+mod privilege_persistence_tests {
+    use super::*;
+    use sealdb_parser::Parser;
+    use sealdb_parser::ast::{Statement, UserIdentity};
+    use sealdb_privilege::PasswordPolicy;
+
+    fn create_user(domain: &Domain, sql: &str) {
+        let parser = Parser::new();
+        match parser.parse_one_stmt(sql).unwrap() {
+            Statement::CreateUser(stmt) => domain
+                .privilege()
+                .create_user(&stmt, PasswordPolicy::default())
+                .unwrap(),
+            _ => panic!("expected CREATE USER: {sql}"),
+        }
+    }
+
+    #[test]
+    fn privilege_persist_per_account_and_migrate_legacy_blob() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
+        let legacy = Manager::with_grant_table();
+        let parser = Parser::new();
+        match parser
+            .parse_one_stmt("CREATE USER 'alice'@'%' IDENTIFIED BY 'pw'")
+            .unwrap()
+        {
+            Statement::CreateUser(stmt) => legacy
+                .create_user(&stmt, PasswordPolicy::default())
+                .unwrap(),
+            _ => panic!("expected CREATE USER"),
+        }
+        match parser.parse_one_stmt("CREATE ROLE r1").unwrap() {
+            Statement::CreateRole(stmt) => legacy.create_role(&stmt).unwrap(),
+            _ => panic!("expected CREATE ROLE"),
+        }
+        let raw = legacy.encode().unwrap();
+        {
+            let mut txn = storage.begin().unwrap();
+            txn.set(PRIVILEGE_STORAGE_KEY, &raw).unwrap();
+            txn.commit().unwrap();
+        }
+
+        // Legacy blob is rewritten as per-account/global keys and removed.
+        let domain = Domain::with_storage_and_grant_table(Arc::clone(&storage)).unwrap();
+        let alice = UserIdentity::new("alice", "%");
+        let r1 = UserIdentity::new("r1", "%");
+        assert!(domain.privilege().user_exists(&alice));
+        assert!(domain.privilege().role_exists(&r1));
+        let before: HashMap<Vec<u8>, Vec<u8>> = {
+            let mut txn = storage.begin().unwrap();
+            assert!(txn.get(PRIVILEGE_STORAGE_KEY).unwrap().is_none());
+            let entries = txn
+                .scan(PRIVILEGE_KEY_PREFIX, &privilege_scan_end())
+                .unwrap();
+            txn.rollback().unwrap();
+            entries.into_iter().collect()
+        };
+        assert!(before.len() >= 3, "global + root + alice keys");
+
+        // Creating one account only writes that account's key.
+        create_user(&domain, "CREATE USER 'bob'@'localhost'");
+        domain.persist_privileges().unwrap();
+        let after: HashMap<Vec<u8>, Vec<u8>> = {
+            let mut txn = storage.begin().unwrap();
+            let entries = txn
+                .scan(PRIVILEGE_KEY_PREFIX, &privilege_scan_end())
+                .unwrap();
+            txn.rollback().unwrap();
+            entries.into_iter().collect()
+        };
+        assert_eq!(after.len(), before.len() + 1);
+        for (key, value) in &before {
+            assert_eq!(after.get(key), Some(value), "untouched record rewritten");
+        }
+
+        let reloaded = Domain::with_storage_and_grant_table(Arc::clone(&storage)).unwrap();
+        assert!(reloaded.privilege().user_exists(&alice));
+        assert!(reloaded.privilege().role_exists(&r1));
+        assert!(
+            reloaded
+                .privilege()
+                .user_exists(&UserIdentity::new("bob", "localhost"))
+        );
     }
 }
 

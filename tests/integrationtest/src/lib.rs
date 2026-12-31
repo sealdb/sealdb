@@ -1413,6 +1413,12 @@ fn reset_tikv_schemas(storage: Arc<dyn sealdb_kv::Storage>) -> Result<()> {
     {
         let mut txn = storage.begin()?;
         txn.delete(sealdb_privilege::PRIVILEGE_STORAGE_KEY)?;
+        for (key, _) in txn.scan(
+            sealdb_privilege::PRIVILEGE_KEY_PREFIX,
+            &sealdb_privilege::privilege_scan_end(),
+        )? {
+            txn.delete(&key)?;
+        }
         // Each suite starts on a fresh TiDB instance, which has no table
         // statistics. Clearing the persisted per-table stats keys (and the
         // legacy whole-snapshot key) drops stale rows from earlier runs whose

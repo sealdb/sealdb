@@ -1,7 +1,8 @@
 /// in-memory privilege Manager (TiDB `pkg/privilege/privilege.go`).
 /// Roles: CREATE/DROP ROLE, GRANT/REVOKE role, SET ROLE, and active-role
-/// privilege checks. Grant state persists to Storage under `mprivilege`
-/// (mysql.user / mysql.db / mysql.tables_priv equivalent for SealDB).
+/// privilege checks. Grant state persists to Storage as per-account records
+/// under `mpriv:` plus a global record (mysql.user / mysql.db / tables_priv
+/// equivalent for SealDB); legacy `mprivilege` snapshots migrate on load.
 /// Completeness wave: dynamic privileges, column grants, LDAP, auth plugins.
 use sealdb_errno::{
     ERR_DBACCESS_DENIED_ERROR, ERR_DEFINER_TOO_LONG, ERR_TABLEACCESS_DENIED_ERROR, Error, Result,
@@ -16,8 +17,35 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-/// Storage key for the privilege snapshot (alongside schema meta under `m`).
+/// Legacy Storage key for the whole-privilege snapshot. Still read once to
+/// migrate existing stores to per-account records.
 pub const PRIVILEGE_STORAGE_KEY: &[u8] = b"mprivilege";
+
+/// Prefix of incremental privilege records in Storage: one key per account
+/// `(user, host)` plus [`PRIVILEGE_GLOBAL_KEY`] for roles and password
+/// history. Changes write only affected keys instead of the whole snapshot.
+pub const PRIVILEGE_KEY_PREFIX: &[u8] = b"mpriv:";
+
+/// Global privilege record key (role set and password history).
+pub const PRIVILEGE_GLOBAL_KEY: &[u8] = b"mpriv:g";
+
+/// Exclusive end bound for scans over [`PRIVILEGE_KEY_PREFIX`].
+pub fn privilege_scan_end() -> Vec<u8> {
+    b"mpriv;".to_vec()
+}
+
+/// One pending Storage KV change: `Some(bytes)` writes, `None` deletes.
+pub type PrivilegePersistChange = (Vec<u8>, Option<Vec<u8>>);
+
+fn privilege_account_key(user: &str, host: &str) -> Vec<u8> {
+    let mut key = PRIVILEGE_KEY_PREFIX.to_vec();
+    key.extend_from_slice(b"a:");
+    for part in [user, host] {
+        key.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        key.extend_from_slice(part.as_bytes());
+    }
+    key
+}
 
 #[derive(Clone, Debug)]
 struct GrantEntry {
@@ -314,6 +342,9 @@ pub struct PrivRow {
 pub struct Manager {
     skip_grant_table: bool,
     inner: Mutex<Store>,
+    /// Last persisted per-account/global records, used to write only changed
+    /// KV keys instead of rewriting the whole privilege snapshot.
+    persisted: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
 }
 
 impl Manager {
@@ -334,6 +365,7 @@ impl Manager {
                 pending_user_privs: Vec::new(),
                 pending_role_edges: Vec::new(),
             }),
+            persisted: Mutex::new(HashMap::new()),
         }
     }
 
@@ -354,6 +386,7 @@ impl Manager {
                 pending_user_privs: Vec::new(),
                 pending_role_edges: Vec::new(),
             }),
+            persisted: Mutex::new(HashMap::new()),
         };
         {
             let mut inner = mgr.inner.lock().expect("privilege lock");
@@ -1934,123 +1967,9 @@ impl Manager {
 
     /// Serialize grant tables for Storage (TiDB mysql.user / db / tables_priv).
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let inner = self.inner.lock().expect("privilege lock");
-        let snap = PersistSnapshot {
-            grants: inner
-                .grants
-                .iter()
-                .map(|((u, h), entries)| PersistUserGrants {
-                    user: u.clone(),
-                    host: h.clone(),
-                    entries: entries
-                        .iter()
-                        .map(|e| PersistGrantEntry {
-                            db: e.db.clone(),
-                            table: e.table.clone(),
-                            privs: e.privs.bits(),
-                            with_grant: e.with_grant,
-                            columns: e
-                                .columns
-                                .iter()
-                                .map(|(bits, column)| PersistColumnGrant::Grant {
-                                    privs: bits.bits(),
-                                    column: column.clone(),
-                                })
-                                .collect(),
-                        })
-                        .collect(),
-                })
-                .collect(),
-            roles: inner.roles.iter().cloned().collect(),
-            role_graph: inner
-                .role_graph
-                .iter()
-                .map(|((u, h), roles)| PersistRoleEdge {
-                    user: u.clone(),
-                    host: h.clone(),
-                    roles: roles.iter().cloned().collect(),
-                })
-                .collect(),
-            dynamic: inner
-                .dynamic
-                .iter()
-                .map(|((u, h), names)| PersistDynamic {
-                    user: u.clone(),
-                    host: h.clone(),
-                    names: names.keys().cloned().collect(),
-                    grant_names: names
-                        .iter()
-                        .filter(|(_, grantable)| **grantable)
-                        .map(|(name, _)| name.clone())
-                        .collect(),
-                })
-                .collect(),
-            users: inner
-                .users
-                .iter()
-                .map(|((u, h), auth)| PersistUser {
-                    user: u.clone(),
-                    host: h.clone(),
-                    auth: auth.clone(),
-                })
-                .collect(),
-            default_roles: inner
-                .default_roles
-                .iter()
-                .map(|((u, h), roles)| PersistDefaultRoles {
-                    user: u.clone(),
-                    host: h.clone(),
-                    roles: roles.iter().cloned().collect(),
-                })
-                .collect(),
-            attributes: inner
-                .attributes
-                .iter()
-                .map(|((u, h), attrs)| PersistAttributes {
-                    user: u.clone(),
-                    host: h.clone(),
-                    comment: attrs.comment.clone(),
-                    resource_group: attrs.resource_group.clone(),
-                    extra: attrs.extra.clone(),
-                })
-                .collect(),
-            require: inner
-                .require
-                .iter()
-                .map(|((u, h), require)| PersistRequire {
-                    user: u.clone(),
-                    host: h.clone(),
-                    none: require.none,
-                    ssl: require.ssl,
-                    x509: require.x509,
-                    issuer: require.issuer.clone(),
-                    subject: require.subject.clone(),
-                    cipher: require.cipher.clone(),
-                })
-                .collect(),
-            password_options: inner
-                .password_options
-                .iter()
-                .map(|((u, h), opts)| PersistPasswordOptions {
-                    user: u.clone(),
-                    host: h.clone(),
-                    plugin: opts.plugin.clone(),
-                    expired: opts.expired,
-                    lifetime: opts.lifetime,
-                    reuse_history: opts.reuse_history,
-                    reuse_time: opts.reuse_time,
-                })
-                .collect(),
-            password_history: inner
-                .password_history
-                .iter()
-                .map(|row| PersistPasswordHistory {
-                    host: row.host.clone(),
-                    user: row.user.clone(),
-                    timestamp_micros: row.timestamp_micros,
-                    password: row.password.clone(),
-                })
-                .collect(),
+        let snap = {
+            let inner = self.inner.lock().expect("privilege lock");
+            build_snapshot(&inner)
         };
         serde_json::to_vec(&snap).map_err(|e| {
             Error::new(
@@ -2058,6 +1977,128 @@ impl Manager {
                 format!("encode privileges: {e}"),
             )
         })
+    }
+
+    /// Canonical per-account and global privilege records for incremental
+    /// Storage persistence. Each account `(user, host)` is stored under its
+    /// own key so GRANT/REVOKE/ALTER USER only rewrite the affected rows.
+    pub fn encode_entries(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let snap = {
+            let inner = self.inner.lock().expect("privilege lock");
+            build_snapshot(&inner)
+        };
+        snapshot_entries(snap)
+    }
+
+    /// Pending KV changes against the last persisted snapshot. `Some(bytes)`
+    /// writes a changed record, `None` deletes a removed one.
+    pub fn pending_persist_changes(&self) -> Result<Vec<PrivilegePersistChange>> {
+        let entries = self.encode_entries()?;
+        let persisted = self.persisted.lock().expect("privilege persisted lock");
+        let mut changes = Vec::new();
+        for (key, value) in &entries {
+            if persisted.get(key).map(Vec::as_slice) != Some(value.as_slice()) {
+                changes.push((key.clone(), Some(value.clone())));
+            }
+        }
+        for key in persisted.keys() {
+            if !entries.iter().any(|(entry_key, _)| entry_key == key) {
+                changes.push((key.clone(), None));
+            }
+        }
+        Ok(changes)
+    }
+
+    /// Update the persisted baseline after `changes` committed to Storage.
+    pub fn commit_persist_changes(&self, changes: &[PrivilegePersistChange]) {
+        let mut persisted = self.persisted.lock().expect("privilege persisted lock");
+        for (key, value) in changes {
+            match value {
+                Some(bytes) => {
+                    persisted.insert(key.clone(), bytes.clone());
+                }
+                None => {
+                    persisted.remove(key);
+                }
+            }
+        }
+    }
+
+    /// Replace the persisted baseline from raw KV rows (load/migration path).
+    pub fn set_persisted_entries(&self, entries: &[(Vec<u8>, Vec<u8>)]) {
+        let mut persisted = self.persisted.lock().expect("privilege persisted lock");
+        persisted.clear();
+        for (key, value) in entries {
+            persisted.insert(key.clone(), value.clone());
+        }
+    }
+
+    /// Replace in-memory grant tables from per-account/global records.
+    pub fn decode_entries(&self, entries: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+        if entries.is_empty() {
+            // Fresh Storage: keep the bootstrap root account and global ALL.
+            return Ok(());
+        }
+        let mut snap = PersistSnapshot {
+            grants: Vec::new(),
+            roles: Vec::new(),
+            role_graph: Vec::new(),
+            dynamic: Vec::new(),
+            users: Vec::new(),
+            default_roles: Vec::new(),
+            attributes: Vec::new(),
+            require: Vec::new(),
+            password_options: Vec::new(),
+            password_history: Vec::new(),
+        };
+        for (key, raw) in entries {
+            if key.as_slice() == PRIVILEGE_GLOBAL_KEY {
+                let global: PersistGlobal = serde_json::from_slice(raw).map_err(|e| {
+                    Error::new(
+                        sealdb_errno::ERR_UNKNOWN_ERROR,
+                        format!("decode privileges: {e}"),
+                    )
+                })?;
+                snap.roles = global.roles;
+                snap.password_history = global.password_history;
+                continue;
+            }
+            if !key.starts_with(PRIVILEGE_KEY_PREFIX) {
+                continue;
+            }
+            let account: PersistAccount = serde_json::from_slice(raw).map_err(|e| {
+                Error::new(
+                    sealdb_errno::ERR_UNKNOWN_ERROR,
+                    format!("decode privileges: {e}"),
+                )
+            })?;
+            if let Some(grants) = account.grants {
+                snap.grants.push(grants);
+            }
+            if let Some(edge) = account.role_graph {
+                snap.role_graph.push(edge);
+            }
+            if let Some(dynamic) = account.dynamic {
+                snap.dynamic.push(dynamic);
+            }
+            if let Some(user) = account.user {
+                snap.users.push(user);
+            }
+            if let Some(default_roles) = account.default_roles {
+                snap.default_roles.push(default_roles);
+            }
+            if let Some(attributes) = account.attributes {
+                snap.attributes.push(attributes);
+            }
+            if let Some(require) = account.require {
+                snap.require.push(require);
+            }
+            if let Some(password_options) = account.password_options {
+                snap.password_options.push(password_options);
+            }
+        }
+        self.decode_snapshot(snap);
+        Ok(())
     }
 
     /// Replace in-memory grant tables from a Storage snapshot.
@@ -2071,6 +2112,11 @@ impl Manager {
                 format!("decode privileges: {e}"),
             )
         })?;
+        self.decode_snapshot(snap);
+        Ok(())
+    }
+
+    fn decode_snapshot(&self, snap: PersistSnapshot) {
         let mut grants = HashMap::new();
         for user in snap.grants {
             grants.insert(
@@ -2204,7 +2250,6 @@ impl Manager {
         if !users.is_empty() {
             inner.users = users;
         }
-        Ok(())
     }
 
     /// True when `user` holds the named TiDB dynamic privilege.
@@ -2541,6 +2586,250 @@ struct PersistSnapshot {
     /// `mysql.password_history` rows.
     #[serde(default)]
     password_history: Vec<PersistPasswordHistory>,
+}
+
+/// Per-account bundle stored under one `mpriv:a:` key. `Option` distinguishes
+/// an absent account row from an empty one (e.g. a user with no password).
+#[derive(Serialize, Deserialize, Default)]
+struct PersistAccount {
+    #[serde(default)]
+    grants: Option<PersistUserGrants>,
+    #[serde(default)]
+    role_graph: Option<PersistRoleEdge>,
+    #[serde(default)]
+    dynamic: Option<PersistDynamic>,
+    #[serde(default)]
+    user: Option<PersistUser>,
+    #[serde(default)]
+    default_roles: Option<PersistDefaultRoles>,
+    #[serde(default)]
+    attributes: Option<PersistAttributes>,
+    #[serde(default)]
+    require: Option<PersistRequire>,
+    #[serde(default)]
+    password_options: Option<PersistPasswordOptions>,
+}
+
+/// Global privilege records (roles and password history) stored under
+/// [`PRIVILEGE_GLOBAL_KEY`].
+#[derive(Serialize, Deserialize, Default)]
+struct PersistGlobal {
+    #[serde(default)]
+    roles: Vec<(String, String)>,
+    #[serde(default)]
+    password_history: Vec<PersistPasswordHistory>,
+}
+
+fn build_snapshot(inner: &Store) -> PersistSnapshot {
+    let mut grants: Vec<PersistUserGrants> = inner
+        .grants
+        .iter()
+        .map(|((u, h), entries)| PersistUserGrants {
+            user: u.clone(),
+            host: h.clone(),
+            entries: entries
+                .iter()
+                .map(|e| PersistGrantEntry {
+                    db: e.db.clone(),
+                    table: e.table.clone(),
+                    privs: e.privs.bits(),
+                    with_grant: e.with_grant,
+                    columns: e
+                        .columns
+                        .iter()
+                        .map(|(bits, column)| PersistColumnGrant::Grant {
+                            privs: bits.bits(),
+                            column: column.clone(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        })
+        .collect();
+    grants.sort_by(|a, b| (&a.user, &a.host).cmp(&(&b.user, &b.host)));
+    let mut roles: Vec<(String, String)> = inner.roles.iter().cloned().collect();
+    roles.sort();
+    let mut role_graph: Vec<PersistRoleEdge> = inner
+        .role_graph
+        .iter()
+        .map(|((u, h), roles)| {
+            let mut roles: Vec<(String, String)> = roles.iter().cloned().collect();
+            roles.sort();
+            PersistRoleEdge {
+                user: u.clone(),
+                host: h.clone(),
+                roles,
+            }
+        })
+        .collect();
+    role_graph.sort_by(|a, b| (&a.user, &a.host).cmp(&(&b.user, &b.host)));
+    let mut dynamic: Vec<PersistDynamic> = inner
+        .dynamic
+        .iter()
+        .map(|((u, h), privs)| {
+            let mut names: Vec<String> = privs.keys().cloned().collect();
+            names.sort();
+            let mut grant_names: Vec<String> = privs
+                .iter()
+                .filter(|(_, grantable)| **grantable)
+                .map(|(name, _)| name.clone())
+                .collect();
+            grant_names.sort();
+            PersistDynamic {
+                user: u.clone(),
+                host: h.clone(),
+                names,
+                grant_names,
+            }
+        })
+        .collect();
+    dynamic.sort_by(|a, b| (&a.user, &a.host).cmp(&(&b.user, &b.host)));
+    let mut users: Vec<PersistUser> = inner
+        .users
+        .iter()
+        .map(|((u, h), auth)| PersistUser {
+            user: u.clone(),
+            host: h.clone(),
+            auth: auth.clone(),
+        })
+        .collect();
+    users.sort_by(|a, b| (&a.user, &a.host).cmp(&(&b.user, &b.host)));
+    let mut default_roles: Vec<PersistDefaultRoles> = inner
+        .default_roles
+        .iter()
+        .map(|((u, h), roles)| {
+            let mut roles: Vec<(String, String)> = roles.iter().cloned().collect();
+            roles.sort();
+            PersistDefaultRoles {
+                user: u.clone(),
+                host: h.clone(),
+                roles,
+            }
+        })
+        .collect();
+    default_roles.sort_by(|a, b| (&a.user, &a.host).cmp(&(&b.user, &b.host)));
+    let mut attributes: Vec<PersistAttributes> = inner
+        .attributes
+        .iter()
+        .map(|((u, h), attrs)| PersistAttributes {
+            user: u.clone(),
+            host: h.clone(),
+            comment: attrs.comment.clone(),
+            resource_group: attrs.resource_group.clone(),
+            extra: attrs.extra.clone(),
+        })
+        .collect();
+    attributes.sort_by(|a, b| (&a.user, &a.host).cmp(&(&b.user, &b.host)));
+    let mut require: Vec<PersistRequire> = inner
+        .require
+        .iter()
+        .map(|((u, h), require)| PersistRequire {
+            user: u.clone(),
+            host: h.clone(),
+            none: require.none,
+            ssl: require.ssl,
+            x509: require.x509,
+            issuer: require.issuer.clone(),
+            subject: require.subject.clone(),
+            cipher: require.cipher.clone(),
+        })
+        .collect();
+    require.sort_by(|a, b| (&a.user, &a.host).cmp(&(&b.user, &b.host)));
+    let mut password_options: Vec<PersistPasswordOptions> = inner
+        .password_options
+        .iter()
+        .map(|((u, h), opts)| PersistPasswordOptions {
+            user: u.clone(),
+            host: h.clone(),
+            plugin: opts.plugin.clone(),
+            expired: opts.expired,
+            lifetime: opts.lifetime,
+            reuse_history: opts.reuse_history,
+            reuse_time: opts.reuse_time,
+        })
+        .collect();
+    password_options.sort_by(|a, b| (&a.user, &a.host).cmp(&(&b.user, &b.host)));
+    let password_history = inner
+        .password_history
+        .iter()
+        .map(|row| PersistPasswordHistory {
+            host: row.host.clone(),
+            user: row.user.clone(),
+            timestamp_micros: row.timestamp_micros,
+            password: row.password.clone(),
+        })
+        .collect();
+    PersistSnapshot {
+        grants,
+        roles,
+        role_graph,
+        dynamic,
+        users,
+        default_roles,
+        attributes,
+        require,
+        password_options,
+        password_history,
+    }
+}
+
+fn snapshot_entries(snap: PersistSnapshot) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut accounts: std::collections::BTreeMap<(String, String), PersistAccount> =
+        std::collections::BTreeMap::new();
+    for grants in snap.grants {
+        let key = (grants.user.clone(), grants.host.clone());
+        accounts.entry(key).or_default().grants = Some(grants);
+    }
+    for edge in snap.role_graph {
+        let key = (edge.user.clone(), edge.host.clone());
+        accounts.entry(key).or_default().role_graph = Some(edge);
+    }
+    for dynamic in snap.dynamic {
+        let key = (dynamic.user.clone(), dynamic.host.clone());
+        accounts.entry(key).or_default().dynamic = Some(dynamic);
+    }
+    for user in snap.users {
+        let key = (user.user.clone(), user.host.clone());
+        accounts.entry(key).or_default().user = Some(user);
+    }
+    for default_roles in snap.default_roles {
+        let key = (default_roles.user.clone(), default_roles.host.clone());
+        accounts.entry(key).or_default().default_roles = Some(default_roles);
+    }
+    for attributes in snap.attributes {
+        let key = (attributes.user.clone(), attributes.host.clone());
+        accounts.entry(key).or_default().attributes = Some(attributes);
+    }
+    for require in snap.require {
+        let key = (require.user.clone(), require.host.clone());
+        accounts.entry(key).or_default().require = Some(require);
+    }
+    for password_options in snap.password_options {
+        let key = (password_options.user.clone(), password_options.host.clone());
+        accounts.entry(key).or_default().password_options = Some(password_options);
+    }
+    let global = PersistGlobal {
+        roles: snap.roles,
+        password_history: snap.password_history,
+    };
+    let global_bytes = serde_json::to_vec(&global).map_err(|e| {
+        Error::new(
+            sealdb_errno::ERR_UNKNOWN_ERROR,
+            format!("encode privileges: {e}"),
+        )
+    })?;
+    let mut entries = Vec::with_capacity(accounts.len() + 1);
+    entries.push((PRIVILEGE_GLOBAL_KEY.to_vec(), global_bytes));
+    for ((user, host), account) in accounts {
+        let bytes = serde_json::to_vec(&account).map_err(|e| {
+            Error::new(
+                sealdb_errno::ERR_UNKNOWN_ERROR,
+                format!("encode privileges: {e}"),
+            )
+        })?;
+        entries.push((privilege_account_key(&user, &host), bytes));
+    }
+    Ok(entries)
 }
 
 #[derive(Serialize, Deserialize)]

@@ -6854,3 +6854,13 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - `project/audit/ledger.md` AU-019、`audit/cards/session/session.md` §9、`reports/rewrite-audit/rewrite-audit-report.md` §5.4 同步。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **边界/残留**：AU-019 仍为 open——其余内部标记（`__sealdb_temporary` schema、`__sealdb_corr_agg_`、`__sealdb_batch_where`、`__sealdb_character_set__`）、线程局部会话态广播与 34k 行单体未动。
+
+### 2027-01-01 — 权限状态按账号增量持久化（AU-027 部分，ADR-0024）
+
+- **改动**：
+  - `pkg/privilege/privilege.rs`：新增 `PRIVILEGE_KEY_PREFIX`（`mpriv:`）/`PRIVILEGE_GLOBAL_KEY`（`mpriv:g`）/`privilege_scan_end()`/`PrivilegePersistChange` 与按账号长度前缀键 `mpriv:a:<user><host>`；`Manager` 新增 `persisted` 基线，`encode` 复用 `build_snapshot`（规范排序），新增 `encode_entries`/`pending_persist_changes`/`commit_persist_changes`/`set_persisted_entries`/`decode_entries`，`decode` 抽出 `decode_snapshot`；空记录加载保持默认 `root` 全局 ALL；`PersistAccount`/`PersistGlobal` 区分账号缺省与空值。
+  - `pkg/domain/domain.rs`：`persist_privileges` 在 `privilege_persist` 锁内仅提交差量键（事务提交成功后再推进基线，失败可重试）；`load_privileges` 启动时一次性将旧 `mprivilege` 全量快照迁移为分账号/全局键并在同一事务删除旧键；新增 `privilege_persistence_tests::privilege_persist_per_account_and_migrate_legacy_blob` 覆盖迁移、单账号增量写（未改动键字节不变）与重启恢复。
+  - `tests/integrationtest/src/lib.rs`：`reset_tikv_schemas` 同步扫描删除 `mpriv:` 前缀键与旧 `mprivilege` 键。
+  - `project/decisions/0024-incremental-privilege-persistence.md` 与 ADR 索引、`audit/ledger.md` AU-027（open→partial）、`audit/cards/privilege/{privilege,README}.md`、`reports/rewrite-audit/rewrite-audit-report.md` §2/§5.4 同步。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-027 仍为 partial——权限仍无 SQL 事务内可见性/回滚；线程局部用户/角色（`set_thread_user`/`set_thread_active_roles`）、认证插件名称白名单无 LDAP/auth_socket/token 后端、`Manager.inner` 单锁与手写 `sha1_digest`/native password 编码未动。

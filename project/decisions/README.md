@@ -51,3 +51,4 @@
 | [0021](./0021-structured-column-default-expression.md) | 结构化列默认值表达式与哨兵消除（AU-004/AU-021 部分） | accepted |
 | [0022](./0022-explicit-parser-session-modes.md) | 解析会话模式与 `ANSI_QUOTES` 显式上下文（AU-025 阶段 2） | accepted |
 | [0023](./0023-generated-column-ast-validation.md) | 生成列表达式校验改为 AST 遍历（AU-021 部分） | accepted |
+| [0024](./0024-incremental-privilege-persistence.md) | 权限状态按账号增量持久化（AU-027 部分） | accepted |
