@@ -24,7 +24,7 @@
 | Schema lease | 默认 ~1s lease，到期触发表结构版本检查（8027） | `SchemaLeaseState { lease: Duration::ZERO }` 默认为零，`check_schema_lease` 直接放行（:617）；需显式 `set_schema_lease` 开启 | S2 / D10 | 默认关闭 VLE 一致性检查，与 TiDB 默认行为不同 |
 | 统计持久化 | `mysql.stats_meta`/`stats_histograms`/`stats_buckets`/`stats_top_n` 等表 | **单个 KV 键** `STATS_STORAGE_KEY`，`persist_stats` 整块 `stats.encode()` 写回（:846-851），`load_stats` 整块解码（:1527） | S2 / D10,D5 | 无增量写、无事务内可见性、无历史;大统计全量重写；与 `infoschema/tables.rs` 中 `column_statistics` 空表一致 |
 | 统计版本 | 每表 `stats_meta.version`，版本 1/2 差异决定直方图/CMSketch/NDV | `analyze_version: AtomicU64` **域级全局**，注释 :110 “TiDB session-scoped in TiDB; the executor sees only the domain, so the last assignment is kept here” | S2 / D9 | 会话级变量被提升为全局最后写入值，并发会话互相覆盖 |
-| 元数据存储 | 独立 meta 事务（`meta` 前缀写 TiKV） | `load_meta` 扫描 `m`~`n` 前缀；`persist_meta` 在**文件锁**下 `txn.delete/ set/commit` 全量写回 `encoded_pairs()` | S2 / D5,D7 | 全量元数据重写 + 进程级互斥；多节点并发 `--store tikv` 依靠文件锁仅对本机有效 |
+| 元数据存储 | 独立 meta 事务（`meta` 前缀写 TiKV） | `load_meta` 扫描 `m`~`n` 前缀；`persist_meta` 在**文件锁**下用 `Mutator::pending_changes()` 只写与基线不同的 `set/delete` 差量键，提交成功后 `commit_changes()` 推进基线（ADR-0020） | S2 / D5,D7 | 已消除全量元数据重写；仍为进程级文件锁互斥、全量 meta 加载，多节点并发 `--store tikv` 依靠文件锁仅对本机有效 |
 | 内存/外部状态 | 多实例经 PD/etcd 协调 | `shutdown_requested`、`connections`、`table_locks`、`resource_groups`、`split_boundaries`、`bdr_role` 均为进程内内存态 | S2 / D6,D10 | 多节点不共享；`SPLIT TABLE` 的 `split_boundaries` 去重仅本进程有效 |
 | 连接/会话 | `info` / `processlist` 全局注册表 | `connections: HashMap<u64, ConnState>` + 线程局部发布 processlist 行（`infoschema.rs:58`） | S2 / D9 | 注释 “cluster/TiKV/processlist I_S” 属 completeness wave |
 
@@ -48,7 +48,7 @@
 |---|---|---|---|---|
 | DDL 同步执行、无 owner/多 schema state/持久化 job 队列 | `domain.rs:1201-1245,152,1349` | S2 / D3,D10 | P1 | E1（AU-020；成功/失败 job 历史已持久化，见 §7/§8） |
 | 域级单锁 `inner: Mutex<Inner>` 保护元数据与信息模式，读写全串行 | `domain.rs:63,933,1201` | S2 / D5,D7 | P1 | E1（2026-12-31 已改为 `RwLock<Inner>` 拆分读写，写路径仍单锁，见 §8） |
-| 元数据全量重写 + 跨进程 `temp_dir()/sealdb-meta.lock` 文件锁 | `domain.rs:1537-1566` | S2 / D5,D7 | P1 | E1 |
+| 元数据全量重写 + 跨进程 `temp_dir()/sealdb-meta.lock` 文件锁 | `domain.rs:1537-1566` | S2 / D5,D7 | P1 | E1（2026-12-31 起 `persist_meta` 改为差量键写入，见 §8 / ADR-0020；全量加载与文件锁仍在） |
 | 统计以单 KV blob 全量持久化；`analyze_version` 会话变量被域级原子变量提升 | `domain.rs:846-851,102,309,1527` | S2 / D9,D10 | P2 | E1（AU-022） |
 | schema lease 默认 `Duration::ZERO` 关闭 8027 检查 | `domain.rs:295-298,617` | S2 / D9 | P2 | E1 |
 | 多节点共享状态（连接、表锁、资源组、split 边界、BDR 角色）仅进程内内存 | `domain.rs:76-114` | S2 / D6,D10 | P2 | E1 |
@@ -81,5 +81,6 @@
 
 - **`inner` 读写锁拆分**：`Domain.inner` 由 `Mutex<Inner>` 改为 `RwLock<Inner>`；`infoschema()`、`schema_snap()`、`ddl_jobs()`、`peek_auto_id()`、`peek_auto_random()`、`next_global_auto_id()`、`check_sequence()` 使用共享读锁，DDL/重载/事务提交回滚/auto-id/handle/auto-random/sequence 写入持独占写锁。并发只读请求不再互相串行，写者仍阻塞读者。
 - **失败 DDL 作业持久化**：`execute_ddl()` 失败时将 `JobState::Cancelled` + `end_time` 保留在 `inner.jobs` 并写入 meta `DDLJobs`（autocommit 立即持久化，显式事务沿用 `defer_persist`，回滚由 `SchemaSnap` 撤销）；不恢复 DDL 前 meta 快照，保留 TiDB 多对象 `DROP SEQUENCE a, missing` 先删 `a` 再报错的已观察语义（集成用例 `ddl/sequence`）；更新 ADR-0016 中失败 job 仅内存的条款。
-- **测试**：`pkg/domain` 新增 `inner_rwlock_tests::concurrent_infoschema_reads_and_ddl_complete` 与 `ddl_job_history_tests::failed_ddl_job_persists_and_reloads`；`sealdb-domain --lib` 11/11 通过。
-- **残余**：仍为同步单写者 DDL，无异步 owner/job 队列/多 schema state/进度取消；`inner` 仍为单一 `RwLock`，元数据全量重写与集群态内存化未变。
+- **元数据增量持久化（同轮，ADR-0020）**：`Mutator` 新增 `persisted` 基线与 `pending_changes()`/`commit_changes()`，`Domain::persist_meta` 只写差量键并在 KV 提交成功后推进基线；提交失败保留旧基线可重试（详见 `meta/meta.md` §6）。
+- **测试**：`pkg/domain` 新增 `inner_rwlock_tests::concurrent_infoschema_reads_and_ddl_complete` 与 `ddl_job_history_tests::failed_ddl_job_persists_and_reloads`；`sealdb-meta --lib` 12/12、`sealdb-domain --lib` 11/11 通过。
+- **残余**：仍为同步单写者 DDL，无异步 owner/job 队列/多 schema state/进度取消；`inner` 仍为单一 `RwLock`，全量 meta 加载、跨进程文件锁与集群态内存化未变。

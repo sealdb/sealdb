@@ -17,6 +17,8 @@ pub const DDL_JOBS: &[u8] = b"DDLJobs";
 /// TiDB keeps a bounded DDL job history; older records are pruned so meta
 /// rewrites stay small.
 pub const MAX_DDL_JOB_HISTORY: usize = 100;
+/// `(removed_keys, changed_puts)` returned by [`Mutator::pending_changes`].
+pub type PendingChanges = (Vec<Vec<u8>>, Vec<(Vec<u8>, Vec<u8>)>);
 pub const DB_PREFIX: &str = "DB";
 pub const TABLE_PREFIX: &str = "Table";
 pub const HASH_DATA: u8 = b'h';
@@ -84,6 +86,9 @@ pub fn encode_hash_data_key_prefix(key: &[u8]) -> Vec<u8> {
 #[derive(Clone, Debug, Default)]
 pub struct Mutator {
     kv: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Last persisted/loaded value per key; `pending_changes` diffs `kv`
+    /// against this so `persist_meta` only writes modified meta keys.
+    persisted: BTreeMap<Vec<u8>, Vec<u8>>,
     removed: HashSet<Vec<u8>>,
     /// Tables whose in-memory `AUTO_RANDOM` allocator chunk must be dropped
     /// after the DDL commits (EXCHANGE PARTITION rewrites the global cursor).
@@ -304,10 +309,38 @@ impl Mutator {
         for (k, v) in pairs {
             self.kv.insert(k, v);
         }
+        self.persisted = self.kv.clone();
     }
 
     pub fn take_removed(&mut self) -> Vec<Vec<u8>> {
         self.removed.drain().collect()
+    }
+
+    /// Keys/values that differ from the last loaded or persisted state.
+    /// Deletions are tracked separately (`removed`); puts are compared against
+    /// the persisted baseline so unchanged meta entries are not rewritten.
+    pub fn pending_changes(&self) -> PendingChanges {
+        let mut removed: Vec<Vec<u8>> = self.removed.iter().cloned().collect();
+        removed.sort();
+        let puts = self
+            .kv
+            .iter()
+            .filter(|(key, value)| self.persisted.get(*key) != Some(*value))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        (removed, puts)
+    }
+
+    /// Record a successful persist so the next `pending_changes` only reports
+    /// changes made after it (failed commits keep the old baseline for retry).
+    pub fn commit_changes(&mut self, removed: &[Vec<u8>], puts: &[(Vec<u8>, Vec<u8>)]) {
+        for key in removed {
+            self.removed.remove(key);
+            self.persisted.remove(key);
+        }
+        for (key, value) in puts {
+            self.persisted.insert(key.clone(), value.clone());
+        }
     }
 
     /// Persist a completed DDL job into the meta job history, pruning the
@@ -620,6 +653,42 @@ mod tests {
         assert_eq!(meta.alloc_handle(42).unwrap(), 2);
         meta.reset_handle(42);
         assert_eq!(meta.alloc_handle(42).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_pending_changes_only_include_deltas() {
+        let mut seeded = Mutator::new();
+        let db_id = seeded.gen_global_id().unwrap();
+        let db = DBInfo::new(db_id, "db1");
+        seeded.create_database(&db).unwrap();
+        let pairs = seeded
+            .encoded_pairs()
+            .map(|(key, value)| (key.to_vec(), value.to_vec()))
+            .collect();
+
+        let mut meta = Mutator::new();
+        meta.load_encoded(pairs);
+        let (removed, puts) = meta.pending_changes();
+        assert!(removed.is_empty());
+        assert!(puts.is_empty());
+
+        meta.set_global_id(99);
+        let (removed, puts) = meta.pending_changes();
+        assert!(removed.is_empty());
+        assert_eq!(puts.len(), 1);
+        meta.commit_changes(&removed, &puts);
+        let (removed, puts) = meta.pending_changes();
+        assert!(removed.is_empty());
+        assert!(puts.is_empty());
+
+        meta.drop_database(db_id).unwrap();
+        let (removed, puts) = meta.pending_changes();
+        assert!(!removed.is_empty());
+        assert!(puts.is_empty());
+        meta.commit_changes(&removed, &puts);
+        let (removed, puts) = meta.pending_changes();
+        assert!(removed.is_empty());
+        assert!(puts.is_empty());
     }
 
     #[test]

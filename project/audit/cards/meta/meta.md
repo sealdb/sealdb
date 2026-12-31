@@ -28,16 +28,16 @@
 
 ## 3. 性能设计评述（非语言本身）
 
-- 算法 / 数据结构差异：元数据变更先入内存 `BTreeMap` 再整体落盘，写入成本随全库 meta 规模线性增长；读取 `load_encoded` 为全量复制，无按 key range 的增量加载。
+- 算法 / 数据结构差异：元数据变更先入内存 `BTreeMap`；2026-12-31 起 `persist_meta` 通过 `Mutator.pending_changes()` 只写与持久化基线不同的键值（ADR-0020），但每次仍对内存键做 O(键数) 比较，读取 `load_encoded` 仍为全量复制、无按 key range 的增量加载。
 - 执行模型差异：DDL 元数据提交与 domain 同步执行共用单锁路径（AU-020），无异步 job 状态推进。
-- 资源与退化风险：全量重写/重载在库表数量大时产生 O(N) 放大；`partition.rs` 位于 model 层导致依赖倒置与层间耦合。
+- 资源与退化风险：删除键与差量写入已避免全量 KV 重写，但全量重载与单进程安装/文件锁仍在；`partition.rs` 位于 model 层导致依赖倒置与层间耦合。
 - 实测证据：Phase 4 未单独压测 meta；DDL 行为依据 E1 静态证据 + 回归套件。
 
 ## 4. 简化与模拟账本
 
 | 发现 | 位置 | 分类 | 严重度 | 证据等级 |
 |---|---|---|---|---|
-| 元数据全量重写/单 blob 持久化（与 DDL 同步执行同根） | `meta.rs:79-82,295-301,327,339`；`domain/domain.rs` | S2 / D10 | P1（AU-020） | E1 |
+| 元数据全量重写/单 blob 持久化（与 DDL 同步执行同根） | `meta.rs:79-82,295-301,327,339`；`domain/domain.rs` | S2 / D10 | P1（AU-020） | E1（2026-12-31 `persist_meta` 已改为差量键写入，见 §6 / ADR-0020；单 blob 全量加载/文件锁仍在） |
 | 分区裁剪逻辑置于 model 层，依赖方向倒置 | `model/partition.rs:211,379,1115,1123,1160`；`rule_partition_processor.rs:128` | S1 / D2 | P1（AU-032） | E1 |
 | 子分区存储/reorg 中间态未建模 | `model/partition.rs:117` | S2 / D12 | P2 | E0+E1 |
 
@@ -47,3 +47,9 @@
 - **置信度**：高（读取 `meta.rs:1-160,295-330` 与 `model/{key_hash,job,table,partition}.rs` 头/函数清单；行数与依赖通过 `wc -l`/`rg` 复核）。
 - **未覆盖分支 / 下一步**：allocator 分区相关函数、`TableInfo` 全量校验路径待后续逐函数对照；`model/partition.rs` 语义正确性（S1 判定）仍需单独对拍用例佐证。
 - **审核记录**：2026-12-29 建卡；2026-12-29 规范化模板并修正行数口径（非测试 536 / 3,842 行，总 612 / 3,973 行）。
+
+## 6. 修复记录（2026-12-31，ADR-0020 / AU-020 部分）
+
+- **元数据增量持久化**：`Mutator` 新增持久化基线 `persisted: BTreeMap`，`load_encoded` 建立基线；新增 `pending_changes()` 计算删除键与值差异 puts，新增 `commit_changes()` 仅在 KV 事务提交成功后推进基线并清理删除标记；`Domain::persist_meta` 只对差量键执行 `set`/`delete`，不再遍历全量 `encoded_pairs()` 重写。提交失败时基线保持不变，下次持久化可重试同一差量。
+- **测试**：`pkg/meta` 新增 `test_pending_changes_only_include_deltas`（空差量、单键修改、提交清空、删除差量）；`sealdb-meta --lib` 12/12、`sealdb-domain --lib` 11/11 通过。
+- **残余**：`load_encoded` 仍全量载入、`persist_meta` 仍受跨进程临时文件锁保护，DDL 同步单写者/异步 job state 与 `model/partition.rs` 层间耦合仍 open（AU-020/032）。

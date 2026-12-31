@@ -31,6 +31,6 @@
 
 - AU-021 部分：`ALTER TABLE ALGORITHM` 按 TiDB `ResolveAlterTableSpec` 严格解析（支持矩阵、最后 spec 生效、1846 warning/error、session 警告汇总）；`LOCK` 维持 TiDB 忽略语义。见 `alter.md` §7。
 
-## 修复进展（2026-12-31，ADR-0019）
+## 修复进展（2026-12-31，ADR-0019 / ADR-0020）
 
-- AU-020 部分：`Domain.inner` 拆分为 `RwLock<Inner>`（只读元数据/历史/序列检查并发，DDL/allocator 写入独占）；失败 DDL 作业（`Cancelled`）随 meta `DDLJobs` 持久化（保留 TiDB 多对象 DROP 的部分执行语义，不回滚整份 meta 快照）。见 `domain/domain.md` §8。
+- AU-020 部分：`Domain.inner` 拆分为 `RwLock<Inner>`（只读元数据/历史/序列检查并发，DDL/allocator 写入独占）；失败 DDL 作业（`Cancelled`）随 meta `DDLJobs` 持久化（保留 TiDB 多对象 DROP 的部分执行语义，不回滚整份 meta 快照）；`Domain::persist_meta` 改为差量键写入（ADR-0020）。见 `domain/domain.md` §8、`meta/meta.md` §6。

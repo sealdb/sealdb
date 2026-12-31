@@ -47,3 +47,4 @@
 | [0017](./0017-alter-algorithm-strict-resolution.md) | `ALTER TABLE ALGORITHM` 严格解析契约（AU-021 部分） | accepted |
 | [0018](./0018-parser-evolution-parse-context.md) | 解析器演进路线与显式 `ParseContext`（AU-025 部分） | accepted |
 | [0019](./0019-ddl-rwlock-and-failed-job-history.md) | DDL 域锁读写拆分与失败作业历史持久化（AU-020 部分） | accepted |
+| [0020](./0020-incremental-meta-persistence.md) | 元数据增量持久化（AU-020 部分） | accepted |

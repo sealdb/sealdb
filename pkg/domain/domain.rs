@@ -1574,15 +1574,17 @@ fn load_stats(storage: &dyn Storage, stats: &Handle) -> Result<()> {
 
 fn persist_meta(storage: &dyn Storage, meta: &mut Mutator) -> Result<()> {
     let _lock = meta_file_lock()?;
-    let removed = meta.take_removed();
+    let (removed, puts) = meta.pending_changes();
     let mut txn = storage.begin()?;
-    for key in removed {
-        txn.delete(&key)?;
+    for key in &removed {
+        txn.delete(key)?;
     }
-    for (key, value) in meta.encoded_pairs() {
-        txn.set(key, value)?;
+    for (key, value) in &puts {
+        txn.set(key.as_slice(), value.as_slice())?;
     }
-    txn.commit()
+    txn.commit()?;
+    meta.commit_changes(&removed, &puts);
+    Ok(())
 }
 
 #[derive(Debug)]
