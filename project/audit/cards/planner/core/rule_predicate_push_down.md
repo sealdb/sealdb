@@ -120,3 +120,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 y）
 
 - `Projection`/`HashJoin`/`MergeJoin` 下推匹配与重建改为读写/透传 `explain_meta.projection_est`/`join_est`，`HashJoin` 新增侧车字段保持默认值。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 z）
+
+- `UnionScan` 谓词下推重建把 `est_rows` 写入/透传 `explain_meta.union_scan_est`，不再引用已移除的节点字段。

@@ -137,3 +137,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 y）
 
 - `Projection`/`HashJoin`/`MergeJoin` 半连接匹配与重建改为读写/透传 `explain_meta.projection_est`/`join_est`；`rewrite_or_in_left_outer_semi` 提前构造侧车估算，避免移动 `plan` 后再借用。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 z）
+
+- `HashAgg`/`StreamAgg`/`IndexJoin`/`DistinctUnion`/`NullAwareAntiJoin` 半连接匹配与重建改为读写/透传 `explain_meta.agg_est`/`index_join_est`/`null_aware_anti_join_est`。

@@ -529,9 +529,9 @@ fn push_into(
             let child = push_into(*child, conjuncts, is, current_db, aliases);
             let est_rows = super::explain::est_rows(&child);
             PhysicalPlan::UnionScan {
-                est_rows,
                 child: Box::new(child),
                 explain_meta: super::physical_plans::ExplainMeta {
+                    union_scan_est: est_rows,
                     info: Some(info),
                     ..Default::default()
                 },

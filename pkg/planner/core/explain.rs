@@ -6004,26 +6004,20 @@ fn walk_with_parent(
         _ => None,
     };
     let stream_parent = match parent {
-        Some(PhysicalPlan::StreamAgg {
-            explain_meta,
-            est_rows,
-            ..
-        }) => Some((
+        Some(PhysicalPlan::StreamAgg { explain_meta, .. }) => Some((
             "StreamAgg",
             explain_meta.info.as_deref().unwrap_or_default(),
             explain_meta.cop_info.as_deref().unwrap_or_default(),
-            *est_rows,
+            explain_meta.agg_est,
         )),
-        Some(PhysicalPlan::HashAgg {
-            explain_meta,
-            est_rows,
-            ..
-        }) if explain_meta.cop_info.is_some() => Some((
-            "HashAgg",
-            explain_meta.info.as_deref().unwrap_or_default(),
-            explain_meta.cop_info.as_deref().unwrap_or_default(),
-            *est_rows,
-        )),
+        Some(PhysicalPlan::HashAgg { explain_meta, .. }) if explain_meta.cop_info.is_some() => {
+            Some((
+                "HashAgg",
+                explain_meta.info.as_deref().unwrap_or_default(),
+                explain_meta.cop_info.as_deref().unwrap_or_default(),
+                explain_meta.agg_est,
+            ))
+        }
         _ => None,
     };
     let window_keep_order = match parent {
@@ -17003,15 +16997,35 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             }
         }
         PhysicalPlan::Union { children, .. } => children.iter().map(|c| est_rows(c)).sum(),
-        PhysicalPlan::NullAwareAntiJoin { est_rows: e, .. } => *e,
+        PhysicalPlan::NullAwareAntiJoin {
+            explain_meta:
+                ExplainMeta {
+                    null_aware_anti_join_est: e,
+                    ..
+                },
+            ..
+        } => *e,
         PhysicalPlan::RowProjection { child, .. } | PhysicalPlan::KeyProjection { child, .. } => {
             est_rows(child)
         }
-        PhysicalPlan::DistinctUnion { est_rows: e, .. } => *e,
-        PhysicalPlan::HashAgg { est_rows: e, .. } | PhysicalPlan::StreamAgg { est_rows: e, .. } => {
-            *e
+        PhysicalPlan::DistinctUnion {
+            explain_meta: ExplainMeta { agg_est: e, .. },
+            ..
+        } => *e,
+        PhysicalPlan::HashAgg {
+            explain_meta: ExplainMeta { agg_est: e, .. },
+            ..
         }
-        PhysicalPlan::IndexJoin { est_rows: e, .. } => *e,
+        | PhysicalPlan::StreamAgg {
+            explain_meta: ExplainMeta { agg_est: e, .. },
+            ..
+        } => *e,
+        PhysicalPlan::IndexJoin {
+            explain_meta: ExplainMeta {
+                index_join_est: e, ..
+            },
+            ..
+        } => *e,
         // TiDB `PhysicalUnionScan` reuses its child's stats: the dirty rows it
         // merges in do not change the estimated cardinality (`1841.86` merge
         // under `UnionScan` in `index_merge_reader`).

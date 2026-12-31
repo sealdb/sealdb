@@ -729,22 +729,18 @@ fn push_through_agg(
     match plan {
         PhysicalPlan::HashAgg {
             explain_meta,
-            est_rows,
             child,
             pushed_partial,
         } => PhysicalPlan::HashAgg {
             explain_meta,
-            est_rows,
             pushed_partial,
             child: Box::new(predicate_push_down(*child, filter, is, current_db)),
         },
         PhysicalPlan::StreamAgg {
             explain_meta,
-            est_rows,
             child,
         } => PhysicalPlan::StreamAgg {
             explain_meta,
-            est_rows,
             child: Box::new(predicate_push_down(*child, filter, is, current_db)),
         },
         PhysicalPlan::Selection {
@@ -812,26 +808,25 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan, group_count: usize) -> Physica
     match plan {
         PhysicalPlan::HashAgg {
             explain_meta,
-            est_rows,
             child,
             pushed_partial,
         } => {
             let child = refresh_having_agg_est(*child, group_count);
-            let est_rows = agg_over_join_est(group_count, &child).unwrap_or(est_rows);
+            let est_rows = agg_over_join_est(group_count, &child).unwrap_or(explain_meta.agg_est);
             PhysicalPlan::HashAgg {
-                explain_meta,
-                est_rows,
+                explain_meta: ExplainMeta {
+                    agg_est: est_rows,
+                    ..explain_meta
+                },
                 pushed_partial,
                 child: Box::new(child),
             }
         }
         PhysicalPlan::StreamAgg {
             explain_meta,
-            est_rows,
             child,
         } => PhysicalPlan::StreamAgg {
             explain_meta,
-            est_rows,
             child: Box::new(refresh_having_agg_est(*child, group_count)),
         },
         PhysicalPlan::Selection {
@@ -922,8 +917,10 @@ fn set_agg_est(plan: PhysicalPlan, est: f64, group_count: usize) -> PhysicalPlan
         } => {
             let est = agg_over_join_est(group_count, &child).unwrap_or(est);
             PhysicalPlan::HashAgg {
-                explain_meta,
-                est_rows: est,
+                explain_meta: ExplainMeta {
+                    agg_est: est,
+                    ..explain_meta
+                },
                 child,
                 pushed_partial,
             }
@@ -933,8 +930,10 @@ fn set_agg_est(plan: PhysicalPlan, est: f64, group_count: usize) -> PhysicalPlan
             child,
             ..
         } => PhysicalPlan::StreamAgg {
-            explain_meta,
-            est_rows: est,
+            explain_meta: ExplainMeta {
+                agg_est: est,
+                ..explain_meta
+            },
             child,
         },
         PhysicalPlan::Selection {
@@ -978,12 +977,10 @@ fn set_reader_filtered_est(plan: PhysicalPlan, below_est: f64) -> PhysicalPlan {
     match plan {
         PhysicalPlan::HashAgg {
             explain_meta,
-            est_rows,
             child,
             pushed_partial,
         } => PhysicalPlan::HashAgg {
             explain_meta,
-            est_rows,
             pushed_partial,
             child: Box::new(set_reader_filtered_est(*child, below_est)),
         },
@@ -1259,10 +1256,10 @@ mod tests {
     #[test]
     fn agg_over_join_est_uses_structural_group_count() {
         let join = PhysicalPlan::IndexJoin {
-            est_rows: 100.0,
             outer: Box::new(PhysicalPlan::TableDual { row_count: 1 }),
             inner: Box::new(PhysicalPlan::TableDual { row_count: 1 }),
             explain_meta: crate::core::physical_plans::ExplainMeta {
+                index_join_est: 100.0,
                 info: Some("inner join".into()),
                 ..Default::default()
             },

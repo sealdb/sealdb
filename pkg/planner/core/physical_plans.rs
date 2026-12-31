@@ -118,6 +118,16 @@ pub struct ExplainMeta {
     /// `HashJoin.est_rows` / `MergeJoin.est_rows`); `None` falls back to the
     /// pseudo heuristics in `explain::est_rows`.
     pub join_est: Option<f64>,
+    /// Aggregate/distinct-union cardinality for `HashAgg`/`StreamAgg`/
+    /// `DistinctUnion` (formerly their `est_rows` fields).
+    pub agg_est: f64,
+    /// Cardinality of an `IndexJoin` node (formerly `IndexJoin.est_rows`).
+    pub index_join_est: f64,
+    /// Cardinality of a `UnionScan` node (formerly `UnionScan.est_rows`).
+    pub union_scan_est: f64,
+    /// Cardinality of a `NullAwareAntiJoin` node (formerly
+    /// `NullAwareAntiJoin.est_rows`).
+    pub null_aware_anti_join_est: f64,
     /// Rendered cop `Selection(Build)` info wrapped around an
     /// `IndexLookUpReader` index range scan; EXPLAIN-only. Formerly
     /// `IndexLookUpReader.selection_info`.
@@ -694,7 +704,6 @@ pub enum PhysicalPlan {
         /// (ADR-0014, AU-028).
         #[serde(skip)]
         explain_meta: ExplainMeta,
-        est_rows: f64,
         /// Partial aggregate pushed into one side of a join by
         /// `tidb_opt_agg_push_down`. EXPLAIN renders it normally, but execution
         /// folds it back into the final aggregate over the raw join rows because
@@ -708,7 +717,6 @@ pub enum PhysicalPlan {
         /// (ADR-0014, AU-028).
         #[serde(skip)]
         explain_meta: ExplainMeta,
-        est_rows: f64,
     },
     /// Left-deep hash join. `on` is skipped in explain JSON; `Cross` has no
     /// equality keys; `Semi`/`Anti` emit the left schema only.
@@ -782,7 +790,6 @@ pub enum PhysicalPlan {
     },
     /// Index nested-loop join (TiDB PhysicalIndexJoin). Outer listed first (Build).
     IndexJoin {
-        est_rows: f64,
         outer: Box<PhysicalPlan>,
         inner: Box<PhysicalPlan>,
         /// Structured EXPLAIN-only metadata (ADR-0014): `info` carries the
@@ -792,7 +799,6 @@ pub enum PhysicalPlan {
     },
     /// Dirty-read gather over snapshot + uncommitted writes (TiDB PhysicalUnionScan).
     UnionScan {
-        est_rows: f64,
         child: Box<PhysicalPlan>,
         /// Structured EXPLAIN-only metadata (ADR-0014): `info` carries the
         /// rendered filters (empty for a Build-side bare UnionScan).
@@ -809,7 +815,6 @@ pub enum PhysicalPlan {
     /// (`buildDistinct` over `LogicalUnionAll`). EXPLAIN prints `HashAgg` →
     /// child `Union`.
     DistinctUnion {
-        est_rows: f64,
         child: Box<PhysicalPlan>,
         /// Structured EXPLAIN-only metadata (ADR-0014).
         #[serde(skip)]
@@ -865,7 +870,6 @@ pub enum PhysicalPlan {
     /// `(a, b) != ALL (…)`. `left_outer` emits `probe row + bool` (anti left
     /// outer semi), otherwise only the matching probe rows (anti semi).
     NullAwareAntiJoin {
-        est_rows: f64,
         /// Emit `probe row + bool` instead of probe rows only.
         left_outer: bool,
         /// Emit only the boolean column (`SELECT (a,b) IN (…)` form).
@@ -1257,10 +1261,10 @@ impl PhysicalPlan {
         PhysicalPlan::HashAgg {
             child: Box::new(child),
             explain_meta: ExplainMeta {
+                agg_est: est_rows,
                 info: Some(info.into()),
                 ..Default::default()
             },
-            est_rows,
             pushed_partial: false,
         }
     }
@@ -1275,11 +1279,11 @@ impl PhysicalPlan {
         PhysicalPlan::HashAgg {
             child: Box::new(child),
             explain_meta: ExplainMeta {
+                agg_est: est_rows,
                 info: Some(info.into()),
                 cop_info: (!cop_info.is_empty()).then_some(cop_info),
                 ..Default::default()
             },
-            est_rows,
             pushed_partial: false,
         }
     }
@@ -1294,11 +1298,11 @@ impl PhysicalPlan {
         PhysicalPlan::StreamAgg {
             child: Box::new(child),
             explain_meta: ExplainMeta {
+                agg_est: est_rows,
                 info: Some(info.into()),
                 cop_info: (!cop_info.is_empty()).then_some(cop_info),
                 ..Default::default()
             },
-            est_rows,
         }
     }
 

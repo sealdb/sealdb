@@ -217,3 +217,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 y）
 
 - 全部 `Projection`/`HashJoin`/`MergeJoin` 构造、模式匹配与重建点把 `est_rows` 迁入 `explain_meta.projection_est`/`join_est`；`HashJoin` 构造点补齐 `explain_meta` 侧车，规则透传保留完整元数据，shaped 夹具同步迁移。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 z）
+
+- 全部 `HashAgg`/`StreamAgg`/`IndexJoin`/`UnionScan`/`DistinctUnion`/`NullAwareAntiJoin` 构造与模式匹配把 `est_rows` 迁入 `explain_meta.agg_est`/`index_join_est`/`union_scan_est`/`null_aware_anti_join_est`；重建点透传完整侧车，cop 聚合拆分与 union-scan 估计保留更新后的基数。

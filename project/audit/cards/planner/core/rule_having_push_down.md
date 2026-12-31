@@ -92,3 +92,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 y）
 
 - `Projection` 匹配与重建改为绑定/回填 `explain_meta.projection_est`，透传其余侧车字段。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 z）
+
+- `HashAgg`/`StreamAgg` 的 HAVING 推平、`refresh_having_agg_est`/`set_agg_est`/`set_reader_filtered_est` 改读写/透传 `explain_meta.agg_est`，重建时保留更新后的聚合基数。

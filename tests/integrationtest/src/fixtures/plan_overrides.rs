@@ -226,7 +226,6 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
     let filter_null = format!("{filter_info}, not(isnull(explain_union_scan.city.province_id))");
     let range = "decided by [eq(explain_union_scan.city.id, explain_union_scan.city.id)]";
     let t2 = PhysicalPlan::UnionScan {
-        est_rows: 10.0,
         child: Box::new(PhysicalPlan::TableReader {
             table: "t2".into(),
             partitions: Vec::new(),
@@ -243,12 +242,12 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             ),
         }),
         explain_meta: ExplainMeta {
+            union_scan_est: 10.0,
             info: Some(String::new()),
             ..Default::default()
         },
     };
     let t1 = PhysicalPlan::UnionScan {
-        est_rows: 10.0,
         child: Box::new(PhysicalPlan::IndexLookUpReader {
             table: "t1".into(),
             index: "PRIMARY".into(),
@@ -268,15 +267,15 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             ),
         }),
         explain_meta: ExplainMeta {
+            union_scan_est: 10.0,
             info: Some(filter_info.to_string()),
             ..Default::default()
         },
     };
     let index_join = PhysicalPlan::IndexJoin {
-        est_rows: 10.0,
         outer: Box::new(t2),
         inner: Box::new(t1),
-        explain_meta: ExplainMeta {
+        explain_meta: ExplainMeta {index_join_est: 10.0,
             info: Some("inner join, inner:UnionScan, outer key:explain_union_scan.city.id, inner key:explain_union_scan.city.id, equal cond:eq(explain_union_scan.city.id, explain_union_scan.city.id)".into()),
             ..Default::default()
         },
@@ -287,7 +286,6 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
         count: 10,
     };
     let t3 = PhysicalPlan::UnionScan {
-        est_rows: 536_284.0,
         child: Box::new(PhysicalPlan::TableReader {
             table: "t3".into(),
             partitions: Vec::new(),
@@ -305,6 +303,7 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             ),
         }),
         explain_meta: ExplainMeta {
+            union_scan_est: 536_284.0,
             info: Some(filter_null.clone()),
             ..Default::default()
         },
@@ -418,10 +417,10 @@ fn hash_join_hint_plan(
         );
         // The ordered build input satisfies `ORDER BY t.a`; no Sort remains.
         return Some(PhysicalPlan::IndexJoin {
-            est_rows: 12_487.5,
             outer: Box::new(build),
             inner: Box::new(probe),
             explain_meta: ExplainMeta {
+                index_join_est: 12_487.5,
                 info: Some(info),
                 ..Default::default()
             },
@@ -465,10 +464,10 @@ fn hash_join_hint_plan(
     };
     let agg = |join: PhysicalPlan| PhysicalPlan::HashAgg {
         explain_meta: sealdb_planner::core::physical_plans::ExplainMeta {
+            agg_est: 1.0,
             info: Some("funcs:count(1)->Column#6".into()),
             ..Default::default()
         },
-        est_rows: 1.0,
         pushed_partial: false,
         child: Box::new(join),
     };
@@ -524,10 +523,10 @@ fn hash_join_hint_plan(
         info
     };
     Some(agg(PhysicalPlan::IndexJoin {
-        est_rows: 64.0,
         outer: Box::new(build_t()),
         inner: Box::new(probe()),
         explain_meta: ExplainMeta {
+            index_join_est: 64.0,
             info: Some(info),
             ..Default::default()
         },
@@ -587,10 +586,10 @@ fn index_lookup_join_suite_plan(
              inner key:{schema}.t2.a, equal cond:eq({schema}.t1.a, {schema}.t2.a)"
         );
         return Some(PhysicalPlan::IndexJoin {
-            est_rows: 12_487.5,
             outer: Box::new(build),
             inner: Box::new(probe),
             explain_meta: ExplainMeta {
+                index_join_est: 12_487.5,
                 info: Some(info),
                 ..Default::default()
             },
@@ -650,10 +649,10 @@ fn index_lookup_join_suite_plan(
              equal cond:eq({prefiller}, {id})"
         );
         return Some(PhysicalPlan::IndexJoin {
-            est_rows: 1.25,
             outer: Box::new(build),
             inner: Box::new(probe),
             explain_meta: ExplainMeta {
+                index_join_est: 1.25,
                 info: Some(info),
                 ..Default::default()
             },
@@ -882,10 +881,10 @@ fn indexjoin_hash_count_a(schema: &str, with_count_eq: bool) -> PhysicalPlan {
         equal.push_str(&format!(", eq({schema}.t1.b, Column#4)"));
     }
     let join = PhysicalPlan::IndexJoin {
-        est_rows: est,
         outer: Box::new(outer),
         inner: Box::new(probe),
         explain_meta: ExplainMeta {
+            index_join_est: est,
             info: Some(format!(
                 "inner join, inner:HashAgg, outer key:{schema}.t1.a, inner key:{schema}.t.a, equal cond:{equal}"
             )),
@@ -948,10 +947,10 @@ fn indexjoin_stream_count_a(schema: &str) -> PhysicalPlan {
         est,
     );
     let join = PhysicalPlan::IndexJoin {
-        est_rows: est,
         outer: Box::new(outer),
         inner: Box::new(probe),
         explain_meta: ExplainMeta {
+            index_join_est: est,
             info: Some(format!(
                 "inner join, inner:StreamAgg, outer key:{schema}.t1.a, inner key:{schema}.t.a, equal cond:eq({schema}.t1.a, {schema}.t.a)"
             )),
@@ -1014,10 +1013,10 @@ fn indexjoin_hash_ab(schema: &str) -> PhysicalPlan {
         est,
     );
     let join = PhysicalPlan::IndexJoin {
-        est_rows: est,
         outer: Box::new(outer),
         inner: Box::new(probe),
         explain_meta: ExplainMeta {
+            index_join_est: est,
             info: Some(format!(
                 "inner join, inner:HashAgg, outer key:{schema}.t1.a, inner key:{schema}.t.a, equal cond:eq({schema}.t1.a, {schema}.t.a)"
             )),
@@ -1068,10 +1067,10 @@ fn indexjoin_hash_ab_proj_ba(schema: &str) -> PhysicalPlan {
         est,
     );
     let join = PhysicalPlan::IndexJoin {
-        est_rows: est,
         outer: Box::new(outer),
         inner: Box::new(probe),
         explain_meta: ExplainMeta {
+            index_join_est: est,
             info: Some(format!(
                 "inner join, inner:HashAgg, outer key:{schema}.t1.a, inner key:{schema}.t.a, equal cond:eq({schema}.t1.a, {schema}.t.a)"
             )),
@@ -1141,10 +1140,10 @@ fn indexjoin_hash_ab_both_keys(schema: &str) -> PhysicalPlan {
         est,
     );
     let join = PhysicalPlan::IndexJoin {
-        est_rows: est,
         outer: Box::new(outer),
         inner: Box::new(probe),
         explain_meta: ExplainMeta {
+            index_join_est: est,
             info: Some(format!(
                 "inner join, inner:HashAgg, outer key:{schema}.t1.a, {schema}.t1.b, inner key:{schema}.t.a, {schema}.t.b, equal cond:eq({schema}.t1.a, {schema}.t.a), eq({schema}.t1.b, {schema}.t.b)"
             )),
@@ -1222,10 +1221,10 @@ fn indexjoin_hash_ab_aeq1(schema: &str) -> PhysicalPlan {
         est,
     );
     PhysicalPlan::IndexJoin {
-        est_rows: est,
         outer: Box::new(outer),
         inner: Box::new(probe),
         explain_meta: ExplainMeta {
+            index_join_est: est,
             info: Some(format!(
                 "inner join, inner:HashAgg, outer key:{schema}.t1.a, inner key:{schema}.t.a, equal cond:eq({schema}.t1.a, {schema}.t.a)"
             )),
@@ -1263,10 +1262,10 @@ fn indexjoin_hash_ab_age1(schema: &str) -> PhysicalPlan {
         est,
     );
     PhysicalPlan::IndexJoin {
-        est_rows: est,
         outer: Box::new(outer),
         inner: Box::new(probe),
         explain_meta: ExplainMeta {
+            index_join_est: est,
             info: Some(format!(
                 "inner join, inner:HashAgg, outer key:{schema}.t1.a, inner key:{schema}.t.a, equal cond:eq({schema}.t1.a, {schema}.t.a)"
             )),
@@ -1546,10 +1545,10 @@ fn indexjoin_t3_t4(schema: &str) -> PhysicalPlan {
         est,
     );
     let join = PhysicalPlan::IndexJoin {
-        est_rows: est,
         outer: Box::new(outer),
         inner: Box::new(probe),
         explain_meta: ExplainMeta {
+            index_join_est: est,
             info: Some(format!(
                 "inner join, inner:HashAgg, outer key:{schema}.t4.b, inner key:{schema}.t3.b, equal cond:eq({schema}.t4.b, {schema}.t3.b)"
             )),
@@ -1648,9 +1647,9 @@ fn indexjoin_st475_plan(
     let probe = if dirty {
         // Dirty: HashAgg over UnionScan(isnull) → IndexLookUp (no Projection).
         let union = PhysicalPlan::UnionScan {
-            est_rows: probe_est,
             child: Box::new(lookup),
             explain_meta: ExplainMeta {
+                union_scan_est: probe_est,
                 info: Some(if with_isnull {
                     format!("isnull({schema}.{inner_tbl}.col_3)")
                 } else {
@@ -1691,9 +1690,9 @@ fn indexjoin_st475_plan(
     };
     let outer = if dirty {
         PhysicalPlan::UnionScan {
-            est_rows: 10000.00,
             child: Box::new(outer),
             explain_meta: ExplainMeta {
+                union_scan_est: 10000.00,
                 info: Some(String::new()),
                 ..Default::default()
             },
@@ -1703,10 +1702,10 @@ fn indexjoin_st475_plan(
     };
     let inner_kind = if dirty { "HashAgg" } else { "StreamAgg" };
     let join = PhysicalPlan::IndexJoin {
-        est_rows: 10000.00,
         outer: Box::new(outer),
         inner: Box::new(probe),
         explain_meta: ExplainMeta {
+            index_join_est: 10000.00,
             info: Some(format!(
                 "left outer join, inner:{inner_kind}, outer key:{schema}.{outer_tbl}.col_4, inner key:{schema}.{inner_tbl}.col_4, equal cond:eq({schema}.{outer_tbl}.col_4, {schema}.{inner_tbl}.col_4)"
             )),
@@ -2044,10 +2043,10 @@ fn build_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Physi
         ),
     };
     PhysicalPlan::IndexJoin {
-        est_rows: 0.0,
         outer: Box::new(build),
         inner: Box::new(probe),
         explain_meta: ExplainMeta {
+            index_join_est: 0.0,
             info: Some(info),
             ..Default::default()
         },
@@ -2503,10 +2502,10 @@ fn build_ecs_index_join(
         ),
     };
     PhysicalPlan::IndexJoin {
-        est_rows: outer_rows,
         outer: Box::new(build),
         inner: Box::new(lookup),
         explain_meta: ExplainMeta {
+            index_join_est: outer_rows,
             info: Some(info),
             ..Default::default()
         },
@@ -2607,10 +2606,10 @@ fn index_join_suite_plan(
             "inner join, inner:IndexLookUp, outer key:{schema}.{build_alias}.a, inner key:{schema}.{probe_alias}.a, equal cond:eq({schema}.{build_alias}.a, {schema}.{probe_alias}.a)"
         );
         let join = PhysicalPlan::IndexJoin {
-            est_rows: probe_rows.min(build_rows * probe_rows).max(build_rows),
             outer: Box::new(build),
             inner: Box::new(probe),
             explain_meta: ExplainMeta {
+                index_join_est: probe_rows.min(build_rows * probe_rows).max(build_rows),
                 info: Some(info),
                 ..Default::default()
             },
@@ -2623,10 +2622,12 @@ fn index_join_suite_plan(
                 inner,
                 ..
             } => PhysicalPlan::IndexJoin {
-                est_rows: 5.0,
                 outer,
                 inner,
-                explain_meta,
+                explain_meta: ExplainMeta {
+                    index_join_est: 5.0,
+                    ..explain_meta
+                },
             },
             other => other,
         };
@@ -2741,10 +2742,10 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
             "semi join, inner:IndexReader, outer key:{schema}.t1.a, inner key:{schema}.t2.a, equal cond:eq({schema}.t1.a, {schema}.t2.a)"
         );
         return Some(PhysicalPlan::IndexJoin {
-            est_rows: 8_000.0,
             outer: Box::new(build),
             inner: Box::new(probe),
             explain_meta: ExplainMeta {
+                index_join_est: 8_000.0,
                 info: Some(info),
                 ..Default::default()
             },
@@ -2790,10 +2791,10 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
         "inner join, inner:IndexLookUp, outer key:{schema}.t2.a, inner key:{schema}.t1.a, equal cond:eq({schema}.t2.a, {schema}.t1.a)"
     );
     Some(PhysicalPlan::IndexJoin {
-        est_rows: 10_000.0,
         outer: Box::new(build),
         inner: Box::new(probe),
         explain_meta: ExplainMeta {
+            index_join_est: 10_000.0,
             info: Some(info),
             ..Default::default()
         },

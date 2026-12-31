@@ -207,3 +207,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 y）
 
 - `est_rows_inner` 的 `HashJoin`/`MergeJoin` 估算覆写改读 `explain_meta.join_est`，`Projection` 逻辑基数覆写改读 `explain_meta.projection_est`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 z）
+
+- `est_rows_inner` 的 `HashAgg`/`StreamAgg`/`DistinctUnion`/`IndexJoin`/`UnionScan`/`NullAwareAntiJoin` 分支改读 `explain_meta.agg_est`/`index_join_est`/`union_scan_est`/`null_aware_anti_join_est`；`stream_parent` 的 cop 聚合基数改读 `explain_meta.agg_est`。

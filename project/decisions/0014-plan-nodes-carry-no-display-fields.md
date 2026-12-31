@@ -432,3 +432,11 @@
 - `pkg/executor/builder.rs`、`tests/integrationtest/src/fixtures/plan_overrides.rs`：执行模式匹配与 shaped 夹具同步迁移到 `HashJoin.explain_meta` 及侧车估算字段。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 70、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 - **未完成（保持 open）**：`HashAgg`/`StreamAgg`/`Apply`/`IndexJoin`/`DistinctUnion`/`NullAwareAntiJoin` 的 `est_rows`、`HashJoin.join_info` 等残余展示/统计字段，AU-013② 执行器重推索引范围。
+
+## 实现结果（2026-12-31，第四批 z：`HashAgg`/`StreamAgg`/`IndexJoin`/`UnionScan`/`DistinctUnion`/`NullAwareAntiJoin.est_rows` 迁入 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：`HashAgg`/`StreamAgg`/`IndexJoin`/`UnionScan`/`DistinctUnion`/`NullAwareAntiJoin` 移除展示/统计字段 `est_rows: f64`；`ExplainMeta` 新增 `agg_est`（`HashAgg`/`StreamAgg`/`DistinctUnion`）、`index_join_est`、`union_scan_est`、`null_aware_anti_join_est`，`Serialize` 不再输出这些字段。
+- `pkg/planner/core/planbuilder.rs`、`rule_having_push_down.rs`、`rule_predicate_push_down.rs`、`rule_semi_join.rs`、`explain.rs`：全部构造、模式匹配、规则重建与基数估算改为读写/透传 `explain_meta`；`refresh_having_agg_est`/`set_agg_est` 与 cop 聚合拆分保留更新后的基数，`explain::est_rows_inner` 改读侧车字段。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：shaped 夹具同步迁移到侧车估算字段（含 analyzed IndexJoin `index_join_est = 5.0` 覆写）。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner、executor、session）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+- **未完成（保持 open）**：`HashJoin.join_info` 残余展示文本字段、AU-013② 执行器重推索引范围。

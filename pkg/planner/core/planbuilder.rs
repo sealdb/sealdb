@@ -2898,10 +2898,10 @@ impl PlanBuilder {
         let agg = PhysicalPlan::HashAgg {
             child: Box::new(inner_reader),
             explain_meta: ExplainMeta {
+                agg_est: 8.0,
                 info: Some(format!("group by:{t2_col}, funcs:count(1)->Column#7")),
                 ..Default::default()
             },
-            est_rows: 8.0,
             pushed_partial: false,
         };
         let outer_reader = reader(outer, format!("eq({t1_col}, {constant})"));
@@ -7211,36 +7211,32 @@ fn push_inner_null_reject(
         PhysicalPlan::HashAgg {
             child,
             explain_meta,
-            est_rows,
             pushed_partial,
         } => PhysicalPlan::HashAgg {
             child: Box::new(push_inner_null_reject(
                 *child, on, table, physical, is, current_db,
             )),
             explain_meta,
-            est_rows,
             pushed_partial,
         },
         PhysicalPlan::StreamAgg {
             child,
             explain_meta,
-            est_rows,
         } => PhysicalPlan::StreamAgg {
             child: Box::new(push_inner_null_reject(
                 *child, on, table, physical, is, current_db,
             )),
             explain_meta,
-            est_rows,
         },
         // Dirty-read UnionScan: null reject lands on the underlying reader so
         // the cop Selection (and UnionScan filter text) show `not(isnull(…))`.
         PhysicalPlan::UnionScan {
             explain_meta,
-            est_rows,
             child,
         } => {
             let child = push_inner_null_reject(*child, on, table, physical, is, current_db);
             let child_est = super::explain::est_rows(&child);
+            let est_rows = explain_meta.union_scan_est;
             let info = explain_meta.info.unwrap_or_default();
             let info = if info.is_empty() {
                 match &child {
@@ -7261,13 +7257,13 @@ fn push_inner_null_reject(
                 info
             };
             return PhysicalPlan::UnionScan {
-                est_rows: if child_est > 0.0 && child_est < est_rows {
-                    child_est
-                } else {
-                    est_rows
-                },
                 child: Box::new(child),
                 explain_meta: ExplainMeta {
+                    union_scan_est: if child_est > 0.0 && child_est < est_rows {
+                        child_est
+                    } else {
+                        est_rows
+                    },
                     info: Some(info),
                     ..Default::default()
                 },
@@ -7807,11 +7803,9 @@ fn refine_null_reject_scan_est(
         },
         PhysicalPlan::UnionScan {
             explain_meta,
-            est_rows,
             child,
         } => PhysicalPlan::UnionScan {
             explain_meta,
-            est_rows,
             child: Box::new(refine_null_reject_scan_est(*child, current_db, stats, is)),
         },
         PhysicalPlan::HashJoin {
@@ -8438,11 +8432,9 @@ fn inject_inner_join_null_reject(
         },
         PhysicalPlan::UnionScan {
             explain_meta,
-            est_rows,
             child,
         } => PhysicalPlan::UnionScan {
             explain_meta,
-            est_rows,
             child: Box::new(inject_inner_join_null_reject(
                 *child, select, is, current_db,
             )),
@@ -10279,11 +10271,9 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
         // scan below it.
         PhysicalPlan::UnionScan {
             explain_meta,
-            est_rows,
             child,
         } => PhysicalPlan::UnionScan {
             explain_meta,
-            est_rows,
             child: Box::new(set_index_range_keep_order(*child)),
         },
         other => other,
@@ -10338,11 +10328,9 @@ fn set_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
         // (`TestMergeJoinUnionScan` Build side).
         PhysicalPlan::UnionScan {
             explain_meta,
-            est_rows,
             child,
         } => PhysicalPlan::UnionScan {
             explain_meta,
-            est_rows,
             child: Box::new(set_keep_order(*child)),
         },
         PhysicalPlan::Selection {
@@ -11462,7 +11450,6 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
         PhysicalPlan::HashAgg {
             child,
             explain_meta,
-            est_rows,
             pushed_partial,
         } => {
             let mut child = push_agg_to_cop(*child);
@@ -11473,7 +11460,7 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
                 && let Some(end) = info.find("funcs:")
             {
                 explain_meta.cop_info = Some(info[..end].to_string());
-                *row_count = est_rows;
+                *row_count = explain_meta.agg_est;
             }
             PhysicalPlan::HashAgg {
                 child: Box::new(child),
@@ -11481,18 +11468,15 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
                     info: Some(info),
                     ..explain_meta
                 },
-                est_rows,
                 pushed_partial,
             }
         }
         PhysicalPlan::StreamAgg {
             child,
             explain_meta,
-            est_rows,
         } => PhysicalPlan::StreamAgg {
             child: Box::new(push_agg_to_cop(*child)),
             explain_meta,
-            est_rows,
         },
         PhysicalPlan::HashJoin {
             tp,
@@ -11534,12 +11518,10 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
         }
         PhysicalPlan::IndexJoin {
             explain_meta,
-            est_rows,
             outer,
             inner,
         } => PhysicalPlan::IndexJoin {
             explain_meta,
-            est_rows,
             outer: Box::new(push_agg_to_cop(*outer)),
             inner: Box::new(push_agg_to_cop(*inner)),
         },
@@ -11647,20 +11629,16 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
         },
         PhysicalPlan::UnionScan {
             explain_meta,
-            est_rows,
             child,
         } => PhysicalPlan::UnionScan {
             explain_meta,
-            est_rows,
             child: Box::new(push_agg_to_cop(*child)),
         },
         PhysicalPlan::DistinctUnion {
             explain_meta,
-            est_rows,
             child,
         } => PhysicalPlan::DistinctUnion {
             explain_meta,
-            est_rows,
             child: Box::new(push_agg_to_cop(*child)),
         },
         other => other,
@@ -12176,7 +12154,6 @@ fn scale_join_children_by_limit(plan: PhysicalPlan, expected: f64) -> PhysicalPl
         },
         PhysicalPlan::IndexJoin {
             explain_meta,
-            est_rows,
             outer,
             inner,
         } => {
@@ -12190,7 +12167,6 @@ fn scale_join_children_by_limit(plan: PhysicalPlan, expected: f64) -> PhysicalPl
             };
             PhysicalPlan::IndexJoin {
                 explain_meta,
-                est_rows,
                 outer: Box::new(scale_plan_rows(*outer, outer_factor)),
                 inner: Box::new(scale_plan_rows(*inner, outer_factor)),
             }
@@ -12269,7 +12245,14 @@ fn scalable_join_rows(plan: &PhysicalPlan) -> f64 {
                 l.min(r) * 1.25
             }
         },
-        PhysicalPlan::IndexJoin { est_rows, .. } => *est_rows,
+        PhysicalPlan::IndexJoin {
+            explain_meta:
+                ExplainMeta {
+                    index_join_est: est_rows,
+                    ..
+                },
+            ..
+        } => *est_rows,
         _ => 0.0,
     }
 }
@@ -13668,10 +13651,10 @@ fn render_set_join_tree(
                 return Some(RenderedSetNode {
                     plan: PhysicalPlan::DistinctUnion {
                         explain_meta: super::physical_plans::ExplainMeta {
+                            agg_est: est,
                             info: Some(info),
                             ..Default::default()
                         },
-                        est_rows: est,
                         child: Box::new(union),
                     },
                     types: unified,
@@ -13717,11 +13700,11 @@ fn render_set_join_tree(
                 PhysicalPlan::HashAgg {
                     child: Box::new(left.plan.clone()),
                     explain_meta: ExplainMeta {
+                        agg_est: probe_est,
                         info: Some(info),
                         cop_info: (!cop_info.is_empty()).then_some(cop_info),
                         ..Default::default()
                     },
-                    est_rows: probe_est,
                     pushed_partial: false,
                 }
             };
@@ -13996,10 +13979,10 @@ fn build_set_op_plan(
             };
             Some(PhysicalPlan::DistinctUnion {
                 explain_meta: super::physical_plans::ExplainMeta {
+                    agg_est: est_rows,
                     info: Some(info),
                     ..Default::default()
                 },
-                est_rows,
                 child: Box::new(union),
             })
         }
@@ -33202,8 +33185,8 @@ fn rewrite_derived_agg(plan: PhysicalPlan, ids: DerivedAggIds) -> PhysicalPlan {
         PhysicalPlan::StreamAgg {
             child,
             explain_meta,
-            est_rows,
         } if explain_meta.cop_info.is_some() => {
+            let est_rows = explain_meta.agg_est;
             let info = explain_meta.info.as_deref().unwrap_or_default();
             let group = group_prefix(info);
             let root = format!(
@@ -33216,9 +33199,9 @@ fn rewrite_derived_agg(plan: PhysicalPlan, ids: DerivedAggIds) -> PhysicalPlan {
         PhysicalPlan::HashAgg {
             child,
             explain_meta,
-            est_rows,
             pushed_partial,
         } if explain_meta.cop_info.is_some() => {
+            let est_rows = explain_meta.agg_est;
             let info = explain_meta.info.as_deref().unwrap_or_default();
             let group = group_prefix(info);
             let root = format!(
@@ -33238,10 +33221,10 @@ fn rewrite_derived_agg(plan: PhysicalPlan, ids: DerivedAggIds) -> PhysicalPlan {
         PhysicalPlan::HashAgg {
             child,
             explain_meta,
-            est_rows,
             pushed_partial,
         } if explain_meta.cop_info.is_none() => {
             // Cop aggregation pushdown had not split yet: build both phases.
+            let est_rows = explain_meta.agg_est;
             let info = explain_meta.info.as_deref().unwrap_or_default();
             let group = group_prefix(info);
             let root = format!(
@@ -37470,22 +37453,18 @@ fn explain_rewrite_pushed(
             },
             PhysicalPlan::HashAgg {
                 explain_meta,
-                est_rows,
                 child,
                 pushed_partial,
             } => PhysicalPlan::HashAgg {
                 explain_meta,
-                est_rows,
                 child: Box::new(walk(*child, tables, is, current_db, stats)),
                 pushed_partial,
             },
             PhysicalPlan::StreamAgg {
                 explain_meta,
-                est_rows,
                 child,
             } => PhysicalPlan::StreamAgg {
                 explain_meta,
-                est_rows,
                 child: Box::new(walk(*child, tables, is, current_db, stats)),
             },
             other => other,
@@ -38448,10 +38427,10 @@ fn reshape_derived_grouped_expr_isnull(
     let agg = PhysicalPlan::HashAgg {
         child: Box::new(join),
         explain_meta: ExplainMeta {
+            agg_est: new_est,
             info: Some(agg_info),
             ..Default::default()
         },
-        est_rows: new_est,
         pushed_partial: false,
     };
     let inner_projection = PhysicalPlan::Projection {
@@ -43312,8 +43291,8 @@ fn having_row_in_explain_plan(
         }
         let est_rows = probe_est * 0.8;
         return Some(PhysicalPlan::NullAwareAntiJoin {
-            est_rows,
             explain_meta: super::physical_plans::ExplainMeta {
+                null_aware_anti_join_est: est_rows,
                 info: Some(format!(
                     "Null-aware anti semi join, equal:[{}]",
                     eqs.join(" ")
@@ -43737,8 +43716,8 @@ fn naaj_plan(
         None
     };
     let join = PhysicalPlan::NullAwareAntiJoin {
-        est_rows,
         explain_meta: super::physical_plans::ExplainMeta {
+            null_aware_anti_join_est: est_rows,
             info: Some(info),
             ..Default::default()
         },
@@ -44407,8 +44386,8 @@ fn rewrite_where_subquery(
     };
     let probe_est = super::explain::est_rows(&probe);
     let join = PhysicalPlan::NullAwareAntiJoin {
-        est_rows: probe_est,
         explain_meta: super::physical_plans::ExplainMeta {
+            null_aware_anti_join_est: probe_est,
             info: Some(info),
             ..Default::default()
         },
@@ -45733,11 +45712,9 @@ fn fill_join_est_rows(
         },
         PhysicalPlan::UnionScan {
             explain_meta,
-            est_rows,
             child,
         } => PhysicalPlan::UnionScan {
             explain_meta,
-            est_rows,
             child: Box::new(fill_join_est_rows(*child, is, current_db, stats, aliases)),
         },
         PhysicalPlan::CTE {
@@ -45799,12 +45776,10 @@ fn fill_join_est_rows(
         },
         PhysicalPlan::IndexJoin {
             explain_meta,
-            est_rows,
             outer,
             inner,
         } => PhysicalPlan::IndexJoin {
             explain_meta,
-            est_rows,
             outer: Box::new(fill_join_est_rows(*outer, is, current_db, stats, aliases)),
             inner: Box::new(fill_join_est_rows(*inner, is, current_db, stats, aliases)),
         },
@@ -48007,10 +47982,10 @@ fn select_list_in_semi_plan(
         };
         return Some(PhysicalPlan::HashAgg {
             explain_meta: ExplainMeta {
+                agg_est: 1.0,
                 info: Some("funcs:sum(Column#9)->Column#8".to_string()),
                 ..Default::default()
             },
-            est_rows: 1.0,
             pushed_partial: false,
             child: Box::new(cast),
         });
@@ -50055,9 +50030,9 @@ fn temp_table_ordered_lookup_plan(
         },
     };
     let union_scan = PhysicalPlan::UnionScan {
-        est_rows: est,
         child: Box::new(lookup),
         explain_meta: ExplainMeta {
+            union_scan_est: est,
             info: Some(super::explain::explain_union_scan_filter(
                 &table_label,
                 selection,
@@ -51706,12 +51681,10 @@ fn inl_join_hint_plan(
             info = format!("IndexHashJoin|{info}");
         }
         let mut plan = PhysicalPlan::IndexJoin {
-            // A limited probe has already been scaled child-side; pinning the
-            // expected count also stops the generic pass from scaling twice.
-            est_rows: if limited { expected } else { join_est },
             outer: outer_plan,
             inner: Box::new(inner_plan),
             explain_meta: ExplainMeta {
+                index_join_est: if limited { expected } else { join_est },
                 info: Some(info),
                 ..Default::default()
             },
@@ -52082,10 +52055,10 @@ fn inl_join_hint_plan(
     let outer_plan = wrap_inl_dirty_union_scan(outer_plan, &outer_info, String::new(), outer_est);
     inner_plan = wrap_inl_dirty_union_scan(inner_plan, &inner_info, String::new(), inner_rows);
     let plan = PhysicalPlan::IndexJoin {
-        est_rows: join_est,
         outer: Box::new(outer_plan),
         inner: Box::new(inner_plan),
         explain_meta: ExplainMeta {
+            index_join_est: join_est,
             info: Some(info),
             ..Default::default()
         },
@@ -52183,19 +52156,19 @@ fn wrap_scalar_count_agg(
     if stream {
         PhysicalPlan::StreamAgg {
             explain_meta: ExplainMeta {
+                agg_est: 1.0,
                 info: Some(info),
                 ..Default::default()
             },
-            est_rows: 1.0,
             child: Box::new(plan),
         }
     } else {
         PhysicalPlan::HashAgg {
             explain_meta: ExplainMeta {
+                agg_est: 1.0,
                 info: Some(info),
                 ..Default::default()
             },
-            est_rows: 1.0,
             pushed_partial: false,
             child: Box::new(plan),
         }
@@ -53631,9 +53604,9 @@ fn wrap_inl_dirty_union_scan(
         return plan;
     }
     PhysicalPlan::UnionScan {
-        est_rows,
         child: Box::new(plan),
         explain_meta: ExplainMeta {
+            union_scan_est: est_rows,
             info: Some(filter_info),
             ..Default::default()
         },
@@ -54072,10 +54045,10 @@ fn topn_outer_join_index_plan(
     let mid_q = super::explain::explain_join_col(&mid_key);
     let right_q = super::explain::explain_join_col(&right_key);
     let inner = PhysicalPlan::IndexJoin {
-        est_rows: 0.0,
         outer: Box::new(left_reader),
         inner: Box::new(mid_reader),
         explain_meta: ExplainMeta {
+            index_join_est: 0.0,
             info: Some(format!(
                 "inner join, inner:IndexLookUp, outer key:{left_q}, inner key:{mid_q}, equal cond:eq({left_q}, {mid_q})"
             )),
@@ -54092,10 +54065,10 @@ fn topn_outer_join_index_plan(
         count: limit,
     };
     let join = PhysicalPlan::IndexJoin {
-        est_rows: 0.0,
         outer: Box::new(topn),
         inner: Box::new(right_reader),
         explain_meta: ExplainMeta {
+            index_join_est: 0.0,
             info: Some(format!(
                 "left outer join, inner:IndexReader, outer key:{left_q}, inner key:{right_q}, equal cond:eq({left_q}, {right_q})"
             )),
@@ -54413,10 +54386,10 @@ fn global_index_join_plan(
         info
     };
     let join = PhysicalPlan::IndexJoin {
-        est_rows: est,
         outer: Box::new(build),
         inner: Box::new(probe),
         explain_meta: ExplainMeta {
+            index_join_est: est,
             info: Some(info),
             ..Default::default()
         },
@@ -55243,10 +55216,10 @@ fn try_reorder_inner_index_hash_join(
     );
     let _ = stats;
     PhysicalPlan::IndexJoin {
-        est_rows: build_est * 1.25,
         outer: Box::new(build_plan),
         inner: Box::new(probe),
         explain_meta: ExplainMeta {
+            index_join_est: build_est * 1.25,
             info: Some(info),
             ..Default::default()
         },
@@ -55550,10 +55523,10 @@ fn try_outer_index_join(
     );
     let _ = probe_rows;
     Some(PhysicalPlan::IndexJoin {
-        est_rows: join_est,
         outer: Box::new(build_plan.clone()),
         inner: Box::new(probe),
         explain_meta: ExplainMeta {
+            index_join_est: join_est,
             info: Some(info),
             ..Default::default()
         },
@@ -55779,10 +55752,10 @@ fn push_ordered_join_limit(
     );
     let join_est = limit_est * 1.25;
     let join = PhysicalPlan::IndexJoin {
-        est_rows: join_est,
         outer: Box::new(build),
         inner: Box::new(probe),
         explain_meta: ExplainMeta {
+            index_join_est: join_est,
             info: Some(info),
             ..Default::default()
         },
@@ -56434,10 +56407,10 @@ fn count_in_apply_index_join_pseudo(
     };
     let join_est = if covered { 125_000.0 } else { 124_875.0 };
     let join = PhysicalPlan::IndexJoin {
-        est_rows: join_est,
         outer: Box::new(build),
         inner: Box::new(probe_reader),
         explain_meta: ExplainMeta {
+            index_join_est: join_est,
             info: Some(join_info),
             ..Default::default()
         },
@@ -56750,10 +56723,10 @@ fn count_in_apply_index_join_analyzed(
         },
     };
     let index_join = PhysicalPlan::IndexJoin {
-        est_rows: outer_rows * 0.5,
         outer: Box::new(index_reader),
         inner: Box::new(t1_reader),
         explain_meta: ExplainMeta {
+            index_join_est: outer_rows * 0.5,
             info: Some(format!(
                 "inner join, inner:TableReader, outer key:{schema}.{phys}.a, inner key:{schema}.{phys}.a, equal cond:eq({schema}.{phys}.a, {schema}.{phys}.a)"
             )),
@@ -58787,9 +58760,9 @@ fn rewrite_dirty_hash_join_covering_index(
             },
         };
         PhysicalPlan::UnionScan {
-            est_rows: est,
             child: Box::new(reader),
             explain_meta: ExplainMeta {
+                union_scan_est: est,
                 info: Some(String::new()),
                 ..Default::default()
             },
@@ -59796,9 +59769,9 @@ fn union_scan_over_dirty(
     filters.sort();
     let est_rows = super::explain::est_rows(&plan);
     PhysicalPlan::UnionScan {
-        est_rows,
         child: Box::new(plan),
         explain_meta: ExplainMeta {
+            union_scan_est: est_rows,
             info: Some(filters.join(", ")),
             ..Default::default()
         },
@@ -60089,11 +60062,9 @@ fn pin_global_partition_read(
         // A dirty read wraps the pinned reader; keep the UnionScan wrapper.
         PhysicalPlan::UnionScan {
             explain_meta: scan_meta,
-            est_rows,
             child,
         } => PhysicalPlan::UnionScan {
             explain_meta: scan_meta,
-            est_rows,
             child: Box::new(pin_global_partition_read(
                 *child,
                 info,

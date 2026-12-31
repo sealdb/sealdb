@@ -246,3 +246,8 @@
 
 - `Projection`/`HashJoin`/`MergeJoin` 移除展示/统计字段 `est_rows: Option<f64>`；`ExplainMeta` 新增 `projection_est` 与 `join_est`，`HashJoin` 补齐 `#[serde(skip)] explain_meta`，`Serialize` 不再输出这些字段。
 - 全部构造、模式匹配、规则重建与 EXPLAIN 基数覆写改读/透传 `explain_meta.projection_est`/`join_est`；shaped 夹具与执行器 `HashJoin` 模式同步迁移。
+
+### 第四批 z：`HashAgg`/`StreamAgg`/`IndexJoin`/`UnionScan`/`DistinctUnion`/`NullAwareAntiJoin.est_rows` 迁入 `ExplainMeta`（2026-12-31）
+
+- 六个变体移除 `est_rows: f64`；`ExplainMeta` 新增 `agg_est: f64`（`HashAgg`/`StreamAgg`/`DistinctUnion`）、`index_join_est: f64`、`union_scan_est: f64`、`null_aware_anti_join_est: f64`，`Serialize` 不再暴露这些字段。
+- `hash_agg`/`hash_agg_cop`/`stream_agg` 构造函数与全部规则/EXPLAIN 匹配改为侧车读写，保留原基数估算语义。

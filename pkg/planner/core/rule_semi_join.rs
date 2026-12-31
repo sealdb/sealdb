@@ -139,22 +139,18 @@ pub fn rewrite_semi_join_ctx(
         PhysicalPlan::HashAgg {
             child,
             explain_meta,
-            est_rows,
             pushed_partial,
         } => PhysicalPlan::HashAgg {
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
             explain_meta,
-            est_rows,
             pushed_partial,
         },
         PhysicalPlan::StreamAgg {
             child,
             explain_meta,
-            est_rows,
         } => PhysicalPlan::StreamAgg {
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
             explain_meta,
-            est_rows,
         },
         PhysicalPlan::Window {
             explain_meta,
@@ -204,12 +200,10 @@ pub fn rewrite_semi_join_ctx(
         },
         PhysicalPlan::IndexJoin {
             explain_meta,
-            est_rows,
             outer,
             inner,
         } => PhysicalPlan::IndexJoin {
             explain_meta,
-            est_rows,
             outer: Box::new(rewrite_semi_join_ctx(*outer, is, current_db, stats)),
             inner: Box::new(rewrite_semi_join_ctx(*inner, is, current_db, stats)),
         },
@@ -222,11 +216,9 @@ pub fn rewrite_semi_join_ctx(
         },
         PhysicalPlan::DistinctUnion {
             explain_meta,
-            est_rows,
             child,
         } => PhysicalPlan::DistinctUnion {
             explain_meta,
-            est_rows,
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
         },
         PhysicalPlan::CTE {
@@ -607,7 +599,6 @@ fn null_aware_anti_from_spec(
     };
     let est_rows = super::explain::est_rows(&probe) * 0.8;
     Some(PhysicalPlan::NullAwareAntiJoin {
-        est_rows,
         left_outer: false,
         bool_only: false,
         null_aware: true,
@@ -621,6 +612,7 @@ fn null_aware_anti_from_spec(
         probe: Box::new(probe),
         build: Box::new(build),
         explain_meta: super::physical_plans::ExplainMeta {
+            null_aware_anti_join_est: est_rows,
             info: Some(info),
             ..Default::default()
         },
@@ -3706,33 +3698,27 @@ pub fn rewrite_semi_join_agg(
         PhysicalPlan::HashAgg {
             child,
             explain_meta,
-            est_rows,
             pushed_partial,
         } => PhysicalPlan::HashAgg {
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
             explain_meta,
-            est_rows,
             pushed_partial,
         },
         PhysicalPlan::IndexJoin {
             explain_meta,
-            est_rows,
             outer,
             inner,
         } => PhysicalPlan::IndexJoin {
             explain_meta,
-            est_rows,
             outer: Box::new(rewrite_semi_join_agg(*outer, is, current_db, stats)),
             inner: Box::new(rewrite_semi_join_agg(*inner, is, current_db, stats)),
         },
         PhysicalPlan::StreamAgg {
             child,
             explain_meta,
-            est_rows,
         } => PhysicalPlan::StreamAgg {
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
             explain_meta,
-            est_rows,
         },
         PhysicalPlan::Window {
             explain_meta,
@@ -3760,11 +3746,9 @@ pub fn rewrite_semi_join_agg(
         },
         PhysicalPlan::DistinctUnion {
             explain_meta,
-            est_rows,
             child,
         } => PhysicalPlan::DistinctUnion {
             explain_meta,
-            est_rows,
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
         },
         PhysicalPlan::CTE {
