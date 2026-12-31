@@ -6704,3 +6704,13 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
 - **验证**：`cargo test -p sealdb-planner --lib` → 69 passed；`cargo test --workspace --exclude sealdb-integrationtest`、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`python3 project/scripts/audit_gate.py` PASS。
 - **边界/残留**：能力表与 TiDB v8.5.8 `infer_pushdown.go` 静态镜像，不随 TiKV 运行时版本动态协商；binary charset 列判定仍依赖 planner schema 信息，留在 `rule_predicate_push_down.rs`。
 - **决策/账本**：`audit/ledger.md` AU-010 标记 `fixed`；`audit/cards/planner/core/rule_predicate_push_down.md` 追加 §6；`reports/rewrite-audit/rewrite-audit-report.md` §2/§3.2/§5.4 与 `status-report.md` 同步；无新增 ADR。
+
+### 2026-12-31 — 分布式 Cop/MPP 范围收敛与显式拒绝（AU-012 修复，ADR-0015）
+
+- **改动**：
+  - `pkg/executor/cop_client.rs`：删除 MPP/BatchCop 模拟调度与序号伪造 handle 的 `rows_from_select_response`；新增 `RemoteMode` 解析，`SEALDB_USE_BATCH_COP`/`SEALDB_USE_MPP` 通过 `ensure_remote_mode_supported` 在表扫描入口显式返回 `ER_NOT_SUPPORTED_YET`（1235）；`SEALDB_USE_COP_RPC=1` 时使用 `decode_select_rows_with_handles` 读取真实 `rows_meta.handle`，RPC/解码失败直接传播（去掉 `eprintln!` 静默回退本地），JSON 列显式 1235；remote 仅在 PD 端点缺失时返回明确错误。
+  - `pkg/executor/table_reader.rs`：扫描入口先做 remote mode 校验，远程路径结果改为 `?` 传播。
+  - `pkg/store/copr/dag.rs`：新增 `decode_select_rows_with_handles`（保留真实行 handle，缺失/数量不匹配报错；`decode_select_rows_typed` 保持对无 rows_meta 的 TypeChunk 兼容），补单元测试；`pkg/store/copr/rpc.rs` 每个 range 最多 3 次重试并重新解析 Region leader，合并响应保留一致 `encode_type`。
+  - `project/decisions/0015-distributed-storage-scope.md`：记录单机 KV 默认、Cop RPC 显式 opt-in、BatchCop/MPP 显式拒绝的范围边界；同步 ADR 索引、审计卡、账本（AU-012 → `fixed`）、rewrite-audit 报告、gaps 与 benchmark 报告。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-planner -p sealdb-executor -p sealdb-session`（70/31/139）；`cargo test -p sealdb-store --lib copr`（38）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：默认 TableReader 仍为单机顺序本地 KV 扫描；Cop RPC 仅显式 opt-in 且仅下推 Selection/请求级 Limit；DistSQL 并行与 IndexMerge intersection 留待 AU-014/030。

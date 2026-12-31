@@ -8,7 +8,7 @@
 #
 # Env:
 #   SEALDB_PD          PD HTTP endpoint (default 127.0.0.1:2379)
-#   SEALDB_USE_MPP=1   optional: exercise TableReader MPP path in SQL smoke
+#   SEALDB_USE_MPP=1   rejected by executor with 1235 (ADR-0015); this script only probes the MppClient library
 #   TIFLASH_BIN        path to tiflash binary (optional; for version print)
 #
 # Exit 0 on success; 2 if TiFlash not discovered (skip); non-zero on hard fail.

@@ -6,7 +6,7 @@
 - **关键事实（E1）**：
   - `select.rs:12-31` `build_table_select_tasks` 直接转发 `sealdb_store::build_table_scan_tasks`（`pd_endpoints`/`start_ts`/`table_id`/`columns`/`selection`/`limit`）。
   - `request_builder.rs:3`、`select_result.rs:3-6`、`distsql.rs:3-4` 均为 `pub use` 转发；`context/mod.rs` 为 1 行空模块。
-  - 无独立任务调度器、无 SelectResult 拉取/统计/重试逻辑（由 `executor::cop_client` 承接，见 `cards/executor/cop_client.md`，关联 AU-012）。
+  - 无独立任务调度器、无 SelectResult 并发拉取/统计逻辑；Cop RPC 最小路径与显式拒绝见 `cards/executor/cop_client.md`（AU-012 已修复，ADR-0015）。
 - **风险/缺口**：包体量与 TiDB 差距大（78 vs 2,480 行；D1/D12），属于“壳文件”典型；真实 DistSQL 请求构建逻辑下沉到 `pkg/store/copr`（`dag.rs` 473 行、`batch_coprocessor.rs` 231 行、`mpp_exchange.rs` 445 行）。
 - **关联账本**：AU-012；`cards/executor/cop_client.md`。
 - **审核记录**：2026-12-29 读全包源码，建卡。

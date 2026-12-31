@@ -4,6 +4,6 @@
 - **包级结论**：`simplified`
 - **覆盖**：自动扫描 100% 文件；`cop_client`/`table_reader`/`distsql` 调用链经 `cards/executor/cop_client.md`、`cards/executor/distsql.md` 精读。
 - **关键发现**：
-  - AU-012（D6/P1）：远程 Cop/BatchCop/MPP 默认关闭，由 `SEALDB_USE_COP_RPC`/`SEALDB_USE_BATCH_COP`/`SEALDB_USE_MPP` 才启用；远程路径未完整实现 Region 重试、真实 handle、并发 gather，失败回退本地扫描。
+  - AU-012（D6/P1，已修复，ADR-0015）：执行器默认本地 KV 扫描；`SEALDB_USE_COP_RPC=1` 经 `pkg/store/copr` 执行真实 Region 路由 Cop RPC，row handle 从 `rows_meta` 解码并在 `execute_cop_range` 中对每个 range 重试 3 次；BatchCop/MPP 开关由执行器显式返回 1235，`MppClient`/BatchCop 客户端仅保留为未来接入基础与 live 测试对象。
   - AU-020：默认内存/单 blob 持久化链路；`--store tikv` 路径以本地/简化 mock 为主，未见跨机分布式事务/PD Region 路由的完整实现。
 - **限制**：无真实 TiKV/PD 集群环境，TikV 路径仅静态确认，列入 Phase 3/4 延后项。

@@ -8,5 +8,5 @@
   - 文件头自述缺口：`Completeness wave: toml config file, unistore, TiFlash.`（`lib.rs:13`）。
   - 其余配置由环境变量/命令行读取（`cmd/tidb-server/main.rs:63-68`）。
 - **影响**：D12（无 toml 配置文件/动态配置/完整参数校验）；与 TiDB 部署配置不完全兼容。
-- **关联账本**：AU-012（`--store tikv` 分支）、AU-020（Domain 单机默认）。
+- **关联账本**：AU-012（已修复，ADR-0015；`--store tikv` 分支）、AU-020（Domain 单机默认）。
 - **审核记录**：2026-12-29 读全包源码，建卡。

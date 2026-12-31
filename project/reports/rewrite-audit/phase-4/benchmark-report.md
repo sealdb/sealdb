@@ -100,7 +100,7 @@ python3 project/scripts/perf_bench.py --port 4001 --label sealdb-v0.1.0 \
 |---|---|---|
 | **D4 优化器与统计** | 2 / 4 | 无 Cascades 代价搜索（AU-003）；统计为 v2 子集且单 blob（AU-022）；ranger 简化、查询间无覆盖索引/合并 join 选择差异（§4）；HAVING 规则以文本解析估算基数（AU-029） |
 | **D5 执行与算子模型** | 1 / 4 | 16/31 执行器 `open()` 全量物化，HashAgg/HashJoin 内存全量、无流式 chunk（AU-014/015/016/030）；实测全表/分组/Join 2–5× 慢，点查 33× 慢；`MemStorage` 每事务全量 clone 导致 8 线程 QPS 仅 87 vs 12,169（AU-033） |
-| **D6 分布式下推** | 1 / 4 | Cop/BatchCop/MPP 默认关闭、本地扫描兜底；`SEALDB_USE_COP_RPC` 等才启用且伪造 handle/无 retry（AU-012）；EXPLAIN 文本“cop[tikv]”与实际本地执行分离（AU-002/013） |
+| **D6 分布式下推** | 1 / 4 | 默认本地 KV 扫描；`SEALDB_USE_COP_RPC=1` 走真实 Region 路由 Cop RPC（真实 `rows_meta` handle/错误传播/每 range 3 次重试），BatchCop/MPP 显式拒绝（AU-012 已修复，ADR-0015）；EXPLAIN 文本“cop[tikv]”与实际执行分离（AU-002/013） |
 | **D7 并发与资源安全** | 1 / 4 | `MemStorage` 共享版本链已消除整库 clone（AU-033 已修复），剩余 `Domain` 单锁串行 DDL/infoschema（AU-020）、`Manager` 单锁与线程局部用户态（AU-027）；服务端已补 `max_connections`/drain/status（AU-031 已修复）；并发实测修复前 140× 差距 |
 
 ## 6. 范围限制与延后项

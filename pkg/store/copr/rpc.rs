@@ -149,7 +149,17 @@ pub async fn execute_cop_task(pd_endpoints: &[String], task: &CopTask) -> Result
                 format!("coprocessor: {}", err.msg),
             ));
         }
-        merged.chunks.extend(part.chunks);
+        if !part.chunks.is_empty() {
+            if merged.chunks.is_empty() {
+                merged.encode_type = part.encode_type;
+            } else if merged.encode_type != part.encode_type {
+                return Err(Error::new(
+                    ERR_UNKNOWN_ERROR,
+                    "coprocessor ranges returned mixed encode_type values",
+                ));
+            }
+            merged.chunks.extend(part.chunks);
+        }
     }
     Ok(merged)
 }
@@ -361,7 +371,34 @@ pub async fn execute_batch_cop_tasks_stream(tasks: &[BatchCopTask]) -> Result<Se
     Ok(merged)
 }
 
+const MAX_COP_RANGE_ATTEMPTS: usize = 3;
+
 async fn execute_cop_range(
+    pd_endpoints: &[String],
+    task: &CopTask,
+    range: &KeyRange,
+) -> Result<SelectResponse> {
+    let mut last_error = None;
+    for attempt in 1..=MAX_COP_RANGE_ATTEMPTS {
+        match execute_cop_range_attempt(pd_endpoints, task, range).await {
+            Ok(resp) => return Ok(resp),
+            Err(err) if attempt < MAX_COP_RANGE_ATTEMPTS => {
+                // Cop reads are idempotent snapshots: re-resolve the Region
+                // leader and retry on region/transport failures.
+                last_error = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        Error::new(
+            ERR_UNKNOWN_ERROR,
+            format!("coprocessor range failed after {MAX_COP_RANGE_ATTEMPTS} attempts"),
+        )
+    }))
+}
+
+async fn execute_cop_range_attempt(
     pd_endpoints: &[String],
     task: &CopTask,
     range: &KeyRange,

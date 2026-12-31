@@ -380,45 +380,83 @@ fn enum_from_label(ft: &ColumnFieldType, label: Vec<u8>) -> Datum {
     }
 }
 
+fn map_decoded_row(columns: &[ColumnFieldType], mut row: Vec<Datum>) -> Vec<Datum> {
+    for (i, datum) in row.iter_mut().enumerate() {
+        let owned = std::mem::replace(datum, Datum::Null);
+        *datum = match columns.get(i) {
+            Some(ft) => coerce_datum(ft, owned),
+            None => owned,
+        };
+    }
+    row
+}
+
+fn decode_chunk_rows(
+    resp: &SelectResponse,
+    columns: &[ColumnFieldType],
+    require_handles: bool,
+) -> Result<Vec<(i64, Vec<Datum>)>> {
+    let col_tps: Vec<u8> = columns.iter().map(|c| c.tp).collect();
+    if resp.encode_type == EncodeType::TypeCHBlock as i32 {
+        return Err(Error::new(
+            ERR_UNKNOWN_ERROR,
+            "unsupported tipb encode_type TypeCHBlock",
+        ));
+    }
+    let chunk_encoded = resp.encode_type == EncodeType::TypeChunk as i32;
+    let mut out = Vec::new();
+    for chunk in &resp.chunks {
+        let rows = if chunk_encoded {
+            sealdb_util::chunk::decode_chunk(&col_tps, &chunk.rows_data)?
+        } else {
+            decode_default_rows(&chunk.rows_data, columns.len())?
+        };
+        if rows.len() != chunk.rows_meta.len() {
+            if require_handles {
+                return Err(Error::new(
+                    ERR_UNKNOWN_ERROR,
+                    format!(
+                        "tipb SelectResponse row metadata count {} does not match decoded rows {}",
+                        chunk.rows_meta.len(),
+                        rows.len()
+                    ),
+                ));
+            }
+            out.extend(
+                rows.into_iter()
+                    .map(|row| (0, map_decoded_row(columns, row))),
+            );
+            continue;
+        }
+        for (row, meta) in rows.into_iter().zip(chunk.rows_meta.iter()) {
+            out.push((meta.handle, map_decoded_row(columns, row)));
+        }
+    }
+    Ok(out)
+}
+
 /// Decode SelectResponse rows using full column field types (ENUM/SET labels,
 /// CHAR trimming, TIME fsp, etc.).
 pub fn decode_select_rows_typed(
     resp: &SelectResponse,
     columns: &[ColumnFieldType],
 ) -> Result<Vec<Vec<Datum>>> {
-    let col_tps: Vec<u8> = columns.iter().map(|c| c.tp).collect();
-    let mapped = |mut row: Vec<Datum>| {
-        for (i, datum) in row.iter_mut().enumerate() {
-            let owned = std::mem::replace(datum, Datum::Null);
-            *datum = match columns.get(i) {
-                Some(ft) => coerce_datum(ft, owned),
-                None => owned,
-            };
-        }
-        row
-    };
-    match resp.encode_type {
-        x if x == EncodeType::TypeCHBlock as i32 => Err(Error::new(
-            ERR_UNKNOWN_ERROR,
-            "unsupported tipb encode_type TypeCHBlock",
-        )),
-        x if x == EncodeType::TypeChunk as i32 => {
-            let mut out = Vec::new();
-            for chunk in &resp.chunks {
-                let rows = sealdb_util::chunk::decode_chunk(&col_tps, &chunk.rows_data)?;
-                out.extend(rows.into_iter().map(mapped));
-            }
-            Ok(out)
-        }
-        _ => {
-            let mut out = Vec::new();
-            for chunk in &resp.chunks {
-                let rows = decode_default_rows(&chunk.rows_data, columns.len())?;
-                out.extend(rows.into_iter().map(mapped));
-            }
-            Ok(out)
-        }
-    }
+    Ok(decode_chunk_rows(resp, columns, false)?
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect())
+}
+
+/// Decode SelectResponse rows together with TiKV's per-row handles.
+///
+/// Remote TableReader scans need the real row handle for `_tidb_rowid` and
+/// UPDATE/DELETE key rewriting; deriving it from the row ordinal would address
+/// the wrong row whenever the scan does not start at handle 1 or skips rows.
+pub fn decode_select_rows_with_handles(
+    resp: &SelectResponse,
+    columns: &[ColumnFieldType],
+) -> Result<Vec<(i64, Vec<Datum>)>> {
+    decode_chunk_rows(resp, columns, true)
 }
 
 /// Decode SelectResponse rows. `col_tps` is MySQL type codes (one per column).
@@ -530,6 +568,35 @@ mod tests {
         let wire = resp.encode_to_vec();
         let parsed = decode_select_response(&wire).unwrap();
         assert_eq!(decode_select_rows(&parsed, &tps).unwrap(), rows);
+    }
+
+    #[test]
+    fn test_decode_select_rows_with_handles() {
+        let rows = vec![
+            vec![Datum::I64(10), Datum::Bytes(b"a".to_vec())],
+            vec![Datum::I64(20), Datum::Null],
+        ];
+        let mut resp = encode_select_response(&rows);
+        resp.chunks[0].rows_meta[0].handle = 100;
+        resp.chunks[0].rows_meta[1].handle = 250;
+        let tps = [
+            sealdb_types::FieldType {
+                tp: sealdb_types::TYPE_LONG_LONG,
+                ..Default::default()
+            },
+            sealdb_types::FieldType {
+                tp: sealdb_types::TYPE_VAR_STRING,
+                ..Default::default()
+            },
+        ];
+        let decoded = decode_select_rows_with_handles(&resp, &tps).unwrap();
+        assert_eq!(
+            decoded,
+            vec![(100, rows[0].clone()), (250, rows[1].clone())]
+        );
+        resp.chunks[0].rows_meta.truncate(1);
+        let err = decode_select_rows_with_handles(&resp, &tps).unwrap_err();
+        assert!(err.to_string().contains("row metadata count"), "{err}");
     }
 
     #[test]

@@ -298,6 +298,8 @@ pub(crate) fn scan_table_in_txn_limit(
     limit: Option<u64>,
 ) -> Result<Vec<ScannedRow>> {
     {
+        // Rejected distributed modes fail loudly even if this scan must stay local.
+        crate::cop_client::ensure_remote_mode_supported()?;
         let mut rows = Vec::new();
         // Remote Cop RPC reads a committed snapshot at this transaction's TSO;
         // only use it for read-only table scans whose row handle is stored in
@@ -328,7 +330,7 @@ pub(crate) fn scan_table_in_txn_limit(
                 effective_limit,
             )?;
             let remote = if remote_allowed {
-                crate::cop_client::try_execute_cop_tasks_remote(info, *physical_id, &tasks)
+                crate::cop_client::try_execute_cop_tasks_remote(info, *physical_id, &tasks)?
             } else {
                 None
             };

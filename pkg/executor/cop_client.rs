@@ -1,16 +1,17 @@
-//! TableReader DistSQL / Cop scheduling: build tipb CopTasks, execute locally
-//! via KV scan, and optionally consume TiKV Coprocessor / BatchCop / MPP rows
-//! when `SEALDB_USE_COP_RPC` / `SEALDB_USE_BATCH_COP` / `SEALDB_USE_MPP` is set.
+//! TableReader DistSQL / Cop scheduling: build tipb CopTasks and execute them
+//! through the local KV scan by default, or through TiKV Coprocessor RPC when
+//! `SEALDB_USE_COP_RPC=1` is set explicitly (ADR-0015). BatchCop and MPP
+//! execution are rejected with ER_NOT_SUPPORTED_YET rather than simulated.
 
 use crate::table_reader::{ScannedRow, decode_scanned_rows};
-use sealdb_errno::Result;
+use sealdb_errno::{ERR_UNKNOWN_ERROR, Error, Result};
 use sealdb_kv::{LockWait, RowLock, Transaction};
 use sealdb_meta::TableInfo;
 use sealdb_parser::ast::ExprNode;
 use sealdb_parser::opcode::Op;
 use sealdb_store::{
-    ColumnInfo, CopTask, Expr as TipbExpr, FieldType as TipbFieldType, KeyRange, MppClient,
-    SelectResponse, Selection, build_table_scan_tasks, decode_select_rows_typed, pd_endpoints,
+    ColumnInfo, CopTask, Expr as TipbExpr, FieldType as TipbFieldType, Selection,
+    build_table_scan_tasks, decode_select_rows_with_handles, pd_endpoints,
 };
 use sealdb_tablecodec::{encode_int_handle, gen_table_record_prefix, next_prefix};
 use sealdb_types::field_type::TYPE_NEW_DATE;
@@ -998,83 +999,43 @@ pub(crate) fn mpp_enabled() -> bool {
     env_flag("SEALDB_USE_MPP")
 }
 
-fn flatten_task_ranges(tasks: &[CopTask]) -> Vec<KeyRange> {
-    tasks
-        .iter()
-        .flat_map(|t| t.ranges.iter().cloned())
-        .collect()
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RemoteMode {
+    Local,
+    CopRpc,
+    Unsupported(&'static str),
 }
 
-fn first_dag_payload(tasks: &[CopTask]) -> Option<(Vec<u8>, u64)> {
-    tasks.first().map(|t| (t.data.clone(), t.start_ts))
-}
-
-fn rows_from_select_response(
-    resp: SelectResponse,
-    info: &TableInfo,
-    physical_id: i64,
-) -> Option<Vec<ScannedRow>> {
-    let col_tps: Vec<sealdb_types::FieldType> =
-        info.columns.iter().map(|c| c.field_type.clone()).collect();
-    let col_count = col_tps.len();
-    let decoded = match decode_select_rows_typed(&resp, &col_tps) {
-        Ok(r) => r,
-        Err(err) => {
-            eprintln!("sealdb tipb decode: {err}; falling back to local scan");
-            return None;
-        }
-    };
-    let mut rows = Vec::with_capacity(decoded.len());
-    for (i, values) in decoded.into_iter().enumerate() {
-        rows.push(ScannedRow {
-            handle: (i as i64) + 1,
-            physical_id,
-            values: pad_row(values, col_count),
-        });
-    }
-    Some(rows)
-}
-
-fn try_mpp_or_batch(
-    info: &TableInfo,
-    physical_id: i64,
-    tasks: &[CopTask],
-) -> Option<Vec<ScannedRow>> {
-    if tasks.is_empty() {
-        return Some(Vec::new());
-    }
-    let pd = pd_endpoints();
-    if pd.is_empty() {
-        return None;
-    }
-    let (data, start_ts) = first_dag_payload(tasks)?;
-    let ranges = flatten_task_ranges(tasks);
-    let client = MppClient::new(pd);
-    let resp = if mpp_enabled() {
-        match client.execute_mpp_gather_blocking(&ranges, data, start_ts, 1) {
-            Ok(r) => r,
-            Err(err) => {
-                eprintln!("sealdb mpp gather: {err}; falling back");
-                return None;
-            }
-        }
-    } else if batch_cop_enabled() {
-        match client.dispatch_stream_blocking(&ranges, data, start_ts) {
-            Ok(r) => r,
-            Err(err) => {
-                eprintln!("sealdb batch cop: {err}; falling back");
-                return None;
-            }
-        }
+fn remote_mode_from_flags(cop_rpc: bool, batch_cop: bool, mpp: bool) -> RemoteMode {
+    if mpp {
+        RemoteMode::Unsupported("MPP execution (SEALDB_USE_MPP)")
+    } else if batch_cop {
+        RemoteMode::Unsupported("BatchCop execution (SEALDB_USE_BATCH_COP)")
+    } else if cop_rpc {
+        RemoteMode::CopRpc
     } else {
-        return None;
-    };
-    rows_from_select_response(resp, info, physical_id)
+        RemoteMode::Local
+    }
+}
+
+fn remote_mode() -> RemoteMode {
+    remote_mode_from_flags(cop_rpc_enabled(), batch_cop_enabled(), mpp_enabled())
+}
+
+/// Reject explicitly requested distributed modes SealDB does not implement.
+///
+/// Called even when a scan cannot use the remote path, so setting a rejected
+/// mode always fails loudly instead of silently degrading to a local scan.
+pub(crate) fn ensure_remote_mode_supported() -> Result<()> {
+    match remote_mode() {
+        RemoteMode::Unsupported(feature) => Err(Error::unsupported(feature)),
+        RemoteMode::Local | RemoteMode::CopRpc => Ok(()),
+    }
 }
 
 /// Column types whose TypeDefault payload decodes losslessly in SealDB.
 ///
-/// JSON still takes the local KV scan path until SealDB's stored row layout
+/// JSON still requires the local KV scan path until SealDB's stored row layout
 /// (canonical JSON text) matches TiDB's BinaryJSON rowcodec byte-for-byte.
 fn remote_table_scan_type_supported(tp: u8) -> bool {
     matches!(
@@ -1106,60 +1067,69 @@ fn remote_table_scan_type_supported(tp: u8) -> bool {
     )
 }
 
-/// Try remote Cop / BatchCop / MPP + tipb TypeDefault decode; `None` → local KV.
+/// Execute tasks through TiKV Coprocessor RPC when `SEALDB_USE_COP_RPC=1`.
+///
+/// `Ok(None)` means the local KV scan remains the active path (default, or an
+/// execution shape that cannot read a committed snapshot). Once Cop RPC is
+/// selected, transport/decode failures are returned to the client: there is no
+/// silent local fallback that could hide a broken remote execution.
 pub(crate) fn try_execute_cop_tasks_remote(
     info: &TableInfo,
     physical_id: i64,
     tasks: &[CopTask],
-) -> Option<Vec<ScannedRow>> {
-    if !info
+) -> Result<Option<Vec<ScannedRow>>> {
+    match remote_mode() {
+        RemoteMode::Local => return Ok(None),
+        RemoteMode::Unsupported(feature) => return Err(Error::unsupported(feature)),
+        RemoteMode::CopRpc => {}
+    }
+    if let Some(col) = info
         .columns
         .iter()
-        .all(|c| remote_table_scan_type_supported(c.field_type.tp))
+        .find(|c| !remote_table_scan_type_supported(c.field_type.tp))
     {
-        return None;
+        return Err(Error::unsupported(format!(
+            "remote coprocessor scan of column `{}` (type {})",
+            col.name.o(),
+            col.field_type.tp
+        )));
     }
-    // Prefer MPP / BatchCop when requested; fall through to Cop RPC on failure.
-    if (mpp_enabled() || batch_cop_enabled())
-        && let Some(rows) = try_mpp_or_batch(info, physical_id, tasks)
-    {
-        return Some(rows);
-    }
-    if !cop_rpc_enabled() {
-        return None;
+    if tasks.is_empty() {
+        return Ok(Some(Vec::new()));
     }
     let pd = pd_endpoints();
     if pd.is_empty() {
-        return None;
+        return Err(Error::new(
+            ERR_UNKNOWN_ERROR,
+            "SEALDB_USE_COP_RPC requires PD endpoints (--pd / SEALDB_PD_ENDPOINTS)",
+        ));
     }
     let col_tps: Vec<sealdb_types::FieldType> =
         info.columns.iter().map(|c| c.field_type.clone()).collect();
     let col_count = col_tps.len();
     let mut rows = Vec::new();
     for task in tasks {
-        let resp = match sealdb_store::execute_cop_task_blocking(&pd, task) {
-            Ok(r) => r,
-            Err(err) => {
-                eprintln!("sealdb cop rpc: {err}; falling back to local scan");
-                return None;
-            }
-        };
-        let decoded = match decode_select_rows_typed(&resp, &col_tps) {
-            Ok(r) => r,
-            Err(err) => {
-                eprintln!("sealdb tipb decode: {err}; falling back to local scan");
-                return None;
-            }
-        };
-        for (i, values) in decoded.into_iter().enumerate() {
+        let resp = sealdb_store::execute_cop_task_blocking(&pd, task).map_err(|err| {
+            Error::new(
+                err.code,
+                format!("remote coprocessor scan failed: {}", err.message),
+            )
+        })?;
+        let decoded = decode_select_rows_with_handles(&resp, &col_tps).map_err(|err| {
+            Error::new(
+                err.code,
+                format!("remote coprocessor decode failed: {}", err.message),
+            )
+        })?;
+        for (handle, values) in decoded {
             rows.push(ScannedRow {
-                handle: (i as i64) + 1,
+                handle,
                 physical_id,
                 values: pad_row(values, col_count),
             });
         }
     }
-    Some(rows)
+    Ok(Some(rows))
 }
 
 fn pad_row(mut values: Vec<Datum>, col_count: usize) -> Vec<Datum> {
@@ -1181,6 +1151,33 @@ mod tests {
         let _ = cop_rpc_enabled();
         let _ = batch_cop_enabled();
         let _ = mpp_enabled();
+    }
+
+    #[test]
+    fn test_remote_table_scan_types() {
+        assert!(remote_table_scan_type_supported(TYPE_LONG));
+        assert!(remote_table_scan_type_supported(TYPE_STRING));
+        assert!(!remote_table_scan_type_supported(sealdb_types::TYPE_JSON));
+    }
+
+    #[test]
+    fn test_remote_mode_flags() {
+        assert_eq!(
+            remote_mode_from_flags(false, false, false),
+            RemoteMode::Local
+        );
+        assert_eq!(
+            remote_mode_from_flags(true, false, false),
+            RemoteMode::CopRpc
+        );
+        assert!(matches!(
+            remote_mode_from_flags(true, true, false),
+            RemoteMode::Unsupported(_)
+        ));
+        assert!(matches!(
+            remote_mode_from_flags(false, false, true),
+            RemoteMode::Unsupported(_)
+        ));
     }
 
     fn test_table() -> TableInfo {
@@ -1543,20 +1540,5 @@ mod tests {
         });
         let sel = encode_selection(&info, &in_list).expect("in list");
         assert_eq!(sel.conditions[0].sig, SIG_LOGICAL_OR);
-    }
-
-    #[test]
-    fn test_flatten_and_payload() {
-        let task = CopTask {
-            ranges: vec![KeyRange::new(b"a".to_vec(), b"b".to_vec())],
-            data: vec![9, 9],
-            start_ts: 7,
-            tp: 0,
-        };
-        let ranges = flatten_task_ranges(std::slice::from_ref(&task));
-        assert_eq!(ranges.len(), 1);
-        let (data, ts) = first_dag_payload(std::slice::from_ref(&task)).unwrap();
-        assert_eq!(data, vec![9, 9]);
-        assert_eq!(ts, 7);
     }
 }

@@ -8,7 +8,7 @@
 | 包 | 生产行 | 对照状态 | S 级 | 主要缺口（TiDB 有、SealDB 无或降级） | 发现/卡片 |
 |---|---:|---|---|---|---|
 | `pkg/planner` | 119,341* | `simulated` | S2/S3 | 7 个 `explain_*.rs` + `explain.rs` golden 伪装（多 schema 门控，26 处 `current_db_name()`）；Cascades 骨架；ranger/统计估计简化；explain 展示字段混入计划与规则；`pushed` 文本标记 | AU-001/002/003/005/006/007/009/010/011/028/029 |
-| `pkg/executor` | 38,191 | `simplified` | S2/S3 | 执行器全量物化（16/31）；HashAgg 无 partial/流式；HashJoin 仅内存、无 full/merge/index、非等值退化笛卡尔；Apply 单线程+反向依赖 planner；Cop/BatchCop/MPP 默认关闭且伪造 handle | AU-012/013/014/015/016/017/030 |
+| `pkg/executor` | 38,191 | `simplified` | S2/S3 | 执行器全量物化（16/31）；HashAgg 无 partial/流式；HashJoin 仅内存、无 full/merge/index、非等值退化笛卡尔；Apply 单线程+反向依赖 planner；Cop/BatchCop/MPP 已按 ADR-0015 收敛（单机 KV 默认/Cop RPC opt-in/MPP 显式拒绝） | AU-012/013/014/015/016/017/030 |
 | `pkg/expression` | 18,269 | `faithful`（局部 S2） | S1/S2 | 合成函数（`__sealdb_*`）与线程局部 collation；`SEALDB_DEBUG_*` env | AU-004/008/019 |
 | `pkg/session` | 37,681 | `simulated` | S2/S3 | 4 个 golden 拦截器 + 1.19MB 内嵌数据；34k 行单体；线程局部广播；`__sealdb_stale_txn`/`__sealdb_temporary`；BRIE S3 最小实现 | AU-018/019/024 |
 | `pkg/parser` | 37,782 | `partial` | S2 | 88 个生产文本改写/辅助 `rewrite_*`（+1 测试）；16 个显式 `SHOW_*_SCHEMA` 伪 schema 等标记；2 块 16 个 thread_local 状态（12 个 `PENDING_*`）；合成函数；AST 承载运行态字段与原文 | AU-004/025/026 |
@@ -109,7 +109,7 @@
 | `pkg/planner/core/rule_join_reorder_dp.rs` | 189 | S1/S2 | 3+ 表 bitmask DP 连接重排（cost v2），限 ≤8 表，部分弥补 AU-003 的 D4 缺口 |
 | `pkg/bindinfo/binding_cache.rs` | 121 | S1/S2 | 内存绑定缓存（Mutex<HashMap>，自述 TiDB simplified，无持久化） |
 | `pkg/util/rowcodec/decoder.rs` | 164 | S1 | v128 行解码（字段类型分支完整），核心路径真实 |
-| `pkg/store/copr/batch_coprocessor.rs` | 231 | S2 | BatchCop 任务分组/均衡子集（依赖 AU-012 环境变量开关路径） |
+| `pkg/store/copr/batch_coprocessor.rs` | 231 | S2 | BatchCop 任务分组/均衡子集（保留为客户端库；执行器按 ADR-0015 显式拒绝） |
 | `pkg/parser/ast/cte_scope.rs` | 192 | S1/S2 | 将外层 WITH 作用域压入嵌套 SELECT（弥补 AST 缺少 scope 的适配逻辑） |
 | `pkg/session/brie_hdfs.rs` | 206 | S2 | WebHDFS 最小对象 IO，仅 `SEALDB_HDFS_NAMENODE` 注入（同 AU-024） |
 | `pkg/session/brie_gcs.rs` | 133 | S2 | GCS 最小对象 IO，仅 `SEALDB_GCS_ENDPOINT`/`SEALDB_GCS_ACCESS_TOKEN` 注入（同 AU-024） |
@@ -128,7 +128,7 @@
 | 聚类 | 文件数 | TiDB 文件 | 对应发现/卡片 |
 |---|---:|---|---|
 | Cascades 骨架 | 18 | `pkg/planner/cascades/{optimize,enforcer_rules,implementation_rules,transformation_rules,stringer}.go`、`memo/*`、`base/*`、`rule/{rule,rule_type,binder,join/join_to_apply}.go`、`task/*.go` | **AU-003**（`cards/planner/cascades/optimize.md`）：仅 559 行 Rust 骨架/指纹常量，1 group、规则 stub、结果丢弃 |
-| Copr 批处理/缓存 | 3 | `pkg/store/copr/{coprocessor_cache,batch_coprocessor,batch_request_sender}.go` | **AU-012**（`cards/executor/cop_client.md`）：远程 Cop/BatchCop 需 env 开启且为简化路径；抽样确认 `batch_coprocessor.rs` 仅任务分组子集 |
+| Copr 批处理/缓存 | 3 | `pkg/store/copr/{coprocessor_cache,batch_coprocessor,batch_request_sender}.go` | **AU-012**（已修复，ADR-0015；`cards/executor/cop_client.md`）：执行器默认本地 KV 扫描，Cop RPC 显式 opt-in 且使用真实 handle/错误传播/Region 重试，BatchCop/MPP 显式拒绝；`batch_coprocessor.rs` 保留为客户端库 |
 | 向量化表达式 | 1 | `pkg/expression/vectorized.go` | 抽样确认 `pkg/expression/vectorized.rs` 27 行 stub；与 AU-005/015（未向量化、逐行求值）一致 |
 
 > 另有 `project/parity/status.json` 中 61 个 `rust_only`（43,986 行）文件：其中 5 个内嵌/测试式模块 + 4 个 session casetest + explain 7 文件集中对应 AU-001/018，其余多为 parser bridge/存储/统计/表达式拆分，已在对应包级卡与抽样中覆盖。
