@@ -960,12 +960,11 @@ fn index_reader(
         index: index.name.o().to_string(),
         index_columns,
         partitions: partitions.to_vec(),
-        partition_names: Vec::new(),
-
         row_count,
         pushed,
         explain_meta: ExplainMeta {
             partition_access: String::new(),
+            partition_names: Vec::new(),
             ..Default::default()
         },
     }

@@ -179,3 +179,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 r）
 
 - `node_meta` 的 Point_Get/Batch_Point_Get access 渲染改读 `explain_meta.handle_unsigned`/`global_index`/`common_handle`，不再访问已移除的展示字段。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 s）
+
+- TableFullScan/IndexReader/IndexLookUpReader 的 access 渲染改读 `explain_meta.partition_names`（原 reader 展示字段已迁入侧车）；`set_filter_est` 重建 `TableReader` 时把侧车分区名写回新侧车。

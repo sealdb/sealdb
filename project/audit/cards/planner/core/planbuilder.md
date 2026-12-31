@@ -189,3 +189,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 r）
 
 - 全部 `PointGet`/`BatchPointGet` 构造点把 `handle_unsigned`/`common_handle`/`global_index` 写入 `explain_meta`；`set_batch_point_order`、`lock_point_get`、`apply_lock` 等重建点透传完整侧车；`rule_predicate_push_down` 的 PointGet/BatchPointGet 下推重建同步透传。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 s）
+
+- 全部 reader（`TableReader`/`IndexReader`/`IndexLookUpReader`）构造、模式匹配与重建点改为把 `partition_names` 放在 `explain_meta.partition_names` 中读写或透传；含整结构 `explain_meta` 绑定的规则臂通过本地 `partition_names` 副本保持原语义；常量构造写入 `ExplainMeta::default()` 的空值。

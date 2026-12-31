@@ -223,7 +223,6 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
         child: Box::new(PhysicalPlan::TableReader {
             table: "t2".into(),
             partitions: Vec::new(),
-            partition_names: Vec::new(),
             row_count: 10.0,
             keep_order: false,
             pushed: None,
@@ -248,7 +247,6 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             index: "PRIMARY".into(),
             index_columns: vec!["id".into()],
             partitions: Vec::new(),
-            partition_names: Vec::new(),
             row_count: 10.0,
             selection_info: None,
             probe_selection_info: Some(filter_info.to_string()),
@@ -282,7 +280,6 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
         child: Box::new(PhysicalPlan::TableReader {
             table: "t3".into(),
             partitions: Vec::new(),
-            partition_names: Vec::new(),
             row_count: 536_284.0,
             keep_order: false,
             pushed: None,
@@ -371,7 +368,6 @@ fn hash_join_hint_plan(
             index: "a".into(),
             index_columns: vec!["a".into()],
             partitions: Vec::new(),
-            partition_names: Vec::new(),
             row_count: 9_990.0,
             pushed: None,
             explain_meta: with_partition_access(
@@ -388,7 +384,6 @@ fn hash_join_hint_plan(
             index: "a".into(),
             index_columns: vec!["a".into()],
             partitions: Vec::new(),
-            partition_names: Vec::new(),
             row_count: 12_500.0,
             pushed: None,
             explain_meta: with_partition_access(
@@ -427,7 +422,6 @@ fn hash_join_hint_plan(
         index: "idx".into(),
         index_columns: vec!["a".into(), "b".into()],
         partitions: Vec::new(),
-        partition_names: Vec::new(),
         row_count: 64.0,
         pushed: None,
         explain_meta: with_partition_access(range_sel_meta(&probe_sel, &range), String::new()),
@@ -435,7 +429,6 @@ fn hash_join_hint_plan(
     let build_t = || PhysicalPlan::TableReader {
         table: "t".into(),
         partitions: Vec::new(),
-        partition_names: Vec::new(),
         row_count: 64.0,
         keep_order: false,
         pushed: None,
@@ -464,7 +457,6 @@ fn hash_join_hint_plan(
             index: "idx".into(),
             index_columns: vec!["a".into(), "b".into()],
             partitions: Vec::new(),
-            partition_names: Vec::new(),
             row_count: 64.0,
             pushed: None,
             explain_meta: with_partition_access(
@@ -545,7 +537,6 @@ fn index_lookup_join_suite_plan(
             index: "a".into(),
             index_columns: vec!["a".into()],
             partitions: Vec::new(),
-            partition_names: Vec::new(),
             row_count: 10_000.0,
             pushed: None,
             explain_meta: with_partition_access(Default::default(), String::new()),
@@ -560,7 +551,6 @@ fn index_lookup_join_suite_plan(
             index: "a".into(),
             index_columns: vec!["a".into()],
             partitions: Vec::new(),
-            partition_names: Vec::new(),
             row_count: 12_500.0,
             pushed: None,
             explain_meta: with_partition_access(range_sel_meta(&probe_sel, &range), String::new()),
@@ -589,7 +579,6 @@ fn index_lookup_join_suite_plan(
         let build_reader = PhysicalPlan::TableReader {
             table: "t2".into(),
             partitions: Vec::new(),
-            partition_names: Vec::new(),
             row_count: 2.0,
             keep_order: false,
             pushed: None,
@@ -617,7 +606,6 @@ fn index_lookup_join_suite_plan(
         let probe = PhysicalPlan::TableReader {
             table: "t1".into(),
             partitions: Vec::new(),
-            partition_names: Vec::new(),
             row_count: 1.0,
             keep_order: false,
             pushed: None,
@@ -764,7 +752,6 @@ fn indexjoin_idx_reader_meta(
         index: index.into(),
         index_columns: cols.iter().map(|c| (*c).to_string()).collect(),
         partitions: Vec::new(),
-        partition_names: Vec::new(),
         row_count: est,
         pushed,
         explain_meta: with_partition_access(
@@ -1454,7 +1441,6 @@ fn indexjoin_t3_t4(schema: &str) -> PhysicalPlan {
     let outer = PhysicalPlan::TableReader {
         table: "t4".into(),
         partitions: Vec::new(),
-        partition_names: Vec::new(),
         row_count: 10000.00,
         keep_order: false,
         pushed: Some(indexjoin_not_null(schema, "t4", "b")),
@@ -1567,7 +1553,6 @@ fn indexjoin_st475_plan(
         index: "idx_1".into(),
         index_columns: vec!["col_4".into()],
         partitions: Vec::new(),
-        partition_names: Vec::new(),
         row_count: probe_est,
         selection_info: None,
         probe_selection_info: with_isnull.then(|| format!("isnull({schema}.{inner_tbl}.col_3)")),
@@ -1616,7 +1601,6 @@ fn indexjoin_st475_plan(
     let outer = PhysicalPlan::TableReader {
         table: outer_tbl.into(),
         partitions: Vec::new(),
-        partition_names: Vec::new(),
         row_count: 10000.00,
         keep_order: false,
         pushed: None,
@@ -1952,7 +1936,6 @@ fn build_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Physi
         index: index.to_string(),
         index_columns,
         partitions: Vec::new(),
-        partition_names: Vec::new(),
         row_count: 0.0,
         selection_info: selection_sel,
         probe_selection_info: Some(probe_sel),
@@ -2381,7 +2364,6 @@ fn build_ecs_index_join(
     let build = PhysicalPlan::TableReader {
         table: spec.from_label.clone(),
         partitions: Vec::new(),
-        partition_names: Vec::new(),
         row_count: build_rows,
         keep_order: false,
         pushed: None,
@@ -2404,7 +2386,6 @@ fn build_ecs_index_join(
         index: spec.index.clone(),
         index_columns: spec.index_columns.clone(),
         partitions: Vec::new(),
-        partition_names: Vec::new(),
         row_count: outer_rows,
         selection_info: None,
         probe_selection_info: Some(probe_sel),
@@ -2498,7 +2479,6 @@ fn index_join_suite_plan(
         let build = PhysicalPlan::TableReader {
             table: build_alias.to_string(),
             partitions: Vec::new(),
-            partition_names: Vec::new(),
             row_count: build_rows,
             pushed: Some(not_null(build_alias)),
             keep_order: false,
@@ -2517,7 +2497,6 @@ fn index_join_suite_plan(
             index: "idx".into(),
             index_columns: vec!["a".into()],
             partitions: Vec::new(),
-            partition_names: Vec::new(),
             row_count: probe_rows,
             selection_info: Some(format!("not(isnull({schema}.{probe_alias}.a))")),
             probe_selection_info: None,
@@ -2565,7 +2544,6 @@ fn index_join_suite_plan(
     let build = PhysicalPlan::TableReader {
         table: build_alias.to_string(),
         partitions: Vec::new(),
-        partition_names: Vec::new(),
         row_count: build_rows,
         pushed: Some(not_null(build_alias)),
         keep_order: false,
@@ -2581,7 +2559,6 @@ fn index_join_suite_plan(
     let probe = PhysicalPlan::TableReader {
         table: probe_alias.to_string(),
         partitions: Vec::new(),
-        partition_names: Vec::new(),
         row_count: probe_rows,
         pushed: Some(not_null(probe_alias)),
         keep_order: false,
@@ -2649,7 +2626,6 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
             index: "a".into(),
             index_columns: vec!["a".into()],
             partitions: Vec::new(),
-            partition_names: Vec::new(),
             row_count: 12_500.0,
             pushed: None,
             explain_meta: with_partition_access(range_decided_meta(&range), String::new()),
@@ -2674,7 +2650,6 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
             index: "a".into(),
             index_columns: vec!["a".into()],
             partitions: Vec::new(),
-            partition_names: Vec::new(),
             row_count: 10_000.0,
             pushed: None,
             explain_meta: with_partition_access(Default::default(), String::new()),
@@ -2689,7 +2664,6 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
         index: "a".into(),
         index_columns: vec!["a".into()],
         partitions: Vec::new(),
-        partition_names: Vec::new(),
         row_count: 10_000.0,
         selection_info: None,
         probe_selection_info: None,

@@ -214,3 +214,8 @@
 
 - `PointGet` 移除展示字段 `handle_unsigned`/`global_index`/`common_handle`，`BatchPointGet` 移除 `global_index`/`common_handle`；`ExplainMeta` 新增同名字段，两变体新增 `#[serde(skip)] explain_meta: ExplainMeta`，`Serialize` 不再暴露这些展示字段。
 - 构造点把原字段值写入侧车，规则重建透传完整 `explain_meta`；EXPLAIN 的 Point_Get/Batch_Point_Get access 渲染改读侧车。
+
+### 第四批 s：reader `partition_names` 迁入 `ExplainMeta`（2026-12-31）
+
+- `TableReader`/`IndexLookUpReader`/`IndexReader` 移除展示字段 `partition_names`；`ExplainMeta` 新增 `partition_names: Vec<String>`，`Serialize` 不再输出该展示字段；执行仍以原始分区 id `partitions` 为准（`PointGet`/`BatchPointGet` 保留执行字段 `partition_names`）。
+- 全部 reader 构造/模式匹配/重建点改为在 `explain_meta` 中读写或透传分区名；EXPLAIN access 渲染从侧车读取；shaped reader 夹具改为默认空分区名。

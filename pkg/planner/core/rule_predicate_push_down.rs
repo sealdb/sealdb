@@ -166,7 +166,6 @@ fn push_into(
         PhysicalPlan::TableReader {
             table,
             partitions,
-            partition_names,
 
             row_count,
             pushed,
@@ -174,6 +173,7 @@ fn push_into(
                 ExplainMeta {
                     data_limit,
                     partition_access,
+                    partition_names,
                     range_scan,
                     filtered_est: filter_est,
                     stats_pseudo,
@@ -453,15 +453,14 @@ fn push_into(
                 PhysicalPlan::TableReader {
                     table,
                     partitions,
-                    partition_names,
-
-                    row_count,
                     // Newer conjuncts first (TiDB: pushed ON/like before view WHERE).
+                    row_count,
                     keep_order: false,
                     pushed,
                     explain_meta: ExplainMeta {
                         data_limit,
                         partition_access,
+                        partition_names,
                         range_scan,
                         filtered_est: filter_est,
                         stats_pseudo,
@@ -536,8 +535,6 @@ fn push_into(
             index,
             index_columns,
             partitions,
-            partition_names,
-
             row_count,
             selection_info,
             probe_selection_info,
@@ -547,6 +544,7 @@ fn push_into(
             explain_meta:
                 ExplainMeta {
                     partition_access,
+                    partition_names,
                     index_range_scan: range_scan,
                     ..
                 },
@@ -1001,8 +999,6 @@ fn push_into(
                     index,
                     index_columns,
                     partitions,
-                    partition_names,
-
                     row_count,
                     selection_info,
                     probe_selection_info,
@@ -1028,6 +1024,7 @@ fn push_into(
                     ),
                     explain_meta: ExplainMeta {
                         partition_access,
+                        partition_names,
                         index_range_scan: access_range,
                         ..Default::default()
                     },
@@ -1040,13 +1037,12 @@ fn push_into(
             index,
             index_columns,
             partitions,
-            partition_names,
-
             row_count,
             pushed,
             explain_meta: mut explain_meta @ ExplainMeta { .. },
         } => {
             let partition_access = explain_meta.partition_access.clone();
+            let partition_names = explain_meta.partition_names.clone();
             let table_info = statement_table_info(is, current_db, &table);
             let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts.into_iter().partition(|expr| {
                 !expr.has_subquery()
@@ -1143,8 +1139,6 @@ fn push_into(
                     index,
                     index_columns,
                     partitions,
-                    partition_names,
-
                     row_count,
                     pushed: and_opt(
                         pushed,
@@ -1157,6 +1151,7 @@ fn push_into(
                     ),
                     explain_meta: ExplainMeta {
                         partition_access,
+                        partition_names,
                         index_range_scan: range_scan,
                         ..explain_meta
                     },

@@ -135,8 +135,6 @@ pub fn inject_proj_below_sort(
         && let PhysicalPlan::TableReader {
             table,
             partitions,
-            partition_names,
-
             row_count,
             keep_order,
             pushed,
@@ -166,13 +164,12 @@ pub fn inject_proj_below_sort(
         child = PhysicalPlan::TableReader {
             table: table.clone(),
             partitions: partitions.clone(),
-            partition_names: partition_names.clone(),
-
             row_count: *row_count,
             keep_order: *keep_order,
             pushed: None,
             explain_meta: ExplainMeta {
                 partition_access: partition_access.clone(),
+                partition_names: explain_meta.partition_names.clone(),
                 filtered_est: *filter_est,
                 stats_pseudo: *stats_pseudo,
                 ..reader_meta

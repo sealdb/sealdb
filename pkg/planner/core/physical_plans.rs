@@ -104,6 +104,11 @@ pub struct ExplainMeta {
     /// Formerly `partition_access` on `TableReader`, `IndexLookUpReader`,
     /// `IndexReader`, and `IndexMerge`.
     pub partition_access: String,
+    /// Static EXPLAIN partition names read by a `TableReader`,
+    /// `IndexLookUpReader`, or `IndexReader` (`partition:p2`). Formerly
+    /// `partition_names` on those reader variants; execution uses the raw
+    /// partition ids (`partitions`) instead.
+    pub partition_names: Vec<String>,
     /// TiDB `data:Limit` / Scan `Limit` metadata on a `TableReader`:
     /// `(offset, count)` for max/min elimination or pushed plain `LIMIT`.
     /// Formerly `TableReader.data_limit`.
@@ -468,8 +473,6 @@ pub enum PhysicalPlan {
     TableReader {
         table: String,
         partitions: Vec<i64>,
-        /// Static EXPLAIN names on TableFullScan (`partition:p2`).
-        partition_names: Vec<String>,
         /// Scan cardinality (pseudo 10000 or analyzed count).
         row_count: f64,
         /// `ORDER BY` the handle: TiDB scans the table in handle order
@@ -555,9 +558,6 @@ pub enum PhysicalPlan {
         index: String,
         index_columns: Vec<String>,
         partitions: Vec<i64>,
-        /// Partition names read by this lookup (`partition:p0` in EXPLAIN).
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        partition_names: Vec<String>,
         /// Analyzed / pseudo cardinality for EXPLAIN estRows.
         row_count: f64,
         /// When set, EXPLAIN Selection(Build) wraps IndexRangeScan.
@@ -587,9 +587,6 @@ pub enum PhysicalPlan {
         /// Index column names for EXPLAIN `index:idx(b, c)`.
         index_columns: Vec<String>,
         partitions: Vec<i64>,
-        /// Partition names read by this index reader (`partition:p0` in EXPLAIN).
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        partition_names: Vec<String>,
         /// Analyzed / pseudo cardinality for EXPLAIN estRows.
         row_count: f64,
         #[serde(skip)]
@@ -1224,7 +1221,6 @@ impl PhysicalPlan {
         PhysicalPlan::TableReader {
             table: table.into(),
             partitions,
-            partition_names: Vec::new(),
             row_count: 10_000.0,
             keep_order: false,
             pushed: None,
@@ -1232,6 +1228,7 @@ impl PhysicalPlan {
                 filtered_est: None,
                 stats_pseudo: true,
                 partition_access: String::new(),
+                partition_names: Vec::new(),
                 ..Default::default()
             },
         }
@@ -1248,7 +1245,6 @@ impl PhysicalPlan {
         PhysicalPlan::TableReader {
             table: table.into(),
             partitions,
-            partition_names,
             row_count,
             keep_order: false,
             pushed: None,
@@ -1256,6 +1252,7 @@ impl PhysicalPlan {
                 filtered_est: None,
                 stats_pseudo,
                 partition_access: partition_access.into(),
+                partition_names,
                 ..Default::default()
             },
         }

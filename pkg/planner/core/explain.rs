@@ -6892,7 +6892,6 @@ fn emit_cte_seed_part(
     };
     let PhysicalPlan::TableReader {
         table,
-        partition_names,
         pushed,
         explain_meta: explain_meta @ ExplainMeta { stats_pseudo, .. },
         row_count,
@@ -6945,6 +6944,7 @@ fn emit_cte_seed_part(
         }
         return;
     };
+    let partition_names = &explain_meta.partition_names;
     let id = *next_id;
     *next_id += 1;
     let data = if proj_exprs.is_some() {
@@ -7858,7 +7858,6 @@ fn emit_cop_children(
     match plan {
         PhysicalPlan::TableReader {
             table,
-            partition_names,
             row_count,
             keep_order,
             pushed,
@@ -7872,7 +7871,7 @@ fn emit_cop_children(
                 },
             ..
         } => {
-            let scan_access = table_access(table, partition_names);
+            let scan_access = table_access(table, &explain_meta.partition_names);
             let filter_marker = filter_est_marker(explain_meta);
             // Negative row_count encodes HAVING-push filtered est (|row_count|);
             // TableFullScan stays at the pseudo/analyzed scan cardinality.
@@ -8635,7 +8634,6 @@ fn emit_cop_children(
             index,
             index_columns,
             partitions,
-            partition_names,
             row_count,
 
             pushed,
@@ -8654,7 +8652,7 @@ fn emit_cop_children(
                 index,
                 index_columns,
                 partitions,
-                partition_names,
+                &explain_meta.partition_names,
                 partition_access,
             );
             let (mut scan_est, mut scan_info) = index_scan_meta(pushed.as_ref());
@@ -9481,8 +9479,6 @@ fn emit_cop_children(
             index,
             index_columns,
             partitions,
-            partition_names,
-
             row_count,
             selection_info,
             probe_selection_info,
@@ -9497,6 +9493,7 @@ fn emit_cop_children(
                     ..
                 },
         } => {
+            let partition_names = &explain_meta.partition_names;
             if *push_down {
                 return push_index_lookup_pushdown_cop(
                     rows,
@@ -9509,7 +9506,7 @@ fn emit_cop_children(
                     index,
                     index_columns,
                     partitions,
-                    partition_names,
+                    &explain_meta.partition_names,
                     partition_access,
                     *row_count,
                     selection_info.as_ref(),
@@ -9529,7 +9526,7 @@ fn emit_cop_children(
                 index,
                 index_columns,
                 partitions,
-                partition_names,
+                &explain_meta.partition_names,
                 partition_access,
             );
             let (mut scan_est, _) = index_scan_meta(pushed.as_ref());
@@ -16028,8 +16025,6 @@ pub fn set_filter_est(plan: &PhysicalPlan, est: f64) -> Option<PhysicalPlan> {
         PhysicalPlan::TableReader {
             table,
             partitions,
-            partition_names,
-
             row_count,
             keep_order,
             pushed,
@@ -16045,14 +16040,13 @@ pub fn set_filter_est(plan: &PhysicalPlan, est: f64) -> Option<PhysicalPlan> {
         } => Some(PhysicalPlan::TableReader {
             table: table.clone(),
             partitions: partitions.clone(),
-            partition_names: partition_names.clone(),
-
             row_count: *row_count,
             keep_order: *keep_order,
             pushed: pushed.clone(),
             explain_meta: ExplainMeta {
                 data_limit: *data_limit,
                 partition_access: partition_access.clone(),
+                partition_names: explain_meta.partition_names.clone(),
                 range_scan: range_scan.clone(),
                 filtered_est: Some(est),
                 stats_pseudo: *stats_pseudo,

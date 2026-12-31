@@ -366,4 +366,13 @@
 - `pkg/planner/core/rule_predicate_push_down.rs`：`PointGet`/`BatchPointGet` 模式匹配与重建改为读取/透传 `explain_meta`（新增句柄点查侧车保持默认）。
 - `pkg/planner/core/explain.rs`：Point_Get/Batch_Point_Get 的 access 渲染改读 `explain_meta.handle_unsigned`/`global_index`/`common_handle`。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sealdb-planner`/`sealdb-executor`/`sealdb-session` 单测（70/30/139）、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
-- **未完成（保持 open）**：`PhysicalPlan` 其余残余展示字段（reader `partition_names`/`index_columns`、`Selection.est_rows` 等）、AU-013② 执行器重推索引范围。
+- **未完成（保持 open）**：`PhysicalPlan` 其余残余展示字段（reader `index_columns`、`Selection.est_rows` 等）、AU-013② 执行器重推索引范围。
+
+## 实现结果（2026-12-31，第四批 s：reader `partition_names` 迁入 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：`ExplainMeta` 新增 `partition_names: Vec<String>`；`TableReader`/`IndexLookUpReader`/`IndexReader` 移除展示字段 `partition_names`（执行器只用原始分区 id `partitions`；`PointGet`/`BatchPointGet` 的 `partition_names` 保留，执行器仍用于分区裁剪），`Serialize` 不再输出 reader 的展示分区名。
+- `pkg/planner/core/planbuilder.rs`、`rule_predicate_push_down.rs`、`rule_semi_join.rs`、`rule_having_push_down.rs`、`rule_inject_extra_projection.rs`、`window.rs`：全部 reader 构造/模式匹配/重建点改为读写或透传 `explain_meta.partition_names`，规则检查（分区 reader 拒绝等）读取侧车字段。
+- `pkg/planner/core/explain.rs`：TableFullScan / IndexReader / IndexLookUpReader 的 access 渲染改读 `explain_meta.partition_names`；`set_filter_est` 重建 `TableReader` 时把侧车分区名写回新侧车。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：shaped reader 夹具移除已删除的构造字段，改为使用默认空 `ExplainMeta.partition_names`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sealdb-planner`/`sealdb-executor`/`sealdb-session` 单测（70/30/139）、memory 集成测试 `PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
+- **未完成（保持 open）**：reader `index_columns`、`Selection.est_rows` 等残余展示/统计字段、AU-013② 执行器重推索引范围。
