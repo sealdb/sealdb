@@ -6399,8 +6399,15 @@ fn walk_with_parent(
             ));
     let under_merge_join = matches!(
         parent,
-        Some(PhysicalPlan::MergeJoin { left_key, right_key, .. })
-            if !left_key.is_empty() || !right_key.is_empty()
+        Some(PhysicalPlan::MergeJoin {
+            explain_meta:
+                ExplainMeta {
+                    merge_left_key: left_key,
+                    merge_right_key: right_key,
+                    ..
+                },
+            ..
+        }) if !left_key.is_empty() || !right_key.is_empty()
     );
     let under_index_join = matches!(parent, Some(PhysicalPlan::IndexJoin { .. }));
     // TiDB's reader info names its cop child by `ExplainID()`
@@ -14602,9 +14609,13 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             explain_meta.info.clone().unwrap_or_default(),
         ),
         PhysicalPlan::MergeJoin {
-            left_key,
-            right_key,
-            explain_meta: ExplainMeta { info, .. },
+            explain_meta:
+                ExplainMeta {
+                    info,
+                    merge_left_key: left_key,
+                    merge_right_key: right_key,
+                    ..
+                },
             ..
         } => (
             "MergeJoin".to_string(),
@@ -16754,8 +16765,12 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             left,
             right,
             tp,
-            left_key,
-            right_key,
+            explain_meta:
+                ExplainMeta {
+                    merge_left_key: left_key,
+                    merge_right_key: right_key,
+                    ..
+                },
             ..
         } => {
             // Recursive CTEFullScan side dominates (TiDB MergeJoin est = 8001).

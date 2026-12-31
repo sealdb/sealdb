@@ -2179,9 +2179,13 @@ fn push_into(
             right,
             left_table,
             right_table,
-            left_key,
-            right_key,
-            explain_meta: ExplainMeta { info, .. },
+            explain_meta:
+                ExplainMeta {
+                    info,
+                    merge_left_key: left_key,
+                    merge_right_key: right_key,
+                    ..
+                },
             on,
         } if matches!(left.as_ref(), PhysicalPlan::TableDual { row_count: 0 })
             && matches!(right.as_ref(), PhysicalPlan::TableDual { row_count: 0 })
@@ -2197,10 +2201,10 @@ fn push_into(
                 right,
                 left_table,
                 right_table,
-                left_key,
-                right_key,
                 explain_meta: ExplainMeta {
                     info,
+                    merge_left_key: left_key,
+                    merge_right_key: right_key,
                     ..Default::default()
                 },
                 on,
@@ -2217,9 +2221,13 @@ fn push_into(
             right,
             left_table,
             right_table,
-            left_key,
-            right_key,
-            explain_meta: ExplainMeta { info, .. },
+            explain_meta:
+                ExplainMeta {
+                    info,
+                    merge_left_key: left_key,
+                    merge_right_key: right_key,
+                    ..
+                },
             on,
         } => {
             let outer_tp = tp;
@@ -2471,10 +2479,10 @@ fn push_into(
                 right: Box::new(push_into(*right, right_preds, is, current_db, aliases)),
                 left_table,
                 right_table,
-                left_key,
-                right_key,
                 explain_meta: ExplainMeta {
                     info: new_info,
+                    merge_left_key: left_key,
+                    merge_right_key: right_key,
                     ..Default::default()
                 },
                 on,

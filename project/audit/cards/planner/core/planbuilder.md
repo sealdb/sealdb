@@ -193,3 +193,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 s）
 
 - 全部 reader（`TableReader`/`IndexReader`/`IndexLookUpReader`）构造、模式匹配与重建点改为把 `partition_names` 放在 `explain_meta.partition_names` 中读写或透传；含整结构 `explain_meta` 绑定的规则臂通过本地 `partition_names` 副本保持原语义；常量构造写入 `ExplainMeta::default()` 的空值。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 t）
+
+- 全部 `MergeJoin` 构造、模式匹配与重建点把 `left_key`/`right_key` 迁入 `explain_meta.merge_left_key`/`merge_right_key`；`wrap_merge_join_shuffle`、`scale_plan_rows`、DML/半连接/形计划路径同步迁移，无 key 场景保留默认空串。

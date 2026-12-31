@@ -219,3 +219,8 @@
 
 - `TableReader`/`IndexLookUpReader`/`IndexReader` 移除展示字段 `partition_names`；`ExplainMeta` 新增 `partition_names: Vec<String>`，`Serialize` 不再输出该展示字段；执行仍以原始分区 id `partitions` 为准（`PointGet`/`BatchPointGet` 保留执行字段 `partition_names`）。
 - 全部 reader 构造/模式匹配/重建点改为在 `explain_meta` 中读写或透传分区名；EXPLAIN access 渲染从侧车读取；shaped reader 夹具改为默认空分区名。
+
+### 第四批 t：`MergeJoin` 展示 key 迁入 `ExplainMeta`（2026-12-31）
+
+- `MergeJoin` 移除展示字段 `left_key`/`right_key`；`ExplainMeta` 新增 `merge_left_key`/`merge_right_key`，`Serialize` 不再输出这两个 EXPLAIN 标签。
+- 构造、规则透传与重建点改为在侧车中读写 key 标签；无 key 的 MergeJoin 保持空串默认；EXPLAIN 布局/渲染/基数判定从侧车读取。

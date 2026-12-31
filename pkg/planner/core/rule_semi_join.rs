@@ -772,11 +772,11 @@ fn natural_handle_merge_spec_join(
         right: Box::new(right),
         left_table: left_alias.clone(),
         right_table: right_alias.clone(),
-        left_key: left_q.clone(),
-        right_key: right_q.clone(),
         tp,
         explain_meta: ExplainMeta {
             info: Some(format!("{label}, left key:{left_q}, right key:{right_q}")),
+            merge_left_key: left_q.clone(),
+            merge_right_key: right_q.clone(),
             ..Default::default()
         },
         on: spec.on.clone(),
@@ -947,13 +947,13 @@ fn natural_index_merge_spec_join(
         right: Box::new(right),
         left_table: left_alias,
         right_table: right_alias,
-        left_key: left_q.clone(),
-        right_key: right_q.clone(),
         tp,
         explain_meta: ExplainMeta {
             info: Some(format!(
                 "inner join, left key:{left_q}, right key:{right_q}"
             )),
+            merge_left_key: left_q.clone(),
+            merge_right_key: right_q.clone(),
             ..Default::default()
         },
         on: spec.on.clone(),

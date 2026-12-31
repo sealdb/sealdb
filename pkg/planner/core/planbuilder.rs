@@ -2373,11 +2373,11 @@ fn dml_join_shape(plan: PhysicalPlan, target: &str) -> PhysicalPlan {
         right: set_keep_order((*target_child).clone()).into(),
         left_table: other_table,
         right_table: target.to_string(),
-        left_key: join_keys.0,
-        right_key: join_keys.1,
         tp: JoinType::Inner,
         explain_meta: ExplainMeta {
             info: None,
+            merge_left_key: join_keys.0,
+            merge_right_key: join_keys.1,
             ..Default::default()
         },
         on,
@@ -4415,11 +4415,11 @@ impl PlanBuilder {
             right: Box::new(right),
             left_table: first.left.name.clone(),
             right_table: first.right.name.clone(),
-            left_key,
-            right_key,
             tp: first_tp,
             explain_meta: ExplainMeta {
                 info,
+                merge_left_key: left_key,
+                merge_right_key: right_key,
                 ..Default::default()
             },
             on: first_on,
@@ -4520,11 +4520,11 @@ impl PlanBuilder {
                 right: Box::new(right),
                 left_table: join.left.name.clone(),
                 right_table: join.right.name.clone(),
-                left_key,
-                right_key,
                 tp: map_join_type(join.tp),
                 explain_meta: ExplainMeta {
                     info,
+                    merge_left_key: left_key,
+                    merge_right_key: right_key,
                     ..Default::default()
                 },
                 on: join.on.clone(),
@@ -4548,9 +4548,13 @@ impl PlanBuilder {
             right,
             left_table,
             right_table,
-            left_key,
-            right_key,
-            explain_meta: ExplainMeta { info, .. },
+            explain_meta:
+                ExplainMeta {
+                    info,
+                    merge_left_key: left_key,
+                    merge_right_key: right_key,
+                    ..
+                },
             on,
         } = plan
         else {
@@ -4566,10 +4570,10 @@ impl PlanBuilder {
                 right,
                 left_table,
                 right_table,
-                left_key,
-                right_key,
                 explain_meta: ExplainMeta {
                     info,
+                    merge_left_key: left_key,
+                    merge_right_key: right_key,
                     ..Default::default()
                 },
                 on,
@@ -4626,10 +4630,10 @@ impl PlanBuilder {
                 right: Box::new(right),
                 left_table,
                 right_table,
-                left_key,
-                right_key,
                 explain_meta: ExplainMeta {
                     info,
+                    merge_left_key: left_key,
+                    merge_right_key: right_key,
                     ..Default::default()
                 },
                 on,
@@ -4748,11 +4752,11 @@ impl PlanBuilder {
             right: Box::new(PhysicalPlan::TableDual { row_count: 0 }),
             left_table: first.left.name.clone(),
             right_table: first.right.name.clone(),
-            left_key,
-            right_key,
             tp,
             explain_meta: ExplainMeta {
                 info,
+                merge_left_key: left_key,
+                merge_right_key: right_key,
                 ..Default::default()
             },
             on: first.on.clone(),
@@ -4936,11 +4940,11 @@ impl PlanBuilder {
             right: Box::new(right),
             left_table: join.left.name.clone(),
             right_table: join.right.name.clone(),
-            left_key,
-            right_key,
             tp,
             explain_meta: ExplainMeta {
                 info,
+                merge_left_key: left_key,
+                merge_right_key: right_key,
                 ..Default::default()
             },
             on,
@@ -5465,11 +5469,11 @@ impl PlanBuilder {
             right: Box::new(right),
             left_table: join.left.name.clone(),
             right_table: join.right.name.clone(),
-            left_key: left_key_label,
-            right_key: right_key_label,
             tp: JoinType::Inner,
             explain_meta: ExplainMeta {
                 info: None,
+                merge_left_key: left_key_label,
+                merge_right_key: right_key_label,
                 ..Default::default()
             },
             on: join.on.clone(),
@@ -5626,11 +5630,11 @@ impl PlanBuilder {
             right: Box::new(right_plan),
             left_table: join.left.name.clone(),
             right_table: join.right.name.clone(),
-            left_key,
-            right_key,
             tp: JoinType::RightOuter,
             explain_meta: ExplainMeta {
                 info,
+                merge_left_key: left_key,
+                merge_right_key: right_key,
                 ..Default::default()
             },
             on,
@@ -10224,9 +10228,13 @@ fn order_by_covered_by_merge_join(
         _ => return false,
     };
     let PhysicalPlan::MergeJoin {
-        left_key,
-        right_key,
         tp,
+        explain_meta:
+            ExplainMeta {
+                merge_left_key: left_key,
+                merge_right_key: right_key,
+                ..
+            },
         ..
     } = merge
     else {
@@ -10343,8 +10351,12 @@ fn merge_join_nominal_sort(select: &SelectStmt, plan: &PhysicalPlan) -> Option<b
         return None;
     }
     let PhysicalPlan::MergeJoin {
-        left_key,
-        right_key,
+        explain_meta:
+            ExplainMeta {
+                merge_left_key: left_key,
+                merge_right_key: right_key,
+                ..
+            },
         ..
     } = plan
     else {
@@ -11843,23 +11855,27 @@ fn scale_join_children_by_limit(plan: PhysicalPlan, expected: f64) -> PhysicalPl
             right,
             left_table,
             right_table,
-            left_key,
-            right_key,
             tp,
             est_rows,
-            explain_meta: ExplainMeta { info, .. },
+            explain_meta:
+                ExplainMeta {
+                    info,
+                    merge_left_key: left_key,
+                    merge_right_key: right_key,
+                    ..
+                },
             on,
         } => PhysicalPlan::MergeJoin {
             left: Box::new(scale_plan_rows(*left, factor)),
             right: Box::new(scale_plan_rows(*right, factor)),
             left_table,
             right_table,
-            left_key,
-            right_key,
             tp,
             est_rows: Some(est_rows.map_or(expected, |est| est.min(expected))),
             explain_meta: ExplainMeta {
                 info,
+                merge_left_key: left_key,
+                merge_right_key: right_key,
                 ..Default::default()
             },
             on,
@@ -41128,11 +41144,11 @@ fn refine_dynamic_dropped_inl_merge(
         right: Box::new(right),
         left_table,
         right_table,
-        left_key,
-        right_key,
         tp,
         explain_meta: ExplainMeta {
             info: Some(info),
+            merge_left_key: left_key,
+            merge_right_key: right_key,
             ..Default::default()
         },
         on,
@@ -44944,9 +44960,13 @@ fn fill_join_est_rows(
             right,
             left_table,
             right_table,
-            left_key,
-            right_key,
-            explain_meta: ExplainMeta { info, .. },
+            explain_meta:
+                ExplainMeta {
+                    info,
+                    merge_left_key: left_key,
+                    merge_right_key: right_key,
+                    ..
+                },
             on,
         } => {
             let left = fill_join_est_rows(*left, is, current_db, stats, aliases);
@@ -44969,10 +44989,10 @@ fn fill_join_est_rows(
                 right: Box::new(right),
                 left_table,
                 right_table,
-                left_key,
-                right_key,
                 explain_meta: ExplainMeta {
                     info,
+                    merge_left_key: left_key,
+                    merge_right_key: right_key,
                     ..Default::default()
                 },
                 on,
@@ -47237,13 +47257,13 @@ fn select_list_in_semi_plan(
             right: Box::new(right),
             left_table: scan_table_label(outer),
             right_table: scan_table_label(inner_from),
-            left_key: left_key.clone(),
-            right_key: right_key.clone(),
             tp: if anti { JoinType::Anti } else { JoinType::Semi },
             explain_meta: ExplainMeta {
                 info: Some(format!(
                     "{label}, left key:{left_key}, right key:{right_key}"
                 )),
+                merge_left_key: left_key.clone(),
+                merge_right_key: right_key.clone(),
                 ..Default::default()
             },
             on: ExprNode::Binary(BinaryOpExpr {
@@ -47652,12 +47672,12 @@ fn scalar_count_having_outer_join_plan(
         right: Box::new(build),
         left_table: scan_table_label(outer),
         right_table: scan_table_label(inner_table),
-        left_key: key.clone(),
-        right_key: key.clone(),
         tp: JoinType::LeftOuter,
         est_rows: est,
         explain_meta: ExplainMeta {
             info: Some(format!("left outer join, left key:{key}, right key:{key}")),
+            merge_left_key: key.clone(),
+            merge_right_key: key.clone(),
             ..Default::default()
         },
         on,
@@ -49666,8 +49686,6 @@ fn in_subquery_select_plan(
             right: Box::new(build),
             left_table: scan_table_label(outer),
             right_table: scan_table_label(inner),
-            left_key: String::new(),
-            right_key: String::new(),
             explain_meta: ExplainMeta {
                 info: Some(info),
                 ..Default::default()
@@ -55430,11 +55448,11 @@ fn count_in_apply_ignore_index(
         right: Box::new(range_reader(&t1_tbl.name)),
         left_table: scan_table_label(t1_tbl),
         right_table: scan_table_label(s_tbl),
-        left_key: format!("{schema}.{phys}.a"),
-        right_key: format!("{schema}.{phys}.a"),
         tp: JoinType::Inner,
         explain_meta: ExplainMeta {
             info: Some(info.clone()),
+            merge_left_key: format!("{schema}.{phys}.a"),
+            merge_right_key: format!("{schema}.{phys}.a"),
             ..Default::default()
         },
         on: ExprNode::Value(ValueExpr {
@@ -55669,11 +55687,11 @@ fn count_in_apply_merge_join_analyzed(
         right: Box::new(build),
         left_table: scan_table_label(t1_tbl),
         right_table: scan_table_label(s_tbl),
-        left_key: format!("{schema}.{phys}.a"),
-        right_key: format!("{schema}.{phys}.a"),
         tp: JoinType::Inner,
         explain_meta: ExplainMeta {
             info: Some(info.clone()),
+            merge_left_key: format!("{schema}.{phys}.a"),
+            merge_right_key: format!("{schema}.{phys}.a"),
             ..Default::default()
         },
         on: ExprNode::Value(ValueExpr {
@@ -58504,11 +58522,11 @@ fn lift_point_get_merge_join(
                 right: lift(left),
                 left_table: right_table,
                 right_table: left_table,
-                left_key: right_key,
-                right_key: left_key,
                 tp: JoinType::Inner,
                 explain_meta: ExplainMeta {
                     info: None,
+                    merge_left_key: right_key,
+                    merge_right_key: left_key,
                     ..Default::default()
                 },
                 on,

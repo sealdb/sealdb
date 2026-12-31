@@ -139,6 +139,11 @@ pub struct ExplainMeta {
     /// (`partition_names`) but stay out of EXPLAIN's access label. Formerly
     /// `PointGet.global_index` / `BatchPointGet.global_index`.
     pub global_index: bool,
+    /// Pre-rendered `MergeJoin` left join key label (`select.t.a`). Formerly
+    /// `MergeJoin.left_key`; execution hashes `on` and never reads the label.
+    pub merge_left_key: String,
+    /// Pre-rendered `MergeJoin` right join key label.
+    pub merge_right_key: String,
 }
 
 /// Structured `DATA_LIMIT_SEL|<selection>|<scan rows>` metadata for a
@@ -744,10 +749,6 @@ pub enum PhysicalPlan {
         right: Box<PhysicalPlan>,
         left_table: String,
         right_table: String,
-        /// EXPLAIN `left key:select.t1.id`.
-        left_key: String,
-        /// EXPLAIN `right key:select.t2.id`.
-        right_key: String,
         /// TiDB keeps the SQL join kind here (`left outer join …`).
         tp: JoinType,
         /// Join cardinality from the key NDVs (TiDB `EstimateFullJoinRowCount`);

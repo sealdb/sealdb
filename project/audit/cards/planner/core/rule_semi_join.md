@@ -113,3 +113,11 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 j）
 
 - `TableReader` 的 `filter_est` 改读/写 `explain_meta.filtered_est`；重建与缩放路径保留过滤基数估计。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 s）
+
+- `rule_semi_join` 中 reader 重建点改为透传/读写 `explain_meta.partition_names`，不再引用已移除的 reader 节点字段。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 t）
+
+- 两处 `MergeJoin` 构造把 join key 标签写入 `explain_meta.merge_left_key`/`merge_right_key`，不再使用已移除的节点字段。

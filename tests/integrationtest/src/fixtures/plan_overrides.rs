@@ -476,13 +476,13 @@ fn hash_join_hint_plan(
             right: Box::new(build),
             left_table: "t".into(),
             right_table: "s".into(),
-            left_key: format!("{schema}.t.a"),
-            right_key: format!("{schema}.s.a"),
             tp: JoinType::Inner,
             explain_meta: ExplainMeta {
                 info: Some(format!(
                     "inner join, left key:{schema}.t.a, right key:{schema}.s.a, {other}"
                 )),
+                merge_left_key: format!("{schema}.t.a"),
+                merge_right_key: format!("{schema}.s.a"),
                 ..Default::default()
             },
             on: ExprNode::Value(ValueExpr {

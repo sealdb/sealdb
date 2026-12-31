@@ -376,3 +376,11 @@
 - `tests/integrationtest/src/fixtures/plan_overrides.rs`：shaped reader 夹具移除已删除的构造字段，改为使用默认空 `ExplainMeta.partition_names`。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sealdb-planner`/`sealdb-executor`/`sealdb-session` 单测（70/30/139）、memory 集成测试 `PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
 - **未完成（保持 open）**：reader `index_columns`、`Selection.est_rows` 等残余展示/统计字段、AU-013② 执行器重推索引范围。
+
+## 实现结果（2026-12-31，第四批 t：`MergeJoin` 展示 key 迁入 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：`MergeJoin` 移除展示字段 `left_key: String`/`right_key: String`（原字段随计划 `Serialize` 暴露），`ExplainMeta` 新增 `merge_left_key`/`merge_right_key`，`Serialize` 不再输出这两个标签。
+- `pkg/planner/core/planbuilder.rs`、`rule_semi_join.rs`、`rule_predicate_push_down.rs`：全部 `MergeJoin` 构造、模式匹配、重建与规则透传点改为读写/透传 `explain_meta.merge_left_key`/`merge_right_key`；隐式/无 key MergeJoin 保持空串默认。
+- `pkg/planner/core/explain.rs`：`under_merge_join` 布局判定、`node_meta` 的 key 标签回退与 `est_rows` 的无 key 笛卡尔判定改读侧车；`tests/integrationtest/src/fixtures/plan_overrides.rs` 同步迁移。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sealdb-planner`/`sealdb-executor`/`sealdb-session` 单测（70/30/139）、memory 集成测试 `PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
+- **未完成（保持 open）**：reader `index_columns`、`Selection.est_rows` 等残余展示/统计字段、AU-013② 执行器重推索引范围。
