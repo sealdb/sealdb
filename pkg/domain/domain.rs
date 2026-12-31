@@ -665,14 +665,23 @@ impl Domain {
             .clone()
     }
 
+    /// Borrow Domain-default sysvars under the lock without cloning them. Used
+    /// by per-statement sysvar reads that only need one field.
+    pub fn with_global_vars<R>(&self, f: impl FnOnce(&GlobalSysVars) -> R) -> R {
+        let globals = self.global_vars.lock().expect("domain global vars lock");
+        f(&globals)
+    }
+
     /// Read a raw `SET GLOBAL` assignment (variables without a typed field).
     pub fn global_override(&self, name: &str) -> Option<String> {
-        self.global_vars
-            .lock()
-            .expect("domain global vars lock")
-            .overrides
-            .get(&name.to_ascii_lowercase())
-            .cloned()
+        let globals = self.global_vars.lock().expect("domain global vars lock");
+        if let Some(value) = globals.overrides.get(name) {
+            return Some(value.clone());
+        }
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return globals.overrides.get(&name.to_ascii_lowercase()).cloned();
+        }
+        None
     }
 
     /// Snapshot of every raw `SET GLOBAL` override. Sessions capture this at

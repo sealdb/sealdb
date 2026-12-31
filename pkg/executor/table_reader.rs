@@ -510,11 +510,7 @@ pub(crate) fn check_isolation_read_engine(schema: &str, table: &str) -> Result<(
     ) {
         return Ok(());
     }
-    let Some(value) = sealdb_infoschema::infoschema::thread_session_variables()
-        .into_iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("tidb_isolation_read_engines"))
-        .map(|(_, value)| value)
-    else {
+    let Some(value) = sealdb_infoschema::infoschema::thread_isolation_read_engines() else {
         return Ok(());
     };
     let has_tikv = value

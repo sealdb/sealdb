@@ -144,6 +144,7 @@ struct SysVarsGuard;
 impl Drop for SysVarsGuard {
     fn drop(&mut self) {
         sealdb_infoschema::infoschema::clear_thread_variables();
+        sealdb_infoschema::infoschema::clear_thread_isolation_read_engines();
     }
 }
 
@@ -4005,19 +4006,35 @@ impl Session {
             read_session_sysvar(self, "profiling").is_some_and(|v| set_value_is_on(&v));
         sealdb_infoschema::infoschema::set_thread_profiling(profiling_on);
         let _profiling_guard = ProfilingGuard;
-        let session_vars: Vec<(String, String)> = SHOW_VARIABLE_DEFAULTS
-            .iter()
-            .filter_map(|(name, _, _)| {
-                resolve_show_variable(self, name, false).map(|value| ((*name).to_string(), value))
-            })
-            .collect();
-        let global_vars: Vec<(String, String)> = SHOW_VARIABLE_DEFAULTS
-            .iter()
-            .filter_map(|(name, _, _)| {
-                resolve_show_variable(self, name, true).map(|value| ((*name).to_string(), value))
-            })
-            .collect();
-        sealdb_infoschema::infoschema::set_thread_variables(session_vars, global_vars);
+        // `information_schema.session_variables` / `global_variables` are the
+        // only consumers of the published sysvar rows; resolving all 256
+        // variables twice for every statement was a large fixed per-statement
+        // cost (profile: `resolve_show_variable`/`show_variable_kind`), so
+        // publish them only when the statement can scan those tables.
+        if stmt_reads_sysvar_tables(stmt, &current_db) {
+            let session_vars: Vec<(String, String)> = SHOW_VARIABLE_DEFAULTS
+                .iter()
+                .filter_map(|(name, _, _)| {
+                    resolve_show_variable(self, name, false)
+                        .map(|value| ((*name).to_string(), value))
+                })
+                .collect();
+            let global_vars: Vec<(String, String)> = SHOW_VARIABLE_DEFAULTS
+                .iter()
+                .filter_map(|(name, _, _)| {
+                    resolve_show_variable(self, name, true)
+                        .map(|value| ((*name).to_string(), value))
+                })
+                .collect();
+            sealdb_infoschema::infoschema::set_thread_variables(session_vars, global_vars);
+        }
+        // Stored table scans enforce `tidb_isolation_read_engines` (1815); the
+        // executor reads this single published value instead of cloning the
+        // full session variable list on every scan.
+        sealdb_infoschema::infoschema::set_thread_isolation_read_engines(read_session_sysvar(
+            self,
+            "tidb_isolation_read_engines",
+        ));
         let utf8mb4_default = self
             .sysvar_overrides
             .lock()
@@ -14551,11 +14568,27 @@ fn push_table_name(names: &mut Vec<String>, table: &TableName, current_db: &str)
         .as_deref()
         .filter(|db| !db.is_empty())
         .unwrap_or(current_db);
+    // An aliased table factor stores the alias in `name` and the physical table
+    // in `physical`; summaries and sysvar-table detection need the physical one.
+    let name = table.resolve_name();
     if db.is_empty() {
-        names.push(table.name.clone());
+        names.push(name.to_string());
     } else {
-        names.push(format!("{db}.{}", table.name));
+        names.push(format!("{db}.{name}"));
     }
+}
+
+/// Whether `stmt` may scan `information_schema.session_variables` /
+/// `global_variables` (or their `mysql.*` aliases), the only statements that
+/// consume the per-statement published sysvar rows.
+fn stmt_reads_sysvar_tables(stmt: &Statement, current_db: &str) -> bool {
+    let mut names = Vec::new();
+    collect_table_names(stmt, current_db, &mut names);
+    names.iter().any(|qualified| {
+        let table = qualified.rsplit('.').next().unwrap_or(qualified);
+        table.eq_ignore_ascii_case("session_variables")
+            || table.eq_ignore_ascii_case("global_variables")
+    })
 }
 
 fn collect_table_names(stmt: &Statement, current_db: &str, names: &mut Vec<String>) {
@@ -21885,13 +21918,14 @@ fn max_execution_time_hint(sql: &str) -> Option<u64> {
 }
 
 fn read_session_sysvar(session: &Session, name: &str) -> Option<String> {
+    let key = lowercase_sysvar_name(name);
     // `SET_VAR` hints win for the statement that carries them, even over the
     // typed getters below (e.g. `@@tidb_partition_prune_mode`).
     if let Some(value) = session
         .stmt_sysvar_overrides
         .lock()
         .expect("session stmt sysvar overrides lock")
-        .get(&name.to_ascii_lowercase())
+        .get(key.as_ref())
     {
         return Some(value.clone());
     }
@@ -21904,7 +21938,7 @@ fn read_session_sysvar(session: &Session, name: &str) -> Option<String> {
         .sysvar_overrides
         .lock()
         .expect("session sysvar overrides lock")
-        .get(&name.to_ascii_lowercase())
+        .get(key.as_ref())
     {
         return Some(value.clone());
     }
@@ -21923,9 +21957,9 @@ fn read_session_sysvar(session: &Session, name: &str) -> Option<String> {
         if let Some(value) = session.domain.global_override(name) {
             return Some(value);
         }
-    } else if let Some(value) = session.sysvar_globals.get(&name.to_ascii_lowercase()) {
+    } else if let Some(value) = session.sysvar_globals.get(key.as_ref()) {
         return Some(value.clone());
-    } else if let Some(default) = show_variable_default(&name.to_ascii_lowercase()) {
+    } else if let Some(default) = show_variable_default(key.as_ref()) {
         // A both-scope variable the session never assigned keeps the value it
         // saw at connect time: TiDB copies every global into the session map
         // (`loadCommonGlobalVariablesIfNeeded`), so a later `SET GLOBAL` only
@@ -21937,10 +21971,10 @@ fn read_session_sysvar(session: &Session, name: &str) -> Option<String> {
     }
     // `SELECT @@tidb_unknown` reports the zero value; `SHOW VARIABLES` only
     // reports variables that actually exist, so keep the fallback here.
-    if let Some(default) = show_variable_default(&name.to_ascii_lowercase()) {
+    if let Some(default) = show_variable_default(key.as_ref()) {
         return Some(default.to_string());
     }
-    if name.to_ascii_lowercase().starts_with("tidb_") {
+    if key.starts_with("tidb_") {
         return Some("0".into());
     }
     None
@@ -22289,40 +22323,51 @@ fn read_session_sysvar_typed(session: &Session, name: &str) -> Option<String> {
     })
 }
 
-fn read_global_sysvar(session: &Session, name: &str) -> Option<String> {
-    let globals = session.domain.global_vars();
-    if let Some(value) = globals.overrides.get(&name.to_ascii_lowercase()) {
-        return Some(value.clone());
+/// Borrow `name` as a lowercase sysvar key; most callers already pass a
+/// lowercase literal, so avoid the allocation unless an ASCII uppercase byte
+/// is present.
+fn lowercase_sysvar_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
     }
-    Some(match name {
-        "sql_mode" => globals.sql_mode,
-        "tidb_enable_auto_analyze" => {
-            if globals.enable_auto_analyze {
-                "ON".into()
-            } else {
-                "OFF".into()
+}
+
+fn read_global_sysvar(session: &Session, name: &str) -> Option<String> {
+    let key = lowercase_sysvar_name(name);
+    session.domain.with_global_vars(|globals| {
+        if let Some(value) = globals.overrides.get(key.as_ref()) {
+            return Some(value.clone());
+        }
+        Some(match name {
+            "sql_mode" => globals.sql_mode.clone(),
+            "tidb_enable_auto_analyze" => {
+                if globals.enable_auto_analyze {
+                    "ON".into()
+                } else {
+                    "OFF".into()
+                }
             }
-        }
-        "character_set_client"
-        | "character_set_connection"
-        | "character_set_results"
-        | "character_set_database"
-        | "character_set_server" => globals.character_set_connection,
-        "tidb_partition_prune_mode" => globals.partition_prune_mode.clone(),
-        "tidb_external_ts" => globals.external_ts.to_string(),
-        "tidb_enable_external_ts_read" => {
-            if globals.enable_external_ts_read {
-                "1".into()
-            } else {
-                "0".into()
+            "character_set_client"
+            | "character_set_connection"
+            | "character_set_results"
+            | "character_set_database"
+            | "character_set_server" => globals.character_set_connection.clone(),
+            "tidb_partition_prune_mode" => globals.partition_prune_mode.clone(),
+            "tidb_external_ts" => globals.external_ts.to_string(),
+            "tidb_enable_external_ts_read" => {
+                if globals.enable_external_ts_read {
+                    "1".into()
+                } else {
+                    "0".into()
+                }
             }
-        }
-        "allow_auto_random_explicit_insert" => "0".into(),
-        "tidb_enable_auto_increment_in_generated" => "0".into(),
-        "tidb_enable_strict_not_null_check" => "1".into(),
-        other => {
-            return show_variable_default(other).map(str::to_string);
-        }
+            "allow_auto_random_explicit_insert" => "0".into(),
+            "tidb_enable_auto_increment_in_generated" => "0".into(),
+            "tidb_enable_strict_not_null_check" => "1".into(),
+            other => return show_variable_default(other).map(str::to_string),
+        })
     })
 }
 
@@ -22334,9 +22379,9 @@ enum VarKind {
     Text,
 }
 
-/// Known system variables with their TiDB 8.5 defaults. Lookups scan the table
-/// linearly, so order is only cosmetic; `SHOW VARIABLES` sorts its output by
-/// `Variable_name` like TiDB.
+/// Known system variables with their TiDB 8.5 defaults. Order is only
+/// cosmetic (lookups go through `show_variable_index`); `SHOW VARIABLES` sorts
+/// its output by `Variable_name` like TiDB.
 const SHOW_VARIABLE_DEFAULTS: &[(&str, &str, VarKind)] = &[
     ("allow_auto_random_explicit_insert", "OFF", VarKind::Flag),
     ("authentication_ldap_sasl_bind_root_pwd", "", VarKind::Text),
@@ -22770,20 +22815,39 @@ fn sysvar_select_value(name: &str, value: String) -> String {
     value
 }
 
+/// Lookup index over `SHOW_VARIABLE_DEFAULTS` (sysvar name → default/kind),
+/// built once so per-statement resolution is O(1) instead of scanning the
+/// 256-row table for every lookup.
+fn show_variable_index() -> &'static std::collections::HashMap<&'static str, (&'static str, VarKind)>
+{
+    static INDEX: std::sync::OnceLock<
+        std::collections::HashMap<&'static str, (&'static str, VarKind)>,
+    > = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        SHOW_VARIABLE_DEFAULTS
+            .iter()
+            .map(|(name, default, kind)| (*name, (*default, *kind)))
+            .collect()
+    })
+}
+
+fn lookup_show_variable(name: &str) -> Option<(&'static str, VarKind)> {
+    let index = show_variable_index();
+    if let Some(entry) = index.get(name) {
+        return Some(*entry);
+    }
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return index.get(name.to_ascii_lowercase().as_str()).copied();
+    }
+    None
+}
+
 fn show_variable_kind(name: &str) -> Option<VarKind> {
-    let lname = name.to_ascii_lowercase();
-    SHOW_VARIABLE_DEFAULTS
-        .iter()
-        .find(|(known, _, _)| *known == lname)
-        .map(|(_, _, kind)| *kind)
+    lookup_show_variable(name).map(|(_, kind)| kind)
 }
 
 fn show_variable_default(name: &str) -> Option<&'static str> {
-    let lname = name.to_ascii_lowercase();
-    SHOW_VARIABLE_DEFAULTS
-        .iter()
-        .find(|(known, _, _)| *known == lname)
-        .map(|(_, default, _)| *default)
+    lookup_show_variable(name).map(|(default, _)| default)
 }
 
 /// Normalize a `SET` assignment for `SHOW VARIABLES`: booleans render as
@@ -22939,11 +23003,12 @@ fn resolve_show_variable_raw(session: &Session, name: &str, global: bool) -> Opt
         if let Some(value) = read_session_sysvar_typed(session, name) {
             return Some(normalize(value));
         }
+        let key = lowercase_sysvar_name(name);
         if let Some(value) = session
             .sysvar_overrides
             .lock()
             .expect("session sysvar overrides lock")
-            .get(&name.to_ascii_lowercase())
+            .get(key.as_ref())
         {
             return Some(value.clone());
         }
@@ -22958,7 +23023,7 @@ fn resolve_show_variable_raw(session: &Session, name: &str, global: bool) -> Opt
             if let Some(value) = session.domain.global_override(name) {
                 return Some(value);
             }
-        } else if let Some(value) = session.sysvar_globals.get(&name.to_ascii_lowercase()) {
+        } else if let Some(value) = session.sysvar_globals.get(key.as_ref()) {
             return Some(normalize(value.clone()));
         }
         if let Some(value) = read_global_sysvar(session, name) {
@@ -35058,6 +35123,45 @@ mod cte_limit_tests {
                 "6".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn test_regular_statement_skips_thread_sysvar_publication() {
+        // The lean execution path leaves the thread-local `session_variables` /
+        // `global_variables` snapshot unpopulated so per-statement execution
+        // does not resolve all sysvars.
+        let session = Session::new();
+        session.execute_stmt("SELECT 1").unwrap();
+        assert!(
+            sealdb_infoschema::infoschema::thread_session_variables().is_empty(),
+            "regular statements should not publish thread session variables"
+        );
+        // Statements that read `session_variables` / `global_variables` still
+        // populate the thread snapshot, and `tidb_isolation_read_engines` is
+        // always published through its dedicated slot.
+        let result = session
+            .execute_stmt("SELECT * FROM information_schema.session_variables WHERE variable_name = 'tidb_isolation_read_engines'")
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.display_rows()[0][1], "tikv,tiflash,tidb".to_string());
+    }
+
+    #[test]
+    fn test_show_variable_index_matches_defaults() {
+        for &(name, _, _) in SHOW_VARIABLE_DEFAULTS {
+            assert!(
+                show_variable_kind(name).is_some(),
+                "{name} should resolve in show_variable_index"
+            );
+        }
+        assert!(show_variable_kind("no_such_variable").is_none());
+        assert!(show_variable_kind("TIDB_ISOLATION_READ_ENGINES").is_some());
+        // Mixed-case `@@` lookups resolve without allocating lowercase strings.
+        let session = Session::new();
+        let result = session
+            .execute_stmt("SELECT @@TIDB_ISOLATION_READ_ENGINES")
+            .unwrap();
+        assert_eq!(result.display_rows()[0][0], "tikv,tiflash,tidb".to_string());
     }
 }
 

@@ -6833,3 +6833,15 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - `project/audit/ledger.md` AU-016、`audit/cards/executor/join/apply.md` §8、`reports/rewrite-audit/rewrite-audit-report.md` §2 D2/§5.4 同步。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest`；`cargo test -p sealdb-executor --lib cte::`；`./tests/integrationtest/run-tests.sh -s memory`；`python3 project/scripts/audit_gate.py` PASS。
 - **边界/残留**：AU-016 仍为 open——Apply 默认单线程 + `SEALDB_APPLY_CONCURRENCY` 行为型 env（无持久 worker 池、未接入 `tidb_executor_concurrency`，worker 线程 TLS 需显式传递）、子查询 JOIN 不支持/派生表 flatten 为 CTE。
+
+### 2027-01-01 — 会话每语句固定开销收口（AU-019 性能面部分）
+
+- **改动**：
+  - `pkg/infoschema/infoschema.rs`：新增专用线程局部槽位 `THREAD_ISOLATION_READ_ENGINES` 及 `set_thread_isolation_read_engines`/`thread_isolation_read_engines`/`clear_thread_isolation_read_engines`，供执行器 O(1) 读取 `tidb_isolation_read_engines`，不再依赖遍历全部线程会话变量。
+  - `pkg/executor/table_reader.rs`：`check_isolation_read_engine` 改为直接读取上述专用槽位。
+  - `pkg/session/session.rs`：`execute_one_inner` 不再对每条语句解析并发布 256 个会话/全局系统变量；新增 `stmt_reads_sysvar_tables`（`collect_table_names` 覆盖 Select/SetOpr/Explain/Insert/Update/Delete/CreateTable/CreateView/Drop/Truncate/Alter/CreateIndex/Analyze 及 CTE/子查询表引用），仅访问 `session_variables`/`global_variables` 时才解析并调用 `set_thread_variables`；`tidb_isolation_read_engines` 恒经专用槽位发布，`SysVarsGuard` 同时清理两者；`SHOW_VARIABLE_DEFAULTS` 线性扫描改为 `OnceLock<HashMap>` 索引（`show_variable_index`/`lookup_show_variable`），`show_variable_kind`/`show_variable_default` 降为 O(1)；新增 `lowercase_sysvar_name`（`Cow<'_, str>`）使 `read_session_sysvar`/`read_global_sysvar` 对全小写变量名免分配，并改用 `Domain::with_global_vars` 零拷贝读取全局 sysvar。
+  - `pkg/domain/domain.rs`：新增 `Domain::with_global_vars` 直接借用 `GlobalSysVars`（不克隆 `overrides` BTreeMap）；`global_override` 在全小写键上跳过小写分配。
+  - 新增单测 `test_regular_statement_skips_thread_sysvar_publication`（普通语句不发布会话线程变量、读取 `information_schema.session_variables` 与专用槽位仍正确）与 `test_show_variable_index_matches_defaults`（索引覆盖全部默认项、大小写不敏感 `@@` 查询免分配路径）。
+  - `project/audit/ledger.md` AU-019、`audit/cards/session/session.md` §8、`reports/rewrite-audit/rewrite-audit-report.md` §4.2/§5.4 同步。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-019 仍为 open——会话态跨 crate 线程局部广播（collation/charset/user/role/week_format/并发度等）、34k 行单体文件与 `__sealdb_*` 内部标记未动；本次仅收口 Phase 4 profile 次要热点所在每语句系统变量/全局变量开销路径。

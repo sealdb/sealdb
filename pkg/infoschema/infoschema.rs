@@ -96,6 +96,10 @@ thread_local! {
     /// Explicit session override of `default_collation_for_utf8mb4`.
     static THREAD_UTF8MB4_DEFAULT_COLLATION: RefCell<Option<String>> =
         const { RefCell::new(None) };
+    /// `tidb_isolation_read_engines` of the statement executing on this thread:
+    /// stored table scans reject engines that cannot serve the table (1815).
+    static THREAD_ISOLATION_READ_ENGINES: RefCell<Option<String>> =
+        const { RefCell::new(None) };
 }
 
 pub fn set_thread_utf8mb4_default_collation(value: Option<String>) {
@@ -104,6 +108,21 @@ pub fn set_thread_utf8mb4_default_collation(value: Option<String>) {
 
 pub fn thread_utf8mb4_default_collation() -> Option<String> {
     THREAD_UTF8MB4_DEFAULT_COLLATION.with(|slot| slot.borrow().clone())
+}
+
+/// Publish the executing session's `tidb_isolation_read_engines` value so
+/// table-scan builders can enforce the 1815 engine check without resolving the
+/// whole sysvar table.
+pub fn set_thread_isolation_read_engines(value: Option<String>) {
+    THREAD_ISOLATION_READ_ENGINES.with(|slot| *slot.borrow_mut() = value);
+}
+
+pub fn clear_thread_isolation_read_engines() {
+    THREAD_ISOLATION_READ_ENGINES.with(|slot| *slot.borrow_mut() = None);
+}
+
+pub fn thread_isolation_read_engines() -> Option<String> {
+    THREAD_ISOLATION_READ_ENGINES.with(|slot| slot.borrow().clone())
 }
 
 /// Publish the executing session's sysvar rows for

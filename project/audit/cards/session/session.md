@@ -75,3 +75,12 @@
 - `Session::execute_all` 不再逐语句调用 `set_high_not_precedence`/`set_oracle_mode`/`set_zero_date_modes`/`with_client_charset`/`set_ansi_quotes` 并通过全局恢复清空；改为构造 `ParseContext` 并按 `sql_mode` 与 `character_set_client` 配置显式解析上下文，随后直接调用 `Parser::parse_sql_with_context`。
 - `CREATE/DROP/SET BINDING` 及 `binding_key` 的原文解析改为各自创建 `ParseContext`（`set_preserve_in_list`，`CREATE BINDING` 另设 `set_allow_derived_without_alias`）并调用 `parse_one_stmt_with_context`，不再依赖 `parser.rs` 的 `with_*` 线程局部包装。
 - `ANSI_QUOTES` 输出由 `ShowExec` 在执行期读取 `sealdb_expression::sql_mode_flag`，会话侧不再发布该旗标；解析/执行跨线程或嵌套不再串味。AU-019 的会话态线程局部广播（collation/charset/user 等）与 AU-025 其余 `rewrite_*`/伪 schema 仍 open。
+
+## 8. 修复记录（2027-01-01，AU-019 性能面部分修复）
+
+- **每语句固定开销收口**：`Session::execute_one_inner` 不再对每条语句无条件解析 `SHOW_VARIABLE_DEFAULTS` 256 项并发布 `THREAD_SESSION_VARIABLES`/`THREAD_GLOBAL_VARIABLES`；新增 `stmt_reads_sysvar_tables` 遍历语句（Select/SetOpr/Explain/Insert/Update/Delete/CreateView/CTE/子查询）的表引用，仅当访问 `session_variables`/`global_variables` 时才解析并发布。
+- **隔离读引擎专用槽位**：`pkg/infoschema/infoschema.rs` 新增 `THREAD_ISOLATION_READ_ENGINES` 及 `set_thread_isolation_read_engines`/`thread_isolation_read_engines`/`clear_thread_isolation_read_engines`；`pkg/executor/table_reader.rs` 的 `check_isolation_read_engine` 直接读取该槽位，不再遍历 256 项线程变量；`SysVarsGuard` 统一清理。
+- **O(1) 系统变量索引**：`SHOW_VARIABLE_DEFAULTS` 线性扫描改为 `OnceLock<HashMap>`（`show_variable_index`/`lookup_show_variable`），`show_variable_kind`/`show_variable_default` 降为 O(1)。
+- **零拷贝全局变量读取**：`pkg/domain/domain.rs` 新增 `Domain::with_global_vars`，`read_global_sysvar`/`read_session_sysvar` 改用它避免克隆 `GlobalSysVars` 及 `overrides` BTreeMap；新增 `lowercase_sysvar_name` (`Cow<'_, str>`) 与 `global_override` 快速路径，全小写键不再分配字符串。
+- **验证**：新增 `test_regular_statement_skips_thread_sysvar_publication`、`test_show_variable_index_matches_defaults`；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --exclude sealdb-integrationtest`、`./tests/integrationtest/run-tests.sh -s memory`、`python3 project/scripts/audit_gate.py` 通过。
+- **残余**：会话态跨 crate 线程局部广播（collation/charset/user 等）、34k 行单体文件与 `__sealdb_*` 内部标记仍 open（AU-019 其余部分）。
