@@ -3,154 +3,6 @@ use crate::format::RestoreCtx;
 use crate::sqlparser_bridge;
 use sealdb_errno::Result;
 use serde::Serialize;
-use std::cell::{Cell, RefCell};
-
-thread_local! {
-    /// TiDB `HIGH_NOT_PRECEDENCE`: `NOT` binds tighter than `BETWEEN`
-    /// (`NOT x BETWEEN a AND b` → `(NOT x) BETWEEN a AND b`). sqlparser always
-    /// binds `NOT` looser, so the lowering consults this session flag.
-    static HIGH_NOT_PRECEDENCE: Cell<bool> = const { Cell::new(false) };
-}
-
-pub fn set_high_not_precedence(on: bool) {
-    HIGH_NOT_PRECEDENCE.with(|flag| flag.set(on));
-}
-
-// TiDB `ANSI_QUOTES` sql_mode: identifiers are quoted with `"` in
-// `SHOW CREATE TABLE`.
-thread_local! {
-    static ANSI_QUOTES: Cell<bool> = const { Cell::new(false) };
-}
-
-pub fn set_ansi_quotes(on: bool) {
-    ANSI_QUOTES.with(|flag| flag.set(on));
-}
-
-pub fn ansi_quotes() -> bool {
-    ANSI_QUOTES.with(Cell::get)
-}
-
-pub fn high_not_precedence() -> bool {
-    HIGH_NOT_PRECEDENCE.with(Cell::get)
-}
-
-thread_local! {
-    /// TiDB `NO_ZERO_DATE` / `NO_ZERO_IN_DATE` sql_mode flags: DATE literals
-    /// reject `0000-00-00` / partial zero dates at parse time under these modes.
-    static NO_ZERO_DATE: Cell<bool> = const { Cell::new(false) };
-    static NO_ZERO_IN_DATE: Cell<bool> = const { Cell::new(false) };
-}
-
-pub fn set_zero_date_modes(no_zero_date: bool, no_zero_in_date: bool) {
-    NO_ZERO_DATE.with(|flag| flag.set(no_zero_date));
-    NO_ZERO_IN_DATE.with(|flag| flag.set(no_zero_in_date));
-}
-
-pub fn no_zero_date() -> bool {
-    NO_ZERO_DATE.with(Cell::get)
-}
-
-pub fn no_zero_in_date() -> bool {
-    NO_ZERO_IN_DATE.with(Cell::get)
-}
-
-thread_local! {
-    /// TiDB `sql_mode = 'ORACLE'`: derived tables may omit their alias and
-    /// duplicate table aliases are accepted (ambiguous columns report 1052).
-    static ORACLE_MODE: Cell<bool> = const { Cell::new(false) };
-}
-
-pub fn set_oracle_mode(on: bool) {
-    ORACLE_MODE.with(|flag| flag.set(on));
-}
-
-pub fn oracle_mode() -> bool {
-    ORACLE_MODE.with(Cell::get)
-}
-
-thread_local! {
-    /// Binding-grammar parse: TiDB accepts a derived table without an alias in
-    /// `CREATE [GLOBAL] BINDING` original SQL and reports temporary-table or
-    /// alias errors later. Off for ordinary statements (alias required).
-    static ALLOW_DERIVED_WITHOUT_ALIAS: Cell<bool> = const { Cell::new(false) };
-}
-
-pub fn set_allow_derived_without_alias(on: bool) {
-    ALLOW_DERIVED_WITHOUT_ALIAS.with(|flag| flag.set(on));
-}
-
-pub fn allow_derived_without_alias() -> bool {
-    ALLOW_DERIVED_WITHOUT_ALIAS.with(Cell::get)
-}
-
-/// Parse with alias-less derived tables accepted, restoring the previous flag.
-pub fn with_allow_derived_without_alias<T>(f: impl FnOnce() -> T) -> T {
-    let previous = allow_derived_without_alias();
-    set_allow_derived_without_alias(true);
-    let out = f();
-    set_allow_derived_without_alias(previous);
-    out
-}
-
-thread_local! {
-    /// Derived tables rewritten into base-table aliases by the comma-UPDATE
-    /// rewrite. TiDB refuses to assign to them (`1288`), so the alias list is
-    /// carried from the text rewrite into the AST lowering of the same parse.
-    static DERIVED_UPDATE_ALIASES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-}
-
-pub fn reset_derived_update_aliases() {
-    DERIVED_UPDATE_ALIASES.with(|aliases| aliases.borrow_mut().clear());
-}
-
-pub(crate) fn note_derived_update_alias(alias: &str) {
-    DERIVED_UPDATE_ALIASES.with(|aliases| aliases.borrow_mut().push(alias.to_string()));
-}
-
-pub fn take_derived_update_aliases() -> Vec<String> {
-    DERIVED_UPDATE_ALIASES.with(|aliases| std::mem::take(&mut *aliases.borrow_mut()))
-}
-
-thread_local! {
-    /// Display parse: keep one-element `IN` lists as `IN (x)` instead of
-    /// folding them to `= x` (TiDB restores the bind SQL as written).
-    static PRESERVE_IN_LIST: Cell<bool> = const { Cell::new(false) };
-}
-
-pub fn preserve_in_list() -> bool {
-    PRESERVE_IN_LIST.with(Cell::get)
-}
-
-/// Parse with `IN (x)` kept verbatim, restoring the previous flag.
-pub fn with_preserve_in_list<T>(f: impl FnOnce() -> T) -> T {
-    let previous = preserve_in_list();
-    PRESERVE_IN_LIST.with(|flag| flag.set(true));
-    let out = f();
-    PRESERVE_IN_LIST.with(|flag| flag.set(previous));
-    out
-}
-
-thread_local! {
-    /// `character_set_client` for the statement text currently being parsed.
-    /// TiDB decodes every SQL token from the client charset into UTF-8 before
-    /// name resolution, so the bridge decodes the whole text once when the
-    /// session installs a non-UTF-8 client charset.
-    static CLIENT_CHARSET: RefCell<Option<String>> = const { RefCell::new(None) };
-}
-
-/// Current `character_set_client` override, if a session installed one.
-pub fn client_charset() -> Option<String> {
-    CLIENT_CHARSET.with(|cell| cell.borrow().clone())
-}
-
-/// Parse with `charset` as `character_set_client`, restoring the previous value.
-pub fn with_client_charset<T>(charset: &str, f: impl FnOnce() -> T) -> T {
-    let previous = CLIENT_CHARSET.with(|cell| cell.borrow_mut().replace(charset.to_string()));
-    let out = f();
-    CLIENT_CHARSET.with(|cell| *cell.borrow_mut() = previous);
-    out
-}
-
 pub struct Parser;
 
 impl Parser {
@@ -1075,6 +927,78 @@ mod tests {
         assert_eq!(first.take_admin_reload(), None);
         assert_eq!(first.take_admin_op(), None);
         assert!(first.take_group_by_order_seen());
+    }
+
+    #[test]
+    fn test_parse_context_carries_session_modes_without_thread_locals() {
+        use crate::ast::Statement;
+        use crate::ast::expressions::ExprNode;
+        use crate::sqlparser_bridge::ParseContext;
+        let parser = Parser::new();
+
+        // `NO_ZERO_DATE` is per-context; a sibling context keeps the default.
+        let strict = ParseContext::new();
+        strict.set_zero_date_modes(true, false);
+        assert!(
+            parser
+                .parse_one_stmt_with_context("SELECT DATE '0000-00-00'", &strict)
+                .is_err()
+        );
+        assert!(
+            parser
+                .parse_one_stmt_with_context("SELECT DATE '0000-00-00'", &ParseContext::new())
+                .is_ok()
+        );
+
+        // One-element `IN` folding is controlled by the context, not a thread flag.
+        let verbatim = ParseContext::new();
+        verbatim.set_preserve_in_list(true);
+        let kept = parser
+            .parse_one_stmt_with_context("SELECT * FROM t WHERE a IN (1)", &verbatim)
+            .unwrap();
+        let Statement::Select(kept) = kept else {
+            panic!("expected select");
+        };
+        assert!(matches!(kept.selection, Some(ExprNode::InList(_))));
+        let folded = parser
+            .parse_one_stmt_with_context("SELECT * FROM t WHERE a IN (1)", &ParseContext::new())
+            .unwrap();
+        let Statement::Select(folded) = folded else {
+            panic!("expected select");
+        };
+        assert!(matches!(folded.selection, Some(ExprNode::Binary(_))));
+
+        // Binding grammar accepts alias-less derived tables only on its own context.
+        let binding = ParseContext::new();
+        binding.set_preserve_in_list(true);
+        binding.set_allow_derived_without_alias(true);
+        assert!(
+            parser
+                .parse_one_stmt_with_context("SELECT * FROM t, (SELECT 1)", &binding)
+                .is_ok()
+        );
+        assert!(
+            parser
+                .parse_one_stmt_with_context("SELECT * FROM t, (SELECT 1)", &ParseContext::new())
+                .is_err()
+        );
+
+        // `HIGH_NOT_PRECEDENCE` changes the lowered `NOT ... BETWEEN` shape.
+        let high = ParseContext::new();
+        high.set_high_not_precedence(true);
+        let parse_not_between = |ctx: &ParseContext| {
+            let stmt = parser
+                .parse_one_stmt_with_context("SELECT * FROM t WHERE NOT a BETWEEN 1 AND 2", ctx)
+                .unwrap();
+            let Statement::Select(select) = stmt else {
+                panic!("expected select");
+            };
+            select.selection
+        };
+        let normal = parse_not_between(&ParseContext::new());
+        let tight = parse_not_between(&high);
+        assert!(matches!(normal, Some(ExprNode::Unary(_))));
+        assert!(matches!(tight, Some(ExprNode::Between(_))));
     }
 
     #[test]

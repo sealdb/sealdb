@@ -2016,7 +2016,7 @@ fn render_create_table(info: &TableInfo, next_auto_id: Option<i128>, schema: &st
     }
     // `ANSI_QUOTES`: TiDB quotes every identifier with `"` instead of a
     // backtick in `SHOW CREATE TABLE`.
-    if sealdb_parser::ansi_quotes() {
+    if sealdb_expression::sql_mode_flag("ANSI_QUOTES") {
         out = out.replace('`', "\"");
     }
     // TiDB keeps backticks around partition-expression function arguments even

@@ -65,3 +65,7 @@
   - 内存列按 TiDB `statistics/histogram.go` 口径计算：`column_histogram_memory`/`index_histogram_memory` = `EmptyHistogramSize(112) + bucket_capacity * EmptyBucketSize(24) + 编码边界载荷`（空直方图为 0）；`CmSketch::memory_usage = depth * width * 4`；TopN 保留每项 `32 + (32 + key_len)` 计费；`Total_mem_usage = hist + topn + cms`。
 - **验证**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --exclude sealdb-integrationtest`、统计/分析/EXPLAIN 统计相关集成套件（`executor/show`、`executor/analyze`、`globalindex/analyze`、`statistics/{handle,integration,lock_table_stats}`、`explain_*_stats`）、`./tests/integrationtest/run-tests.sh -s memory`（`PASS: memory=255 tikv=0 skipped=0`）与 `python3 project/scripts/audit_gate.py` 均通过。
 - **残余**：`ShowExec` 仍将结果行全量物化到 `rows` 后 `next()` 一次性输出（P3；`SHOW` 小结果集可接受，大结果集流式化随执行器统一 Chunk 改造）；`__sealdb_temporary` 显示名映射仍在（P3，AU-004 同族）。
+
+## 7. 修复记录（2026-12-31，AU-025 阶段 2，ADR-0022）
+
+- `render_create_table` 的 `ANSI_QUOTES` 判定由 `sealdb_parser::ansi_quotes()` 线程局部改为 `sealdb_expression::sql_mode_flag("ANSI_QUOTES")`：当前语句执行包裹在 `with_sql_mode` 内，输出与 SQL mode 一致，不再依赖解析前发布的进程/线程状态。

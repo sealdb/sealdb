@@ -73,8 +73,15 @@
 
 - `pkg/parser/sqlparser_bridge/lower.rs`：删除原 2 块 `thread_local!` 静态状态，新增 `ParseContext` 显式承载 15 个活跃槽位（`allow_array_cast`、`shard_row_id_bits`、`pre_split_regions`、`auto_id_cache`、`auto_random_base`、`show_open_tables`、`partial_index_predicates`、`group_by_order`、`admin_reload`、`admin_op`、`drop_global_temp`、`projection_text_source`、`show_next_row_id`、`oracle_dup_derived`、`oracle_dup_counter`）；无消费者的 `PENDING_CREATE_CHECKS` 槽位及 `take_pending_create_checks()` 删除；新增 `parse_sql_with_context`。
 - 改写/降级调用链显式传递 `&ParseContext`；`pkg/parser/parser.rs` 新增 `Parser::parse_sql_with_context` / `parse_one_stmt_with_context` 与 `test_parse_context_isolates_pending_state`；`pkg/session/session.rs` 在 `execute_all` 与预编译 `EXECUTE` 路径持有局部上下文，并将 `admin_op` 暂存于会话自身的 `Mutex<Option<AdminOp>>` 供 `Statement::Do`/SUPER 校验消费。
-- 演进路线（阶段 2 结构化前处理/词法收敛、阶段 3 dialect/grammar 评估）见 `project/decisions/0018-parser-evolution-parse-context.md`；本修复不宣称 AU-025 全量完成（88 个 `rewrite_*`、伪 schema/占位与 `parser.rs` 会话模式 thread_local 仍 open）。
+- 演进路线（阶段 2 结构化前处理/词法收敛、阶段 3 dialect/grammar 评估）见 `project/decisions/0018-parser-evolution-parse-context.md`；本修复不宣称 AU-025 全量完成（88 个 `rewrite_*`、伪 schema/占位与 `parser.rs` 会话模式 thread_local 仍 open；后者见 §9）。
 
 ## 8. 修复记录（2026-12-31，AU-004 / AU-021 部分，ADR-0021）
 
 - 删除 `DEFAULT_EXPR_MARKER`（`__sealdb_default_expr__`）及 `DEFAULT` 子句的哨兵前缀注入：`default_value_text`/`lower_column_default`/`lower_add_column_default`/`lower_column_option_default` 直接返回 `ColumnDefault { text, is_expr }`（裸函数调用或括号表达式为 `is_expr = true`，裸 `CURRENT_TIMESTAMP` 等时间默认保持字面量）。DDL 与执行器改为消费结构字段，不再解析文本哨兵。
+
+## 9. 修复记录（2026-12-31，AU-025 阶段 2，ADR-0022）
+
+- **`pkg/parser/parser.rs` 线程局部清零**：删除全部 8 组 `thread_local!` 与对应 `set_*`/`with_*` 入口（`HIGH_NOT_PRECEDENCE`、`ORACLE_MODE`、`NO_ZERO_DATE`/`NO_ZERO_IN_DATE`、`ALLOW_DERIVED_WITHOUT_ALIAS`、`DERIVED_UPDATE_ALIASES`、`PRESERVE_IN_LIST`、`CLIENT_CHARSET`、`ANSI_QUOTES`）；`pkg/parser/lib.rs` 移除对应重导出。生产 `pkg/parser` 不再含解析/会话 `thread_local!`。
+- **`ParseContext` 承载会话模式**：`lower.rs` 的 `ParseContext` 新增上述解析期槽位与公开 setter；`parse_sql_with_context` 按上下文解码字符集，`lower_select`/`lower_table`/`lower_typed_string`/`lower_from`/`lower_update`/`update` 逗号连接改写/一元 `IN` 折叠全部消费上下文；`UPDATE` 派生表别名写入上下文并由 `lower_update` 取走，`reset_pending` 清空。
+- **会话与执行器边界**：`Session::execute_all` 按 `sql_mode`/`character_set_client` 配置 `ParseContext`；`CREATE/DROP/SET BINDING` 与 binding key 解析分别构造显式上下文（`preserve_in_list` / `allow_derived_without_alias`）；`ShowExec::render_create_table` 改读 `sealdb_expression::sql_mode_flag("ANSI_QUOTES")`（执行期 `with_sql_mode` 范围）。
+- **测试与残余**：新增 `test_parse_context_carries_session_modes_without_thread_locals` 锁定上下文隔离；AU-025 仍为 partial，残余为 88 个生产 `rewrite_*`、16 个伪 schema 与 `SET NAMES` 占位协议（见 ADR-0018 阶段 2/3 路线）。

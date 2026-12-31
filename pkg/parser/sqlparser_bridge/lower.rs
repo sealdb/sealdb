@@ -95,6 +95,17 @@ pub enum AdminOp {
 #[derive(Default)]
 pub struct ParseContext {
     allow_array_cast: Cell<bool>,
+    /// Session `sql_mode` flags consulted while lowering.
+    high_not_precedence: Cell<bool>,
+    oracle_mode: Cell<bool>,
+    no_zero_date: Cell<bool>,
+    no_zero_in_date: Cell<bool>,
+    /// Client charset used to decode the statement text before lowering.
+    client_charset: RefCell<Option<String>>,
+    /// Per-parse switches for binding grammar / verbatim `IN (x)`.
+    allow_derived_without_alias: Cell<bool>,
+    preserve_in_list: Cell<bool>,
+    derived_update_aliases: RefCell<Vec<String>>,
     pending_shard_row_id_bits: Cell<Option<u32>>,
     pending_pre_split_regions: Cell<Option<u32>>,
     pending_auto_id_cache: RefCell<Option<String>>,
@@ -120,6 +131,37 @@ impl ParseContext {
     /// from `name_sql` instead of the parsed SQL.
     pub fn set_projection_text_source(&self, name_sql: &str) {
         *self.projection_text_source.borrow_mut() = Some(name_sql.to_string());
+    }
+
+    /// Configure `HIGH_NOT_PRECEDENCE` (`NOT` binds tighter than `BETWEEN`).
+    pub fn set_high_not_precedence(&self, on: bool) {
+        self.high_not_precedence.set(on);
+    }
+
+    /// Configure TiDB `sql_mode = 'ORACLE'` derived-table alias handling.
+    pub fn set_oracle_mode(&self, on: bool) {
+        self.oracle_mode.set(on);
+    }
+
+    /// Configure `NO_ZERO_DATE` / `NO_ZERO_IN_DATE` literal validation.
+    pub fn set_zero_date_modes(&self, no_zero_date: bool, no_zero_in_date: bool) {
+        self.no_zero_date.set(no_zero_date);
+        self.no_zero_in_date.set(no_zero_in_date);
+    }
+
+    /// Configure `character_set_client` used to decode the statement text.
+    pub fn set_client_charset(&self, charset: &str) {
+        *self.client_charset.borrow_mut() = Some(charset.to_string());
+    }
+
+    /// Accept derived tables without an alias (binding grammar).
+    pub fn set_allow_derived_without_alias(&self, on: bool) {
+        self.allow_derived_without_alias.set(on);
+    }
+
+    /// Keep one-element `IN` lists as written (binding/display grammar).
+    pub fn set_preserve_in_list(&self, on: bool) {
+        self.preserve_in_list.set(on);
     }
 
     /// Which `ADMIN RELOAD` target the last parsed statement named, if any.
@@ -157,6 +199,7 @@ impl ParseContext {
         self.pending_admin_reload.set(None);
         self.pending_admin_op.borrow_mut().take();
         self.pending_drop_global_temp.borrow_mut().clear();
+        self.derived_update_aliases.borrow_mut().clear();
         self.oracle_dup_derived.borrow_mut().clear();
         self.oracle_dup_counter.borrow_mut().clear();
     }
@@ -786,14 +829,13 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // session installs the client charset around parsing; UTF-8 (the default)
     // leaves the text untouched.
     let decoded_sql;
-    let sql = match crate::parser::client_charset() {
+    let sql = match ctx.client_charset.borrow().clone() {
         Some(charset) if !crate::charset::is_utf8_charset(&charset) => {
             decoded_sql = crate::charset::decode_charset(&charset, sql.as_bytes());
             decoded_sql.as_str()
         }
         _ => sql,
     };
-    crate::parser::reset_derived_update_aliases();
     // Capture before rewrite so projection names keep TiDB `field.Text()` spelling
     // (spaces around unary ops, `!` not `__sealdb_bang`, etc.). An outer
     // `with_projection_text_source` overrides it for parameterized EXECUTE
@@ -925,7 +967,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_mysql_paren_from(&rewritten);
     let rewritten = rewrite_delete_star_targets(&rewritten);
     let rewritten = rewrite_dml_ignore(&rewritten);
-    let rewritten = rewrite_update_comma_join(&rewritten)?;
+    let rewritten = rewrite_update_comma_join(&rewritten, ctx)?;
     let rewritten = rewrite_show_grants(&rewritten)?;
     let rewritten = rewrite_into_outfile(&rewritten);
     let rewritten = rewrite_show_create_database(&rewritten);
@@ -10555,13 +10597,13 @@ fn rewrite_begin_pessimistic(sql: &str) -> (String, Vec<bool>) {
 /// MySQL `UPDATE t1, (SELECT ...) t2 SET ...` — sqlparser only accepts a single
 /// table-with-joins before SET. Rewrite the simple derived-table arm into a
 /// JOIN against its base table when the subquery is a plain projection.
-fn rewrite_update_comma_join(sql: &str) -> Result<String> {
+fn rewrite_update_comma_join(sql: &str, ctx: &ParseContext) -> Result<String> {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
     while i < bytes.len() {
         if keyword_at(bytes, i, "UPDATE")
-            && let Some((fragment, end)) = rewrite_one_update_comma_join(sql, i)?
+            && let Some((fragment, end)) = rewrite_one_update_comma_join(sql, i, ctx)?
         {
             out.push_str(&fragment);
             i = end;
@@ -10572,7 +10614,11 @@ fn rewrite_update_comma_join(sql: &str) -> Result<String> {
     Ok(out)
 }
 
-fn rewrite_one_update_comma_join(sql: &str, start: usize) -> Result<Option<(String, usize)>> {
+fn rewrite_one_update_comma_join(
+    sql: &str,
+    start: usize,
+    ctx: &ParseContext,
+) -> Result<Option<(String, usize)>> {
     let bytes = sql.as_bytes();
     let mut j = start + "UPDATE".len();
     let mut depth = 0i32;
@@ -10619,7 +10665,7 @@ fn rewrite_one_update_comma_join(sql: &str, start: usize) -> Result<Option<(Stri
         let (text, cond) = match rewrite_simple_derived_update_side(arm) {
             Some(right) => {
                 if let Some(alias) = derived_update_alias(arm) {
-                    crate::parser::note_derived_update_alias(&alias);
+                    ctx.derived_update_aliases.borrow_mut().push(alias);
                 }
                 right
             }
@@ -19368,7 +19414,7 @@ fn lower_select(
 ) -> Result<SelectStmt> {
     let saved_dups = std::mem::take(&mut *ctx.oracle_dup_derived.borrow_mut());
     let saved_counter = std::mem::take(&mut *ctx.oracle_dup_counter.borrow_mut());
-    if crate::oracle_mode() {
+    if ctx.oracle_mode.get() {
         let mut counts = HashMap::new();
         collect_derived_aliases(&select.from, &mut counts);
         let dups: Vec<String> = counts
@@ -19528,10 +19574,10 @@ fn lower_from(from: &[TableWithJoins], ctx: &ParseContext) -> Result<LoweredFrom
         && from[0].joins.is_empty()
         && matches!(&from[0].relation, TableFactor::Derived { alias: None, .. })
     {
-        return crate::parser::with_allow_derived_without_alias(|| {
-            lower_table_with_joins(&from[0], ctx)
-        })
-        .map(|(first, joins, ctes)| (Some(first), joins, None, ctes));
+        let previous = ctx.allow_derived_without_alias.replace(true);
+        let lowered = lower_table_with_joins(&from[0], ctx);
+        ctx.allow_derived_without_alias.set(previous);
+        return lowered.map(|(first, joins, ctes)| (Some(first), joins, None, ctes));
     }
     // Prefer bushy FromItem when NestedJoin appears (paren join groups).
     if from_has_nested_join(from) {
@@ -20251,7 +20297,7 @@ fn table_factor(
                     "Invalid TABLESAMPLE: Only supports REGIONS sampling method",
                 ));
             }
-            let oracle = crate::oracle_mode();
+            let oracle = ctx.oracle_mode.get();
             let alias_name = alias.as_ref().map(|a| a.name.value.clone());
             let name = match alias_name {
                 Some(a) if !a.trim().is_empty() => {
@@ -20272,7 +20318,7 @@ fn table_factor(
                         a
                     }
                 }
-                _ if oracle || crate::parser::allow_derived_without_alias() => {
+                _ if oracle || ctx.allow_derived_without_alias.get() => {
                     // Oracle mode allows alias-less derived tables; `CREATE
                     // BINDING` parses its original SQL before semantic alias
                     // checks, so give the derived table a private name.
@@ -20485,7 +20531,9 @@ fn lower_update(update: &Update, ctx: &ParseContext) -> Result<Statement> {
     }
     let (table, join, additional_joins, join_conds, mut derived_tables, derived_ctes) =
         lower_update_tables(&update.table, ctx)?;
-    derived_tables.extend(crate::parser::take_derived_update_aliases());
+    derived_tables.extend(std::mem::take(
+        &mut *ctx.derived_update_aliases.borrow_mut(),
+    ));
     let with = merge_with_ctes(None, derived_ctes)?;
     let order_by = lower_order_by_exprs(&update.order_by, ctx)?;
     let limit = update.limit.as_ref().map(expr_as_u64).transpose()?;
@@ -20722,7 +20770,7 @@ fn lower_delete(delete: &Delete, ctx: &ParseContext) -> Result<Statement> {
                 .collect::<Result<Vec<_>>>()?
         };
         ((rel_table, rel_join, Vec::new()), tables, ctes)
-    } else if from.len() == 2 && crate::parser::allow_derived_without_alias() {
+    } else if from.len() == 2 && ctx.allow_derived_without_alias.get() {
         // Binding grammar (`CREATE BINDING ... DELETE t1 FROM t1, t2`) parses
         // the comma list; ordinary statements keep reporting it unsupported.
         let (left, left_join, left_ctes) = lower_dml_table(&from[0], ctx)?;
@@ -23316,7 +23364,7 @@ fn lower_expr(expr: &Expr, ctx: &ParseContext) -> Result<ExprNode> {
             // `(NOT x) BETWEEN a AND b`, so the negation wraps the operand
             // before the `BETWEEN` range comparisons are built.
             if matches!(lowered_op, Op::Not | Op::Not2)
-                && crate::parser::high_not_precedence()
+                && ctx.high_not_precedence.get()
                 && let Expr::Between {
                     expr: inner,
                     negated: false,
@@ -23413,7 +23461,7 @@ fn lower_expr(expr: &Expr, ctx: &ParseContext) -> Result<ExprNode> {
                 json: false,
             }))
         }
-        Expr::TypedString(ts) => lower_typed_string(ts),
+        Expr::TypedString(ts) => lower_typed_string(ts, ctx),
         Expr::Interval(iv) => {
             // Bare INTERVAL is only meaningful inside DATE_ADD/DATE_SUB; keep as
             // a 2-arg synthetic call for restore/eval diagnostics.
@@ -23551,7 +23599,7 @@ fn lower_expr(expr: &Expr, ctx: &ParseContext) -> Result<ExprNode> {
             // it becomes an equality (`a IN (x)` → `a = x`), which also lets
             // partition pruning and range scans see the constant.
             if list.len() == 1
-                && !crate::parser::preserve_in_list()
+                && !ctx.preserve_in_list.get()
                 && matches!(*left, ExprNode::Column(_))
             {
                 let right = list.into_iter().next().expect("one element");
@@ -23883,7 +23931,7 @@ fn lower_function_arg(arg: &FunctionArg, ctx: &ParseContext) -> Result<ExprNode>
     }
 }
 
-fn lower_typed_string(ts: &TypedString) -> Result<ExprNode> {
+fn lower_typed_string(ts: &TypedString, ctx: &ParseContext) -> Result<ExprNode> {
     let raw = ts
         .value
         .clone()
@@ -23895,9 +23943,7 @@ fn lower_typed_string(ts: &TypedString) -> Result<ExprNode> {
             let time = parse_date_literal(&raw)?;
             let zero_date = time.year == 0 && time.month == 0 && time.day == 0;
             let zero_part = !zero_date && (time.month == 0 || time.day == 0);
-            if (crate::parser::no_zero_date() && zero_date)
-                || (crate::parser::no_zero_in_date() && zero_part)
-            {
+            if (ctx.no_zero_date.get() && zero_date) || (ctx.no_zero_in_date.get() && zero_part) {
                 return Err(Error::new(
                     sealdb_errno::ERR_TRUNCATED_WRONG_VALUE,
                     format!("Incorrect date value: '{raw}'"),

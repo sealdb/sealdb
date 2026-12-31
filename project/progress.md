@@ -6763,3 +6763,13 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - `project/decisions/0020-incremental-meta-persistence.md` 与 ADR 索引、`audit/ledger.md`、`audit/cards/domain/domain.md`、`audit/cards/domain/README.md`、`audit/cards/meta/meta.md`、`audit/cards/meta/README.md`、`audit/cards/ddl/README.md`、`rewrite-audit-report.md` 同步。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-meta --lib`（12/12）；`cargo test -p sealdb-domain --lib`（11/11）；全量 workspace 单测与 `./tests/integrationtest/run-tests.sh -s memory` 255/255；`python3 project/scripts/audit_gate.py` PASS。
 - **边界/残留**：仍为单机内存整表 `Mutator` + 全量 `load_encoded` + 跨进程临时文件锁；DDL 同步单写者/异步 owner/job state/多 schema state 与集群态内存化仍 open（AU-020 部分）。
+
+### 2027-01-01 — 解析会话模式与 ANSI_QUOTES 显式上下文（AU-025 阶段 2，ADR-0022）
+
+- **改动**：
+  - `pkg/parser/parser.rs` / `pkg/parser/lib.rs`：删除全部 8 组解析/会话 `thread_local!`（`HIGH_NOT_PRECEDENCE`、`ORACLE_MODE`、`NO_ZERO_DATE`/`NO_ZERO_IN_DATE`、`ALLOW_DERIVED_WITHOUT_ALIAS`、`DERIVED_UPDATE_ALIASES`、`PRESERVE_IN_LIST`、`CLIENT_CHARSET`、`ANSI_QUOTES`）及对应 `set_*`/`with_*` 导出；`pkg/parser` 生产代码不再含解析线程局部状态。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：`ParseContext` 新增上述解析期槽位与公开 setter；`parse_sql_with_context`、`lower_select`、`lower_table`、`lower_from`、`lower_update`、`UPDATE` 逗号连接改写与 `lower_typed_string` 全部消费上下文，`reset_pending` 清理逐语句派生别名，`lower_from` 保存/恢复上下文宽松别名位。
+  - `pkg/session/session.rs`：`execute_all` 按 `sql_mode` 与 `character_set_client` 配置显式解析上下文；`CREATE/DROP/SET BINDING` 与 `binding_key` 分别构造带 `preserve_in_list`（`CREATE BINDING` 另加 `allow_derived_without_alias`）的上下文；`pkg/executor/show.rs` 的 `ANSI_QUOTES` 改读执行期 `sealdb_expression::sql_mode_flag`。
+  - 新增 `test_parse_context_carries_session_modes_without_thread_locals`；`project/decisions/0022-explicit-parser-session-modes.md` 与 ADR 索引、审计卡、账本、`rewrite-audit-report.md` 同步。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest` 全绿；`cargo test -p sealdb-parser --lib test_parse_context`（2/2）；memory 集成按 wave 全量复跑（D/R1–R3 76 + R4–R6/D/local 71 + R7 110，唯一套件 255/255）全部 PASS；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-025 仍为 partial，残余 88 个生产 `rewrite_*`、16 个 `SHOW_*_SCHEMA` 伪 schema 与 6 组 `SET NAMES` 占位协议（阶段 2/3 路线见 ADR-0018）；AU-019 的会话态表达式/权限线程局部广播与其余架构级项仍 open。

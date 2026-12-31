@@ -669,8 +669,6 @@ impl Session {
         }
         sealdb_ddl::set_query_text(Some(sql.to_string()));
         let mode = self.sql_mode.lock().expect("session sql_mode lock").clone();
-        // `SHOW CREATE TABLE` quotes identifiers with `"` under `ANSI_QUOTES`.
-        sealdb_parser::set_ansi_quotes(sql_mode_has(&mode, "ANSI_QUOTES"));
         reject_create_table_func_call(sql, &mode)?;
         // `group_concat_max_len` lives in an executor thread-local; publish the
         // session value at the start of every statement so a following
@@ -694,30 +692,26 @@ impl Session {
             sql
         };
         let parse_ctx = sealdb_parser::sqlparser_bridge::ParseContext::new();
+        // `HIGH_NOT_PRECEDENCE` binds `NOT` tighter than `BETWEEN` /
+        // `IN` / `LIKE`; sqlparser always binds it looser, so the lowering
+        // needs the session mode.
+        parse_ctx.set_high_not_precedence(sql_mode_has(&mode, "HIGH_NOT_PRECEDENCE"));
+        parse_ctx.set_oracle_mode(sql_mode_has(&mode, "ORACLE"));
+        parse_ctx.set_zero_date_modes(
+            sql_mode_has(&mode, "NO_ZERO_DATE"),
+            sql_mode_has(&mode, "NO_ZERO_IN_DATE"),
+        );
+        // TiDB decodes the statement text from `character_set_client` before
+        // lowering, so identifiers and string literals arrive as UTF-8
+        // (`convert2System` / `convert2Connection`).
+        let client_charset = read_session_sysvar(self, "character_set_client")
+            .filter(|charset| {
+                !charset.is_empty() && !sealdb_parser::charset::is_utf8_charset(charset)
+            })
+            .unwrap_or_else(|| "utf8mb4".to_string());
+        parse_ctx.set_client_charset(&client_charset);
         let stmts = {
-            // `HIGH_NOT_PRECEDENCE` binds `NOT` tighter than `BETWEEN` /
-            // `IN` / `LIKE`; sqlparser always binds it looser, so the lowering
-            // needs the session mode.
-            sealdb_parser::set_high_not_precedence(sql_mode_has(&mode, "HIGH_NOT_PRECEDENCE"));
-            sealdb_parser::set_oracle_mode(sql_mode_has(&mode, "ORACLE"));
-            sealdb_parser::set_zero_date_modes(
-                sql_mode_has(&mode, "NO_ZERO_DATE"),
-                sql_mode_has(&mode, "NO_ZERO_IN_DATE"),
-            );
-            // TiDB decodes the statement text from `character_set_client`
-            // before lowering, so identifiers and string literals arrive as
-            // UTF-8 (`convert2System` / `convert2Connection`).
-            let client_charset = read_session_sysvar(self, "character_set_client")
-                .filter(|charset| {
-                    !charset.is_empty() && !sealdb_parser::charset::is_utf8_charset(charset)
-                })
-                .unwrap_or_else(|| "utf8mb4".to_string());
-            let parsed = sealdb_parser::with_client_charset(&client_charset, || {
-                self.parser.parse_sql_with_context(sql, &parse_ctx)
-            });
-            sealdb_parser::set_high_not_precedence(false);
-            sealdb_parser::set_oracle_mode(false);
-            sealdb_parser::set_zero_date_modes(false, false);
+            let parsed = self.parser.parse_sql_with_context(sql, &parse_ctx);
             match parsed {
                 Ok(parsed) => parsed,
                 Err(error) => {
@@ -3173,11 +3167,12 @@ impl Session {
                 }
                 // TiDB accepts alias-less derived tables in binding grammar and
                 // reports temporary-table errors before alias semantics.
-                let original = sealdb_parser::with_preserve_in_list(|| {
-                    sealdb_parser::with_allow_derived_without_alias(|| {
-                        self.parser.parse_one_stmt(&create.original_sql)
-                    })
-                })?;
+                let original_ctx = sealdb_parser::sqlparser_bridge::ParseContext::new();
+                original_ctx.set_preserve_in_list(true);
+                original_ctx.set_allow_derived_without_alias(true);
+                let original = self
+                    .parser
+                    .parse_one_stmt_with_context(&create.original_sql, &original_ctx)?;
                 let db = self
                     .current_db
                     .lock()
@@ -3200,9 +3195,11 @@ impl Session {
                 // `mysql.bind_info` (original and bind SQL).
                 let normalized_sql = sealdb_bindinfo::normalize_display(&original_restored);
                 let exact_original = sealdb_bindinfo::normalize_exact(&original_restored);
-                let bind_parsed = sealdb_parser::with_preserve_in_list(|| {
-                    self.parser.parse_one_stmt(&create.bind_sql)
-                })?;
+                let bind_ctx = sealdb_parser::sqlparser_bridge::ParseContext::new();
+                bind_ctx.set_preserve_in_list(true);
+                let bind_parsed = self
+                    .parser
+                    .parse_one_stmt_with_context(&create.bind_sql, &bind_ctx)?;
                 let display_bind_sql = binding_display_sql(&bind_parsed, &db, &create.bind_sql);
                 self.domain.bind_handle().create_binding(
                     sealdb_bindinfo::Binding::manual(
@@ -3225,9 +3222,11 @@ impl Session {
                         .drop_binding_by_sql_digest(digest, drop.global);
                     return Ok(empty_result());
                 }
-                let original = sealdb_parser::with_preserve_in_list(|| {
-                    self.parser.parse_one_stmt(&drop.original_sql)
-                })?;
+                let original_ctx = sealdb_parser::sqlparser_bridge::ParseContext::new();
+                original_ctx.set_preserve_in_list(true);
+                let original = self
+                    .parser
+                    .parse_one_stmt_with_context(&drop.original_sql, &original_ctx)?;
                 let db = self
                     .current_db
                     .lock()
@@ -3239,9 +3238,11 @@ impl Session {
                 return Ok(empty_result());
             }
             Statement::SetBinding(set) => {
-                let original = sealdb_parser::with_preserve_in_list(|| {
-                    self.parser.parse_one_stmt(&set.original_sql)
-                })?;
+                let original_ctx = sealdb_parser::sqlparser_bridge::ParseContext::new();
+                original_ctx.set_preserve_in_list(true);
+                let original = self
+                    .parser
+                    .parse_one_stmt_with_context(&set.original_sql, &original_ctx)?;
                 let db = self
                     .current_db
                     .lock()
@@ -28704,11 +28705,12 @@ impl Session {
             .lock()
             .expect("session current_db lock")
             .clone();
-        if let Some(raw) = raw_sql.map(str::trim).filter(|raw| !raw.is_empty())
-            && let Ok(parsed) =
-                sealdb_parser::with_preserve_in_list(|| self.parser.parse_one_stmt(raw))
-        {
-            return sealdb_bindinfo::normalize_sql(&restore_qualified(&parsed, &db));
+        if let Some(raw) = raw_sql.map(str::trim).filter(|raw| !raw.is_empty()) {
+            let ctx = sealdb_parser::sqlparser_bridge::ParseContext::new();
+            ctx.set_preserve_in_list(true);
+            if let Ok(parsed) = self.parser.parse_one_stmt_with_context(raw, &ctx) {
+                return sealdb_bindinfo::normalize_sql(&restore_qualified(&parsed, &db));
+            }
         }
         sealdb_bindinfo::normalize_sql(&restore_qualified(stmt, &db))
     }
