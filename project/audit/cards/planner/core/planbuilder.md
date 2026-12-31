@@ -185,3 +185,7 @@
 
 - shaped `TableReader`/`IndexReader` 构造点（`correlated_decided_index_topn`、`exists_order_limit_index_apply_plan`、`scalar_order_limit_select_list_apply_plan`、`count_in_apply_merge_join_analyzed`、`count_in_apply_stream_agg`）不再用 `bytes_info(...)` 写 `pushed`，改为写入 `explain_meta.cop_selection_info`；删除 `bytes_info`/`plan_marker_text`。
 - `plain_pushed_selection` 简化，`max_min_elimination`、`set_index_range_keep_order`、`pin_global_partition_read`、`mark_prefix_lookup` 改读 `explain_meta.cop_selection_info`/`keep_order`/`tid_sel*`；`expr_text_with_numeric_cast` 改用 `tidb_scalar_explain_for_table` 渲染投影标量表达式。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 r）
+
+- 全部 `PointGet`/`BatchPointGet` 构造点把 `handle_unsigned`/`common_handle`/`global_index` 写入 `explain_meta`；`set_batch_point_order`、`lock_point_get`、`apply_lock` 等重建点透传完整侧车；`rule_predicate_push_down` 的 PointGet/BatchPointGet 下推重建同步透传。

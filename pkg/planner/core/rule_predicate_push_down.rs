@@ -240,13 +240,11 @@ fn push_into(
                 return PhysicalPlan::PointGet {
                     table,
                     handle: Some(handle),
-                    handle_unsigned: false,
                     index: None,
                     index_columns: Vec::new(),
                     partition_names,
-                    global_index: false,
                     lock: false,
-                    common_handle: false,
+                    explain_meta: ExplainMeta::default(),
                 };
             }
             // Filters that arrive after the access path was decided (join-side
@@ -1224,13 +1222,11 @@ fn push_into(
         PhysicalPlan::PointGet {
             table,
             handle,
-            handle_unsigned,
             index,
             index_columns,
             partition_names,
-            global_index,
             lock,
-            common_handle,
+            explain_meta,
         } => {
             // Only the equality on the handle column itself is consumed by a
             // handle point get (`a = 1 AND b = 1` keeps `b = 1` as a filter).
@@ -1303,13 +1299,11 @@ fn push_into(
                 PhysicalPlan::PointGet {
                     table,
                     handle,
-                    handle_unsigned,
                     index,
                     index_columns,
                     partition_names,
-                    global_index,
                     lock,
-                    common_handle,
+                    explain_meta,
                 },
                 residual,
             )
@@ -1323,12 +1317,11 @@ fn push_into(
             index_columns,
             tuple_columns,
             partition_names,
-            global_index,
             lock,
             keep_order,
             desc,
-            common_handle,
             consumed,
+            explain_meta,
         } => {
             let key_columns = point_get_key_columns(is, current_db, &table, index.as_deref(), None);
             let mut residual: Vec<ExprNode> = conjuncts
@@ -1365,12 +1358,11 @@ fn push_into(
                     index_columns,
                     tuple_columns,
                     partition_names,
-                    global_index,
                     lock,
                     keep_order,
                     desc,
-                    common_handle,
                     consumed,
+                    explain_meta,
                 },
                 residual,
             )

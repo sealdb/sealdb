@@ -9798,10 +9798,9 @@ fn set_batch_point_order(plan: PhysicalPlan, desc: bool) -> PhysicalPlan {
             index_columns,
             tuple_columns,
             partition_names,
-            global_index,
             lock,
-            common_handle,
             consumed,
+            explain_meta,
             ..
         } => PhysicalPlan::BatchPointGet {
             table,
@@ -9812,12 +9811,11 @@ fn set_batch_point_order(plan: PhysicalPlan, desc: bool) -> PhysicalPlan {
             index_columns,
             tuple_columns,
             partition_names,
-            global_index,
             lock,
             keep_order: true,
             desc,
-            common_handle,
             consumed,
+            explain_meta,
         },
         other => other,
     }
@@ -24267,13 +24265,15 @@ fn unique_index_eq_point(
     Some(PhysicalPlan::PointGet {
         table: scan_table_label(from),
         handle: None,
-        handle_unsigned: false,
         index: Some(index.name.o().to_string()),
         index_columns,
         partition_names,
-        global_index: index.global,
         lock: false,
-        common_handle: point_index_is_common_handle(info, index.name.o()),
+        explain_meta: ExplainMeta {
+            global_index: index.global,
+            common_handle: point_index_is_common_handle(info, index.name.o()),
+            ..Default::default()
+        },
     })
 }
 
@@ -24832,13 +24832,15 @@ fn tuples_point_plan(
         return PhysicalPlan::PointGet {
             table: scan_table_label(from),
             handle: None,
-            handle_unsigned: false,
             index: Some(index.name.o().to_string()),
             index_columns: index_key_column_names(info, index),
             partition_names,
-            global_index: index.global,
             lock: false,
-            common_handle: point_index_is_common_handle(info, index.name.o()),
+            explain_meta: ExplainMeta {
+                global_index: index.global,
+                common_handle: point_index_is_common_handle(info, index.name.o()),
+                ..Default::default()
+            },
         };
     }
     batch_point_plan(from, info, index, tuples, n_keys, column, tuple_columns)
@@ -24869,12 +24871,15 @@ fn batch_point_plan(
         index_columns,
         tuple_columns,
         partition_names,
-        global_index: index.global,
         lock: false,
         keep_order: false,
         desc: false,
-        common_handle: point_index_is_common_handle(info, index.name.o()),
         consumed: Vec::new(),
+        explain_meta: ExplainMeta {
+            global_index: index.global,
+            common_handle: point_index_is_common_handle(info, index.name.o()),
+            ..Default::default()
+        },
     }
 }
 
@@ -25102,13 +25107,15 @@ fn point_or_batch(
         return PhysicalPlan::PointGet {
             table: scan_table_label(from),
             handle,
-            handle_unsigned: false,
             index,
             index_columns,
             partition_names,
-            global_index: index_global,
             lock: false,
-            common_handle,
+            explain_meta: ExplainMeta {
+                global_index: index_global,
+                common_handle,
+                ..Default::default()
+            },
         };
     }
     let mut handles: Vec<i64> = values
@@ -25135,12 +25142,15 @@ fn point_or_batch(
         index_columns,
         tuple_columns: Vec::new(),
         partition_names,
-        global_index: index_global,
         lock: false,
         keep_order: false,
         desc: false,
-        common_handle,
         consumed: Vec::new(),
+        explain_meta: ExplainMeta {
+            global_index: index_global,
+            common_handle,
+            ..Default::default()
+        },
     }
 }
 
@@ -39605,14 +39615,12 @@ fn lock_point_get(plan: Box<PhysicalPlan>) -> Option<PhysicalPlan> {
         } => Some(PhysicalPlan::PointGet {
             table,
             handle: Some(handle),
-            handle_unsigned: false,
             index: None,
             index_columns,
             partition_names,
-            global_index: false,
             lock: true,
             // The integer row handle is never an index access object.
-            common_handle: false,
+            explain_meta: ExplainMeta::default(),
         }),
         PhysicalPlan::BatchPointGet {
             table,
@@ -39623,11 +39631,10 @@ fn lock_point_get(plan: Box<PhysicalPlan>) -> Option<PhysicalPlan> {
             index_columns,
             tuple_columns,
             partition_names,
-            global_index,
             keep_order,
             desc,
-            common_handle,
             consumed,
+            explain_meta,
             ..
         } => Some(PhysicalPlan::BatchPointGet {
             table,
@@ -39638,12 +39645,11 @@ fn lock_point_get(plan: Box<PhysicalPlan>) -> Option<PhysicalPlan> {
             index_columns,
             tuple_columns,
             partition_names,
-            global_index,
             lock: true,
             keep_order,
             desc,
-            common_handle,
             consumed,
+            explain_meta,
         }),
         PhysicalPlan::Projection { exprs, child, .. } => {
             let child = lock_point_get(child)?;
@@ -39691,13 +39697,11 @@ fn apply_lock(plan: PhysicalPlan, lock: SelectLock) -> PhysicalPlan {
         } => PhysicalPlan::PointGet {
             table,
             handle: Some(handle),
-            handle_unsigned: false,
             index: None,
             index_columns,
             partition_names,
-            global_index: false,
             lock: in_explicit_txn(),
-            common_handle: false,
+            explain_meta: ExplainMeta::default(),
         },
         PhysicalPlan::BatchPointGet {
             table,
@@ -39708,11 +39712,10 @@ fn apply_lock(plan: PhysicalPlan, lock: SelectLock) -> PhysicalPlan {
             index_columns,
             tuple_columns,
             partition_names,
-            global_index,
             keep_order,
             desc,
-            common_handle,
             consumed,
+            explain_meta,
             ..
         } => PhysicalPlan::BatchPointGet {
             table,
@@ -39723,12 +39726,11 @@ fn apply_lock(plan: PhysicalPlan, lock: SelectLock) -> PhysicalPlan {
             index_columns,
             tuple_columns,
             partition_names,
-            global_index,
             lock: true,
             keep_order,
             desc,
-            common_handle,
             consumed,
+            explain_meta,
         },
         other => PhysicalPlan::SelectLock {
             child: Box::new(other),
@@ -59737,7 +59739,6 @@ fn access_plan_inner(
                     return PhysicalPlan::PointGet {
                         table: from.resolve_name().to_string(),
                         handle: Some(handle),
-                        handle_unsigned: unsigned,
                         index: None,
                         index_columns: Vec::new(),
                         partition_names: point_partition_names(
@@ -59747,9 +59748,11 @@ fn access_plan_inner(
                             &from.partition_names,
                             false,
                         ),
-                        global_index: false,
                         lock: false,
-                        common_handle: false,
+                        explain_meta: ExplainMeta {
+                            handle_unsigned: unsigned,
+                            ..Default::default()
+                        },
                     };
                 }
                 _ => {}
@@ -60214,7 +60217,6 @@ fn access_plan_inner(
                     return PhysicalPlan::PointGet {
                         table: from.resolve_name().to_string(),
                         handle: None,
-                        handle_unsigned: false,
                         index: Some(index.name.o().to_string()),
                         index_columns: index_key_column_names(info, index),
                         partition_names: point_partition_names(
@@ -60224,9 +60226,12 @@ fn access_plan_inner(
                             &from.partition_names,
                             index.global,
                         ),
-                        global_index: index.global,
                         lock: false,
-                        common_handle: index.primary && info.common_handle,
+                        explain_meta: ExplainMeta {
+                            global_index: index.global,
+                            common_handle: index.primary && info.common_handle,
+                            ..Default::default()
+                        },
                     };
                 }
                 // unanalyzed tables keep the index path.
@@ -60832,13 +60837,11 @@ fn rowid_access_plan(
             return Some(PhysicalPlan::PointGet {
                 table: from.resolve_name().to_string(),
                 handle: Some(handle),
-                handle_unsigned: false,
                 index: None,
                 index_columns: Vec::new(),
                 partition_names: from.partition_names.clone(),
-                global_index: false,
                 lock: false,
-                common_handle: false,
+                explain_meta: ExplainMeta::default(),
             });
         }
         if !residual.is_empty() {

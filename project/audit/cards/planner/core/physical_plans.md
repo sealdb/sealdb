@@ -209,3 +209,8 @@
 - `Selection` 删除展示字段 `filter_info: Option<String>`，新增 `#[serde(skip)] explain_meta: ExplainMeta`；预渲染过滤文案改由 `explain_meta.info` 承载，`Serialize` 不再暴露该字段。
 - 全部 Selection 构造/重建/透传点（`planbuilder`、`rule_semi_join`、`rule_predicate_push_down`、`rule_having_push_down`、`rule_join_reorder` 测试夹具、`plan_overrides.rs`）改为写入 `ExplainMeta::default()` 或透传 `explain_meta`；`explain.rs` 渲染与 `set_filter_est` 改读/克隆侧车。
 - 验证：fmt/clippy、单元测试（70/30/139）、`PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
+
+### 第四批 r：`PointGet`/`BatchPointGet` 展示字段迁入 `ExplainMeta`（2026-12-31）
+
+- `PointGet` 移除展示字段 `handle_unsigned`/`global_index`/`common_handle`，`BatchPointGet` 移除 `global_index`/`common_handle`；`ExplainMeta` 新增同名字段，两变体新增 `#[serde(skip)] explain_meta: ExplainMeta`，`Serialize` 不再暴露这些展示字段。
+- 构造点把原字段值写入侧车，规则重建透传完整 `explain_meta`；EXPLAIN 的 Point_Get/Batch_Point_Get access 渲染改读侧车。

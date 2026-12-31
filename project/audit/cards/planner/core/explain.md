@@ -175,3 +175,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 q）
 
 - `node_meta` 的 Selection 渲染改读 `explain_meta.info.as_deref()`；`set_filter_est` 重建 Selection 时克隆完整 `explain_meta`，不再访问已移除的 `filter_info`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 r）
+
+- `node_meta` 的 Point_Get/Batch_Point_Get access 渲染改读 `explain_meta.handle_unsigned`/`global_index`/`common_handle`，不再访问已移除的展示字段。

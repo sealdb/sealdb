@@ -14261,10 +14261,12 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         PhysicalPlan::PointGet {
             table,
             handle: Some(handle),
-            handle_unsigned,
             index: None,
             partition_names,
             lock,
+            explain_meta: ExplainMeta {
+                handle_unsigned, ..
+            },
             ..
         } => (
             // TiDB EXPLAIN id is `Point_Get` (underscore before Get).
@@ -14281,8 +14283,12 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             index: Some(index),
             index_columns,
             partition_names,
-            global_index,
-            common_handle,
+            explain_meta:
+                ExplainMeta {
+                    global_index,
+                    common_handle,
+                    ..
+                },
             ..
         } => (
             "Point_Get".to_string(),
@@ -14305,11 +14311,15 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             index: Some(index),
             index_columns,
             partition_names,
-            global_index,
             lock,
             keep_order,
             desc,
-            common_handle,
+            explain_meta:
+                ExplainMeta {
+                    global_index,
+                    common_handle,
+                    ..
+                },
             ..
         } => (
             "Batch_Point_Get".to_string(),

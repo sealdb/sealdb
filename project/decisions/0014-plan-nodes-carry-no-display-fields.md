@@ -358,3 +358,12 @@
 - `tests/integrationtest/src/fixtures/plan_overrides.rs`：shaped `Selection` 夹具同步改为 `explain_meta: ExplainMeta::default()`。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sealdb-planner`/`sealdb-executor`/`sealdb-session` 单测（70/30/139）、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
 - **未完成（保持 open）**：`Selection.est_rows` 等其他残余展示/统计字段、`PhysicalPlan` 残余展示字段、AU-013② 执行器重推索引范围。
+
+## 实现结果（2026-12-31，第四批 r：`PointGet`/`BatchPointGet` 展示字段迁入 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：`PointGet` 移除展示字段 `handle_unsigned: bool`/`global_index: bool`/`common_handle: bool`，`BatchPointGet` 移除 `global_index: bool`/`common_handle: bool`；`ExplainMeta` 新增 `handle_unsigned`/`common_handle`/`global_index`，两个变体新增 `#[serde(skip)] explain_meta: ExplainMeta`，`Serialize` 不再输出这些展示字段。
+- `pkg/planner/core/planbuilder.rs`：全部 `PointGet`/`BatchPointGet` 构造点（`unique_index_eq_point`、`dnf_unique_point`、`batch_point_plan`、`point_or_batch`、`lock_point_get`、`apply_lock`、索引点查、`rowid_access_plan` 等）把无符号句柄、common-handle 与 GLOBAL 索引标记写入 `explain_meta`；`set_batch_point_order` 及锁注入重建点整体透传 `explain_meta`。
+- `pkg/planner/core/rule_predicate_push_down.rs`：`PointGet`/`BatchPointGet` 模式匹配与重建改为读取/透传 `explain_meta`（新增句柄点查侧车保持默认）。
+- `pkg/planner/core/explain.rs`：Point_Get/Batch_Point_Get 的 access 渲染改读 `explain_meta.handle_unsigned`/`global_index`/`common_handle`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sealdb-planner`/`sealdb-executor`/`sealdb-session` 单测（70/30/139）、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
+- **未完成（保持 open）**：`PhysicalPlan` 其余残余展示字段（reader `partition_names`/`index_columns`、`Selection.est_rows` 等）、AU-013② 执行器重推索引范围。

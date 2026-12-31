@@ -122,6 +122,18 @@ pub struct ExplainMeta {
     /// cardinality, access columns, order flags, embedded limit/TopN, and
     /// residual selection info formerly stored on `IndexMergePath`.
     pub index_merge_paths: Vec<IndexMergePathMeta>,
+    /// A point get's handle column is an UNSIGNED integer: EXPLAIN prints the
+    /// bit pattern as `u64` (`handle:18446744073709551615`). Formerly
+    /// `PointGet.handle_unsigned`.
+    pub handle_unsigned: bool,
+    /// The serving index is a common-handle PRIMARY KEY: EXPLAIN prints
+    /// `clustered index:PRIMARY(a, b)` instead of `index:PRIMARY(a, b)`.
+    /// Formerly `PointGet.common_handle` / `BatchPointGet.common_handle`.
+    pub common_handle: bool,
+    /// GLOBAL index point get: partitions constrain execution
+    /// (`partition_names`) but stay out of EXPLAIN's access label. Formerly
+    /// `PointGet.global_index` / `BatchPointGet.global_index`.
+    pub global_index: bool,
 }
 
 /// Structured `DATA_LIMIT_SEL|<selection>|<scan rows>` metadata for a
@@ -477,10 +489,6 @@ pub enum PhysicalPlan {
     PointGet {
         table: String,
         handle: Option<i64>,
-        /// Handle column is an UNSIGNED integer: EXPLAIN prints the bit pattern
-        /// as `u64` (`handle:18446744073709551615`).
-        #[serde(default)]
-        handle_unsigned: bool,
         index: Option<String>,
         /// Columns of the unique index serving the point get (`index:uidx(c)`).
         #[serde(default)]
@@ -488,17 +496,13 @@ pub enum PhysicalPlan {
         /// `FROM t PARTITION (pN)` pins the lookup to those physical partitions.
         #[serde(default)]
         partition_names: Vec<String>,
-        /// GLOBAL index: partitions constrain execution but stay out of EXPLAIN.
-        #[serde(default)]
-        global_index: bool,
         /// `FOR UPDATE` handled by the point get itself (`handle:1, lock`).
         #[serde(default)]
         lock: bool,
-        /// The serving index is a common-handle PRIMARY KEY: EXPLAIN prints
-        /// `clustered index:PRIMARY(a, b)` instead of `index:PRIMARY(a, b)`
-        /// (TiDB `IndexInfo.Primary && TblInfo.IsCommonHandle`).
-        #[serde(default)]
-        common_handle: bool,
+        /// Structured EXPLAIN-only metadata (ADR-0014): `handle_unsigned`,
+        /// `global_index`, and `common_handle` shape the access label.
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     BatchPointGet {
         table: String,
@@ -519,9 +523,6 @@ pub enum PhysicalPlan {
         /// Pruned partitions (`table:t, partition:p0,p1`).
         #[serde(default)]
         partition_names: Vec<String>,
-        /// GLOBAL index: partitions constrain execution but stay out of EXPLAIN.
-        #[serde(default)]
-        global_index: bool,
         /// `FOR UPDATE` handled by the batch point get (`desc:false, lock`).
         #[serde(default)]
         lock: bool,
@@ -531,14 +532,15 @@ pub enum PhysicalPlan {
         /// Key order is descending (`keep order:true, desc:true`).
         #[serde(default)]
         desc: bool,
-        /// See [`PhysicalPlan::PointGet::common_handle`].
-        #[serde(default)]
-        common_handle: bool,
         /// Conjuncts (restored text) the index point ranges encode. Non-empty
         /// when the keys come from the ranger (`index_key_ranges`) rather than
         /// one IN / row-IN / DNF list; every other conjunct is a residual.
         #[serde(default)]
         consumed: Vec<String>,
+        /// Structured EXPLAIN-only metadata (ADR-0014): `global_index` and
+        /// `common_handle` shape the access label.
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
     },
     /// Row lock above a scan (`SELECT … FOR UPDATE`).
     SelectLock {
