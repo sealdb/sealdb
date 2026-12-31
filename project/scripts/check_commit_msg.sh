@@ -5,6 +5,8 @@
 #   - at most 72 characters; up to 80 tolerated for an unusually long subject
 # Body:   wrapped, at most 80 characters per line; up to 100 tolerated
 #   - required: a subject-only message is rejected
+#   - exactly one blank line after the title; single blank lines only between
+#     body paragraphs/list blocks (no consecutive or paragraph-splitting blanks)
 #   - URLs and unbreakable tokens (a single word wider than the limit) are exempt
 #   - `Co-authored-by` trailers are forbidden
 #
@@ -93,6 +95,53 @@ done <<< "$content"
 body=$(printf '%s\n' "$content" | sed -n '3,$p')
 if [[ -z "${body//[[:space:]]/}" ]]; then
   echo "commit-msg: a body is required; explain what changed and why" >&2
+  status=1
+fi
+
+# Blank-line hygiene: exactly one blank line separates title and body, and
+# blank lines in the body may only separate complete paragraphs/list blocks.
+# A paragraph ends with terminal punctuation (or is a list item); the following
+# paragraph starts with a capital/digit/backtick or a list marker. This rejects
+# blank lines accidentally inserted by source wrapping mid-sentence.
+blank_report=$(printf '%s\n' "$content" | awk '
+  { line[NR] = $0 }
+  END {
+    n = NR
+    prev_blank = 0
+    for (i = 1; i <= n; i++) {
+      if (line[i] != "") {
+        prev_blank = 0
+        continue
+      }
+      was_prev_blank = prev_blank
+      prev_blank = 1
+      if (i == 1) {
+        print "commit-msg: message must not start with a blank line"
+        continue
+      }
+      if (was_prev_blank) {
+        printf "commit-msg: consecutive blank lines at line %d\n", i
+        continue
+      }
+      if (i == 2) continue
+      j = i + 1
+      while (j <= n && line[j] == "") j++
+      if (j > n) continue
+      k = i - 1
+      while (k >= 1 && line[k] == "") k--
+      if (k < 1) continue
+      prev = line[k]
+      nxt = line[j]
+      prev_ok = (prev ~ /^[-*] / || prev ~ /[.!?:]$/)
+      nxt_ok = (nxt ~ /^[-*] / || nxt ~ /^[A-Z0-9`]/)
+      if (!prev_ok || !nxt_ok) {
+        printf "commit-msg: blank line %d splits a paragraph; use one blank line only between paragraphs\n", i
+      }
+    }
+  }
+')
+if [[ -n "$blank_report" ]]; then
+  printf '%s\n' "$blank_report" >&2
   status=1
 fi
 

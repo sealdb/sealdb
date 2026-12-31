@@ -78,7 +78,12 @@ fix(session): ONLY_FULL_GROUP_BY validates CTE and derived-table bodies
   - 个别行确有必要时允许适度突破：标题最多 80、正文最多 100，且应罕见
   - URL、以及单个不可断词本身已超宽的行不受限制（如
     `ERR_ROW_DOES_NOT_MATCH_GIVEN_PARTITION_SET`）
-- 标题与正文之间空一行；正文说明「改了什么 + 为什么」，不复述 diff
+- 标题与正文之间**恰好一个**空行；正文只在完整段落/列表块之间使用**单个**空行，
+  **禁止连续空行，禁止在句子或段落中间插入空行**（自动换行、模板或脚本不得产生额外空行）
+  - 段落末行以 `.` / `!` / `?` / `:` 结尾（列表项除外）；下一段以大写字母、数字、
+    反引号或列表标记开头
+  - 违反空行规则会被 `check_commit_msg.sh` 直接拒绝，提交前必须修复，不得绕过 hook
+- 正文说明「改了什么 + 为什么」，不复述 diff
 - **正文必填**：只有标题、没有正文的提交会被 `check_commit_msg.sh` 拒绝
 - 禁止 `Co-authored-by` trailer
 
@@ -235,15 +240,8 @@ pub enum PlanError {
 ## 9. Git / 提交规范
 
 - 除非用户明确要求，**不执行 `git commit`**。
-- 提交信息格式：
-
-```text
-<area>: <short description>
-
-Upstream: pkg/planner/core/optimizer.go @ v8.5.8
-Phase: 04-planner-rbo
-Notes: ...
-```
+- 提交信息格式遵循 §2.5（`<type>(<scope>): <subject>` + 空行 + 正文），
+  并严格执行 §2.5 的空行规则：禁止额外空行、连续空行或段内空行。
 
 - 一个提交只做一件事；不要混合“移植 + 重构 + 格式化”。
 - 提交前必须 `git diff` 自查；禁止提交构建产物、密钥、临时文件。
