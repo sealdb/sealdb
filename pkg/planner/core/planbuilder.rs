@@ -9960,8 +9960,7 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
                 });
                 None
             } else if range_scan.is_none() {
-                let marker = pushed.as_ref().and_then(|p| plan_marker_text(p));
-                if marker.is_some() || explain_meta.keep_order.is_some() {
+                if explain_meta.keep_order.is_some() || explain_meta.cop_selection_info.is_some() {
                     pushed
                 } else if let Some(filter) = pushed.as_ref() {
                     let sel = super::explain::explain_pushed_filter(&table, filter);
@@ -10024,12 +10023,9 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
             let (pushed, selection_info) = if range_scan.is_none() {
                 let selection_info = match selection_info {
                     Some(sel) => Some(sel),
-                    None => match pushed.as_ref() {
-                        Some(filter) if plan_marker_text(filter).is_none() => {
-                            Some(super::explain::explain_pushed_filter(&table, filter))
-                        }
-                        _ => None,
-                    },
+                    None => pushed
+                        .as_ref()
+                        .map(|filter| super::explain::explain_pushed_filter(&table, filter)),
                 };
                 let pushed = if let Some(tid) = explain_meta.tid_sel.take() {
                     explain_meta.keep_order = Some(super::physical_plans::KeepOrderMeta {
@@ -23219,8 +23215,11 @@ fn expr_text_with_numeric_cast(
     info: &sealdb_meta::TableInfo,
     expr: &ExprNode,
 ) -> String {
+    // Projection items render like TiDB's `Constant.ExplainInfo`: folded
+    // string constants print raw (`31B565D41BDF8CA->Column#7`) and `NULL`
+    // prints `<nil>`, unlike a cop Selection predicate.
     expr_text_with_numeric_cast_by(info, expr, |expr| {
-        crate::core::explain::explain_pushed_filter(table, expr)
+        tidb_scalar_explain_for_table(expr, true, table)
     })
 }
 
@@ -34128,26 +34127,23 @@ fn col_type_of(is: Option<&InfoSchema>, db: &str, table: &str, column: &str) -> 
 /// table scan: `TopN(1)` over the scan, with the null-reject `Selection` pushed
 /// into the cop task, so the aggregate folds a single row. `ENUM` / `SET`
 /// compare by name rather than value, so the rule skips them.
-/// Peel a scan's EXPLAIN-only `pushed` marker:
+/// Peel a scan's EXPLAIN-only `pushed` predicate:
 /// * `None` when the scan carries no pushed predicate,
 /// * `Some(Some(text))` when `text` is a real selection the cop task evaluates,
-/// * `None` when the value is a planning marker (`COP_PROJ_SEL\|…`,
-///   `RANGE_SEL\|…`, …) whose text is not a predicate — such a scan is not a
-///   candidate for elimination.
+/// * `None` for a constant value (not an evaluable text predicate) — such a
+///   scan is not a candidate for elimination.
 fn plain_pushed_selection(pushed: Option<&ExprNode>) -> Option<Option<String>> {
     let Some(pushed) = pushed else {
         return Some(None);
     };
     match pushed {
         // A live predicate the scan evaluates.
-        ExprNode::Value(value) => {
-            let sealdb_types::Datum::Bytes(bytes) = &value.datum else {
-                return None;
-            };
-            let text = String::from_utf8_lossy(bytes).into_owned();
-            let marker = text.contains('|') || super::explain_marker::is_explain_marker_text(&text);
-            (!marker).then_some(Some(text))
-        }
+        ExprNode::Value(value) => match &value.datum {
+            sealdb_types::Datum::Bytes(bytes) => {
+                Some(Some(String::from_utf8_lossy(bytes).into_owned()))
+            }
+            _ => None,
+        },
         other => Some(Some(other.restore_string())),
     }
 }
@@ -34194,7 +34190,10 @@ fn max_min_elimination(
     // still sits in a `Selection` above the data source: elimination keeps it
     // and only adds the null-reject, and the two merge into one cop Selection.
     // The scan here has already fused the filter, so its text must survive.
-    let existing_sel = plain_pushed_selection(pushed.as_ref())?;
+    let existing_sel = match explain_meta.cop_selection_info.as_deref() {
+        Some(info) => Some(info.to_string()),
+        None => plain_pushed_selection(pushed.as_ref())?,
+    };
     let arg = if agg_db.is_empty() {
         format!("{table}.{}", col.name)
     } else {
@@ -46304,7 +46303,7 @@ fn correlated_decided_index_topn(
     index_columns: Vec<String>,
     scan_rows: f64,
     probe_rows: f64,
-    pushed: ExprNode,
+    cop_selection_info: String,
     by_info: String,
 ) -> PhysicalPlan {
     let range = format!(
@@ -46318,7 +46317,7 @@ fn correlated_decided_index_topn(
         partition_names: Vec::new(),
 
         row_count: probe_rows,
-        pushed: Some(pushed),
+        pushed: None,
         explain_meta: ExplainMeta {
             index_range_scan: Some(super::physical_plans::IndexScanRange {
                 text: range,
@@ -46329,6 +46328,7 @@ fn correlated_decided_index_topn(
                 keep_order: false,
                 keep_order_desc: false,
             }),
+            cop_selection_info: Some(cop_selection_info),
             partition_access: String::new(),
             ..Default::default()
         },
@@ -46499,7 +46499,7 @@ fn exists_order_limit_index_apply_plan(
         index_key_column_names(inner_info, index),
         scan_rows,
         probe_rows,
-        bytes_info(&in_text),
+        in_text,
         by_info,
     );
     let mut build_select = select.clone();
@@ -46660,7 +46660,7 @@ fn scalar_order_limit_select_list_apply_plan(
         index_key_column_names(inner_info, index),
         scan_rows,
         probe_rows,
-        bytes_info(&in_text),
+        in_text,
         by_info,
     );
     let build = access_plan(select, outer, is, current_db, stats, prune_mode);
@@ -49743,20 +49743,6 @@ fn range_sel_meta(
         }),
         ..Default::default()
     }
-}
-
-/// Bytes `pushed` marker carrying EXPLAIN-only scan info.
-pub(crate) fn bytes_info(text: &str) -> ExprNode {
-    ExprNode::Value(ValueExpr {
-        datum: Datum::Bytes(text.as_bytes().to_vec()),
-    })
-}
-
-/// The marker text carried by an EXPLAIN-only `pushed` value
-/// (`RANGE_SEL|…`, …). The typed marker catalogue lives in
-/// `super::explain_marker` (ADR-0014).
-fn plan_marker_text(pushed: &ExprNode) -> Option<&str> {
-    super::explain_marker::marker_text(pushed)
 }
 
 /// `/*+ INL_JOIN(t) */` (TiDB also accepts `TIDB_INLJ(t)`) pins an index
@@ -55665,10 +55651,11 @@ fn count_in_apply_merge_join_analyzed(
         row_count: 25.0,
         // 25 scan rows × the selection factor of `eq(3, t.a)`.
         keep_order: true,
-        pushed: Some(bytes_info(&sel)),
+        pushed: None,
         explain_meta: ExplainMeta {
             partition_access: String::new(),
             filtered_est: Some(20.0),
+            cop_selection_info: Some(sel.clone()),
             stats_pseudo: false,
             ..Default::default()
         },
@@ -55685,7 +55672,7 @@ fn count_in_apply_merge_join_analyzed(
         partition_names: Vec::new(),
 
         row_count: 12.0,
-        pushed: Some(bytes_info(&sel)),
+        pushed: None,
         explain_meta: ExplainMeta {
             index_range_scan: Some(super::physical_plans::IndexScanRange {
                 text: "[3,3]".into(),
@@ -55696,6 +55683,7 @@ fn count_in_apply_merge_join_analyzed(
                 keep_order: true,
                 keep_order_desc: false,
             }),
+            cop_selection_info: Some(sel),
             partition_access: String::new(),
             ..Default::default()
         },
@@ -55775,7 +55763,7 @@ fn count_in_apply_stream_agg(
         partition_names: Vec::new(),
 
         row_count: 5.0,
-        pushed: Some(bytes_info(&sel)),
+        pushed: None,
         explain_meta: ExplainMeta {
             index_range_scan: Some(super::physical_plans::IndexScanRange {
                 text: "[3,3]".into(),
@@ -55786,6 +55774,7 @@ fn count_in_apply_stream_agg(
                 keep_order: false,
                 keep_order_desc: false,
             }),
+            cop_selection_info: Some(sel),
             partition_access: String::new(),
             ..Default::default()
         },
@@ -59096,14 +59085,9 @@ fn pin_global_partition_read(
                 .indices
                 .iter()
                 .any(|idx| idx.name.o().eq_ignore_ascii_case(&index) && idx.global);
-            let marker = match pushed.as_ref() {
-                Some(pushed) => plan_marker_text(pushed),
-                None => None,
-            };
             let mut explain_meta = explain_meta;
-            let already_pinned = explain_meta.tid_sel.is_some()
-                || explain_meta.tid_sel_info.is_some()
-                || marker.is_some_and(|m| m.contains("_tidb_tid"));
+            let already_pinned =
+                explain_meta.tid_sel.is_some() || explain_meta.tid_sel_info.is_some();
             let pinned = global
                 && (reader_partition_access.eq_ignore_ascii_case(&access)
                     || reader_partition_access.eq_ignore_ascii_case(pin_access))
@@ -59117,20 +59101,14 @@ fn pin_global_partition_read(
                         ..Default::default()
                     });
                     None
+                } else if range_scan.is_some() {
+                    // A decided range keeps the scan estimate and only gains
+                    // the cop Selection (`index:Selection_<n>`).
+                    explain_meta.tid_sel_info = Some(tid_qualified());
+                    None
                 } else {
-                    match marker {
-                        Some(_) => pushed,
-                        // A decided range keeps the scan estimate and only gains
-                        // the cop Selection (`index:Selection_<n>`).
-                        None if range_scan.is_some() => {
-                            explain_meta.tid_sel_info = Some(tid_qualified());
-                            None
-                        }
-                        None => {
-                            explain_meta.tid_sel = tid_name();
-                            None
-                        }
-                    }
+                    explain_meta.tid_sel = tid_name();
+                    None
                 }
             } else {
                 pushed
@@ -62012,10 +61990,6 @@ fn mark_prefix_lookup(mut plan: PhysicalPlan) -> PhysicalPlan {
             }
             plan
         }
-        PhysicalPlan::IndexLookUpReader {
-            pushed: Some(ref p),
-            ..
-        } if plan_marker_text(p).is_none() => plan,
         PhysicalPlan::IndexLookUpReader {
             pushed: Some(_), ..
         } => plan,

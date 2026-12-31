@@ -197,3 +197,9 @@
 - `planbuilder` 内部以 `IndexMergeArm` 规划，5 处 `PhysicalPlan::IndexMerge` 构造点经 `split_index_merge_arms` 拆分执行路径与侧车；`strip_embedded_merge_limit` 同步清空侧车 `limit`。
 - `rule_predicate_push_down` 重建 `IndexMerge` 时透传完整 `explain_meta`；`explain.rs` 渲染与 `session` 计划缓存判定改读 `index_merge_paths`，`executor/distsql.rs` 只消费执行 `paths`。
 - 验证：fmt/clippy、单元测试（73/30/139）、`PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
+
+### 第四批 p：shaped `pushed` Bytes 展示文本迁入 `ExplainMeta.cop_selection_info`，删除 `explain_marker` 垫片（2026-12-31）
+
+- `ExplainMeta` 新增 `cop_selection_info: Option<String>`，承载 shaped reader 的 EXPLAIN-only cop Selection 文案；原 `bytes_info(...)` 写入 `TableReader`/`IndexReader.pushed` 的 5 处 shaped 构造点全部改为侧车字段且 `pushed: None`。
+- 删除 `pkg/planner/core/explain_marker.rs` 及 `mod.rs` 模块声明；`bytes_info`/`pushed_is_bytes_info`/`bytes_marker`/`is_explain_marker`/`is_reader_marker` 全部移除，`pushed` 仅保留真实可求值行谓词。
+- 验证：fmt/clippy、单元测试（70/30/139）、`PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。

@@ -4,7 +4,6 @@ pub mod blacklist;
 pub mod cop_pushdown;
 pub mod cte;
 pub mod explain;
-pub mod explain_marker;
 pub mod expr_index;
 pub mod foreign_key;
 pub mod memtable_extractor;

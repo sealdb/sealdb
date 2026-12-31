@@ -4672,32 +4672,26 @@ fn cop_projection_pending() -> Option<String> {
 fn plan_reads_pinned_global_index(plan: &PhysicalPlan) -> bool {
     match plan {
         PhysicalPlan::IndexReader {
-            pushed,
             explain_meta:
                 explain_meta @ ExplainMeta {
                     partition_access, ..
                 },
             ..
         } => {
-            reader_pins_global_partition(partition_access, pushed.as_ref(), None, explain_meta)
+            reader_pins_global_partition(partition_access, None, explain_meta)
                 || explain_meta.tid_sel.is_some()
                 || explain_meta.tid_sel_info.is_some()
         }
         PhysicalPlan::IndexLookUpReader {
             selection_info,
-            pushed,
             explain_meta:
                 explain_meta @ ExplainMeta {
                     partition_access, ..
                 },
             ..
         } => {
-            reader_pins_global_partition(
-                partition_access,
-                pushed.as_ref(),
-                selection_info.as_deref(),
-                explain_meta,
-            ) || explain_meta.tid_sel.is_some()
+            reader_pins_global_partition(partition_access, selection_info.as_deref(), explain_meta)
+                || explain_meta.tid_sel.is_some()
                 || explain_meta.tid_sel_info.is_some()
         }
         PhysicalPlan::IndexMerge {
@@ -4728,12 +4722,10 @@ fn pinned_global_access(partition_access: &str) -> bool {
 /// Whether one reader is a GLOBAL index read pinned to named partitions.
 ///
 /// The pin rides in `explain_meta` (`tid_sel` / `tid_sel_info` /
-/// `keep_order.selection`) or in `selection_info` as the rendered
-/// `in(_tidb_tid, tidN)` (range markers may also carry `_tidb_tid` in
-/// `pushed`).
+/// `keep_order.selection` / `cop_selection_info`) or in `selection_info` as
+/// the rendered `in(_tidb_tid, tidN)`.
 fn reader_pins_global_partition(
     partition_access: &str,
-    pushed: Option<&sealdb_parser::ast::ExprNode>,
     selection_info: Option<&str>,
     explain_meta: &super::physical_plans::ExplainMeta,
 ) -> bool {
@@ -4741,7 +4733,10 @@ fn reader_pins_global_partition(
         return false;
     }
     selection_info.is_some_and(|info| info.contains("_tidb_tid"))
-        || bytes_marker(pushed).is_some_and(|marker| marker.contains("_tidb_tid"))
+        || explain_meta
+            .cop_selection_info
+            .as_deref()
+            .is_some_and(|info| info.contains("_tidb_tid"))
         || explain_meta
             .keep_order
             .as_ref()
@@ -5041,7 +5036,11 @@ impl DotIds {
                 pushed,
                 explain_meta,
                 ..
-            } => pushed.is_some() || explain_meta.filter_est.is_some(),
+            } => {
+                pushed.is_some()
+                    || explain_meta.filter_est.is_some()
+                    || explain_meta.cop_selection_info.is_some()
+            }
             _ => false,
         };
         self.skip(1); // DataSource
@@ -5153,7 +5152,9 @@ impl DotIds {
                     "TableFullScan"
                 },
                 "TableReader",
-                pushed.is_some() || explain_meta.filter_est.is_some(),
+                pushed.is_some()
+                    || explain_meta.filter_est.is_some()
+                    || explain_meta.cop_selection_info.is_some(),
             ),
             PhysicalPlan::IndexReader {
                 pushed,
@@ -5166,7 +5167,9 @@ impl DotIds {
                     "IndexFullScan"
                 },
                 "IndexReader",
-                pushed.is_some() || explain_meta.filter_est.is_some(),
+                pushed.is_some()
+                    || explain_meta.filter_est.is_some()
+                    || explain_meta.cop_selection_info.is_some(),
             ),
             _ => {
                 let task = self.dot_generic(plan);
@@ -5207,7 +5210,10 @@ impl DotIds {
             } => {
                 let scan = self.alloc("TableFullScan");
                 let mut cop = DotTask::new(scan, false);
-                if pushed.is_some() || explain_meta.filter_est.is_some() {
+                if pushed.is_some()
+                    || explain_meta.filter_est.is_some()
+                    || explain_meta.cop_selection_info.is_some()
+                {
                     let sel = self.alloc("Selection");
                     cop.edges.push((sel, scan));
                     cop.id = sel;
@@ -5221,7 +5227,10 @@ impl DotIds {
             } => {
                 let scan = self.alloc("IndexFullScan");
                 let mut cop = DotTask::new(scan, false);
-                if pushed.is_some() || explain_meta.filter_est.is_some() {
+                if pushed.is_some()
+                    || explain_meta.filter_est.is_some()
+                    || explain_meta.cop_selection_info.is_some()
+                {
                     let sel = self.alloc("Selection");
                     cop.edges.push((sel, scan));
                     cop.id = sel;
@@ -6076,9 +6085,9 @@ fn walk_with_parent(
         && !matches!(
             plan,
             PhysicalPlan::IndexReader {
-                pushed: Some(filter),
+                pushed: Some(_),
                 ..
-            } if !pushed_is_bytes_info(filter)
+            }
         );
     if window_forces_full_scan {
         info = "index:IndexFullScan".to_string();
@@ -6940,7 +6949,11 @@ fn emit_cte_seed_part(
     *next_id += 1;
     let data = if proj_exprs.is_some() {
         "data:Projection"
-    } else if selection.is_some() || pushed.is_some() || explain_meta.filter_est.is_some() {
+    } else if selection.is_some()
+        || pushed.is_some()
+        || explain_meta.filter_est.is_some()
+        || explain_meta.cop_selection_info.is_some()
+    {
         "data:Selection"
     } else {
         "data:TableFullScan"
@@ -7974,8 +7987,7 @@ fn emit_cop_children(
                             return None;
                         }
                         pushed.as_ref().and_then(|filter| {
-                            if pushed_is_bytes_info(filter)
-                                || range_decided(explain_meta).is_some()
+                            if range_decided(explain_meta).is_some()
                                 || range_sel(explain_meta).is_some()
                             {
                                 return None;
@@ -8055,10 +8067,7 @@ fn emit_cop_children(
                     // and keeps a residual cop Selection when the filter is not a
                     // handle range.
                     let probe_sel = explain_meta.data_limit_sel.is_some();
-                    let has_filter = probe_sel
-                        || pushed
-                            .as_ref()
-                            .is_some_and(|p| bytes_marker(Some(p)).is_none());
+                    let has_filter = probe_sel || pushed.as_ref().is_some();
                     // `set_data_limit` always stamps `(0, 1)` with no residual
                     // filter; ascending Limit pushes keep a larger count and/or a
                     // pushed Selection.
@@ -8153,9 +8162,7 @@ fn emit_cop_children(
                         );
                         return true;
                     }
-                    if let Some(filter) = pushed.as_ref()
-                        && bytes_marker(Some(filter)).is_none()
-                    {
+                    if let Some(filter) = pushed.as_ref() {
                         let sel_est = filtered_est
                             .unwrap_or_else(|| limit_count as f64 * apply_factor.max(1.0));
                         push_explain_row_spine(
@@ -8549,6 +8556,8 @@ fn emit_cop_children(
                 })
             } else if let Some((sel, est, _)) = &filter_marker {
                 Some((sel.clone(), *est))
+            } else if let Some(info) = explain_meta.cop_selection_info.as_deref() {
+                Some((info.to_string(), est_rows(plan) * apply_factor.max(1.0)))
             } else {
                 partial.map(|partial| {
                     (
@@ -9063,7 +9072,11 @@ fn emit_cop_children(
                         },
                         if under_bushy { &scan_spine } else { &[] },
                     );
-                } else if let Some(filter) = pushed.as_ref() {
+                } else if let Some(sel_info) = pushed
+                    .as_ref()
+                    .map(|filter| explain_pushed_filter(table, filter))
+                    .or_else(|| explain_meta.cop_selection_info.clone())
+                {
                     let sel_est = if range.filter_rows > 0.0 {
                         range.filter_rows
                     } else {
@@ -9079,7 +9092,7 @@ fn emit_cop_children(
                             est: sel_est,
                             task: "cop[tikv]",
                             access: String::new(),
-                            info: explain_pushed_filter(table, filter),
+                            info: sel_info,
                         },
                         if under_bushy { cop_spine } else { &[] },
                     );
@@ -12329,17 +12342,8 @@ pub(crate) fn explain_selection_info(filter: &sealdb_parser::ast::ExprNode) -> S
 }
 
 pub fn explain_selection_info_on(table: &str, filter: &sealdb_parser::ast::ExprNode) -> String {
-    use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
+    use sealdb_parser::ast::expressions::ExprNode;
     use sealdb_parser::opcode::Op;
-    use sealdb_types::Datum;
-    // Bytes marker: full ExplainInfo override (e.g. `not(isnull(Column#9))`).
-    if let ExprNode::Value(ValueExpr {
-        datum: Datum::Bytes(b),
-    }) = filter
-    {
-        let text = String::from_utf8_lossy(b);
-        return text.into_owned();
-    }
     // TiDB `SortedExplainExpressionList`: CNF items print in sorted order.
     let mut parts: Vec<String> = filter
         .split_cnf()
@@ -12403,17 +12407,6 @@ fn column_schema(col: &sealdb_parser::ast::expressions::ColumnNameExpr, table: &
     };
     // TiDB EXPLAIN prints schema names lowercased (`rangecolumnsmulti.t.a`).
     schema.to_ascii_lowercase()
-}
-
-fn pushed_is_bytes_info(filter: &sealdb_parser::ast::ExprNode) -> bool {
-    use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
-    use sealdb_types::Datum;
-    matches!(
-        filter,
-        ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(_),
-        })
-    )
 }
 
 /// `RANGE:…` Bytes marker on TableReader/IndexReader pushed filter.
@@ -12507,18 +12500,6 @@ fn range_decided(meta: &super::physical_plans::ExplainMeta) -> Option<(&str, boo
         super::physical_plans::RangeMeta::Decided { info, pseudo } => {
             Some((info.as_str(), *pseudo))
         }
-        _ => None,
-    }
-}
-
-/// Bytes marker text on an EXPLAIN-only `pushed` field.
-fn bytes_marker(pushed: Option<&sealdb_parser::ast::ExprNode>) -> Option<&str> {
-    use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
-    use sealdb_types::Datum;
-    match pushed? {
-        ExprNode::Value(ValueExpr {
-            datum: Datum::Bytes(b),
-        }) => std::str::from_utf8(b).ok(),
         _ => None,
     }
 }
@@ -13699,16 +13680,8 @@ fn sort_explain_cnf(info: &str) -> String {
 }
 
 pub fn explain_pushed_filter(table: &str, filter: &sealdb_parser::ast::ExprNode) -> String {
-    use sealdb_parser::ast::expressions::{ExprNode, ValueExpr};
+    use sealdb_parser::ast::expressions::ExprNode;
     use sealdb_parser::opcode::Op;
-    use sealdb_types::Datum;
-    if let ExprNode::Value(ValueExpr {
-        datum: Datum::Bytes(b),
-    }) = filter
-    {
-        let text = String::from_utf8_lossy(b);
-        return text.into_owned();
-    }
     if is_not_isnull(filter) {
         return explain_selection_info(filter);
     }
@@ -14271,6 +14244,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
                 || range_sel(explain_meta).is_some()
                 || explain_meta.partial_sel.is_some()
                 || explain_meta.filter_est.is_some()
+                || explain_meta.cop_selection_info.is_some()
                 || explain_meta
                     .topn_push
                     .as_ref()
@@ -14430,6 +14404,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
                 if pushed.is_some()
                     || explain_meta.tid_sel_info.is_some()
                     || explain_meta.filter_est.is_some()
+                    || explain_meta.cop_selection_info.is_some()
                 {
                     "index:Selection".to_string()
                 } else {
@@ -14445,7 +14420,10 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             }) {
                 // The null rejection folds into the full index scan range.
                 "index:IndexFullScan".to_string()
-            } else if pushed.is_some() || explain_meta.filter_est.is_some() {
+            } else if pushed.is_some()
+                || explain_meta.filter_est.is_some()
+                || explain_meta.cop_selection_info.is_some()
+            {
                 // Only index columns reach a covering reader, so the filter is
                 // always an index-side cop Selection.
                 "index:Selection".to_string()
@@ -16046,7 +16024,7 @@ pub fn set_filter_est(plan: &PhysicalPlan, est: f64) -> Option<PhysicalPlan> {
             keep_order,
             pushed,
             explain_meta:
-                ExplainMeta {
+                explain_meta @ ExplainMeta {
                     data_limit,
                     partition_access,
                     range_scan,
@@ -16068,6 +16046,7 @@ pub fn set_filter_est(plan: &PhysicalPlan, est: f64) -> Option<PhysicalPlan> {
                 range_scan: range_scan.clone(),
                 filtered_est: Some(est),
                 stats_pseudo: *stats_pseudo,
+                cop_selection_info: explain_meta.cop_selection_info.clone(),
                 ..Default::default()
             },
         }),
@@ -16467,15 +16446,11 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             ..
         } if explain_meta.range.is_some()
             || explain_meta.data_limit_sel.is_some()
-            || explain_meta.hypo_mpp_tiflash =>
+            || explain_meta.hypo_mpp_tiflash
+            || explain_meta.cop_selection_info.is_some() =>
         {
             *row_count
         }
-        PhysicalPlan::TableReader {
-            pushed: Some(filter),
-            row_count,
-            ..
-        } if pushed_is_bytes_info(filter) => *row_count,
         // DNF/OR selection factors (`or(ifnull(a,1), isnull(a))` →
         // `0.8 + 0.001 × 0.2 = 0.8002`).
         PhysicalPlan::TableReader {

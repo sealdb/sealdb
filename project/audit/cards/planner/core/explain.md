@@ -166,3 +166,8 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 j）
 
 - `set_filter_est`、`emit_cop_children` 与 `est_rows_inner` 的 `TableReader` 过滤估计改读/写 `explain_meta.filtered_est`；手算 Selection 标记仍走 `filter_est_marker(explain_meta)`，两类字段不再混用。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 p）
+
+- 删除 `pushed_is_bytes_info`/`bytes_marker`；`explain_selection_info_on`/`explain_pushed_filter` 不再把 `Datum::Bytes` 当作 EXPLAIN 文本覆写。
+- `reader_pins_global_partition` 去掉 `pushed` 形参；TableReader/IndexReader 的 cop Selection 渲染、DOT、基数与 `est_rows` 改读 `explain_meta.cop_selection_info`。

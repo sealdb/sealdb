@@ -177,6 +177,7 @@ fn push_into(
                     range_scan,
                     filtered_est: filter_est,
                     stats_pseudo,
+                    cop_selection_info,
                     ..
                 },
             ..
@@ -466,6 +467,7 @@ fn push_into(
                         range_scan,
                         filtered_est: filter_est,
                         stats_pseudo,
+                        cop_selection_info,
                         ..Default::default()
                     },
                 },

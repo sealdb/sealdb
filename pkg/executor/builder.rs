@@ -820,7 +820,7 @@ impl ExecutorBuilder {
                     row_lock,
                     select_lock_wait(select),
                     partitions.clone(),
-                    pushed.as_ref().filter(|p| !is_explain_marker(p)).cloned(),
+                    pushed.clone(),
                     select.selection.clone(),
                     probe_selection.clone(),
                     paths.clone(),
@@ -3336,31 +3336,10 @@ fn range_text_has_multiple(text: &str) -> bool {
     text.contains("], [") || text.contains("], (") || text.contains("), [") || text.contains("), (")
 }
 
-/// EXPLAIN-only markers stored in a reader's `pushed` filter slot. They carry
-/// formatting facts for EXPLAIN (cop TopN/Projection/Limit, range text) and are
-/// never predicates. The prefix catalogue lives in
-/// `sealdb_planner::core::explain_marker` (ADR-0014).
-fn is_explain_marker(expr: &ExprNode) -> bool {
-    sealdb_planner::core::explain_marker::is_explain_marker(expr)
-}
-
-/// The marker is EXPLAIN-only bookkeeping, never a row filter.
+/// The reader's real cop filter, if any (EXPLAIN-only metadata lives in
+/// `explain_meta`).
 fn keep_order_filter(pushed: &Option<ExprNode>) -> Option<ExprNode> {
-    let pushed = pushed.as_ref()?;
-    if is_explain_marker(pushed) {
-        return None;
-    }
-    // A later push-down pass can AND a real predicate with an existing marker;
-    // keep the evaluable conjuncts and drop the EXPLAIN-only one.
-    let conjuncts = pushed.split_cnf();
-    if conjuncts.iter().any(is_explain_marker) {
-        let remaining: Vec<ExprNode> = conjuncts
-            .into_iter()
-            .filter(|conjunct| !is_explain_marker(conjunct))
-            .collect();
-        return ExprNode::compose_cnf(remaining);
-    }
-    Some(pushed.clone())
+    pushed.clone()
 }
 
 /// Add join `ON` conjuncts that reference only this table to the table's

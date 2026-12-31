@@ -91,12 +91,6 @@ fn schema_prefix(current_db: &str) -> String {
     }
 }
 
-fn bytes_info(text: &str) -> ExprNode {
-    ExprNode::Value(ValueExpr {
-        datum: Datum::Bytes(text.as_bytes().to_vec()),
-    })
-}
-
 fn range_decided_meta(info: &str) -> ExplainMeta {
     ExplainMeta {
         range: Some(RangeMeta::Decided {
@@ -291,13 +285,12 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             partition_names: Vec::new(),
             row_count: 536_284.0,
             keep_order: false,
-            pushed: Some(ExprNode::Value(ValueExpr {
-                datum: Datum::Bytes(filter_null.clone().into_bytes()),
-            })),
+            pushed: None,
             explain_meta: with_partition_access(
                 sealdb_planner::core::physical_plans::ExplainMeta {
                     filtered_est: None,
                     stats_pseudo: false,
+                    cop_selection_info: Some(filter_null.clone()),
                     ..Default::default()
                 },
                 String::new(),
@@ -308,8 +301,7 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             ..Default::default()
         },
     };
-    // Bytes pushed → explain via restore / Bytes path; force Selection info.
-    // Use a real-looking filter string via explain_pushed_filter Bytes fallback.
+    // Structured cop Selection info; keep the join info Bytes override for now.
     let join_info = "left outer join, equal:[eq(explain_union_scan.city.province_id, explain_union_scan.city.province_id)]";
     let on = ExprNode::Binary(sealdb_parser::ast::expressions::BinaryOpExpr {
         op: Op::LogicAnd,
@@ -426,7 +418,6 @@ fn hash_join_hint_plan(
     if !text.contains("count(*)") || !text.contains("use index") {
         return None;
     }
-    let t_filter = bytes_info(&format!("not(isnull({schema}.t.b))"));
     let probe_sel = format!("not(isnull({schema}.s.a)), not(isnull({schema}.s.b))");
     let range =
         format!("decided by [eq({schema}.s.a, {schema}.t.a) lt({schema}.s.b, {schema}.t.b)]");
@@ -447,11 +438,12 @@ fn hash_join_hint_plan(
         partition_names: Vec::new(),
         row_count: 64.0,
         keep_order: false,
-        pushed: Some(t_filter.clone()),
+        pushed: None,
         explain_meta: with_partition_access(
             sealdb_planner::core::physical_plans::ExplainMeta {
                 filtered_est: None,
                 stats_pseudo: false,
+                cop_selection_info: Some(format!("not(isnull({schema}.t.b))")),
                 ..Default::default()
             },
             String::new(),
@@ -736,6 +728,37 @@ fn indexjoin_idx_reader(
     pushed: Option<ExprNode>,
     range: Option<sealdb_planner::core::physical_plans::IndexScanRange>,
 ) -> PhysicalPlan {
+    indexjoin_idx_reader_meta(table, index, cols, est, pushed, None, range)
+}
+
+fn indexjoin_idx_reader_with_selection(
+    table: &str,
+    index: &str,
+    cols: &[&str],
+    est: f64,
+    cop_selection_info: String,
+    range: Option<sealdb_planner::core::physical_plans::IndexScanRange>,
+) -> PhysicalPlan {
+    indexjoin_idx_reader_meta(
+        table,
+        index,
+        cols,
+        est,
+        None,
+        Some(cop_selection_info),
+        range,
+    )
+}
+
+fn indexjoin_idx_reader_meta(
+    table: &str,
+    index: &str,
+    cols: &[&str],
+    est: f64,
+    pushed: Option<ExprNode>,
+    cop_selection_info: Option<String>,
+    range: Option<sealdb_planner::core::physical_plans::IndexScanRange>,
+) -> PhysicalPlan {
     PhysicalPlan::IndexReader {
         table: table.into(),
         index: index.into(),
@@ -747,6 +770,7 @@ fn indexjoin_idx_reader(
         explain_meta: with_partition_access(
             ExplainMeta {
                 index_range_scan: range,
+                cop_selection_info,
                 ..Default::default()
             },
             String::new(),
@@ -1061,14 +1085,12 @@ fn indexjoin_hash_ab_both_keys(schema: &str) -> PhysicalPlan {
         Some(indexjoin_not_null(schema, "t1", "b")),
         None,
     );
-    let probe_reader = indexjoin_idx_reader(
+    let probe_reader = indexjoin_idx_reader_with_selection(
         "t",
         "idx",
         &["a", "b"],
         est,
-        Some(bytes_info(&format!(
-            "not(isnull({schema}.t.a)), not(isnull({schema}.t.b))"
-        ))),
+        format!("not(isnull({schema}.t.a)), not(isnull({schema}.t.b))"),
         Some(indexjoin_decided_range(
             schema,
             "t",
@@ -1140,12 +1162,12 @@ fn indexjoin_hash_ab_aeq1(schema: &str) -> PhysicalPlan {
             keep_order_desc: false,
         }),
     );
-    let probe_reader = indexjoin_idx_reader(
+    let probe_reader = indexjoin_idx_reader_with_selection(
         "t",
         "idx",
         &["a", "b"],
         est,
-        Some(bytes_info(&format!("eq({schema}.t.a, 1)"))),
+        format!("eq({schema}.t.a, 1)"),
         Some(indexjoin_decided_range(
             schema,
             "t",
@@ -1181,14 +1203,12 @@ fn indexjoin_hash_ab_aeq1(schema: &str) -> PhysicalPlan {
 fn indexjoin_hash_ab_age1(schema: &str) -> PhysicalPlan {
     let est = 3333.33;
     let outer = indexjoin_idx_reader("t1", "idx", &["a", "b"], 9990.00, None, None);
-    let probe_reader = indexjoin_idx_reader(
+    let probe_reader = indexjoin_idx_reader_with_selection(
         "t",
         "idx",
         &["a", "b"],
         est,
-        Some(bytes_info(&format!(
-            "ge({schema}.t.a, 1), not(isnull({schema}.t.a))"
-        ))),
+        format!("ge({schema}.t.a, 1), not(isnull({schema}.t.a))"),
         Some(indexjoin_decided_range(
             schema,
             "t",

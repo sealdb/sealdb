@@ -58,6 +58,9 @@ pub struct ExplainMeta {
     /// Reader whose pushed cop Selection has a hand-computed estimate
     /// (formerly the pushed `FILTER_EST|…` marker).
     pub filter_est: Option<FilterEstMeta>,
+    /// Pre-rendered cop `Selection` info for an EXPLAIN-only shaped reader
+    /// (formerly stored as a Bytes sentinel in `pushed`; ADR-0014).
+    pub cop_selection_info: Option<String>,
     /// Reader whose cop task has a pushed `TopN` and/or Selection estimated by
     /// a `MIN`/`MAX` elimination or `InjectProjBelowSort` (formerly the
     /// `MINMAX_SEL|…`/`MINMAX_TOPN|…`/`TOPN_PUSH|…` markers).

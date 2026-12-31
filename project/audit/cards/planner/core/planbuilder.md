@@ -180,3 +180,8 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 j）
 
 - 所有 `TableReader` 构造/重建点将过滤基数写入 `explain_meta.filtered_est` 并透传完整 `explain_meta`；`apply_outer_access` 与空值拒绝估计直接读写侧车字段，模式匹配臂通过嵌套 `ExplainMeta { filtered_est, .. }` 保留原局部绑定。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 p）
+
+- shaped `TableReader`/`IndexReader` 构造点（`correlated_decided_index_topn`、`exists_order_limit_index_apply_plan`、`scalar_order_limit_select_list_apply_plan`、`count_in_apply_merge_join_analyzed`、`count_in_apply_stream_agg`）不再用 `bytes_info(...)` 写 `pushed`，改为写入 `explain_meta.cop_selection_info`；删除 `bytes_info`/`plan_marker_text`。
+- `plain_pushed_selection` 简化，`max_min_elimination`、`set_index_range_keep_order`、`pin_global_partition_read`、`mark_prefix_lookup` 改读 `explain_meta.cop_selection_info`/`keep_order`/`tid_sel*`；`expr_text_with_numeric_cast` 改用 `tidb_scalar_explain_for_table` 渲染投影标量表达式。

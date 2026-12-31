@@ -258,9 +258,7 @@ fn reader_input_est(plan: &PhysicalPlan) -> f64 {
             if let Some(est) = filter_est {
                 return *est;
             }
-            if let Some(filter) = pushed.as_ref()
-                && !is_reader_marker(filter)
-            {
+            if let Some(filter) = pushed.as_ref() {
                 let scan = if *stats_pseudo {
                     10_000.0
                 } else {
@@ -273,11 +271,6 @@ fn reader_input_est(plan: &PhysicalPlan) -> f64 {
         PhysicalPlan::Projection { child, .. } => reader_input_est(child),
         other => super::explain::est_rows(other),
     }
-}
-
-/// EXPLAIN markers are smuggled through `pushed` as a byte literal.
-fn is_reader_marker(expr: &ExprNode) -> bool {
-    matches!(expr, ExprNode::Value(v) if matches!(&v.datum, sealdb_types::Datum::Bytes(_)))
 }
 
 /// Reader rows after the pushed HAVING conjuncts join the reader's own filter.
@@ -303,7 +296,6 @@ fn merged_reader_est(plan: &PhysicalPlan, pushable: &[ExprNode]) -> Option<f64> 
             }
             let existing: Vec<ExprNode> = pushed
                 .as_ref()
-                .filter(|filter| !is_reader_marker(filter))
                 .map(|filter| filter.split_cnf())
                 .unwrap_or_default();
             let same_column = pushable.iter().any(|pred| {

@@ -336,3 +336,16 @@
 - `pkg/planner/core/explain.rs` / `pkg/session/session.rs`：IndexMerge 渲染、pinned-global 判定与计划缓存判定改读 `explain_meta.index_merge_paths`；`pkg/executor/distsql.rs` 只消费执行 `paths`。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sealdb-planner`/`sealdb-executor`/`sealdb-session` 单测、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
 - **未完成（保持 open）**：其余 shaped `pushed` Bytes 展示文本与 `explain_marker` 兼容 shim 清理、`PhysicalPlan` 残余展示字段、AU-013② 执行器重推索引范围。
+
+## 实现结果（2026-12-31，第四批 p：shaped `pushed` Bytes 展示文本迁入 `ExplainMeta.cop_selection_info`，删除 `explain_marker` 兼容垫片）
+
+- `pkg/planner/core/physical_plans.rs`：`ExplainMeta` 新增 `cop_selection_info: Option<String>`，承载 shaped reader 的 EXPLAIN-only cop Selection 文案（原以 `bytes_info(...)` 写入 `TableReader`/`IndexReader.pushed`）。
+- `pkg/planner/core/planbuilder.rs`：`correlated_decided_index_topn`、`exists_order_limit_index_apply_plan`、`scalar_order_limit_select_list_apply_plan`、`count_in_apply_merge_join_analyzed`、`count_in_apply_stream_agg` 等 shaped 构造点改为写 `explain_meta.cop_selection_info`（`pushed: None`）；删除 `bytes_info`/`plan_marker_text`，`plain_pushed_selection` 收敛为真实 `pushed` 谓词文本判定；`max_min_elimination`、`set_index_range_keep_order`、`pin_global_partition_read`、`mark_prefix_lookup` 改读结构化侧车；投影表达式渲染（`expr_text_with_numeric_cast`）改用 `tidb_scalar_explain_for_table`，保留 TiDB 投影常量文本语义（如 `31B565D41BDF8CA->Column#7`）。
+- `pkg/planner/core/explain.rs`：删除 `pushed_is_bytes_info`/`bytes_marker`，`explain_selection_info_on`/`explain_pushed_filter` 删除 `Datum::Bytes` 展示文本覆写；`reader_pins_global_partition` 去掉 `pushed` 形参；TableReader/IndexReader 的 Selection 渲染、DOT、基数与 `est_rows` 改读 `explain_meta.cop_selection_info`。
+- `pkg/planner/core/explain_marker.rs`（删除）、`pkg/planner/core/mod.rs`：类型化标记目录归零后删除过渡兼容垫片模块及 `pub mod explain_marker;`。
+- `pkg/executor/builder.rs`：删除 `is_explain_marker`，`keep_order_filter` 简化为返回 `pushed.clone()`，IndexMerge 执行构建直接透传 `pushed`。
+- `pkg/planner/core/rule_having_push_down.rs`：删除 `is_reader_marker`，reader 基数与合并估算直接消费真实 `pushed` 谓词。
+- `pkg/planner/core/rule_predicate_push_down.rs`：`TableReader` 谓词下推重建透传 `cop_selection_info`。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：删除 `bytes_info`，shaped `TableReader`/`IndexReader` 夹具改用 `cop_selection_info`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sealdb-planner`/`sealdb-executor`/`sealdb-session` 单测（70/30/139）、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
+- **未完成（保持 open）**：`PhysicalPlan` 残余展示字段（如 `Selection.filter_info`）、AU-013② 执行器重推索引范围。
