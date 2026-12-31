@@ -2,6 +2,10 @@ use crate::errcode;
 
 pub fn name_of(code: i32) -> &'static str {
     match code {
+        errcode::ERR_GENERATED_COLUMN_ROW_VALUE_IS_NOT_ALLOWED => {
+            "ErrGeneratedColumnRowValueIsNotAllowed"
+        }
+        errcode::ERR_WINDOW_INVALID_WINDOW_FUNC_USE => "ErrWindowInvalidWindowFuncUse",
         errcode::ERR_DB_CREATE_EXISTS => "ErrDBCreateExists",
         errcode::ERR_DB_DROP_EXISTS => "ErrDBDropExists",
         errcode::ERR_NO_DB => "ErrNoDB",

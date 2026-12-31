@@ -6773,3 +6773,23 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - 新增 `test_parse_context_carries_session_modes_without_thread_locals`；`project/decisions/0022-explicit-parser-session-modes.md` 与 ADR 索引、审计卡、账本、`rewrite-audit-report.md` 同步。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest` 全绿；`cargo test -p sealdb-parser --lib test_parse_context`（2/2）；memory 集成按 wave 全量复跑（D/R1–R3 76 + R4–R6/D/local 71 + R7 110，唯一套件 255/255）全部 PASS；`python3 project/scripts/audit_gate.py` PASS。
 - **边界/残留**：AU-025 仍为 partial，残余 88 个生产 `rewrite_*`、16 个 `SHOW_*_SCHEMA` 伪 schema 与 6 组 `SET NAMES` 占位协议（阶段 2/3 路线见 ADR-0018）；AU-019 的会话态表达式/权限线程局部广播与其余架构级项仍 open。
+
+### 2027-01-01 — 生成列表达式禁用函数/变量检查改为 AST 遍历（AU-021 部分，ADR-0023）
+
+- **改动**：
+  - `pkg/ddl/create_table.rs`：删除 `validate_generated_expr` 的文本扫描（`calls_function`/`mentions_identifier`），改为先 `parse_expr` 一次再由 `scan_generated_expr` 遍历 AST；`DISALLOWED_GENERATED_FUNCS` 扩充并对齐 TiDB `IllegalFunctions4GeneratedColumns`（补 `utc_*`、`unix_timestamp`、`benchmark`、`sleep`、`master_pos_wait`、`name_const`、`values`、`encrypt`、`json_merge`、`setvar`/`getvar`、`release_all_locks` 等）；识别 `@v`/`@@var`（`ColumnNameExpr` 以 `@` 开头）、子查询（3102）、聚合/`grouping()`（1111）、行值（3764）、窗口函数（3593）、数组 CAST 与内建参数个数，错误优先级对齐 TiDB `checkIllegalFn4Generated`。
+  - `validate_generated_expr` 返回解析后的 `ExprNode`；`pkg/ddl/alter.rs` 的 `ADD COLUMN` 复用该 AST 调用 `validate_generated_json_args`，删除 `if let Ok(parsed) = parse_expr` 重复解析与解析失败静默忽略；`validate_generated_auto_increment` 改用 `ExprNode::referenced_columns()`。
+  - `pkg/errno/errcode.rs` / `errname.rs`：新增 `ERR_GENERATED_COLUMN_ROW_VALUE_IS_NOT_ALLOWED`（3764）与 `ERR_WINDOW_INVALID_WINDOW_FUNC_USE`（3593）及错误名映射；`expr_has_aggregate` 复用统一聚合函数名判断。
+  - 新增单测 `generated_expr_checks_disallowed_functions_and_variables_on_ast`、`generated_expr_allows_identifiers_and_literals_containing_function_words`。
+  - `project/decisions/0023-generated-column-ast-validation.md` 与 ADR 索引、`audit/ledger.md` AU-021、`audit/cards/ddl/{create_table.rs,alter}.md`、`reports/rewrite-audit/rewrite-audit-report.md` §5.3/§5.4 同步。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-ddl --lib`（9/9，含新增 2 个 AST 校验单测）；`cargo test --workspace --exclude sealdb-integrationtest`；memory 集成套件 `executor/ddl` 与全量 255/255；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-021 仍为 partial——CTAS 类型推导在 DDL 内重复实现、REORG 同步/无 job state、子分区剥离未对齐/异步 DDL 等仍 open；TiDB 对未注册内建函数的 3102 预检仍需完整函数注册表后再对齐（当前求值期 1305 兜底）。
+
+### 2027-01-01 — IndexMerge intersection 执行（AU-014 部分）
+
+- **改动**：
+  - `pkg/executor/distsql.rs` / `pkg/executor/builder.rs`：`IndexMergeExecutor` 接收 `PhysicalPlan::IndexMerge.intersection`；非 clustered-handle 路径逐 partial path 扫描索引（抽出 `index_merge_path_access` 统一 `seek`/`ranges` 访问），应用各 arm `residual_selection` 后对 `(physical_id, handle)` 集合求交，仅回表交集行（空交集提前终止）；含 `table_range` clustered-handle arm 的 intersection 直接扫描表并按完整语句谓词过滤，不再 union 各 arm 句柄；交集结果继续经过既有 pushed/probe 过滤与 `order_column`/`limit` 后处理。
+  - 新增 `session::tests::test_index_merge_intersection_results`：覆盖普通双索引交集、空交集、ORDER BY/LIMIT 后处理、clustered-handle arm 交集与附加非索引谓词。
+  - `project/audit/ledger.md` AU-014、`project/audit/cards/executor/distsql.md`、`project/reports/rewrite-audit/rewrite-audit-report.md` §5.4 同步。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-executor -p sealdb-session`（31 + 141 全绿）；`cargo test --workspace --exclude sealdb-integrationtest` 全绿；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-014 仍为 partial——无 Build/Probe 并行 worker，IndexMerge 结果仍全量物化后按 1,024 行分批产出 Chunk，`keep order`/common-handle 等路径仍物化；表达式索引/损失性 collation 键降级回表但保留 `IndexReader` 计划形状与执行去重 range/EXPLAIN 文本分叉仍 open。

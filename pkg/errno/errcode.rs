@@ -466,6 +466,12 @@ pub const ERR_TTL_MULTI_SCHEMA_CHANGE: i32 = 8200;
 pub const ERR_INVALID_AUTO_RANDOM: i32 = 8216;
 /// TiDB `ErrGeneratedColumnFunctionIsNotAllowed` (3102).
 pub const ERR_GENERATED_COLUMN_FUNCTION_NOT_ALLOWED: i32 = 3102;
+/// TiDB `ErrGeneratedColumnRowValueIsNotAllowed` (3764): a generated-column
+/// expression may not refer to a row value.
+pub const ERR_GENERATED_COLUMN_ROW_VALUE_IS_NOT_ALLOWED: i32 = 3764;
+/// TiDB `ErrWindowInvalidWindowFuncUse` (3593): a window function is not
+/// allowed in a generated-column expression.
+pub const ERR_WINDOW_INVALID_WINDOW_FUNC_USE: i32 = 3593;
 /// TiDB `ErrGeneratedColumnRefAutoInc`: generated column references an
 /// AUTO_INCREMENT column while `tidb_enable_auto_increment_in_generated` is off.
 pub const ERR_GENERATED_COLUMN_REF_AUTO_INC: i32 = 3109;

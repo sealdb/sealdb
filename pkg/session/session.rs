@@ -34299,6 +34299,87 @@ mod tests {
     }
 
     #[test]
+    fn test_index_merge_intersection_results() {
+        let session = Session::new();
+        session
+            .execute_stmt(
+                "CREATE DATABASE db1; \
+                 CREATE TABLE db1.t (id INT, a INT, b INT, INDEX idx_a (a), INDEX idx_b (b)); \
+                 INSERT INTO db1.t VALUES (1, 1, 10), (2, 2, 20), (3, 1, 20), (4, 9, 9), (5, 1, 20); \
+                 CREATE TABLE db1.p (id INT PRIMARY KEY, a INT, b INT, INDEX idx_a (a)); \
+                 INSERT INTO db1.p VALUES (1, 1, 10), (2, 1, 20), (3, 2, 20)",
+            )
+            .unwrap();
+        let explain = session
+            .execute_stmt(
+                "EXPLAIN SELECT /*+ use_index_merge(t, idx_a, idx_b) */ * \
+                 FROM db1.t WHERE a = 1 AND b = 20",
+            )
+            .unwrap();
+        let text = explain
+            .display_rows()
+            .into_iter()
+            .map(|r| r.join("|"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("type: intersection"), "{text}");
+        let rows = session
+            .execute_stmt(
+                "SELECT /*+ use_index_merge(t, idx_a, idx_b) */ id \
+                 FROM db1.t WHERE a = 1 AND b = 20 ORDER BY id",
+            )
+            .unwrap();
+        assert_eq!(
+            rows.display_rows(),
+            vec![vec!["3".to_string()], vec!["5".to_string()]]
+        );
+        // ORDER BY / LIMIT above the merge still run after the intersection.
+        let top = session
+            .execute_stmt(
+                "SELECT /*+ use_index_merge(t, idx_a, idx_b) */ id \
+                 FROM db1.t WHERE a = 1 AND b = 20 ORDER BY id DESC LIMIT 1",
+            )
+            .unwrap();
+        assert_eq!(top.display_rows(), vec![vec!["5".to_string()]]);
+        // Empty intersection: no row has both indexed predicates.
+        let none = session
+            .execute_stmt(
+                "SELECT /*+ use_index_merge(t, idx_a, idx_b) */ id \
+                 FROM db1.t WHERE a = 9 AND b = 20",
+            )
+            .unwrap();
+        assert!(none.display_rows().is_empty());
+        // Clustered-handle arm intersection enforces the whole predicate set.
+        let handle_explain = session
+            .execute_stmt(
+                "EXPLAIN SELECT /*+ use_index_merge(p, PRIMARY, idx_a) */ * \
+                 FROM db1.p WHERE id = 2 AND a = 1",
+            )
+            .unwrap();
+        let handle_text = handle_explain
+            .display_rows()
+            .into_iter()
+            .map(|r| r.join("|"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(handle_text.contains("type: intersection"), "{handle_text}");
+        let handle_rows = session
+            .execute_stmt(
+                "SELECT /*+ use_index_merge(p, PRIMARY, idx_a) */ id \
+                 FROM db1.p WHERE id = 2 AND a = 1",
+            )
+            .unwrap();
+        assert_eq!(handle_rows.display_rows(), vec![vec!["2".to_string()]]);
+        let handle_none = session
+            .execute_stmt(
+                "SELECT /*+ use_index_merge(p, PRIMARY, idx_a) */ id \
+                 FROM db1.p WHERE id = 2 AND a = 1 AND b = 99",
+            )
+            .unwrap();
+        assert!(handle_none.display_rows().is_empty());
+    }
+
+    #[test]
     fn test_explain_n_table_join_reorder_dp() {
         let session = Session::new();
         // Skewed sizes: naive SQL order is big ⋈ mid ⋈ small (left-deep).

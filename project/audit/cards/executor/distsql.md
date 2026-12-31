@@ -70,3 +70,11 @@
   - 删除 `SEALDB_IM_DEBUG` 热路径 env 读取与 stderr 调试（`distsql.rs`、`builder.rs`）。
 - **验证**：新增 session 单测 `test_index_lookup_streams_probe_rows`（1,500 行回表跨 2 个 chunk，验证完整性与 handle 顺序）；`cargo test --workspace --exclude sealdb-integrationtest`、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`python3 project/scripts/audit_gate.py` 均通过。
 - **残余（保持 `open`）**：无 Build/Probe 并行 worker；覆盖索引、`keep order`、GLOBAL index `merge_order`、`order_by` 排序与 common-handle 排序路径仍全量物化；IndexMerge 仍全量物化且仅 OR union 无 intersection；表达式索引/损失性 collation 键降级回表但保留 `IndexReader` 计划形状；执行去重 range 与 EXPLAIN 文本刻意分叉。
+
+## 7. 修复记录（2027-01-01，AU-014 部分：IndexMerge intersection 执行）
+
+- `IndexMergeExecutor` 新增 `intersection: bool`，`pkg/executor/builder.rs` 从 `PhysicalPlan::IndexMerge.intersection` 透传。
+- 非 clustered-handle 路径：逐 partial path 独立扫描索引（新增 `index_merge_path_access` 统一 `seek`/`ranges` 访问），对每个 arm 应用其 `residual_selection`，然后对所有 arm 的 `(physical_id, handle)` 集合求交，仅对交集行回表；空交集提前终止。
+- 含 clustered-handle arm（`table_range`）的 intersection：直接扫描表并按完整语句谓词过滤（该 arm 的精确 handle 集合与更强索引 arm 的交集不变），不再 union 各 arm。
+- 交集结果仍经过既有 pushed/probe 过滤与 `order_column`/`limit` 后处理；新增 `session::tests::test_index_merge_intersection_results` 覆盖普通双索引交集、空交集、ORDER BY/LIMIT、clustered-handle arm 交集与附加非索引谓词。
+- **残余（保持 `open`）**：仍无并行 worker；IndexMerge 交集结果仍全量物化后按 1,024 行分批产出 Chunk。

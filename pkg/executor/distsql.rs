@@ -562,6 +562,9 @@ pub struct IndexMergeExecutor {
     /// Planner-built partial paths; empty for the legacy union shape that
     /// derives arms from `selection` at execution time.
     paths: Vec<sealdb_planner::core::physical_plans::IndexMergePath>,
+    /// Keep only row IDs present in every partial path (AND of indexed
+    /// predicates) instead of unioning the arms (OR).
+    intersection: bool,
     order_column: Option<String>,
     order_desc: bool,
     /// Limit carried by the merge root (`limit embedded(offset, count)`).
@@ -587,6 +590,7 @@ impl IndexMergeExecutor {
         probe_selection: Option<ExprNode>,
         paths: Vec<sealdb_planner::core::physical_plans::IndexMergePath>,
         _keep_order: bool,
+        intersection: bool,
         order_column: Option<String>,
         order_desc: bool,
         limit: Option<(u64, u64)>,
@@ -604,6 +608,7 @@ impl IndexMergeExecutor {
             selection,
             probe_selection,
             paths,
+            intersection,
             order_column,
             order_desc,
             limit,
@@ -647,16 +652,31 @@ impl Executor for IndexMergeExecutor {
         // table is the row-ID superset; the WHERE filter below prunes it to the
         // merge's exact result.
         let mut rows: Vec<Vec<Datum>> = if self.paths.iter().any(|path| path.table_range) {
-            crate::table_reader::scan_table(&self.txn, &info, self.lock, self.wait, &physical)?
-                .into_iter()
-                .map(|row| {
-                    let mut values = row.values;
-                    if expose_rowid {
-                        values.push(Datum::I64(row.handle));
-                    }
-                    values
-                })
-                .collect()
+            let rows =
+                crate::table_reader::scan_table(&self.txn, &info, self.lock, self.wait, &physical)?
+                    .into_iter()
+                    .map(|row| {
+                        let mut values = row.values;
+                        if expose_rowid {
+                            values.push(Datum::I64(row.handle));
+                        }
+                        values
+                    })
+                    .collect::<Vec<_>>();
+            // An intersection with a clustered-handle arm requires the arm's
+            // predicates to be enforced before merging with the index arms.
+            // The full statement predicate is the exact handle set of that arm
+            // (intersecting it with stronger index arms stays unchanged), so
+            // apply it directly instead of unioning every arm's handles.
+            if self.intersection && !self.paths.is_empty() {
+                if let Some(filter) = self.selection.as_ref() {
+                    filter_rows(rows, &self.schema, Some(filter), Some(&info))?
+                } else {
+                    rows
+                }
+            } else {
+                rows
+            }
         } else {
             let arms = if self.paths.is_empty() {
                 merge_access_arms(self.selection.as_ref().or(self.pushed.as_ref()), &info)?
@@ -682,6 +702,92 @@ impl Executor for IndexMergeExecutor {
                         &mut handles,
                     )?;
                 }
+                if self.intersection && !self.paths.is_empty() {
+                    // Intersection (`AND` of indexed predicates): every arm
+                    // yields its own row-ID set (after per-arm residual cop
+                    // filters); only IDs present in all arms survive.
+                    let mut common: Option<Vec<(i64, i64)>> = None;
+                    for path in &self.paths {
+                        if path.table_range {
+                            continue;
+                        }
+                        let Some(index) = info
+                            .indices
+                            .iter()
+                            .find(|index| index.name.o().eq_ignore_ascii_case(&path.index))
+                        else {
+                            return Err(Error::unsupported(format!("index {}", path.index)));
+                        };
+                        let bounds = index_merge_path_access(path);
+                        let mut arm_handles: Vec<(i64, i64)> = Vec::new();
+                        let mut arm_seen = HashSet::new();
+                        collect_bounds(
+                            txn,
+                            &info,
+                            index.clone(),
+                            &bounds,
+                            &physical,
+                            self.lock,
+                            self.wait,
+                            &mut arm_seen,
+                            &mut arm_handles,
+                        )?;
+                        if let Some(filter) = path.residual_selection.as_ref() {
+                            let mut kept = Vec::with_capacity(arm_handles.len());
+                            for (physical_id, handle) in arm_handles {
+                                let row_key = encode_row_key_with_handle(physical_id, handle);
+                                let Some(raw) =
+                                    txn.get_locked(row_key.as_bytes(), self.lock, self.wait)?
+                                else {
+                                    continue;
+                                };
+                                let decoded = decode_row(&raw, &info.col_field_types());
+                                let mut row: Vec<Datum> = info
+                                    .columns
+                                    .iter()
+                                    .map(|col| {
+                                        decoded
+                                            .iter()
+                                            .find(|(id, _)| *id == col.id)
+                                            .map(|(_, v)| v.clone())
+                                            .unwrap_or(Datum::Null)
+                                    })
+                                    .collect();
+                                if expose_rowid {
+                                    row.push(Datum::I64(handle));
+                                }
+                                if filter_rows(vec![row], &self.schema, Some(filter), Some(&info))?
+                                    .is_empty()
+                                {
+                                    continue;
+                                }
+                                kept.push((physical_id, handle));
+                            }
+                            arm_handles = kept;
+                        }
+                        common = Some(match common {
+                            None => arm_handles,
+                            Some(mut current) => {
+                                let keep: HashSet<(i64, i64)> = arm_handles.into_iter().collect();
+                                current.retain(|key| keep.contains(key));
+                                current
+                            }
+                        });
+                        if common.as_ref().is_some_and(Vec::is_empty) {
+                            break;
+                        }
+                    }
+                    let common = common.unwrap_or_default();
+                    let mut rows = Vec::with_capacity(common.len());
+                    for (physical_id, handle) in common {
+                        let row_key = encode_row_key_with_handle(physical_id, handle);
+                        let raw = txn.get_locked(row_key.as_bytes(), self.lock, self.wait)?;
+                        if let Some(raw) = raw {
+                            rows.push(decode_lookup_row(&info, &raw, expose_rowid, handle));
+                        }
+                    }
+                    return Ok(rows);
+                }
                 // An arm may carry a cop `Selection(Build)` over its index
                 // columns (`b NOT LIKE '%test%'` on the third part of
                 // `mvi1(c, mvi(j), b)`). TiDB filters the arm's row IDs before
@@ -699,36 +805,7 @@ impl Executor for IndexMergeExecutor {
                     else {
                         continue;
                     };
-                    let bounds: Vec<IndexAccess> = match &path.seek {
-                        // A composite point key (`[c = 1, element = 4]`): the
-                        // element cannot be expressed as one `ranges` datum.
-                        Some(seek) => vec![IndexAccess::Range {
-                            low: seek.clone(),
-                            low_inclusive: true,
-                            high: seek.clone(),
-                            high_inclusive: true,
-                            high_prefix: false,
-                        }],
-                        None => path
-                            .ranges
-                            .iter()
-                            .map(|(low, high)| IndexAccess::Range {
-                                low: low
-                                    .as_ref()
-                                    .map(|(value, _)| vec![value.clone()])
-                                    .unwrap_or_default(),
-                                low_inclusive: low.as_ref().is_none_or(|(_, inclusive)| *inclusive),
-                                high: high
-                                    .as_ref()
-                                    .map(|(value, _)| vec![value.clone()])
-                                    .unwrap_or_default(),
-                                high_inclusive: high
-                                    .as_ref()
-                                    .is_none_or(|(_, inclusive)| *inclusive),
-                                high_prefix: false,
-                            })
-                            .collect(),
-                    };
+                    let bounds = index_merge_path_access(path);
                     let mut arm_handles: Vec<(i64, i64)> = Vec::new();
                     let mut arm_seen = HashSet::new();
                     collect_bounds(
@@ -863,6 +940,40 @@ fn index_sort_key(key: &[u8]) -> Vec<u8> {
     key.get(sealdb_tablecodec::PREFIX_LEN + 8..)
         .unwrap_or(key)
         .to_vec()
+}
+
+/// KV access bounds of one planner-built IndexMerge partial path.
+fn index_merge_path_access(
+    path: &sealdb_planner::core::physical_plans::IndexMergePath,
+) -> Vec<IndexAccess> {
+    match &path.seek {
+        // A composite point key (`[c = 1, element = 4]`): the element cannot
+        // be expressed as one `ranges` datum.
+        Some(seek) => vec![IndexAccess::Range {
+            low: seek.clone(),
+            low_inclusive: true,
+            high: seek.clone(),
+            high_inclusive: true,
+            high_prefix: false,
+        }],
+        None => path
+            .ranges
+            .iter()
+            .map(|(low, high)| IndexAccess::Range {
+                low: low
+                    .as_ref()
+                    .map(|(value, _)| vec![value.clone()])
+                    .unwrap_or_default(),
+                low_inclusive: low.as_ref().is_none_or(|(_, inclusive)| *inclusive),
+                high: high
+                    .as_ref()
+                    .map(|(value, _)| vec![value.clone()])
+                    .unwrap_or_default(),
+                high_inclusive: high.as_ref().is_none_or(|(_, inclusive)| *inclusive),
+                high_prefix: false,
+            })
+            .collect(),
+    }
 }
 
 fn merge_access_arms(

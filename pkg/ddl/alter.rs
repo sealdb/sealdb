@@ -1787,10 +1787,8 @@ fn add_column(
         1024,
     )?;
     if let Some(generated) = &column.generated {
-        validate_generated_expr(&column.name, &generated.expr)?;
-        if let Ok(parsed) = sealdb_parser::sqlparser_bridge::lower::parse_expr(&generated.expr) {
-            crate::create_table::validate_generated_json_args(&parsed, &info.columns)?;
-        }
+        let parsed = validate_generated_expr(&column.name, &generated.expr)?;
+        crate::create_table::validate_generated_json_args(&parsed, &info.columns)?;
         if generated.stored {
             return Err(unsupported_generated(
                 "Adding generated stored column through ALTER TABLE",

@@ -78,3 +78,7 @@
 ## 8. 修复记录（2026-12-31，AU-004 / AU-021 部分，ADR-0021）
 
 - `AlterTableSpec::ChangeColumn/ModifyColumn/AlterColumnDefault.default` 改为 `Option<ColumnDefault>`；`alter.rs` 的 ADD/MODIFY/CHANGE/ALTER DEFAULT 路径直接消费 `is_expr` 与 `text`，不再读写 `__sealdb_default_expr__` 哨兵。`is_sequence_default_expr` 只接受真实 `nextval(` 文本。
+
+## 9. 修复记录（2027-01-01，AU-021 部分，ADR-0023）
+
+- `ADD COLUMN` 生成列校验改为复用 `validate_generated_expr` 返回的 AST 调用 `validate_generated_json_args`，删除该路径 `if let Ok(parsed) = parse_expr(...)` 的重复解析与静默忽略解析失败行为；生成列禁用函数/变量/行值/窗口检查统一在 `create_table.rs` 的 AST 遍历中完成。

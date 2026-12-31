@@ -40,34 +40,54 @@ use sealdb_types::field_type::{
 use std::collections::HashMap;
 
 /// Functions TiDB refuses inside a generated-column expression (3102).
+///
+/// Mirrors `expression.IllegalFunctions4GeneratedColumns` in TiDB. The check
+/// runs over the parsed AST, so column names and string literals that happen
+/// to spell a function name are not rejected.
 const DISALLOWED_GENERATED_FUNCS: &[&str] = &[
-    "rand",
+    "connection_id",
     "load_file",
+    "last_insert_id",
+    "rand",
+    "uuid",
+    "uuid_short",
     "curdate",
     "current_date",
+    "curtime",
     "current_time",
     "current_timestamp",
     "localtime",
     "localtimestamp",
     "now",
-    "sysdate",
-    "uuid",
-    "uuid_short",
+    "unix_timestamp",
+    "utc_date",
+    "utc_time",
+    "utc_timestamp",
+    "benchmark",
+    "current_user",
+    "database",
+    "found_rows",
+    "get_lock",
     "is_free_lock",
     "is_used_lock",
+    "master_pos_wait",
+    "name_const",
     "release_lock",
-    "get_lock",
-    "database",
-    "schema",
-    "connection_id",
-    "last_insert_id",
-    "found_rows",
+    "row",
     "row_count",
-    "current_user",
+    "schema",
     "session_user",
+    "sleep",
+    "sysdate",
     "system_user",
     "user",
+    "values",
+    "encrypt",
     "version",
+    "json_merge",
+    "setvar",
+    "getvar",
+    "release_all_locks",
 ];
 
 fn is_ident_byte(b: u8) -> bool {
@@ -221,61 +241,193 @@ fn calls_function(expr: &str, name: &str) -> bool {
     false
 }
 
-/// Does `expr` (already lowercased) mention `name` as a standalone identifier?
-/// Temporal keywords like `CURRENT_DATE` appear without parentheses.
-fn mentions_identifier(expr: &str, name: &str) -> bool {
-    let bytes = expr.as_bytes();
-    let mut start = 0;
-    while let Some(offset) = expr[start..].find(name) {
-        let i = start + offset;
-        let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
-        let end = i + name.len();
-        let next_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
-        if prev_ok && next_ok {
-            return true;
-        }
-        start = i + name.len();
-    }
-    false
+/// Flags collected by [`scan_generated_expr`] while walking a generated or
+/// functional-index expression AST (TiDB `illegalFunctionChecker`).
+#[derive(Default)]
+struct GeneratedExprFlags {
+    illegal_function: bool,
+    aggregate: bool,
+    row_value: bool,
+    window: bool,
 }
 
-/// TiDB rejects non-deterministic / environment functions in generated columns
-/// (`GENERATED ALWAYS AS (rand())` → 3102).
-pub(crate) fn validate_generated_expr(col_name: &str, expr: &str) -> Result<()> {
-    let lower = expr.to_ascii_lowercase();
-    for func in DISALLOWED_GENERATED_FUNCS {
-        if calls_function(&lower, func) || mentions_identifier(&lower, func) {
-            return Err(Error::new(
-                ERR_GENERATED_COLUMN_FUNCTION_NOT_ALLOWED,
-                format!(
-                    "Expression of generated column '{col_name}' contains \
-                     a disallowed function."
-                ),
-            ));
+fn is_generated_aggregate_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "grouping"
+            | "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "group_concat"
+            | "bit_and"
+            | "bit_or"
+            | "bit_xor"
+            | "std"
+            | "stddev"
+            | "stddev_pop"
+            | "stddev_samp"
+            | "variance"
+            | "var_pop"
+            | "var_samp"
+            | "json_arrayagg"
+            | "json_objectagg"
+            | "any_value"
+            | "approx_count_distinct"
+    )
+}
+
+fn is_disallowed_generated_func(name: &str) -> bool {
+    DISALLOWED_GENERATED_FUNCS
+        .iter()
+        .any(|func| name.eq_ignore_ascii_case(func))
+}
+
+/// AST-based replacement for TiDB `checkIllegalFn4Generated`'s visitor.
+fn scan_generated_expr(expr: &ExprNode, flags: &mut GeneratedExprFlags) {
+    match expr {
+        ExprNode::Value(_) => {}
+        ExprNode::Column(col) => {
+            // `@v` and `@@system_var` parse as column names carrying the
+            // leading `@`; TiDB rejects both as variables in generated
+            // expressions.
+            if col.name.starts_with('@') {
+                flags.illegal_function = true;
+            }
         }
+        ExprNode::Func(func) => {
+            let lower = func.name.to_ascii_lowercase();
+            if is_generated_aggregate_name(&lower) {
+                flags.aggregate = true;
+            }
+            if is_disallowed_generated_func(&lower)
+                || lower == sealdb_parser::ast::internal::VAR_READ
+                || lower == sealdb_parser::ast::internal::VAR_ASSIGN
+            {
+                flags.illegal_function = true;
+            }
+            for arg in &func.args {
+                scan_generated_expr(arg, flags);
+            }
+            for (item, _) in &func.order_by {
+                scan_generated_expr(item, flags);
+            }
+        }
+        ExprNode::Binary(binary) => {
+            scan_generated_expr(&binary.left, flags);
+            scan_generated_expr(&binary.right, flags);
+        }
+        ExprNode::Unary(unary) => scan_generated_expr(&unary.expr, flags),
+        ExprNode::Cast(cast) => scan_generated_expr(&cast.expr, flags),
+        ExprNode::InList(in_list) => {
+            scan_generated_expr(&in_list.expr, flags);
+            for item in &in_list.list {
+                scan_generated_expr(item, flags);
+            }
+        }
+        ExprNode::Between(between) => {
+            scan_generated_expr(&between.expr, flags);
+            scan_generated_expr(&between.low, flags);
+            scan_generated_expr(&between.high, flags);
+        }
+        ExprNode::Like(like) => {
+            scan_generated_expr(&like.expr, flags);
+            scan_generated_expr(&like.pattern, flags);
+        }
+        ExprNode::IsNull(is_null) => scan_generated_expr(&is_null.expr, flags),
+        ExprNode::Case(case) => {
+            if let Some(operand) = &case.operand {
+                scan_generated_expr(operand, flags);
+            }
+            for (when, then) in &case.when_then {
+                scan_generated_expr(when, flags);
+                scan_generated_expr(then, flags);
+            }
+            if let Some(else_expr) = &case.else_expr {
+                scan_generated_expr(else_expr, flags);
+            }
+        }
+        ExprNode::Row(row) => {
+            flags.row_value = true;
+            for item in &row.exprs {
+                scan_generated_expr(item, flags);
+            }
+        }
+        ExprNode::Window(window) => {
+            flags.window = true;
+            for arg in &window.args {
+                scan_generated_expr(arg, flags);
+            }
+            for part in &window.spec.partition_by {
+                scan_generated_expr(part, flags);
+            }
+            for item in &window.spec.order_by {
+                scan_generated_expr(&item.expr, flags);
+            }
+        }
+        ExprNode::Exists(_) | ExprNode::ScalarSubquery(_) => {
+            flags.illegal_function = true;
+        }
+        ExprNode::InSubquery(in_subquery) => {
+            flags.illegal_function = true;
+            scan_generated_expr(&in_subquery.expr, flags);
+        }
+        ExprNode::QuantifiedCmp(quantified) => {
+            flags.illegal_function = true;
+            scan_generated_expr(&quantified.expr, flags);
+        }
+    }
+}
+
+/// TiDB rejects non-deterministic / environment functions and variables in
+/// generated columns (`GENERATED ALWAYS AS (rand())` → 3102).
+pub(crate) fn validate_generated_expr(col_name: &str, expr: &str) -> Result<ExprNode> {
+    let parsed = sealdb_parser::sqlparser_bridge::lower::parse_expr(expr)?;
+    let mut flags = GeneratedExprFlags::default();
+    scan_generated_expr(&parsed, &mut flags);
+    // TiDB `checkIllegalFn4Generated` error precedence: illegal functions and
+    // variables first, then aggregates, row values, window functions, array
+    // casts and finally argument counts.
+    if flags.illegal_function {
+        return Err(Error::new(
+            ERR_GENERATED_COLUMN_FUNCTION_NOT_ALLOWED,
+            format!(
+                "Expression of generated column '{col_name}' contains \
+                 a disallowed function."
+            ),
+        ));
+    }
+    if flags.aggregate {
+        return Err(Error::new(
+            sealdb_errno::ERR_INVALID_GROUP_FUNC_USE,
+            "Invalid use of group function",
+        ));
+    }
+    if flags.row_value {
+        return Err(Error::new(
+            sealdb_errno::ERR_GENERATED_COLUMN_ROW_VALUE_IS_NOT_ALLOWED,
+            format!("Expression of generated column '{col_name}' cannot refer to a row value"),
+        ));
+    }
+    if flags.window {
+        return Err(Error::new(
+            sealdb_errno::ERR_WINDOW_INVALID_WINDOW_FUNC_USE,
+            format!("You cannot use the window function '{col_name}' in this context.'"),
+        ));
+    }
+    // `CAST(.. AS .. ARRAY)` is only allowed as a functional-index key part,
+    // never inside a generated column expression.
+    if crate::expr_index::expr_contains_array_cast(&parsed) {
+        return Err(Error::new(
+            sealdb_errno::ERR_UNSUPPORTED,
+            sealdb_parser::sqlparser_bridge::lower::ARRAY_CAST_OUTSIDE_INDEX_MESSAGE,
+        ));
     }
     // A builtin called with the wrong parameter count (e.g. `lower(a, 2)`)
     // fails while the expression is built, exactly as in TiDB (1582).
-    if let Ok(parsed) = sealdb_parser::sqlparser_bridge::lower::parse_expr(expr) {
-        // `CAST(.. AS .. ARRAY)` is only allowed as a functional-index key
-        // part, never inside a generated column expression.
-        if crate::expr_index::expr_contains_array_cast(&parsed) {
-            return Err(Error::new(
-                sealdb_errno::ERR_UNSUPPORTED,
-                sealdb_parser::sqlparser_bridge::lower::ARRAY_CAST_OUTSIDE_INDEX_MESSAGE,
-            ));
-        }
-        // TiDB `checkIllegalFn4Generated`: grouping() and every aggregate
-        // function are rejected with 1111 before other ALTER checks run.
-        if expr_has_aggregate(&parsed) {
-            return Err(Error::new(
-                sealdb_errno::ERR_INVALID_GROUP_FUNC_USE,
-                "Invalid use of group function",
-            ));
-        }
-        check_builtin_arg_counts(&parsed)?;
-    }
-    Ok(())
+    check_builtin_arg_counts(&parsed)?;
+    Ok(parsed)
 }
 
 /// Validate JSON-function arguments whose first parameter is a typed column:
@@ -513,34 +665,10 @@ pub(crate) fn validate_generated_column_refs(
 /// `true` when `expr` calls `grouping()` or an aggregate function anywhere in
 /// the tree (TiDB `illegalFunctionChecker.hasAggFunc`).
 fn expr_has_aggregate(expr: &ExprNode) -> bool {
-    fn is_agg_name(name: &str) -> bool {
-        matches!(
-            name.to_ascii_lowercase().as_str(),
-            "grouping"
-                | "count"
-                | "sum"
-                | "avg"
-                | "min"
-                | "max"
-                | "group_concat"
-                | "bit_and"
-                | "bit_or"
-                | "bit_xor"
-                | "std"
-                | "stddev"
-                | "stddev_pop"
-                | "stddev_samp"
-                | "variance"
-                | "var_pop"
-                | "var_samp"
-                | "json_arrayagg"
-                | "json_objectagg"
-                | "any_value"
-                | "approx_count_distinct"
-        )
-    }
     match expr {
-        ExprNode::Func(f) => is_agg_name(&f.name) || f.args.iter().any(expr_has_aggregate),
+        ExprNode::Func(f) => {
+            is_generated_aggregate_name(&f.name) || f.args.iter().any(expr_has_aggregate)
+        }
         ExprNode::Binary(b) => expr_has_aggregate(&b.left) || expr_has_aggregate(&b.right),
         ExprNode::Unary(u) => expr_has_aggregate(&u.expr),
         ExprNode::Cast(c) => expr_has_aggregate(&c.expr),
@@ -594,16 +722,19 @@ pub(crate) fn validate_generated_auto_increment(
         let Some(expr) = col.generated_expr.as_deref() else {
             continue;
         };
-        for ai in &auto_inc {
-            if references_identifier(expr, ai) {
-                return Err(Error::new(
-                    ERR_GENERATED_COLUMN_REF_AUTO_INC,
-                    format!(
-                        "Generated column '{}' cannot refer to auto-increment column.",
-                        col.name.o()
-                    ),
-                ));
-            }
+        let parsed = sealdb_parser::sqlparser_bridge::lower::parse_expr(expr)?;
+        let references_auto_inc = parsed
+            .referenced_columns()
+            .iter()
+            .any(|(_, name)| auto_inc.iter().any(|ai| ai.eq_ignore_ascii_case(name)));
+        if references_auto_inc {
+            return Err(Error::new(
+                ERR_GENERATED_COLUMN_REF_AUTO_INC,
+                format!(
+                    "Generated column '{}' cannot refer to auto-increment column.",
+                    col.name.o()
+                ),
+            ));
         }
     }
     Ok(())
@@ -4491,5 +4622,46 @@ mod precise_type_tests {
             info.columns[0].field_type.elems.as_deref(),
             Some(["??".to_string(), "jY".to_string()].as_slice())
         );
+    }
+
+    #[test]
+    fn generated_expr_checks_disallowed_functions_and_variables_on_ast() {
+        for (expr, code) in [
+            ("rand()", 3102),
+            ("load_file(a)", 3102),
+            ("current_timestamp()", 3102),
+            ("sysdate()", 3102),
+            ("version()", 3102),
+            ("connection_id()", 3102),
+            ("@x", 3102),
+            ("@y:=1", 3102),
+            ("@@max_connections", 3102),
+            ("(select 1)", 3102),
+            ("sum(a)", 1111),
+            ("grouping(a)", 1111),
+            ("row(a, b)", 3764),
+            ("rank() over ()", 3593),
+        ] {
+            let err = super::validate_generated_expr("g", expr)
+                .expect_err(&format!("{expr} should be rejected"));
+            assert_eq!(err.code, code, "{expr}: {err}");
+        }
+    }
+
+    #[test]
+    fn generated_expr_allows_identifiers_and_literals_containing_function_words() {
+        // Textual scans used to reject these because `user`, `version`, or
+        // `rand` appeared as an identifier or inside a string literal.
+        for expr in [
+            "`user` + 1",
+            "`version` + 1",
+            "`database`",
+            "'rand() and @x'",
+            "a + 1",
+            "lower(a)",
+        ] {
+            super::validate_generated_expr("g", expr)
+                .unwrap_or_else(|err| panic!("{expr} should be allowed: {err}"));
+        }
     }
 }
