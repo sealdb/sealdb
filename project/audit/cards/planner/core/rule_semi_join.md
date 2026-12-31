@@ -141,3 +141,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 z）
 
 - `HashAgg`/`StreamAgg`/`IndexJoin`/`DistinctUnion`/`NullAwareAntiJoin` 半连接匹配与重建改为读写/透传 `explain_meta.agg_est`/`index_join_est`/`null_aware_anti_join_est`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 aa）
+
+- 半连接 `HashJoin` 的展示文案改由 `explain_meta.info` 承载与透传，`rewrite_semi_join_agg` 的等值半连接 `info.is_none()` 判定保持原语义。

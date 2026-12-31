@@ -14587,7 +14587,9 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             left,
             right,
             on,
-            join_info,
+            explain_meta: ExplainMeta {
+                info: join_info, ..
+            },
             ..
         } => {
             let mut info = hash_join_explain_info(*tp, join_info.as_deref(), on, left, right);
@@ -16907,7 +16909,9 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             left,
             right,
             on,
-            join_info,
+            explain_meta: ExplainMeta {
+                info: join_info, ..
+            },
             ..
         } => {
             let l = est_rows(left);

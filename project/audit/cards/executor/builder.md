@@ -87,3 +87,5 @@
 - **AU-013/AU-004/AU-028（部分，2026-12-31，ADR-0014 第四批 w）**：`IndexLookUpReader` 执行构建与 `index_fetch` 的 `LIMIT` 下推推导改读 `explain_meta.selection_info`（侧车已承载展示/统计元数据），执行语义不变。
 
 - **AU-004/AU-028（部分，2026-12-31，ADR-0014 第四批 y）**：`HashJoin` 执行构建模式匹配改为忽略新增的 `explain_meta` 侧车字段，不再绑定已移除的 `est_rows`；执行语义不变。
+
+- **AU-028（部分，2026-12-31，ADR-0014 第四批 aa）**：`HashJoin` 执行构建模式匹配移除已删除的 `join_info` 字段，继续忽略 `explain_meta` 侧车；执行语义不变。

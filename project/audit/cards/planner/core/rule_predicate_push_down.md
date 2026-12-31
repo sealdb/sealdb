@@ -124,3 +124,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 z）
 
 - `UnionScan` 谓词下推重建把 `est_rows` 写入/透传 `explain_meta.union_scan_est`，不再引用已移除的节点字段。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 aa）
+
+- `HashJoin` 下推模式匹配改从 `ExplainMeta.info` 绑定 join 展示文案，重建点写入新侧车 `info`，不再引用已移除的 `join_info` 字段。

@@ -170,9 +170,12 @@ pub fn rewrite_semi_join_ctx(
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
         },
         PhysicalPlan::HashJoin {
-            explain_meta: ExplainMeta {
-                join_est: est_rows, ..
-            },
+            explain_meta:
+                ExplainMeta {
+                    info: join_info,
+                    join_est: est_rows,
+                    ..
+                },
             tp,
             left,
             right,
@@ -181,11 +184,9 @@ pub fn rewrite_semi_join_ctx(
             on,
             not_in,
             in_rewrite,
-            join_info,
         } => PhysicalPlan::HashJoin {
             not_in,
             in_rewrite,
-            join_info,
             tp,
             left: Box::new(rewrite_semi_join_ctx(*left, is, current_db, stats)),
             right: Box::new(rewrite_semi_join_ctx(*right, is, current_db, stats)),
@@ -194,6 +195,7 @@ pub fn rewrite_semi_join_ctx(
             on,
 
             explain_meta: ExplainMeta {
+                info: join_info,
                 join_est: est_rows,
                 ..Default::default()
             },
@@ -454,7 +456,6 @@ fn rewrite_apply(
                 plan = PhysicalPlan::HashJoin {
                     not_in,
                     in_rewrite,
-                    join_info,
                     tp,
                     left: Box::new(plan),
                     right: Box::new(right),
@@ -463,6 +464,7 @@ fn rewrite_apply(
                     on,
 
                     explain_meta: ExplainMeta {
+                        info: join_info,
                         join_est: est_rows,
                         ..Default::default()
                     },
@@ -1208,8 +1210,8 @@ fn rewrite_or_in_left_outer_semi(
     let join = PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: Some(info),
         explain_meta: ExplainMeta {
+            info: Some(info),
             join_est: Some(super::explain::est_rows(&plan)),
             ..Default::default()
         },
@@ -3549,9 +3551,12 @@ pub fn rewrite_semi_join_agg(
 ) -> PhysicalPlan {
     match plan {
         PhysicalPlan::HashJoin {
-            explain_meta: ExplainMeta {
-                join_est: est_rows, ..
-            },
+            explain_meta:
+                ExplainMeta {
+                    info: join_info,
+                    join_est: est_rows,
+                    ..
+                },
             tp,
             left,
             right,
@@ -3560,7 +3565,6 @@ pub fn rewrite_semi_join_agg(
             on,
             not_in,
             in_rewrite,
-            join_info,
         } => {
             let left = rewrite_semi_join_agg(*left, is, current_db, stats);
             let right = rewrite_semi_join_agg(*right, is, current_db, stats);
@@ -3577,7 +3581,6 @@ pub fn rewrite_semi_join_agg(
                 PhysicalPlan::HashJoin {
                     not_in,
                     in_rewrite,
-                    join_info,
                     tp,
                     left: Box::new(left),
                     right: Box::new(PhysicalPlan::Distinct {
@@ -3591,6 +3594,7 @@ pub fn rewrite_semi_join_agg(
                     on,
 
                     explain_meta: ExplainMeta {
+                        info: join_info,
                         join_est: est_rows,
                         ..Default::default()
                     },
@@ -3599,7 +3603,6 @@ pub fn rewrite_semi_join_agg(
                 PhysicalPlan::HashJoin {
                     not_in,
                     in_rewrite,
-                    join_info,
                     tp,
                     left: Box::new(left),
                     right: Box::new(right),
@@ -3608,6 +3611,7 @@ pub fn rewrite_semi_join_agg(
                     on,
 
                     explain_meta: ExplainMeta {
+                        info: join_info,
                         join_est: est_rows,
                         ..Default::default()
                     },

@@ -336,7 +336,6 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
     let hash = PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
         tp: JoinType::LeftOuter,
         left: Box::new(t3),
         right: Box::new(build_limit),
@@ -1311,7 +1310,6 @@ fn indexjoin_hint_fail_count_b(schema: &str) -> PhysicalPlan {
     let join = PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
         tp: JoinType::Inner,
         left: Box::new(probe),
         right: Box::new(build),
@@ -1401,7 +1399,6 @@ fn indexjoin_hint_fail_a1(schema: &str) -> PhysicalPlan {
     let join = PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
         tp: JoinType::Inner,
         left: Box::new(probe),
         right: Box::new(build),
@@ -1489,7 +1486,6 @@ fn indexjoin_hint_fail_a1_having(schema: &str) -> PhysicalPlan {
     PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
         tp: JoinType::Inner,
         left: Box::new(probe),
         right: Box::new(build),
@@ -2705,7 +2701,6 @@ fn index_join_suite_plan(
         child: Box::new(PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp: JoinType::Inner,
             left: Box::new(probe),
             right: Box::new(build),

@@ -211,3 +211,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 z）
 
 - `est_rows_inner` 的 `HashAgg`/`StreamAgg`/`DistinctUnion`/`IndexJoin`/`UnionScan`/`NullAwareAntiJoin` 分支改读 `explain_meta.agg_est`/`index_join_est`/`union_scan_est`/`null_aware_anti_join_est`；`stream_parent` 的 cop 聚合基数改读 `explain_meta.agg_est`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 aa）
+
+- `HashJoin` 的 `node_meta` 与 `est_rows_inner` 匹配改为从 `ExplainMeta { info: join_info, .. }` 读取预渲染 join 文案，不再访问已移除的 `join_info` 字段。

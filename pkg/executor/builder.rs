@@ -1772,7 +1772,6 @@ impl ExecutorBuilder {
                 explain_meta: _,
                 not_in,
                 in_rewrite,
-                join_info: _,
                 on,
             } => Self::build_hash_join(
                 *tp,

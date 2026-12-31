@@ -221,3 +221,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 z）
 
 - 全部 `HashAgg`/`StreamAgg`/`IndexJoin`/`UnionScan`/`DistinctUnion`/`NullAwareAntiJoin` 构造与模式匹配把 `est_rows` 迁入 `explain_meta.agg_est`/`index_join_est`/`union_scan_est`/`null_aware_anti_join_est`；重建点透传完整侧车，cop 聚合拆分与 union-scan 估计保留更新后的基数。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 aa）
+
+- 全部 `HashJoin` 构造、模式匹配与重建点把 `join_info` 迁入 `explain_meta.info`；模式匹配同时绑定 `ExplainMeta.info`，规则重建（null-reject、agg 下推、limit 缩放、谓词下推、半连接/外层连接改写、行数估计）保留原展示文案。

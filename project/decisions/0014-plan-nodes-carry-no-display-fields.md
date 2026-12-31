@@ -440,3 +440,11 @@
 - `tests/integrationtest/src/fixtures/plan_overrides.rs`：shaped 夹具同步迁移到侧车估算字段（含 analyzed IndexJoin `index_join_est = 5.0` 覆写）。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner、executor、session）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 - **未完成（保持 open）**：`HashJoin.join_info` 残余展示文本字段、AU-013② 执行器重推索引范围。
+
+## 实现结果（2026-12-31，第四批 aa：`HashJoin.join_info` 迁入 `ExplainMeta.info`）
+
+- `pkg/planner/core/physical_plans.rs`：`HashJoin` 移除展示字段 `join_info: Option<String>`，预渲染的 join ExplainInfo（半/反连接别名作用域文案、shaped join 标签）改由 `ExplainMeta.info` 承载，`Serialize` 不再输出该字段。
+- `pkg/planner/core/planbuilder.rs`、`rule_semi_join.rs`、`rule_predicate_push_down.rs`、`rule_join_reorder.rs`、`explain.rs`：全部 `HashJoin` 构造、模式匹配、规则重建与 EXPLAIN 渲染改为读写或透传侧车 `info`；`rewrite_semi_join_agg` 的等值半连接判定与 `semi_join_is_left_outer`/`quantified_join_other_cond` 语义不变。
+- `pkg/executor/builder.rs`、`tests/integrationtest/src/fixtures/plan_overrides.rs`：执行器模式匹配与 shaped 夹具同步移除旧字段，执行语义不变。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 70、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+- **未完成（保持 open）**：AU-013② 执行器重推索引范围仍待迁移。

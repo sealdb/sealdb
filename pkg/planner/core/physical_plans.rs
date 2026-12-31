@@ -737,12 +737,10 @@ pub enum PhysicalPlan {
         /// `__SEALDB_IN_REWRITE__` Bytes sentinel inside `on` (AU-004).
         #[serde(skip)]
         in_rewrite: bool,
-        /// Pre-rendered equal-key semi/anti join ExplainInfo: the alias →
-        /// physical table scope only exists while planning. Display-only
-        /// metadata, never an execution condition (ADR-0014, AU-028).
-        #[serde(skip)]
-        join_info: Option<String>,
-        /// Structured EXPLAIN-only metadata (ADR-0014).
+        /// Structured EXPLAIN-only metadata (ADR-0014). `info` carries the
+        /// pre-rendered join ExplainInfo (semi/anti alias → physical table
+        /// scope, shaped join labels); display-only and never an execution
+        /// condition (AU-028).
         #[serde(skip)]
         explain_meta: ExplainMeta,
         #[serde(skip)]

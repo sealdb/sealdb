@@ -1462,7 +1462,9 @@ fn push_into(
             child: Box::new(push_into(*child, conjuncts, is, current_db, aliases)),
         },
         PhysicalPlan::HashJoin {
-            explain_meta: _,
+            explain_meta: ExplainMeta {
+                info: join_info, ..
+            },
             mut tp,
             left,
             right,
@@ -1471,7 +1473,6 @@ fn push_into(
             on,
             not_in,
             in_rewrite,
-            join_info,
         } => {
             // A chained join (`a LJ b LJ c`) carries only the *last* join's
             // sides in `left_table` / `right_table`; a preserved-side filter
@@ -1906,7 +1907,6 @@ fn push_into(
                 PhysicalPlan::HashJoin {
                     not_in,
                     in_rewrite,
-                    join_info,
                     tp,
                     left: Box::new(push_into(*left, left_preds, is, current_db, aliases)),
                     right: Box::new(push_into(*right, right_preds, is, current_db, aliases)),
@@ -1915,6 +1915,7 @@ fn push_into(
                     on,
 
                     explain_meta: ExplainMeta {
+                        info: join_info,
                         join_est: None,
                         ..Default::default()
                     },
@@ -5258,7 +5259,6 @@ mod tests {
         let join = PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             explain_meta: ExplainMeta::default(),
             tp: JoinType::Inner,
             left: Box::new(PhysicalPlan::table_reader("t1", Vec::new())),
@@ -5319,7 +5319,6 @@ mod tests {
         PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             explain_meta: ExplainMeta::default(),
             tp: JoinType::RightOuter,
             left: Box::new(PhysicalPlan::table_reader("t1", Vec::new())),

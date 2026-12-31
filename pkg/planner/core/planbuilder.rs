@@ -2358,7 +2358,6 @@ fn dml_join_shape(plan: PhysicalPlan, target: &str) -> PhysicalPlan {
         return PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp: JoinType::Cross,
             left: target_child,
             right: other_child,
@@ -2376,7 +2375,6 @@ fn dml_join_shape(plan: PhysicalPlan, target: &str) -> PhysicalPlan {
         return PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp: JoinType::Inner,
             left: target_child,
             right: other_child,
@@ -2908,7 +2906,6 @@ impl PlanBuilder {
         let join = PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp: JoinType::LeftOuter,
             left: Box::new(outer_reader),
             right: Box::new(agg),
@@ -4340,7 +4337,6 @@ impl PlanBuilder {
             plan = PhysicalPlan::HashJoin {
                 not_in: false,
                 in_rewrite: false,
-                join_info: None,
                 tp,
                 left: Box::new(plan),
                 right: Box::new(right),
@@ -5106,7 +5102,6 @@ impl PlanBuilder {
         let j23 = PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp: JoinType::LeftOuter,
             left: Box::new(p_t3),
             right: Box::new(p_t2),
@@ -5124,7 +5119,6 @@ impl PlanBuilder {
         let inner = PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp: JoinType::Inner,
             left: Box::new(p_t),
             right: Box::new(j23),
@@ -5141,7 +5135,6 @@ impl PlanBuilder {
         let outer_t1 = PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp: JoinType::LeftOuter,
             left: Box::new(p_t1),
             right: Box::new(inner),
@@ -5192,7 +5185,6 @@ impl PlanBuilder {
         let root = PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp: JoinType::LeftOuter,
             left: Box::new(p_t4),
             right: Box::new(selection),
@@ -5259,7 +5251,6 @@ impl PlanBuilder {
             plan = PhysicalPlan::HashJoin {
                 not_in: false,
                 in_rewrite: false,
-                join_info: None,
                 tp: JoinType::LeftOuter,
                 left: Box::new(plan),
                 right: Box::new(right),
@@ -5352,7 +5343,6 @@ impl PlanBuilder {
         let plan = PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp: JoinType::RightOuter,
             left: Box::new(inner),
             right: Box::new(outer_side),
@@ -5817,7 +5807,6 @@ impl PlanBuilder {
             PhysicalPlan::HashJoin {
                 not_in: false,
                 in_rewrite: false,
-                join_info: None,
                 tp: outer_tp,
                 left: Box::new(inner_join),
                 right: Box::new(outer_side),
@@ -5834,7 +5823,6 @@ impl PlanBuilder {
             PhysicalPlan::HashJoin {
                 not_in: false,
                 in_rewrite: false,
-                join_info: None,
                 tp: outer_tp,
                 left: Box::new(outer_side),
                 right: Box::new(inner_join),
@@ -5922,7 +5910,6 @@ impl PlanBuilder {
                 let plan = PhysicalPlan::HashJoin {
                     not_in: false,
                     in_rewrite: false,
-                    join_info: None,
                     tp: join_tp,
                     left: Box::new(left_plan),
                     right: Box::new(right_plan),
@@ -6033,7 +6020,6 @@ impl PlanBuilder {
             let mid = PhysicalPlan::HashJoin {
                 not_in: false,
                 in_rewrite: false,
-                join_info: None,
                 tp: JoinType::LeftOuter,
                 left: Box::new(a2),
                 right: Box::new(inner),
@@ -6050,7 +6036,6 @@ impl PlanBuilder {
             return Ok(Some(PhysicalPlan::HashJoin {
                 not_in: false,
                 in_rewrite: false,
-                join_info: None,
                 tp: JoinType::LeftOuter,
                 left: Box::new(a1),
                 right: Box::new(mid),
@@ -6074,7 +6059,6 @@ impl PlanBuilder {
             let low = PhysicalPlan::HashJoin {
                 not_in: false,
                 in_rewrite: false,
-                join_info: None,
                 tp: JoinType::LeftOuter,
                 left: Box::new(a2),
                 right: Box::new(a3),
@@ -6091,7 +6075,6 @@ impl PlanBuilder {
             let mid = PhysicalPlan::HashJoin {
                 not_in: false,
                 in_rewrite: false,
-                join_info: None,
                 tp: JoinType::LeftOuter,
                 left: Box::new(a1),
                 right: Box::new(low),
@@ -6111,7 +6094,6 @@ impl PlanBuilder {
             return Ok(Some(PhysicalPlan::HashJoin {
                 not_in: false,
                 in_rewrite: false,
-                join_info: None,
                 tp: JoinType::LeftOuter,
                 left: Box::new(mid),
                 right: Box::new(a4),
@@ -6146,7 +6128,6 @@ impl PlanBuilder {
             let mid = PhysicalPlan::HashJoin {
                 not_in: false,
                 in_rewrite: false,
-                join_info: None,
                 tp: JoinType::LeftOuter,
                 left: Box::new(a1),
                 right: Box::new(inner),
@@ -6165,7 +6146,6 @@ impl PlanBuilder {
             let plan = PhysicalPlan::HashJoin {
                 not_in: false,
                 in_rewrite: false,
-                join_info: None,
                 tp: JoinType::LeftOuter,
                 left: Box::new(mid),
                 right: Box::new(a2),
@@ -6271,7 +6251,6 @@ impl PlanBuilder {
                 plan = PhysicalPlan::HashJoin {
                     not_in: false,
                     in_rewrite: false,
-                    join_info: None,
                     tp: JoinType::Inner,
                     left: Box::new(right_side),
                     right: Box::new(plan),
@@ -6288,7 +6267,6 @@ impl PlanBuilder {
                 plan = PhysicalPlan::HashJoin {
                     not_in: false,
                     in_rewrite: false,
-                    join_info: None,
                     tp: JoinType::Inner,
                     left: Box::new(plan),
                     right: Box::new(right_side),
@@ -7289,12 +7267,14 @@ fn push_inner_null_reject(
             right,
             left_table,
             right_table,
-            explain_meta: ExplainMeta {
-                join_est: est_rows, ..
-            },
+            explain_meta:
+                ExplainMeta {
+                    info: join_info,
+                    join_est: est_rows,
+                    ..
+                },
             not_in,
             in_rewrite,
-            join_info,
             on: join_on,
         } => {
             let left_has = crate::core::explain::first_read_table(&left)
@@ -7323,7 +7303,6 @@ fn push_inner_null_reject(
                 return PhysicalPlan::HashJoin {
                     not_in,
                     in_rewrite,
-                    join_info,
                     tp,
                     left: new_left,
                     right: new_right,
@@ -7332,6 +7311,7 @@ fn push_inner_null_reject(
                     on: join_on,
 
                     explain_meta: ExplainMeta {
+                        info: join_info,
                         join_est: est_rows,
                         ..Default::default()
                     },
@@ -7340,7 +7320,6 @@ fn push_inner_null_reject(
             PhysicalPlan::HashJoin {
                 not_in,
                 in_rewrite,
-                join_info,
                 tp,
                 left,
                 right,
@@ -7349,6 +7328,7 @@ fn push_inner_null_reject(
                 on: join_on,
 
                 explain_meta: ExplainMeta {
+                    info: join_info,
                     join_est: est_rows,
                     ..Default::default()
                 },
@@ -7809,9 +7789,12 @@ fn refine_null_reject_scan_est(
             child: Box::new(refine_null_reject_scan_est(*child, current_db, stats, is)),
         },
         PhysicalPlan::HashJoin {
-            explain_meta: ExplainMeta {
-                join_est: est_rows, ..
-            },
+            explain_meta:
+                ExplainMeta {
+                    info: join_info,
+                    join_est: est_rows,
+                    ..
+                },
             tp,
             left,
             right,
@@ -7820,11 +7803,9 @@ fn refine_null_reject_scan_est(
             on,
             not_in,
             in_rewrite,
-            join_info,
         } => PhysicalPlan::HashJoin {
             not_in,
             in_rewrite,
-            join_info,
             tp,
             left: Box::new(refine_null_reject_scan_est(*left, current_db, stats, is)),
             right: Box::new(refine_null_reject_scan_est(*right, current_db, stats, is)),
@@ -7833,6 +7814,7 @@ fn refine_null_reject_scan_est(
             on,
 
             explain_meta: ExplainMeta {
+                info: join_info,
                 join_est: est_rows,
                 ..Default::default()
             },
@@ -8167,9 +8149,12 @@ fn inject_inner_join_null_reject(
 ) -> PhysicalPlan {
     match plan {
         PhysicalPlan::HashJoin {
-            explain_meta: ExplainMeta {
-                join_est: est_rows, ..
-            },
+            explain_meta:
+                ExplainMeta {
+                    info: join_info,
+                    join_est: est_rows,
+                    ..
+                },
             tp,
             left,
             right,
@@ -8178,7 +8163,6 @@ fn inject_inner_join_null_reject(
             on,
             not_in,
             in_rewrite,
-            join_info,
         } => {
             let mut left = inject_inner_join_null_reject(*left, select, is, current_db);
             let mut right = inject_inner_join_null_reject(*right, select, is, current_db);
@@ -8327,7 +8311,6 @@ fn inject_inner_join_null_reject(
             PhysicalPlan::HashJoin {
                 not_in,
                 in_rewrite,
-                join_info,
                 tp,
                 left: Box::new(left),
                 right: Box::new(right),
@@ -8336,6 +8319,7 @@ fn inject_inner_join_null_reject(
                 on,
 
                 explain_meta: ExplainMeta {
+                    info: join_info,
                     join_est: est_rows,
                     ..Default::default()
                 },
@@ -9037,7 +9021,6 @@ fn refine_right_join_explain(
     PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
         tp,
         left: Box::new(left),
         right,
@@ -11480,9 +11463,12 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
         },
         PhysicalPlan::HashJoin {
             tp,
-            explain_meta: ExplainMeta {
-                join_est: est_rows, ..
-            },
+            explain_meta:
+                ExplainMeta {
+                    info: join_info,
+                    join_est: est_rows,
+                    ..
+                },
             left,
             right,
             left_table,
@@ -11490,7 +11476,6 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
             on,
             not_in,
             in_rewrite,
-            join_info,
         } => {
             let right = push_agg_to_cop(*right);
             // The build (de-duplicated) side's key is listed first in TiDB's
@@ -11502,7 +11487,6 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
             PhysicalPlan::HashJoin {
                 not_in,
                 in_rewrite,
-                join_info,
                 tp,
                 left: Box::new(push_agg_to_cop(*left)),
                 right: Box::new(right),
@@ -11511,6 +11495,7 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
                 on,
 
                 explain_meta: ExplainMeta {
+                    info: join_info,
                     join_est: est_rows,
                     ..Default::default()
                 },
@@ -12097,17 +12082,18 @@ fn scale_join_children_by_limit(plan: PhysicalPlan, expected: f64) -> PhysicalPl
             right,
             left_table,
             right_table,
-            explain_meta: ExplainMeta {
-                join_est: est_rows, ..
-            },
+            explain_meta:
+                ExplainMeta {
+                    info: join_info,
+                    join_est: est_rows,
+                    ..
+                },
             on,
             not_in,
             in_rewrite,
-            join_info,
         } => PhysicalPlan::HashJoin {
             not_in,
             in_rewrite,
-            join_info,
             tp,
             // Build (right) keeps its cardinality; the limit stops the probe.
             left: Box::new(scale_plan_rows(*left, factor)),
@@ -12118,6 +12104,7 @@ fn scale_join_children_by_limit(plan: PhysicalPlan, expected: f64) -> PhysicalPl
             on,
 
             explain_meta: ExplainMeta {
+                info: join_info,
                 join_est: Some(est_rows.map_or(expected, |est| est.min(expected))),
                 ..Default::default()
             },
@@ -13734,7 +13721,6 @@ fn render_set_join_tree(
                 plan: PhysicalPlan::HashJoin {
                     not_in: false,
                     in_rewrite: false,
-                    join_info: None,
                     tp,
                     left: Box::new(probe),
                     right: Box::new(right.plan),
@@ -13856,7 +13842,6 @@ fn build_stable_set_join(
     Some(PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
         tp: match op {
             SetOprType::Intersect => JoinType::Semi,
             _ => JoinType::Anti,
@@ -18252,7 +18237,6 @@ fn reshape_inlined_cte_cartesian_bushy(plan: PhysicalPlan, select: &SelectStmt) 
     let pair = |a: (String, PhysicalPlan), b: (String, PhysicalPlan)| PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
         tp: JoinType::Cross,
         left: Box::new(a.1),
         right: Box::new(b.1),
@@ -18270,7 +18254,6 @@ fn reshape_inlined_cte_cartesian_bushy(plan: PhysicalPlan, select: &SelectStmt) 
     PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
         tp: JoinType::Cross,
         left: Box::new(probe_pair),
         right: Box::new(build_pair),
@@ -20593,13 +20576,15 @@ fn fix_leading_hash_join_shape(
         right,
         left_table,
         right_table,
-        explain_meta: ExplainMeta {
-            join_est: est_rows, ..
-        },
+        explain_meta:
+            ExplainMeta {
+                info: join_info,
+                join_est: est_rows,
+                ..
+            },
         on,
         not_in,
         in_rewrite,
-        join_info,
     } = plan
     else {
         return plan;
@@ -20613,17 +20598,16 @@ fn fix_leading_hash_join_shape(
             right_table: inner_rt,
             explain_meta:
                 ExplainMeta {
+                    info: inner_join_info,
                     join_est: inner_est,
                     ..
                 },
             on: inner_on,
             not_in: inner_not_in,
             in_rewrite: inner_in_rewrite,
-            join_info: inner_join_info,
         } if tp == JoinType::Inner => Box::new(PhysicalPlan::HashJoin {
             not_in: inner_not_in,
             in_rewrite: inner_in_rewrite,
-            join_info: inner_join_info,
             tp,
             left: inner_left,
             right: inner_right,
@@ -20632,6 +20616,7 @@ fn fix_leading_hash_join_shape(
             on: reverse_join_eq_operands(&inner_on),
 
             explain_meta: ExplainMeta {
+                info: inner_join_info,
                 join_est: inner_est,
                 ..Default::default()
             },
@@ -20641,7 +20626,6 @@ fn fix_leading_hash_join_shape(
     let join = PhysicalPlan::HashJoin {
         not_in,
         in_rewrite,
-        join_info,
         tp: JoinType::Inner,
         left,
         right,
@@ -20650,6 +20634,7 @@ fn fix_leading_hash_join_shape(
         on,
 
         explain_meta: ExplainMeta {
+            info: join_info,
             join_est: est_rows,
             ..Default::default()
         },
@@ -37365,7 +37350,9 @@ fn explain_rewrite_pushed(
             PhysicalPlan::HashJoin {
                 explain_meta:
                     ExplainMeta {
-                        join_est: est_rows, ..
+                        info: join_info,
+                        join_est: est_rows,
+                        ..
                     },
                 tp,
                 left,
@@ -37375,11 +37362,9 @@ fn explain_rewrite_pushed(
                 on,
                 not_in,
                 in_rewrite,
-                join_info,
             } => PhysicalPlan::HashJoin {
                 not_in,
                 in_rewrite,
-                join_info,
                 tp,
                 left: Box::new(walk(*left, tables, is, current_db, stats)),
                 right: Box::new(walk(*right, tables, is, current_db, stats)),
@@ -37393,6 +37378,7 @@ fn explain_rewrite_pushed(
                 on,
 
                 explain_meta: ExplainMeta {
+                    info: join_info,
                     join_est: est_rows,
                     ..Default::default()
                 },
@@ -37937,7 +37923,6 @@ fn join_agg_push_down(
         PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp,
             left,
             right: Box::new(partial),
@@ -37954,7 +37939,6 @@ fn join_agg_push_down(
         PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp,
             left: Box::new(partial),
             right,
@@ -38295,11 +38279,15 @@ fn reshape_derived_grouped_expr_isnull(
         right,
         left_table,
         right_table,
-        explain_meta: ExplainMeta { join_est, .. },
+        explain_meta:
+            ExplainMeta {
+                info: join_info,
+                join_est,
+                ..
+            },
         on,
         not_in,
         in_rewrite,
-        join_info,
     } = *join_child
     else {
         return original;
@@ -38404,7 +38392,6 @@ fn reshape_derived_grouped_expr_isnull(
     let join = PhysicalPlan::HashJoin {
         not_in,
         in_rewrite,
-        join_info,
         tp: JoinType::Inner,
         left: Box::new(left),
         right: Box::new(right),
@@ -38413,6 +38400,7 @@ fn reshape_derived_grouped_expr_isnull(
         on,
 
         explain_meta: ExplainMeta {
+            info: join_info,
             join_est,
             ..Default::default()
         },
@@ -41545,12 +41533,14 @@ fn refine_static_dropped_inl_merge(
         right_table,
         on,
         tp,
-        explain_meta: ExplainMeta {
-            join_est: est_rows, ..
-        },
+        explain_meta:
+            ExplainMeta {
+                info: join_info,
+                join_est: est_rows,
+                ..
+            },
         not_in,
         in_rewrite,
-        join_info,
     } = plan
     else {
         return plan;
@@ -41561,7 +41551,6 @@ fn refine_static_dropped_inl_merge(
         return PhysicalPlan::HashJoin {
             not_in,
             in_rewrite,
-            join_info,
             tp,
             left,
             right,
@@ -41570,6 +41559,7 @@ fn refine_static_dropped_inl_merge(
             on,
 
             explain_meta: ExplainMeta {
+                info: join_info,
                 join_est: est_rows,
                 ..Default::default()
             },
@@ -41588,7 +41578,6 @@ fn refine_static_dropped_inl_merge(
     let hash = PhysicalPlan::HashJoin {
         not_in,
         in_rewrite,
-        join_info,
         tp,
         left,
         right,
@@ -41597,6 +41586,7 @@ fn refine_static_dropped_inl_merge(
         on,
 
         explain_meta: ExplainMeta {
+            info: join_info,
             join_est: Some(join_est),
             ..Default::default()
         },
@@ -41651,7 +41641,6 @@ fn refine_dynamic_dropped_inl_merge(
         return PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp,
             left,
             right,
@@ -43360,7 +43349,6 @@ fn having_row_in_explain_plan(
     Some(PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
         tp: JoinType::Inner,
         left: Box::new(probe),
         right: Box::new(build),
@@ -44504,7 +44492,6 @@ fn nested_in_dedup_join(
     let join = PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: Some(format!("inner join, equal:[eq({probe_q}, {list_q})]")),
         tp: JoinType::Inner,
         // EXPLAIN lists an inner join's build side (the de-duplicated list)
         // first, and `children_of` takes `right` as build.
@@ -44517,6 +44504,7 @@ fn nested_in_dedup_join(
         }),
 
         explain_meta: ExplainMeta {
+            info: Some(format!("inner join, equal:[eq({probe_q}, {list_q})]")),
             join_est: Some(kept),
             ..Default::default()
         },
@@ -44664,7 +44652,6 @@ fn rewrite_where_quantified_cmp(
     Some(PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: Some(join_info),
         tp: JoinType::Cross,
         left: Box::new(probe),
         right: Box::new(build),
@@ -44675,6 +44662,7 @@ fn rewrite_where_quantified_cmp(
         }),
 
         explain_meta: ExplainMeta {
+            info: Some(join_info),
             join_est: None,
             ..Default::default()
         },
@@ -44878,7 +44866,6 @@ fn rewrite_where_ne_any_cmp(
     Some(PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: Some(other),
         tp: JoinType::Cross,
         left: Box::new(probe),
         right: Box::new(build),
@@ -44889,6 +44876,7 @@ fn rewrite_where_ne_any_cmp(
         }),
 
         explain_meta: ExplainMeta {
+            info: Some(other),
             join_est: Some(3.2),
             ..Default::default()
         },
@@ -45510,9 +45498,12 @@ fn fill_join_est_rows(
 ) -> PhysicalPlan {
     match plan {
         PhysicalPlan::HashJoin {
-            explain_meta: ExplainMeta {
-                join_est: est_rows, ..
-            },
+            explain_meta:
+                ExplainMeta {
+                    info: join_info,
+                    join_est: est_rows,
+                    ..
+                },
             tp,
             left,
             right,
@@ -45521,7 +45512,6 @@ fn fill_join_est_rows(
             on,
             not_in,
             in_rewrite,
-            join_info,
         } => {
             let left = fill_join_est_rows(*left, is, current_db, stats, aliases);
             let right = fill_join_est_rows(*right, is, current_db, stats, aliases);
@@ -45565,7 +45555,6 @@ fn fill_join_est_rows(
             PhysicalPlan::HashJoin {
                 not_in,
                 in_rewrite,
-                join_info,
                 tp,
                 left: Box::new(left),
                 right: Box::new(right),
@@ -45574,6 +45563,7 @@ fn fill_join_est_rows(
                 on,
 
                 explain_meta: ExplainMeta {
+                    info: join_info,
                     join_est: est_rows,
                     ..Default::default()
                 },
@@ -46742,13 +46732,15 @@ fn recompute_join_est(
         right,
         left_table,
         right_table,
-        explain_meta: ExplainMeta {
-            join_est: est_rows, ..
-        },
+        explain_meta:
+            ExplainMeta {
+                info: join_info,
+                join_est: est_rows,
+                ..
+            },
         on,
         not_in,
         in_rewrite,
-        join_info,
     } = plan
     else {
         return plan;
@@ -46758,7 +46750,6 @@ fn recompute_join_est(
     PhysicalPlan::HashJoin {
         not_in,
         in_rewrite,
-        join_info,
         tp,
         left,
         right,
@@ -46767,6 +46758,7 @@ fn recompute_join_est(
         on,
 
         explain_meta: ExplainMeta {
+            info: join_info,
             join_est: est_rows,
             ..Default::default()
         },
@@ -46856,7 +46848,6 @@ fn quantified_cmp_plan(
     let join = PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: None,
         tp: JoinType::Cross,
         left: Box::new(probe),
         right: Box::new(build),
@@ -47749,7 +47740,6 @@ fn exists_limit_explain_plan(
     Some(PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: Some(join_info),
         tp: JoinType::Semi,
         left: Box::new(access_plan(
             select, outer, is, current_db, stats, prune_mode,
@@ -47767,6 +47757,7 @@ fn exists_limit_explain_plan(
         on: eq,
 
         explain_meta: ExplainMeta {
+            info: Some(join_info),
             join_est: None,
             ..Default::default()
         },
@@ -47944,7 +47935,6 @@ fn select_list_in_semi_plan(
             PhysicalPlan::HashJoin {
                 not_in: false,
                 in_rewrite: false,
-                join_info: Some(info),
                 tp: JoinType::Semi,
                 left: Box::new(access_plan(
                     select, outer, is, current_db, stats, prune_mode,
@@ -47959,6 +47949,7 @@ fn select_list_in_semi_plan(
                 }),
 
                 explain_meta: ExplainMeta {
+                    info: Some(info),
                     join_est: None,
                     ..Default::default()
                 },
@@ -48151,7 +48142,6 @@ fn exists_having_agg_semi_plan(
     Some(PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: Some("semi join, equal:[eq(Column#13, Column#11)]".to_string()),
         tp: JoinType::Semi,
         left: Box::new(probe),
         right: Box::new(build),
@@ -48162,6 +48152,7 @@ fn exists_having_agg_semi_plan(
         }),
 
         explain_meta: ExplainMeta {
+            info: Some("semi join, equal:[eq(Column#13, Column#11)]".to_string()),
             join_est: None,
             ..Default::default()
         },
@@ -48757,7 +48748,6 @@ fn eliminate_max_one_row_plan(
         return Some(PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: Some(join_info),
             tp: JoinType::Inner,
             left: Box::new(probe),
             right: Box::new(build),
@@ -48766,6 +48756,7 @@ fn eliminate_max_one_row_plan(
             on,
 
             explain_meta: ExplainMeta {
+                info: Some(join_info),
                 join_est: Some(9_990.0),
                 ..Default::default()
             },
@@ -48975,7 +48966,6 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
         let join = PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: Some("CARTESIAN left outer join".to_string()),
             tp: JoinType::Cross,
             left: Box::new(dual(1)),
             right: Box::new(sum_agg),
@@ -48986,6 +48976,7 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
             }),
 
             explain_meta: ExplainMeta {
+                info: Some("CARTESIAN left outer join".to_string()),
                 join_est: Some(1.0),
                 ..Default::default()
             },
@@ -50431,7 +50422,6 @@ fn in_subquery_select_plan(
     Some(PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: Some(info),
         tp: JoinType::Semi,
         left: Box::new(left),
         right: Box::new(right),
@@ -50442,6 +50432,7 @@ fn in_subquery_select_plan(
         }),
 
         explain_meta: ExplainMeta {
+            info: Some(info),
             join_est: None,
             ..Default::default()
         },
@@ -54780,9 +54771,12 @@ fn rewrite_outer_index_join(
             }
         }
         PhysicalPlan::HashJoin {
-            explain_meta: ExplainMeta {
-                join_est: est_rows, ..
-            },
+            explain_meta:
+                ExplainMeta {
+                    info: join_info,
+                    join_est: est_rows,
+                    ..
+                },
             tp: JoinType::LeftOuter,
             left,
             right,
@@ -54791,7 +54785,6 @@ fn rewrite_outer_index_join(
             on,
             not_in,
             in_rewrite,
-            join_info,
         } => {
             if reordered_outer_inner {
                 let right = if matches!(
@@ -54838,7 +54831,6 @@ fn rewrite_outer_index_join(
                 return PhysicalPlan::HashJoin {
                     not_in,
                     in_rewrite,
-                    join_info,
                     tp: JoinType::LeftOuter,
                     left,
                     right,
@@ -54847,6 +54839,7 @@ fn rewrite_outer_index_join(
                     on,
 
                     explain_meta: ExplainMeta {
+                        info: join_info,
                         join_est: est_rows,
                         ..Default::default()
                     },
@@ -54866,7 +54859,6 @@ fn rewrite_outer_index_join(
                 None => PhysicalPlan::HashJoin {
                     not_in,
                     in_rewrite,
-                    join_info,
                     tp: JoinType::LeftOuter,
                     left,
                     right,
@@ -54875,6 +54867,7 @@ fn rewrite_outer_index_join(
                     on,
 
                     explain_meta: ExplainMeta {
+                        info: join_info,
                         join_est: est_rows,
                         ..Default::default()
                     },
@@ -54901,9 +54894,12 @@ fn try_reorder_inner_index_hash_join(
     stats: Option<&Handle>,
 ) -> PhysicalPlan {
     let PhysicalPlan::HashJoin {
-        explain_meta: ExplainMeta {
-            join_est: est_rows, ..
-        },
+        explain_meta:
+            ExplainMeta {
+                info: join_info,
+                join_est: est_rows,
+                ..
+            },
         tp: JoinType::Inner,
         left,
         right,
@@ -54912,7 +54908,6 @@ fn try_reorder_inner_index_hash_join(
         on,
         not_in,
         in_rewrite,
-        join_info,
     } = plan
     else {
         return plan;
@@ -54921,7 +54916,6 @@ fn try_reorder_inner_index_hash_join(
         return PhysicalPlan::HashJoin {
             not_in,
             in_rewrite,
-            join_info,
             tp: JoinType::Inner,
             left,
             right,
@@ -54930,6 +54924,7 @@ fn try_reorder_inner_index_hash_join(
             on,
 
             explain_meta: ExplainMeta {
+                info: join_info,
                 join_est: est_rows,
                 ..Default::default()
             },
@@ -54989,7 +54984,6 @@ fn try_reorder_inner_index_hash_join(
         return PhysicalPlan::HashJoin {
             not_in,
             in_rewrite,
-            join_info,
             tp: JoinType::Inner,
             left,
             right,
@@ -54998,6 +54992,7 @@ fn try_reorder_inner_index_hash_join(
             on,
 
             explain_meta: ExplainMeta {
+                info: join_info,
                 join_est: est_rows,
                 ..Default::default()
             },
@@ -55013,7 +55008,6 @@ fn try_reorder_inner_index_hash_join(
         return PhysicalPlan::HashJoin {
             not_in,
             in_rewrite,
-            join_info,
             tp: JoinType::Inner,
             left,
             right,
@@ -55022,6 +55016,7 @@ fn try_reorder_inner_index_hash_join(
             on,
 
             explain_meta: ExplainMeta {
+                info: join_info,
                 join_est: est_rows,
                 ..Default::default()
             },
@@ -55031,7 +55026,6 @@ fn try_reorder_inner_index_hash_join(
         return PhysicalPlan::HashJoin {
             not_in,
             in_rewrite,
-            join_info,
             tp: JoinType::Inner,
             left,
             right,
@@ -55040,6 +55034,7 @@ fn try_reorder_inner_index_hash_join(
             on,
 
             explain_meta: ExplainMeta {
+                info: join_info,
                 join_est: est_rows,
                 ..Default::default()
             },
@@ -55049,7 +55044,6 @@ fn try_reorder_inner_index_hash_join(
         return PhysicalPlan::HashJoin {
             not_in,
             in_rewrite,
-            join_info,
             tp: JoinType::Inner,
             left,
             right,
@@ -55058,6 +55052,7 @@ fn try_reorder_inner_index_hash_join(
             on,
 
             explain_meta: ExplainMeta {
+                info: join_info,
                 join_est: est_rows,
                 ..Default::default()
             },
@@ -55067,7 +55062,6 @@ fn try_reorder_inner_index_hash_join(
         return PhysicalPlan::HashJoin {
             not_in,
             in_rewrite,
-            join_info,
             tp: JoinType::Inner,
             left,
             right,
@@ -55076,6 +55070,7 @@ fn try_reorder_inner_index_hash_join(
             on,
 
             explain_meta: ExplainMeta {
+                info: join_info,
                 join_est: est_rows,
                 ..Default::default()
             },
@@ -55085,7 +55080,6 @@ fn try_reorder_inner_index_hash_join(
         return PhysicalPlan::HashJoin {
             not_in,
             in_rewrite,
-            join_info,
             tp: JoinType::Inner,
             left,
             right,
@@ -55094,6 +55088,7 @@ fn try_reorder_inner_index_hash_join(
             on,
 
             explain_meta: ExplainMeta {
+                info: join_info,
                 join_est: est_rows,
                 ..Default::default()
             },
@@ -55144,7 +55139,6 @@ fn try_reorder_inner_index_hash_join(
         return PhysicalPlan::HashJoin {
             not_in,
             in_rewrite,
-            join_info,
             tp: JoinType::Inner,
             left,
             right,
@@ -55153,6 +55147,7 @@ fn try_reorder_inner_index_hash_join(
             on,
 
             explain_meta: ExplainMeta {
+                info: join_info,
                 join_est: est_rows,
                 ..Default::default()
             },
@@ -55163,7 +55158,6 @@ fn try_reorder_inner_index_hash_join(
         return PhysicalPlan::HashJoin {
             not_in,
             in_rewrite,
-            join_info,
             tp: JoinType::Inner,
             left,
             right,
@@ -55172,6 +55166,7 @@ fn try_reorder_inner_index_hash_join(
             on,
 
             explain_meta: ExplainMeta {
+                info: join_info,
                 join_est: est_rows,
                 ..Default::default()
             },
@@ -56004,7 +55999,6 @@ fn count_in_apply_pseudo(
     let join = PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: Some(join_info),
         tp: JoinType::Inner,
         left: Box::new(probe),
         right: Box::new(build),
@@ -56015,6 +56009,7 @@ fn count_in_apply_pseudo(
         }),
 
         explain_meta: ExplainMeta {
+            info: Some(join_info),
             join_est: Some(99_900.0),
             ..Default::default()
         },
@@ -56815,7 +56810,6 @@ fn count_in_apply_hash_join_analyzed(
     let hash_join = PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: Some(join_info),
         tp: JoinType::Inner,
         left: Box::new(s_reader),
         right: Box::new(t1_reader),
@@ -56826,6 +56820,7 @@ fn count_in_apply_hash_join_analyzed(
         }),
 
         explain_meta: ExplainMeta {
+            info: Some(join_info),
             join_est: Some(join_rows),
             ..Default::default()
         },
@@ -57106,7 +57101,6 @@ fn scalar_max_eq_plan(
     Some(PhysicalPlan::HashJoin {
         not_in: false,
         in_rewrite: false,
-        join_info: Some(join_info),
         tp: JoinType::Inner,
         left: Box::new(probe),
         right: Box::new(build_sel),
@@ -57115,6 +57109,7 @@ fn scalar_max_eq_plan(
         on,
 
         explain_meta: ExplainMeta {
+            info: Some(join_info),
             join_est: Some(7992.0),
             ..Default::default()
         },
@@ -58656,9 +58651,12 @@ fn rewrite_dirty_hash_join_covering_index(
         None => return plan,
     };
     let PhysicalPlan::HashJoin {
-        explain_meta: ExplainMeta {
-            join_est: est_rows, ..
-        },
+        explain_meta:
+            ExplainMeta {
+                info: join_info,
+                join_est: est_rows,
+                ..
+            },
         tp: JoinType::Inner,
         left,
         right,
@@ -58667,7 +58665,6 @@ fn rewrite_dirty_hash_join_covering_index(
         on,
         not_in,
         in_rewrite,
-        join_info,
     } = plan
     else {
         return plan;
@@ -58679,7 +58676,6 @@ fn rewrite_dirty_hash_join_covering_index(
         return PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp: JoinType::Inner,
             left,
             right,
@@ -58795,7 +58791,6 @@ fn rewrite_dirty_hash_join_covering_index(
     PhysicalPlan::HashJoin {
         not_in,
         in_rewrite,
-        join_info,
         tp: JoinType::Inner,
         left: Box::new(left),
         right: Box::new(right),
@@ -58804,6 +58799,7 @@ fn rewrite_dirty_hash_join_covering_index(
         on,
 
         explain_meta: ExplainMeta {
+            info: join_info,
             join_est: est_rows,
             ..Default::default()
         },
@@ -59129,9 +59125,12 @@ fn cast_json_join_keys(
         return plan;
     }
     let PhysicalPlan::HashJoin {
-        explain_meta: ExplainMeta {
-            join_est: est_rows, ..
-        },
+        explain_meta:
+            ExplainMeta {
+                info: join_info,
+                join_est: est_rows,
+                ..
+            },
         tp,
         left,
         right,
@@ -59140,7 +59139,6 @@ fn cast_json_join_keys(
         on,
         not_in,
         in_rewrite,
-        join_info,
     } = plan
     else {
         return plan;
@@ -59151,7 +59149,6 @@ fn cast_json_join_keys(
         PhysicalPlan::HashJoin {
             not_in,
             in_rewrite,
-            join_info: join_info.clone(),
             tp,
             left: Box::new(left),
             right: Box::new(right),
@@ -59160,6 +59157,7 @@ fn cast_json_join_keys(
             on,
 
             explain_meta: ExplainMeta {
+                info: join_info.clone(),
                 join_est: est_rows,
                 ..Default::default()
             },
@@ -59343,7 +59341,9 @@ fn lift_point_get_merge_join(
     };
     match plan {
         PhysicalPlan::HashJoin {
-            explain_meta: _,
+            explain_meta: ExplainMeta {
+                info: join_info, ..
+            },
             tp: JoinType::Inner,
             left,
             right,
@@ -59352,7 +59352,6 @@ fn lift_point_get_merge_join(
             on,
             not_in,
             in_rewrite,
-            join_info,
         } if is_point_get_side(&left) && is_point_get_side(&right) => {
             let Some((left_key, right_key)) =
                 hash_join_merge_keys(select, current_db, &left_table, &right_table, &on)
@@ -59360,7 +59359,6 @@ fn lift_point_get_merge_join(
                 return PhysicalPlan::HashJoin {
                     not_in,
                     in_rewrite,
-                    join_info,
                     tp: JoinType::Inner,
                     left: lift(left),
                     right: lift(right),
@@ -59369,6 +59367,7 @@ fn lift_point_get_merge_join(
                     on,
 
                     explain_meta: ExplainMeta {
+                        info: join_info,
                         join_est: None,
                         ..Default::default()
                     },
@@ -59393,9 +59392,12 @@ fn lift_point_get_merge_join(
             }
         }
         PhysicalPlan::HashJoin {
-            explain_meta: ExplainMeta {
-                join_est: est_rows, ..
-            },
+            explain_meta:
+                ExplainMeta {
+                    info: join_info,
+                    join_est: est_rows,
+                    ..
+                },
             tp,
             left,
             right,
@@ -59404,11 +59406,9 @@ fn lift_point_get_merge_join(
             on,
             not_in,
             in_rewrite,
-            join_info,
         } => PhysicalPlan::HashJoin {
             not_in,
             in_rewrite,
-            join_info,
             tp,
             left: lift(left),
             right: lift(right),
@@ -59417,6 +59417,7 @@ fn lift_point_get_merge_join(
             on,
 
             explain_meta: ExplainMeta {
+                info: join_info,
                 join_est: est_rows,
                 ..Default::default()
             },

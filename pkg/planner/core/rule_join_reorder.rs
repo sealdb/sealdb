@@ -61,7 +61,6 @@ pub fn reorder_hash_join_with_row_sizes(
         return PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp,
             // Outer joins keep the (from, join) operand order TiDB prints.
             on: super::planbuilder::orient_eq_conjuncts(&on, &left_table, &right_table),
@@ -83,7 +82,6 @@ pub fn reorder_hash_join_with_row_sizes(
         return PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp,
             left: Box::new(left),
             right: Box::new(right),
@@ -123,7 +121,6 @@ pub fn reorder_hash_join_with_row_sizes(
         PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp,
             left: Box::new(right),
             right: Box::new(left),
@@ -140,7 +137,6 @@ pub fn reorder_hash_join_with_row_sizes(
         PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
-            join_info: None,
             tp,
             left: Box::new(left),
             right: Box::new(right),
