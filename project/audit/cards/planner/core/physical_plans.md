@@ -203,3 +203,9 @@
 - `ExplainMeta` 新增 `cop_selection_info: Option<String>`，承载 shaped reader 的 EXPLAIN-only cop Selection 文案；原 `bytes_info(...)` 写入 `TableReader`/`IndexReader.pushed` 的 5 处 shaped 构造点全部改为侧车字段且 `pushed: None`。
 - 删除 `pkg/planner/core/explain_marker.rs` 及 `mod.rs` 模块声明；`bytes_info`/`pushed_is_bytes_info`/`bytes_marker`/`is_explain_marker`/`is_reader_marker` 全部移除，`pushed` 仅保留真实可求值行谓词。
 - 验证：fmt/clippy、单元测试（70/30/139）、`PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
+
+### 第四批 q：`Selection.filter_info` 迁入 `ExplainMeta.info`（2026-12-31）
+
+- `Selection` 删除展示字段 `filter_info: Option<String>`，新增 `#[serde(skip)] explain_meta: ExplainMeta`；预渲染过滤文案改由 `explain_meta.info` 承载，`Serialize` 不再暴露该字段。
+- 全部 Selection 构造/重建/透传点（`planbuilder`、`rule_semi_join`、`rule_predicate_push_down`、`rule_having_push_down`、`rule_join_reorder` 测试夹具、`plan_overrides.rs`）改为写入 `ExplainMeta::default()` 或透传 `explain_meta`；`explain.rs` 渲染与 `set_filter_est` 改读/克隆侧车。
+- 验证：fmt/clippy、单元测试（70/30/139）、`PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。

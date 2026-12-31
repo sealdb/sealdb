@@ -651,11 +651,11 @@ pub enum PhysicalPlan {
         child: Box<PhysicalPlan>,
         #[serde(skip)]
         filter: ExprNode,
-        /// Pre-rendered EXPLAIN-only filter text when the alias/workspace
-        /// scope is only alive while planning (ADR-0014, AU-004 / AU-028).
-        /// Display-only metadata: executors evaluate `filter`, never this text.
+        /// Structured EXPLAIN-only metadata (ADR-0014): `info` carries the
+        /// pre-rendered filter text when the alias/workspace scope is only
+        /// alive while planning. Executors evaluate `filter`, never this text.
         #[serde(skip)]
-        filter_info: Option<String>,
+        explain_meta: ExplainMeta,
         /// TiDB stats-derived cardinality of the residual filter. Filled by the
         /// planner when the child is a point get and the table has statistics
         /// (`cardinality.Selectivity`); EXPLAIN falls back to its pseudo

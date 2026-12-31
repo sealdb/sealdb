@@ -70,9 +70,9 @@ pub fn rewrite_semi_join_ctx(
             child,
             filter,
             est_rows,
-            filter_info,
+            explain_meta,
         } => PhysicalPlan::Selection {
-            filter_info,
+            explain_meta,
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
             filter,
             est_rows,
@@ -1125,7 +1125,7 @@ fn wrap_leftover(plan: PhysicalPlan, leftover: Vec<ExprNode>) -> PhysicalPlan {
         }
     } else {
         PhysicalPlan::Selection {
-            filter_info: None,
+            explain_meta: ExplainMeta::default(),
             child: Box::new(plan),
             filter,
             est_rows: None,
@@ -1251,7 +1251,10 @@ fn rewrite_or_in_left_outer_semi(
     // the semi join's cardinality.
     let selection_est = super::explain::est_rows(&join) * 0.8;
     let selection = PhysicalPlan::Selection {
-        filter_info: Some(sel_info),
+        explain_meta: ExplainMeta {
+            info: Some(sel_info),
+            ..Default::default()
+        },
         child: Box::new(join),
         filter: executable_filter,
         est_rows: Some(selection_est),
@@ -1445,7 +1448,7 @@ fn build_recursive_all_probe(
             explain_meta: ExplainMeta::default(),
             exprs: vec![format!("{schema}.{}.{seed_col}", seed_from.name)],
             child: Box::new(PhysicalPlan::Selection {
-                filter_info: None,
+                explain_meta: ExplainMeta::default(),
                 child: Box::new(PhysicalPlan::table_reader(
                     seed_from.name.clone(),
                     Vec::new(),
@@ -1579,7 +1582,7 @@ fn build_recursive_arm_plan(
     }
     let child = if let Some(sel) = &rec.selection {
         PhysicalPlan::Selection {
-            filter_info: None,
+            explain_meta: ExplainMeta::default(),
             child: Box::new(scan),
             filter: sel.clone(),
             est_rows: None,
@@ -1629,7 +1632,7 @@ fn no_decorrelate_exists_apply(
     }
     let probe = match &query.selection {
         Some(sel) => PhysicalPlan::Selection {
-            filter_info: None,
+            explain_meta: ExplainMeta::default(),
             child: Box::new(PhysicalPlan::table_reader(from.name.clone(), Vec::new())),
             filter: sel.clone(),
             est_rows: None,
@@ -1679,7 +1682,7 @@ fn recursive_exists_cte_apply(
             explain_meta: ExplainMeta::default(),
             exprs: vec![format!("{schema}.{}.{seed_col}", seed_from.name)],
             child: Box::new(PhysicalPlan::Selection {
-                filter_info: None,
+                explain_meta: ExplainMeta::default(),
                 child: Box::new(PhysicalPlan::table_reader(
                     seed_from.name.clone(),
                     Vec::new(),
@@ -1715,7 +1718,7 @@ fn recursive_exists_cte_apply(
     let probe = match &query.selection {
         Some(sel) => PhysicalPlan::Limit {
             child: Box::new(PhysicalPlan::Selection {
-                filter_info: None,
+                explain_meta: ExplainMeta::default(),
                 child: Box::new(cte_plan),
                 filter: sel.clone(),
                 est_rows: None,
@@ -3042,9 +3045,9 @@ fn with_scan_count(plan: PhysicalPlan, count: Option<f64>) -> PhysicalPlan {
             child,
             filter,
             est_rows,
-            filter_info,
+            explain_meta,
         } => P::Selection {
-            filter_info,
+            explain_meta,
             child: Box::new(with_scan_count(*child, count)),
             filter,
             est_rows,
@@ -3077,7 +3080,7 @@ fn build_spec(
     let mut right = inner_table_reader(inner, inner_filter.as_ref(), is, current_db);
     if let Some(filter) = inner_filter {
         right = PhysicalPlan::Selection {
-            filter_info: None,
+            explain_meta: ExplainMeta::default(),
             child: Box::new(right),
             filter,
             est_rows: None,
@@ -3167,7 +3170,7 @@ fn push_isnull_filter(plan: PhysicalPlan, filter: ExprNode) -> PhysicalPlan {
             },
         },
         other => PhysicalPlan::Selection {
-            filter_info: None,
+            explain_meta: ExplainMeta::default(),
             child: Box::new(other),
             filter,
             est_rows: None,
@@ -3569,9 +3572,9 @@ pub fn rewrite_semi_join_agg(
             child,
             filter,
             est_rows,
-            filter_info,
+            explain_meta,
         } => PhysicalPlan::Selection {
-            filter_info,
+            explain_meta,
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
             filter,
             est_rows,

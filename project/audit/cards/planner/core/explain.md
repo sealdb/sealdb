@@ -171,3 +171,7 @@
 
 - 删除 `pushed_is_bytes_info`/`bytes_marker`；`explain_selection_info_on`/`explain_pushed_filter` 不再把 `Datum::Bytes` 当作 EXPLAIN 文本覆写。
 - `reader_pins_global_partition` 去掉 `pushed` 形参；TableReader/IndexReader 的 cop Selection 渲染、DOT、基数与 `est_rows` 改读 `explain_meta.cop_selection_info`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 q）
+
+- `node_meta` 的 Selection 渲染改读 `explain_meta.info.as_deref()`；`set_filter_est` 重建 Selection 时克隆完整 `explain_meta`，不再访问已移除的 `filter_info`。

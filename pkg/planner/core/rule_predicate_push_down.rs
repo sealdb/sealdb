@@ -53,7 +53,7 @@ pub fn predicate_push_down_with_aliases(
             }
         } else {
             PhysicalPlan::Selection {
-                filter_info: None,
+                explain_meta: ExplainMeta::default(),
                 child: Box::new(plan),
                 filter,
                 est_rows: Some(est_rows),
@@ -156,9 +156,9 @@ fn push_into(
             child,
             filter,
             est_rows,
-            filter_info,
+            explain_meta,
         } if matches!(child.as_ref(), PhysicalPlan::IndexMerge { .. }) => PhysicalPlan::Selection {
-            filter_info,
+            explain_meta,
             child,
             filter,
             est_rows,
@@ -1409,9 +1409,9 @@ fn push_into(
                     child,
                     filter,
                     est_rows,
-                    filter_info,
+                    explain_meta,
                 } => PhysicalPlan::Selection {
-                    filter_info,
+                    explain_meta,
                     child: Box::new(PhysicalPlan::ShuffleReceiver { child }),
                     filter,
                     est_rows,
@@ -1434,9 +1434,9 @@ fn push_into(
                     child,
                     filter,
                     est_rows,
-                    filter_info,
+                    explain_meta: selection_meta,
                 } => PhysicalPlan::Selection {
-                    filter_info,
+                    explain_meta: selection_meta,
                     child: Box::new(PhysicalPlan::Shuffle {
                         explain_meta,
                         child,
@@ -3265,7 +3265,7 @@ fn wrap_residual(plan: PhysicalPlan, residual: Vec<ExprNode>) -> PhysicalPlan {
             })
             .then(|| super::explain::est_rows(&plan) * 0.8);
         PhysicalPlan::Selection {
-            filter_info: None,
+            explain_meta: ExplainMeta::default(),
             child: Box::new(plan),
             filter,
             est_rows,

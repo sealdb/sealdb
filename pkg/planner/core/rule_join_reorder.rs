@@ -446,7 +446,7 @@ mod tests {
         // A probe side that is not a base-table scan (here a `Selection`) needs
         // the hint path's inner-plan handling.
         let filtered_probe = PhysicalPlan::Selection {
-            filter_info: None,
+            explain_meta: Default::default(),
             child: Box::new(PhysicalPlan::table_reader("dt", Vec::new())),
             filter: sealdb_parser::ast::ExprNode::Value(
                 sealdb_parser::ast::expressions::ValueExpr {

@@ -349,3 +349,12 @@
 - `tests/integrationtest/src/fixtures/plan_overrides.rs`：删除 `bytes_info`，shaped `TableReader`/`IndexReader` 夹具改用 `cop_selection_info`。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sealdb-planner`/`sealdb-executor`/`sealdb-session` 单测（70/30/139）、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
 - **未完成（保持 open）**：`PhysicalPlan` 残余展示字段（如 `Selection.filter_info`）、AU-013② 执行器重推索引范围。
+
+## 实现结果（2026-12-31，第四批 q：`Selection.filter_info` 迁入 `ExplainMeta.info`）
+
+- `pkg/planner/core/physical_plans.rs`：`Selection` 删除展示字段 `filter_info: Option<String>`，新增 `#[serde(skip)] explain_meta: ExplainMeta`；预渲染过滤文案改由 `explain_meta.info` 承载，`Serialize` 不再暴露该展示字段，执行器仍只消费可执行 `filter` 谓词。
+- `pkg/planner/core/explain.rs`：`node_meta` 的 Selection 渲染改读 `explain_meta.info.as_deref()`；`set_filter_est` 重建 Selection 时克隆完整 `explain_meta`。
+- `pkg/planner/core/planbuilder.rs`、`rule_semi_join.rs`、`rule_predicate_push_down.rs`、`rule_having_push_down.rs`、`rule_join_reorder.rs`：全部 Selection 构造与规则重建点写入或透传 `explain_meta`（`filter_info: None` → `ExplainMeta::default()`，透传点整体保留侧车；`rule_predicate_push_down` 的 Shuffle 分支将内层 Selection 绑定重命名为 `selection_meta` 以免与 Shuffle 自身 `explain_meta` 冲突）。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：shaped `Selection` 夹具同步改为 `explain_meta: ExplainMeta::default()`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sealdb-planner`/`sealdb-executor`/`sealdb-session` 单测（70/30/139）、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
+- **未完成（保持 open）**：`Selection.est_rows` 等其他残余展示/统计字段、`PhysicalPlan` 残余展示字段、AU-013② 执行器重推索引范围。

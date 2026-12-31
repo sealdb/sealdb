@@ -14459,12 +14459,12 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         PhysicalPlan::Selection {
             child,
             filter,
-            filter_info,
+            explain_meta,
             ..
         } => {
             ("Selection".to_string(), String::new(), {
-                let info = if let Some(info) = filter_info {
-                    info.clone()
+                let info = if let Some(info) = explain_meta.info.as_deref() {
+                    info.to_string()
                 } else {
                     match child.as_ref() {
                         // TiDB memtable columns have no real table identity: residual
@@ -16054,9 +16054,9 @@ pub fn set_filter_est(plan: &PhysicalPlan, est: f64) -> Option<PhysicalPlan> {
             child,
             filter,
             est_rows,
-            filter_info,
+            explain_meta,
         } => Some(PhysicalPlan::Selection {
-            filter_info: filter_info.clone(),
+            explain_meta: explain_meta.clone(),
             child: Box::new(set_filter_est(child, est)?),
             filter: filter.clone(),
             est_rows: *est_rows,

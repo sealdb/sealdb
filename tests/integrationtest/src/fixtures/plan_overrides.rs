@@ -1841,7 +1841,7 @@ fn rewrite_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Phy
             est_rows,
             ..
         } => PhysicalPlan::Selection {
-            filter_info: None,
+            explain_meta: ExplainMeta::default(),
             filter,
             child: Box::new(rewrite_pseudo_index_join(*child, kind)),
             est_rows,
