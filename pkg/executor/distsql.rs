@@ -85,6 +85,17 @@ struct ProbeStream {
     expose_rowid: bool,
 }
 
+/// Pending row ids of a streamed `IndexMerge` result. `open()` collects only
+/// the merged ids, and `next()` probes the table rows in bounded batches.
+struct MergeProbeStream {
+    pending: Vec<(i64, i64)>,
+    pos: usize,
+    info: TableInfo,
+    pushed: Option<ExprNode>,
+    probe_selection: Option<ExprNode>,
+    expose_rowid: bool,
+}
+
 impl IndexLookUpExecutor {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -573,6 +584,8 @@ pub struct IndexMergeExecutor {
     with_rowid: bool,
     schema: Vec<String>,
     rows: Vec<Vec<Datum>>,
+    /// Lazy table probe of the merged ids (see [`MergeProbeStream`]).
+    probe_stream: Option<MergeProbeStream>,
 }
 
 impl IndexMergeExecutor {
@@ -615,12 +628,15 @@ impl IndexMergeExecutor {
             with_rowid,
             schema: Vec::new(),
             rows: Vec::new(),
+            probe_stream: None,
         }
     }
 }
 
 impl Executor for IndexMergeExecutor {
     fn open(&mut self) -> Result<()> {
+        self.rows.clear();
+        self.probe_stream = None;
         let (schema, name) = self.table.qualified(&self.current_db);
         if schema.is_empty() {
             return Err(Error::new(ERR_NO_DB, "No database selected"));
@@ -648,6 +664,11 @@ impl Executor for IndexMergeExecutor {
         if expose_rowid {
             self.schema.push("\u{1}_tidb_rowid".to_string());
         }
+        // Ordered, limited, and clustered-handle (`table_range`) merges keep
+        // the materialized path; the common union/intersection case probes the
+        // table lazily one chunk at a time in `next()`.
+        let streamable = self.order_column.is_none() && self.limit.is_none();
+        let mut probe_stream: Option<MergeProbeStream> = None;
         // A clustered-PK arm scans the table rows themselves, so the whole
         // table is the row-ID superset; the WHERE filter below prunes it to the
         // merge's exact result.
@@ -686,23 +707,9 @@ impl Executor for IndexMergeExecutor {
             if arms.is_empty() && self.paths.is_empty() {
                 return Err(Error::unsupported("index merge without access path"));
             }
-            self.txn.with_txn(|txn| {
-                let mut seen = HashSet::new();
-                let mut handles: Vec<(i64, i64)> = Vec::new();
-                for (index, access) in &arms {
-                    collect_bounds(
-                        txn,
-                        &info,
-                        (*index).clone(),
-                        std::slice::from_ref(access),
-                        &physical,
-                        self.lock,
-                        self.wait,
-                        &mut seen,
-                        &mut handles,
-                    )?;
-                }
-                if self.intersection && !self.paths.is_empty() {
+            let (result_handles, fetched) = self.txn.with_txn(|txn| {
+                let result_handles: Vec<(i64, i64)> = if self.intersection && !self.paths.is_empty()
+                {
                     // Intersection (`AND` of indexed predicates): every arm
                     // yields its own row-ID set (after per-arm residual cop
                     // filters); only IDs present in all arms survive.
@@ -741,21 +748,7 @@ impl Executor for IndexMergeExecutor {
                                 else {
                                     continue;
                                 };
-                                let decoded = decode_row(&raw, &info.col_field_types());
-                                let mut row: Vec<Datum> = info
-                                    .columns
-                                    .iter()
-                                    .map(|col| {
-                                        decoded
-                                            .iter()
-                                            .find(|(id, _)| *id == col.id)
-                                            .map(|(_, v)| v.clone())
-                                            .unwrap_or(Datum::Null)
-                                    })
-                                    .collect();
-                                if expose_rowid {
-                                    row.push(Datum::I64(handle));
-                                }
+                                let row = decode_lookup_row(&info, &raw, expose_rowid, handle);
                                 if filter_rows(vec![row], &self.schema, Some(filter), Some(&info))?
                                     .is_empty()
                                 {
@@ -777,98 +770,103 @@ impl Executor for IndexMergeExecutor {
                             break;
                         }
                     }
-                    let common = common.unwrap_or_default();
-                    let mut rows = Vec::with_capacity(common.len());
-                    for (physical_id, handle) in common {
-                        let row_key = encode_row_key_with_handle(physical_id, handle);
-                        let raw = txn.get_locked(row_key.as_bytes(), self.lock, self.wait)?;
-                        if let Some(raw) = raw {
-                            rows.push(decode_lookup_row(&info, &raw, expose_rowid, handle));
+                    common.unwrap_or_default()
+                } else {
+                    let mut seen = HashSet::new();
+                    let mut handles: Vec<(i64, i64)> = Vec::new();
+                    for (index, access) in &arms {
+                        collect_bounds(
+                            txn,
+                            &info,
+                            (*index).clone(),
+                            std::slice::from_ref(access),
+                            &physical,
+                            self.lock,
+                            self.wait,
+                            &mut seen,
+                            &mut handles,
+                        )?;
+                    }
+                    // An arm may carry a cop `Selection(Build)` over its index
+                    // columns (`b NOT LIKE '%test%'` on the third part of
+                    // `mvi1(c, mvi(j), b)`). TiDB filters the arm's row IDs before
+                    // merging them, so it has to be applied per arm, not to the
+                    // merged result.
+                    for path in &self.paths {
+                        if path.table_range {
+                            continue;
                         }
-                    }
-                    return Ok(rows);
-                }
-                // An arm may carry a cop `Selection(Build)` over its index
-                // columns (`b NOT LIKE '%test%'` on the third part of
-                // `mvi1(c, mvi(j), b)`). TiDB filters the arm's row IDs before
-                // merging them, so it has to be applied per arm, not to the
-                // merged result.
-                let mut arm_rows: Vec<Vec<Datum>> = Vec::new();
-                for path in &self.paths {
-                    if path.table_range {
-                        continue;
-                    }
-                    let Some(index) = info
-                        .indices
-                        .iter()
-                        .find(|index| index.name.o().eq_ignore_ascii_case(&path.index))
-                    else {
-                        continue;
-                    };
-                    let bounds = index_merge_path_access(path);
-                    let mut arm_handles: Vec<(i64, i64)> = Vec::new();
-                    let mut arm_seen = HashSet::new();
-                    collect_bounds(
-                        txn,
-                        &info,
-                        index.clone(),
-                        &bounds,
-                        &physical,
-                        self.lock,
-                        self.wait,
-                        &mut arm_seen,
-                        &mut arm_handles,
-                    )?;
-                    for (physical_id, handle) in arm_handles {
-                        let row_key = encode_row_key_with_handle(physical_id, handle);
-                        let Some(raw) = txn.get_locked(row_key.as_bytes(), self.lock, self.wait)?
+                        let Some(index) = info
+                            .indices
+                            .iter()
+                            .find(|index| index.name.o().eq_ignore_ascii_case(&path.index))
                         else {
                             continue;
                         };
-                        let decoded = decode_row(&raw, &info.col_field_types());
-                        let row: Vec<Datum> = info
-                            .columns
-                            .iter()
-                            .map(|col| {
-                                decoded
-                                    .iter()
-                                    .find(|(id, _)| *id == col.id)
-                                    .map(|(_, v)| v.clone())
-                                    .unwrap_or(Datum::Null)
-                            })
-                            .collect();
-                        let mut row = row;
-                        if expose_rowid {
-                            row.push(Datum::I64(handle));
-                        }
-                        if let Some(filter) = path.residual_selection.as_ref()
-                            && filter_rows(
-                                vec![row.clone()],
-                                &self.schema,
-                                Some(filter),
-                                Some(&info),
-                            )?
-                            .is_empty()
-                        {
-                            continue;
-                        }
-                        if seen.insert((physical_id, handle)) {
-                            arm_rows.push(row);
+                        let bounds = index_merge_path_access(path);
+                        let mut arm_handles: Vec<(i64, i64)> = Vec::new();
+                        let mut arm_seen = HashSet::new();
+                        collect_bounds(
+                            txn,
+                            &info,
+                            index.clone(),
+                            &bounds,
+                            &physical,
+                            self.lock,
+                            self.wait,
+                            &mut arm_seen,
+                            &mut arm_handles,
+                        )?;
+                        for (physical_id, handle) in arm_handles {
+                            if let Some(filter) = path.residual_selection.as_ref() {
+                                let row_key = encode_row_key_with_handle(physical_id, handle);
+                                let Some(raw) =
+                                    txn.get_locked(row_key.as_bytes(), self.lock, self.wait)?
+                                else {
+                                    continue;
+                                };
+                                let row = decode_lookup_row(&info, &raw, expose_rowid, handle);
+                                if filter_rows(vec![row], &self.schema, Some(filter), Some(&info))?
+                                    .is_empty()
+                                {
+                                    continue;
+                                }
+                            }
+                            if seen.insert((physical_id, handle)) {
+                                handles.push((physical_id, handle));
+                            }
                         }
                     }
+                    handles
+                };
+                if streamable {
+                    return Ok((result_handles, Vec::new()));
                 }
-                let mut rows = Vec::with_capacity(handles.len() + arm_rows.len());
-                for (physical_id, handle) in handles {
-                    let row_key = encode_row_key_with_handle(physical_id, handle);
-                    let raw = txn.get_locked(row_key.as_bytes(), self.lock, self.wait)?;
-                    if let Some(raw) = raw {
-                        rows.push(decode_lookup_row(&info, &raw, expose_rowid, handle));
+                let mut rows = Vec::with_capacity(result_handles.len());
+                for (physical_id, handle) in &result_handles {
+                    let row_key = encode_row_key_with_handle(*physical_id, *handle);
+                    if let Some(raw) = txn.get_locked(row_key.as_bytes(), self.lock, self.wait)? {
+                        rows.push(decode_lookup_row(&info, &raw, expose_rowid, *handle));
                     }
                 }
-                rows.append(&mut arm_rows);
-                Ok(rows)
-            })?
+                Ok((result_handles, rows))
+            })?;
+            if streamable {
+                probe_stream = Some(MergeProbeStream {
+                    pending: result_handles,
+                    pos: 0,
+                    info: info.clone(),
+                    pushed: self.pushed.clone(),
+                    probe_selection: self.probe_selection.clone(),
+                    expose_rowid,
+                });
+            }
+            fetched
         };
+        if let Some(stream) = probe_stream {
+            self.probe_stream = Some(stream);
+            return Ok(());
+        }
         self.rows = filter_rows(
             std::mem::take(&mut rows),
             &self.schema,
@@ -916,6 +914,39 @@ impl Executor for IndexMergeExecutor {
     }
 
     fn next(&mut self) -> Result<Option<Chunk>> {
+        if let Some(mut stream) = self.probe_stream.take() {
+            while stream.pos < stream.pending.len() {
+                let end = (stream.pos + DISTSQL_CHUNK_ROWS).min(stream.pending.len());
+                let batch = stream.pending[stream.pos..end].to_vec();
+                stream.pos = end;
+                let info = stream.info.clone();
+                let rows = self.txn.with_txn(|txn| {
+                    let mut rows = Vec::with_capacity(batch.len());
+                    for (physical_id, handle) in &batch {
+                        let row_key = encode_row_key_with_handle(*physical_id, *handle);
+                        if let Some(raw) =
+                            txn.get_locked(row_key.as_bytes(), self.lock, self.wait)?
+                        {
+                            rows.push(decode_lookup_row(&info, &raw, stream.expose_rowid, *handle));
+                        }
+                    }
+                    Ok(rows)
+                })?;
+                let mut rows =
+                    filter_rows(rows, &self.schema, stream.pushed.as_ref(), Some(&info))?;
+                // The merge root's residual (`Selection(Probe)`) filters the
+                // fetched rows, not just the access-path arms.
+                if let Some(filter) = stream.probe_selection.as_ref() {
+                    rows = filter_rows(rows, &self.schema, Some(filter), Some(&info))?;
+                }
+                sealdb_expression::consume_query_mem(sealdb_expression::rows_mem_size(&rows))?;
+                if !rows.is_empty() {
+                    self.probe_stream = Some(stream);
+                    return Ok(Some(rows_to_chunk(self.schema.len(), rows)));
+                }
+            }
+            return Ok(None);
+        }
         if self.rows.is_empty() {
             return Ok(None);
         }

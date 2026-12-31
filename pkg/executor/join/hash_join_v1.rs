@@ -5,10 +5,11 @@
 // Execution model: equality joins materialize only the build (hashed) side
 // and stream the probe side chunk by chunk, emitting one output chunk per
 // probe chunk (plus a trailing unmatched-build chunk for outer joins whose
-// preserved side is the build). A spilled join partitions both sides once and
-// falls back to materialized probe. CROSS JOIN and non-equality ON still
-// materialize both sides. Not implemented: full outer, merge/index join
-// executors, recursive multi-round spill, parallel probe workers.
+// preserved side is the build). A spilled join recursively partitions both
+// sides by join key until each partition fits under the memory limit (up to
+// four rounds) and falls back to materialized probe. CROSS JOIN and
+// non-equality ON still materialize both sides. Not implemented: full outer,
+// merge/index join executors, parallel probe workers.
 use crate::internal::exec::Executor;
 use crate::join::hash_join_spill::{partition_count, partition_rows};
 use sealdb_errno::{ERR_BAD_FIELD, Error, Result};
@@ -335,8 +336,10 @@ impl HashJoinV1Exec {
         Ok(())
     }
 
-    /// Single-round spill fallback: partition both sides and join partition by
-    /// partition, then coalesce USING columns.
+    /// Spill fallback: partition both sides by join key and join partition by
+    /// partition, recursively re-partitioning any partition that still exceeds
+    /// `mem_limit` (up to [`MAX_HASH_JOIN_SPILL_ROUNDS`] rounds), then coalesce
+    /// USING columns.
     #[allow(clippy::too_many_arguments)]
     fn spilled_join(
         &mut self,
@@ -355,33 +358,21 @@ impl HashJoinV1Exec {
         coalesce_right: bool,
         build_left: bool,
     ) -> Result<()> {
-        let mut left_parts =
-            partition_rows(left_rows.to_vec(), left_schema, left_key, partition_count())?;
-        let mut right_parts = partition_rows(
+        self.rows = join_spilled_partition(
+            self.join.tp,
+            left_rows.to_vec(),
             right_rows.to_vec(),
+            left_schema,
             right_schema,
+            left_key,
             right_key,
-            partition_count(),
+            residual,
+            left_width,
+            right_width,
+            build_left,
+            self.mem_limit,
+            MAX_HASH_JOIN_SPILL_ROUNDS,
         )?;
-        let mut out = Vec::new();
-        for (left_part, right_part) in left_parts.iter_mut().zip(right_parts.iter_mut()) {
-            let part_left = left_part.read_all()?;
-            let part_right = right_part.read_all()?;
-            out.extend(probe_join(
-                self.join.tp,
-                &part_left,
-                &part_right,
-                left_schema,
-                right_schema,
-                left_key,
-                right_key,
-                residual,
-                left_width,
-                right_width,
-                build_left,
-            )?);
-        }
-        self.rows = out;
         if self.coalesce_using && !self.join.using_cols.is_empty() {
             self.rows = if coalesce_right {
                 project_using_rows_right(
@@ -403,6 +394,121 @@ impl HashJoinV1Exec {
         }
         Ok(())
     }
+}
+
+/// Maximum recursive partition rounds for a spilled hash join (mirrors the
+/// aggregate spill recursion bound).
+const MAX_HASH_JOIN_SPILL_ROUNDS: usize = 4;
+
+type SpillPair = (Vec<Vec<Datum>>, Vec<Vec<Datum>>);
+
+/// Join one spilled partition pair, recursively partitioning oversized inputs
+/// until both sides fit under `mem_limit` or the round budget is exhausted. A
+/// partition that all keys hash into stays whole (no progress) and falls back
+/// directly to the in-memory probe join.
+#[allow(clippy::too_many_arguments)]
+fn join_spilled_partition(
+    tp: JoinType,
+    left_rows: Vec<Vec<Datum>>,
+    right_rows: Vec<Vec<Datum>>,
+    left_schema: &[String],
+    right_schema: &[String],
+    left_key: &ExprNode,
+    right_key: &ExprNode,
+    residual: &[&ExprNode],
+    left_width: usize,
+    right_width: usize,
+    build_left: bool,
+    mem_limit: usize,
+    rounds_left: usize,
+) -> Result<Vec<Vec<Datum>>> {
+    let oversized = left_rows.len() >= mem_limit || right_rows.len() >= mem_limit;
+    if !oversized || rounds_left == 0 || left_rows.is_empty() || right_rows.is_empty() {
+        return probe_join(
+            tp,
+            &left_rows,
+            &right_rows,
+            left_schema,
+            right_schema,
+            left_key,
+            right_key,
+            residual,
+            left_width,
+            right_width,
+            build_left,
+        );
+    }
+    let mut left_parts = partition_rows(left_rows, left_schema, left_key, partition_count())?;
+    let mut right_parts = partition_rows(right_rows, right_schema, right_key, partition_count())?;
+    let mut pairs: Vec<SpillPair> = Vec::with_capacity(partition_count());
+    for (left_part, right_part) in left_parts.iter_mut().zip(right_parts.iter_mut()) {
+        pairs.push((left_part.read_all()?, right_part.read_all()?));
+    }
+    let nonempty = pairs
+        .iter()
+        .filter(|(left, right)| !left.is_empty() || !right.is_empty())
+        .count();
+    if nonempty <= 1 {
+        // No partition split: all rows hash to one bucket, so further rounds
+        // cannot reduce the working set.
+        let (left, right) = pairs
+            .into_iter()
+            .find(|(left, right)| !left.is_empty() || !right.is_empty())
+            .unwrap_or_default();
+        return probe_join(
+            tp,
+            &left,
+            &right,
+            left_schema,
+            right_schema,
+            left_key,
+            right_key,
+            residual,
+            left_width,
+            right_width,
+            build_left,
+        );
+    }
+    let mut out = Vec::new();
+    for (left, right) in pairs {
+        if left.is_empty() && right.is_empty() {
+            continue;
+        }
+        if left.is_empty() || right.is_empty() {
+            // No key can match across an empty side; outer joins still need to
+            // null-pad the preserved side.
+            out.extend(probe_join(
+                tp,
+                &left,
+                &right,
+                left_schema,
+                right_schema,
+                left_key,
+                right_key,
+                residual,
+                left_width,
+                right_width,
+                build_left,
+            )?);
+            continue;
+        }
+        out.extend(join_spilled_partition(
+            tp,
+            left,
+            right,
+            left_schema,
+            right_schema,
+            left_key,
+            right_key,
+            residual,
+            left_width,
+            right_width,
+            build_left,
+            mem_limit,
+            rounds_left - 1,
+        )?);
+    }
+    Ok(out)
 }
 
 impl Executor for HashJoinV1Exec {
@@ -2467,6 +2573,64 @@ mod tests {
         spilled_out.sort_by(|a, b| a[0].compare(&b[0]));
         assert_eq!(mem_out, spilled_out);
         assert_eq!(mem_out.len(), 2);
+    }
+
+    #[test]
+    fn test_hash_join_recursive_spill_with_duplicates() {
+        let left_rows = (0..40)
+            .map(|i| {
+                vec![
+                    Datum::I64(i % 5),
+                    Datum::Bytes(format!("l{i}").into_bytes()),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let right_rows = (0..40)
+            .map(|i| {
+                vec![
+                    Datum::I64(i % 5),
+                    Datum::Bytes(format!("r{i}").into_bytes()),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let left_schema = vec!["id".to_string(), "name".to_string()];
+        let right_schema = vec!["id".to_string(), "tag".to_string()];
+        let collect = |mut join: HashJoinV1Exec| {
+            join.open().unwrap();
+            let mut rows = Vec::new();
+            while let Some(chunk) = join.next().unwrap() {
+                for i in 0..chunk.num_rows() {
+                    rows.push(chunk.get_row(i));
+                }
+            }
+            rows
+        };
+        let mut mem = collect(
+            HashJoinV1Exec::new(
+                inner_join(),
+                Box::new(VecExec::new(left_schema.clone(), left_rows.clone())),
+                Box::new(VecExec::new(right_schema.clone(), right_rows.clone())),
+            )
+            .with_mem_limit(usize::MAX),
+        );
+        let mut spilled = HashJoinV1Exec::new(
+            inner_join(),
+            Box::new(VecExec::new(left_schema, left_rows)),
+            Box::new(VecExec::new(right_schema, right_rows)),
+        )
+        .with_mem_limit(5);
+        spilled.open().unwrap();
+        assert!(spilled.spilled());
+        let mut spilled_rows = Vec::new();
+        while let Some(chunk) = spilled.next().unwrap() {
+            for i in 0..chunk.num_rows() {
+                spilled_rows.push(chunk.get_row(i));
+            }
+        }
+        mem.sort_by_key(|row| format!("{row:?}"));
+        spilled_rows.sort_by_key(|row| format!("{row:?}"));
+        assert_eq!(mem.len(), 5 * 8 * 8);
+        assert_eq!(mem, spilled_rows);
     }
 
     fn join_of(tp: JoinType) -> Join {

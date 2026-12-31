@@ -77,4 +77,12 @@
 - 非 clustered-handle 路径：逐 partial path 独立扫描索引（新增 `index_merge_path_access` 统一 `seek`/`ranges` 访问），对每个 arm 应用其 `residual_selection`，然后对所有 arm 的 `(physical_id, handle)` 集合求交，仅对交集行回表；空交集提前终止。
 - 含 clustered-handle arm（`table_range`）的 intersection：直接扫描表并按完整语句谓词过滤（该 arm 的精确 handle 集合与更强索引 arm 的交集不变），不再 union 各 arm。
 - 交集结果仍经过既有 pushed/probe 过滤与 `order_column`/`limit` 后处理；新增 `session::tests::test_index_merge_intersection_results` 覆盖普通双索引交集、空交集、ORDER BY/LIMIT、clustered-handle arm 交集与附加非索引谓词。
-- **残余（保持 `open`）**：仍无并行 worker；IndexMerge 交集结果仍全量物化后按 1,024 行分批产出 Chunk。
+- **残余（保持 `open`）**：仍无并行 worker；有序/带嵌入 limit/`table_range` arm 的 IndexMerge 仍走物化面，普通 union/intersection 已流式回表（见 §8）。
+
+## 8. 修复记录（2027-01-01，AU-014 部分：IndexMerge 流式回表）
+
+- `IndexMergeExecutor` 新增 `MergeProbeStream`：非 `table_range` 的普通 union/intersection 在 `open()` 只收集合并后的 `(physical_id, handle)` 列表，`next()` 按 `DISTSQL_CHUNK_ROWS=1024` 分批回表、逐 batch 应用 `pushed` 与 `probe_selection` 过滤并按 `tidb_mem_quota_query` 计费，不再把全部结果行常驻 `Vec<Vec<Datum>>`。
+- 每个 partial path 的 `residual_selection` 仍在收集 handle 阶段按 arm 过滤（union 保留任一 arm 接受的行，intersection 要求所有 arm 接受）；`residual_selection` 提前过滤复用 `decode_lookup_row`，删除手写列解码循环。
+- 有序（`order_column`）、带嵌入 `limit` 以及含 clustered-handle `table_range` arm 的合并保留既有物化路径，语义与排序/截断顺序不变；`open()` 每次重置 `rows`/`probe_stream`。
+- 新增 `session::tests::test_index_merge_streams_probe_rows`：1,500 行双索引 OR union 跨多个 1,024 行 batch 回表（验证完整集合）以及外层 `ORDER BY … LIMIT` 结果。
+- **残余**：仍无 Build/Probe 并行 worker；覆盖索引、`keep order`、GLOBAL index `merge_order`、`order_by` 排序与 common-handle 排序路径仍全量物化；表达式索引/损失性 collation 键降级回表但保留 `IndexReader` 计划形状；执行去重 range 与 EXPLAIN 文本刻意分叉。

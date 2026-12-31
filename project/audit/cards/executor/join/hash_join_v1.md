@@ -61,9 +61,15 @@
 - **保留的物化回退**：`CROSS JOIN` / 非等值 ON（`probe_cross_tracked`、`probe_outer_non_equi`、`probe_semi_anti_non_equi`）、外连接 `build_left=None`（需要两侧行数比较以对齐 TiDB build 方向与行序）以及 build 侧行数超过 `mem_limit` 的 spill 回退（`spilled_join` 单轮 16 分区）。
 - **清理**：删除 `probe_semi` 的 `SEALDB_DBG_JOIN` 热路径 env 读取与 stderr 调试；删除不再使用的 `probe_anti_not_in`（流式 `StreamKind::AntiNotIn` 复用 `eval_not_in_pair`）。
 - **测试**：新增 `test_stream_probe_emits_one_chunk_per_probe_chunk`、`test_stream_left_outer_preserved_build_and_tail`、`test_stream_right_outer_null_pads_probe`、`test_stream_semi_and_anti_match_materialized`（`ChunkedExec` 固定大小 chunk 验证 chunk 边界/尾块/行序）。`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --exclude sealdb-integrationtest` 与 `./tests/integrationtest/run-tests.sh -s memory`（`PASS: memory=255 tikv=0 skipped=0`）通过。
-- **仍为 open 的残余**：并行 probe worker / 多轮递归 spill / full outer / 独立 Merge/Index/NL Join 执行器 / 非等值 ON 的 O(n×m)；`with_merge_join` 仍以 HashJoin 模拟 MergeJoin 输出形状；`__NOT_IN__` 哨兵（AU-004）与 `\u{1}` 隐藏 USING 列仍待计划层/执行层边界重构处理。
+- **仍为 open 的残余**：并行 probe worker / full outer / 独立 Merge/Index/NL Join 执行器 / 非等值 ON 的 O(n×m)；`with_merge_join` 仍以 HashJoin 模拟 MergeJoin 输出形状；`\u{1}` 隐藏 USING 列仍待计划层/执行层边界重构处理。
 
 ### 修复记录（2026-12-30，ADR-0014 第二批 a）
 
 - `HashJoinV1Exec` 新增 `not_in: bool`（`with_not_in`），`open()` 的 `AntiNotIn` 分流由结构化标志驱动；删除 `is_not_in_marker`/`contains_not_in_marker`/`strip_not_in_marker`/`keep_marker`。`__NOT_IN__` 哨兵不再存在于执行侧。
-- 仍 open：`with_merge_join` 形状模拟、`\u{1}` 隐藏 USING 列、并行 probe/多轮 spill/full outer/独立 Join 执行器。
+- 仍 open：`with_merge_join` 形状模拟、`\u{1}` 隐藏 USING 列、并行 probe/full outer/独立 Join 执行器。
+
+## 7. 修复记录（2027-01-01，AU-030 部分：HashJoin 多轮递归 spill）
+
+- `hash_join_v1.rs`：`spilled_join` 委托新增的 `join_spilled_partition`，按 join key 对双方逐轮再分区（`MAX_HASH_JOIN_SPILL_ROUNDS=4`，与 HashAgg spill 上限一致）；每轮读取分区后若只落在一个非空分区（无进展）或达到轮次上限，直接回落 `probe_join`，避免无效递归；空侧分区不再与另一侧配对递归，直接产出保留侧未匹配行（外连接正确补 NULL）；分区读取与递归均在内存上限约束外完成，`mem_limit` 仍用于判定是否继续分区。
+- 新增单测 `test_hash_join_recursive_spill_with_duplicates`：40×40 行、5 个重复键、`mem_limit=5` 下多轮 spill 输出与内存 HashJoin 多重集一致（320 行）；既有 `test_hash_join_spill_matches_in_memory` 与外连接 spill 测试通过。
+- **仍为 open 的残余**：并行 probe worker、full outer、独立 Merge/Index/NL Join 执行器、非等值 ON 的 O(n×m)、`with_merge_join` 形状模拟与 `\u{1}` 隐藏 USING 列。

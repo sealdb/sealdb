@@ -34380,6 +34380,54 @@ mod tests {
     }
 
     #[test]
+    fn test_index_merge_streams_probe_rows() {
+        let session = Session::new();
+        session
+            .execute_stmt(
+                "CREATE DATABASE db1; \
+                 CREATE TABLE db1.t (id INT, a INT, b INT, INDEX idx_a (a), INDEX idx_b (b))",
+            )
+            .unwrap();
+        let mut sql = String::from("INSERT INTO db1.t VALUES ");
+        for i in 0..1500 {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push_str(&format!("({i}, {i}, {})", 1499 - i));
+        }
+        session.execute_stmt(&sql).unwrap();
+        let result = session
+            .execute_stmt(
+                "SELECT /*+ use_index_merge(t, idx_a, idx_b) */ b \
+                 FROM db1.t WHERE a >= 0 OR b >= 0",
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1500);
+        let mut got: Vec<i64> = result
+            .display_rows()
+            .into_iter()
+            .map(|row| row[0].parse::<i64>().unwrap())
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, (0..1500).collect::<Vec<i64>>());
+        // An outer ORDER BY over a streamed merge still sorts every batch.
+        let ordered = session
+            .execute_stmt(
+                "SELECT /*+ use_index_merge(t, idx_a, idx_b) */ b \
+                 FROM db1.t WHERE a >= 0 OR b >= 0 ORDER BY b LIMIT 3",
+            )
+            .unwrap();
+        assert_eq!(
+            ordered.display_rows(),
+            vec![
+                vec!["0".to_string()],
+                vec!["1".to_string()],
+                vec!["2".to_string()]
+            ]
+        );
+    }
+
+    #[test]
     fn test_explain_n_table_join_reorder_dp() {
         let session = Session::new();
         // Skewed sizes: naive SQL order is big ⋈ mid ⋈ small (left-deep).
