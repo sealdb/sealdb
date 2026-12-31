@@ -199,3 +199,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 w）
 
 - `IndexLookUpReader` 的 pinned-global 判定、EXPLAIN 渲染、DOT 子节点输出与 `est_rows` 分支改读 `explain_meta.selection_info`/`probe_selection_info`/`probe_est`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 x）
+
+- `IndexMerge` 根 Selection 基数、根 estRows 渲染、`est_rows` 分支与 `merge_logical_est` 改读 `explain_meta.index_merge_est`/`probe_est`/`index_merge_logical_est`。

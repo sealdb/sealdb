@@ -129,3 +129,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 v）
 
 - `Selection` 模式匹配与重建点改为透传/读写 `explain_meta.selection_est`，保留半连接行数估算语义。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 x）
+
+- `NOT NULL` 过滤缩放改为修改 `explain_meta.index_merge_est`/`index_merge_logical_est`，去重聚合的 logical input 估算改从侧车读取。

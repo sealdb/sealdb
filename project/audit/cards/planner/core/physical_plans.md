@@ -237,3 +237,7 @@
 ### 第四批 w：`IndexLookUpReader` 展示/统计字段迁入 `ExplainMeta`（2026-12-31）
 
 - `IndexLookUpReader` 移除 `selection_info: Option<String>`、`probe_selection_info: Option<String>`、`probe_est: f64`；`ExplainMeta` 新增同名字段，`Serialize` 不再输出这些字段。构造/重建/估算路径改为读写或整体透传侧车；执行器 `index_fetch` 的 Limit 元数据也从 `explain_meta.selection_info` 读取。
+
+### 第四批 x：`IndexMerge` 估算字段迁入 `ExplainMeta`（2026-12-31）
+
+- `IndexMerge` 移除 `est_rows: Option<f64>`、`probe_est: f64`、`logical_est: Option<f64>`；`ExplainMeta` 新增 `index_merge_est`/`index_merge_logical_est`，复用 `probe_est` 并扩展文档说明；`Serialize` 不再输出这些字段。构造、重建、规则缩放与 EXPLAIN 估算均改读侧车。

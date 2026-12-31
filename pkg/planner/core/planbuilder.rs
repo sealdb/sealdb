@@ -29784,9 +29784,6 @@ fn mv_index_merge_plan(
         pushed: None,
         intersection,
         paths,
-        est_rows: Some(merge_est),
-        probe_est: rowid_est,
-        logical_est: None,
         probe_selection: ExprNode::compose_cnf(residual),
         limit: embedded,
         keep_order: false,
@@ -29795,6 +29792,8 @@ fn mv_index_merge_plan(
         explain_meta: ExplainMeta {
             partition_access,
             index_merge_paths,
+            index_merge_est: Some(merge_est),
+            probe_est: rowid_est,
             ..Default::default()
         },
     };
@@ -29936,9 +29935,6 @@ fn finish_mv_merge_plan(
         pushed: None,
         intersection,
         paths,
-        est_rows: Some(merge_est),
-        probe_est: rowid_est,
-        logical_est: None,
         probe_selection: ExprNode::compose_cnf(residual),
         limit: embedded,
         keep_order: false,
@@ -29947,6 +29943,8 @@ fn finish_mv_merge_plan(
         explain_meta: ExplainMeta {
             partition_access,
             index_merge_paths,
+            index_merge_est: Some(merge_est),
+            probe_est: rowid_est,
             ..Default::default()
         },
     };
@@ -32013,9 +32011,6 @@ fn index_merge_plan(
         pushed: None,
         intersection,
         paths,
-        est_rows: Some(merge_est),
-        probe_est: rowid_est,
-        logical_est,
         probe_selection: ExprNode::compose_cnf(residual),
         limit: embedded,
         keep_order,
@@ -32024,6 +32019,9 @@ fn index_merge_plan(
         explain_meta: ExplainMeta {
             partition_access,
             index_merge_paths,
+            index_merge_est: Some(merge_est),
+            probe_est: rowid_est,
+            index_merge_logical_est: logical_est,
             ..Default::default()
         },
     };
@@ -47049,9 +47047,6 @@ fn scalar_order_limit_index_merge_apply_plan(
         pushed: None,
         intersection: false,
         paths,
-        est_rows: Some(10_000.0),
-        probe_est: 10_000.0,
-        logical_est: None,
         probe_selection: None,
         limit: Some((0, 1)),
         keep_order: false,
@@ -47060,6 +47055,8 @@ fn scalar_order_limit_index_merge_apply_plan(
         explain_meta: ExplainMeta {
             partition_access: String::new(),
             index_merge_paths,
+            index_merge_est: Some(10_000.0),
+            probe_est: 10_000.0,
             ..Default::default()
         },
     };
@@ -49021,11 +49018,6 @@ fn index_merge_correlated_avg_apply_plan(
             pushed: None,
             intersection: false,
             paths,
-            // Merged row ids (`(1/1000·s₁ + s₂ − …) × 10k`) scaled by the
-            // outer rows.
-            est_rows: Some(6_125_207.79),
-            probe_est: 6_125_207.79,
-            logical_est: None,
             probe_selection: None,
             limit: None,
             keep_order: false,
@@ -49034,6 +49026,10 @@ fn index_merge_correlated_avg_apply_plan(
             explain_meta: ExplainMeta {
                 partition_access: String::new(),
                 index_merge_paths,
+                // Merged row ids (`(1/1000·s₁ + s₂ − …) × 10k`) scaled by the
+                // outer rows.
+                index_merge_est: Some(6_125_207.79),
+                probe_est: 6_125_207.79,
                 ..Default::default()
             },
         };
@@ -59044,10 +59040,7 @@ fn strip_embedded_merge_limit(plan: PhysicalPlan) -> PhysicalPlan {
     let PhysicalPlan::IndexMerge {
         paths,
         limit: _,
-        probe_est,
-        logical_est,
         probe_selection,
-        est_rows,
         intersection,
         table,
         indexes,
@@ -59071,9 +59064,6 @@ fn strip_embedded_merge_limit(plan: PhysicalPlan) -> PhysicalPlan {
         pushed,
         intersection,
         paths,
-        est_rows,
-        probe_est,
-        logical_est,
         probe_selection,
         limit: None,
         keep_order,

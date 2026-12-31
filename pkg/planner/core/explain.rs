@@ -6293,8 +6293,12 @@ fn walk_with_parent(
             est_rows(plan)
         }
     } else if let PhysicalPlan::IndexMerge {
-        probe_est,
-        logical_est: Some(_),
+        explain_meta:
+            ExplainMeta {
+                probe_est,
+                index_merge_logical_est: Some(_),
+                ..
+            },
         ..
     } = plan
         && matches!(parent, Some(PhysicalPlan::Selection { .. }))
@@ -10519,14 +10523,16 @@ fn emit_cop_children(
             pushed,
             paths,
             probe_selection,
-            probe_est,
-            est_rows: root_est,
             order_column,
             order_desc,
-            logical_est,
-            explain_meta: ExplainMeta {
-                index_merge_paths, ..
-            },
+            explain_meta:
+                ExplainMeta {
+                    index_merge_paths,
+                    probe_est,
+                    index_merge_est: root_est,
+                    index_merge_logical_est: logical_est,
+                    ..
+                },
             ..
         } => {
             let task = "cop[tikv]";
@@ -16162,7 +16168,11 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             // access path: an IndexMerge keeps the DataSource selection's
             // estimate for the lock / Sort above it.
             if let PhysicalPlan::IndexMerge {
-                logical_est: Some(est),
+                explain_meta:
+                    ExplainMeta {
+                        index_merge_logical_est: Some(est),
+                        ..
+                    },
                 ..
             } = child.as_ref()
             {
@@ -16184,8 +16194,12 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             // probe-filtered cardinality: TiDB sized that Selection from the
             // merged row ids, not from the base table.
             if let PhysicalPlan::IndexMerge {
-                est_rows: Some(merge_est),
-                logical_est: Some(_),
+                explain_meta:
+                    ExplainMeta {
+                        index_merge_est: Some(merge_est),
+                        index_merge_logical_est: Some(_),
+                        ..
+                    },
                 ..
             } = child.as_ref()
             {
@@ -16749,11 +16763,19 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         }
         | PhysicalPlan::IndexMerge {
             pushed: Some(_),
-            est_rows: None,
+            explain_meta:
+                ExplainMeta {
+                    index_merge_est: None,
+                    ..
+                },
             ..
         } => 8_000.0,
         PhysicalPlan::IndexMerge {
-            est_rows: Some(est),
+            explain_meta:
+                ExplainMeta {
+                    index_merge_est: Some(est),
+                    ..
+                },
             ..
         } => *est,
         // Ordered index join: the build `Limit` carries the estimate TiDB
@@ -17078,7 +17100,14 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
 /// projection, and the recursive working table.
 pub(crate) fn merge_logical_est(plan: &PhysicalPlan) -> Option<f64> {
     match plan {
-        PhysicalPlan::IndexMerge { logical_est, .. } => *logical_est,
+        PhysicalPlan::IndexMerge {
+            explain_meta:
+                ExplainMeta {
+                    index_merge_logical_est,
+                    ..
+                },
+            ..
+        } => *index_merge_logical_est,
         PhysicalPlan::Selection { child, .. }
         | PhysicalPlan::Projection { child, .. }
         | PhysicalPlan::UnionScan { child, .. } => merge_logical_est(child),

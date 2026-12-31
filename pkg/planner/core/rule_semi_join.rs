@@ -2843,8 +2843,12 @@ pub(super) fn dedup_in_right(
         let mut merge = right;
         if let PhysicalPlan::IndexMerge {
             probe_selection,
-            est_rows,
-            logical_est,
+            explain_meta:
+                ExplainMeta {
+                    index_merge_est,
+                    index_merge_logical_est,
+                    ..
+                },
             ..
         } = &mut merge
         {
@@ -2853,8 +2857,8 @@ pub(super) fn dedup_in_right(
                 None => Some(null_filter),
             };
             *probe_selection = merged;
-            *est_rows = est_rows.map(|est| est * not_null_rate);
-            *logical_est = logical_est.map(|est| est * not_null_rate);
+            *index_merge_est = index_merge_est.map(|est| est * not_null_rate);
+            *index_merge_logical_est = index_merge_logical_est.map(|est| est * not_null_rate);
         }
         merge
     } else {
@@ -2874,7 +2878,11 @@ pub(super) fn dedup_in_right(
     // aggregate inherits that logical `Selection` cardinality.
     let logical_input_rows = match &right {
         PhysicalPlan::IndexMerge {
-            logical_est: Some(logical),
+            explain_meta:
+                ExplainMeta {
+                    index_merge_logical_est: Some(logical),
+                    ..
+                },
             ..
         } => *logical,
         _ => input_rows,

@@ -102,6 +102,15 @@ pub struct ExplainMeta {
     /// Precomputed cardinality of a `Selection` node (formerly
     /// `Selection.est_rows`); consumed by EXPLAIN/cardinality heuristics.
     pub selection_est: Option<f64>,
+    /// Root cardinality of an `IndexMerge` after the probe filters
+    /// (formerly `IndexMerge.est_rows`); consumed by EXPLAIN/cardinality
+    /// heuristics and semi-join/aggregate estimates.
+    pub index_merge_est: Option<f64>,
+    /// TiDB logical Selection cardinality above a hinted `IndexMerge`
+    /// (`table_rows × filter selectivity`; formerly
+    /// `IndexMerge.logical_est`). `None` when the merge has no residual
+    /// filter (both estimates agree).
+    pub index_merge_logical_est: Option<f64>,
     /// Rendered cop `Selection(Build)` info wrapped around an
     /// `IndexLookUpReader` index range scan; EXPLAIN-only. Formerly
     /// `IndexLookUpReader.selection_info`.
@@ -110,8 +119,10 @@ pub struct ExplainMeta {
     /// `IndexLookUpReader` table row-id scan; EXPLAIN-only. Formerly
     /// `IndexLookUpReader.probe_selection_info`.
     pub probe_selection_info: Option<String>,
-    /// Rows kept by the probe-side Selection on an `IndexLookUpReader`
-    /// (EXPLAIN estRows). Formerly `IndexLookUpReader.probe_est`.
+    /// Rows kept by the probe-side Selection on an `IndexLookUpReader`, or
+    /// the `TableRowIDScan` merged-row cardinality before probe filters on an
+    /// `IndexMerge` (EXPLAIN estRows). Formerly `IndexLookUpReader.probe_est`
+    /// / `IndexMerge.probe_est`.
     pub probe_est: f64,
     /// TiDB `partition:all` / `partition:pN` access label printed on the
     /// reader's EXPLAIN access object (`all` / `p1,p2`; empty = omit).
@@ -624,20 +635,6 @@ pub enum PhysicalPlan {
         /// shape that derives arms from the selection at execution time.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         paths: Vec<IndexMergePath>,
-        /// TiDB `IndexMerge` root cardinality (after the probe filters).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        est_rows: Option<f64>,
-        /// Cardinality of the `TableRowIDScan` (merged row IDs, before the
-        /// probe Selection filters them).
-        #[serde(default)]
-        probe_est: f64,
-        /// TiDB sizes the *logical* Selection over the base table
-        /// (`table_rows × filter selectivity`) and a `Sort`/`TopN` above the
-        /// merge keeps that estimate even though the physical `Selection` /
-        /// `IndexMerge` print their own. `None` when the merge has no residual
-        /// filter (both estimates agree).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        logical_est: Option<f64>,
         /// Residual filter above `TableRowIDScan` (`Selection(Probe)`).
         #[serde(skip)]
         probe_selection: Option<ExprNode>,

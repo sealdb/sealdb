@@ -331,6 +331,16 @@
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 70、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 - **未完成（保持 open）**：`IndexMerge.probe_est`/`logical_est`、`Projection`/`HashJoin`/`MergeJoin` 的 `est_rows` 等残余展示/统计字段，AU-013② 执行器重推索引范围。
 
+## 实现结果（2026-12-31，第四批 x：`IndexMerge` 估算字段迁入 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：`IndexMerge` 移除展示/统计字段 `est_rows: Option<f64>`、`probe_est: f64`、`logical_est: Option<f64>`；`ExplainMeta` 新增 `index_merge_est`（根基数）与 `index_merge_logical_est`（逻辑 Selection 基数），复用已有 `probe_est` 承载 `TableRowIDScan` 合并行数，`Serialize` 不再输出这些字段。
+- `pkg/planner/core/planbuilder.rs`：5 处 `IndexMerge` 构造点将根/探测/逻辑估算写入 `explain_meta`；`strip_embedded_merge_limit` 直接透传完整侧车，不再单独搬运估算字段。
+- `pkg/planner/core/rule_predicate_push_down.rs`：`IndexMerge` 谓词下推匹配与重建不再绑定/回填独立估算字段，整体透传 `explain_meta`。
+- `pkg/planner/core/rule_semi_join.rs`：`NOT NULL` 过滤缩放与去重聚合估算改为读写 `explain_meta.index_merge_est`/`index_merge_logical_est`。
+- `pkg/planner/core/explain.rs`：IndexMerge 渲染、`est_rows`、`merge_logical_est` 与根 Selection 基数判定改读 `explain_meta` 的对应字段。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 70、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+- **未完成（保持 open）**：`Projection`/`HashJoin`/`MergeJoin` 的 `est_rows` 等残余展示/统计字段，AU-013② 执行器重推索引范围。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）
