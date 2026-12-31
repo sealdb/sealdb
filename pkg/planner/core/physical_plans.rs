@@ -114,6 +114,11 @@ pub struct ExplainMeta {
     /// the `IndexRangeScan range:…` EXPLAIN shape and its estRows.
     /// Formerly `IndexLookUpReader.range_scan` / `IndexReader.range_scan`.
     pub index_range_scan: Option<IndexScanRange>,
+    /// Per-arm EXPLAIN metadata for `IndexMerge` partial paths, parallel to
+    /// `PhysicalPlan::IndexMerge.paths` (ADR-0014). Carries the range text and
+    /// cardinality, access columns, order flags, embedded limit/TopN, and
+    /// residual selection info formerly stored on `IndexMergePath`.
+    pub index_merge_paths: Vec<IndexMergePathMeta>,
 }
 
 /// Structured `DATA_LIMIT_SEL|<selection>|<scan rows>` metadata for a
@@ -316,50 +321,22 @@ pub type IndexBounds = (
 );
 
 #[derive(Clone, Debug, Serialize)]
-/// One partial path of a TiDB `IndexMerge`: the index name plus the range the
-/// path scans. `range: None` means the path scans the whole index (pseudo
-/// statistics / non-range predicate).
+/// One partial path of a TiDB `IndexMerge`: the index name plus the KV ranges
+/// the executor scans and any residual cop filter it applies. Display-only
+/// metadata lives in [`IndexMergePathMeta`] on the plan's `ExplainMeta`.
 pub struct IndexMergePath {
     pub index: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub range: Option<IndexScanRange>,
     /// Clustered PRIMARY KEY / integer handle arm: the path scans table rows
     /// (`TableRangeScan` in EXPLAIN) instead of a secondary index.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub table_range: bool,
-    /// Index key columns, for the `index:idx(a, c)` access-object text.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub index_columns: Vec<String>,
-    /// The arm reads the index in key order (`keep order:true`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub keep_order: bool,
-    /// Backward key order (`keep order:true, desc`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub desc: bool,
-    /// Limit embedded into the arm (`Limit(Build)` over the scan).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<(u64, u64)>,
-    /// Arm whose index order does not satisfy the query ORDER BY: TiDB keeps a
-    /// cop `TopN(Build)` over the scan instead of a `Limit`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub topn: Option<(u64, u64)>,
-    /// A GLOBAL index arm under `FROM PARTITION (pN)` cannot tell the row's
-    /// partition from the index key, so TiDB filters the arm with
-    /// `_tidb_tid IN (…)`: the EXPLAIN `Selection(Build)` info text.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tid_selection: Option<String>,
     /// A conjunct another arm already consumes, but this arm's index also
     /// covers (a common handle column is in every secondary index key), so the
     /// arm re-checks it as a cop `Selection(Build)`: the residual filter.
     #[serde(skip)]
     pub residual_selection: Option<sealdb_parser::ast::ExprNode>,
-    /// Cardinality of the cop `Selection(Build)` above the residual filter.
-    /// A correlation equality the probe applies per outer row (`t1.c1 =
-    /// t2.c1` under an `Apply`) prints at its own selectivity instead of the
-    /// merged row count.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selection_est: Option<f64>,
-    /// KV seek bounds; `range` carries the EXPLAIN text / cardinality.
+    /// KV seek bounds; the EXPLAIN range text/cardinality sits in
+    /// [`IndexMergePathMeta::range`].
     #[serde(skip)]
     pub ranges: Vec<IndexBounds>,
     /// Exact seek key of the arm when the KV bounds cannot be expressed as one
@@ -367,10 +344,38 @@ pub struct IndexMergePath {
     /// `[c = 1, element = 4, b = "x"]`). `None` falls back to `ranges`.
     #[serde(skip)]
     pub seek: Option<Vec<sealdb_types::Datum>>,
+}
+
+/// EXPLAIN-only metadata for one `IndexMerge` partial path (ADR-0014),
+/// parallel to [`IndexMergePath`]. Formerly stored directly on
+/// `IndexMergePath` and serialized with the plan.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IndexMergePathMeta {
+    /// The path's access range and cardinality; `None` scans the whole index.
+    pub range: Option<IndexScanRange>,
+    /// Index key columns, for the `index:idx(a, c)` access-object text.
+    pub index_columns: Vec<String>,
+    /// The arm reads the index in key order (`keep order:true`).
+    pub keep_order: bool,
+    /// Backward key order (`keep order:true, desc`).
+    pub desc: bool,
+    /// Limit embedded into the arm (`Limit(Build)` over the scan).
+    pub limit: Option<(u64, u64)>,
+    /// Arm whose index order does not satisfy the query ORDER BY: TiDB keeps a
+    /// cop `TopN(Build)` over the scan instead of a `Limit`.
+    pub topn: Option<(u64, u64)>,
+    /// A GLOBAL index arm under `FROM PARTITION (pN)` cannot tell the row's
+    /// partition from the index key, so TiDB filters the arm with
+    /// `_tidb_tid IN (…)`: the EXPLAIN `Selection(Build)` info text.
+    pub tid_selection: Option<String>,
+    /// Cardinality of the cop `Selection(Build)` above the residual filter.
+    /// A correlation equality the probe applies per outer row (`t1.c1 =
+    /// t2.c1` under an `Apply`) prints at its own selectivity instead of the
+    /// merged row count.
+    pub selection_est: Option<f64>,
     /// A full-table-scan arm of an unanalyzed table: EXPLAIN marks its
     /// `TableFullScan` with `stats:pseudo` (TiDB `PhysicalTableScan` with
     /// pseudo statistics and no table ranges).
-    #[serde(skip)]
     pub table_scan_pseudo: bool,
 }
 

@@ -4701,14 +4701,18 @@ fn plan_reads_pinned_global_index(plan: &PhysicalPlan) -> bool {
                 || explain_meta.tid_sel_info.is_some()
         }
         PhysicalPlan::IndexMerge {
-            paths,
-            explain_meta: ExplainMeta {
-                partition_access, ..
-            },
+            explain_meta:
+                ExplainMeta {
+                    partition_access,
+                    index_merge_paths,
+                    ..
+                },
             ..
         } => {
             pinned_global_access(partition_access)
-                && paths.iter().any(|path| path.tid_selection.is_some())
+                && index_merge_paths
+                    .iter()
+                    .any(|meta| meta.tid_selection.is_some())
         }
         _ => children_of(plan)
             .into_iter()
@@ -10495,6 +10499,9 @@ fn emit_cop_children(
             order_column,
             order_desc,
             logical_est,
+            explain_meta: ExplainMeta {
+                index_merge_paths, ..
+            },
             ..
         } => {
             let task = "cop[tikv]";
@@ -10565,8 +10572,8 @@ fn emit_cop_children(
             // column) postdates the last ANALYZE has no statistics, so both the
             // arm and the table probe that reads its row IDs say so.
             let mut missing_stats: Vec<&str> = Vec::new();
-            for path in paths.iter() {
-                let Some(names) = path
+            for meta in index_merge_paths.iter() {
+                let Some(names) = meta
                     .range
                     .as_ref()
                     .and_then(|range| range.partial.as_deref())
@@ -10590,8 +10597,9 @@ fn emit_cop_children(
                     missing_stats.join(":missing, ")
                 )
             });
-            for path in paths {
-                let arm_est = path.range.as_ref().map_or_else(
+            for (path_idx, path) in paths.iter().enumerate() {
+                let meta = index_merge_paths.get(path_idx).cloned().unwrap_or_default();
+                let arm_est = meta.range.as_ref().map_or_else(
                     || {
                         if path.table_range && path.index.is_empty() && path.ranges.is_empty() {
                             0.0
@@ -10606,14 +10614,14 @@ fn emit_cop_children(
                 let access = if path.table_range {
                     table_access(table, &[])
                 } else {
-                    index_access_cols(table, &path.index, &path.index_columns, &[])
+                    index_access_cols(table, &path.index, &meta.index_columns, &[])
                 };
-                let mut info = match &path.range {
+                let mut info = match &meta.range {
                     Some(range) => format!(
                         "range:{}, keep order:{}{}",
                         range.text,
-                        if path.keep_order { "true" } else { "false" },
-                        if path.keep_order && path.desc {
+                        if meta.keep_order { "true" } else { "false" },
+                        if meta.keep_order && meta.desc {
                             ", desc"
                         } else {
                             ""
@@ -10621,16 +10629,16 @@ fn emit_cop_children(
                     ),
                     None => format!(
                         "keep order:{}",
-                        if path.keep_order { "true" } else { "false" }
+                        if meta.keep_order { "true" } else { "false" }
                     ),
                 };
-                if path.range.as_ref().is_some_and(|range| range.pseudo) || path.table_scan_pseudo {
+                if meta.range.as_ref().is_some_and(|range| range.pseudo) || meta.table_scan_pseudo {
                     info.push_str(", stats:pseudo");
                 } else if let Some(partial) = &partial_info {
                     info.push_str(partial);
                 }
                 let scan = if path.table_range {
-                    if path.range.is_none() && path.index.is_empty() && path.ranges.is_empty() {
+                    if meta.range.is_none() && path.index.is_empty() && path.ranges.is_empty() {
                         "TableFullScan"
                     } else {
                         "TableRangeScan"
@@ -10642,19 +10650,19 @@ fn emit_cop_children(
                     .residual_selection
                     .as_ref()
                     .map(|filter| explain_pushed_filter(table, filter));
-                let selection_info = match (residual_info, path.tid_selection.clone()) {
+                let selection_info = match (residual_info, meta.tid_selection.clone()) {
                     (Some(residual), Some(tid)) => Some(format!("{residual}, {tid}")),
                     (residual, tid) => residual.or(tid),
                 };
                 if let (Some(filter_info), Some((offset, count))) =
-                    (&selection_info, path.limit.filter(|_| path.topn.is_none()))
+                    (&selection_info, meta.limit.filter(|_| meta.topn.is_none()))
                 {
                     // `LIMIT 1` embedded in an ordered merge arm with a cop
                     // residual `Selection`: `Limit(Build) → Selection →
                     // IndexRangeScan`; the arm limit keeps the Selection's
                     // filtered cardinality.
                     let sel_est = if path.residual_selection.is_some() {
-                        path.selection_est.or(*root_est).unwrap_or(arm_est)
+                        meta.selection_est.or(*root_est).unwrap_or(arm_est)
                     } else {
                         arm_est
                     };
@@ -10684,7 +10692,7 @@ fn emit_cop_children(
                             name: "Selection",
                             est: sel_est,
                             task,
-                            access: if path.tid_selection.is_some() {
+                            access: if meta.tid_selection.is_some() {
                                 "NULL".to_string()
                             } else {
                                 String::new()
@@ -10722,7 +10730,7 @@ fn emit_cop_children(
                             // range; the `_tidb_tid` filter alone keeps the
                             // scan's count.
                             est: if path.residual_selection.is_some() {
-                                path.selection_est.or(*root_est).unwrap_or(arm_est)
+                                meta.selection_est.or(*root_est).unwrap_or(arm_est)
                             } else {
                                 arm_est
                             },
@@ -10730,7 +10738,7 @@ fn emit_cop_children(
                             // The GLOBAL-index arm label (`partition:pN`) hides
                             // the access object; a bare residual filter keeps it
                             // empty.
-                            access: if path.tid_selection.is_some() {
+                            access: if meta.tid_selection.is_some() {
                                 "NULL".to_string()
                             } else {
                                 String::new()
@@ -10760,8 +10768,8 @@ fn emit_cop_children(
                     );
                     continue;
                 }
-                let topn = path.topn.map(|(offset, count)| ("TopN", offset, count));
-                let limit = topn.or(path.limit.map(|(offset, count)| ("Limit", offset, count)));
+                let topn = meta.topn.map(|(offset, count)| ("TopN", offset, count));
+                let limit = topn.or(meta.limit.map(|(offset, count)| ("Limit", offset, count)));
                 let Some((wrapper, offset, count)) = limit else {
                     push_explain_row_spine(
                         rows,
@@ -10849,10 +10857,11 @@ fn emit_cop_children(
                     &base_spine(Some(true)),
                 );
             }
-            let rowid_info = if paths
-                .iter()
-                .any(|path| path.range.as_ref().is_some_and(|range| range.pseudo))
-            {
+            let rowid_info = if paths.iter().enumerate().any(|(idx, _)| {
+                index_merge_paths
+                    .get(idx)
+                    .is_some_and(|meta| meta.range.as_ref().is_some_and(|range| range.pseudo))
+            }) {
                 "keep order:false, stats:pseudo".to_string()
             } else if let Some(partial) = &partial_info {
                 format!("keep order:false{partial}")
@@ -10862,7 +10871,13 @@ fn emit_cop_children(
             // The root TopN re-merges the unordered arms, so TiDB pushes a cop
             // `TopN(Probe)` between the merge and the row-ID scan (or above its
             // residual `Selection`).
-            let merge_topn = topn_parent.filter(|_| !paths.iter().all(|path| path.keep_order));
+            let merge_topn = topn_parent.filter(|_| {
+                !paths.iter().enumerate().all(|(idx, _)| {
+                    index_merge_paths
+                        .get(idx)
+                        .is_some_and(|meta| meta.keep_order)
+                })
+            });
             let probe_topn_info = merge_topn.map(|(by_info, offset, count)| {
                 let base = by_info.to_string();
                 let by = if *order_desc {
@@ -10886,8 +10901,11 @@ fn emit_cop_children(
             // The probe block is the merge root's last child, so its own
             // continuation column is blank for the rows below it.
             if let Some(selection) = probe_selection {
-                let pseudo_stats = paths.iter().any(|path| {
-                    path.range.as_ref().is_some_and(|range| range.pseudo) || path.table_scan_pseudo
+                let pseudo_stats = paths.iter().enumerate().any(|(idx, _)| {
+                    index_merge_paths.get(idx).is_some_and(|meta| {
+                        meta.range.as_ref().is_some_and(|range| range.pseudo)
+                            || meta.table_scan_pseudo
+                    })
                 });
                 let selection_est = if probe_topn_info.is_some() && pseudo_stats {
                     // The cop TopN above the probe Selection only shrinks the

@@ -1179,9 +1179,7 @@ fn push_into(
             keep_order,
             order_column,
             order_desc,
-            explain_meta: ExplainMeta {
-                partition_access, ..
-            },
+            explain_meta,
         } => {
             let table_info = statement_table_info(is, current_db, &table);
             let (pushable, residual): (Vec<_>, Vec<_>) = conjuncts.into_iter().partition(|expr| {
@@ -1216,10 +1214,7 @@ fn push_into(
                     keep_order,
                     order_column,
                     order_desc,
-                    explain_meta: ExplainMeta {
-                        partition_access,
-                        ..Default::default()
-                    },
+                    explain_meta,
                 },
                 residual,
             )

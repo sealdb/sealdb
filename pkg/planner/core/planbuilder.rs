@@ -1,5 +1,6 @@
 use super::physical_plans::{
-    ApplyForm, DdlKind, ExplainMeta, IndexMergePath, IndexScanRange, JoinType, PhysicalPlan,
+    ApplyForm, DdlKind, ExplainMeta, IndexMergePath, IndexMergePathMeta, IndexScanRange, JoinType,
+    PhysicalPlan,
 };
 use super::plan_cost::{
     eq_row_count_value, has_real_stats, index_lookup_cost, partition_filter_rows, point_get_cost,
@@ -27786,7 +27787,74 @@ pub(crate) fn partitioned_table_reader(
 /// (`GetRowCountByIndexRanges`), so a value the histogram leaves in a bucket gap
 /// estimates zero rows and the cheap index scan wins over the table scan.
 /// `(chosen paths, remaining conjuncts, per-path cop filters)`.
-type IndexMergePlan = (Vec<IndexMergePath>, Vec<ExprNode>, Vec<Vec<ExprNode>>);
+type IndexMergePlan = (Vec<IndexMergeArm>, Vec<ExprNode>, Vec<Vec<ExprNode>>);
+
+/// Planner-side index-merge arm: execution fields plus the EXPLAIN-only
+/// metadata that is split into `ExplainMeta.index_merge_paths` when the plan
+/// node is built (ADR-0014).
+#[derive(Clone, Debug, Default)]
+struct IndexMergeArm {
+    index: String,
+    range: Option<IndexScanRange>,
+    table_range: bool,
+    index_columns: Vec<String>,
+    keep_order: bool,
+    desc: bool,
+    limit: Option<(u64, u64)>,
+    topn: Option<(u64, u64)>,
+    tid_selection: Option<String>,
+    residual_selection: Option<ExprNode>,
+    selection_est: Option<f64>,
+    ranges: Vec<super::physical_plans::IndexBounds>,
+    seek: Option<Vec<Datum>>,
+    table_scan_pseudo: bool,
+}
+
+/// Split planner arms into execution paths and their parallel EXPLAIN metadata
+/// for `PhysicalPlan::IndexMerge` (ADR-0014).
+fn split_index_merge_arms(
+    arms: Vec<IndexMergeArm>,
+) -> (Vec<IndexMergePath>, Vec<IndexMergePathMeta>) {
+    let mut paths = Vec::with_capacity(arms.len());
+    let mut metas = Vec::with_capacity(arms.len());
+    for arm in arms {
+        let IndexMergeArm {
+            index,
+            range,
+            table_range,
+            index_columns,
+            keep_order,
+            desc,
+            limit,
+            topn,
+            tid_selection,
+            residual_selection,
+            selection_est,
+            ranges,
+            seek,
+            table_scan_pseudo,
+        } = arm;
+        paths.push(IndexMergePath {
+            index,
+            table_range,
+            residual_selection,
+            ranges,
+            seek,
+        });
+        metas.push(IndexMergePathMeta {
+            range,
+            index_columns,
+            keep_order,
+            desc,
+            limit,
+            topn,
+            tid_selection,
+            selection_est,
+            table_scan_pseudo,
+        });
+    }
+    (paths, metas)
+}
 
 #[allow(clippy::too_many_arguments)]
 fn index_equality_rows(
@@ -28920,7 +28988,7 @@ fn mv_index_arms(
     conds: &[ExprNode],
     table_rows: f64,
     table_stats: Option<&super::access_range::TableStats>,
-) -> Option<(Vec<IndexMergePath>, Vec<ExprNode>)> {
+) -> Option<(Vec<IndexMergeArm>, Vec<ExprNode>)> {
     let mut prefix = Vec::new();
     let mut consumed = Vec::new();
     for pos in 0..part.pos {
@@ -28991,7 +29059,7 @@ fn mv_index_arms(
         // `seek` carries the full composite point key to the executor.
         let seek = key.first().cloned().unwrap_or_else(|| value.clone());
         let seek_high = seek.clone();
-        paths.push(IndexMergePath {
+        paths.push(IndexMergeArm {
             index: index.name.o().to_string(),
             range: Some(super::physical_plans::IndexScanRange {
                 text: sealdb_statistics::pseudo::key_range_text(&range),
@@ -29257,7 +29325,7 @@ fn mv_union_item_arm(
     conds: &[ExprNode],
     table_rows: f64,
     table_stats: Option<&super::access_range::TableStats>,
-) -> Option<(Vec<IndexMergePath>, Vec<ExprNode>)> {
+) -> Option<(Vec<IndexMergeArm>, Vec<ExprNode>)> {
     let conditions = mv_conditions(part, conds);
     let condition = conditions
         .iter()
@@ -29460,7 +29528,7 @@ fn mv_index_merge_plan(
                                 return None;
                             }
                             let consumed = all_conds.clone();
-                            let path = IndexMergePath {
+                            let path = IndexMergeArm {
                                 index: String::new(),
                                 range: None,
                                 table_range: true,
@@ -29557,7 +29625,7 @@ fn mv_index_merge_plan(
     };
     let residual = coerce_time_literals(info, dedup(residual));
     let root_residual = dedup(root_residual);
-    let path_rows = |path: &IndexMergePath| {
+    let path_rows = |path: &IndexMergeArm| {
         if path.table_range && path.range.is_none() {
             0.0
         } else {
@@ -29632,6 +29700,7 @@ fn mv_index_merge_plan(
         ))
     };
     let partition_access = mv_partition_access(select, from, info);
+    let (paths, index_merge_paths) = split_index_merge_arms(paths);
     let merge = PhysicalPlan::IndexMerge {
         table: scan_table_label(from),
         indexes: vec![index.name.o().to_string()],
@@ -29649,6 +29718,7 @@ fn mv_index_merge_plan(
         order_desc: false,
         explain_meta: ExplainMeta {
             partition_access,
+            index_merge_paths,
             ..Default::default()
         },
     };
@@ -29675,7 +29745,7 @@ fn finish_mv_merge_plan(
     select: &SelectStmt,
     from: &TableName,
     info: &sealdb_meta::TableInfo,
-    mut paths: Vec<IndexMergePath>,
+    mut paths: Vec<IndexMergeArm>,
     intersection: bool,
     residual: Vec<ExprNode>,
     root_residual: Vec<ExprNode>,
@@ -29695,7 +29765,7 @@ fn finish_mv_merge_plan(
     };
     let residual = coerce_time_literals(info, dedup(residual));
     let root_residual = dedup(root_residual);
-    let path_rows = |path: &IndexMergePath| {
+    let path_rows = |path: &IndexMergeArm| {
         if path.table_range && path.range.is_none() {
             0.0
         } else {
@@ -29780,6 +29850,7 @@ fn finish_mv_merge_plan(
         }
     }
     let partition_access = mv_partition_access(select, from, info);
+    let (paths, index_merge_paths) = split_index_merge_arms(paths);
     let merge = PhysicalPlan::IndexMerge {
         table: scan_table_label(from),
         indexes,
@@ -29797,6 +29868,7 @@ fn finish_mv_merge_plan(
         order_desc: false,
         explain_meta: ExplainMeta {
             partition_access,
+            index_merge_paths,
             ..Default::default()
         },
     };
@@ -29884,7 +29956,7 @@ fn mv_cnf_intersection_plan(
     let mut paths = Vec::new();
     let mut consumed: Vec<ExprNode> = Vec::new();
     let mut bases: Vec<ExprNode> = Vec::new();
-    let build_ordinary = |paths: &mut Vec<IndexMergePath>, consumed: &mut Vec<ExprNode>| -> bool {
+    let build_ordinary = |paths: &mut Vec<IndexMergeArm>, consumed: &mut Vec<ExprNode>| -> bool {
         let mut added = false;
         for index in candidates {
             if index_is_multi_valued(info, index) {
@@ -30078,7 +30150,7 @@ fn mv_multi_index_merge_plan(
                         return None;
                     }
                     let consumed = all_conds.clone();
-                    let path = IndexMergePath {
+                    let path = IndexMergeArm {
                         index: String::new(),
                         range: None,
                         table_range: true,
@@ -30229,7 +30301,7 @@ fn index_merge_index_arm(
     conds: &[ExprNode],
     table_rows: f64,
     table_stats: Option<&super::access_range::TableStats>,
-) -> Option<(IndexMergePath, Vec<ExprNode>)> {
+) -> Option<(IndexMergeArm, Vec<ExprNode>)> {
     // A multi-valued index is only reachable through its element ranges
     // (`MEMBER OF` / `JSON_CONTAINS` / `JSON_OVERLAPS`), never as a plain key
     // range over its hidden generated column.
@@ -30257,7 +30329,7 @@ fn index_merge_index_arm(
         let rows =
             sealdb_statistics::pseudo::index_ranges_rows(table_rows, &ranges, width, 1, false);
         return Some((
-            IndexMergePath {
+            IndexMergeArm {
                 index: index.name.o().to_string(),
                 range: Some(super::physical_plans::IndexScanRange {
                     text: sealdb_statistics::pseudo::ranges_text(&ranges),
@@ -30287,7 +30359,7 @@ fn index_merge_index_arm(
     let access =
         super::access_range::index_access_range(info, index, conds, table_rows, table_stats)?;
     Some((
-        IndexMergePath {
+        IndexMergeArm {
             index: index.name.o().to_string(),
             range: Some(access.range),
             table_range: false,
@@ -30330,7 +30402,7 @@ fn index_merge_handle_arm(
     info: &sealdb_meta::TableInfo,
     conds: &[ExprNode],
     table_rows: f64,
-) -> Option<(IndexMergePath, Vec<ExprNode>)> {
+) -> Option<(IndexMergeArm, Vec<ExprNode>)> {
     let column = clustered_handle_column(info)?;
     let mut ranges: Vec<sealdb_statistics::pseudo::Bounds> = Vec::new();
     let mut consumed = Vec::new();
@@ -30360,7 +30432,7 @@ fn index_merge_handle_arm(
     }
     if empty || ranges.is_empty() {
         return Some((
-            IndexMergePath {
+            IndexMergeArm {
                 index: String::new(),
                 range: None,
                 table_range: true,
@@ -30396,7 +30468,7 @@ fn index_merge_handle_arm(
         )
     };
     Some((
-        IndexMergePath {
+        IndexMergeArm {
             index: String::new(),
             range: Some(super::physical_plans::IndexScanRange {
                 text: sealdb_statistics::pseudo::ranges_text(&ranges),
@@ -30469,7 +30541,7 @@ fn index_merge_union_arm(
     conds: &[ExprNode],
     table_rows: f64,
     table_stats: Option<&super::access_range::TableStats>,
-) -> Option<(IndexMergePath, Vec<ExprNode>)> {
+) -> Option<(IndexMergeArm, Vec<ExprNode>)> {
     let handle = clustered_handle_column(info);
     // The handle is a merge arm only when the hint allows it: a
     // `USE_INDEX_MERGE(t, i1, i2)` listing secondary indexes keeps the row
@@ -30539,7 +30611,7 @@ fn index_merge_union_arm(
     // Otherwise take the cheapest seek: the auth lookup reaches
     // `auth_value = …` (1.05 rows) through `auth_value`, not through the
     // `auth_type` index (3554 rows) just because that column is bounded too.
-    let mut best: Option<(IndexMergePath, Vec<ExprNode>, f64)> = None;
+    let mut best: Option<(IndexMergeArm, Vec<ExprNode>, f64)> = None;
     for index in candidates {
         let Some((path, consumed)) =
             index_merge_index_arm(info, index, conds, table_rows, table_stats)
@@ -30591,7 +30663,7 @@ fn index_merge_union_paths(
     info: &sealdb_meta::TableInfo,
     table_rows: f64,
     table_stats: Option<&super::access_range::TableStats>,
-) -> Option<(Vec<IndexMergePath>, Vec<ExprNode>)> {
+) -> Option<(Vec<IndexMergeArm>, Vec<ExprNode>)> {
     let items = cnf[or_pos].split_dnf();
     if items.len() < 2 {
         return None;
@@ -30681,7 +30753,7 @@ fn index_merge_union_paths(
                         )
                 ) =>
             {
-                let path = IndexMergePath {
+                let path = IndexMergeArm {
                     index: String::new(),
                     range: None,
                     table_range: true,
@@ -30784,7 +30856,7 @@ fn index_merge_intersection_paths(
 /// re-reads `c > 1` as `Selection(Build)` above its `IndexRangeScan`.
 fn attach_intersection_residual_filters(
     info: &sealdb_meta::TableInfo,
-    paths: &mut [IndexMergePath],
+    paths: &mut [IndexMergeArm],
     consumed_by_arm: &[Vec<ExprNode>],
 ) {
     for (i, path) in paths.iter_mut().enumerate() {
@@ -30859,7 +30931,7 @@ fn int_handle_item_rows(table_rows: f64, ranges: &[sealdb_statistics::pseudo::Bo
 /// One union arm's selectivity inside TiDB's DNF independence formula.
 fn index_merge_union_arm_selectivity(
     info: &sealdb_meta::TableInfo,
-    path: &IndexMergePath,
+    path: &IndexMergeArm,
     table_rows: f64,
     real_stats: bool,
 ) -> f64 {
@@ -30881,7 +30953,7 @@ fn index_merge_union_arm_selectivity(
 /// the `1/3` pseudo estimate the arm builder starts from.
 fn apply_index_merge_handle_stats(
     info: &sealdb_meta::TableInfo,
-    paths: &mut [IndexMergePath],
+    paths: &mut [IndexMergeArm],
     table: Option<&super::access_range::TableStats>,
 ) {
     let Some(table) = table else {
@@ -30924,7 +30996,7 @@ fn apply_index_merge_handle_stats(
 /// TiDB `indexMergeOR` union cardinality: `1 - Π(1 - selᵢ)`.
 fn index_merge_union_rows(
     info: &sealdb_meta::TableInfo,
-    paths: &[IndexMergePath],
+    paths: &[IndexMergeArm],
     items: &[Vec<ExprNode>],
     table_rows: f64,
     real_stats: bool,
@@ -31597,7 +31669,7 @@ fn index_merge_plan(
             return None;
         }
     }
-    let path_rows = |path: &IndexMergePath| {
+    let path_rows = |path: &IndexMergeArm| {
         if path.table_range && path.range.is_none() {
             0.0
         } else {
@@ -31848,13 +31920,15 @@ fn index_merge_plan(
         // its residual probe filter.
         index_merge_residual_rows(&cnf, table_rows, info, table_stats.as_ref())
     });
+    let indexes = paths
+        .iter()
+        .map(|path| path.index.clone())
+        .filter(|index| !index.is_empty())
+        .collect();
+    let (paths, index_merge_paths) = split_index_merge_arms(paths);
     let merge = PhysicalPlan::IndexMerge {
         table: scan_table_label(from),
-        indexes: paths
-            .iter()
-            .map(|path| path.index.clone())
-            .filter(|index| !index.is_empty())
-            .collect(),
+        indexes,
         partitions: planned.ids,
         pushed: None,
         intersection,
@@ -31869,6 +31943,7 @@ fn index_merge_plan(
         order_desc,
         explain_meta: ExplainMeta {
             partition_access,
+            index_merge_paths,
             ..Default::default()
         },
     };
@@ -46801,7 +46876,7 @@ fn scalar_order_limit_index_merge_apply_plan(
         single_cnf_item: false,
     });
     let paths = vec![
-        IndexMergePath {
+        IndexMergeArm {
             index: arm0_index.name.o().to_string(),
             range: Some(super::physical_plans::IndexScanRange {
                 text: range_text(&arms[0].2),
@@ -46825,7 +46900,7 @@ fn scalar_order_limit_index_merge_apply_plan(
             seek: None,
             table_scan_pseudo: false,
         },
-        IndexMergePath {
+        IndexMergeArm {
             index: arm1_index.name.o().to_string(),
             range: Some(super::physical_plans::IndexScanRange {
                 text: range_text(&arms[1].2),
@@ -46850,9 +46925,11 @@ fn scalar_order_limit_index_merge_apply_plan(
             table_scan_pseudo: false,
         },
     ];
+    let indexes = paths.iter().map(|path| path.index.clone()).collect();
+    let (paths, index_merge_paths) = split_index_merge_arms(paths);
     let merge = PhysicalPlan::IndexMerge {
         table: scan_table_label(inner_from),
-        indexes: paths.iter().map(|path| path.index.clone()).collect(),
+        indexes,
         partitions: Vec::new(),
         pushed: None,
         intersection: false,
@@ -46867,6 +46944,7 @@ fn scalar_order_limit_index_merge_apply_plan(
         order_desc: false,
         explain_meta: ExplainMeta {
             partition_access: String::new(),
+            index_merge_paths,
             ..Default::default()
         },
     };
@@ -48786,7 +48864,7 @@ fn index_merge_correlated_avg_apply_plan(
                     single_cnf_item: false,
                 })
             });
-            paths.push(IndexMergePath {
+            paths.push(IndexMergeArm {
                 index,
                 range: Some(IndexScanRange {
                     text: range_text,
@@ -48815,9 +48893,11 @@ fn index_merge_correlated_avg_apply_plan(
                 table_scan_pseudo: false,
             });
         }
+        let indexes = paths.iter().map(|path| path.index.clone()).collect();
+        let (paths, index_merge_paths) = split_index_merge_arms(paths);
         let merge = PhysicalPlan::IndexMerge {
             table: scan_table_label(inner_from),
-            indexes: paths.iter().map(|path| path.index.clone()).collect(),
+            indexes,
             partitions: Vec::new(),
             pushed: None,
             intersection: false,
@@ -48834,6 +48914,7 @@ fn index_merge_correlated_avg_apply_plan(
             order_desc: false,
             explain_meta: ExplainMeta {
                 partition_access: String::new(),
+                index_merge_paths,
                 ..Default::default()
             },
         };
@@ -58843,7 +58924,7 @@ fn union_scan_over_dirty(
 /// Drop a `LIMIT` sunk into an `IndexMerge` so it can sit under a `UnionScan`.
 fn strip_embedded_merge_limit(plan: PhysicalPlan) -> PhysicalPlan {
     let PhysicalPlan::IndexMerge {
-        mut paths,
+        paths,
         limit: _,
         probe_est,
         logical_est,
@@ -58857,15 +58938,13 @@ fn strip_embedded_merge_limit(plan: PhysicalPlan) -> PhysicalPlan {
         keep_order,
         order_column,
         order_desc,
-        explain_meta: ExplainMeta {
-            partition_access, ..
-        },
+        mut explain_meta,
     } = plan
     else {
         return plan;
     };
-    for path in &mut paths {
-        path.limit = None;
+    for meta in &mut explain_meta.index_merge_paths {
+        meta.limit = None;
     }
     PhysicalPlan::IndexMerge {
         table,
@@ -58882,10 +58961,7 @@ fn strip_embedded_merge_limit(plan: PhysicalPlan) -> PhysicalPlan {
         keep_order,
         order_column,
         order_desc,
-        explain_meta: ExplainMeta {
-            partition_access,
-            ..Default::default()
-        },
+        explain_meta,
     }
 }
 

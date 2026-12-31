@@ -9784,8 +9784,17 @@ fn exec_plan_skips_cache(
     }
     // TiDB `isPhysicalPlanCacheable` rejects an `IndexMerge` with a full-scan
     // partial path (the range cannot be rebuilt from new parameters).
-    if let PhysicalPlan::IndexMerge { paths, .. } = plan
-        && paths.iter().any(|path| path.range.is_none())
+    if let PhysicalPlan::IndexMerge {
+        paths,
+        explain_meta,
+        ..
+    } = plan
+        && paths.iter().enumerate().any(|(idx, _)| {
+            explain_meta
+                .index_merge_paths
+                .get(idx)
+                .is_none_or(|meta| meta.range.is_none())
+        })
     {
         skip.optimize = true;
         skip.rebuild = true;

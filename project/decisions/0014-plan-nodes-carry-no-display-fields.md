@@ -327,3 +327,12 @@
 - `project/audit/cards/planner/core/physical_plans.md`
 - `project/reports/rewrite-audit/rewrite-audit-report.md` §5.3、§5.4
 - `pkg/planner/core/explain_marker.rs`、`pkg/planner/core/explain.rs`、`pkg/planner/core/planbuilder.rs`、`pkg/executor/builder.rs`
+
+## 实现结果（2026-12-31，第四批 o：`IndexMergePath` 展示字段迁入 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：新增 `IndexMergePathMeta`（`range`/`index_columns`/`keep_order`/`desc`/`limit`/`topn`/`tid_selection`/`selection_est`/`table_scan_pseudo`），由 `ExplainMeta.index_merge_paths` 按 `IndexMerge.paths` 同序承载；`IndexMergePath` 收敛为执行字段（`index`/`table_range`/`residual_selection`/`ranges`/`seek`），`Serialize` 不再输出展示字段。
+- `pkg/planner/core/planbuilder.rs`：规划态内部新增 `IndexMergeArm`（保留原全部字段），5 处 `PhysicalPlan::IndexMerge` 构造点经 `split_index_merge_arms` 拆分执行路径与展示侧车；`strip_embedded_merge_limit` 同步清空侧车 `limit`。
+- `pkg/planner/core/rule_predicate_push_down.rs`：`IndexMerge` 重建改为透传完整 `explain_meta`（不再只保留 `partition_access`）。
+- `pkg/planner/core/explain.rs` / `pkg/session/session.rs`：IndexMerge 渲染、pinned-global 判定与计划缓存判定改读 `explain_meta.index_merge_paths`；`pkg/executor/distsql.rs` 只消费执行 `paths`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sealdb-planner`/`sealdb-executor`/`sealdb-session` 单测、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
+- **未完成（保持 open）**：其余 shaped `pushed` Bytes 展示文本与 `explain_marker` 兼容 shim 清理、`PhysicalPlan` 残余展示字段、AU-013② 执行器重推索引范围。
