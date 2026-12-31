@@ -7,7 +7,7 @@ use sealdb_types::Datum;
 use sealdb_util::collate::{CollateMode, key_bytes};
 use std::collections::HashSet;
 
-pub trait AggFunc {
+pub trait AggFunc: Send {
     fn update(&mut self, value: Option<&Datum>) -> Result<()>;
     /// Collation of every evaluated input, in argument order and then the
     /// `ORDER BY` keys of an ordered aggregate (`GROUP_CONCAT`).

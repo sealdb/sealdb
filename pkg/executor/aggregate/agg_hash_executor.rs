@@ -1,8 +1,11 @@
 // core path: HashAgg for COUNT/SUM/AVG/MIN/MAX + GROUP BY + HAVING, including
 // inline `WITH ROLLUP` grouping sets and single/multi-round spill partitioning.
-// Completeness wave / not this feature: sorted GROUP BY StreamAgg, parallel
-// partial-aggregation workers (AggFunc partial states are not serialized),
-// GROUP BY expression pushdown, AVG decimal scale.
+// `StreamAggExec` enables the ordered streaming path (`streaming`): input rows
+// are consumed incrementally and each group is emitted once its key changes, so
+// scalar aggregation and sorted GROUP BY never materialize the full input.
+// Completeness wave / not this feature: parallel partial-aggregation workers
+// (AggFunc partial states are not serialized), GROUP BY expression pushdown,
+// AVG decimal scale.
 use crate::aggfuncs::{build_agg_func, is_agg_name};
 use crate::aggregate::agg_spill::{add_to_partition, new_partitions};
 use crate::internal::exec::Executor;
@@ -72,6 +75,18 @@ pub struct HashAggExec {
     /// `rollup_levels + 1` grouping sets — `(k0..kn)`, `(k0..kn-1)`, …,
     /// `()` — with the trailing keys nullified, like TiDB's `Expand`.
     rollup_levels: usize,
+    /// Ordered streaming aggregation (`StreamAggExec`): rows are pulled one at
+    /// a time in `next()`, and a group is flushed as soon as the input group
+    /// key changes. Disabled for `WITH ROLLUP`, which fans one row out to
+    /// several grouping sets.
+    streaming: bool,
+    stream_input_schema: Vec<String>,
+    stream_current: Option<(Vec<u8>, GroupState)>,
+    stream_chunk: Option<Chunk>,
+    stream_pos: usize,
+    stream_had_input: bool,
+    stream_input_rows: usize,
+    stream_done: bool,
 }
 
 impl HashAggExec {
@@ -262,7 +277,22 @@ impl HashAggExec {
             agg_inputs,
             agg_collations,
             rollup_levels,
+            streaming: false,
+            stream_input_schema: Vec::new(),
+            stream_current: None,
+            stream_chunk: None,
+            stream_pos: 0,
+            stream_had_input: false,
+            stream_input_rows: 0,
+            stream_done: false,
         })
+    }
+
+    /// Enable ordered streaming aggregation (`StreamAggExec`): consume the
+    /// child incrementally and emit a group once its key changes.
+    pub(crate) fn into_streaming(mut self) -> Self {
+        self.streaming = true;
+        self
     }
 
     /// Collations for each aggregate's inputs, aligned with `agg_specs`: the
@@ -424,6 +454,18 @@ impl Executor for HashAggExec {
         }
         self.spilled = false;
         let input_schema = self.child.schema().to_vec();
+        if self.streaming && self.rollup_levels == 0 {
+            self.stream_input_schema = input_schema;
+            self.stream_current = None;
+            self.stream_chunk = None;
+            self.stream_pos = 0;
+            self.stream_had_input = false;
+            self.stream_input_rows = 0;
+            self.stream_done = false;
+            self.emitted = false;
+            self.rows.clear();
+            return Ok(());
+        }
         let mut buf: Vec<Vec<Datum>> = Vec::new();
         let mut parts: Option<Vec<DataInDiskByRows>> = None;
         let mut input_rows = 0usize;
@@ -461,6 +503,9 @@ impl Executor for HashAggExec {
     }
 
     fn next(&mut self) -> Result<Option<Chunk>> {
+        if self.streaming && self.rollup_levels == 0 {
+            return self.next_streaming();
+        }
         if self.emitted {
             return Ok(None);
         }
@@ -514,7 +559,157 @@ impl AggState {
 /// re-partition makes no progress.
 const MAX_AGG_SPILL_ROUNDS: usize = 4;
 
+/// Output chunk size for the ordered streaming aggregation path.
+const STREAM_AGG_CHUNK_ROWS: usize = 1024;
+
 impl HashAggExec {
+    fn next_streaming(&mut self) -> Result<Option<Chunk>> {
+        loop {
+            if self.rows.len() >= STREAM_AGG_CHUNK_ROWS
+                || (self.stream_done && !self.rows.is_empty())
+            {
+                return Ok(Some(self.take_output_chunk()));
+            }
+            if self.rows.is_empty() && self.stream_done {
+                return Ok(None);
+            }
+            let Some(row) = self.next_stream_row()? else {
+                self.finish_stream()?;
+                self.stream_done = true;
+                continue;
+            };
+            let input_schema = self.stream_input_schema.clone();
+            self.stream_feed_row(&input_schema, &row)?;
+        }
+    }
+
+    fn take_output_chunk(&mut self) -> Chunk {
+        let take = self.rows.len().min(STREAM_AGG_CHUNK_ROWS);
+        let mut chunk = Chunk::new(self.schema.len(), take);
+        for row in self.rows.drain(..take) {
+            chunk.append_row(row);
+        }
+        chunk
+    }
+
+    fn next_stream_row(&mut self) -> Result<Option<Vec<Datum>>> {
+        loop {
+            if let Some(chunk) = &self.stream_chunk
+                && self.stream_pos < chunk.num_rows()
+            {
+                let row = chunk.get_row(self.stream_pos);
+                self.stream_pos += 1;
+                return Ok(Some(row));
+            }
+            self.stream_chunk = None;
+            self.stream_pos = 0;
+            match self.child.next()? {
+                Some(chunk) => {
+                    self.stream_chunk = Some(chunk);
+                    self.stream_pos = 0;
+                }
+                None => return Ok(None),
+            }
+        }
+    }
+
+    fn stream_feed_row(&mut self, input_schema: &[String], row: &[Datum]) -> Result<()> {
+        let group_by = self.group_by.clone();
+        let any_exprs = self.any_exprs.clone();
+        let agg_inputs = self.agg_inputs.clone();
+        let agg_collations = self.agg_collations.clone();
+        let keys = group_by
+            .iter()
+            .map(|expr| self.eval(expr, input_schema, row))
+            .collect::<Result<Vec<_>>>()?;
+        let map_key = encode_group_key(&keys, &self.group_collations);
+        let inputs: Vec<Vec<Datum>> = agg_inputs
+            .iter()
+            .map(|exprs| {
+                exprs
+                    .iter()
+                    .map(|expr| self.eval(expr, input_schema, row))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.stream_had_input = true;
+        self.stream_input_rows += 1;
+        let same_group = self
+            .stream_current
+            .as_ref()
+            .is_some_and(|(current, _)| *current == map_key);
+        if !same_group {
+            if let Some((_, group)) = self.stream_current.take() {
+                let GroupState {
+                    keys,
+                    first_keys,
+                    any_vals,
+                    mut aggs,
+                } = group;
+                self.push_group(&keys, &first_keys, &any_vals, &mut aggs, false)?;
+            }
+            let any_vals = any_exprs
+                .iter()
+                .map(|expr| {
+                    // SELECT-list subqueries run once the group's aggregates
+                    // are finalized (`finish_row`), like HashAgg's `feed_row`.
+                    if expr.has_subquery() {
+                        Ok(Datum::Null)
+                    } else {
+                        self.eval(expr, input_schema, row)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let aggs = self
+                .agg_specs
+                .iter()
+                .zip(agg_collations.iter())
+                .map(|(spec, collations)| build_agg_func(spec, collations))
+                .collect::<Result<Vec<_>>>()?;
+            self.stream_current = Some((
+                map_key,
+                GroupState {
+                    keys: keys.clone(),
+                    first_keys: keys,
+                    any_vals,
+                    aggs,
+                },
+            ));
+        }
+        let (_, group) = self
+            .stream_current
+            .as_mut()
+            .expect("stream grouping state present");
+        for (values, agg) in inputs.iter().zip(group.aggs.iter_mut()) {
+            agg.update_row(values)?;
+        }
+        Ok(())
+    }
+
+    fn finish_stream(&mut self) -> Result<()> {
+        if let Some((_, group)) = self.stream_current.take() {
+            let GroupState {
+                keys,
+                first_keys,
+                any_vals,
+                mut aggs,
+            } = group;
+            self.push_group(&keys, &first_keys, &any_vals, &mut aggs, false)?;
+        } else if self.group_by.is_empty() && !self.stream_had_input {
+            let mut aggs = self
+                .agg_specs
+                .iter()
+                .zip(self.agg_collations.iter())
+                .map(|(spec, collations)| build_agg_func(spec, collations))
+                .collect::<Result<Vec<_>>>()?;
+            self.push_group(&[], &[], &[], &mut aggs, true)?;
+        }
+        if self.group_by.is_empty() {
+            sealdb_planner::core::explain::record_scalar_agg_input_rows(self.stream_input_rows);
+        }
+        Ok(())
+    }
+
     fn write_partition(
         &mut self,
         files: &mut [DataInDiskByRows],

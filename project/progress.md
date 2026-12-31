@@ -6812,3 +6812,13 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - `project/audit/ledger.md` AU-016、`audit/cards/executor/join/apply.md` §7、`reports/rewrite-audit/rewrite-audit-report.md` §5.3/§5.4 同步。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **边界/残留**：AU-016 仍为 open——默认单线程 + `SEALDB_APPLY_CONCURRENCY` 行为型 env（无持久 worker 池、未接入 `tidb_executor_concurrency`，worker 线程 TLS 需显式传递）、子查询 JOIN 不支持/派生表 flatten 为 CTE、`cte.rs` 仍直接调用 `PlanBuilder`。
+
+### 2027-01-01 — 有序流式 StreamAgg 执行（AU-015 部分）
+
+- **改动**：
+  - `pkg/executor/aggregate/agg_hash_executor.rs`：新增 `streaming` 模式（`into_streaming()`）及 `next_streaming()`/`next_stream_row()`/`stream_feed_row()`/`finish_stream()`；`open()` 在流式模式下不读取/缓冲子输入，`next()` 逐行拉取子 Chunk 并对 `encode_group_key` 比较组键，键变化时经既有 `push_group`（复用 HAVING、表达式/子查询输出、ORDER BY 附加列与 schema）冲刷上一组，按 `STREAM_AGG_CHUNK_ROWS = 1024` 分批产出 Chunk；标量聚合增量累计并在空输入时仍输出单行空聚合结果，结束时记录 `record_scalar_agg_input_rows`；`WITH ROLLUP` 保持原 HashAgg 全量分组路径。
+  - `pkg/executor/aggregate/agg_stream_executor.rs`：`StreamAggExec::new` 启用 `HashAggExec::into_streaming()`，头注释更新为有序流式聚合；新增 `ChunkedInput` 测试夹具与 3 个单测（跨 Chunk 分组且 `open()` 不消费子节点、标量聚合与空输入、2,500 分组按 1024 行分批产出）。
+  - `pkg/executor/aggfuncs/aggfuncs.rs`：`AggFunc: Send` 约束，使流式 `GroupState` 满足 `Executor: Send`。
+  - `project/audit/ledger.md` AU-015、`audit/cards/executor/aggregate/agg_hash_executor.md` §7、`reports/rewrite-audit/rewrite-audit-report.md` §1/§2/§5.3/§5.4 同步。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-015 仍为 open——无并行 partial aggregation worker（`AggFunc` 部分状态未序列化）、spill 默认仍关闭（`SEALDB_SPILL_MEM_ROWS` 缺省 `usize::MAX`）、ROLLUP 仍内联无独立 Expand、流式路径未计费 `tidb_mem_quota_aggregate`。

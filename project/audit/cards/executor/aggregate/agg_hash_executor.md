@@ -73,4 +73,12 @@
 - **分区哈希**：`pkg/util/chunk/row_in_disk.rs::partition_index` 改为 `hash_datum` 结构化哈希（与 spill 文件编码 tag 对齐，NaN 归一化，无 `format!("{key:?}")` 分配）；HashJoin spill 与 HashAgg spill 共用。
 - **调试清理**：删除 `agg_hash_executor.rs`（2 处）与 `builder.rs`（1 处）的 `SEALDB_DEBUG_AGG` 热路径 env 读取与 stderr 调试；文件头与 `agg_spill.rs` 注释更新为当前能力/缺口（不再自述 ROLLUP 不支持）。
 - **测试**：新增 `test_hash_agg_recursive_spill_matches_in_memory`（12 组 × 3 行、`with_mem_limit(2)` 触发多轮分区）、`test_group_key_distinguishes_types_and_folds_collations`（类型区分 + collation 折叠）及 `test_partition_index_structural_types`；`cargo test -p sealdb-executor aggregate::` 4/4、`cargo test -p sealdb-util chunk::` 4/4、全 workspace 单测、`./tests/integrationtest/run-tests.sh -s memory`（`PASS: memory=255 tikv=0 skipped=0`）、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `audit_gate.py` 通过。
-- **仍为 open 的残余**：并行 partial aggregation worker / `AggFunc` 部分状态序列化；`SEALDB_SPILL_MEM_ROWS` 默认仍 `usize::MAX`（未以 `tidb_mem_quota_query` 驱动）；有序 GROUP BY StreamAgg；ROLLUP 内联无独立 Expand。
+- **仍为 open 的残余**：并行 partial aggregation worker / `AggFunc` 部分状态序列化；`SEALDB_SPILL_MEM_ROWS` 默认仍 `usize::MAX`（未以 `tidb_mem_quota_query` 驱动）；ROLLUP 内联无独立 Expand。
+
+## 7. 复核更新（2027-01-01，AU-015 部分修复）
+
+- **有序流式 StreamAgg**：`StreamAggExec` 构造 `HashAggExec::into_streaming()` 启用有序流式路径（`streaming && rollup_levels == 0`）。`open()` 只打开子执行器并展开 `*`，不再读取/缓冲全部输入；`next()` 经 `next_stream_row()` 逐行拉取子节点 Chunk（单块缓存于 `stream_chunk`），用 `encode_group_key` 与当前组键比较；键变化时通过既有 `push_group`（复用 HAVING、表达式/子查询输出、ORDER BY 附加列、schema 与聚合函数终止逻辑）冲刷上一组，并按 `STREAM_AGG_CHUNK_ROWS = 1024` 分批产出 Chunk。标量聚合（无 `GROUP BY`）同样增量累计，空输入仍产出单行空聚合结果；`record_scalar_agg_input_rows` 在流结束记录输入行数。
+- **ROLLUP 回退**：`WITH ROLLUP` 仍走原 `HashAgg` 全量分组路径（`rollup_levels > 0` 时不进入流式分支），保持多 grouping-set 展开语义。
+- **聚合状态线程安全**：`AggFunc` trait 增加 `Send` 约束，使持久化在 `HashAggExec` 的流式 `GroupState` 满足 `Executor: Send`。
+- **测试**：新增 `test_stream_agg_groups_across_chunks_without_open_materialization`（跨 Chunk 分组、`open()` 不消费子节点、分组输出保持输入键序）、`test_stream_agg_scalar_and_empty_input`（跨 Chunk 标量聚合与空输入单行结果）、`test_stream_agg_emits_many_groups_in_bounded_chunks`（2,500 个分组按 1024 行分批产出）。
+- **仍为 open 的残余**：并行 partial aggregation worker / `AggFunc` 部分状态序列化；`SEALDB_SPILL_MEM_ROWS` 默认仍 `usize::MAX`（未以 `tidb_mem_quota_query` 驱动）；ROLLUP 内联无独立 Expand；流式路径未计费 `tidb_mem_quota_aggregate`。
