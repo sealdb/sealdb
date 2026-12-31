@@ -99,6 +99,9 @@ pub struct ExplainMeta {
     /// Distinct from [`ExplainMeta::filter_est`], which carries hand-computed
     /// cop Selection metadata.
     pub filtered_est: Option<f64>,
+    /// Precomputed cardinality of a `Selection` node (formerly
+    /// `Selection.est_rows`); consumed by EXPLAIN/cardinality heuristics.
+    pub selection_est: Option<f64>,
     /// TiDB `partition:all` / `partition:pN` access label printed on the
     /// reader's EXPLAIN access object (`all` / `p1,p2`; empty = omit).
     /// Formerly `partition_access` on `TableReader`, `IndexLookUpReader`,
@@ -661,12 +664,6 @@ pub enum PhysicalPlan {
         /// alive while planning. Executors evaluate `filter`, never this text.
         #[serde(skip)]
         explain_meta: ExplainMeta,
-        /// TiDB stats-derived cardinality of the residual filter. Filled by the
-        /// planner when the child is a point get and the table has statistics
-        /// (`cardinality.Selectivity`); EXPLAIN falls back to its pseudo
-        /// heuristics when absent.
-        #[serde(skip)]
-        est_rows: Option<f64>,
     },
     Sort {
         child: Box<PhysicalPlan>,

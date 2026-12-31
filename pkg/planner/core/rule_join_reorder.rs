@@ -453,7 +453,6 @@ mod tests {
                     datum: sealdb_types::Datum::I64(1),
                 },
             ),
-            est_rows: None,
         };
         assert!(
             outer_index_join_candidate(

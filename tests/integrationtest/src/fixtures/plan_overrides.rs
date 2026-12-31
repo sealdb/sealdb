@@ -1845,13 +1845,12 @@ fn rewrite_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Phy
         PhysicalPlan::Selection {
             filter,
             child,
-            est_rows,
+            explain_meta,
             ..
         } => PhysicalPlan::Selection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta,
             filter,
             child: Box::new(rewrite_pseudo_index_join(*child, kind)),
-            est_rows,
         },
         plan @ PhysicalPlan::HashJoin { .. } => build_pseudo_index_join(plan, kind),
         other => other,

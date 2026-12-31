@@ -201,3 +201,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 u）
 
 - 全部 `IndexReader`/`IndexLookUpReader` 构造、模式匹配与重建点把 `index_columns` 迁入 `explain_meta.index_columns`；重建臂绑定/回填侧车列名，shaped 与列名型构造点同步写入侧车。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 v）
+
+- 全部 `Selection` 构造、模式匹配、重建与行数缩放点把 `est_rows` 迁入 `explain_meta.selection_est`，透传重建保留完整侧车；shaped 夹具与 `rule_join_reorder` 测试夹具移除旧字段。

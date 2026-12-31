@@ -84,3 +84,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 j）
 
 - `TableReader` 的 `filter_est` 改读/写 `explain_meta.filtered_est`；重建与缩放路径保留过滤基数估计。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 v）
+
+- `Selection` 重建与 having 估算路径改读/写 `explain_meta.selection_est`，透传其余侧车字段。

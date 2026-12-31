@@ -53,10 +53,12 @@ pub fn predicate_push_down_with_aliases(
             }
         } else {
             PhysicalPlan::Selection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    selection_est: Some(est_rows),
+                    ..Default::default()
+                },
                 child: Box::new(plan),
                 filter,
-                est_rows: Some(est_rows),
             }
         };
     }
@@ -155,13 +157,18 @@ fn push_into(
         PhysicalPlan::Selection {
             child,
             filter,
-            est_rows,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    selection_est: est_rows,
+                    ..
+                },
         } if matches!(child.as_ref(), PhysicalPlan::IndexMerge { .. }) => PhysicalPlan::Selection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                selection_est: est_rows,
+                ..explain_meta
+            },
             child,
             filter,
-            est_rows,
         },
         PhysicalPlan::TableReader {
             table,
@@ -1394,13 +1401,18 @@ fn push_into(
                 PhysicalPlan::Selection {
                     child,
                     filter,
-                    est_rows,
-                    explain_meta,
+                    explain_meta:
+                        explain_meta @ ExplainMeta {
+                            selection_est: est_rows,
+                            ..
+                        },
                 } => PhysicalPlan::Selection {
-                    explain_meta,
+                    explain_meta: ExplainMeta {
+                        selection_est: est_rows,
+                        ..explain_meta
+                    },
                     child: Box::new(PhysicalPlan::ShuffleReceiver { child }),
                     filter,
-                    est_rows,
                 },
                 other => PhysicalPlan::ShuffleReceiver {
                     child: Box::new(other),
@@ -1419,16 +1431,22 @@ fn push_into(
                 PhysicalPlan::Selection {
                     child,
                     filter,
-                    est_rows,
-                    explain_meta: selection_meta,
+                    explain_meta:
+                        selection_meta @ ExplainMeta {
+                            selection_est: est_rows,
+                            ..
+                        },
                 } => PhysicalPlan::Selection {
-                    explain_meta: selection_meta,
+                    explain_meta: {
+                        let mut __selection_meta = selection_meta;
+                        __selection_meta.selection_est = est_rows;
+                        __selection_meta
+                    },
                     child: Box::new(PhysicalPlan::Shuffle {
                         explain_meta,
                         child,
                     }),
                     filter,
-                    est_rows,
                 },
                 other => PhysicalPlan::Shuffle {
                     explain_meta,
@@ -3259,10 +3277,12 @@ fn wrap_residual(plan: PhysicalPlan, residual: Vec<ExprNode>) -> PhysicalPlan {
             })
             .then(|| super::explain::est_rows(&plan) * 0.8);
         PhysicalPlan::Selection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                selection_est: est_rows,
+                ..Default::default()
+            },
             child: Box::new(plan),
             filter,
-            est_rows,
         }
     }
 }

@@ -69,13 +69,18 @@ pub fn rewrite_semi_join_ctx(
         PhysicalPlan::Selection {
             child,
             filter,
-            est_rows,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    selection_est: est_rows,
+                    ..
+                },
         } => PhysicalPlan::Selection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                selection_est: est_rows,
+                ..explain_meta
+            },
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
             filter,
-            est_rows,
         },
         PhysicalPlan::Projection {
             exprs,
@@ -1122,10 +1127,12 @@ fn wrap_leftover(plan: PhysicalPlan, leftover: Vec<ExprNode>) -> PhysicalPlan {
         }
     } else {
         PhysicalPlan::Selection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                selection_est: None,
+                ..Default::default()
+            },
             child: Box::new(plan),
             filter,
-            est_rows: None,
         }
     }
 }
@@ -1249,12 +1256,12 @@ fn rewrite_or_in_left_outer_semi(
     let selection_est = super::explain::est_rows(&join) * 0.8;
     let selection = PhysicalPlan::Selection {
         explain_meta: ExplainMeta {
+            selection_est: Some(selection_est),
             info: Some(sel_info),
             ..Default::default()
         },
         child: Box::new(join),
         filter: executable_filter,
-        est_rows: Some(selection_est),
     };
     // Project away the marker: TiDB keeps a named Projection of the outer
     // table's user columns above the Selection.
@@ -1445,13 +1452,15 @@ fn build_recursive_all_probe(
             explain_meta: ExplainMeta::default(),
             exprs: vec![format!("{schema}.{}.{seed_col}", seed_from.name)],
             child: Box::new(PhysicalPlan::Selection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    selection_est: None,
+                    ..Default::default()
+                },
                 child: Box::new(PhysicalPlan::table_reader(
                     seed_from.name.clone(),
                     Vec::new(),
                 )),
                 filter: sel.clone(),
-                est_rows: None,
             }),
             est_rows: None,
         }
@@ -1578,10 +1587,12 @@ fn build_recursive_arm_plan(
     }
     let child = if let Some(sel) = &rec.selection {
         PhysicalPlan::Selection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                selection_est: None,
+                ..Default::default()
+            },
             child: Box::new(scan),
             filter: sel.clone(),
-            est_rows: None,
         }
     } else {
         scan
@@ -1628,10 +1639,12 @@ fn no_decorrelate_exists_apply(
     }
     let probe = match &query.selection {
         Some(sel) => PhysicalPlan::Selection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                selection_est: None,
+                ..Default::default()
+            },
             child: Box::new(PhysicalPlan::table_reader(from.name.clone(), Vec::new())),
             filter: sel.clone(),
-            est_rows: None,
         },
         None => PhysicalPlan::table_reader(from.name.clone(), Vec::new()),
     };
@@ -1678,13 +1691,15 @@ fn recursive_exists_cte_apply(
             explain_meta: ExplainMeta::default(),
             exprs: vec![format!("{schema}.{}.{seed_col}", seed_from.name)],
             child: Box::new(PhysicalPlan::Selection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    selection_est: None,
+                    ..Default::default()
+                },
                 child: Box::new(PhysicalPlan::table_reader(
                     seed_from.name.clone(),
                     Vec::new(),
                 )),
                 filter: sel.clone(),
-                est_rows: None,
             }),
             est_rows: None,
         }
@@ -1714,10 +1729,12 @@ fn recursive_exists_cte_apply(
     let probe = match &query.selection {
         Some(sel) => PhysicalPlan::Limit {
             child: Box::new(PhysicalPlan::Selection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    selection_est: None,
+                    ..Default::default()
+                },
                 child: Box::new(cte_plan),
                 filter: sel.clone(),
-                est_rows: None,
             }),
             offset: 0,
             count: 1,
@@ -3040,13 +3057,18 @@ fn with_scan_count(plan: PhysicalPlan, count: Option<f64>) -> PhysicalPlan {
         P::Selection {
             child,
             filter,
-            est_rows,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    selection_est: est_rows,
+                    ..
+                },
         } => P::Selection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                selection_est: est_rows,
+                ..explain_meta
+            },
             child: Box::new(with_scan_count(*child, count)),
             filter,
-            est_rows,
         },
         other => other,
     }
@@ -3076,10 +3098,12 @@ fn build_spec(
     let mut right = inner_table_reader(inner, inner_filter.as_ref(), is, current_db);
     if let Some(filter) = inner_filter {
         right = PhysicalPlan::Selection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                selection_est: None,
+                ..Default::default()
+            },
             child: Box::new(right),
             filter,
-            est_rows: None,
         };
     }
     SemiSpec {
@@ -3166,10 +3190,12 @@ fn push_isnull_filter(plan: PhysicalPlan, filter: ExprNode) -> PhysicalPlan {
             },
         },
         other => PhysicalPlan::Selection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                selection_est: None,
+                ..Default::default()
+            },
             child: Box::new(other),
             filter,
-            est_rows: None,
         },
     }
 }
@@ -3567,13 +3593,18 @@ pub fn rewrite_semi_join_agg(
         PhysicalPlan::Selection {
             child,
             filter,
-            est_rows,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    selection_est: est_rows,
+                    ..
+                },
         } => PhysicalPlan::Selection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                selection_est: est_rows,
+                ..explain_meta
+            },
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
             filter,
-            est_rows,
         },
         PhysicalPlan::Projection {
             exprs,

@@ -229,3 +229,7 @@
 
 - `IndexReader`/`IndexLookUpReader` 移除展示字段 `index_columns: Vec<String>`；`ExplainMeta` 新增同名字段；`Serialize` 不再暴露 reader 索引列展示字段，执行器仍以 `index` 名称与分区/范围字段构建访问路径。
 - `planbuilder`、`rule_predicate_push_down`、`rule_semi_join`、`window` 的构造/模式匹配/重建点改为在 `explain_meta.index_columns` 读写或透传；`explain.rs` 访问渲染与 null-reject 判定改读侧车；fixture 用 `with_index_columns` 写入侧车。
+
+### 第四批 v：`Selection.est_rows` 迁入 `ExplainMeta`（2026-12-31）
+
+- `Selection` 移除展示/统计字段 `est_rows: Option<f64>`；`ExplainMeta` 新增 `selection_est: Option<f64>`，`Serialize` 不再暴露该字段；全部构造、重建与估算路径改为读写或透传侧车。

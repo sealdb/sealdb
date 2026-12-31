@@ -125,3 +125,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 u）
 
 - reader 构造点把 `index_columns` 写入 `explain_meta.index_columns`，不再使用已移除的节点字段。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 v）
+
+- `Selection` 模式匹配与重建点改为透传/读写 `explain_meta.selection_est`，保留半连接行数估算语义。

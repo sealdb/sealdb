@@ -104,3 +104,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 u）
 
 - reader 下推重建点改为读写/透传 `explain_meta.index_columns`，不再引用已移除的节点字段。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 v）
+
+- `Selection` 谓词下推与 Shuffle 重建臂改为读写/透传 `explain_meta.selection_est`，不再引用已移除的节点字段。

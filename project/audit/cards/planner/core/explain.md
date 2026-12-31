@@ -191,3 +191,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 u）
 
 - IndexReader/IndexLookUpReader 的 access 渲染（`index_access_cols`/`index_access_with_names`）、`node_meta` 的 `index_fullscan_null_reject_absorbed` 判定改读 `explain_meta.index_columns`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 v）
+
+- `set_filter_est` 与 `est_rows` 的 `Selection` 分支改读/写 `explain_meta.selection_est`，不再访问已移除的节点字段。

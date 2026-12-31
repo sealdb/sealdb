@@ -81,10 +81,12 @@ pub fn apply_having_push_down(
     let has_residual = !residual.is_empty();
     if residual_supported && let Some(filter) = ExprNode::compose_cnf(residual) {
         plan = PhysicalPlan::Selection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                selection_est: None,
+                ..Default::default()
+            },
             filter: rewrite_having_agg_refs(filter, select, &plan),
             child: Box::new(plan),
-            est_rows: None,
         };
     }
     // When every select item is already an aggregate output, TiDB has no
@@ -744,13 +746,18 @@ fn push_through_agg(
         PhysicalPlan::Selection {
             filter: outer,
             child,
-            est_rows,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    selection_est: est_rows,
+                    ..
+                },
         } => PhysicalPlan::Selection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                selection_est: est_rows,
+                ..explain_meta
+            },
             filter: outer,
             child: Box::new(push_through_agg(*child, filter, is, current_db)),
-            est_rows,
         },
         PhysicalPlan::Projection {
             exprs,
@@ -824,13 +831,18 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan, group_count: usize) -> Physica
         PhysicalPlan::Selection {
             filter,
             child,
-            est_rows,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    selection_est: est_rows,
+                    ..
+                },
         } => PhysicalPlan::Selection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                selection_est: est_rows,
+                ..explain_meta
+            },
             filter,
             child: Box::new(refresh_having_agg_est(*child, group_count)),
-            est_rows,
         },
         PhysicalPlan::Projection {
             exprs,
@@ -917,13 +929,18 @@ fn set_agg_est(plan: PhysicalPlan, est: f64, group_count: usize) -> PhysicalPlan
         PhysicalPlan::Selection {
             filter,
             child,
-            est_rows,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    selection_est: est_rows,
+                    ..
+                },
         } => PhysicalPlan::Selection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                selection_est: est_rows,
+                ..explain_meta
+            },
             filter,
             child: Box::new(set_agg_est(*child, est, group_count)),
-            est_rows,
         },
         PhysicalPlan::Projection {
             exprs,
@@ -971,13 +988,18 @@ fn set_reader_filtered_est(plan: PhysicalPlan, below_est: f64) -> PhysicalPlan {
         PhysicalPlan::Selection {
             filter,
             child,
-            est_rows,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    selection_est: est_rows,
+                    ..
+                },
         } => PhysicalPlan::Selection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                selection_est: est_rows,
+                ..explain_meta
+            },
             filter,
             child: Box::new(set_reader_filtered_est(*child, below_est)),
-            est_rows,
         },
         PhysicalPlan::TableReader {
             table,

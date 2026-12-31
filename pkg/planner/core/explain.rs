@@ -16067,13 +16067,19 @@ pub fn set_filter_est(plan: &PhysicalPlan, est: f64) -> Option<PhysicalPlan> {
         PhysicalPlan::Selection {
             child,
             filter,
-            est_rows,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    selection_est: est_rows,
+                    ..
+                },
         } => Some(PhysicalPlan::Selection {
-            explain_meta: explain_meta.clone(),
+            explain_meta: {
+                let mut __selection_meta = explain_meta.clone();
+                __selection_meta.selection_est = *est_rows;
+                __selection_meta
+            },
             child: Box::new(set_filter_est(child, est)?),
             filter: filter.clone(),
-            est_rows: *est_rows,
         }),
         _ => None,
     }
@@ -16156,9 +16162,13 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             est_rows(child)
         }
         PhysicalPlan::Selection {
+            explain_meta:
+                ExplainMeta {
+                    selection_est: built_est,
+                    ..
+                },
             child,
             filter,
-            est_rows: built_est,
             ..
         } => {
             // A root `Selection` over a hinted `IndexMerge` prints the merge's

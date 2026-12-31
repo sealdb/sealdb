@@ -394,3 +394,12 @@
 - `tests/integrationtest/src/fixtures/plan_overrides.rs`：新增 `with_index_columns` 夹具辅助函数，shaped reader 夹具将索引列写入侧车。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sealdb-planner`/`sealdb-executor`/`sealdb-session` 单测（70/30/139）、memory 集成测试 `PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
 - **未完成（保持 open）**：`Selection.est_rows`、`IndexLookUpReader.selection_info`/`probe_selection_info`/`probe_est`、`IndexMerge.probe_est`/`logical_est` 等残余展示/统计字段，AU-013② 执行器重推索引范围。
+
+## 实现结果（2026-12-31，第四批 v：`Selection.est_rows` 迁入 `ExplainMeta.selection_est`）
+
+- `pkg/planner/core/physical_plans.rs`：`Selection` 移除展示/统计字段 `est_rows: Option<f64>`；`ExplainMeta` 新增 `selection_est: Option<f64>`，计划 `Serialize` 不再暴露该字段。
+- `pkg/planner/core/planbuilder.rs`、`rule_having_push_down.rs`、`rule_predicate_push_down.rs`、`rule_semi_join.rs`、`rule_join_reorder.rs`：全部 `Selection` 构造、模式匹配、重建与行数缩放点改为在 `explain_meta.selection_est` 读写或透传，规则重建保留完整侧车。
+- `pkg/planner/core/explain.rs`：`set_filter_est` 与 `est_rows` 的 `Selection` 分支改读/写 `explain_meta.selection_est`。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：shaped 重写透传 `explain_meta`，移除 `Selection.est_rows` 引用；`rule_join_reorder.rs` 测试夹具同步移除旧字段。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sealdb-planner`/`sealdb-executor`/`sealdb-session` 单测（70/30/139）、memory 集成测试 `PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
+- **未完成（保持 open）**：`IndexLookUpReader.selection_info`/`probe_selection_info`/`probe_est`、`IndexMerge.probe_est`/`logical_est`、`Projection/HashJoin/MergeJoin.est_rows` 等残余展示/统计字段，AU-013② 执行器重推索引范围。
