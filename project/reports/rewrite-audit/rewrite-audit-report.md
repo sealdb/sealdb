@@ -207,6 +207,8 @@
 4. **第 4 步（架构级，P1）**：异步 DDL/job state（AU-020/021）、parser 结构化改写/移除 thread_local（AU-025）、真实分布式 Cop/MPP 接入或显式拒绝（AU-012）。
 5. **持续项**：补齐缺失子系统（§6）；每次修复将 `audit/ledger.md` 状态从 `open` 推进到 `fixed` 并保留回归证据。
 
+**ADR-0014 收口（2026-12-31，第四批 aa/ab）**：`PhysicalPlan` 最后的展示字段 `HashJoin.join_info` 迁入 `ExplainMeta.info`；AU-013② 执行器范围重推收口——新增执行态 `IndexSeekRange` 与 `IndexReader`/`IndexLookUpReader.seek_ranges`，由 `planbuilder::stamp_index_seek_ranges` 预计算，`executor/builder.rs` 删除 `select_with_join_on_filters`/`index_access`/`foreign_collation_conflict` 并直接消费计划范围。fmt/clippy、单元测试（70/30/139）、memory 255/255、`audit_gate.py` 均通过。
+
 ---
 
 ## 6. 范围缺口与延后项

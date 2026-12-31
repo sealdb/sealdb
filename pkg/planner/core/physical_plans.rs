@@ -360,6 +360,21 @@ pub struct FkNode {
     pub action: FkAction,
 }
 
+/// Structured execution seek range for an index reader (ADR-0014, AU-013).
+///
+/// One entry per key range the ranger produced from the effective selection
+/// (statement WHERE plus table-local join ON conjuncts), with every seek datum
+/// already converted to the shape stored in the index key. The executor scans
+/// these ranges directly instead of re-deriving them from the statement AST.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexSeekRange {
+    pub low: Vec<sealdb_types::Datum>,
+    pub low_inclusive: bool,
+    pub high: Vec<sealdb_types::Datum>,
+    pub high_inclusive: bool,
+    pub high_prefix: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct IndexScanRange {
     /// TiDB `ranger.Range.String()`: `[-inf,3)`, `[1,1]`, `(3,+inf]`.
@@ -613,6 +628,10 @@ pub enum PhysicalPlan {
         handle_offsets: Vec<u32>,
         #[serde(skip)]
         pushed: Option<ExprNode>,
+        /// Structured execution seek ranges (ADR-0014, AU-013): planner-built
+        /// key bounds the executor scans without touching the statement AST.
+        #[serde(skip)]
+        seek_ranges: Option<Vec<IndexSeekRange>>,
         /// Structured EXPLAIN-only metadata (ADR-0014).
         #[serde(skip)]
         explain_meta: ExplainMeta,
@@ -625,6 +644,10 @@ pub enum PhysicalPlan {
         row_count: f64,
         #[serde(skip)]
         pushed: Option<ExprNode>,
+        /// Structured execution seek ranges (ADR-0014, AU-013): planner-built
+        /// key bounds the executor scans without touching the statement AST.
+        #[serde(skip)]
+        seek_ranges: Option<Vec<IndexSeekRange>>,
         /// Structured EXPLAIN-only metadata (ADR-0014).
         #[serde(skip)]
         explain_meta: ExplainMeta,

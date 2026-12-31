@@ -89,3 +89,9 @@
 - **AU-004/AU-028（部分，2026-12-31，ADR-0014 第四批 y）**：`HashJoin` 执行构建模式匹配改为忽略新增的 `explain_meta` 侧车字段，不再绑定已移除的 `est_rows`；执行语义不变。
 
 - **AU-028（部分，2026-12-31，ADR-0014 第四批 aa）**：`HashJoin` 执行构建模式匹配移除已删除的 `join_info` 字段，继续忽略 `explain_meta` 侧车；执行语义不变。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 ab，AU-013②）
+
+- `IndexLookUpReader`/`IndexReader` 执行构建改为直接消费计划携带的结构化 `seek_ranges`，经 `index_access_from_plan` 转换为 `IndexAccess`；计划未携带范围时返回显式 `index lookup without planned seek ranges` 错误而非隐式重推。
+- 删除 `select_with_join_on_filters`、`index_access`、`foreign_collation_conflict` 三处 AST/infoschema 范围重推逻辑，执行器不再从 statement AST 重新推导索引 seek 范围；`from` 定位与残留 keep-order/probe 过滤语义保持不变。
+- 验证：fmt/clippy、单元测试（70/30/139）、全量 memory 集成 `PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。

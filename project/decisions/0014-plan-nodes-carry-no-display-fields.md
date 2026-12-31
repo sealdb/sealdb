@@ -448,3 +448,12 @@
 - `pkg/executor/builder.rs`、`tests/integrationtest/src/fixtures/plan_overrides.rs`：执行器模式匹配与 shaped 夹具同步移除旧字段，执行语义不变。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 70、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 - **未完成（保持 open）**：AU-013② 执行器重推索引范围仍待迁移。
+
+## 实现结果（2026-12-31，第四批 ab：索引 seek ranges 结构化进入计划，AU-013② 收口）
+
+- `pkg/planner/core/physical_plans.rs`：新增执行态 `IndexSeekRange`（已按索引写入形态转换的 low/high 边界、包含性与 `high_prefix`）；`IndexReader`/`IndexLookUpReader` 新增 `#[serde(skip)] seek_ranges: Option<Vec<IndexSeekRange>>`，作为计划预计算的执行访问 IR，不再由执行器从 AST 重推。
+- `pkg/planner/core/planbuilder.rs`：规划末期 `stamp_index_seek_ranges` 遍历整棵计划，按表定位 + 语句 WHERE 与本地 join ON 合成有效选择、生成列替换、跨表排序规则冲突过滤后，复用 `access_range::index_key_ranges` 与 `index_key_parts` 一次性生成结构化 seek ranges 并写入每个 index reader；CTE 节点按自身 WITH 定义重定位 seed/递归臂语句后再向下 stamp（与外层 join 改写后重建 reader 的场景对齐）；无可用范围时写入全索引扫描单区间，行为与原执行器兜底一致。
+- `pkg/executor/builder.rs`：`IndexLookUpReader`/`IndexReader` 直接消费计划携带的 `seek_ranges` 并转换为 `IndexAccess`；删除 `select_with_join_on_filters`、`index_access`、`foreign_collation_conflict` 三处 AST 重推逻辑，执行器不再反向依赖 planner ranger。
+- `pkg/planner/core/explain.rs`、`rule_predicate_push_down.rs`、`rule_semi_join.rs`、`window.rs`、`tests/integrationtest/src/fixtures/plan_overrides.rs`：全部 index reader 构造、模式匹配、规则重建与 shaped 夹具同步补齐/透传新字段；中间规则重建可置空，最终规划期统一重算。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 70、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+- **收口**：ADR-0014 展示字段外移与 AU-013② 执行器范围重推均已完成；无剩余展示字段迁移项。

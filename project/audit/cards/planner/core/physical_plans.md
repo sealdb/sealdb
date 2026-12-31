@@ -256,3 +256,8 @@
 
 - `HashJoin` 移除展示文本字段 `join_info: Option<String>`；半/反连接及 shaped join 的预渲染 ExplainInfo 改由 `ExplainMeta.info` 承载，`Serialize` 不再输出该字段。
 - 全部构造、模式匹配、规则重建与 EXPLAIN 渲染改为读写或透传侧车 `info`，执行语义不变。
+
+### 第四批 ab：索引 seek ranges 进入计划执行 IR（2026-12-31，AU-013②）
+
+- 新增 `IndexSeekRange`（logical low/high 边界、inclusive 标记、`high_prefix`）作为索引读取的执行访问 IR；`IndexReader`/`IndexLookUpReader` 新增 `#[serde(skip)] seek_ranges: Option<Vec<IndexSeekRange>>`。
+- `seek_ranges` 与 `explain_meta.index_range_scan` 职责分离：前者是可执行范围（编码后的 key 值），后者仍是 EXPLAIN 展示文本；全部 reader 构造/重建点同步补齐字段，最终由 `planbuilder::stamp_index_seek_ranges` 统一写入。

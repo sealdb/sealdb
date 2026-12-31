@@ -619,6 +619,7 @@ impl ExecutorBuilder {
                 partitions,
                 pushed,
                 push_down,
+                seek_ranges,
                 explain_meta,
                 ..
             } => {
@@ -640,18 +641,9 @@ impl ExecutorBuilder {
                         .as_ref()
                         .is_some_and(|keep_order| keep_order.selection.is_none())
                     || explain_meta.partial_order.is_some();
-                // The reader may belong to any table of a joined SELECT (index
-                // join / applied subquery), not only the leading FROM factor.
-                let effective_select =
-                    select_with_join_on_filters(select, &domain, current_db, &from);
-                let access = index_access(
-                    &domain,
-                    current_db,
-                    &from,
-                    index,
-                    effective_select.selection.as_ref(),
-                )
-                .ok_or_else(|| Error::unsupported("index lookup without access path"))?;
+                // Structured seek ranges came from the planner (ADR-0014,
+                // AU-013); execution never re-derives them from the AST.
+                let access = index_access_from_plan(seek_ranges.as_deref())?;
                 // IndexLookUp push-down: Build collects `offset+count` matching
                 // index keys (Selection before Limit) before the table probe;
                 // the root Limit applies the original offset/count.
@@ -720,6 +712,7 @@ impl ExecutorBuilder {
                 index,
                 partitions,
                 pushed,
+                seek_ranges,
                 explain_meta,
                 ..
             } => {
@@ -744,16 +737,7 @@ impl ExecutorBuilder {
                 if let Some(exec) = mysql_priv_mem_exec(&from, current_db, stmt, &domain) {
                     return Ok(exec);
                 }
-                let effective_select =
-                    select_with_join_on_filters(select, &domain, current_db, &from);
-                let access = index_access(
-                    &domain,
-                    current_db,
-                    &from,
-                    index,
-                    effective_select.selection.as_ref(),
-                )
-                .ok_or_else(|| Error::unsupported("index lookup without access path"))?;
+                let access = index_access_from_plan(seek_ranges.as_deref())?;
                 let lookup_filter = keep_order_filter(pushed).or_else(|| {
                     keep_order_residual_filter(
                         explain_meta.keep_order.is_some(),
@@ -3340,57 +3324,22 @@ fn keep_order_filter(pushed: &Option<ExprNode>) -> Option<ExprNode> {
     pushed.clone()
 }
 
-/// Add join `ON` conjuncts that reference only this table to the table's
-/// effective selection. The planner folds such conjuncts into index ranges
-/// (e.g. `inl_join` probe `t1.b = 123`) and drops them from the statement
-/// selection, but the executor rebuilds index access from the statement and
-/// must see them again or it falls back to a full index scan and emits rows
-/// that fail the join condition.
-fn select_with_join_on_filters(
-    select: &SelectStmt,
-    domain: &Domain,
-    current_db: &str,
-    from: &TableName,
-) -> SelectStmt {
-    if select.joins.is_empty() {
-        return select.clone();
-    }
-    let (schema, name) = from.qualified(current_db);
-    let is = domain.infoschema();
-    let Some(info) = is.table_by_name(&schema, &name).cloned() else {
-        return select.clone();
-    };
-    let mut conjuncts = select
-        .selection
-        .as_ref()
-        .map(|selection| selection.split_cnf())
-        .unwrap_or_default();
-    for join in &select.joins {
-        for conjunct in join.on.split_cnf() {
-            let refs = conjunct.referenced_columns();
-            if refs.is_empty() {
-                continue;
-            }
-            let all_own = refs.iter().all(|(table, column)| {
-                let table_ok = table.as_deref().is_some_and(|t| {
-                    t.eq_ignore_ascii_case(&from.name)
-                        || t.eq_ignore_ascii_case(from.resolve_name())
-                        || t.eq_ignore_ascii_case(&name)
-                });
-                table_ok
-                    && info
-                        .columns
-                        .iter()
-                        .any(|col| col.name.o().eq_ignore_ascii_case(column))
-            });
-            if all_own {
-                conjuncts.push(conjunct);
-            }
-        }
-    }
-    let mut effective = select.clone();
-    effective.selection = ExprNode::compose_cnf(conjuncts);
-    effective
+/// Convert the planner-built seek ranges into the executor's access form.
+fn index_access_from_plan(
+    seek_ranges: Option<&[sealdb_planner::core::physical_plans::IndexSeekRange]>,
+) -> Result<Vec<IndexAccess>> {
+    let seek_ranges = seek_ranges
+        .ok_or_else(|| Error::unsupported("index lookup without planned seek ranges"))?;
+    Ok(seek_ranges
+        .iter()
+        .map(|range| IndexAccess::Range {
+            low: range.low.clone(),
+            low_inclusive: range.low_inclusive,
+            high: range.high.clone(),
+            high_inclusive: range.high_inclusive,
+            high_prefix: range.high_prefix,
+        })
+        .collect())
 }
 
 /// Recover the residual `WHERE` predicate when the planner moved a keep-order
@@ -3462,144 +3411,6 @@ fn expr_index_read_exprs(
             )
         })
         .collect()
-}
-
-fn index_access(
-    domain: &Domain,
-    current_db: &str,
-    table: &sealdb_parser::ast::TableName,
-    index_name: &str,
-    selection: Option<&ExprNode>,
-) -> Option<Vec<IndexAccess>> {
-    let (schema, name) = table.qualified(current_db);
-    let is = domain.infoschema();
-    let info = is.table_by_name(&schema, &name)?;
-    let index = info
-        .indices
-        .iter()
-        .find(|idx| idx.name.o().eq_ignore_ascii_case(index_name))?;
-    // The planner rewrote virtual generated column bodies (`a+1` → `c`) before
-    // it picked this index; rebuild the same predicate so the seek range
-    // matches the `EXPLAIN` range instead of a full index scan.
-    let substituted = selection
-        .and_then(|sel| sealdb_planner::core::expr_index::substitute_generated_expr(info, sel));
-    let selection = substituted.as_ref().or(selection);
-    let conjuncts: Vec<ExprNode> = selection
-        .map(|selection| selection.split_cnf())
-        .unwrap_or_default();
-    // The statement's WHERE clause also carries predicates of the other join
-    // inputs, and `index_key_ranges` matches a conjunct to an index column by
-    // name alone. That is what lets a correlated inner scan seek on the outer
-    // value, but it must not bound this index with a constant that another
-    // table compares under a different collation (`t1.a = 'a'` next to
-    // `t1.a = t2.a` would seek `'a'` in a `utf8_bin` index and miss `'A'`).
-    let conjuncts: Vec<ExprNode> = conjuncts
-        .into_iter()
-        .filter(|conjunct| !foreign_collation_conflict(&is, current_db, table, info, conjunct))
-        .collect();
-    // Ranger shares the planner's key ranges, so the executor seeks exactly the
-    // range EXPLAIN prints: an equality prefix pins every key part it covers
-    // (`c2 = 1 and c1 > 1` → `(1 1,1 +inf]` on `index c2(c2)`).
-    if let Some(access) =
-        sealdb_planner::core::access_range::index_key_ranges(info, index, &conjuncts)
-    {
-        // The seek value must take the shape the writer stored: an ENUM/SET key
-        // holds the member index / bitmask, not the label the WHERE carried.
-        let parts =
-            sealdb_planner::core::access_range::index_key_parts(info, index).unwrap_or_default();
-        let stored = |pos: usize, value: &sealdb_types::Datum| -> sealdb_types::Datum {
-            match parts.get(pos) {
-                Some(part) => {
-                    sealdb_planner::core::access_range::index_key_datum(&part.field_type, value)
-                }
-                None => value.clone(),
-            }
-        };
-        return Some(
-            access
-                .ranges
-                .iter()
-                .map(|range| IndexAccess::Range {
-                    low: range
-                        .low
-                        .iter()
-                        .enumerate()
-                        .map(|(pos, (value, _))| stored(pos, value))
-                        .collect(),
-                    low_inclusive: range.low_open
-                        || range.low.last().is_none_or(|(_, inclusive)| *inclusive),
-                    high: range
-                        .high
-                        .iter()
-                        .enumerate()
-                        .map(|(pos, (value, _))| stored(pos, value))
-                        .collect(),
-                    high_inclusive: range.high_open
-                        || range.high.last().is_none_or(|(_, inclusive)| *inclusive),
-                    high_prefix: range.high_prefix,
-                })
-                .collect(),
-        );
-    }
-    // USE INDEX / covering IndexReader with no predicate → IndexFullScan.
-    Some(vec![IndexAccess::Range {
-        low: Vec::new(),
-        low_inclusive: true,
-        high: Vec::new(),
-        high_inclusive: true,
-        high_prefix: false,
-    }])
-}
-
-/// Whether `conjunct` compares a column of another table under a collation
-/// this table's same-named column does not use.
-///
-/// The executor derives index ranges from the whole statement `WHERE` clause
-/// (key ranges match a conjunct to the index column by name), which is how a
-/// correlated inner scan seeks on the outer value. The shortcut is only sound
-/// while both columns compare under the same collation: `t1.a = 'a'` with
-/// `t1.a = t2.a` must not seek `'a'` in a `utf8_bin` index (`'A'` collates
-/// equal to `'a'` under `utf8mb4_general_ci` only).
-fn foreign_collation_conflict(
-    is: &sealdb_infoschema::InfoSchema,
-    current_db: &str,
-    table: &sealdb_parser::ast::TableName,
-    info: &sealdb_meta::TableInfo,
-    conjunct: &ExprNode,
-) -> bool {
-    conjunct
-        .referenced_columns()
-        .iter()
-        .any(|(qualifier, name)| {
-            let Some(qualifier) = qualifier else {
-                return false;
-            };
-            if qualifier.eq_ignore_ascii_case(&table.name)
-                || qualifier.eq_ignore_ascii_case(table.resolve_name())
-            {
-                return false;
-            }
-            let Some(foreign) = is.table_by_name(current_db, qualifier) else {
-                return false;
-            };
-            let local_ft = info
-                .columns
-                .iter()
-                .find(|c| c.name.o().eq_ignore_ascii_case(name))
-                .map(|c| &c.field_type);
-            let foreign_ft = foreign
-                .columns
-                .iter()
-                .find(|c| c.name.o().eq_ignore_ascii_case(name))
-                .map(|c| &c.field_type);
-            let (Some(local_ft), Some(foreign_ft)) = (local_ft, foreign_ft) else {
-                return false;
-            };
-            local_ft.eval_type() == sealdb_types::field_type::EvalType::String
-                && foreign_ft.eval_type() == sealdb_types::field_type::EvalType::String
-                && (!local_ft.collate.eq_ignore_ascii_case(&foreign_ft.collate)
-                    || !local_ft.charset.eq_ignore_ascii_case(&foreign_ft.charset))
-        })
 }
 
 fn select_row_lock(select: &SelectStmt) -> RowLock {

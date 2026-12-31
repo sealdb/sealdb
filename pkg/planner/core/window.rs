@@ -973,6 +973,7 @@ fn index_reader(
             partition_names: Vec::new(),
             ..Default::default()
         },
+        seek_ranges: None,
     }
 }
 

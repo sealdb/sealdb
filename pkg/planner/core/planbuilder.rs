@@ -300,7 +300,10 @@ impl PlanBuilder {
                 }
             });
         });
-        plan.map(|plan| Self::wrap_scalar_outer_agg_parity(stmt, plan))
+        plan.map(|mut plan| {
+            stamp_index_seek_ranges(&mut plan, stmt, is, current_db);
+            Self::wrap_scalar_outer_agg_parity(stmt, plan)
+        })
     }
 
     /// TiDB decorrelates a scalar aggregate in the select list that references an
@@ -5665,6 +5668,7 @@ impl PlanBuilder {
 
                 ..Default::default()
             },
+            seek_ranges: None,
         };
         let mut right_plan = PhysicalPlan::table_reader_parts(
             join.right.name.clone(),
@@ -9623,6 +9627,7 @@ fn merge_join_ordered_index_side(
 
             ..Default::default()
         },
+        seek_ranges: None,
     })
 }
 
@@ -10030,6 +10035,7 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
             handle_offsets,
             pushed,
             explain_meta: explain_meta @ ExplainMeta { .. },
+            seek_ranges: _,
         } => {
             let selection_info = explain_meta.selection_info.clone();
             let probe_selection_info = explain_meta.probe_selection_info.clone();
@@ -10058,6 +10064,7 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
                     probe_est,
                     ..explain_meta
                 },
+                seek_ranges: None,
             }
         }
         PhysicalPlan::IndexReader {
@@ -10067,6 +10074,7 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
             row_count,
             pushed,
             explain_meta: explain_meta @ ExplainMeta { .. },
+            seek_ranges: _,
         } => {
             let partition_names = explain_meta.partition_names.clone();
             let range_scan = explain_meta.index_range_scan.clone();
@@ -10088,6 +10096,7 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
 
                     ..explain_meta
                 },
+                seek_ranges: None,
             }
         }
         PhysicalPlan::Projection {
@@ -10123,6 +10132,7 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
             row_count,
             pushed,
             explain_meta: explain_meta @ ExplainMeta { .. },
+            seek_ranges: _,
         } => {
             let partition_names = explain_meta.partition_names.clone();
             let range_scan = explain_meta.index_range_scan.clone();
@@ -10177,6 +10187,7 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
 
                     ..explain_meta
                 },
+                seek_ranges: None,
             }
         }
         PhysicalPlan::IndexLookUpReader {
@@ -10188,6 +10199,7 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
             handle_offsets: _,
             pushed,
             explain_meta: explain_meta @ ExplainMeta { .. },
+            seek_ranges: _,
         } => {
             let selection_info = explain_meta.selection_info.clone();
             let probe_selection_info = explain_meta.probe_selection_info.clone();
@@ -10247,6 +10259,7 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
                     probe_est,
                     ..explain_meta
                 },
+                seek_ranges: None,
             }
         }
         // A dirty read wraps the ordered index read in a `UnionScan`; the
@@ -10911,6 +10924,7 @@ fn rewrite_lateral_probe_to_index(
 
             ..Default::default()
         },
+        seek_ranges: None,
     };
     let new_child = if spec.keep_order {
         PhysicalPlan::Limit {
@@ -11192,6 +11206,7 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
                 handle_offsets,
                 pushed,
                 explain_meta: explain_meta @ ExplainMeta { .. },
+                seek_ranges: _,
             } if explain_meta
                 .probe_selection_info
                 .as_deref()
@@ -11242,6 +11257,7 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
                             probe_est,
                             ..explain_meta
                         },
+                        seek_ranges: None,
                     }),
                 }
             }
@@ -11277,6 +11293,7 @@ fn absorb_limit_into_pushdown_lookup(plan: PhysicalPlan) -> PhysicalPlan {
                 handle_offsets,
                 pushed,
                 explain_meta: explain_meta @ ExplainMeta { .. },
+                seek_ranges: _,
             } if explain_meta
                     .selection_info
                     .as_deref()
@@ -11356,6 +11373,7 @@ fn absorb_limit_into_pushdown_lookup(plan: PhysicalPlan) -> PhysicalPlan {
                         },
                         ..explain_meta
                     },
+                    seek_ranges: None,
                 };
                 PhysicalPlan::Limit {
                     offset,
@@ -11734,6 +11752,7 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
             row_count,
             pushed,
             explain_meta: explain_meta @ ExplainMeta { .. },
+            seek_ranges: _,
         } if pushed.is_none() || explain_meta.keep_order.is_some() => {
             let partition_names = explain_meta.partition_names.clone();
             let range_scan = explain_meta.index_range_scan.clone();
@@ -11783,6 +11802,7 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
 
                     ..explain_meta
                 },
+                seek_ranges: None,
             })
         }
         // Trivial SELECT-list Projection sits between Limit and the reader in
@@ -11970,6 +11990,7 @@ fn apply_limit_scan_scale(
                     handle_offsets,
                     pushed,
                     explain_meta: explain_meta @ ExplainMeta { .. },
+                    seek_ranges: _,
                 } if explain_meta
                     .index_range_scan
                     .as_ref()
@@ -12011,6 +12032,7 @@ fn apply_limit_scan_scale(
                             probe_est,
                             ..explain_meta
                         },
+                        seek_ranges: None,
                     }
                 }
                 other => other,
@@ -12292,6 +12314,7 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
             row_count,
             pushed,
             explain_meta: explain_meta @ ExplainMeta { .. },
+            seek_ranges: _,
         } => {
             let partition_names = explain_meta.partition_names.clone();
             let range_scan = explain_meta.index_range_scan.clone();
@@ -12310,6 +12333,7 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
 
                     ..explain_meta
                 },
+                seek_ranges: None,
             }
         }
         PhysicalPlan::IndexLookUpReader {
@@ -12321,6 +12345,7 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
             handle_offsets,
             pushed,
             explain_meta: explain_meta @ ExplainMeta { .. },
+            seek_ranges: _,
         } => {
             let selection_info = explain_meta.selection_info.clone();
             let probe_selection_info = explain_meta.probe_selection_info.clone();
@@ -12350,6 +12375,7 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
                     },
                     ..explain_meta
                 },
+                seek_ranges: None,
             }
         }
         PhysicalPlan::Selection {
@@ -12582,6 +12608,7 @@ fn scale_reader_by_limit(
             handle_offsets,
             pushed,
             explain_meta: explain_meta @ ExplainMeta { .. },
+            seek_ranges: _,
         } => {
             let selection_info = explain_meta.selection_info.clone();
             let probe_selection_info = explain_meta.probe_selection_info.clone();
@@ -12612,6 +12639,7 @@ fn scale_reader_by_limit(
                         probe_est,
                         ..explain_meta
                     },
+                    seek_ranges: None,
                 };
             }
             let Some(mut range) = range_scan else {
@@ -12653,6 +12681,7 @@ fn scale_reader_by_limit(
                         probe_est: scan_card,
                         ..explain_meta
                     },
+                    seek_ranges: None,
                 };
             };
             if !range.pseudo {
@@ -12674,6 +12703,7 @@ fn scale_reader_by_limit(
                         probe_est,
                         ..explain_meta
                     },
+                    seek_ranges: None,
                 };
             }
             let Some(index_info) = info
@@ -12699,6 +12729,7 @@ fn scale_reader_by_limit(
                         probe_est,
                         ..explain_meta
                     },
+                    seek_ranges: None,
                 };
             };
             let Some(access) =
@@ -12722,6 +12753,7 @@ fn scale_reader_by_limit(
                         probe_est,
                         ..explain_meta
                     },
+                    seek_ranges: None,
                 };
             };
             let access_rows = access.range.rows;
@@ -12744,6 +12776,7 @@ fn scale_reader_by_limit(
                         probe_est,
                         ..explain_meta
                     },
+                    seek_ranges: None,
                 };
             }
             let keys = index_key_column_names(info, index_info);
@@ -12805,6 +12838,7 @@ fn scale_reader_by_limit(
                     probe_est: out_rows,
                     ..explain_meta
                 },
+                seek_ranges: None,
             }
         }
         // Covering keep-order IndexFullScan + residual Selection under LIMIT:
@@ -12822,6 +12856,7 @@ fn scale_reader_by_limit(
                     index_range_scan: None,
                     ..
                 },
+            seek_ranges: _,
         } => {
             let partition_names = explain_meta.partition_names.clone();
             let partition_access = explain_meta.partition_access.clone();
@@ -12841,6 +12876,7 @@ fn scale_reader_by_limit(
 
                         ..explain_meta
                     },
+                    seek_ranges: None,
                 };
             }
             let scan = (expected * access_rows / filtered).min(access_rows);
@@ -12858,6 +12894,7 @@ fn scale_reader_by_limit(
 
                     ..explain_meta
                 },
+                seek_ranges: None,
             }
         }
         other => other,
@@ -13143,6 +13180,7 @@ fn rewrite_ordered_union_explain_arms(
 
                 ..Default::default()
             },
+            seek_ranges: None,
         };
     }
     let t1_c3 = tidb_scalar_explain_for_table(&first.fields[1].expr, true, from1.resolve_name());
@@ -28673,6 +28711,7 @@ fn index_reader_or_lookup(
 
                 ..Default::default()
             },
+            seek_ranges: None,
         }
     } else {
         PhysicalPlan::IndexLookUpReader {
@@ -28693,6 +28732,7 @@ fn index_reader_or_lookup(
                 probe_est: 0.0,
                 ..Default::default()
             },
+            seek_ranges: None,
         }
     }
 }
@@ -33311,6 +33351,7 @@ fn group_by_index_plan(
 
                     ..Default::default()
                 },
+                seek_ranges: None,
             };
             return Some(set_index_range_keep_order(reader));
         }
@@ -33655,6 +33696,7 @@ fn count_star_unique_join_plan(
 
             ..Default::default()
         },
+        seek_ranges: None,
     };
     Some(PhysicalPlan::stream_agg(
         reader,
@@ -34538,6 +34580,7 @@ fn with_tid_sel(plan: PhysicalPlan, tid_sel: Option<String>) -> PhysicalPlan {
 
                     ..explain_meta
                 },
+                seek_ranges: None,
             }
         }
         other => other,
@@ -37327,6 +37370,7 @@ fn explain_rewrite_pushed(
                 row_count,
                 pushed,
                 explain_meta: explain_meta @ ExplainMeta { .. },
+                seek_ranges: _,
             } => {
                 let partition_names = explain_meta.partition_names.clone();
                 let range_scan = explain_meta.index_range_scan.clone();
@@ -37345,6 +37389,7 @@ fn explain_rewrite_pushed(
 
                         ..explain_meta
                     },
+                    seek_ranges: None,
                 }
             }
             PhysicalPlan::HashJoin {
@@ -44622,6 +44667,7 @@ fn rewrite_where_quantified_cmp(
 
             ..Default::default()
         },
+        seek_ranges: None,
     };
     // A SELECT-list scalar subquery is planned before the WHERE quantifier, so
     // its ids precede the quantifier aggregate's (and the cop partial lands
@@ -46954,6 +47000,7 @@ fn correlated_decided_index_topn(
 
             ..Default::default()
         },
+        seek_ranges: None,
     };
     PhysicalPlan::TopN {
         child: Box::new(reader),
@@ -47594,6 +47641,7 @@ fn scalar_order_limit_index_merge_apply_plan(
 
             ..Default::default()
         },
+        seek_ranges: None,
     };
     let apply = PhysicalPlan::Apply {
         child: Box::new(build),
@@ -48614,6 +48662,7 @@ fn eliminate_max_one_row_plan(
                 probe_est: 9.99,
                 ..Default::default()
             },
+            seek_ranges: None,
         };
         let max1 = PhysicalPlan::Projection {
             explain_meta: ExplainMeta {
@@ -48716,6 +48765,7 @@ fn eliminate_max_one_row_plan(
 
                 ..Default::default()
             },
+            seek_ranges: None,
         };
         let probe = PhysicalPlan::TableReader {
             table: scan_table_label(outer),
@@ -48792,6 +48842,7 @@ fn eliminate_max_one_row_plan(
 
                 ..Default::default()
             },
+            seek_ranges: None,
         };
         let max1 = PhysicalPlan::Projection {
             explain_meta: ExplainMeta {
@@ -49284,6 +49335,7 @@ fn correlated_sum_ilp_apply_plan(
             probe_est: 0.0,
             ..Default::default()
         },
+        seek_ranges: None,
     };
     let probe = PhysicalPlan::hash_agg_cop(
         lookup,
@@ -49691,6 +49743,7 @@ fn index_merge_correlated_avg_apply_plan(
 
                 ..Default::default()
             },
+            seek_ranges: None,
         };
         let agg = PhysicalPlan::stream_agg(
             reader,
@@ -50019,6 +50072,7 @@ fn temp_table_ordered_lookup_plan(
             probe_est: est,
             ..Default::default()
         },
+        seek_ranges: None,
     };
     let union_scan = PhysicalPlan::UnionScan {
         child: Box::new(lookup),
@@ -50260,6 +50314,7 @@ fn scalar_order_limit_apply_plan(
                 probe_est: 0.0,
                 ..range_decided_meta(&range, false)
             },
+            seek_ranges: None,
         };
         PhysicalPlan::TopN {
             child: Box::new(lookup),
@@ -50291,6 +50346,7 @@ fn scalar_order_limit_apply_plan(
                 probe_est: 0.0,
                 ..range_decided_meta(&range, false)
             },
+            seek_ranges: None,
         };
         PhysicalPlan::Projection {
             explain_meta: ExplainMeta {
@@ -51112,6 +51168,7 @@ fn inl_join_hint_plan(
 
                 ..Default::default()
             },
+            seek_ranges: None,
         }
     } else {
         // The outer side is planned like any single-table query: TiDB runs the
@@ -51535,6 +51592,7 @@ fn inl_join_hint_plan(
 
                     ..Default::default()
                 },
+                seek_ranges: None,
             }
         } else {
             PhysicalPlan::IndexLookUpReader {
@@ -51555,6 +51613,7 @@ fn inl_join_hint_plan(
                     probe_est: probe_expected,
                     ..Default::default()
                 },
+                seek_ranges: None,
             }
         };
         // A predicate the coprocessor cannot evaluate filters the lookup's
@@ -53981,6 +54040,7 @@ fn topn_outer_join_index_plan(
             probe_est: 0.0,
             ..Default::default()
         },
+        seek_ranges: None,
     };
     let mid_reader = PhysicalPlan::IndexLookUpReader {
         table: mid_alias.clone(),
@@ -54008,6 +54068,7 @@ fn topn_outer_join_index_plan(
             probe_est: 0.0,
             ..Default::default()
         },
+        seek_ranges: None,
     };
     let right_reader = PhysicalPlan::IndexReader {
         table: right_alias.clone(),
@@ -54031,6 +54092,7 @@ fn topn_outer_join_index_plan(
 
             ..Default::default()
         },
+        seek_ranges: None,
     };
     let left_q = super::explain::explain_join_col(&left_key);
     let mid_q = super::explain::explain_join_col(&mid_key);
@@ -54333,6 +54395,7 @@ fn global_index_join_plan(
 
                 ..range_sel_meta(&sel, &range_info, None)
             },
+            seek_ranges: None,
         }
     } else {
         PhysicalPlan::IndexLookUpReader {
@@ -54353,6 +54416,7 @@ fn global_index_join_plan(
                 probe_est: 0.0,
                 ..range_decided_meta(&range_info, false)
             },
+            seek_ranges: None,
         }
     };
     let inner_reader = if covering {
@@ -55480,6 +55544,7 @@ fn try_outer_index_join(
 
                 ..range_meta.clone()
             },
+            seek_ranges: None,
         }
     } else {
         PhysicalPlan::TableReader {
@@ -55703,6 +55768,7 @@ fn push_ordered_join_limit(
 
             ..Default::default()
         },
+        seek_ranges: None,
     };
     let build = PhysicalPlan::Limit {
         offset: 0,
@@ -56366,6 +56432,7 @@ fn count_in_apply_index_join_pseudo(
 
                 ..range_decided_meta(&decided, false)
             },
+            seek_ranges: None,
         }
     } else {
         PhysicalPlan::IndexLookUpReader {
@@ -56398,6 +56465,7 @@ fn count_in_apply_index_join_pseudo(
                 probe_est: 99_900.0,
                 ..Default::default()
             },
+            seek_ranges: None,
         }
     };
     let join_est = if covered { 125_000.0 } else { 124_875.0 };
@@ -56494,6 +56562,7 @@ fn count_in_apply_merge_join_analyzed(
 
             ..Default::default()
         },
+        seek_ranges: None,
     };
     let info = format!("inner join, left key:{schema}.{phys}.a, right key:{schema}.{phys}.a");
     let merge = PhysicalPlan::MergeJoin {
@@ -56585,6 +56654,7 @@ fn count_in_apply_stream_agg(
 
             ..Default::default()
         },
+        seek_ranges: None,
     };
     let agg = PhysicalPlan::stream_agg(
         reader,
@@ -56700,6 +56770,7 @@ fn count_in_apply_index_join_analyzed(
 
             ..range_decided_meta(&idx_range, false)
         },
+        seek_ranges: None,
     };
     let t1_range = format!("decided by [{schema}.{phys}.a]");
     let t1_reader = PhysicalPlan::TableReader {
@@ -56788,6 +56859,7 @@ fn count_in_apply_hash_join_analyzed(
 
             ..Default::default()
         },
+        seek_ranges: None,
     };
     let s_reader = PhysicalPlan::IndexReader {
         table: s_alias.to_string(),
@@ -56803,6 +56875,7 @@ fn count_in_apply_hash_join_analyzed(
 
             ..range_decided_meta(&idx_range, false)
         },
+        seek_ranges: None,
     };
     let join_info = format!("inner join, equal:[eq({schema}.{phys}.a, {schema}.{phys}.a)]");
     // HashJoin EXPLAIN prints right as (Build) and left as (Probe). TiDB builds
@@ -58754,6 +58827,7 @@ fn rewrite_dirty_hash_join_covering_index(
 
                 ..Default::default()
             },
+            seek_ranges: None,
         };
         PhysicalPlan::UnionScan {
             child: Box::new(reader),
@@ -59877,6 +59951,7 @@ fn pin_global_partition_read(
             handle_offsets,
             pushed,
             explain_meta: explain_meta @ ExplainMeta { .. },
+            seek_ranges: _,
         } => {
             let selection_info = explain_meta.selection_info.clone();
             let probe_selection_info = explain_meta.probe_selection_info.clone();
@@ -59926,6 +60001,7 @@ fn pin_global_partition_read(
                     probe_est,
                     ..explain_meta
                 },
+                seek_ranges: None,
             }
         }
         PhysicalPlan::IndexReader {
@@ -59935,6 +60011,7 @@ fn pin_global_partition_read(
             row_count,
             pushed,
             explain_meta: explain_meta @ ExplainMeta { .. },
+            seek_ranges: _,
         } => {
             let reader_partition_names = explain_meta.partition_names.clone();
             let range_scan = explain_meta.index_range_scan.clone();
@@ -59990,6 +60067,7 @@ fn pin_global_partition_read(
 
                     ..explain_meta
                 },
+                seek_ranges: None,
             }
         }
         PhysicalPlan::Selection {
@@ -62763,6 +62841,7 @@ fn set_lookup_partial_marker(
             handle_offsets,
             pushed: _,
             explain_meta: explain_meta @ ExplainMeta { .. },
+            seek_ranges: _,
         } => {
             let selection_info = explain_meta.selection_info.clone();
             let probe_selection_info = explain_meta.probe_selection_info.clone();
@@ -62789,6 +62868,7 @@ fn set_lookup_partial_marker(
                     probe_est,
                     ..explain_meta
                 },
+                seek_ranges: None,
             }
         }
         PhysicalPlan::Selection {
@@ -63117,6 +63197,7 @@ fn ordered_index_plan(
         handle_offsets,
         pushed,
         explain_meta: explain_meta @ ExplainMeta { .. },
+        seek_ranges: _,
     } = plan
     else {
         return plan;
@@ -63150,6 +63231,7 @@ fn ordered_index_plan(
                 probe_est,
                 ..explain_meta
             },
+            seek_ranges: None,
         };
     }
     let (push_down, handle_offsets) =
@@ -63176,6 +63258,7 @@ fn ordered_index_plan(
             probe_est,
             ..explain_meta
         },
+        seek_ranges: None,
     }
 }
 
@@ -64158,6 +64241,420 @@ fn integer_handle_value(ft: &sealdb_types::FieldType, value: &Datum) -> Option<H
         return Some(HandleValue::Empty);
     }
     Some(HandleValue::Fit(exact as i64, unsigned))
+}
+
+/// Stamp the structured execution seek ranges on every index reader of the
+/// finished plan (ADR-0014, AU-013). The ranges come from the statement's
+/// effective table selection (WHERE plus table-local join ON conjuncts), so
+/// execution no longer re-derives them from the AST.
+pub(crate) fn stamp_index_seek_ranges(
+    plan: &mut PhysicalPlan,
+    stmt: &Statement,
+    is: Option<&InfoSchema>,
+    current_db: &str,
+) {
+    let Some(is) = is else {
+        return;
+    };
+    stamp_plan_with_stmt(plan, stmt, is, current_db);
+}
+
+fn stamp_plan_with_stmt(
+    plan: &mut PhysicalPlan,
+    stmt: &Statement,
+    is: &InfoSchema,
+    current_db: &str,
+) {
+    match stmt {
+        Statement::Select(select) => stamp_plan_index_seek_ranges(plan, select, is, current_db),
+        Statement::SetOpr(set) => stamp_set_opr_plan(plan, set, is, current_db),
+        Statement::Explain(explain) => {
+            stamp_plan_with_stmt(plan, explain.stmt.as_ref(), is, current_db);
+        }
+        _ => {}
+    }
+}
+
+fn stamp_plan_index_seek_ranges(
+    plan: &mut PhysicalPlan,
+    select: &SelectStmt,
+    is: &InfoSchema,
+    current_db: &str,
+) {
+    match plan {
+        PhysicalPlan::IndexLookUpReader {
+            table,
+            index,
+            seek_ranges,
+            ..
+        }
+        | PhysicalPlan::IndexReader {
+            table,
+            index,
+            seek_ranges,
+            ..
+        } => {
+            if let Some(ranges) = plan_index_seek_ranges(select, table, index, is, current_db) {
+                *seek_ranges = Some(ranges);
+            }
+        }
+        PhysicalPlan::CTE {
+            name,
+            seed,
+            recursive_plan,
+            ..
+        } => {
+            // A CTE body is built from its own SELECT statement (and executor
+            // builders replay it with that statement), so its readers must be
+            // stamped from the matching WITH definition rather than the outer
+            // query that references the CTE. Nested CTEs recurse the same way.
+            if let Some(with) = find_select_with_for_cte(select, name) {
+                if let Ok(first) = with.seed_select(name) {
+                    let rest = with.set_rest(name).unwrap_or_default();
+                    if rest.is_empty() {
+                        stamp_plan_index_seek_ranges(seed, &first, is, current_db);
+                    } else {
+                        let set = sealdb_parser::ast::SetOprStmt {
+                            first,
+                            rest,
+                            order_by: Vec::new(),
+                            limit: None,
+                            offset: None,
+                            with: None,
+                            text: String::new(),
+                        };
+                        stamp_set_opr_plan(seed, &set, is, current_db);
+                    }
+                } else {
+                    stamp_plan_index_seek_ranges(seed, select, is, current_db);
+                }
+                if let Some(recursive_plan) = recursive_plan {
+                    if let Ok(Some((_, rec))) = with.recursive_arm(name) {
+                        stamp_plan_index_seek_ranges(recursive_plan, &rec, is, current_db);
+                    } else {
+                        stamp_plan_index_seek_ranges(recursive_plan, select, is, current_db);
+                    }
+                }
+            } else {
+                stamp_plan_index_seek_ranges(seed, select, is, current_db);
+                if let Some(recursive_plan) = recursive_plan {
+                    stamp_plan_index_seek_ranges(recursive_plan, select, is, current_db);
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+    for_each_plan_child_mut(plan, &mut |child| {
+        stamp_plan_index_seek_ranges(child, select, is, current_db);
+    });
+}
+
+fn stamp_set_opr_plan(
+    plan: &mut PhysicalPlan,
+    set: &sealdb_parser::ast::SetOprStmt,
+    is: &InfoSchema,
+    current_db: &str,
+) {
+    match plan {
+        PhysicalPlan::Union { children, .. } if children.len() == set.rest.len() + 1 => {
+            stamp_plan_index_seek_ranges(&mut children[0], &set.first, is, current_db);
+            for (child, (_, arm)) in children[1..].iter_mut().zip(set.rest.iter()) {
+                stamp_plan_index_seek_ranges(child, arm, is, current_db);
+            }
+        }
+        PhysicalPlan::DistinctUnion { child, .. }
+        | PhysicalPlan::Distinct { child, .. }
+        | PhysicalPlan::Projection { child, .. } => {
+            stamp_set_opr_plan(child, set, is, current_db);
+        }
+        _ => {}
+    }
+}
+
+/// Locate the WITH clause that defines `name` in this SELECT or one of its
+/// CTE bodies (mirrors executor `find_with_clause_for_cte`).
+fn find_select_with_for_cte<'a>(select: &'a SelectStmt, name: &str) -> Option<&'a WithClause> {
+    let with = select.with.as_ref()?;
+    if with.find(name).is_some() {
+        return Some(with);
+    }
+    for cte in &with.ctes {
+        if let Some(found) = find_select_with_for_cte(&cte.query, name) {
+            return Some(found);
+        }
+        for (_, arm) in &cte.set_rest {
+            if let Some(found) = find_select_with_for_cte(arm, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn for_each_plan_child_mut(plan: &mut PhysicalPlan, f: &mut impl FnMut(&mut PhysicalPlan)) {
+    match plan {
+        PhysicalPlan::Projection { child, .. }
+        | PhysicalPlan::Selection { child, .. }
+        | PhysicalPlan::Sort { child, .. }
+        | PhysicalPlan::TopN { child, .. }
+        | PhysicalPlan::Limit { child, .. }
+        | PhysicalPlan::HashAgg { child, .. }
+        | PhysicalPlan::StreamAgg { child, .. }
+        | PhysicalPlan::UnionScan { child, .. }
+        | PhysicalPlan::Window { child, .. }
+        | PhysicalPlan::Shuffle { child, .. }
+        | PhysicalPlan::ShuffleReceiver { child }
+        | PhysicalPlan::Explain {
+            child,
+            exec_child: None,
+            ..
+        }
+        | PhysicalPlan::Distinct { child, .. }
+        | PhysicalPlan::SelectLock { child, .. }
+        | PhysicalPlan::DistinctUnion { child, .. }
+        | PhysicalPlan::RowProjection { child, .. }
+        | PhysicalPlan::KeyProjection { child, .. } => f(child),
+        PhysicalPlan::Explain {
+            child, exec_child, ..
+        } => {
+            f(child);
+            if let Some(exec_child) = exec_child {
+                f(exec_child);
+            }
+        }
+        PhysicalPlan::Insert { child, .. }
+        | PhysicalPlan::Update { child, .. }
+        | PhysicalPlan::Delete { child, .. } => {
+            if let Some(child) = child {
+                f(child);
+            }
+        }
+        PhysicalPlan::CTE {
+            seed,
+            recursive_plan,
+            ..
+        } => {
+            f(seed);
+            if let Some(recursive_plan) = recursive_plan {
+                f(recursive_plan);
+            }
+        }
+        PhysicalPlan::Apply {
+            child,
+            probe: Some(probe),
+            ..
+        } => {
+            f(child);
+            f(probe);
+        }
+        PhysicalPlan::Apply { child, .. } => f(child),
+        PhysicalPlan::HashJoin { left, right, .. }
+        | PhysicalPlan::MergeJoin { left, right, .. } => {
+            f(left);
+            f(right);
+        }
+        PhysicalPlan::IndexJoin { outer, inner, .. } => {
+            f(outer);
+            f(inner);
+        }
+        PhysicalPlan::NullAwareAntiJoin { probe, build, .. } => {
+            f(probe);
+            f(build);
+        }
+        PhysicalPlan::Union { children, .. } => {
+            for child in children {
+                f(child);
+            }
+        }
+        PhysicalPlan::PartitionUnion { children } => {
+            for child in children {
+                f(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Table factor that owns an index-scan plan node: match the plan's `table`
+/// (physical name or alias) against the SELECT's FROM / JOIN operands.
+fn plan_index_reader_table(select: &SelectStmt, table: &str) -> Option<TableName> {
+    let matches = |t: &TableName| {
+        t.name.eq_ignore_ascii_case(table)
+            || t.physical
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(table))
+    };
+    if let Some(from) = select.from.as_ref().filter(|t| matches(t)) {
+        return Some(from.clone());
+    }
+    for join in &select.joins {
+        if matches(&join.right) {
+            return Some(join.right.clone());
+        }
+    }
+    select
+        .from
+        .clone()
+        .or_else(|| select.joins.first().map(|j| j.right.clone()))
+}
+
+/// Effective selection for an index read: statement WHERE plus join ON
+/// conjuncts that reference only this table. The planner folds those join ON
+/// conjuncts into ranges, so execution must see them too.
+fn plan_index_effective_selection(
+    select: &SelectStmt,
+    info: &sealdb_meta::TableInfo,
+    from: &TableName,
+) -> Option<ExprNode> {
+    if select.joins.is_empty() {
+        return select.selection.clone();
+    }
+    let mut conjuncts = select
+        .selection
+        .as_ref()
+        .map(|selection| selection.split_cnf())
+        .unwrap_or_default();
+    for join in &select.joins {
+        for conjunct in join.on.split_cnf() {
+            let refs = conjunct.referenced_columns();
+            if refs.is_empty() {
+                continue;
+            }
+            let all_own = refs.iter().all(|(table, column)| {
+                let table_ok = table.as_deref().is_some_and(|t| {
+                    t.eq_ignore_ascii_case(&from.name)
+                        || t.eq_ignore_ascii_case(from.resolve_name())
+                });
+                table_ok
+                    && info
+                        .columns
+                        .iter()
+                        .any(|col| col.name.o().eq_ignore_ascii_case(column))
+            });
+            if all_own {
+                conjuncts.push(conjunct);
+            }
+        }
+    }
+    ExprNode::compose_cnf(conjuncts)
+}
+
+/// Whether `conjunct` compares a column of another table under a collation
+/// this table's same-named column does not use.
+fn index_foreign_collation_conflict(
+    is: &InfoSchema,
+    current_db: &str,
+    from: &TableName,
+    info: &sealdb_meta::TableInfo,
+    conjunct: &ExprNode,
+) -> bool {
+    conjunct
+        .referenced_columns()
+        .iter()
+        .any(|(qualifier, name)| {
+            let Some(qualifier) = qualifier else {
+                return false;
+            };
+            if qualifier.eq_ignore_ascii_case(&from.name)
+                || qualifier.eq_ignore_ascii_case(from.resolve_name())
+            {
+                return false;
+            }
+            let Some(foreign) = is.table_by_name(current_db, qualifier) else {
+                return false;
+            };
+            let local_ft = info
+                .columns
+                .iter()
+                .find(|c| c.name.o().eq_ignore_ascii_case(name))
+                .map(|c| &c.field_type);
+            let foreign_ft = foreign
+                .columns
+                .iter()
+                .find(|c| c.name.o().eq_ignore_ascii_case(name))
+                .map(|c| &c.field_type);
+            let (Some(local_ft), Some(foreign_ft)) = (local_ft, foreign_ft) else {
+                return false;
+            };
+            local_ft.eval_type() == sealdb_types::field_type::EvalType::String
+                && foreign_ft.eval_type() == sealdb_types::field_type::EvalType::String
+                && (!local_ft.collate.eq_ignore_ascii_case(&foreign_ft.collate)
+                    || !local_ft.charset.eq_ignore_ascii_case(&foreign_ft.charset))
+        })
+}
+
+/// Build the structured execution seek ranges for one index reader.
+fn plan_index_seek_ranges(
+    select: &SelectStmt,
+    table: &str,
+    index_name: &str,
+    is: &InfoSchema,
+    current_db: &str,
+) -> Option<Vec<super::physical_plans::IndexSeekRange>> {
+    let from = plan_index_reader_table(select, table)?;
+    let (schema, name) = from.qualified(current_db);
+    let info = is.table_by_name(&schema, &name)?;
+    let index = info
+        .indices
+        .iter()
+        .find(|idx| idx.name.o().eq_ignore_ascii_case(index_name))?;
+    let selection = plan_index_effective_selection(select, info, &from);
+    let substituted = selection
+        .as_ref()
+        .and_then(|sel| super::expr_index::substitute_generated_expr(info, sel));
+    let selection = substituted.as_ref().or(selection.as_ref());
+    let conjuncts: Vec<ExprNode> = selection
+        .map(|selection| selection.split_cnf())
+        .unwrap_or_default();
+    let conjuncts: Vec<ExprNode> = conjuncts
+        .into_iter()
+        .filter(|conjunct| !index_foreign_collation_conflict(is, current_db, &from, info, conjunct))
+        .collect();
+    let full_scan = || {
+        vec![super::physical_plans::IndexSeekRange {
+            low: Vec::new(),
+            low_inclusive: true,
+            high: Vec::new(),
+            high_inclusive: true,
+            high_prefix: false,
+        }]
+    };
+    let Some(access) = super::access_range::index_key_ranges(info, index, &conjuncts) else {
+        return Some(full_scan());
+    };
+    let parts = super::access_range::index_key_parts(info, index).unwrap_or_default();
+    let stored = |pos: usize, value: &sealdb_types::Datum| -> sealdb_types::Datum {
+        match parts.get(pos) {
+            Some(part) => super::access_range::index_key_datum(&part.field_type, value),
+            None => value.clone(),
+        }
+    };
+    Some(
+        access
+            .ranges
+            .iter()
+            .map(|range| super::physical_plans::IndexSeekRange {
+                low: range
+                    .low
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, (value, _))| stored(pos, value))
+                    .collect(),
+                low_inclusive: range.low_open
+                    || range.low.last().is_none_or(|(_, inclusive)| *inclusive),
+                high: range
+                    .high
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, (value, _))| stored(pos, value))
+                    .collect(),
+                high_inclusive: range.high_open
+                    || range.high.last().is_none_or(|(_, inclusive)| *inclusive),
+                high_prefix: range.high_prefix,
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

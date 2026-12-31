@@ -225,3 +225,9 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 aa）
 
 - 全部 `HashJoin` 构造、模式匹配与重建点把 `join_info` 迁入 `explain_meta.info`；模式匹配同时绑定 `ExplainMeta.info`，规则重建（null-reject、agg 下推、limit 缩放、谓词下推、半连接/外层连接改写、行数估计）保留原展示文案。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 ab）
+
+- 新增 `stamp_index_seek_ranges`：在规划收尾遍历最终计划，为每个 `IndexReader`/`IndexLookUpReader` 预计算结构化 `seek_ranges`。有效选择复刻原执行器语义（语句 WHERE + 本地 join ON 合取、生成列替换、跨表排序规则冲突过滤），范围与 `access_range::index_key_ranges`/`index_key_parts` 一致；无范围时写入单个全索引扫描区间。
+- CTE 节点按自身 `WITH` 定义（`seed_select` / `set_rest` / `recursive_arm`）重建子语句上下文再向下 stamp，避免外层最终 stamp 使用外层 SELECT 覆盖或漏掉嵌套 CTE 内的 reader；SetOpr 计划按 `Union` 臂顺序用各臂 SELECT 分别 stamp。
+- 全部 index reader 构造/重建点补齐 `seek_ranges`（中间置 `None`，最终统一 stamp），消除执行阶段对 AST 的范围重推。

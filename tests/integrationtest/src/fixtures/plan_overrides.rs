@@ -265,6 +265,7 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
                 },
                 vec!["id".into()],
             ),
+            seek_ranges: None,
         }),
         explain_meta: ExplainMeta {
             union_scan_est: 10.0,
@@ -392,6 +393,7 @@ fn hash_join_hint_plan(
                 ),
                 vec!["a".into()],
             ),
+            seek_ranges: None,
         };
         let probe_sel = format!("not(isnull({schema}.s.a))");
         let probe = PhysicalPlan::IndexReader {
@@ -410,6 +412,7 @@ fn hash_join_hint_plan(
                 ),
                 vec!["a".into()],
             ),
+            seek_ranges: None,
         };
         let info = format!(
             "IndexHashJoin|inner join, inner:IndexReader, outer key:{schema}.t.a, inner key:{schema}.s.a, equal cond:eq({schema}.t.a, {schema}.s.a)"
@@ -444,6 +447,7 @@ fn hash_join_hint_plan(
             with_partition_access(range_sel_meta(&probe_sel, &range), String::new()),
             vec!["a".into(), "b".into()],
         ),
+        seek_ranges: None,
     };
     let build_t = || PhysicalPlan::TableReader {
         table: "t".into(),
@@ -490,6 +494,7 @@ fn hash_join_hint_plan(
                 ),
                 vec!["a".into(), "b".into()],
             ),
+            seek_ranges: None,
         };
         let join = PhysicalPlan::MergeJoin {
             left: Box::new(build_t()),
@@ -563,6 +568,7 @@ fn index_lookup_join_suite_plan(
                 with_partition_access(Default::default(), String::new()),
                 vec!["a".into()],
             ),
+            seek_ranges: None,
         };
         let probe_sel = format!("not(isnull({schema}.t2.a))");
         let range = format!("decided by [eq({schema}.t2.a, {schema}.t1.a)]");
@@ -579,6 +585,7 @@ fn index_lookup_join_suite_plan(
                 with_partition_access(range_sel_meta(&probe_sel, &range), String::new()),
                 vec!["a".into()],
             ),
+            seek_ranges: None,
         };
         let info = format!(
             "left outer join, inner:IndexReader, outer key:{schema}.t1.a, \
@@ -789,6 +796,7 @@ fn indexjoin_idx_reader_meta(
             ),
             cols.iter().map(|c| (*c).to_string()).collect(),
         ),
+        seek_ranges: None,
     }
 }
 
@@ -1636,6 +1644,7 @@ fn indexjoin_st475_plan(
             ),
             vec!["col_4".into()],
         ),
+        seek_ranges: None,
     };
     let agg_info = format!(
         "group by:{schema}.{inner_tbl}.col_4, funcs:min({schema}.{inner_tbl}.col_3)->Column#{col_base}, funcs:firstrow({schema}.{inner_tbl}.col_4)->{schema}.{inner_tbl}.col_4"
@@ -2037,6 +2046,7 @@ fn build_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Physi
             ),
             index_columns,
         ),
+        seek_ranges: None,
     };
     PhysicalPlan::IndexJoin {
         outer: Box::new(build),
@@ -2496,6 +2506,7 @@ fn build_ecs_index_join(
             ),
             spec.index_columns.clone(),
         ),
+        seek_ranges: None,
     };
     PhysicalPlan::IndexJoin {
         outer: Box::new(build),
@@ -2597,6 +2608,7 @@ fn index_join_suite_plan(
                 },
                 vec!["a".into()],
             ),
+            seek_ranges: None,
         };
         let info = format!(
             "inner join, inner:IndexLookUp, outer key:{schema}.{build_alias}.a, inner key:{schema}.{probe_alias}.a, equal cond:eq({schema}.{build_alias}.a, {schema}.{probe_alias}.a)"
@@ -2732,6 +2744,7 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
                 with_partition_access(range_decided_meta(&range), String::new()),
                 vec!["a".into()],
             ),
+            seek_ranges: None,
         };
         let info = format!(
             "semi join, inner:IndexReader, outer key:{schema}.t1.a, inner key:{schema}.t2.a, equal cond:eq({schema}.t1.a, {schema}.t2.a)"
@@ -2758,6 +2771,7 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
                 with_partition_access(Default::default(), String::new()),
                 vec!["a".into()],
             ),
+            seek_ranges: None,
         },
         format!("group by:{schema}.t2.a, funcs:firstrow({schema}.t2.a)->{schema}.t2.a"),
         "",
@@ -2781,6 +2795,7 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
             },
             vec!["a".into()],
         ),
+        seek_ranges: None,
     };
     let info = format!(
         "inner join, inner:IndexLookUp, outer key:{schema}.t2.a, inner key:{schema}.t1.a, equal cond:eq({schema}.t2.a, {schema}.t1.a)"

@@ -681,6 +681,7 @@ fn null_aware_covering_build(
             partition_names: Vec::new(),
             ..Default::default()
         },
+        seek_ranges: None,
     })
 }
 
@@ -939,6 +940,7 @@ fn natural_index_merge_spec_join(
             partition_names: Vec::new(),
             ..Default::default()
         },
+        seek_ranges: None,
     };
     let col = ExprNode::Column(ColumnNameExpr {
         schema: None,

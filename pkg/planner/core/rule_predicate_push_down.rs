@@ -1035,6 +1035,7 @@ fn push_into(
                         probe_est,
                         ..Default::default()
                     },
+                    seek_ranges: None,
                 },
                 residual,
             )
@@ -1046,6 +1047,7 @@ fn push_into(
             row_count,
             pushed,
             explain_meta: mut explain_meta @ ExplainMeta { .. },
+            seek_ranges: _,
         } => {
             let partition_access = explain_meta.partition_access.clone();
             let partition_names = explain_meta.partition_names.clone();
@@ -1161,6 +1163,7 @@ fn push_into(
                         index_range_scan: range_scan,
                         ..explain_meta
                     },
+                    seek_ranges: None,
                 },
                 residual,
             )

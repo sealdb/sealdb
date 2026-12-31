@@ -8655,6 +8655,7 @@ fn emit_cop_children(
                     index_range_scan: range_scan,
                     ..
                 },
+            seek_ranges: _,
         } => {
             // Prefer static partition names (`partition:p0`); fall back to raw
             // ids only when names were never filled. GLOBAL `partition_access`
@@ -9504,6 +9505,7 @@ fn emit_cop_children(
                     probe_est,
                     ..
                 },
+            seek_ranges: _,
         } => {
             let partition_names = &explain_meta.partition_names;
             let index_columns = &explain_meta.index_columns;
