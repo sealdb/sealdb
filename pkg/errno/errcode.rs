@@ -538,3 +538,7 @@ pub const ERR_INVALID_USE_OF_NULL: i32 = 1138;
 
 /// TiDB `ErrInvalidLateralJoin` (3809): an unsupported join form uses LATERAL.
 pub const ERR_INVALID_LATERAL_JOIN: i32 = 3809;
+
+/// MySQL `ER_ALTER_OPERATION_NOT_SUPPORTED_REASON` (1846): an `ALTER TABLE`
+/// `ALGORITHM` choice is not supported for one of the specified operations.
+pub const ERR_ALTER_OPERATION_NOT_SUPPORTED_REASON: i32 = 1846;

@@ -881,6 +881,13 @@ impl Session {
             // HASH/KEY partition metadata warnings (LINEAR fallback, stripped
             // SUBPARTITION BY) are reported by the DDL that built the table.
             result.warnings.extend(partition_create_warnings(&stmt));
+            // TiDB `ResolveAlterTableSpec`: report 1846 warnings when an
+            // `ALGORITHM` request is upgraded to the supported algorithm.
+            if let Statement::AlterTable(alter) = &stmt
+                && let Ok(warnings) = sealdb_ddl::resolve_alter_algorithm_warnings(alter)
+            {
+                result.warnings.extend(warnings);
+            }
             if let Some(text) = single_stmt_text.as_deref() {
                 record_stmt_summary(
                     self,
@@ -28814,6 +28821,53 @@ mod tests {
         ERR_DATA_OUT_OF_RANGE, ERR_DB_CREATE_EXISTS, ERR_NO_SUCH_TABLE, ERR_TABLE_EXISTS,
     };
     use sealdb_types::Datum;
+
+    #[test]
+    fn test_alter_table_algorithm_resolution_warnings_and_error() {
+        let session = Session::new();
+        session
+            .execute_stmt("CREATE DATABASE IF NOT EXISTS alter_algo_test")
+            .unwrap();
+        session.execute_stmt("USE alter_algo_test").unwrap();
+        session.execute_stmt("DROP TABLE IF EXISTS t").unwrap();
+        session
+            .execute_stmt("CREATE TABLE t (a int, b int)")
+            .unwrap();
+
+        let err = session
+            .execute_stmt("ALTER TABLE t ADD INDEX idx_b(b), ALGORITHM=INSTANT")
+            .unwrap_err();
+        assert_eq!(err.code, 1846);
+        assert_eq!(
+            err.message,
+            "ALGORITHM=INSTANT is not supported. Reason: Cannot alter table by INSTANT. Try ALGORITHM=INPLACE."
+        );
+
+        let ok = session
+            .execute_stmt("ALTER TABLE t ADD INDEX idx_b(b), ALGORITHM=COPY")
+            .unwrap();
+        assert_eq!(ok.warnings.len(), 1, "{:?}", ok.warnings);
+        assert_eq!(ok.warnings[0].0, 1846);
+        assert_eq!(
+            ok.warnings[0].1,
+            "ALGORITHM=COPY is not supported. Reason: Cannot alter table by COPY. Try ALGORITHM=INPLACE."
+        );
+
+        let ok = session
+            .execute_stmt("ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INPLACE")
+            .unwrap();
+        assert_eq!(ok.warnings.len(), 1, "{:?}", ok.warnings);
+        assert!(
+            ok.warnings[0].1.ends_with("Try ALGORITHM=INSTANT."),
+            "{:?}",
+            ok.warnings
+        );
+
+        let ok = session
+            .execute_stmt("ALTER TABLE t ADD COLUMN d INT, ALGORITHM=INSTANT")
+            .unwrap();
+        assert!(ok.warnings.is_empty(), "{:?}", ok.warnings);
+    }
 
     #[test]
     fn test_timestamp_literal_header() {

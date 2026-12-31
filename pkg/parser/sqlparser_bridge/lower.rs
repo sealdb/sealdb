@@ -14831,7 +14831,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                 let body = std::str::from_utf8(&bytes[after_name..end]).unwrap_or_default();
                 if let Some(options) = parse_alter_table_options(body) {
                     out.push_str(&sql[i..after_name]);
-                    out.push_str("ALGORITHM=INPLACE");
+                    out.push_str("ALGORITHM=DEFAULT");
                     ops.push(Some(AlterPartOp::Options(options)));
                     i = skip_ws(bytes, end);
                     continue;
@@ -14849,7 +14849,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                     if keyword_at(bytes, after_kw, "VALIDATION") {
                         let end = stmt_end(bytes, after_kw + "VALIDATION".len());
                         out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=INPLACE");
+                        out.push_str("ALGORITHM=DEFAULT");
                         ops.push(Some(AlterPartOp::Validation { with }));
                         i = skip_ws(bytes, end);
                         continue;
@@ -14862,7 +14862,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                     if keyword_at(bytes, after_order, "BY") {
                         let end = stmt_end(bytes, after_order + "BY".len());
                         out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=INPLACE");
+                        out.push_str("ALGORITHM=DEFAULT");
                         ops.push(Some(AlterPartOp::OrderBy));
                         i = skip_ws(bytes, end);
                         continue;
@@ -14872,7 +14872,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                     parse_alter_attributes_spec(bytes, after_name)?
                 {
                     out.push_str(&sql[i..after_name]);
-                    out.push_str("ALGORITHM=INPLACE");
+                    out.push_str("ALGORITHM=DEFAULT");
                     ops.push(Some(AlterPartOp::Attributes {
                         partition,
                         attributes,
@@ -14891,7 +14891,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                         let (update_indexes, end) =
                             parse_update_indexes(bytes, skip_ws(bytes, spec_end))?;
                         out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=INPLACE");
+                        out.push_str("ALGORITHM=DEFAULT");
                         ops.push(Some(AlterPartOp::Repartition {
                             option,
                             update_indexes,
@@ -14930,7 +14930,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                             )?;
                             let defs = parse_add_partition_defs(body, bytes, after_part + 1)?;
                             out.push_str(&sql[i..after_name]);
-                            out.push_str("ALGORITHM=INPLACE");
+                            out.push_str("ALGORITHM=DEFAULT");
                             ops.push(Some(AlterPartOp::Add { defs, count: None }));
                             i = skip_ws(bytes, close + 1);
                             continue;
@@ -14948,7 +14948,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                                 .map_err(|_| Error::unsupported("ADD PARTITION PARTITIONS"))?;
                             let end = stmt_end(bytes, j);
                             out.push_str(&sql[i..after_name]);
-                            out.push_str("ALGORITHM=INPLACE");
+                            out.push_str("ALGORITHM=DEFAULT");
                             ops.push(Some(AlterPartOp::Add {
                                 defs: Vec::new(),
                                 count: Some(num),
@@ -14959,7 +14959,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                         // `ADD PARTITION;` with no definition list (TiDB 1492).
                         let end = stmt_end(bytes, after_part);
                         out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=INPLACE");
+                        out.push_str("ALGORITHM=DEFAULT");
                         ops.push(Some(AlterPartOp::Add {
                             defs: Vec::new(),
                             count: None,
@@ -15009,7 +15009,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                                     Some(name)
                                 };
                                 out.push_str(&sql[i..after_name]);
-                                out.push_str("ALGORITHM=INPLACE");
+                                out.push_str("ALGORITHM=DEFAULT");
                                 ops.push(Some(AlterPartOp::PlacementPolicy { partition, policy }));
                                 i = skip_ws(bytes, end);
                                 continue;
@@ -15050,7 +15050,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                             return Err(Error::unsupported("DROP PARTITION without names"));
                         }
                         out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=INPLACE");
+                        out.push_str("ALGORITHM=DEFAULT");
                         ops.push(Some(AlterPartOp::Drop { if_exists, names }));
                         i = j;
                         continue;
@@ -15099,7 +15099,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                         }
                         let end = stmt_end(bytes, j);
                         out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=INPLACE");
+                        out.push_str("ALGORITHM=DEFAULT");
                         ops.push(Some(AlterPartOp::Exchange { partition, table }));
                         i = skip_ws(bytes, end);
                         continue;
@@ -15107,7 +15107,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                 }
                 if let Some((spec, end)) = parse_alter_ttl_spec(bytes, sql, after_name)? {
                     out.push_str(&sql[i..after_name]);
-                    out.push_str("ALGORITHM=INPLACE");
+                    out.push_str("ALGORITHM=DEFAULT");
                     ops.push(Some(AlterPartOp::Ttl(spec)));
                     i = skip_ws(bytes, end);
                     continue;
@@ -15121,7 +15121,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                     if j < bytes.len() && matches!(bytes[j], b'\'' | b'"') {
                         let (value, next) = read_sql_string(bytes, j)?;
                         out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=INPLACE");
+                        out.push_str("ALGORITHM=DEFAULT");
                         ops.push(Some(AlterPartOp::Affinity(value)));
                         i = skip_ws(bytes, next);
                         continue;
@@ -15174,7 +15174,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                     };
                     let end = stmt_end(bytes, close + 1);
                     out.push_str(&sql[i..after_name]);
-                    out.push_str("ALGORITHM=INPLACE");
+                    out.push_str("ALGORITHM=DEFAULT");
                     ops.push(Some(AlterPartOp::ReorganizePartition { names, defs }));
                     i = skip_ws(bytes, end);
                     continue;
@@ -15203,7 +15203,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                         }
                         let end = stmt_end(bytes, j);
                         out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=INPLACE");
+                        out.push_str("ALGORITHM=DEFAULT");
                         ops.push(Some(AlterPartOp::TruncatePartition(names)));
                         i = skip_ws(bytes, end);
                         continue;
@@ -15219,7 +15219,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                 {
                     let end = stmt_end(bytes, after_name);
                     out.push_str(&sql[i..after_name]);
-                    out.push_str("ALGORITHM=INPLACE");
+                    out.push_str("ALGORITHM=DEFAULT");
                     ops.push(Some(AlterPartOp::RemovePartitioning));
                     i = skip_ws(bytes, end);
                     continue;
@@ -15244,7 +15244,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                         .map_err(|_| Error::unsupported("COALESCE PARTITION count"))?;
                     let end = stmt_end(bytes, j);
                     out.push_str(&sql[i..after_name]);
-                    out.push_str("ALGORITHM=INPLACE");
+                    out.push_str("ALGORITHM=DEFAULT");
                     ops.push(Some(AlterPartOp::CoalescePartition(num)));
                     i = skip_ws(bytes, end);
                     continue;
@@ -15271,7 +15271,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                         }
                         let end = stmt_end(bytes, j);
                         out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=INPLACE");
+                        out.push_str("ALGORITHM=DEFAULT");
                         ops.push(Some(AlterPartOp::AnalyzePartition(names)));
                         i = skip_ws(bytes, end);
                         continue;
@@ -15291,7 +15291,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                         if keyword_at(bytes, after_kw, "PARTITION") {
                             let end = stmt_end(bytes, after_name);
                             out.push_str(&sql[i..after_name]);
-                            out.push_str("ALGORITHM=INPLACE");
+                            out.push_str("ALGORITHM=DEFAULT");
                             ops.push(Some(AlterPartOp::Unsupported(msg.to_string())));
                             i = skip_ws(bytes, end);
                             break;
@@ -15304,7 +15304,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                 // INTERVAL ALTER: FIRST/LAST/MERGE FIRST/SPLIT MAXVALUE PARTITION.
                 if let Some((op, end)) = parse_interval_alter(bytes, after_name)? {
                     out.push_str(&sql[i..after_name]);
-                    out.push_str("ALGORITHM=INPLACE");
+                    out.push_str("ALGORITHM=DEFAULT");
                     ops.push(Some(op));
                     i = skip_ws(bytes, end);
                     continue;
@@ -15323,7 +15323,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                     let end = stmt_end(bytes, after_name + kw_len);
                     if skip_ws(bytes, after_name + kw_len) == end {
                         out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=INPLACE");
+                        out.push_str("ALGORITHM=DEFAULT");
                         ops.push(Some(AlterPartOp::Cache(cached)));
                         i = skip_ws(bytes, end);
                         continue;
@@ -15368,7 +15368,7 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                             }
                             let end = stmt_end(bytes, k);
                             out.push_str(&sql[i..after_name]);
-                            out.push_str("ALGORITHM=INPLACE");
+                            out.push_str("ALGORITHM=DEFAULT");
                             ops.push(Some(AlterPartOp::ConvertCharset {
                                 charset: charset.to_ascii_lowercase(),
                                 collate,

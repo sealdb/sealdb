@@ -6725,3 +6725,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - `project/decisions/0016-ddl-job-history-and-partition-validation.md` 与 ADR 索引、domain/partition/ddl 审计卡、账本、rewrite-audit 报告同步。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-domain --lib`（9/9）、`cargo test -p sealdb-ddl --lib`（5/5）、`cargo test -p sealdb-parser --lib parse_expr_lowers_extract_without_ddl_fallback`；集成套件 `ddl/db_partition`、`executor/infoschema_reader`、`infoschema/infoschema` 通过；全量 memory 255/255；`python3 project/scripts/audit_gate.py` PASS。
 - **边界/残留**：DDL 仍同步单锁执行、无异步 owner/lease/多 schema state，失败 job 历史不持久化；`ALGORITHM/LOCK`、SUBPARTITION 剥离、REORG 同步执行仍 open（AU-020/021）；AU-025 parser thread_local/文本改写路线未动。
+
+### 2026-12-31 — ALTER TABLE ALGORITHM 严格解析契约（AU-021 部分，ADR-0017）
+
+- **改动**：
+  - `pkg/errno/errcode.rs`：新增 `ERR_ALTER_OPERATION_NOT_SUPPORTED_REASON = 1846`。
+  - `pkg/ddl/alter.rs`：新增 `resolve_alter_algorithm_warnings`，复刻 TiDB `ResolveAlterTableSpec`/`ResolveAlterAlgorithm`——最后出现的 `ALGORITHM` 生效，`AddIndex`/`AddForeignKey`/`AddCheck` 仅支持 `INPLACE`、其余 spec 仅支持 `INSTANT`；`COPY`/可满足的较低算法升级为支持算法时生成 1846 warning，无法满足（如 `ADD INDEX … ALGORITHM=INSTANT`）返回 1846 error；`alter_table` 在目标表解析前调用以匹配 TiDB 错误优先级；新增单测 `alter_algorithm_resolution_matches_tidb`。
+  - `pkg/ddl/lib.rs`：导出 `resolve_alter_algorithm_warnings`。
+  - `pkg/session/session.rs`：成功 `ALTER TABLE` 将上述 warning 汇总进 `QueryResult.warnings` / `last_warnings`；新增单测 `test_alter_table_algorithm_resolution_warnings_and_error`。
+  - `project/decisions/0017-alter-algorithm-strict-resolution.md` 与 ADR 索引、`ddl/alter.md` §7、`ddl/README.md`、`audit/ledger.md`、`rewrite-audit-report.md` §5.3/§5.4 同步。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-ddl --lib`；`cargo test -p sealdb-session --lib test_alter_table_algorithm_resolution_warnings_and_error`；全量 workspace 单测与 `./tests/integrationtest/run-tests.sh -s memory` 255/255；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：仍为同步就地 DDL，`ALGORITHM` 差异仅体现在接受/告警/报错语义；`LOCK` 按 TiDB 忽略；SUBPARTITION 剥离、REORG 同步/无 job state、生成列缺口与 `inner` 读写锁拆分/异步 DDL 仍 open（AU-020/021）；AU-025 parser 桥接改造未动。

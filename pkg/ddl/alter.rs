@@ -16,8 +16,8 @@ use crate::partition::{
 };
 use crate::table::resolve_name;
 use sealdb_errno::{
-    ERR_BAD_DB, ERR_BAD_FIELD, ERR_BLOB_USED_AS_KEY, ERR_CANT_DROP_FIELD_OR_KEY,
-    ERR_CANT_REMOVE_ALL_FIELDS, ERR_CHECK_CONSTRAINT_VIOLATED,
+    ERR_ALTER_OPERATION_NOT_SUPPORTED_REASON, ERR_BAD_DB, ERR_BAD_FIELD, ERR_BLOB_USED_AS_KEY,
+    ERR_CANT_DROP_FIELD_OR_KEY, ERR_CANT_REMOVE_ALL_FIELDS, ERR_CHECK_CONSTRAINT_VIOLATED,
     ERR_COLUMN_HAS_EXPRESSION_INDEX_DEPENDENT, ERR_COLUMN_REFERENCED_BY_PARTIAL_INDEX,
     ERR_COLUMN_WITH_GENERATED_DEPENDENCIES, ERR_CONSTRAINT_DOES_NOT_EXIST,
     ERR_DEPENDENT_BY_FOREIGN_KEY, ERR_DEPENDENT_BY_GENERATED_COLUMN,
@@ -48,6 +48,92 @@ use sealdb_tablecodec::{decode_row, encode_row, gen_table_record_prefix, next_pr
 use sealdb_types::field_type::{TYPE_ENUM, TYPE_LONG_LONG, TYPE_SET};
 use sealdb_types::{EvalType, FieldType};
 
+/// TiDB `ResolveAlterTableSpec` algorithm resolution. Returns the warning list
+/// for choices that TiDB silently upgrades to a better supported algorithm, or
+/// an error (1846) when the requested algorithm cannot be satisfied at all.
+///
+/// SealDB implements the same supported-algorithm matrix as TiDB: `ADD INDEX`
+/// / `ADD FOREIGN KEY` / `ADD CHECK` use `INPLACE`; every other operation uses
+/// `INSTANT`. `LOCK` is accepted and ignored (as in TiDB), and the last
+/// `ALGORITHM` spec in the statement wins.
+pub fn resolve_alter_algorithm_warnings(stmt: &AlterTableStmt) -> Result<Vec<(i32, String)>> {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Algo {
+        Copy,
+        Inplace,
+        Instant,
+    }
+    fn label(a: Algo) -> &'static str {
+        match a {
+            Algo::Copy => "COPY",
+            Algo::Inplace => "INPLACE",
+            Algo::Instant => "INSTANT",
+        }
+    }
+    fn parse(text: &str) -> Result<Option<Algo>> {
+        if text.eq_ignore_ascii_case("DEFAULT") {
+            Ok(None)
+        } else if text.eq_ignore_ascii_case("COPY") {
+            Ok(Some(Algo::Copy))
+        } else if text.eq_ignore_ascii_case("INPLACE") {
+            Ok(Some(Algo::Inplace))
+        } else if text.eq_ignore_ascii_case("INSTANT") {
+            Ok(Some(Algo::Instant))
+        } else {
+            Err(Error::new(
+                ERR_ALTER_OPERATION_NOT_SUPPORTED_REASON,
+                format!("Unknown ALGORITHM '{text}'"),
+            ))
+        }
+    }
+
+    let mut requested: Option<Algo> = None;
+    for spec in &stmt.specs {
+        if let AlterTableSpec::Algorithm(name) = spec {
+            requested = parse(name)?;
+        }
+    }
+    let mut warnings = Vec::new();
+    for spec in &stmt.specs {
+        let support = match spec {
+            // TiDB `isIgnorableSpec`.
+            AlterTableSpec::Algorithm(_) | AlterTableSpec::Lock(_) => continue,
+            // TiDB `AlterTableAddConstraint`.
+            AlterTableSpec::AddIndex(_)
+            | AlterTableSpec::AddForeignKey(_)
+            | AlterTableSpec::AddCheck { .. } => Algo::Inplace,
+            _ => Algo::Instant,
+        };
+        let Some(specify) = requested else {
+            continue;
+        };
+        if specify <= support {
+            if specify != support {
+                warnings.push((
+                    ERR_ALTER_OPERATION_NOT_SUPPORTED_REASON,
+                    format!(
+                        "ALGORITHM={} is not supported. Reason: Cannot alter table by {}. Try ALGORITHM={}.",
+                        label(specify),
+                        label(specify),
+                        label(support)
+                    ),
+                ));
+            }
+        } else {
+            return Err(Error::new(
+                ERR_ALTER_OPERATION_NOT_SUPPORTED_REASON,
+                format!(
+                    "ALGORITHM={} is not supported. Reason: Cannot alter table by {}. Try ALGORITHM={}.",
+                    label(specify),
+                    label(specify),
+                    label(support)
+                ),
+            ));
+        }
+    }
+    Ok(warnings)
+}
+
 pub fn alter_table(
     meta: &mut Mutator,
     is: &InfoSchema,
@@ -55,6 +141,10 @@ pub fn alter_table(
     current_db: &str,
     storage: &dyn Storage,
 ) -> Result<()> {
+    // TiDB `AlterTable` runs `ResolveAlterTableSpec` before resolving the
+    // target table: an unsupported `ALGORITHM` reports 1846 even when the
+    // table does not exist.
+    let _ = resolve_alter_algorithm_warnings(stmt)?;
     // TiDB `AlterTable` resolves the target table before looking at the
     // individual specs, so even an ignored option (`ALTER TABLE missing
     // COMMENT '…'`) reports 1146 / 1049.
@@ -5274,5 +5364,84 @@ pub(crate) fn recompute_column_offsets(info: &mut TableInfo) {
                 ic.offset = col.offset;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_alter_algorithm_warnings;
+    use sealdb_errno::ERR_ALTER_OPERATION_NOT_SUPPORTED_REASON;
+    use sealdb_parser::Parser;
+    use sealdb_parser::ast::Statement;
+
+    fn alter(sql: &str) -> Vec<(i32, String)> {
+        let stmt = Parser::new().parse_one_stmt(sql).unwrap();
+        let Statement::AlterTable(alter) = stmt else {
+            panic!("expected ALTER TABLE");
+        };
+        resolve_alter_algorithm_warnings(&alter).unwrap()
+    }
+
+    fn alter_err(sql: &str) -> sealdb_errno::Error {
+        let stmt = Parser::new().parse_one_stmt(sql).unwrap();
+        let Statement::AlterTable(alter) = stmt else {
+            panic!("expected ALTER TABLE");
+        };
+        resolve_alter_algorithm_warnings(&alter).unwrap_err()
+    }
+
+    #[test]
+    fn alter_algorithm_resolution_matches_tidb() {
+        // ADD INDEX supports INPLACE: INSTANT cannot be satisfied.
+        let err = alter_err("alter table t add index idx_b(b), algorithm=instant");
+        assert_eq!(err.code, ERR_ALTER_OPERATION_NOT_SUPPORTED_REASON);
+        assert_eq!(
+            err.message,
+            "ALGORITHM=INSTANT is not supported. Reason: Cannot alter table by INSTANT. Try ALGORITHM=INPLACE."
+        );
+
+        // COPY is upgraded to INPLACE with warning 1846.
+        let warnings = alter("alter table t add index idx_b(b), algorithm=copy");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(
+            warnings[0],
+            (
+                ERR_ALTER_OPERATION_NOT_SUPPORTED_REASON,
+                "ALGORITHM=COPY is not supported. Reason: Cannot alter table by COPY. Try ALGORITHM=INPLACE."
+                    .to_string(),
+            )
+        );
+        assert!(alter("alter table t add index idx_b(b), algorithm=inplace").is_empty());
+
+        // Other operations support INSTANT: COPY/INPLACE warn, INSTANT is clean.
+        let warnings = alter("alter table t add column c int, algorithm=inplace");
+        assert_eq!(
+            warnings[0].1,
+            "ALGORITHM=INPLACE is not supported. Reason: Cannot alter table by INPLACE. Try ALGORITHM=INSTANT."
+        );
+        assert!(
+            alter("alter table t add column c int, algorithm=copy")[0]
+                .1
+                .contains("Try ALGORITHM=INSTANT.")
+        );
+        assert!(alter("alter table t add column c int, algorithm=instant").is_empty());
+
+        // Last ALGORITHM spec wins, regardless of position.
+        assert!(
+            alter("alter table t modify column a bigint, algorithm=inplace, algorithm=instant")
+                .is_empty()
+        );
+        assert!(
+            alter("alter table t algorithm=inplace, modify column a bigint, algorithm=instant")
+                .is_empty()
+        );
+
+        // A mixed statement needs the strictest supported algorithm.
+        let err =
+            alter_err("alter table t add column c int, add index idx_c(c), algorithm=instant");
+        assert_eq!(err.code, ERR_ALTER_OPERATION_NOT_SUPPORTED_REASON);
+
+        // LOCK is accepted and does not affect algorithm resolution.
+        assert!(alter("alter table t add column c int, lock=none, algorithm=instant").is_empty());
     }
 }

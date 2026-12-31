@@ -26,3 +26,7 @@
 
 - AU-021 部分：删除 `partition.rs` 的 `fold_extract_year`；EXCHANGE PARTITION 的 CHECK 校验改为每表编译一次表达式后逐行求值。
 - AU-020 部分：DDL job 历史（成功 job）随 meta 持久化并在重启/重载恢复（见 `domain/domain.md` §7）。
+
+## 修复进展（2026-12-31，ADR-0017）
+
+- AU-021 部分：`ALTER TABLE ALGORITHM` 按 TiDB `ResolveAlterTableSpec` 严格解析（支持矩阵、最后 spec 生效、1846 warning/error、session 警告汇总）；`LOCK` 维持 TiDB 忽略语义。见 `alter.md` §7。

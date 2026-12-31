@@ -51,14 +51,15 @@ impl Time {
         }
     }
 
-    /// Current UTC-year, used where MySQL treats a bare clock value as
+    /// Current local year, used where MySQL treats a bare clock value as
     /// "today's `YEAR`" (`CAST(CAST('14:15' AS TIME) AS YEAR)`).
     pub fn current_year() -> i32 {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        Self::from_unix_secs(secs, TimeType::Date).year as i32
+        // TiDB treats a bare TIME as "today" in the session's time zone; the
+        // host zone is the `time_zone = SYSTEM` default (fall back to UTC when
+        // the platform cannot report a local offset).
+        time::OffsetDateTime::now_local()
+            .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
+            .year()
     }
 
     /// Unix epoch microseconds for a UTC wall clock (inverse of

@@ -16,6 +16,7 @@ pub mod sequence;
 pub mod table;
 pub mod view;
 
+pub use alter::resolve_alter_algorithm_warnings;
 pub use bdr::check_bdr_restricted;
 pub use create_table::{build_table_info, renumber_check_constraints};
 pub use ddl::execute_ddl;

@@ -68,3 +68,9 @@
 ## 6. 修复记录（2026-12-30，AU-007）
 
 - `pkg/ddl/partition.rs` 的 `SEALDB_DEBUG_REPART` 调试打印已删除（同见 `partition.rs.md` §6）。
+
+## 7. 修复记录（2026-12-31，AU-021，ADR-0017）
+
+- `ALTER TABLE … ALGORITHM` 不再静默忽略：新增 `alter::resolve_alter_algorithm_warnings`，按 TiDB `ResolveAlterTableSpec` / `ResolveAlterAlgorithm` 解析最后出现的 `ALGORITHM` spec；`AddIndex`/`AddForeignKey`/`AddCheck` 支持 `INPLACE`，其余 spec 支持 `INSTANT`；请求 `COPY`/`INPLACE` 可升级时生成 1846 warning（session 汇总到 `QueryResult.warnings`，供 `SHOW WARNINGS` 读取），无法满足时（如 `ADD INDEX … ALGORITHM=INSTANT`）返回 1846 error（新增 `ERR_ALTER_OPERATION_NOT_SUPPORTED_REASON`），并在目标表解析前检查以匹配 TiDB 错误优先级。
+- `LOCK` 维持 TiDB 语义：parser 仅接受 `DEFAULT|NONE|SHARED|EXCLUSIVE`，DDL 忽略；真正不阻塞的在线 DDL 仍属在线 DDL 架构缺口。
+- 单测：`sealdb-ddl` `alter_algorithm_resolution_matches_tidb`；`sealdb-session` `test_alter_table_algorithm_resolution_warnings_and_error`。
