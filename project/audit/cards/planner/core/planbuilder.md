@@ -197,3 +197,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 t）
 
 - 全部 `MergeJoin` 构造、模式匹配与重建点把 `left_key`/`right_key` 迁入 `explain_meta.merge_left_key`/`merge_right_key`；`wrap_merge_join_shuffle`、`scale_plan_rows`、DML/半连接/形计划路径同步迁移，无 key 场景保留默认空串。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 u）
+
+- 全部 `IndexReader`/`IndexLookUpReader` 构造、模式匹配与重建点把 `index_columns` 迁入 `explain_meta.index_columns`；重建臂绑定/回填侧车列名，shaped 与列名型构造点同步写入侧车。

@@ -958,11 +958,11 @@ fn index_reader(
     PhysicalPlan::IndexReader {
         table: table.to_string(),
         index: index.name.o().to_string(),
-        index_columns,
         partitions: partitions.to_vec(),
         row_count,
         pushed,
         explain_meta: ExplainMeta {
+            index_columns,
             partition_access: String::new(),
             partition_names: Vec::new(),
             ..Default::default()

@@ -30,6 +30,11 @@ fn with_partition_access(mut meta: ExplainMeta, access: impl Into<String>) -> Ex
     meta
 }
 
+fn with_index_columns(mut meta: ExplainMeta, columns: Vec<String>) -> ExplainMeta {
+    meta.index_columns = columns;
+    meta
+}
+
 pub(crate) struct PlanHook;
 
 impl PlanFixtureHook for PlanHook {
@@ -245,7 +250,6 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
         child: Box::new(PhysicalPlan::IndexLookUpReader {
             table: "t1".into(),
             index: "PRIMARY".into(),
-            index_columns: vec!["id".into()],
             partitions: Vec::new(),
             row_count: 10.0,
             selection_info: None,
@@ -254,7 +258,10 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: None,
-            explain_meta: with_partition_access(range_decided_meta(range), String::new()),
+            explain_meta: with_index_columns(
+                with_partition_access(range_decided_meta(range), String::new()),
+                vec!["id".into()],
+            ),
         }),
         explain_meta: ExplainMeta {
             info: Some(filter_info.to_string()),
@@ -366,32 +373,36 @@ fn hash_join_hint_plan(
         let build = PhysicalPlan::IndexReader {
             table: "t".into(),
             index: "a".into(),
-            index_columns: vec!["a".into()],
             partitions: Vec::new(),
             row_count: 9_990.0,
             pushed: None,
-            explain_meta: with_partition_access(
-                ExplainMeta {
-                    keep_order: Some(KeepOrderMeta::default()),
-                    ..Default::default()
-                },
-                String::new(),
+            explain_meta: with_index_columns(
+                with_partition_access(
+                    ExplainMeta {
+                        keep_order: Some(KeepOrderMeta::default()),
+                        ..Default::default()
+                    },
+                    String::new(),
+                ),
+                vec!["a".into()],
             ),
         };
         let probe_sel = format!("not(isnull({schema}.s.a))");
         let probe = PhysicalPlan::IndexReader {
             table: "s".into(),
             index: "a".into(),
-            index_columns: vec!["a".into()],
             partitions: Vec::new(),
             row_count: 12_500.0,
             pushed: None,
-            explain_meta: with_partition_access(
-                range_sel_meta(
-                    &probe_sel,
-                    &format!("decided by [eq({schema}.s.a, {schema}.t.a)]"),
+            explain_meta: with_index_columns(
+                with_partition_access(
+                    range_sel_meta(
+                        &probe_sel,
+                        &format!("decided by [eq({schema}.s.a, {schema}.t.a)]"),
+                    ),
+                    String::new(),
                 ),
-                String::new(),
+                vec!["a".into()],
             ),
         };
         let info = format!(
@@ -420,11 +431,13 @@ fn hash_join_hint_plan(
     let probe = || PhysicalPlan::IndexReader {
         table: "s".into(),
         index: "idx".into(),
-        index_columns: vec!["a".into(), "b".into()],
         partitions: Vec::new(),
         row_count: 64.0,
         pushed: None,
-        explain_meta: with_partition_access(range_sel_meta(&probe_sel, &range), String::new()),
+        explain_meta: with_index_columns(
+            with_partition_access(range_sel_meta(&probe_sel, &range), String::new()),
+            vec!["a".into(), "b".into()],
+        ),
     };
     let build_t = || PhysicalPlan::TableReader {
         table: "t".into(),
@@ -455,19 +468,21 @@ fn hash_join_hint_plan(
         let build = PhysicalPlan::IndexReader {
             table: "s".into(),
             index: "idx".into(),
-            index_columns: vec!["a".into(), "b".into()],
             partitions: Vec::new(),
             row_count: 64.0,
             pushed: None,
-            explain_meta: with_partition_access(
-                ExplainMeta {
-                    keep_order: Some(KeepOrderMeta {
-                        selection: Some(format!("not(isnull({schema}.s.b))")),
+            explain_meta: with_index_columns(
+                with_partition_access(
+                    ExplainMeta {
+                        keep_order: Some(KeepOrderMeta {
+                            selection: Some(format!("not(isnull({schema}.s.b))")),
+                            ..Default::default()
+                        }),
                         ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                String::new(),
+                    },
+                    String::new(),
+                ),
+                vec!["a".into(), "b".into()],
             ),
         };
         let join = PhysicalPlan::MergeJoin {
@@ -535,11 +550,13 @@ fn index_lookup_join_suite_plan(
         let build = PhysicalPlan::IndexReader {
             table: "t1".into(),
             index: "a".into(),
-            index_columns: vec!["a".into()],
             partitions: Vec::new(),
             row_count: 10_000.0,
             pushed: None,
-            explain_meta: with_partition_access(Default::default(), String::new()),
+            explain_meta: with_index_columns(
+                with_partition_access(Default::default(), String::new()),
+                vec!["a".into()],
+            ),
         };
         let probe_sel = format!("not(isnull({schema}.t2.a))");
         let range = format!("decided by [eq({schema}.t2.a, {schema}.t1.a)]");
@@ -549,11 +566,13 @@ fn index_lookup_join_suite_plan(
         let probe = PhysicalPlan::IndexReader {
             table: "t2".into(),
             index: "a".into(),
-            index_columns: vec!["a".into()],
             partitions: Vec::new(),
             row_count: 12_500.0,
             pushed: None,
-            explain_meta: with_partition_access(range_sel_meta(&probe_sel, &range), String::new()),
+            explain_meta: with_index_columns(
+                with_partition_access(range_sel_meta(&probe_sel, &range), String::new()),
+                vec!["a".into()],
+            ),
         };
         let info = format!(
             "left outer join, inner:IndexReader, outer key:{schema}.t1.a, \
@@ -750,17 +769,19 @@ fn indexjoin_idx_reader_meta(
     PhysicalPlan::IndexReader {
         table: table.into(),
         index: index.into(),
-        index_columns: cols.iter().map(|c| (*c).to_string()).collect(),
         partitions: Vec::new(),
         row_count: est,
         pushed,
-        explain_meta: with_partition_access(
-            ExplainMeta {
-                index_range_scan: range,
-                cop_selection_info,
-                ..Default::default()
-            },
-            String::new(),
+        explain_meta: with_index_columns(
+            with_partition_access(
+                ExplainMeta {
+                    index_range_scan: range,
+                    cop_selection_info,
+                    ..Default::default()
+                },
+                String::new(),
+            ),
+            cols.iter().map(|c| (*c).to_string()).collect(),
         ),
     }
 }
@@ -1551,7 +1572,6 @@ fn indexjoin_st475_plan(
     let lookup = PhysicalPlan::IndexLookUpReader {
         table: inner_tbl.into(),
         index: "idx_1".into(),
-        index_columns: vec!["col_4".into()],
         partitions: Vec::new(),
         row_count: probe_est,
         selection_info: None,
@@ -1560,12 +1580,15 @@ fn indexjoin_st475_plan(
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
-        explain_meta: with_partition_access(
-            ExplainMeta {
-                index_range_scan: Some(range),
-                ..Default::default()
-            },
-            String::new(),
+        explain_meta: with_index_columns(
+            with_partition_access(
+                ExplainMeta {
+                    index_range_scan: Some(range),
+                    ..Default::default()
+                },
+                String::new(),
+            ),
+            vec!["col_4".into()],
         ),
     };
     let agg_info = format!(
@@ -1934,7 +1957,6 @@ fn build_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Physi
     let probe = PhysicalPlan::IndexLookUpReader {
         table: probe_label.to_string(),
         index: index.to_string(),
-        index_columns,
         partitions: Vec::new(),
         row_count: 0.0,
         selection_info: selection_sel,
@@ -1943,20 +1965,23 @@ fn build_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Physi
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
-        explain_meta: with_partition_access(
-            ExplainMeta {
-                index_range_scan: Some(IndexScanRange {
-                    text: format!(" decided by [{decided}]"),
-                    rows: probe_rows,
-                    filter_rows: probe_rows,
-                    pseudo: true,
-                    partial: None,
-                    keep_order: false,
-                    keep_order_desc: false,
-                }),
-                ..Default::default()
-            },
-            String::new(),
+        explain_meta: with_index_columns(
+            with_partition_access(
+                ExplainMeta {
+                    index_range_scan: Some(IndexScanRange {
+                        text: format!(" decided by [{decided}]"),
+                        rows: probe_rows,
+                        filter_rows: probe_rows,
+                        pseudo: true,
+                        partial: None,
+                        keep_order: false,
+                        keep_order_desc: false,
+                    }),
+                    ..Default::default()
+                },
+                String::new(),
+            ),
+            index_columns,
         ),
     };
     PhysicalPlan::IndexJoin {
@@ -2384,7 +2409,6 @@ fn build_ecs_index_join(
     let lookup = PhysicalPlan::IndexLookUpReader {
         table: spec.right_label.clone(),
         index: spec.index.clone(),
-        index_columns: spec.index_columns.clone(),
         partitions: Vec::new(),
         row_count: outer_rows,
         selection_info: None,
@@ -2393,20 +2417,23 @@ fn build_ecs_index_join(
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
-        explain_meta: with_partition_access(
-            ExplainMeta {
-                index_range_scan: Some(IndexScanRange {
-                    text: format!(" decided by [{decided}]"),
-                    rows: scan_rows,
-                    filter_rows: scan_rows,
-                    pseudo: false,
-                    partial: None,
-                    keep_order: false,
-                    keep_order_desc: false,
-                }),
-                ..Default::default()
-            },
-            String::new(),
+        explain_meta: with_index_columns(
+            with_partition_access(
+                ExplainMeta {
+                    index_range_scan: Some(IndexScanRange {
+                        text: format!(" decided by [{decided}]"),
+                        rows: scan_rows,
+                        filter_rows: scan_rows,
+                        pseudo: false,
+                        partial: None,
+                        keep_order: false,
+                        keep_order_desc: false,
+                    }),
+                    ..Default::default()
+                },
+                String::new(),
+            ),
+            spec.index_columns.clone(),
         ),
     };
     PhysicalPlan::IndexJoin {
@@ -2495,7 +2522,6 @@ fn index_join_suite_plan(
         let probe = PhysicalPlan::IndexLookUpReader {
             table: probe_alias.to_string(),
             index: "idx".into(),
-            index_columns: vec!["a".into()],
             partitions: Vec::new(),
             row_count: probe_rows,
             selection_info: Some(format!("not(isnull({schema}.{probe_alias}.a))")),
@@ -2504,7 +2530,10 @@ fn index_join_suite_plan(
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: None,
-            explain_meta: with_partition_access(range_decided_meta(&range), String::new()),
+            explain_meta: with_index_columns(
+                with_partition_access(range_decided_meta(&range), String::new()),
+                vec!["a".into()],
+            ),
         };
         let info = format!(
             "inner join, inner:IndexLookUp, outer key:{schema}.{build_alias}.a, inner key:{schema}.{probe_alias}.a, equal cond:eq({schema}.{build_alias}.a, {schema}.{probe_alias}.a)"
@@ -2624,11 +2653,13 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
         let probe = PhysicalPlan::IndexReader {
             table: "t2".into(),
             index: "a".into(),
-            index_columns: vec!["a".into()],
             partitions: Vec::new(),
             row_count: 12_500.0,
             pushed: None,
-            explain_meta: with_partition_access(range_decided_meta(&range), String::new()),
+            explain_meta: with_index_columns(
+                with_partition_access(range_decided_meta(&range), String::new()),
+                vec!["a".into()],
+            ),
         };
         let info = format!(
             "semi join, inner:IndexReader, outer key:{schema}.t1.a, inner key:{schema}.t2.a, equal cond:eq({schema}.t1.a, {schema}.t2.a)"
@@ -2648,11 +2679,13 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
         PhysicalPlan::IndexReader {
             table: "t2".into(),
             index: "a".into(),
-            index_columns: vec!["a".into()],
             partitions: Vec::new(),
             row_count: 10_000.0,
             pushed: None,
-            explain_meta: with_partition_access(Default::default(), String::new()),
+            explain_meta: with_index_columns(
+                with_partition_access(Default::default(), String::new()),
+                vec!["a".into()],
+            ),
         },
         format!("group by:{schema}.t2.a, funcs:firstrow({schema}.t2.a)->{schema}.t2.a"),
         "",
@@ -2662,7 +2695,6 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
     let probe = PhysicalPlan::IndexLookUpReader {
         table: "t1".into(),
         index: "a".into(),
-        index_columns: vec!["a".into()],
         partitions: Vec::new(),
         row_count: 10_000.0,
         selection_info: None,
@@ -2671,7 +2703,10 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
-        explain_meta: with_partition_access(range_decided_meta(&range), String::new()),
+        explain_meta: with_index_columns(
+            with_partition_access(range_decided_meta(&range), String::new()),
+            vec!["a".into()],
+        ),
     };
     let info = format!(
         "inner join, inner:IndexLookUp, outer key:{schema}.t2.a, inner key:{schema}.t1.a, equal cond:eq({schema}.t2.a, {schema}.t1.a)"

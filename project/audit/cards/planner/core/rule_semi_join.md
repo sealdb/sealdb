@@ -121,3 +121,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 t）
 
 - 两处 `MergeJoin` 构造把 join key 标签写入 `explain_meta.merge_left_key`/`merge_right_key`，不再使用已移除的节点字段。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 u）
+
+- reader 构造点把 `index_columns` 写入 `explain_meta.index_columns`，不再使用已移除的节点字段。

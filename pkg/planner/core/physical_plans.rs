@@ -109,6 +109,10 @@ pub struct ExplainMeta {
     /// `partition_names` on those reader variants; execution uses the raw
     /// partition ids (`partitions`) instead.
     pub partition_names: Vec<String>,
+    /// Index key column names for an `IndexLookUpReader` / `IndexReader`
+    /// (`index:idx(b, c)`). Formerly the `index_columns` fields on those
+    /// reader variants; planner heuristics and EXPLAIN read this sidecar.
+    pub index_columns: Vec<String>,
     /// TiDB `data:Limit` / Scan `Limit` metadata on a `TableReader`:
     /// `(offset, count)` for max/min elimination or pushed plain `LIMIT`.
     /// Formerly `TableReader.data_limit`.
@@ -561,7 +565,6 @@ pub enum PhysicalPlan {
     IndexLookUpReader {
         table: String,
         index: String,
-        index_columns: Vec<String>,
         partitions: Vec<i64>,
         /// Analyzed / pseudo cardinality for EXPLAIN estRows.
         row_count: f64,
@@ -589,8 +592,6 @@ pub enum PhysicalPlan {
     IndexReader {
         table: String,
         index: String,
-        /// Index column names for EXPLAIN `index:idx(b, c)`.
-        index_columns: Vec<String>,
         partitions: Vec<i64>,
         /// Analyzed / pseudo cardinality for EXPLAIN estRows.
         row_count: f64,

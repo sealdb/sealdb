@@ -533,7 +533,6 @@ fn push_into(
         PhysicalPlan::IndexLookUpReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             selection_info,
@@ -543,6 +542,7 @@ fn push_into(
             pushed,
             explain_meta:
                 ExplainMeta {
+                    index_columns,
                     partition_access,
                     partition_names,
                     index_range_scan: range_scan,
@@ -997,7 +997,6 @@ fn push_into(
                 PhysicalPlan::IndexLookUpReader {
                     table,
                     index,
-                    index_columns,
                     partitions,
                     row_count,
                     selection_info,
@@ -1023,6 +1022,7 @@ fn push_into(
                         ),
                     ),
                     explain_meta: ExplainMeta {
+                        index_columns: index_columns.clone(),
                         partition_access,
                         partition_names,
                         index_range_scan: access_range,
@@ -1035,7 +1035,6 @@ fn push_into(
         PhysicalPlan::IndexReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             pushed,
@@ -1137,7 +1136,6 @@ fn push_into(
                 PhysicalPlan::IndexReader {
                     table,
                     index,
-                    index_columns,
                     partitions,
                     row_count,
                     pushed: and_opt(
@@ -1150,6 +1148,7 @@ fn push_into(
                         ),
                     ),
                     explain_meta: ExplainMeta {
+                        index_columns: explain_meta.index_columns.clone(),
                         partition_access,
                         partition_names,
                         index_range_scan: range_scan,

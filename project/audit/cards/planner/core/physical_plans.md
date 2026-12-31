@@ -224,3 +224,8 @@
 
 - `MergeJoin` 移除展示字段 `left_key`/`right_key`；`ExplainMeta` 新增 `merge_left_key`/`merge_right_key`，`Serialize` 不再输出这两个 EXPLAIN 标签。
 - 构造、规则透传与重建点改为在侧车中读写 key 标签；无 key 的 MergeJoin 保持空串默认；EXPLAIN 布局/渲染/基数判定从侧车读取。
+
+### 第四批 u：reader `index_columns` 迁入 `ExplainMeta`（2026-12-31）
+
+- `IndexReader`/`IndexLookUpReader` 移除展示字段 `index_columns: Vec<String>`；`ExplainMeta` 新增同名字段；`Serialize` 不再暴露 reader 索引列展示字段，执行器仍以 `index` 名称与分区/范围字段构建访问路径。
+- `planbuilder`、`rule_predicate_push_down`、`rule_semi_join`、`window` 的构造/模式匹配/重建点改为在 `explain_meta.index_columns` 读写或透传；`explain.rs` 访问渲染与 null-reject 判定改读侧车；fixture 用 `with_index_columns` 写入侧车。

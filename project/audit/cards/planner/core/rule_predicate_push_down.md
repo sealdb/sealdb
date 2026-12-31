@@ -100,3 +100,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 t）
 
 - `MergeJoin` 臂改为从 `explain_meta.merge_left_key`/`merge_right_key` 绑定 key 标签并回填到重建侧车，空输入与谓词下推透传保持原语义。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 u）
+
+- reader 下推重建点改为读写/透传 `explain_meta.index_columns`，不再引用已移除的节点字段。

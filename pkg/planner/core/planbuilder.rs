@@ -5583,11 +5583,11 @@ impl PlanBuilder {
         let left_plan = PhysicalPlan::IndexReader {
             table: join.left.name.clone(),
             index: index.name.o().to_string(),
-            index_columns: index_key_column_names(left_info, index),
             partitions: Vec::new(),
             row_count: index_rows,
             pushed: None,
             explain_meta: super::physical_plans::ExplainMeta {
+                index_columns: index_key_column_names(left_info, index),
                 index_range_scan: None,
                 partition_access: String::new(),
                 keep_order: Some(super::physical_plans::KeepOrderMeta::default()),
@@ -9424,11 +9424,11 @@ fn merge_join_ordered_index_side(
     Some(PhysicalPlan::IndexReader {
         table: label.clone(),
         index: index.name.o().to_string(),
-        index_columns: index_key_column_names(info, index),
         partitions: Vec::new(),
         row_count: effective_rows,
         pushed: None,
         explain_meta: super::physical_plans::ExplainMeta {
+            index_columns: index_key_column_names(info, index),
             index_range_scan: None,
             partition_access: String::new(),
             keep_order: Some(super::physical_plans::KeepOrderMeta {
@@ -9831,7 +9831,6 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
         PhysicalPlan::IndexLookUpReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             selection_info,
@@ -9848,7 +9847,6 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
             PhysicalPlan::IndexLookUpReader {
                 table,
                 index,
-                index_columns,
                 partitions,
                 row_count,
                 selection_info,
@@ -9858,6 +9856,7 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
                 handle_offsets,
                 pushed,
                 explain_meta: ExplainMeta {
+                    index_columns: explain_meta.index_columns.clone(),
                     index_range_scan: range_scan.map(|mut range| {
                         range.keep_order_desc = true;
                         range
@@ -9872,7 +9871,6 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
         PhysicalPlan::IndexReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             pushed,
@@ -9884,11 +9882,11 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
             PhysicalPlan::IndexReader {
                 table,
                 index,
-                index_columns,
                 partitions,
                 row_count,
                 pushed,
                 explain_meta: ExplainMeta {
+                    index_columns: explain_meta.index_columns.clone(),
                     index_range_scan: range_scan.map(|mut range| {
                         range.keep_order_desc = true;
                         range
@@ -9924,7 +9922,6 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
         PhysicalPlan::IndexReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             pushed,
@@ -9972,11 +9969,11 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
             PhysicalPlan::IndexReader {
                 table,
                 index,
-                index_columns,
                 partitions,
                 row_count,
                 pushed,
                 explain_meta: ExplainMeta {
+                    index_columns: explain_meta.index_columns.clone(),
                     index_range_scan: range_scan,
                     partition_access,
                     partition_names: partition_names.clone(),
@@ -9988,7 +9985,6 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
         PhysicalPlan::IndexLookUpReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             selection_info,
@@ -10039,7 +10035,6 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
             PhysicalPlan::IndexLookUpReader {
                 table,
                 index,
-                index_columns,
                 partitions,
                 row_count,
                 selection_info,
@@ -10049,6 +10044,7 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
                 handle_offsets: Vec::new(),
                 pushed,
                 explain_meta: ExplainMeta {
+                    index_columns: explain_meta.index_columns.clone(),
                     index_range_scan: range_scan,
                     partition_access,
                     partition_names: partition_names.clone(),
@@ -10690,11 +10686,11 @@ fn rewrite_lateral_probe_to_index(
     let reader = PhysicalPlan::IndexReader {
         table,
         index: spec.index,
-        index_columns: spec.index_columns,
         partitions,
         row_count: spec.scan_rows,
         pushed: Some(filter),
         explain_meta: ExplainMeta {
+            index_columns: spec.index_columns,
             index_range_scan: Some(IndexScanRange {
                 text: spec.range_text,
                 rows: spec.scan_rows,
@@ -10921,8 +10917,14 @@ fn partition_arm_provides_order(plan: &PhysicalPlan, by_info: &str) -> bool {
         other => other,
     };
     let cols = match plan {
-        PhysicalPlan::IndexReader { index_columns, .. }
-        | PhysicalPlan::IndexLookUpReader { index_columns, .. } => index_columns.as_slice(),
+        PhysicalPlan::IndexReader {
+            explain_meta: ExplainMeta { index_columns, .. },
+            ..
+        }
+        | PhysicalPlan::IndexLookUpReader {
+            explain_meta: ExplainMeta { index_columns, .. },
+            ..
+        } => index_columns.as_slice(),
         _ => return false,
     };
     !order_cols.is_empty()
@@ -10966,7 +10968,6 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
             PhysicalPlan::IndexLookUpReader {
                 table,
                 index,
-                index_columns,
                 partitions,
                 row_count,
                 selection_info,
@@ -11004,7 +11005,6 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
                     child: Box::new(PhysicalPlan::IndexLookUpReader {
                         table,
                         index,
-                        index_columns,
                         partitions,
                         row_count,
                         selection_info,
@@ -11014,6 +11014,7 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
                         handle_offsets,
                         pushed,
                         explain_meta: ExplainMeta {
+                            index_columns: explain_meta.index_columns.clone(),
                             index_range_scan: range_scan,
                             partition_access,
                             partition_names: partition_names.clone(),
@@ -11046,7 +11047,6 @@ fn absorb_limit_into_pushdown_lookup(plan: PhysicalPlan) -> PhysicalPlan {
             PhysicalPlan::IndexLookUpReader {
                 table,
                 index,
-                index_columns,
                 partitions,
                 row_count,
                 selection_info,
@@ -11086,7 +11086,6 @@ fn absorb_limit_into_pushdown_lookup(plan: PhysicalPlan) -> PhysicalPlan {
                 let lookup = PhysicalPlan::IndexLookUpReader {
                     table,
                     index,
-                    index_columns,
                     partitions,
                     row_count: if count == 0 {
                         0.0
@@ -11113,6 +11112,7 @@ fn absorb_limit_into_pushdown_lookup(plan: PhysicalPlan) -> PhysicalPlan {
                     handle_offsets,
                     pushed,
                     explain_meta: ExplainMeta {
+                        index_columns: explain_meta.index_columns.clone(),
                         index_range_scan: range_scan.map(|mut range| {
                             if fetch > 0.0 {
                                 // TiDB keeps the limit-scaled IndexRangeScan card
@@ -11491,7 +11491,6 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
         PhysicalPlan::IndexReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             pushed,
@@ -11533,11 +11532,11 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
             Ok(PhysicalPlan::IndexReader {
                 table,
                 index,
-                index_columns,
                 partitions,
                 row_count,
                 pushed: None,
                 explain_meta: super::physical_plans::ExplainMeta {
+                    index_columns: explain_meta.index_columns.clone(),
                     index_range_scan: range_scan,
                     partition_access,
                     cop_limit: Some(cop_limit),
@@ -11711,7 +11710,6 @@ fn apply_limit_scan_scale(
                 PhysicalPlan::IndexLookUpReader {
                     table,
                     index,
-                    index_columns,
                     partitions,
                     mut row_count,
                     selection_info,
@@ -11744,7 +11742,6 @@ fn apply_limit_scan_scale(
                     PhysicalPlan::IndexLookUpReader {
                         table,
                         index,
-                        index_columns,
                         partitions,
                         row_count,
                         selection_info,
@@ -11754,6 +11751,7 @@ fn apply_limit_scan_scale(
                         handle_offsets,
                         pushed,
                         explain_meta: ExplainMeta {
+                            index_columns: explain_meta.index_columns.clone(),
                             index_range_scan: Some(range),
                             partition_access,
                             partition_names: partition_names.clone(),
@@ -12010,7 +12008,6 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
         PhysicalPlan::IndexReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             pushed,
@@ -12022,11 +12019,11 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
             PhysicalPlan::IndexReader {
                 table,
                 index,
-                index_columns,
                 partitions,
                 row_count: row_count * factor,
                 pushed,
                 explain_meta: ExplainMeta {
+                    index_columns: explain_meta.index_columns.clone(),
                     index_range_scan: range_scan.map(|range| scale_range_rows(range, factor)),
                     partition_access,
                     partition_names: partition_names.clone(),
@@ -12038,7 +12035,6 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
         PhysicalPlan::IndexLookUpReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             selection_info,
@@ -12055,7 +12051,6 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
             PhysicalPlan::IndexLookUpReader {
                 table,
                 index,
-                index_columns,
                 partitions,
                 row_count: row_count * factor,
                 selection_info,
@@ -12069,6 +12064,7 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
                 handle_offsets,
                 pushed,
                 explain_meta: ExplainMeta {
+                    index_columns: explain_meta.index_columns.clone(),
                     index_range_scan: range_scan.map(|range| scale_range_rows(range, factor)),
                     partition_access,
                     partition_names: partition_names.clone(),
@@ -12291,7 +12287,6 @@ fn scale_reader_by_limit(
         PhysicalPlan::IndexLookUpReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             selection_info,
@@ -12313,7 +12308,6 @@ fn scale_reader_by_limit(
                 return PhysicalPlan::IndexLookUpReader {
                     table,
                     index,
-                    index_columns,
                     partitions,
                     row_count: probe_est,
                     selection_info,
@@ -12323,6 +12317,7 @@ fn scale_reader_by_limit(
                     handle_offsets,
                     pushed,
                     explain_meta: ExplainMeta {
+                        index_columns: explain_meta.index_columns.clone(),
                         index_range_scan: range_scan,
                         partition_access,
                         partition_names: partition_names.clone(),
@@ -12355,7 +12350,6 @@ fn scale_reader_by_limit(
                 return PhysicalPlan::IndexLookUpReader {
                     table,
                     index,
-                    index_columns,
                     partitions,
                     row_count: out_rows,
                     selection_info,
@@ -12365,6 +12359,7 @@ fn scale_reader_by_limit(
                     handle_offsets,
                     pushed,
                     explain_meta: ExplainMeta {
+                        index_columns: explain_meta.index_columns.clone(),
                         index_range_scan: None,
                         partition_access,
                         partition_names: partition_names.clone(),
@@ -12377,7 +12372,6 @@ fn scale_reader_by_limit(
                 return PhysicalPlan::IndexLookUpReader {
                     table,
                     index,
-                    index_columns,
                     partitions,
                     row_count: probe_est,
                     selection_info,
@@ -12387,6 +12381,7 @@ fn scale_reader_by_limit(
                     handle_offsets,
                     pushed,
                     explain_meta: ExplainMeta {
+                        index_columns: explain_meta.index_columns.clone(),
                         index_range_scan: Some(range),
                         partition_access,
                         partition_names: partition_names.clone(),
@@ -12403,7 +12398,6 @@ fn scale_reader_by_limit(
                 return PhysicalPlan::IndexLookUpReader {
                     table,
                     index,
-                    index_columns,
                     partitions,
                     row_count: probe_est,
                     selection_info,
@@ -12413,6 +12407,7 @@ fn scale_reader_by_limit(
                     handle_offsets,
                     pushed,
                     explain_meta: ExplainMeta {
+                        index_columns: explain_meta.index_columns.clone(),
                         index_range_scan: Some(range),
                         partition_access,
                         partition_names: partition_names.clone(),
@@ -12427,7 +12422,6 @@ fn scale_reader_by_limit(
                 return PhysicalPlan::IndexLookUpReader {
                     table,
                     index,
-                    index_columns,
                     partitions,
                     row_count: probe_est,
                     selection_info,
@@ -12437,6 +12431,7 @@ fn scale_reader_by_limit(
                     handle_offsets,
                     pushed,
                     explain_meta: ExplainMeta {
+                        index_columns: explain_meta.index_columns.clone(),
                         index_range_scan: Some(range),
                         partition_access,
                         partition_names: partition_names.clone(),
@@ -12450,7 +12445,6 @@ fn scale_reader_by_limit(
                 return PhysicalPlan::IndexLookUpReader {
                     table,
                     index,
-                    index_columns,
                     partitions,
                     row_count: probe_est,
                     selection_info,
@@ -12460,6 +12454,7 @@ fn scale_reader_by_limit(
                     handle_offsets,
                     pushed,
                     explain_meta: ExplainMeta {
+                        index_columns: explain_meta.index_columns.clone(),
                         index_range_scan: Some(range),
                         partition_access,
                         partition_names: partition_names.clone(),
@@ -12512,7 +12507,6 @@ fn scale_reader_by_limit(
             PhysicalPlan::IndexLookUpReader {
                 table,
                 index,
-                index_columns,
                 partitions,
                 row_count: out_rows,
                 selection_info,
@@ -12522,6 +12516,7 @@ fn scale_reader_by_limit(
                 handle_offsets,
                 pushed,
                 explain_meta: ExplainMeta {
+                    index_columns: explain_meta.index_columns.clone(),
                     index_range_scan: Some(range),
                     partition_access,
                     partition_names: partition_names.clone(),
@@ -12537,7 +12532,6 @@ fn scale_reader_by_limit(
         PhysicalPlan::IndexReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             pushed,
@@ -12554,11 +12548,11 @@ fn scale_reader_by_limit(
                 return PhysicalPlan::IndexReader {
                     table,
                     index,
-                    index_columns,
                     partitions,
                     row_count,
                     pushed,
                     explain_meta: ExplainMeta {
+                        index_columns: explain_meta.index_columns.clone(),
                         index_range_scan: None,
                         partition_access,
                         partition_names: partition_names.clone(),
@@ -12571,11 +12565,11 @@ fn scale_reader_by_limit(
             PhysicalPlan::IndexReader {
                 table,
                 index,
-                index_columns,
                 partitions,
                 row_count: scan,
                 pushed,
                 explain_meta: ExplainMeta {
+                    index_columns: explain_meta.index_columns.clone(),
                     index_range_scan: None,
                     partition_access,
                     partition_names: partition_names.clone(),
@@ -12856,11 +12850,11 @@ fn rewrite_ordered_union_explain_arms(
         reader2 = PhysicalPlan::IndexReader {
             table: table.clone(),
             index,
-            index_columns,
             partitions: partitions.clone(),
             row_count: *row_count,
             pushed: None,
             explain_meta: ExplainMeta {
+                index_columns: index_columns.clone(),
                 index_range_scan: None,
                 partition_access: partition_access.clone(),
                 partition_names: partition_names.clone(),
@@ -14666,10 +14660,10 @@ fn push_dedup_into_arm(
     }
     let PhysicalPlan::IndexReader {
         table,
-        index_columns,
         pushed,
         explain_meta:
             ExplainMeta {
+                index_columns,
                 index_range_scan: range_scan,
                 ..
             },
@@ -18806,7 +18800,11 @@ fn select_projects_virtual_generated(
 /// Whether a covering `IndexReader` already returns every plain-column item of
 /// the SELECT list (so a virtual generated column needs no root projection).
 fn covering_index_returns_select_columns(plan: &PhysicalPlan, select: &SelectStmt) -> bool {
-    let PhysicalPlan::IndexReader { index_columns, .. } = plan else {
+    let PhysicalPlan::IndexReader {
+        explain_meta: ExplainMeta { index_columns, .. },
+        ..
+    } = plan
+    else {
         return false;
     };
     !select.fields.is_empty()
@@ -28229,11 +28227,11 @@ fn index_reader_or_lookup(
         PhysicalPlan::IndexReader {
             table: scan_table_label(from),
             index: index.name.o().to_string(),
-            index_columns,
             partitions,
             row_count: 10_000.0,
             pushed: None,
             explain_meta: ExplainMeta {
+                index_columns: index_columns.clone(),
                 index_range_scan: None,
                 partition_access,
                 partition_names: partition_names.clone(),
@@ -28245,7 +28243,6 @@ fn index_reader_or_lookup(
         PhysicalPlan::IndexLookUpReader {
             table: scan_table_label(from),
             index: index.name.o().to_string(),
-            index_columns,
             partitions,
             row_count: 10_000.0,
             selection_info: None,
@@ -28255,6 +28252,7 @@ fn index_reader_or_lookup(
             handle_offsets,
             pushed: None,
             explain_meta: ExplainMeta {
+                index_columns: index_columns.clone(),
                 index_range_scan: None,
                 partition_access,
                 partition_names: partition_names.clone(),
@@ -32864,11 +32862,11 @@ fn group_by_index_plan(
             let reader = PhysicalPlan::IndexReader {
                 table: scan_table_label(from),
                 index: index.name.o().to_string(),
-                index_columns: index_key_column_names(info, index),
                 partitions: Vec::new(),
                 row_count: table_row_count(stats, from, current_db),
                 pushed: None,
                 explain_meta: ExplainMeta {
+                    index_columns: index_key_column_names(info, index),
                     index_range_scan: None,
                     partition_access: String::new(),
                     partition_names: Vec::new(),
@@ -33208,11 +33206,11 @@ fn count_star_unique_join_plan(
     let reader = PhysicalPlan::IndexReader {
         table: scan_table_label(from),
         index: index.name.o().to_string(),
-        index_columns: index_key_column_names(outer, index),
         partitions: Vec::new(),
         row_count: table_row_count(stats, from, current_db),
         pushed: None,
         explain_meta: ExplainMeta {
+            index_columns: index_key_column_names(outer, index),
             index_range_scan: None,
             partition_access: String::new(),
             partition_names: Vec::new(),
@@ -33329,20 +33327,24 @@ fn global_index_agg_plan(
     let (index_name, index_columns, partition_access, lookup) = match plan {
         PhysicalPlan::IndexReader {
             index,
-            index_columns,
 
-            explain_meta: ExplainMeta {
-                partition_access, ..
-            },
+            explain_meta:
+                ExplainMeta {
+                    index_columns,
+                    partition_access,
+                    ..
+                },
             ..
         } => (index, index_columns, partition_access, false),
         PhysicalPlan::IndexLookUpReader {
             index,
-            index_columns,
 
-            explain_meta: ExplainMeta {
-                partition_access, ..
-            },
+            explain_meta:
+                ExplainMeta {
+                    index_columns,
+                    partition_access,
+                    ..
+                },
             ..
         } => (index, index_columns, partition_access, true),
         _ => return None,
@@ -34073,7 +34075,6 @@ fn with_tid_sel(plan: PhysicalPlan, tid_sel: Option<String>) -> PhysicalPlan {
         PhysicalPlan::IndexReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             explain_meta: mut explain_meta @ ExplainMeta { .. },
@@ -34086,11 +34087,11 @@ fn with_tid_sel(plan: PhysicalPlan, tid_sel: Option<String>) -> PhysicalPlan {
             PhysicalPlan::IndexReader {
                 table,
                 index,
-                index_columns,
                 partitions,
                 row_count,
                 pushed: None,
                 explain_meta: ExplainMeta {
+                    index_columns: explain_meta.index_columns.clone(),
                     index_range_scan: range_scan,
                     partition_access,
                     partition_names: partition_names.clone(),
@@ -34963,8 +34964,8 @@ fn build_agg_plan(
         let agg_fn = agg.name.to_ascii_lowercase();
         let arg = super::explain::explain_scalar_expr(&agg.args[0], table);
         if let PhysicalPlan::IndexReader {
+            explain_meta: ExplainMeta { index_columns, .. },
             row_count,
-            index_columns,
             ..
         } = &plan
         {
@@ -35497,12 +35498,20 @@ fn build_agg_plan(
             // HashAgg over IndexLookUp: TiDB reserves the index key columns
             // plus the handle in the DataSource schema before the partial
             // aggregate column (`count(1)` → `Column#8` on `i(a, b)`).
-            if let PhysicalPlan::IndexLookUpReader { index_columns, .. } = &plan {
+            if let PhysicalPlan::IndexLookUpReader {
+                explain_meta: ExplainMeta { index_columns, .. },
+                ..
+            } = &plan
+            {
                 out_col + index_columns.len() + 1
             } else {
                 out_col + 1
             }
-        } else if let PhysicalPlan::IndexReader { index_columns, .. } = &plan {
+        } else if let PhysicalPlan::IndexReader {
+            explain_meta: ExplainMeta { index_columns, .. },
+            ..
+        } = &plan
+        {
             // StreamAgg over a covering index reserves its partial state over
             // the index key: three ids per index column minus the aggregate
             // output that is already accounted for.
@@ -36833,7 +36842,6 @@ fn explain_rewrite_pushed(
             PhysicalPlan::IndexReader {
                 table,
                 index,
-                index_columns,
                 partitions,
                 row_count,
                 pushed,
@@ -36845,11 +36853,11 @@ fn explain_rewrite_pushed(
                 PhysicalPlan::IndexReader {
                     table,
                     index,
-                    index_columns,
                     partitions,
                     row_count,
                     pushed: pushed.as_ref().map(|p| rewrite_col_tables(p, tables)),
                     explain_meta: ExplainMeta {
+                        index_columns: explain_meta.index_columns.clone(),
                         index_range_scan: range_scan,
                         partition_access,
                         partition_names: partition_names.clone(),
@@ -39263,9 +39271,9 @@ fn decorr_dml_shape(
     let PhysicalPlan::IndexLookUpReader {
         table: outer_alias,
         index: outer_index,
-        index_columns: outer_index_cols,
         explain_meta:
             ExplainMeta {
+                index_columns: outer_index_cols,
                 index_range_scan: Some(outer_range),
                 ..
             },
@@ -44019,11 +44027,11 @@ fn rewrite_where_quantified_cmp(
     let reader = PhysicalPlan::IndexReader {
         table: scan_table_label(inner_tbl),
         index: index.name.o().to_string(),
-        index_columns: index_key_column_names(inner_info, index),
         partitions: Vec::new(),
         row_count: table_row_count(stats, inner_tbl, current_db),
         pushed: None,
         explain_meta: ExplainMeta {
+            index_columns: index_key_column_names(inner_info, index),
             index_range_scan: None,
             partition_access: String::new(),
             partition_names: Vec::new(),
@@ -46300,11 +46308,11 @@ fn correlated_decided_index_topn(
     let reader = PhysicalPlan::IndexReader {
         table: inner_label.to_string(),
         index: index.to_string(),
-        index_columns,
         partitions: Vec::new(),
         row_count: probe_rows,
         pushed: None,
         explain_meta: ExplainMeta {
+            index_columns: index_columns.clone(),
             index_range_scan: Some(super::physical_plans::IndexScanRange {
                 text: range,
                 rows: scan_rows,
@@ -46945,11 +46953,11 @@ fn scalar_order_limit_index_merge_apply_plan(
     let build = PhysicalPlan::IndexReader {
         table: scan_table_label(outer),
         index: outer_index.name.o().to_string(),
-        index_columns: index_key_column_names(outer_info, outer_index),
         partitions: Vec::new(),
         row_count: 10_000.0,
         pushed: None,
         explain_meta: super::physical_plans::ExplainMeta {
+            index_columns: index_key_column_names(outer_info, outer_index),
             index_range_scan: None,
             partition_access: String::new(),
             keep_order: Some(super::physical_plans::KeepOrderMeta::default()),
@@ -47916,7 +47924,6 @@ fn eliminate_max_one_row_plan(
         let lookup = PhysicalPlan::IndexLookUpReader {
             table: scan_table_label(inner_from),
             index: idx.name.o().to_string(),
-            index_columns: idx_cols,
             partitions: Vec::new(),
             row_count: 9.99,
             selection_info: None,
@@ -47928,6 +47935,7 @@ fn eliminate_max_one_row_plan(
             handle_offsets: Vec::new(),
             pushed: None,
             explain_meta: ExplainMeta {
+                index_columns: idx_cols,
                 index_range_scan: Some(IndexScanRange {
                     text: "[NULL,NULL]".into(),
                     // Build-side IndexRangeScan / TableRowIDScan share this card
@@ -48028,11 +48036,11 @@ fn eliminate_max_one_row_plan(
         let build = PhysicalPlan::IndexReader {
             table: scan_table_label(inner_from),
             index: idx.name.o().to_string(),
-            index_columns: idx_cols,
             partitions: Vec::new(),
             row_count: 7_992.0,
             pushed: None,
             explain_meta: super::physical_plans::ExplainMeta {
+                index_columns: idx_cols,
                 index_range_scan: None,
                 partition_access: String::new(),
                 filter_est: Some(super::physical_plans::FilterEstMeta {
@@ -48095,11 +48103,11 @@ fn eliminate_max_one_row_plan(
         let reader = PhysicalPlan::IndexReader {
             table: scan_table_label(inner_from),
             index: idx.name.o().to_string(),
-            index_columns: idx_cols,
             partitions: Vec::new(),
             row_count: 19_980.0,
             pushed: None,
             explain_meta: ExplainMeta {
+                index_columns: idx_cols,
                 index_range_scan: Some(IndexScanRange {
                     text: format!(
                         " decided by [eq({schema}.{inner_name}.{corr_inner}, {schema}.{outer_name}.{corr_outer})]"
@@ -48557,7 +48565,6 @@ fn correlated_sum_ilp_apply_plan(
     let lookup = PhysicalPlan::IndexLookUpReader {
         table: scan_table_label(inner_from),
         index: index.name.o().to_string(),
-        index_columns,
         partitions: Vec::new(),
         row_count: 10_000.0,
         selection_info: Some(sel_info),
@@ -48567,6 +48574,7 @@ fn correlated_sum_ilp_apply_plan(
         handle_offsets,
         pushed,
         explain_meta: ExplainMeta {
+            index_columns: index_columns.clone(),
             index_range_scan: None,
             partition_access: String::new(),
             partition_names: Vec::new(),
@@ -48953,11 +48961,11 @@ fn index_merge_correlated_avg_apply_plan(
         let reader = PhysicalPlan::IndexReader {
             table: scan_table_label(inner_from),
             index,
-            index_columns,
             partitions: Vec::new(),
             row_count: agg_rows,
             pushed: None,
             explain_meta: ExplainMeta {
+                index_columns: index_columns.clone(),
                 index_range_scan: Some(IndexScanRange {
                     text: format!(
                         " decided by [eq({schema}.{outer_name}.{}, {schema}.{inner_name}.{})]",
@@ -49281,7 +49289,6 @@ fn temp_table_ordered_lookup_plan(
     let lookup = PhysicalPlan::IndexLookUpReader {
         table: table_label.clone(),
         index: index.name.o().to_string(),
-        index_columns: index_key_column_names(table_info, index),
         partitions: Vec::new(),
         row_count,
         selection_info: None,
@@ -49291,6 +49298,7 @@ fn temp_table_ordered_lookup_plan(
         handle_offsets: Vec::new(),
         pushed: None,
         explain_meta: super::physical_plans::ExplainMeta {
+            index_columns: index_key_column_names(table_info, index),
             index_range_scan: None,
             partition_access: String::new(),
             keep_order: Some(super::physical_plans::KeepOrderMeta::default()),
@@ -49521,7 +49529,6 @@ fn scalar_order_limit_apply_plan(
         let lookup = PhysicalPlan::IndexLookUpReader {
             table: scan_table_label(inner_from),
             index: index.name.o().to_string(),
-            index_columns: index_key_column_names(info, index),
             partitions: Vec::new(),
             row_count: outer_rows,
             // Marker: the decided-by range sits under a cop `TopN(Build)`.
@@ -49532,6 +49539,7 @@ fn scalar_order_limit_apply_plan(
             handle_offsets: Vec::new(),
             pushed: None,
             explain_meta: ExplainMeta {
+                index_columns: index_key_column_names(info, index),
                 index_range_scan: None,
                 partition_access: String::new(),
                 partition_names: Vec::new(),
@@ -49554,7 +49562,6 @@ fn scalar_order_limit_apply_plan(
         let lookup = PhysicalPlan::IndexLookUpReader {
             table: scan_table_label(inner_from),
             index: index.name.o().to_string(),
-            index_columns: index_key_column_names(info, index),
             partitions: Vec::new(),
             row_count: outer_rows,
             selection_info: Some("LIMIT|0|1".to_string()),
@@ -49564,6 +49571,7 @@ fn scalar_order_limit_apply_plan(
             handle_offsets: Vec::new(),
             pushed: None,
             explain_meta: ExplainMeta {
+                index_columns: index_key_column_names(info, index),
                 index_range_scan: None,
                 partition_access: String::new(),
                 partition_names: Vec::new(),
@@ -50368,7 +50376,6 @@ fn inl_join_hint_plan(
         PhysicalPlan::IndexReader {
             table: scan_table_label(outer),
             index: index.name.o().to_string(),
-            index_columns: index_key_column_names(&outer_info, index),
             partitions: Vec::new(),
             row_count: covering_rows,
             pushed: if only_key_null_reject {
@@ -50377,6 +50384,7 @@ fn inl_join_hint_plan(
                 ExprNode::compose_cnf(outer_filter.clone())
             },
             explain_meta: ExplainMeta {
+                index_columns: index_key_column_names(&outer_info, index),
                 index_range_scan: None,
                 partition_access: String::new(),
                 partition_names: Vec::new(),
@@ -50793,13 +50801,13 @@ fn inl_join_hint_plan(
             PhysicalPlan::IndexReader {
                 table: inner_label.clone(),
                 index: index.name.o().to_string(),
-                index_columns: index_key_column_names(&inner_info, index),
                 partitions: Vec::new(),
                 row_count: probe_expected,
                 // A covering reader keeps its residual filters as an
                 // index-side cop `Selection`.
                 pushed: ExprNode::compose_cnf(cop_preds.clone()),
                 explain_meta: ExplainMeta {
+                    index_columns: index_key_column_names(&inner_info, index),
                     index_range_scan: Some(scan_range),
                     partition_access,
                     partition_names: Vec::new(),
@@ -50811,7 +50819,6 @@ fn inl_join_hint_plan(
             PhysicalPlan::IndexLookUpReader {
                 table: inner_label.clone(),
                 index: index.name.o().to_string(),
-                index_columns: index_key_column_names(&inner_info, index),
                 partitions: Vec::new(),
                 row_count: probe_expected,
                 selection_info: (!build_filters.is_empty()).then(|| build_filters.join(", ")),
@@ -50821,6 +50828,7 @@ fn inl_join_hint_plan(
                 handle_offsets: Vec::new(),
                 pushed: None,
                 explain_meta: ExplainMeta {
+                    index_columns: index_key_column_names(&inner_info, index),
                     index_range_scan: Some(scan_range),
                     partition_access,
                     partition_names: Vec::new(),
@@ -53222,7 +53230,6 @@ fn topn_outer_join_index_plan(
     let left_reader = PhysicalPlan::IndexLookUpReader {
         table: left_alias.clone(),
         index: left_index.name.o().to_string(),
-        index_columns: left_index_cols,
         partitions: Vec::new(),
         row_count: 0.0,
         selection_info: left_index_sel,
@@ -53232,6 +53239,7 @@ fn topn_outer_join_index_plan(
         handle_offsets: Vec::new(),
         pushed: None,
         explain_meta: ExplainMeta {
+            index_columns: left_index_cols,
             index_range_scan: Some(super::physical_plans::IndexScanRange {
                 text: format!("[{range_value},{range_value}]"),
                 rows: 10.0,
@@ -53250,7 +53258,6 @@ fn topn_outer_join_index_plan(
     let mid_reader = PhysicalPlan::IndexLookUpReader {
         table: mid_alias.clone(),
         index: mid_index.name.o().to_string(),
-        index_columns: mid_index_cols,
         partitions: Vec::new(),
         row_count: 0.0,
         selection_info: None,
@@ -53260,6 +53267,7 @@ fn topn_outer_join_index_plan(
         handle_offsets: Vec::new(),
         pushed: None,
         explain_meta: ExplainMeta {
+            index_columns: mid_index_cols,
             index_range_scan: Some(super::physical_plans::IndexScanRange {
                 text: decided_by(&mid_key, &left_key),
                 rows: 0.0,
@@ -53278,11 +53286,11 @@ fn topn_outer_join_index_plan(
     let right_reader = PhysicalPlan::IndexReader {
         table: right_alias.clone(),
         index: right_index.name.o().to_string(),
-        index_columns: right_index_cols,
         partitions: Vec::new(),
         row_count: 0.0,
         pushed: Some(null_reject),
         explain_meta: ExplainMeta {
+            index_columns: right_index_cols,
             index_range_scan: Some(super::physical_plans::IndexScanRange {
                 text: decided_by(&right_key, &left_key),
                 rows: 0.0,
@@ -53588,11 +53596,11 @@ fn global_index_join_plan(
         PhysicalPlan::IndexReader {
             table: scan_table_label(p_tbl),
             index: index.name.o().to_string(),
-            index_columns,
             partitions: Vec::new(),
             row_count: est,
             pushed: None,
             explain_meta: ExplainMeta {
+                index_columns: index_columns.clone(),
                 index_range_scan: None,
                 partition_access,
                 partition_names: Vec::new(),
@@ -53604,7 +53612,6 @@ fn global_index_join_plan(
         PhysicalPlan::IndexLookUpReader {
             table: scan_table_label(p_tbl),
             index: index.name.o().to_string(),
-            index_columns,
             partitions: Vec::new(),
             row_count: est,
             selection_info: Some(sel),
@@ -53614,6 +53621,7 @@ fn global_index_join_plan(
             handle_offsets: Vec::new(),
             pushed: None,
             explain_meta: ExplainMeta {
+                index_columns: index_columns.clone(),
                 index_range_scan: None,
                 partition_access,
                 partition_names: Vec::new(),
@@ -54668,11 +54676,11 @@ fn try_outer_index_join(
         PhysicalPlan::IndexReader {
             table: probe_name.to_string(),
             index: index.name.o().to_string(),
-            index_columns: index_key_column_names(&probe_info, index),
             partitions: Vec::new(),
             row_count: sel_per_probe * probe_cnt,
             pushed: None,
             explain_meta: ExplainMeta {
+                index_columns: index_key_column_names(&probe_info, index),
                 index_range_scan: None,
                 partition_access: String::new(),
                 partition_names: Vec::new(),
@@ -54776,10 +54784,10 @@ fn push_ordered_join_limit(
     };
     let PhysicalPlan::IndexReader {
         table: build_name,
-        index_columns,
         pushed: Some(build_filter),
         explain_meta:
             ExplainMeta {
+                index_columns,
                 index_range_scan: Some(range),
                 ..
             },
@@ -54876,11 +54884,11 @@ fn push_ordered_join_limit(
     let reader = PhysicalPlan::IndexReader {
         table: build_name.clone(),
         index: ordered.name.o().to_string(),
-        index_columns: index_key_column_names(build_info, ordered),
         partitions: Vec::new(),
         row_count: sel_est,
         pushed: None,
         explain_meta: super::physical_plans::ExplainMeta {
+            index_columns: index_key_column_names(build_info, ordered),
             index_range_scan: Some(super::physical_plans::IndexScanRange {
                 text: range.text.clone(),
                 rows: scan_rows,
@@ -55542,11 +55550,11 @@ fn count_in_apply_index_join_pseudo(
         PhysicalPlan::IndexReader {
             table: scan_table_label(s_tbl),
             index: index_name.clone(),
-            index_columns,
             partitions: Vec::new(),
             row_count: 100_000.0,
             pushed: None,
             explain_meta: ExplainMeta {
+                index_columns: index_columns.clone(),
                 index_range_scan: None,
                 partition_access: String::new(),
                 partition_names: Vec::new(),
@@ -55558,7 +55566,6 @@ fn count_in_apply_index_join_pseudo(
         PhysicalPlan::IndexLookUpReader {
             table: scan_table_label(s_tbl),
             index: index_name.clone(),
-            index_columns,
             partitions: Vec::new(),
             row_count: 99_900.0,
             selection_info: None,
@@ -55568,6 +55575,7 @@ fn count_in_apply_index_join_pseudo(
             handle_offsets: Vec::new(),
             pushed: None,
             explain_meta: ExplainMeta {
+                index_columns: index_columns.clone(),
                 index_range_scan: Some(super::physical_plans::IndexScanRange {
                     // `range: decided by …` keeps TiDB's `range: ` spacing.
                     text: format!(" {decided}"),
@@ -55659,11 +55667,11 @@ fn count_in_apply_merge_join_analyzed(
             .first()
             .cloned()
             .unwrap_or_else(|| "idx".into()),
-        index_columns: vec!["b".into()],
         partitions: Vec::new(),
         row_count: 12.0,
         pushed: None,
         explain_meta: ExplainMeta {
+            index_columns: vec!["b".into()],
             index_range_scan: Some(super::physical_plans::IndexScanRange {
                 text: "[3,3]".into(),
                 rows: 15.0,
@@ -55750,11 +55758,11 @@ fn count_in_apply_stream_agg(
     let reader = PhysicalPlan::IndexReader {
         table: index_table,
         index: index_name,
-        index_columns: vec!["b".into()],
         partitions: Vec::new(),
         row_count: 5.0,
         pushed: None,
         explain_meta: ExplainMeta {
+            index_columns: vec!["b".into()],
             index_range_scan: Some(super::physical_plans::IndexScanRange {
                 text: "[3,3]".into(),
                 rows: 15.0,
@@ -55874,11 +55882,11 @@ fn count_in_apply_index_join_analyzed(
     let index_reader = PhysicalPlan::IndexReader {
         table: s_alias,
         index: idx_name,
-        index_columns: vec!["b".into(), "c".into(), "d".into()],
         partitions: Vec::new(),
         row_count: outer_rows,
         pushed: None,
         explain_meta: ExplainMeta {
+            index_columns: vec!["b".into(), "c".into(), "d".into()],
             index_range_scan: None,
             partition_access: String::new(),
             partition_names: Vec::new(),
@@ -55960,11 +55968,11 @@ fn count_in_apply_hash_join_analyzed(
     let t1_reader = PhysicalPlan::IndexReader {
         table: t1_alias.to_string(),
         index: idx_name.to_string(),
-        index_columns: vec!["b".into(), "c".into(), "d".into()],
         partitions: Vec::new(),
         row_count: join_rows,
         pushed: None,
         explain_meta: ExplainMeta {
+            index_columns: vec!["b".into(), "c".into(), "d".into()],
             index_range_scan: None,
             partition_access: String::new(),
             partition_names: Vec::new(),
@@ -55975,11 +55983,11 @@ fn count_in_apply_hash_join_analyzed(
     let s_reader = PhysicalPlan::IndexReader {
         table: s_alias.to_string(),
         index: idx_name.to_string(),
-        index_columns: vec!["b".into(), "c".into(), "d".into()],
         partitions: Vec::new(),
         row_count: join_rows,
         pushed: None,
         explain_meta: ExplainMeta {
+            index_columns: vec!["b".into(), "c".into(), "d".into()],
             index_range_scan: None,
             partition_access: String::new(),
             partition_names: Vec::new(),
@@ -57905,11 +57913,11 @@ fn rewrite_dirty_hash_join_covering_index(
         let reader = PhysicalPlan::IndexReader {
             table: scan_table_label(from),
             index: index.name.o().to_string(),
-            index_columns: index_key_column_names(info, index),
             partitions: Vec::new(),
             row_count: est,
             pushed: None,
             explain_meta: ExplainMeta {
+                index_columns: index_key_column_names(info, index),
                 index_range_scan: None,
                 partition_access: String::new(),
                 partition_names: Vec::new(),
@@ -59003,7 +59011,6 @@ fn pin_global_partition_read(
         PhysicalPlan::IndexLookUpReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             selection_info,
@@ -59044,7 +59051,6 @@ fn pin_global_partition_read(
             PhysicalPlan::IndexLookUpReader {
                 table,
                 index,
-                index_columns,
                 partitions,
                 row_count,
                 selection_info,
@@ -59054,6 +59060,7 @@ fn pin_global_partition_read(
                 handle_offsets,
                 pushed,
                 explain_meta: ExplainMeta {
+                    index_columns: explain_meta.index_columns.clone(),
                     index_range_scan: range_scan,
                     partition_access,
                     partition_names: partition_names.clone(),
@@ -59065,7 +59072,6 @@ fn pin_global_partition_read(
         PhysicalPlan::IndexReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             pushed,
@@ -59114,11 +59120,11 @@ fn pin_global_partition_read(
             PhysicalPlan::IndexReader {
                 table,
                 index,
-                index_columns,
                 partitions,
                 row_count,
                 pushed,
                 explain_meta: ExplainMeta {
+                    index_columns: explain_meta.index_columns.clone(),
                     index_range_scan: range_scan,
                     partition_access: reader_partition_access,
                     partition_names: reader_partition_names,
@@ -61884,7 +61890,6 @@ fn set_lookup_partial_marker(
         PhysicalPlan::IndexLookUpReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             selection_info,
@@ -61901,7 +61906,6 @@ fn set_lookup_partial_marker(
             PhysicalPlan::IndexLookUpReader {
                 table,
                 index,
-                index_columns,
                 partitions,
                 row_count,
                 selection_info,
@@ -61911,6 +61915,7 @@ fn set_lookup_partial_marker(
                 handle_offsets,
                 pushed: None,
                 explain_meta: super::physical_plans::ExplainMeta {
+                    index_columns: explain_meta.index_columns.clone(),
                     index_range_scan: range_scan,
                     partition_access,
                     partial_order: Some(partial_order),
@@ -62210,7 +62215,6 @@ fn ordered_index_plan(
     let PhysicalPlan::IndexLookUpReader {
         table,
         index: index_name,
-        index_columns,
         partitions,
         row_count,
         selection_info,
@@ -62235,7 +62239,6 @@ fn ordered_index_plan(
         return PhysicalPlan::IndexLookUpReader {
             table,
             index: index_name,
-            index_columns,
             partitions,
             row_count,
             selection_info,
@@ -62245,6 +62248,7 @@ fn ordered_index_plan(
             handle_offsets,
             pushed,
             explain_meta: ExplainMeta {
+                index_columns: explain_meta.index_columns.clone(),
                 index_range_scan: range_scan,
                 partition_access,
                 partition_names: partition_names.clone(),
@@ -62261,7 +62265,6 @@ fn ordered_index_plan(
     PhysicalPlan::IndexLookUpReader {
         table,
         index: index_name,
-        index_columns,
         partitions,
         // The cop task sizes the full index scan at the table's row count.
         row_count: table_row_count(stats, from, current_db),
@@ -62272,6 +62275,7 @@ fn ordered_index_plan(
         handle_offsets,
         pushed,
         explain_meta: ExplainMeta {
+            index_columns: explain_meta.index_columns.clone(),
             index_range_scan: range_scan,
             partition_access,
             partition_names: partition_names.clone(),
@@ -63053,10 +63057,10 @@ fn plan_provides_order(
     let (fallback_keys, range_text, index_name, table_name) = match plan {
         PhysicalPlan::IndexLookUpReader {
             table,
-            index_columns,
             index,
             explain_meta:
                 ExplainMeta {
+                    index_columns,
                     index_range_scan: range_scan,
                     ..
                 },
@@ -63069,10 +63073,10 @@ fn plan_provides_order(
         ),
         PhysicalPlan::IndexReader {
             table,
-            index_columns,
             index,
             explain_meta:
                 ExplainMeta {
+                    index_columns,
                     index_range_scan: range_scan,
                     ..
                 },

@@ -384,3 +384,13 @@
 - `pkg/planner/core/explain.rs`：`under_merge_join` 布局判定、`node_meta` 的 key 标签回退与 `est_rows` 的无 key 笛卡尔判定改读侧车；`tests/integrationtest/src/fixtures/plan_overrides.rs` 同步迁移。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sealdb-planner`/`sealdb-executor`/`sealdb-session` 单测（70/30/139）、memory 集成测试 `PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
 - **未完成（保持 open）**：reader `index_columns`、`Selection.est_rows` 等残余展示/统计字段、AU-013② 执行器重推索引范围。
+
+## 实现结果（2026-12-31，第四批 u：reader `index_columns` 迁入 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：`ExplainMeta` 新增 `index_columns: Vec<String>`；`IndexReader`/`IndexLookUpReader` 移除 `index_columns` 展示字段，`Serialize` 不再输出 reader 索引列展示字段（执行器不消费该字段）。
+- `pkg/planner/core/planbuilder.rs`：全部 reader 构造/模式匹配/重建点改为在 `explain_meta.index_columns` 中读写或透传索引列名；规则重建通过侧车保留列名，shaped/常量构造写入对应列名。
+- `pkg/planner/core/rule_predicate_push_down.rs`、`rule_semi_join.rs`、`window.rs`：reader 模式匹配与重建改为绑定/回填 `explain_meta.index_columns`。
+- `pkg/planner/core/explain.rs`：IndexReader/IndexLookUpReader 的 access 渲染、null-reject 吸收判定改读 `explain_meta.index_columns`。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：新增 `with_index_columns` 夹具辅助函数，shaped reader 夹具将索引列写入侧车。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sealdb-planner`/`sealdb-executor`/`sealdb-session` 单测（70/30/139）、memory 集成测试 `PASS: memory=255 tikv=0 skipped=0`、`audit_gate.py` 通过。
+- **未完成（保持 open）**：`Selection.est_rows`、`IndexLookUpReader.selection_info`/`probe_selection_info`/`probe_est`、`IndexMerge.probe_est`/`logical_est` 等残余展示/统计字段，AU-013② 执行器重推索引范围。

@@ -661,11 +661,11 @@ fn null_aware_covering_build(
     Some(PhysicalPlan::IndexReader {
         table: table.clone(),
         index: index.name.o().to_string(),
-        index_columns: super::planbuilder::index_key_column_names(info, index),
         partitions: Vec::new(),
         row_count: *row_count,
         pushed: None,
         explain_meta: ExplainMeta {
+            index_columns: super::planbuilder::index_key_column_names(info, index),
             partition_access: partition_access.clone(),
             partition_names: Vec::new(),
             ..Default::default()
@@ -919,11 +919,11 @@ fn natural_index_merge_spec_join(
     let reader = PhysicalPlan::IndexReader {
         table: right_alias.clone(),
         index: index.name.o().to_string(),
-        index_columns: super::planbuilder::index_key_column_names(right_info, index),
         partitions: Vec::new(),
         row_count: scan_rows,
         pushed: None,
         explain_meta: ExplainMeta {
+            index_columns: super::planbuilder::index_key_column_names(right_info, index),
             partition_access: String::new(),
             partition_names: Vec::new(),
             ..Default::default()

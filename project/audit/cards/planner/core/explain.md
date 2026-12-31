@@ -187,3 +187,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 t）
 
 - `MergeJoin` 的布局判定、`node_meta` key 标签回退与 `est_rows` 无 key 笛卡尔判定改读 `explain_meta.merge_left_key`/`merge_right_key`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 u）
+
+- IndexReader/IndexLookUpReader 的 access 渲染（`index_access_cols`/`index_access_with_names`）、`node_meta` 的 `index_fullscan_null_reject_absorbed` 判定改读 `explain_meta.index_columns`。

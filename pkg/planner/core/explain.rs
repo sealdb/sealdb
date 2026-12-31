@@ -7223,7 +7223,6 @@ fn emit_cte_recursive_part(
         if let PhysicalPlan::IndexReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             explain_meta,
@@ -7231,6 +7230,7 @@ fn emit_cte_recursive_part(
         } = reader
         {
             let range_scan = explain_meta.index_range_scan.as_ref();
+            let index_columns = &explain_meta.index_columns;
             let reader_id = *next_id;
             *next_id += 1;
             rows.push(ExplainRow {
@@ -8639,7 +8639,6 @@ fn emit_cop_children(
         PhysicalPlan::IndexReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
 
@@ -8654,6 +8653,7 @@ fn emit_cop_children(
             // Prefer static partition names (`partition:p0`); fall back to raw
             // ids only when names were never filled. GLOBAL `partition_access`
             // hides ids from the scan label (reader carries `partition:all`).
+            let index_columns = &explain_meta.index_columns;
             let access = index_access_with_names(
                 table,
                 index,
@@ -9484,7 +9484,6 @@ fn emit_cop_children(
         PhysicalPlan::IndexLookUpReader {
             table,
             index,
-            index_columns,
             partitions,
             row_count,
             selection_info,
@@ -9501,6 +9500,7 @@ fn emit_cop_children(
                 },
         } => {
             let partition_names = &explain_meta.partition_names;
+            let index_columns = &explain_meta.index_columns;
             if *push_down {
                 return push_index_lookup_pushdown_cop(
                     rows,
@@ -14385,7 +14385,6 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             },
         ),
         PhysicalPlan::IndexReader {
-            index_columns,
             pushed,
             row_count,
             explain_meta:
@@ -14426,7 +14425,7 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
                 }
             } else if pushed.as_ref().is_some_and(|filter| {
                 index_fullscan_null_reject_absorbed(
-                    index_columns,
+                    &explain_meta.index_columns,
                     filter,
                     *row_count,
                     range_scan.is_some(),
