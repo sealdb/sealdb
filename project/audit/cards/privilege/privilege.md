@@ -22,7 +22,7 @@
 | 权限检查上下文 | `sessionctx.Context` 显式传入 `RequestVerification(ctx, ...)` | **线程局部** `CURRENT_USER`/`ACTIVE_ROLES`/`NO_AUTO_CREATE_USER`（:3212-3251），由 `Session` 每语句发布；executor 直接读线程局部 | S2 / D2,D7 | 并行执行器/跨线程场景无法可靠继承（同 AU-019） |
 | 权限模型覆盖 | 全局/库/表/列/动态权限、角色继承与默认角色、`SET ROLE`、`GRANT OPTION`、`REQUIRE`、`PASSWORD EXPIRE`、账号锁定、口令历史、资源组等 | 列权限、动态权限（`GlobalGrantRow`、`has_dynamic_priv` :2159）、`GRANT OPTION`、角色图 `role_graph`、默认角色、口令历史/策略（`PasswordPolicy` :73、`validate_password_policy` :2753）、`REQUIRE`、属性 JSON（`UserAttributes`）、`SHOW GRANTS` 文本（:1441）、`mysql.user` 同步钩子（`pending_user_privs`）均实现 | S1 | 覆盖面较广；文件头 :4 自述 “Completeness wave: dynamic privileges, column grants, LDAP, auth plugins”，但代码已含动态/列权限（注释可能滞后，需核对 LDAP/auth 插件实际实现） |
 | 认证插件 | 完整插件框架（native/caching_sha2/sm3/auth_socket/tidb_auth_token/LDAP simple/sasl） | `KNOWN_AUTH_PLUGINS`（:2720-2727）仅做**名称白名单校验**（未知返回 1524）；`encode_password_for_plugin`（:2802）按插件名选择编码；LDAP 无后端连接/认证逻辑 | **S2** / D8,D9 | 接受 `authentication_ldap_*` 等插件名但无 LDAP 校验/认证执行路径（需确认 server 登录是否真校验） |
-| 密码编码 | 各插件标准哈希/加盐 | `encode_native_password`（:3056）、`sha1_digest`（:3075）、`hex_upper`（:2791）、`spaced_json`/`json_string`（:3134/:3159）手写 | S1 | 密码学原语手写实现（非标准 crate），需核对是否与 MySQL/TiDB 兼容（E2 未验证） |
+| 密码编码 | 各插件标准哈希/加盐 | `encode_native_password`、`hex_upper`、`spaced_json`/`json_string` 保留；摘要改用标准 crate（ADR-0025）：`sha1_digest` 委托 `sha1::Sha1`，`pkg/expression` 的 SHA-1 与 `pkg/meta/model/key_hash.rs` 的 MD5 同步去手写 | S1（已修复摘要原语） | 已用 MySQL 已知密码向量验证字节兼容；格式化辅助与 `constant_time_eq` 仍本地实现 |
 | `mysql.*` 虚拟表行 | 真实表 | 由内存 `Store` 物化 `*_rows()` 结构 | S1 | 读路径对齐 `SHOW GRANTS`/`mysql.user` 查询 |
 | 身份/主机解析 | `resolveLogin` 按 host 模式匹配 | `resolve_login`（:527）+ `host_pattern_matches`（:2698，通配符 `%`/`_` 匹配） | S1 | 常规实现 |
 
@@ -49,7 +49,7 @@
 | 权限检查依赖线程局部用户/角色，而非显式 Context | `privilege.rs:3212-3251`；`session.rs` 每语句发布 | S2 / D2,D7 | P2 | E1 |
 | 认证插件仅名称白名单 + 密码编码，无 LDAP/auth_socket/token 等后端认证实现 | `privilege.rs:2720-2735,2802` | S2 / D8,D9 | P2 | E1 |
 | `Manager.inner` 读写单锁保护，检查与变更互斥 | `privilege.rs:316,1263-1411` | S2 / D7 | P3 | E1 |
-| 手写密码学（`sha1_digest`/native password 编码） | `privilege.rs:3056-3133` | S1 / D11 | P3 | E1 |
+| 手写密码学（`sha1_digest`/native password 编码）；**已修复（2027-01-01，ADR-0025）**：`sha1_digest` 改用 `sha1` crate，并同步替换 `expression` 的 SHA-1 与 `meta::key_hash` 的 MD5 手写实现，补已知向量单测 | `privilege.rs`、`expression/evaluator.rs`、`meta/model/key_hash.rs` | S1 / D11 | P3 | E1 |
 
 ## 5. 结论
 

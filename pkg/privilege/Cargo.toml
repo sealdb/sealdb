@@ -12,4 +12,5 @@ path = "lib.rs"
 sealdb-errno.workspace = true
 sealdb-parser.workspace = true
 serde = { workspace = true, features = ["derive"] }
+sha1.workspace = true
 serde_json.workspace = true

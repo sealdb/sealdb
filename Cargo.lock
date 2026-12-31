@@ -1240,6 +1240,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e7465ac9959cc2b1404e8e2367b43684a6d13790fe23056cc8c6c5a6b7bcb94"
 
 [[package]]
+name = "md-5"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+dependencies = [
+ "cfg-if",
+ "digest",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2145,6 +2155,7 @@ dependencies = [
  "sealdb-types",
  "sealdb-util",
  "serde_json",
+ "sha1",
  "sha2",
  "thiserror 2.0.21",
  "time",
@@ -2198,6 +2209,7 @@ dependencies = [
 name = "sealdb-meta"
 version = "0.1.0"
 dependencies = [
+ "md-5",
  "sealdb-errno",
  "sealdb-kv",
  "sealdb-parser",
@@ -2247,6 +2259,7 @@ dependencies = [
  "sealdb-parser",
  "serde",
  "serde_json",
+ "sha1",
 ]
 
 [[package]]
@@ -2478,6 +2491,17 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest",
 ]
 
 [[package]]

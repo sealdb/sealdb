@@ -6863,4 +6863,13 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - `tests/integrationtest/src/lib.rs`：`reset_tikv_schemas` 同步扫描删除 `mpriv:` 前缀键与旧 `mprivilege` 键。
   - `project/decisions/0024-incremental-privilege-persistence.md` 与 ADR 索引、`audit/ledger.md` AU-027（open→partial）、`audit/cards/privilege/{privilege,README}.md`、`reports/rewrite-audit/rewrite-audit-report.md` §2/§5.4 同步。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
-- **边界/残留**：AU-027 仍为 partial——权限仍无 SQL 事务内可见性/回滚；线程局部用户/角色（`set_thread_user`/`set_thread_active_roles`）、认证插件名称白名单无 LDAP/auth_socket/token 后端、`Manager.inner` 单锁与手写 `sha1_digest`/native password 编码未动。
+### 2027-01-01 — 密码/摘要原语改用标准 RustCrypto crate（AU-027 部分，ADR-0025）
+
+- **改动**：
+  - `Cargo.toml`：工作区依赖新增 `sha1 = "0.10"`、`md-5 = "0.10"`；`pkg/privilege/Cargo.toml`、`pkg/expression/Cargo.toml` 增加 `sha1`，`pkg/meta/Cargo.toml` 增加 `md-5`。
+  - `pkg/privilege/privilege.rs`：删除手写 SHA-1 轮函数，`sha1_digest` 改为 `Sha1::digest(data).into()`；`native_password_roundtrip` 增加 `"123456"` → `*6BB4837EB74329105EE4568DDA7DC67ED2CA2AD9` 已知向量断言。
+  - `pkg/expression/evaluator.rs`：删除手写 SHA-1，`sha1_digest` 改为 `sha1::Sha1::digest(data).to_vec()`。
+  - `pkg/meta/model/key_hash.rs`：删除手写 MD5 轮函数与常量表，`md5` 改为 `Md5::digest(bytes).into()`。
+  - `project/decisions/0025-standard-crypto-crates.md` 与 ADR 索引、`audit/ledger.md` AU-027、`audit/cards/privilege/privilege.md`、`reports/rewrite-audit/rewrite-audit-report.md` §5.4 同步。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-027 仍为 partial——权限仍无 SQL 事务内可见性/回滚；线程局部用户/角色（`set_thread_user`/`set_thread_active_roles`）、认证插件名称白名单无 LDAP/auth_socket/token 后端与 `Manager.inner` 单锁未动。
