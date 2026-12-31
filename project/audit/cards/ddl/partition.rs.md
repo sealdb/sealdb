@@ -60,3 +60,10 @@
 
 - 已删除 `SEALDB_DEBUG_REPART` 调试打印；DDL 路径不再读取该环境变量。
 - AU-021 其余 DDL 完整性缺口（SUBPARTITION 剥离、REORG 同步执行、文本级 CHECK 校验等）仍 open。
+
+
+## 7. 修复记录（2026-12-31，ADR-0016 / AU-021 部分）
+
+- **移除 `fold_extract_year` 绕过**：`evaluate_constant_bounds` 仅调用 `parse_expr` + `eval_expr`；`EXTRACT(YEAR FROM '…')` 复用 parser bridge 的 `Expr::Extract` lowering，新增 parser 单测 `parse_expr_lowers_extract_without_ddl_fallback`；集成套件 `ddl/db_partition` 的 `TestRangeExpressions` 通过。
+- **CHECK 预编译求值**：`validate_exchange_rows` 在校验前把两侧表的 ENFORCED CHECK 各解析一次为 `CompiledCheck`，逐行调用 `sealdb_expression::eval_expr_with_row`；仅 FALSE 拒绝、NULL 通过，错误向上传播，删除字符串比较器 `eval_check_expr`/`resolve_check_operand`/`strip_outer_parens`。
+- **残余**：SUBPARTITION 剥离、REORGANIZE/REPARTITION 同步执行与 job 状态/进度仍 open（AU-021）。

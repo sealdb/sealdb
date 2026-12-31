@@ -170,6 +170,7 @@ struct Inner {
 pub struct SchemaSnap {
     meta: Mutator,
     infoschema: InfoSchema,
+    jobs: Vec<Job>,
 }
 
 const META_START: &[u8] = b"m";
@@ -273,12 +274,13 @@ impl Domain {
         }
         let stats = Arc::new(Handle::new());
         load_stats(storage.as_ref(), &stats)?;
+        let jobs = meta.list_ddl_jobs()?;
         Ok(Self {
             inner: Mutex::new(Inner {
                 meta,
                 infoschema,
                 defer_persist: false,
-                jobs: Vec::new(),
+                jobs,
                 auto_id_chunks: HashMap::new(),
                 auto_random_chunks: HashMap::new(),
                 handle_chunks: HashMap::new(),
@@ -633,6 +635,7 @@ impl Domain {
             persist_meta(self.storage.as_ref(), &mut meta)?;
         }
         let infoschema = InfoSchema::from_meta(&meta)?;
+        let jobs = meta.list_ddl_jobs()?;
         {
             let mut inner = self.inner.lock().expect("domain reload lock");
             // Preserve NextGlobalID bump already in memory when Storage is empty.
@@ -644,6 +647,7 @@ impl Domain {
             }
             inner.meta = meta;
             inner.infoschema = infoschema;
+            inner.jobs = jobs;
             inner.defer_persist = false;
         }
         self.touch_schema_lease();
@@ -1195,6 +1199,7 @@ impl Domain {
         SchemaSnap {
             meta: inner.meta.clone(),
             infoschema: inner.infoschema.clone(),
+            jobs: inner.jobs.clone(),
         }
     }
 
@@ -1211,7 +1216,7 @@ impl Domain {
         let snapshot = inner.infoschema.clone();
         // A BDR role (`ADMIN SET BDR ROLE`) refuses DDL that cannot replicate.
         sealdb_ddl::check_bdr_restricted(stmt, &snapshot, current_db, &self.bdr_role())?;
-        let id = inner.jobs.last().map(|job| job.id + 1).unwrap_or(1);
+        let id = inner.jobs.iter().map(|job| job.id).max().unwrap_or(0) + 1;
         let mut job = Job::from_stmt(id, stmt, current_db);
         job.query = sealdb_ddl::query_text().unwrap_or_default();
         job.start_time = Some(
@@ -1243,6 +1248,9 @@ impl Domain {
             );
         }
         result?;
+        if let Some(job) = inner.jobs.last().cloned() {
+            inner.meta.put_ddl_job(&job)?;
+        }
         // `ALTER TABLE … AUTO_INCREMENT = n` rebases the allocator: drop the
         // session-local reserved chunk so the next insert starts at `n` instead
         // of continuing from the old cache cursor. The same goes for a new
@@ -1486,6 +1494,7 @@ impl Domain {
         let mut inner = self.inner.lock().expect("domain restore schema lock");
         inner.meta = snap.meta;
         inner.infoschema = snap.infoschema;
+        inner.jobs = snap.jobs;
         inner.defer_persist = false;
     }
 }
@@ -1804,5 +1813,51 @@ mod stats_persistence_tests {
         let again = Domain::with_storage(Arc::clone(&storage)).unwrap();
         assert!(again.stats().table("db1", "t2").is_none());
         assert_eq!(again.stats().table("db1", "t1").unwrap().count, 9);
+    }
+}
+
+#[cfg(test)]
+mod ddl_job_history_tests {
+    use super::*;
+
+    #[test]
+    fn ddl_job_history_persists_across_restart_and_rollback() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
+        let parser = sealdb_parser::Parser::new();
+        let domain = Domain::with_storage(Arc::clone(&storage)).unwrap();
+        let create_db = parser.parse_one_stmt("CREATE DATABASE db_job").unwrap();
+        domain.execute_ddl(&create_db, "test", true, true).unwrap();
+        let created = domain.ddl_jobs();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].id, 1);
+        assert_eq!(created[0].tp, "create schema");
+        assert_eq!(created[0].state, JobState::Synced);
+
+        let reloaded = Domain::with_storage(Arc::clone(&storage)).unwrap();
+        let restored = reloaded.ddl_jobs();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, 1);
+        assert_eq!(restored[0].schema_name, "db_job");
+
+        let snap = reloaded.schema_snap();
+        let create_table = parser
+            .parse_one_stmt("CREATE TABLE db_job.t (id INT)")
+            .unwrap();
+        reloaded
+            .execute_ddl(&create_table, "test", false, true)
+            .unwrap();
+        assert_eq!(reloaded.ddl_jobs().len(), 2);
+        reloaded.restore_schema(snap);
+        assert_eq!(reloaded.ddl_jobs().len(), 1);
+
+        reloaded
+            .execute_ddl(&create_table, "test", true, true)
+            .unwrap();
+        let next = reloaded.ddl_jobs();
+        assert_eq!(next[0].id, 2);
+        assert_eq!(next[0].tp, "create table");
+
+        let again = Domain::with_storage(Arc::clone(&storage)).unwrap();
+        assert_eq!(again.ddl_jobs()[0].id, 2);
     }
 }

@@ -44,11 +44,6 @@ fn evaluate_constant_bounds(defs: &mut [PartitionDef]) {
             continue;
         }
         let Ok(expr) = sealdb_parser::sqlparser_bridge::lower::parse_expr(&text) else {
-            // `EXTRACT(YEAR FROM '…')` is not lowered yet; fold the common
-            // constant form used by RANGE bounds (`… LIKE 1998`).
-            if let Some(year) = fold_extract_year(&text) {
-                *bound = year.to_string();
-            }
             continue;
         };
         let Ok(datum) = sealdb_expression::eval_expr(&expr) else {
@@ -145,24 +140,6 @@ fn expr_has_disallowed_partition_op(expr: &ExprNode) -> bool {
         ExprNode::Row(row) => row.exprs.iter().any(expr_has_disallowed_partition_op),
         _ => false,
     }
-}
-
-/// `EXTRACT(YEAR FROM '1998-11-23')` → `1998` for a constant RANGE bound.
-fn fold_extract_year(text: &str) -> Option<i64> {
-    let lower = text.trim().to_ascii_lowercase();
-    let inner = lower.strip_prefix("extract(")?.strip_suffix(')')?;
-    let (unit, operand) = inner.split_once(" from ")?;
-    if !unit.trim().eq_ignore_ascii_case("year") {
-        return None;
-    }
-    let operand = operand.trim();
-    let value = operand
-        .strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-        .or_else(|| operand.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
-        .unwrap_or(operand);
-    let digits: String = value.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
 }
 
 /// Evaluate an INTERVAL FIRST/LAST bound that is a constant expression
@@ -1361,6 +1338,16 @@ fn validate_exchange_rows(
     target_partition_id: i64,
 ) -> Result<()> {
     let check_on = sealdb_meta::enable_check_constraint();
+    let part_checks = if check_on {
+        compile_checks(part_info)?
+    } else {
+        Vec::new()
+    };
+    let other_checks = if check_on {
+        compile_checks(other)?
+    } else {
+        Vec::new()
+    };
     let types_other = other.col_field_types();
     let types_part = part_info.col_field_types();
     let mut txn = storage.begin()?;
@@ -1372,7 +1359,7 @@ fn validate_exchange_rows(
         let values = row_values(&decode_row(&raw, &types_other), other);
         let located = part_info.locate_partition_row(&values);
         let ok = matches!(located, Ok(id) if id == target_partition_id);
-        if !ok || (check_on && !row_passes_checks(part_info, &values)) {
+        if !ok || (check_on && !checks_pass(&part_checks, &values)?) {
             return Err(Error::new(
                 1737,
                 "Found a row that does not match the partition",
@@ -1380,7 +1367,7 @@ fn validate_exchange_rows(
         }
     }
     // Rows leaving the partition must pass the non-partitioned table's ENFORCED checks.
-    if check_on && !other.checks.is_empty() {
+    if check_on && !other_checks.is_empty() {
         let part = part_info.partition.as_ref().unwrap();
         let Some(def) = part
             .definitions
@@ -1394,7 +1381,7 @@ fn validate_exchange_rows(
         let pairs = txn.scan(start.as_bytes(), &end)?;
         for (_, raw) in pairs {
             let values = row_values(&decode_row(&raw, &types_part), part_info);
-            if !row_passes_checks(other, &values) {
+            if !checks_pass(&other_checks, &values)? {
                 return Err(Error::new(
                     1737,
                     "Found a row that does not match the partition",
@@ -1533,104 +1520,41 @@ fn row_values(
         .collect()
 }
 
-/// Best-effort eval of ENFORCED CHECK exprs (`a < 75`, `b < 75 or b > 100`).
-fn row_passes_checks(info: &TableInfo, values: &[sealdb_types::Datum]) -> bool {
-    for check in &info.checks {
-        if !check.enforced {
-            continue;
-        }
-        if !eval_check_expr(&check.expr, info, values) {
-            return false;
-        }
-    }
-    true
+/// A CHECK constraint compiled once per `EXCHANGE PARTITION` validation,
+/// instead of re-parsing stored expression text for every row.
+struct CompiledCheck {
+    expr: ExprNode,
+    columns: Vec<String>,
 }
 
-/// Strip redundant outer parentheses (`((a > 1))` → `a > 1`), keeping the
-/// text intact when the leading `(` does not pair with the trailing `)`.
-fn strip_outer_parens(expr: &str) -> &str {
-    let mut s = expr.trim();
-    loop {
-        if !(s.starts_with('(') && s.ends_with(')')) {
-            return s;
-        }
-        let mut depth = 0usize;
-        let mut closes_at_end = false;
-        for (i, ch) in s.char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        closes_at_end = i == s.len() - 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !closes_at_end {
-            return s;
-        }
-        s = s[1..s.len() - 1].trim();
-    }
-}
-
-fn eval_check_expr(expr: &str, info: &TableInfo, values: &[sealdb_types::Datum]) -> bool {
-    let expr = strip_outer_parens(expr);
-    let lower = expr.to_ascii_lowercase();
-    if let Some(pos) = lower.find(" or ") {
-        return eval_check_expr(&expr[..pos], info, values)
-            || eval_check_expr(&expr[pos + 4..], info, values);
-    }
-    if let Some(pos) = lower.find(" and ") {
-        return eval_check_expr(&expr[..pos], info, values)
-            && eval_check_expr(&expr[pos + 5..], info, values);
-    }
-    for op in ["<=", ">=", "<>", "!=", "<", ">", "="] {
-        if let Some(pos) = expr.find(op) {
-            let left = expr[..pos].trim();
-            let right = expr[pos + op.len()..].trim();
-            let lv = resolve_check_operand(left, info, values);
-            let rv = resolve_check_operand(right, info, values);
-            return match (lv, rv, op) {
-                (Some(l), Some(r), "<") => l < r,
-                (Some(l), Some(r), ">") => l > r,
-                (Some(l), Some(r), "<=") => l <= r,
-                (Some(l), Some(r), ">=") => l >= r,
-                (Some(l), Some(r), "=") => l == r,
-                (Some(l), Some(r), "<>" | "!=") => l != r,
-                _ => true,
-            };
-        }
-    }
-    true
-}
-
-fn resolve_check_operand(
-    tok: &str,
-    info: &TableInfo,
-    values: &[sealdb_types::Datum],
-) -> Option<i64> {
-    let tok = strip_outer_parens(tok);
-    if let Ok(n) = tok.parse::<i64>() {
-        return Some(n);
-    }
-    // CHECK texts are normalized with quoted identifiers (`a`); accept both
-    // the bare and backticked spellings, with or without a `db.`/`t.` prefix.
-    let unquoted = tok.trim_matches('`');
-    let name = unquoted.rsplit('.').next().unwrap_or(unquoted);
-    let name = name.trim_matches('`').trim();
-    let idx = info
+fn compile_checks(info: &TableInfo) -> Result<Vec<CompiledCheck>> {
+    let columns: Vec<String> = info
         .columns
         .iter()
-        .position(|c| c.name.o().eq_ignore_ascii_case(name))?;
-    match values.get(idx)? {
-        sealdb_types::Datum::I64(v) => Some(*v),
-        sealdb_types::Datum::U64(v) => i64::try_from(*v).ok(),
-        sealdb_types::Datum::Bytes(b) => std::str::from_utf8(b).ok()?.parse().ok(),
-        _ => None,
+        .map(|c| format!("{}.{}", info.name.o(), c.name.o()))
+        .collect();
+    info.checks
+        .iter()
+        .filter(|check| check.enforced)
+        .map(|check| {
+            let expr = sealdb_parser::sqlparser_bridge::lower::parse_expr(&check.expr)?;
+            Ok(CompiledCheck {
+                expr,
+                columns: columns.clone(),
+            })
+        })
+        .collect()
+}
+
+/// SQL CHECK semantics: only a FALSE result rejects a row; NULL/UNKNOWN passes.
+fn checks_pass(checks: &[CompiledCheck], values: &[sealdb_types::Datum]) -> Result<bool> {
+    for check in checks {
+        let result = sealdb_expression::eval_expr_with_row(&check.expr, &check.columns, values)?;
+        if sealdb_expression::truthy(&result) == Some(false) {
+            return Ok(false);
+        }
     }
+    Ok(true)
 }
 
 fn drop_partition_keys(storage: &dyn Storage, physical_ids: &[i64]) -> Result<()> {

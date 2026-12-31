@@ -68,3 +68,11 @@
 - **调试残留**：删除 `range_est.rs` / `explain.rs` / `planbuilder.rs` 中 3 处 `SEALDB_DEBUG_EST` 热路径环境变量读取与 stderr 输出。
 - **测试**：`pkg/statistics` 新增分表增量/软删除持久化单测；`pkg/domain` 新增旧 blob 迁移与增量读写/删除恢复单测；统计相关集成套件（`statistics/handle`、`statistics/integration`、`statistics/lock_table_stats`、`executor/analyze`）与 memory 全量回归通过。
 - **残余**：CMSketch / 列相关性等 stats v2 完整估计子集延后；`LOCK STATS` / extended stats / FM sketch 元数据仍为内存态，未纳入分表持久化（见 ADR-0013 边界）。
+
+
+## 7. 修复记录（2026-12-31，ADR-0016 / AU-020 部分）
+
+- **DDL job 历史持久化**：`pkg/meta/meta.rs` 新增 `DDLJobs` hash（`Mutator::put_ddl_job` / `list_ddl_jobs`），JSON 保存已完成 `Job`，按 id 排序并限制 `MAX_DDL_JOB_HISTORY = 100` 条；`Domain::execute_ddl` 将成功 job 与 schema 元数据写入同一 meta 事务，`Domain` 启动与 `reload_schema_from_storage` 恢复 job 列表，新 job id 取现有最大 id + 1。
+- **事务回滚一致**：`SchemaSnap` 增加 `jobs` 快照，`restore_schema` 恢复 `inner.jobs`，显式事务回滚不再残留已回滚的 DDL job。
+- **测试**：`pkg/domain` 新增 `ddl_job_history_tests`（重启恢复、id 递增、rollback 恢复）；集成套件 `executor/infoschema_reader`、`infoschema/infoschema` 通过。
+- **残余**：DDL 仍同步单锁执行、无异步 owner/lease/多 schema state；失败（Cancelled）job 历史仅内存；`inner` 读写锁拆分、元数据全量重写与集群态内存化仍 open。

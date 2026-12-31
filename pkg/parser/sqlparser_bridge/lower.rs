@@ -26048,6 +26048,13 @@ mod internal_function_namespace_tests {
     }
 
     #[test]
+    fn parse_expr_lowers_extract_without_ddl_fallback() {
+        let expr = parse_expr("EXTRACT(YEAR FROM '1998-11-23')").unwrap();
+        assert!(matches!(&expr, ExprNode::Func(f) if f.name.eq_ignore_ascii_case("extract")));
+        assert_eq!(expr.restore_string(), "extract(year from '1998-11-23')");
+    }
+
+    #[test]
     fn restore_round_trips_internal_syntax_without_leaking_names() {
         for (sql, expected) in [
             (

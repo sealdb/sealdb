@@ -43,3 +43,4 @@
 | [0013](./0013-per-table-stats-persistence.md) | 统计按表持久化 + `tidb_analyze_version` 会话隔离（AU-022） | accepted |
 | [0014](./0014-plan-nodes-carry-no-display-fields.md) | 计划层不承载展示字段（AU-004/AU-013/AU-028） | accepted |
 | [0015](./0015-distributed-storage-scope.md) | 分布式存储接入范围：单机 KV 默认 + Cop RPC opt-in + BatchCop/MPP 显式拒绝（AU-012） | accepted |
+| [0016](./0016-ddl-job-history-and-partition-validation.md) | DDL 作业历史持久化与分区 CHECK/边界表达式收敛（AU-020/AU-021 部分） | accepted |

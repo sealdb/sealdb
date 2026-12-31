@@ -1,4 +1,4 @@
-use crate::model::{DBInfo, TableInfo};
+use crate::model::{DBInfo, Job, TableInfo};
 use sealdb_errno::{
     ERR_BAD_DB, ERR_DB_CREATE_EXISTS, ERR_DB_DROP_EXISTS, ERR_NO_SUCH_TABLE, ERR_TABLE_EXISTS,
     Error, Result,
@@ -11,6 +11,12 @@ pub const META_PREFIX: &[u8] = b"m";
 pub const NEXT_GLOBAL_ID_KEY: &[u8] = b"NextGlobalID";
 pub const SCHEMA_VERSION_KEY: &[u8] = b"SchemaVersionKey";
 pub const DBS: &[u8] = b"DBs";
+/// Persisted DDL job history (`mysql.tidb_ddl_jobs` analogue in the meta
+/// prefix). Values are JSON-encoded [`Job`] records keyed by job id.
+pub const DDL_JOBS: &[u8] = b"DDLJobs";
+/// TiDB keeps a bounded DDL job history; older records are pruned so meta
+/// rewrites stay small.
+pub const MAX_DDL_JOB_HISTORY: usize = 100;
 pub const DB_PREFIX: &str = "DB";
 pub const TABLE_PREFIX: &str = "Table";
 pub const HASH_DATA: u8 = b'h';
@@ -302,6 +308,34 @@ impl Mutator {
 
     pub fn take_removed(&mut self) -> Vec<Vec<u8>> {
         self.removed.drain().collect()
+    }
+
+    /// Persist a completed DDL job into the meta job history, pruning the
+    /// oldest records beyond [`MAX_DDL_JOB_HISTORY`].
+    pub fn put_ddl_job(&mut self, job: &Job) -> Result<()> {
+        let field = job.id.to_string();
+        let value = serde_json::to_vec(job).map_err(json_err)?;
+        self.hset(DDL_JOBS, field.as_bytes(), &value)?;
+        let mut jobs = self.list_ddl_jobs()?;
+        if jobs.len() > MAX_DDL_JOB_HISTORY {
+            jobs.sort_by_key(|job| job.id);
+            let remove = jobs.len() - MAX_DDL_JOB_HISTORY;
+            for old in jobs.into_iter().take(remove) {
+                self.hdel(DDL_JOBS, old.id.to_string().as_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    /// All persisted DDL jobs ordered by ascending job id.
+    pub fn list_ddl_jobs(&self) -> Result<Vec<Job>> {
+        let mut jobs: Vec<Job> = self
+            .hget_all(DDL_JOBS)?
+            .into_iter()
+            .map(|(_, value)| serde_json::from_slice(&value).map_err(json_err))
+            .collect::<Result<_>>()?;
+        jobs.sort_by_key(|job| job.id);
+        Ok(jobs)
     }
 
     pub fn get_global_id(&self) -> Result<i64> {
