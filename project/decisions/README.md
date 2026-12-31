@@ -46,3 +46,4 @@
 | [0016](./0016-ddl-job-history-and-partition-validation.md) | DDL 作业历史持久化与分区 CHECK/边界表达式收敛（AU-020/AU-021 部分） | accepted |
 | [0017](./0017-alter-algorithm-strict-resolution.md) | `ALTER TABLE ALGORITHM` 严格解析契约（AU-021 部分） | accepted |
 | [0018](./0018-parser-evolution-parse-context.md) | 解析器演进路线与显式 `ParseContext`（AU-025 部分） | accepted |
+| [0019](./0019-ddl-rwlock-and-failed-job-history.md) | DDL 域锁读写拆分与失败作业历史持久化（AU-020 部分） | accepted |

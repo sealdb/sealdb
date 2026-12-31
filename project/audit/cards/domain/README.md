@@ -6,4 +6,4 @@
 
 ## 包级结论：`simplified`
 
-- DDL 同步执行、job 仅内存二态、域锁串行读写、元数据全量重写 + `temp_dir()` 跨进程文件锁、schema lease 默认关闭、统计单 KV blob、多节点共享态仅内存（AU-020/AU-022）。
+- DDL 同步执行、job 历史已持久化（成功/失败，ADR-0016/0019）、域锁已拆为 `RwLock<Inner>`（写路径仍单锁，ADR-0019）、元数据全量重写 + `temp_dir()` 跨进程文件锁、schema lease 默认关闭、统计单 KV blob、多节点共享态仅内存（AU-020/AU-022）。

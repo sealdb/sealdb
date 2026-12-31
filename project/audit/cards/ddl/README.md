@@ -11,7 +11,7 @@
 | 结构一致性（D1/D2/D3） | 中 | 文件/职责与 TiDB `ddl_api`/`partition`/`table` 对应；原 `fold_extract_year` 绕过已移除（ADR-0016），`DEFAULT_EXPR_MARKER` 等哨兵仍存在 |
 | 算法性能（D5/D7） | 中低 | 同步就地 DDL、域锁全程持有、行级校验改为预编译表达式（ADR-0016）、无分批/限速 |
 | 简化/模拟（D8/D9） | 中低 | ALGORITHM/LOCK 仅接受不生效、SUBPARTITION 剥离、无多 schema state、生成列变更缺口 |
-| 生产成熟度（D10/D11） | 低 | 无持久化 job、无进度/取消/重启恢复、无在线 DDL；调试 env |
+| 生产成熟度（D10/D11） | 低 | job 历史已持久化（成功/失败，ADR-0016/0019），无异步队列/进度/取消/重启续跑、无在线 DDL；调试 env |
 | 覆盖/扩展（D12） | 中 | 校验错误码覆盖面大 |
 
 ## 优先事项
@@ -30,3 +30,7 @@
 ## 修复进展（2026-12-31，ADR-0017）
 
 - AU-021 部分：`ALTER TABLE ALGORITHM` 按 TiDB `ResolveAlterTableSpec` 严格解析（支持矩阵、最后 spec 生效、1846 warning/error、session 警告汇总）；`LOCK` 维持 TiDB 忽略语义。见 `alter.md` §7。
+
+## 修复进展（2026-12-31，ADR-0019）
+
+- AU-020 部分：`Domain.inner` 拆分为 `RwLock<Inner>`（只读元数据/历史/序列检查并发，DDL/allocator 写入独占）；失败 DDL 作业（`Cancelled`）随 meta `DDLJobs` 持久化（保留 TiDB 多对象 DROP 的部分执行语义，不回滚整份 meta 快照）。见 `domain/domain.md` §8。

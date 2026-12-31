@@ -15,7 +15,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -60,7 +60,10 @@ impl Default for GlobalSysVars {
 /// Schema and NextGlobalID / NextHandle live in the `m` prefix of Storage
 /// so `--store tikv` can reload tables after process restart.
 pub struct Domain {
-    inner: Mutex<Inner>,
+    /// Metadata/InfoSchema/job history/allocator caches. Queries take a shared
+    /// read lock (`infoschema`, `ddl_jobs`, `peek_*`, allocator snapshots);
+    /// DDL/allocator mutations take the exclusive write lock.
+    inner: RwLock<Inner>,
     storage: Arc<dyn Storage>,
     privilege: Arc<Manager>,
     stats: Arc<Handle>,
@@ -276,7 +279,7 @@ impl Domain {
         load_stats(storage.as_ref(), &stats)?;
         let jobs = meta.list_ddl_jobs()?;
         Ok(Self {
-            inner: Mutex::new(Inner {
+            inner: RwLock::new(Inner {
                 meta,
                 infoschema,
                 defer_persist: false,
@@ -637,7 +640,7 @@ impl Domain {
         let infoschema = InfoSchema::from_meta(&meta)?;
         let jobs = meta.list_ddl_jobs()?;
         {
-            let mut inner = self.inner.lock().expect("domain reload lock");
+            let mut inner = self.inner.write().expect("domain reload lock");
             // Preserve NextGlobalID bump already in memory when Storage is empty.
             if meta.get_global_id().unwrap_or(0) == 0 {
                 let current = inner.meta.get_global_id().unwrap_or(0);
@@ -939,7 +942,7 @@ impl Domain {
     pub fn infoschema(&self) -> InfoSchema {
         let mut is = self
             .inner
-            .lock()
+            .read()
             .expect("domain infoschema lock")
             .infoschema
             .clone();
@@ -962,7 +965,7 @@ impl Domain {
     /// meta counter and handed out one by one until it is exhausted.
     pub fn next_handle_with_cache(&self, table_id: i64, step: i64) -> Result<i64> {
         let step = step.max(1);
-        let mut inner = self.inner.lock().expect("domain handle lock");
+        let mut inner = self.inner.write().expect("domain handle lock");
         if step > 1
             && let Some((next, end, chunk_step)) = inner.handle_chunks.get_mut(&table_id)
             && *chunk_step == step
@@ -1005,7 +1008,7 @@ impl Domain {
         } else {
             offset
         };
-        let mut inner = self.inner.lock().expect("domain handle lock");
+        let mut inner = self.inner.write().expect("domain handle lock");
         if increment > 1 {
             // A strided sequence cannot share the contiguous chunk cache, so
             // advance the persisted counter one step at a time.
@@ -1041,7 +1044,7 @@ impl Domain {
     /// of the table-wide chunk allocator, so the ids are sequential and ignore
     /// `@@auto_increment_increment` / `@@auto_increment_offset`.
     pub fn next_row_id_point(&self, table_id: i64) -> Result<i128> {
-        let mut inner = self.inner.lock().expect("domain handle lock");
+        let mut inner = self.inner.write().expect("domain handle lock");
         let (first, _) = inner.meta.alloc_auto_id_batch_of(table_id, -1, 1)?;
         if !inner.defer_persist {
             persist_meta(self.storage.as_ref(), &mut inner.meta)?;
@@ -1052,7 +1055,7 @@ impl Domain {
     /// Raise the hidden `_tidb_rowid` allocator after an explicit value was
     /// written (see [`Self::next_row_id_point`]).
     pub fn bump_row_id_point(&self, table_id: i64, value: i128) -> Result<()> {
-        let mut inner = self.inner.lock().expect("domain handle lock");
+        let mut inner = self.inner.write().expect("domain handle lock");
         inner.meta.bump_auto_id_of(table_id, -1, value)?;
         if !inner.defer_persist {
             persist_meta(self.storage.as_ref(), &mut inner.meta)?;
@@ -1067,7 +1070,7 @@ impl Domain {
     pub fn next_auto_random_id(&self, table_id: i64, increment: i64, offset: i64) -> Result<i64> {
         let increment = increment.max(1);
         let offset = offset.max(1);
-        let mut inner = self.inner.lock().expect("domain handle lock");
+        let mut inner = self.inner.write().expect("domain handle lock");
         let (mut cursor, mut end) = inner
             .auto_random_chunks
             .get(&table_id)
@@ -1096,13 +1099,13 @@ impl Domain {
 
     /// Persisted global high-water mark of the `AUTO_RANDOM` allocator.
     pub fn peek_auto_random(&self, table_id: i64) -> i64 {
-        let inner = self.inner.lock().expect("domain handle lock");
+        let inner = self.inner.read().expect("domain handle lock");
         inner.meta.peek_auto_random(table_id)
     }
 
     /// Raise the `AUTO_RANDOM` cursor after an explicitly written value.
     pub fn bump_auto_random(&self, table_id: i64, value: i64) -> Result<()> {
-        let mut inner = self.inner.lock().expect("domain handle lock");
+        let mut inner = self.inner.write().expect("domain handle lock");
         inner.auto_random_chunks.remove(&table_id);
         inner.meta.bump_auto_random(table_id, value)?;
         if !inner.defer_persist {
@@ -1114,19 +1117,19 @@ impl Domain {
     /// Last handed-out `AUTO_INCREMENT` value (0 when never allocated), used by
     /// `SHOW CREATE TABLE` to print `AUTO_INCREMENT=<value + 1>`.
     pub fn peek_auto_id(&self, table_id: i64) -> i128 {
-        let inner = self.inner.lock().expect("domain handle lock");
+        let inner = self.inner.read().expect("domain handle lock");
         inner.meta.peek_auto_id(table_id)
     }
 
     /// Persisted global high-water mark for `SHOW TABLE … NEXT_ROW_ID`.
     pub fn next_global_auto_id(&self, table_id: i64) -> i64 {
-        let inner = self.inner.lock().expect("domain handle lock");
+        let inner = self.inner.read().expect("domain handle lock");
         i64::try_from(inner.meta.peek_auto_id(table_id) + 1).unwrap_or(i64::MAX)
     }
 
     /// Raise the `AUTO_INCREMENT` counter after an explicit user value.
     pub fn bump_auto_id(&self, table_id: i64, value: i128) -> Result<()> {
-        let mut inner = self.inner.lock().expect("domain handle lock");
+        let mut inner = self.inner.write().expect("domain handle lock");
         // An explicit id within a reserved chunk only moves the local cursor;
         // beyond it the persisted allocator itself is rebased.
         if let Some((next, end, _)) = inner.auto_id_chunks.get_mut(&table_id)
@@ -1146,7 +1149,7 @@ impl Domain {
     /// Reset a table's `AUTO_INCREMENT` counter (global temporary tables start
     /// each transaction from 1).
     pub fn reset_auto_id(&self, table_id: i64) -> Result<()> {
-        let mut inner = self.inner.lock().expect("domain handle lock");
+        let mut inner = self.inner.write().expect("domain handle lock");
         inner.auto_id_chunks.remove(&table_id);
         inner.auto_random_chunks.remove(&table_id);
         inner.handle_chunks.remove(&table_id);
@@ -1159,7 +1162,7 @@ impl Domain {
 
     /// Raise the `_tidb_rowid` allocator after an explicitly written handle.
     pub fn bump_handle(&self, table_id: i64, value: i64) -> Result<()> {
-        let mut inner = self.inner.lock().expect("domain handle lock");
+        let mut inner = self.inner.write().expect("domain handle lock");
         let consumed = inner
             .handle_chunks
             .remove(&table_id)
@@ -1184,7 +1187,7 @@ impl Domain {
     /// Reset a table's `_tidb_rowid` allocator (global temporary tables start
     /// each transaction from 1).
     pub fn reset_handle(&self, table_id: i64) -> Result<()> {
-        let mut inner = self.inner.lock().expect("domain handle lock");
+        let mut inner = self.inner.write().expect("domain handle lock");
         inner.handle_chunks.remove(&table_id);
         inner.meta.reset_handle(table_id);
         if !inner.defer_persist {
@@ -1195,7 +1198,7 @@ impl Domain {
 
     /// Clone Mutator + InfoSchema as they are now, before in-txn DDL.
     pub fn schema_snap(&self) -> SchemaSnap {
-        let inner = self.inner.lock().expect("domain schema snap lock");
+        let inner = self.inner.read().expect("domain schema snap lock");
         SchemaSnap {
             meta: inner.meta.clone(),
             infoschema: inner.infoschema.clone(),
@@ -1212,7 +1215,7 @@ impl Domain {
         persist: bool,
         fk_checks: bool,
     ) -> Result<()> {
-        let mut inner = self.inner.lock().expect("domain ddl lock");
+        let mut inner = self.inner.write().expect("domain ddl lock");
         let snapshot = inner.infoschema.clone();
         // A BDR role (`ADMIN SET BDR ROLE`) refuses DDL that cannot replicate.
         sealdb_ddl::check_bdr_restricted(stmt, &snapshot, current_db, &self.bdr_role())?;
@@ -1247,7 +1250,21 @@ impl Domain {
                     .unwrap_or(0),
             );
         }
-        result?;
+        if let Err(err) = result {
+            // Keep any partial mutations (e.g. `DROP SEQUENCE a, missing` drops
+            // `a` before reporting `missing`, matching TiDB); persist only the
+            // cancelled job alongside the resulting metadata.
+            if let Some(job) = inner.jobs.last().cloned() {
+                inner.meta.put_ddl_job(&job)?;
+                if persist {
+                    persist_meta(self.storage.as_ref(), &mut inner.meta)?;
+                    inner.defer_persist = false;
+                } else {
+                    inner.defer_persist = true;
+                }
+            }
+            return Err(err);
+        }
         if let Some(job) = inner.jobs.last().cloned() {
             inner.meta.put_ddl_job(&job)?;
         }
@@ -1357,7 +1374,7 @@ impl Domain {
 
     /// Newest-first snapshot for `ADMIN SHOW DDL JOBS`.
     pub fn ddl_jobs(&self) -> Vec<Job> {
-        let inner = self.inner.lock().expect("domain ddl jobs lock");
+        let inner = self.inner.read().expect("domain ddl jobs lock");
         inner.jobs.iter().rev().cloned().collect()
     }
 
@@ -1394,7 +1411,7 @@ impl Domain {
     /// `(value - start) % increment == 0` progression, so a rebased cursor
     /// (RESTART WITH / SETVAL) snaps forward to the next valid value.
     pub fn next_sequence_value(&self, schema: &str, name: &str) -> Result<i64> {
-        let mut inner = self.inner.lock().expect("domain sequence lock");
+        let mut inner = self.inner.write().expect("domain sequence lock");
         let (db_id, table) = Self::sequence_table(&inner, schema, name)?;
         let table_id = table.id;
         if let Some((next, remaining, step)) = inner.sequence_blocks.get(&table_id).copied()
@@ -1455,7 +1472,7 @@ impl Domain {
     /// (TiDB resets the cached block). Returns the value handed back to the
     /// caller.
     pub fn set_sequence_value(&self, schema: &str, name: &str, value: i64) -> Result<i64> {
-        let mut inner = self.inner.lock().expect("domain sequence lock");
+        let mut inner = self.inner.write().expect("domain sequence lock");
         let (db_id, table) = Self::sequence_table(&inner, schema, name)?;
         inner.sequence_blocks.remove(&table.id);
         let mut info = table;
@@ -1477,13 +1494,13 @@ impl Domain {
     /// Validate that `schema.name` names a SEQUENCE (used by `LASTVAL`, which
     /// reads only session state).
     pub fn check_sequence(&self, schema: &str, name: &str) -> Result<()> {
-        let inner = self.inner.lock().expect("domain sequence lock");
+        let inner = self.inner.read().expect("domain sequence lock");
         Self::sequence_table(&inner, schema, name).map(|_| ())
     }
 
     /// Flush in-memory Mutator after COMMIT of a txn that ran DDL.
     pub fn persist_schema(&self) -> Result<()> {
-        let mut inner = self.inner.lock().expect("domain persist schema lock");
+        let mut inner = self.inner.write().expect("domain persist schema lock");
         persist_meta(self.storage.as_ref(), &mut inner.meta)?;
         inner.defer_persist = false;
         Ok(())
@@ -1491,7 +1508,7 @@ impl Domain {
 
     /// Put Mutator + InfoSchema back as they were before in-txn DDL.
     pub fn restore_schema(&self, snap: SchemaSnap) {
-        let mut inner = self.inner.lock().expect("domain restore schema lock");
+        let mut inner = self.inner.write().expect("domain restore schema lock");
         inner.meta = snap.meta;
         inner.infoschema = snap.infoschema;
         inner.jobs = snap.jobs;
@@ -1859,5 +1876,77 @@ mod ddl_job_history_tests {
 
         let again = Domain::with_storage(Arc::clone(&storage)).unwrap();
         assert_eq!(again.ddl_jobs()[0].id, 2);
+    }
+
+    #[test]
+    fn failed_ddl_job_persists_and_reloads() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
+        let parser = sealdb_parser::Parser::new();
+        let domain = Domain::with_storage(Arc::clone(&storage)).unwrap();
+        let create_db = parser.parse_one_stmt("CREATE DATABASE db_ok").unwrap();
+        domain.execute_ddl(&create_db, "test", true, true).unwrap();
+
+        let create_table = parser
+            .parse_one_stmt("CREATE TABLE missing_db.t (id INT)")
+            .unwrap();
+        let err = domain
+            .execute_ddl(&create_table, "test", true, true)
+            .expect_err("missing database must fail");
+        assert!(err.message.contains("Unknown database"), "{}", err.message);
+
+        let jobs = domain.ddl_jobs();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].id, 2);
+        assert_eq!(jobs[0].state, JobState::Cancelled);
+        assert!(jobs[0].end_time.is_some());
+        assert!(domain.infoschema().schema_by_name("missing_db").is_none());
+
+        let reloaded = Domain::with_storage(Arc::clone(&storage)).unwrap();
+        let restored = reloaded.ddl_jobs();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].id, 2);
+        assert_eq!(restored[0].state, JobState::Cancelled);
+        assert!(restored[0].end_time.is_some());
+        assert!(reloaded.infoschema().schema_by_name("db_ok").is_some());
+        assert!(reloaded.infoschema().schema_by_name("missing_db").is_none());
+    }
+}
+
+#[cfg(test)]
+mod inner_rwlock_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_infoschema_reads_and_ddl_complete() {
+        let domain = Arc::new(Domain::new());
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..4)
+                .map(|_| {
+                    let domain = Arc::clone(&domain);
+                    scope.spawn(move || {
+                        for _ in 0..200 {
+                            let _ = domain.infoschema();
+                        }
+                    })
+                })
+                .collect();
+            let writer = {
+                let domain = Arc::clone(&domain);
+                scope.spawn(move || {
+                    let parser = sealdb_parser::Parser::new();
+                    let stmt = parser
+                        .parse_one_stmt("CREATE DATABASE db_concurrent")
+                        .unwrap();
+                    domain.execute_ddl(&stmt, "test", true, true).unwrap();
+                })
+            };
+            for reader in readers {
+                reader.join().unwrap();
+            }
+            writer.join().unwrap();
+        });
+        let is = domain.infoschema();
+        assert!(is.schema_by_name("db_concurrent").is_some());
+        assert_eq!(domain.ddl_jobs().len(), 1);
     }
 }
