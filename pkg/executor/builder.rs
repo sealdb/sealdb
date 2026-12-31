@@ -1769,7 +1769,7 @@ impl ExecutorBuilder {
                 right,
                 left_table,
                 right_table,
-                est_rows: _,
+                explain_meta: _,
                 not_in,
                 in_rewrite,
                 join_info: _,

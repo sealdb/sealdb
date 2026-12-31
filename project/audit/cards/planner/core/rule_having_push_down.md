@@ -88,3 +88,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 v）
 
 - `Selection` 重建与 having 估算路径改读/写 `explain_meta.selection_est`，透传其余侧车字段。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 y）
+
+- `Projection` 匹配与重建改为绑定/回填 `explain_meta.projection_est`，透传其余侧车字段。

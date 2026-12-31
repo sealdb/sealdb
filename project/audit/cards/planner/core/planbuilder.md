@@ -213,3 +213,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 x）
 
 - 5 处 `IndexMerge` 构造点把根/探测/逻辑估算迁入 `explain_meta`；`strip_embedded_merge_limit` 直接透传完整侧车，不再单独搬运 `est_rows`/`probe_est`/`logical_est`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 y）
+
+- 全部 `Projection`/`HashJoin`/`MergeJoin` 构造、模式匹配与重建点把 `est_rows` 迁入 `explain_meta.projection_est`/`join_est`；`HashJoin` 构造点补齐 `explain_meta` 侧车，规则透传保留完整元数据，shaped 夹具同步迁移。

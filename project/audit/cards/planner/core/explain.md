@@ -203,3 +203,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 x）
 
 - `IndexMerge` 根 Selection 基数、根 estRows 渲染、`est_rows` 分支与 `merge_logical_est` 改读 `explain_meta.index_merge_est`/`probe_est`/`index_merge_logical_est`。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 y）
+
+- `est_rows_inner` 的 `HashJoin`/`MergeJoin` 估算覆写改读 `explain_meta.join_est`，`Projection` 逻辑基数覆写改读 `explain_meta.projection_est`。

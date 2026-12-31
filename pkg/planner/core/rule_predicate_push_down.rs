@@ -1368,10 +1368,12 @@ fn push_into(
             explain_meta,
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(push_into(*child, conjuncts, is, current_db, aliases)),
-            est_rows: None,
         },
         // A filter above a Sort (MergeJoin input sorts are built before the
         // WHERE pushdown) belongs below it, where the reader can absorb it as
@@ -1460,7 +1462,7 @@ fn push_into(
             child: Box::new(push_into(*child, conjuncts, is, current_db, aliases)),
         },
         PhysicalPlan::HashJoin {
-            est_rows: _,
+            explain_meta: _,
             mut tp,
             left,
             right,
@@ -1905,13 +1907,17 @@ fn push_into(
                     not_in,
                     in_rewrite,
                     join_info,
-                    est_rows: None,
                     tp,
                     left: Box::new(push_into(*left, left_preds, is, current_db, aliases)),
                     right: Box::new(push_into(*right, right_preds, is, current_db, aliases)),
                     left_table,
                     right_table,
                     on,
+
+                    explain_meta: ExplainMeta {
+                        join_est: None,
+                        ..Default::default()
+                    },
                 },
                 residual,
             )
@@ -2184,7 +2190,6 @@ fn push_into(
         // indexed `col != NULL`) has no rows to filter: the `NULL` comparison
         // already rejected everything, so no residual Selection survives.
         PhysicalPlan::MergeJoin {
-            est_rows,
             tp,
             left,
             right,
@@ -2195,6 +2200,7 @@ fn push_into(
                     info,
                     merge_left_key: left_key,
                     merge_right_key: right_key,
+                    join_est: est_rows,
                     ..
                 },
             on,
@@ -2206,7 +2212,6 @@ fn push_into(
             }) =>
         {
             PhysicalPlan::MergeJoin {
-                est_rows,
                 tp,
                 left,
                 right,
@@ -2216,6 +2221,7 @@ fn push_into(
                     info,
                     merge_left_key: left_key,
                     merge_right_key: right_key,
+                    join_est: est_rows,
                     ..Default::default()
                 },
                 on,
@@ -2226,7 +2232,6 @@ fn push_into(
         // null-rejecting null-supplying predicate and mirror WHERE predicates
         // across the join key (`PropagateConstant`).
         PhysicalPlan::MergeJoin {
-            est_rows: _,
             mut tp,
             left,
             right,
@@ -2484,7 +2489,6 @@ fn push_into(
                 }
             }
             let plan = PhysicalPlan::MergeJoin {
-                est_rows: None,
                 tp,
                 left: Box::new(push_into(*left, left_preds, is, current_db, aliases)),
                 right: Box::new(push_into(*right, right_preds, is, current_db, aliases)),
@@ -2494,6 +2498,7 @@ fn push_into(
                     info: new_info,
                     merge_left_key: left_key,
                     merge_right_key: right_key,
+                    join_est: None,
                     ..Default::default()
                 },
                 on,
@@ -5254,7 +5259,7 @@ mod tests {
             not_in: false,
             in_rewrite: false,
             join_info: None,
-            est_rows: None,
+            explain_meta: ExplainMeta::default(),
             tp: JoinType::Inner,
             left: Box::new(PhysicalPlan::table_reader("t1", Vec::new())),
             right: Box::new(PhysicalPlan::table_reader("t2", Vec::new())),
@@ -5315,7 +5320,7 @@ mod tests {
             not_in: false,
             in_rewrite: false,
             join_info: None,
-            est_rows: None,
+            explain_meta: ExplainMeta::default(),
             tp: JoinType::RightOuter,
             left: Box::new(PhysicalPlan::table_reader("t1", Vec::new())),
             right: Box::new(PhysicalPlan::table_reader("t2", Vec::new())),

@@ -133,3 +133,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 x）
 
 - `NOT NULL` 过滤缩放改为修改 `explain_meta.index_merge_est`/`index_merge_logical_est`，去重聚合的 logical input 估算改从侧车读取。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 y）
+
+- `Projection`/`HashJoin`/`MergeJoin` 半连接匹配与重建改为读写/透传 `explain_meta.projection_est`/`join_est`；`rewrite_or_in_left_outer_semi` 提前构造侧车估算，避免移动 `plan` 后再借用。

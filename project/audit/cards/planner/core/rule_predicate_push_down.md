@@ -116,3 +116,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 x）
 
 - `IndexMerge` 下推匹配与重建不再读写独立估算字段，保留 `explain_meta` 侧车（含 index merge 估算/路径元数据）透传。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 y）
+
+- `Projection`/`HashJoin`/`MergeJoin` 下推匹配与重建改为读写/透传 `explain_meta.projection_est`/`join_est`，`HashJoin` 新增侧车字段保持默认值。

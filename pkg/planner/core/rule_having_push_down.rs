@@ -677,10 +677,12 @@ fn inject_avg_group_projection(
     let info = format!("group by:{group_info}, {}", funcs.join(", "));
 
     let proj = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(child),
-        est_rows: None,
     };
     PhysicalPlan::hash_agg(proj, info, agg_est)
 }
@@ -709,10 +711,12 @@ fn wrap_having_output_projection(
         }
     }
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(plan),
-        est_rows: None,
     }
 }
 
@@ -765,10 +769,12 @@ fn push_through_agg(
             explain_meta,
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(push_through_agg(*child, filter, is, current_db)),
-            est_rows: None,
         },
         other => predicate_push_down(other, filter, is, current_db),
     }
@@ -847,14 +853,19 @@ pub fn refresh_having_agg_est(plan: PhysicalPlan, group_count: usize) -> Physica
         PhysicalPlan::Projection {
             exprs,
             child,
-            est_rows,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: est_rows,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(refresh_having_agg_est(*child, group_count)),
-            est_rows,
         },
         PhysicalPlan::Sort {
             child,
@@ -948,10 +959,12 @@ fn set_agg_est(plan: PhysicalPlan, est: f64, group_count: usize) -> PhysicalPlan
             explain_meta,
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(set_agg_est(*child, est, group_count)),
-            est_rows: None,
         },
         other => other,
     }
@@ -980,10 +993,12 @@ fn set_reader_filtered_est(plan: PhysicalPlan, below_est: f64) -> PhysicalPlan {
             explain_meta,
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(set_reader_filtered_est(*child, below_est)),
-            est_rows: None,
         },
         PhysicalPlan::Selection {
             filter,

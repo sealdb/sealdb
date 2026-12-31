@@ -142,10 +142,12 @@ pub fn build_window_plan(
     }
     if let Some(items) = expr_projection {
         child = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: items,
             child: Box::new(child),
-            est_rows: None,
         };
     }
 
@@ -297,10 +299,12 @@ pub fn build_window_plan(
         _ => format!("Column#{win_col}->Column#{}", win_col + 1),
     };
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![proj],
         child: Box::new(body),
-        est_rows: None,
     }
 }
 
@@ -397,10 +401,12 @@ fn build_multi_window_plan(
     }
     let outer_id = base + n;
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![format!("Column#{outer_id}->Column#{}", outer_id + 1)],
         child: Box::new(plan),
-        est_rows: None,
     }
 }
 

@@ -16812,11 +16812,19 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         },
         // Planner-computed join cardinality from the key NDVs.
         PhysicalPlan::HashJoin {
-            est_rows: Some(est),
+            explain_meta:
+                ExplainMeta {
+                    join_est: Some(est),
+                    ..
+                },
             ..
         }
         | PhysicalPlan::MergeJoin {
-            est_rows: Some(est),
+            explain_meta:
+                ExplainMeta {
+                    join_est: Some(est),
+                    ..
+                },
             ..
         } => *est,
         PhysicalPlan::MergeJoin {
@@ -17041,7 +17049,11 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         // A set-op arm projection keeps the arm's logical (pre-point-get)
         // cardinality: TiDB derives projection stats from the logical child.
         PhysicalPlan::Projection {
-            est_rows: Some(est),
+            explain_meta:
+                ExplainMeta {
+                    projection_est: Some(est),
+                    ..
+                },
             ..
         } => *est,
         // TiDB keeps the *logical* cardinality (base table rows × filter

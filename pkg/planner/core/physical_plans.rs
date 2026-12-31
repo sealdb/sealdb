@@ -111,6 +111,13 @@ pub struct ExplainMeta {
     /// `IndexMerge.logical_est`). `None` when the merge has no residual
     /// filter (both estimates agree).
     pub index_merge_logical_est: Option<f64>,
+    /// Logical cardinality of a `Projection` node (formerly
+    /// `Projection.est_rows`); `None` reuses the child's physical cardinality.
+    pub projection_est: Option<f64>,
+    /// Join cardinality from key NDVs for `HashJoin`/`MergeJoin` (formerly
+    /// `HashJoin.est_rows` / `MergeJoin.est_rows`); `None` falls back to the
+    /// pseudo heuristics in `explain::est_rows`.
+    pub join_est: Option<f64>,
     /// Rendered cop `Selection(Build)` info wrapped around an
     /// `IndexLookUpReader` index range scan; EXPLAIN-only. Formerly
     /// `IndexLookUpReader.selection_info`.
@@ -443,13 +450,6 @@ pub enum PhysicalPlan {
     },
     Projection {
         exprs: Vec<String>,
-        /// TiDB sizes a projection from its *logical* child, so a projection
-        /// directly above a point get keeps the arm's selection cardinality
-        /// (`tableRows × selectivity`) instead of the point get's handle count
-        /// (`buildProjection4Union` arm: `Projection 1.67 -> Batch_Point_Get
-        /// 2.00`). `None` reuses the child's physical cardinality.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        est_rows: Option<f64>,
         child: Box<PhysicalPlan>,
         /// Structured EXPLAIN-only metadata (ADR-0014): `hidden` marks a
         /// column-reordering projection that only restores the logical FROM
@@ -718,10 +718,6 @@ pub enum PhysicalPlan {
         right: Box<PhysicalPlan>,
         left_table: String,
         right_table: String,
-        /// Join cardinality from the key NDVs (TiDB `EstimateFullJoinRowCount`);
-        /// `None` falls back to the pseudo heuristics in `explain::est_rows`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        est_rows: Option<f64>,
         /// `NOT IN` anti join: three-valued null-aware semantics (TiDB
         /// `NullAwareAntiJoin`). Replaces the old `__NOT_IN__` Bytes sentinel
         /// inside `on` (AU-004).
@@ -738,6 +734,9 @@ pub enum PhysicalPlan {
         /// metadata, never an execution condition (ADR-0014, AU-028).
         #[serde(skip)]
         join_info: Option<String>,
+        /// Structured EXPLAIN-only metadata (ADR-0014).
+        #[serde(skip)]
+        explain_meta: ExplainMeta,
         #[serde(skip)]
         on: ExprNode,
     },
@@ -750,10 +749,6 @@ pub enum PhysicalPlan {
         right_table: String,
         /// TiDB keeps the SQL join kind here (`left outer join …`).
         tp: JoinType,
-        /// Join cardinality from the key NDVs (TiDB `EstimateFullJoinRowCount`);
-        /// `None` falls back to the pseudo heuristics in `explain::est_rows`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        est_rows: Option<f64>,
         /// Structured EXPLAIN-only metadata (ADR-0014): `info` carries the
         /// rendered join ExplainInfo when `tp` / residual conds decorate it.
         #[serde(skip)]

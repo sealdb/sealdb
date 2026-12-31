@@ -241,3 +241,8 @@
 ### 第四批 x：`IndexMerge` 估算字段迁入 `ExplainMeta`（2026-12-31）
 
 - `IndexMerge` 移除 `est_rows: Option<f64>`、`probe_est: f64`、`logical_est: Option<f64>`；`ExplainMeta` 新增 `index_merge_est`/`index_merge_logical_est`，复用 `probe_est` 并扩展文档说明；`Serialize` 不再输出这些字段。构造、重建、规则缩放与 EXPLAIN 估算均改读侧车。
+
+### 第四批 y：`Projection`/`HashJoin`/`MergeJoin.est_rows` 迁入 `ExplainMeta`（2026-12-31）
+
+- `Projection`/`HashJoin`/`MergeJoin` 移除展示/统计字段 `est_rows: Option<f64>`；`ExplainMeta` 新增 `projection_est` 与 `join_est`，`HashJoin` 补齐 `#[serde(skip)] explain_meta`，`Serialize` 不再输出这些字段。
+- 全部构造、模式匹配、规则重建与 EXPLAIN 基数覆写改读/透传 `explain_meta.projection_est`/`join_est`；shaped 夹具与执行器 `HashJoin` 模式同步迁移。

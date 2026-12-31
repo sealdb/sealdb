@@ -177,10 +177,12 @@ pub fn inject_proj_below_sort(
         };
     }
     let bottom = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: bottom_exprs,
         child: Box::new(child),
-        est_rows: None,
     };
     let sorted = match limit {
         Some((0, count)) => PhysicalPlan::TopN {
@@ -202,10 +204,12 @@ pub fn inject_proj_below_sort(
     };
     let top_exprs: Vec<String> = field_exprs(&select.fields);
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: top_exprs,
         child: Box::new(sorted),
-        est_rows: None,
     }
 }
 
@@ -296,10 +300,12 @@ fn inject_proj_below_sort_alias(
         }
     }
     let bottom = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: bottom_exprs,
         child: Box::new(child),
-        est_rows: None,
     };
     let sorted = match limit {
         Some((0, count)) => PhysicalPlan::TopN {
@@ -320,16 +326,20 @@ fn inject_proj_below_sort_alias(
         },
     };
     let prune = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: inner_exprs,
         child: Box::new(sorted),
-        est_rows: None,
     };
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: top_exprs,
         child: Box::new(prune),
-        est_rows: None,
     }
 }
 
@@ -374,17 +384,21 @@ pub fn inject_proj_nominal_sort(
         next_id += 1;
     }
     let bottom = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: bottom_exprs,
         child: Box::new(child),
-        est_rows: None,
     };
     let top_exprs: Vec<String> = field_exprs(&select.fields);
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: top_exprs,
         child: Box::new(bottom),
-        est_rows: None,
     }
 }
 

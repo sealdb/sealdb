@@ -1,4 +1,4 @@
-use super::physical_plans::{JoinType, PhysicalPlan};
+use super::physical_plans::{ExplainMeta, JoinType, PhysicalPlan};
 use super::plan_cost_ver2::{
     hash_join_cost, hash_join_cost_with_row_sizes, index_join_cost, table_scan_cost,
 };
@@ -62,7 +62,6 @@ pub fn reorder_hash_join_with_row_sizes(
             not_in: false,
             in_rewrite: false,
             join_info: None,
-            est_rows: None,
             tp,
             // Outer joins keep the (from, join) operand order TiDB prints.
             on: super::planbuilder::orient_eq_conjuncts(&on, &left_table, &right_table),
@@ -70,6 +69,11 @@ pub fn reorder_hash_join_with_row_sizes(
             right: Box::new(right),
             left_table,
             right_table,
+
+            explain_meta: ExplainMeta {
+                join_est: None,
+                ..Default::default()
+            },
         };
     }
     // Two point gets are already single-row ordered streams: `lift_point_
@@ -80,13 +84,17 @@ pub fn reorder_hash_join_with_row_sizes(
             not_in: false,
             in_rewrite: false,
             join_info: None,
-            est_rows: None,
             tp,
             left: Box::new(left),
             right: Box::new(right),
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: None,
+                ..Default::default()
+            },
         };
     }
     let left_cost = table_scan_cost(left_rows);
@@ -116,26 +124,34 @@ pub fn reorder_hash_join_with_row_sizes(
             not_in: false,
             in_rewrite: false,
             join_info: None,
-            est_rows: None,
             tp,
             left: Box::new(right),
             right: Box::new(left),
             left_table: right_table,
             right_table: left_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: None,
+                ..Default::default()
+            },
         }
     } else {
         PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
             join_info: None,
-            est_rows: None,
             tp,
             left: Box::new(left),
             right: Box::new(right),
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: None,
+                ..Default::default()
+            },
         }
     }
 }

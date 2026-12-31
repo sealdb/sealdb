@@ -88,10 +88,12 @@ pub fn rewrite_semi_join_ctx(
             explain_meta,
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
-            est_rows: None,
         },
         PhysicalPlan::Sort {
             child,
@@ -172,7 +174,9 @@ pub fn rewrite_semi_join_ctx(
             child: Box::new(rewrite_semi_join_ctx(*child, is, current_db, stats)),
         },
         PhysicalPlan::HashJoin {
-            est_rows,
+            explain_meta: ExplainMeta {
+                join_est: est_rows, ..
+            },
             tp,
             left,
             right,
@@ -186,13 +190,17 @@ pub fn rewrite_semi_join_ctx(
             not_in,
             in_rewrite,
             join_info,
-            est_rows,
             tp,
             left: Box::new(rewrite_semi_join_ctx(*left, is, current_db, stats)),
             right: Box::new(rewrite_semi_join_ctx(*right, is, current_db, stats)),
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         },
         PhysicalPlan::IndexJoin {
             explain_meta,
@@ -455,13 +463,17 @@ fn rewrite_apply(
                     not_in,
                     in_rewrite,
                     join_info,
-                    est_rows,
                     tp,
                     left: Box::new(plan),
                     right: Box::new(right),
                     left_table,
                     right_table: spec.right_table,
                     on,
+
+                    explain_meta: ExplainMeta {
+                        join_est: est_rows,
+                        ..Default::default()
+                    },
                 };
             }
             None => leftover.push(item),
@@ -772,7 +784,6 @@ fn natural_handle_merge_spec_join(
         _ => Some(side_rows * 0.8),
     };
     Some(PhysicalPlan::MergeJoin {
-        est_rows,
         left: Box::new(left),
         right: Box::new(right),
         left_table: left_alias.clone(),
@@ -782,6 +793,7 @@ fn natural_handle_merge_spec_join(
             info: Some(format!("{label}, left key:{left_q}, right key:{right_q}")),
             merge_left_key: left_q.clone(),
             merge_right_key: right_q.clone(),
+            join_est: est_rows,
             ..Default::default()
         },
         on: spec.on.clone(),
@@ -947,7 +959,6 @@ fn natural_index_merge_spec_join(
     let right_q = format!("{current_db}.{right_phys}.{right_col}");
     let side_rows = super::explain::est_rows(&left).min(super::explain::est_rows(&right));
     Some(PhysicalPlan::MergeJoin {
-        est_rows: Some(side_rows * 1.25),
         left: Box::new(left),
         right: Box::new(right),
         left_table: left_alias,
@@ -959,6 +970,7 @@ fn natural_index_merge_spec_join(
             )),
             merge_left_key: left_q.clone(),
             merge_right_key: right_q.clone(),
+            join_est: Some(side_rows * 1.25),
             ..Default::default()
         },
         on: spec.on.clone(),
@@ -1205,7 +1217,10 @@ fn rewrite_or_in_left_outer_semi(
         not_in: false,
         in_rewrite: false,
         join_info: Some(info),
-        est_rows: Some(super::explain::est_rows(&plan)),
+        explain_meta: ExplainMeta {
+            join_est: Some(super::explain::est_rows(&plan)),
+            ..Default::default()
+        },
         tp: JoinType::Semi,
         left: Box::new(plan),
         right: Box::new(spec.right),
@@ -1278,10 +1293,12 @@ fn rewrite_or_in_left_outer_semi(
         return Some(selection);
     }
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(selection),
-        est_rows: None,
     })
 }
 
@@ -1449,7 +1466,10 @@ fn build_recursive_all_probe(
     // multi-col seed stays TableFullScan (TiDB cte suite).
     let seed_plan = if let Some(sel) = &seed.selection {
         PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec![format!("{schema}.{}.{seed_col}", seed_from.name)],
             child: Box::new(PhysicalPlan::Selection {
                 explain_meta: ExplainMeta {
@@ -1462,7 +1482,6 @@ fn build_recursive_all_probe(
                 )),
                 filter: sel.clone(),
             }),
-            est_rows: None,
         }
     } else {
         PhysicalPlan::table_reader(seed_from.name.clone(), Vec::new())
@@ -1488,7 +1507,10 @@ fn build_recursive_all_probe(
         (19, 14, 15, 16)
     };
     let proj = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![
             format!("{schema}.{}.{seed_col}->Column#{src}", seed_from.name),
             format!(
@@ -1498,7 +1520,6 @@ fn build_recursive_all_probe(
             ),
         ],
         child: Box::new(cte_plan),
-        est_rows: None,
     };
     Some(PhysicalPlan::hash_agg(
         proj,
@@ -1598,10 +1619,12 @@ fn build_recursive_arm_plan(
         scan
     };
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(child),
-        est_rows: None,
     }
 }
 
@@ -1688,7 +1711,10 @@ fn recursive_exists_cte_apply(
     };
     let seed_plan = if let Some(sel) = &seed.selection {
         PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec![format!("{schema}.{}.{seed_col}", seed_from.name)],
             child: Box::new(PhysicalPlan::Selection {
                 explain_meta: ExplainMeta {
@@ -1701,7 +1727,6 @@ fn recursive_exists_cte_apply(
                 )),
                 filter: sel.clone(),
             }),
-            est_rows: None,
         }
     } else {
         PhysicalPlan::table_reader(seed_from.name.clone(), Vec::new())
@@ -3532,7 +3557,9 @@ pub fn rewrite_semi_join_agg(
 ) -> PhysicalPlan {
     match plan {
         PhysicalPlan::HashJoin {
-            est_rows,
+            explain_meta: ExplainMeta {
+                join_est: est_rows, ..
+            },
             tp,
             left,
             right,
@@ -3559,7 +3586,6 @@ pub fn rewrite_semi_join_agg(
                     not_in,
                     in_rewrite,
                     join_info,
-                    est_rows,
                     tp,
                     left: Box::new(left),
                     right: Box::new(PhysicalPlan::Distinct {
@@ -3571,19 +3597,28 @@ pub fn rewrite_semi_join_agg(
                     left_table,
                     right_table,
                     on,
+
+                    explain_meta: ExplainMeta {
+                        join_est: est_rows,
+                        ..Default::default()
+                    },
                 }
             } else {
                 PhysicalPlan::HashJoin {
                     not_in,
                     in_rewrite,
                     join_info,
-                    est_rows,
                     tp,
                     left: Box::new(left),
                     right: Box::new(right),
                     left_table,
                     right_table,
                     on,
+
+                    explain_meta: ExplainMeta {
+                        join_est: est_rows,
+                        ..Default::default()
+                    },
                 }
             }
         }
@@ -3620,10 +3655,12 @@ pub fn rewrite_semi_join_agg(
             explain_meta,
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(rewrite_semi_join_agg(*child, is, current_db, stats)),
-            est_rows: None,
         },
         PhysicalPlan::Sort {
             child,

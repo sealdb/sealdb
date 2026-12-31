@@ -844,10 +844,12 @@ impl PlanBuilder {
                         })
                         .collect();
                     PhysicalPlan::Projection {
-                        explain_meta: ExplainMeta::default(),
+                        explain_meta: ExplainMeta {
+                            projection_est: None,
+                            ..Default::default()
+                        },
                         exprs,
                         child: Box::new(PhysicalPlan::TableDual { row_count: 1 }),
-                        est_rows: None,
                     }
                 };
                 if let Some(saved) = saved_cte_preds {
@@ -1341,10 +1343,12 @@ impl PlanBuilder {
                             .map(|label| label.trim_end_matches(":desc").to_string())
                             .collect();
                         plan = PhysicalPlan::Projection {
-                            explain_meta: ExplainMeta::default(),
+                            explain_meta: ExplainMeta {
+                                projection_est: None,
+                                ..Default::default()
+                            },
                             exprs,
                             child: Box::new(plan),
-                            est_rows: None,
                         };
                         plan = apply_order_limit(
                             plan,
@@ -1388,7 +1392,11 @@ impl PlanBuilder {
                             match plan {
                                 PhysicalPlan::Projection {
                                     exprs,
-                                    est_rows,
+                                    explain_meta:
+                                        ExplainMeta {
+                                            projection_est: est_rows,
+                                            ..
+                                        },
                                     child,
                                     ..
                                 } => {
@@ -1484,10 +1492,12 @@ impl PlanBuilder {
                                 })
                                 .collect();
                             plan = PhysicalPlan::Projection {
-                                explain_meta: ExplainMeta::default(),
+                                explain_meta: ExplainMeta {
+                                    projection_est: None,
+                                    ..Default::default()
+                                },
                                 exprs,
                                 child: Box::new(plan),
-                                est_rows: None,
                             };
                         }
                         // A deferred lock owns the row handle, so the output
@@ -1503,10 +1513,12 @@ impl PlanBuilder {
                         }
                         if let Some((exprs, est_rows)) = lifted_agg_projection {
                             plan = PhysicalPlan::Projection {
-                                explain_meta: ExplainMeta::default(),
+                                explain_meta: ExplainMeta {
+                                    projection_est: est_rows,
+                                    ..Default::default()
+                                },
                                 exprs,
                                 child: Box::new(plan),
-                                est_rows,
                             };
                         }
                         // Keep-order IndexLookUp with probe filters on columns
@@ -1590,17 +1602,21 @@ impl PlanBuilder {
                                 .all(|expr| !expr.contains("->") && !expr.contains('(')) =>
                         {
                             PhysicalPlan::Projection {
-                                explain_meta,
+                                explain_meta: ExplainMeta {
+                                    projection_est: None,
+                                    ..explain_meta
+                                },
                                 exprs: eliminated_agg_projection,
                                 child,
-                                est_rows: None,
                             }
                         }
                         other => PhysicalPlan::Projection {
-                            explain_meta: ExplainMeta::default(),
+                            explain_meta: ExplainMeta {
+                                projection_est: None,
+                                ..Default::default()
+                            },
                             exprs: eliminated_agg_projection,
                             child: Box::new(other),
-                            est_rows: None,
                         },
                     };
                 }
@@ -2343,13 +2359,17 @@ fn dml_join_shape(plan: PhysicalPlan, target: &str) -> PhysicalPlan {
             not_in: false,
             in_rewrite: false,
             join_info: None,
-            est_rows: None,
             tp: JoinType::Cross,
             left: target_child,
             right: other_child,
             left_table: target.to_string(),
             right_table: other_table,
             on: true_datum(),
+
+            explain_meta: ExplainMeta {
+                join_est: None,
+                ..Default::default()
+            },
         };
     }
     if !is_handle_range(&target_child) || !is_handle_range(&other_child) {
@@ -2357,13 +2377,17 @@ fn dml_join_shape(plan: PhysicalPlan, target: &str) -> PhysicalPlan {
             not_in: false,
             in_rewrite: false,
             join_info: None,
-            est_rows: None,
             tp: JoinType::Inner,
             left: target_child,
             right: other_child,
             left_table: target.to_string(),
             right_table: other_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: None,
+                ..Default::default()
+            },
         };
     }
     // Both sides are handle ranges that already come out ordered on the join
@@ -2374,7 +2398,6 @@ fn dml_join_shape(plan: PhysicalPlan, target: &str) -> PhysicalPlan {
         super::explain::est_rows(&target_child).min(super::explain::est_rows(&other_child)) * 1.25;
     let join_keys = dml_join_key_labels(&on);
     PhysicalPlan::MergeJoin {
-        est_rows: Some(est),
         left: set_keep_order((*other_child).clone()).into(),
         right: set_keep_order((*target_child).clone()).into(),
         left_table: other_table,
@@ -2384,6 +2407,7 @@ fn dml_join_shape(plan: PhysicalPlan, target: &str) -> PhysicalPlan {
             info: None,
             merge_left_key: join_keys.0,
             merge_right_key: join_keys.1,
+            join_est: Some(est),
             ..Default::default()
         },
         on,
@@ -2571,18 +2595,22 @@ fn dml_delete_virtual_projection(
         inner.extend(extra.iter().cloned());
         inner.push(rowid.clone());
         let inner = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: inner,
             child: Box::new(plan),
-            est_rows: None,
         };
         let mut outer = extra;
         outer.push(rowid);
         return PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: outer,
             child: Box::new(inner),
-            est_rows: None,
         };
     }
     if exprs.is_empty() {
@@ -2590,10 +2618,12 @@ fn dml_delete_virtual_projection(
     }
     exprs.push(rowid);
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(plan),
-        est_rows: None,
     }
 }
 
@@ -2884,10 +2914,14 @@ impl PlanBuilder {
             right: Box::new(agg),
             left_table: t1_label,
             right_table: t2_label,
-            est_rows: Some(80.0),
             on: ExprNode::Value(ValueExpr {
                 datum: Datum::I64(1),
             }),
+
+            explain_meta: ExplainMeta {
+                join_est: Some(80.0),
+                ..Default::default()
+            },
         };
         let mut exprs: Vec<String> = t1_info
             .columns
@@ -2900,10 +2934,12 @@ impl PlanBuilder {
         }
         exprs.push("ifnull(Column#7, 0)->Column#7".to_string());
         Some(PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: Some(80.0),
+                ..Default::default()
+            },
             exprs,
             child: Box::new(join),
-            est_rows: Some(80.0),
         })
     }
 
@@ -3389,10 +3425,12 @@ impl PlanBuilder {
                 columns.clone()
             };
             seed = PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs,
                 child: Box::new(seed),
-                est_rows: None,
             };
         }
         // `SELECT <scalar agg|const> FROM (SELECT <aggs> FROM base …) d`: TiDB
@@ -3660,10 +3698,12 @@ impl PlanBuilder {
             }
             if !exprs.is_empty() {
                 outer_plan = PhysicalPlan::Projection {
-                    explain_meta: ExplainMeta::default(),
+                    explain_meta: ExplainMeta {
+                        projection_est: None,
+                        ..Default::default()
+                    },
                     exprs,
                     child: Box::new(outer_plan),
-                    est_rows: None,
                 };
             }
         }
@@ -3694,10 +3734,12 @@ impl PlanBuilder {
                 if matches!(child.as_ref(), PhysicalPlan::Limit { .. }) =>
             {
                 PhysicalPlan::Projection {
-                    explain_meta: ExplainMeta::default(),
+                    explain_meta: ExplainMeta {
+                        projection_est: None,
+                        ..Default::default()
+                    },
                     exprs,
                     child: Box::new(push_limit_into_cop(*child)),
-                    est_rows: None,
                 }
             }
             other => push_limit_into_cop(other),
@@ -3732,10 +3774,12 @@ impl PlanBuilder {
                     exprs.extend(lateral_probe_output_columns(probe));
                 }
                 return Ok(PhysicalPlan::Projection {
-                    explain_meta: ExplainMeta::default(),
+                    explain_meta: ExplainMeta {
+                        projection_est: None,
+                        ..Default::default()
+                    },
                     exprs,
                     child: Box::new(apply),
-                    est_rows: None,
                 });
             }
         }
@@ -4297,13 +4341,17 @@ impl PlanBuilder {
                 not_in: false,
                 in_rewrite: false,
                 join_info: None,
-                est_rows: None,
                 tp,
                 left: Box::new(plan),
                 right: Box::new(right),
                 left_table: join.left.name.clone(),
                 right_table: join.right.name.clone(),
                 on: join.on.clone(),
+
+                explain_meta: ExplainMeta {
+                    join_est: None,
+                    ..Default::default()
+                },
             };
         }
         Ok(plan)
@@ -4416,7 +4464,6 @@ impl PlanBuilder {
             Some("inner join".to_string())
         };
         let mut plan = PhysicalPlan::MergeJoin {
-            est_rows: None,
             left: Box::new(left),
             right: Box::new(right),
             left_table: first.left.name.clone(),
@@ -4426,6 +4473,7 @@ impl PlanBuilder {
                 info,
                 merge_left_key: left_key,
                 merge_right_key: right_key,
+                join_est: None,
                 ..Default::default()
             },
             on: first_on,
@@ -4521,7 +4569,6 @@ impl PlanBuilder {
                 Some("inner join".to_string())
             };
             plan = PhysicalPlan::MergeJoin {
-                est_rows: None,
                 left: Box::new(plan),
                 right: Box::new(right),
                 left_table: join.left.name.clone(),
@@ -4531,6 +4578,7 @@ impl PlanBuilder {
                     info,
                     merge_left_key: left_key,
                     merge_right_key: right_key,
+                    join_est: None,
                     ..Default::default()
                 },
                 on: join.on.clone(),
@@ -4548,7 +4596,6 @@ impl PlanBuilder {
             return plan;
         }
         let PhysicalPlan::MergeJoin {
-            est_rows,
             tp,
             left,
             right,
@@ -4559,6 +4606,7 @@ impl PlanBuilder {
                     info,
                     merge_left_key: left_key,
                     merge_right_key: right_key,
+                    join_est: est_rows,
                     ..
                 },
             on,
@@ -4570,7 +4618,6 @@ impl PlanBuilder {
         let right_sorted = matches!(right.as_ref(), PhysicalPlan::Sort { .. });
         if !left_sorted && !right_sorted {
             return PhysicalPlan::MergeJoin {
-                est_rows,
                 tp,
                 left,
                 right,
@@ -4580,6 +4627,7 @@ impl PlanBuilder {
                     info,
                     merge_left_key: left_key,
                     merge_right_key: right_key,
+                    join_est: est_rows,
                     ..Default::default()
                 },
                 on,
@@ -4630,7 +4678,6 @@ impl PlanBuilder {
                 ..Default::default()
             },
             child: Box::new(PhysicalPlan::MergeJoin {
-                est_rows,
                 tp,
                 left: Box::new(left),
                 right: Box::new(right),
@@ -4640,6 +4687,7 @@ impl PlanBuilder {
                     info,
                     merge_left_key: left_key,
                     merge_right_key: right_key,
+                    join_est: est_rows,
                     ..Default::default()
                 },
                 on,
@@ -4753,7 +4801,6 @@ impl PlanBuilder {
             &first.on,
         );
         Ok(Some(PhysicalPlan::MergeJoin {
-            est_rows: None,
             left: Box::new(PhysicalPlan::TableDual { row_count: 0 }),
             right: Box::new(PhysicalPlan::TableDual { row_count: 0 }),
             left_table: first.left.name.clone(),
@@ -4763,6 +4810,7 @@ impl PlanBuilder {
                 info,
                 merge_left_key: left_key,
                 merge_right_key: right_key,
+                join_est: None,
                 ..Default::default()
             },
             on: first.on.clone(),
@@ -4941,7 +4989,6 @@ impl PlanBuilder {
             &on,
         );
         Ok(Some(PhysicalPlan::MergeJoin {
-            est_rows: None,
             left: Box::new(left),
             right: Box::new(right),
             left_table: join.left.name.clone(),
@@ -4951,6 +4998,7 @@ impl PlanBuilder {
                 info,
                 merge_left_key: left_key,
                 merge_right_key: right_key,
+                join_est: None,
                 ..Default::default()
             },
             on,
@@ -5059,13 +5107,17 @@ impl PlanBuilder {
             not_in: false,
             in_rewrite: false,
             join_info: None,
-            est_rows: Some(j23_est),
             tp: JoinType::LeftOuter,
             left: Box::new(p_t3),
             right: Box::new(p_t2),
             left_table: t3.name.clone(),
             right_table: t2.name.clone(),
             on: explain_on_expr(&j2_keep, select),
+
+            explain_meta: ExplainMeta {
+                join_est: Some(j23_est),
+                ..Default::default()
+            },
         };
         let inner_on = orient_eq_conjuncts(&j1_keep, &t2.name, &base.name);
         let inner_est = j23_est.min(t_est) * 1.25;
@@ -5073,26 +5125,34 @@ impl PlanBuilder {
             not_in: false,
             in_rewrite: false,
             join_info: None,
-            est_rows: Some(inner_est),
             tp: JoinType::Inner,
             left: Box::new(p_t),
             right: Box::new(j23),
             left_table: base.name.clone(),
             right_table: t2.name.clone(),
             on: explain_on_expr(&inner_on, select),
+
+            explain_meta: ExplainMeta {
+                join_est: Some(inner_est),
+                ..Default::default()
+            },
         };
         let j1_est = inner_est.min(t1_est) * 1.25;
         let outer_t1 = PhysicalPlan::HashJoin {
             not_in: false,
             in_rewrite: false,
             join_info: None,
-            est_rows: Some(j1_est),
             tp: JoinType::LeftOuter,
             left: Box::new(p_t1),
             right: Box::new(inner),
             left_table: t1.name.clone(),
             right_table: base.name.clone(),
             on: explain_on_expr(&j0.on, select),
+
+            explain_meta: ExplainMeta {
+                join_est: Some(j1_est),
+                ..Default::default()
+            },
         };
         let Some(where_expr) = select.selection.as_ref() else {
             return Ok(None);
@@ -5133,13 +5193,17 @@ impl PlanBuilder {
             not_in: false,
             in_rewrite: false,
             join_info: None,
-            est_rows: Some(root_est),
             tp: JoinType::LeftOuter,
             left: Box::new(p_t4),
             right: Box::new(selection),
             left_table: t4.name.clone(),
             right_table: base.name.clone(),
             on: explain_on_expr(&j3.on, select),
+
+            explain_meta: ExplainMeta {
+                join_est: Some(root_est),
+                ..Default::default()
+            },
         };
         Ok(Some(wrap_star_join_projection(
             root, select, is, current_db,
@@ -5196,13 +5260,17 @@ impl PlanBuilder {
                 not_in: false,
                 in_rewrite: false,
                 join_info: None,
-                est_rows: None,
                 tp: JoinType::LeftOuter,
                 left: Box::new(plan),
                 right: Box::new(right),
                 left_table: left_table.clone(),
                 right_table: scan_table_label(&right_table),
                 on,
+
+                explain_meta: ExplainMeta {
+                    join_est: None,
+                    ..Default::default()
+                },
             };
             left_table = base_name.clone();
         }
@@ -5285,13 +5353,17 @@ impl PlanBuilder {
             not_in: false,
             in_rewrite: false,
             join_info: None,
-            est_rows: None,
             tp: JoinType::RightOuter,
             left: Box::new(inner),
             right: Box::new(outer_side),
             left_table: j0.left.name.clone(),
             right_table: scan_table_label(outer_right),
             on: j1.on.clone(),
+
+            explain_meta: ExplainMeta {
+                join_est: None,
+                ..Default::default()
+            },
         };
         let _ = preserved_name;
         Ok(Some(wrap_star_join_projection(
@@ -5472,7 +5544,6 @@ impl PlanBuilder {
             Some(is),
         );
         Ok(Some(PhysicalPlan::MergeJoin {
-            est_rows: Some(est),
             left: Box::new(left),
             right: Box::new(right),
             left_table: join.left.name.clone(),
@@ -5482,6 +5553,7 @@ impl PlanBuilder {
                 info: None,
                 merge_left_key: left_key_label,
                 merge_right_key: right_key_label,
+                join_est: Some(est),
                 ..Default::default()
             },
             on: join.on.clone(),
@@ -5633,7 +5705,6 @@ impl PlanBuilder {
             &on,
         );
         Ok(Some(PhysicalPlan::MergeJoin {
-            est_rows: join_est,
             left: Box::new(left_plan),
             right: Box::new(right_plan),
             left_table: join.left.name.clone(),
@@ -5643,6 +5714,7 @@ impl PlanBuilder {
                 info,
                 merge_left_key: left_key,
                 merge_right_key: right_key,
+                join_est,
                 ..Default::default()
             },
             on,
@@ -5746,26 +5818,34 @@ impl PlanBuilder {
                 not_in: false,
                 in_rewrite: false,
                 join_info: None,
-                est_rows: None,
                 tp: outer_tp,
                 left: Box::new(inner_join),
                 right: Box::new(outer_side),
                 left_table: scan_table_label(base),
                 right_table: scan_table_label(outer_right),
                 on,
+
+                explain_meta: ExplainMeta {
+                    join_est: None,
+                    ..Default::default()
+                },
             }
         } else {
             PhysicalPlan::HashJoin {
                 not_in: false,
                 in_rewrite: false,
                 join_info: None,
-                est_rows: None,
                 tp: outer_tp,
                 left: Box::new(outer_side),
                 right: Box::new(inner_join),
                 left_table: scan_table_label(outer_right),
                 right_table: scan_table_label(base),
                 on,
+
+                explain_meta: ExplainMeta {
+                    join_est: None,
+                    ..Default::default()
+                },
             }
         };
         Ok(Some(wrap_star_join_projection(
@@ -5843,13 +5923,17 @@ impl PlanBuilder {
                     not_in: false,
                     in_rewrite: false,
                     join_info: None,
-                    est_rows: None,
                     tp: join_tp,
                     left: Box::new(left_plan),
                     right: Box::new(right_plan),
                     left_table,
                     right_table,
                     on: explain_on_expr(on, select),
+
+                    explain_meta: ExplainMeta {
+                        join_est: None,
+                        ..Default::default()
+                    },
                 };
                 if reordered {
                     Ok(wrap_star_join_projection(plan, select, is, current_db))
@@ -5950,26 +6034,34 @@ impl PlanBuilder {
                 not_in: false,
                 in_rewrite: false,
                 join_info: None,
-                est_rows: None,
                 tp: JoinType::LeftOuter,
                 left: Box::new(a2),
                 right: Box::new(inner),
                 left_table: scan_table_label(t2),
                 right_table: scan_table_label(t4),
                 on: on.clone(),
+
+                explain_meta: ExplainMeta {
+                    join_est: None,
+                    ..Default::default()
+                },
             };
             let a1 = side(t1)?;
             return Ok(Some(PhysicalPlan::HashJoin {
                 not_in: false,
                 in_rewrite: false,
                 join_info: None,
-                est_rows: None,
                 tp: JoinType::LeftOuter,
                 left: Box::new(a1),
                 right: Box::new(mid),
                 left_table: scan_table_label(t1),
                 right_table: scan_table_label(t2),
                 on: lon.clone(),
+
+                explain_meta: ExplainMeta {
+                    join_est: None,
+                    ..Default::default()
+                },
             }));
         }
 
@@ -5983,26 +6075,34 @@ impl PlanBuilder {
                 not_in: false,
                 in_rewrite: false,
                 join_info: None,
-                est_rows: None,
                 tp: JoinType::LeftOuter,
                 left: Box::new(a2),
                 right: Box::new(a3),
                 left_table: scan_table_label(t2),
                 right_table: scan_table_label(t3),
                 on: on.clone(),
+
+                explain_meta: ExplainMeta {
+                    join_est: None,
+                    ..Default::default()
+                },
             };
             let a1 = side(t1)?;
             let mid = PhysicalPlan::HashJoin {
                 not_in: false,
                 in_rewrite: false,
                 join_info: None,
-                est_rows: None,
                 tp: JoinType::LeftOuter,
                 left: Box::new(a1),
                 right: Box::new(low),
                 left_table: scan_table_label(t1),
                 right_table: scan_table_label(t2),
                 on: lon.clone(),
+
+                explain_meta: ExplainMeta {
+                    join_est: None,
+                    ..Default::default()
+                },
             };
             let mut a4 = side(t4)?;
             a4 = with_isnull(a4, ron, t4);
@@ -6012,13 +6112,17 @@ impl PlanBuilder {
                 not_in: false,
                 in_rewrite: false,
                 join_info: None,
-                est_rows: None,
                 tp: JoinType::LeftOuter,
                 left: Box::new(mid),
                 right: Box::new(a4),
                 left_table: scan_table_label(t3),
                 right_table: scan_table_label(t4),
                 on: ron.clone(),
+
+                explain_meta: ExplainMeta {
+                    join_est: None,
+                    ..Default::default()
+                },
             }));
         }
 
@@ -6043,13 +6147,17 @@ impl PlanBuilder {
                 not_in: false,
                 in_rewrite: false,
                 join_info: None,
-                est_rows: None,
                 tp: JoinType::LeftOuter,
                 left: Box::new(a1),
                 right: Box::new(inner),
                 left_table: scan_table_label(t1),
                 right_table: scan_table_label(t4),
                 on: on.clone(),
+
+                explain_meta: ExplainMeta {
+                    join_est: None,
+                    ..Default::default()
+                },
             };
             let mut a2 = side(t2)?;
             a2 = with_isnull(a2, lon, t2);
@@ -6058,13 +6166,17 @@ impl PlanBuilder {
                 not_in: false,
                 in_rewrite: false,
                 join_info: None,
-                est_rows: None,
                 tp: JoinType::LeftOuter,
                 left: Box::new(mid),
                 right: Box::new(a2),
                 left_table: scan_table_label(t1),
                 right_table: scan_table_label(t2),
                 on: lon.clone(),
+
+                explain_meta: ExplainMeta {
+                    join_est: None,
+                    ..Default::default()
+                },
             };
             return Ok(Some(wrap_star_join_projection(
                 plan, select, is, current_db,
@@ -6160,26 +6272,34 @@ impl PlanBuilder {
                     not_in: false,
                     in_rewrite: false,
                     join_info: None,
-                    est_rows: None,
                     tp: JoinType::Inner,
                     left: Box::new(right_side),
                     right: Box::new(plan),
                     left_table: new_name,
                     right_table: peer_name,
                     on: edge.on.clone(),
+
+                    explain_meta: ExplainMeta {
+                        join_est: None,
+                        ..Default::default()
+                    },
                 };
             } else {
                 plan = PhysicalPlan::HashJoin {
                     not_in: false,
                     in_rewrite: false,
                     join_info: None,
-                    est_rows: None,
                     tp: JoinType::Inner,
                     left: Box::new(plan),
                     right: Box::new(right_side),
                     left_table: peer_name,
                     right_table: new_name,
                     on: edge.on.clone(),
+
+                    explain_meta: ExplainMeta {
+                        join_est: None,
+                        ..Default::default()
+                    },
                 };
             }
             used.push(step.table);
@@ -7050,16 +7170,21 @@ fn push_inner_null_reject(
         PhysicalPlan::Projection {
             exprs,
             child,
-            est_rows,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: est_rows,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(push_inner_null_reject(
                 *child, on, table, physical, is, current_db,
             )),
-            est_rows,
         },
         PhysicalPlan::RowProjection {
             explain_meta,
@@ -7168,7 +7293,9 @@ fn push_inner_null_reject(
             right,
             left_table,
             right_table,
-            est_rows,
+            explain_meta: ExplainMeta {
+                join_est: est_rows, ..
+            },
             not_in,
             in_rewrite,
             join_info,
@@ -7206,8 +7333,12 @@ fn push_inner_null_reject(
                     right: new_right,
                     left_table,
                     right_table,
-                    est_rows,
                     on: join_on,
+
+                    explain_meta: ExplainMeta {
+                        join_est: est_rows,
+                        ..Default::default()
+                    },
                 };
             }
             PhysicalPlan::HashJoin {
@@ -7219,8 +7350,12 @@ fn push_inner_null_reject(
                 right,
                 left_table,
                 right_table,
-                est_rows,
                 on: join_on,
+
+                explain_meta: ExplainMeta {
+                    join_est: est_rows,
+                    ..Default::default()
+                },
             }
         }
         // An inlined derived / MERGE CTE is a transparent wrapper: the join's
@@ -7592,14 +7727,19 @@ fn refine_null_reject_scan_est(
         PhysicalPlan::Projection {
             exprs,
             child,
-            est_rows,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: est_rows,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(refine_null_reject_scan_est(*child, current_db, stats, is)),
-            est_rows,
         },
         PhysicalPlan::KeyProjection {
             explain_meta,
@@ -7675,7 +7815,9 @@ fn refine_null_reject_scan_est(
             child: Box::new(refine_null_reject_scan_est(*child, current_db, stats, is)),
         },
         PhysicalPlan::HashJoin {
-            est_rows,
+            explain_meta: ExplainMeta {
+                join_est: est_rows, ..
+            },
             tp,
             left,
             right,
@@ -7689,13 +7831,17 @@ fn refine_null_reject_scan_est(
             not_in,
             in_rewrite,
             join_info,
-            est_rows,
             tp,
             left: Box::new(refine_null_reject_scan_est(*left, current_db, stats, is)),
             right: Box::new(refine_null_reject_scan_est(*right, current_db, stats, is)),
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         },
         PhysicalPlan::CTE {
             name,
@@ -8027,7 +8173,9 @@ fn inject_inner_join_null_reject(
 ) -> PhysicalPlan {
     match plan {
         PhysicalPlan::HashJoin {
-            est_rows,
+            explain_meta: ExplainMeta {
+                join_est: est_rows, ..
+            },
             tp,
             left,
             right,
@@ -8186,13 +8334,17 @@ fn inject_inner_join_null_reject(
                 not_in,
                 in_rewrite,
                 join_info,
-                est_rows,
                 tp,
                 left: Box::new(left),
                 right: Box::new(right),
                 left_table,
                 right_table,
                 on,
+
+                explain_meta: ExplainMeta {
+                    join_est: est_rows,
+                    ..Default::default()
+                },
             }
         }
         PhysicalPlan::Projection {
@@ -8201,12 +8353,14 @@ fn inject_inner_join_null_reject(
             explain_meta,
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(inject_inner_join_null_reject(
                 *child, select, is, current_db,
             )),
-            est_rows: None,
         },
         PhysicalPlan::KeyProjection {
             explain_meta,
@@ -8892,13 +9046,17 @@ fn refine_right_join_explain(
         not_in: false,
         in_rewrite: false,
         join_info: None,
-        est_rows: est,
         tp,
         left: Box::new(left),
         right,
         left_table,
         right_table,
         on,
+
+        explain_meta: ExplainMeta {
+            join_est: est,
+            ..Default::default()
+        },
     }
 }
 
@@ -9090,14 +9248,19 @@ fn refine_side_filter_est(
             PhysicalPlan::Projection {
                 exprs,
                 child,
-                est_rows,
-                explain_meta,
+                explain_meta:
+                    explain_meta @ ExplainMeta {
+                        projection_est: est_rows,
+                        ..
+                    },
                 ..
             } => PhysicalPlan::Projection {
-                explain_meta,
+                explain_meta: ExplainMeta {
+                    projection_est: est_rows,
+                    ..explain_meta
+                },
                 exprs,
                 child: Box::new(inner(*child)),
-                est_rows,
             },
             other => other,
         }
@@ -9170,10 +9333,12 @@ fn with_filter_est(plan: PhysicalPlan, rows: f64) -> PhysicalPlan {
             explain_meta,
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(with_filter_est(*child, rows)),
-            est_rows: None,
         },
         other => other,
     }
@@ -9495,10 +9660,12 @@ fn strip_cte_order_sort(plan: PhysicalPlan) -> PhysicalPlan {
             explain_meta,
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(strip_cte_order_sort(*child)),
-            est_rows: None,
         },
         other => other,
     }
@@ -9831,10 +9998,12 @@ fn set_batch_point_order(plan: PhysicalPlan, desc: bool) -> PhysicalPlan {
             explain_meta,
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(set_batch_point_order(*child, desc)),
-            est_rows: None,
         },
         PhysicalPlan::BatchPointGet {
             table,
@@ -9948,14 +10117,19 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
         }
         PhysicalPlan::Projection {
             exprs,
-            est_rows,
             child,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: est_rows,
+                ..explain_meta
+            },
             exprs,
-            est_rows,
             child: Box::new(set_index_range_keep_order_desc(*child)),
         },
         other => other,
@@ -10123,7 +10297,11 @@ fn set_projection_index_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
         PhysicalPlan::Projection {
             exprs,
             child,
-            est_rows,
+            explain_meta:
+                ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } if matches!(
             child.as_ref(),
@@ -10131,10 +10309,12 @@ fn set_projection_index_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
         ) =>
         {
             PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: est_rows,
+                    ..Default::default()
+                },
                 exprs,
                 child: Box::new(set_index_range_keep_order(*child)),
-                est_rows,
             }
         }
         other => other,
@@ -10701,7 +10881,10 @@ fn rewrite_lateral_probe_to_index(
     let PhysicalPlan::Projection {
         exprs,
         child,
-        est_rows,
+        explain_meta: ExplainMeta {
+            projection_est: est_rows,
+            ..
+        },
         ..
     } = probe
     else {
@@ -10776,10 +10959,12 @@ fn rewrite_lateral_probe_to_index(
         }
     };
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: est_rows,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(new_child),
-        est_rows,
     }
 }
 
@@ -10926,14 +11111,19 @@ pub(crate) fn push_limit_into_cop(plan: PhysicalPlan) -> PhysicalPlan {
         // covering IndexReader underneath (`index:Limit`).
         PhysicalPlan::Projection {
             exprs,
-            est_rows,
             child,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: est_rows,
+                ..explain_meta
+            },
             exprs,
-            est_rows,
             child: Box::new(push_limit_into_cop(*child)),
         },
         PhysicalPlan::Selection {
@@ -11210,14 +11400,19 @@ fn absorb_limit_into_pushdown_lookup(plan: PhysicalPlan) -> PhysicalPlan {
         },
         PhysicalPlan::Projection {
             exprs,
-            est_rows,
             child,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: est_rows,
+                ..explain_meta
+            },
             exprs,
-            est_rows,
             child: Box::new(absorb_limit_into_pushdown_lookup(*child)),
         },
         PhysicalPlan::Selection {
@@ -11301,7 +11496,9 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
         },
         PhysicalPlan::HashJoin {
             tp,
-            est_rows,
+            explain_meta: ExplainMeta {
+                join_est: est_rows, ..
+            },
             left,
             right,
             left_table,
@@ -11323,12 +11520,16 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
                 in_rewrite,
                 join_info,
                 tp,
-                est_rows,
                 left: Box::new(push_agg_to_cop(*left)),
                 right: Box::new(right),
                 left_table,
                 right_table,
                 on,
+
+                explain_meta: ExplainMeta {
+                    join_est: est_rows,
+                    ..Default::default()
+                },
             }
         }
         PhysicalPlan::IndexJoin {
@@ -11355,14 +11556,19 @@ fn push_agg_to_cop(plan: PhysicalPlan) -> PhysicalPlan {
         },
         PhysicalPlan::Projection {
             exprs,
-            est_rows,
             child,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: est_rows,
+                ..explain_meta
+            },
             exprs,
-            est_rows,
             child: Box::new(push_agg_to_cop(*child)),
         },
         PhysicalPlan::Selection {
@@ -11620,20 +11826,28 @@ fn limit_reader(plan: PhysicalPlan, count: u64) -> std::result::Result<PhysicalP
         // the executable plan (EXPLAIN elides it); push through to the scan.
         PhysicalPlan::Projection {
             exprs,
-            est_rows,
+            explain_meta:
+                ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             child,
             ..
         } => match limit_reader(*child, count) {
             Ok(child) => Ok(PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: est_rows,
+                    ..Default::default()
+                },
                 exprs,
-                est_rows,
                 child: Box::new(child),
             }),
             Err(child) => Err(PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: est_rows,
+                    ..Default::default()
+                },
                 exprs,
-                est_rows,
                 child: Box::new(child),
             }),
         },
@@ -11905,7 +12119,9 @@ fn scale_join_children_by_limit(plan: PhysicalPlan, expected: f64) -> PhysicalPl
             right,
             left_table,
             right_table,
-            est_rows,
+            explain_meta: ExplainMeta {
+                join_est: est_rows, ..
+            },
             on,
             not_in,
             in_rewrite,
@@ -11921,8 +12137,12 @@ fn scale_join_children_by_limit(plan: PhysicalPlan, expected: f64) -> PhysicalPl
             left_table,
             right_table,
             // The join itself is capped by the limit (`ExpectedCnt`).
-            est_rows: Some(est_rows.map_or(expected, |est| est.min(expected))),
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: Some(est_rows.map_or(expected, |est| est.min(expected))),
+                ..Default::default()
+            },
         },
         PhysicalPlan::MergeJoin {
             left,
@@ -11930,12 +12150,12 @@ fn scale_join_children_by_limit(plan: PhysicalPlan, expected: f64) -> PhysicalPl
             left_table,
             right_table,
             tp,
-            est_rows,
             explain_meta:
                 ExplainMeta {
                     info,
                     merge_left_key: left_key,
                     merge_right_key: right_key,
+                    join_est: est_rows,
                     ..
                 },
             on,
@@ -11945,11 +12165,11 @@ fn scale_join_children_by_limit(plan: PhysicalPlan, expected: f64) -> PhysicalPl
             left_table,
             right_table,
             tp,
-            est_rows: Some(est_rows.map_or(expected, |est| est.min(expected))),
             explain_meta: ExplainMeta {
                 info,
                 merge_left_key: left_key,
                 merge_right_key: right_key,
+                join_est: Some(est_rows.map_or(expected, |est| est.min(expected))),
                 ..Default::default()
             },
             on,
@@ -11997,14 +12217,19 @@ fn scale_join_children_by_limit(plan: PhysicalPlan, expected: f64) -> PhysicalPl
         },
         PhysicalPlan::Projection {
             exprs,
-            est_rows,
             child,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: est_rows,
+                ..explain_meta
+            },
             exprs,
-            est_rows,
             child: Box::new(scale_join_children_by_limit(*child, expected)),
         },
         other => other,
@@ -12024,13 +12249,17 @@ fn scalable_join_rows(plan: &PhysicalPlan) -> f64 {
         PhysicalPlan::HashJoin {
             left,
             right,
-            est_rows,
+            explain_meta: ExplainMeta {
+                join_est: est_rows, ..
+            },
             ..
         }
         | PhysicalPlan::MergeJoin {
             left,
             right,
-            est_rows,
+            explain_meta: ExplainMeta {
+                join_est: est_rows, ..
+            },
             ..
         } => match est_rows {
             Some(est) => *est,
@@ -12171,14 +12400,19 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
         },
         PhysicalPlan::Projection {
             exprs,
-            est_rows,
             child,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: est_rows.map(|est| est * factor),
+                ..explain_meta
+            },
             exprs,
-            est_rows: est_rows.map(|est| est * factor),
             child: Box::new(scale_plan_rows(*child, factor)),
         },
         PhysicalPlan::Sort {
@@ -12974,30 +13208,38 @@ fn rewrite_ordered_union_explain_arms(
     let arm1_topn_by = format!("Column#{ARM1_ORDER_COL}");
     let arm2_topn_by = format!("Column#{ARM2_ORDER_COL}");
     let arm1 = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(count_f),
+            ..Default::default()
+        },
         exprs: vec![
             format!("cast(Column#{LOCATE_COL}, varbinary(274) BINARY)->Column#{out0}"),
             format!("{t1_c3}->Column#{out1}"),
         ],
-        est_rows: Some(count_f),
         child: Box::new(PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: Some(count_f),
+                ..Default::default()
+            },
             exprs: vec![format!("{locate_expr}->Column#{LOCATE_COL}"), t1_c3.clone()],
-            est_rows: Some(count_f),
             child: Box::new(PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: Some(count_f),
+                    ..Default::default()
+                },
                 exprs: vec![t1_c3.clone()],
-                est_rows: Some(count_f),
                 child: Box::new(PhysicalPlan::TopN {
                     child: Box::new(PhysicalPlan::Projection {
-                        explain_meta: ExplainMeta::default(),
+                        explain_meta: ExplainMeta {
+                            projection_est: Some(super::explain::est_rows(&reader1)),
+                            ..Default::default()
+                        },
                         exprs: vec![
                             t1_c3.clone(),
                             format!(
                                 "cast({locate_expr}, varbinary(274) BINARY)->Column#{ARM1_ORDER_COL}"
                             ),
                         ],
-                        est_rows: Some(super::explain::est_rows(&reader1)),
                         child: Box::new(reader1),
                     }),
                     explain_meta: ExplainMeta {
@@ -13011,23 +13253,32 @@ fn rewrite_ordered_union_explain_arms(
         }),
     };
     let arm2 = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(count_f),
+            ..Default::default()
+        },
         exprs: vec![
             format!("cast(to_binary(Column#{CONCAT_COL}), varbinary(274) BINARY)->Column#{out0}"),
             format!("cast({t2_c1}, tinyblob BINARY)->Column#{out1}"),
         ],
-        est_rows: Some(count_f),
         child: Box::new(PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: Some(count_f),
+                ..Default::default()
+            },
             exprs: vec![format!("{concat_cast}->Column#{CONCAT_COL}"), t2_c1.clone()],
-            est_rows: Some(count_f),
             child: Box::new(PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: Some(count_f),
+                    ..Default::default()
+                },
                 exprs: vec![t2_c1.clone(), t2_c2.clone()],
-                est_rows: Some(count_f),
                 child: Box::new(PhysicalPlan::TopN {
                     child: Box::new(PhysicalPlan::Projection {
-                        explain_meta: ExplainMeta::default(),
+                        explain_meta: ExplainMeta {
+                            projection_est: Some(super::explain::est_rows(&reader2)),
+                            ..Default::default()
+                        },
                         exprs: vec![
                             t2_c1.clone(),
                             t2_c2.clone(),
@@ -13035,7 +13286,6 @@ fn rewrite_ordered_union_explain_arms(
                                 "cast(to_binary({concat_cast}), varbinary(274) BINARY)->Column#{ARM2_ORDER_COL}"
                             ),
                         ],
-                        est_rows: Some(super::explain::est_rows(&reader2)),
                         child: Box::new(reader2),
                     }),
                     explain_meta: ExplainMeta {
@@ -13396,9 +13646,11 @@ fn render_set_join_tree(
                     let child =
                         std::mem::replace(&mut node.plan, PhysicalPlan::TableDual { row_count: 0 });
                     node.plan = PhysicalPlan::Projection {
-                        explain_meta: ExplainMeta::default(),
+                        explain_meta: ExplainMeta {
+                            projection_est: est_rows,
+                            ..Default::default()
+                        },
                         exprs,
-                        est_rows,
                         child: Box::new(child),
                     };
                 }
@@ -13505,8 +13757,12 @@ fn render_set_join_tree(
                     right: Box::new(right.plan),
                     left_table: left.table.clone(),
                     right_table: right.table.clone(),
-                    est_rows: Some(est),
                     on,
+
+                    explain_meta: ExplainMeta {
+                        join_est: Some(est),
+                        ..Default::default()
+                    },
                 },
                 types: left.types,
                 refs: left.refs,
@@ -13626,8 +13882,12 @@ fn build_stable_set_join(
         right: Box::new(right_plan.clone()),
         left_table,
         right_table,
-        est_rows: None,
         on,
+
+        explain_meta: ExplainMeta {
+            join_est: None,
+            ..Default::default()
+        },
     })
 }
 
@@ -13791,7 +14051,6 @@ fn remap_union_arm_projection(plan: &mut PhysicalPlan, column_ids: &[usize]) -> 
         PhysicalPlan::Projection {
             exprs,
             child,
-            est_rows,
             explain_meta,
         } => {
             if exprs.len() != width {
@@ -13802,7 +14061,6 @@ fn remap_union_arm_projection(plan: &mut PhysicalPlan, column_ids: &[usize]) -> 
                 *plan = PhysicalPlan::Projection {
                     exprs: remapped,
                     child: child.clone(),
-                    est_rows: *est_rows,
                     explain_meta: explain_meta.clone(),
                 };
             }
@@ -13865,7 +14123,11 @@ fn cast_union_arms(
             let PhysicalPlan::Projection {
                 exprs,
                 child,
-                est_rows,
+                explain_meta:
+                    ExplainMeta {
+                        projection_est: est_rows,
+                        ..
+                    },
                 ..
             } = plan
             else {
@@ -13886,10 +14148,12 @@ fn cast_union_arms(
                 .map(|(column, expr)| format!("{expr}->Column#{}", column_ids[column]))
                 .collect();
             *plan = PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: *est_rows,
+                    ..Default::default()
+                },
                 exprs: remapped,
                 child: child.clone(),
-                est_rows: *est_rows,
             };
         }
         return;
@@ -13916,22 +14180,32 @@ fn cast_union_arms(
                     })
                     .collect();
                 if let PhysicalPlan::Projection {
-                    child, est_rows, ..
+                    child,
+                    explain_meta:
+                        ExplainMeta {
+                            projection_est: est_rows,
+                            ..
+                        },
+                    ..
                 } = plan
                 {
                     *plan = PhysicalPlan::Projection {
-                        explain_meta: ExplainMeta::default(),
+                        explain_meta: ExplainMeta {
+                            projection_est: *est_rows,
+                            ..Default::default()
+                        },
                         exprs,
                         child: child.clone(),
-                        est_rows: *est_rows,
                     };
                 } else {
                     let est_rows = union_arm_projection_est(plan, db, stats);
                     let child = std::mem::replace(plan, PhysicalPlan::TableDual { row_count: 0 });
                     *plan = PhysicalPlan::Projection {
-                        explain_meta: ExplainMeta::default(),
+                        explain_meta: ExplainMeta {
+                            projection_est: est_rows,
+                            ..Default::default()
+                        },
                         exprs,
-                        est_rows,
                         child: Box::new(child),
                     };
                 }
@@ -13975,9 +14249,11 @@ fn cast_union_arms(
             std::mem::replace(plan, PhysicalPlan::TableDual { row_count: 0 })
         };
         *plan = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: est_rows,
+                ..Default::default()
+            },
             exprs,
-            est_rows,
             child: Box::new(child),
         };
     }
@@ -14706,10 +14982,12 @@ fn push_dedup_into_arm(
         // and a `StreamAgg` over the projected key (`Column#group-1`).
         let key = group_id.saturating_sub(1);
         let projected = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec![format!("{literal}->Column#{key}")],
             child: child.clone(),
-            est_rows: None,
         };
         let info = format!(
             "group by:Column#{key}, funcs:firstrow(Column#{key})->Column#{partial_id}, \
@@ -17992,13 +18270,17 @@ fn reshape_inlined_cte_cartesian_bushy(plan: PhysicalPlan, select: &SelectStmt) 
         not_in: false,
         in_rewrite: false,
         join_info: None,
-        est_rows: None,
         tp: JoinType::Cross,
         left: Box::new(a.1),
         right: Box::new(b.1),
         left_table: a.0,
         right_table: b.0,
         on: true_on.clone(),
+
+        explain_meta: ExplainMeta {
+            join_est: None,
+            ..Default::default()
+        },
     };
     let probe_pair = pair(leaves[0].clone(), leaves[1].clone());
     let build_pair = pair(leaves[2].clone(), leaves[3].clone());
@@ -18006,13 +18288,17 @@ fn reshape_inlined_cte_cartesian_bushy(plan: PhysicalPlan, select: &SelectStmt) 
         not_in: false,
         in_rewrite: false,
         join_info: None,
-        est_rows: None,
         tp: JoinType::Cross,
         left: Box::new(probe_pair),
         right: Box::new(build_pair),
         left_table: from_bases[0].clone(),
         right_table: from_bases[2].clone(),
         on: true_on,
+
+        explain_meta: ExplainMeta {
+            join_est: None,
+            ..Default::default()
+        },
     }
 }
 
@@ -18560,10 +18846,12 @@ fn wrap_quantified_all_projection(
         .map(|c| format!("{schema}.{table}.{c}"))
         .collect();
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(plan),
-        est_rows: None,
     }
 }
 
@@ -18724,10 +19012,12 @@ fn merge_extra_projection(
         other => other,
     };
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(child),
-        est_rows: None,
     }
 }
 
@@ -18757,7 +19047,11 @@ fn sort_above_subquery_projection(plan: PhysicalPlan, select: &SelectStmt) -> Ph
         PhysicalPlan::Projection {
             exprs,
             child,
-            est_rows,
+            explain_meta:
+                ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => match *child {
             PhysicalPlan::Sort {
@@ -18769,10 +19063,12 @@ fn sort_above_subquery_projection(plan: PhysicalPlan, select: &SelectStmt) -> Ph
                     },
             } => PhysicalPlan::Sort {
                 child: Box::new(PhysicalPlan::Projection {
-                    explain_meta: ExplainMeta::default(),
+                    explain_meta: ExplainMeta {
+                        projection_est: est_rows,
+                        ..Default::default()
+                    },
                     exprs,
                     child: sort_child,
-                    est_rows,
                 }),
                 explain_meta: ExplainMeta {
                     info: Some(by_info),
@@ -18780,10 +19076,12 @@ fn sort_above_subquery_projection(plan: PhysicalPlan, select: &SelectStmt) -> Ph
                 },
             },
             child => PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: est_rows,
+                    ..Default::default()
+                },
                 exprs,
                 child: Box::new(child),
-                est_rows,
             },
         },
         other => other,
@@ -18957,10 +19255,12 @@ fn wrap_output_projection(
         if !items.is_empty() {
             let est = super::explain::est_rows(&plan);
             return PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: Some(est),
+                    ..Default::default()
+                },
                 exprs: items,
                 child: Box::new(plan),
-                est_rows: Some(est),
             };
         }
     }
@@ -19019,9 +19319,9 @@ fn wrap_output_projection(
             return PhysicalPlan::Projection {
                 exprs: items,
                 child: Box::new(plan),
-                est_rows: None,
                 explain_meta: ExplainMeta {
                     hidden: true,
+                    projection_est: None,
                     ..Default::default()
                 },
             };
@@ -19052,10 +19352,12 @@ fn wrap_output_projection(
     {
         let est = super::explain::est_rows(&plan);
         return PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: Some(est),
+                ..Default::default()
+            },
             exprs,
             child: Box::new(plan),
-            est_rows: Some(est),
         };
     }
     // A SELECT list that interleaves a join's sides needs the output
@@ -19078,10 +19380,12 @@ fn wrap_output_projection(
             .collect();
         if !items.is_empty() {
             return PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs: items,
                 child: Box::new(plan),
-                est_rows: None,
             };
         }
     }
@@ -19107,10 +19411,12 @@ fn wrap_output_projection(
             .collect();
         if !items.is_empty() {
             return PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs: items,
                 child: Box::new(plan),
-                est_rows: None,
             };
         }
     }
@@ -19135,10 +19441,12 @@ fn wrap_output_projection(
             if !items.is_empty() {
                 let est = super::explain::est_rows(&plan);
                 return PhysicalPlan::Projection {
-                    explain_meta: ExplainMeta::default(),
+                    explain_meta: ExplainMeta {
+                        projection_est: Some(est),
+                        ..Default::default()
+                    },
                     exprs: items,
                     child: Box::new(plan),
-                    est_rows: Some(est),
                 };
             }
         }
@@ -19162,10 +19470,12 @@ fn wrap_output_projection(
     // column names (`Projection db.st.id, db.dd.id, …` over `Limit → Join`).
     if reordered_join && let Some(exprs) = reordered_join_projection_exprs(select, is, current_db) {
         return PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs,
             child: Box::new(plan),
-            est_rows: None,
         };
     }
     // An ORDER BY over an expression-index scan keeps the output projection
@@ -19249,21 +19559,25 @@ fn wrap_output_projection(
                         _ => child.clone(),
                     };
                     return PhysicalPlan::Projection {
-                        explain_meta: ExplainMeta::default(),
+                        explain_meta: ExplainMeta {
+                            projection_est: None,
+                            ..Default::default()
+                        },
                         exprs: items,
                         child: Box::new(PhysicalPlan::Sort {
                             child: Box::new(PhysicalPlan::Projection {
-                                explain_meta: ExplainMeta::default(),
+                                explain_meta: ExplainMeta {
+                                    projection_est: None,
+                                    ..Default::default()
+                                },
                                 exprs: inner,
                                 child: read,
-                                est_rows: None,
                             }),
                             explain_meta: ExplainMeta {
                                 info: Some(by_info),
                                 ..Default::default()
                             },
                         }),
-                        est_rows: None,
                     };
                 }
                 if let PhysicalPlan::Projection {
@@ -19274,7 +19588,10 @@ fn wrap_output_projection(
                     && *inner == items
                 {
                     return PhysicalPlan::Projection {
-                        explain_meta: ExplainMeta::default(),
+                        explain_meta: ExplainMeta {
+                            projection_est: None,
+                            ..Default::default()
+                        },
                         exprs: items,
                         child: Box::new(PhysicalPlan::Sort {
                             child: sort_child.clone(),
@@ -19283,11 +19600,13 @@ fn wrap_output_projection(
                                 ..Default::default()
                             },
                         }),
-                        est_rows: None,
                     };
                 }
                 return PhysicalPlan::Projection {
-                    explain_meta: ExplainMeta::default(),
+                    explain_meta: ExplainMeta {
+                        projection_est: None,
+                        ..Default::default()
+                    },
                     exprs: items,
                     child: Box::new(PhysicalPlan::Sort {
                         child,
@@ -19296,7 +19615,6 @@ fn wrap_output_projection(
                             ..Default::default()
                         },
                     }),
-                    est_rows: None,
                 };
             }
         }
@@ -19310,10 +19628,12 @@ fn wrap_output_projection(
         if !items.is_empty() {
             let est = super::explain::est_rows(&plan);
             return PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: Some(est),
+                    ..Default::default()
+                },
                 exprs: items,
                 child: Box::new(plan),
-                est_rows: Some(est),
             };
         }
     }
@@ -19329,10 +19649,12 @@ fn wrap_output_projection(
             .map(|(table, col)| format!("{prefix}.{table}.{col}"))
             .collect();
         return PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: items,
             child: Box::new(plan),
-            est_rows: None,
         };
     }
     // A SELECT list mixing `*`/`t.*` with other expressions expands the star
@@ -19362,10 +19684,12 @@ fn wrap_output_projection(
             .collect();
         if !exprs.is_empty() {
             return PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs,
                 child: Box::new(plan),
-                est_rows: None,
             };
         }
     }
@@ -19605,10 +19929,12 @@ fn wrap_output_projection(
                 ..Default::default()
             },
             child: Box::new(PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs,
                 child: child.clone(),
-                est_rows: None,
             }),
         };
     }
@@ -19642,17 +19968,21 @@ fn wrap_output_projection(
         let mut child = child;
         attach_reader_cop_projection(&mut child, &joined);
         return PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec![joined],
             child: Box::new(child),
-            est_rows: None,
         };
     }
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(child),
-        est_rows: None,
     }
 }
 
@@ -19708,10 +20038,12 @@ fn insert_derived_window_projection(
     derived_alias: Option<&str>,
 ) -> PhysicalPlan {
     let wrap = |child: PhysicalPlan| PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: items.clone(),
         child: Box::new(child),
-        est_rows: None,
     };
     match plan {
         PhysicalPlan::Sort {
@@ -20278,7 +20610,9 @@ fn fix_leading_hash_join_shape(
         right,
         left_table,
         right_table,
-        est_rows,
+        explain_meta: ExplainMeta {
+            join_est: est_rows, ..
+        },
         on,
         not_in,
         in_rewrite,
@@ -20294,7 +20628,11 @@ fn fix_leading_hash_join_shape(
             right: inner_right,
             left_table: inner_lt,
             right_table: inner_rt,
-            est_rows: inner_est,
+            explain_meta:
+                ExplainMeta {
+                    join_est: inner_est,
+                    ..
+                },
             on: inner_on,
             not_in: inner_not_in,
             in_rewrite: inner_in_rewrite,
@@ -20308,8 +20646,12 @@ fn fix_leading_hash_join_shape(
             right: inner_right,
             left_table: inner_lt,
             right_table: inner_rt,
-            est_rows: inner_est,
             on: reverse_join_eq_operands(&inner_on),
+
+            explain_meta: ExplainMeta {
+                join_est: inner_est,
+                ..Default::default()
+            },
         }),
         other => Box::new(other),
     };
@@ -20322,15 +20664,21 @@ fn fix_leading_hash_join_shape(
         right,
         left_table,
         right_table,
-        est_rows,
         on,
+
+        explain_meta: ExplainMeta {
+            join_est: est_rows,
+            ..Default::default()
+        },
     };
     let est = super::explain::est_rows(&join);
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(est),
+            ..Default::default()
+        },
         exprs,
         child: Box::new(join),
-        est_rows: Some(est),
     }
 }
 
@@ -20661,7 +21009,11 @@ fn inject_lookup_probe_filter_projections_inner(
         },
         PhysicalPlan::Projection {
             exprs,
-            est_rows,
+            explain_meta:
+                ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             child,
             ..
         } => {
@@ -20679,9 +21031,11 @@ fn inject_lookup_probe_filter_projections_inner(
                 None => child,
             };
             PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: est_rows,
+                    ..Default::default()
+                },
                 exprs,
-                est_rows,
                 child: Box::new(child),
             }
         }
@@ -20714,10 +21068,12 @@ fn inject_lookup_probe_filter_arm(
             };
             match lookup_select_column_exprs(select, table, current_db) {
                 Some(exprs) => PhysicalPlan::Projection {
-                    explain_meta: ExplainMeta::default(),
+                    explain_meta: ExplainMeta {
+                        projection_est: Some(super::explain::est_rows(&limited)),
+                        ..Default::default()
+                    },
                     exprs,
                     child: Box::new(limited.clone()),
-                    est_rows: Some(super::explain::est_rows(&limited)),
                 },
                 None => limited,
             }
@@ -20843,10 +21199,12 @@ fn lookup_filter_column_projection(
         .map(|name| format!("{db}.{physical_name}.{name}"))
         .collect();
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(super::explain::est_rows(lookup)),
+            ..Default::default()
+        },
         exprs,
         child: Box::new(lookup.clone()),
-        est_rows: Some(super::explain::est_rows(lookup)),
     })
 }
 
@@ -20888,10 +21246,12 @@ fn lookup_grouped_restore_projection(
         return None;
     }
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(super::explain::est_rows(plan)),
+            ..Default::default()
+        },
         exprs,
         child: Box::new(plan.clone()),
-        est_rows: Some(super::explain::est_rows(plan)),
     })
 }
 
@@ -20962,10 +21322,12 @@ fn lookup_virtual_restore_projection(
         .map(|name| format!("{db}.{physical}.{name}"))
         .collect();
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(plan.clone()),
-        est_rows: None,
     })
 }
 
@@ -21120,10 +21482,12 @@ fn cop_output_projection_inner(
     let mut projected = plan.clone();
     attach_reader_cop_projection(&mut projected, &list);
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![list],
         child: Box::new(projected),
-        est_rows: None,
     })
 }
 
@@ -21382,10 +21746,12 @@ fn wrap_star_mixed_projection(
             other => (other, None),
         };
         let inner = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: items,
             child: Box::new(under),
-            est_rows: None,
         };
         let child = match sort_by_info {
             Some(by_info) => Box::new(PhysicalPlan::Sort {
@@ -21398,10 +21764,12 @@ fn wrap_star_mixed_projection(
             None => Box::new(inner),
         };
         return PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: outer,
             child,
-            est_rows: None,
         };
     }
     if !derived {
@@ -21410,10 +21778,12 @@ fn wrap_star_mixed_projection(
         // EXPLAIN when the items are a plain passthrough.
         let items = (0..items.len()).map(|i| format!("col{i}")).collect();
         return PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: items,
             child: Box::new(plan),
-            est_rows: None,
         };
     }
     if rowid_order {
@@ -21462,10 +21832,12 @@ fn wrap_star_mixed_projection(
             other => (other, None),
         };
         let inner = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: items,
             child: Box::new(under),
-            est_rows: None,
         };
         let child = match sort_by_info {
             Some(by_info) => Box::new(PhysicalPlan::Sort {
@@ -21478,17 +21850,21 @@ fn wrap_star_mixed_projection(
             None => Box::new(inner),
         };
         return PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: outer_items,
             child,
-            est_rows: None,
         };
     }
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: items,
         child: Box::new(plan),
-        est_rows: None,
     }
 }
 
@@ -22420,10 +22796,12 @@ fn push_filter_under_projection(
             explain_meta,
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(predicate_push_down(*child, filter, is, current_db)),
-            est_rows: None,
         },
         PhysicalPlan::CTE {
             name,
@@ -22547,7 +22925,10 @@ fn remap_dual_projection_column(plan: PhysicalPlan, col: usize) -> PhysicalPlan 
             if matches!(child.as_ref(), PhysicalPlan::TableDual { .. }) =>
         {
             PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs: exprs
                     .into_iter()
                     .map(|e| match e.rsplit_once("->Column#") {
@@ -22556,7 +22937,6 @@ fn remap_dual_projection_column(plan: PhysicalPlan, col: usize) -> PhysicalPlan 
                     })
                     .collect(),
                 child,
-                est_rows: None,
             }
         }
         PhysicalPlan::CTE {
@@ -22599,7 +22979,10 @@ fn shift_constant_projection_ids(plan: PhysicalPlan, shift: usize) -> PhysicalPl
                     .all(|e| constant_projection_target(e).is_some()) =>
         {
             PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs: exprs
                     .into_iter()
                     .map(|e| match constant_projection_target(&e) {
@@ -22611,20 +22994,24 @@ fn shift_constant_projection_ids(plan: PhysicalPlan, shift: usize) -> PhysicalPl
                     })
                     .collect(),
                 child: Box::new(shift_constant_projection_ids(*child, shift)),
-                est_rows: None,
             }
         }
         PhysicalPlan::Projection {
             exprs,
             child,
-            est_rows,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: est_rows,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(shift_constant_projection_ids(*child, shift)),
-            est_rows,
         },
         other => other,
     }
@@ -23238,10 +23625,12 @@ fn expr_index_point_projection(
             .collect()
     };
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(plan),
-        est_rows: None,
     }
 }
 
@@ -33608,10 +33997,12 @@ fn global_index_agg_plan(
             .join(", funcs:");
         return Some(PhysicalPlan::hash_agg(
             PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs,
                 child: Box::new(with_tid_sel(plan.clone(), tid_sel)),
-                est_rows: None,
             },
             format!("group by:{group_ids}, funcs:{proj_funcs}"),
             est,
@@ -34506,12 +34897,14 @@ fn max_min_collate_elimination(
     let key_id = out_col + 1;
     let cast_id = out_col + 2;
     let sort_projection = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![arg.clone(), format!("{cast_expr}->Column#{key_id}")],
         child: Box::new(reader),
         // The projection materialises the TopN's sort key; the explanation
         // sizes it by the pushed limit, not the scan cardinality.
-        est_rows: None,
     };
     let topn = PhysicalPlan::TopN {
         child: Box::new(sort_projection),
@@ -34523,16 +34916,20 @@ fn max_min_collate_elimination(
         count: 1,
     };
     let column_projection = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![arg],
         child: Box::new(topn),
-        est_rows: None,
     };
     let cast_projection = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![format!("{cast_expr}->Column#{cast_id}")],
         child: Box::new(column_projection),
-        est_rows: None,
     };
     Some(PhysicalPlan::stream_agg(
         cast_projection,
@@ -34622,13 +35019,15 @@ fn virtual_generated_agg_plan(
     let lead_shift = gens.len() >= 2 && is_virtual(arg_col.name.as_str());
     if gens.len() >= 2 {
         child = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: gens
                 .iter()
                 .map(|name| format!("{db_qual}{table}.{name}"))
                 .collect(),
             child: Box::new(child),
-            est_rows: None,
         };
         if lead_shift {
             base += gens.len();
@@ -34642,7 +35041,10 @@ fn virtual_generated_agg_plan(
     let arg_id = base;
     let key_id = base + 1;
     let proj = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![
             format!(
                 "cast({}.{table}.{}, decimal(10,0) BINARY)->Column#{arg_id}",
@@ -34656,7 +35058,6 @@ fn virtual_generated_agg_plan(
             ),
         ],
         child: Box::new(child),
-        est_rows: None,
     };
     Some(PhysicalPlan::hash_agg(
         proj,
@@ -34838,10 +35239,12 @@ fn agg_prune_join_output(
         return plan;
     }
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(plan),
-        est_rows: None,
     }
 }
 
@@ -35081,10 +35484,12 @@ fn build_agg_plan(
                 "group by:Column#{proj_col}, funcs:{agg_fn}(Column#{proj_col})->Column#{agg_out}"
             );
             let projection = PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs: vec![format!("{group_info}->Column#{proj_col}")],
                 child: Box::new(plan),
-                est_rows: None,
             };
             return (PhysicalPlan::hash_agg(projection, info, row_count), false);
         }
@@ -35226,10 +35631,12 @@ fn build_agg_plan(
             let mut funcs = agg_funcs;
             funcs.extend(firstrow_funcs);
             let lower = PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs: proj_exprs,
                 child: Box::new(plan),
-                est_rows: None,
             };
             let agg = PhysicalPlan::stream_agg(lower, funcs.join(", "), String::new(), 1.0);
             let exprs = select
@@ -35246,10 +35653,12 @@ fn build_agg_plan(
                 .collect();
             return (
                 PhysicalPlan::Projection {
-                    explain_meta: ExplainMeta::default(),
+                    explain_meta: ExplainMeta {
+                        projection_est: None,
+                        ..Default::default()
+                    },
                     exprs,
                     child: Box::new(agg),
-                    est_rows: None,
                 },
                 false,
             );
@@ -35406,14 +35815,16 @@ fn build_agg_plan(
             let agg = PhysicalPlan::stream_agg(topn, info, String::new(), 1.0);
             return (
                 PhysicalPlan::Projection {
-                    explain_meta: ExplainMeta::default(),
+                    explain_meta: ExplainMeta {
+                        projection_est: None,
+                        ..Default::default()
+                    },
                     exprs: vec![format!(
                         "{}(Column#{out_col})->Column#{}",
                         outer.name.to_ascii_lowercase(),
                         out_col + 1
                     )],
                     child: Box::new(agg),
-                    est_rows: None,
                 },
                 false,
             );
@@ -35471,12 +35882,14 @@ fn build_agg_plan(
                 let cast_col = out_col + 1;
                 let unsigned_txt = if unsigned { " UNSIGNED" } else { "" };
                 let proj = PhysicalPlan::Projection {
-                    explain_meta: ExplainMeta::default(),
+                    explain_meta: ExplainMeta {
+                        projection_est: None,
+                        ..Default::default()
+                    },
                     exprs: vec![format!(
                         "cast({arg}, {cast_type}{unsigned_txt} BINARY)->Column#{cast_col}"
                     )],
                     child: Box::new(plan),
-                    est_rows: None,
                 };
                 let info = format!("funcs:{fn_name}(Column#{cast_col})->Column#{out_col}");
                 return (
@@ -36046,10 +36459,12 @@ fn build_agg_plan(
                 .collect();
             return (
                 PhysicalPlan::Projection {
-                    explain_meta: ExplainMeta::default(),
+                    explain_meta: ExplainMeta {
+                        projection_est: None,
+                        ..Default::default()
+                    },
                     exprs,
                     child: Box::new(agg),
-                    est_rows: None,
                 },
                 keep_order,
             );
@@ -36198,9 +36613,11 @@ fn build_agg_plan(
         };
         return (
             PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs: projection.exprs,
-                est_rows: None,
                 child: Box::new(agg),
             },
             keep_order,
@@ -36365,10 +36782,12 @@ fn build_agg_plan(
             .collect();
         return (
             PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs,
                 child: Box::new(agg),
-                est_rows: None,
             },
             keep_order,
         );
@@ -36473,10 +36892,12 @@ fn build_scalar_special_agg_plan(
         plan.clone()
     } else {
         PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: projection,
             child: Box::new(plan.clone()),
-            est_rows: None,
         }
     };
     let aggregate = if concat && !func.distinct || approx {
@@ -36684,10 +37105,12 @@ fn build_inline_cte_group_concat_agg_plan(
     let info = format!("group by:{}, {}", group_ids.join(", "), funcs.join(", "));
     let est = inline_cte_group_agg_est(select, child, &group_exprs, current_db, stats);
     let lower = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: proj_exprs,
         child: child.clone(),
-        est_rows: None,
     };
     let agg = PhysicalPlan::hash_agg(lower, info, est);
     let out_exprs = select
@@ -36713,10 +37136,12 @@ fn build_inline_cte_group_concat_agg_plan(
         .collect();
     Some((
         PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: out_exprs,
             child: Box::new(agg),
-            est_rows: None,
         },
         false,
     ))
@@ -36800,10 +37225,12 @@ fn build_group_concat_agg_plan(
         group_by_handle(select, is, current_db) || matches!(plan, PhysicalPlan::IndexReader { .. });
     let plan = if ordered { set_keep_order(plan) } else { plan };
     let projection = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(plan),
-        est_rows: None,
     };
     if ordered {
         (
@@ -36953,7 +37380,10 @@ fn explain_rewrite_pushed(
                 }
             }
             PhysicalPlan::HashJoin {
-                est_rows,
+                explain_meta:
+                    ExplainMeta {
+                        join_est: est_rows, ..
+                    },
                 tp,
                 left,
                 right,
@@ -36967,7 +37397,6 @@ fn explain_rewrite_pushed(
                 not_in,
                 in_rewrite,
                 join_info,
-                est_rows,
                 tp,
                 left: Box::new(walk(*left, tables, is, current_db, stats)),
                 right: Box::new(walk(*right, tables, is, current_db, stats)),
@@ -36979,6 +37408,11 @@ fn explain_rewrite_pushed(
                 // OrigTblName. EXPLAIN maps aliases at render time
                 // (`explain_join_col` / `explain_scalar_expr`).
                 on,
+
+                explain_meta: ExplainMeta {
+                    join_est: est_rows,
+                    ..Default::default()
+                },
             },
             PhysicalPlan::Projection {
                 exprs,
@@ -36986,10 +37420,12 @@ fn explain_rewrite_pushed(
                 explain_meta,
                 ..
             } => PhysicalPlan::Projection {
-                explain_meta,
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..explain_meta
+                },
                 exprs,
                 child: Box::new(walk(*child, tables, is, current_db, stats)),
-                est_rows: None,
             },
             PhysicalPlan::Limit {
                 child,
@@ -37232,7 +37668,9 @@ fn join_agg_push_down(
         right,
         left_table,
         right_table,
-        est_rows,
+        explain_meta: ExplainMeta {
+            join_est: est_rows, ..
+        },
         on,
         ..
     } = plan
@@ -37526,8 +37964,12 @@ fn join_agg_push_down(
             right: Box::new(partial),
             left_table: left_table.clone(),
             right_table: right_table.clone(),
-            est_rows,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         }
     } else {
         PhysicalPlan::HashJoin {
@@ -37539,8 +37981,12 @@ fn join_agg_push_down(
             right,
             left_table: left_table.clone(),
             right_table: right_table.clone(),
-            est_rows,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         }
     };
     // TiDB's inner-join cardinality is derived from the *pushed-down* build
@@ -37616,10 +38062,12 @@ fn join_agg_push_down(
         let exprs = select_exprs.unwrap_or_else(|| agg_order[..agg_fields.len()].to_vec());
         return Some((
             PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs,
                 child: Box::new(join),
-                est_rows: None,
             },
             false,
         ));
@@ -37658,10 +38106,12 @@ fn join_agg_push_down(
     match select_exprs {
         Some(exprs) if exprs != agg_order => Some((
             PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs,
                 child: Box::new(plan),
-                est_rows: None,
             },
             false,
         )),
@@ -37866,7 +38316,7 @@ fn reshape_derived_grouped_expr_isnull(
         right,
         left_table,
         right_table,
-        est_rows: join_est,
+        explain_meta: ExplainMeta { join_est, .. },
         on,
         not_in,
         in_rewrite,
@@ -37911,10 +38361,12 @@ fn reshape_derived_grouped_expr_isnull(
         });
     }
     let left = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![cast_expr],
         child: Box::new(*left),
-        est_rows: None,
     };
     // Outer `ISNULL(f(...))` is evaluated over the seed's base row and lands
     // in the join build-side Selection ahead of its residual filter.
@@ -37979,8 +38431,12 @@ fn reshape_derived_grouped_expr_isnull(
         right: Box::new(right),
         left_table,
         right_table,
-        est_rows: join_est,
         on,
+
+        explain_meta: ExplainMeta {
+            join_est,
+            ..Default::default()
+        },
     };
     let join_rows = join_est.unwrap_or_else(|| super::explain::est_rows(&join));
     let new_est = (join_rows * 0.8_f64.powi(seed_select.group_by.len() as i32)).max(1.0);
@@ -37999,10 +38455,12 @@ fn reshape_derived_grouped_expr_isnull(
         pushed_partial: false,
     };
     let inner_projection = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(new_est),
+            ..Default::default()
+        },
         exprs: vec![format!("{expr_text}->Column#9")],
         child: Box::new(agg),
-        est_rows: Some(new_est),
     };
     let mut top_exprs = Vec::new();
     for field in &select.fields {
@@ -38024,10 +38482,12 @@ fn reshape_derived_grouped_expr_isnull(
     }
     let _ = is;
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(new_est),
+            ..Default::default()
+        },
         exprs: top_exprs,
         child: Box::new(inner_projection),
-        est_rows: Some(new_est),
     }
 }
 
@@ -38849,9 +39309,11 @@ fn hinted_agg_inject_proj(
         plan.clone()
     };
     let projection = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(est),
+            ..Default::default()
+        },
         exprs: proj_exprs,
-        est_rows: Some(est),
         child: Box::new(child),
     };
     let agg = if stream {
@@ -39172,18 +39634,22 @@ fn group_by_expr_below_projection(
     }
 
     let projection = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: proj.exprs,
         child: Box::new(plan.clone()),
-        est_rows: None,
     };
     let agg = PhysicalPlan::hash_agg(projection, info, est);
     Some((
         PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: root_exprs,
             child: Box::new(agg),
-            est_rows: None,
         },
         keep_order,
     ))
@@ -39678,10 +40144,12 @@ fn apply_update_row_projection(
     exprs.push(format!("{schema}.{table}._tidb_rowid"));
     let est = super::explain::est_rows(&plan);
     Some(Box::new(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(est),
+            ..Default::default()
+        },
         exprs,
         child: plan,
-        est_rows: Some(est),
     }))
 }
 
@@ -39738,10 +40206,12 @@ fn lock_point_get(plan: Box<PhysicalPlan>) -> Option<PhysicalPlan> {
         PhysicalPlan::Projection { exprs, child, .. } => {
             let child = lock_point_get(child)?;
             Some(PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs,
                 child: Box::new(child),
-                est_rows: None,
             })
         }
         // A residual filter over the point get (`update t set j=-j where i=1
@@ -41096,7 +41566,9 @@ fn refine_static_dropped_inl_merge(
         right_table,
         on,
         tp,
-        est_rows,
+        explain_meta: ExplainMeta {
+            join_est: est_rows, ..
+        },
         not_in,
         in_rewrite,
         join_info,
@@ -41111,13 +41583,17 @@ fn refine_static_dropped_inl_merge(
             not_in,
             in_rewrite,
             join_info,
-            est_rows,
             tp,
             left,
             right,
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         };
     }
     // TiDB orients equal keys as build‖probe (`eq(t2, t1)`) and sizes the join
@@ -41134,22 +41610,28 @@ fn refine_static_dropped_inl_merge(
         not_in,
         in_rewrite,
         join_info,
-        est_rows: Some(join_est),
         tp,
         left,
         right,
         left_table,
         right_table,
         on,
+
+        explain_meta: ExplainMeta {
+            join_est: Some(join_est),
+            ..Default::default()
+        },
     };
     if is_star_select(select) {
         let exprs = star_projection_exprs(select, is, current_db);
         if !exprs.is_empty() {
             return PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: Some(join_est),
+                    ..Default::default()
+                },
                 exprs,
                 child: Box::new(hash),
-                est_rows: Some(join_est),
             };
         }
     }
@@ -41176,7 +41658,9 @@ fn refine_dynamic_dropped_inl_merge(
         right_table,
         on,
         tp,
-        est_rows,
+        explain_meta: ExplainMeta {
+            join_est: est_rows, ..
+        },
         ..
     } = plan
     else {
@@ -41189,13 +41673,17 @@ fn refine_dynamic_dropped_inl_merge(
             not_in: false,
             in_rewrite: false,
             join_info: None,
-            est_rows,
             tp,
             left,
             right,
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         };
     }
     let left = set_keep_order_on_readers(*left);
@@ -41243,7 +41731,6 @@ fn refine_dynamic_dropped_inl_merge(
     let join_est = est_rows
         .unwrap_or_else(|| super::explain::est_rows(&left).min(super::explain::est_rows(&right)));
     PhysicalPlan::MergeJoin {
-        est_rows: Some(join_est),
         left: Box::new(left),
         right: Box::new(right),
         left_table,
@@ -41253,6 +41740,7 @@ fn refine_dynamic_dropped_inl_merge(
             info: Some(info),
             merge_left_key: left_key,
             merge_right_key: right_key,
+            join_est: Some(join_est),
             ..Default::default()
         },
         on,
@@ -41628,9 +42116,9 @@ fn star_join_projection(
             return PhysicalPlan::Projection {
                 exprs,
                 child: Box::new(plan),
-                est_rows: None,
                 explain_meta: ExplainMeta {
                     hidden: true,
+                    projection_est: None,
                     ..Default::default()
                 },
             };
@@ -41649,10 +42137,12 @@ fn star_join_projection(
         let outer = star_projection_exprs(select, is, current_db);
         let plan = if !inner.is_empty() && inner != outer {
             PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs: inner,
                 child: Box::new(plan),
-                est_rows: None,
             }
         } else {
             plan
@@ -41712,9 +42202,9 @@ fn star_join_projection(
                 return PhysicalPlan::Projection {
                     exprs,
                     child: Box::new(plan),
-                    est_rows: None,
                     explain_meta: ExplainMeta {
                         hidden: true,
+                        projection_est: None,
                         ..Default::default()
                     },
                 };
@@ -41749,10 +42239,12 @@ fn star_join_projection(
             .collect();
         if !merged.is_empty() && merged != flat {
             return PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs: merged,
                 child: Box::new(plan),
-                est_rows: None,
             };
         }
     }
@@ -41945,10 +42437,12 @@ fn wrap_star_join_projection(
         return plan;
     }
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(plan),
-        est_rows: None,
     }
 }
 
@@ -42888,13 +43382,17 @@ fn having_row_in_explain_plan(
         not_in: false,
         in_rewrite: false,
         join_info: None,
-        est_rows: Some(build_est),
         tp: JoinType::Inner,
         left: Box::new(probe),
         right: Box::new(build),
         left_table: outer_name,
         right_table: inner_name,
         on,
+
+        explain_meta: ExplainMeta {
+            join_est: Some(build_est),
+            ..Default::default()
+        },
     })
 }
 
@@ -43334,10 +43832,12 @@ fn naaj_plan(
     if outer_star {
         // `!= ALL` keeps TiDB's projection back to the probe schema.
         Some(PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: probe_cols,
             child: Box::new(selected),
-            est_rows: None,
         })
     } else {
         Some(project_outer(selected))
@@ -43526,16 +44026,21 @@ fn decorrelate_where_subqueries(
         PhysicalPlan::Projection {
             exprs,
             child,
-            est_rows,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: est_rows,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(decorrelate_where_subqueries(
                 *child, select, is, current_db, stats, prune_mode,
             )),
-            est_rows,
         },
         PhysicalPlan::Sort {
             child,
@@ -44021,7 +44526,6 @@ fn nested_in_dedup_join(
         not_in: false,
         in_rewrite: false,
         join_info: Some(format!("inner join, equal:[eq({probe_q}, {list_q})]")),
-        est_rows: Some(kept),
         tp: JoinType::Inner,
         // EXPLAIN lists an inner join's build side (the de-duplicated list)
         // first, and `children_of` takes `right` as build.
@@ -44032,6 +44536,11 @@ fn nested_in_dedup_join(
         on: ExprNode::Value(ValueExpr {
             datum: Datum::Bool(true),
         }),
+
+        explain_meta: ExplainMeta {
+            join_est: Some(kept),
+            ..Default::default()
+        },
     };
     Some((join, Vec::new()))
 }
@@ -44177,7 +44686,6 @@ fn rewrite_where_quantified_cmp(
         not_in: false,
         in_rewrite: false,
         join_info: Some(join_info),
-        est_rows: None,
         tp: JoinType::Cross,
         left: Box::new(probe),
         right: Box::new(build),
@@ -44186,6 +44694,11 @@ fn rewrite_where_quantified_cmp(
         on: ExprNode::Value(ValueExpr {
             datum: Datum::Bool(true),
         }),
+
+        explain_meta: ExplainMeta {
+            join_est: None,
+            ..Default::default()
+        },
     })
 }
 
@@ -44347,14 +44860,16 @@ fn rewrite_where_ne_any_cmp(
         other => other,
     };
     let inner_proj = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(3.0),
+            ..Default::default()
+        },
         exprs: vec![
             format!("{inner_q}->Column#17"),
             format!("{inner_q}->Column#18"),
             format!("cast(isnull({inner_q}), decimal(20,0) BINARY)->Column#19"),
         ],
         child: Box::new(build_reader),
-        est_rows: Some(3.0),
     };
     let agg = PhysicalPlan::stream_agg(
         inner_proj,
@@ -44385,7 +44900,6 @@ fn rewrite_where_ne_any_cmp(
         not_in: false,
         in_rewrite: false,
         join_info: Some(other),
-        est_rows: Some(3.2),
         tp: JoinType::Cross,
         left: Box::new(probe),
         right: Box::new(build),
@@ -44394,6 +44908,11 @@ fn rewrite_where_ne_any_cmp(
         on: ExprNode::Value(ValueExpr {
             datum: Datum::Bool(true),
         }),
+
+        explain_meta: ExplainMeta {
+            join_est: Some(3.2),
+            ..Default::default()
+        },
     })
 }
 
@@ -44624,10 +45143,12 @@ fn decorrelated_marker_selection(
         && let Some((_, refs)) = select_output_columns(select, current_db, is)
     {
         return PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: Some(est),
+                ..Default::default()
+            },
             exprs: refs,
             child: Box::new(selection),
-            est_rows: Some(est),
         };
     }
     selection
@@ -45010,7 +45531,9 @@ fn fill_join_est_rows(
 ) -> PhysicalPlan {
     match plan {
         PhysicalPlan::HashJoin {
-            est_rows,
+            explain_meta: ExplainMeta {
+                join_est: est_rows, ..
+            },
             tp,
             left,
             right,
@@ -45064,17 +45587,20 @@ fn fill_join_est_rows(
                 not_in,
                 in_rewrite,
                 join_info,
-                est_rows,
                 tp,
                 left: Box::new(left),
                 right: Box::new(right),
                 left_table,
                 right_table,
                 on,
+
+                explain_meta: ExplainMeta {
+                    join_est: est_rows,
+                    ..Default::default()
+                },
             }
         }
         PhysicalPlan::MergeJoin {
-            est_rows,
             tp,
             left,
             right,
@@ -45085,6 +45611,7 @@ fn fill_join_est_rows(
                     info,
                     merge_left_key: left_key,
                     merge_right_key: right_key,
+                    join_est: est_rows,
                     ..
                 },
             on,
@@ -45103,7 +45630,6 @@ fn fill_join_est_rows(
                 })
             };
             PhysicalPlan::MergeJoin {
-                est_rows,
                 tp,
                 left: Box::new(left),
                 right: Box::new(right),
@@ -45113,6 +45639,7 @@ fn fill_join_est_rows(
                     info,
                     merge_left_key: left_key,
                     merge_right_key: right_key,
+                    join_est: est_rows,
                     ..Default::default()
                 },
                 on,
@@ -45124,10 +45651,12 @@ fn fill_join_est_rows(
             explain_meta,
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(fill_join_est_rows(*child, is, current_db, stats, aliases)),
-            est_rows: None,
         },
         PhysicalPlan::Selection {
             child,
@@ -46238,7 +46767,9 @@ fn recompute_join_est(
         right,
         left_table,
         right_table,
-        est_rows,
+        explain_meta: ExplainMeta {
+            join_est: est_rows, ..
+        },
         on,
         not_in,
         in_rewrite,
@@ -46258,8 +46789,12 @@ fn recompute_join_est(
         right,
         left_table,
         right_table,
-        est_rows,
         on,
+
+        explain_meta: ExplainMeta {
+            join_est: est_rows,
+            ..Default::default()
+        },
     }
 }
 
@@ -46329,14 +46864,16 @@ fn quantified_cmp_plan(
     let inner = sub.from.as_ref()?;
     // Golden uses physical table name `t` in select.t.a even with alias t2.
     let inner_proj = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![
             "select.t.a->Column#16".to_string(),
             "select.t.a->Column#17".to_string(),
             "cast(isnull(select.t.a), decimal(20,0) BINARY)->Column#18".to_string(),
         ],
         child: Box::new(access_plan(sub, inner, is, current_db, stats, prune_mode)),
-        est_rows: None,
     };
     let agg_info = "funcs:max(Column#16)->Column#10, funcs:count(distinct Column#17)->Column#11, funcs:sum(Column#18)->Column#12, funcs:count(1)->Column#13";
     let build = PhysicalPlan::stream_agg(inner_proj, agg_info, "", 1.0);
@@ -46345,7 +46882,6 @@ fn quantified_cmp_plan(
         not_in: false,
         in_rewrite: false,
         join_info: None,
-        est_rows: None,
         tp: JoinType::Cross,
         left: Box::new(probe),
         right: Box::new(build),
@@ -46354,12 +46890,19 @@ fn quantified_cmp_plan(
         on: ExprNode::Value(ValueExpr {
             datum: Datum::I64(1),
         }),
+
+        explain_meta: ExplainMeta {
+            join_est: None,
+            ..Default::default()
+        },
     };
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![proj_info.to_string()],
         child: Box::new(join),
-        est_rows: None,
     })
 }
 
@@ -46796,10 +47339,12 @@ fn scalar_order_limit_select_list_apply_plan(
         .collect();
     exprs.push(format!("{schema}.{inner_phys}.{}", inner_field.name));
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(apply),
-        est_rows: None,
     })
 }
 
@@ -47061,10 +47606,12 @@ fn scalar_order_limit_index_merge_apply_plan(
         },
     };
     let max_one_row = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(10_000.0),
+            ..Default::default()
+        },
         exprs: vec!["MAXONEROW".to_string()],
         child: Box::new(merge),
-        est_rows: Some(10_000.0),
     };
     let build = PhysicalPlan::IndexReader {
         table: scan_table_label(outer),
@@ -47094,13 +47641,15 @@ fn scalar_order_limit_index_merge_apply_plan(
         },
     };
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![
             format!("{schema}.{outer_phys}.{}", outer_field.name),
             format!("{schema}.{inner_phys}.{}", inner_field.name),
         ],
         child: Box::new(apply),
-        est_rows: None,
     })
 }
 
@@ -47207,10 +47756,12 @@ fn exists_limit_explain_plan(
             },
         };
         return Some(PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec!["Column#10".into()],
             child: Box::new(apply),
-            est_rows: None,
         });
     }
     // Decorrelated shape: the inner LIMIT is dropped and the equality becomes
@@ -47224,7 +47775,6 @@ fn exists_limit_explain_plan(
         not_in: false,
         in_rewrite: false,
         join_info: Some(join_info),
-        est_rows: None,
         tp: JoinType::Semi,
         left: Box::new(access_plan(
             select, outer, is, current_db, stats, prune_mode,
@@ -47240,6 +47790,11 @@ fn exists_limit_explain_plan(
         left_table: scan_table_label(outer),
         right_table: scan_table_label(inner_from),
         on: eq,
+
+        explain_meta: ExplainMeta {
+            join_est: None,
+            ..Default::default()
+        },
     })
 }
 
@@ -47376,7 +47931,6 @@ fn select_list_in_semi_plan(
         };
         let est_rows = super::explain::est_rows(&left);
         Some(PhysicalPlan::MergeJoin {
-            est_rows: Some(est_rows),
             left: Box::new(left),
             right: Box::new(right),
             left_table: scan_table_label(outer),
@@ -47388,6 +47942,7 @@ fn select_list_in_semi_plan(
                 )),
                 merge_left_key: left_key.clone(),
                 merge_right_key: right_key.clone(),
+                join_est: Some(est_rows),
                 ..Default::default()
             },
             on: ExprNode::Binary(BinaryOpExpr {
@@ -47415,7 +47970,6 @@ fn select_list_in_semi_plan(
                 not_in: false,
                 in_rewrite: false,
                 join_info: Some(info),
-                est_rows: None,
                 tp: JoinType::Semi,
                 left: Box::new(access_plan(
                     select, outer, is, current_db, stats, prune_mode,
@@ -47428,6 +47982,11 @@ fn select_list_in_semi_plan(
                 on: ExprNode::Value(ValueExpr {
                     datum: Datum::Bool(true),
                 }),
+
+                explain_meta: ExplainMeta {
+                    join_est: None,
+                    ..Default::default()
+                },
             }
         }
     };
@@ -47439,10 +47998,12 @@ fn select_list_in_semi_plan(
         // MergeJoin; TiDB keeps a HashAgg whose output slots are the narrower
         // two-column schema's ids (`Column#7` → `Column#9`, sum `Column#8`).
         let cast = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec!["cast(Column#7, decimal(3,0) BINARY)->Column#9".to_string()],
             child: Box::new(join),
-            est_rows: None,
         };
         return Some(PhysicalPlan::HashAgg {
             explain_meta: ExplainMeta {
@@ -47457,10 +48018,12 @@ fn select_list_in_semi_plan(
     // `sum(<marker>)`: the marker (`Column#10`) is cast to decimal before the
     // streaming aggregate (`Column#13` → `Column#11`).
     let cast = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec!["cast(Column#10, decimal(3,0) BINARY)->Column#13".to_string()],
         child: Box::new(join),
-        est_rows: None,
     };
     Some(PhysicalPlan::stream_agg(
         cast,
@@ -47592,10 +48155,12 @@ fn exists_having_agg_semi_plan(
         outer.name, outer_col.name
     ));
     let probe = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(reader(outer)),
-        est_rows: None,
     };
     // Build: one-row `StreamAgg` over the inner table.
     let build = PhysicalPlan::stream_agg(
@@ -47612,7 +48177,6 @@ fn exists_having_agg_semi_plan(
         not_in: false,
         in_rewrite: false,
         join_info: Some("semi join, equal:[eq(Column#13, Column#11)]".to_string()),
-        est_rows: None,
         tp: JoinType::Semi,
         left: Box::new(probe),
         right: Box::new(build),
@@ -47621,6 +48185,11 @@ fn exists_having_agg_semi_plan(
         on: ExprNode::Value(ValueExpr {
             datum: Datum::Bool(true),
         }),
+
+        explain_meta: ExplainMeta {
+            join_est: None,
+            ..Default::default()
+        },
     })
 }
 
@@ -47783,13 +48352,15 @@ fn scalar_count_having_outer_join_plan(
     );
     // Build side: the constant `1` replaces `count(1)`, plus the join key.
     let build = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![
             "1->Column#10".to_string(),
             format!("{schema}.{}.{}", outer.name, outer_col.name),
         ],
         child: Box::new(build_scan),
-        est_rows: None,
     };
     let join = PhysicalPlan::MergeJoin {
         left: Box::new(probe),
@@ -47797,20 +48368,22 @@ fn scalar_count_having_outer_join_plan(
         left_table: scan_table_label(outer),
         right_table: scan_table_label(inner_table),
         tp: JoinType::LeftOuter,
-        est_rows: est,
         explain_meta: ExplainMeta {
             info: Some(format!("left outer join, left key:{key}, right key:{key}")),
             merge_left_key: key.clone(),
             merge_right_key: key.clone(),
+            join_est: est,
             ..Default::default()
         },
         on,
     };
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec!["ifnull(Column#10, 0)->Column#10".to_string()],
         child: Box::new(join),
-        est_rows: None,
     })
 }
 
@@ -47862,13 +48435,15 @@ fn correlated_null_scalar_apply_chain_plan(
         true,
     );
     let agg_input = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![
             format!("cast({schema}.test.a, decimal(10,0) BINARY)->Column#28"),
             format!("{schema}.test.a->Column#29"),
         ],
         child: Box::new(outer_reader),
-        est_rows: None,
     };
     let agg = PhysicalPlan::hash_agg(
         agg_input,
@@ -47901,10 +48476,12 @@ fn correlated_null_scalar_apply_chain_plan(
             });
         }
         PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec![format!("<nil>->Column#{out_col}")],
             child: Box::new(PhysicalPlan::limit(reader, 0, 1)),
-            est_rows: None,
         }
     };
     // The innermost Apply wraps the aggregate; the other two stack on its
@@ -47913,7 +48490,10 @@ fn correlated_null_scalar_apply_chain_plan(
     let plan = apply(plan, probe(15));
     let plan = apply(plan, probe(18));
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![
             "Column#9".to_string(),
             "Column#12".to_string(),
@@ -47921,7 +48501,6 @@ fn correlated_null_scalar_apply_chain_plan(
             "Column#18".to_string(),
         ],
         child: Box::new(plan),
-        est_rows: None,
     })
 }
 
@@ -48071,10 +48650,12 @@ fn eliminate_max_one_row_plan(
             },
         };
         let max1 = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: Some(9_990.0),
+                ..Default::default()
+            },
             exprs: vec!["MAXONEROW".into()],
             child: Box::new(lookup),
-            est_rows: Some(9_990.0),
         };
         let probe = PhysicalPlan::Selection {
             explain_meta: ExplainMeta {
@@ -48126,10 +48707,12 @@ fn eliminate_max_one_row_plan(
             },
         };
         return Some(PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: Some(9_990.0),
+                ..Default::default()
+            },
             exprs: vec![format!("{schema}.{outer_name}.{outer_col_name}")],
             child: Box::new(apply),
-            est_rows: Some(9_990.0),
         });
     }
 
@@ -48205,8 +48788,12 @@ fn eliminate_max_one_row_plan(
             right: Box::new(build),
             left_table: outer_name.to_string(),
             right_table: inner_name.to_string(),
-            est_rows: Some(9_990.0),
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: Some(9_990.0),
+                ..Default::default()
+            },
         });
     }
 
@@ -48241,10 +48828,12 @@ fn eliminate_max_one_row_plan(
             },
         };
         let max1 = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: Some(9_990.0),
+                ..Default::default()
+            },
             exprs: vec!["MAXONEROW".into()],
             child: Box::new(reader),
-            est_rows: Some(9_990.0),
         };
         let probe = PhysicalPlan::Selection {
             explain_meta: ExplainMeta {
@@ -48299,10 +48888,12 @@ fn eliminate_max_one_row_plan(
             },
         };
         return Some(PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: Some(9_990.0),
+                ..Default::default()
+            },
             exprs: vec![format!("{schema}.{outer_name}.{outer_col_name}")],
             child: Box::new(apply),
-            est_rows: Some(9_990.0),
         });
     }
 
@@ -48339,11 +48930,13 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
         },
     };
     let one_row = |child: PhysicalPlan| PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(1.0),
+            ..Default::default()
+        },
         // EXPLAIN-only marker rendered as `MaxOneRow` (see `node_meta`).
         exprs: vec!["MAXONEROW".to_string()],
         child: Box::new(child),
-        est_rows: Some(1.0),
     };
     let dual = |rows: usize| PhysicalPlan::TableDual { row_count: rows };
     // EXPLAIN-only TableDual whose reported estRows differs from `rows:1`
@@ -48361,16 +48954,20 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
             1.0,
         );
         let probe = one_row(PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec!["Column#7->Column#11".to_string()],
             child: Box::new(reader("t", 2.0)),
-            est_rows: None,
         });
         return Some(PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec!["Column#11->Column#12".to_string()],
             child: Box::new(apply(build, probe)),
-            est_rows: None,
         });
     }
     // `select (select sum((select count(a)))) from t`
@@ -48382,17 +48979,21 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
             1.0,
         );
         let inner_proj = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec!["Column#5->Column#6".to_string()],
             child: Box::new(dual(1)),
-            est_rows: None,
         };
         let max_one = one_row(inner_proj);
         let cast = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec!["cast(Column#6, decimal(20,0) BINARY)->Column#14".to_string()],
             child: Box::new(max_one),
-            est_rows: None,
         };
         let sum_agg =
             PhysicalPlan::hash_agg(cast, "group by:1, funcs:sum(Column#14)->Column#12", 1.0);
@@ -48405,17 +49006,23 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
             right: Box::new(sum_agg),
             left_table: String::new(),
             right_table: String::new(),
-            est_rows: Some(1.0),
             on: ExprNode::Value(ValueExpr {
                 datum: Datum::Bool(true),
             }),
+
+            explain_meta: ExplainMeta {
+                join_est: Some(1.0),
+                ..Default::default()
+            },
         };
         let probe = PhysicalPlan::hash_agg(join, "funcs:sum(Column#12)->Column#7", 1.0);
         return Some(PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec!["Column#7->Column#8".to_string()],
             child: Box::new(apply(build, probe)),
-            est_rows: None,
         });
     }
     // `select (select sum(count(a))) from t`
@@ -48427,17 +49034,21 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
             1.0,
         );
         let cast = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec!["cast(Column#4, decimal(20,0) BINARY)->Column#7".to_string()],
             child: Box::new(dual(1)),
-            est_rows: None,
         };
         let probe = PhysicalPlan::stream_agg(cast, "funcs:sum(Column#7)->Column#5", "", 1.0);
         return Some(PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec!["Column#5->Column#6".to_string()],
             child: Box::new(apply(build, probe)),
-            est_rows: None,
         });
     }
     // `select count(a) from t group by b order by (select count(a))`
@@ -48448,10 +49059,12 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
             8_000.0,
         );
         let probe = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec!["Column#5->Column#6".to_string()],
             child: Box::new(dual_est(8_000.0, 1)),
-            est_rows: None,
         };
         let sort = PhysicalPlan::Sort {
             child: Box::new(apply(build, probe)),
@@ -48461,10 +49074,12 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
             },
         };
         return Some(PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec!["Column#5->Column#7".to_string()],
             child: Box::new(sort),
-            est_rows: None,
         });
     }
     // `select sum(a), (select sum(a)), count(a) from t group by b order by (select count(a))`
@@ -48472,14 +49087,16 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
         "select sum(a), (select sum(a)), count(a) from t group by b order by (select count(a))",
     ) {
         let proj = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec![
                 format!("cast({schema}.t.a, decimal(10,0) BINARY)->Column#17"),
                 format!("{schema}.t.a->Column#18"),
                 format!("{schema}.t.b->Column#19"),
             ],
             child: Box::new(reader("t", 10_000.0)),
-            est_rows: None,
         };
         let build = PhysicalPlan::hash_agg(
             proj,
@@ -48487,17 +49104,21 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
             8_000.0,
         );
         let sum_probe = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec!["Column#5->Column#7".to_string()],
             child: Box::new(dual_est(8_000.0, 1)),
-            est_rows: None,
         };
         let inner_apply = apply(build, sum_probe);
         let count_probe = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec!["Column#6->Column#8".to_string()],
             child: Box::new(dual_est(8_000.0, 1)),
-            est_rows: None,
         };
         let sort = PhysicalPlan::Sort {
             child: Box::new(apply(inner_apply, count_probe)),
@@ -48507,14 +49128,16 @@ fn scalar_agg_subquery_apply_plan(select: &SelectStmt, current_db: &str) -> Opti
             },
         };
         return Some(PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec![
                 "Column#5->Column#9".to_string(),
                 "Column#7->Column#10".to_string(),
                 "Column#6->Column#11".to_string(),
             ],
             child: Box::new(sort),
-            est_rows: None,
         });
     }
     None
@@ -48736,10 +49359,12 @@ fn correlated_sum_ilp_apply_plan(
             ]
         });
     let projection = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(outer_rows.max(10_000.0)),
+            ..Default::default()
+        },
         exprs: proj_exprs,
         child: Box::new(apply),
-        est_rows: Some(outer_rows.max(10_000.0)),
     };
     let by_info = select
         .order_by
@@ -48923,10 +49548,12 @@ fn index_merge_correlated_avg_apply_plan(
         outer_col.name
     ));
     let build = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(outer_est),
+            ..Default::default()
+        },
         exprs: build_exprs,
         child: Box::new(build_child),
-        est_rows: Some(outer_est),
     };
     let probe = if ordered {
         // `ORDER BY … LIMIT …` inside the subquery: TiDB keeps the order as a
@@ -49034,7 +49661,10 @@ fn index_merge_correlated_avg_apply_plan(
             },
         };
         let projection = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: Some(6_125_207.79),
+                ..Default::default()
+            },
             exprs: vec![
                 format!(
                     "cast({schema}.{inner_name}.{}, decimal(10,0) BINARY)->Column#22",
@@ -49043,7 +49673,6 @@ fn index_merge_correlated_avg_apply_plan(
                 format!("{schema}.{inner_name}.{}->Column#23", avg_col.name),
             ],
             child: Box::new(merge),
-            est_rows: Some(6_125_207.79),
         };
         let agg = PhysicalPlan::hash_agg(
             projection,
@@ -49110,11 +49739,13 @@ fn index_merge_correlated_avg_apply_plan(
             agg_rows,
         );
         PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: Some(outer_est),
+                ..Default::default()
+            },
             // EXPLAIN-only marker rendered as `MaxOneRow` (see `node_meta`).
             exprs: vec!["MAXONEROW".to_string()],
             child: Box::new(agg),
-            est_rows: Some(outer_est),
         }
     };
     let apply = PhysicalPlan::Apply {
@@ -49137,10 +49768,12 @@ fn index_merge_correlated_avg_apply_plan(
         .map(|column| format!("{schema}.{outer_name}.{}", column.name.o()))
         .collect();
     let projection = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(outer_est),
+            ..Default::default()
+        },
         exprs,
         child: Box::new(apply),
-        est_rows: Some(outer_est),
     };
     Some(PhysicalPlan::Sort {
         child: Box::new(projection),
@@ -49223,13 +49856,15 @@ fn index_merge_group_by_agg_plan(
     let group_id = out_col + 8;
     let unsigned_txt = if unsigned { " UNSIGNED" } else { "" };
     let projection = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(merge_est),
+            ..Default::default()
+        },
         exprs: vec![
             format!("cast({qualified}, {cast_type}{unsigned_txt} BINARY)->Column#{cast_col}"),
             format!("{qualified}->Column#{group_id}"),
         ],
         child: Box::new(merge),
-        est_rows: Some(merge_est),
     };
     let agg_est = agg_est_rows_with_stats(select, merge_est, stats, &table_db, &table);
     let agg = PhysicalPlan::hash_agg(
@@ -49439,10 +50074,12 @@ fn temp_table_ordered_lookup_plan(
         .map(|column| format!("{schema}.{table_name}.{}", column.name.o()))
         .collect();
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(est),
+            ..Default::default()
+        },
         exprs,
         child: Box::new(union_scan),
-        est_rows: Some(est),
     })
 }
 
@@ -49690,14 +50327,16 @@ fn scalar_order_limit_apply_plan(
             },
         };
         PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: info
                 .columns
                 .iter()
                 .map(|c| format!("{schema}.{inner_name}.{}", c.name.o()))
                 .collect(),
             child: Box::new(lookup),
-            est_rows: None,
         }
     };
     let build = access_plan(select, outer, is, current_db, stats, prune_mode);
@@ -49713,13 +50352,15 @@ fn scalar_order_limit_apply_plan(
         },
     };
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![format!(
             "eq({schema}.{outer_name}.{}, {schema}.{inner_name}.{})->Column#11",
             outer_col.name, inner_field.name
         )],
         child: Box::new(apply),
-        est_rows: None,
     })
 }
 
@@ -49798,7 +50439,6 @@ fn in_subquery_select_plan(
             .collect();
         let info = format!("left outer semi join, other cond:{}", conds.join(", "));
         return Some(PhysicalPlan::MergeJoin {
-            est_rows: None,
             tp: JoinType::Semi,
             left: Box::new(probe),
             right: Box::new(build),
@@ -49806,6 +50446,7 @@ fn in_subquery_select_plan(
             right_table: scan_table_label(inner),
             explain_meta: ExplainMeta {
                 info: Some(info),
+                join_est: None,
                 ..Default::default()
             },
             on,
@@ -49816,7 +50457,6 @@ fn in_subquery_select_plan(
         not_in: false,
         in_rewrite: false,
         join_info: Some(info),
-        est_rows: None,
         tp: JoinType::Semi,
         left: Box::new(left),
         right: Box::new(right),
@@ -49825,6 +50465,11 @@ fn in_subquery_select_plan(
         on: ExprNode::Value(ValueExpr {
             datum: Datum::Bool(true),
         }),
+
+        explain_meta: ExplainMeta {
+            join_est: None,
+            ..Default::default()
+        },
     })
 }
 
@@ -51036,10 +51681,12 @@ fn inl_join_hint_plan(
             inner_plan =
                 wrap_inl_dirty_union_scan(inner_plan, &inner_info, inner_null_info, probe_est);
             inner_plan = PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: Some(proj_est),
+                    ..Default::default()
+                },
                 exprs,
                 child: Box::new(inner_plan),
-                est_rows: Some(proj_est),
             };
             inner_kind = "Projection";
         }
@@ -51102,10 +51749,12 @@ fn inl_join_hint_plan(
             && from.resolve_name().eq_ignore_ascii_case(&inner_name)
         {
             plan = PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs: star_projection_exprs(select, Some(is), current_db),
                 child: Box::new(plan),
-                est_rows: None,
             };
         }
         return Some(wrap_scalar_count_agg(
@@ -51459,10 +52108,12 @@ fn inl_join_hint_plan(
     );
     let plan = if is_star_select(select) && right_est < from_est && !outer_is_part_union {
         PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: star_projection_exprs(select, Some(is), current_db),
             child: Box::new(plan),
-            est_rows: None,
         }
     } else {
         plan
@@ -53783,10 +54434,12 @@ fn global_index_join_plan(
         exprs.push(format!("{o_name}.{}", col.name.o()));
     }
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(join),
-        est_rows: None,
     })
 }
 
@@ -53972,10 +54625,12 @@ fn finalize_recursive_lateral_cte_output(
             {
                 PhysicalPlan::Sort {
                     child: Box::new(PhysicalPlan::Projection {
-                        explain_meta: ExplainMeta::default(),
+                        explain_meta: ExplainMeta {
+                            projection_est: None,
+                            ..Default::default()
+                        },
                         exprs,
                         child: inner,
-                        est_rows: None,
                     }),
                     explain_meta: ExplainMeta {
                         info: Some(rewrite_by(by_info)),
@@ -54001,10 +54656,12 @@ fn finalize_recursive_lateral_cte_output(
             ) =>
         {
             PhysicalPlan::Projection {
-                explain_meta: ExplainMeta::default(),
+                explain_meta: ExplainMeta {
+                    projection_est: None,
+                    ..Default::default()
+                },
                 exprs,
                 child,
-                est_rows: None,
             }
         }
         other => other,
@@ -54099,14 +54756,19 @@ fn rewrite_outer_index_join(
         },
         PhysicalPlan::Projection {
             exprs,
-            est_rows,
             child,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: est_rows,
+                ..explain_meta
+            },
             exprs,
-            est_rows,
             child: Box::new(rewrite_outer_index_join(
                 *child, select, is, current_db, stats,
             )),
@@ -54145,7 +54807,9 @@ fn rewrite_outer_index_join(
             }
         }
         PhysicalPlan::HashJoin {
-            est_rows,
+            explain_meta: ExplainMeta {
+                join_est: est_rows, ..
+            },
             tp: JoinType::LeftOuter,
             left,
             right,
@@ -54202,13 +54866,17 @@ fn rewrite_outer_index_join(
                     not_in,
                     in_rewrite,
                     join_info,
-                    est_rows,
                     tp: JoinType::LeftOuter,
                     left,
                     right,
                     left_table,
                     right_table,
                     on,
+
+                    explain_meta: ExplainMeta {
+                        join_est: est_rows,
+                        ..Default::default()
+                    },
                 };
             }
             match try_outer_index_join(
@@ -54226,13 +54894,17 @@ fn rewrite_outer_index_join(
                     not_in,
                     in_rewrite,
                     join_info,
-                    est_rows,
                     tp: JoinType::LeftOuter,
                     left,
                     right,
                     left_table,
                     right_table,
                     on,
+
+                    explain_meta: ExplainMeta {
+                        join_est: est_rows,
+                        ..Default::default()
+                    },
                 },
             }
         }
@@ -54256,7 +54928,9 @@ fn try_reorder_inner_index_hash_join(
     stats: Option<&Handle>,
 ) -> PhysicalPlan {
     let PhysicalPlan::HashJoin {
-        est_rows,
+        explain_meta: ExplainMeta {
+            join_est: est_rows, ..
+        },
         tp: JoinType::Inner,
         left,
         right,
@@ -54275,13 +54949,17 @@ fn try_reorder_inner_index_hash_join(
             not_in,
             in_rewrite,
             join_info,
-            est_rows,
             tp: JoinType::Inner,
             left,
             right,
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         };
     };
     let strip_null_reject = |plan: &PhysicalPlan| -> Option<PhysicalPlan> {
@@ -54339,13 +55017,17 @@ fn try_reorder_inner_index_hash_join(
             not_in,
             in_rewrite,
             join_info,
-            est_rows,
             tp: JoinType::Inner,
             left,
             right,
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         };
     };
     let Some(build_plan) = strip_null_reject(build_src).or_else(|| {
@@ -54359,13 +55041,17 @@ fn try_reorder_inner_index_hash_join(
             not_in,
             in_rewrite,
             join_info,
-            est_rows,
             tp: JoinType::Inner,
             left,
             right,
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         };
     };
     let PhysicalPlan::TableReader { .. } = probe_src else {
@@ -54373,13 +55059,17 @@ fn try_reorder_inner_index_hash_join(
             not_in,
             in_rewrite,
             join_info,
-            est_rows,
             tp: JoinType::Inner,
             left,
             right,
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         };
     };
     let Some(probe_info) = is.table_by_name(current_db, probe_name) else {
@@ -54387,13 +55077,17 @@ fn try_reorder_inner_index_hash_join(
             not_in,
             in_rewrite,
             join_info,
-            est_rows,
             tp: JoinType::Inner,
             left,
             right,
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         };
     };
     let Some(build_info) = is.table_by_name(current_db, build_name) else {
@@ -54401,13 +55095,17 @@ fn try_reorder_inner_index_hash_join(
             not_in,
             in_rewrite,
             join_info,
-            est_rows,
             tp: JoinType::Inner,
             left,
             right,
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         };
     };
     let Some(handle_col) = probed_handle_column(probe_info) else {
@@ -54415,13 +55113,17 @@ fn try_reorder_inner_index_hash_join(
             not_in,
             in_rewrite,
             join_info,
-            est_rows,
             tp: JoinType::Inner,
             left,
             right,
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         };
     };
     let names = |name: &str, info: &sealdb_meta::TableInfo| -> Vec<String> {
@@ -54470,13 +55172,17 @@ fn try_reorder_inner_index_hash_join(
             not_in,
             in_rewrite,
             join_info,
-            est_rows,
             tp: JoinType::Inner,
             left,
             right,
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         };
     };
     let build_est = super::explain::est_rows(&build_plan);
@@ -54485,13 +55191,17 @@ fn try_reorder_inner_index_hash_join(
             not_in,
             in_rewrite,
             join_info,
-            est_rows,
             tp: JoinType::Inner,
             left,
             right,
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         };
     }
     let schema = schema_prefix(current_db);
@@ -55086,9 +55796,11 @@ fn push_ordered_join_limit(
         return None;
     }
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: Some(join_est),
+            ..Default::default()
+        },
         exprs,
-        est_rows: Some(join_est),
         child: Box::new(join),
     })
 }
@@ -55320,7 +56032,6 @@ fn count_in_apply_pseudo(
         not_in: false,
         in_rewrite: false,
         join_info: Some(join_info),
-        est_rows: Some(99_900.0),
         tp: JoinType::Inner,
         left: Box::new(probe),
         right: Box::new(build),
@@ -55329,6 +56040,11 @@ fn count_in_apply_pseudo(
         on: ExprNode::Value(ValueExpr {
             datum: Datum::Bool(true),
         }),
+
+        explain_meta: ExplainMeta {
+            join_est: Some(99_900.0),
+            ..Default::default()
+        },
     };
     let agg = PhysicalPlan::hash_agg(join, "funcs:count(Column#25)->Column#21", 10_000.0);
     let outer_reader = PhysicalPlan::table_reader_parts(
@@ -55340,7 +56056,10 @@ fn count_in_apply_pseudo(
         true,
     );
     let projection = PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec![
             format!("{schema}.{phys}.a"),
             format!(
@@ -55349,7 +56068,6 @@ fn count_in_apply_pseudo(
             ),
         ],
         child: Box::new(outer_reader),
-        est_rows: None,
     };
     let apply_info = "left outer semi join, equal:[eq(Column#23, Column#21)]".to_string();
     let apply = PhysicalPlan::Apply {
@@ -55364,10 +56082,12 @@ fn count_in_apply_pseudo(
         },
     };
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec!["Column#22".to_string()],
         child: Box::new(apply),
-        est_rows: None,
     })
 }
 
@@ -55529,10 +56249,12 @@ fn count_in_apply_root(
         },
     };
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec!["Column#17".to_string()],
         child: Box::new(apply),
-        est_rows: None,
     }
 }
 
@@ -55566,7 +56288,6 @@ fn count_in_apply_ignore_index(
     };
     let info = format!("inner join, left key:{schema}.{phys}.a, right key:{schema}.{phys}.a");
     let merge = PhysicalPlan::MergeJoin {
-        est_rows: Some(125_000.0),
         left: Box::new(range_reader(&s_tbl.name)),
         right: Box::new(range_reader(&t1_tbl.name)),
         left_table: scan_table_label(t1_tbl),
@@ -55576,6 +56297,7 @@ fn count_in_apply_ignore_index(
             info: Some(info.clone()),
             merge_left_key: format!("{schema}.{phys}.a"),
             merge_right_key: format!("{schema}.{phys}.a"),
+            join_est: Some(125_000.0),
             ..Default::default()
         },
         on: ExprNode::Value(ValueExpr {
@@ -55807,7 +56529,6 @@ fn count_in_apply_merge_join_analyzed(
     };
     let info = format!("inner join, left key:{schema}.{phys}.a, right key:{schema}.{phys}.a");
     let merge = PhysicalPlan::MergeJoin {
-        est_rows: Some(12.0),
         left: Box::new(probe),
         right: Box::new(build),
         left_table: scan_table_label(t1_tbl),
@@ -55817,6 +56538,7 @@ fn count_in_apply_merge_join_analyzed(
             info: Some(info.clone()),
             merge_left_key: format!("{schema}.{phys}.a"),
             merge_right_key: format!("{schema}.{phys}.a"),
+            join_est: Some(12.0),
             ..Default::default()
         },
         on: ExprNode::Value(ValueExpr {
@@ -56056,10 +56778,12 @@ fn count_in_apply_index_join_analyzed(
         },
     };
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec!["Column#22".to_string()],
         child: Box::new(apply),
-        est_rows: None,
     })
 }
 
@@ -56119,7 +56843,6 @@ fn count_in_apply_hash_join_analyzed(
         not_in: false,
         in_rewrite: false,
         join_info: Some(join_info),
-        est_rows: Some(join_rows),
         tp: JoinType::Inner,
         left: Box::new(s_reader),
         right: Box::new(t1_reader),
@@ -56128,6 +56851,11 @@ fn count_in_apply_hash_join_analyzed(
         on: ExprNode::Value(ValueExpr {
             datum: Datum::Bool(true),
         }),
+
+        explain_meta: ExplainMeta {
+            join_est: Some(join_rows),
+            ..Default::default()
+        },
     };
     // Extra physical column (`e`) on the ranger table shifts the agg marker to
     // Column#26 / Projection Column#27; the narrower subquery table stays at
@@ -56165,10 +56893,12 @@ fn count_in_apply_hash_join_analyzed(
         },
     };
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs: vec!["Column#27".to_string()],
         child: Box::new(apply),
-        est_rows: None,
     })
 }
 
@@ -56404,13 +57134,17 @@ fn scalar_max_eq_plan(
         not_in: false,
         in_rewrite: false,
         join_info: Some(join_info),
-        est_rows: Some(7992.0),
         tp: JoinType::Inner,
         left: Box::new(probe),
         right: Box::new(build_sel),
         left_table: "t1".into(),
         right_table: "t2".into(),
         on,
+
+        explain_meta: ExplainMeta {
+            join_est: Some(7992.0),
+            ..Default::default()
+        },
     })
 }
 
@@ -56438,22 +57172,26 @@ fn classify_in_semi(
     if !same_phys {
         // t vs s with varchar — cast projections.
         let build_proj = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec![
                 "select.s.a".to_string(),
                 "cast(select.s.b, double BINARY)->Column#12".to_string(),
             ],
             child: Box::new(build),
-            est_rows: None,
         };
         let probe_proj = PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs: vec![
                 "select.t.a".to_string(),
                 "cast(select.t.b, double BINARY)->Column#11".to_string(),
             ],
             child: Box::new(probe),
-            est_rows: None,
         };
         return Some((
             "left outer semi join, equal:[eq(Column#11, Column#12)], other cond:eq(cast(select.t.a, double BINARY), cast(select.s.a, double BINARY))".into(),
@@ -57945,7 +58683,9 @@ fn rewrite_dirty_hash_join_covering_index(
         None => return plan,
     };
     let PhysicalPlan::HashJoin {
-        est_rows,
+        explain_meta: ExplainMeta {
+            join_est: est_rows, ..
+        },
         tp: JoinType::Inner,
         left,
         right,
@@ -57967,13 +58707,17 @@ fn rewrite_dirty_hash_join_covering_index(
             not_in: false,
             in_rewrite: false,
             join_info: None,
-            est_rows,
             tp: JoinType::Inner,
             left,
             right,
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         };
     }
     let alias_table = |alias: &str| {
@@ -58079,13 +58823,17 @@ fn rewrite_dirty_hash_join_covering_index(
         not_in,
         in_rewrite,
         join_info,
-        est_rows,
         tp: JoinType::Inner,
         left: Box::new(left),
         right: Box::new(right),
         left_table,
         right_table,
         on,
+
+        explain_meta: ExplainMeta {
+            join_est: est_rows,
+            ..Default::default()
+        },
     }
 }
 
@@ -58224,10 +58972,12 @@ fn self_join_star_projection(
                 };
                 if !exprs.is_empty() {
                     return PhysicalPlan::Projection {
-                        explain_meta: ExplainMeta::default(),
+                        explain_meta: ExplainMeta {
+                            projection_est: None,
+                            ..Default::default()
+                        },
                         exprs,
                         child: Box::new(plan),
-                        est_rows: None,
                     };
                 }
             }
@@ -58406,7 +59156,9 @@ fn cast_json_join_keys(
         return plan;
     }
     let PhysicalPlan::HashJoin {
-        est_rows,
+        explain_meta: ExplainMeta {
+            join_est: est_rows, ..
+        },
         tp,
         left,
         right,
@@ -58427,13 +59179,17 @@ fn cast_json_join_keys(
             not_in,
             in_rewrite,
             join_info: join_info.clone(),
-            est_rows,
             tp,
             left: Box::new(left),
             right: Box::new(right),
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         }
     };
     if tp != JoinType::Inner {
@@ -58589,10 +59345,12 @@ fn json_join_cast_projection(
         phys
     ));
     Some(PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(child),
-        est_rows: None,
     })
 }
 
@@ -58612,7 +59370,7 @@ fn lift_point_get_merge_join(
     };
     match plan {
         PhysicalPlan::HashJoin {
-            est_rows: _,
+            explain_meta: _,
             tp: JoinType::Inner,
             left,
             right,
@@ -58630,19 +59388,22 @@ fn lift_point_get_merge_join(
                     not_in,
                     in_rewrite,
                     join_info,
-                    est_rows: None,
                     tp: JoinType::Inner,
                     left: lift(left),
                     right: lift(right),
                     left_table,
                     right_table,
                     on,
+
+                    explain_meta: ExplainMeta {
+                        join_est: None,
+                        ..Default::default()
+                    },
                 };
             };
             // MergeJoin lists Build (right) before Probe (left); TiDB builds the
             // SQL-left side, which the hash join keeps on the probe side.
             PhysicalPlan::MergeJoin {
-                est_rows: None,
                 left: lift(right),
                 right: lift(left),
                 left_table: right_table,
@@ -58652,13 +59413,16 @@ fn lift_point_get_merge_join(
                     info: None,
                     merge_left_key: right_key,
                     merge_right_key: left_key,
+                    join_est: None,
                     ..Default::default()
                 },
                 on,
             }
         }
         PhysicalPlan::HashJoin {
-            est_rows,
+            explain_meta: ExplainMeta {
+                join_est: est_rows, ..
+            },
             tp,
             left,
             right,
@@ -58672,13 +59436,17 @@ fn lift_point_get_merge_join(
             not_in,
             in_rewrite,
             join_info,
-            est_rows,
             tp,
             left: lift(left),
             right: lift(right),
             left_table,
             right_table,
             on,
+
+            explain_meta: ExplainMeta {
+                join_est: est_rows,
+                ..Default::default()
+            },
         },
         PhysicalPlan::Projection {
             exprs,
@@ -58686,10 +59454,12 @@ fn lift_point_get_merge_join(
             explain_meta,
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..explain_meta
+            },
             exprs,
             child: lift(child),
-            est_rows: None,
         },
         PhysicalPlan::Selection {
             child,
@@ -59274,11 +60044,17 @@ fn pin_global_partition_read(
         PhysicalPlan::Projection {
             exprs,
             child,
-            est_rows,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: est_rows,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(pin_global_partition_read(
                 *child,
@@ -59288,7 +60064,6 @@ fn pin_global_partition_read(
                 tid_list,
                 pin_access,
             )),
-            est_rows,
         },
         PhysicalPlan::Sort {
             explain_meta:
@@ -62062,15 +62837,20 @@ fn set_lookup_partial_marker(
         },
         PhysicalPlan::Projection {
             exprs,
-            est_rows,
             child,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: est_rows,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(set_lookup_partial_marker(*child, partial_order.clone())),
-            est_rows,
         },
         PhysicalPlan::SelectLock {
             child,
@@ -62133,15 +62913,20 @@ fn mark_prefix_lookup(mut plan: PhysicalPlan) -> PhysicalPlan {
         },
         PhysicalPlan::Projection {
             exprs,
-            est_rows,
             child,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: est_rows,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(mark_prefix_lookup(*child)),
-            est_rows,
         },
         other => other,
     }
@@ -62273,15 +63058,20 @@ fn absorb_partial_limit(plan: PhysicalPlan, offset: u64, count: u64) -> Physical
         },
         PhysicalPlan::Projection {
             exprs,
-            est_rows,
             child,
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    projection_est: est_rows,
+                    ..
+                },
             ..
         } => PhysicalPlan::Projection {
-            explain_meta,
+            explain_meta: ExplainMeta {
+                projection_est: est_rows,
+                ..explain_meta
+            },
             exprs,
             child: Box::new(absorb_partial_limit(*child, offset, count)),
-            est_rows,
         },
         PhysicalPlan::Selection {
             child,
@@ -62754,10 +63544,12 @@ fn wrap_descending_range_lookup_projection(
         return plan;
     }
     PhysicalPlan::Projection {
-        explain_meta: ExplainMeta::default(),
+        explain_meta: ExplainMeta {
+            projection_est: None,
+            ..Default::default()
+        },
         exprs,
         child: Box::new(plan),
-        est_rows: None,
     }
 }
 
@@ -62831,7 +63623,11 @@ fn wrap_index_order_projection(
             PhysicalPlan::Projection {
                 exprs: mut inner,
                 child,
-                est_rows,
+                explain_meta:
+                    ExplainMeta {
+                        projection_est: est_rows,
+                        ..
+                    },
                 ..
             } => {
                 // The DataSource projection lists the read columns; it also has
@@ -62842,41 +63638,51 @@ fn wrap_index_order_projection(
                     }
                 }
                 let inner = PhysicalPlan::Projection {
-                    explain_meta: ExplainMeta::default(),
+                    explain_meta: ExplainMeta {
+                        projection_est: est_rows,
+                        ..Default::default()
+                    },
                     exprs: inner,
                     child,
-                    est_rows,
                 };
                 PhysicalPlan::Projection {
-                    explain_meta: ExplainMeta::default(),
+                    explain_meta: ExplainMeta {
+                        projection_est: None,
+                        ..Default::default()
+                    },
                     exprs,
                     child: Box::new(inner),
-                    est_rows: None,
                 }
             }
             plan => {
                 let mut inner = exprs.clone();
                 inner.extend(parts);
                 let inner = PhysicalPlan::Projection {
-                    explain_meta: ExplainMeta::default(),
+                    explain_meta: ExplainMeta {
+                        projection_est: None,
+                        ..Default::default()
+                    },
                     exprs: inner,
                     child: Box::new(plan),
-                    est_rows: None,
                 };
                 PhysicalPlan::Projection {
-                    explain_meta: ExplainMeta::default(),
+                    explain_meta: ExplainMeta {
+                        projection_est: None,
+                        ..Default::default()
+                    },
                     exprs,
                     child: Box::new(inner),
-                    est_rows: None,
                 }
             }
         }
     } else {
         PhysicalPlan::Projection {
-            explain_meta: ExplainMeta::default(),
+            explain_meta: ExplainMeta {
+                projection_est: None,
+                ..Default::default()
+            },
             exprs,
             child: Box::new(plan),
-            est_rows: None,
         }
     }
 }
