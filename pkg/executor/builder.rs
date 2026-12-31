@@ -38,6 +38,29 @@ use sealdb_types::FieldType;
 use sealdb_util::collate::CollateMode;
 use std::sync::Arc;
 
+/// Builds the subquery runner injected into Apply executors and scalar
+/// subquery evaluation contexts. Subquery planning stays in the builder layer
+/// instead of `join/apply.rs` calling `PlanBuilder` directly.
+pub(crate) fn subquery_runner() -> crate::join::apply::SubqueryRunner {
+    Arc::new(|stmt, domain, current_db, txn| {
+        let stats = domain.stats();
+        let plan = with_txn_dirty_tables(txn, || {
+            PlanBuilder::new().build_with_schema(
+                stmt,
+                Some(&domain.infoschema()),
+                current_db,
+                Some(stats.as_ref()),
+                sealdb_planner::PartitionPruneMode::Dynamic,
+            )
+        })?;
+        let exec =
+            ExecutorBuilder::build(&plan, stmt, Arc::clone(domain), current_db, Arc::clone(txn))?;
+        // Fresh CTE share per outer row — correlated recursive CTEs must not
+        // reuse a prior row's materialization under the same CTE name.
+        crate::cte::with_isolated_shared_ctes(|| ExecutorBuilder::run(exec))
+    })
+}
+
 pub struct ExecutorBuilder;
 
 impl ExecutorBuilder {
@@ -287,6 +310,7 @@ impl ExecutorBuilder {
                         current_db.to_string(),
                         txn,
                         select.from.as_ref().map(|table| table.name.clone()),
+                        subquery_runner(),
                     ));
                 }
                 Ok(Box::new(exec))
@@ -442,6 +466,7 @@ impl ExecutorBuilder {
                         current_db.to_string(),
                         txn,
                         outer_table,
+                        subquery_runner(),
                     ));
                 }
                 Ok(Box::new(exec))
@@ -1650,6 +1675,7 @@ impl ExecutorBuilder {
                         domain,
                         current_db.to_string(),
                         txn,
+                        subquery_runner(),
                     )));
                 }
                 Ok(Box::new(NestedLoopApplyExec::new(
@@ -1666,6 +1692,7 @@ impl ExecutorBuilder {
                     txn,
                     select.from.as_ref().map(|t| t.name.clone()),
                     select.with.clone(),
+                    subquery_runner(),
                 )))
             }
             PhysicalPlan::IndexJoin { outer, .. } => {
@@ -3535,6 +3562,7 @@ fn distinct_exec_for_select(
             current_db.to_string(),
             txn,
             select.from.as_ref().map(|table| table.name.clone()),
+            subquery_runner(),
         ));
     }
     Ok(Box::new(exec))
@@ -7579,6 +7607,7 @@ fn agg_subquery_ctx(
         current_db.to_string(),
         txn,
         select.from.as_ref().map(|table| table.name.clone()),
+        subquery_runner(),
     ))
 }
 

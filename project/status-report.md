@@ -1,6 +1,6 @@
 # 整体进展报告（Status Report）
 
-> 生成时间：2026-12-31 (+08:00)
+> 生成时间：2027-01-01 (+08:00)
 > 事实来源：`project/regression/manifest.json`（suite 状态）、`project/parity/status.json`（包级对齐）、`git log`
 > 规范：[testing.md](./testing.md) · [parity-discipline.md](./parity-discipline.md) · [progress.md](./progress.md)
 
@@ -10,7 +10,9 @@
 
 - **语料规模**：TiDB v8.5.8 集成测试语料已导入 **255** 个 suite。
 - **已绿**：**246 个（96.5%）**——R1 4 / R2 22 / R3 48 / R4 13 / R5 12 / R6 35 / R7 110 / D 2。
-- **本轮**：推进审计修复路线 §5.4 第 4 步 AU-020（部分，ADR-0020）——元数据增量持久化：`Mutator` 新增持久化基线 `persisted` 与 `pending_changes()`/`commit_changes()`，`load_encoded` 建立基线，`Domain::persist_meta` 在文件锁内只对与基线不同的键执行 `set`/`delete`，仅在 KV 事务提交成功后推进基线（失败保留差量可重试）；新增 `test_pending_changes_only_include_deltas`；`sealdb-meta` 12/12、`sealdb-domain` 11/11、全 workspace 单测、memory 255/255、fmt/clippy/audit_gate 通过；AU-020 追加部分修复说明并保持 `open`。
+- **本轮**：推进审计修复路线 §5.4 第 3 步 AU-016（部分）——Apply 子查询计划注入解耦：`join/apply.rs` 移除 `sealdb_planner::PlanBuilder`/`ExecutorBuilder`/`with_isolated_shared_ctes` 直接依赖，新增 `SubqueryRunner` 由 `builder::subquery_runner()` 注入 `NestedLoopApplyExec`/`LateralApplyExec`/`SubqueryEvalCtx`（覆盖 Projection/TopN/Aggregate/Distinct/scalar subquery 与 `insert.rs`/`show.rs` 入口），`run_result_set` 只负责缓存键与调用 runner；新增 `test_apply_uses_injected_subquery_runner`；全 workspace 单测、memory 255/255、fmt/clippy/audit_gate 通过；AU-016 追加部分修复说明并保持 `open`。
+- **前轮**：推进审计修复路线 §5.4 第 3 步 AU-014/AU-030（部分）——IndexMerge 普通 union/intersection 路径流式回表（`MergeProbeStream` 按 1,024 行分批回表/过滤，有序/limit/`table_range` 保持物化语义）与 HashJoin spill 多轮递归分区（`MAX_HASH_JOIN_SPILL_ROUNDS=4`，无进展/达上限回落 `probe_join`）；新增 IndexMerge 跨 batch 与重复键递归 spill 单测；全 workspace 单测、memory 255/255、fmt/clippy/audit_gate 通过；AU-014/AU-030 追加部分修复说明并保持 `open`。
+- **前轮**：推进审计修复路线 §5.4 第 4 步 AU-020（部分，ADR-0020）——元数据增量持久化：`Mutator` 新增持久化基线 `persisted` 与 `pending_changes()`/`commit_changes()`，`load_encoded` 建立基线，`Domain::persist_meta` 在文件锁内只对与基线不同的键执行 `set`/`delete`，仅在 KV 事务提交成功后推进基线（失败保留差量可重试）；新增 `test_pending_changes_only_include_deltas`；`sealdb-meta` 12/12、`sealdb-domain` 11/11、全 workspace 单测、memory 255/255、fmt/clippy/audit_gate 通过；AU-020 追加部分修复说明并保持 `open`。
 - **前轮**：推进审计修复路线 §5.4 第 4 步 AU-020（部分，ADR-0019）——`Domain.inner` 由 `Mutex<Inner>` 改为 `RwLock<Inner>`，`infoschema()`/`schema_snap()`/`ddl_jobs()`/`peek_*`/`check_sequence()` 共享读锁，DDL/allocator/事务写入独占写锁；`Domain::execute_ddl` 失败时将 `Cancelled` job 持久化到 `DDLJobs`（autocommit 立即写，显式事务沿用 `defer_persist`；保留 TiDB 多对象 DROP 部分执行语义，不回滚整份 meta 快照）；新增并发读写与失败作业持久化单测；`sealdb-domain` 11/11、全 workspace 单测、memory 255/255、fmt/clippy/audit_gate 通过；AU-020 追加部分修复说明并保持 `open`。
 - **前轮**：推进审计修复路线 §5.4 第 4 步 AU-025（部分，ADR-0018）——解析器显式 `ParseContext` 与演进路线：`lower.rs` 移除 2 块 16 个 `thread_local!` 静态状态（另删除无消费者的 `PENDING_CREATE_CHECKS`），以 `ParseContext` 承载 15 个活跃槽位并在改写/降级调用链显式传递；`Parser::parse_sql_with_context`/`parse_one_stmt_with_context` 与会话 `execute_all`/预编译 `EXECUTE` 路径显式持有上下文，`Session.pending_admin_op` 承接 `ADMIN` 解析结果；新增 `test_parse_context_isolates_pending_state` 隔离单测；ADR-0018 记录阶段 2 结构化前处理与阶段 3 dialect/grammar 评估路线；`sealdb-parser` 93/93、全 workspace 单测、memory 255/255、fmt/clippy/audit_gate 通过；AU-025 追加部分修复说明保持 `partial`。
 - **前轮**：推进审计修复路线 §5.4 第 4 步 AU-021（部分，ADR-0017）——`ALTER TABLE ALGORITHM` 严格解析：新增 `resolve_alter_algorithm_warnings` 复刻 TiDB `ResolveAlterTableSpec`（最后 `ALGORITHM` 生效；`AddIndex`/`AddForeignKey`/`AddCheck` 仅 `INPLACE`、其余仅 `INSTANT`；可升级时 1846 warning 汇总到 `SHOW WARNINGS`，无法满足如 `ADD INDEX … ALGORITHM=INSTANT` 返回 1846 error 且优先于 1146；`LOCK` 维持 TiDB 忽略）；新增 `ERR_ALTER_OPERATION_NOT_SUPPORTED_REASON`；补 `sealdb-ddl`/`sealdb-session` 单测；fmt/clippy/workspace 单测/memory 255/255/audit_gate 通过。

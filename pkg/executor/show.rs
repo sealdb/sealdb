@@ -93,6 +93,7 @@ impl ShowExec {
                 self.current_db.clone(),
                 txn,
                 None,
+                crate::builder::subquery_runner(),
             );
             for row in self.rows.drain(..) {
                 let datum =

@@ -447,6 +447,7 @@ impl InsertExec {
                 self.current_db.clone(),
                 Arc::clone(&self.txn),
                 Some(table.clone()),
+                crate::builder::subquery_runner(),
             );
             for (i, row) in self.stmt.rows.iter().enumerate() {
                 let (values, rowid) = sealdb_expression::with_insert_value_eval(|| {
@@ -675,6 +676,7 @@ impl InsertExec {
             self.current_db.clone(),
             Arc::clone(&self.txn),
             Some(info.name.o().to_string()),
+            crate::builder::subquery_runner(),
         );
         for (
             row_no,

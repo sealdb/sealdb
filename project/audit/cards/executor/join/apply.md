@@ -66,3 +66,9 @@
 - **清理**：删除 `eval_scalar_subquery` 内 2 处 `SEALDB_DEBUG_SUBQ` 热路径 env 读取与 stderr 调试；文件头注释更新为“chunk 流式 + 残余缺口”。
 - **测试**：新增 `test_apply_streams_outer_chunks`（2 行 + 1 行两 chunk 立即输出）、`test_apply_filters_out_all_rows_returns_none`、`test_lateral_apply_streams_outer_chunks`；`cargo test -p sealdb-executor join::apply::` 3/3、全 workspace 单测、`./tests/integrationtest/run-tests.sh -s memory`（`PASS: memory=255 tikv=0 skipped=0`）、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `audit_gate.py` 通过。
 - **仍为 open 的残余**：默认单线程 + 行为型 env `SEALDB_APPLY_CONCURRENCY`（无持久 worker 池、未接 `tidb_executor_concurrency`、worker 线程 TLS 上下文需显式传递）；执行层 `PlanBuilder` 反向依赖；子查询 JOIN/派生表 flatten 边界。
+
+## 7. 复核更新（2027-01-01，AU-016 子查询计划注入解耦）
+
+- **解耦**：删除 `apply.rs` 的 `use sealdb_planner::PlanBuilder;`、`use crate::builder::ExecutorBuilder;` 与 `use crate::cte::with_isolated_shared_ctes;`；新增 `pub(crate) type SubqueryRunner = Arc<dyn Fn(&Statement, &Arc<Domain>, &str, &Arc<TxnHandle>) -> Result<QueryResult> + Send + Sync>`，由 `ExecutorBuilder` 构造（`builder::subquery_runner()`）并在构造 `NestedLoopApplyExec`/`LateralApplyExec`/`SubqueryEvalCtx`（scalar subquery 投影/聚合/INSERT/SHOW）时显式注入；`ApplyCtx` 携带 runner，`run_result_set` 仅负责恢复 SQL 缓存键与调用注入的 runner，子查询的 `PlanBuilder::build_with_schema`、`ExecutorBuilder::build` 与 `with_isolated_shared_ctes` 全部留在 `pkg/executor/builder.rs`。
+- **测试**：新增 `test_apply_uses_injected_subquery_runner`，以自定义 runner 断言 Apply 确实调用注入实现并遵循未相关子查询跨外行缓存语义。
+- **仍为 open 的残余**：默认单线程 + 行为型 env `SEALDB_APPLY_CONCURRENCY`（无持久 worker 池、未接 `tidb_executor_concurrency`、worker 线程 TLS 上下文需显式传递）；子查询 JOIN 不支持/派生表 flatten 为 CTE；`cte.rs` 仍直接调用 `PlanBuilder`。

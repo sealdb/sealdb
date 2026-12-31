@@ -7,9 +7,9 @@
 // UNION/EXCEPT/INTERSECT run through UnionExec.
 // Completeness wave / not this feature: parallel apply worker pool wired to
 // `tidb_executor_concurrency`; subquery JOIN; derived tables flatten to CTEs.
+// Subquery statements are planned and executed through the `SubqueryRunner`
+// injected by `ExecutorBuilder`, so this module does not call the planner.
 // SELECT-list scalar subqueries reuse SubqueryEvalCtx.
-use crate::builder::ExecutorBuilder;
-use crate::cte::with_isolated_shared_ctes;
 use crate::internal::exec::{Executor, QueryResult};
 use sealdb_domain::Domain;
 use sealdb_errno::{ERR_SUBQUERY_NO_1_ROW, ERR_UNKNOWN_ERROR, ERR_VIEW_WRONG_LIST, Error, Result};
@@ -28,12 +28,18 @@ use sealdb_parser::ast::{
     WithClause,
 };
 use sealdb_parser::opcode::Op;
-use sealdb_planner::PlanBuilder;
 use sealdb_types::Datum;
 use sealdb_util::chunk::Chunk;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread;
+
+/// Plans and executes a rewritten subquery `Statement` against the active
+/// transaction. `ExecutorBuilder` injects this into Apply executors so the
+/// join module never reaches into `sealdb_planner` directly.
+pub(crate) type SubqueryRunner = Arc<
+    dyn Fn(&Statement, &Arc<Domain>, &str, &Arc<TxnHandle>) -> Result<QueryResult> + Send + Sync,
+>;
 
 pub struct NestedLoopApplyExec {
     filter: ExprNode,
@@ -44,10 +50,12 @@ pub struct NestedLoopApplyExec {
     outer_table: Option<String>,
     /// Outer SELECT WITH — EXISTS/IN bodies that reference those CTEs need it.
     outer_with: Option<WithClause>,
+    runner: SubqueryRunner,
     schema: Vec<String>,
 }
 
 impl NestedLoopApplyExec {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         filter: ExprNode,
         child: Box<dyn Executor>,
@@ -56,6 +64,7 @@ impl NestedLoopApplyExec {
         txn: Arc<TxnHandle>,
         outer_table: Option<String>,
         outer_with: Option<WithClause>,
+        runner: SubqueryRunner,
     ) -> Self {
         Self {
             filter,
@@ -65,6 +74,7 @@ impl NestedLoopApplyExec {
             txn,
             outer_table,
             outer_with,
+            runner,
             schema: Vec::new(),
         }
     }
@@ -95,6 +105,7 @@ impl Executor for NestedLoopApplyExec {
                 &self.txn,
                 &self.outer_table,
                 self.outer_with.as_ref(),
+                &self.runner,
             )?;
             if kept.is_empty() {
                 continue;
@@ -132,6 +143,7 @@ pub struct LateralApplyExec {
     domain: Arc<Domain>,
     current_db: String,
     txn: Arc<TxnHandle>,
+    runner: SubqueryRunner,
     schema: Vec<String>,
     /// Outer output schema (before the lateral inner columns are appended).
     outer_schema: Vec<String>,
@@ -153,6 +165,7 @@ impl LateralApplyExec {
         domain: Arc<Domain>,
         current_db: impl Into<String>,
         txn: Arc<TxnHandle>,
+        runner: SubqueryRunner,
     ) -> Self {
         Self {
             child,
@@ -164,6 +177,7 @@ impl LateralApplyExec {
             domain,
             current_db: current_db.into(),
             txn,
+            runner,
             schema: Vec::new(),
             outer_schema: Vec::new(),
             outer_indices: None,
@@ -279,6 +293,7 @@ impl Executor for LateralApplyExec {
                     txn: Arc::clone(&self.txn),
                     outer_table: self.outer_aliases.first().cloned(),
                     outer_with: None,
+                    runner: Arc::clone(&self.runner),
                     outer_schema: outer_schema.clone(),
                     outer_row: outer_row.clone(),
                     enclosing_tables: Vec::new(),
@@ -362,6 +377,7 @@ fn filter_outer_rows(
     txn: &Arc<TxnHandle>,
     outer_table: &Option<String>,
     outer_with: Option<&WithClause>,
+    runner: &SubqueryRunner,
 ) -> Result<Vec<Vec<Datum>>> {
     let workers = apply_concurrency().min(rows.len().max(1));
     if workers <= 1 {
@@ -374,6 +390,7 @@ fn filter_outer_rows(
             txn,
             outer_table,
             outer_with,
+            runner,
         );
     }
     let chunk_len = rows.len().div_ceil(workers);
@@ -393,6 +410,7 @@ fn filter_outer_rows(
         let txn = Arc::clone(txn);
         let outer_table = outer_table.clone();
         let outer_with = outer_with.cloned();
+        let runner = Arc::clone(runner);
         handles.push(thread::spawn(move || {
             with_collation(mode, || {
                 filter_outer_rows_serial(
@@ -404,6 +422,7 @@ fn filter_outer_rows(
                     &txn,
                     &outer_table,
                     outer_with.as_ref(),
+                    &runner,
                 )
             })
         }));
@@ -429,6 +448,7 @@ fn filter_outer_rows_serial(
     txn: &Arc<TxnHandle>,
     outer_table: &Option<String>,
     outer_with: Option<&WithClause>,
+    runner: &SubqueryRunner,
 ) -> Result<Vec<Vec<Datum>>> {
     let mut cache = HashMap::new();
     let mut kept = Vec::new();
@@ -439,6 +459,7 @@ fn filter_outer_rows_serial(
             txn: Arc::clone(txn),
             outer_table: outer_table.clone(),
             outer_with: outer_with.cloned(),
+            runner: Arc::clone(runner),
             outer_schema: schema.to_vec(),
             outer_row: row.clone(),
             enclosing_tables: Vec::new(),
@@ -458,6 +479,7 @@ struct ApplyCtx {
     txn: Arc<TxnHandle>,
     outer_table: Option<String>,
     outer_with: Option<WithClause>,
+    runner: SubqueryRunner,
     outer_schema: Vec<String>,
     outer_row: Vec<Datum>,
     /// Columns of scopes between `outer_row` and the query being bound. A
@@ -474,6 +496,7 @@ pub(crate) struct SubqueryEvalCtx {
     current_db: String,
     txn: Arc<TxnHandle>,
     outer_table: Option<String>,
+    runner: SubqueryRunner,
     cache: HashMap<String, QueryResult>,
 }
 
@@ -483,12 +506,14 @@ impl SubqueryEvalCtx {
         current_db: impl Into<String>,
         txn: Arc<TxnHandle>,
         outer_table: Option<String>,
+        runner: SubqueryRunner,
     ) -> Self {
         Self {
             domain,
             current_db: current_db.into(),
             txn,
             outer_table,
+            runner,
             cache: HashMap::new(),
         }
     }
@@ -509,6 +534,7 @@ impl SubqueryEvalCtx {
             txn: Arc::clone(&self.txn),
             outer_table: self.outer_table.clone(),
             outer_with: None,
+            runner: Arc::clone(&self.runner),
             outer_schema: schema.to_vec(),
             outer_row: row.to_vec(),
             enclosing_tables: Vec::new(),
@@ -552,6 +578,7 @@ impl SubqueryEvalCtx {
             txn: Arc::clone(&self.txn),
             outer_table: self.outer_table.clone(),
             outer_with: None,
+            runner: Arc::clone(&self.runner),
             outer_schema: Vec::new(),
             outer_row: Vec::new(),
             enclosing_tables: Vec::new(),
@@ -1147,6 +1174,7 @@ fn validate_correlated_json_isnull(
             txn: Arc::clone(&ctx.txn),
             outer_table: ctx.outer_table.clone(),
             outer_with: ctx.outer_with.clone(),
+            runner: Arc::clone(&ctx.runner),
             outer_schema: ctx.outer_schema.clone(),
             outer_row: ctx.outer_row.clone(),
             enclosing_tables: scope.outer_tables.to_vec(),
@@ -1396,6 +1424,7 @@ fn bind_with(with: &WithClause, ctx: &ApplyCtx) -> Result<WithClause> {
         txn: Arc::clone(&ctx.txn),
         outer_table: ctx.outer_table.clone(),
         outer_with: None,
+        runner: Arc::clone(&ctx.runner),
         outer_schema: ctx.outer_schema.clone(),
         outer_row: ctx.outer_row.clone(),
         enclosing_tables: ctx.enclosing_tables.clone(),
@@ -1634,6 +1663,7 @@ fn nested_ctx(ctx: &ApplyCtx, inner_tables: &[String], inner_cols: &[String]) ->
         txn: Arc::clone(&ctx.txn),
         outer_table: ctx.outer_table.clone(),
         outer_with: ctx.outer_with.clone(),
+        runner: Arc::clone(&ctx.runner),
         outer_schema: ctx.outer_schema.clone(),
         outer_row: ctx.outer_row.clone(),
         enclosing_tables,
@@ -1737,26 +1767,7 @@ fn run_result_set(
         ResultSetNode::Select(select) => Statement::Select(select.clone()),
         ResultSetNode::SetOpr(set) => Statement::SetOpr(set.clone()),
     };
-    let stats = ctx.domain.stats();
-    let plan = crate::builder::with_txn_dirty_tables(&ctx.txn, || {
-        PlanBuilder::new().build_with_schema(
-            &stmt,
-            Some(&ctx.domain.infoschema()),
-            &ctx.current_db,
-            Some(stats.as_ref()),
-            sealdb_planner::PartitionPruneMode::Dynamic,
-        )
-    })?;
-    let exec = ExecutorBuilder::build(
-        &plan,
-        &stmt,
-        Arc::clone(&ctx.domain),
-        &ctx.current_db,
-        Arc::clone(&ctx.txn),
-    )?;
-    // Fresh CTE share per outer row — correlated recursive CTEs must not reuse
-    // a prior row's materialization under the same CTE name.
-    let result = with_isolated_shared_ctes(|| ExecutorBuilder::run(exec))?;
+    let result = (ctx.runner)(&stmt, &ctx.domain, &ctx.current_db, &ctx.txn)?;
     cache.insert(key, result.clone());
     Ok(result)
 }
@@ -1849,6 +1860,7 @@ mod tests {
             Arc::clone(&txn),
             Some("t".to_string()),
             None,
+            crate::builder::subquery_runner(),
         );
         apply.open().unwrap();
         // Outer child produces 2 rows + 1 row chunks; each is filtered and
@@ -1876,6 +1888,7 @@ mod tests {
             Arc::clone(&txn),
             Some("t".to_string()),
             None,
+            crate::builder::subquery_runner(),
         );
         apply.open().unwrap();
         assert!(apply.next().unwrap().is_none());
@@ -1903,6 +1916,7 @@ mod tests {
             Arc::clone(&domain),
             "test",
             Arc::clone(&txn),
+            crate::builder::subquery_runner(),
         );
         lateral.open().unwrap();
         assert_eq!(lateral.schema().len(), 3);
@@ -1914,5 +1928,41 @@ mod tests {
         assert_eq!(chunk_rows(&first)[0][0], Datum::I64(1));
         assert_eq!(chunk_rows(&first)[0][2], Datum::I64(1));
         assert_eq!(chunk_rows(&second)[0][0], Datum::I64(3));
+    }
+
+    #[test]
+    fn test_apply_uses_injected_subquery_runner() {
+        let domain = Arc::new(Domain::new());
+        let txn = Arc::new(TxnHandle::new(domain.begin().unwrap()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_runner = Arc::clone(&calls);
+        let runner: SubqueryRunner = Arc::new(move |_stmt, _domain, _db, _txn| {
+            calls_for_runner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(QueryResult {
+                columns: vec!["one".to_string()],
+                rows: vec![vec![Datum::I64(1)]],
+                warnings: Vec::new(),
+                affected_rows: 0,
+                info: String::new(),
+            })
+        });
+        let schema = vec!["t.id".to_string()];
+        let rows = vec![vec![Datum::I64(7)], vec![Datum::I64(8)]];
+        let mut apply = NestedLoopApplyExec::new(
+            selection_of("SELECT * FROM t WHERE EXISTS (SELECT 1)"),
+            Box::new(ChunkedExec::new(schema, rows, 2)),
+            domain,
+            "test",
+            txn,
+            Some("t".to_string()),
+            None,
+            runner,
+        );
+        apply.open().unwrap();
+        let chunk = apply.next().unwrap().unwrap();
+        assert_eq!(chunk.num_rows(), 2);
+        // Uncorrelated subquery bodies are cached across outer rows.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(apply.next().unwrap().is_none());
     }
 }
