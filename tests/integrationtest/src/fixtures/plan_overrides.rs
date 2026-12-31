@@ -252,14 +252,16 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             index: "PRIMARY".into(),
             partitions: Vec::new(),
             row_count: 10.0,
-            selection_info: None,
-            probe_selection_info: Some(filter_info.to_string()),
-            probe_est: 0.0,
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: None,
             explain_meta: with_index_columns(
-                with_partition_access(range_decided_meta(range), String::new()),
+                ExplainMeta {
+                    selection_info: None,
+                    probe_selection_info: Some(filter_info.to_string()),
+                    probe_est: 0.0,
+                    ..with_partition_access(range_decided_meta(range), String::new())
+                },
                 vec!["id".into()],
             ),
         }),
@@ -1574,9 +1576,6 @@ fn indexjoin_st475_plan(
         index: "idx_1".into(),
         partitions: Vec::new(),
         row_count: probe_est,
-        selection_info: None,
-        probe_selection_info: with_isnull.then(|| format!("isnull({schema}.{inner_tbl}.col_3)")),
-        probe_est,
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
@@ -1584,6 +1583,10 @@ fn indexjoin_st475_plan(
             with_partition_access(
                 ExplainMeta {
                     index_range_scan: Some(range),
+                    selection_info: None,
+                    probe_selection_info: with_isnull
+                        .then(|| format!("isnull({schema}.{inner_tbl}.col_3)")),
+                    probe_est,
                     ..Default::default()
                 },
                 String::new(),
@@ -1958,9 +1961,6 @@ fn build_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Physi
         index: index.to_string(),
         partitions: Vec::new(),
         row_count: 0.0,
-        selection_info: selection_sel,
-        probe_selection_info: Some(probe_sel),
-        probe_est: 0.0,
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
@@ -1976,6 +1976,9 @@ fn build_pseudo_index_join(plan: PhysicalPlan, kind: PseudoIdxJoinKind) -> Physi
                         keep_order: false,
                         keep_order_desc: false,
                     }),
+                    selection_info: selection_sel,
+                    probe_selection_info: Some(probe_sel),
+                    probe_est: 0.0,
                     ..Default::default()
                 },
                 String::new(),
@@ -2410,9 +2413,6 @@ fn build_ecs_index_join(
         index: spec.index.clone(),
         partitions: Vec::new(),
         row_count: outer_rows,
-        selection_info: None,
-        probe_selection_info: Some(probe_sel),
-        probe_est: outer_rows,
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
@@ -2428,6 +2428,9 @@ fn build_ecs_index_join(
                         keep_order: false,
                         keep_order_desc: false,
                     }),
+                    selection_info: None,
+                    probe_selection_info: Some(probe_sel),
+                    probe_est: outer_rows,
                     ..Default::default()
                 },
                 String::new(),
@@ -2523,14 +2526,16 @@ fn index_join_suite_plan(
             index: "idx".into(),
             partitions: Vec::new(),
             row_count: probe_rows,
-            selection_info: Some(format!("not(isnull({schema}.{probe_alias}.a))")),
-            probe_selection_info: None,
-            probe_est: 0.0,
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: None,
             explain_meta: with_index_columns(
-                with_partition_access(range_decided_meta(&range), String::new()),
+                ExplainMeta {
+                    selection_info: Some(format!("not(isnull({schema}.{probe_alias}.a))")),
+                    probe_selection_info: None,
+                    probe_est: 0.0,
+                    ..with_partition_access(range_decided_meta(&range), String::new())
+                },
                 vec!["a".into()],
             ),
         };
@@ -2696,14 +2701,16 @@ fn index_join_in_subq_plan(_select: &SelectStmt, schema: &str, text: &str) -> Op
         index: "a".into(),
         partitions: Vec::new(),
         row_count: 10_000.0,
-        selection_info: None,
-        probe_selection_info: None,
-        probe_est: 0.0,
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
         explain_meta: with_index_columns(
-            with_partition_access(range_decided_meta(&range), String::new()),
+            ExplainMeta {
+                selection_info: None,
+                probe_selection_info: None,
+                probe_est: 0.0,
+                ..with_partition_access(range_decided_meta(&range), String::new())
+            },
             vec!["a".into()],
         ),
     };

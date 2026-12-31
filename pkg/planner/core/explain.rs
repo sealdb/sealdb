@@ -4683,10 +4683,11 @@ fn plan_reads_pinned_global_index(plan: &PhysicalPlan) -> bool {
                 || explain_meta.tid_sel_info.is_some()
         }
         PhysicalPlan::IndexLookUpReader {
-            selection_info,
             explain_meta:
                 explain_meta @ ExplainMeta {
-                    partition_access, ..
+                    partition_access,
+                    selection_info,
+                    ..
                 },
             ..
         } => {
@@ -5542,7 +5543,11 @@ fn walk_with_parent(
     // keep-order double-reads and LocalIndexLookUp push-down).
     if let PhysicalPlan::Limit { child, .. } = plan
         && let PhysicalPlan::IndexLookUpReader {
-            selection_info: Some(sel),
+            explain_meta:
+                ExplainMeta {
+                    selection_info: Some(sel),
+                    ..
+                },
             ..
         } = child.as_ref()
         && limit_build_marker(sel).is_some()
@@ -6130,7 +6135,10 @@ fn walk_with_parent(
     let correlated_lookup = matches!(
         plan,
         PhysicalPlan::IndexLookUpReader {
-            selection_info: Some(sel),
+            explain_meta: ExplainMeta {
+                selection_info: Some(sel),
+                ..
+            },
             ..
         } if topn_build_marker(sel).is_some()
     );
@@ -9486,9 +9494,6 @@ fn emit_cop_children(
             index,
             partitions,
             row_count,
-            selection_info,
-            probe_selection_info,
-            probe_est,
             push_down,
             handle_offsets,
             pushed,
@@ -9496,6 +9501,9 @@ fn emit_cop_children(
                 explain_meta @ ExplainMeta {
                     partition_access,
                     index_range_scan: range_scan,
+                    selection_info,
+                    probe_selection_info,
+                    probe_est,
                     ..
                 },
         } => {
@@ -14358,10 +14366,11 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
             ),
         ),
         PhysicalPlan::IndexLookUpReader {
-            selection_info,
             explain_meta:
                 explain_meta @ ExplainMeta {
-                    partition_access, ..
+                    partition_access,
+                    selection_info,
+                    ..
                 },
             ..
         } => (
@@ -16558,9 +16567,12 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         // A partial-order lookup (prefix index under root TopN) sizes like an
         // ordered lookup: probe selection estimate, else the build card.
         PhysicalPlan::IndexLookUpReader {
-            probe_est,
-            probe_selection_info: Some(_),
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    probe_est,
+                    probe_selection_info: Some(_),
+                    ..
+                },
             ..
         } if explain_meta.partial_order.is_some() && *probe_est > 0.0 => *probe_est,
         PhysicalPlan::IndexLookUpReader {
@@ -16573,9 +16585,12 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         // scan that feeds it.
         PhysicalPlan::IndexLookUpReader {
             row_count,
-            probe_est,
-            probe_selection_info: Some(_),
-            explain_meta,
+            explain_meta:
+                explain_meta @ ExplainMeta {
+                    probe_est,
+                    probe_selection_info: Some(_),
+                    ..
+                },
             ..
         } if keep_order_pushed(explain_meta) && *probe_est > 0.0 => *probe_est,
         PhysicalPlan::IndexLookUpReader {
@@ -16592,9 +16607,13 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         // index range produced, so its estimate wins over the build-side
         // `row_count` when both exist.
         PhysicalPlan::IndexLookUpReader {
-            probe_est,
-            probe_selection_info: Some(_),
             row_count,
+            explain_meta:
+                ExplainMeta {
+                    probe_est,
+                    probe_selection_info: Some(_),
+                    ..
+                },
             ..
         } if *probe_est > 0.0 && *row_count >= *probe_est => *probe_est,
         // Planner-built access range: `row_count` already holds the range ×
@@ -16612,7 +16631,7 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         } => *row_count,
         PhysicalPlan::IndexLookUpReader {
             pushed: None,
-            probe_est,
+            explain_meta: ExplainMeta { probe_est, .. },
             ..
         } if *probe_est > 0.0 => *probe_est,
         PhysicalPlan::IndexLookUpReader {
@@ -16685,8 +16704,12 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         }
         // Absorbed `LIMIT|` wins over the generic pushed-filter 8000 fallback.
         PhysicalPlan::IndexLookUpReader {
-            selection_info: Some(sel),
             row_count,
+            explain_meta:
+                ExplainMeta {
+                    selection_info: Some(sel),
+                    ..
+                },
             ..
         } if limit_build_marker(sel).is_some() => {
             if let Some((_, count)) = limit_build_marker(sel) {
@@ -16706,10 +16729,10 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         PhysicalPlan::IndexLookUpReader {
             pushed: Some(filter),
             row_count,
-            selection_info: Some(_),
             explain_meta:
                 ExplainMeta {
                     index_range_scan: None,
+                    selection_info: Some(_),
                     ..
                 },
             ..
@@ -16752,7 +16775,11 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         // task, so the `TopN` keeps the Apply-scaled cardinality of its lookup.
         PhysicalPlan::TopN { child, count, .. } => match child.as_ref() {
             PhysicalPlan::IndexLookUpReader {
-                selection_info: Some(sel),
+                explain_meta:
+                    ExplainMeta {
+                        selection_info: Some(sel),
+                        ..
+                    },
                 ..
             } if topn_build_marker(sel).is_some() => est_rows(child),
             // An `IndexMerge` whose estimate rounds to `0.00` has no usable

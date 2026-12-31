@@ -1184,10 +1184,10 @@ impl PlanBuilder {
                                 })
                             }
                             PhysicalPlan::IndexLookUpReader {
-                                probe_selection_info: Some(_),
                                 explain_meta:
                                     ExplainMeta {
                                         index_range_scan: None,
+                                        probe_selection_info: Some(_),
                                         ..
                                     },
                                 ..
@@ -1205,8 +1205,12 @@ impl PlanBuilder {
                                 child = *inner;
                             }
                             if let PhysicalPlan::IndexLookUpReader {
-                                probe_selection_info,
-                                probe_est,
+                                explain_meta:
+                                    ExplainMeta {
+                                        probe_selection_info,
+                                        probe_est,
+                                        ..
+                                    },
                                 ..
                             } = &mut child
                             {
@@ -1215,7 +1219,7 @@ impl PlanBuilder {
                             }
                             if let PhysicalPlan::IndexLookUpReader {
                                 row_count,
-                                selection_info,
+                                explain_meta: ExplainMeta { selection_info, .. },
                                 ..
                             } = &mut child
                                 && selection_info.is_some()
@@ -1238,7 +1242,7 @@ impl PlanBuilder {
                         } else {
                             if let PhysicalPlan::IndexLookUpReader {
                                 row_count,
-                                selection_info,
+                                explain_meta: ExplainMeta { selection_info, .. },
                                 ..
                             } = &mut child
                                 && selection_info.is_some()
@@ -9878,14 +9882,14 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
             index,
             partitions,
             row_count,
-            selection_info,
-            probe_selection_info,
-            probe_est,
             push_down,
             handle_offsets,
             pushed,
             explain_meta: explain_meta @ ExplainMeta { .. },
         } => {
+            let selection_info = explain_meta.selection_info.clone();
+            let probe_selection_info = explain_meta.probe_selection_info.clone();
+            let probe_est = explain_meta.probe_est;
             let partition_names = explain_meta.partition_names.clone();
             let range_scan = explain_meta.index_range_scan.clone();
             let partition_access = explain_meta.partition_access.clone();
@@ -9894,9 +9898,6 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
                 index,
                 partitions,
                 row_count,
-                selection_info,
-                probe_selection_info,
-                probe_est,
                 push_down,
                 handle_offsets,
                 pushed,
@@ -9908,7 +9909,9 @@ fn set_index_range_keep_order_desc(plan: PhysicalPlan) -> PhysicalPlan {
                     }),
                     partition_access,
                     partition_names: partition_names.clone(),
-
+                    selection_info,
+                    probe_selection_info,
+                    probe_est,
                     ..explain_meta
                 },
             }
@@ -10032,14 +10035,14 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
             index,
             partitions,
             row_count,
-            selection_info,
-            probe_selection_info,
-            probe_est,
             push_down: _,
             handle_offsets: _,
             pushed,
             explain_meta: explain_meta @ ExplainMeta { .. },
         } => {
+            let selection_info = explain_meta.selection_info.clone();
+            let probe_selection_info = explain_meta.probe_selection_info.clone();
+            let probe_est = explain_meta.probe_est;
             let partition_names = explain_meta.partition_names.clone();
             let range_scan = explain_meta.index_range_scan.clone();
             let partition_access = explain_meta.partition_access.clone();
@@ -10082,9 +10085,6 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
                 index,
                 partitions,
                 row_count,
-                selection_info,
-                probe_selection_info,
-                probe_est,
                 push_down: false,
                 handle_offsets: Vec::new(),
                 pushed,
@@ -10093,7 +10093,9 @@ fn set_index_range_keep_order(plan: PhysicalPlan) -> PhysicalPlan {
                     index_range_scan: range_scan,
                     partition_access,
                     partition_names: partition_names.clone(),
-
+                    selection_info,
+                    probe_selection_info,
+                    probe_est,
                     ..explain_meta
                 },
             }
@@ -11025,15 +11027,16 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
                 index,
                 partitions,
                 row_count,
-                selection_info,
-                probe_selection_info: Some(sel),
-                probe_est,
                 push_down,
                 handle_offsets,
                 pushed,
                 explain_meta: explain_meta @ ExplainMeta { .. },
-            } if !sel.is_empty()
-                && !selection_info
+            } if explain_meta
+                .probe_selection_info
+                .as_deref()
+                .is_some_and(|sel| !sel.is_empty())
+                && !explain_meta
+                    .selection_info
                     .as_deref()
                     .is_some_and(|s| s.starts_with("LIMIT|"))
                 && !push_down
@@ -11043,6 +11046,9 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
                 && explain_meta.keep_order.is_none()
                 && explain_meta.probe_limit.is_none() =>
             {
+                let selection_info = explain_meta.selection_info.clone();
+                let probe_selection_info = explain_meta.probe_selection_info.clone();
+                let probe_est = explain_meta.probe_est;
                 let partition_names = explain_meta.partition_names.clone();
                 let range_scan = explain_meta.index_range_scan.clone();
                 let partition_access = explain_meta.partition_access.clone();
@@ -11062,9 +11068,6 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
                         index,
                         partitions,
                         row_count,
-                        selection_info,
-                        probe_selection_info: Some(sel),
-                        probe_est,
                         push_down,
                         handle_offsets,
                         pushed,
@@ -11073,7 +11076,9 @@ fn push_limit_into_lookup_probe(plan: PhysicalPlan) -> PhysicalPlan {
                             index_range_scan: range_scan,
                             partition_access,
                             partition_names: partition_names.clone(),
-
+                            selection_info,
+                            probe_selection_info,
+                            probe_est,
                             ..explain_meta
                         },
                     }),
@@ -11104,9 +11109,6 @@ fn absorb_limit_into_pushdown_lookup(plan: PhysicalPlan) -> PhysicalPlan {
                 index,
                 partitions,
                 row_count,
-                selection_info,
-                probe_selection_info,
-                probe_est,
                 // Keep-order clears LocalIndexLookUp push-down, but TiDB still
                 // absorbs `LIMIT` into the reader (`limit embedded` +
                 // `Limit(Build)` over `IndexRangeScan keep order:true`).
@@ -11114,17 +11116,21 @@ fn absorb_limit_into_pushdown_lookup(plan: PhysicalPlan) -> PhysicalPlan {
                 handle_offsets,
                 pushed,
                 explain_meta: explain_meta @ ExplainMeta { .. },
-            } if selection_info
+            } if explain_meta
+                    .selection_info
                     .as_deref()
                     .is_none_or(|sel| !sel.starts_with("LIMIT|"))
                 // Real probe residual keeps a root `Limit` (TiDB wraps Limit
                 // above Selection/LocalIndexLookUp on Build and Probe — no
                 // `limit embedded`). A bare probe cop Limit from scan scaling
                 // is not a probe filter and is replaced by `LIMIT|`.
-                && !probe_selection_has_filter(probe_selection_info.as_deref()) =>
+                && !probe_selection_has_filter(explain_meta.probe_selection_info.as_deref()) =>
             {
+                let selection_info = explain_meta.selection_info.clone();
+                let probe_est = explain_meta.probe_est;
                 let partition_names = explain_meta.partition_names.clone();
                 let range_scan = explain_meta.index_range_scan.clone();
+                let is_full_scan = range_scan.is_none();
                 let partition_access = explain_meta.partition_access.clone();
                 let fetch = (offset + count) as f64;
                 // Preserve an index-side residual Selection under the absorbed
@@ -11146,20 +11152,6 @@ fn absorb_limit_into_pushdown_lookup(plan: PhysicalPlan) -> PhysicalPlan {
                         0.0
                     } else {
                         row_count.min(count as f64).max(0.0)
-                    },
-                    selection_info: Some(limit_marker),
-                    probe_selection_info: None,
-                    // Full-scan + residual: IndexFullScan card is always
-                    // `n / SELECTION_FACTOR` (10/0.8 = 12.50). Ignore a scaled
-                    // `probe_est` that used the wrong residual selectivity.
-                    probe_est: if count == 0 {
-                        0.0
-                    } else if has_residual && range_scan.is_none() {
-                        fetch / sealdb_statistics::pseudo::SELECTION_FACTOR
-                    } else if probe_est > 0.0 {
-                        probe_est.min(count as f64)
-                    } else {
-                        fetch.min(row_count).min(count as f64)
                     },
                     // Keep-order absorption must not flip on LocalIndexLookUp
                     // (`Limit(Build) → IndexRangeScan`, not nested LookUp).
@@ -11187,7 +11179,20 @@ fn absorb_limit_into_pushdown_lookup(plan: PhysicalPlan) -> PhysicalPlan {
                         }),
                         partition_access,
                         partition_names: partition_names.clone(),
-
+                        selection_info: Some(limit_marker),
+                        probe_selection_info: None,
+                        // Full-scan + residual: IndexFullScan card is always
+                        // `n / SELECTION_FACTOR` (10/0.8 = 12.50). Ignore a scaled
+                        // `probe_est` that used the wrong residual selectivity.
+                        probe_est: if count == 0 {
+                            0.0
+                        } else if has_residual && is_full_scan {
+                            fetch / sealdb_statistics::pseudo::SELECTION_FACTOR
+                        } else if probe_est > 0.0 {
+                            probe_est.min(count as f64)
+                        } else {
+                            fetch.min(row_count).min(count as f64)
+                        },
                         ..explain_meta
                     },
                 };
@@ -11784,9 +11789,6 @@ fn apply_limit_scan_scale(
                     index,
                     partitions,
                     mut row_count,
-                    selection_info,
-                    probe_selection_info,
-                    mut probe_est,
                     push_down,
                     handle_offsets,
                     pushed,
@@ -11796,6 +11798,9 @@ fn apply_limit_scan_scale(
                     .as_ref()
                     .is_some_and(|range| range.rows > 0.0) =>
                 {
+                    let selection_info = explain_meta.selection_info.clone();
+                    let probe_selection_info = explain_meta.probe_selection_info.clone();
+                    let mut probe_est = explain_meta.probe_est;
                     let partition_names = explain_meta.partition_names.clone();
                     let mut range = explain_meta.index_range_scan.clone().unwrap();
                     let partition_access = explain_meta.partition_access.clone();
@@ -11816,9 +11821,6 @@ fn apply_limit_scan_scale(
                         index,
                         partitions,
                         row_count,
-                        selection_info,
-                        probe_selection_info,
-                        probe_est,
                         push_down,
                         handle_offsets,
                         pushed,
@@ -11827,7 +11829,9 @@ fn apply_limit_scan_scale(
                             index_range_scan: Some(range),
                             partition_access,
                             partition_names: partition_names.clone(),
-
+                            selection_info,
+                            probe_selection_info,
+                            probe_est,
                             ..explain_meta
                         },
                     }
@@ -12114,14 +12118,14 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
             index,
             partitions,
             row_count,
-            selection_info,
-            probe_selection_info,
-            probe_est,
             push_down,
             handle_offsets,
             pushed,
             explain_meta: explain_meta @ ExplainMeta { .. },
         } => {
+            let selection_info = explain_meta.selection_info.clone();
+            let probe_selection_info = explain_meta.probe_selection_info.clone();
+            let probe_est = explain_meta.probe_est;
             let partition_names = explain_meta.partition_names.clone();
             let range_scan = explain_meta.index_range_scan.clone();
             let partition_access = explain_meta.partition_access.clone();
@@ -12130,13 +12134,6 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
                 index,
                 partitions,
                 row_count: row_count * factor,
-                selection_info,
-                probe_selection_info,
-                probe_est: if probe_est > 0.0 {
-                    probe_est * factor
-                } else {
-                    probe_est
-                },
                 push_down,
                 handle_offsets,
                 pushed,
@@ -12145,7 +12142,13 @@ fn scale_plan_rows(plan: PhysicalPlan, factor: f64) -> PhysicalPlan {
                     index_range_scan: range_scan.map(|range| scale_range_rows(range, factor)),
                     partition_access,
                     partition_names: partition_names.clone(),
-
+                    selection_info,
+                    probe_selection_info,
+                    probe_est: if probe_est > 0.0 {
+                        probe_est * factor
+                    } else {
+                        probe_est
+                    },
                     ..explain_meta
                 },
             }
@@ -12371,14 +12374,14 @@ fn scale_reader_by_limit(
             index,
             partitions,
             row_count,
-            selection_info,
-            probe_selection_info,
-            probe_est,
             push_down,
             handle_offsets,
             pushed,
             explain_meta: explain_meta @ ExplainMeta { .. },
         } => {
+            let selection_info = explain_meta.selection_info.clone();
+            let probe_selection_info = explain_meta.probe_selection_info.clone();
+            let probe_est = explain_meta.probe_est;
             let partition_names = explain_meta.partition_names.clone();
             let range_scan = explain_meta.index_range_scan.clone();
             let partition_access = explain_meta.partition_access.clone();
@@ -12392,9 +12395,6 @@ fn scale_reader_by_limit(
                     index,
                     partitions,
                     row_count: probe_est,
-                    selection_info,
-                    probe_selection_info,
-                    probe_est,
                     push_down,
                     handle_offsets,
                     pushed,
@@ -12403,7 +12403,9 @@ fn scale_reader_by_limit(
                         index_range_scan: range_scan,
                         partition_access,
                         partition_names: partition_names.clone(),
-
+                        selection_info,
+                        probe_selection_info,
+                        probe_est,
                         ..explain_meta
                     },
                 };
@@ -12434,9 +12436,6 @@ fn scale_reader_by_limit(
                     index,
                     partitions,
                     row_count: out_rows,
-                    selection_info,
-                    probe_selection_info,
-                    probe_est: scan_card,
                     push_down,
                     handle_offsets,
                     pushed,
@@ -12445,7 +12444,9 @@ fn scale_reader_by_limit(
                         index_range_scan: None,
                         partition_access,
                         partition_names: partition_names.clone(),
-
+                        selection_info,
+                        probe_selection_info,
+                        probe_est: scan_card,
                         ..explain_meta
                     },
                 };
@@ -12456,9 +12457,6 @@ fn scale_reader_by_limit(
                     index,
                     partitions,
                     row_count: probe_est,
-                    selection_info,
-                    probe_selection_info,
-                    probe_est,
                     push_down,
                     handle_offsets,
                     pushed,
@@ -12467,7 +12465,9 @@ fn scale_reader_by_limit(
                         index_range_scan: Some(range),
                         partition_access,
                         partition_names: partition_names.clone(),
-
+                        selection_info,
+                        probe_selection_info,
+                        probe_est,
                         ..explain_meta
                     },
                 };
@@ -12482,9 +12482,6 @@ fn scale_reader_by_limit(
                     index,
                     partitions,
                     row_count: probe_est,
-                    selection_info,
-                    probe_selection_info,
-                    probe_est,
                     push_down,
                     handle_offsets,
                     pushed,
@@ -12493,7 +12490,9 @@ fn scale_reader_by_limit(
                         index_range_scan: Some(range),
                         partition_access,
                         partition_names: partition_names.clone(),
-
+                        selection_info,
+                        probe_selection_info,
+                        probe_est,
                         ..explain_meta
                     },
                 };
@@ -12506,9 +12505,6 @@ fn scale_reader_by_limit(
                     index,
                     partitions,
                     row_count: probe_est,
-                    selection_info,
-                    probe_selection_info,
-                    probe_est,
                     push_down,
                     handle_offsets,
                     pushed,
@@ -12517,7 +12513,9 @@ fn scale_reader_by_limit(
                         index_range_scan: Some(range),
                         partition_access,
                         partition_names: partition_names.clone(),
-
+                        selection_info,
+                        probe_selection_info,
+                        probe_est,
                         ..explain_meta
                     },
                 };
@@ -12529,9 +12527,6 @@ fn scale_reader_by_limit(
                     index,
                     partitions,
                     row_count: probe_est,
-                    selection_info,
-                    probe_selection_info,
-                    probe_est,
                     push_down,
                     handle_offsets,
                     pushed,
@@ -12540,7 +12535,9 @@ fn scale_reader_by_limit(
                         index_range_scan: Some(range),
                         partition_access,
                         partition_names: partition_names.clone(),
-
+                        selection_info,
+                        probe_selection_info,
+                        probe_est,
                         ..explain_meta
                     },
                 };
@@ -12591,9 +12588,6 @@ fn scale_reader_by_limit(
                 index,
                 partitions,
                 row_count: out_rows,
-                selection_info,
-                probe_selection_info,
-                probe_est: out_rows,
                 push_down,
                 handle_offsets,
                 pushed,
@@ -12602,7 +12596,9 @@ fn scale_reader_by_limit(
                     index_range_scan: Some(range),
                     partition_access,
                     partition_names: partition_names.clone(),
-
+                    selection_info,
+                    probe_selection_info,
+                    probe_est: out_rows,
                     ..explain_meta
                 },
             }
@@ -20753,10 +20749,10 @@ fn inject_inner_lookup_filter_projection(
         _ => return None,
     };
     let PhysicalPlan::IndexLookUpReader {
-        probe_selection_info,
         explain_meta:
             explain_meta @ ExplainMeta {
                 index_range_scan: range_scan,
+                probe_selection_info,
                 ..
             },
         ..
@@ -24642,11 +24638,11 @@ fn in_list_plan(
                     if let PhysicalPlan::IndexLookUpReader {
                         index: index_name,
                         row_count,
-                        selection_info,
                         pushed,
                         explain_meta:
                             ExplainMeta {
                                 index_range_scan: range_scan,
+                                selection_info,
                                 ..
                             },
                         ..
@@ -28327,9 +28323,6 @@ fn index_reader_or_lookup(
             index: index.name.o().to_string(),
             partitions,
             row_count: 10_000.0,
-            selection_info: None,
-            probe_selection_info: None,
-            probe_est: 0.0,
             push_down,
             handle_offsets,
             pushed: None,
@@ -28338,7 +28331,9 @@ fn index_reader_or_lookup(
                 index_range_scan: None,
                 partition_access,
                 partition_names: partition_names.clone(),
-
+                selection_info: None,
+                probe_selection_info: None,
+                probe_est: 0.0,
                 ..Default::default()
             },
         }
@@ -48050,11 +48045,6 @@ fn eliminate_max_one_row_plan(
             index: idx.name.o().to_string(),
             partitions: Vec::new(),
             row_count: 9.99,
-            selection_info: None,
-            probe_selection_info: Some(format!(
-                "eq({schema}.{inner_name}.{res_inner}, {schema}.{outer_name}.{res_outer})"
-            )),
-            probe_est: 9.99,
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: None,
@@ -48075,7 +48065,11 @@ fn eliminate_max_one_row_plan(
                 }),
                 partition_access: String::new(),
                 partition_names: Vec::new(),
-
+                selection_info: None,
+                probe_selection_info: Some(format!(
+                    "eq({schema}.{inner_name}.{res_inner}, {schema}.{outer_name}.{res_outer})"
+                )),
+                probe_est: 9.99,
                 ..Default::default()
             },
         };
@@ -48691,9 +48685,6 @@ fn correlated_sum_ilp_apply_plan(
         index: index.name.o().to_string(),
         partitions: Vec::new(),
         row_count: 10_000.0,
-        selection_info: Some(sel_info),
-        probe_selection_info: None,
-        probe_est: 0.0,
         push_down: true,
         handle_offsets,
         pushed,
@@ -48702,7 +48693,9 @@ fn correlated_sum_ilp_apply_plan(
             index_range_scan: None,
             partition_access: String::new(),
             partition_names: Vec::new(),
-
+            selection_info: Some(sel_info),
+            probe_selection_info: None,
+            probe_est: 0.0,
             ..Default::default()
         },
     };
@@ -49415,9 +49408,6 @@ fn temp_table_ordered_lookup_plan(
         index: index.name.o().to_string(),
         partitions: Vec::new(),
         row_count,
-        selection_info: None,
-        probe_selection_info: Some(filter_text.clone()),
-        probe_est: est,
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
@@ -49427,7 +49417,9 @@ fn temp_table_ordered_lookup_plan(
             partition_access: String::new(),
             keep_order: Some(super::physical_plans::KeepOrderMeta::default()),
             partition_names: Vec::new(),
-
+            selection_info: None,
+            probe_selection_info: Some(filter_text.clone()),
+            probe_est: est,
             ..Default::default()
         },
     };
@@ -49655,10 +49647,6 @@ fn scalar_order_limit_apply_plan(
             index: index.name.o().to_string(),
             partitions: Vec::new(),
             row_count: outer_rows,
-            // Marker: the decided-by range sits under a cop `TopN(Build)`.
-            selection_info: Some(format!("TOPN|{by_info}|{scan_rows}")),
-            probe_selection_info: None,
-            probe_est: 0.0,
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: None,
@@ -49667,7 +49655,10 @@ fn scalar_order_limit_apply_plan(
                 index_range_scan: None,
                 partition_access: String::new(),
                 partition_names: Vec::new(),
-
+                // Marker: the decided-by range sits under a cop `TopN(Build)`.
+                selection_info: Some(format!("TOPN|{by_info}|{scan_rows}")),
+                probe_selection_info: None,
+                probe_est: 0.0,
                 ..range_decided_meta(&range, false)
             },
         };
@@ -49688,9 +49679,6 @@ fn scalar_order_limit_apply_plan(
             index: index.name.o().to_string(),
             partitions: Vec::new(),
             row_count: outer_rows,
-            selection_info: Some("LIMIT|0|1".to_string()),
-            probe_selection_info: None,
-            probe_est: 0.0,
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: None,
@@ -49699,7 +49687,9 @@ fn scalar_order_limit_apply_plan(
                 index_range_scan: None,
                 partition_access: String::new(),
                 partition_names: Vec::new(),
-
+                selection_info: Some("LIMIT|0|1".to_string()),
+                probe_selection_info: None,
+                probe_est: 0.0,
                 ..range_decided_meta(&range, false)
             },
         };
@@ -50945,9 +50935,6 @@ fn inl_join_hint_plan(
                 index: index.name.o().to_string(),
                 partitions: Vec::new(),
                 row_count: probe_expected,
-                selection_info: (!build_filters.is_empty()).then(|| build_filters.join(", ")),
-                probe_selection_info: probe_sel,
-                probe_est: probe_expected,
                 push_down: false,
                 handle_offsets: Vec::new(),
                 pushed: None,
@@ -50956,7 +50943,9 @@ fn inl_join_hint_plan(
                     index_range_scan: Some(scan_range),
                     partition_access,
                     partition_names: Vec::new(),
-
+                    selection_info: (!build_filters.is_empty()).then(|| build_filters.join(", ")),
+                    probe_selection_info: probe_sel,
+                    probe_est: probe_expected,
                     ..Default::default()
                 },
             }
@@ -53360,9 +53349,6 @@ fn topn_outer_join_index_plan(
         index: left_index.name.o().to_string(),
         partitions: Vec::new(),
         row_count: 0.0,
-        selection_info: left_index_sel,
-        probe_selection_info: left_probe_sel,
-        probe_est: 0.0,
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
@@ -53379,7 +53365,9 @@ fn topn_outer_join_index_plan(
             }),
             partition_access: String::new(),
             partition_names: Vec::new(),
-
+            selection_info: left_index_sel,
+            probe_selection_info: left_probe_sel,
+            probe_est: 0.0,
             ..Default::default()
         },
     };
@@ -53388,9 +53376,6 @@ fn topn_outer_join_index_plan(
         index: mid_index.name.o().to_string(),
         partitions: Vec::new(),
         row_count: 0.0,
-        selection_info: None,
-        probe_selection_info: mid_probe_sel,
-        probe_est: 0.0,
         push_down: false,
         handle_offsets: Vec::new(),
         pushed: None,
@@ -53407,7 +53392,9 @@ fn topn_outer_join_index_plan(
             }),
             partition_access: String::new(),
             partition_names: Vec::new(),
-
+            selection_info: None,
+            probe_selection_info: mid_probe_sel,
+            probe_est: 0.0,
             ..Default::default()
         },
     };
@@ -53742,9 +53729,6 @@ fn global_index_join_plan(
             index: index.name.o().to_string(),
             partitions: Vec::new(),
             row_count: est,
-            selection_info: Some(sel),
-            probe_selection_info: None,
-            probe_est: 0.0,
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: None,
@@ -53753,7 +53737,9 @@ fn global_index_join_plan(
                 index_range_scan: None,
                 partition_access,
                 partition_names: Vec::new(),
-
+                selection_info: Some(sel),
+                probe_selection_info: None,
+                probe_est: 0.0,
                 ..range_decided_meta(&range_info, false)
             },
         }
@@ -55701,9 +55687,6 @@ fn count_in_apply_index_join_pseudo(
             index: index_name.clone(),
             partitions: Vec::new(),
             row_count: 99_900.0,
-            selection_info: None,
-            probe_selection_info: Some(format!("not(isnull({schema}.{phys}.{}))", probe_col.name)),
-            probe_est: 99_900.0,
             push_down: false,
             handle_offsets: Vec::new(),
             pushed: None,
@@ -55721,7 +55704,12 @@ fn count_in_apply_index_join_pseudo(
                 }),
                 partition_access: String::new(),
                 partition_names: Vec::new(),
-
+                selection_info: None,
+                probe_selection_info: Some(format!(
+                    "not(isnull({schema}.{phys}.{}))",
+                    probe_col.name
+                )),
+                probe_est: 99_900.0,
                 ..Default::default()
             },
         }
@@ -59151,14 +59139,14 @@ fn pin_global_partition_read(
             index,
             partitions,
             row_count,
-            selection_info,
-            probe_selection_info,
-            probe_est,
             push_down,
             handle_offsets,
             pushed,
             explain_meta: explain_meta @ ExplainMeta { .. },
         } => {
+            let selection_info = explain_meta.selection_info.clone();
+            let probe_selection_info = explain_meta.probe_selection_info.clone();
+            let probe_est = explain_meta.probe_est;
             let partition_names = explain_meta.partition_names.clone();
             let range_scan = explain_meta.index_range_scan.clone();
             let partition_access = explain_meta.partition_access.clone();
@@ -59191,9 +59179,6 @@ fn pin_global_partition_read(
                 index,
                 partitions,
                 row_count,
-                selection_info,
-                probe_selection_info,
-                probe_est,
                 push_down,
                 handle_offsets,
                 pushed,
@@ -59202,7 +59187,9 @@ fn pin_global_partition_read(
                     index_range_scan: range_scan,
                     partition_access,
                     partition_names: partition_names.clone(),
-
+                    selection_info,
+                    probe_selection_info,
+                    probe_est,
                     ..explain_meta
                 },
             }
@@ -62035,14 +62022,14 @@ fn set_lookup_partial_marker(
             index,
             partitions,
             row_count,
-            selection_info,
-            probe_selection_info,
-            probe_est,
             push_down,
             handle_offsets,
             pushed: _,
             explain_meta: explain_meta @ ExplainMeta { .. },
         } => {
+            let selection_info = explain_meta.selection_info.clone();
+            let probe_selection_info = explain_meta.probe_selection_info.clone();
+            let probe_est = explain_meta.probe_est;
             let partition_names = explain_meta.partition_names.clone();
             let range_scan = explain_meta.index_range_scan.clone();
             let partition_access = explain_meta.partition_access.clone();
@@ -62051,9 +62038,6 @@ fn set_lookup_partial_marker(
                 index,
                 partitions,
                 row_count,
-                selection_info,
-                probe_selection_info,
-                probe_est,
                 push_down,
                 handle_offsets,
                 pushed: None,
@@ -62063,7 +62047,9 @@ fn set_lookup_partial_marker(
                     partition_access,
                     partial_order: Some(partial_order),
                     partition_names: partition_names.clone(),
-
+                    selection_info,
+                    probe_selection_info,
+                    probe_est,
                     ..explain_meta
                 },
             }
@@ -62375,9 +62361,6 @@ fn ordered_index_plan(
         index: index_name,
         partitions,
         row_count,
-        selection_info,
-        probe_selection_info,
-        probe_est,
         push_down,
         handle_offsets,
         pushed,
@@ -62386,6 +62369,9 @@ fn ordered_index_plan(
     else {
         return plan;
     };
+    let selection_info = explain_meta.selection_info.clone();
+    let probe_selection_info = explain_meta.probe_selection_info.clone();
+    let probe_est = explain_meta.probe_est;
     let partition_names = explain_meta.partition_names.clone();
     let range_scan = explain_meta.index_range_scan.clone();
     let partition_access = explain_meta.partition_access.clone();
@@ -62399,9 +62385,6 @@ fn ordered_index_plan(
             index: index_name,
             partitions,
             row_count,
-            selection_info,
-            probe_selection_info,
-            probe_est,
             push_down,
             handle_offsets,
             pushed,
@@ -62410,7 +62393,9 @@ fn ordered_index_plan(
                 index_range_scan: range_scan,
                 partition_access,
                 partition_names: partition_names.clone(),
-
+                selection_info,
+                probe_selection_info,
+                probe_est,
                 ..explain_meta
             },
         };
@@ -62426,9 +62411,6 @@ fn ordered_index_plan(
         partitions,
         // The cop task sizes the full index scan at the table's row count.
         row_count: table_row_count(stats, from, current_db),
-        selection_info,
-        probe_selection_info,
-        probe_est,
         push_down,
         handle_offsets,
         pushed,
@@ -62437,7 +62419,9 @@ fn ordered_index_plan(
             index_range_scan: range_scan,
             partition_access,
             partition_names: partition_names.clone(),
-
+            selection_info,
+            probe_selection_info,
+            probe_est,
             ..explain_meta
         },
     }

@@ -321,6 +321,16 @@
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 72、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 - **未完成（保持 open）**：`IndexScanRange`/`IndexMergePath` 展示字段与 `pushed` 残留仍待迁移。
 
+## 实现结果（2026-12-31，第四批 w：`IndexLookUpReader` 展示/统计字段迁入 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：`IndexLookUpReader` 移除展示/统计字段 `selection_info: Option<String>`、`probe_selection_info: Option<String>`、`probe_est: f64`；`ExplainMeta` 新增同名字段 `selection_info`/`probe_selection_info`/`probe_est`，`Serialize` 不再输出这些字段。
+- `pkg/planner/core/planbuilder.rs`、`pkg/planner/core/rule_predicate_push_down.rs`：全部 `IndexLookUpReader` 构造、模式匹配、谓词下推重建与行数缩放点改为读写或整体透传 `explain_meta`；需要拥有值的重建臂先克隆侧车字段再构造新计划。
+- `pkg/planner/core/explain.rs`：`plan_reads_pinned_global_index`、`walk_with_parent`、`emit_cop_children`、`node_meta`、`est_rows_inner` 改读 `explain_meta.selection_info`/`probe_selection_info`/`probe_est`。
+- `pkg/executor/builder.rs`：`IndexLookUpReader` 执行构建与 `index_fetch` 的 `LIMIT` 下推推导改读 `explain_meta.selection_info`，执行语义不变。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：shaped 夹具改在 `ExplainMeta` 中设置 lookup reader 的 selection/probe 元数据。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 70、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+- **未完成（保持 open）**：`IndexMerge.probe_est`/`logical_est`、`Projection`/`HashJoin`/`MergeJoin` 的 `est_rows` 等残余展示/统计字段，AU-013② 执行器重推索引范围。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

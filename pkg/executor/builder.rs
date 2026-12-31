@@ -618,7 +618,6 @@ impl ExecutorBuilder {
                 index,
                 partitions,
                 pushed,
-                selection_info,
                 push_down,
                 explain_meta,
                 ..
@@ -660,7 +659,7 @@ impl ExecutorBuilder {
                 // the first two pipe fields are the fetch size; residual text
                 // after count must not be parsed as the count.
                 let index_fetch = if *push_down {
-                    selection_info.as_deref().and_then(|sel| {
+                    explain_meta.selection_info.as_deref().and_then(|sel| {
                         let rest = sel.strip_prefix("LIMIT|")?;
                         let mut parts = rest.splitn(3, '|');
                         let o = parts.next()?.parse::<u64>().ok()?;

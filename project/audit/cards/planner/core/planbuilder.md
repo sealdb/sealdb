@@ -205,3 +205,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 v）
 
 - 全部 `Selection` 构造、模式匹配、重建与行数缩放点把 `est_rows` 迁入 `explain_meta.selection_est`，透传重建保留完整侧车；shaped 夹具与 `rule_join_reorder` 测试夹具移除旧字段。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 w）
+
+- 全部 `IndexLookUpReader` 构造、模式匹配与行数缩放点把 `selection_info`/`probe_selection_info`/`probe_est` 迁入 `explain_meta`；透传重建保留完整侧车，拥有值的重建臂先克隆所需字段；shaped 夹具同步迁移至 `ExplainMeta`。

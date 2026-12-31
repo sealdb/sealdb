@@ -83,3 +83,5 @@
 - **AU-028（部分，2026-12-31，ADR-0014 第四批 h）**：`ExecutorBuilder::build` 删除对已移除 `StarOrderProjection` 变体的匹配，执行投影（含隐藏列重排投影）统一走 `PhysicalPlan::Projection`；EXPLAIN 对隐藏投影的剥离改由 `ExplainMeta.hidden` 在渲染层完成。
 
 - **AU-013/AU-004/AU-028（部分，2026-12-31，ADR-0014 第四批 p）**：删除 `is_explain_marker`，`keep_order_filter` 简化为直接返回 `pushed.clone()`，IndexMerge 构建直接透传 `pushed`；reader 的 `pushed` 槽不再承载 EXPLAIN 标记。`explain_marker` 兼容垫片随之删除。
+
+- **AU-013/AU-004/AU-028（部分，2026-12-31，ADR-0014 第四批 w）**：`IndexLookUpReader` 执行构建与 `index_fetch` 的 `LIMIT` 下推推导改读 `explain_meta.selection_info`（侧车已承载展示/统计元数据），执行语义不变。

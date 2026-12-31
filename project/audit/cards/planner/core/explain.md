@@ -195,3 +195,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 v）
 
 - `set_filter_est` 与 `est_rows` 的 `Selection` 分支改读/写 `explain_meta.selection_est`，不再访问已移除的节点字段。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 w）
+
+- `IndexLookUpReader` 的 pinned-global 判定、EXPLAIN 渲染、DOT 子节点输出与 `est_rows` 分支改读 `explain_meta.selection_info`/`probe_selection_info`/`probe_est`。

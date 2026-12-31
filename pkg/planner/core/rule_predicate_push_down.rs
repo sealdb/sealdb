@@ -542,8 +542,6 @@ fn push_into(
             index,
             partitions,
             row_count,
-            selection_info,
-            probe_selection_info,
             push_down,
             handle_offsets,
             pushed,
@@ -553,6 +551,8 @@ fn push_into(
                     partition_access,
                     partition_names,
                     index_range_scan: range_scan,
+                    selection_info,
+                    probe_selection_info,
                     ..
                 },
             ..
@@ -1006,9 +1006,6 @@ fn push_into(
                     index,
                     partitions,
                     row_count,
-                    selection_info,
-                    probe_selection_info,
-                    probe_est,
                     push_down,
                     handle_offsets,
                     pushed: and_opt(
@@ -1033,6 +1030,9 @@ fn push_into(
                         partition_access,
                         partition_names,
                         index_range_scan: access_range,
+                        selection_info,
+                        probe_selection_info,
+                        probe_est,
                         ..Default::default()
                     },
                 },

@@ -233,3 +233,7 @@
 ### 第四批 v：`Selection.est_rows` 迁入 `ExplainMeta`（2026-12-31）
 
 - `Selection` 移除展示/统计字段 `est_rows: Option<f64>`；`ExplainMeta` 新增 `selection_est: Option<f64>`，`Serialize` 不再暴露该字段；全部构造、重建与估算路径改为读写或透传侧车。
+
+### 第四批 w：`IndexLookUpReader` 展示/统计字段迁入 `ExplainMeta`（2026-12-31）
+
+- `IndexLookUpReader` 移除 `selection_info: Option<String>`、`probe_selection_info: Option<String>`、`probe_est: f64`；`ExplainMeta` 新增同名字段，`Serialize` 不再输出这些字段。构造/重建/估算路径改为读写或整体透传侧车；执行器 `index_fetch` 的 Limit 元数据也从 `explain_meta.selection_info` 读取。

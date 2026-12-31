@@ -108,3 +108,7 @@
 ### 修复记录（2026-12-31，ADR-0014 第四批 v）
 
 - `Selection` 谓词下推与 Shuffle 重建臂改为读写/透传 `explain_meta.selection_est`，不再引用已移除的节点字段。
+
+### 修复记录（2026-12-31，ADR-0014 第四批 w）
+
+- `IndexLookUpReader` 下推匹配与重建改为读写/透传 `explain_meta` 的 lookup selection/probe 元数据，不再引用已移除节点字段。

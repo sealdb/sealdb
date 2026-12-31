@@ -102,6 +102,17 @@ pub struct ExplainMeta {
     /// Precomputed cardinality of a `Selection` node (formerly
     /// `Selection.est_rows`); consumed by EXPLAIN/cardinality heuristics.
     pub selection_est: Option<f64>,
+    /// Rendered cop `Selection(Build)` info wrapped around an
+    /// `IndexLookUpReader` index range scan; EXPLAIN-only. Formerly
+    /// `IndexLookUpReader.selection_info`.
+    pub selection_info: Option<String>,
+    /// Rendered cop `Selection(Probe)` info wrapped around an
+    /// `IndexLookUpReader` table row-id scan; EXPLAIN-only. Formerly
+    /// `IndexLookUpReader.probe_selection_info`.
+    pub probe_selection_info: Option<String>,
+    /// Rows kept by the probe-side Selection on an `IndexLookUpReader`
+    /// (EXPLAIN estRows). Formerly `IndexLookUpReader.probe_est`.
+    pub probe_est: f64,
     /// TiDB `partition:all` / `partition:pN` access label printed on the
     /// reader's EXPLAIN access object (`all` / `p1,p2`; empty = omit).
     /// Formerly `partition_access` on `TableReader`, `IndexLookUpReader`,
@@ -571,13 +582,6 @@ pub enum PhysicalPlan {
         partitions: Vec<i64>,
         /// Analyzed / pseudo cardinality for EXPLAIN estRows.
         row_count: f64,
-        /// When set, EXPLAIN Selection(Build) wraps IndexRangeScan.
-        selection_info: Option<String>,
-        /// When set, EXPLAIN Selection(Probe) wraps TableRowIDScan.
-        probe_selection_info: Option<String>,
-        /// Rows kept by the probe-side Selection (EXPLAIN estRows).
-        #[serde(default)]
-        probe_est: f64,
         /// Index lookup push-down: Build collects `offset+count` matching index
         /// keys before the table probe (TiDB `tryPushDownLookUp`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
