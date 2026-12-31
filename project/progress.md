@@ -6845,3 +6845,12 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - `project/audit/ledger.md` AU-019、`audit/cards/session/session.md` §8、`reports/rewrite-audit/rewrite-audit-report.md` §4.2/§5.4 同步。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **边界/残留**：AU-019 仍为 open——会话态跨 crate 线程局部广播（collation/charset/user/role/week_format/并发度等）、34k 行单体文件与 `__sealdb_*` 内部标记未动；本次仅收口 Phase 4 profile 次要热点所在每语句系统变量/全局变量开销路径。
+
+### 2027-01-01 — 过期读事务标记迁出系统变量覆盖表（AU-019 内部标记部分）
+
+- **改动**：
+  - `pkg/session/session.rs`：`Session` 新增专用 `stale_txn: Mutex<bool>`（取代 `sysvar_overrides["__sealdb_stale_txn"]` 内部标记）；`SET TRANSACTION … AS OF TIMESTAMP` 置位、`START TRANSACTION … AS OF TIMESTAMP` 按 `stale_at`/`as_of_ts` 设置、`BEGIN` 无 AS OF、`COMMIT`、`ROLLBACK` 清零；`begin_was_stale` 改读会话字段，不再可能通过系统变量映射泄漏到 `SHOW VARIABLES`。
+  - 新增单测 `test_stale_txn_marker_is_session_state_not_sysvar`：覆盖 `SET TRANSACTION AS OF` 置位与 `sysvar_overrides` 不含该键、`SHOW VARIABLES LIKE '%sealdb%'` 空结果、`START TRANSACTION … AS OF` + `COMMIT` 清理及普通 `START TRANSACTION READ WRITE` 清零。
+  - `project/audit/ledger.md` AU-019、`audit/cards/session/session.md` §9、`reports/rewrite-audit/rewrite-audit-report.md` §5.4 同步。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-019 仍为 open——其余内部标记（`__sealdb_temporary` schema、`__sealdb_corr_agg_`、`__sealdb_batch_where`、`__sealdb_character_set__`）、线程局部会话态广播与 34k 行单体未动。

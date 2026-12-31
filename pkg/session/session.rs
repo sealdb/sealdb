@@ -264,6 +264,11 @@ pub struct Session {
     schema_snap: Mutex<Option<SchemaSnap>>,
     isolation: Mutex<IsolationLevel>,
     read_only: Mutex<bool>,
+    /// Stale-read transaction in progress (`SET TRANSACTION … AS OF TIMESTAMP`
+    /// or `START TRANSACTION … AS OF TIMESTAMP`, TiDB `TxnCtx.StaleRead`).
+    /// Kept as dedicated session state instead of a `__sealdb_stale_txn`
+    /// sentinel inside `sysvar_overrides`.
+    stale_txn: Mutex<bool>,
     /// Prepared statement text + the default database at PREPARE time (TiDB
     /// resolves unqualified names against that schema on every EXECUTE).
     prepared: Mutex<HashMap<String, PreparedStmt>>,
@@ -484,6 +489,7 @@ impl Session {
             schema_snap: Mutex::new(None),
             isolation: Mutex::new(IsolationLevel::RepeatableRead),
             read_only: Mutex::new(false),
+            stale_txn: Mutex::new(false),
             prepared: Mutex::new(HashMap::new()),
             cache_plans: Mutex::new(false),
             plan_cache_key: Mutex::new(None),
@@ -3070,10 +3076,7 @@ impl Session {
                     }
                 }
                 if has_as_of {
-                    self.sysvar_overrides
-                        .lock()
-                        .expect("session sysvar overrides lock")
-                        .insert("__sealdb_stale_txn".to_string(), "1".to_string());
+                    *self.stale_txn.lock().expect("session stale_txn lock") = true;
                 }
                 return Ok(empty_result());
             }
@@ -3453,17 +3456,8 @@ impl Session {
                     Some(raw) => Some(as_of_raw_millis(self, raw)?),
                     None => external_ts_snapshot(self),
                 };
-                {
-                    let mut overrides = self
-                        .sysvar_overrides
-                        .lock()
-                        .expect("session sysvar overrides lock");
-                    if stale_at.is_some() && begin.as_of_ts.is_some() {
-                        overrides.insert("__sealdb_stale_txn".to_string(), "1".to_string());
-                    } else {
-                        overrides.remove("__sealdb_stale_txn");
-                    }
-                }
+                *self.stale_txn.lock().expect("session stale_txn lock") =
+                    stale_at.is_some() && begin.as_of_ts.is_some();
                 let mut txn = self.txn.lock().expect("session txn lock");
                 if begin.pessimistic {
                     txn.enter_begin_pessimistic(
@@ -3504,10 +3498,7 @@ impl Session {
                     txn.commit()
                 };
                 drop(txn);
-                self.sysvar_overrides
-                    .lock()
-                    .expect("session sysvar overrides lock")
-                    .remove("__sealdb_stale_txn");
+                *self.stale_txn.lock().expect("session stale_txn lock") = false;
                 // A failed COMMIT still ends the transaction: release session
                 // metadata locks before returning the write-conflict error.
                 if let Err(err) = commit_result {
@@ -3539,10 +3530,7 @@ impl Session {
                     txn.rollback()?;
                 }
                 drop(txn);
-                self.sysvar_overrides
-                    .lock()
-                    .expect("session sysvar overrides lock")
-                    .remove("__sealdb_stale_txn");
+                *self.stale_txn.lock().expect("session stale_txn lock") = false;
                 self.domain.mdl_unlock_session(self.session_id);
                 return Ok(empty_result());
             }
@@ -27908,15 +27896,10 @@ fn select_has_as_of(select: &SelectStmt) -> bool {
     false
 }
 
-/// Best-effort: an explicit READ ONLY txn started with AS OF is stale.
-/// Tracked lightly via sysvar / pending flag when available.
+/// True when the current explicit transaction was started as a stale read
+/// (`SET TRANSACTION … AS OF` or `START TRANSACTION … AS OF`).
 fn begin_was_stale(session: &Session) -> bool {
-    session
-        .sysvar_overrides
-        .lock()
-        .expect("session sysvar overrides lock")
-        .get("__sealdb_stale_txn")
-        .is_some_and(|v| v == "1")
+    *session.stale_txn.lock().expect("session stale_txn lock")
 }
 
 /// `use_index(tbl, idx…)` hint arguments from statement text.
@@ -35162,6 +35145,43 @@ mod cte_limit_tests {
             .execute_stmt("SELECT @@TIDB_ISOLATION_READ_ENGINES")
             .unwrap();
         assert_eq!(result.display_rows()[0][0], "tikv,tiflash,tidb".to_string());
+    }
+
+    #[test]
+    fn test_stale_txn_marker_is_session_state_not_sysvar() {
+        let session = Session::new();
+        session
+            .execute_stmt("SET TRANSACTION AS OF TIMESTAMP '2026-01-01 00:00:00'")
+            .unwrap();
+        assert!(*session.stale_txn.lock().expect("session stale_txn lock"));
+        assert!(
+            !session
+                .sysvar_overrides
+                .lock()
+                .expect("session sysvar overrides lock")
+                .contains_key("__sealdb_stale_txn")
+        );
+        // The internal flag must not surface as a user-visible system variable.
+        let result = session
+            .execute_stmt("SHOW VARIABLES LIKE '%sealdb%'")
+            .unwrap();
+        assert!(
+            result.display_rows().is_empty(),
+            "internal marker leaked into SHOW VARIABLES"
+        );
+        // BEGIN without AS OF resets the stale-read transaction state.
+        session
+            .execute_stmt("START TRANSACTION READ WRITE")
+            .unwrap();
+        assert!(!*session.stale_txn.lock().expect("session stale_txn lock"));
+        session.execute_stmt("ROLLBACK").unwrap();
+        // An explicit AS OF transaction sets the flag and COMMIT clears it.
+        session
+            .execute_stmt("START TRANSACTION AS OF TIMESTAMP '2026-01-01 00:00:00'")
+            .unwrap();
+        assert!(*session.stale_txn.lock().expect("session stale_txn lock"));
+        session.execute_stmt("COMMIT").unwrap();
+        assert!(!*session.stale_txn.lock().expect("session stale_txn lock"));
     }
 }
 

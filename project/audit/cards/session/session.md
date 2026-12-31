@@ -84,3 +84,9 @@
 - **零拷贝全局变量读取**：`pkg/domain/domain.rs` 新增 `Domain::with_global_vars`，`read_global_sysvar`/`read_session_sysvar` 改用它避免克隆 `GlobalSysVars` 及 `overrides` BTreeMap；新增 `lowercase_sysvar_name` (`Cow<'_, str>`) 与 `global_override` 快速路径，全小写键不再分配字符串。
 - **验证**：新增 `test_regular_statement_skips_thread_sysvar_publication`、`test_show_variable_index_matches_defaults`；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --exclude sealdb-integrationtest`、`./tests/integrationtest/run-tests.sh -s memory`、`python3 project/scripts/audit_gate.py` 通过。
 - **残余**：会话态跨 crate 线程局部广播（collation/charset/user 等）、34k 行单体文件与 `__sealdb_*` 内部标记仍 open（AU-019 其余部分）。
+
+## 9. 修复记录（2027-01-01，AU-019 内部标记部分）
+
+- `__sealdb_stale_txn` 不再写入 `sysvar_overrides`：`Session` 新增 `stale_txn: Mutex<bool>` 专用状态；`SET TRANSACTION … AS OF TIMESTAMP` 置位，`START TRANSACTION … AS OF TIMESTAMP` 按 `stale_at` 与 `as_of_ts` 设置，`BEGIN` 无 AS OF、`COMMIT`、`ROLLBACK` 清零；`begin_was_stale` 直接读取该状态。
+- 新增 `test_stale_txn_marker_is_session_state_not_sysvar` 覆盖标记置位/清理、`SHOW VARIABLES LIKE '%sealdb%'` 无内部标记泄漏以及 `START TRANSACTION … AS OF` → `COMMIT` 的状态生命周期。
+- **残余**：其余内部标记（`__sealdb_temporary` schema、`__sealdb_corr_agg_`、`__sealdb_batch_where`、`__sealdb_character_set__`）与会话态线程局部广播仍 open。
