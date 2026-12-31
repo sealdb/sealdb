@@ -61,6 +61,39 @@ pub(crate) fn subquery_runner() -> crate::join::apply::SubqueryRunner {
     })
 }
 
+/// Builds the statement runner injected into CTE execution and DML subquery
+/// pre-evaluation. Planning stays in the builder layer instead of `cte.rs`
+/// calling `PlanBuilder` directly; the optional recursive scope wraps the arm
+/// plan/execute in `with_recursive_cte_scope` for row-count estimation.
+pub(crate) fn cte_runner() -> crate::cte::CteRunner {
+    Arc::new(|stmt, domain, current_db, txn, recursive_scope| {
+        let run = || {
+            let stats = domain.stats();
+            let plan = with_txn_dirty_tables(txn, || {
+                PlanBuilder::new().build_with_schema(
+                    stmt,
+                    Some(&domain.infoschema()),
+                    current_db,
+                    Some(stats.as_ref()),
+                    sealdb_planner::PartitionPruneMode::Dynamic,
+                )
+            })?;
+            let exec = ExecutorBuilder::build(
+                &plan,
+                stmt,
+                Arc::clone(domain),
+                current_db,
+                Arc::clone(txn),
+            )?;
+            ExecutorBuilder::run(exec)
+        };
+        match recursive_scope {
+            Some((name, rows)) => sealdb_planner::with_recursive_cte_scope(name, rows, run),
+            None => run(),
+        }
+    })
+}
+
 pub struct ExecutorBuilder;
 
 impl ExecutorBuilder {
@@ -1770,6 +1803,7 @@ impl ExecutorBuilder {
                     domain,
                     current_db,
                     txn,
+                    cte_runner(),
                     share,
                     shadow_same_name,
                     limit,

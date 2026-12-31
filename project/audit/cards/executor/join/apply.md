@@ -71,4 +71,11 @@
 
 - **解耦**：删除 `apply.rs` 的 `use sealdb_planner::PlanBuilder;`、`use crate::builder::ExecutorBuilder;` 与 `use crate::cte::with_isolated_shared_ctes;`；新增 `pub(crate) type SubqueryRunner = Arc<dyn Fn(&Statement, &Arc<Domain>, &str, &Arc<TxnHandle>) -> Result<QueryResult> + Send + Sync>`，由 `ExecutorBuilder` 构造（`builder::subquery_runner()`）并在构造 `NestedLoopApplyExec`/`LateralApplyExec`/`SubqueryEvalCtx`（scalar subquery 投影/聚合/INSERT/SHOW）时显式注入；`ApplyCtx` 携带 runner，`run_result_set` 仅负责恢复 SQL 缓存键与调用注入的 runner，子查询的 `PlanBuilder::build_with_schema`、`ExecutorBuilder::build` 与 `with_isolated_shared_ctes` 全部留在 `pkg/executor/builder.rs`。
 - **测试**：新增 `test_apply_uses_injected_subquery_runner`，以自定义 runner 断言 Apply 确实调用注入实现并遵循未相关子查询跨外行缓存语义。
-- **仍为 open 的残余**：默认单线程 + 行为型 env `SEALDB_APPLY_CONCURRENCY`（无持久 worker 池、未接 `tidb_executor_concurrency`、worker 线程 TLS 上下文需显式传递）；子查询 JOIN 不支持/派生表 flatten 为 CTE；`cte.rs` 仍直接调用 `PlanBuilder`。
+- **仍为 open 的残余**：默认单线程 + 行为型 env `SEALDB_APPLY_CONCURRENCY`（无持久 worker 池、未接 `tidb_executor_concurrency`、worker 线程 TLS 上下文需显式传递）；子查询 JOIN 不支持/派生表 flatten 为 CTE。
+
+## 8. 复核更新（2027-01-01，AU-016 CTE 执行计划注入解耦）
+
+- **解耦**：`pkg/executor/cte.rs` 删除 `use crate::builder::ExecutorBuilder;`、`use sealdb_planner::PlanBuilder;` 与 `sealdb_planner::with_recursive_cte_scope` 直接调用；新增 `pub(crate) type CteRunner = Arc<dyn Fn(&Statement, &Arc<Domain>, &str, &Arc<TxnHandle>, Option<(&str, f64)>) -> Result<QueryResult> + Send + Sync>`；`CTEExec`、`eval_named_cte`、`pre_evaluate_dml_predicate`（及内部 `run_select`/`run_result_set`/`pre_eval_row_operand`/`iterate_recursive`）显式接收 runner；递归臂迭代通过 `Option<(&str, f64)>` 将 `(name, working_rows)` 交给 runner 包裹 planner scope。
+- **注入点**：`pkg/executor/builder.rs` 新增 `pub(crate) fn cte_runner()`，集中执行 `with_txn_dirty_tables → PlanBuilder::build_with_schema → ExecutorBuilder::build → ExecutorBuilder::run`，并在 `Some((name, rows))` 时包一层 `with_recursive_cte_scope`；`CTEExec::new` 由 builder 注入；`update.rs`/`delete.rs` 的 `pre_evaluate_dml_predicate`/`eval_named_cte` 入口通过 `crate::builder::cte_runner()` 传入。
+- **测试**：新增 `cte::tests::test_cte_exec_uses_injected_runner_and_recursive_scope`（解析 `WITH RECURSIVE … UNION`，注入自定义 runner 断言输出行、调用次数与两次 `Some(("c", 1.0))` 递归 scope）。
+- **仍为 open 的残余**：默认单线程 + 行为型 env `SEALDB_APPLY_CONCURRENCY`（无持久 worker 池、未接 `tidb_executor_concurrency`、worker 线程 TLS 上下文需显式传递）；子查询 JOIN 不支持/派生表 flatten 为 CTE。

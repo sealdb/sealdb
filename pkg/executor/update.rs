@@ -250,6 +250,7 @@ impl UpdateExec {
             values
         };
         let lock = dml_row_lock(&self.txn)?;
+        let cte_runner = crate::builder::cte_runner();
         // A correlated `WHERE` subquery (`(SELECT count(*) … WHERE inner.a <= t.a)`)
         // has to be bound to each scanned row and run there; the uncorrelated
         // form is pre-evaluated once. Same split as `DeleteExec`.
@@ -264,6 +265,7 @@ impl UpdateExec {
                 &self.domain,
                 &self.current_db,
                 &self.txn,
+                &cte_runner,
             )?),
             _ => None,
         };
@@ -301,6 +303,7 @@ impl UpdateExec {
                     &self.domain,
                     &self.current_db,
                     &self.txn,
+                    &cte_runner,
                 )?),
                 None => None,
             };
@@ -343,6 +346,7 @@ impl UpdateExec {
                 &self.domain,
                 &self.current_db,
                 &self.txn,
+                &cte_runner,
             )?;
             apply_assignments(
                 &list,
@@ -905,7 +909,8 @@ pub(crate) fn scan_dml_side(
         && table.schema.as_deref().is_none_or(str::is_empty)
         && with.find(&table.name).is_some()
     {
-        let out = eval_named_cte(&table.name, with, domain, current_db, txn)?;
+        let cte_runner = crate::builder::cte_runner();
+        let out = eval_named_cte(&table.name, with, domain, current_db, txn, &cte_runner)?;
         let rows = out
             .rows
             .into_iter()
@@ -2722,6 +2727,7 @@ fn bind_outer_assignments(
     domain: &Arc<Domain>,
     current_db: &str,
     txn: &Arc<TxnHandle>,
+    runner: &crate::cte::CteRunner,
 ) -> Result<Vec<Assignment>> {
     let mut out = Vec::with_capacity(list.len());
     for item in list {
@@ -2731,7 +2737,7 @@ fn bind_outer_assignments(
         }
         let _ = info;
         let bound = bind_outer_refs(&item.expr, outer_table, col_names, values, &[]);
-        let expr = pre_evaluate_dml_predicate(&bound, domain, current_db, txn)?;
+        let expr = pre_evaluate_dml_predicate(&bound, domain, current_db, txn, runner)?;
         out.push(Assignment {
             table: item.table.clone(),
             column: item.column.clone(),

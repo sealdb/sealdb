@@ -85,6 +85,7 @@ impl Executor for DeleteExec {
             eval_names.push("_tidb_rowid".to_string());
         }
         let lock = dml_row_lock(&self.txn)?;
+        let cte_runner = crate::builder::cte_runner();
         let correlated = self
             .stmt
             .selection
@@ -96,6 +97,7 @@ impl Executor for DeleteExec {
                 &self.domain,
                 &self.current_db,
                 &self.txn,
+                &cte_runner,
             )?),
             _ => None,
         };
@@ -133,6 +135,7 @@ impl Executor for DeleteExec {
                     &self.domain,
                     &self.current_db,
                     &self.txn,
+                    &cte_runner,
                 )?),
                 None => None,
             };

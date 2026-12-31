@@ -1,7 +1,6 @@
 // core path: CTEExec for WITH, including WITH RECURSIVE UNION/UNION ALL
 // (TiDB pkg/executor/cte.go). Completeness wave / not this feature:
 // Nested WITH / qualified CTE names.
-use crate::builder::ExecutorBuilder;
 use crate::internal::exec::{Executor, QueryResult};
 use sealdb_domain::Domain;
 use sealdb_errno::{
@@ -16,7 +15,6 @@ use sealdb_parser::ast::{
     ResultSetNode, SelectField, SelectLock, SelectLockWait, SelectStmt, SetOprType, Statement,
     WithClause,
 };
-use sealdb_planner::PlanBuilder;
 use sealdb_types::Datum;
 use sealdb_util::chunk::Chunk;
 use std::cell::RefCell;
@@ -35,6 +33,23 @@ pub fn set_cte_max_recursion_depth(depth: i64) {
 pub fn cte_max_recursion_depth() -> i64 {
     CTE_MAX_RECURSION_DEPTH.load(Ordering::Relaxed)
 }
+
+/// Plans and executes a CTE statement against the active transaction. When the
+/// last argument is `Some((name, rows))`, the statement runs inside the
+/// planner's recursive-CTE row estimate scope (`with_recursive_cte_scope`).
+/// `ExecutorBuilder` injects this so `cte.rs` never calls `PlanBuilder`
+/// directly.
+pub(crate) type CteRunner = Arc<
+    dyn Fn(
+            &Statement,
+            &Arc<Domain>,
+            &str,
+            &Arc<TxnHandle>,
+            Option<(&str, f64)>,
+        ) -> Result<QueryResult>
+        + Send
+        + Sync,
+>;
 
 type CteWorking = (Vec<String>, Vec<Vec<Datum>>);
 
@@ -125,6 +140,7 @@ pub fn eval_named_cte(
     domain: &Arc<Domain>,
     current_db: &str,
     txn: &Arc<TxnHandle>,
+    runner: &CteRunner,
 ) -> Result<QueryResult> {
     let select = SelectStmt {
         fields: vec![SelectField {
@@ -153,7 +169,7 @@ pub fn eval_named_cte(
         text: String::new(),
         synthesized: false,
     };
-    run_select(&select, domain, current_db, txn)
+    run_select(&select, domain, current_db, txn, runner, None)
 }
 
 /// Working rows for a recursive CTE, visible to TableReader as `FROM cte`.
@@ -198,6 +214,7 @@ pub struct CTEExec {
     domain: Arc<Domain>,
     current_db: String,
     txn: Arc<TxnHandle>,
+    runner: CteRunner,
     share: bool,
     /// Seed nested WITH reuses `name`; recursive working names stay seed output.
     shadow_same_name: bool,
@@ -220,6 +237,7 @@ impl CTEExec {
         domain: Arc<Domain>,
         current_db: impl Into<String>,
         txn: Arc<TxnHandle>,
+        runner: CteRunner,
         share: bool,
         shadow_same_name: bool,
         limit: Option<u64>,
@@ -233,6 +251,7 @@ impl CTEExec {
             domain,
             current_db: current_db.into(),
             txn,
+            runner,
             share,
             shadow_same_name,
             limit,
@@ -304,6 +323,7 @@ impl Executor for CTEExec {
                 &self.domain,
                 &self.current_db,
                 &self.txn,
+                &self.runner,
                 self.limit,
                 self.offset,
             )?;
@@ -355,6 +375,7 @@ fn iterate_recursive(
     domain: &Arc<Domain>,
     current_db: &str,
     txn: &Arc<TxnHandle>,
+    runner: &CteRunner,
     limit: Option<u64>,
     offset: Option<u64>,
 ) -> Result<Vec<Vec<Datum>>> {
@@ -432,9 +453,14 @@ fn iterate_recursive(
         let mut step = Vec::new();
         for (arm_op, rec) in arms {
             let next = with_working_cte(name, schema.clone(), working.clone(), || {
-                sealdb_planner::with_recursive_cte_scope(name, working.len() as f64, || {
-                    run_select(rec, domain, current_db, txn)
-                })
+                run_select(
+                    rec,
+                    domain,
+                    current_db,
+                    txn,
+                    runner,
+                    Some((name, working.len() as f64)),
+                )
             })?;
             if let Some(row) = next.rows.first()
                 && row.len() != schema.len()
@@ -533,14 +559,17 @@ fn check_recursive_refs(select: &SelectStmt, name: &str) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_select(
     select: &SelectStmt,
     domain: &Arc<Domain>,
     current_db: &str,
     txn: &Arc<TxnHandle>,
+    runner: &CteRunner,
+    recursive_scope: Option<(&str, f64)>,
 ) -> Result<QueryResult> {
     let stmt = Statement::Select(select.clone());
-    run_statement(&stmt, domain, current_db, txn)
+    run_statement(&stmt, domain, current_db, txn, runner, recursive_scope)
 }
 
 /// Run a subquery `ResultSetNode` (SELECT or set operation) to completion.
@@ -549,12 +578,13 @@ pub fn run_result_set(
     domain: &Arc<Domain>,
     current_db: &str,
     txn: &Arc<TxnHandle>,
+    runner: &CteRunner,
 ) -> Result<QueryResult> {
     let stmt = match query {
         ResultSetNode::Select(select) => Statement::Select(select.clone()),
         ResultSetNode::SetOpr(set) => Statement::SetOpr(set.clone()),
     };
-    run_statement(&stmt, domain, current_db, txn)
+    run_statement(&stmt, domain, current_db, txn, runner, None)
 }
 
 fn run_statement(
@@ -562,20 +592,10 @@ fn run_statement(
     domain: &Arc<Domain>,
     current_db: &str,
     txn: &Arc<TxnHandle>,
+    runner: &CteRunner,
+    recursive_scope: Option<(&str, f64)>,
 ) -> Result<QueryResult> {
-    let stats = domain.stats();
-    let plan = crate::builder::with_txn_dirty_tables(txn, || {
-        PlanBuilder::new().build_with_schema(
-            stmt,
-            Some(&domain.infoschema()),
-            current_db,
-            Some(stats.as_ref()),
-            sealdb_planner::PartitionPruneMode::Dynamic,
-        )
-    })?;
-    let exec =
-        ExecutorBuilder::build(&plan, stmt, Arc::clone(domain), current_db, Arc::clone(txn))?;
-    ExecutorBuilder::run(exec)
+    runner(stmt, domain, current_db, txn, recursive_scope)
 }
 
 /// Materialize uncorrelated subqueries in a DML predicate.
@@ -589,27 +609,28 @@ pub fn pre_evaluate_dml_predicate(
     domain: &Arc<Domain>,
     current_db: &str,
     txn: &Arc<TxnHandle>,
+    runner: &CteRunner,
 ) -> Result<ExprNode> {
     match expr {
         ExprNode::Binary(b) => {
             let mut b = b.clone();
             b.left = Box::new(pre_evaluate_dml_predicate(
-                &b.left, domain, current_db, txn,
+                &b.left, domain, current_db, txn, runner,
             )?);
             b.right = Box::new(pre_evaluate_dml_predicate(
-                &b.right, domain, current_db, txn,
+                &b.right, domain, current_db, txn, runner,
             )?);
             Ok(ExprNode::Binary(b))
         }
         ExprNode::Unary(u) => {
             let mut u = u.clone();
             u.expr = Box::new(pre_evaluate_dml_predicate(
-                &u.expr, domain, current_db, txn,
+                &u.expr, domain, current_db, txn, runner,
             )?);
             Ok(ExprNode::Unary(u))
         }
         ExprNode::InSubquery(i) => {
-            let result = match run_result_set(&i.query, domain, current_db, txn) {
+            let result = match run_result_set(&i.query, domain, current_db, txn, runner) {
                 Ok(result) => result,
                 // Unknown outer column: correlated, leave for the Apply path.
                 Err(e) if e.code == ERR_BAD_FIELD => return Ok(expr.clone()),
@@ -621,10 +642,11 @@ pub fn pre_evaluate_dml_predicate(
             if matches!(&*i.expr, ExprNode::ScalarSubquery(_) | ExprNode::Row(_))
                 || result.rows.iter().any(|row| row.len() > 1)
             {
-                let left_values = match pre_eval_row_operand(&i.expr, domain, current_db, txn)? {
-                    Some(values) => values,
-                    None => return Ok(expr.clone()),
-                };
+                let left_values =
+                    match pre_eval_row_operand(&i.expr, domain, current_db, txn, runner)? {
+                        Some(values) => values,
+                        None => return Ok(expr.clone()),
+                    };
                 let mut saw_null = false;
                 for row in &result.rows {
                     let mut mismatch = false;
@@ -677,7 +699,7 @@ pub fn pre_evaluate_dml_predicate(
             }))
         }
         ExprNode::Exists(e) => {
-            let result = match run_result_set(&e.query, domain, current_db, txn) {
+            let result = match run_result_set(&e.query, domain, current_db, txn, runner) {
                 Ok(result) => result,
                 Err(e) if e.code == ERR_BAD_FIELD => return Ok(expr.clone()),
                 Err(e) => return Err(e),
@@ -693,54 +715,56 @@ pub fn pre_evaluate_dml_predicate(
             f.args = f
                 .args
                 .iter()
-                .map(|arg| pre_evaluate_dml_predicate(arg, domain, current_db, txn))
+                .map(|arg| pre_evaluate_dml_predicate(arg, domain, current_db, txn, runner))
                 .collect::<Result<Vec<_>>>()?;
             Ok(ExprNode::Func(f))
         }
         ExprNode::Cast(c) => {
             let mut c = c.clone();
             c.expr = Box::new(pre_evaluate_dml_predicate(
-                &c.expr, domain, current_db, txn,
+                &c.expr, domain, current_db, txn, runner,
             )?);
             Ok(ExprNode::Cast(c))
         }
         ExprNode::InList(l) => {
             let mut l = l.clone();
             l.expr = Box::new(pre_evaluate_dml_predicate(
-                &l.expr, domain, current_db, txn,
+                &l.expr, domain, current_db, txn, runner,
             )?);
             l.list = l
                 .list
                 .iter()
-                .map(|item| pre_evaluate_dml_predicate(item, domain, current_db, txn))
+                .map(|item| pre_evaluate_dml_predicate(item, domain, current_db, txn, runner))
                 .collect::<Result<Vec<_>>>()?;
             Ok(ExprNode::InList(l))
         }
         ExprNode::Between(b) => {
             let mut b = b.clone();
             b.expr = Box::new(pre_evaluate_dml_predicate(
-                &b.expr, domain, current_db, txn,
+                &b.expr, domain, current_db, txn, runner,
             )?);
-            b.low = Box::new(pre_evaluate_dml_predicate(&b.low, domain, current_db, txn)?);
+            b.low = Box::new(pre_evaluate_dml_predicate(
+                &b.low, domain, current_db, txn, runner,
+            )?);
             b.high = Box::new(pre_evaluate_dml_predicate(
-                &b.high, domain, current_db, txn,
+                &b.high, domain, current_db, txn, runner,
             )?);
             Ok(ExprNode::Between(b))
         }
         ExprNode::Like(l) => {
             let mut l = l.clone();
             l.expr = Box::new(pre_evaluate_dml_predicate(
-                &l.expr, domain, current_db, txn,
+                &l.expr, domain, current_db, txn, runner,
             )?);
             l.pattern = Box::new(pre_evaluate_dml_predicate(
-                &l.pattern, domain, current_db, txn,
+                &l.pattern, domain, current_db, txn, runner,
             )?);
             Ok(ExprNode::Like(l))
         }
         ExprNode::IsNull(i) => {
             let mut i = i.clone();
             i.expr = Box::new(pre_evaluate_dml_predicate(
-                &i.expr, domain, current_db, txn,
+                &i.expr, domain, current_db, txn, runner,
             )?);
             Ok(ExprNode::IsNull(i))
         }
@@ -748,7 +772,7 @@ pub fn pre_evaluate_dml_predicate(
             let mut c = c.clone();
             if let Some(operand) = &c.operand {
                 c.operand = Some(Box::new(pre_evaluate_dml_predicate(
-                    operand, domain, current_db, txn,
+                    operand, domain, current_db, txn, runner,
                 )?));
             }
             c.when_then = c
@@ -756,20 +780,20 @@ pub fn pre_evaluate_dml_predicate(
                 .iter()
                 .map(|(when, then)| {
                     Ok((
-                        pre_evaluate_dml_predicate(when, domain, current_db, txn)?,
-                        pre_evaluate_dml_predicate(then, domain, current_db, txn)?,
+                        pre_evaluate_dml_predicate(when, domain, current_db, txn, runner)?,
+                        pre_evaluate_dml_predicate(then, domain, current_db, txn, runner)?,
                     ))
                 })
                 .collect::<Result<Vec<_>>>()?;
             if let Some(else_expr) = &c.else_expr {
                 c.else_expr = Some(Box::new(pre_evaluate_dml_predicate(
-                    else_expr, domain, current_db, txn,
+                    else_expr, domain, current_db, txn, runner,
                 )?));
             }
             Ok(ExprNode::Case(c))
         }
         ExprNode::ScalarSubquery(s) => {
-            let result = match run_result_set(&s.query, domain, current_db, txn) {
+            let result = match run_result_set(&s.query, domain, current_db, txn, runner) {
                 Ok(result) => result,
                 Err(e) if e.code == ERR_BAD_FIELD => return Ok(expr.clone()),
                 Err(e) => return Err(e),
@@ -805,10 +829,11 @@ fn pre_eval_row_operand(
     domain: &Arc<Domain>,
     current_db: &str,
     txn: &Arc<TxnHandle>,
+    runner: &CteRunner,
 ) -> Result<Option<Vec<Datum>>> {
     match expr {
         ExprNode::ScalarSubquery(s) => {
-            let result = match run_result_set(&s.query, domain, current_db, txn) {
+            let result = match run_result_set(&s.query, domain, current_db, txn, runner) {
                 Ok(result) => result,
                 Err(e) if e.code == ERR_BAD_FIELD => return Ok(None),
                 Err(e) => return Err(e),
@@ -831,7 +856,7 @@ fn pre_eval_row_operand(
         ExprNode::Row(row) => {
             let mut values = Vec::with_capacity(row.exprs.len());
             for item in &row.exprs {
-                let evaluated = pre_evaluate_dml_predicate(item, domain, current_db, txn)?;
+                let evaluated = pre_evaluate_dml_predicate(item, domain, current_db, txn, runner)?;
                 let value = match sealdb_expression::eval_expr(&evaluated) {
                     Ok(value) => value,
                     Err(e) if e.code == ERR_BAD_FIELD => return Ok(None),
@@ -842,7 +867,7 @@ fn pre_eval_row_operand(
             Ok(Some(values))
         }
         other => {
-            let evaluated = pre_evaluate_dml_predicate(other, domain, current_db, txn)?;
+            let evaluated = pre_evaluate_dml_predicate(other, domain, current_db, txn, runner)?;
             let value = match sealdb_expression::eval_expr(&evaluated) {
                 Ok(value) => value,
                 Err(e) if e.code == ERR_BAD_FIELD => return Ok(None),
@@ -1026,5 +1051,71 @@ fn walk_expr_columns(expr: &ExprNode, visit: &mut impl FnMut(&ColumnNameExpr)) {
         | ExprNode::ScalarSubquery(_)
         | ExprNode::QuantifiedCmp(_)
         | ExprNode::Window(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::internal::exec::VecExec;
+    use sealdb_kv::Storage;
+    use sealdb_parser::Parser;
+    use std::sync::Mutex;
+
+    #[test]
+    fn test_cte_exec_uses_injected_runner_and_recursive_scope() {
+        let stmt = Parser::new()
+            .parse_one_stmt("WITH RECURSIVE c AS (SELECT 1 UNION SELECT * FROM c) SELECT * FROM c")
+            .unwrap();
+        let select = stmt.as_select().cloned().unwrap();
+        let with = select.with.expect("with clause");
+        let cte = with.find("c").expect("cte c").clone();
+        let mut recursive = cte.recursive.clone().into_iter().collect::<Vec<_>>();
+        recursive.extend(cte.recursive_rest.clone());
+        assert!(!recursive.is_empty(), "parsed recursive arm");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_for_runner = Arc::clone(&calls);
+        let runner: CteRunner = Arc::new(move |_stmt, _domain, _db, _txn, scope| {
+            calls_for_runner
+                .lock()
+                .unwrap()
+                .push(scope.map(|(name, rows)| (name.to_string(), rows)));
+            Ok(QueryResult {
+                columns: vec!["a".to_string()],
+                rows: vec![vec![Datum::I64(2)]],
+                warnings: Vec::new(),
+                affected_rows: 0,
+                info: String::new(),
+            })
+        });
+        let domain = Arc::new(Domain::new());
+        let txn = Arc::new(TxnHandle::new(domain.begin().unwrap()));
+        let seed = VecExec::new(vec!["a".to_string()], vec![vec![Datum::I64(1)]]);
+        let mut exec = CTEExec::new(
+            cte.col_name_list.clone(),
+            "c".to_string(),
+            recursive,
+            Box::new(seed),
+            domain,
+            "test",
+            txn,
+            runner,
+            false,
+            false,
+            None,
+            None,
+        );
+        exec.open().unwrap();
+        let mut rows = Vec::new();
+        while let Some(chunk) = exec.next().unwrap() {
+            for i in 0..chunk.num_rows() {
+                rows.push(chunk.get_row(i));
+            }
+        }
+        assert_eq!(rows, vec![vec![Datum::I64(1)], vec![Datum::I64(2)]]);
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], Some(("c".to_string(), 1.0)));
+        assert_eq!(recorded[1], Some(("c".to_string(), 1.0)));
     }
 }
