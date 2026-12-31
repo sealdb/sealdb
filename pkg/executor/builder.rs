@@ -618,12 +618,12 @@ impl ExecutorBuilder {
                 index,
                 partitions,
                 pushed,
-                range_scan,
                 selection_info,
                 push_down,
                 explain_meta,
                 ..
             } => {
+                let range_scan = explain_meta.index_range_scan.as_ref();
                 let select = stmt
                     .as_select()
                     .ok_or_else(|| Error::unsupported("index lookup without select"))?;
@@ -721,10 +721,10 @@ impl ExecutorBuilder {
                 index,
                 partitions,
                 pushed,
-                range_scan,
                 explain_meta,
                 ..
             } => {
+                let range_scan = explain_meta.index_range_scan.as_ref();
                 let keep_order = range_scan.as_ref().is_some_and(|range| range.keep_order)
                     || explain_meta
                         .keep_order

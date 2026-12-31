@@ -184,3 +184,9 @@
 
 - `TableReader` 删除展示字段 `range_scan: Option<String>`，改由 `ExplainMeta.range_scan` 承载，`Serialize` 不再输出该字段。
 - `planbuilder`、`rule_*`、`window`、`explain` 的 `TableReader` 构造/模式匹配与范围扫描元数据读写统一迁移到侧车；`executor/builder.rs` 与 `session` 计划缓存判定改读 `explain_meta.range_scan`；`plan_overrides.rs` / `explain_schema_patches.rs` 夹具同步迁移。
+
+### 第四批 n：`IndexReader`/`IndexLookUpReader.range_scan` 迁入 `ExplainMeta`（2026-12-31）
+
+- `IndexLookUpReader`/`IndexReader` 删除展示字段 `range_scan: Option<IndexScanRange>`，改由 `ExplainMeta.index_range_scan` 承载，`Serialize` 不再输出该字段；`IndexScanRange` 补充 `PartialEq`。
+- `planbuilder`、`rule_predicate_push_down`、`rule_semi_join`、`window`、`explain` 的构造/匹配/规则重建与范围渲染统一读写侧车；`executor/builder.rs` 与 `session` 计划缓存判定改读 `explain_meta.index_range_scan`；`plan_overrides.rs` shaped 夹具同步迁移。
+- `PhysicalPlan` 枚举显式 `#[allow(clippy::large_enum_variant)]`：reader 执行字段保持内联布局，迁移后 `IndexMerge` 与次大变体尺寸差触发 clippy 阈值。

@@ -9993,15 +9993,15 @@ fn index_scan_with_range(plan: &PhysicalPlan) -> Option<(&str, &str)> {
         PhysicalPlan::IndexReader {
             table,
             index,
-            range_scan: Some(_),
+            explain_meta,
             ..
         }
         | PhysicalPlan::IndexLookUpReader {
             table,
             index,
-            range_scan: Some(_),
+            explain_meta,
             ..
-        } => Some((table, index)),
+        } if explain_meta.index_range_scan.is_some() => Some((table, index)),
         PhysicalPlan::Projection { child, .. }
         | PhysicalPlan::Selection { child, .. }
         | PhysicalPlan::Sort { child, .. }

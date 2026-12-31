@@ -311,6 +311,16 @@
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner、executor、session）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
 - **未完成（保持 open）**：`IndexReader`/`IndexLookUpReader` 的 `range_scan`、`IndexScanRange`/`IndexMergePath` 展示字段与 `pushed` 残留仍待迁移。
 
+## 实现结果（2026-12-31，第四批 n：`IndexReader`/`IndexLookUpReader.range_scan` 迁入 `ExplainMeta`）
+
+- `pkg/planner/core/physical_plans.rs`：`IndexLookUpReader`/`IndexReader` 移除展示字段 `range_scan: Option<IndexScanRange>`；`ExplainMeta` 新增 `index_range_scan: Option<IndexScanRange>`，`Serialize` 不再输出该字段；`IndexScanRange` 补充 `PartialEq` 以支持 `ExplainMeta` 派生比较；`PhysicalPlan` 枚举补充 `#[allow(clippy::large_enum_variant)]`（reader 执行字段内联布局经迁移后触发 clippy 变体差值阈值）。
+- `pkg/planner/core/planbuilder.rs`、`rule_predicate_push_down.rs`、`rule_semi_join.rs`、`window.rs`：全部 `IndexReader`/`IndexLookUpReader` 构造、模式匹配、范围下推/限制改写、行数缩放与 keep-order 标记迁移到 `explain_meta.index_range_scan`，重建时保留完整侧车。
+- `pkg/planner/core/explain.rs`：IndexReader/IndexLookUpReader 的 EXPLAIN 渲染、DOT 输出、基数估算与遍历判定改读 `explain_meta.index_range_scan`。
+- `pkg/executor/builder.rs`、`pkg/session/session.rs`：执行器构建与计划缓存 `index_scan_with_range` 判定改读侧车字段。
+- `tests/integrationtest/src/fixtures/plan_overrides.rs`：shaped 夹具构造与范围元数据同步迁移到 `explain_meta.index_range_scan`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`audit_gate.py` 通过；单元测试（planner 72、executor 30、session 139）通过；全量 `./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`。
+- **未完成（保持 open）**：`IndexScanRange`/`IndexMergePath` 展示字段与 `pushed` 残留仍待迁移。
+
 ## 参考
 
 - `project/audit/ledger.md`（AU-004、AU-013、AU-028）

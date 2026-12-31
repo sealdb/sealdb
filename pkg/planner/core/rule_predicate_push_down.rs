@@ -544,10 +544,12 @@ fn push_into(
             push_down,
             handle_offsets,
             pushed,
-            range_scan,
-            explain_meta: ExplainMeta {
-                partition_access, ..
-            },
+            explain_meta:
+                ExplainMeta {
+                    partition_access,
+                    index_range_scan: range_scan,
+                    ..
+                },
             ..
         } => {
             // `c BETWEEN T::MIN AND T::MAX` covers the whole domain of a NOT
@@ -1005,7 +1007,6 @@ fn push_into(
                     selection_info,
                     probe_selection_info,
                     probe_est,
-                    range_scan: access_range,
                     push_down,
                     handle_offsets,
                     pushed: and_opt(
@@ -1027,6 +1028,7 @@ fn push_into(
                     ),
                     explain_meta: ExplainMeta {
                         partition_access,
+                        index_range_scan: access_range,
                         ..Default::default()
                     },
                 },
@@ -1042,7 +1044,6 @@ fn push_into(
 
             row_count,
             pushed,
-            range_scan,
             explain_meta: mut explain_meta @ ExplainMeta { .. },
         } => {
             let partition_access = explain_meta.partition_access.clone();
@@ -1067,7 +1068,7 @@ fn push_into(
             // range, so they leave the cop Selection and drive estRows. An
             // expression key part (`tidb_shard(a) = 8`) is not cop-pushable but
             // still seeks.
-            let mut range_scan = range_scan;
+            let mut range_scan = explain_meta.index_range_scan.clone();
             let mut row_count = row_count;
             let mut pushable = pushable;
             let mut residual = residual;
@@ -1154,9 +1155,9 @@ fn push_into(
                                 .collect(),
                         ),
                     ),
-                    range_scan,
                     explain_meta: ExplainMeta {
                         partition_access,
+                        index_range_scan: range_scan,
                         ..explain_meta
                     },
                 },

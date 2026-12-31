@@ -5055,7 +5055,8 @@ impl DotIds {
                 };
                 self.dot_reader_task(name, "TableReader", has_filter)
             }
-            PhysicalPlan::IndexReader { range_scan, .. } => {
+            PhysicalPlan::IndexReader { explain_meta, .. } => {
+                let range_scan = explain_meta.index_range_scan.as_ref();
                 let name = if range_scan.is_some() {
                     "IndexRangeScan"
                 } else {
@@ -5151,12 +5152,11 @@ impl DotIds {
                 pushed.is_some() || explain_meta.filter_est.is_some(),
             ),
             PhysicalPlan::IndexReader {
-                range_scan,
                 pushed,
                 explain_meta,
                 ..
             } => (
-                if range_scan.is_some() {
+                if explain_meta.index_range_scan.is_some() {
                     "IndexRangeScan"
                 } else {
                     "IndexFullScan"
@@ -6160,7 +6160,10 @@ fn walk_with_parent(
                         if matches!(
                             inner.as_ref(),
                             PhysicalPlan::IndexReader {
-                                range_scan: Some(range),
+                                explain_meta: ExplainMeta {
+                                    index_range_scan: Some(range),
+                                    ..
+                                },
                                 ..
                             } if range.pseudo
                                 && range.text.trim_start().starts_with("decided by")
@@ -6183,7 +6186,10 @@ fn walk_with_parent(
         let correlated_decided_index = matches!(
             plan,
             PhysicalPlan::IndexReader {
-                range_scan: Some(range),
+                explain_meta: ExplainMeta {
+                    index_range_scan: Some(range),
+                    ..
+                },
                 ..
             } if range.pseudo && range.text.trim_start().starts_with("decided by")
         );
@@ -7196,10 +7202,11 @@ fn emit_cte_recursive_part(
             index_columns,
             partitions,
             row_count,
-            range_scan,
+            explain_meta,
             ..
         } = reader
         {
+            let range_scan = explain_meta.index_range_scan.as_ref();
             let reader_id = *next_id;
             *next_id += 1;
             rows.push(ExplainRow {
@@ -8619,10 +8626,11 @@ fn emit_cop_children(
             row_count,
 
             pushed,
-            range_scan,
             explain_meta:
                 explain_meta @ ExplainMeta {
-                    partition_access, ..
+                    partition_access,
+                    index_range_scan: range_scan,
+                    ..
                 },
         } => {
             // Prefer static partition names (`partition:p0`); fall back to raw
@@ -9462,13 +9470,14 @@ fn emit_cop_children(
             selection_info,
             probe_selection_info,
             probe_est,
-            range_scan,
             push_down,
             handle_offsets,
             pushed,
             explain_meta:
                 explain_meta @ ExplainMeta {
-                    partition_access, ..
+                    partition_access,
+                    index_range_scan: range_scan,
+                    ..
                 },
         } => {
             if *push_down {
@@ -14372,11 +14381,12 @@ fn node_meta(plan: &PhysicalPlan) -> (String, String, String) {
         PhysicalPlan::IndexReader {
             index_columns,
             pushed,
-            range_scan,
             row_count,
             explain_meta:
                 explain_meta @ ExplainMeta {
-                    partition_access, ..
+                    partition_access,
+                    index_range_scan: range_scan,
+                    ..
                 },
             ..
         } => (
@@ -16511,7 +16521,11 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         // residual-Selection estimate computed by the detacher.
         PhysicalPlan::IndexReader {
             row_count,
-            range_scan: Some(_),
+            explain_meta:
+                ExplainMeta {
+                    index_range_scan: Some(_),
+                    ..
+                },
             ..
         } => *row_count,
         PhysicalPlan::IndexReader { explain_meta, .. }
@@ -16572,7 +16586,11 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         // so a `pushed` marker cannot fall through to the pseudo 8000.
         PhysicalPlan::IndexLookUpReader {
             row_count,
-            range_scan: Some(_),
+            explain_meta:
+                ExplainMeta {
+                    index_range_scan: Some(_),
+                    ..
+                },
             ..
         } => *row_count,
         PhysicalPlan::IndexLookUpReader {
@@ -16591,7 +16609,11 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         PhysicalPlan::IndexReader {
             pushed: Some(filter),
             row_count,
-            range_scan: None,
+            explain_meta:
+                ExplainMeta {
+                    index_range_scan: None,
+                    ..
+                },
             ..
         } if is_not_isnull(filter) => {
             let n = not_isnull_count(filter).max(1) as i32;
@@ -16609,7 +16631,11 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         PhysicalPlan::IndexReader {
             pushed: Some(filter),
             row_count,
-            range_scan: None,
+            explain_meta:
+                ExplainMeta {
+                    index_range_scan: None,
+                    ..
+                },
             ..
         } if filter_selectivity(filter).is_some() => {
             if *row_count < 9_000.0 {
@@ -16625,7 +16651,11 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
         PhysicalPlan::IndexReader {
             pushed: Some(filter),
             row_count,
-            range_scan: None,
+            explain_meta:
+                ExplainMeta {
+                    index_range_scan: None,
+                    ..
+                },
             ..
         } if let Some(sel) =
             sealdb_statistics::pseudo::selectivity(&filter.split_cnf(), *row_count, None) =>
@@ -16660,7 +16690,11 @@ fn est_rows_inner(plan: &PhysicalPlan) -> f64 {
             pushed: Some(filter),
             row_count,
             selection_info: Some(_),
-            range_scan: None,
+            explain_meta:
+                ExplainMeta {
+                    index_range_scan: None,
+                    ..
+                },
             ..
         } if let Some(sel) =
             sealdb_statistics::pseudo::selectivity(&filter.split_cnf(), *row_count, None) =>
@@ -17292,7 +17326,11 @@ fn join_side_is_pseudo(plan: &PhysicalPlan) -> bool {
             join_side_is_pseudo(child)
         }
         PhysicalPlan::IndexLookUpReader {
-            range_scan: Some(range),
+            explain_meta:
+                ExplainMeta {
+                    index_range_scan: Some(range),
+                    ..
+                },
             ..
         } => range.pseudo,
         _ => false,

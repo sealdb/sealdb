@@ -109,6 +109,11 @@ pub struct ExplainMeta {
     /// for a widened clustered-PK scan; execution still filters via `pushed`.
     /// Formerly `TableReader.range_scan`.
     pub range_scan: Option<String>,
+    /// Planner-built access range on the index prefix for
+    /// `IndexLookUpReader`/`IndexReader` (`None` = full index scan). Drives
+    /// the `IndexRangeScan range:…` EXPLAIN shape and its estRows.
+    /// Formerly `IndexLookUpReader.range_scan` / `IndexReader.range_scan`.
+    pub index_range_scan: Option<IndexScanRange>,
 }
 
 /// Structured `DATA_LIMIT_SEL|<selection>|<scan rows>` metadata for a
@@ -279,7 +284,7 @@ pub struct FkNode {
     pub action: FkAction,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct IndexScanRange {
     /// TiDB `ranger.Range.String()`: `[-inf,3)`, `[1,1]`, `(3,+inf]`.
     pub text: String,
@@ -370,6 +375,9 @@ pub struct IndexMergePath {
 }
 
 #[derive(Clone, Debug, Serialize)]
+// Physical plan variants intentionally carry execution fields inline; the
+// sidecar EXPLAIN metadata (`ExplainMeta`) is shared by every reader variant.
+#[allow(clippy::large_enum_variant)]
 pub enum PhysicalPlan {
     TableDual {
         row_count: usize,
@@ -549,10 +557,6 @@ pub enum PhysicalPlan {
         /// Rows kept by the probe-side Selection (EXPLAIN estRows).
         #[serde(default)]
         probe_est: f64,
-        /// Planner-built access range on the index prefix (`None` = full index
-        /// scan). Drives the `IndexRangeScan range:…` Build side in EXPLAIN.
-        #[serde(default)]
-        range_scan: Option<IndexScanRange>,
         /// Index lookup push-down: Build collects `offset+count` matching index
         /// keys before the table probe (TiDB `tryPushDownLookUp`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -580,11 +584,6 @@ pub enum PhysicalPlan {
         row_count: f64,
         #[serde(skip)]
         pushed: Option<ExprNode>,
-        /// Access range from predicates on the index prefix (`None` = full
-        /// index scan). Drives the `IndexRangeScan range:…` EXPLAIN shape and
-        /// its estRows.
-        #[serde(default)]
-        range_scan: Option<IndexScanRange>,
         /// Structured EXPLAIN-only metadata (ADR-0014).
         #[serde(skip)]
         explain_meta: ExplainMeta,

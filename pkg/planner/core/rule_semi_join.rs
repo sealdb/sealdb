@@ -667,7 +667,6 @@ fn null_aware_covering_build(
 
         row_count: *row_count,
         pushed: None,
-        range_scan: None,
         explain_meta: ExplainMeta {
             partition_access: partition_access.clone(),
             ..Default::default()
@@ -927,7 +926,6 @@ fn natural_index_merge_spec_join(
 
         row_count: scan_rows,
         pushed: None,
-        range_scan: None,
         explain_meta: ExplainMeta {
             partition_access: String::new(),
             ..Default::default()
