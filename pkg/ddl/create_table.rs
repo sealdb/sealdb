@@ -1059,21 +1059,11 @@ fn empty_default_allowed(field_type: &FieldType) -> bool {
     )
 }
 
-/// TiDB `checkDefaultValue` on a quoted literal: the value must convert to the
-/// column type with truncation/overflow errors raised (`GetColDefaultValue`
-/// evaluates with `LevelError`, so this is independent of `sql_mode`).
 /// Does a column `DEFAULT` call a SEQUENCE (`nextval(seq)`, possibly wrapped in
 /// parentheses)? TiDB validates such a default separately (8228 / 8230) and
 /// evaluates it for every inserted row instead of pinning a literal.
 pub(crate) fn is_sequence_default_expr(default: &str) -> bool {
     let mut text = default.trim();
-    // A bare function call default carries the expression-default marker
-    // (`__sealdb_default_expr__nextval(`seq`)`).
-    if let Some(rest) =
-        text.strip_prefix(sealdb_parser::sqlparser_bridge::lower::DEFAULT_EXPR_MARKER)
-    {
-        text = rest.trim_start();
-    }
     while let Some(rest) = text.strip_prefix('(') {
         text = rest.trim_start();
     }
@@ -2119,17 +2109,17 @@ pub fn build_table_info_with_defaults(
         validate_enum_set_members(info.name.o(), &info.field_type)?;
         // A function-call default (`DEFAULT (date_format(now(), …))`) keeps its
         // body: TiDB marks the column `DefaultIsExpr` and prints it back.
-        let expr_default = col.default.as_deref().and_then(|default| {
-            default
-                .trim()
-                .strip_prefix(sealdb_parser::sqlparser_bridge::lower::DEFAULT_EXPR_MARKER)
-                .map(str::to_string)
-        });
-        let sequence_default = col.default.as_deref().is_some_and(is_sequence_default_expr);
+        let expr_default = col
+            .default
+            .as_ref()
+            .filter(|default| default.is_expr)
+            .map(|default| default.text.clone());
+        let raw_default = col.default.as_ref().map(|default| default.text.as_str());
+        let sequence_default = raw_default.is_some_and(is_sequence_default_expr);
         if sequence_default {
             validate_sequence_default_type(info.name.o(), &info.field_type)?;
         }
-        let default = match (&expr_default, col.default.as_deref()) {
+        let default = match (&expr_default, raw_default) {
             (Some(text), _) => Some(text.clone()),
             (None, Some(default)) => Some(normalize_expression_default(&normalize_default(
                 &info.field_type,
@@ -4392,6 +4382,76 @@ mod precise_type_tests {
                 col.field_type.collate,
                 col.field_type.eval_type()
             );
+        }
+    }
+
+    #[test]
+    fn default_clauses_carry_structured_expr_flag() {
+        use sealdb_parser::Parser;
+        use sealdb_parser::ast::{AlterTableSpec, Statement};
+        let stmt = Parser::new()
+            .parse_one_stmt(
+                "CREATE TABLE t (a int DEFAULT nextval(s), \
+                 b datetime DEFAULT CURRENT_TIMESTAMP, \
+                 c varchar(32) DEFAULT (date_format(now(), '%Y-%m-%d')), \
+                 d int DEFAULT 5)",
+            )
+            .unwrap();
+        let Statement::CreateTable(stmt) = stmt else {
+            panic!("not a CREATE TABLE");
+        };
+        let a = stmt.cols[0].default.as_ref().unwrap();
+        assert!(a.is_expr);
+        assert!(a.text.to_ascii_lowercase().starts_with("nextval("));
+        assert!(!a.text.contains("__sealdb"));
+        let b = stmt.cols[1].default.as_ref().unwrap();
+        assert!(!b.is_expr);
+        let c = stmt.cols[2].default.as_ref().unwrap();
+        assert!(c.is_expr);
+        assert!(c.text.to_ascii_lowercase().starts_with("date_format("));
+        assert!(!c.text.contains("__sealdb"));
+        let d = stmt.cols[3].default.as_ref().unwrap();
+        assert!(!d.is_expr);
+        assert_eq!(d.text, "5");
+
+        let add = Parser::new()
+            .parse_one_stmt(
+                "ALTER TABLE t ADD COLUMN e varchar(10) \
+                 DEFAULT (str_to_date('1980-01-01', '%Y-%m-%d'))",
+            )
+            .unwrap();
+        let Statement::AlterTable(add) = add else {
+            panic!("not an ALTER TABLE");
+        };
+        match &add.specs[0] {
+            AlterTableSpec::AddColumn { column, .. } => {
+                let default = column.default.as_ref().unwrap();
+                assert!(default.is_expr);
+                assert!(
+                    default
+                        .text
+                        .to_ascii_lowercase()
+                        .starts_with("str_to_date(")
+                );
+            }
+            other => panic!("expected ADD COLUMN, got {other:?}"),
+        }
+
+        let set_default = Parser::new()
+            .parse_one_stmt("ALTER TABLE t ALTER COLUMN a SET DEFAULT nextval(s)")
+            .unwrap();
+        let Statement::AlterTable(set_default) = set_default else {
+            panic!("not an ALTER TABLE");
+        };
+        match &set_default.specs[0] {
+            AlterTableSpec::AlterColumnDefault {
+                default: Some(default),
+                ..
+            } => {
+                assert!(default.is_expr);
+                assert!(default.text.to_ascii_lowercase().starts_with("nextval("));
+            }
+            other => panic!("expected ALTER COLUMN DEFAULT, got {other:?}"),
         }
     }
 

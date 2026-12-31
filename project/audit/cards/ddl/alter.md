@@ -24,7 +24,7 @@
 | 生成列 | `ALTER TABLE ADD/DROP/MODIFY COLUMN ... GENERATED ALWAYS AS (...)` 全量支持 | **不支持**（`alter.rs:3`）；`alter.rs` 实际含 `ADD/MODIFY COLUMN` 生成列校验（:1703-1706、:287），但文件头自述 generated columns 属 “not this feature” | S2 / D8 | 需按 spec 逐项核对缺口（如 stored/virtual 转换、修改表达式等） |
 | 分区 | RANGE/RANGE COLUMNS/LIST/LIST COLUMNS/HASH/KEY、INTERVAL、子分区任意嵌套、REORGANIZE/PARTITION、EXCHANGE | RANGE/HASH/LIST/KEY + 标量表达式键；**RANGE/LIST 下 SUBPARTITION 接受后剥离**，HASH/KEY 下拒绝（`partition.rs:3-4`）；REORGANIZE 有基本实现但 job states 不完整；嵌套子分区存储不完整（`alter.rs:3`） | S2 / D8,D9 | 语义差异可导致数据分布不同 |
 | 常量边界求值 | 规划器常量折叠（`unix_timestamp`、`extract` 等） | `evaluate_constant_bounds`（partition.rs:31）**手写兜底** `fold_extract_year`（:151）——注释 `EXTRACT(YEAR FROM '…') is not lowered yet`，即 parser bridge 缺失时手工补丁 | S2 / D1 | 语法桥接不完整导致 DDL 侧专用绕过逻辑 |
-| 序列默认值 | `DEFAULT (nextval(seq))` 由 planner/expression 处理 | 文本前缀哨兵 `DEFAULT_EXPR_MARKER`（`:1069-1086` `is_sequence_default_expr` 剥离 `__sealdb_default_expr__` 前缀）；`alter.rs:1434` 同样按标记存储 | S2 / D1 | 属 AU-004 哨兵族，DDL 侧新实例 |
+| 序列默认值 | `DEFAULT (nextval(seq))` 由 planner/expression 处理 | `ColumnDefault { text, is_expr }` 结构化传递 ADD/MODIFY/CHANGE/ALTER DEFAULT；`is_sequence_default_expr` 直接对真实表达式文本匹配 `nextval(`，不再使用文本哨兵（ADR-0021） | S1 | AU-004 哨兵族已在 DDL 侧消除 |
 | 检查约束/外键 | 完整 | 大量校验与错误码对齐（`create_table.rs` 1-1890 行校验函数、`check_builtin_arg_counts`、`check_expr_columns`、`normalize_check_expr`）；FK 覆盖建表侧 | S1 | 校验细度较高，错误码逐条映射 |
 | 表达式/函数索引 | 支持 | `expr_index.rs`（906 行）独立实现 | S1/S2 | 本卡未展开 |
 
@@ -33,7 +33,7 @@
 - `alter.rs:1-5`：文件头明确 “ALGORITHM/LOCK (accepted, in-place)”、“not this feature: generated columns, nested subpartition storage, multi-schema-state jobs”。
 - `partition.rs:1-5`：RANGE/HASH/LIST/KEY + 表达式键；SUBPARTITION 处理策略；`Completeness wave: reorganize, job states`。
 - `partition.rs:31-66` + `:151` `fold_extract_year`：`sealdb_parser::sqlparser_bridge::lower::parse_expr(&text)` 失败时手工折叠 `EXTRACT(YEAR FROM ...)`，注释 `is not lowered yet`。
-- `create_table.rs:1069-1086`：`is_sequence_default_expr` 剥离 `DEFAULT_EXPR_MARKER`（`__sealdb_default_expr__`），由 parser bridge 定义。
+- `create_table.rs:1069-1080`：`is_sequence_default_expr` 直接匹配真实 `nextval(` 表达式文本；`DEFAULT_EXPR_MARKER` 已删除（ADR-0021）。
 - `partition.rs:3809-3811`：`if !same && std::env::var("SEALDB_DEBUG_REPART").is_ok() { eprintln!(...) }` 调试打印。
 - `create_table.rs:42-64`：`DISALLOWED_GENERATED_FUNCS` 静态函数黑名单（TiDB 对应在 `pkg/expression` 生成列白名单/黑名单，属 S1 移植）。
 
@@ -53,7 +53,7 @@
 | 文件头自述 ALTER 生成列不完整、嵌套子分区存储不完整 | `alter.rs:3-5` | S2 / D8 | P1 | E1（AU-021） |
 | SUBPARTITION 在 RANGE/LIST 下被剥离（语义丢失） | `partition.rs:3-4` | S2 / D9 | P2 | E1 |
 | `EXTRACT(YEAR FROM ...)` 未在 parser bridge lowering，DDL 侧手写 `fold_extract_year` 补丁 | `partition.rs:31-66,151-169` | S2 / D1,D9 | P2 | E1 |
-| 序列默认值依赖 `__sealdb_default_expr__` 文本前缀哨兵 | `create_table.rs:1069-1086`；`alter.rs:1434` | S2 / D1 | P2 | E1（AU-004 扩展） |
+| 序列默认值依赖 `__sealdb_default_expr__` 文本前缀哨兵（已修复，ADR-0021） | `create_table.rs:1069-1080`；`alter.rs` 默认值路径读 `ColumnDefault.is_expr` | S2 / D1 | P2 | E1（AU-004 扩展） |
 | `SEALDB_DEBUG_REPART` 调试打印 | `partition.rs:3809` | S1 / D11 | P3 | E1 |
 
 ## 5. 结论
@@ -74,3 +74,7 @@
 - `ALTER TABLE … ALGORITHM` 不再静默忽略：新增 `alter::resolve_alter_algorithm_warnings`，按 TiDB `ResolveAlterTableSpec` / `ResolveAlterAlgorithm` 解析最后出现的 `ALGORITHM` spec；`AddIndex`/`AddForeignKey`/`AddCheck` 支持 `INPLACE`，其余 spec 支持 `INSTANT`；请求 `COPY`/`INPLACE` 可升级时生成 1846 warning（session 汇总到 `QueryResult.warnings`，供 `SHOW WARNINGS` 读取），无法满足时（如 `ADD INDEX … ALGORITHM=INSTANT`）返回 1846 error（新增 `ERR_ALTER_OPERATION_NOT_SUPPORTED_REASON`），并在目标表解析前检查以匹配 TiDB 错误优先级。
 - `LOCK` 维持 TiDB 语义：parser 仅接受 `DEFAULT|NONE|SHARED|EXCLUSIVE`，DDL 忽略；真正不阻塞的在线 DDL 仍属在线 DDL 架构缺口。
 - 单测：`sealdb-ddl` `alter_algorithm_resolution_matches_tidb`；`sealdb-session` `test_alter_table_algorithm_resolution_warnings_and_error`。
+
+## 8. 修复记录（2026-12-31，AU-004 / AU-021 部分，ADR-0021）
+
+- `AlterTableSpec::ChangeColumn/ModifyColumn/AlterColumnDefault.default` 改为 `Option<ColumnDefault>`；`alter.rs` 的 ADD/MODIFY/CHANGE/ALTER DEFAULT 路径直接消费 `is_expr` 与 `text`，不再读写 `__sealdb_default_expr__` 哨兵。`is_sequence_default_expr` 只接受真实 `nextval(` 文本。

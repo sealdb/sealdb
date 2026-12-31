@@ -50,3 +50,7 @@
 - **模块结论**：`simplified`
 - **置信度**：高（结构与关键字段 E1）
 - **未覆盖分支 / 下一步**：核对 `AlterTableSpec` 与 TiDB `AlterTableSpec` 变体清单差异；检查缺少 `restore()` 的类型是否影响 `SHOW CREATE VIEW`/绑定 SQL 输出。
+
+## 6. 修复记录（2026-12-31，AU-004 / AU-021 部分，ADR-0021）
+
+- 新增 `ColumnDefault { text, is_expr }`（对齐 TiDB `ColumnInfo.DefaultIsExpr`），`ColumnDef.default` 与 `AlterTableSpec::ChangeColumn/ModifyColumn/AlterColumnDefault.default` 改用该结构；`restore()` 按 `is_expr` 自动输出括号。列默认值不再通过 `__sealdb_default_expr__` 文本哨兵传语义。

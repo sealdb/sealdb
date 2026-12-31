@@ -21,7 +21,7 @@
 | 默认值校验 | `checkDefaultValue` 按列类型转换并抛 truncation/overflow，与 sql_mode 无关 | `validate_default_literal`、`quoted_numeric_default`（:1518）、`normalize_duration_default`、`is_invalid_temporal_default`、`allow_invalid_calendar_default` 等逐类型手写 | S1 | 注释明确对标 `checkDefaultValue`（:1063-1068） |
 | 生成列 | 表达式解析 → 编译；静态禁止函数清单在 expression/planner | `DISALLOWED_GENERATED_FUNCS`（:43）静态黑名单 + 字符串级检查（`calls_function`、`mentions_identifier`） | S1/S2 | 字符串扫描函数调用（:206 `calls_function(expr: &str, name)`）而非 AST 检查，存在误判风险 |
 | 检查约束 | 表达式 AST 校验 | `normalize_check_expr`（:2900）、`check_expr_is_boolean`（:2815）、`check_expr_fully_parenthesized`（:2858）、`check_expr_text_has_variable`（:2736 文本级） | S1/S2 | 部分校验基于表达式**文本**而非 AST |
-| 序列默认值 | planner/expression 处理 `nextval` | 依赖 parser bridge 的 `DEFAULT_EXPR_MARKER` 文本前缀（`__sealdb_default_expr__`），`is_sequence_default_expr`（:1069-1086）剥离前缀后做字符串前缀匹配 `nextval(` | S2 / D1 | 属 AU-004 哨兵族 |
+| 序列默认值 | planner/expression 处理 `nextval` | `ColumnDefault { text, is_expr }` 结构化传递表达式默认语义；`is_sequence_default_expr`（:1069-1080）直接对真实表达式文本做 `nextval(` 前缀匹配，不再剥离哨兵 | S1 | AU-004 哨兵已在 ADR-0021 消除 |
 | CTAS | `CREATE TABLE ... AS SELECT ...` 走 planner + 执行 | 自实现 `select_sources`/`lookup_select_column`/`type_name_from_expr`/`type_name_from_datum` 推导列类型（:3375-3763） | S2 / D1 | 与 planner 类型推导逻辑重复且可能不一致 |
 | 分区/外键/索引 | 由 job 状态机创建 | 建表时同步构造 `TableInfo`，分区校验调 `partition.rs` | S2 | 见 AU-020/021 |
 | 错误码 | MySQL errno 对齐 | 导入 50+ errno 常量，提示文案对齐 | S1 | 细节移植度高 |
@@ -30,7 +30,7 @@
 
 - `create_table.rs:43`：`const DISALLOWED_GENERATED_FUNCS: &[&str]` 静态黑名单（约 25 个函数名）。
 - `create_table.rs:206`：`fn calls_function(expr: &str, name: &str) -> bool` —— 基于文本子串/词法扫描。
-- `create_table.rs:1069-1086`：`is_sequence_default_expr` 剥离 `sealdb_parser::sqlparser_bridge::lower::DEFAULT_EXPR_MARKER`，注释给出 `__sealdb_default_expr__nextval(\`seq\`)`。
+- `create_table.rs:1069-1080`：`is_sequence_default_expr` 读取真实表达式文本（仅跳过可选外层括号）匹配 `nextval(`；`DEFAULT_EXPR_MARKER` 已删除（ADR-0021）。
 - `create_table.rs:2736`：`check_expr_text_has_variable` 文本校验。
 
 ## 3. 性能设计评述（非语言本身）
@@ -43,7 +43,7 @@
 
 | 发现 | 位置 | 分类 | 严重度 | 证据等级 |
 |---|---|---|---|---|
-| 序列默认值依赖 `DEFAULT_EXPR_MARKER` 文本前缀哨兵识别 | `create_table.rs:1069-1086` | S2 / D1 | P2 | E1 |
+| 序列默认值依赖 `DEFAULT_EXPR_MARKER` 文本前缀哨兵识别（已修复，ADR-0021） | `create_table.rs:1069-1080` | S2 / D1 | P2 | E1 |
 | 生成列禁用函数、变量检测部分基于表达式文本而非 AST | `create_table.rs:206,226,2736` | S2 / D1 | P2 | E1 |
 | CTAS 列类型推导在 DDL 内重复实现（`type_name_from_expr`/`lookup_select_column`） | `create_table.rs:3375-3763` | S2 / D1 | P2 | E1 |
 | 建表实际同步执行（无 job 队列） | `domain.rs:1201-1245` | S2 / D10 | P1 | E1（AU-020） |
@@ -53,3 +53,7 @@
 - **模块结论**：`simplified`
 - **置信度**：中（4,435 行中重点路径已读；逐错误码/逐类型默认值细则未与 TiDB 全量对拍）
 - **未覆盖分支 / 下一步**：抽取默认值/生成列/检查约束样例与 TiDB 做差分（Phase 4）。
+
+## 6. 修复记录（2026-12-31，AU-004 / AU-021 部分，ADR-0021）
+
+- `ColumnDef.default` 与 ALTER 默认值改为结构化 `ColumnDefault { text, is_expr }`；建表/加列/改列路径直接读取 `is_expr` 与 `text`，删除 `__sealdb_default_expr__` 文本前缀剥离；`is_sequence_default_expr` 仅识别真实 `nextval(` 文本。新增单测 `default_clauses_carry_structured_expr_flag`。

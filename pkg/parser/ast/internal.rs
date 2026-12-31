@@ -191,8 +191,6 @@ mod tests {
         // Case-insensitive lookups (the evaluator matches upper-cased names).
         assert!(is_reserved_internal_function("__SEALDB_TRIM_BOTH"));
         assert!(is_fold_barrier("__SEALDB_ASSIGN"));
-        assert!(!is_reserved_internal_function(
-            "__sealdb_default_expr__nextval"
-        ));
+        assert!(!is_reserved_internal_function("nextval"));
     }
 }

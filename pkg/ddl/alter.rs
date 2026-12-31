@@ -570,7 +570,7 @@ pub fn alter_table(
                 storage,
             )?,
             AlterTableSpec::AlterColumnDefault { name, default } => {
-                alter_column_default(meta, &snapshot, stmt, name, default.as_deref(), current_db)?
+                alter_column_default(meta, &snapshot, stmt, name, default.as_ref(), current_db)?
             }
             AlterTableSpec::DropColumn { if_exists, name } => {
                 drop_column(
@@ -639,7 +639,7 @@ pub fn alter_table(
                     &old_name,
                     &new_name,
                     Some(type_name),
-                    default.as_deref(),
+                    default.as_ref(),
                     generated.as_ref(),
                     *auto_random,
                     *auto_random_range,
@@ -674,7 +674,7 @@ pub fn alter_table(
                     &name,
                     &name,
                     Some(type_name),
-                    default.as_deref(),
+                    default.as_ref(),
                     generated.as_ref(),
                     *auto_random,
                     *auto_random_range,
@@ -1495,7 +1495,7 @@ fn alter_column_default(
     is: &InfoSchema,
     stmt: &AlterTableStmt,
     name: &str,
-    default: Option<&str>,
+    default: Option<&sealdb_parser::ast::ColumnDefault>,
     current_db: &str,
 ) -> Result<()> {
     let (schema, table) = resolve_name(&stmt.table, current_db)?;
@@ -1520,22 +1520,18 @@ fn alter_column_default(
     };
     if let Some(default) = default {
         let field_type = info.columns[pos].field_type.clone();
-        // A sequence default is integer-only (8228) even though the parser
-        // stores it behind the expression-default marker like `nextval(seq)`.
-        let sequence_default = crate::create_table::is_sequence_default_expr(default);
+        // A sequence default is integer-only (8228).
+        let sequence_default = crate::create_table::is_sequence_default_expr(&default.text);
         if sequence_default {
             crate::create_table::validate_sequence_default_type(name, &field_type)?;
         }
         // A parenthesized function default keeps its body and is evaluated per
         // row (`DefaultIsExpr`).
-        let expr_default = default
-            .trim()
-            .strip_prefix(sealdb_parser::sqlparser_bridge::lower::DEFAULT_EXPR_MARKER)
-            .map(str::to_string);
+        let expr_default = default.is_expr.then(|| default.text.clone());
         let stored = match &expr_default {
             Some(text) => Some(text.clone()),
             None => {
-                let default = normalize_default(&field_type, default);
+                let default = normalize_default(&field_type, &default.text);
                 if !sequence_default {
                     validate_default_literal(name, &field_type, Some(&default))?;
                     validate_default_fsp(name, &field_type, Some(&default))?;
@@ -1721,8 +1717,8 @@ fn add_column(
     // rows have no value to backfill from it (8230).
     if column
         .default
-        .as_deref()
-        .is_some_and(crate::create_table::is_sequence_default_expr)
+        .as_ref()
+        .is_some_and(|default| crate::create_table::is_sequence_default_expr(&default.text))
     {
         return Err(Error::new(
             ERR_UNSUPPORTED_USING_SEQUENCE_AS_DEFAULT_VALUE,
@@ -1737,12 +1733,12 @@ fn add_column(
     // is rewritten.
     // A function-call default keeps its body: TiDB marks the column
     // `DefaultIsExpr` and prints it back inside parentheses.
-    let expr_default = column.default.as_deref().and_then(|default| {
-        default
-            .trim()
-            .strip_prefix(sealdb_parser::sqlparser_bridge::lower::DEFAULT_EXPR_MARKER)
-            .map(str::to_string)
-    });
+    let expr_default = column
+        .default
+        .as_ref()
+        .filter(|default| default.is_expr)
+        .map(|default| default.text.clone());
+    let raw_default = column.default.as_ref().map(|default| default.text.as_str());
     if let Some(text) = &expr_default {
         // TiDB's ADD COLUMN path only accepts the two replica-safe shapes it
         // can evaluate on the TiKV side (`date_format`/`str_to_date`);
@@ -1764,12 +1760,12 @@ fn add_column(
         // disallowed argument, e.g. an unsupported DATE_FORMAT pattern).
         let expr = sealdb_parser::sqlparser_bridge::lower::parse_expr(text)?;
         sealdb_parser::sqlparser_bridge::lower::validate_default_func_expr(&column.name, &expr)?;
-    } else if let Some(default) = column.default.as_deref() {
+    } else if let Some(default) = raw_default {
         crate::create_table::validate_default_expr_any(default)?;
     }
     // Normalize a literal default to the column type (TiDB rounds temporal
     // defaults to the column's fractional precision at DDL time).
-    new_col.default_expr = match (&expr_default, column.default.as_deref()) {
+    new_col.default_expr = match (&expr_default, raw_default) {
         (Some(text), _) => Some(text.clone()),
         (None, Some(default)) => crate::create_table::normalize_lob_default(
             &column.name,
@@ -2864,7 +2860,7 @@ fn change_column(
     old_name: &str,
     new_name: &str,
     type_name: Option<&str>,
-    default: Option<&str>,
+    default: Option<&sealdb_parser::ast::ColumnDefault>,
     generated: Option<&GeneratedColumn>,
     auto_random: Option<u32>,
     auto_random_range: Option<u32>,
@@ -3266,18 +3262,17 @@ fn change_column(
     // A sequence default is an integer-only expression evaluated per row; its
     // text is not a literal, so the literal checks below are skipped (8228 for
     // a non-integer column type).
-    let sequence_default = default.is_some_and(crate::create_table::is_sequence_default_expr);
+    let sequence_default =
+        default.is_some_and(|default| crate::create_table::is_sequence_default_expr(&default.text));
     if sequence_default {
         crate::create_table::validate_sequence_default_type(new_name, &new_ft)?;
     }
     // A function-call default keeps its body (see `add_column`).
-    let expr_default = default.and_then(|default| {
-        default
-            .trim()
-            .strip_prefix(sealdb_parser::sqlparser_bridge::lower::DEFAULT_EXPR_MARKER)
-            .map(str::to_string)
-    });
-    let effective_default = match (&expr_default, default) {
+    let expr_default = default
+        .filter(|default| default.is_expr)
+        .map(|default| default.text.clone());
+    let raw_default = default.map(|default| default.text.as_str());
+    let effective_default = match (&expr_default, raw_default) {
         (Some(text), _) => Some(text.clone()),
         (None, Some(default)) => crate::create_table::normalize_lob_default(
             new_name,

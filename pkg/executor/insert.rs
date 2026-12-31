@@ -1603,14 +1603,9 @@ fn reference_default_value(col: &sealdb_meta::ColumnInfo) -> Result<Datum> {
 }
 
 /// Does a column default call a SEQUENCE (`nextval(seq)`), possibly wrapped in
-/// an expression-default marker or parentheses?
+/// parentheses?
 fn is_sequence_default(default: &str) -> bool {
     let mut text = default.trim();
-    if let Some(rest) =
-        text.strip_prefix(sealdb_parser::sqlparser_bridge::lower::DEFAULT_EXPR_MARKER)
-    {
-        text = rest.trim_start();
-    }
     while let Some(rest) = text.strip_prefix('(') {
         text = rest.trim_start();
     }

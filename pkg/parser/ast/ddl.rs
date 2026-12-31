@@ -161,13 +161,37 @@ impl ColumnPosition {
     }
 }
 
+/// A column `DEFAULT` clause. `is_expr` mirrors TiDB `ColumnInfo.DefaultIsExpr`
+/// so the DDL layer never has to decode a marker out of the SQL text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ColumnDefault {
+    /// Restored SQL text without the surrounding parentheses of an expression
+    /// default.
+    pub text: String,
+    /// True for `DEFAULT <function call>` / `DEFAULT (<expr>)` expression
+    /// defaults evaluated per row instead of pinned literals.
+    pub is_expr: bool,
+}
+
+impl ColumnDefault {
+    pub fn restore(&self, ctx: &mut RestoreCtx) {
+        if self.is_expr {
+            ctx.write_str("(");
+            ctx.write_str(&self.text);
+            ctx.write_str(")");
+        } else {
+            ctx.write_str(&self.text);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ColumnDef {
     pub name: String,
     pub type_name: String,
     /// `DEFAULT <expr>` kept as restored SQL text (evaluated on insert /
     /// `ALTER TABLE ADD COLUMN` backfill).
-    pub default: Option<String>,
+    pub default: Option<ColumnDefault>,
     /// `GENERATED ALWAYS AS (expr) [VIRTUAL|STORED]`; the expression is kept
     /// as restored SQL text so ColumnDef stays Eq/PartialEq.
     pub generated: Option<GeneratedColumn>,
@@ -222,7 +246,7 @@ impl ColumnDef {
         }
         if let Some(default) = &self.default {
             ctx.write_str(" DEFAULT ");
-            ctx.write_str(default);
+            default.restore(ctx);
         }
         if let Some(on_update) = &self.on_update {
             ctx.write_str(" ON UPDATE ");
@@ -1143,7 +1167,7 @@ pub enum AlterTableSpec {
         new_name: String,
         type_name: String,
         /// `DEFAULT <expr>` given with the new definition.
-        default: Option<String>,
+        default: Option<ColumnDefault>,
         /// `GENERATED ALWAYS AS (expr)` given with the new definition.
         generated: Option<GeneratedColumn>,
         /// `AUTO_RANDOM[(shard_bits[, range_bits])]` in the new definition.
@@ -1165,7 +1189,7 @@ pub enum AlterTableSpec {
         name: String,
         type_name: String,
         /// `DEFAULT <expr>` given with the new definition.
-        default: Option<String>,
+        default: Option<ColumnDefault>,
         /// `GENERATED ALWAYS AS (expr)` given with the new definition.
         generated: Option<GeneratedColumn>,
         /// `AUTO_RANDOM[(shard_bits[, range_bits])]` in the new definition.
@@ -1304,7 +1328,7 @@ pub enum AlterTableSpec {
     AlterColumnDefault {
         name: String,
         /// The new default literal, `None` for `DROP DEFAULT`.
-        default: Option<String>,
+        default: Option<ColumnDefault>,
     },
     /// `ADD [CONSTRAINT name] FOREIGN KEY (cols) REFERENCES t (cols)`.
     AddForeignKey(ForeignKeyDef),
@@ -1417,7 +1441,7 @@ impl AlterTableSpec {
                 }
                 if let Some(default) = default {
                     ctx.write_str(" DEFAULT ");
-                    ctx.write_str(default);
+                    default.restore(ctx);
                 }
                 if let Some(generated) = generated {
                     ctx.write_str(" GENERATED ALWAYS AS (");
@@ -1477,7 +1501,7 @@ impl AlterTableSpec {
                 }
                 if let Some(default) = default {
                     ctx.write_str(" DEFAULT ");
-                    ctx.write_str(default);
+                    default.restore(ctx);
                 }
                 if let Some(generated) = generated {
                     ctx.write_str(" GENERATED ALWAYS AS (");
@@ -1516,7 +1540,7 @@ impl AlterTableSpec {
                 match default {
                     Some(default) => {
                         ctx.write_str(" SET DEFAULT ");
-                        ctx.write_str(default);
+                        default.restore(ctx);
                     }
                     None => ctx.write_str(" DROP DEFAULT"),
                 }

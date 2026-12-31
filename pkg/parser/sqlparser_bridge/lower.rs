@@ -1,11 +1,11 @@
 use super::dialect::dialect;
 use crate::ast::ddl::{
     AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, CheckDef, ColumnDef,
-    ColumnPosition, CreateDatabaseStmt, CreateIndexStmt, CreateSequenceStmt, CreateTableStmt,
-    CreateViewStmt, DropDatabaseStmt, DropIndexStmt, DropSequenceStmt, DropTableStmt,
-    ForeignKeyDef, GeneratedColumn, IndexDef, IndexPart, IndexUpdate, ListInEntry, ListLiteral,
-    PartitionDef, PartitionOption, PartitionType, SequenceOptionSet, TableName, TruncateTableStmt,
-    TtlInfo,
+    ColumnDefault, ColumnPosition, CreateDatabaseStmt, CreateIndexStmt, CreateSequenceStmt,
+    CreateTableStmt, CreateViewStmt, DropDatabaseStmt, DropIndexStmt, DropSequenceStmt,
+    DropTableStmt, ForeignKeyDef, GeneratedColumn, IndexDef, IndexPart, IndexUpdate, ListInEntry,
+    ListLiteral, PartitionDef, PartitionOption, PartitionType, SequenceOptionSet, TableName,
+    TruncateTableStmt, TtlInfo,
 };
 use crate::ast::dml::{
     Assignment, ByItem, CommonTableExpression, CteMaterialize, DeleteStmt, InsertStmt, Join,
@@ -21990,14 +21990,8 @@ fn lower_create_view(create: &CreateView, ctx: &ParseContext) -> Result<Statemen
     }))
 }
 
-/// Marker prefix for `DEFAULT <function call>` expression defaults: TiDB
-/// keeps the function body (`DefaultIsExpr`) instead of a literal value and
-/// prints it parenthesized. The DDL layer strips the marker and validates the
-/// call against TiDB's whitelist (`getFuncCallDefaultValue`).
-pub const DEFAULT_EXPR_MARKER: &str = "__sealdb_default_expr__";
-
 /// Temporal function defaults stay literal (`DEFAULT now(2)` →
-/// `DEFAULT CURRENT_TIMESTAMP(2)`), so they never carry the expression marker.
+/// `DEFAULT CURRENT_TIMESTAMP(2)`), so they are never expression defaults.
 fn is_temporal_default_fn(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -22154,14 +22148,15 @@ pub fn validate_default_func_expr(column: &str, node: &ExprNode) -> Result<()> {
     }
 }
 
-/// `DEFAULT` value text. A bare function call becomes an expression default
-/// (marker + TiDB-restored spelling); everything else keeps its literal text.
+/// `DEFAULT` value. A bare function call becomes an expression default
+/// (`is_expr = true` + TiDB-restored spelling); everything else keeps its
+/// literal text.
 fn default_value_text(
     column: &str,
     expr: &Expr,
     validate: bool,
     ctx: &ParseContext,
-) -> Result<String> {
+) -> Result<ColumnDefault> {
     default_value_text_inner(column, expr, validate, false, ctx)
 }
 
@@ -22175,35 +22170,41 @@ fn default_value_text_inner(
     validate: bool,
     paren: bool,
     ctx: &ParseContext,
-) -> Result<String> {
+) -> Result<ColumnDefault> {
     if let Expr::Nested(inner) = expr {
         return default_value_text_inner(column, inner, validate, true, ctx);
     }
     let Ok(node) = lower_expr(expr, ctx) else {
-        return Ok(expr.to_string());
+        return Ok(ColumnDefault {
+            text: expr.to_string(),
+            is_expr: false,
+        });
     };
     if let ExprNode::Func(func) = &node
         && (paren || !is_temporal_default_fn(&func.name))
     {
         // `ALTER TABLE … ADD COLUMN` defers the shape check: TiDB reports the
         // binlog-safety error (1674) before anything validates the function
-        // whitelist, so the DDL layer validates after unpacking the marker.
+        // whitelist, so the DDL layer validates the expression default later.
         if validate {
             validate_default_func_expr(column, &node)?;
         }
-        return Ok(format!(
-            "{DEFAULT_EXPR_MARKER}{}",
-            node.restore_string_generated()
-        ));
+        return Ok(ColumnDefault {
+            text: node.restore_string_generated(),
+            is_expr: true,
+        });
     }
-    Ok(expr.to_string())
+    Ok(ColumnDefault {
+        text: expr.to_string(),
+        is_expr: false,
+    })
 }
 
 fn lower_column_default(
     column: &str,
     options: &[sqlparser::ast::ColumnOptionDef],
     ctx: &ParseContext,
-) -> Result<Option<String>> {
+) -> Result<Option<ColumnDefault>> {
     // MySQL keeps the last `DEFAULT` when a column repeats it
     // (`a double DEFAULT 1.0 DEFAULT 2.0` → default 2.0).
     match options.iter().rev().find_map(|opt| match &opt.option {
@@ -22221,7 +22222,7 @@ pub(crate) fn lower_add_column_default(
     column: &str,
     options: &[sqlparser::ast::ColumnOptionDef],
     ctx: &ParseContext,
-) -> Result<Option<String>> {
+) -> Result<Option<ColumnDefault>> {
     match options.iter().rev().find_map(|opt| match &opt.option {
         sqlparser::ast::ColumnOption::Default(expr) => Some(expr),
         _ => None,
@@ -22237,7 +22238,7 @@ fn lower_column_option_default(
     column: &str,
     options: &[sqlparser::ast::ColumnOption],
     ctx: &ParseContext,
-) -> Result<Option<String>> {
+) -> Result<Option<ColumnDefault>> {
     match options.iter().rev().find_map(|opt| match opt {
         sqlparser::ast::ColumnOption::Default(expr) => Some(expr),
         _ => None,
