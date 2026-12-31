@@ -2549,6 +2549,14 @@ impl Session {
                     info: String::new(),
                 });
             }
+            Statement::SetCharacterSet(set) => {
+                apply_set_character_set(self, &set.charset)?;
+                *self
+                    .last_warnings
+                    .lock()
+                    .expect("session last_warnings lock") = Vec::new();
+                return Ok(empty_result());
+            }
             Statement::Do(doit) => {
                 let admin_op = self
                     .pending_admin_op
@@ -18304,6 +18312,28 @@ fn clamp_sysvar_float(
     Ok((clamped, warnings))
 }
 
+/// `SET CHARACTER SET <charset>`: client/results follow the operand, the
+/// connection keeps the database charset (`connection_related`).
+fn apply_set_character_set(session: &Session, raw: &str) -> Result<()> {
+    let charset = if raw.eq_ignore_ascii_case("DEFAULT") {
+        "utf8mb4".to_string()
+    } else {
+        raw.to_string()
+    };
+    if !sealdb_parser::charset::is_supported_charset(&charset) {
+        return Err(sealdb_errno::Error::new(
+            sealdb_errno::ERR_UNKNOWN_CHARACTER_SET,
+            format!("Unknown character set: '{raw}'"),
+        ));
+    }
+    *session.collation.lock().expect("session collation lock") =
+        session_default_collation(session, "utf8mb4");
+    for var in ["character_set_client", "character_set_results"] {
+        record_sysvar_override(session, var, &charset);
+    }
+    Ok(())
+}
+
 fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Vec<(i32, String)>> {
     let mut warnings = Vec::new();
     for a in &stmt.assignments {
@@ -18557,26 +18587,6 @@ fn apply_set(session: &Session, stmt: &sealdb_parser::ast::SetStmt) -> Result<Ve
                 // overrides this.
                 *session.collation.lock().expect("session collation lock") =
                     session_default_collation(session, &charset);
-                for var in ["character_set_client", "character_set_results"] {
-                    record_sysvar_override(session, var, &charset);
-                }
-            }
-            // `SET CHARACTER SET <charset>`: client/results follow the operand,
-            // connection keeps the database charset (`connection_related`).
-            "__sealdb_character_set__" => {
-                let charset = if value.eq_ignore_ascii_case("DEFAULT") {
-                    "utf8mb4".to_string()
-                } else {
-                    value.clone()
-                };
-                if !sealdb_parser::charset::is_supported_charset(&charset) {
-                    return Err(sealdb_errno::Error::new(
-                        sealdb_errno::ERR_UNKNOWN_CHARACTER_SET,
-                        format!("Unknown character set: '{value}'"),
-                    ));
-                }
-                *session.collation.lock().expect("session collation lock") =
-                    session_default_collation(session, "utf8mb4");
                 for var in ["character_set_client", "character_set_results"] {
                     record_sysvar_override(session, var, &charset);
                 }
@@ -35182,6 +35192,38 @@ mod cte_limit_tests {
         assert!(*session.stale_txn.lock().expect("session stale_txn lock"));
         session.execute_stmt("COMMIT").unwrap();
         assert!(!*session.stale_txn.lock().expect("session stale_txn lock"));
+    }
+
+    #[test]
+    fn set_character_set_uses_dedicated_statement_not_marker() {
+        let session = Session::new();
+        session.execute_stmt("SET CHARACTER SET latin1").unwrap();
+        let vars = session
+            .execute_stmt("SELECT @@character_set_client, @@character_set_results")
+            .unwrap();
+        assert_eq!(
+            vars.display_rows()[0],
+            vec!["latin1".to_string(), "latin1".to_string()]
+        );
+        // The old private assignment marker is an ordinary variable name now;
+        // assigning it must not change the client charset or collation.
+        session.execute_stmt("SET NAMES utf8mb4").unwrap();
+        let collation_before = session
+            .execute_stmt("SELECT @@collation_connection")
+            .unwrap();
+        let err = session
+            .execute_stmt("SET __sealdb_character_set__ = 'latin1'")
+            .expect_err("private marker assignment must be rejected");
+        assert_eq!(err.code, 1235);
+        assert!(err.message.contains("__sealdb_character_set__"), "{err:?}");
+        let vars = session
+            .execute_stmt("SELECT @@character_set_client, @@collation_connection")
+            .unwrap();
+        assert_eq!(vars.display_rows()[0][0], "utf8mb4".to_string());
+        assert_eq!(
+            vars.display_rows()[0][1],
+            collation_before.display_rows()[0][0]
+        );
     }
 }
 

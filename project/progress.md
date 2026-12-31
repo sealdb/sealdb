@@ -6873,3 +6873,15 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - `project/decisions/0025-standard-crypto-crates.md` 与 ADR 索引、`audit/ledger.md` AU-027、`audit/cards/privilege/privilege.md`、`reports/rewrite-audit/rewrite-audit-report.md` §5.4 同步。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **边界/残留**：AU-027 仍为 partial——权限仍无 SQL 事务内可见性/回滚；线程局部用户/角色（`set_thread_user`/`set_thread_active_roles`）、认证插件名称白名单无 LDAP/auth_socket/token 后端与 `Manager.inner` 单锁未动。
+
+### 2027-01-01 — `SET CHARACTER SET` 内部标记消除（AU-019 内部标记部分）
+
+- **改动**：
+  - `pkg/parser/ast/misc.rs` / `pkg/parser/ast/{ast,mod}.rs`：新增 `SetCharacterSetStmt { charset }` 与 `Statement::SetCharacterSet`（`stmt_type()` 为 `SetCharsetStmt`，`restore()` 输出 `SET CHARACTER SET '<charset>'`）并导出。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_set_character_set`/`rewrite_one_set_character_set` 与 `__sealdb_character_set__` 私有赋值改写；`extract_misc_allowlist` 在语句起始（`at_statement_start_skipping_comments`，支持 `#`/`--`/`/* */` 前导注释）识别 `SET CHARACTER SET <charset>`，由 `skip_sql_blanks` 跳过关键字间注释，解析引号/裸标识符操作数后替换为 `SET NAMES '__sealdb_misc__'` 占位并在后处理回填专用 `Statement::SetCharacterSet`。
+  - `pkg/session/session.rs`：`execute_one_inner` 增加 `Statement::SetCharacterSet` 处理分支并新增 `apply_set_character_set`（校验字符集、更新 `character_set_client`/`character_set_results` 与 collation）；删除 `apply_set` 的 `__sealdb_character_set__` 分支。
+  - `pkg/planner/core/planbuilder.rs`：为 `Statement::SetCharacterSet` 补 `Simple` 计划分支。
+  - 新增 parser 单测 `set_character_set_lowers_to_dedicated_statement`（多语句、引号、关键字间注释、`#` 前导注释、restore 与旧标记普通变量语法）与会话单测 `set_character_set_uses_dedicated_statement_not_marker`（旧标记现返回 1235 且不改变字符集/排序规则）。
+  - `project/audit/ledger.md` AU-019、`audit/cards/session/session.md` §10、`reports/rewrite-audit/rewrite-audit-report.md` §5.4 同步。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-019 仍为 open——`__sealdb_temporary` schema、`__sealdb_corr_agg_`、`__sealdb_batch_where`、会话态线程局部广播与 34k 行单体未动。

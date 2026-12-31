@@ -41,8 +41,8 @@ pub use misc::{
     PasswordExpireOption, PlanReplayerStmt, PrepareStmt, PrivElem, PrivilegeType,
     RecommendIndexStmt, RecoverTableStmt, ReleaseSavepointStmt, RenameUserStmt, RepairTableStmt,
     RequireClause, RevokeRoleStmt, RevokeStmt, RollbackStmt, SavepointStmt, SetAssignment,
-    SetBindingStmt, SetDefaultRoleStmt, SetPwdStmt, SetResourceGroupStmt, SetRoleKind, SetRoleStmt,
-    SetStmt, SetTxnStmt, SetVarScope, ShowStmt, ShowStmtKind, ShowVarFilter, ShowVarScope,
-    ShutdownStmt, SplitRegionStmt, TableLockItem, TableLockType, TraceStmt, UnlockStatsStmt,
-    UseStmt, UserIdentity, UserSpec, UserToUser,
+    SetBindingStmt, SetCharacterSetStmt, SetDefaultRoleStmt, SetPwdStmt, SetResourceGroupStmt,
+    SetRoleKind, SetRoleStmt, SetStmt, SetTxnStmt, SetVarScope, ShowStmt, ShowStmtKind,
+    ShowVarFilter, ShowVarScope, ShutdownStmt, SplitRegionStmt, TableLockItem, TableLockType,
+    TraceStmt, UnlockStatsStmt, UseStmt, UserIdentity, UserSpec, UserToUser,
 };

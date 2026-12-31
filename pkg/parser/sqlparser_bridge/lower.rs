@@ -32,11 +32,11 @@ use crate::ast::misc::{
     LoadStatsStmt, LockStatsStmt, LockTablesStmt, OptimizeTableStmt, PasswordExpireOption,
     PlanReplayerStmt, PrepareStmt, PrivElem, PrivilegeType, RecommendIndexStmt, RecoverTableStmt,
     ReleaseSavepointStmt, RenameUserStmt, RepairTableStmt, RequireClause, RevokeRoleStmt,
-    RevokeStmt, RollbackStmt, SavepointStmt, SetAssignment, SetBindingStmt, SetDefaultRoleStmt,
-    SetPwdStmt, SetResourceGroupStmt, SetRoleKind, SetRoleStmt, SetStmt, SetTxnStmt, SetVarScope,
-    ShowStmt, ShowStmtKind, ShowVarFilter, ShowVarScope, ShutdownStmt, SplitRegionStmt,
-    TableLockItem, TableLockType, TraceStmt, UnlockStatsStmt, UseStmt, UserIdentity, UserSpec,
-    UserToUser,
+    RevokeStmt, RollbackStmt, SavepointStmt, SetAssignment, SetBindingStmt, SetCharacterSetStmt,
+    SetDefaultRoleStmt, SetPwdStmt, SetResourceGroupStmt, SetRoleKind, SetRoleStmt, SetStmt,
+    SetTxnStmt, SetVarScope, ShowStmt, ShowStmtKind, ShowVarFilter, ShowVarScope, ShutdownStmt,
+    SplitRegionStmt, TableLockItem, TableLockType, TraceStmt, UnlockStatsStmt, UseStmt,
+    UserIdentity, UserSpec, UserToUser,
 };
 use crate::ast::{ExplainFormat, ExplainStmt, Node, Statement, StmtNode};
 use crate::opcode::Op;
@@ -867,8 +867,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = quote_definer_accounts(&rewritten);
     // MySQL `SET @v := expr`: sqlparser's SET grammar only knows `=` / `TO`.
     let rewritten = rewrite_set_assign_operator(&rewritten);
-    // MySQL `SET CHARACTER SET <charset>` (no sqlparser grammar).
-    let rewritten = rewrite_set_character_set(&rewritten);
     // TiDB `/*T![clustered_index] clustered */` → keyword before MySQL version
     // comments are expanded (the "T" comment is otherwise an ordinary comment).
     let rewritten = rewrite_tidb_clustered_comment(&rewritten);
@@ -11771,6 +11769,14 @@ fn extract_misc_allowlist(sql: &str) -> Result<(String, Vec<Option<Statement>>)>
             }
         }
         if keyword_at(bytes, i, "SET") {
+            if at_statement_start_skipping_comments(bytes, i)
+                && let Some((stmt, end)) = parse_set_character_set(bytes, i + "SET".len())
+            {
+                out.push_str("SET NAMES '__sealdb_misc__'");
+                ops.push(Some(stmt));
+                i = end;
+                continue;
+            }
             let after = skip_ws(bytes, i + "SET".len());
             if keyword_at(bytes, after, "PASSWORD") {
                 let (stmt, end) = parse_set_password(bytes, after + "PASSWORD".len())?;
@@ -21057,59 +21063,75 @@ fn rewrite_set_assign_operator(sql: &str) -> String {
     out
 }
 
-/// sqlparser has no grammar for `SET CHARACTER SET <charset>`. Rewrite the
-/// statement to a private assignment (`__sealdb_character_set__`) that the
-/// session handles like `SET NAMES` with the connection charset pinned to the
-/// database default.
-fn rewrite_set_character_set(sql: &str) -> String {
-    if !sql.to_ascii_lowercase().contains("character") {
-        return sql.to_string();
-    }
-    let stmts = split_top_level_statements(sql);
-    let mut out = String::with_capacity(sql.len());
-    for (idx, stmt) in stmts.iter().enumerate() {
-        if idx > 0 {
-            out.push(';');
+/// sqlparser has no grammar for `SET CHARACTER SET <charset>`; capture it into
+/// a dedicated statement and leave a `SET NAMES` placeholder for parsing.
+fn at_statement_start_skipping_comments(bytes: &[u8], target: usize) -> bool {
+    let mut start = 0;
+    let mut i = 0;
+    while i < target {
+        if let Some(next) = skip_comment_or_literal(bytes, i) {
+            i = next;
+            continue;
         }
-        match rewrite_one_set_character_set(stmt) {
-            Some(rewritten) => out.push_str(&rewritten),
-            None => out.push_str(stmt),
+        if bytes[i] == b';' {
+            start = i + 1;
         }
+        i += 1;
     }
-    out
+    let mut j = start;
+    while j < target {
+        if let Some(next) = skip_comment_or_literal(bytes, j) {
+            j = next;
+            continue;
+        }
+        if !bytes[j].is_ascii_whitespace() {
+            return false;
+        }
+        j += 1;
+    }
+    j == target
 }
 
-fn rewrite_one_set_character_set(stmt: &str) -> Option<String> {
-    if !statement_is_set(stmt) {
+/// Skip whitespace and SQL comments (including `#` line comments).
+fn skip_sql_blanks(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'#') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes.get(i) == Some(&b'-') && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        return i;
+    }
+}
+
+fn parse_set_character_set(bytes: &[u8], set_end: usize) -> Option<(Statement, usize)> {
+    let after = skip_sql_blanks(bytes, set_end);
+    if !keyword_at(bytes, after, "CHARACTER") {
         return None;
     }
-    let bytes = stmt.as_bytes();
-    let mut i = skip_sql_blanks(bytes, 0);
-    // `SET` keyword.
-    if !bytes
-        .get(i..)
-        .is_some_and(|rest| rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"set"))
-    {
+    let after = skip_sql_blanks(bytes, after + "CHARACTER".len());
+    if !keyword_at(bytes, after, "SET") {
         return None;
     }
-    let set_start = i;
-    i = skip_sql_blanks(bytes, i + 3);
-    // `CHARACTER` keyword.
-    if !bytes
-        .get(i..)
-        .is_some_and(|rest| rest.len() >= 9 && rest[..9].eq_ignore_ascii_case(b"character"))
-    {
-        return None;
-    }
-    i = skip_sql_blanks(bytes, i + 9);
-    // `SET` keyword of `CHARACTER SET`.
-    if !bytes
-        .get(i..)
-        .is_some_and(|rest| rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"set"))
-    {
-        return None;
-    }
-    i = skip_sql_blanks(bytes, i + 3);
+    let i = skip_sql_blanks(bytes, after + "SET".len());
     // Charset operand: quoted literal or bare identifier.
     let (value, end) = match bytes.get(i) {
         Some(&quote @ (b'\'' | b'"')) => {
@@ -21136,36 +21158,10 @@ fn rewrite_one_set_character_set(stmt: &str) -> Option<String> {
         }
         None => return None,
     };
-    Some(format!(
-        "{}SET __sealdb_character_set__ = '{}'{}",
-        &stmt[..set_start],
-        value,
-        &stmt[end..]
+    Some((
+        Statement::SetCharacterSet(SetCharacterSetStmt { charset: value }),
+        end,
     ))
-}
-
-/// Skip whitespace and `--` / `/* */` comments.
-fn skip_sql_blanks(bytes: &[u8], mut i: usize) -> usize {
-    loop {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if bytes.get(i) == Some(&b'-') && bytes.get(i + 1) == Some(&b'-') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        return i;
-    }
 }
 
 /// Whether the statement text (comments / whitespace skipped) starts with SET.
@@ -26081,6 +26077,45 @@ mod clustered_suffix_tests {
     fn primary_key_clustered_is_accepted() {
         parse_sql("create table t (a int, primary key(a) clustered)").unwrap();
         parse_sql("create table t (a int primary key nonclustered)").unwrap();
+    }
+
+    #[test]
+    fn set_character_set_lowers_to_dedicated_statement() {
+        for (sql, expected) in [
+            ("SET CHARACTER SET latin1", "latin1"),
+            ("SET CHARACTER SET 'utf8mb4'", "utf8mb4"),
+            ("SET /* c */ CHARACTER /* c */ SET DEFAULT", "DEFAULT"),
+            ("# lead\nSET CHARACTER SET default", "default"),
+        ] {
+            let stmts = parse_sql(sql).unwrap();
+            assert_eq!(stmts.len(), 1, "{sql}");
+            let Statement::SetCharacterSet(stmt) = &stmts[0] else {
+                panic!("expected SetCharacterSetStmt for {sql}, got {:?}", stmts[0]);
+            };
+            assert_eq!(stmt.charset, expected, "{sql}");
+        }
+        let stmts = parse_sql("SET CHARACTER SET latin1; SET CHARACTER SET 'utf8mb4'").unwrap();
+        assert_eq!(stmts.len(), 2);
+        let Statement::SetCharacterSet(first) = &stmts[0] else {
+            panic!("expected SetCharacterSetStmt, got {:?}", stmts[0]);
+        };
+        assert_eq!(first.charset, "latin1");
+        let Statement::SetCharacterSet(second) = &stmts[1] else {
+            panic!("expected SetCharacterSetStmt, got {:?}", stmts[1]);
+        };
+        assert_eq!(second.charset, "utf8mb4");
+        let mut ctx = crate::format::RestoreCtx::new();
+        stmts[0].restore(&mut ctx).unwrap();
+        assert_eq!(ctx.into_string(), "SET CHARACTER SET 'latin1'");
+
+        // The old private assignment name is ordinary syntax now.
+        let stmts = parse_sql("SET __sealdb_character_set__ = 'utf8mb4'").unwrap();
+        assert!(matches!(
+            &stmts[0],
+            Statement::Set(set)
+                if set.assignments.len() == 1
+                    && set.assignments[0].name == "__sealdb_character_set__"
+        ));
     }
 }
 

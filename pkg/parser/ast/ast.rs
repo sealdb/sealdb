@@ -17,8 +17,9 @@ use super::misc::{
     ImportIntoStmt, KillStmt, LoadStatsStmt, LockStatsStmt, LockTablesStmt, OptimizeTableStmt,
     PlanReplayerStmt, PrepareStmt, RecommendIndexStmt, RecoverTableStmt, ReleaseSavepointStmt,
     RenameUserStmt, RepairTableStmt, RevokeRoleStmt, RevokeStmt, RollbackStmt, SavepointStmt,
-    SetBindingStmt, SetDefaultRoleStmt, SetPwdStmt, SetResourceGroupStmt, SetRoleStmt, SetStmt,
-    SetTxnStmt, ShowStmt, ShutdownStmt, SplitRegionStmt, TraceStmt, UnlockStatsStmt, UseStmt,
+    SetBindingStmt, SetCharacterSetStmt, SetDefaultRoleStmt, SetPwdStmt, SetResourceGroupStmt,
+    SetRoleStmt, SetStmt, SetTxnStmt, ShowStmt, ShutdownStmt, SplitRegionStmt, TraceStmt,
+    UnlockStatsStmt, UseStmt,
 };
 use crate::format::RestoreCtx;
 use sealdb_errno::Result;
@@ -71,6 +72,7 @@ pub enum Statement {
     RevokeRole(RevokeRoleStmt),
     SetRole(SetRoleStmt),
     SetDefaultRole(SetDefaultRoleStmt),
+    SetCharacterSet(SetCharacterSetStmt),
     SetPwd(SetPwdStmt),
     Flush(FlushStmt),
     Do(DoStmt),
@@ -165,6 +167,7 @@ impl Node for Statement {
             Statement::RevokeRole(s) => s.restore(ctx),
             Statement::SetRole(s) => s.restore(ctx),
             Statement::SetDefaultRole(s) => s.restore(ctx),
+            Statement::SetCharacterSet(s) => s.restore(ctx),
             Statement::SetPwd(s) => s.restore(ctx),
             Statement::Flush(s) => s.restore(ctx),
             Statement::Do(s) => s.restore(ctx),
@@ -261,6 +264,7 @@ impl StmtNode for Statement {
             Statement::RevokeRole(_) => "RevokeRoleStmt",
             Statement::SetRole(_) => "SetRoleStmt",
             Statement::SetDefaultRole(_) => "SetDefaultRoleStmt",
+            Statement::SetCharacterSet(_) => "SetCharsetStmt",
             Statement::SetPwd(_) => "SetPwdStmt",
             Statement::Flush(_) => "FlushStmt",
             Statement::Do(_) => "DoStmt",

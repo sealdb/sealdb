@@ -1899,6 +1899,9 @@ impl PlanBuilder {
             Statement::SetBinding(_) => Ok(PhysicalPlan::Simple {
                 kind: "SetBinding".to_string(),
             }),
+            Statement::SetCharacterSet(_) => Ok(PhysicalPlan::Simple {
+                kind: "Set".to_string(),
+            }),
             Statement::Set(_) => Ok(PhysicalPlan::Simple {
                 kind: "Set".to_string(),
             }),

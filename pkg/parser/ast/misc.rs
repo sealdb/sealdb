@@ -1384,6 +1384,20 @@ impl DoStmt {
     }
 }
 
+/// `SET CHARACTER SET <charset>` (TiDB `SetCharsetStmt`).
+#[derive(Clone, Debug)]
+pub struct SetCharacterSetStmt {
+    pub charset: String,
+}
+
+impl SetCharacterSetStmt {
+    pub fn restore(&self, ctx: &mut RestoreCtx) -> Result<()> {
+        ctx.write_str("SET CHARACTER SET ");
+        ctx.write_str(&format!("'{}'", self.charset.replace('\'', "''")));
+        Ok(())
+    }
+}
+
 /// `SET PASSWORD [FOR user] = 'pwd'` (TiDB `SetPwdStmt`).
 #[derive(Clone, Debug)]
 pub struct SetPwdStmt {
