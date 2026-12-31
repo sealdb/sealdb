@@ -162,8 +162,29 @@ impl Parser {
         sqlparser_bridge::parse_sql(sql)
     }
 
+    /// Parse `sql` with an explicit per-parse [`sqlparser_bridge::ParseContext`].
+    pub fn parse_sql_with_context(
+        &self,
+        sql: &str,
+        ctx: &sqlparser_bridge::ParseContext,
+    ) -> Result<Vec<Statement>> {
+        sqlparser_bridge::parse_sql_with_context(sql, ctx)
+    }
+
     pub fn parse_one_stmt(&self, sql: &str) -> Result<Statement> {
         let mut stmts = self.parse_sql(sql)?;
+        stmts
+            .pop()
+            .ok_or_else(|| sealdb_errno::Error::new(sealdb_errno::ERR_PARSE_ERROR, "empty SQL"))
+    }
+
+    /// Parse `sql` into a single statement with an explicit parse context.
+    pub fn parse_one_stmt_with_context(
+        &self,
+        sql: &str,
+        ctx: &sqlparser_bridge::ParseContext,
+    ) -> Result<Statement> {
+        let mut stmts = self.parse_sql_with_context(sql, ctx)?;
         stmts
             .pop()
             .ok_or_else(|| sealdb_errno::Error::new(sealdb_errno::ERR_PARSE_ERROR, "empty SQL"))
@@ -174,11 +195,9 @@ impl Parser {
     /// EXECUTE result column is named with the template's `?` markers
     /// (`SUM(COL1+?)`), not the parameter values.
     pub fn parse_one_stmt_named(&self, sql: &str, name_sql: &str) -> Result<Statement> {
-        let mut stmts =
-            sqlparser_bridge::with_projection_text_source(name_sql, || self.parse_sql(sql))?;
-        stmts
-            .pop()
-            .ok_or_else(|| sealdb_errno::Error::new(sealdb_errno::ERR_PARSE_ERROR, "empty SQL"))
+        let ctx = sqlparser_bridge::ParseContext::new();
+        ctx.set_projection_text_source(name_sql);
+        self.parse_one_stmt_with_context(sql, &ctx)
     }
 }
 
@@ -1004,25 +1023,58 @@ mod tests {
     #[test]
     fn test_parse_admin_flush_plan_cache_scopes() {
         let parser = Parser::new();
+        let ctx = crate::sqlparser_bridge::ParseContext::new();
         assert!(
             parser
-                .parse_one_stmt("admin flush session plan_cache")
+                .parse_sql_with_context("admin flush session plan_cache", &ctx)
                 .is_ok()
         );
         assert_eq!(
-            crate::sqlparser_bridge::take_admin_op(),
+            ctx.take_admin_op(),
             Some(crate::sqlparser_bridge::AdminOp::FlushSessionPlanCache)
         );
         // `DO 0` still lowers, so the session raises the global-scope error.
         assert!(
             parser
-                .parse_one_stmt("admin flush global plan_cache")
+                .parse_sql_with_context("admin flush global plan_cache", &ctx)
                 .is_ok()
         );
         assert_eq!(
-            crate::sqlparser_bridge::take_admin_op(),
+            ctx.take_admin_op(),
             Some(crate::sqlparser_bridge::AdminOp::FlushGlobalPlanCache)
         );
+    }
+
+    #[test]
+    fn test_parse_context_isolates_pending_state() {
+        use crate::sqlparser_bridge::{AdminOp, AdminReloadKind, ParseContext};
+        let parser = Parser::new();
+        let first = ParseContext::new();
+        let second = ParseContext::new();
+        parser
+            .parse_sql_with_context("SELECT * FROM t GROUP BY id DESC", &first)
+            .unwrap();
+        assert!(first.take_group_by_order_seen());
+        assert!(!second.take_group_by_order_seen());
+
+        parser
+            .parse_sql_with_context("ADMIN RELOAD OPT_RULE_BLACKLIST", &first)
+            .unwrap();
+        assert_eq!(
+            first.take_admin_reload(),
+            Some(AdminReloadKind::OptRuleBlacklist)
+        );
+        assert_eq!(first.take_admin_op(), Some(AdminOp::Other));
+        assert!(!second.peek_admin_op());
+        assert_eq!(second.take_admin_reload(), None);
+
+        // Reusing a context resets per-statement slots.
+        parser
+            .parse_sql_with_context("SELECT * FROM t GROUP BY id DESC", &first)
+            .unwrap();
+        assert_eq!(first.take_admin_reload(), None);
+        assert_eq!(first.take_admin_op(), None);
+        assert!(first.take_group_by_order_seen());
     }
 
     #[test]

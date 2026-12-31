@@ -41,90 +41,7 @@ use crate::ast::misc::{
 use crate::ast::{ExplainFormat, ExplainStmt, Node, Statement, StmtNode};
 use crate::opcode::Op;
 
-thread_local! {
-    /// `CAST(.. AS .. ARRAY)` is only legal as the whole functional-index key
-    /// part; general SQL expressions reject it with 1235. `parse_expr` parses
-    /// the raw stored index/generated expressions and opts into allowing it so
-    /// DDL can perform the multi-valued index validation itself.
-    static ALLOW_ARRAY_CAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// TiDB table options sqlparser rejects (`SHARD_ROW_ID_BITS`,
-    /// `PRE_SPLIT_REGIONS`). `strip_tidb_create_table_options` records them and
-    /// the `CREATE TABLE` lowering consumes them.
-    static PENDING_SHARD_ROW_ID_BITS: std::cell::Cell<Option<u32>> =
-        const { std::cell::Cell::new(None) };
-    static PENDING_PRE_SPLIT_REGIONS: std::cell::Cell<Option<u32>> =
-        const { std::cell::Cell::new(None) };
-    /// TiDB `AUTO_ID_CACHE` table option, kept as its raw digits so an
-    /// out-of-range value reports 1105 instead of a parse error.
-    static PENDING_AUTO_ID_CACHE: std::cell::RefCell<Option<String>> =
-        const { std::cell::RefCell::new(None) };
-    /// TiDB `AUTO_RANDOM_BASE` table option.
-    static PENDING_AUTO_RANDOM_BASE: std::cell::Cell<Option<i64>> =
-        const { std::cell::Cell::new(None) };
-    /// Database named by `SHOW OPEN TABLES [FROM|IN db]`.
-    static PENDING_SHOW_OPEN_TABLES: std::cell::RefCell<Option<Option<String>>> =
-        const { std::cell::RefCell::new(None) };
-    /// TiDB partial-index predicates (`UNIQUE KEY idx (c) WHERE b > 2`):
-    /// `strip_tidb_create_table_options` drops the predicate from the SQL text
-    /// sqlparser sees and records it here, keyed by index name.
-    static PENDING_PARTIAL_INDEX_PREDICATES: std::cell::RefCell<Vec<(String, String)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    /// TiDB `GROUP BY expr [ASC|DESC]` — the ordering is a noop. sqlparser
-    /// rejects the keyword, so the bridge drops it and remembers that the
-    /// statement used the feature (the session gates it on
-    /// `tidb_enable_noop_functions`).
-    static PENDING_GROUP_BY_ORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// TiDB `ADMIN RELOAD <target>`: the reload itself is a no-op statement
-    /// (`DO 0`), but the session must refresh the target's cache, so the bridge
-    /// records which one the statement named.
-    static PENDING_ADMIN_RELOAD: std::cell::Cell<Option<AdminReloadKind>> =
-        const { std::cell::Cell::new(None) };
-    /// TiDB `ADMIN …` commands: lowered to `DO 0`; the session requires SUPER
-    /// and then applies the operation (BDR role changes are the only ones with
-    /// observable state so far).
-    static PENDING_ADMIN_OP: std::cell::RefCell<Option<AdminOp>> =
-        const { std::cell::RefCell::new(None) };
-    /// `CHECK (expr) [NOT] ENFORCED` stripped from CREATE TABLE, one slot per
-    /// CREATE so DDL can attach them to `TableInfo.checks`.
-    static PENDING_CREATE_CHECKS: std::cell::RefCell<Vec<Vec<CheckDef>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    /// `DROP GLOBAL TEMPORARY TABLE` is rewritten to `DROP TEMPORARY TABLE`
-    /// (sqlparser has no GLOBAL form); one flag per temporary DROP records
-    /// whether the original named GLOBAL.
-    static PENDING_DROP_GLOBAL_TEMP: std::cell::RefCell<Vec<bool>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    /// SQL text captured for select-list naming (`SelectField::orig_text`).
-    /// EXECUTE parses the parameter-bound SQL but TiDB keeps the prepared
-    /// template's `?` markers in projection names; the session supplies the
-    /// unbound text here.
-    static PROJECTION_TEXT_SOURCE: std::cell::RefCell<Option<String>> =
-        const { std::cell::RefCell::new(None) };
-    /// `SHOW TABLE <tbl> NEXT_ROW_ID` rewritten to `SHOW TABLES FROM <marker>`;
-    /// holds the table name it named.
-    static PENDING_SHOW_NEXT_ROW_ID: std::cell::RefCell<Option<TableName>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Parse `f` while capturing select-list projection texts from `name_sql`
-/// instead of the parsed SQL.
-pub fn with_projection_text_source<T>(name_sql: &str, f: impl FnOnce() -> T) -> T {
-    let previous = PROJECTION_TEXT_SOURCE.with(|cell| cell.replace(Some(name_sql.to_string())));
-    let out = f();
-    PROJECTION_TEXT_SOURCE.with(|cell| *cell.borrow_mut() = previous);
-    out
-}
-
-/// Take CHECK constraints captured for the next CREATE TABLE.
-pub fn take_pending_create_checks() -> Vec<CheckDef> {
-    PENDING_CREATE_CHECKS.with(|cell| {
-        let mut v = cell.borrow_mut();
-        if v.is_empty() {
-            Vec::new()
-        } else {
-            v.remove(0)
-        }
-    })
-}
+use std::cell::{Cell, RefCell};
 
 /// Target of an `ADMIN RELOAD` statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,11 +52,6 @@ pub enum AdminReloadKind {
     ExprPushdownBlacklist,
     /// `ADMIN RELOAD BINDINGS` and any other target.
     Other,
-}
-
-/// Which `ADMIN RELOAD` target the last parsed statement named, if any.
-pub fn take_admin_reload() -> Option<AdminReloadKind> {
-    PENDING_ADMIN_RELOAD.with(|cell| cell.replace(None))
 }
 
 /// Operation named by an `ADMIN` command.
@@ -176,31 +88,89 @@ pub enum AdminOp {
     Other,
 }
 
-/// Whether the parsed statement was an `ADMIN` command (the session checks
-/// SUPER before consuming the operation).
-pub fn peek_admin_op() -> bool {
-    PENDING_ADMIN_OP.with(|cell| cell.borrow().is_some())
+/// Explicit per-parse state for the SQL bridge. Rewrite passes that need to
+/// hand extra information to lowering record it here instead of mutating
+/// process-wide thread-local slots, so concurrent parses cannot observe each
+/// other's pending options, projection text, or ADMIN operations.
+#[derive(Default)]
+pub struct ParseContext {
+    allow_array_cast: Cell<bool>,
+    pending_shard_row_id_bits: Cell<Option<u32>>,
+    pending_pre_split_regions: Cell<Option<u32>>,
+    pending_auto_id_cache: RefCell<Option<String>>,
+    pending_auto_random_base: Cell<Option<i64>>,
+    pending_show_open_tables: RefCell<Option<Option<String>>>,
+    pending_partial_index_predicates: RefCell<Vec<(String, String)>>,
+    pending_group_by_order: Cell<bool>,
+    pending_admin_reload: Cell<Option<AdminReloadKind>>,
+    pending_admin_op: RefCell<Option<AdminOp>>,
+    pending_drop_global_temp: RefCell<Vec<bool>>,
+    projection_text_source: RefCell<Option<String>>,
+    pending_show_next_row_id: RefCell<Option<TableName>>,
+    oracle_dup_derived: RefCell<Vec<String>>,
+    oracle_dup_counter: RefCell<HashMap<String, usize>>,
 }
 
-/// Take the `ADMIN` operation captured for the current statement.
-pub fn take_admin_op() -> Option<AdminOp> {
-    PENDING_ADMIN_OP.with(|cell| cell.borrow_mut().take())
-}
+impl ParseContext {
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-/// Whether the last parsed statement carried `GROUP BY expr ASC|DESC`.
-pub fn take_group_by_order_seen() -> bool {
-    PENDING_GROUP_BY_ORDER.with(|cell| cell.replace(false))
+    /// Parse `sql` while taking `SelectField::orig_text` (projection naming)
+    /// from `name_sql` instead of the parsed SQL.
+    pub fn set_projection_text_source(&self, name_sql: &str) {
+        *self.projection_text_source.borrow_mut() = Some(name_sql.to_string());
+    }
+
+    /// Which `ADMIN RELOAD` target the last parsed statement named, if any.
+    pub fn take_admin_reload(&self) -> Option<AdminReloadKind> {
+        self.pending_admin_reload.replace(None)
+    }
+
+    /// Whether the last parsed statement was an `ADMIN` command (the session
+    /// checks SUPER before consuming the operation).
+    pub fn peek_admin_op(&self) -> bool {
+        self.pending_admin_op.borrow().is_some()
+    }
+
+    /// Take the `ADMIN` operation captured for the current statement.
+    pub fn take_admin_op(&self) -> Option<AdminOp> {
+        self.pending_admin_op.borrow_mut().take()
+    }
+
+    /// Whether the last parsed statement carried `GROUP BY expr ASC|DESC`.
+    pub fn take_group_by_order_seen(&self) -> bool {
+        self.pending_group_by_order.replace(false)
+    }
+
+    /// Clear per-statement slots at the start of a parse. The caller-supplied
+    /// projection text source is preserved.
+    fn reset_pending(&self) {
+        self.pending_shard_row_id_bits.set(None);
+        self.pending_pre_split_regions.set(None);
+        *self.pending_auto_id_cache.borrow_mut() = None;
+        self.pending_auto_random_base.set(None);
+        *self.pending_show_open_tables.borrow_mut() = None;
+        self.pending_partial_index_predicates.borrow_mut().clear();
+        self.pending_group_by_order.set(false);
+        *self.pending_show_next_row_id.borrow_mut() = None;
+        self.pending_admin_reload.set(None);
+        self.pending_admin_op.borrow_mut().take();
+        self.pending_drop_global_temp.borrow_mut().clear();
+        self.oracle_dup_derived.borrow_mut().clear();
+        self.oracle_dup_counter.borrow_mut().clear();
+    }
 }
 
 /// Take the predicate recorded for `name` (case-insensitive).
-fn take_partial_index_predicate(name: &str) -> Option<String> {
-    PENDING_PARTIAL_INDEX_PREDICATES.with(|cell| {
-        let mut pending = cell.borrow_mut();
-        let pos = pending
-            .iter()
-            .position(|(index, _)| index.eq_ignore_ascii_case(name))?;
-        Some(partial_index_predicate_text(&pending.remove(pos).1))
-    })
+fn take_partial_index_predicate(name: &str, ctx: &ParseContext) -> Option<String> {
+    let mut pending = ctx.pending_partial_index_predicates.borrow_mut();
+    let pos = pending
+        .iter()
+        .position(|(index, _)| index.eq_ignore_ascii_case(name))?;
+    let raw = pending.remove(pos).1;
+    drop(pending);
+    Some(partial_index_predicate_text(&raw))
 }
 
 /// TiDB stores a partial-index predicate as an expression and restores it
@@ -224,14 +194,17 @@ fn column_options_set_auto_increment(options: &[sqlparser::ast::ColumnOption]) -
 }
 
 /// Take the TiDB table options seen by the last option-stripping pass.
-fn take_tidb_table_options() -> (Option<u32>, Option<u32>, Option<String>, Option<i64>) {
+fn take_tidb_table_options(
+    ctx: &ParseContext,
+) -> (Option<u32>, Option<u32>, Option<String>, Option<i64>) {
     (
-        PENDING_SHARD_ROW_ID_BITS.with(|cell| cell.replace(None)),
-        PENDING_PRE_SPLIT_REGIONS.with(|cell| cell.replace(None)),
-        PENDING_AUTO_ID_CACHE.with(|cell| cell.borrow_mut().take()),
-        PENDING_AUTO_RANDOM_BASE.with(|cell| cell.replace(None)),
+        ctx.pending_shard_row_id_bits.replace(None),
+        ctx.pending_pre_split_regions.replace(None),
+        ctx.pending_auto_id_cache.borrow_mut().take(),
+        ctx.pending_auto_random_base.replace(None),
     )
 }
+
 use sealdb_errno::{
     ERR_BAD_FIELD, ERR_COLLATION_CHARSET_MISMATCH, ERR_CONFLICTING_DECLARATIONS,
     ERR_CTE_RECURSIVE_REQUIRES_NONRECURSIVE_FIRST, ERR_DUP_FIELDNAME, ERR_ILLEGAL_VALUE_FOR_TYPE,
@@ -262,17 +235,6 @@ use sqlparser::ast::{
 };
 use sqlparser::parser::Parser;
 use std::collections::HashMap;
-
-thread_local! {
-    /// Oracle sql_mode accepts duplicate derived-table aliases; expressions
-    /// qualified by such an alias must become unqualified so the planner sees
-    /// both tables and reports ambiguous column 1052.
-    static ORACLE_DUP_DERIVED: std::cell::RefCell<Vec<String>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    /// Per-alias counter used to give duplicated derived tables unique CTE names.
-    static ORACLE_DUP_COUNTER: std::cell::RefCell<HashMap<String, usize>> =
-        std::cell::RefCell::new(HashMap::new());
-}
 
 fn collect_derived_aliases(from: &[TableWithJoins], counts: &mut HashMap<String, usize>) {
     for twj in from {
@@ -813,6 +775,12 @@ fn rewrite_trim_missing_pattern(sql: &str) -> String {
 }
 
 pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
+    let ctx = ParseContext::new();
+    parse_sql_with_context(sql, &ctx)
+}
+
+pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<Statement>> {
+    ctx.reset_pending();
     // TiDB decodes identifiers and string literals from `character_set_client`
     // into UTF-8 before lowering (`convert2System` / `convert2Connection`). The
     // session installs the client charset around parsing; UTF-8 (the default)
@@ -830,8 +798,10 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     // (spaces around unary ops, `!` not `__sealdb_bang`, etc.). An outer
     // `with_projection_text_source` overrides it for parameterized EXECUTE
     // (TiDB names keep the prepared template's `?` markers).
-    let name_sql = PROJECTION_TEXT_SOURCE
-        .with(|cell| cell.borrow().clone())
+    let name_sql = ctx
+        .projection_text_source
+        .borrow()
+        .clone()
         .unwrap_or_else(|| sql.to_string());
     let projection_texts = capture_select_projections(&name_sql);
     // AU-008: the bridge's internal synthetic functions are not part of the
@@ -919,21 +889,13 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_alter_constraint(&rewritten);
     let rewritten = rewrite_alter_drop_key(&rewritten);
     // `DROP GLOBAL TEMPORARY TABLE` → `DROP TEMPORARY TABLE` + GLOBAL marker.
-    let rewritten = rewrite_drop_global_temporary(&rewritten);
+    let rewritten = rewrite_drop_global_temporary(&rewritten, ctx);
     let rewritten = expand_tidb_auto_random_comments(&rewritten);
     let rewritten = rewrite_auto_random_option(&rewritten);
     let rewritten = rewrite_primary_key_nonclustered(&rewritten);
     // TiDB `CREATE TABLE (... PRIMARY KEY (c) CLUSTERED) pre_split_regions=2`:
     // drop index-option/table-option clauses sqlparser rejects.
-    PENDING_SHARD_ROW_ID_BITS.with(|cell| cell.set(None));
-    PENDING_PRE_SPLIT_REGIONS.with(|cell| cell.set(None));
-    PENDING_AUTO_ID_CACHE.with(|cell| *cell.borrow_mut() = None);
-    PENDING_AUTO_RANDOM_BASE.with(|cell| cell.set(None));
-    PENDING_SHOW_OPEN_TABLES.with(|cell| *cell.borrow_mut() = None);
-    PENDING_PARTIAL_INDEX_PREDICATES.with(|cell| cell.borrow_mut().clear());
-    PENDING_GROUP_BY_ORDER.with(|cell| cell.set(false));
-    PENDING_SHOW_NEXT_ROW_ID.with(|cell| *cell.borrow_mut() = None);
-    let rewritten = strip_tidb_create_table_options(&rewritten)?;
+    let rewritten = strip_tidb_create_table_options(&rewritten, ctx)?;
     // MySQL `INSERT … PARTITION (p0, p1) (cols) VALUES` — sqlparser wants the
     // column list first.
     let rewritten = rewrite_insert_partition_columns(&rewritten);
@@ -973,17 +935,17 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_table_statements(&rewritten);
     // TiDB `DESC|DESCRIBE|EXPLAIN tbl col` → `SHOW COLUMNS` with a column filter.
     let rewritten = rewrite_describe_column(&rewritten);
-    let rewritten = rewrite_admin_show_ddl(&rewritten)?;
+    let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
     let rewritten = rewrite_show_bindings(&rewritten);
     let rewritten = rewrite_show_warnings(&rewritten);
     let rewritten = rewrite_show_stats_topn(&rewritten);
     let rewritten = rewrite_show_stats_buckets(&rewritten);
     let rewritten = rewrite_show_stats_histograms(&rewritten);
-    let rewritten = rewrite_show_open_tables(&rewritten);
+    let rewritten = rewrite_show_open_tables(&rewritten, ctx);
     let rewritten = rewrite_show_errors(&rewritten);
     let rewritten = rewrite_show_builtins(&rewritten);
     let rewritten = rewrite_show_table_status(&rewritten);
-    let rewritten = rewrite_show_next_row_id(&rewritten);
+    let rewritten = rewrite_show_next_row_id(&rewritten, ctx);
     let rewritten = rewrite_show_engines(&rewritten);
     let rewritten = rewrite_show_master_status(&rewritten);
     let rewritten = rewrite_show_privileges(&rewritten);
@@ -995,7 +957,7 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let rewritten = rewrite_lock_in_share_mode(&rewritten);
     let rewritten = rewrite_lock_of_list(&rewritten);
     // TiDB `GROUP BY expr ASC|DESC` (noop): drop the ordering keyword.
-    let rewritten = rewrite_group_by_order(&rewritten);
+    let rewritten = rewrite_group_by_order(&rewritten, ctx);
     let (rewritten, materialize_hints) = rewrite_cte_materialized(&rewritten);
     let (rewritten, prepares) = extract_prepare_from(&rewritten);
     let (rewritten, create_checks) = extract_create_table_checks(&rewritten)?;
@@ -1073,7 +1035,7 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let mut materialize_hints = materialize_hints;
     let mut out = Vec::new();
     for stmt in &stmts {
-        let mut lowered = lower_statement(stmt)?;
+        let mut lowered = lower_statement(stmt, ctx)?;
         if let Statement::Explain(explain) = &mut lowered
             && let Some(Some(fmt)) = explain_formats.next()
         {
@@ -1101,14 +1063,14 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
             decode_show_ddl_jobs(show);
             decode_show_bindings(show);
             decode_show_warnings(show);
-            decode_show_next_row_id(show);
+            decode_show_next_row_id(show, ctx);
             decode_show_engines(show);
             decode_show_master_status(show);
             decode_show_privileges(show);
             decode_show_stats_topn(show);
             decode_show_stats_buckets(show);
             decode_show_stats_histograms(show);
-            decode_show_open_tables(show);
+            decode_show_open_tables(show, ctx);
             decode_show_errors(show);
             decode_show_builtins(show);
             decode_show_table_status(show);
@@ -2078,9 +2040,9 @@ fn is_placeholder(stmt: &SetStmt, marker: &str) -> bool {
     )
 }
 
-fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
+fn lower_statement(stmt: &SqlStatement, ctx: &ParseContext) -> Result<Statement> {
     match stmt {
-        SqlStatement::Query(query) => lower_query_stmt(query),
+        SqlStatement::Query(query) => lower_query_stmt(query, ctx),
         SqlStatement::CreateDatabase {
             db_name,
             if_not_exists,
@@ -2103,9 +2065,9 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
             charset: None,
             collate: None,
         })),
-        SqlStatement::CreateTable(create) => lower_create_table(create),
-        SqlStatement::CreateView(create) => lower_create_view(create),
-        SqlStatement::CreateIndex(create) => lower_create_index(create),
+        SqlStatement::CreateTable(create) => lower_create_table(create, ctx),
+        SqlStatement::CreateView(create) => lower_create_view(create, ctx),
+        SqlStatement::CreateIndex(create) => lower_create_index(create, ctx),
         SqlStatement::Truncate(truncate) => lower_truncate(truncate),
         SqlStatement::Drop {
             object_type: ObjectType::Index,
@@ -2129,7 +2091,7 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
                 name: object_name_last(name)?,
             }))
         }
-        SqlStatement::AlterTable(alter) => lower_alter_table(alter),
+        SqlStatement::AlterTable(alter) => lower_alter_table(alter, ctx),
         SqlStatement::RenameTable(renames) => lower_rename_tables(renames),
         SqlStatement::Drop {
             object_type,
@@ -2148,7 +2110,7 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
                 }))
             }
             ObjectType::Table => {
-                let global_temporary = *temporary && take_drop_global_temp_flag();
+                let global_temporary = *temporary && take_drop_global_temp_flag(ctx);
                 Ok(Statement::DropTable(DropTableStmt {
                     if_exists: *if_exists,
                     tables: names
@@ -2269,7 +2231,7 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
             pattern: show_like_pattern(show_options),
             column: None,
             var_scope: ShowVarScope::Session,
-            filter: show_where_filter(show_options)?,
+            filter: show_where_filter(show_options, ctx)?,
         })),
         SqlStatement::ShowCharset(show) => Ok(Statement::Show(ShowStmt {
             kind: ShowStmtKind::Charset,
@@ -2318,7 +2280,7 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
                     Some(ShowVarFilter::Like(pattern.clone()))
                 }
                 Some(ShowStatementFilter::Where(expr)) => {
-                    Some(ShowVarFilter::Where(Box::new(lower_expr(expr)?)))
+                    Some(ShowVarFilter::Where(Box::new(lower_expr(expr, ctx)?)))
                 }
                 // `SHOW VARIABLES` with no filter lists everything.
                 None => None,
@@ -2366,7 +2328,7 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
                 pattern: show_like_pattern(show_options),
                 column: None,
                 var_scope: ShowVarScope::Session,
-                filter: show_where_filter(show_options)?,
+                filter: show_where_filter(show_options, ctx)?,
             }))
         }
         SqlStatement::ExplainTable { table_name, .. } => {
@@ -2407,23 +2369,25 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
                             return Err(Error::unsupported("tuple INSERT SET assignment"));
                         }
                     }
-                    row.push(lower_expr(&item.value)?);
+                    row.push(lower_expr(&item.value, ctx)?);
                 }
                 (columns, vec![row], None, None)
             } else {
                 match insert.source.as_deref() {
                     Some(query) => match query.body.as_ref() {
-                        SetExpr::Values(values) => (columns, lower_values(values)?, None, None),
+                        SetExpr::Values(values) => {
+                            (columns, lower_values(values, ctx)?, None, None)
+                        }
                         SetExpr::SetOperation { .. } => (
                             columns,
                             Vec::new(),
                             None,
-                            Some(Box::new(lower_set_opr(query)?)),
+                            Some(Box::new(lower_set_opr(query, ctx)?)),
                         ),
                         _ => (
                             columns,
                             Vec::new(),
-                            Some(Box::new(lower_query(query)?)),
+                            Some(Box::new(lower_query(query, ctx)?)),
                             None,
                         ),
                     },
@@ -2431,7 +2395,7 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
                 }
             };
             let on_duplicate = match &insert.on {
-                Some(OnInsert::DuplicateKeyUpdate(list)) => lower_assignments(list)?,
+                Some(OnInsert::DuplicateKeyUpdate(list)) => lower_assignments(list, ctx)?,
                 Some(other) => {
                     return Err(Error::unsupported(format!("INSERT {other}")));
                 }
@@ -2451,8 +2415,8 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
                 on_duplicate,
             }))
         }
-        SqlStatement::Update(update) => lower_update(update),
-        SqlStatement::Delete(delete) => lower_delete(delete),
+        SqlStatement::Update(update) => lower_update(update, ctx),
+        SqlStatement::Delete(delete) => lower_delete(delete, ctx),
         SqlStatement::Use(use_stmt) => {
             let name = match use_stmt {
                 Use::Catalog(name)
@@ -2548,12 +2512,12 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
         SqlStatement::Prepare {
             name, statement, ..
         } => {
-            let mut ctx = crate::format::RestoreCtx::new();
-            let lowered = lower_statement(statement)?;
-            lowered.restore(&mut ctx)?;
+            let lowered = lower_statement(statement, ctx)?;
+            let mut restore_ctx = crate::format::RestoreCtx::new();
+            lowered.restore(&mut restore_ctx)?;
             Ok(Statement::Prepare(PrepareStmt {
                 name: name.value.clone(),
-                sql: ctx.into_string(),
+                sql: restore_ctx.into_string(),
             }))
         }
         SqlStatement::Execute {
@@ -2567,7 +2531,7 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
                 .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "missing prepared statement name"))?;
             let mut values = Vec::new();
             for expr in using.iter().map(|e| &e.expr).chain(parameters.iter()) {
-                values.push(lower_expr(expr)?);
+                values.push(lower_expr(expr, ctx)?);
             }
             Ok(Statement::Execute(ExecuteStmt {
                 name: object_name_last(name)?,
@@ -2593,7 +2557,7 @@ fn lower_statement(stmt: &SqlStatement) -> Result<Statement> {
             Ok(Statement::Explain(ExplainStmt {
                 analyze: *analyze,
                 format: lower_explain_format(*verbose, format.as_ref())?,
-                stmt: Box::new(lower_statement(statement)?),
+                stmt: Box::new(lower_statement(statement, ctx)?),
             }))
         }
         other => Err(Error::new(
@@ -4872,8 +4836,8 @@ fn rewrite_alter_index_visibility(sql: &str) -> Result<String> {
 /// sqlparser has no `DROP GLOBAL TEMPORARY TABLE`. Rewrite it to
 /// `DROP TEMPORARY TABLE` and record, per temporary DROP statement, whether the
 /// original named GLOBAL (the `DropTableStmt` lowering consumes the flags).
-fn rewrite_drop_global_temporary(sql: &str) -> String {
-    PENDING_DROP_GLOBAL_TEMP.with(|cell| cell.borrow_mut().clear());
+fn rewrite_drop_global_temporary(sql: &str, ctx: &ParseContext) -> String {
+    ctx.pending_drop_global_temp.borrow_mut().clear();
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
@@ -4893,7 +4857,7 @@ fn rewrite_drop_global_temporary(sql: &str) -> String {
                 (after_global, false)
             };
             if is_temp && keyword_at(bytes, after_temp, "TABLE") {
-                PENDING_DROP_GLOBAL_TEMP.with(|cell| cell.borrow_mut().push(global));
+                ctx.pending_drop_global_temp.borrow_mut().push(global);
                 // Both spellings lowered to `DROP TEMPORARY TABLE`; sqlparser
                 // accepts TABLES too, but the lowering reads `temporary`.
                 out.push_str("DROP TEMPORARY TABLE");
@@ -4907,15 +4871,13 @@ fn rewrite_drop_global_temporary(sql: &str) -> String {
 }
 
 /// Take the GLOBAL flag recorded for the next temporary DROP statement.
-fn take_drop_global_temp_flag() -> bool {
-    PENDING_DROP_GLOBAL_TEMP.with(|cell| {
-        let mut flags = cell.borrow_mut();
-        if flags.is_empty() {
-            false
-        } else {
-            flags.remove(0)
-        }
-    })
+fn take_drop_global_temp_flag(ctx: &ParseContext) -> bool {
+    let mut flags = ctx.pending_drop_global_temp.borrow_mut();
+    if flags.is_empty() {
+        false
+    } else {
+        flags.remove(0)
+    }
 }
 
 fn split_rename_index_marker(encoded: &str) -> Result<(String, String)> {
@@ -4925,8 +4887,8 @@ fn split_rename_index_marker(encoded: &str) -> Result<(String, String)> {
     Ok((old_name.to_string(), new_name.to_string()))
 }
 
-fn rewrite_admin_show_ddl(sql: &str) -> Result<String> {
-    PENDING_ADMIN_OP.with(|cell| cell.borrow_mut().take());
+fn rewrite_admin_show_ddl(sql: &str, ctx: &ParseContext) -> Result<String> {
+    ctx.pending_admin_op.borrow_mut().take();
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 24);
     let mut i = 0;
@@ -4974,7 +4936,7 @@ fn rewrite_admin_show_ddl(sql: &str) -> Result<String> {
                 while j < bytes.len() && bytes[j] != b';' {
                     j += 1;
                 }
-                PENDING_ADMIN_OP.with(|cell| *cell.borrow_mut() = Some(op));
+                *ctx.pending_admin_op.borrow_mut() = Some(op);
                 out.push_str("DO 0");
                 i = j;
                 continue;
@@ -5000,7 +4962,7 @@ fn rewrite_admin_show_ddl(sql: &str) -> Result<String> {
                     while j < bytes.len() && bytes[j] != b';' {
                         j += 1;
                     }
-                    PENDING_ADMIN_OP.with(|cell| *cell.borrow_mut() = Some(op));
+                    *ctx.pending_admin_op.borrow_mut() = Some(op);
                     out.push_str("DO 0");
                     i = j;
                     continue;
@@ -5013,9 +4975,7 @@ fn rewrite_admin_show_ddl(sql: &str) -> Result<String> {
                     && let Ok((tables, after_tables)) =
                         parse_table_name_list(bytes, skip_ws(bytes, after_check + "TABLE".len()))
                 {
-                    PENDING_ADMIN_OP.with(|cell| {
-                        *cell.borrow_mut() = Some(AdminOp::CheckTable { tables });
-                    });
+                    *ctx.pending_admin_op.borrow_mut() = Some(AdminOp::CheckTable { tables });
                     out.push_str("DO 0");
                     let mut j = after_tables;
                     while j < bytes.len() && bytes[j] != b';' {
@@ -5033,12 +4993,10 @@ fn rewrite_admin_show_ddl(sql: &str) -> Result<String> {
                     && !index.is_empty()
                 {
                     let (ranges, after_ranges) = parse_handle_ranges(bytes, after_index);
-                    PENDING_ADMIN_OP.with(|cell| {
-                        *cell.borrow_mut() = Some(AdminOp::CheckIndex {
-                            table,
-                            index,
-                            ranges,
-                        });
+                    *ctx.pending_admin_op.borrow_mut() = Some(AdminOp::CheckIndex {
+                        table,
+                        index,
+                        ranges,
                     });
                     out.push_str("DO 0");
                     let mut j = after_ranges;
@@ -5055,9 +5013,7 @@ fn rewrite_admin_show_ddl(sql: &str) -> Result<String> {
                     && let Ok((tables, after_tables)) =
                         parse_table_name_list(bytes, skip_ws(bytes, after_checksum + "TABLE".len()))
                 {
-                    PENDING_ADMIN_OP.with(|cell| {
-                        *cell.borrow_mut() = Some(AdminOp::ChecksumTable { tables });
-                    });
+                    *ctx.pending_admin_op.borrow_mut() = Some(AdminOp::ChecksumTable { tables });
                     out.push_str("DO 0");
                     let mut j = after_tables;
                     while j < bytes.len() && bytes[j] != b';' {
@@ -5082,9 +5038,8 @@ fn rewrite_admin_show_ddl(sql: &str) -> Result<String> {
                     while j < bytes.len() && bytes[j] != b';' {
                         j += 1;
                     }
-                    PENDING_ADMIN_OP.with(|cell| {
-                        *cell.borrow_mut() = Some(AdminOp::RecoverIndex { table, index });
-                    });
+                    *ctx.pending_admin_op.borrow_mut() =
+                        Some(AdminOp::RecoverIndex { table, index });
                     out.push_str("DO 0");
                     i = j;
                     continue;
@@ -5102,9 +5057,7 @@ fn rewrite_admin_show_ddl(sql: &str) -> Result<String> {
                     while j < bytes.len() && bytes[j] != b';' {
                         j += 1;
                     }
-                    PENDING_ADMIN_OP.with(|cell| {
-                        *cell.borrow_mut() = Some(AdminOp::ReloadStatsExtended);
-                    });
+                    *ctx.pending_admin_op.borrow_mut() = Some(AdminOp::ReloadStatsExtended);
                     out.push_str("DO 0");
                     i = j;
                     continue;
@@ -5125,8 +5078,8 @@ fn rewrite_admin_show_ddl(sql: &str) -> Result<String> {
                 while j < bytes.len() && bytes[j] != b';' {
                     j += 1;
                 }
-                PENDING_ADMIN_RELOAD.with(|cell| cell.set(Some(kind)));
-                PENDING_ADMIN_OP.with(|cell| *cell.borrow_mut() = Some(AdminOp::Other));
+                ctx.pending_admin_reload.set(Some(kind));
+                *ctx.pending_admin_op.borrow_mut() = Some(AdminOp::Other);
                 out.push_str("DO 0");
                 i = j;
                 continue;
@@ -5140,9 +5093,7 @@ fn rewrite_admin_show_ddl(sql: &str) -> Result<String> {
                         while j < bytes.len() && bytes[j] != b';' {
                             j += 1;
                         }
-                        PENDING_ADMIN_OP.with(|cell| {
-                            *cell.borrow_mut() = Some(AdminOp::ShowBdr);
-                        });
+                        *ctx.pending_admin_op.borrow_mut() = Some(AdminOp::ShowBdr);
                         out.push_str("DO 0");
                         i = j;
                         continue;
@@ -5184,7 +5135,7 @@ fn rewrite_admin_show_ddl(sql: &str) -> Result<String> {
             while j < bytes.len() && bytes[j] != b';' {
                 j += 1;
             }
-            PENDING_ADMIN_OP.with(|cell| *cell.borrow_mut() = Some(AdminOp::Other));
+            *ctx.pending_admin_op.borrow_mut() = Some(AdminOp::Other);
             out.push_str("DO 0");
             i = j;
             continue;
@@ -5686,7 +5637,7 @@ fn decode_show_stats_histograms(show: &mut ShowStmt) {
 
 /// sqlparser has no `SHOW OPEN TABLES [FROM|IN db]`; rewrite to
 /// `SHOW TABLES FROM <marker>` and remember the optional database.
-fn rewrite_show_open_tables(sql: &str) -> String {
+fn rewrite_show_open_tables(sql: &str, ctx: &ParseContext) -> String {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 32);
     let mut i = 0;
@@ -5714,7 +5665,7 @@ fn rewrite_show_open_tables(sql: &str) -> String {
                             end = after_name;
                         }
                     }
-                    PENDING_SHOW_OPEN_TABLES.with(|cell| *cell.borrow_mut() = Some(db));
+                    *ctx.pending_show_open_tables.borrow_mut() = Some(db);
                     out.push_str("SHOW TABLES FROM `");
                     out.push_str(SHOW_OPEN_TABLES_SCHEMA);
                     out.push('`');
@@ -5730,7 +5681,7 @@ fn rewrite_show_open_tables(sql: &str) -> String {
     out
 }
 
-fn decode_show_open_tables(show: &mut ShowStmt) {
+fn decode_show_open_tables(show: &mut ShowStmt, ctx: &ParseContext) {
     if show.kind == ShowStmtKind::Tables
         && show
             .db_name
@@ -5738,7 +5689,7 @@ fn decode_show_open_tables(show: &mut ShowStmt) {
             .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_OPEN_TABLES_SCHEMA))
     {
         show.kind = ShowStmtKind::OpenTables;
-        show.db_name = PENDING_SHOW_OPEN_TABLES.with(|cell| cell.borrow_mut().take().flatten());
+        show.db_name = ctx.pending_show_open_tables.borrow_mut().take().flatten();
     }
 }
 
@@ -5849,7 +5800,7 @@ fn decode_show_table_status(show: &mut ShowStmt) {
 
 /// sqlparser has no `SHOW TABLE <tbl> NEXT_ROW_ID`; rewrite the statement to
 /// `SHOW TABLES FROM <marker>` and remember the named table.
-fn rewrite_show_next_row_id(sql: &str) -> String {
+fn rewrite_show_next_row_id(sql: &str, ctx: &ParseContext) -> String {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 32);
     let mut i = 0;
@@ -5870,7 +5821,7 @@ fn rewrite_show_next_row_id(sql: &str) -> String {
                     }
                 }
                 if !table.name.is_empty() && keyword_at(bytes, end, "NEXT_ROW_ID") {
-                    PENDING_SHOW_NEXT_ROW_ID.with(|cell| *cell.borrow_mut() = Some(table));
+                    *ctx.pending_show_next_row_id.borrow_mut() = Some(table);
                     out.push_str("SHOW TABLES FROM `");
                     out.push_str(SHOW_NEXT_ROW_ID_SCHEMA);
                     out.push('`');
@@ -5908,7 +5859,7 @@ fn decode_show_warnings(show: &mut ShowStmt) {
     }
 }
 
-fn decode_show_next_row_id(show: &mut ShowStmt) {
+fn decode_show_next_row_id(show: &mut ShowStmt, ctx: &ParseContext) {
     if show.kind == ShowStmtKind::Tables
         && show
             .db_name
@@ -5917,7 +5868,7 @@ fn decode_show_next_row_id(show: &mut ShowStmt) {
     {
         show.kind = ShowStmtKind::NextRowId;
         show.db_name = None;
-        show.table = PENDING_SHOW_NEXT_ROW_ID.with(|cell| cell.borrow_mut().take());
+        show.table = ctx.pending_show_next_row_id.borrow_mut().take();
     }
 }
 
@@ -8088,7 +8039,7 @@ fn validate_clustered_in_table_body(
 /// Drops TiDB `CREATE TABLE` extension clauses sqlparser rejects:
 /// `PRIMARY KEY (c) CLUSTERED|NONCLUSTERED`, `INDEX (c) GLOBAL` index
 /// options, and `pre_split_regions=N` / `shard_row_id_bits=N` table options.
-fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
+fn strip_tidb_create_table_options(sql: &str, ctx: &ParseContext) -> Result<String> {
     let lower = sql.to_ascii_lowercase();
     let start = [
         "create table",
@@ -8242,8 +8193,9 @@ fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
                     if !predicate.is_empty()
                         && let Some(name) = partial_index_name(&out[start..])
                     {
-                        PENDING_PARTIAL_INDEX_PREDICATES
-                            .with(|cell| cell.borrow_mut().push((name, predicate.to_string())));
+                        ctx.pending_partial_index_predicates
+                            .borrow_mut()
+                            .push((name, predicate.to_string()));
                     }
                     while out.ends_with(|ch: char| ch.is_whitespace()) {
                         out.pop();
@@ -8267,8 +8219,9 @@ fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
                     if !predicate.is_empty() {
                         let item = &sql[start..word_start];
                         if let Some(name) = partial_index_name(item) {
-                            PENDING_PARTIAL_INDEX_PREDICATES
-                                .with(|cell| cell.borrow_mut().push((name, predicate.to_string())));
+                            ctx.pending_partial_index_predicates
+                                .borrow_mut()
+                                .push((name, predicate.to_string()));
                         }
                     }
                     while out.ends_with(|ch: char| ch.is_whitespace()) {
@@ -8347,9 +8300,7 @@ fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
                             // keeps the option for `parse_alter_table_options`.
                             if word == "auto_id_cache" && partial_ok {
                                 let raw = String::from_utf8_lossy(&bytes[num_start..j]).to_string();
-                                PENDING_AUTO_ID_CACHE.with(|cell| {
-                                    *cell.borrow_mut() = Some(raw);
-                                });
+                                *ctx.pending_auto_id_cache.borrow_mut() = Some(raw);
                                 out.push(' ');
                                 i = j;
                                 continue;
@@ -8357,7 +8308,7 @@ fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
                             if word == "auto_random_base" && partial_ok {
                                 let raw = String::from_utf8_lossy(&bytes[num_start..j]);
                                 let value = raw.parse::<i64>().unwrap_or(0);
-                                PENDING_AUTO_RANDOM_BASE.with(|cell| cell.set(Some(value)));
+                                ctx.pending_auto_random_base.set(Some(value));
                                 out.push(' ');
                                 i = j;
                                 continue;
@@ -8367,7 +8318,7 @@ fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
                                 .unwrap_or(0);
                             match word.as_str() {
                                 "shard_row_id_bits" => {
-                                    PENDING_SHARD_ROW_ID_BITS.with(|cell| cell.set(Some(value)));
+                                    ctx.pending_shard_row_id_bits.set(Some(value));
                                 }
                                 "pre_split_regions" => {
                                     if alter_ok {
@@ -8376,7 +8327,7 @@ fn strip_tidb_create_table_options(sql: &str) -> Result<String> {
                                             "This type of ALTER TABLE is currently unsupported",
                                         ));
                                     }
-                                    PENDING_PRE_SPLIT_REGIONS.with(|cell| cell.set(Some(value)));
+                                    ctx.pending_pre_split_regions.set(Some(value));
                                 }
                                 _ => {}
                             }
@@ -9950,7 +9901,7 @@ fn rewrite_lock_in_share_mode(sql: &str) -> String {
 /// TiDB `GROUP BY expr [ASC|DESC]` (a noop in TiDB): sqlparser only accepts a
 /// plain group expression, so a trailing `ASC`/`DESC` is dropped from each group
 /// item and the feature is recorded for the session-level noop gate.
-fn rewrite_group_by_order(sql: &str) -> String {
+fn rewrite_group_by_order(sql: &str, ctx: &ParseContext) -> String {
     let bytes = sql.as_bytes();
     // Copy raw bytes: non-ASCII literals must survive untouched (decoding each
     // byte as a `char` would double-encode UTF-8 multibyte sequences).
@@ -10032,7 +9983,7 @@ fn rewrite_group_by_order(sql: &str) -> String {
                 && depth == start_depth
             {
                 if upper == "ASC" || upper == "DESC" {
-                    PENDING_GROUP_BY_ORDER.with(|cell| cell.set(true));
+                    ctx.pending_group_by_order.set(true);
                     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                         i += 1;
                     }
@@ -12015,7 +11966,8 @@ fn parse_do_stmt(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)> {
     let first = parsed
         .first()
         .ok_or_else(|| Error::unsupported("DO without expressions"))?;
-    let lowered = lower_statement(first)?;
+    let ctx = ParseContext::new();
+    let lowered = lower_statement(first, &ctx)?;
     let exprs = match lowered {
         Statement::Select(select) => select.fields.into_iter().map(|f| f.expr).collect(),
         other => {
@@ -18088,20 +18040,17 @@ pub fn parse_expr(sql: &str) -> Result<ExprNode> {
     let stmt = stmts
         .first()
         .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "empty partition expression"))?;
-    let previous = ALLOW_ARRAY_CAST.with(|flag| flag.replace(true));
-    let result = (|| {
-        let lowered = lower_statement(stmt)?;
-        let Statement::Select(select) = lowered else {
-            return Err(Error::unsupported("partition expression"));
-        };
-        select
-            .fields
-            .first()
-            .map(|f| f.expr.clone())
-            .ok_or_else(|| Error::unsupported("partition expression"))
-    })();
-    ALLOW_ARRAY_CAST.with(|flag| flag.set(previous));
-    result
+    let ctx = ParseContext::new();
+    ctx.allow_array_cast.set(true);
+    let lowered = lower_statement(stmt, &ctx)?;
+    let Statement::Select(select) = lowered else {
+        return Err(Error::unsupported("partition expression"));
+    };
+    select
+        .fields
+        .first()
+        .map(|f| f.expr.clone())
+        .ok_or_else(|| Error::unsupported("partition expression"))
 }
 
 /// TiDB `ErrNotSupportedYet` message for `CAST(.. AS .. ARRAY)` used outside a
@@ -18112,8 +18061,8 @@ fn array_cast_target(target: &str) -> bool {
     target.trim().to_ascii_uppercase().ends_with("ARRAY")
 }
 
-fn check_array_cast_allowed(target: &str) -> Result<()> {
-    if array_cast_target(target) && !ALLOW_ARRAY_CAST.with(|flag| flag.get()) {
+fn check_array_cast_allowed(target: &str, ctx: &ParseContext) -> Result<()> {
+    if array_cast_target(target) && !ctx.allow_array_cast.get() {
         return Err(Error::new(
             ERR_UNSUPPORTED,
             ARRAY_CAST_OUTSIDE_INDEX_MESSAGE,
@@ -18772,12 +18721,12 @@ fn lower_select_lock(locks: &[LockClause]) -> Result<(SelectLock, SelectLockWait
     Ok((kind, wait, lock_of))
 }
 
-fn lower_query_stmt(query: &Query) -> Result<Statement> {
-    let with = lower_with(query.with.as_ref())?;
+fn lower_query_stmt(query: &Query, ctx: &ParseContext) -> Result<Statement> {
+    let with = lower_with(query.with.as_ref(), ctx)?;
     match query.body.as_ref() {
-        SetExpr::Select(_) => Ok(Statement::Select(lower_query(query)?)),
+        SetExpr::Select(_) => Ok(Statement::Select(lower_query(query, ctx)?)),
         SetExpr::SetOperation { .. } => {
-            let mut set = lower_set_opr(query)?;
+            let mut set = lower_set_opr(query, ctx)?;
             set.with = with;
             Ok(Statement::SetOpr(set))
         }
@@ -18787,13 +18736,13 @@ fn lower_query_stmt(query: &Query) -> Result<Statement> {
             }
             // `(set_op) ORDER BY … LIMIT n`: parentheses are a Query wrapper;
             // ORDER BY / LIMIT live on the outer query and must survive unwrap.
-            let mut stmt = lower_query_stmt(inner)?;
+            let mut stmt = lower_query_stmt(inner, ctx)?;
             attach_dml_with(&mut stmt, with)?;
-            attach_outer_order_limit(&mut stmt, query)?;
+            attach_outer_order_limit(&mut stmt, query, ctx)?;
             Ok(stmt)
         }
         SetExpr::Insert(stmt) | SetExpr::Update(stmt) | SetExpr::Delete(stmt) => {
-            let mut lowered = lower_statement(stmt)?;
+            let mut lowered = lower_statement(stmt, ctx)?;
             attach_dml_with(&mut lowered, with)?;
             Ok(lowered)
         }
@@ -18837,8 +18786,8 @@ fn attach_dml_with(stmt: &mut Statement, with: Option<WithClause>) -> Result<()>
     Ok(())
 }
 
-fn lower_set_opr(query: &Query) -> Result<SetOprStmt> {
-    let (mut first, mut rest) = flatten_set_expr(query.body.as_ref())?;
+fn lower_set_opr(query: &Query, ctx: &ParseContext) -> Result<SetOprStmt> {
+    let (mut first, mut rest) = flatten_set_expr(query.body.as_ref(), ctx)?;
     let (limit, offset) = lower_limit(query.limit_clause.as_ref())?;
     // `a UNION b FOR UPDATE` locks rows read by every arm (TiDB places the
     // locking option on the whole union).
@@ -18856,7 +18805,7 @@ fn lower_set_opr(query: &Query) -> Result<SetOprStmt> {
     Ok(SetOprStmt {
         first,
         rest,
-        order_by: lower_order_by(query.order_by.as_ref())?,
+        order_by: lower_order_by(query.order_by.as_ref(), ctx)?,
         limit,
         offset,
         with: None,
@@ -18866,9 +18815,9 @@ fn lower_set_opr(query: &Query) -> Result<SetOprStmt> {
 
 /// Apply outer-query `ORDER BY` / `LIMIT` onto a statement lowered from an
 /// inner parenthesized body (`(SELECT…UNION…) ORDER BY a LIMIT 2`).
-fn attach_outer_order_limit(stmt: &mut Statement, outer: &Query) -> Result<()> {
+fn attach_outer_order_limit(stmt: &mut Statement, outer: &Query, ctx: &ParseContext) -> Result<()> {
     let (limit, offset) = lower_limit(outer.limit_clause.as_ref())?;
-    let order_by = lower_order_by(outer.order_by.as_ref())?;
+    let order_by = lower_order_by(outer.order_by.as_ref(), ctx)?;
     if limit.is_none() && offset.is_none() && order_by.is_empty() {
         return Ok(());
     }
@@ -18900,14 +18849,14 @@ fn attach_outer_order_limit(stmt: &mut Statement, outer: &Query) -> Result<()> {
     Ok(())
 }
 
-fn lower_with(with: Option<&With>) -> Result<Option<WithClause>> {
+fn lower_with(with: Option<&With>, ctx: &ParseContext) -> Result<Option<WithClause>> {
     let Some(with) = with else {
         return Ok(None);
     };
     let mut names = Vec::new();
     let mut ctes = Vec::with_capacity(with.cte_tables.len());
     for cte in &with.cte_tables {
-        let lowered = lower_cte(cte, with.recursive)?;
+        let lowered = lower_cte(cte, with.recursive, ctx)?;
         if names
             .iter()
             .any(|name: &String| name.eq_ignore_ascii_case(&lowered.name))
@@ -18938,12 +18887,12 @@ fn arm_shadows_cte(select: &SelectStmt, name: &str) -> bool {
 
 /// Lower a `WITH` item. Recursive CTEs must be `seed UNION [ALL] recursive_arm`.
 /// Nested WITH on the CTE body is kept on the seed select (scoped; may shadow).
-fn lower_cte(cte: &Cte, recursive: bool) -> Result<CommonTableExpression> {
+fn lower_cte(cte: &Cte, recursive: bool, ctx: &ParseContext) -> Result<CommonTableExpression> {
     if cte.from.is_some() {
         return Err(Error::unsupported("CTE FROM clause"));
     }
     let nested_with = if let Some(inner) = cte.query.with.as_ref() {
-        lower_with(Some(inner))?
+        lower_with(Some(inner), ctx)?
     } else {
         None
     };
@@ -18955,7 +18904,7 @@ fn lower_cte(cte: &Cte, recursive: bool) -> Result<CommonTableExpression> {
         .as_ref()
     {
         SetExpr::Select(_) => {
-            let mut q = lower_query(&query_ast)?;
+            let mut q = lower_query(&query_ast, ctx)?;
             // The body LIMIT/OFFSET belongs to the CTE (applied once by
             // CTEExec), not to the seed SELECT as well.
             let limit = q.limit.take();
@@ -18963,7 +18912,7 @@ fn lower_cte(cte: &Cte, recursive: bool) -> Result<CommonTableExpression> {
             (q, None, Vec::new(), Vec::new(), limit, offset)
         }
         SetExpr::SetOperation { .. } if recursive => {
-            let set = lower_set_opr(&query_ast)?;
+            let set = lower_set_opr(&query_ast, ctx)?;
             let name = cte.alias.name.value.clone();
             // TiDB `buildRecursiveCTE`: the body is split at the first arm that
             // references the CTE itself — earlier arms form the seed, the rest
@@ -19086,7 +19035,7 @@ fn lower_cte(cte: &Cte, recursive: bool) -> Result<CommonTableExpression> {
             )
         }
         SetExpr::SetOperation { .. } => {
-            let set = lower_set_opr(&query_ast)?;
+            let set = lower_set_opr(&query_ast, ctx)?;
             (set.first, None, Vec::new(), set.rest, set.limit, set.offset)
         }
         other => return Err(Error::unsupported(format!("CTE body {other}"))),
@@ -19128,12 +19077,15 @@ fn lower_cte(cte: &Cte, recursive: bool) -> Result<CommonTableExpression> {
 /// Flatten a set-operation tree, including parenthesized operands, into a
 /// left-deep `(first, rest)` list. Mixed-operator parentheses are evaluated
 /// left-to-right (INTERSECT-tighter-than-UNION stays a later leftover).
-fn flatten_set_expr(expr: &SetExpr) -> Result<(SelectStmt, Vec<(SetOprType, SelectStmt)>)> {
+fn flatten_set_expr(
+    expr: &SetExpr,
+    ctx: &ParseContext,
+) -> Result<(SelectStmt, Vec<(SetOprType, SelectStmt)>)> {
     match expr {
         // Keep LIMIT/ORDER BY on `(SELECT … LIMIT n)` — do not peel before lower.
         SetExpr::Query(query) => match query.body.as_ref() {
-            SetExpr::SetOperation { .. } => flatten_set_expr(query.body.as_ref()),
-            _ => Ok((lower_query(query)?, Vec::new())),
+            SetExpr::SetOperation { .. } => flatten_set_expr(query.body.as_ref(), ctx),
+            _ => Ok((lower_query(query, ctx)?, Vec::new())),
         },
         SetExpr::SetOperation {
             left,
@@ -19149,17 +19101,17 @@ fn flatten_set_expr(expr: &SetExpr) -> Result<(SelectStmt, Vec<(SetOprType, Sele
             if let SetExpr::Query(group) = left.as_ref()
                 && matches!(group.body.as_ref(), SetExpr::SetOperation { .. })
             {
-                let first = isolate_setopr_group(group)?;
+                let first = isolate_setopr_group(group, ctx)?;
                 if let SetExpr::Query(right_group) = right.as_ref()
                     && matches!(right_group.body.as_ref(), SetExpr::SetOperation { .. })
                     && set_group_needs_isolation(tp, right_group.body.as_ref())
                 {
-                    return Ok((first, vec![(tp, isolate_setopr_group(right_group)?)]));
+                    return Ok((first, vec![(tp, isolate_setopr_group(right_group, ctx)?)]));
                 }
-                let right_arm = lower_set_operand(right)?;
+                let right_arm = lower_set_operand(right, ctx)?;
                 return Ok((first, vec![(tp, right_arm)]));
             }
-            let (first, mut rest) = flatten_set_expr(left)?;
+            let (first, mut rest) = flatten_set_expr(left, ctx)?;
             // `a UNION (b UNION ALL c)` is not the same left-deep chain as
             // `a UNION b UNION ALL c`. Keep a parenthesized set-op group as an
             // isolated operand whenever its grouping changes the set algebra.
@@ -19167,15 +19119,15 @@ fn flatten_set_expr(expr: &SetExpr) -> Result<(SelectStmt, Vec<(SetOprType, Sele
                 && matches!(group.body.as_ref(), SetExpr::SetOperation { .. })
                 && set_group_needs_isolation(tp, group.body.as_ref())
             {
-                rest.push((tp, isolate_setopr_group(group)?));
+                rest.push((tp, isolate_setopr_group(group, ctx)?));
                 return Ok((first, rest));
             }
-            let (right_first, right_rest) = flatten_set_expr(right)?;
+            let (right_first, right_rest) = flatten_set_expr(right, ctx)?;
             rest.push((tp, right_first));
             rest.extend(right_rest);
             Ok((first, rest))
         }
-        _ => Ok((lower_set_operand(expr)?, Vec::new())),
+        _ => Ok((lower_set_operand(expr, ctx)?, Vec::new())),
     }
 }
 
@@ -19209,14 +19161,14 @@ fn set_body_has_distinct(expr: &SetExpr) -> bool {
 /// derived CTE (`SELECT * FROM __sealdb_setopr_N`), so the executor evaluates
 /// the group before the enclosing operator sees its rows. The group's own WITH
 /// stays scoped to its arms (e.g. `UNION (WITH cte2 AS … SELECT …)`).
-fn isolate_setopr_group(query: &Query) -> Result<SelectStmt> {
+fn isolate_setopr_group(query: &Query, ctx: &ParseContext) -> Result<SelectStmt> {
     if query.order_by.is_some() {
         return Err(Error::unsupported(
             "ORDER BY on a parenthesized set operation",
         ));
     }
-    let set = lower_set_opr(query)?;
-    let group_with = lower_with(query.with.as_ref())?;
+    let set = lower_set_opr(query, ctx)?;
+    let group_with = lower_with(query.with.as_ref(), ctx)?;
     let name = next_setopr_group_name();
     let mut seed = set.first;
     let mut rest = set.rest;
@@ -19290,11 +19242,11 @@ fn unwrap_set_query(expr: &SetExpr) -> &SetExpr {
     }
 }
 
-fn lower_set_operand(expr: &SetExpr) -> Result<SelectStmt> {
+fn lower_set_operand(expr: &SetExpr, ctx: &ParseContext) -> Result<SelectStmt> {
     // Prefer `lower_query` for parenthesized operands so LIMIT/ORDER BY on
     // `(SELECT … LIMIT n)` is preserved (TiDB recursive CTE 1235).
     match expr {
-        SetExpr::Query(query) => return lower_query(query),
+        SetExpr::Query(query) => return lower_query(query, ctx),
         SetExpr::Select(select) => {
             return lower_select(
                 select,
@@ -19305,6 +19257,7 @@ fn lower_set_operand(expr: &SetExpr) -> Result<SelectStmt> {
                 SelectLockWait::Block,
                 Vec::new(),
                 select.to_string(),
+                ctx,
             );
         }
         _ => {}
@@ -19319,8 +19272,9 @@ fn lower_set_operand(expr: &SetExpr) -> Result<SelectStmt> {
             SelectLockWait::Block,
             Vec::new(),
             select.to_string(),
+            ctx,
         ),
-        SetExpr::Query(query) => lower_query(query),
+        SetExpr::Query(query) => lower_query(query, ctx),
         other => Err(Error::unsupported(format!("UNION operand {other}"))),
     }
 }
@@ -19347,7 +19301,7 @@ fn map_set_opr(op: SetOperator, quantifier: SetQuantifier) -> Result<SetOprType>
     }
 }
 
-fn lower_query(query: &Query) -> Result<SelectStmt> {
+fn lower_query(query: &Query, ctx: &ParseContext) -> Result<SelectStmt> {
     match query.body.as_ref() {
         SetExpr::Select(select) => {
             let (limit, offset) = lower_limit(query.limit_clause.as_ref())?;
@@ -19361,13 +19315,14 @@ fn lower_query(query: &Query) -> Result<SelectStmt> {
                 lock_wait,
                 lock_of,
                 query.to_string(),
+                ctx,
             )?;
             let derived = stmt.with.take().map(|with| with.ctes).unwrap_or_default();
-            stmt.with = merge_with_ctes(lower_with(query.with.as_ref())?, derived)?;
+            stmt.with = merge_with_ctes(lower_with(query.with.as_ref(), ctx)?, derived)?;
             Ok(stmt)
         }
         // `(SELECT …)` / `((SELECT … UNION …))`: unwrap the parens.
-        SetExpr::Query(inner) => lower_query(inner),
+        SetExpr::Query(inner) => lower_query(inner, ctx),
         // UNION in FROM derived table still uses this path.
         other => Err(Error::new(
             ERR_UNSUPPORTED,
@@ -19386,15 +19341,15 @@ fn unparenthesized_query(query: &Query) -> &Query {
 }
 
 /// Lower a subquery body that may be either SELECT or a set operation.
-fn lower_result_set(query: &Query) -> Result<ResultSetNode> {
+fn lower_result_set(query: &Query, ctx: &ParseContext) -> Result<ResultSetNode> {
     match query.body.as_ref() {
-        SetExpr::Select(_) => Ok(ResultSetNode::Select(lower_query(query)?)),
+        SetExpr::Select(_) => Ok(ResultSetNode::Select(lower_query(query, ctx)?)),
         SetExpr::SetOperation { .. } => {
-            let mut set = lower_set_opr(query)?;
-            set.with = lower_with(query.with.as_ref())?;
+            let mut set = lower_set_opr(query, ctx)?;
+            set.with = lower_with(query.with.as_ref(), ctx)?;
             Ok(ResultSetNode::SetOpr(set))
         }
-        SetExpr::Query(inner) => lower_result_set(inner),
+        SetExpr::Query(inner) => lower_result_set(inner, ctx),
         other => Err(Error::unsupported(format!("subquery body {other}"))),
     }
 }
@@ -19409,9 +19364,10 @@ fn lower_select(
     lock_wait: SelectLockWait,
     lock_of: Vec<String>,
     text: String,
+    ctx: &ParseContext,
 ) -> Result<SelectStmt> {
-    let saved_dups = ORACLE_DUP_DERIVED.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    let saved_counter = ORACLE_DUP_COUNTER.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let saved_dups = std::mem::take(&mut *ctx.oracle_dup_derived.borrow_mut());
+    let saved_counter = std::mem::take(&mut *ctx.oracle_dup_counter.borrow_mut());
     if crate::oracle_mode() {
         let mut counts = HashMap::new();
         collect_derived_aliases(&select.from, &mut counts);
@@ -19420,13 +19376,13 @@ fn lower_select(
             .filter(|(_, count)| *count > 1)
             .map(|(name, _)| name)
             .collect();
-        ORACLE_DUP_DERIVED.with(|c| *c.borrow_mut() = dups);
+        *ctx.oracle_dup_derived.borrow_mut() = dups;
     }
     let result = lower_select_inner(
-        select, order_by, limit, offset, lock, lock_wait, lock_of, text,
+        select, order_by, limit, offset, lock, lock_wait, lock_of, text, ctx,
     );
-    ORACLE_DUP_DERIVED.with(|c| *c.borrow_mut() = saved_dups);
-    ORACLE_DUP_COUNTER.with(|c| *c.borrow_mut() = saved_counter);
+    *ctx.oracle_dup_derived.borrow_mut() = saved_dups;
+    *ctx.oracle_dup_counter.borrow_mut() = saved_counter;
     result
 }
 
@@ -19440,21 +19396,30 @@ fn lower_select_inner(
     lock_wait: SelectLockWait,
     lock_of: Vec<String>,
     text: String,
+    ctx: &ParseContext,
 ) -> Result<SelectStmt> {
-    let windows = lower_named_windows(&select.named_window)?;
+    let windows = lower_named_windows(&select.named_window, ctx)?;
     let mut fields = select
         .projection
         .iter()
-        .map(lower_select_item)
+        .map(|x| lower_select_item(x, ctx))
         .collect::<Result<Vec<_>>>()?;
     for field in &mut fields {
         resolve_named_window(&mut field.expr, &windows)?;
     }
-    let (from, joins, from_item, derived) = lower_from(&select.from)?;
-    let selection = select.selection.as_ref().map(lower_expr).transpose()?;
-    let having = select.having.as_ref().map(lower_expr).transpose()?;
-    let (group_by, with_rollup) = lower_group_by(&select.group_by)?;
-    let order_by = lower_order_by(order_by)?;
+    let (from, joins, from_item, derived) = lower_from(&select.from, ctx)?;
+    let selection = select
+        .selection
+        .as_ref()
+        .map(|x| lower_expr(x, ctx))
+        .transpose()?;
+    let having = select
+        .having
+        .as_ref()
+        .map(|x| lower_expr(x, ctx))
+        .transpose()?;
+    let (group_by, with_rollup) = lower_group_by(&select.group_by, ctx)?;
+    let order_by = lower_order_by(order_by, ctx)?;
     let distinct = matches!(select.distinct, Some(SqlDistinct::Distinct));
     Ok(SelectStmt {
         fields,
@@ -19552,7 +19517,7 @@ type LoweredFrom = (
 /// Lower FROM into the leftmost table plus a left-deep join chain.
 /// Comma-separated table lists become CROSS JOIN steps.
 /// Derived tables (`FROM (SELECT ...) alias`) flatten into CTEs.
-fn lower_from(from: &[TableWithJoins]) -> Result<LoweredFrom> {
+fn lower_from(from: &[TableWithJoins], ctx: &ParseContext) -> Result<LoweredFrom> {
     if from.is_empty() {
         return Ok((None, Vec::new(), None, Vec::new()));
     }
@@ -19564,25 +19529,25 @@ fn lower_from(from: &[TableWithJoins]) -> Result<LoweredFrom> {
         && matches!(&from[0].relation, TableFactor::Derived { alias: None, .. })
     {
         return crate::parser::with_allow_derived_without_alias(|| {
-            lower_table_with_joins(&from[0])
+            lower_table_with_joins(&from[0], ctx)
         })
         .map(|(first, joins, ctes)| (Some(first), joins, None, ctes));
     }
     // Prefer bushy FromItem when NestedJoin appears (paren join groups).
     if from_has_nested_join(from) {
-        let (item, ctes) = lower_from_item_list(from)?;
+        let (item, ctes) = lower_from_item_list(from, ctx)?;
         let tables = item.tables();
         let first = tables.first().map(|t| (*t).clone());
         let joins = flatten_from_item_joins(&item);
         return Ok((first, joins, Some(item), ctes));
     }
-    let (first, mut joins, mut ctes) = lower_table_with_joins(&from[0])?;
+    let (first, mut joins, mut ctes) = lower_table_with_joins(&from[0], ctx)?;
     let mut prev = joins
         .last()
         .map(|j| j.right.clone())
         .unwrap_or_else(|| first.clone());
     for extra in &from[1..] {
-        let (right, extra_joins, extra_ctes) = lower_table_with_joins(extra)?;
+        let (right, extra_joins, extra_ctes) = lower_table_with_joins(extra, ctx)?;
         ctes.extend(extra_ctes);
         joins.push(Join {
             left: prev,
@@ -19611,10 +19576,11 @@ fn factor_has_nested(factor: &TableFactor) -> bool {
 
 fn lower_from_item_list(
     from: &[TableWithJoins],
+    ctx: &ParseContext,
 ) -> Result<(crate::ast::FromItem, Vec<CommonTableExpression>)> {
-    let (mut item, mut ctes) = lower_table_with_joins_item(&from[0])?;
+    let (mut item, mut ctes) = lower_table_with_joins_item(&from[0], ctx)?;
     for extra in &from[1..] {
-        let (right, extra_ctes) = lower_table_with_joins_item(extra)?;
+        let (right, extra_ctes) = lower_table_with_joins_item(extra, ctx)?;
         ctes.extend(extra_ctes);
         item = crate::ast::FromItem::Join {
             left: Box::new(item),
@@ -19657,10 +19623,11 @@ fn validate_lateral_join(tp: &JoinType, using_cols: &[String], natural: bool) ->
 
 fn lower_table_with_joins_item(
     table: &TableWithJoins,
+    ctx: &ParseContext,
 ) -> Result<(crate::ast::FromItem, Vec<CommonTableExpression>)> {
-    let (mut left, mut ctes) = table_factor_item(&table.relation)?;
+    let (mut left, mut ctes) = table_factor_item(&table.relation, ctx)?;
     for join in &table.joins {
-        let (right, right_ctes) = table_factor_item(&join.relation)?;
+        let (right, right_ctes) = table_factor_item(&join.relation, ctx)?;
         ctes.extend(right_ctes);
         // USING columns resolve to the first table of each side that exposes
         // them (TiDB visibility rules). With a nested left side such as
@@ -19672,16 +19639,22 @@ fn lower_table_with_joins_item(
             JoinOperator::Join(JoinConstraint::On(expr))
             | JoinOperator::Inner(JoinConstraint::On(expr))
             | JoinOperator::StraightJoin(JoinConstraint::On(expr)) => {
-                (JoinType::Inner, lower_expr(expr)?, Vec::new(), false)
+                (JoinType::Inner, lower_expr(expr, ctx)?, Vec::new(), false)
             }
             JoinOperator::Left(JoinConstraint::On(expr))
-            | JoinOperator::LeftOuter(JoinConstraint::On(expr)) => {
-                (JoinType::LeftOuter, lower_expr(expr)?, Vec::new(), false)
-            }
+            | JoinOperator::LeftOuter(JoinConstraint::On(expr)) => (
+                JoinType::LeftOuter,
+                lower_expr(expr, ctx)?,
+                Vec::new(),
+                false,
+            ),
             JoinOperator::Right(JoinConstraint::On(expr))
-            | JoinOperator::RightOuter(JoinConstraint::On(expr)) => {
-                (JoinType::RightOuter, lower_expr(expr)?, Vec::new(), false)
-            }
+            | JoinOperator::RightOuter(JoinConstraint::On(expr)) => (
+                JoinType::RightOuter,
+                lower_expr(expr, ctx)?,
+                Vec::new(),
+                false,
+            ),
             JoinOperator::CrossJoin(JoinConstraint::None)
             | JoinOperator::Join(JoinConstraint::None)
             | JoinOperator::Inner(JoinConstraint::None)
@@ -19689,7 +19662,7 @@ fn lower_table_with_joins_item(
                 (JoinType::Cross, true_expr(), Vec::new(), false)
             }
             JoinOperator::CrossJoin(JoinConstraint::On(expr)) => {
-                (JoinType::Inner, lower_expr(expr)?, Vec::new(), false)
+                (JoinType::Inner, lower_expr(expr, ctx)?, Vec::new(), false)
             }
             // `NATURAL JOIN`: common columns are resolved against the catalog
             // when planning (the parser has no schema).
@@ -19771,6 +19744,7 @@ fn collect_from_item_aliases(item: &crate::ast::FromItem, out: &mut Vec<(String,
 
 fn table_factor_item(
     factor: &TableFactor,
+    ctx: &ParseContext,
 ) -> Result<(crate::ast::FromItem, Vec<CommonTableExpression>)> {
     match factor {
         TableFactor::NestedJoin {
@@ -19780,7 +19754,7 @@ fn table_factor_item(
             if alias.is_some() {
                 return Err(Error::unsupported("nested join alias"));
             }
-            lower_table_with_joins_item(table_with_joins)
+            lower_table_with_joins_item(table_with_joins, ctx)
         }
         TableFactor::Table {
             name,
@@ -19819,7 +19793,7 @@ fn table_factor_item(
             Ok((crate::ast::FromItem::Table(physical), Vec::new()))
         }
         other => {
-            let (table, _alias, ctes) = table_factor(other)?;
+            let (table, _alias, ctes) = table_factor(other, ctx)?;
             Ok((crate::ast::FromItem::Table(table), ctes))
         }
     }
@@ -19867,8 +19841,9 @@ fn flatten_from_item_joins(item: &crate::ast::FromItem) -> Vec<Join> {
 /// Lower `t` or `t1 JOIN t2 ON ... JOIN t3 ON ...` into a left-deep `Join` list.
 fn lower_table_with_joins(
     table: &TableWithJoins,
+    ctx: &ParseContext,
 ) -> Result<(TableName, Vec<Join>, Vec<CommonTableExpression>)> {
-    let (left, left_alias, mut ctes) = table_factor(&table.relation)?;
+    let (left, left_alias, mut ctes) = table_factor(&table.relation, ctx)?;
     if table.joins.is_empty() {
         return Ok((left, Vec::new(), ctes));
     }
@@ -19876,20 +19851,28 @@ fn lower_table_with_joins(
     let mut prev = left.clone();
     let mut prev_alias = left_alias;
     for join in &table.joins {
-        let (right, right_alias, right_ctes) = table_factor(&join.relation)?;
+        let (right, right_alias, right_ctes) = table_factor(&join.relation, ctx)?;
         ctes.extend(right_ctes);
         let (tp, on, using_cols, straight, natural) = match &join.join_operator {
             JoinOperator::Join(JoinConstraint::On(expr))
-            | JoinOperator::Inner(JoinConstraint::On(expr)) => {
-                (JoinType::Inner, lower_expr(expr)?, Vec::new(), false, false)
-            }
-            JoinOperator::StraightJoin(JoinConstraint::On(expr)) => {
-                (JoinType::Inner, lower_expr(expr)?, Vec::new(), true, false)
-            }
+            | JoinOperator::Inner(JoinConstraint::On(expr)) => (
+                JoinType::Inner,
+                lower_expr(expr, ctx)?,
+                Vec::new(),
+                false,
+                false,
+            ),
+            JoinOperator::StraightJoin(JoinConstraint::On(expr)) => (
+                JoinType::Inner,
+                lower_expr(expr, ctx)?,
+                Vec::new(),
+                true,
+                false,
+            ),
             JoinOperator::Left(JoinConstraint::On(expr))
             | JoinOperator::LeftOuter(JoinConstraint::On(expr)) => (
                 JoinType::LeftOuter,
-                lower_expr(expr)?,
+                lower_expr(expr, ctx)?,
                 Vec::new(),
                 false,
                 false,
@@ -19897,7 +19880,7 @@ fn lower_table_with_joins(
             JoinOperator::Right(JoinConstraint::On(expr))
             | JoinOperator::RightOuter(JoinConstraint::On(expr)) => (
                 JoinType::RightOuter,
-                lower_expr(expr)?,
+                lower_expr(expr, ctx)?,
                 Vec::new(),
                 false,
                 false,
@@ -19911,17 +19894,29 @@ fn lower_table_with_joins(
             JoinOperator::StraightJoin(JoinConstraint::None) => {
                 (JoinType::Cross, true_expr(), Vec::new(), true, false)
             }
-            JoinOperator::CrossJoin(JoinConstraint::On(expr)) => {
-                (JoinType::Inner, lower_expr(expr)?, Vec::new(), false, false)
-            }
+            JoinOperator::CrossJoin(JoinConstraint::On(expr)) => (
+                JoinType::Inner,
+                lower_expr(expr, ctx)?,
+                Vec::new(),
+                false,
+                false,
+            ),
             JoinOperator::Semi(JoinConstraint::On(expr))
-            | JoinOperator::LeftSemi(JoinConstraint::On(expr)) => {
-                (JoinType::Semi, lower_expr(expr)?, Vec::new(), false, false)
-            }
+            | JoinOperator::LeftSemi(JoinConstraint::On(expr)) => (
+                JoinType::Semi,
+                lower_expr(expr, ctx)?,
+                Vec::new(),
+                false,
+                false,
+            ),
             JoinOperator::Anti(JoinConstraint::On(expr))
-            | JoinOperator::LeftAnti(JoinConstraint::On(expr)) => {
-                (JoinType::Anti, lower_expr(expr)?, Vec::new(), false, false)
-            }
+            | JoinOperator::LeftAnti(JoinConstraint::On(expr)) => (
+                JoinType::Anti,
+                lower_expr(expr, ctx)?,
+                Vec::new(),
+                false,
+                false,
+            ),
             // `NATURAL JOIN`: common columns are resolved against the catalog
             // when planning (the parser has no schema).
             JoinOperator::Join(JoinConstraint::Natural)
@@ -20014,12 +20009,15 @@ fn show_like_pattern(opts: &ShowStatementOptions) -> Option<String> {
 
 /// `SHOW COLUMNS|TABLES … WHERE <cond>`: TiDB's ShowStmt keeps a generic
 /// `Where` filter, applied to the produced result rows.
-fn show_where_filter(opts: &ShowStatementOptions) -> Result<Option<ShowVarFilter>> {
+fn show_where_filter(
+    opts: &ShowStatementOptions,
+    ctx: &ParseContext,
+) -> Result<Option<ShowVarFilter>> {
     match &opts.filter_position {
         Some(
             ShowStatementFilterPosition::Infix(ShowStatementFilter::Where(expr))
             | ShowStatementFilterPosition::Suffix(ShowStatementFilter::Where(expr)),
-        ) => Ok(Some(ShowVarFilter::Where(Box::new(lower_expr(expr)?)))),
+        ) => Ok(Some(ShowVarFilter::Where(Box::new(lower_expr(expr, ctx)?)))),
         _ => Ok(None),
     }
 }
@@ -20090,8 +20088,9 @@ fn using_on_expr_opt(
 /// attach to the statement's `WITH`.
 fn lower_dml_table(
     table: &TableWithJoins,
+    ctx: &ParseContext,
 ) -> Result<(TableName, Option<Join>, Vec<CommonTableExpression>)> {
-    let (name, mut joins, ctes) = lower_table_with_joins(table)?;
+    let (name, mut joins, ctes) = lower_table_with_joins(table, ctx)?;
     match joins.len() {
         0 => Ok((name, None, ctes)),
         1 => {
@@ -20190,6 +20189,7 @@ fn lower_table_sample(sample: &Option<sqlparser::ast::TableSampleKind>) -> Resul
 /// Derived tables flatten to synthetic CTEs named by alias.
 fn table_factor(
     factor: &TableFactor,
+    ctx: &ParseContext,
 ) -> Result<(TableName, Option<String>, Vec<CommonTableExpression>)> {
     match factor {
         TableFactor::Table {
@@ -20255,19 +20255,18 @@ fn table_factor(
             let alias_name = alias.as_ref().map(|a| a.name.value.clone());
             let name = match alias_name {
                 Some(a) if !a.trim().is_empty() => {
-                    let dup = oracle
-                        && ORACLE_DUP_DERIVED.with(|c| {
-                            let key = a.to_ascii_lowercase();
-                            c.borrow().iter().any(|d| d == &key)
-                        });
+                    let dup = oracle && {
+                        let key = a.to_ascii_lowercase();
+                        ctx.oracle_dup_derived.borrow().iter().any(|d| d == &key)
+                    };
                     if dup {
                         let key = a.to_ascii_lowercase();
-                        let index = ORACLE_DUP_COUNTER.with(|c| {
-                            let mut map = c.borrow_mut();
+                        let index = {
+                            let mut map = ctx.oracle_dup_counter.borrow_mut();
                             let entry = map.entry(key).or_insert(0);
                             *entry += 1;
                             *entry
-                        });
+                        };
                         format!("{}__sealdb_dup_{}", a, index)
                     } else {
                         a
@@ -20297,9 +20296,9 @@ fn table_factor(
                 .unwrap_or_default();
             // Derived may be SELECT or UNION ALL — flatten into CTE seed + set_rest.
             let (mut query, set_rest) = match subquery.body.as_ref() {
-                SetExpr::SetOperation { .. } => flatten_set_expr(subquery.body.as_ref())?,
+                SetExpr::SetOperation { .. } => flatten_set_expr(subquery.body.as_ref(), ctx)?,
                 _ => {
-                    let q = lower_query(subquery)?;
+                    let q = lower_query(subquery, ctx)?;
                     (q, Vec::new())
                 }
             };
@@ -20340,7 +20339,7 @@ fn table_factor(
             if alias.is_some() {
                 return Err(Error::unsupported("nested join alias"));
             }
-            let (left, joins, ctes) = lower_table_with_joins(table_with_joins)?;
+            let (left, joins, ctes) = lower_table_with_joins(table_with_joins, ctx)?;
             if !joins.is_empty() {
                 // Fold into a derived CTE so callers that only take one TableName
                 // still see a cross/inner product. Prefer rewrite_mysql_paren_from.
@@ -20386,7 +20385,7 @@ fn rewrite_join_on_aliases(expr: ExprNode, aliases: &[(String, String)]) -> Expr
 
 /// Lower `GROUP BY`, returning the group expressions and whether `WITH ROLLUP`
 /// was requested. `CUBE` / `TOTALS` remain unsupported.
-fn lower_group_by(group_by: &GroupByExpr) -> Result<(Vec<ExprNode>, bool)> {
+fn lower_group_by(group_by: &GroupByExpr, ctx: &ParseContext) -> Result<(Vec<ExprNode>, bool)> {
     match group_by {
         GroupByExpr::Expressions(exprs, modifiers) => {
             let mut rollup = false;
@@ -20398,14 +20397,20 @@ fn lower_group_by(group_by: &GroupByExpr) -> Result<(Vec<ExprNode>, bool)> {
                     }
                 }
             }
-            let exprs = exprs.iter().map(lower_expr).collect::<Result<Vec<_>>>()?;
+            let exprs = exprs
+                .iter()
+                .map(|x| lower_expr(x, ctx))
+                .collect::<Result<Vec<_>>>()?;
             Ok((exprs, rollup))
         }
         GroupByExpr::All(_) => Err(Error::unsupported("GROUP BY ALL")),
     }
 }
 
-fn lower_order_by(order_by: Option<&sqlparser::ast::OrderBy>) -> Result<Vec<ByItem>> {
+fn lower_order_by(
+    order_by: Option<&sqlparser::ast::OrderBy>,
+    ctx: &ParseContext,
+) -> Result<Vec<ByItem>> {
     let Some(order_by) = order_by else {
         return Ok(Vec::new());
     };
@@ -20414,7 +20419,7 @@ fn lower_order_by(order_by: Option<&sqlparser::ast::OrderBy>) -> Result<Vec<ByIt
             .iter()
             .map(|item| {
                 Ok(ByItem {
-                    expr: lower_expr(&item.expr)?,
+                    expr: lower_expr(&item.expr, ctx)?,
                     desc: matches!(item.options.sort, Some(OrderBySort::Desc)),
                     reorder: false,
                 })
@@ -20451,7 +20456,10 @@ fn expr_as_u64(expr: &Expr) -> Result<u64> {
 }
 
 /// Lower `SET col = expr` lists shared by UPDATE and INSERT ... ON DUPLICATE KEY.
-fn lower_assignments(list: &[sqlparser::ast::Assignment]) -> Result<Vec<Assignment>> {
+fn lower_assignments(
+    list: &[sqlparser::ast::Assignment],
+    ctx: &ParseContext,
+) -> Result<Vec<Assignment>> {
     list.iter()
         .map(|item| {
             let (table, column) = match &item.target {
@@ -20463,32 +20471,36 @@ fn lower_assignments(list: &[sqlparser::ast::Assignment]) -> Result<Vec<Assignme
             Ok(Assignment {
                 table,
                 column,
-                expr: lower_expr(&item.value)?,
+                expr: lower_expr(&item.value, ctx)?,
             })
         })
         .collect()
 }
 
 /// Lower UPDATE, including two-table JOIN. FROM / RETURNING are not in TiDB v8.5.8.
-fn lower_update(update: &Update) -> Result<Statement> {
+fn lower_update(update: &Update, ctx: &ParseContext) -> Result<Statement> {
     // two-table UPDATE JOIN. TiDB v8.5.8 has no UPDATE FROM / RETURNING.
     if update.from.is_some() || update.returning.is_some() || update.output.is_some() {
         return Err(Error::unsupported("UPDATE FROM / RETURNING"));
     }
     let (table, join, additional_joins, join_conds, mut derived_tables, derived_ctes) =
-        lower_update_tables(&update.table)?;
+        lower_update_tables(&update.table, ctx)?;
     derived_tables.extend(crate::parser::take_derived_update_aliases());
     let with = merge_with_ctes(None, derived_ctes)?;
-    let order_by = lower_order_by_exprs(&update.order_by)?;
+    let order_by = lower_order_by_exprs(&update.order_by, ctx)?;
     let limit = update.limit.as_ref().map(expr_as_u64).transpose()?;
     if join.is_some() && (!order_by.is_empty() || limit.is_some()) {
         return Err(Error::unsupported("ORDER BY / LIMIT on multi-table UPDATE"));
     }
-    let list = lower_assignments(&update.assignments)?;
+    let list = lower_assignments(&update.assignments, ctx)?;
     if list.is_empty() {
         return Err(Error::unsupported("UPDATE without SET"));
     }
-    let mut selection = update.selection.as_ref().map(lower_expr).transpose()?;
+    let mut selection = update
+        .selection
+        .as_ref()
+        .map(|x| lower_expr(x, ctx))
+        .transpose()?;
     for cond in join_conds {
         selection = Some(match selection {
             Some(prev) => ExprNode::Binary(crate::ast::expressions::BinaryOpExpr {
@@ -20532,7 +20544,7 @@ type UpdateTables = (
 /// Lower the UPDATE target list, accepting `t1, t2, t3` / `t1 JOIN t2 JOIN t3`
 /// chains. Returns the first table, its join (if any), the remaining joins and
 /// the join conditions that do not fit on the first join.
-fn lower_update_tables(table: &TableWithJoins) -> Result<UpdateTables> {
+fn lower_update_tables(table: &TableWithJoins, ctx: &ParseContext) -> Result<UpdateTables> {
     fn collect(
         item: &crate::ast::FromItem,
         names: &mut Vec<TableName>,
@@ -20563,7 +20575,7 @@ fn lower_update_tables(table: &TableWithJoins) -> Result<UpdateTables> {
             }
         }
     }
-    let (item, ctes) = lower_table_with_joins_item(table)?;
+    let (item, ctes) = lower_table_with_joins_item(table, ctx)?;
     // Derived sides stay readable but are not updatable targets (TiDB 1288).
     let derived: Vec<String> = ctes.iter().map(|cte| cte.name.clone()).collect();
     let derived_ctes = ctes;
@@ -20618,7 +20630,10 @@ fn lower_update_tables(table: &TableWithJoins) -> Result<UpdateTables> {
 /// Flatten a right-nested `t1 JOIN (t2 JOIN t3)` chain (sqlparser's shape for
 /// three or more tables) into a left-deep list. Only comma-style inner joins
 /// with conditions in `WHERE` are accepted; `ON`/`USING` need re-association.
-fn lower_delete_join_chain(table: &TableWithJoins) -> Result<(TableName, Option<Join>, Vec<Join>)> {
+fn lower_delete_join_chain(
+    table: &TableWithJoins,
+    ctx: &ParseContext,
+) -> Result<(TableName, Option<Join>, Vec<Join>)> {
     fn collect(item: &crate::ast::FromItem, out: &mut Vec<TableName>) -> Result<()> {
         match item {
             crate::ast::FromItem::Table(t) => {
@@ -20647,7 +20662,7 @@ fn lower_delete_join_chain(table: &TableWithJoins) -> Result<(TableName, Option<
             }
         }
     }
-    let (item, _ctes) = lower_table_with_joins_item(table)?;
+    let (item, _ctes) = lower_table_with_joins_item(table, ctx)?;
     let mut names = Vec::new();
     collect(&item, &mut names)?;
     let Some(first) = names.first().cloned() else {
@@ -20673,7 +20688,7 @@ fn lower_delete_join_chain(table: &TableWithJoins) -> Result<(TableName, Option<
 }
 
 /// Lower DELETE, including `DELETE t1 FROM t1 JOIN t2` and `USING`. RETURNING stays rejected.
-fn lower_delete(delete: &Delete) -> Result<Statement> {
+fn lower_delete(delete: &Delete, ctx: &ParseContext) -> Result<Statement> {
     // two-table DELETE. TiDB v8.5.8 has no DELETE RETURNING.
     if delete.returning.is_some() || delete.output.is_some() {
         return Err(Error::unsupported("DELETE RETURNING"));
@@ -20685,7 +20700,7 @@ fn lower_delete(delete: &Delete) -> Result<Statement> {
         if using.len() != 1 {
             return Err(Error::unsupported("comma joins"));
         }
-        let (rel_table, rel_join, ctes) = lower_dml_table(&using[0])?;
+        let (rel_table, rel_join, ctes) = lower_dml_table(&using[0], ctx)?;
         let tables = if !delete.tables.is_empty() {
             delete
                 .tables
@@ -20698,7 +20713,7 @@ fn lower_delete(delete: &Delete) -> Result<Statement> {
                     if !twj.joins.is_empty() {
                         return Err(Error::unsupported("JOIN in DELETE FROM list"));
                     }
-                    let (name, _alias, ctes) = table_factor(&twj.relation)?;
+                    let (name, _alias, ctes) = table_factor(&twj.relation, ctx)?;
                     if !ctes.is_empty() {
                         return Err(Error::unsupported("derived table in UPDATE/DELETE"));
                     }
@@ -20710,8 +20725,8 @@ fn lower_delete(delete: &Delete) -> Result<Statement> {
     } else if from.len() == 2 && crate::parser::allow_derived_without_alias() {
         // Binding grammar (`CREATE BINDING ... DELETE t1 FROM t1, t2`) parses
         // the comma list; ordinary statements keep reporting it unsupported.
-        let (left, left_join, left_ctes) = lower_dml_table(&from[0])?;
-        let (right, right_join, right_ctes) = lower_dml_table(&from[1])?;
+        let (left, left_join, left_ctes) = lower_dml_table(&from[0], ctx)?;
+        let (right, right_join, right_ctes) = lower_dml_table(&from[1], ctx)?;
         let mut ctes = left_ctes;
         ctes.extend(right_ctes);
         if left_join.is_some() || right_join.is_some() {
@@ -20741,7 +20756,7 @@ fn lower_delete(delete: &Delete) -> Result<Statement> {
             if !twj.joins.is_empty() {
                 return Err(Error::unsupported("JOIN in DELETE FROM list"));
             }
-            let (name, _alias, ctes) = table_factor(&twj.relation)?;
+            let (name, _alias, ctes) = table_factor(&twj.relation, ctx)?;
             if !ctes.is_empty() {
                 return Err(Error::unsupported("derived table in UPDATE/DELETE"));
             }
@@ -20774,10 +20789,10 @@ fn lower_delete(delete: &Delete) -> Result<Statement> {
         if from.len() != 1 {
             return Err(Error::unsupported("multi-table DELETE"));
         }
-        let (rel_table, rel_join, extra, ctes) = match lower_dml_table(&from[0]) {
+        let (rel_table, rel_join, extra, ctes) = match lower_dml_table(&from[0], ctx) {
             Ok((table, join, ctes)) => (table, join, Vec::new(), ctes),
             Err(e) if e.message.contains("nested join") => {
-                let (table, join, extra) = lower_delete_join_chain(&from[0])?;
+                let (table, join, extra) = lower_delete_join_chain(&from[0], ctx)?;
                 (table, join, extra, Vec::new())
             }
             Err(e) => return Err(e),
@@ -20790,7 +20805,7 @@ fn lower_delete(delete: &Delete) -> Result<Statement> {
         ((rel_table, rel_join, extra), tables, ctes)
     };
     let (table, join, additional_joins) = target;
-    let order_by = lower_order_by_exprs(&delete.order_by)?;
+    let order_by = lower_order_by_exprs(&delete.order_by, ctx)?;
     let limit = delete.limit.as_ref().map(expr_as_u64).transpose()?;
     if join.is_some() && (!order_by.is_empty() || limit.is_some()) {
         return Err(Error::unsupported("ORDER BY / LIMIT on multi-table DELETE"));
@@ -20807,7 +20822,11 @@ fn lower_delete(delete: &Delete) -> Result<Statement> {
         tables,
         join,
         additional_joins,
-        selection: delete.selection.as_ref().map(lower_expr).transpose()?,
+        selection: delete
+            .selection
+            .as_ref()
+            .map(|x| lower_expr(x, ctx))
+            .transpose()?,
         order_by,
         limit,
         with,
@@ -21886,7 +21905,7 @@ fn read_signed_number(bytes: &[u8], start: usize) -> Result<(i64, usize)> {
     Ok((value, j))
 }
 
-fn lower_create_view(create: &CreateView) -> Result<Statement> {
+fn lower_create_view(create: &CreateView, ctx: &ParseContext) -> Result<Statement> {
     if create.materialized {
         return Err(Error::unsupported("CREATE MATERIALIZED VIEW"));
     }
@@ -21899,8 +21918,8 @@ fn lower_create_view(create: &CreateView) -> Result<Statement> {
     let view_query = unparenthesized_query(&create.query);
     let (select, select_set) = match view_query.body.as_ref() {
         SetExpr::SetOperation { .. } => {
-            let mut set = lower_set_opr(view_query)?;
-            set.with = lower_with(view_query.with.as_ref())?;
+            let mut set = lower_set_opr(view_query, ctx)?;
+            set.with = lower_with(view_query.with.as_ref(), ctx)?;
             // `lower_set_opr` keeps each arm's own source text, so the first
             // arm's optimizer hints survive (`ViewInfo.select_stmt` is
             // rendered from the AST by the DDL).
@@ -21911,7 +21930,7 @@ fn lower_create_view(create: &CreateView) -> Result<Statement> {
             // `lower_query` keeps the source text (with its `/*+ … */` query
             // block hints): the planner and the persisted view definition both
             // read hints from it.
-            let select = lower_query(view_query)?;
+            let select = lower_query(view_query, ctx)?;
             (select, None)
         }
     };
@@ -22137,8 +22156,13 @@ pub fn validate_default_func_expr(column: &str, node: &ExprNode) -> Result<()> {
 
 /// `DEFAULT` value text. A bare function call becomes an expression default
 /// (marker + TiDB-restored spelling); everything else keeps its literal text.
-fn default_value_text(column: &str, expr: &Expr, validate: bool) -> Result<String> {
-    default_value_text_inner(column, expr, validate, false)
+fn default_value_text(
+    column: &str,
+    expr: &Expr,
+    validate: bool,
+    ctx: &ParseContext,
+) -> Result<String> {
+    default_value_text_inner(column, expr, validate, false, ctx)
 }
 
 /// `paren` records that the value came from `DEFAULT (…)`: a parenthesized
@@ -22150,11 +22174,12 @@ fn default_value_text_inner(
     expr: &Expr,
     validate: bool,
     paren: bool,
+    ctx: &ParseContext,
 ) -> Result<String> {
     if let Expr::Nested(inner) = expr {
-        return default_value_text_inner(column, inner, validate, true);
+        return default_value_text_inner(column, inner, validate, true, ctx);
     }
-    let Ok(node) = lower_expr(expr) else {
+    let Ok(node) = lower_expr(expr, ctx) else {
         return Ok(expr.to_string());
     };
     if let ExprNode::Func(func) = &node
@@ -22177,6 +22202,7 @@ fn default_value_text_inner(
 fn lower_column_default(
     column: &str,
     options: &[sqlparser::ast::ColumnOptionDef],
+    ctx: &ParseContext,
 ) -> Result<Option<String>> {
     // MySQL keeps the last `DEFAULT` when a column repeats it
     // (`a double DEFAULT 1.0 DEFAULT 2.0` → default 2.0).
@@ -22184,7 +22210,7 @@ fn lower_column_default(
         sqlparser::ast::ColumnOption::Default(expr) => Some(expr),
         _ => None,
     }) {
-        Some(expr) => Ok(Some(default_value_text(column, expr, true)?)),
+        Some(expr) => Ok(Some(default_value_text(column, expr, true, ctx)?)),
         None => Ok(None),
     }
 }
@@ -22194,12 +22220,13 @@ fn lower_column_default(
 pub(crate) fn lower_add_column_default(
     column: &str,
     options: &[sqlparser::ast::ColumnOptionDef],
+    ctx: &ParseContext,
 ) -> Result<Option<String>> {
     match options.iter().rev().find_map(|opt| match &opt.option {
         sqlparser::ast::ColumnOption::Default(expr) => Some(expr),
         _ => None,
     }) {
-        Some(expr) => Ok(Some(default_value_text(column, expr, false)?)),
+        Some(expr) => Ok(Some(default_value_text(column, expr, false, ctx)?)),
         None => Ok(None),
     }
 }
@@ -22209,12 +22236,13 @@ pub(crate) fn lower_add_column_default(
 fn lower_column_option_default(
     column: &str,
     options: &[sqlparser::ast::ColumnOption],
+    ctx: &ParseContext,
 ) -> Result<Option<String>> {
     match options.iter().rev().find_map(|opt| match opt {
         sqlparser::ast::ColumnOption::Default(expr) => Some(expr),
         _ => None,
     }) {
-        Some(expr) => Ok(Some(default_value_text(column, expr, true)?)),
+        Some(expr) => Ok(Some(default_value_text(column, expr, true, ctx)?)),
         None => Ok(None),
     }
 }
@@ -22265,6 +22293,7 @@ fn lower_column_option_collate(options: &[sqlparser::ast::ColumnOption]) -> Opti
 
 fn lower_generated_column(
     options: &[sqlparser::ast::ColumnOptionDef],
+    ctx: &ParseContext,
 ) -> Result<Option<GeneratedColumn>> {
     for opt in options {
         if let sqlparser::ast::ColumnOption::Generated {
@@ -22277,7 +22306,7 @@ fn lower_generated_column(
                 generation_expr_mode,
                 Some(sqlparser::ast::GeneratedExpressionMode::Stored)
             );
-            let rendered = lower_expr(expr)?.restore_string_generated();
+            let rendered = lower_expr(expr, ctx)?.restore_string_generated();
             let source = format!("{expr}");
             let expr = replay_generated_charset_introducers(&rendered, &source);
             return Ok(Some(GeneratedColumn { expr, stored }));
@@ -22290,6 +22319,7 @@ fn lower_generated_column(
 /// option list (sqlparser stores those as bare `ColumnOption`s).
 fn lower_column_option_generated(
     options: &[sqlparser::ast::ColumnOption],
+    ctx: &ParseContext,
 ) -> Result<Option<GeneratedColumn>> {
     for opt in options {
         if let sqlparser::ast::ColumnOption::Generated {
@@ -22302,7 +22332,7 @@ fn lower_column_option_generated(
                 generation_expr_mode,
                 Some(sqlparser::ast::GeneratedExpressionMode::Stored)
             );
-            let rendered = lower_expr(expr)?.restore_string_generated();
+            let rendered = lower_expr(expr, ctx)?.restore_string_generated();
             let source = format!("{expr}");
             let expr = replay_generated_charset_introducers(&rendered, &source);
             return Ok(Some(GeneratedColumn { expr, stored }));
@@ -22377,7 +22407,7 @@ fn lower_auto_increment(options: &[sqlparser::ast::ColumnOptionDef]) -> bool {
     })
 }
 
-fn lower_create_table(create: &CreateTable) -> Result<Statement> {
+fn lower_create_table(create: &CreateTable, ctx: &ParseContext) -> Result<Statement> {
     // LIKE / AS SELECT. TEMPORARY tables are session-local (handled by the
     // session, not the persisted DDL path).
     let refer_table = match &create.like {
@@ -22392,7 +22422,7 @@ fn lower_create_table(create: &CreateTable) -> Result<Statement> {
         None => None,
     };
     let select = match create.query.as_deref() {
-        Some(query) => Some(Box::new(lower_query(query)?)),
+        Some(query) => Some(Box::new(lower_query(query, ctx)?)),
         None => None,
     };
     if refer_table.is_some() && select.is_some() {
@@ -22410,8 +22440,8 @@ fn lower_create_table(create: &CreateTable) -> Result<Statement> {
         cols.push(ColumnDef {
             name: col.name.value.clone(),
             type_name: col.data_type.to_string(),
-            default: lower_column_default(&col.name.value, &col.options)?,
-            generated: lower_generated_column(&col.options)?,
+            default: lower_column_default(&col.name.value, &col.options, ctx)?,
+            generated: lower_generated_column(&col.options, ctx)?,
             auto_increment: lower_auto_increment(&col.options),
             auto_random: lower_auto_random(&col.options),
             auto_random_range: lower_auto_random_range(&col.options),
@@ -22470,7 +22500,7 @@ fn lower_create_table(create: &CreateTable) -> Result<Statement> {
             "A table must have at least 1 column",
         ));
     }
-    let mut indices = lower_table_indices(&create.constraints)?;
+    let mut indices = lower_table_indices(&create.constraints, ctx)?;
     // Inline `c int UNIQUE` → unique index named after the column.
     for col in &create.columns {
         if col
@@ -22543,7 +22573,7 @@ fn lower_create_table(create: &CreateTable) -> Result<Statement> {
         })
     });
     let (shard_row_id_bits, pre_split_regions, auto_id_cache, auto_random_base) =
-        take_tidb_table_options();
+        take_tidb_table_options(ctx);
     let auto_increment = lower_table_auto_increment(&create.table_options);
     Ok(Statement::CreateTable(CreateTableStmt {
         if_not_exists: create.if_not_exists,
@@ -22859,11 +22889,14 @@ fn lower_foreign_key_constraint(
     })
 }
 
-fn lower_values(values: &Values) -> Result<Vec<Vec<crate::ast::expressions::ExprNode>>> {
+fn lower_values(
+    values: &Values,
+    ctx: &ParseContext,
+) -> Result<Vec<Vec<crate::ast::expressions::ExprNode>>> {
     values
         .rows
         .iter()
-        .map(|row| row.iter().map(lower_expr).collect())
+        .map(|row| row.iter().map(|x| lower_expr(x, ctx)).collect())
         .collect()
 }
 
@@ -22934,20 +22967,20 @@ fn object_name_parts(name: &ObjectName) -> Result<Vec<String>> {
         .collect()
 }
 
-fn lower_select_item(item: &SelectItem) -> Result<SelectField> {
+fn lower_select_item(item: &SelectItem, ctx: &ParseContext) -> Result<SelectField> {
     match item {
         SelectItem::UnnamedExpr(expr) => Ok(SelectField {
-            expr: lower_expr(expr)?,
+            expr: lower_expr(expr, ctx)?,
             as_name: None,
             orig_text: None,
         }),
         SelectItem::ExprWithAlias { expr, alias } => Ok(SelectField {
-            expr: lower_expr(expr)?,
+            expr: lower_expr(expr, ctx)?,
             as_name: Some(alias.value.clone()),
             orig_text: None,
         }),
         SelectItem::ExprWithAliases { expr, aliases } => Ok(SelectField {
-            expr: lower_expr(expr)?,
+            expr: lower_expr(expr, ctx)?,
             as_name: aliases.first().map(|a| a.value.clone()),
             orig_text: None,
         }),
@@ -23004,7 +23037,7 @@ fn between_node(inner: ExprNode, low: ExprNode, high: ExprNode, negated: bool) -
 /// `SEALDB_MS:` and turns composite units into
 /// `__sealdb_interval_composite(<value>, 'HOUR_MINUTE') MICROSECOND`, which
 /// sqlparser parses as an `Interval` on a call with unit `MICROSECOND`.
-fn lower_interval_parts(iv: &Interval) -> Result<(ExprNode, String)> {
+fn lower_interval_parts(iv: &Interval, ctx: &ParseContext) -> Result<(ExprNode, String)> {
     let unit = iv
         .leading_field
         .as_ref()
@@ -23029,7 +23062,7 @@ fn lower_interval_parts(iv: &Interval) -> Result<(ExprNode, String)> {
             },
             _ => unit_expr.to_string().to_ascii_uppercase(),
         };
-        return Ok((lower_expr(arg)?, unit));
+        return Ok((lower_expr(arg, ctx)?, unit));
     }
     let value = match iv.value.as_ref() {
         Expr::Value(v) => match &v.value {
@@ -23038,12 +23071,12 @@ fn lower_interval_parts(iv: &Interval) -> Result<(ExprNode, String)> {
                     Some(rest) => ExprNode::Value(ValueExpr {
                         datum: Datum::Bytes(rest.as_bytes().to_vec()),
                     }),
-                    None => lower_expr(&iv.value)?,
+                    None => lower_expr(&iv.value, ctx)?,
                 }
             }
-            _ => lower_expr(&iv.value)?,
+            _ => lower_expr(&iv.value, ctx)?,
         },
-        _ => lower_expr(&iv.value)?,
+        _ => lower_expr(&iv.value, ctx)?,
     };
     Ok((value, unit))
 }
@@ -23132,8 +23165,13 @@ fn is_user_var_expr(expr: &Expr) -> bool {
 /// Lower MySQL's `@v := expr` operator. The session evaluates it per row (user
 /// variables live in an eval-time store), so it lowers to a builtin that carries
 /// the target name as a literal instead of a column reference.
-fn lower_user_var_assignment(left: &Expr, right: &Expr, op: &BinaryOperator) -> Result<ExprNode> {
-    let target = lower_expr(left)?;
+fn lower_user_var_assignment(
+    left: &Expr,
+    right: &Expr,
+    op: &BinaryOperator,
+    ctx: &ParseContext,
+) -> Result<ExprNode> {
+    let target = lower_expr(left, ctx)?;
     let ExprNode::Column(col) = target else {
         return Err(Error::unsupported(format!("operator {op}")));
     };
@@ -23146,7 +23184,7 @@ fn lower_user_var_assignment(left: &Expr, right: &Expr, op: &BinaryOperator) -> 
             ExprNode::Value(ValueExpr {
                 datum: Datum::Bytes(col.name.into_bytes()),
             }),
-            lower_expr(right)?,
+            lower_expr(right, ctx)?,
         ],
         distinct: false,
         order_by: Vec::new(),
@@ -23154,7 +23192,7 @@ fn lower_user_var_assignment(left: &Expr, right: &Expr, op: &BinaryOperator) -> 
     }))
 }
 
-fn lower_expr(expr: &Expr) -> Result<ExprNode> {
+fn lower_expr(expr: &Expr, ctx: &ParseContext) -> Result<ExprNode> {
     match expr {
         Expr::Value(v) => Ok(ExprNode::Value(ValueExpr {
             datum: lower_value(&v.value)?,
@@ -23223,15 +23261,15 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                     && is_comparison_operator(cmp_op)
                     && is_user_var_expr(cmp_right)
                 {
-                    let assigned = lower_user_var_assignment(cmp_right, right, op)?;
+                    let assigned = lower_user_var_assignment(cmp_right, right, op, ctx)?;
                     return Ok(ExprNode::Binary(BinaryOpExpr {
                         op: lower_binary_op(cmp_op)?,
-                        left: Box::new(lower_expr(cmp_left)?),
+                        left: Box::new(lower_expr(cmp_left, ctx)?),
                         right: Box::new(assigned),
                         single_cnf_item: false,
                     }));
                 }
-                return lower_user_var_assignment(left, right, op);
+                return lower_user_var_assignment(left, right, op, ctx);
             }
             // MySQL JSON arrow operators: `doc -> path` = `JSON_EXTRACT(doc,
             // path)` returning JSON, `doc ->> path` additionally unquotes to a
@@ -23243,11 +23281,11 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 // arithmetic; rebuild the tree with the arrow attached to the
                 // leftmost operand of the trailing operation.
                 if let Some(fixed) = fix_json_arrow_precedence(left, op, right) {
-                    return lower_expr(&fixed);
+                    return lower_expr(&fixed, ctx);
                 }
                 let extract = ExprNode::Func(FuncCallExpr {
                     name: "json_extract".to_string(),
-                    args: vec![lower_expr(left)?, lower_expr(right)?],
+                    args: vec![lower_expr(left, ctx)?, lower_expr(right, ctx)?],
                     distinct: false,
                     order_by: Vec::new(),
                     separator: None,
@@ -23266,8 +23304,8 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             }
             Ok(ExprNode::Binary(BinaryOpExpr {
                 op: lower_binary_op(op)?,
-                left: Box::new(lower_expr(left)?),
-                right: Box::new(lower_expr(right)?),
+                left: Box::new(lower_expr(left, ctx)?),
+                right: Box::new(lower_expr(right, ctx)?),
                 single_cnf_item: false,
             }))
         }
@@ -23287,21 +23325,21 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             {
                 let negated_inner = ExprNode::Unary(UnaryOpExpr {
                     op: lowered_op,
-                    expr: Box::new(lower_expr(inner)?),
+                    expr: Box::new(lower_expr(inner, ctx)?),
                 });
                 return Ok(between_node(
                     negated_inner,
-                    lower_expr(low)?,
-                    lower_expr(high)?,
+                    lower_expr(low, ctx)?,
+                    lower_expr(high, ctx)?,
                     false,
                 ));
             }
             Ok(ExprNode::Unary(UnaryOpExpr {
                 op: lowered_op,
-                expr: Box::new(lower_expr(expr)?),
+                expr: Box::new(lower_expr(expr, ctx)?),
             }))
         }
-        Expr::Nested(inner) => lower_expr(inner),
+        Expr::Nested(inner) => lower_expr(inner, ctx),
         Expr::Cast {
             expr, data_type, ..
         } => {
@@ -23319,9 +23357,9 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 ));
             }
             let target = data_type_name(data_type);
-            check_array_cast_allowed(&target)?;
+            check_array_cast_allowed(&target, ctx)?;
             Ok(ExprNode::Cast(FuncCastExpr {
-                expr: Box::new(lower_expr(expr)?),
+                expr: Box::new(lower_expr(expr, ctx)?),
                 target,
                 json: false,
             }))
@@ -23333,7 +23371,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             if let Some(err) = crate::charset::collation_validation_error(&name) {
                 return Err(err);
             }
-            lower_collate_using(internal::COLLATE, expr, &name)
+            lower_collate_using(internal::COLLATE, expr, &name, ctx)
         }
         // `CONVERT(expr USING <charset>)`: charset conversion with metadata
         // only (storage keeps UTF-8 bytes in this engine).
@@ -23354,7 +23392,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                     format!("Unknown character set: '{name}'"),
                 ));
             }
-            lower_collate_using(internal::CONVERT_USING, expr, &name)
+            lower_collate_using(internal::CONVERT_USING, expr, &name, ctx)
         }
         // `CONVERT(expr, type)` is `CAST(expr AS type)` in MySQL; the
         // `USING charset` form has no CAST equivalent and is a metadata-only
@@ -23367,9 +23405,9 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             ..
         } => {
             let target = data_type_name(data_type);
-            check_array_cast_allowed(&target)?;
+            check_array_cast_allowed(&target, ctx)?;
             Ok(ExprNode::Cast(FuncCastExpr {
-                expr: Box::new(lower_expr(expr)?),
+                expr: Box::new(lower_expr(expr, ctx)?),
                 target,
                 json: false,
             }))
@@ -23378,7 +23416,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
         Expr::Interval(iv) => {
             // Bare INTERVAL is only meaningful inside DATE_ADD/DATE_SUB; keep as
             // a 2-arg synthetic call for restore/eval diagnostics.
-            let (value, unit) = lower_interval_parts(iv)?;
+            let (value, unit) = lower_interval_parts(iv, ctx)?;
             Ok(ExprNode::Func(FuncCallExpr {
                 name: internal::INTERVAL.to_string(),
                 args: vec![
@@ -23392,7 +23430,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 separator: None,
             }))
         }
-        Expr::Function(func) => lower_function(func),
+        Expr::Function(func) => lower_function(func, ctx),
         // `EXTRACT(<field> FROM <expr>)`: TiDB `builtinExtractSig`, kept as a
         // two-argument builtin so the unit survives into the evaluator.
         Expr::Extract {
@@ -23403,7 +23441,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 ExprNode::Value(ValueExpr {
                     datum: Datum::Bytes(field.to_string().to_ascii_lowercase().into_bytes()),
                 }),
-                lower_expr(inner)?,
+                lower_expr(inner, ctx)?,
             ],
             distinct: false,
             order_by: Vec::new(),
@@ -23416,7 +23454,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             } else {
                 "ceil"
             };
-            let args = vec![lower_expr(inner)?];
+            let args = vec![lower_expr(inner, ctx)?];
             if !matches!(
                 field,
                 sqlparser::ast::CeilFloorKind::DateTimeField(
@@ -23447,7 +23485,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 [name] => (None, None, name.clone()),
                 [table, name] => {
                     let key = table.to_ascii_lowercase();
-                    let dup = ORACLE_DUP_DERIVED.with(|c| c.borrow().iter().any(|d| d == &key));
+                    let dup = ctx.oracle_dup_derived.borrow().iter().any(|d| d == &key);
                     if dup {
                         (None, None, name.clone())
                     } else {
@@ -23464,7 +23502,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             }))
         }
         Expr::Exists { subquery, negated } => {
-            let query = lower_result_set(subquery)?;
+            let query = lower_result_set(subquery, ctx)?;
             Ok(ExprNode::Exists(ExistsExpr {
                 not: *negated,
                 query: Box::new(query),
@@ -23475,9 +23513,9 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             subquery,
             negated,
         } => {
-            let query = lower_result_set(subquery)?;
+            let query = lower_result_set(subquery, ctx)?;
             Ok(ExprNode::InSubquery(InSubqueryExpr {
-                expr: Box::new(lower_expr(expr)?),
+                expr: Box::new(lower_expr(expr, ctx)?),
                 not: *negated,
                 query: Box::new(query),
                 all_ne: false,
@@ -23488,8 +23526,11 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             list,
             negated,
         } => {
-            let left = Box::new(lower_expr(expr)?);
-            let list = list.iter().map(lower_expr).collect::<Result<Vec<_>>>()?;
+            let left = Box::new(lower_expr(expr, ctx)?);
+            let list = list
+                .iter()
+                .map(|x| lower_expr(x, ctx))
+                .collect::<Result<Vec<_>>>()?;
             // MySQL rejects IN operands whose row arity differs from the left
             // operand, even when no rows are scanned: `(a, b) IN (1, 2)`.
             let arity = |node: &ExprNode| match node {
@@ -23532,9 +23573,9 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             low,
             high,
         } => Ok(between_node(
-            lower_expr(expr)?,
-            lower_expr(low)?,
-            lower_expr(high)?,
+            lower_expr(expr, ctx)?,
+            lower_expr(low, ctx)?,
+            lower_expr(high, ctx)?,
             *negated,
         )),
         Expr::Like {
@@ -23549,9 +23590,9 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 return Ok(ExprNode::Func(FuncCallExpr {
                     name: internal::LIKE_ESCAPE.to_string(),
                     args: vec![
-                        lower_expr(escape)?,
-                        lower_expr(expr)?,
-                        lower_expr(pattern)?,
+                        lower_expr(escape, ctx)?,
+                        lower_expr(expr, ctx)?,
+                        lower_expr(pattern, ctx)?,
                         ExprNode::Value(ValueExpr {
                             datum: sealdb_types::Datum::I64(flags),
                         }),
@@ -23565,9 +23606,9 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 }));
             }
             Ok(ExprNode::Like(PatternLikeExpr {
-                expr: Box::new(lower_expr(expr)?),
+                expr: Box::new(lower_expr(expr, ctx)?),
                 not: *negated,
-                pattern: Box::new(lower_expr(pattern)?),
+                pattern: Box::new(lower_expr(pattern, ctx)?),
                 ci: false,
             }))
         }
@@ -23581,7 +23622,7 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
         } => {
             let call = ExprNode::Func(FuncCallExpr {
                 name: "regexp".to_string(),
-                args: vec![lower_expr(expr)?, lower_expr(pattern)?],
+                args: vec![lower_expr(expr, ctx)?, lower_expr(pattern, ctx)?],
                 distinct: false,
                 order_by: Vec::new(),
                 separator: None,
@@ -23607,9 +23648,9 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 return Ok(ExprNode::Func(FuncCallExpr {
                     name: internal::LIKE_ESCAPE.to_string(),
                     args: vec![
-                        lower_expr(escape)?,
-                        lower_expr(expr)?,
-                        lower_expr(pattern)?,
+                        lower_expr(escape, ctx)?,
+                        lower_expr(expr, ctx)?,
+                        lower_expr(pattern, ctx)?,
                         ExprNode::Value(ValueExpr {
                             datum: sealdb_types::Datum::I64(flags),
                         }),
@@ -23623,9 +23664,9 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
                 }));
             }
             Ok(ExprNode::Like(PatternLikeExpr {
-                expr: Box::new(lower_expr(expr)?),
+                expr: Box::new(lower_expr(expr, ctx)?),
                 not: *negated,
-                pattern: Box::new(lower_expr(pattern)?),
+                pattern: Box::new(lower_expr(pattern, ctx)?),
                 ci: true,
             }))
         }
@@ -23637,44 +23678,49 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
         } => Ok(ExprNode::Case(CaseExpr {
             operand: operand
                 .as_ref()
-                .map(|operand| lower_expr(operand).map(Box::new))
+                .map(|operand| lower_expr(operand, ctx).map(Box::new))
                 .transpose()?,
             when_then: conditions
                 .iter()
-                .map(|when| Ok((lower_expr(&when.condition)?, lower_expr(&when.result)?)))
+                .map(|when| {
+                    Ok((
+                        lower_expr(&when.condition, ctx)?,
+                        lower_expr(&when.result, ctx)?,
+                    ))
+                })
                 .collect::<Result<Vec<_>>>()?,
             else_expr: else_result
                 .as_ref()
-                .map(|branch| lower_expr(branch).map(Box::new))
+                .map(|branch| lower_expr(branch, ctx).map(Box::new))
                 .transpose()?,
         })),
         Expr::IsNull(expr) => Ok(ExprNode::IsNull(IsNullExpr {
-            expr: Box::new(lower_expr(expr)?),
+            expr: Box::new(lower_expr(expr, ctx)?),
             not: false,
         })),
         Expr::IsNotNull(expr) => Ok(ExprNode::IsNull(IsNullExpr {
-            expr: Box::new(lower_expr(expr)?),
+            expr: Box::new(lower_expr(expr, ctx)?),
             not: true,
         })),
         // `expr IS [NOT] TRUE|FALSE|UNKNOWN` — boolean predicates, lowered to
         // scalar functions so the evaluator/planner can see the operand.
-        Expr::IsTrue(expr) => lower_is_truth(expr, "istrue"),
-        Expr::IsNotTrue(expr) => lower_is_truth(expr, "isnottrue"),
-        Expr::IsFalse(expr) => lower_is_truth(expr, "isfalse"),
-        Expr::IsNotFalse(expr) => lower_is_truth(expr, "isnotfalse"),
-        Expr::IsUnknown(expr) => lower_is_truth(expr, "isunknown"),
-        Expr::IsNotUnknown(expr) => lower_is_truth(expr, "isnotunknown"),
+        Expr::IsTrue(expr) => lower_is_truth(expr, "istrue", ctx),
+        Expr::IsNotTrue(expr) => lower_is_truth(expr, "isnottrue", ctx),
+        Expr::IsFalse(expr) => lower_is_truth(expr, "isfalse", ctx),
+        Expr::IsNotFalse(expr) => lower_is_truth(expr, "isnotfalse", ctx),
+        Expr::IsUnknown(expr) => lower_is_truth(expr, "isunknown", ctx),
+        Expr::IsNotUnknown(expr) => lower_is_truth(expr, "isnotunknown", ctx),
         // `POSITION(substr IN str)`: TiDB lowers it to the `position` builtin,
         // which shares LOCATE's operand order (needle, haystack).
         Expr::Position { expr, r#in } => Ok(ExprNode::Func(FuncCallExpr {
             name: "position".to_string(),
-            args: vec![lower_expr(expr)?, lower_expr(r#in)?],
+            args: vec![lower_expr(expr, ctx)?, lower_expr(r#in, ctx)?],
             distinct: false,
             order_by: Vec::new(),
             separator: None,
         })),
         Expr::Subquery(subquery) => {
-            let query = lower_result_set(subquery)?;
+            let query = lower_result_set(subquery, ctx)?;
             Ok(ExprNode::ScalarSubquery(ScalarSubqueryExpr {
                 query: Box::new(query),
             }))
@@ -23686,15 +23732,15 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             shorthand,
             ..
         } => {
-            let mut args = vec![lower_expr(expr)?];
+            let mut args = vec![lower_expr(expr, ctx)?];
             args.push(match substring_from {
-                Some(from) => lower_expr(from)?,
+                Some(from) => lower_expr(from, ctx)?,
                 None => ExprNode::Value(ValueExpr {
                     datum: Datum::I64(1),
                 }),
             });
             if let Some(len) = substring_for {
-                args.push(lower_expr(len)?);
+                args.push(lower_expr(len, ctx)?);
             }
             Ok(ExprNode::Func(FuncCallExpr {
                 // TiDB keeps the written spelling: `substr` and `substring` are
@@ -23717,14 +23763,14 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             trim_characters,
         } => {
             let _ = trim_characters;
-            let value = lower_expr(expr)?;
+            let value = lower_expr(expr, ctx)?;
             let direction = trim_where.map(|w| match w {
                 sqlparser::ast::TrimWhereField::Both => "both",
                 sqlparser::ast::TrimWhereField::Leading => "leading",
                 sqlparser::ast::TrimWhereField::Trailing => "trailing",
             });
             let what = match trim_what {
-                Some(what) => Some(lower_expr(what)?),
+                Some(what) => Some(lower_expr(what, ctx)?),
                 None => None,
             };
             match (direction, what) {
@@ -23762,16 +23808,19 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
             compare_op,
             right,
             ..
-        } => lower_quantified_cmp(left, compare_op, right, false),
+        } => lower_quantified_cmp(left, compare_op, right, false, ctx),
         Expr::AllOp {
             left,
             compare_op,
             right,
-        } => lower_quantified_cmp(left, compare_op, right, true),
+        } => lower_quantified_cmp(left, compare_op, right, true, ctx),
         // Row constructor `(a, b)`: only legal as an `IN` / quantified
         // subquery operand; validation happens in the planner.
         Expr::Tuple(exprs) => Ok(ExprNode::Row(crate::ast::expressions::RowExpr {
-            exprs: exprs.iter().map(lower_expr).collect::<Result<Vec<_>>>()?,
+            exprs: exprs
+                .iter()
+                .map(|x| lower_expr(x, ctx))
+                .collect::<Result<Vec<_>>>()?,
         })),
         other => Err(Error::new(
             ERR_UNSUPPORTED,
@@ -23784,11 +23833,16 @@ fn lower_expr(expr: &Expr) -> Result<ExprNode> {
 /// wrapper. Both keep the operand's bytes and only change the static
 /// charset/collation information used by `COLLATION()` and by the
 /// collation-aggregation rules.
-fn lower_collate_using(func_name: &str, expr: &Expr, name: &str) -> Result<ExprNode> {
+fn lower_collate_using(
+    func_name: &str,
+    expr: &Expr,
+    name: &str,
+    ctx: &ParseContext,
+) -> Result<ExprNode> {
     Ok(ExprNode::Func(FuncCallExpr {
         name: func_name.to_string(),
         args: vec![
-            lower_expr(expr)?,
+            lower_expr(expr, ctx)?,
             ExprNode::Value(ValueExpr {
                 datum: Datum::Bytes(name.trim_matches('`').as_bytes().to_vec()),
             }),
@@ -23801,23 +23855,23 @@ fn lower_collate_using(func_name: &str, expr: &Expr, name: &str) -> Result<ExprN
 
 /// `expr IS [NOT] TRUE|FALSE|UNKNOWN` → dedicated scalar function call; the
 /// `FuncCallExpr::restore` round-trips the original spelling.
-fn lower_is_truth(expr: &Expr, name: &str) -> Result<ExprNode> {
+fn lower_is_truth(expr: &Expr, name: &str, ctx: &ParseContext) -> Result<ExprNode> {
     Ok(ExprNode::Func(FuncCallExpr {
         name: name.to_string(),
-        args: vec![lower_expr(expr)?],
+        args: vec![lower_expr(expr, ctx)?],
         distinct: false,
         order_by: Vec::new(),
         separator: None,
     }))
 }
 
-fn lower_function_arg(arg: &FunctionArg) -> Result<ExprNode> {
+fn lower_function_arg(arg: &FunctionArg, ctx: &ParseContext) -> Result<ExprNode> {
     match arg {
         FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))
         | FunctionArg::Named {
             arg: FunctionArgExpr::Expr(expr),
             ..
-        } => lower_expr(expr),
+        } => lower_expr(expr, ctx),
         FunctionArg::Unnamed(FunctionArgExpr::Wildcard)
         | FunctionArg::Unnamed(FunctionArgExpr::WildcardWithOptions(_)) => {
             Ok(ExprNode::Value(ValueExpr {
@@ -23860,7 +23914,7 @@ fn lower_typed_string(ts: &TypedString) -> Result<ExprNode> {
     }))
 }
 
-fn lower_function(func: &Function) -> Result<ExprNode> {
+fn lower_function(func: &Function, ctx: &ParseContext) -> Result<ExprNode> {
     let raw_name = func.name.to_string();
     // AU-008: synthetic internal functions are not SQL builtins. Lowering
     // constructs them from dedicated syntax nodes; a user-authored call that
@@ -23872,7 +23926,7 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
         return Err(unknown_function_error(&raw_name));
     }
     if let Some(over) = &func.over {
-        return lower_window_func(func, over);
+        return lower_window_func(func, over, ctx);
     }
     let name = raw_name;
     let upper = name.to_ascii_uppercase();
@@ -23882,7 +23936,7 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
             FunctionArguments::List(list) => list
                 .args
                 .iter()
-                .map(lower_function_arg)
+                .map(|x| lower_function_arg(x, ctx))
                 .collect::<Result<Vec<_>>>()?,
             _ => Vec::new(),
         };
@@ -23896,8 +23950,8 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
         && list.args.len() == 2
         && let FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Interval(iv))) = &list.args[1]
     {
-        let expr = lower_function_arg(&list.args[0])?;
-        let (value, unit) = lower_interval_parts(iv)?;
+        let expr = lower_function_arg(&list.args[0], ctx)?;
+        let (value, unit) = lower_interval_parts(iv, ctx)?;
         let fname = if upper == "ADDDATE" {
             "DATE_ADD"
         } else if upper == "SUBDATE" {
@@ -23935,7 +23989,7 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
                 FunctionArgumentClause::OrderBy(items) => {
                     for item in items {
                         let desc = matches!(item.options.sort, Some(OrderBySort::Desc));
-                        order_by.push((lower_expr(&item.expr)?, desc));
+                        order_by.push((lower_expr(&item.expr, ctx)?, desc));
                     }
                 }
                 FunctionArgumentClause::Separator(value) => {
@@ -23951,7 +24005,7 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
         FunctionArguments::List(list) => list
             .args
             .iter()
-            .map(lower_function_arg)
+            .map(|x| lower_function_arg(x, ctx))
             .collect::<Result<Vec<_>>>()?,
         FunctionArguments::None => Vec::new(),
         FunctionArguments::Subquery(_) => {
@@ -24109,7 +24163,7 @@ fn lower_function(func: &Function) -> Result<ExprNode> {
     }))
 }
 
-fn lower_window_func(func: &Function, over: &WindowType) -> Result<ExprNode> {
+fn lower_window_func(func: &Function, over: &WindowType, ctx: &ParseContext) -> Result<ExprNode> {
     let ignore_nulls = window_ignore_nulls(func);
     let name = func.name.to_string();
     match name.to_ascii_uppercase().as_str() {
@@ -24127,7 +24181,7 @@ fn lower_window_func(func: &Function, over: &WindowType) -> Result<ExprNode> {
                 | FunctionArg::Named {
                     arg: FunctionArgExpr::Expr(expr),
                     ..
-                } => lower_expr(expr),
+                } => lower_expr(expr, ctx),
                 FunctionArg::Unnamed(FunctionArgExpr::Wildcard)
                 | FunctionArg::Unnamed(FunctionArgExpr::WildcardWithOptions(_)) => {
                     Ok(ExprNode::Value(ValueExpr {
@@ -24155,7 +24209,7 @@ fn lower_window_func(func: &Function, over: &WindowType) -> Result<ExprNode> {
         WindowType::NamedWindow(ident) => (Some(ident.value.clone()), WindowSpec::default()),
         WindowType::WindowSpec(spec) => (
             spec.window_name.as_ref().map(|ident| ident.value.clone()),
-            lower_over_spec(spec)?,
+            lower_over_spec(spec, ctx)?,
         ),
     };
     Ok(ExprNode::Window(WindowFuncExpr {
@@ -24179,28 +24233,31 @@ fn window_ignore_nulls(func: &Function) -> bool {
     ignore
 }
 
-fn lower_over_spec(spec: &sqlparser::ast::WindowSpec) -> Result<WindowSpec> {
+fn lower_over_spec(spec: &sqlparser::ast::WindowSpec, ctx: &ParseContext) -> Result<WindowSpec> {
     Ok(WindowSpec {
         partition_by: spec
             .partition_by
             .iter()
-            .map(lower_expr)
+            .map(|x| lower_expr(x, ctx))
             .collect::<Result<Vec<_>>>()?,
-        order_by: lower_order_by_exprs(&spec.order_by)?,
+        order_by: lower_order_by_exprs(&spec.order_by, ctx)?,
         frame: spec
             .window_frame
             .as_ref()
-            .map(lower_window_frame)
+            .map(|x| lower_window_frame(x, ctx))
             .transpose()?,
     })
 }
 
 /// Lower `WINDOW w AS (...)` definitions in SELECT order.
-fn lower_named_windows(defs: &[NamedWindowDefinition]) -> Result<Vec<(String, WindowSpec)>> {
+fn lower_named_windows(
+    defs: &[NamedWindowDefinition],
+    ctx: &ParseContext,
+) -> Result<Vec<(String, WindowSpec)>> {
     let mut windows: Vec<(String, WindowSpec)> = Vec::new();
     for NamedWindowDefinition(name, expr) in defs {
         let spec = match expr {
-            NamedWindowExpr::WindowSpec(spec) => lower_over_spec(spec)?,
+            NamedWindowExpr::WindowSpec(spec) => lower_over_spec(spec, ctx)?,
             NamedWindowExpr::NamedWindow(other) => windows
                 .iter()
                 .find(|(existing, _)| existing.eq_ignore_ascii_case(&other.value))
@@ -24268,31 +24325,38 @@ fn merge_window_spec(base: &WindowSpec, extra: &WindowSpec) -> Result<WindowSpec
 
 /// Lower `ROWS|RANGE|GROUPS BETWEEN start AND end`. RANGE offsets stay
 /// unsupported (value-based); GROUPS offsets count peer groups.
-fn lower_window_frame(frame: &sqlparser::ast::WindowFrame) -> Result<WindowFrameSpec> {
+fn lower_window_frame(
+    frame: &sqlparser::ast::WindowFrame,
+    ctx: &ParseContext,
+) -> Result<WindowFrameSpec> {
     let units = match frame.units {
         SqlWindowFrameUnits::Rows => WindowFrameUnits::Rows,
         SqlWindowFrameUnits::Range => WindowFrameUnits::Range,
         SqlWindowFrameUnits::Groups => WindowFrameUnits::Groups,
     };
-    let start = lower_frame_bound(&frame.start_bound)?;
+    let start = lower_frame_bound(&frame.start_bound, ctx)?;
     let end = match &frame.end_bound {
-        Some(bound) => lower_frame_bound(bound)?,
+        Some(bound) => lower_frame_bound(bound, ctx)?,
         None => WindowFrameBound::CurrentRow,
     };
     Ok(WindowFrameSpec { units, start, end })
 }
 
-fn lower_frame_bound(bound: &SqlWindowFrameBound) -> Result<WindowFrameBound> {
+fn lower_frame_bound(bound: &SqlWindowFrameBound, ctx: &ParseContext) -> Result<WindowFrameBound> {
     match bound {
         SqlWindowFrameBound::CurrentRow => Ok(WindowFrameBound::CurrentRow),
         SqlWindowFrameBound::Preceding(None) => Ok(WindowFrameBound::UnboundedPreceding),
         SqlWindowFrameBound::Following(None) => Ok(WindowFrameBound::UnboundedFollowing),
-        SqlWindowFrameBound::Preceding(Some(expr)) => lower_frame_offset(expr, true),
-        SqlWindowFrameBound::Following(Some(expr)) => lower_frame_offset(expr, false),
+        SqlWindowFrameBound::Preceding(Some(expr)) => lower_frame_offset(expr, true, ctx),
+        SqlWindowFrameBound::Following(Some(expr)) => lower_frame_offset(expr, false, ctx),
     }
 }
 
-fn lower_frame_offset(expr: &Expr, preceding: bool) -> Result<WindowFrameBound> {
+fn lower_frame_offset(
+    expr: &Expr,
+    preceding: bool,
+    ctx: &ParseContext,
+) -> Result<WindowFrameBound> {
     // INTERVAL '2:30' MINUTE_SECOND
     if let Expr::Interval(iv) = expr {
         // Composite units were rewritten to
@@ -24355,7 +24419,7 @@ fn lower_frame_offset(expr: &Expr, preceding: bool) -> Result<WindowFrameBound> 
             WindowFrameBound::IntervalFollowing { value, unit }
         });
     }
-    match lower_expr(expr)? {
+    match lower_expr(expr, ctx)? {
         ExprNode::Value(ValueExpr {
             datum: Datum::I64(n),
         }) if n >= 0 => Ok(if preceding {
@@ -24394,12 +24458,12 @@ fn lower_frame_offset(expr: &Expr, preceding: bool) -> Result<WindowFrameBound> 
     }
 }
 
-fn lower_order_by_exprs(items: &[OrderByExpr]) -> Result<Vec<ByItem>> {
+fn lower_order_by_exprs(items: &[OrderByExpr], ctx: &ParseContext) -> Result<Vec<ByItem>> {
     items
         .iter()
         .map(|item| {
             Ok(ByItem {
-                expr: lower_expr(&item.expr)?,
+                expr: lower_expr(&item.expr, ctx)?,
                 desc: matches!(item.options.sort, Some(OrderBySort::Desc)),
                 reorder: false,
             })
@@ -24544,16 +24608,17 @@ fn lower_quantified_cmp(
     compare_op: &BinaryOperator,
     right: &Expr,
     all: bool,
+    ctx: &ParseContext,
 ) -> Result<ExprNode> {
     let query = match right {
-        Expr::Subquery(subquery) => lower_result_set(subquery)?,
+        Expr::Subquery(subquery) => lower_result_set(subquery, ctx)?,
         other => {
             return Err(Error::unsupported(format!(
                 "quantified comparison of {other}"
             )));
         }
     };
-    let expr = lower_expr(left)?;
+    let expr = lower_expr(left, ctx)?;
     let op = lower_binary_op(compare_op)?;
     match (all, op) {
         (false, Op::Eq) => Ok(ExprNode::InSubquery(InSubqueryExpr {
@@ -24627,7 +24692,10 @@ fn lower_unary_op(op: &UnaryOperator) -> Result<Op> {
     })
 }
 
-fn lower_create_index(create: &sqlparser::ast::CreateIndex) -> Result<Statement> {
+fn lower_create_index(
+    create: &sqlparser::ast::CreateIndex,
+    ctx: &ParseContext,
+) -> Result<Statement> {
     // Completeness wave / not this feature: USING, invisible.
     if create.using.is_some()
         || !create.include.is_empty()
@@ -24645,7 +24713,7 @@ fn lower_create_index(create: &sqlparser::ast::CreateIndex) -> Result<Statement>
     let columns = create
         .columns
         .iter()
-        .map(index_part)
+        .map(|x| index_part(x, ctx))
         .collect::<Result<Vec<_>>>()?;
     if columns.is_empty() {
         return Err(Error::unsupported("CREATE INDEX without columns"));
@@ -24699,7 +24767,7 @@ fn lower_column_position(pos: &Option<MySQLColumnPosition>) -> ColumnPosition {
     }
 }
 
-fn lower_alter_table(alter: &sqlparser::ast::AlterTable) -> Result<Statement> {
+fn lower_alter_table(alter: &sqlparser::ast::AlterTable, ctx: &ParseContext) -> Result<Statement> {
     // Completeness wave / not this feature: generated columns, partitions
     // beyond ADD/DROP COLUMN|INDEX.
     if alter.if_exists || alter.only || alter.location.is_some() || alter.on_cluster.is_some() {
@@ -24711,7 +24779,7 @@ fn lower_alter_table(alter: &sqlparser::ast::AlterTable) -> Result<Statement> {
     let specs = alter
         .operations
         .iter()
-        .map(lower_alter_spec)
+        .map(|x| lower_alter_spec(x, ctx))
         .collect::<Result<Vec<_>>>()?;
     Ok(Statement::AlterTable(AlterTableStmt {
         table: object_table_name(&alter.name)?,
@@ -24720,7 +24788,7 @@ fn lower_alter_table(alter: &sqlparser::ast::AlterTable) -> Result<Statement> {
     }))
 }
 
-fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
+fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<AlterTableSpec> {
     match op {
         AlterTableOperation::AddColumn {
             if_not_exists,
@@ -24734,14 +24802,14 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                 name = stripped.to_string();
                 if_not_exists = true;
             }
-            let default = lower_add_column_default(&name, &column_def.options)?;
+            let default = lower_add_column_default(&name, &column_def.options, ctx)?;
             Ok(AlterTableSpec::AddColumn {
                 if_not_exists,
                 column: ColumnDef {
                     name,
                     type_name: column_def.data_type.to_string(),
                     default,
-                    generated: lower_generated_column(&column_def.options)?,
+                    generated: lower_generated_column(&column_def.options, ctx)?,
                     auto_increment: lower_auto_increment(&column_def.options),
                     auto_random: lower_auto_random(&column_def.options),
                     auto_random_range: lower_auto_random_range(&column_def.options),
@@ -24839,8 +24907,8 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                 old_name: old_name.value.clone(),
                 new_name: new_name.value.clone(),
                 type_name: data_type.to_string(),
-                default: lower_column_option_default(&new_name.value, options)?,
-                generated: lower_column_option_generated(options)?,
+                default: lower_column_option_default(&new_name.value, options, ctx)?,
+                generated: lower_column_option_generated(options, ctx)?,
                 auto_random: lower_column_option_auto_random(options),
                 auto_random_range: lower_column_option_auto_random_range(options),
                 not_null: lower_not_null_option(options),
@@ -24901,8 +24969,8 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
             Ok(AlterTableSpec::ModifyColumn {
                 name: col_name.value.clone(),
                 type_name: data_type.to_string(),
-                default: lower_column_option_default(&col_name.value, options)?,
-                generated: lower_column_option_generated(options)?,
+                default: lower_column_option_default(&col_name.value, options, ctx)?,
+                generated: lower_column_option_generated(options, ctx)?,
                 auto_random: lower_column_option_auto_random(options),
                 auto_random_range: lower_column_option_auto_random_range(options),
                 not_null: lower_not_null_option(options),
@@ -24915,7 +24983,7 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
         AlterTableOperation::AlterColumn { column_name, op } => match op {
             AlterColumnOperation::SetDefault { value } => Ok(AlterTableSpec::AlterColumnDefault {
                 name: column_name.value.clone(),
-                default: Some(default_value_text(&column_name.value, value, true)?),
+                default: Some(default_value_text(&column_name.value, value, true, ctx)?),
             }),
             AlterColumnOperation::DropDefault => Ok(AlterTableSpec::AlterColumnDefault {
                 name: column_name.value.clone(),
@@ -25043,7 +25111,7 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                 let columns = idx
                     .columns
                     .iter()
-                    .map(index_part)
+                    .map(|x| index_part(x, ctx))
                     .collect::<Result<Vec<_>>>()?;
                 if columns.is_empty() {
                     return Err(Error::unsupported("INDEX without columns"));
@@ -25056,7 +25124,7 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                     .as_ref()
                     .map(|ident| ident.value.clone())
                     .unwrap_or_else(|| default_index_name(&columns));
-                let where_clause = take_partial_index_predicate(&name);
+                let where_clause = take_partial_index_predicate(&name, ctx);
                 Ok(AlterTableSpec::AddIndex(IndexDef {
                     comment: index_def_comment(&idx.index_options),
                     name,
@@ -25073,9 +25141,11 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                     hypo: false,
                 }))
             }
-            TableConstraint::Unique(idx) => Ok(AlterTableSpec::AddIndex(lower_unique_index(idx)?)),
+            TableConstraint::Unique(idx) => {
+                Ok(AlterTableSpec::AddIndex(lower_unique_index(idx, ctx)?))
+            }
             TableConstraint::PrimaryKey(idx) => {
-                Ok(AlterTableSpec::AddIndex(lower_primary_key(idx)?))
+                Ok(AlterTableSpec::AddIndex(lower_primary_key(idx, ctx)?))
             }
             TableConstraint::ForeignKey(fk) => Ok(AlterTableSpec::AddForeignKey(
                 lower_foreign_key_constraint(fk)?,
@@ -25089,7 +25159,7 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
                 let columns = idx
                     .columns
                     .iter()
-                    .map(index_part)
+                    .map(|x| index_part(x, ctx))
                     .collect::<Result<Vec<_>>>()?;
                 let name = idx
                     .opt_index_name
@@ -25118,7 +25188,10 @@ fn lower_alter_spec(op: &AlterTableOperation) -> Result<AlterTableSpec> {
     }
 }
 
-fn lower_table_indices(constraints: &[TableConstraint]) -> Result<Vec<IndexDef>> {
+fn lower_table_indices(
+    constraints: &[TableConstraint],
+    ctx: &ParseContext,
+) -> Result<Vec<IndexDef>> {
     let mut indices = Vec::new();
     // Whether each index name was auto-generated (empty in the statement):
     // TiDB only renames generated names, an explicit duplicate is 1061.
@@ -25129,7 +25202,7 @@ fn lower_table_indices(constraints: &[TableConstraint]) -> Result<Vec<IndexDef>>
                 let columns = idx
                     .columns
                     .iter()
-                    .map(index_part)
+                    .map(|x| index_part(x, ctx))
                     .collect::<Result<Vec<_>>>()?;
                 if columns.is_empty() {
                     return Err(Error::unsupported("INDEX without columns"));
@@ -25146,7 +25219,7 @@ fn lower_table_indices(constraints: &[TableConstraint]) -> Result<Vec<IndexDef>>
                     // key defaults to `expression_index`.
                     .unwrap_or_else(|| default_index_name(&columns));
                 auto_names.push(idx.name.is_none());
-                let where_clause = take_partial_index_predicate(&name);
+                let where_clause = take_partial_index_predicate(&name, ctx);
                 indices.push(IndexDef {
                     comment: index_def_comment(&idx.index_options),
                     name,
@@ -25165,11 +25238,11 @@ fn lower_table_indices(constraints: &[TableConstraint]) -> Result<Vec<IndexDef>>
             }
             TableConstraint::Unique(idx) => {
                 auto_names.push(idx.index_name.is_none() && idx.name.is_none());
-                indices.push(lower_unique_index(idx)?);
+                indices.push(lower_unique_index(idx, ctx)?);
             }
             TableConstraint::PrimaryKey(idx) => {
                 auto_names.push(idx.index_name.is_none() && idx.name.is_none());
-                indices.push(lower_primary_key(idx)?);
+                indices.push(lower_primary_key(idx, ctx)?);
             }
             // Accept FK syntax as no-op for now (TiDB stores; enforcement is separate).
             TableConstraint::ForeignKey(_) => {}
@@ -25183,7 +25256,7 @@ fn lower_table_indices(constraints: &[TableConstraint]) -> Result<Vec<IndexDef>>
                 let columns = idx
                     .columns
                     .iter()
-                    .map(index_part)
+                    .map(|x| index_part(x, ctx))
                     .collect::<Result<Vec<_>>>()?;
                 let name = idx
                     .opt_index_name
@@ -25255,14 +25328,17 @@ fn rename_duplicate_index_names(mut indices: Vec<IndexDef>, auto: &[bool]) -> Ve
     indices
 }
 
-fn lower_unique_index(idx: &sqlparser::ast::UniqueConstraint) -> Result<IndexDef> {
+fn lower_unique_index(
+    idx: &sqlparser::ast::UniqueConstraint,
+    ctx: &ParseContext,
+) -> Result<IndexDef> {
     if idx.index_type.is_some() || !idx.include.is_empty() {
         return Err(Error::unsupported("UNIQUE INDEX option"));
     }
     let columns = idx
         .columns
         .iter()
-        .map(index_part)
+        .map(|x| index_part(x, ctx))
         .collect::<Result<Vec<_>>>()?;
     if columns.is_empty() {
         return Err(Error::unsupported("UNIQUE INDEX without columns"));
@@ -25273,7 +25349,7 @@ fn lower_unique_index(idx: &sqlparser::ast::UniqueConstraint) -> Result<IndexDef
         .or(idx.name.as_ref())
         .map(|ident| ident.value.clone())
         .unwrap_or_else(|| default_index_name(&columns));
-    let where_clause = take_partial_index_predicate(&name);
+    let where_clause = take_partial_index_predicate(&name, ctx);
     Ok(IndexDef {
         comment: index_def_comment(&idx.index_options),
         name,
@@ -25291,14 +25367,17 @@ fn lower_unique_index(idx: &sqlparser::ast::UniqueConstraint) -> Result<IndexDef
     })
 }
 
-fn lower_primary_key(idx: &sqlparser::ast::PrimaryKeyConstraint) -> Result<IndexDef> {
+fn lower_primary_key(
+    idx: &sqlparser::ast::PrimaryKeyConstraint,
+    ctx: &ParseContext,
+) -> Result<IndexDef> {
     if idx.index_type.is_some() || !idx.include.is_empty() {
         return Err(Error::unsupported("PRIMARY KEY option"));
     }
     let mut columns = idx
         .columns
         .iter()
-        .map(index_part)
+        .map(|x| index_part(x, ctx))
         .collect::<Result<Vec<_>>>()?;
     if columns.is_empty() {
         return Err(Error::unsupported("PRIMARY KEY without columns"));
@@ -25360,7 +25439,7 @@ fn lower_primary_key(idx: &sqlparser::ast::PrimaryKeyConstraint) -> Result<Index
         nonclustered,
         clustered,
         invisible: index_def_invisible(&idx.index_options),
-        where_clause: take_partial_index_predicate("PRIMARY"),
+        where_clause: take_partial_index_predicate("PRIMARY", ctx),
         fulltext: false,
         anonymous: false,
         hypo: false,
@@ -25381,7 +25460,7 @@ fn default_index_name(columns: &[IndexPart]) -> String {
 /// MySQL requires the extra paren pair for an expression index
 /// (`KEY idx ((a + 1))`), which sqlparser keeps as `Expr::Nested`; a bare
 /// `col(N)` stays a prefix index.
-fn index_part(col: &sqlparser::ast::IndexColumn) -> Result<IndexPart> {
+fn index_part(col: &sqlparser::ast::IndexColumn, ctx: &ParseContext) -> Result<IndexPart> {
     let expr = match &col.column.expr {
         // `((a + b + 1))` / `((tidb_shard(a)), a)`.
         Expr::Nested(inner) => inner.as_ref(),
@@ -25409,7 +25488,7 @@ fn index_part(col: &sqlparser::ast::IndexColumn) -> Result<IndexPart> {
                 _ => None,
             };
             let Some(length) = prefix_length else {
-                return Ok(IndexPart::expression(index_expr_text(expr)?));
+                return Ok(IndexPart::expression(index_expr_text(expr, ctx)?));
             };
             let raw = f.name.0.last().map(|p| p.to_string()).unwrap_or_default();
             // ObjectName Display may keep MySQL backticks (`col`).
@@ -25419,18 +25498,18 @@ fn index_part(col: &sqlparser::ast::IndexColumn) -> Result<IndexPart> {
             }
             Ok(IndexPart::prefix(name, length))
         }
-        other => Ok(IndexPart::expression(index_expr_text(other)?)),
+        other => Ok(IndexPart::expression(index_expr_text(other, ctx)?)),
     }
 }
 
 /// `field.Text()` spelling of an index expression, used by SHOW CREATE TABLE
 /// and `information_schema.tidb_indexes`.
-fn index_expr_text(expr: &Expr) -> Result<String> {
+fn index_expr_text(expr: &Expr, ctx: &ParseContext) -> Result<String> {
     // Functional-index key parts are allowed to contain `CAST(.. AS .. ARRAY)`;
     // the DDL layer validates its placement and element type afterwards.
-    let previous = ALLOW_ARRAY_CAST.with(|flag| flag.replace(true));
-    let lowered = lower_expr(expr);
-    ALLOW_ARRAY_CAST.with(|flag| flag.set(previous));
+    let previous = ctx.allow_array_cast.replace(true);
+    let lowered = lower_expr(expr, ctx);
+    ctx.allow_array_cast.set(previous);
     let text = lowered?.restore_string();
     // TiDB stores `GeneratedExprString` with the charset introducer each
     // literal was written with (`_utf8'$.p'`); the lowered AST drops it, so

@@ -395,6 +395,10 @@ pub struct Session {
     last_warnings: Mutex<Vec<(i32, String)>>,
     /// Last statement error (`SHOW ERRORS`).
     last_error: Mutex<Option<(i32, String)>>,
+    /// ADMIN operation captured by the most recent parse. `execute_all` moves
+    /// it out of the explicit `ParseContext` so `Statement::Do` execution and
+    /// SUPER privilege checks observe it without process-wide state.
+    pending_admin_op: Mutex<Option<sealdb_parser::sqlparser_bridge::AdminOp>>,
     /// TiDB `last_plan_from_binding`: whether the last statement's plan came
     /// from a `CREATE BINDING` rewrite.
     last_plan_from_binding: Mutex<bool>,
@@ -545,6 +549,7 @@ impl Session {
             plan_cache_warnings: Mutex::new(Vec::new()),
             last_warnings: Mutex::new(Vec::new()),
             last_error: Mutex::new(None),
+            pending_admin_op: Mutex::new(None),
             last_plan_from_binding: Mutex::new(false),
             last_sql_use_alloc: Mutex::new(false),
             binding_note: Mutex::new(None),
@@ -688,6 +693,7 @@ impl Session {
         } else {
             sql
         };
+        let parse_ctx = sealdb_parser::sqlparser_bridge::ParseContext::new();
         let stmts = {
             // `HIGH_NOT_PRECEDENCE` binds `NOT` tighter than `BETWEEN` /
             // `IN` / `LIKE`; sqlparser always binds it looser, so the lowering
@@ -706,8 +712,9 @@ impl Session {
                     !charset.is_empty() && !sealdb_parser::charset::is_utf8_charset(charset)
                 })
                 .unwrap_or_else(|| "utf8mb4".to_string());
-            let parsed =
-                sealdb_parser::with_client_charset(&client_charset, || self.parser.parse_sql(sql));
+            let parsed = sealdb_parser::with_client_charset(&client_charset, || {
+                self.parser.parse_sql_with_context(sql, &parse_ctx)
+            });
             sealdb_parser::set_high_not_precedence(false);
             sealdb_parser::set_oracle_mode(false);
             sealdb_parser::set_zero_date_modes(false, false);
@@ -722,12 +729,11 @@ impl Session {
         };
         // TiDB `GROUP BY expr ASC|DESC` is a noop: the bridge drops the ordering
         // keyword for sqlparser and reports that the statement used it.
-        let group_by_order =
-            sealdb_parser::sqlparser_bridge::take_group_by_order_seen() && stmts.len() == 1;
+        let group_by_order = parse_ctx.take_group_by_order_seen() && stmts.len() == 1;
         // `ADMIN RELOAD OPT_RULE_BLACKLIST` / `EXPR_PUSHDOWN_BLACKLIST`: the
         // statement itself lowers to `DO 0`, so refresh the Domain cache here.
         if matches!(
-            sealdb_parser::sqlparser_bridge::take_admin_reload(),
+            parse_ctx.take_admin_reload(),
             Some(
                 sealdb_parser::sqlparser_bridge::AdminReloadKind::OptRuleBlacklist
                     | sealdb_parser::sqlparser_bridge::AdminReloadKind::ExprPushdownBlacklist
@@ -735,6 +741,10 @@ impl Session {
         ) {
             self.refresh_planner_blacklist()?;
         }
+        *self
+            .pending_admin_op
+            .lock()
+            .expect("session pending admin op lock") = parse_ctx.take_admin_op();
         if stmts.is_empty() {
             return Err(sealdb_errno::Error::new(
                 sealdb_errno::ERR_PARSE_ERROR,
@@ -2539,7 +2549,12 @@ impl Session {
                 });
             }
             Statement::Do(doit) => {
-                if let Some(op) = sealdb_parser::sqlparser_bridge::take_admin_op() {
+                let admin_op = self
+                    .pending_admin_op
+                    .lock()
+                    .expect("session pending admin op lock")
+                    .take();
+                if let Some(op) = admin_op {
                     use sealdb_parser::sqlparser_bridge::AdminOp;
                     match op {
                         AdminOp::SetBdr(role) => self.domain.set_bdr_role(role),
@@ -3257,7 +3272,15 @@ impl Session {
                 let bound = bind_sql(&prepared.sql, &using)?;
                 // TiDB keeps the prepared AST (with `?` markers) for naming, so
                 // EXECUTE output columns read `SUM(COL1+?)`, not the bound value.
-                let inner = self.parser.parse_one_stmt_named(&bound, &prepared.sql)?;
+                let inner_ctx = sealdb_parser::sqlparser_bridge::ParseContext::new();
+                inner_ctx.set_projection_text_source(&prepared.sql);
+                let inner = self
+                    .parser
+                    .parse_one_stmt_with_context(&bound, &inner_ctx)?;
+                *self
+                    .pending_admin_op
+                    .lock()
+                    .expect("session pending admin op lock") = inner_ctx.take_admin_op();
                 // TiDB summarizes the prepared template's statement at EXECUTE
                 // time (`select ?`), not the `EXECUTE … USING …` command text.
                 let summary_id = single_stmt_summary_for(self, &prepared.sql);
@@ -6741,7 +6764,11 @@ impl Session {
                 }
             }
             Statement::Do(_)
-                if sealdb_parser::sqlparser_bridge::peek_admin_op()
+                if self
+                    .pending_admin_op
+                    .lock()
+                    .expect("session pending admin op lock")
+                    .is_some()
                 // All `ADMIN` commands require the SUPER privilege (TiDB
                 // `buildAdmin` visitInfo).
                 && !mgr.request_verification_with_roles(&user, &roles, "", "", PrivilegeType::SUPER) =>
