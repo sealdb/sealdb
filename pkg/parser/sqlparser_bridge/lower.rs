@@ -673,9 +673,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // TiDB `CREATE TABLE (... PRIMARY KEY (c) CLUSTERED) pre_split_regions=2`:
     // drop index-option/table-option clauses sqlparser rejects.
     let rewritten = strip_tidb_create_table_options(&rewritten, ctx)?;
-    // sqlparser rejects `((SELECT…) UNION ALL (SELECT…)) alias`; unwrap arm parens
-    // before paren-from (which would otherwise strip the outer derived parens).
-    let rewritten = rewrite_mysql_union_derived_parens(&rewritten);
     // Extract TiDB `TTL = expr` before the composite-interval rewrite below so
     // the stored TTL expression keeps its original unit spelling.
     let (rewritten, ttls, create_affinities) = extract_create_table_ttl(&rewritten)?;
@@ -5244,149 +5241,6 @@ fn partial_index_name(item: &str) -> Option<String> {
     }
 }
 
-/// Unwrap `((SELECT …) UNION [ALL] (SELECT …))` → `(SELECT … UNION [ALL] SELECT …)`
-/// so sqlparser accepts the derived table (TiDB/MySQL allow the parenthesized form).
-fn rewrite_mysql_union_derived_parens(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    let mut in_sq = false;
-    let mut in_dq = false;
-    let mut in_bt = false;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if in_sq || in_dq || in_bt {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            if in_sq && c == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    out.push('\'');
-                    i += 2;
-                    continue;
-                }
-                in_sq = false;
-            } else if in_dq && c == b'"' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    out.push('"');
-                    i += 2;
-                    continue;
-                }
-                in_dq = false;
-            } else if in_bt && c == b'`' {
-                in_bt = false;
-            } else if (in_sq || in_dq) && c == b'\\' && i + 1 < bytes.len() {
-                let esc = sql[i + 1..].chars().next().unwrap();
-                out.push(esc);
-                i += 1 + esc.len_utf8();
-                continue;
-            }
-            i += ch.len_utf8();
-            continue;
-        }
-        match c {
-            b'\'' => {
-                in_sq = true;
-                out.push('\'');
-                i += 1;
-                continue;
-            }
-            b'"' => {
-                in_dq = true;
-                out.push('"');
-                i += 1;
-                continue;
-            }
-            b'`' => {
-                in_bt = true;
-                out.push('`');
-                i += 1;
-                continue;
-            }
-            b'(' => {
-                if let Some((rewritten, end)) = try_unwrap_union_derived(sql, bytes, i) {
-                    out.push_str(&rewritten);
-                    i = end;
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// If `sql[start..]` is `((SELECT…) UNION… (SELECT…))`, return unwrapped form + end idx.
-fn try_unwrap_union_derived(sql: &str, bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    if bytes.get(start) != Some(&b'(') {
-        return None;
-    }
-    let close = skip_balanced(bytes, start);
-    if close <= start + 1 {
-        return None;
-    }
-    let inner = sql[start + 1..close - 1].trim();
-    let ib = inner.as_bytes();
-    let mut pos = skip_ws_and_comments(ib, 0);
-    // Require leading `(SELECT…)`
-    if pos >= ib.len() || ib[pos] != b'(' {
-        return None;
-    }
-    let arm1_close = skip_balanced(ib, pos);
-    if arm1_close <= pos + 1 {
-        return None;
-    }
-    let arm1 = inner[pos + 1..arm1_close - 1].trim();
-    if !keyword_at(
-        arm1.as_bytes(),
-        skip_ws_and_comments(arm1.as_bytes(), 0),
-        "SELECT",
-    ) {
-        return None;
-    }
-    pos = skip_ws_and_comments(ib, arm1_close);
-    if !keyword_at(ib, pos, "UNION") {
-        return None;
-    }
-    let union_kw_end = pos + 5;
-    let after_union = skip_ws_and_comments(ib, union_kw_end);
-    let (all_kw, after_all) = if keyword_at(ib, after_union, "ALL") {
-        (true, skip_ws_and_comments(ib, after_union + 3))
-    } else if keyword_at(ib, after_union, "DISTINCT") {
-        (false, skip_ws_and_comments(ib, after_union + 8))
-    } else {
-        (false, after_union)
-    };
-    if after_all >= ib.len() || ib[after_all] != b'(' {
-        return None;
-    }
-    let arm2_close = skip_balanced(ib, after_all);
-    if arm2_close <= after_all + 1 {
-        return None;
-    }
-    let arm2 = inner[after_all + 1..arm2_close - 1].trim();
-    if !keyword_at(
-        arm2.as_bytes(),
-        skip_ws_and_comments(arm2.as_bytes(), 0),
-        "SELECT",
-    ) {
-        return None;
-    }
-    // Only rewrite when the rest of the inner is trailing whitespace (binary UNION).
-    let rest = skip_ws_and_comments(ib, arm2_close);
-    if rest < ib.len() {
-        return None;
-    }
-    let mut rewritten = String::from("(");
-    rewritten.push_str(arm1);
-    rewritten.push_str(if all_kw { " union all " } else { " union " });
-    rewritten.push_str(arm2);
-    rewritten.push(')');
-    Some((rewritten, close))
-}
-
 /// End (exclusive) of the quoted token starting at `start`.
 fn scan_quoted_end(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
@@ -5645,6 +5499,7 @@ fn rewrite_mysql_paren_from(sql: &str) -> String {
                     || keyword_at(inner_bytes, start, "WITH")
                     || keyword_at(inner_bytes, start, "VALUES")
                     || keyword_at(inner_bytes, start, "TABLE")
+                    || top_level_union_keyword(inner)
                 {
                     break;
                 }
@@ -5702,7 +5557,8 @@ fn rewrite_mysql_paren_from(sql: &str) -> String {
                     let derived = keyword_at(inner_bytes, start, "SELECT")
                         || keyword_at(inner_bytes, start, "WITH")
                         || keyword_at(inner_bytes, start, "VALUES")
-                        || keyword_at(inner_bytes, start, "TABLE");
+                        || keyword_at(inner_bytes, start, "TABLE")
+                        || top_level_union_keyword(inner);
                     if !derived {
                         // MySQL allows a table alias inside the parens
                         // (`JOIN (t0 AS ref_1) ON …`); sqlparser only takes
@@ -5768,9 +5624,9 @@ fn follows_join_keyword(bytes: &[u8], close: usize) -> bool {
 /// Rewrite a top-level comma table list into explicit CROSS JOINs so it can be
 /// nested in parentheses: `t1, t2` → `t1 CROSS JOIN t2`. Returns `None` when
 /// the text has no top-level comma (single table).
-/// True when the parenthesized table group contains a JOIN at its top level,
-/// i.e. it is a join expression whose parentheses must be preserved.
-fn top_level_join_keyword(inner: &str) -> bool {
+/// True when the parenthesized table group contains one of `keywords` at its
+/// top level (outside quotes, comments and nested parentheses).
+fn top_level_keyword(inner: &str, keywords: &[&str]) -> bool {
     let bytes = inner.as_bytes();
     let mut depth = 0i32;
     let mut i = 0;
@@ -5809,12 +5665,25 @@ fn top_level_join_keyword(inner: &str) -> bool {
             b')' => depth -= 1,
             _ => {}
         }
-        if depth == 0 && (keyword_at(bytes, i, "JOIN") || keyword_at(bytes, i, "STRAIGHT_JOIN")) {
+        if depth == 0 && keywords.iter().any(|kw| keyword_at(bytes, i, kw)) {
             return true;
         }
         i += 1;
     }
     false
+}
+
+/// True when the parenthesized table group contains a JOIN at its top level,
+/// i.e. it is a join expression whose parentheses must be preserved.
+fn top_level_join_keyword(inner: &str) -> bool {
+    top_level_keyword(inner, &["JOIN", "STRAIGHT_JOIN"])
+}
+
+/// True when the parenthesized table group is a parenthesized union query
+/// expression (`((SELECT …) UNION [ALL] (SELECT …))`): its outer parentheses
+/// must stay so the token pass can unwrap the arm parentheses.
+fn top_level_union_keyword(inner: &str) -> bool {
+    top_level_keyword(inner, &["UNION"])
 }
 
 fn cross_join_comma_list(inner: &str) -> Option<String> {
@@ -20820,12 +20689,6 @@ mod paren_from_tests {
     #[test]
     fn unwraps_union_derived_arm_parens() {
         let sql = "select * from ((select 4 as a) union all (select 33 as a)) tmp order by a desc limit 1";
-        let rewritten = rewrite_mysql_union_derived_parens(sql);
-        assert!(
-            rewritten.contains("select 4 as a union all select 33 as a"),
-            "rewrite failed: {rewritten}"
-        );
-        parse_sql(&rewritten).expect("rewritten union derived");
         parse_sql(sql).expect("union derived with arm parens");
         parse_sql("select * from ((select 4 as a) union all (select 33 as a)) as tmp")
             .expect("union derived with AS");
@@ -22561,6 +22424,33 @@ mod token_normalization_tests {
         // Option-like text inside a string literal is not rewritten.
         let stmts =
             parse_sql("SELECT 'ALTER TABLE t MODIFY COLUMN a TINYINT, COMMENT = ''x'''").unwrap();
+        assert_eq!(stmts.len(), 1);
+    }
+
+    #[test]
+    fn mysql_union_derived_parens_normalize_at_token_level() {
+        let stmts =
+            parse_sql("SELECT * FROM ((SELECT 4 AS a) UNION ALL (SELECT 33 AS a)) t").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let table = select.from.as_ref().unwrap();
+        assert_eq!(table.name, "t");
+
+        // A parenthesized union in a JOIN keeps the outer parentheses.
+        let stmts =
+            parse_sql("SELECT * FROM t1 JOIN ((SELECT 1) UNION (SELECT 2)) t2 ON 1").unwrap();
+        assert_eq!(stmts.len(), 1);
+
+        // `UNION DISTINCT` drops the redundant DISTINCT keyword.
+        let stmts = parse_sql("SELECT * FROM ((SELECT 1) UNION DISTINCT (SELECT 2)) t").unwrap();
+        assert_eq!(stmts.len(), 1);
+
+        // String literals inside the arms are untouched.
+        let stmts = parse_sql(
+            "SELECT * FROM ((SELECT '(SELECT 1) UNION (SELECT 2)') UNION ALL (SELECT 2)) t",
+        )
+        .unwrap();
         assert_eq!(stmts.len(), 1);
     }
 

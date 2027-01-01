@@ -4114,6 +4114,102 @@ fn normalize_alter_spec_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan>
     out
 }
 
+/// Unwrap `((SELECT …) UNION [ALL] (SELECT …))` → `(SELECT … UNION [ALL] SELECT …)`
+/// so sqlparser accepts the derived table (TiDB/MySQL allow the parenthesized
+/// form). Comments/spacing between the arm parentheses and the set operator are
+/// dropped with them; arm bodies keep their original tokens and spans.
+fn normalize_mysql_union_derived_parens_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if matches!(tokens[i].token, Token::LParen)
+            && let Some((end, rewritten)) = rewrite_union_derived_tokens(&tokens, i)
+        {
+            out.extend(rewritten);
+            i = end;
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// If the `(` token at `outer_open` opens `((SELECT …) UNION [ALL|DISTINCT]
+/// (SELECT …))`, return the token index after the closing paren and the
+/// rewritten tokens with the arm parentheses removed.
+fn rewrite_union_derived_tokens(
+    tokens: &[TokenWithSpan],
+    outer_open: usize,
+) -> Option<(usize, Vec<TokenWithSpan>)> {
+    let outer_close = matching_token_paren(tokens, outer_open)?;
+    let arm1_open = next_non_trivia_token(tokens, outer_open + 1);
+    if !matches!(tokens.get(arm1_open).map(|t| &t.token), Some(Token::LParen)) {
+        return None;
+    }
+    let arm1_close = matching_token_paren(tokens, arm1_open)?;
+    if arm1_close >= outer_close {
+        return None;
+    }
+    let sel1 = next_non_trivia_token(tokens, arm1_open + 1);
+    if sel1 >= arm1_close || !token_is_unquoted_word(&tokens[sel1].token, "SELECT") {
+        return None;
+    }
+    let union_pos = next_non_trivia_token(tokens, arm1_close + 1);
+    if union_pos >= outer_close || !token_is_unquoted_word(&tokens[union_pos].token, "UNION") {
+        return None;
+    }
+    let after_union = next_non_trivia_token(tokens, union_pos + 1);
+    let (all_pos, next_pos) = if tokens
+        .get(after_union)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "ALL"))
+    {
+        (
+            Some(after_union),
+            next_non_trivia_token(tokens, after_union + 1),
+        )
+    } else if tokens
+        .get(after_union)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "DISTINCT"))
+    {
+        (None, next_non_trivia_token(tokens, after_union + 1))
+    } else {
+        (None, after_union)
+    };
+    if next_pos >= outer_close
+        || !matches!(tokens.get(next_pos).map(|t| &t.token), Some(Token::LParen))
+    {
+        return None;
+    }
+    let arm2_close = matching_token_paren(tokens, next_pos)?;
+    if arm2_close >= outer_close {
+        return None;
+    }
+    let sel2 = next_non_trivia_token(tokens, next_pos + 1);
+    if sel2 >= arm2_close || !token_is_unquoted_word(&tokens[sel2].token, "SELECT") {
+        return None;
+    }
+    if next_non_trivia_token(tokens, arm2_close + 1) != outer_close {
+        return None;
+    }
+    let span = tokens[outer_open].span;
+    let mut rewritten = Vec::with_capacity(outer_close - outer_open + 1);
+    rewritten.push(tokens[outer_open].clone());
+    rewritten.push(space_token(span));
+    rewritten.extend(tokens[arm1_open + 1..arm1_close].iter().cloned());
+    rewritten.push(space_token(span));
+    rewritten.push(tokens[union_pos].clone());
+    if let Some(all_pos) = all_pos {
+        rewritten.push(space_token(span));
+        rewritten.push(tokens[all_pos].clone());
+    }
+    rewritten.push(space_token(span));
+    rewritten.extend(tokens[next_pos + 1..arm2_close].iter().cloned());
+    rewritten.push(space_token(span));
+    rewritten.push(tokens[outer_close].clone());
+    Some((outer_close + 1, rewritten))
+}
+
 /// Parse SQL with the TiDB dialect after normalizing type aliases and
 /// token-level syntax extensions on the token stream.
 /// Output of the tokenized parse pass: the sqlparser statements plus the
@@ -4164,6 +4260,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_qualified_column_names_tokens(tokens);
     let tokens = normalize_foreign_key_expression_columns_tokens(tokens);
     let (tokens, as_of_count) = normalize_as_of_timestamp_tokens(tokens);
+    let tokens = normalize_mysql_union_derived_parens_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;

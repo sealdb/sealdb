@@ -537,3 +537,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `alter_table_mixed_options_normalize_at_token_level` 覆盖混合 `MODIFY COLUMN` + `COMMENT` + `CHARSET`、单项多选项（`DEFAULT`/`CHARACTER SET`/`COLLATE`）、多语句作用域与字符串字面量内不误改。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（159 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_mysql_paren_from`、`extract_begin_as_of` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 55. 修复记录（2027-01-02，AU-025 部分：`((SELECT…) UNION [ALL] (SELECT…))` 派生表 token 级规范化）
+
+- **问题**：`rewrite_mysql_union_derived_parens` 前置文本改写器手写三引号/反引号状态机与 `try_unwrap_union_derived`（基于 `skip_balanced`/`skip_ws_and_comments` 的文本切片）把 `((SELECT …) UNION [ALL|DISTINCT] (SELECT …))` 改写为 `(SELECT … union [all] SELECT …)` 并重拼字符串；其位置必须在 `rewrite_mysql_paren_from` 之前，否则后者会误拆外层派生表括号。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_mysql_union_derived_parens_tokens`，扫描 `(` token 并用 `matching_token_paren`/`next_non_trivia_token` 匹配 `((SELECT …) UNION [ALL|DISTINCT] (SELECT …))` 结构（两侧 arm 首 token 必须为未加引号 `SELECT`，arm2 之后再无非平凡 token 直到外层 `)`），仅移除 arm 冗余括号与操作符两侧注释/空白，arm 原 token 与 Span 保留，`UNION` token 原样复用；`DISTINCT` 丢弃。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_mysql_union_derived_parens`、`try_unwrap_union_derived` 与流水线调用；`rewrite_mysql_paren_from` 在 `FROM`/`JOIN` 括号组判断中新增 `top_level_union_keyword`（把原 `top_level_join_keyword` 抽成 `top_level_keyword(inner, keywords)` 共享），保持联合查询外层括号不被拆掉。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `mysql_union_derived_parens_normalize_at_token_level` 覆盖 `FROM ((SELECT 4 AS a) UNION ALL (SELECT 33 AS a)) t`、`JOIN ((…) UNION (…))`、`UNION DISTINCT` 与字符串字面量不误改；更新既有 `unwraps_union_derived_arm_parens` 直接校验 `parse_sql`。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（160 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_mysql_paren_from`、`extract_begin_as_of` 等）、会话态线程局部广播与 34k 行单体仍 open。
