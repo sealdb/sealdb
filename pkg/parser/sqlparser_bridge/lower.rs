@@ -2,7 +2,8 @@ use super::dialect::{
     ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER, CLUSTERED_MARKER,
     DESC_COL_MARKER, DML_IGNORE_HINT, LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER,
     RENAME_INDEX_MARKER, RENAME_INDEX_SEP, SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA,
-    SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA, SHOW_INDEX_SCHEMA,
+    SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA, SHOW_GRANT_CURRENT_MARKER,
+    SHOW_GRANT_MARKER, SHOW_GRANT_PREFIX, SHOW_GRANT_USING_MARKER, SHOW_INDEX_SCHEMA,
     SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA, SHOW_NEXT_ROW_ID_SCHEMA, SHOW_OPEN_TABLES_SCHEMA,
     SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA,
     SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, cast_charset_type,
@@ -699,7 +700,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // MySQL `FROM (t)` / `FROM (t1, t2)` — sqlparser only allows NestedJoin with JOIN.
     let rewritten = rewrite_mysql_paren_from(&rewritten);
     let rewritten = rewrite_update_comma_join(&rewritten, ctx)?;
-    let rewritten = rewrite_show_grants(&rewritten)?;
     let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
     let (rewritten, prepares) = extract_prepare_from(&rewritten);
     let (rewritten, create_checks) = extract_create_table_checks(&rewritten)?;
@@ -2322,11 +2322,6 @@ fn lower_statement(stmt: &SqlStatement, ctx: &ParseContext) -> Result<Statement>
     }
 }
 
-const SHOW_GRANT_MARKER: &str = "__sealdb_grant__";
-const SHOW_GRANT_CURRENT_MARKER: &str = "__sealdb_grant_current__";
-const SHOW_GRANT_PREFIX: &str = "__sealdb_grant_";
-/// Separates the grant marker from the encoded `USING` role list.
-const SHOW_GRANT_USING_MARKER: &str = "__using__";
 const SHOW_DDL_JOBS_SCHEMA: &str = "__sealdb_ddl_jobs__";
 
 /// `CURRENT_TIME(-1)` / `NOW(2147483647)` etc: MySQL/TiDB reject a negative or
@@ -4735,81 +4730,6 @@ fn decode_show_index(show: &mut ShowStmt) {
     }
 }
 
-/// sqlparser rejects MySQL `SELECT … INTO OUTFILE|DUMPFILE 'path'`. Strip the
-/// clause so parsing succeeds and report whether the lowered statement must
-/// require the `FILE` privilege before executing anything.
-fn rewrite_show_grants(sql: &str) -> Result<String> {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "GRANTS") {
-                let after_grants = skip_ws(bytes, after_show + "GRANTS".len());
-                let (marker, end) = if keyword_at(bytes, after_grants, "FOR") {
-                    let after_for = skip_ws(bytes, after_grants + "FOR".len());
-                    if keyword_at(bytes, after_for, "CURRENT_USER") {
-                        let after_user = after_for + "CURRENT_USER".len();
-                        let after_user = if after_user < bytes.len() && bytes[after_user] == b'(' {
-                            skip_ws(bytes, after_user + 1).max(after_user)
-                                + usize::from(
-                                    skip_ws(bytes, after_user + 1) < bytes.len()
-                                        && bytes[skip_ws(bytes, after_user + 1)] == b')',
-                                )
-                        } else {
-                            after_user
-                        };
-                        (SHOW_GRANT_CURRENT_MARKER.to_string(), after_user)
-                    } else {
-                        let (user, end) = parse_user_identity_bytes(bytes, after_for)?;
-                        (
-                            format!("{SHOW_GRANT_PREFIX}{}@{}__", user.username, user.hostname),
-                            end,
-                        )
-                    }
-                } else {
-                    (SHOW_GRANT_MARKER.to_string(), after_grants)
-                };
-                // `SHOW GRANTS … USING role_list`: carry the roles in the
-                // marker (they are resolved after the SQL parser returns).
-                let mut end = end;
-                let after_grants = skip_ws(bytes, end);
-                let marker = if keyword_at(bytes, after_grants, "USING") {
-                    let mut j = skip_ws(bytes, after_grants + "USING".len());
-                    let mut roles = Vec::new();
-                    loop {
-                        let (role, next) = parse_user_identity_bytes(bytes, j)?;
-                        roles.push(format!(
-                            "{}@{}",
-                            encode_marker_part(&role.username),
-                            encode_marker_part(&role.hostname)
-                        ));
-                        j = skip_ws(bytes, next);
-                        if j < bytes.len() && bytes[j] == b',' {
-                            j = skip_ws(bytes, j + 1);
-                            continue;
-                        }
-                        break;
-                    }
-                    end = j;
-                    format!("{marker}{SHOW_GRANT_USING_MARKER}{}", roles.join(","))
-                } else {
-                    marker
-                };
-                out.push_str("DESC `");
-                out.push_str(&marker);
-                out.push('`');
-                i = end;
-                continue;
-            }
-        }
-        out.push(sql[i..].chars().next().unwrap());
-        i += sql[i..].chars().next().unwrap().len_utf8();
-    }
-    Ok(out)
-}
-
 fn decode_show_grants(show: &mut ShowStmt) {
     let Some(table) = show.table.as_ref() else {
         return;
@@ -4862,21 +4782,6 @@ fn decode_show_grants(show: &mut ShowStmt) {
     }
 }
 
-/// Escape the characters that structure the encoded `USING` role list.
-fn encode_marker_part(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '%' => out.push_str("%25"),
-            '@' => out.push_str("%40"),
-            ',' => out.push_str("%2C"),
-            '`' => out.push_str("%60"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 fn decode_marker_part(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -4896,16 +4801,6 @@ fn decode_marker_part(s: &str) -> String {
         }
     }
     out
-}
-
-fn parse_user_identity_bytes(bytes: &[u8], i: usize) -> Result<(UserIdentity, usize)> {
-    let (user, after_user) = parse_quoted_or_ident(bytes, i)?;
-    let i = skip_ws(bytes, after_user);
-    if i < bytes.len() && bytes[i] == b'@' {
-        let (host, end) = parse_quoted_or_ident(bytes, skip_ws(bytes, i + 1))?;
-        return Ok((UserIdentity::new(user, host), end));
-    }
-    Ok((UserIdentity::new(user, "%"), after_user))
 }
 
 fn parse_quoted_or_ident(bytes: &[u8], i: usize) -> Result<(String, usize)> {
@@ -23553,6 +23448,52 @@ mod token_normalization_tests {
             value.datum,
             Datum::Bytes(b"PRIMARY KEY (a) NONCLUSTERED".to_vec())
         );
+    }
+
+    #[test]
+    fn show_grants_normalizes_at_token_level() {
+        let stmts = parse_sql("SHOW GRANTS FOR 'u'@'%' USING 'r1'@'%', 'r2'@'localhost'").unwrap();
+        let Statement::Show(show) = &stmts[0] else {
+            panic!("expected SHOW");
+        };
+        assert_eq!(show.kind, ShowStmtKind::Grants);
+        let user = show.user.as_ref().expect("user");
+        assert_eq!(user.username, "u");
+        assert_eq!(user.hostname, "%");
+        assert_eq!(show.using_roles.len(), 2);
+        assert_eq!(show.using_roles[0].username, "r1");
+        assert_eq!(show.using_roles[0].hostname, "%");
+        assert_eq!(show.using_roles[1].hostname, "localhost");
+
+        let stmts = parse_sql("SHOW GRANTS").unwrap();
+        let Statement::Show(show) = &stmts[0] else {
+            panic!("expected SHOW");
+        };
+        assert_eq!(show.kind, ShowStmtKind::Grants);
+        assert!(show.user.is_none());
+
+        let stmts = parse_sql("SHOW GRANTS FOR CURRENT_USER()").unwrap();
+        let Statement::Show(show) = &stmts[0] else {
+            panic!("expected SHOW");
+        };
+        let user = show.user.as_ref().expect("user");
+        assert!(user.username.is_empty());
+
+        // Bare user defaults to host `%`; a second statement still rewrites.
+        let stmts = parse_sql("SHOW GRANTS FOR u1; SHOW GRANTS FOR 'u2'@'h' USING `r3`").unwrap();
+        let Statement::Show(show) = &stmts[0] else {
+            panic!("expected SHOW");
+        };
+        let user = show.user.as_ref().expect("user");
+        assert_eq!(user.username, "u1");
+        assert_eq!(user.hostname, "%");
+        let Statement::Show(show) = &stmts[1] else {
+            panic!("expected SHOW");
+        };
+        let user = show.user.as_ref().expect("user");
+        assert_eq!(user.username, "u2");
+        assert_eq!(user.hostname, "h");
+        assert_eq!(show.using_roles[0].username, "r3");
     }
 
     #[test]

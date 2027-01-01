@@ -445,4 +445,14 @@
   - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_primary_key_nonclustered`、废弃的 `skip_index_name` 与流水线调用；`strip_tidb_create_table_options` 的 `GLOBAL` 分支新增 `item_mentions_primary_key` 判定，仅保留 PRIMARY KEY 上的 `CLUSTERED|NONCLUSTERED` 供 token 规范化，其余位置维持原删除行为。
   - 扩展 parser 单测 `token_normalization_tests`：新增 `primary_key_clustered_normalizes_at_token_level` 覆盖表级 `NONCLUSTERED`/`CLUSTERED`、带索引名与反引号首列、列级后缀与普通 `PRIMARY KEY`、字符串字面量不受影响。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（149 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
-- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options`、`rewrite_show_grants` 等）、会话态线程局部广播与 34k 行单体仍 open。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 46. 修复记录（2027-01-02，AU-025 部分：`SHOW GRANTS` token 级规范化）
+
+- **问题**：`rewrite_show_grants` 以字节扫描器在全文任意位置匹配 `SHOW GRANTS [FOR user|CURRENT_USER] [USING role_list]`（包括多语句与字符串/注释中），手写用户名/主机名解析并构造 `DESC \`marker\`` 文本再交给 sqlparser；`SHOW_GRANT_*` 标记与 `encode_marker_part` 位于 `lower.rs`。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_show_grants_tokens`，仅在语句起始（`;` 后重置）识别未加引号 `SHOW GRANTS`；`show_grants_marker_tokens` 解析可选 `FOR CURRENT_USER[()]`、`FOR user[@host]`（主机缺省 `%`）与可选 `USING role[, role]*` 身份列表，将 marker 编码进 `DESC \`marker\`` 的引号标识符 token（保留原关键字 Span）；`parse_user_identity_tokens`/`parse_identity_part_tokens` 在 token 层读取 `'u'@'%'`、`u`、反引号角色等；无法解析身份时保持原 token 交 parser 报错；`SHOW_GRANT_MARKER`/`SHOW_GRANT_CURRENT_MARKER`/`SHOW_GRANT_PREFIX`/`SHOW_GRANT_USING_MARKER` 与 `encode_marker_part` 迁入 `dialect.rs` 共享。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_show_grants`、`parse_user_identity_bytes`、本地 `encode_marker_part` 与常量定义、流水线调用，改为从 `dialect` 导入标记常量；`decode_show_grants` 保持从 `DESC` 标记解码。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `show_grants_normalizes_at_token_level` 覆盖 `FOR 'u'@'%' USING 'r1'@'%', 'r2'@'localhost'`、无参数 `SHOW GRANTS`、`CURRENT_USER()`、裸用户名默认 `%`、多语句批量重写与反引号角色名。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（150 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。

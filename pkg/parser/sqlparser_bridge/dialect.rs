@@ -1827,6 +1827,158 @@ fn normalize_explain_format_tokens(
     (out, formats)
 }
 
+pub(crate) const SHOW_GRANT_MARKER: &str = "__sealdb_grant__";
+pub(crate) const SHOW_GRANT_CURRENT_MARKER: &str = "__sealdb_grant_current__";
+pub(crate) const SHOW_GRANT_PREFIX: &str = "__sealdb_grant_";
+/// Separates the grant marker from the encoded `USING` role list.
+pub(crate) const SHOW_GRANT_USING_MARKER: &str = "__using__";
+
+/// Escape the characters that structure the encoded `USING` role list.
+pub(crate) fn encode_marker_part(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '@' => out.push_str("%40"),
+            ',' => out.push_str("%2C"),
+            '`' => out.push_str("%60"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// `SHOW GRANTS [FOR user|CURRENT_USER] [USING role_list]`: sqlparser has no
+/// grammar for it, so encode the request into a backtick marker on a
+/// `DESC \`marker\`` statement that `decode_show_grants` unpacks.
+fn normalize_show_grants_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut at_statement_start = true;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            if token_is_unquoted_word(&token.token, "SHOW") {
+                let grants = next_non_trivia_token(&tokens, i + 1);
+                if tokens
+                    .get(grants)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "GRANTS"))
+                    && let Some((marker, end)) = show_grants_marker_tokens(&tokens, grants + 1)
+                {
+                    out.push(replacement_word("DESC", token));
+                    out.push(space_token(token.span));
+                    out.push(TokenWithSpan {
+                        token: Token::make_word(&marker, Some('`')),
+                        span: tokens[grants].span,
+                    });
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out
+}
+
+/// Build the `SHOW GRANTS` marker (and the token index after the statement
+/// prefix) from the tokens following `GRANTS`. `None` when an identity cannot
+/// be read, leaving the statement to fail in the parser.
+fn show_grants_marker_tokens(tokens: &[TokenWithSpan], from: usize) -> Option<(String, usize)> {
+    let next = next_non_trivia_token(tokens, from);
+    let (mut marker, mut end) = if tokens
+        .get(next)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "FOR"))
+    {
+        let after_for = next_non_trivia_token(tokens, next + 1);
+        if tokens
+            .get(after_for)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "CURRENT_USER"))
+        {
+            let mut end = after_for + 1;
+            let open = next_non_trivia_token(tokens, after_for + 1);
+            if matches!(tokens.get(open).map(|t| &t.token), Some(Token::LParen)) {
+                let close = next_non_trivia_token(tokens, open + 1);
+                if matches!(tokens.get(close).map(|t| &t.token), Some(Token::RParen)) {
+                    end = close + 1;
+                }
+            }
+            (SHOW_GRANT_CURRENT_MARKER.to_string(), end)
+        } else {
+            let (user, host, after) = parse_user_identity_tokens(tokens, after_for)?;
+            (format!("{SHOW_GRANT_PREFIX}{user}@{host}__"), after)
+        }
+    } else {
+        (SHOW_GRANT_MARKER.to_string(), from)
+    };
+    // `SHOW GRANTS … USING role_list`: carry the roles in the marker (they
+    // are resolved after the SQL parser returns).
+    let using_at = next_non_trivia_token(tokens, end);
+    if tokens
+        .get(using_at)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "USING"))
+    {
+        let mut j = next_non_trivia_token(tokens, using_at + 1);
+        let mut roles = Vec::new();
+        loop {
+            let (user, host, next) = parse_user_identity_tokens(tokens, j)?;
+            roles.push(format!(
+                "{}@{}",
+                encode_marker_part(&user),
+                encode_marker_part(&host)
+            ));
+            j = next_non_trivia_token(tokens, next);
+            if matches!(tokens.get(j).map(|t| &t.token), Some(Token::Comma)) {
+                j = next_non_trivia_token(tokens, j + 1);
+                continue;
+            }
+            break;
+        }
+        end = j;
+        marker = format!("{marker}{SHOW_GRANT_USING_MARKER}{}", roles.join(","));
+    }
+    Some((marker, end))
+}
+
+/// Read `user[@host]` from the token stream. The host defaults to `%`.
+fn parse_user_identity_tokens(
+    tokens: &[TokenWithSpan],
+    from: usize,
+) -> Option<(String, String, usize)> {
+    let first = next_non_trivia_token(tokens, from);
+    let (user, after_user) = parse_identity_part_tokens(tokens, first)?;
+    let at = next_non_trivia_token(tokens, after_user);
+    if matches!(tokens.get(at).map(|t| &t.token), Some(Token::AtSign)) {
+        let host_idx = next_non_trivia_token(tokens, at + 1);
+        let (host, end) = parse_identity_part_tokens(tokens, host_idx)?;
+        return Some((user, host, end));
+    }
+    Some((user, "%".to_string(), after_user))
+}
+
+fn parse_identity_part_tokens(tokens: &[TokenWithSpan], index: usize) -> Option<(String, usize)> {
+    match &tokens.get(index)?.token {
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => {
+            Some((value.clone(), index + 1))
+        }
+        Token::Word(word) => Some((word.value.clone(), index + 1)),
+        _ => None,
+    }
+}
+
 /// TiDB `PRIMARY KEY [CLUSTERED|NONCLUSTERED]` marker: column-level markers
 /// ride on a `COMMENT` column option, table-level markers are spliced in front
 /// of the first key part so lowering recovers the flag from the parsed index.
@@ -2444,6 +2596,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let (tokens, explain_formats) = normalize_explain_format_tokens(tokens);
     let (tokens, drop_global_temporary) = normalize_drop_global_temporary_tokens(tokens);
     let tokens = normalize_primary_key_clustered_tokens(tokens);
+    let tokens = normalize_show_grants_tokens(tokens);
     let tokens = normalize_weight_string_padding_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
