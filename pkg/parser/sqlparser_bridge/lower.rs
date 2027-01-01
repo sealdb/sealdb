@@ -1,4 +1,4 @@
-use super::dialect::{cast_charset_type, dialect};
+use super::dialect::{DML_IGNORE_HINT, cast_charset_type, dialect};
 use crate::ast::ddl::{
     AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, CheckDef, ColumnDef,
     ColumnDefault, ColumnPosition, CreateDatabaseStmt, CreateIndexStmt, CreateSequenceStmt,
@@ -839,7 +839,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // MySQL `FROM (t)` / `FROM (t1, t2)` — sqlparser only allows NestedJoin with JOIN.
     let rewritten = rewrite_mysql_paren_from(&rewritten);
     let rewritten = rewrite_delete_star_targets(&rewritten);
-    let rewritten = rewrite_dml_ignore(&rewritten);
     let rewritten = rewrite_update_comma_join(&rewritten, ctx)?;
     let rewritten = rewrite_show_grants(&rewritten)?;
     let (rewritten, into_outfile) = rewrite_into_outfile(&rewritten);
@@ -19448,9 +19447,6 @@ fn lower_delete(delete: &Delete, ctx: &ParseContext) -> Result<Statement> {
     }))
 }
 
-/// Marker optimizer hint that survives sqlparser for MySQL `UPDATE/DELETE IGNORE`.
-const DML_IGNORE_HINT: &str = "SEALDB_DML_IGNORE";
-
 fn has_dml_ignore_hint(hints: &[sqlparser::ast::OptimizerHint]) -> bool {
     hints
         .iter()
@@ -19556,51 +19552,7 @@ fn top_level_word_position(text: &str, word: &str) -> Option<usize> {
     None
 }
 
-/// sqlparser's MySQL dialect has no `UPDATE IGNORE` / `DELETE IGNORE`; rewrite
-/// the keyword into an optimizer hint the lowering step recovers.
-fn rewrite_dml_ignore(sql: &str) -> String {
-    let chunks = split_top_level_statements(sql);
-    let mut out = String::with_capacity(sql.len() + 32);
-    for (i, chunk) in chunks.iter().enumerate() {
-        if i > 0 {
-            out.push(';');
-        }
-        out.push_str(&rewrite_one_dml_ignore(chunk));
-    }
-    out
-}
-
-fn rewrite_one_dml_ignore(chunk: &str) -> String {
-    let Some((kw, rest)) = take_leading_word(chunk) else {
-        return chunk.to_string();
-    };
-    let kw_upper = kw.to_ascii_uppercase();
-    if kw_upper != "UPDATE" && kw_upper != "DELETE" {
-        return chunk.to_string();
-    }
-    let Some((word, after)) = take_leading_word(rest) else {
-        return chunk.to_string();
-    };
-    if !word.eq_ignore_ascii_case("IGNORE") {
-        return chunk.to_string();
-    }
-    let mut out = String::with_capacity(chunk.len() + 24);
-    out.push_str(kw);
-    out.push_str(rest.split_at(word_start_offset(rest)).0);
-    out.push_str(&format!("/*+ {DML_IGNORE_HINT} */ "));
-    out.push_str(after);
-    out
-}
-
 /// Byte offset where the first word of `text` starts (skips whitespace/comments).
-fn word_start_offset(text: &str) -> usize {
-    text.len() - text.trim_start_matches(is_sql_space).len()
-}
-
-fn is_sql_space(c: char) -> bool {
-    c.is_whitespace()
-}
-
 /// Split into statements on `;` outside quotes and comments.
 /// sqlparser has no grammar for `SET CHARACTER SET <charset>`; capture it into
 /// a dedicated statement and leave a `SET NAMES` placeholder for parsing.
@@ -25276,5 +25228,49 @@ mod drop_tables_tests {
         let stmts = parse_sql("SELECT 1; DROP TABLES t; SELECT 2").unwrap();
         assert_eq!(stmts.len(), 3);
         assert!(matches!(stmts[1], Statement::DropTable(_)));
+    }
+}
+
+#[cfg(test)]
+mod dml_ignore_tests {
+    use super::*;
+
+    #[test]
+    fn update_delete_ignore_parse_structurally() {
+        let stmts = parse_sql("UPDATE IGNORE t SET a = 1 WHERE a = 2").unwrap();
+        let Statement::Update(update) = &stmts[0] else {
+            panic!("expected UPDATE, got {:?}", stmts[0]);
+        };
+        assert!(update.ignore);
+        assert_eq!(update.table.name, "t");
+
+        let stmts = parse_sql("delete ignore from t where a = 1").unwrap();
+        let Statement::Delete(delete) = &stmts[0] else {
+            panic!("expected DELETE, got {:?}", stmts[0]);
+        };
+        assert!(delete.ignore);
+        assert_eq!(delete.table.name, "t");
+
+        // Without IGNORE the flag stays off.
+        let stmts = parse_sql("UPDATE t SET a = 1").unwrap();
+        let Statement::Update(update) = &stmts[0] else {
+            panic!("expected UPDATE");
+        };
+        assert!(!update.ignore);
+
+        // Multi-table `DELETE IGNORE t1, t2 FROM …`.
+        let stmts = parse_sql("DELETE IGNORE t1, t2 FROM t1 JOIN t2 ON t1.a = t2.a").unwrap();
+        let Statement::Delete(delete) = &stmts[0] else {
+            panic!("expected DELETE");
+        };
+        assert!(delete.ignore);
+        assert_eq!(
+            delete
+                .tables
+                .iter()
+                .map(|table| table.name.clone())
+                .collect::<Vec<_>>(),
+            vec!["t1".to_string(), "t2".to_string()]
+        );
     }
 }

@@ -3,8 +3,9 @@ use std::any::TypeId;
 use sqlparser::ast::{
     BeginTransactionKind, BinaryOperator, CastKind, ColumnOption, ContextModifier, DataType,
     DateTimeField, Expr, ExtractSyntax, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, Ident, Interval, ObjectName, ObjectType, Set,
-    SetAssignment, Statement, TransactionModifier, UnaryOperator, Value,
+    FunctionArgumentList, FunctionArguments, Ident, Interval, ObjectName, ObjectType,
+    OptimizerHint, OptimizerHintStyle, Set, SetAssignment, Statement, TransactionModifier,
+    UnaryOperator, Value,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, Precedence};
 use sqlparser::keywords::Keyword;
@@ -49,7 +50,9 @@ use crate::ast::internal;
 ///   `CHARACTER SET`);
 /// - TiDB `NEXT VALUE FOR <sequence>` parsed as the equivalent `nextval`
 ///   function call;
-/// - MySQL/TiDB plural `DROP TABLES …` parsed as `Statement::Drop` of tables.
+/// - MySQL/TiDB plural `DROP TABLES …` parsed as `Statement::Drop` of tables;
+/// - MySQL `UPDATE IGNORE` / `DELETE IGNORE` parsed structurally with a
+///   marker optimizer hint carrying the ignore flag to lowering.
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
@@ -126,6 +129,50 @@ fn parse_tidb_transaction(parser: &mut Parser) -> Option<Result<Statement, Parse
         exception: None,
         has_end_keyword: pessimistic,
     }))
+}
+
+/// Marker optimizer hint carrying MySQL `UPDATE IGNORE` / `DELETE IGNORE` to
+/// lowering.
+pub(crate) const DML_IGNORE_HINT: &str = "SEALDB_DML_IGNORE";
+
+fn dml_ignore_hint() -> OptimizerHint {
+    OptimizerHint {
+        prefix: String::new(),
+        text: DML_IGNORE_HINT.to_string(),
+        style: OptimizerHintStyle::MultiLine,
+    }
+}
+
+/// MySQL `UPDATE IGNORE …` / `DELETE IGNORE …`: sqlparser's DML grammar has
+/// no `IGNORE` modifier, so consume it and carry the flag on the statement's
+/// optimizer hints.
+fn parse_tidb_dml_ignore(parser: &mut Parser) -> Option<Result<Statement, ParserError>> {
+    let is_update = peek_unquoted_word_is(parser, "UPDATE");
+    let is_delete = !is_update && peek_unquoted_word_is(parser, "DELETE");
+    if !(is_update || is_delete) || !peek_nth_unquoted_word_is(parser, 1, "IGNORE") {
+        return None;
+    }
+    let token = parser.next_token();
+    parser.next_token(); // IGNORE
+    if is_update {
+        match parser.parse_update(token) {
+            Ok(Statement::Update(mut update)) => {
+                update.optimizer_hints.insert(0, dml_ignore_hint());
+                Some(Ok(Statement::Update(update)))
+            }
+            Ok(other) => Some(Ok(other)),
+            Err(err) => Some(Err(err)),
+        }
+    } else {
+        match parser.parse_delete(token) {
+            Ok(Statement::Delete(mut delete)) => {
+                delete.optimizer_hints.insert(0, dml_ignore_hint());
+                Some(Ok(Statement::Delete(delete)))
+            }
+            Ok(other) => Some(Ok(other)),
+            Err(err) => Some(Err(err)),
+        }
+    }
 }
 
 /// MySQL/TiDB accept the plural object keyword `DROP TABLES …`. Parse it as
@@ -836,6 +883,9 @@ impl Dialect for TiDBDialect {
             return Some(statement);
         }
         if let Some(statement) = parse_tidb_drop_tables(parser) {
+            return Some(statement);
+        }
+        if let Some(statement) = parse_tidb_dml_ignore(parser) {
             return Some(statement);
         }
         self.mysql.parse_statement(parser)

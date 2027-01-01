@@ -273,3 +273,13 @@
   - 新增 parser 单测 `drop_tables_tests`，覆盖 `DROP TABLES IF EXISTS t1, t2` / `drop tables t` 与 `DROP TABLE` lowering 完全一致，以及多语句场景下的识别。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（124 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 28. 修复记录（2027-01-01，AU-025 部分：`UPDATE/DELETE IGNORE` 结构化解析）
+
+- **问题**：MySQL/TiDB 的 `UPDATE IGNORE …` / `DELETE IGNORE …` 修饰符不在 sqlparser DML 文法内，桥接通过 `rewrite_dml_ignore` + `rewrite_one_dml_ignore` 按语句切分、取前导词并把 `IGNORE` 替换成优化器提示注释 `/*+ SEALDB_DML_IGNORE */`，每条 SQL 多一次顶层语句切分扫描与文本分配。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect::parse_statement` 在语句起始未加引号 `UPDATE`/`DELETE` 且下一 token 为未加引号 `IGNORE` 时，消费两个 token 并直接调用 `Parser::parse_update` / `Parser::parse_delete` 解析剩余语句，再把结构化 `OptimizerHint` 标记插入 `optimizer_hints` 头部（`DML_IGNORE_HINT` 定义提升为 `pub(crate)`）；lowering 仍由 `has_dml_ignore_hint` 读取为 `UpdateStmt.ignore` / `DeleteStmt.ignore`。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_dml_ignore`、`rewrite_one_dml_ignore`、`word_start_offset`、`is_sql_space` 及 `parse_sql` 流水线调用。
+  - 新增 parser 单测 `dml_ignore_tests`，覆盖 `UPDATE IGNORE`、`DELETE IGNORE`、无 `IGNORE` 时标志为 false 以及多表 `DELETE IGNORE t1, t2 FROM …`。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（125 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
