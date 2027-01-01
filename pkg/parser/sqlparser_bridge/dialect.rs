@@ -1979,6 +1979,220 @@ fn parse_identity_part_tokens(tokens: &[TokenWithSpan], index: usize) -> Option<
     }
 }
 
+/// `COMMENT "text"`: without `ANSI_QUOTES` MySQL reads `"text"` as a string,
+/// while sqlparser's column/index/table option only takes a single-quoted
+/// literal. Both quote styles are already distinct tokens, so only the literal
+/// following an unquoted `COMMENT` is rewritten.
+fn normalize_comment_double_quotes_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = tokens;
+    let mut i = 0usize;
+    while i < out.len() {
+        if token_is_unquoted_word(&out[i].token, "COMMENT") {
+            let next = next_non_trivia_token(&out, i + 1);
+            let value = match out.get(next).map(|t| &t.token) {
+                Some(Token::DoubleQuotedString(value)) => Some(value.clone()),
+                _ => None,
+            };
+            if let Some(value) = value {
+                let span = out[next].span;
+                out[next] = TokenWithSpan {
+                    token: Token::SingleQuotedString(value),
+                    span,
+                };
+                i = next + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Leading marker of an ENUM/SET member rewritten from a binary literal
+/// (`0xBAEC`, `b'101'`). The member's quoted literal holds the raw bytes as
+/// Latin-1 characters; `ddl` decodes them from the column charset to UTF-8
+/// (TiDB `decodeEnumSetBinaryLiteralToUTF8`) and drops the marker. The marker
+/// is private-use and cannot collide with a byte (all bytes are ≤ `U+00FF`).
+pub const BINARY_ELEM_MARKER: char = '\u{E000}';
+
+/// `ENUM("a", "b")` / `SET(b'101', 0x61)`: MySQL accepts double-quoted string
+/// members and bit/hex literals as byte sequences, while sqlparser's type
+/// grammar only takes string literals there.
+fn normalize_enum_set_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if token_is_unquoted_word(&token.token, "ENUM")
+            || token_is_unquoted_word(&token.token, "SET")
+        {
+            let open = next_non_trivia_token(&tokens, i + 1);
+            if matches!(tokens.get(open).map(|t| &t.token), Some(Token::LParen))
+                && let Some(close) = matching_token_paren(&tokens, open)
+            {
+                out.extend(tokens[i..=open].iter().cloned());
+                out.extend(rewrite_enum_set_member_tokens(&tokens[open + 1..close]));
+                out.push(tokens[close].clone());
+                i = close + 1;
+                continue;
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out
+}
+
+fn rewrite_enum_set_member_tokens(tokens: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        match &token.token {
+            Token::DoubleQuotedString(value) => {
+                out.push(TokenWithSpan {
+                    token: Token::SingleQuotedString(value.clone()),
+                    span: token.span,
+                });
+                i += 1;
+            }
+            Token::SingleQuotedByteStringLiteral(bits)
+            | Token::DoubleQuotedByteStringLiteral(bits) => {
+                if let Some(literal) = bit_literal_member(bits) {
+                    out.push(TokenWithSpan {
+                        token: Token::SingleQuotedString(literal),
+                        span: token.span,
+                    });
+                } else {
+                    out.push(token.clone());
+                }
+                i += 1;
+            }
+            Token::HexStringLiteral(hex) => {
+                let width = token
+                    .span
+                    .end
+                    .column
+                    .saturating_sub(token.span.start.column);
+                let zero_x_prefixed = width == hex.chars().count() as u64 + 2;
+                let attached_ident = zero_x_prefixed
+                    && tokens.get(i + 1).is_some_and(|next| {
+                        token_is_attached(token, next)
+                            && matches!(next.token, Token::Word(_) | Token::Number(..))
+                    });
+                if !attached_ident && let Some(literal) = hex_literal_member(hex) {
+                    out.push(TokenWithSpan {
+                        token: Token::SingleQuotedString(literal),
+                        span: token.span,
+                    });
+                } else {
+                    out.push(token.clone());
+                }
+                i += 1;
+            }
+            // `0b101` / `0X61` tokenize as a single numeric-prefixed word.
+            Token::Word(word) if word.quote_style.is_none() => {
+                let literal = zero_prefixed_text(&word.value);
+                match literal {
+                    Some(literal) => out.push(TokenWithSpan {
+                        token: Token::SingleQuotedString(literal),
+                        span: token.span,
+                    }),
+                    None => out.push(token.clone()),
+                }
+                i += 1;
+            }
+            _ => {
+                out.push(token.clone());
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Whether `next` begins exactly where `token` ends (no whitespace between).
+fn token_is_attached(token: &TokenWithSpan, next: &TokenWithSpan) -> bool {
+    token.span.end.line == next.span.start.line && token.span.end.column == next.span.start.column
+}
+
+fn zero_prefixed_text(word: &str) -> Option<String> {
+    let bytes = word.as_bytes();
+    if bytes.first() != Some(&b'0') {
+        return None;
+    }
+    let rest = word.get(2..)?;
+    match bytes.get(1)? {
+        b'b' | b'B' if !rest.is_empty() => bit_literal_member(rest),
+        b'x' | b'X' if !rest.is_empty() => hex_literal_member(rest),
+        _ => None,
+    }
+}
+
+fn bit_literal_member(bits: &str) -> Option<String> {
+    if bits.is_empty() || !bits.bytes().all(|b| b == b'0' || b == b'1') {
+        return None;
+    }
+    bit_member_bytes(bits)
+}
+
+fn hex_literal_member(hex: &str) -> Option<String> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    hex_member_bytes(hex)
+}
+
+/// `b'10101'` → a quoted literal of the binary bytes, prefixed with
+/// [`BINARY_ELEM_MARKER`].
+fn bit_member_bytes(bits: &str) -> Option<String> {
+    let bit_len = bits.len();
+    let byte_len = bit_len.div_ceil(8).max(1);
+    if byte_len > 16 {
+        return None;
+    }
+    let mut value: u128 = 0;
+    for bit in bits.bytes() {
+        value = (value << 1) | u128::from(bit == b'1');
+    }
+    Some(binary_member_literal(value, byte_len))
+}
+
+/// `0x61` / `X'61'` → a quoted literal of the hex digits' bytes, prefixed with
+/// [`BINARY_ELEM_MARKER`].
+fn hex_member_bytes(hex: &str) -> Option<String> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes: Vec<u8> = hex
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let text = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(text, 16).ok()
+        })
+        .collect::<Option<_>>()?;
+    let mut out = String::with_capacity(bytes.len() + 1);
+    out.push(BINARY_ELEM_MARKER);
+    for byte in bytes {
+        out.push(byte as char);
+    }
+    Some(out)
+}
+
+fn binary_member_literal(value: u128, byte_len: usize) -> String {
+    let mut out = String::with_capacity(byte_len + 1);
+    out.push(BINARY_ELEM_MARKER);
+    for index in (0..byte_len).rev() {
+        let byte = (value >> (index * 8)) as u8;
+        out.push(byte as char);
+    }
+    out
+}
+
 /// Marker comment for TiDB hypothetical indexes (`CREATE INDEX … TYPE HYPO`).
 pub(crate) const HYPO_INDEX_MARKER: &str = "sealdb_hypo_index";
 
@@ -2829,6 +3043,8 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_show_grants_tokens(tokens);
     let tokens = normalize_weight_string_padding_tokens(tokens);
     let tokens = normalize_hypo_ddl_tokens(tokens);
+    let tokens = normalize_comment_double_quotes_tokens(tokens);
+    let tokens = normalize_enum_set_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;

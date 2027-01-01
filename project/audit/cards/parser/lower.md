@@ -466,3 +466,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `hypo_ddl_normalizes_at_token_level` 覆盖 `CREATE INDEX`/`CREATE UNIQUE INDEX` `TYPE HYPO`、`DROP HYPO INDEX`、`ALTER TABLE [db.]t SET HYPO TIFLASH REPLICA 0|1`、越界计数（256）不改写、多语句独立重写与字符串字面量不受影响。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（151 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 48. 修复记录（2027-01-02，AU-025 部分：`COMMENT "…"` 与 `ENUM/SET` 成员 token 级规范化）
+
+- **问题**：`rewrite_comment_double_quotes` 与 `rewrite_enum_set_double_quotes` 以逐字节扫描器处理引号状态机，`rewrite_enum_set_bit_members` 又在拼回的文本上再扫一遍 `b'101'`/`0b101`/`0x61`/`X'61'` 并手工转义引号/反斜杠；三者串联且对 `"` 成员丢失反斜杠转义语义（`COMMENT "a\"b"`）、把 `0X61` 误当普通词处理，`BINARY_ELEM_MARKER` 与辅助函数位于 `lower.rs`。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_comment_double_quotes_tokens`（未加引号 `COMMENT` 后紧随的 `DoubleQuotedString` token 改为 `SingleQuotedString`，保留 Span）与 `normalize_enum_set_tokens`（语句内未加引号 `ENUM`/`SET` 后 `(` 匹配区间内：`DoubleQuotedString` 改 `SingleQuotedString`；`b'101'`/`b"101"`/`X'61'`/`0x61` 转小写字节序列字面量（`BINARY_ELEM_MARKER` 前缀）；TiDB 方言下 `0b101`/`0X61` 作为数字前缀 `Word` token 解析并转换；`0x` 前缀 token 后紧贴标识符时不改写以保持原文本错误行为；单引号成员保持原样）；`BINARY_ELEM_MARKER`、`bit_member_bytes`、`hex_member_bytes` 迁入 `dialect.rs`（`lower.rs` 以 `pub use` 保持导出路径）。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_comment_double_quotes`、`rewrite_enum_set_double_quotes`、`rewrite_enum_set_bit_members`、`rewrite_bit_literal_members`、`enum_member_paren`、`bit_member_bytes`、`hex_member_bytes` 与本地 `BINARY_ELEM_MARKER` 定义及流水线调用，并移除孤立注释。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `comment_double_quotes_normalize_at_token_level` 与 `enum_set_members_normalize_at_token_level` 覆盖 `COMMENT` 列/索引/表选项与内含单引号、`ENUM`/`SET` 双引号成员、`b'…'`/`b"…"`/`0b…`/`0X…`/`X'…'`/`0x…` 字节序列等价、单引号成员内嵌双引号与字符串字面量不受影响。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（153 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。

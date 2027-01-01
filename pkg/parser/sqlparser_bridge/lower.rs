@@ -1,3 +1,4 @@
+pub use super::dialect::BINARY_ELEM_MARKER;
 use super::dialect::{
     ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER, CLUSTERED_MARKER,
     DESC_COL_MARKER, DML_IGNORE_HINT, HYPO_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP,
@@ -667,15 +668,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     validate_temporal_precision_calls(&rewritten)?;
     // TiDB `db.table.column` column names in CREATE TABLE / ALTER … MODIFY.
     let rewritten = rewrite_qualified_column_names(&rewritten);
-    // `ENUM("a", "b")` / `SET("a", "b")`: double-quoted members are MySQL
-    // string literals, but sqlparser only accepts single quotes there.
-    let rewritten = rewrite_enum_set_double_quotes(&rewritten);
-    // `ENUM(b'10101')`: a bit literal member is its binary byte sequence;
-    // sqlparser's type grammar only takes string literals there.
-    let rewritten = rewrite_enum_set_bit_members(&rewritten);
-    // `COMMENT "text"`: MySQL (without ANSI_QUOTES) accepts a double-quoted
-    // string where sqlparser's column option only takes single quotes.
-    let rewritten = rewrite_comment_double_quotes(&rewritten);
     // Expand TiDB `/*T![auto_rand] AUTO_RANDOM … */` comments into bare column
     // options; `TiDBDialect::parse_column_option` parses them structurally.
     let rewritten = expand_tidb_auto_random_comments(&rewritten);
@@ -2419,260 +2411,9 @@ fn validate_temporal_precision_calls(sql: &str) -> Result<()> {
     Ok(())
 }
 
-/// MySQL column option `a varchar(255) CHARSET gbk` → `CHARACTER SET gbk`
-/// (sqlparser's column option spelling). A table option keeps its `=` form.
 /// Identifier byte, used to tell a type keyword from part of a longer word.
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-}
-
-/// Rewrite `enum(b'10101')` / `set(0b101)` members: TiDB treats the bit
-/// literal as its binary byte sequence (a raw string), while sqlparser's type
-/// grammar only accepts string literals inside the member list.
-fn rewrite_enum_set_bit_members(sql: &str) -> String {
-    let lower = sql.to_ascii_lowercase();
-    if !lower.contains("enum(") && !lower.contains("set(") {
-        return sql.to_string();
-    }
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'\'' | b'"' | b'`') {
-            let quote = bytes[i];
-            out.push(quote as char);
-            i += 1;
-            while i < bytes.len() {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                if ch == quote as char {
-                    break;
-                }
-            }
-            continue;
-        }
-        let kind_len = if (bytes[i] == b'e' || bytes[i] == b'E')
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
-            && lower[i..].starts_with("enum")
-        {
-            4
-        } else if (bytes[i] == b's' || bytes[i] == b'S')
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
-            && lower[i..].starts_with("set")
-        {
-            3
-        } else {
-            0
-        };
-        if kind_len > 0 {
-            let mut open = i + kind_len;
-            while open < bytes.len() && bytes[open].is_ascii_whitespace() {
-                open += 1;
-            }
-            if open < bytes.len()
-                && bytes[open] == b'('
-                && !is_ident_char(bytes.get(i + kind_len).copied().unwrap_or(b' '))
-                && let Some(close) = enum_member_paren(bytes, open)
-            {
-                out.push_str(&sql[i..=open]);
-                out.push_str(&rewrite_bit_literal_members(&sql[open + 1..close]));
-                out.push(')');
-                i = close + 1;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Index of the `)` matching the `(` at `open`, skipping quoted literals.
-fn enum_member_paren(bytes: &[u8], open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut i = open;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' | b'"' | b'`' => {
-                let quote = bytes[i];
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' && quote != b'`' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == quote {
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Rewrite the bit literals (`b'10101'`, `0b101`) inside an ENUM/SET member
-/// list to the string literal holding their binary bytes.
-fn rewrite_bit_literal_members(list: &str) -> String {
-    let bytes = list.as_bytes();
-    let mut out = String::with_capacity(list.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'\'' | b'"' | b'`') {
-            let quote = bytes[i];
-            out.push(quote as char);
-            i += 1;
-            while i < bytes.len() {
-                let ch = list[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                if ch == quote as char {
-                    break;
-                }
-            }
-            continue;
-        }
-        let ident_before = i > 0 && is_ident_char(bytes[i - 1]);
-        if !ident_before
-            && (bytes[i] == b'b' || bytes[i] == b'B')
-            && bytes.get(i + 1) == Some(&b'\'')
-        {
-            let start = i + 2;
-            let mut end = start;
-            while end < bytes.len() && (bytes[end] == b'0' || bytes[end] == b'1') {
-                end += 1;
-            }
-            if end > start
-                && bytes.get(end) == Some(&b'\'')
-                && let Some(literal) = bit_member_bytes(&list[start..end])
-            {
-                out.push_str(&literal);
-                i = end + 1;
-                continue;
-            }
-        }
-        if !ident_before && bytes[i] == b'0' && matches!(bytes.get(i + 1), Some(b'b') | Some(b'B'))
-        {
-            let start = i + 2;
-            let mut end = start;
-            while end < bytes.len() && (bytes[end] == b'0' || bytes[end] == b'1') {
-                end += 1;
-            }
-            if end > start
-                && !is_ident_char(bytes.get(end).copied().unwrap_or(b' '))
-                && let Some(literal) = bit_member_bytes(&list[start..end])
-            {
-                out.push_str(&literal);
-                i = end;
-                continue;
-            }
-        }
-        // `0x61` / `X'61'`: TiDB treats a hex literal member as its byte
-        // sequence, the same as a bit literal.
-        if !ident_before && bytes[i] == b'0' && matches!(bytes.get(i + 1), Some(b'x') | Some(b'X'))
-        {
-            let start = i + 2;
-            let mut end = start;
-            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
-                end += 1;
-            }
-            if end > start
-                && !is_ident_char(bytes.get(end).copied().unwrap_or(b' '))
-                && let Some(literal) = hex_member_bytes(&list[start..end])
-            {
-                out.push_str(&literal);
-                i = end;
-                continue;
-            }
-        }
-        if !ident_before
-            && (bytes[i] == b'x' || bytes[i] == b'X')
-            && bytes.get(i + 1) == Some(&b'\'')
-        {
-            let start = i + 2;
-            let mut end = start;
-            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
-                end += 1;
-            }
-            if end > start
-                && bytes.get(end) == Some(&b'\'')
-                && let Some(literal) = hex_member_bytes(&list[start..end])
-            {
-                out.push_str(&literal);
-                i = end + 1;
-                continue;
-            }
-        }
-        let ch = list[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Leading marker of an ENUM/SET member rewritten from a binary literal
-/// (`0xBAEC`, `b'101'`). The member's quoted literal holds the raw bytes as
-/// Latin-1 characters; `ddl` decodes them from the column charset to UTF-8
-/// (TiDB `decodeEnumSetBinaryLiteralToUTF8`) and drops the marker. The marker
-/// is private-use and cannot collide with a byte (all bytes are ≤ `U+00FF`).
-pub const BINARY_ELEM_MARKER: char = '\u{E000}';
-
-/// `b'10101'` → `'\x15'` spelled as a quoted literal of the byte characters.
-fn bit_member_bytes(bits: &str) -> Option<String> {
-    let bit_len = bits.len();
-    let byte_len = bit_len.div_ceil(8).max(1);
-    if byte_len > 16 {
-        return None;
-    }
-    let mut value: u128 = 0;
-    for bit in bits.bytes() {
-        value = (value << 1) | u128::from(bit == b'1');
-    }
-    let mut out = String::from("'");
-    out.push(BINARY_ELEM_MARKER);
-    for index in (0..byte_len).rev() {
-        let byte = (value >> (index * 8)) as u8;
-        match byte {
-            b'\'' => out.push_str("''"),
-            b'\\' => out.push_str("\\\\"),
-            _ => out.push(byte as char),
-        }
-    }
-    out.push('\'');
-    Some(out)
-}
-
-/// `0x61` / `X'61'` → a quoted literal holding the hex digits' bytes.
-fn hex_member_bytes(hex: &str) -> Option<String> {
-    if !hex.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = String::from("'");
-    out.push(BINARY_ELEM_MARKER);
-    let digits = hex.as_bytes();
-    for pair in digits.chunks(2) {
-        let text = std::str::from_utf8(pair).ok()?;
-        let byte = u8::from_str_radix(text, 16).ok()?;
-        match byte {
-            b'\'' => out.push_str("''"),
-            b'\\' => out.push_str("\\\\"),
-            _ => out.push(byte as char),
-        }
-    }
-    out.push('\'');
-    Some(out)
 }
 
 /// Rewrite table options mixed into an `ALTER TABLE` spec list
@@ -2793,191 +2534,6 @@ fn split_table_token(s: &str) -> Option<(&str, &str)> {
         break;
     }
     Some((&s[..i], &s[i..]))
-}
-
-/// Rewrite `COMMENT "text"` to a single-quoted literal: Without `ANSI_QUOTES`
-/// MySQL reads `"text"` as a string, while sqlparser's column option only
-/// accepts `'text'`.
-fn rewrite_comment_double_quotes(sql: &str) -> String {
-    if !sql.contains('"') {
-        return sql.to_string();
-    }
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        // Copy quoted literals/identifiers verbatim so their contents are safe.
-        if bytes[i] == b'\'' || bytes[i] == b'`' {
-            let quote = bytes[i];
-            out.push(quote as char);
-            i += 1;
-            while i < bytes.len() {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                if ch == quote as char {
-                    break;
-                }
-            }
-            continue;
-        }
-        if bytes[i] == b'"' {
-            // An unconverted double-quoted token outside COMMENT: copy as is.
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                let ch = sql[i..].chars().next().unwrap();
-                i += ch.len_utf8();
-                if ch == '"' {
-                    break;
-                }
-            }
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        if (bytes[i] == b'c' || bytes[i] == b'C')
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
-            && sql
-                .get(i..i + 7)
-                .is_some_and(|s| s.eq_ignore_ascii_case("comment"))
-            && !is_ident_char(bytes.get(i + 7).copied().unwrap_or(b' '))
-        {
-            let mut j = i + 7;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'"' {
-                out.push_str(&sql[i..j]);
-                out.push('\'');
-                j += 1;
-                while j < bytes.len() {
-                    let ch = sql[j..].chars().next().unwrap();
-                    j += ch.len_utf8();
-                    if ch == '"' {
-                        break;
-                    }
-                    if ch == '\'' {
-                        out.push('\'');
-                    }
-                    out.push(ch);
-                }
-                out.push('\'');
-                i = j;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Rewrite `ENUM("a", "b")` / `SET("a", "b")` members to single-quoted
-/// literals. Outside `ANSI_QUOTES`, MySQL reads `"…"` as a string, while
-/// sqlparser's type grammar only accepts `'…'`.
-fn rewrite_enum_set_double_quotes(sql: &str) -> String {
-    if !sql.contains('"') {
-        return sql.to_string();
-    }
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        // Copy quoted literals verbatim so their contents are never touched.
-        if bytes[i] == b'\'' || bytes[i] == b'`' {
-            let quote = bytes[i];
-            out.push(quote as char);
-            i += 1;
-            while i < bytes.len() {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                if ch == quote as char {
-                    break;
-                }
-            }
-            continue;
-        }
-        if (bytes[i] == b'e' || bytes[i] == b'E' || bytes[i] == b's' || bytes[i] == b'S')
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
-            && sql[i..].len() >= 3
-        {
-            let rest = sql[i..].to_ascii_lowercase();
-            let kind_len = if rest.starts_with("enum") {
-                4
-            } else if rest.starts_with("set") {
-                3
-            } else {
-                0
-            };
-            let after = i + kind_len;
-            if kind_len > 0
-                && after < bytes.len()
-                && !is_ident_char(bytes.get(after).copied().unwrap_or(b' '))
-            {
-                // Only a parenthesised member list is a type declaration.
-                let mut j = after;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'(' {
-                    out.push_str(&sql[i..j + 1]);
-                    j += 1;
-                    let mut depth = 1usize;
-                    while j < bytes.len() && depth > 0 {
-                        let c = bytes[j];
-                        if c == b'(' {
-                            depth += 1;
-                            out.push('(');
-                            j += 1;
-                        } else if c == b')' {
-                            depth -= 1;
-                            out.push(')');
-                            j += 1;
-                        } else if c == b'\'' {
-                            // A single-quoted member is already valid; copy it
-                            // verbatim (`'{"k1": "value"}'` keeps its quotes).
-                            out.push('\'');
-                            j += 1;
-                            while j < bytes.len() {
-                                let ch = sql[j..].chars().next().unwrap();
-                                out.push(ch);
-                                j += ch.len_utf8();
-                                if ch == '\'' {
-                                    if bytes.get(j) == Some(&b'\'') {
-                                        out.push('\'');
-                                        j += 1;
-                                        continue;
-                                    }
-                                    break;
-                                }
-                            }
-                        } else if c == b'"' {
-                            // `""` inside a double-quoted member is an escaped quote.
-                            if bytes.get(j + 1) == Some(&b'"') {
-                                out.push_str("''");
-                                j += 2;
-                            } else {
-                                out.push('\'');
-                                j += 1;
-                            }
-                        } else {
-                            let ch = sql[j..].chars().next().unwrap();
-                            out.push(ch);
-                            j += ch.len_utf8();
-                        }
-                    }
-                    i = j;
-                    continue;
-                }
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 /// Private separator joining the parts of a `[db.]table.column` name written in
@@ -23346,6 +22902,92 @@ mod token_normalization_tests {
             value.datum,
             Datum::Bytes(b"PRIMARY KEY (a) NONCLUSTERED".to_vec())
         );
+    }
+
+    #[test]
+    fn comment_double_quotes_normalize_at_token_level() {
+        let stmts = parse_sql("CREATE TABLE t (a INT COMMENT \"hello 'world'\")").unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(create.cols[0].comment.as_deref(), Some("hello 'world'"));
+
+        let stmts =
+            parse_sql("CREATE TABLE t (a INT, INDEX idx (a) COMMENT \"idx\") COMMENT \"tbl\"")
+                .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(create.comment.as_deref(), Some("tbl"));
+        assert_eq!(create.indices[0].comment.as_deref(), Some("idx"));
+
+        // A literal holding the keyword is not rewritten.
+        let stmts = parse_sql("SELECT 'COMMENT \"x\"'").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"COMMENT \"x\"".to_vec()));
+    }
+
+    #[test]
+    fn enum_set_members_normalize_at_token_level() {
+        let stmts =
+            parse_sql("CREATE TABLE t (a ENUM(\"a\", \"b\"), b SET(\"x\", \"y\"))").unwrap();
+        let Statement::CreateTable(double) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        let stmts = parse_sql("CREATE TABLE t (a ENUM('a', 'b'), b SET('x', 'y'))").unwrap();
+        let Statement::CreateTable(single) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(double.cols[0].type_name, single.cols[0].type_name);
+        assert_eq!(double.cols[1].type_name, single.cols[1].type_name);
+
+        for (bit, hex) in [
+            (
+                "CREATE TABLE t (a ENUM(b'10101'))",
+                "CREATE TABLE t (a ENUM(X'15'))",
+            ),
+            (
+                "CREATE TABLE t (a ENUM(0b101))",
+                "CREATE TABLE t (a ENUM(0x05))",
+            ),
+            (
+                "CREATE TABLE t (a ENUM(0X61))",
+                "CREATE TABLE t (a ENUM(X'61'))",
+            ),
+            (
+                "CREATE TABLE t (a SET(b\"101\"))",
+                "CREATE TABLE t (a SET(X'05'))",
+            ),
+        ] {
+            let lhs = parse_sql(bit).unwrap();
+            let rhs = parse_sql(hex).unwrap();
+            let (Statement::CreateTable(l), Statement::CreateTable(r)) = (&lhs[0], &rhs[0]) else {
+                panic!("expected CREATE TABLE");
+            };
+            assert_eq!(l.cols[0].type_name, r.cols[0].type_name, "{bit}");
+        }
+
+        // A single-quoted member keeps embedded double quotes.
+        let stmts = parse_sql(r#"CREATE TABLE t (a ENUM('"q"'))"#).unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert!(create.cols[0].type_name.contains("\"q\""));
+
+        // Members are only rewritten inside ENUM/SET lists.
+        let stmts = parse_sql("SELECT 'ENUM(\"a\")'").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"ENUM(\"a\")".to_vec()));
     }
 
     #[test]
