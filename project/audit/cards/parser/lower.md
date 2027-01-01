@@ -547,3 +547,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `mysql_union_derived_parens_normalize_at_token_level` 覆盖 `FROM ((SELECT 4 AS a) UNION ALL (SELECT 33 AS a)) t`、`JOIN ((…) UNION (…))`、`UNION DISTINCT` 与字符串字面量不误改；更新既有 `unwraps_union_derived_arm_parens` 直接校验 `parse_sql`。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（160 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_mysql_paren_from`、`extract_begin_as_of` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 56. 修复记录（2027-01-02，AU-025 部分：`WITH [CASCADED|LOCAL] CHECK OPTION` token 级规范化）
+
+- **问题**：`extract_view_check_option`/`strip_view_check_option` 两个前置文本改写器在原始文本上扫描 `CREATE ... VIEW` 语句（未处理引号/注释，`VIEW` 匹配可能命中字符串内文本），再对整条语句做大小写不敏感的后缀 `ends_with` 裁剪并重建文本，按语句序把 `Option<String>` 列表返回给 lowering。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_view_check_option_tokens`，按 `;` 分段在语句起始识别 `CREATE`，语句切片内出现未加引号 `VIEW` 即视为 `CREATE VIEW`（每个 `CREATE VIEW` 语句都追加一条结果，保持与 lowering 的顺序对齐）；`trailing_view_check_option` 用 token 反查尾部 `WITH [CASCADED|LOCAL] CHECK OPTION`（裸 `WITH CHECK OPTION` 记为 `CASCADED`），`strip_view_check_option_tokens` 删除该后缀 token 及前置空白（字符串/注释由 tokenizer 区分，注释后缀不匹配、交由 parser 报错）；`ParsedStatements` 增加 `view_check_options` 字段。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `extract_view_check_option`、`strip_view_check_option` 与流水线调用，lowering 改用 `parsed.view_check_options`。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `view_check_option_normalizes_at_token_level` 覆盖 `LOCAL`、裸 `WITH CHECK OPTION`、多语句混合（有/无选项对齐）及字符串字面量内文本不误判。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（161 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_mysql_paren_from`、`extract_begin_as_of` 等）、会话态线程局部广播与 34k 行单体仍 open。

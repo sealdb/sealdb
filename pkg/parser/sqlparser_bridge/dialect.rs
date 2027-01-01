@@ -4210,6 +4210,116 @@ fn rewrite_union_derived_tokens(
     Some((outer_close + 1, rewritten))
 }
 
+/// Strip MySQL `WITH [CASCADED|LOCAL] CHECK OPTION` from the end of each
+/// `CREATE ... VIEW` statement and record the option (`CASCADED` when omitted),
+/// one entry per CREATE VIEW statement in statement order. sqlparser comments
+/// on the clause but does not capture it.
+fn normalize_view_check_option_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, Vec<Option<String>>) {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut opts = Vec::new();
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            out.push(token.clone());
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            if token_is_unquoted_word(&token.token, "CREATE") {
+                let stmt_end = tokens[i..]
+                    .iter()
+                    .position(|t| matches!(t.token, Token::SemiColon))
+                    .map_or(tokens.len(), |rel| i + rel);
+                if let Some((cut, opt)) = strip_view_check_option_tokens(&tokens[i..stmt_end]) {
+                    out.extend(tokens[i..i + cut].iter().cloned());
+                    opts.push(opt);
+                    i = stmt_end;
+                    continue;
+                }
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    (out, opts)
+}
+
+/// For a `CREATE ... VIEW` statement slice, return the token index where the
+/// body ends (the stripped suffix start when a check option is present, or the
+/// slice length otherwise) plus the recorded option. Returns `None` when the
+/// statement is not a CREATE VIEW.
+fn strip_view_check_option_tokens(stmt: &[TokenWithSpan]) -> Option<(usize, Option<String>)> {
+    let view_seen = stmt.iter().any(|token| {
+        !matches!(token.token, Token::Whitespace(_)) && token_is_unquoted_word(&token.token, "VIEW")
+    });
+    if !view_seen {
+        return None;
+    }
+    let Some(opt) = trailing_view_check_option(stmt) else {
+        return Some((stmt.len(), None));
+    };
+    // Walk back past trailing trivia and match `WITH [CASCADED|LOCAL] CHECK
+    // OPTION`; the suffix starts at the `WITH` token.
+    let end = stmt
+        .iter()
+        .rposition(|t| !matches!(t.token, Token::Whitespace(_)))?;
+    let check = prev_non_trivia_token(stmt, end)?;
+    let prev = prev_non_trivia_token(stmt, check)?;
+    let mut start = if token_is_unquoted_word(&stmt[prev].token, "WITH") {
+        prev
+    } else {
+        prev_non_trivia_token(stmt, prev)?
+    };
+    // Trim whitespace before the suffix so the body does not keep a dangling
+    // space; comments after the suffix are not trivia and stay for sqlparser.
+    while start > 0 && matches!(stmt[start - 1].token, Token::Whitespace(_)) {
+        start -= 1;
+    }
+    Some((start, Some(opt)))
+}
+
+/// `CASCADED` / `LOCAL` when the slice ends in `WITH [CASCADED|LOCAL] CHECK
+/// OPTION` (bare `WITH CHECK OPTION` defaults to `CASCADED`).
+fn trailing_view_check_option(stmt: &[TokenWithSpan]) -> Option<String> {
+    let end = stmt
+        .iter()
+        .rposition(|t| !matches!(t.token, Token::Whitespace(_)))?;
+    if !token_is_unquoted_word(&stmt[end].token, "OPTION") {
+        return None;
+    }
+    let check = prev_non_trivia_token(stmt, end)?;
+    if !token_is_unquoted_word(&stmt[check].token, "CHECK") {
+        return None;
+    }
+    let prev = prev_non_trivia_token(stmt, check)?;
+    if token_is_unquoted_word(&stmt[prev].token, "WITH") {
+        return Some("CASCADED".to_string());
+    }
+    let mode = if token_is_unquoted_word(&stmt[prev].token, "CASCADED") {
+        "CASCADED"
+    } else if token_is_unquoted_word(&stmt[prev].token, "LOCAL") {
+        "LOCAL"
+    } else {
+        return None;
+    };
+    let with = prev_non_trivia_token(stmt, prev)?;
+    if !token_is_unquoted_word(&stmt[with].token, "WITH") {
+        return None;
+    }
+    Some(mode.to_string())
+}
+
 /// Parse SQL with the TiDB dialect after normalizing type aliases and
 /// token-level syntax extensions on the token stream.
 /// Output of the tokenized parse pass: the sqlparser statements plus the
@@ -4222,6 +4332,7 @@ pub(crate) struct ParsedStatements {
     pub explain_formats: Vec<Option<ExplainFormat>>,
     pub drop_global_temporary: Vec<bool>,
     pub as_of_count: usize,
+    pub view_check_options: Vec<Option<String>>,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -4261,6 +4372,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_foreign_key_expression_columns_tokens(tokens);
     let (tokens, as_of_count) = normalize_as_of_timestamp_tokens(tokens);
     let tokens = normalize_mysql_union_derived_parens_tokens(tokens);
+    let (tokens, view_check_options) = normalize_view_check_option_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;
@@ -4272,6 +4384,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         explain_formats,
         drop_global_temporary,
         as_of_count,
+        view_check_options,
     })
 }
 

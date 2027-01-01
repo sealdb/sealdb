@@ -703,7 +703,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // sqlparser has Hive LOAD DATA INPATH, not MySQL LOAD DATA INFILE.
     let (rewritten, load_ops) = extract_load_data(&rewritten)?;
     // sqlparser comments on but does not capture MySQL `WITH [CASCADED|LOCAL] CHECK OPTION`.
-    let (rewritten, view_checks) = extract_view_check_option(&rewritten);
     // TiDB parses a per-arm `LIMIT` before `UNION` and rejects it with 1221.
     reject_union_arm_limit(&rewritten)?;
     // `SHOW … LIKE <identifier>` resolves the identifier as a column (1054).
@@ -717,6 +716,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let materialize_hints = parsed.cte_materialize_hints;
     let explain_formats = parsed.explain_formats;
     let drop_global_temporary = parsed.drop_global_temporary;
+    let view_checks = parsed.view_check_options;
     ctx.pending_group_by_order.set(group_by_order_seen);
     ctx.pending_as_of_count.set(parsed.as_of_count);
     let mut ttls = ttls.into_iter();
@@ -7683,62 +7683,6 @@ fn capture_raw_stmt(bytes: &[u8], start: usize) -> (String, usize) {
 
 /// Strip MySQL `WITH [CASCADED|LOCAL] CHECK OPTION` from CREATE VIEW and
 /// return one optional option per CREATE VIEW (consumed when lowering).
-fn extract_view_check_option(sql: &str) -> (String, Vec<Option<String>>) {
-    let bytes = sql.as_bytes();
-    let mut out = String::new();
-    let mut opts = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "CREATE") {
-            let create_start = i;
-            let after_create = skip_ws(bytes, i + "CREATE".len());
-            let mut k = after_create;
-            if keyword_at(bytes, k, "OR") {
-                let after_or = skip_ws(bytes, k + "OR".len());
-                if keyword_at(bytes, after_or, "REPLACE") {
-                    k = skip_ws(bytes, after_or + "REPLACE".len());
-                }
-            }
-            let mut view_at = None;
-            while k < bytes.len() && bytes[k] != b';' {
-                if keyword_at(bytes, k, "VIEW") {
-                    view_at = Some(k);
-                    break;
-                }
-                k += 1;
-            }
-            if view_at.is_some() {
-                let stmt_end = skip_stmt_tail(bytes, create_start);
-                let (stripped, opt) = strip_view_check_option(&bytes[create_start..stmt_end]);
-                opts.push(opt);
-                out.push_str(&stripped);
-                i = stmt_end;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    (out, opts)
-}
-
-fn strip_view_check_option(stmt: &[u8]) -> (String, Option<String>) {
-    let trimmed = String::from_utf8_lossy(stmt).trim_end().to_string();
-    let upper = trimmed.to_ascii_uppercase();
-    for (suffix, opt) in [
-        ("WITH CASCADED CHECK OPTION", "CASCADED"),
-        ("WITH LOCAL CHECK OPTION", "LOCAL"),
-        ("WITH CHECK OPTION", "CASCADED"),
-    ] {
-        if upper.ends_with(suffix) {
-            let cut = trimmed.len().saturating_sub(suffix.len());
-            return (trimmed[..cut].trim_end().to_string(), Some(opt.to_string()));
-        }
-    }
-    (trimmed, None)
-}
-
 fn stmt_contains_keyword(bytes: &[u8], keyword: &str) -> bool {
     let mut i = 0;
     while i < bytes.len() {
@@ -22452,6 +22396,42 @@ mod token_normalization_tests {
         )
         .unwrap();
         assert_eq!(stmts.len(), 1);
+    }
+
+    #[test]
+    fn view_check_option_normalizes_at_token_level() {
+        let stmts = parse_sql("CREATE VIEW v AS SELECT 1 WITH LOCAL CHECK OPTION").unwrap();
+        let Statement::CreateView(create) = &stmts[0] else {
+            panic!("expected CREATE VIEW");
+        };
+        assert_eq!(create.check_option, "LOCAL");
+
+        let stmts = parse_sql("CREATE OR REPLACE VIEW v AS SELECT 1 WITH CHECK OPTION").unwrap();
+        let Statement::CreateView(create) = &stmts[0] else {
+            panic!("expected CREATE VIEW");
+        };
+        assert_eq!(create.check_option, "CASCADED");
+
+        let stmts = parse_sql(
+            "CREATE VIEW v1 AS SELECT 1 WITH CASCADED CHECK OPTION; CREATE VIEW v2 AS SELECT 2; CREATE VIEW v3 AS SELECT 3 WITH LOCAL CHECK OPTION",
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 3);
+        let options: Vec<_> = stmts
+            .iter()
+            .map(|stmt| match stmt {
+                Statement::CreateView(create) => create.check_option.clone(),
+                _ => panic!("expected CREATE VIEW"),
+            })
+            .collect();
+        assert_eq!(options, vec!["CASCADED", "NONE", "LOCAL"]);
+
+        // The suffix is stripped at the token level, not from string literals.
+        let stmts = parse_sql("CREATE VIEW v AS SELECT 'WITH CHECK OPTION' AS c").unwrap();
+        let Statement::CreateView(create) = &stmts[0] else {
+            panic!("expected CREATE VIEW");
+        };
+        assert_eq!(create.check_option, "NONE");
     }
 
     #[test]
