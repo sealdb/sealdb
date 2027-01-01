@@ -19002,6 +19002,7 @@ fn lower_cte(cte: &Cte, recursive: bool, ctx: &ParseContext) -> Result<CommonTab
                     limit: set.limit,
                     offset: set.offset,
                     derived: false,
+                    from_view: false,
                 });
             };
             // TiDB: when the very first arm already names the CTE (e.g. a
@@ -19123,6 +19124,7 @@ fn lower_cte(cte: &Cte, recursive: bool, ctx: &ParseContext) -> Result<CommonTab
         limit,
         offset,
         derived: false,
+        from_view: false,
     })
 }
 
@@ -19246,6 +19248,7 @@ fn isolate_setopr_group(query: &Query, ctx: &ParseContext) -> Result<SelectStmt>
         limit: set.limit,
         offset: set.offset,
         derived: true,
+        from_view: false,
     };
     Ok(SelectStmt {
         fields: vec![SelectField {
@@ -20377,6 +20380,7 @@ fn table_factor(
                 limit: None,
                 offset: None,
                 derived: true,
+                from_view: false,
             });
             // CTE physical name is the alias; ON refs already use that name.
             let mut table = TableName::new(None, name);

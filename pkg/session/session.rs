@@ -23,11 +23,6 @@ use sealdb_types::Datum;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-/// Reserved schema under which a session's temporary tables are exposed to the
-/// planner. User statements never spell it: references to unqualified names
-/// that resolve to a temporary table are rewritten to this schema.
-const TEMP_TABLE_SCHEMA: &str = "__sealdb_temporary";
-
 /// Reserved savepoint name for statement atomicity: a failed statement inside
 /// an explicit transaction rolls its own writes back, like MySQL does.
 /// The leading NUL byte cannot appear in a user-written `SAVEPOINT` name.
@@ -1683,11 +1678,10 @@ impl Session {
     /// planning catalog under their reserved schema.
     fn overlay_temp_tables(&self, is: &mut InfoSchema, _current_db: &str) {
         let temps = self.temp_tables.lock().expect("session temp tables lock");
-        // Every session temporary table is visible under the reserved schema:
-        // unqualified references to the session's current database and
-        // qualified references to other databases are both rewritten there.
-        for info in temps.values() {
-            is.insert_temp_table(TEMP_TABLE_SCHEMA, info.clone());
+        // Publish every temporary table under its real schema so catalog
+        // lookups resolve it ahead of same-named permanent tables.
+        for ((db, _), info) in temps.iter() {
+            is.insert_temp_table(db, info.clone());
         }
     }
 
@@ -1698,11 +1692,9 @@ impl Session {
         let mut map = HashMap::new();
         let mut global = HashMap::new();
         // Temporary tables shadow same-named permanent tables inside their own
-        // database, so they are published under the reserved schema. Tables
-        // created in another database are published too: qualified references
-        // (`db2.tmp`) are rewritten to the reserved schema.
+        // database, so publish them under their real schema and name.
         for ((db, name), info) in temps.iter() {
-            map.insert((TEMP_TABLE_SCHEMA.to_string(), name.clone()), info.clone());
+            map.insert((db.clone(), name.clone()), info.clone());
             if info.on_commit_delete_rows {
                 // A global temporary table also sits in its real schema: TiDB
                 // lists it in `information_schema` (rows stay session-private).
@@ -1716,16 +1708,33 @@ impl Session {
 
     /// Whether `stmt` reads or writes one of this session's temporary tables.
     fn references_temp_table(&self, stmt: &Statement, current_db: &str) -> bool {
-        let temps = self
-            .temp_tables
-            .lock()
-            .expect("session temp tables lock")
-            .clone();
+        let temps = self.temp_tables.lock().expect("session temp tables lock");
         if temps.is_empty() {
             return false;
         }
+        let mut hit = false;
         let mut stmt = stmt.clone();
-        rewrite_temp_table_refs(&mut stmt, &temps, current_db)
+        map_statement_tables(&mut stmt, &mut |table| {
+            if table.name.eq_ignore_ascii_case("dual") {
+                return;
+            }
+            let schema = table
+                .schema
+                .as_deref()
+                .filter(|schema| !schema.is_empty())
+                .unwrap_or(current_db);
+            if schema.is_empty() {
+                return;
+            }
+            let key = (
+                schema.to_ascii_lowercase(),
+                table.resolve_name().to_ascii_lowercase(),
+            );
+            if temps.contains_key(&key) {
+                hit = true;
+            }
+        });
+        hit
     }
 
     /// Whether `stmt` reads or writes any partitioned table (`GetPartitionInfo`
@@ -3830,19 +3839,10 @@ impl Session {
         let mut expanded = rebound.unwrap_or_else(|| stmt.clone());
         apply_optimizer_index_hints(&mut expanded, &is, &current_db);
         inherit_cte_scope(&mut expanded);
-        // Temporary tables shadow permanent ones only for unqualified names;
-        // rewrite them before VIEW expansion so a view body (qualified with its
-        // schema) keeps resolving to the permanent table.
-        let temp_tables = self
-            .temp_tables
-            .lock()
-            .expect("session temp tables lock")
-            .clone();
-        if !temp_tables.is_empty() {
-            rewrite_temp_table_refs(&mut expanded, &temp_tables, &current_db);
-        }
-        // After temp-table rewrite so `tmp1` resolves under `__sealdb_temporary`
-        // and INDEX_LOOKUP_PUSHDOWN is rejected as unsupported.
+        // Temporary tables shadow permanent ones through session-local catalog
+        // overlays; views still resolve their bodies against the permanent
+        // catalog. `tmp1` resolves to the temporary table so
+        // INDEX_LOOKUP_PUSHDOWN is rejected as unsupported.
         let ilp_warnings = apply_index_lookup_pushdown_hints(self, &mut expanded, &is, &current_db);
         let priv_mgr = self.domain.privilege();
         let view_priv = ViewPrivCtx {
@@ -24707,7 +24707,7 @@ fn check_view_body_privileges(
             if db.is_empty() {
                 continue;
             }
-            let Some(base) = is.table_by_name(&db, &tbl) else {
+            let Some(base) = is.permanent_table_by_name(&db, &tbl) else {
                 continue;
             };
             // Nested views are checked by their own expansion with their own
@@ -26468,7 +26468,12 @@ fn inject_view_cte(
     if named_cte_exists(select.with.as_ref(), &name) {
         return Ok(());
     }
-    let Some(info) = is.table_by_name(&schema, &name) else {
+    // A temporary table shadows a same-named view for the direct statement,
+    // while a view body always resolves against the permanent catalog.
+    if depth == 0 && is.is_temp_table(&schema, &name) {
+        return Ok(());
+    }
+    let Some(info) = is.permanent_table_by_name(&schema, &name) else {
         return Ok(());
     };
     let Some(view) = &info.view else {
@@ -26568,7 +26573,13 @@ fn inject_view_cte(
     } else {
         Vec::new()
     };
+    // A simple view whose base table is shadowed by a session temporary table
+    // stays a CTE: inlining would put a permanent reference and a temporary
+    // reference to the same name in one query block, losing which catalog the
+    // merged base table came from.
+    let temp_shadows_view = view_body_has_temp_shadow(&view_select, is);
     if view_set_rest.is_empty()
+        && !temp_shadows_view
         && !view.algorithm.eq_ignore_ascii_case("TEMPTABLE")
         && try_merge_simple_view(select, &name, &view_select, &view_col_names)?
     {
@@ -26656,6 +26667,7 @@ fn inject_view_cte(
         limit: view_limit,
         offset: view_offset,
         derived: false,
+        from_view: true,
     });
     select.with = Some(sealdb_parser::ast::WithClause {
         is_recursive: false,
@@ -26689,7 +26701,7 @@ fn select_output_width(select: &SelectStmt, is: &InfoSchema, current_db: &str) -
                 if schema.is_empty() {
                     return None;
                 }
-                let info = is.table_by_name(&schema, &name)?;
+                let info = is.permanent_table_by_name(&schema, &name)?;
                 width += info.columns.len();
             }
         } else {
@@ -26743,7 +26755,7 @@ fn from_is_unresolved_derived(select: &SelectStmt, is: &InfoSchema, current_db: 
         return false;
     };
     let (schema, name) = from.qualified(current_db);
-    is.table_by_name(&schema, &name).is_none()
+    is.permanent_table_by_name(&schema, &name).is_none()
         && select.with.as_ref().is_none_or(|with| {
             !with
                 .ctes
@@ -26779,7 +26791,7 @@ fn view_star_schema_drifted(
         return false;
     }
     let (schema, name) = from.qualified(current_db);
-    let Some(base) = is.table_by_name(&schema, &name) else {
+    let Some(base) = is.permanent_table_by_name(&schema, &name) else {
         return true;
     };
     if base.columns.len() != info.columns.len() {
@@ -26937,7 +26949,7 @@ fn view_arm_invalid_scoped(
             continue;
         }
         let (schema, name) = table.qualified(current_db);
-        let Some(info) = is.table_by_name(&schema, &name) else {
+        let Some(info) = is.permanent_table_by_name(&schema, &name) else {
             // Nested derived tables may appear as FROM names before their
             // synthetic CTE is visible in `sources` (double-nested
             // `SELECT * FROM (SELECT * FROM (SELECT * FROM t) tb1) tb`).
@@ -27104,7 +27116,28 @@ fn qualify_view_body_tables(select: &mut SelectStmt, schema: &str) {
     if schema.is_empty() {
         return;
     }
-    map_select_with_ctes(select, &mut |table| qualify_table_name(table, schema));
+    map_select_with_ctes(select, &mut |table| {
+        qualify_table_name(table, schema);
+        table.permanent = true;
+    });
+}
+
+/// Whether any base table in an expanded view body is shadowed by a session
+/// temporary table. Such a view must stay materialized as a CTE so the
+/// permanent reference keeps its own execution scope.
+fn view_body_has_temp_shadow(select: &SelectStmt, is: &InfoSchema) -> bool {
+    let mut probe = select.clone();
+    let mut shadowed = false;
+    map_select_with_ctes(&mut probe, &mut |table| {
+        if !table.permanent {
+            return;
+        }
+        let (schema, name) = table.qualified("");
+        if !schema.is_empty() && is.is_temp_table(&schema, &name) {
+            shadowed = true;
+        }
+    });
+    shadowed
 }
 
 /// `db.`-qualify an unqualified table reference (`dual` and CTE names are
@@ -27117,57 +27150,6 @@ fn qualify_table_name(table: &mut TableName, schema: &str) {
         return;
     }
     table.schema = Some(schema.to_string());
-}
-
-/// Rewrite unqualified references to this session's temporary tables to the
-/// reserved schema (`TEMP_TABLE_SCHEMA`). Runs before VIEW expansion: a view
-/// body is qualified with its own schema, so it keeps reading the permanent
-/// table even while a temporary table shadows the name.
-fn rewrite_temp_table_refs(
-    stmt: &mut Statement,
-    temps: &HashMap<(String, String), sealdb_meta::TableInfo>,
-    current_db: &str,
-) -> bool {
-    if let Statement::Explain(explain) = stmt {
-        return rewrite_temp_table_refs(&mut explain.stmt, temps, current_db);
-    }
-    // `SHOW TABLE … NEXT_ROW_ID` only sees GLOBAL temporary tables: local
-    // temporary tables stay invisible and report 1146.
-    if let Statement::Show(show) = stmt
-        && show.kind == sealdb_parser::ast::ShowStmtKind::NextRowId
-    {
-        let Some(table) = show.table.as_mut() else {
-            return false;
-        };
-        let key = match &table.schema {
-            Some(schema) if !schema.eq_ignore_ascii_case(TEMP_TABLE_SCHEMA) => (
-                schema.to_ascii_lowercase(),
-                table.resolve_name().to_ascii_lowercase(),
-            ),
-            Some(_) => return false,
-            None => (
-                current_db.to_ascii_lowercase(),
-                table.resolve_name().to_ascii_lowercase(),
-            ),
-        };
-        if let Some(info) = temps.get(&key)
-            && info.on_commit_delete_rows
-        {
-            table.schema = Some(TEMP_TABLE_SCHEMA.to_string());
-            return true;
-        }
-        return false;
-    }
-    let mut hit = false;
-    {
-        let mut map = |table: &mut TableName| {
-            if rewrite_temp_table_name(table, temps, current_db) {
-                hit = true;
-            }
-        };
-        map_statement_tables(stmt, &mut map);
-    }
-    hit
 }
 
 /// Replace the bind SQL's literals with the original statement's values when
@@ -27823,7 +27805,7 @@ fn index_lookup_pushdown_unsupported(
             physical
         })
     })?;
-    if info.temporary || schema.eq_ignore_ascii_case(TEMP_TABLE_SCHEMA) {
+    if info.temporary {
         return Some("temporary table is not supported");
     }
     if info.cached_table {
@@ -28089,34 +28071,6 @@ fn map_statement_tables(stmt: &mut Statement, map: &mut dyn FnMut(&mut TableName
     }
 }
 
-fn rewrite_temp_table_name(
-    table: &mut TableName,
-    temps: &HashMap<(String, String), sealdb_meta::TableInfo>,
-    current_db: &str,
-) -> bool {
-    if table.name.eq_ignore_ascii_case("dual") {
-        return false;
-    }
-    // VIEW bodies are expanded after this rewrite, so they keep resolving their
-    // qualified table references against the permanent catalog.
-    let key = match &table.schema {
-        Some(schema) if !schema.eq_ignore_ascii_case(TEMP_TABLE_SCHEMA) => (
-            schema.to_ascii_lowercase(),
-            table.resolve_name().to_ascii_lowercase(),
-        ),
-        Some(_) => return false,
-        None => (
-            current_db.to_ascii_lowercase(),
-            table.resolve_name().to_ascii_lowercase(),
-        ),
-    };
-    if temps.contains_key(&key) {
-        table.schema = Some(TEMP_TABLE_SCHEMA.to_string());
-        return true;
-    }
-    false
-}
-
 /// Apply `map` to every table reference of `select`, skipping names bound by
 /// the CTEs in scope. Table refs inside subqueries recurse.
 fn map_select_tables(
@@ -28204,7 +28158,8 @@ fn map_statement_ctes_with_outer(
 
 fn qualify_select_tables(select: &mut SelectStmt, schema: &str, cte_names: &[String]) {
     map_select_tables(select, cte_names, &mut |table| {
-        qualify_table_name(table, schema)
+        qualify_table_name(table, schema);
+        table.permanent = true;
     });
 }
 

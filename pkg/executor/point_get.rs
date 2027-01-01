@@ -74,12 +74,14 @@ impl Executor for PointGetExec {
             return Err(Error::new(ERR_NO_DB, "No database selected"));
         }
         let is = self.domain.infoschema();
-        let info = is.table_by_name(&schema, &name).cloned().ok_or_else(|| {
-            Error::new(
-                ERR_NO_SUCH_TABLE,
-                format!("Table '{schema}.{name}' doesn't exist"),
-            )
-        })?;
+        let info = crate::table_info_for_ref(&is, &self.table, &self.current_db)
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    ERR_NO_SUCH_TABLE,
+                    format!("Table '{schema}.{name}' doesn't exist"),
+                )
+            })?;
         // Point get reads the row directly, so it must register the table's
         // FLOAT / binary / charset columns just like the scan executors do
         // (`select * from t where pk = 1` still prints a FLOAT as float32).

@@ -24,7 +24,7 @@
 |---|---|---|---|---|
 | 会话状态 | `SessionVars`/`StmtCtx` 显式结构体，随执行上下文传递 | `Session` 内大量 `Mutex<...>` 字段 + 将部分会话态发布到 `sealdb_expression`/`sealdb_privilege` 的**线程局部**（collation、charset、week_format、block_encryption_mode、window/merge concurrency、current user/role 等，见 :1940-2010） | S2 | 隐式线程局部状态要求“每语句钉在同线程”；多线程/并行执行器无法可靠继承（见 AU-016 MPP/Apply worker 风险） |
 | 主流程 | 预处理 → 权限 → 规划 → 执行 → 后处理 | `execute_one_inner` 前插 4 个 golden 拦截器（AU-018）；之后展开 `GROUP BY` 序号、发布会话态、权限检查、schema lease 检查、`IMPORT INTO`/临时表/TRUNCATE 分支、DDL 走 `domain.execute_ddl`、DML/查询走 planner+executor | S2/S3 | 见 AU-018/AU-019 |
-| 合成符号 | 无 | 10 处 `__sealdb_*`/`__SEALDB_*`：`__sealdb_temporary`（:29 临时表 schema）、`__sealdb_corr_agg_`（:14822）、`__SEALDB_VARCOLL`/`__SEALDB_ASSIGN`/`__SEALDB_GETVAR`；`__sealdb_stale_txn`、`__sealdb_character_set__` 与 `__sealdb_batch_where` 已分别迁出至会话字段、专用 AST 语句与显式 restore API | S2 / D1,D8 | 属 AU-004 哨兵模式 |
+| 合成符号 | 无 | 剩余 `__sealdb_corr_agg_`（:14822）、`__SEALDB_VARCOLL`/`__SEALDB_ASSIGN`/`__SEALDB_GETVAR`；`__sealdb_temporary` schema、`__sealdb_stale_txn`、`__sealdb_character_set__` 与 `__sealdb_batch_where` 已分别迁出至真实 schema 临时表覆盖、会话字段、专用 AST 语句与显式 restore API | S2 / D1,D8 | 属 AU-004 哨兵模式 |
 | DDL | DDL 通过 job 队列异步执行（owner 调度、多 schema state） | 会话内直接调用 `domain.execute_ddl`（同步、单 schema state，见 `ddl/*.md`） | S2 | 见 AU-020 |
 | 错误分支 | errno + warnings 累积在 `StmtCtx` | 本地 `last_warnings`/`last_error`；**执行后被 golden `override_warnings` 覆盖**（:867-883） | S2/S3 | 见 AU-018 |
 | 边界语义 | 系统变量按作用域（GLOBAL/SESSION/会话态）分层 | `sysvar_overrides` + `stmt_sysvar_overrides`（`SET_VAR` 提示）+ 类型化 getter 三级回退（:21652-21675） | S1 | 对齐语义较细致 |
@@ -50,7 +50,7 @@
 |---|---|---|---|---|
 | 4 个 golden 拦截器接入 `execute_one_inner` + warning 覆盖 | `session.rs:1883-1913,862-883` | S3 / D8 | P0 | E1（AU-018） |
 | 会话态经线程局部隐式广播（collation/charset/user/week_format/并发度等） | `session.rs:1940-2010,21652-21675` | S2 / D2,D7 | P1 | E1 |
-| `__sealdb_*` 内部标记（stale_txn 混入 sysvar_overrides、corr_agg、temporary schema；stale_txn、character_set 与 batch_where 已消除） | `session.rs:29,2820,3191-3274,14822,18291` | S2 / D1,D8 | P2 | E1 |
+| `__sealdb_*` 内部标记（corr_agg 等；stale_txn、character_set、batch_where 与 temporary schema 已消除） | `session.rs:14822,18291` | S2 / D1,D8 | P2 | E1 |
 | 单文件 34,571 行（包 37,681 行）承担过多职责 | `session.rs` 全文 | S2 / D11,D12 | P2 | E1+E2 |
 | 调试/跟踪 env 读取（`SEALDB_DBG_PLAN` 等） | `session.rs:816,3709,4097,4116,4220,4893,8504,9679-9764` | S1 / D11 | P3 | E1 |
 
@@ -108,3 +108,16 @@
   - `pkg/session/session.rs`：`batch_split_sql` 改为只读 AST 并调用显式 restore API，删除 `__sealdb_batch_where` 标记列与字符串替换；`execute_batch_dml` 不再需要可变语句。
   - 新增 parser 单测 `dml_split_condition_replaces_where_without_marker_column`、`dml_split_condition_keeps_real_marker_named_column`。
 - **残余**：`__sealdb_temporary` schema、`__sealdb_corr_agg_`、会话态线程局部广播与 34k 行单体仍 open。
+
+## 12. 修复记录（2027-01-01，AU-019 内部标记部分：temporary schema）
+
+- **问题**：会话临时表通过保留 schema `__sealdb_temporary` 暴露给 planner，语句在视图展开前被改写表引用；视图体却带真实库名，导致同名临时表与视图基表语义需要跨层识别合成 schema。
+- **修复**：
+  - `pkg/infoschema/infoschema.rs`：`temp_tables` 改按真实 `(schema, table)` 存储，`table_by_name` 先查临时表再回落永久表，目录枚举（`dbs`/`tables`/`all_schemas`/`listing_tables`）不暴露临时表覆盖；新增 `permanent_table_by_name`、`is_temp_table` 与 `without_temp_tables`。
+  - `pkg/session/session.rs`：删除 `TEMP_TABLE_SCHEMA`、`rewrite_temp_table_refs`/`rewrite_temp_table_name` 与视图展开前的临时表引用改写；`overlay_temp_tables`/`publish_temp_tables` 按真实 schema 发布；视图展开把表体 `TableName.permanent` 置位，命中同名临时表遮蔽的简单视图不再合并而保留为 `from_view` CTE，`expand_views` 系列改经 `permanent_table_by_name`。
+  - `pkg/parser/ast/{ddl,dml}.rs` 与 `sqlparser_bridge/lower.rs`：新增 `TableName.permanent` 与 `CommonTableExpression.from_view` 标志。
+  - `pkg/planner/core/planbuilder.rs`：视图 CTE seed 使用 `without_temp_tables` 的目录计划。
+  - `pkg/executor/{lib,table_reader,point_get,batch_point_get,distsql,builder,join/apply}.rs`：`table_info_for_ref` 按引用标志解析永久/临时目录；`show.rs`/`ddl/alter.rs`/`planner/explain.rs` 改用 `permanent_table_by_name` 或 `TableInfo.temporary`，删除合成 schema 判断。
+  - 新增 `infoschema::tests::temp_table_shadows_permanent_under_real_schema`；`table/temptable`、`session/temporary_table`、`bindinfo/temptable` 通过。
+- **验证**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`、`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：`__sealdb_corr_agg_`、会话态线程局部广播与 34k 行单体仍 open。

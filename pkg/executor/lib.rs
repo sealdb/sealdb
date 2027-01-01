@@ -31,3 +31,19 @@ pub mod window;
 pub use builder::{ExecutorBuilder, derive_expr_collation, validate_statement_collations};
 pub use ddl::DDLExec;
 pub use internal::QueryResult;
+
+/// Resolve a table reference against the catalog. References originating from
+/// a view body (`permanent`) ignore session temporary tables that shadow the
+/// same `(schema, name)`; ordinary statement references keep temp precedence.
+pub(crate) fn table_info_for_ref<'a>(
+    is: &'a sealdb_infoschema::InfoSchema,
+    table: &sealdb_parser::ast::TableName,
+    current_db: &str,
+) -> Option<&'a sealdb_meta::TableInfo> {
+    let (schema, name) = table.qualified(current_db);
+    if table.permanent {
+        is.permanent_table_by_name(&schema, &name)
+    } else {
+        is.table_by_name(&schema, &name)
+    }
+}

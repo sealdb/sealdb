@@ -271,8 +271,7 @@ impl ExecutorBuilder {
                         .filter(|_| select.from_item.is_none() && select.joins.is_empty())
                         .and_then(|from| {
                             let is = domain.infoschema();
-                            let (db, table) = from.qualified(current_db);
-                            let info = is.table_by_name(&db, &table)?;
+                            let info = crate::table_info_for_ref(&is, from, current_db)?;
                             sealdb_planner::core::expr_index::substitute_generated_columns(
                                 info, select,
                             )
@@ -944,9 +943,8 @@ impl ExecutorBuilder {
                 // Key values come from the table metadata, so an expression
                 // part folds from the plain parts (`uk_expr((tidb_shard(a)), a)`
                 // under `a IN (100, 200)`).
-                let (schema_name, table_name) = from.qualified(current_db);
                 let is = domain.infoschema();
-                let info = is.table_by_name(&schema_name, &table_name);
+                let info = crate::table_info_for_ref(&is, &from, current_db);
                 let index_info = index.as_deref().and_then(|name| {
                     info.as_ref()?
                         .indices
@@ -2284,8 +2282,7 @@ fn join_side_table_columns(
             return Some(cols.into_iter().map(|c| format!("{alias}.{c}")).collect());
         }
     }
-    let (schema, name) = table.qualified(current_db);
-    let info = is.table_by_name(&schema, &name)?;
+    let info = crate::table_info_for_ref(&is, table, current_db)?;
     Some(
         info.columns
             .iter()
@@ -2689,10 +2686,9 @@ fn order_by_json_keys(
 ) -> Vec<bool> {
     let select = stmt.as_select();
     let is = domain.infoschema();
-    let info = select.and_then(|s| s.from.as_ref()).and_then(|from| {
-        let (db, table) = from.qualified(current_db);
-        is.table_by_name(&db, &table)
-    });
+    let info = select
+        .and_then(|s| s.from.as_ref())
+        .and_then(|from| crate::table_info_for_ref(&is, from, current_db));
     by.iter()
         .map(|item| match &item.expr {
             ExprNode::Column(col) => info
@@ -2715,10 +2711,9 @@ fn order_by_collations(
 ) -> Vec<sealdb_util::collate::CollateMode> {
     let select = stmt.as_select();
     let is = domain.infoschema();
-    let info = select.and_then(|s| s.from.as_ref()).and_then(|from| {
-        let (db, table) = from.qualified(current_db);
-        is.table_by_name(&db, &table)
-    });
+    let info = select
+        .and_then(|s| s.from.as_ref())
+        .and_then(|from| crate::table_info_for_ref(&is, from, current_db));
     let scope = select.map(|s| CollationScope::for_select(domain, s, current_db));
     let original_by: Vec<&ExprNode> = select
         .map(|s| s.order_by.iter().map(|o| &o.expr).collect())
@@ -3078,9 +3073,8 @@ fn index_lookup_values(
     index_name: &str,
     select: &sealdb_parser::ast::SelectStmt,
 ) -> Option<Vec<sealdb_types::Datum>> {
-    let (schema, name) = table.qualified(current_db);
     let is = domain.infoschema();
-    let info = is.table_by_name(&schema, &name)?;
+    let info = crate::table_info_for_ref(&is, table, current_db)?;
     let index = info
         .indices
         .iter()
@@ -3421,9 +3415,8 @@ fn keep_order_residual_filter(
         return None;
     }
     let selection = select.selection.as_ref()?;
-    let (schema, name) = from.qualified(current_db);
     let is = domain.infoschema();
-    let info = is.table_by_name(&schema, &name)?;
+    let info = crate::table_info_for_ref(&is, from, current_db)?;
     let conjuncts: Vec<ExprNode> = selection
         .split_cnf()
         .into_iter()
@@ -4305,8 +4298,7 @@ fn column_has_binary_charset(
                 continue;
             }
         }
-        let (db, name) = table.qualified(current_db);
-        let Some(info) = is.table_by_name(&db, &name) else {
+        let Some(info) = crate::table_info_for_ref(&is, table, current_db) else {
             continue;
         };
         if let Some(c) = info
@@ -5431,13 +5423,12 @@ impl CollationScope {
         let is = domain.infoschema();
         let mut tables = Vec::new();
         for table in select.join_tables() {
-            let (db, name) = table.qualified(current_db);
             // A derived table (`FROM (SELECT …) x`) is a synthetic CTE rather
             // than an infoschema entry; its alias shadows a same-named base
             // table and its column types still drive `collation()`.
             let resolved = match derived_table_info(select, table.resolve_name(), &is, current_db) {
                 Some(info) => Some(info),
-                None => is.table_by_name(&db, &name).cloned(),
+                None => crate::table_info_for_ref(&is, table, current_db).cloned(),
             };
             let Some(info) = resolved else {
                 continue;
@@ -5575,8 +5566,7 @@ fn derived_arm_columns(
                         continue;
                     }
                 }
-                let (db, name) = table.qualified(current_db);
-                let info = is.table_by_name(&db, &name)?;
+                let info = crate::table_info_for_ref(is, table, current_db)?;
                 matched = true;
                 for column in &info.columns {
                     if column.hidden {
@@ -5623,8 +5613,7 @@ fn derived_field_type(
         }),
         ExprNode::Column(column) => {
             let from = seed.from.as_ref()?;
-            let (db, table) = from.qualified(current_db);
-            let info = is.table_by_name(&db, &table)?;
+            let info = crate::table_info_for_ref(is, from, current_db)?;
             info.columns
                 .iter()
                 .find(|col| col.name.o().eq_ignore_ascii_case(&column.name))
@@ -6747,8 +6736,7 @@ fn fold_derived_sequence_projection(
         .filter(|_| seed_select.from_item.is_none() && seed_select.joins.is_empty())
         .and_then(|from| {
             let is = domain.infoschema();
-            let (db, table) = from.qualified(current_db);
-            let info = is.table_by_name(&db, &table)?;
+            let info = crate::table_info_for_ref(&is, from, current_db)?;
             sealdb_planner::core::expr_index::substitute_generated_columns(info, &seed_select)
         });
     let (mut inner_exprs, _) =
@@ -7038,7 +7026,7 @@ fn select_from_column_names(
         // A CTE shadows a base table of the same name in FROM.
         let raw: Vec<String> = match cte_cols(&name) {
             cols if !cols.is_empty() => cols,
-            _ => match is.table_by_name(&schema, &name) {
+            _ => match crate::table_info_for_ref(&is, table, current_db) {
                 Some(info) => info
                     .columns
                     .iter()

@@ -409,7 +409,7 @@ impl Executor for ShowExec {
                     .as_ref()
                     .ok_or_else(|| Error::new(ERR_NO_SUCH_TABLE, "missing view name"))?;
                 let (schema, name) = resolve_table(table, &self.current_db)?;
-                let info = is.table_by_name(&schema, &name).ok_or_else(|| {
+                let info = is.permanent_table_by_name(&schema, &name).ok_or_else(|| {
                     Error::new(
                         ERR_NO_SUCH_TABLE,
                         format!("Table '{schema}.{name}' doesn't exist"),
@@ -447,8 +447,8 @@ impl Executor for ShowExec {
                 // a temporary table with the same name reports
                 // `Table` / `Create Table` even though the sequence DDL is
                 // printed.
-                let shadowed = is.temp_table_by_name(&name).is_some();
-                let info = is.table_by_name(&schema, &name).ok_or_else(|| {
+                let shadowed = is.is_temp_table(&schema, &name);
+                let info = is.permanent_table_by_name(&schema, &name).ok_or_else(|| {
                     Error::new(
                         ERR_NO_SUCH_TABLE,
                         format!("Table '{schema}.{name}' doesn't exist"),
@@ -1381,7 +1381,15 @@ impl Executor for ShowExec {
                     .as_ref()
                     .ok_or_else(|| Error::new(ERR_NO_SUCH_TABLE, "missing table name"))?;
                 let (schema, name) = resolve_table(table, &self.current_db)?;
-                let info = is.table_by_name(&schema, &name).ok_or_else(|| {
+                let info = if is
+                    .table_by_name(&schema, &name)
+                    .is_some_and(|info| info.on_commit_delete_rows)
+                {
+                    is.table_by_name(&schema, &name)
+                } else {
+                    is.permanent_table_by_name(&schema, &name)
+                }
+                .ok_or_else(|| {
                     Error::new(
                         ERR_NO_SUCH_TABLE,
                         format!("Table '{schema}.{name}' doesn't exist"),
@@ -1405,13 +1413,7 @@ impl Executor for ShowExec {
                     Ok(v) => Datum::I64(v),
                     Err(_) => Datum::U64(u64::try_from(next).unwrap_or(u64::MAX)),
                 };
-                // Session temporary tables live under the reserved schema but
-                // belong to the database they shadow.
-                let display_db = if schema.eq_ignore_ascii_case("__sealdb_temporary") {
-                    self.current_db.as_str()
-                } else {
-                    schema.as_str()
-                };
+                let display_db = schema.as_str();
                 let row = |column: &str, value: Datum, id_type: &str| {
                     vec![
                         Datum::Bytes(display_db.as_bytes().to_vec()),
@@ -1429,7 +1431,7 @@ impl Executor for ShowExec {
                     // and reports the column's own `AUTO_INCREMENT` allocator
                     // separately; a temporary table has a single session-local
                     // allocator, so only `_TIDB_ROWID` shows up.
-                    if schema.eq_ignore_ascii_case("__sealdb_temporary") {
+                    if info.temporary {
                         self.rows = vec![row(col.name.o(), next.clone(), "_TIDB_ROWID")];
                     } else {
                         self.rows = vec![

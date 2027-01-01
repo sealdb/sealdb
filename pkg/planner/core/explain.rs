@@ -12406,19 +12406,14 @@ pub fn explain_selection_info_on(table: &str, filter: &sealdb_parser::ast::ExprN
 /// Schema for a column reference: the column's recorded schema, else the
 /// schema of its table in the statement being built, else the session schema.
 ///
-/// Session-local temporary tables live under `__sealdb_temporary` after rewrite,
-/// but TiDB EXPLAIN still prints the session/current schema name.
+/// Schema for a column reference: prefer TiDB EXPLAIN's session/current schema
+/// name for unqualified columns.
 fn column_schema(col: &sealdb_parser::ast::expressions::ColumnNameExpr, table: &str) -> String {
     let schema = col
         .schema
         .clone()
         .or_else(|| crate::core::planbuilder::explain_table_schema(table))
         .unwrap_or_else(sealdb_expression::current_db_name);
-    let schema = if schema.eq_ignore_ascii_case("__sealdb_temporary") {
-        sealdb_expression::current_db_name()
-    } else {
-        schema
-    };
     // TiDB EXPLAIN prints schema names lowercased (`rangecolumnsmulti.t.a`).
     schema.to_ascii_lowercase()
 }

@@ -6895,3 +6895,17 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - `project/audit/ledger.md` AU-019、`audit/cards/session/session.md`、`reports/rewrite-audit/rewrite-audit-report.md` §5.4 同步。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **边界/残留**：AU-019 仍为 open——`__sealdb_temporary` schema、`__sealdb_corr_agg_`、线程局部会话态广播与 34k 行单体未动。
+
+### 2027-01-01 — 会话临时表真实 schema 覆盖与视图永久目录解析（AU-019 内部标记部分）
+
+- **改动**：
+  - `pkg/infoschema/infoschema.rs`：`temp_tables` 改为按真实 `(schema, table)` 存放，`table_by_name` 优先临时表、回落永久表并保持目录枚举（`dbs`/`tables`/`all_schemas`/`listing_tables`）不变；新增 `permanent_table_by_name`、`is_temp_table` 与 `without_temp_tables`。
+  - `pkg/session/session.rs`：删除 `TEMP_TABLE_SCHEMA = "__sealdb_temporary"`、`rewrite_temp_table_refs` 与视图临时表引用改写；`overlay_temp_tables`/`publish_temp_tables` 按真实 schema 发布，视图展开把表体 `TableName.permanent` 标记为永久目录解析，并在简单视图基表被临时表遮蔽时强制保留为 CTE；`expand_views` 系列改经 `permanent_table_by_name`。
+  - `pkg/parser/ast/{ddl,dml}.rs` 与 `pkg/parser/sqlparser_bridge/lower.rs`：`TableName` 新增 `permanent` 标志，`CommonTableExpression` 新增 `from_view` 标志（视图展开生成的 CTE）。
+  - `pkg/planner/core/planbuilder.rs`：`build_cte_plan` 对 `from_view` CTE 使用去除临时表的 `InfoSchema` 计划 seed，保证视图基表始终解析到永久表。
+  - `pkg/executor/{lib,table_reader,point_get,batch_point_get,distsql,builder,join/apply}.rs`：新增 `table_info_for_ref` 统一按 `TableName.permanent` 选择永久/临时目录，扫描、点查、聚合、表达式索引与 Apply 路径同步。
+  - `pkg/executor/show.rs`、`pkg/ddl/alter.rs`、`pkg/planner/core/explain.rs`：`CREATE VIEW`/`CREATE SEQUENCE` 改经永久目录，`NEXT_ROW_ID`/外键临时表检查改读 `TableInfo.temporary`，移除 `__sealdb_temporary` 特殊判断。
+  - 新增 `infoschema::tests::temp_table_shadows_permanent_under_real_schema`；`table/temptable`、`session/temporary_table`、`bindinfo/temptable` 集成套件通过。
+  - `project/audit/ledger.md` AU-019、`audit/cards/session/session.md` §12、`audit/cards/executor/show.md` §8、`audit/gaps.md`、`reports/rewrite-audit/rewrite-audit-report.md` §5.4 与 `project/status-report.md` 同步。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-019 仍为 open——`__sealdb_corr_agg_`、会话态线程局部广播与 34k 行单体未动。

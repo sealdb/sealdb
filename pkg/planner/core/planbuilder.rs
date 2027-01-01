@@ -3063,6 +3063,16 @@ impl PlanBuilder {
             seed_select.order_by.clear();
         }
         let cte = with.find(&from.name);
+        // A view body resolves only against the permanent catalog: plan its
+        // expanded CTE seed with temporary-table shadowing hidden, otherwise a
+        // session temporary table with the same name as a view base table
+        // would be picked up by planner lookups.
+        let permanent_is: Option<InfoSchema> = if cte.is_some_and(|c| c.from_view) {
+            is.map(|schema| schema.clone().without_temp_tables())
+        } else {
+            None
+        };
+        let is = permanent_is.as_ref().or(is);
         // An inner join on a derived expression key (`t.id = tmp.id1` where
         // `tmp.id1 = id + 1`) rejects NULL keys on the build side too; TiDB
         // pushes the derived expression's `not(isnull(expr))` into the seed's

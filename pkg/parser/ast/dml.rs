@@ -162,6 +162,10 @@ pub struct CommonTableExpression {
     /// (`FROM (SELECT …) AS x`). View restore inlines these as `(…) AS x`
     /// instead of printing a `WITH` entry.
     pub derived: bool,
+    /// Synthetic CTE carrying an expanded view body. Its tables resolve only
+    /// against the permanent catalog, so planning the seed hides session
+    /// temporary tables even when one shadows a base table by name.
+    pub from_view: bool,
 }
 
 #[derive(Clone, Debug)]

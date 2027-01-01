@@ -77,12 +77,14 @@ impl Executor for BatchPointGetExec {
             return Err(Error::new(ERR_NO_DB, "No database selected"));
         }
         let is = self.domain.infoschema();
-        let info = is.table_by_name(&schema, &name).cloned().ok_or_else(|| {
-            Error::new(
-                ERR_NO_SUCH_TABLE,
-                format!("Table '{schema}.{name}' doesn't exist"),
-            )
-        })?;
+        let info = crate::table_info_for_ref(&is, &self.table, &self.current_db)
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    ERR_NO_SUCH_TABLE,
+                    format!("Table '{schema}.{name}' doesn't exist"),
+                )
+            })?;
         // Batch point get bypasses the scan executors, so register the table's
         // FLOAT / binary / charset columns here as well.
         sealdb_expression::note_binary_columns_from_table(&info);

@@ -34,6 +34,10 @@ pub struct TableName {
     pub tablesample_regions: bool,
     /// Set when a simple view was inlined in place of this table factor.
     pub from_merged_view: bool,
+    /// Set on table references originating from a view body: they always
+    /// resolve against the permanent catalog, never a session temporary table
+    /// that shadows the same `(schema, name)`.
+    pub permanent: bool,
 }
 
 impl TableName {
@@ -53,6 +57,7 @@ impl TableName {
             lateral: false,
             tablesample_regions: false,
             from_merged_view: false,
+            permanent: false,
         }
     }
 

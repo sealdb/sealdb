@@ -1513,10 +1513,8 @@ fn inner_columns(
     {
         return cte_columns_with(cte, with, ctx);
     }
-    let (schema, name) = from.qualified(&ctx.current_db);
-    ctx.domain
-        .infoschema()
-        .table_by_name(&schema, &name)
+    let is = ctx.domain.infoschema();
+    crate::table_info_for_ref(&is, from, &ctx.current_db)
         .map(|info| {
             info.columns
                 .iter()

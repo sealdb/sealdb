@@ -39,7 +39,6 @@ use sealdb_kv::Storage;
 use sealdb_meta::{ColumnInfo, Mutator, TableInfo};
 
 /// Reserved schema holding a session's temporary tables.
-const TEMP_TABLE_SCHEMA: &str = "__sealdb_temporary";
 use sealdb_parser::ast::{
     AlterTableSpec, AlterTableStmt, CheckDef, ColumnPosition, GeneratedColumn, IndexPart, TableName,
 };
@@ -5085,14 +5084,6 @@ fn add_foreign_key_spec(
     current_db: &str,
 ) -> Result<()> {
     let (schema, table) = resolve_name(&stmt.table, current_db)?;
-    // Session temporary tables live under a reserved schema and TiDB rejects
-    // ADD FOREIGN KEY on them as an unsupported DDL (8200).
-    if schema.eq_ignore_ascii_case(TEMP_TABLE_SCHEMA) {
-        return Err(Error::new(
-            ERR_UNSUPPORTED_DDL_OPERATION,
-            "Unsupported add foreign key constraint on a temporary table",
-        ));
-    }
     let db = is
         .schema_by_name(&schema)
         .ok_or_else(|| Error::new(ERR_BAD_DB, format!("Unknown database '{schema}'")))?;
@@ -5102,6 +5093,14 @@ fn add_foreign_key_spec(
             format!("Table '{schema}.{table}' doesn't exist"),
         )
     })?;
+    // Session temporary tables live in the session catalog and TiDB rejects
+    // ADD FOREIGN KEY on them as an unsupported DDL (8200).
+    if info.temporary {
+        return Err(Error::new(
+            ERR_UNSUPPORTED_DDL_OPERATION,
+            "Unsupported add foreign key constraint on a temporary table",
+        ));
+    }
     let parent_schema = fk.ref_schema.as_deref().unwrap_or(&schema);
     if let Some(parent) = is.table_by_name(parent_schema, &fk.ref_table)
         && parent.ttl.is_some()

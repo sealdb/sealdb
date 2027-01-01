@@ -5,9 +5,10 @@ use std::collections::HashMap;
 
 thread_local! {
     /// Session-local temporary tables of the statement currently executing on
-    /// this thread. Sessions are pinned to a thread for the duration of a
-    /// statement, so executors that rebuild an `InfoSchema` from the domain
-    /// still resolve references rewritten to the reserved schema.
+    /// this thread, keyed by their real schema and table name. Sessions are
+    /// pinned to a thread for the duration of a statement, so executors that
+    /// rebuild an `InfoSchema` from the domain still resolve temporary table
+    /// shadowing without rewriting table references.
     static THREAD_TEMP_TABLES: RefCell<HashMap<(String, String), TableInfo>> =
         RefCell::new(HashMap::new());
     /// Global temporary tables of the executing statement, keyed by their real
@@ -195,9 +196,10 @@ pub fn apply_thread_temp_tables(is: &mut InfoSchema) {
 pub struct InfoSchema {
     dbs: HashMap<String, DBInfo>,
     tables: HashMap<(String, String), TableInfo>,
-    /// Session-local temporary tables, keyed by their synthetic schema and
-    /// table name. They never appear in `dbs` / `tables`, so catalog listings
-    /// (`SHOW DATABASES` / `information_schema.schemata`) stay unchanged.
+    /// Session-local temporary tables, keyed by their real schema and table
+    /// name. They shadow same-named entries in `tables` without appearing in
+    /// `dbs` / `tables`, so catalog listings (`SHOW DATABASES` /
+    /// `information_schema.schemata`) stay unchanged.
     temp_tables: HashMap<(String, String), TableInfo>,
     /// Global temporary tables keyed by their real schema and name. TiDB keeps
     /// them in the catalog (they are visible to every session through
@@ -264,24 +266,33 @@ impl InfoSchema {
 
     pub fn table_by_name(&self, schema: &str, table: &str) -> Option<&TableInfo> {
         let key = (schema.to_ascii_lowercase(), table.to_ascii_lowercase());
-        self.tables.get(&key).or_else(|| self.temp_tables.get(&key))
+        self.temp_tables.get(&key).or_else(|| self.tables.get(&key))
     }
 
-    /// Look up a session-local temporary table by bare name. Statements that
-    /// deliberately ignore temporary tables (`SHOW CREATE VIEW|SEQUENCE`) still
-    /// need to know whether one shadows the name: TiDB derives their result
-    /// column headers from the session catalog, which does include `TEMPORARY`
-    /// tables (e.g. a shadowed `SHOW CREATE SEQUENCE` reports
-    /// `Table` / `Create Table` while rendering the permanent sequence DDL).
-    pub fn temp_table_by_name(&self, table: &str) -> Option<&TableInfo> {
-        let table_l = table.to_ascii_lowercase();
-        self.temp_tables
-            .iter()
-            .find_map(|((_, name), info)| (name == &table_l).then_some(info))
+    /// Look up a permanent catalog table, ignoring session-local temporary
+    /// tables. Views resolve their bodies against the permanent catalog even
+    /// while a temporary table shadows one of the referenced names.
+    pub fn permanent_table_by_name(&self, schema: &str, table: &str) -> Option<&TableInfo> {
+        let key = (schema.to_ascii_lowercase(), table.to_ascii_lowercase());
+        self.tables.get(&key)
     }
 
-    /// Register a session-local temporary table under `schema` (a reserved
-    /// schema name the session rewrites unqualified references to).
+    /// Whether a session-local temporary table shadows `schema.table`.
+    pub fn is_temp_table(&self, schema: &str, table: &str) -> bool {
+        let key = (schema.to_ascii_lowercase(), table.to_ascii_lowercase());
+        self.temp_tables.contains_key(&key)
+    }
+
+    /// Copy of this schema with every session temporary table hidden. View
+    /// bodies are planned against this view so shadowed permanent base tables
+    /// keep resolving to the catalog entries.
+    pub fn without_temp_tables(mut self) -> Self {
+        self.temp_tables.clear();
+        self.global_temp_tables.clear();
+        self
+    }
+
+    /// Register a session-local temporary table under its real schema and name.
     pub fn insert_temp_table(&mut self, schema: &str, info: TableInfo) {
         self.temp_tables.insert(
             (schema.to_ascii_lowercase(), info.name.l().to_string()),
@@ -331,5 +342,38 @@ impl InfoSchema {
             .collect();
         tables.sort_by(|a, b| a.name.l().cmp(b.name.l()));
         tables
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InfoSchema;
+    use sealdb_meta::TableInfo;
+
+    #[test]
+    fn temp_table_shadows_permanent_under_real_schema() {
+        let mut is = InfoSchema::empty();
+        is.tables.insert(
+            ("db".to_string(), "t".to_string()),
+            TableInfo::new(1, "t", Vec::new()),
+        );
+        let mut temp = TableInfo::new(2, "t", Vec::new());
+        temp.temporary = true;
+        is.insert_temp_table("db", temp);
+        let mut other = TableInfo::new(3, "t", Vec::new());
+        other.temporary = true;
+        is.insert_temp_table("db2", other);
+
+        let resolved = is.table_by_name("DB", "T").expect("shadowing temp table");
+        assert_eq!(resolved.id, 2);
+        assert!(resolved.temporary);
+        assert_eq!(is.table_by_name("db2", "t").map(|t| t.id), Some(3));
+        assert_eq!(is.permanent_table_by_name("db", "t").map(|t| t.id), Some(1));
+        assert!(is.is_temp_table("db", "t"));
+        assert!(!is.is_temp_table("db", "missing"));
+        // Local temporary tables stay out of catalog listings.
+        assert_eq!(is.listing_tables().len(), 1);
+        assert_eq!(is.schema_tables("db").len(), 1);
+        assert!(!is.schema_tables("db").iter().any(|t| t.temporary));
     }
 }
