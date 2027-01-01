@@ -567,3 +567,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `mysql_version_comments_expand_at_token_level` 覆盖 SELECT 内版本注释表达式、`/*!50100 PARTITION BY … */`、`/*!80000 INVISIBLE */`（含 PARTITION 组合）、裸 `CREATE UNIQUE INDEX … INVISIBLE` 与 `/*!80000 VISIBLE */`。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（162 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（643 passed / 0 failed）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_mysql_paren_from`、`extract_begin_as_of` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 58. 修复记录（2027-01-02，AU-025 部分：`DEFINER = user@host` 账号 token 级规范化）
+
+- **问题**：`quote_definer_accounts` 以手写引号/反引号/注释状态机在全文任意位置匹配 `DEFINER`（未限制语句与 token 边界），自行扫描 `=`、可选引号用户名/主机名与 `@`，再把未加引号账号拼回反引号文本；原因在于 MySQL tokenizer 会把 `user@host` 折叠成单个 `Word`、把 `` `user`@host `` 的 `@` 折进主机 `Word("@host")`，而 `user@%` 会在 `%` 前断开。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_definer_accounts_tokens`，在 token 流上仅匹配未加引号 `DEFINER` `=` 后的账号 token（字符串/注释由 tokenizer 区分）；递归处理折叠形态：单个含 `@` 的未加引号 `Word` 按 `@` 拆成 `用户`/`@`/`主机`，尾部 `@`（`user@'h'`、`user@%`）与折进主机词的 `@host`（`'user'@host`、`` `user`@host ``、`user @host`）补齐 `AtSign` token；未加引号账号部件统一转为反引号 `Word` 并保留 Span；连续无空白的主机片段（`127.0.0.1`、`%`）经 `definer_account_continuation` 拼接；`user @ host`、`'root'@'localhost'`、`` `root`@`%` `` 等已可直接解析的形态保持原 token。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `quote_definer_accounts`、`is_definer_account_byte` 与流水线调用。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `definer_accounts_normalize_at_token_level` 覆盖引号/反引号/混合引号/未引号账号、点分 IP 主机、`%` 主机、`user @localhost`/`user @ host` 与字符串字面量中的 `DEFINER=a@b` 不受影响。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（163 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_mysql_paren_from`、`extract_begin_as_of` 等）、会话态线程局部广播与 34k 行单体仍 open。

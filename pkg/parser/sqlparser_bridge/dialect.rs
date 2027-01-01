@@ -4146,6 +4146,209 @@ fn normalize_alter_spec_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan>
     out
 }
 
+/// MySQL's tokenizer folds `@` into unquoted identifiers, so `DEFINER =
+/// user@host` arrives as one `Word` (`user@host`), `` `user`@host `` loses its
+/// `@` into the host word (`@host`), and `user@%` splits before `%`. Normalize
+/// the account back into `user` `@` `host` tokens so sqlparser yields
+/// `UserHost`; already-separate account tokens are left untouched.
+fn normalize_definer_accounts_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if token_is_unquoted_word(&tokens[i].token, "DEFINER") {
+            let eq = next_non_trivia_token(&tokens, i + 1);
+            if matches!(tokens.get(eq).map(|t| &t.token), Some(Token::Eq)) {
+                let user_pos = next_non_trivia_token(&tokens, eq + 1);
+                if let Some((rewritten, end)) = rewrite_definer_account_tokens(&tokens, user_pos) {
+                    out.extend_from_slice(&tokens[i..user_pos]);
+                    out.extend(rewritten);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn definer_account_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$' | '%' | '.' | '-')
+}
+
+fn definer_account_word(value: &str, span: sqlparser::tokenizer::Span) -> TokenWithSpan {
+    TokenWithSpan {
+        token: Token::make_word(value, Some('`')),
+        span,
+    }
+}
+
+/// One contiguous unquoted piece of an account name (`user@127.0.0.1` splits
+/// into `Word("user@127")`, `.`, `Number("0")`, …).
+fn definer_account_piece(token: &Token) -> Option<String> {
+    match token {
+        Token::Word(word) if word.quote_style.is_none() => {
+            let value = word.value.as_str();
+            (!value.is_empty() && value.chars().all(definer_account_char))
+                .then(|| value.to_string())
+        }
+        Token::Number(value, _) if !value.is_empty() && value.chars().all(definer_account_char) => {
+            Some(value.clone())
+        }
+        Token::Period => Some(".".to_string()),
+        Token::Minus => Some("-".to_string()),
+        Token::Mod => Some("%".to_string()),
+        _ => None,
+    }
+}
+
+/// Append contiguous unquoted account tokens (no whitespace between) to
+/// `initial`; returns the value and the index past the consumed tokens.
+fn definer_account_continuation(
+    tokens: &[TokenWithSpan],
+    mut pos: usize,
+    initial: &str,
+) -> (String, usize) {
+    let mut value = initial.to_string();
+    while let Some(piece) = tokens
+        .get(pos)
+        .and_then(|t| definer_account_piece(&t.token))
+    {
+        value.push_str(&piece);
+        pos += 1;
+    }
+    (value, pos)
+}
+
+fn definer_host_is_quoted(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::SingleQuotedString(_) | Token::DoubleQuotedString(_)
+    ) || matches!(token, Token::Word(word) if word.quote_style.is_some())
+}
+
+fn definer_quote_unquoted(token: &TokenWithSpan) -> TokenWithSpan {
+    match &token.token {
+        Token::Word(word) if word.quote_style.is_none() => {
+            definer_account_word(&word.value, token.span)
+        }
+        _ => token.clone(),
+    }
+}
+
+fn rewrite_definer_account_tokens(
+    tokens: &[TokenWithSpan],
+    user_pos: usize,
+) -> Option<(Vec<TokenWithSpan>, usize)> {
+    let user_tok = tokens.get(user_pos)?;
+    let user_span = user_tok.span;
+    match &user_tok.token {
+        Token::Word(word) if word.quote_style.is_none() => {
+            let value = word.value.as_str();
+            if let Some(at) = value.find('@') {
+                let user = &value[..at];
+                let rest = &value[at + 1..];
+                if user.is_empty() || !user.chars().all(definer_account_char) {
+                    return None;
+                }
+                let mut rewritten = vec![
+                    definer_account_word(user, user_span),
+                    TokenWithSpan {
+                        token: Token::AtSign,
+                        span: user_span,
+                    },
+                ];
+                if !rest.is_empty() {
+                    if !rest.chars().all(definer_account_char) {
+                        return None;
+                    }
+                    let (host, end) = definer_account_continuation(tokens, user_pos + 1, rest);
+                    rewritten.push(definer_account_word(&host, user_span));
+                    return Some((rewritten, end));
+                }
+                // `user@` followed by the host (possibly quoted, possibly
+                // separated by whitespace): `user@'h'`, `user@%`, `user@ h`.
+                let host_pos = next_non_trivia_token(tokens, user_pos + 1);
+                let host_tok = tokens.get(host_pos)?;
+                if definer_host_is_quoted(&host_tok.token) {
+                    rewritten.push(host_tok.clone());
+                    return Some((rewritten, host_pos + 1));
+                }
+                let initial = definer_account_piece(&host_tok.token)?;
+                let (host, end) = definer_account_continuation(tokens, host_pos + 1, &initial);
+                rewritten.push(definer_account_word(&host, host_tok.span));
+                return Some((rewritten, end));
+            }
+            // Unquoted user word without `@`: the separator may have been
+            // swallowed into the next word (`user @host`), or the account may
+            // have no host at all (`DEFINER = CURRENT_USER`).
+            rewrite_definer_separate_account(tokens, user_pos, user_tok)
+        }
+        Token::Word(_) | Token::SingleQuotedString(_) | Token::DoubleQuotedString(_) => {
+            rewrite_definer_separate_account(tokens, user_pos, user_tok)
+        }
+        _ => None,
+    }
+}
+
+/// `user` `AtSign` `host` account where the separator tokens are present but
+/// the tokenizer may have folded `@` into the host word (`'user'@host` /
+/// `` `user`@host `` becomes `'user'`, `@host`). Also quotes punctuation hosts
+/// (`%`) and dotted unquoted hosts that sqlparser would split into a qualified
+/// name. Ordinary identifier hosts parse as-is and are left untouched.
+fn rewrite_definer_separate_account(
+    tokens: &[TokenWithSpan],
+    user_pos: usize,
+    user_tok: &TokenWithSpan,
+) -> Option<(Vec<TokenWithSpan>, usize)> {
+    let sep = next_non_trivia_token(tokens, user_pos + 1);
+    let sep_tok = tokens.get(sep)?;
+    if matches!(sep_tok.token, Token::AtSign) {
+        let host_pos = next_non_trivia_token(tokens, sep + 1);
+        let host_tok = tokens.get(host_pos)?;
+        if definer_host_is_quoted(&host_tok.token) {
+            return None;
+        }
+        let initial = definer_account_piece(&host_tok.token)?;
+        let (host, end) = definer_account_continuation(tokens, host_pos + 1, &initial);
+        // A lone unquoted identifier host (`user @ host`) already parses.
+        if end == host_pos + 1 && matches!(host_tok.token, Token::Word(_)) {
+            return None;
+        }
+        return Some((
+            vec![
+                definer_quote_unquoted(user_tok),
+                sep_tok.clone(),
+                definer_account_word(&host, host_tok.span),
+            ],
+            end,
+        ));
+    }
+    // The tokenizer folds `@` into the host word (`'user'@host`, `user @host`).
+    if let Token::Word(word) = &sep_tok.token
+        && word.quote_style.is_none()
+        && let Some(host_inline) = word.value.strip_prefix('@')
+    {
+        if host_inline.is_empty() || !host_inline.chars().all(definer_account_char) {
+            return None;
+        }
+        let (host, end) = definer_account_continuation(tokens, sep + 1, host_inline);
+        return Some((
+            vec![
+                definer_quote_unquoted(user_tok),
+                TokenWithSpan {
+                    token: Token::AtSign,
+                    span: sep_tok.span,
+                },
+                definer_account_word(&host, sep_tok.span),
+            ],
+            end,
+        ));
+    }
+    None
+}
+
 /// Unwrap `((SELECT …) UNION [ALL] (SELECT …))` → `(SELECT … UNION [ALL] SELECT …)`
 /// so sqlparser accepts the derived table (TiDB/MySQL allow the parenthesized
 /// form). Comments/spacing between the arm parentheses and the set operator are
@@ -4404,6 +4607,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_qualified_column_names_tokens(tokens);
     let tokens = normalize_foreign_key_expression_columns_tokens(tokens);
     let (tokens, as_of_count) = normalize_as_of_timestamp_tokens(tokens);
+    let tokens = normalize_definer_accounts_tokens(tokens);
     let tokens = normalize_mysql_union_derived_parens_tokens(tokens);
     let (tokens, view_check_options) = normalize_view_check_option_tokens(tokens);
     let statements = Parser::new(&dialect)
