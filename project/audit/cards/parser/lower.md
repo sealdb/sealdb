@@ -283,3 +283,13 @@
   - 新增 parser 单测 `dml_ignore_tests`，覆盖 `UPDATE IGNORE`、`DELETE IGNORE`、无 `IGNORE` 时标志为 false 以及多表 `DELETE IGNORE t1, t2 FROM …`。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（125 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 29. 修复记录（2027-01-01，AU-025 部分：MySQL 类型别名 token 级规范化）
+
+- **问题**：TiDB/MySQL 类型别名 `INT1`…`INT4`/`SERIAL`、`UNSIGNED|SIGNED INT`、`NATIONAL CHAR`/`NATIONAL VARCHAR` 与 `REAL(M,D)` 不在 sqlparser 类型文法内；桥接用 `rewrite_integer_type_aliases`、`rewrite_unsigned_int_type`、`rewrite_national_types`、`rewrite_real_type_precision` 四个独立的引号状态机逐字节全文扫描并改写 SQL 文本，每条 SQL 多次全文遍历与字符串分配，且四处重复词法逻辑、注释内文本处理不一致。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `parse_sql_statements`，用 `Tokenizer` 一次性完成词法分析，再在 token 流上按原改写顺序做类型别名规范化（`normalize_type_alias_tokens`）：`INT1`…`INT4` 映射为 `TINYINT`/`SMALLINT`/`MEDIUMINT`/`INT`，`SERIAL` 展开为 `BIGINT UNSIGNED NOT NULL AUTO_INCREMENT UNIQUE`，`UNSIGNED|SIGNED INT` 改写 `INT` 为 `INTEGER`，`NATIONAL CHAR|CHARACTER [VARYING]|VARCHAR` 归一为 `CHAR`/`VARCHAR`，`REAL(` 改写为 `DOUBLE(`；替换 token 保留原 `Span`，经 `Parser::with_tokens_with_locations` 交给 sqlparser 解析。引号标识符、字符串与注释由 tokenizer 天然区分，不再需要手写引号状态机。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：主 `parse_sql` 改调用 `parse_sql_statements`；删除 `rewrite_integer_type_aliases`、`rewrite_unsigned_int_type`、`rewrite_national_types`、`rewrite_real_type_precision` 四个全文扫描改写器及流水线调用。
+  - 新增 parser 单测 `type_alias_tests`，对比 `INT1`/`INT2 UNSIGNED`/`INT3`/`INT4`/`SERIAL`、`NATIONAL CHAR`/`CHARACTER VARYING`/`VARCHAR`、`REAL(M,D)` 与 `CAST(... AS UNSIGNED/SIGNED INT)` 与规范类型的 lowering 结果一致（含 `UNSIGNED INT4` 交叉顺序），并验证反引号标识符与字符串字面量不被改写。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（129 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_lock_in_share_mode`、`rewrite_group_by_order`、`rewrite_tablesample` 等）、会话态线程局部广播与 34k 行单体仍 open。

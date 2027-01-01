@@ -10,7 +10,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::{Dialect, MySqlDialect, Precedence};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::Token;
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
 
 use crate::ast::internal;
 
@@ -52,7 +52,10 @@ use crate::ast::internal;
 ///   function call;
 /// - MySQL/TiDB plural `DROP TABLES …` parsed as `Statement::Drop` of tables;
 /// - MySQL `UPDATE IGNORE` / `DELETE IGNORE` parsed structurally with a
-///   marker optimizer hint carrying the ignore flag to lowering.
+///   marker optimizer hint carrying the ignore flag to lowering;
+/// - MySQL type aliases (`int1`…`int4`, `SERIAL`, `NATIONAL CHAR*`,
+///   `UNSIGNED|SIGNED INT` and `REAL(M,D)`) normalized at the token level
+///   after tokenization, before parsing.
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
@@ -129,6 +132,181 @@ fn parse_tidb_transaction(parser: &mut Parser) -> Option<Result<Statement, Parse
         exception: None,
         has_end_keyword: pessimistic,
     }))
+}
+
+fn token_is_plain_space(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::Whitespace(Whitespace::Space | Whitespace::Newline | Whitespace::Tab)
+    )
+}
+
+fn next_token_after_plain_space(tokens: &[TokenWithSpan], mut index: usize) -> usize {
+    while tokens
+        .get(index)
+        .is_some_and(|token| token_is_plain_space(&token.token))
+    {
+        index += 1;
+    }
+    index
+}
+
+fn token_is_unquoted_word(token: &Token, expected: &str) -> bool {
+    matches!(
+        token,
+        Token::Word(word)
+            if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(expected)
+    )
+}
+
+fn replacement_word(word: &str, source: &TokenWithSpan) -> TokenWithSpan {
+    TokenWithSpan {
+        token: Token::make_word(word, None),
+        span: source.span,
+    }
+}
+
+/// MySQL type aliases normalized on the token stream (quoted identifiers,
+/// strings and comments are already tokenized, so they cannot be touched).
+fn normalize_type_alias_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    // TiDB `int1`…`int4` and MySQL `SERIAL` column type aliases.
+    let mut out = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        if let Token::Word(word) = &token.token
+            && word.quote_style.is_none()
+        {
+            let canonical: Option<&[&str]> = if word.value.eq_ignore_ascii_case("int1") {
+                Some(&["tinyint"])
+            } else if word.value.eq_ignore_ascii_case("int2") {
+                Some(&["smallint"])
+            } else if word.value.eq_ignore_ascii_case("int3") {
+                Some(&["mediumint"])
+            } else if word.value.eq_ignore_ascii_case("int4") {
+                Some(&["int"])
+            } else if word.value.eq_ignore_ascii_case("serial") {
+                Some(&[
+                    "bigint",
+                    "unsigned",
+                    "not",
+                    "null",
+                    "auto_increment",
+                    "unique",
+                ])
+            } else {
+                None
+            };
+            if let Some(parts) = canonical {
+                for (pos, part) in parts.iter().enumerate() {
+                    if pos > 0 {
+                        out.push(TokenWithSpan {
+                            token: Token::Whitespace(Whitespace::Space),
+                            span: token.span,
+                        });
+                    }
+                    out.push(replacement_word(part, &token));
+                }
+                continue;
+            }
+        }
+        out.push(token);
+    }
+
+    // MySQL `UNSIGNED INT` / `SIGNED INT` → `UNSIGNED|SIGNED INTEGER`.
+    let tokens = out;
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if matches!(
+            &tokens[i].token,
+            Token::Word(word)
+                if word.quote_style.is_none()
+                    && (word.value.eq_ignore_ascii_case("unsigned")
+                        || word.value.eq_ignore_ascii_case("signed"))
+        ) {
+            let next = next_token_after_plain_space(&tokens, i + 1);
+            if next > i + 1
+                && tokens
+                    .get(next)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "int"))
+            {
+                out.push(tokens[i].clone());
+                out.extend(tokens[i + 1..next].iter().cloned());
+                out.push(replacement_word("integer", &tokens[next]));
+                i = next + 1;
+                continue;
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+
+    // MySQL `NATIONAL CHAR[(n)]` / `NATIONAL CHARACTER [VARYING]` /
+    // `NATIONAL VARCHAR[(n)]` → `CHAR` / `VARCHAR`.
+    let tokens = out;
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if token_is_unquoted_word(&tokens[i].token, "national") {
+            let j = next_token_after_plain_space(&tokens, i + 1);
+            let matched = tokens.get(j).and_then(|token| {
+                if token_is_unquoted_word(&token.token, "character")
+                    || token_is_unquoted_word(&token.token, "char")
+                {
+                    let after = next_token_after_plain_space(&tokens, j + 1);
+                    if tokens
+                        .get(after)
+                        .is_some_and(|t| token_is_unquoted_word(&t.token, "varying"))
+                    {
+                        Some((after, "varchar"))
+                    } else {
+                        Some((j, "char"))
+                    }
+                } else if token_is_unquoted_word(&token.token, "varchar") {
+                    Some((j, "varchar"))
+                } else {
+                    None
+                }
+            });
+            if let Some((last, canonical)) = matched {
+                out.push(replacement_word(canonical, &tokens[i]));
+                i = last + 1;
+                continue;
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+
+    // TiDB `REAL(M,D)` is `DOUBLE(M,D)`.
+    let tokens = out;
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if token_is_unquoted_word(&tokens[i].token, "real") {
+            let j = next_token_after_plain_space(&tokens, i + 1);
+            if matches!(tokens.get(j).map(|token| &token.token), Some(Token::LParen)) {
+                out.push(replacement_word("double", &tokens[i]));
+                i = j;
+                continue;
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Parse SQL with the TiDB dialect after normalizing type aliases on the
+/// token stream.
+pub(crate) fn parse_sql_statements(sql: &str) -> Result<Vec<Statement>, ParserError> {
+    let dialect = TiDBDialect::new();
+    let tokens = Tokenizer::new(&dialect, sql)
+        .with_unescape(true)
+        .tokenize_with_location()?;
+    let tokens = normalize_type_alias_tokens(tokens);
+    Parser::new(&dialect)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
 }
 
 /// Marker optimizer hint carrying MySQL `UPDATE IGNORE` / `DELETE IGNORE` to

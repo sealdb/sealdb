@@ -1,4 +1,4 @@
-use super::dialect::{DML_IGNORE_HINT, cast_charset_type, dialect};
+use super::dialect::{DML_IGNORE_HINT, cast_charset_type, dialect, parse_sql_statements};
 use crate::ast::ddl::{
     AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, CheckDef, ColumnDef,
     ColumnDefault, ColumnPosition, CreateDatabaseStmt, CreateIndexStmt, CreateSequenceStmt,
@@ -779,14 +779,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_tidb_affinity_comment(&rewritten);
     // Expand MySQL `/*!50100 ... */` version comments so PARTITION/options parse.
     let rewritten = rewrite_mysql_version_comments(&rewritten);
-    // TiDB `int1`…`int4` type aliases: sqlparser only knows the canonical names,
-    // and a Custom type cannot take `UNSIGNED`.
-    let rewritten = rewrite_integer_type_aliases(&rewritten);
-    let rewritten = rewrite_unsigned_int_type(&rewritten);
-    // MySQL `NATIONAL CHAR` / `NATIONAL VARCHAR`: no such type in sqlparser.
-    let rewritten = rewrite_national_types(&rewritten);
-    // TiDB `REAL(M,D)` is `DOUBLE(M,D)`; sqlparser's `REAL` takes no precision.
-    let rewritten = rewrite_real_type_precision(&rewritten);
     // Validate temporal function fractional precision arguments on the
     // original text so the TiDB parse-error column matches.
     validate_temporal_precision_calls(&rewritten)?;
@@ -917,8 +909,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // TiDB `TABLESAMPLE REGIONS()` has no sqlparser grammar.
     let rewritten = rewrite_tablesample(&rewritten);
     let rewritten = rewrite_backslash_null(&rewritten);
-    let stmts =
-        Parser::parse_sql(&dialect(), &rewritten).map_err(|e| tidb_parse_error(&rewritten, &e))?;
+    let stmts = parse_sql_statements(&rewritten).map_err(|e| tidb_parse_error(&rewritten, &e))?;
     let mut ttls = ttls.into_iter();
     let mut create_affinities = create_affinities.into_iter();
     let mut create_checks = create_checks.into_iter();
@@ -2511,127 +2502,6 @@ const SHOW_PRIVILEGES_SCHEMA: &str = "__sealdb_show_privileges__";
 const RENAME_INDEX_MARKER: &str = "__sealdb_rename_index__";
 const RENAME_INDEX_SEP: char = '\u{1f}';
 
-/// sqlparser has no `ADMIN SHOW DDL JOBS`; rewrite to SHOW TABLES FROM a marker schema.
-/// sqlparser MySQL dialect has no `ALTER TABLE t RENAME INDEX`. Rewrite to a
-/// marked `RENAME COLUMN` that `lower_alter_spec` turns back into RenameIndex.
-/// MySQL `NATIONAL CHAR` / `NATIONAL VARCHAR` (and their `CHARACTER VARYING`
-/// spellings) are utf8 national character types; sqlparser's type grammar only
-/// knows the plain forms, so rewrite the qualifier away (an explicit column
-/// charset still wins).
-fn rewrite_national_types(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'\\' && q != b'`' {
-                if let Some(ch) = sql[i..].chars().next() {
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if keyword_at(bytes, i, "national") {
-            let j = skip_ws(bytes, i + "national".len());
-            let matched: Option<(usize, &'static str)> = if keyword_at(bytes, j, "character") {
-                let after = skip_ws(bytes, j + "character".len());
-                if keyword_at(bytes, after, "varying") {
-                    Some((skip_ws(bytes, after + "varying".len()), "varchar"))
-                } else {
-                    Some((j + "character".len(), "char"))
-                }
-            } else if keyword_at(bytes, j, "char") {
-                let after = skip_ws(bytes, j + "char".len());
-                if keyword_at(bytes, after, "varying") {
-                    Some((skip_ws(bytes, after + "varying".len()), "varchar"))
-                } else {
-                    Some((j + "char".len(), "char"))
-                }
-            } else if keyword_at(bytes, j, "varchar") {
-                Some((j + "varchar".len(), "varchar"))
-            } else {
-                None
-            };
-            if let Some((end, canonical)) = matched {
-                out.push_str(canonical);
-                i = end;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// TiDB `int1`…`int4` column type aliases → the canonical MySQL names
-/// sqlparser understands (a `DataType::Custom` cannot take `UNSIGNED`).
-fn rewrite_integer_type_aliases(sql: &str) -> String {
-    const ALIASES: [(&str, &str); 5] = [
-        ("int1", "tinyint"),
-        ("int2", "smallint"),
-        ("int3", "mediumint"),
-        ("int4", "int"),
-        // `SERIAL` is MySQL's shorthand for this column definition; expanding it
-        // here also creates the implicit `UNIQUE KEY <col> (<col>)`.
-        ("serial", "bigint unsigned not null auto_increment unique"),
-    ];
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'\\' && q != b'`' {
-                if let Some(ch) = sql[i..].chars().next() {
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if let Some((alias, canonical)) = ALIASES
-            .iter()
-            .find(|(alias, _)| keyword_at(bytes, i, alias))
-        {
-            out.push_str(canonical);
-            i += alias.len();
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 /// `CURRENT_TIME(-1)` / `NOW(2147483647)` etc: MySQL/TiDB reject a negative or
 /// oversized fractional-precision argument at parse time (1064 / 1426).
 fn validate_temporal_precision_calls(sql: &str) -> Result<()> {
@@ -2727,106 +2597,6 @@ fn validate_temporal_precision_calls(sql: &str) -> Result<()> {
         i += ch.len_utf8();
     }
     Ok(())
-}
-
-/// MySQL/TiDB accept `UNSIGNED INT` as a type spelling (e.g. `CAST(x AS
-/// UNSIGNED INT)`); sqlparser only recognises `UNSIGNED INTEGER`.
-fn rewrite_unsigned_int_type(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 8);
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'\\' && q != b'`' {
-                if let Some(ch) = sql[i..].chars().next() {
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if keyword_at(bytes, i, "unsigned") || keyword_at(bytes, i, "signed") {
-            let kind = if keyword_at(bytes, i, "unsigned") {
-                "unsigned"
-            } else {
-                "signed"
-            };
-            let after_kind = i + kind.len();
-            let int_start = skip_ws(bytes, after_kind);
-            if keyword_at(bytes, int_start, "int") && int_start > after_kind {
-                out.push_str(&sql[i..after_kind]);
-                out.push_str(&sql[after_kind..int_start]);
-                out.push_str("integer");
-                i = int_start + "int".len();
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// TiDB `REAL(M,D)` behaves like `DOUBLE(M,D)`, but sqlparser's `REAL` takes
-/// no precision list. Rewrite only the parenthesised spelling, so a bare `REAL`
-/// column and identifiers named `real` keep working.
-fn rewrite_real_type_precision(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'\\' && q != b'`' {
-                if let Some(ch) = sql[i..].chars().next() {
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if keyword_at(bytes, i, "real") {
-            let mut j = i + 4;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'(' {
-                out.push_str("double");
-                i = j;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 /// MySQL column option `a varchar(255) CHARSET gbk` → `CHARACTER SET gbk`
@@ -25272,5 +25042,72 @@ mod dml_ignore_tests {
                 .collect::<Vec<_>>(),
             vec!["t1".to_string(), "t2".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod type_alias_tests {
+    use super::*;
+
+    fn assert_lowers_same(alias_sql: &str, canonical_sql: &str) {
+        let alias = parse_sql(alias_sql).unwrap();
+        let canonical = parse_sql(canonical_sql).unwrap();
+        let restore = |stmts: &[Statement]| {
+            stmts
+                .iter()
+                .map(|stmt| {
+                    let mut ctx = crate::format::RestoreCtx::new();
+                    stmt.restore(&mut ctx).unwrap();
+                    ctx.into_string()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            restore(&alias),
+            restore(&canonical),
+            "alias SQL should lower exactly like canonical SQL: {alias_sql}"
+        );
+    }
+
+    #[test]
+    fn integer_and_serial_aliases_lower_like_canonical_types() {
+        assert_lowers_same(
+            "CREATE TABLE t (a INT1, b INT2 UNSIGNED, c INT3, d INT4, id SERIAL)",
+            "CREATE TABLE t (a TINYINT, b SMALLINT UNSIGNED, c MEDIUMINT, d INT, \
+             id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT UNIQUE)",
+        );
+        // `INT4` is rewritten before `UNSIGNED INT` consumes the aliased type.
+        assert_lowers_same(
+            "SELECT CAST(a AS UNSIGNED INT4)",
+            "SELECT CAST(a AS UNSIGNED INTEGER)",
+        );
+    }
+
+    #[test]
+    fn national_and_real_aliases_lower_like_canonical_types() {
+        assert_lowers_same(
+            "CREATE TABLE t (a NATIONAL CHAR(1), b NATIONAL CHARACTER VARYING(2), \
+             c NATIONAL VARCHAR(3), d REAL(10,2))",
+            "CREATE TABLE t (a CHAR(1), b VARCHAR(2), c VARCHAR(3), d DOUBLE(10,2))",
+        );
+    }
+
+    #[test]
+    fn unsigned_int_cast_alias_lowers_like_unsigned_integer() {
+        assert_lowers_same(
+            "SELECT CAST(a AS UNSIGNED INT), CAST(b AS SIGNED INT)",
+            "SELECT CAST(a AS UNSIGNED INTEGER), CAST(b AS SIGNED INTEGER)",
+        );
+    }
+
+    #[test]
+    fn type_aliases_in_strings_and_quoted_identifiers_are_untouched() {
+        let stmts = parse_sql("SELECT `serial`, 'NATIONAL CHAR', 'REAL(1,2)'").unwrap();
+        let mut ctx = crate::format::RestoreCtx::new();
+        stmts[0].restore(&mut ctx).unwrap();
+        let sql = ctx.into_string();
+        assert!(sql.contains("`serial`"), "{sql}");
+        assert!(sql.contains("'NATIONAL CHAR'"), "{sql}");
+        assert!(sql.contains("'REAL(1,2)'"), "{sql}");
     }
 }
