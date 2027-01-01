@@ -3015,7 +3015,7 @@ fn rewrite_unsigned_int_type(sql: &str) -> String {
 }
 
 /// Marker comment carrying ZEROFILL through sqlparser (stripped in DDL).
-pub const ZEROFILL_COMMENT_MARKER: &str = "__sealdb_zerofill__";
+const ZEROFILL_COMMENT_MARKER: &str = "__sealdb_zerofill__";
 
 /// `INT ZEROFILL` → `INT UNSIGNED COMMENT '__sealdb_zerofill__'` (ZEROFILL
 /// implies UNSIGNED in MySQL). When UNSIGNED is already present, only the
@@ -3221,35 +3221,28 @@ fn rewrite_zerofill(sql: &str) -> String {
 
 /// Marker comment carrying the MySQL `BINARY` column attribute through
 /// sqlparser (stripped in DDL).
-pub const BINARY_ATTR_COMMENT_MARKER: &str = "__sealdb_binary_attr__";
+const BINARY_ATTR_COMMENT_MARKER: &str = "__sealdb_binary_attr__";
 
 /// `VARCHAR(10) BINARY`: the MySQL `BINARY` column attribute is not in
-/// sqlparser's column grammar. Rewrite it into the marker comment; DDL then
-/// switches the column to the `_bin` collation of its charset
-/// (TiDB `OverwriteCollationWithBinaryFlag`). Only the attribute spelling is
-/// touched: `BINARY` as a type (`BINARY(1)`), `CHARSET binary`, `COLLATE
-/// binary`, `CAST(… AS BINARY)` and the unary operator all stay.
+/// sqlparser's column grammar. Rewrite it into the marker comment; lowering
+/// records it as `ColumnDef::binary_attr` so DDL switches the column to the
+/// `_bin` collation of its charset (TiDB `OverwriteCollationWithBinaryFlag`).
+/// Applies to `CREATE TABLE` and `ALTER TABLE` column definitions. Only the
+/// attribute spelling is touched: `BINARY` as a type (`BINARY(1)`), `CHARSET
+/// binary`, `COLLATE binary`, `CAST(… AS BINARY)` and the unary operator all
+/// stay.
 fn rewrite_binary_column_attribute(sql: &str) -> String {
     let trimmed = sql.trim_start();
     let bytes_all = trimmed.as_bytes();
-    // The attribute only exists inside CREATE TABLE column definitions.
-    if !keyword_at(bytes_all, 0, "CREATE") {
+    if !keyword_at(bytes_all, 0, "CREATE") && !keyword_at(bytes_all, 0, "ALTER") {
         return sql.to_string();
     }
-    let Some(table_kw) = find_keyword(trimmed, "TABLE") else {
+    if find_keyword(trimmed, "TABLE").is_none() {
         return sql.to_string();
-    };
-    let Some(body_start) = trimmed[table_kw..].find('(') else {
-        return sql.to_string();
-    };
-    let body_start = table_kw + body_start;
+    }
     let bytes = sql.as_bytes();
-    // Account for the trim offset between `trimmed` and `sql`.
-    let offset = sql.len() - trimmed.len();
-    let body_start = body_start + offset;
     let mut out = String::with_capacity(sql.len() + 16);
-    out.push_str(&sql[..body_start]);
-    let mut i = body_start;
+    let mut i = 0;
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
         let b = bytes[i];
@@ -22311,16 +22304,22 @@ fn lower_column_option_default(
     }
 }
 
+/// Whether a column option comment is one of the parser bridge's marker
+/// comments (options rewritten from syntax sqlparser cannot represent).
+fn is_column_marker_comment(text: &str) -> bool {
+    text.starts_with(AUTO_RANDOM_MARKER_PREFIX)
+        || text == CLUSTERED_MARKER
+        || text == NONCLUSTERED_MARKER
+        || text == GLOBAL_INDEX_MARKER
+        || text == ZEROFILL_COMMENT_MARKER
+        || text == BINARY_ATTR_COMMENT_MARKER
+}
+
 /// `COMMENT '<text>'` of a column definition (marker comments are options
 /// rewritten from other syntax, e.g. `AUTO_RANDOM`, and are never the comment).
 fn lower_column_comment(options: &[sqlparser::ast::ColumnOptionDef]) -> Option<String> {
     options.iter().find_map(|opt| match &opt.option {
-        sqlparser::ast::ColumnOption::Comment(text)
-            if !text.starts_with(AUTO_RANDOM_MARKER_PREFIX)
-                && text != CLUSTERED_MARKER
-                && text != NONCLUSTERED_MARKER
-                && text != GLOBAL_INDEX_MARKER =>
-        {
+        sqlparser::ast::ColumnOption::Comment(text) if !is_column_marker_comment(text) => {
             Some(text.clone())
         }
         _ => None,
@@ -22330,12 +22329,42 @@ fn lower_column_comment(options: &[sqlparser::ast::ColumnOptionDef]) -> Option<S
 /// `COMMENT '<text>'` of an `ALTER TABLE … CHANGE/MODIFY COLUMN` option list.
 fn lower_column_option_comment(options: &[sqlparser::ast::ColumnOption]) -> Option<String> {
     options.iter().find_map(|opt| match opt {
-        sqlparser::ast::ColumnOption::Comment(text)
-            if !text.starts_with(AUTO_RANDOM_MARKER_PREFIX) =>
-        {
+        sqlparser::ast::ColumnOption::Comment(text) if !is_column_marker_comment(text) => {
             Some(text.clone())
         }
         _ => None,
+    })
+}
+
+/// `ZEROFILL` column attribute (rewritten to `UNSIGNED COMMENT <marker>`).
+fn lower_column_zerofill(options: &[sqlparser::ast::ColumnOptionDef]) -> bool {
+    options.iter().any(|opt| {
+        matches!(&opt.option, sqlparser::ast::ColumnOption::Comment(text)
+            if text == ZEROFILL_COMMENT_MARKER)
+    })
+}
+
+/// `ZEROFILL` attribute in an `ALTER TABLE … CHANGE/MODIFY COLUMN` option list.
+fn lower_column_option_zerofill(options: &[sqlparser::ast::ColumnOption]) -> bool {
+    options.iter().any(|opt| {
+        matches!(opt, sqlparser::ast::ColumnOption::Comment(text)
+            if text == ZEROFILL_COMMENT_MARKER)
+    })
+}
+
+/// MySQL `BINARY` column attribute (`VARCHAR(10) BINARY`).
+fn lower_column_binary_attr(options: &[sqlparser::ast::ColumnOptionDef]) -> bool {
+    options.iter().any(|opt| {
+        matches!(&opt.option, sqlparser::ast::ColumnOption::Comment(text)
+            if text == BINARY_ATTR_COMMENT_MARKER)
+    })
+}
+
+/// `BINARY` attribute in an `ALTER TABLE … CHANGE/MODIFY COLUMN` option list.
+fn lower_column_option_binary_attr(options: &[sqlparser::ast::ColumnOption]) -> bool {
+    options.iter().any(|opt| {
+        matches!(opt, sqlparser::ast::ColumnOption::Comment(text)
+            if text == BINARY_ATTR_COMMENT_MARKER)
     })
 }
 
@@ -22522,6 +22551,8 @@ fn lower_create_table(create: &CreateTable, ctx: &ParseContext) -> Result<Statem
             charset: lower_column_charset(&col.options),
             collate: lower_column_collate(&col.options),
             comment: lower_column_comment(&col.options),
+            zerofill: lower_column_zerofill(&col.options),
+            binary_attr: lower_column_binary_attr(&col.options),
         });
         for opt in &col.options {
             match &opt.option {
@@ -24895,6 +24926,8 @@ fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<Alte
                     charset: lower_column_charset(&column_def.options),
                     collate: lower_column_collate(&column_def.options),
                     comment: lower_column_comment(&column_def.options),
+                    zerofill: lower_column_zerofill(&column_def.options),
+                    binary_attr: lower_column_binary_attr(&column_def.options),
                 },
                 position: lower_column_position(column_position),
             })
@@ -24985,6 +25018,8 @@ fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<Alte
                 charset: lower_column_option_charset(options),
                 collate: lower_column_option_collate(options),
                 comment: lower_column_option_comment(options),
+                zerofill: lower_column_option_zerofill(options),
+                binary_attr: lower_column_option_binary_attr(options),
                 position: lower_column_position(column_position),
             })
         }
@@ -25047,6 +25082,8 @@ fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<Alte
                 charset: lower_column_option_charset(options),
                 collate: lower_column_option_collate(options),
                 comment: lower_column_option_comment(options),
+                zerofill: lower_column_option_zerofill(options),
+                binary_attr: lower_column_option_binary_attr(options),
                 position: lower_column_position(column_position),
             })
         }

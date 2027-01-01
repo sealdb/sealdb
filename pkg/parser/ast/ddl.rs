@@ -225,6 +225,12 @@ pub struct ColumnDef {
     pub collate: Option<String>,
     /// Column `COMMENT '<text>'` (TiDB `ColumnInfo.Comment`).
     pub comment: Option<String>,
+    /// MySQL `ZEROFILL` column attribute: the parser bridge strips the
+    /// keyword from the type and records it here.
+    pub zerofill: bool,
+    /// MySQL `BINARY` column attribute (`VARCHAR(10) BINARY`): switches the
+    /// column to the `_bin` collation of its charset.
+    pub binary_attr: bool,
     /// Column `ON UPDATE <expr>` (TiDB `ColumnOptionOnUpdate`); only
     /// `CURRENT_TIMESTAMP` matching the column fsp is accepted.
     pub on_update: Option<String>,
@@ -248,6 +254,12 @@ impl ColumnDef {
         if let Some(collate) = &self.collate {
             ctx.write_str(" COLLATE ");
             ctx.write_str(collate);
+        }
+        if self.binary_attr {
+            ctx.write_str(" BINARY");
+        }
+        if self.zerofill {
+            ctx.write_str(" ZEROFILL");
         }
         if let Some(default) = &self.default {
             ctx.write_str(" DEFAULT ");
@@ -1187,6 +1199,10 @@ pub enum AlterTableSpec {
         collate: Option<String>,
         /// `COMMENT '<text>'` in the new definition.
         comment: Option<String>,
+        /// `ZEROFILL` in the new definition.
+        zerofill: bool,
+        /// `BINARY` attribute in the new definition.
+        binary_attr: bool,
         position: ColumnPosition,
     },
     /// `MODIFY [COLUMN] col type` — keep the name, change the type.
@@ -1209,6 +1225,10 @@ pub enum AlterTableSpec {
         collate: Option<String>,
         /// `COMMENT '<text>'` in the new definition.
         comment: Option<String>,
+        /// `ZEROFILL` in the new definition.
+        zerofill: bool,
+        /// `BINARY` attribute in the new definition.
+        binary_attr: bool,
         position: ColumnPosition,
     },
     /// `RENAME COLUMN old TO new`.
@@ -1428,6 +1448,8 @@ impl AlterTableSpec {
                 charset,
                 collate,
                 comment,
+                zerofill,
+                binary_attr,
                 position,
             } => {
                 ctx.write_str("CHANGE COLUMN ");
@@ -1443,6 +1465,12 @@ impl AlterTableSpec {
                 if let Some(collate) = collate {
                     ctx.write_str(" COLLATE ");
                     ctx.write_str(collate);
+                }
+                if *binary_attr {
+                    ctx.write_str(" BINARY");
+                }
+                if *zerofill {
+                    ctx.write_str(" ZEROFILL");
                 }
                 if let Some(default) = default {
                     ctx.write_str(" DEFAULT ");
@@ -1490,6 +1518,8 @@ impl AlterTableSpec {
                 charset,
                 collate,
                 comment,
+                zerofill,
+                binary_attr,
                 position,
             } => {
                 ctx.write_str("MODIFY COLUMN ");
@@ -1503,6 +1533,12 @@ impl AlterTableSpec {
                 if let Some(collate) = collate {
                     ctx.write_str(" COLLATE ");
                     ctx.write_str(collate);
+                }
+                if *binary_attr {
+                    ctx.write_str(" BINARY");
+                }
+                if *zerofill {
+                    ctx.write_str(" ZEROFILL");
                 }
                 if let Some(default) = default {
                     ctx.write_str(" DEFAULT ");

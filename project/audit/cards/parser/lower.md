@@ -97,3 +97,14 @@
   - 新增 parser 单测 `into_outfile_is_structured_not_marker_alias` 与会话单测 `test_setopr_and_into_outfile_privileges`，覆盖 OUTFILE/DUMPFILE、UNION 首臂、引号误触发与旧标记字符串普通语义。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。
+
+## 11. 修复记录（2027-01-01，AU-019 / AU-025 部分：`ZEROFILL`/`BINARY` 列属性标记消除）
+
+- **问题**：MySQL `ZEROFILL` 与 `BINARY` 列属性不在 sqlparser 列文法内，桥接改写为其注入 `COMMENT '__sealdb_zerofill__'` / `COMMENT '__sealdb_binary_attr__'` 标记注释；这两个常量导出给 DDL，`pkg/ddl/create_table.rs` 通过比较 `col.comment` 恢复属性，标记会残留在 AST 注释与 `ALTER TABLE ADD COLUMN` 存储的列注释中。
+- **修复**：
+  - `pkg/parser/ast/ddl.rs`：`ColumnDef` 与 `AlterTableSpec::{ChangeColumn,ModifyColumn}` 新增 `zerofill: bool` / `binary_attr: bool` 结构化字段，`restore()` 输出 ` BINARY` / ` ZEROFILL`。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：`ZEROFILL_COMMENT_MARKER` / `BINARY_ATTR_COMMENT_MARKER` 改为私有；新增 `is_column_marker_comment` 并在 `lower_column_comment`/`lower_column_option_comment` 过滤全部标记注释；新增 `lower_column_*_{zerofill,binary_attr}` 从注释选项解析标志，填充 `CREATE TABLE`、`ALTER TABLE ADD/MODIFY/CHANGE COLUMN` 四处降级结果；`rewrite_binary_column_attribute` 扩展到 `ALTER TABLE` 列定义（此前仅 `CREATE TABLE`）。
+  - `pkg/ddl/create_table.rs` / `pkg/ddl/alter.rs`：列构建改为消费 `zerofill` / `binary_attr` 字段（`ZEROFILL` 置 unsigned + zerofill flag，`BINARY` 按 charset `_bin` 覆盖排序规则），不再检查或写入标记注释；`ADD COLUMN` 补齐此前缺失的两种属性处理，`MODIFY`/`CHANGE` 同步支持。
+  - 新增 parser 单测 `column_attribute_flags::zerofill_and_binary_attributes_are_structured` 与会话单测 `test_zerofill_and_binary_attributes`，覆盖 CREATE/ADD/MODIFY/CHANGE、restore 无标记泄漏、元数据无标记注释。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。

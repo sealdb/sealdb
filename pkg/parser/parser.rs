@@ -2509,3 +2509,82 @@ mod orig_text_timestamp {
         );
     }
 }
+
+#[cfg(test)]
+mod column_attribute_flags {
+    use super::*;
+    use crate::ast::{AlterTableSpec, Statement};
+
+    fn restore(stmt: &Statement) -> String {
+        let mut ctx = crate::format::RestoreCtx::new();
+        stmt.restore(&mut ctx).unwrap();
+        ctx.into_string()
+    }
+
+    #[test]
+    fn zerofill_and_binary_attributes_are_structured() {
+        let stmt = Parser::new()
+            .parse_one_stmt("CREATE TABLE t (a INT ZEROFILL, b VARCHAR(10) BINARY)")
+            .unwrap();
+        let Statement::CreateTable(create) = &stmt else {
+            panic!("expected CreateTableStmt");
+        };
+        assert!(create.cols[0].zerofill);
+        assert!(!create.cols[0].binary_attr);
+        assert_eq!(create.cols[0].comment, None);
+        assert!(!create.cols[1].zerofill);
+        assert!(create.cols[1].binary_attr);
+        assert_eq!(create.cols[1].comment, None);
+        let sql = restore(&stmt);
+        assert!(sql.contains("ZEROFILL"), "{sql}");
+        assert!(sql.contains("BINARY"), "{sql}");
+        assert!(!sql.contains("__sealdb"), "{sql}");
+
+        let stmt = Parser::new()
+            .parse_one_stmt("ALTER TABLE t ADD COLUMN c INT ZEROFILL")
+            .unwrap();
+        let Statement::AlterTable(alter) = &stmt else {
+            panic!("expected AlterTableStmt");
+        };
+        let AlterTableSpec::AddColumn { column, .. } = &alter.specs[0] else {
+            panic!("expected AddColumn");
+        };
+        assert!(column.zerofill);
+        assert_eq!(column.comment, None);
+        assert!(!restore(&stmt).contains("__sealdb"));
+
+        let stmt = Parser::new()
+            .parse_one_stmt("ALTER TABLE t MODIFY COLUMN b VARCHAR(20) BINARY")
+            .unwrap();
+        let Statement::AlterTable(alter) = &stmt else {
+            panic!("expected AlterTableStmt");
+        };
+        let AlterTableSpec::ModifyColumn {
+            binary_attr,
+            comment,
+            ..
+        } = &alter.specs[0]
+        else {
+            panic!("expected ModifyColumn");
+        };
+        assert!(binary_attr);
+        assert_eq!(comment, &None);
+        assert!(!restore(&stmt).contains("__sealdb"));
+
+        let stmt = Parser::new()
+            .parse_one_stmt("ALTER TABLE t CHANGE COLUMN a b INT ZEROFILL")
+            .unwrap();
+        let Statement::AlterTable(alter) = &stmt else {
+            panic!("expected AlterTableStmt");
+        };
+        let AlterTableSpec::ChangeColumn {
+            zerofill, comment, ..
+        } = &alter.specs[0]
+        else {
+            panic!("expected ChangeColumn");
+        };
+        assert!(zerofill);
+        assert_eq!(comment, &None);
+        assert!(!restore(&stmt).contains("__sealdb"));
+    }
+}

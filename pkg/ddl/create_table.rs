@@ -2213,8 +2213,7 @@ pub fn build_table_info_with_defaults(
         // TiDB `OverwriteCollationWithBinaryFlag`: the MySQL `BINARY` column
         // attribute pins the charset's `_bin` collation, unless an explicit
         // charset and collation already chose one.
-        let has_binary_attr = col.comment.as_deref()
-            == Some(sealdb_parser::sqlparser_bridge::lower::BINARY_ATTR_COMMENT_MARKER);
+        let has_binary_attr = col.binary_attr;
         if has_binary_attr
             && !(col.charset.is_some() && col.collate.is_some())
             && info.field_type.is_character_type()
@@ -2283,21 +2282,13 @@ pub fn build_table_info_with_defaults(
         }
         info.auto_random = col.auto_random;
         info.auto_random_range = col.auto_random_range;
-        // Parser rewrites `ZEROFILL` → UNSIGNED + marker comment.
-        if col.comment.as_deref()
-            == Some(sealdb_parser::sqlparser_bridge::lower::ZEROFILL_COMMENT_MARKER)
-        {
+        // MySQL `ZEROFILL` implies UNSIGNED (flag bits 64 | 32).
+        if col.zerofill {
             info.field_type.flag |= 64; // MySQL zerofillFlag
             info.field_type.unsigned = true;
             info.field_type.flag |= 32;
-            info.comment = None;
-        } else if col.comment.as_deref()
-            == Some(sealdb_parser::sqlparser_bridge::lower::BINARY_ATTR_COMMENT_MARKER)
-        {
-            info.comment = None;
-        } else {
-            info.comment = col.comment.clone();
         }
+        info.comment = col.comment.clone();
         // TiDB `validateCommentLength` for the column comment (1629).
         info.comment = validate_comment_length(
             ERR_TOO_LONG_FIELD_COMMENT,
@@ -3615,6 +3606,8 @@ fn push_select_column(
         charset: None,
         collate: None,
         comment: None,
+        zerofill: false,
+        binary_attr: false,
     });
     Ok(())
 }

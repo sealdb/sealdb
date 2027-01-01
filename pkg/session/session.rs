@@ -34154,6 +34154,60 @@ mod tests {
     }
 
     #[test]
+    fn test_zerofill_and_binary_attributes() {
+        let session = Session::new();
+        session
+            .execute_stmt(
+                "CREATE DATABASE db1; CREATE TABLE db1.t (a INT ZEROFILL, b VARCHAR(10) BINARY, c INT COMMENT 'keep'); ALTER TABLE db1.t ADD COLUMN d INT ZEROFILL; ALTER TABLE db1.t MODIFY COLUMN b VARCHAR(20) BINARY; ALTER TABLE db1.t CHANGE COLUMN c c2 INT ZEROFILL COMMENT 'note'",
+            )
+            .unwrap();
+        let rows = session
+            .execute_stmt(
+                "SELECT COLUMN_NAME, COLUMN_TYPE, COLLATION_NAME, COLUMN_COMMENT FROM information_schema.columns WHERE TABLE_SCHEMA = 'db1' AND TABLE_NAME = 't' ORDER BY ORDINAL_POSITION",
+            )
+            .unwrap()
+            .display_rows();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        let by_name = |name: &str| -> &Vec<String> {
+            rows.iter()
+                .find(|row| row[0].eq_ignore_ascii_case(name))
+                .unwrap_or_else(|| panic!("missing column {name} in {rows:?}"))
+        };
+        let stored = session.infoschema();
+        let table = stored.table_by_name("db1", "t").unwrap().clone();
+        let flag = |name: &str| -> u32 {
+            table
+                .columns
+                .iter()
+                .find(|c| c.name.o().eq_ignore_ascii_case(name))
+                .unwrap_or_else(|| panic!("missing column {name}"))
+                .field_type
+                .flag
+        };
+        const ZEROFILL_FLAG: u32 = 64;
+        assert_ne!(flag("a") & ZEROFILL_FLAG, 0);
+        assert_eq!(flag("b") & ZEROFILL_FLAG, 0);
+        assert_ne!(flag("c2") & ZEROFILL_FLAG, 0);
+        assert_ne!(flag("d") & ZEROFILL_FLAG, 0);
+        let a = by_name("a");
+        assert!(a[1].to_ascii_lowercase().contains("unsigned"), "{a:?}");
+        assert_eq!(a[3], "", "{a:?}");
+        let b = by_name("b");
+        assert_eq!(b[2], "utf8mb4_bin", "{b:?}");
+        assert_eq!(b[3], "", "{b:?}");
+        let c2 = by_name("c2");
+        assert_eq!(c2[3], "note", "{c2:?}");
+        let d = by_name("d");
+        assert_eq!(d[3], "", "{d:?}");
+        for row in &rows {
+            assert!(
+                row.iter().all(|v| !v.contains("__sealdb")),
+                "marker leaked into metadata: {row:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_mysql_user_persist() {
         // Grant tables survive Storage reload (mysql.user equivalent).
         let storage: std::sync::Arc<dyn sealdb_kv::Storage> =

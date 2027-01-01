@@ -626,6 +626,8 @@ pub fn alter_table(
                 charset,
                 collate,
                 comment,
+                zerofill,
+                binary_attr,
                 position,
             } => {
                 let (schema, table) = resolve_name(&stmt.table, current_db)?;
@@ -646,6 +648,8 @@ pub fn alter_table(
                     charset.as_deref(),
                     collate.as_deref(),
                     comment.as_deref(),
+                    *zerofill,
+                    *binary_attr,
                     position,
                     current_db,
                     storage,
@@ -662,6 +666,8 @@ pub fn alter_table(
                 charset,
                 collate,
                 comment,
+                zerofill,
+                binary_attr,
                 position,
             } => {
                 let (schema, table) = resolve_name(&stmt.table, current_db)?;
@@ -681,6 +687,8 @@ pub fn alter_table(
                     charset.as_deref(),
                     collate.as_deref(),
                     comment.as_deref(),
+                    *zerofill,
+                    *binary_attr,
                     position,
                     current_db,
                     storage,
@@ -701,6 +709,8 @@ pub fn alter_table(
                 None,
                 None,
                 None,
+                false,
+                false,
                 &ColumnPosition::None,
                 current_db,
                 storage,
@@ -1707,6 +1717,22 @@ fn add_column(
     {
         new_col.field_type.charset = info.charset.clone();
         new_col.field_type.collate = info.collate.clone();
+    }
+    // TiDB `OverwriteCollationWithBinaryFlag`: the MySQL `BINARY` attribute
+    // pins the charset's `_bin` collation unless charset and collation were
+    // both spelled out.
+    if column.binary_attr
+        && !(column.charset.is_some() && column.collate.is_some())
+        && new_col.field_type.is_character_type()
+    {
+        let charset = new_col.field_type.charset.clone();
+        new_col.field_type.collate =
+            sealdb_parser::charset::Collation::default_for_charset(&charset).name;
+    }
+    if column.zerofill {
+        new_col.field_type.flag |= 64; // MySQL zerofillFlag
+        new_col.field_type.unsigned = true;
+        new_col.field_type.flag |= 32;
     }
     crate::create_table::adjust_lob_tier(&mut new_col.field_type, &column.type_name);
     // TiDB `columnDefToCol` → `checkColumnFieldLength`: over-long columns are an
@@ -2865,6 +2891,8 @@ fn change_column(
     charset: Option<&str>,
     collate: Option<&str>,
     comment: Option<&str>,
+    zerofill: bool,
+    binary_attr: bool,
     position: &ColumnPosition,
     current_db: &str,
     storage: &dyn Storage,
@@ -2927,6 +2955,11 @@ fn change_column(
     // column: the key constraint, not the re-specified type, owns the flag.
     if is_primary_key_column(&info, old_name) {
         new_ft.flag |= sealdb_types::field_type::NOT_NULL_FLAG;
+    }
+    if zerofill {
+        new_ft.flag |= 64; // MySQL zerofillFlag
+        new_ft.unsigned = true;
+        new_ft.flag |= 32;
     }
     crate::create_table::check_column_attributes(new_name, &new_ft)?;
     crate::create_table::validate_enum_set_members(new_name, &new_ft)?;
@@ -3147,6 +3180,11 @@ fn change_column(
     }
     if let Some(collate) = collate {
         new_ft.collate = collate.to_string();
+    }
+    // TiDB `OverwriteCollationWithBinaryFlag` for `MODIFY`/`CHANGE`.
+    if binary_attr && !(charset.is_some() && collate.is_some()) && new_ft.is_character_type() {
+        let charset = new_ft.charset.clone();
+        new_ft.collate = sealdb_parser::charset::Collation::default_for_charset(&charset).name;
     }
     // TiDB `decodeEnumSetBinaryLiteralToUTF8` for `MODIFY COLUMN`.
     crate::create_table::decode_enum_set_binary_literals(&mut new_ft);
