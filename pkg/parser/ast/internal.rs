@@ -21,8 +21,6 @@
 //! * [`is_fold_barrier`] / [`is_interval_function`] replace the ad-hoc string
 //!   checks in constant folding.
 
-/// Marker for TiDB `opcode.Not2` (`!`): sqlparser has no bang unary.
-pub const BANG: &str = "__sealdb_bang";
 /// Marker for `CHARSET(expr)`: sqlparser treats `CHARSET` as a keyword.
 pub const CHARSET_FN: &str = "__sealdb_charset";
 /// Marker for `CAST(x AS CHAR CHARSET cs)`, which sqlparser cannot parse.
@@ -41,7 +39,6 @@ pub const INTERVAL_COMPOSITE: &str = "__sealdb_interval_composite";
 /// They are parsed back as functions and recognized by lowering; user SQL can
 /// never contain them because the pre-parse scan rejects the original text.
 pub const REWRITER_FUNCTIONS: &[&str] = &[
-    BANG,
     CHARSET_FN,
     CAST_CHARSET,
     CHAR_USING_MARKER,

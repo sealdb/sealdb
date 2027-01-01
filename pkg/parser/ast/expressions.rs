@@ -1319,8 +1319,8 @@ impl UnaryOpExpr {
         if matches!(self.op, Op::Not) {
             ctx.write_str(" ");
         }
-        // TiDB keeps ParenthesesExpr under `! (expr)`; sqlparser bang rewrite
-        // drops call/paren nodes, so re-wrap compound children for display.
+        // TiDB keeps ParenthesesExpr under `! (expr)`; lowering unwraps
+        // sqlparser `Nested` nodes, so re-wrap compound children for display.
         let wrap = matches!(self.op, Op::Not2)
             && matches!(
                 self.expr.as_ref(),

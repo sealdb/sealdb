@@ -842,7 +842,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
         _ => sql,
     };
     // Capture before rewrite so projection names keep TiDB `field.Text()` spelling
-    // (spaces around unary ops, `!` not `__sealdb_bang`, etc.). An outer
+    // (spaces around unary ops, etc.). An outer
     // `with_projection_text_source` overrides it for parameterized EXECUTE
     // (TiDB names keep the prepared template's `?` markers).
     let name_sql = ctx
@@ -941,8 +941,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // identifiers, so replace an expression key column with the hidden name
     // TiDB assigns (`_V$_<fk>_<pos>`).
     let rewritten = rewrite_foreign_key_expression_columns(&rewritten);
-    // TiDB `!` SimpleExpr → opcode.Not2; sqlparser rejects bare `!`.
-    let rewritten = rewrite_mysql_bang(&rewritten);
     // TiDB `NEXT VALUE FOR seq` is `nextval(seq)` (no sqlparser grammar).
     let rewritten = rewrite_next_value_for(&rewritten);
     // sqlparser rejects `((SELECT…) UNION ALL (SELECT…)) alias`; unwrap arm parens
@@ -7244,7 +7242,6 @@ fn apply_with_materialize(
     }
 }
 
-/// Rewrite MySQL/TiDB unary `! (` to `__sealdb_bang(` (sqlparser has no bang).
 /// Expand MySQL executable version comments `/*!NNNNN body */` → ` body `.
 /// Conditionally-compiled MySQL options (e.g. `PARTITION BY`) must be real SQL
 /// for sqlparser; SealDB always enables them (TiDB/MySQL ≥ 5.1 behavior).
@@ -8250,152 +8247,6 @@ fn partial_index_name(item: &str) -> Option<String> {
     } else {
         Some(name.to_string())
     }
-}
-
-/// Skips `!=`, strings, backticks, and MySQL version comments `/*! ... */`.
-fn rewrite_mysql_bang(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len() + 16);
-    let bytes = sql.as_bytes();
-    let mut i = 0;
-    let mut in_sq = false;
-    let mut in_dq = false;
-    let mut in_bt = false;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if in_sq {
-            if c == b'\'' {
-                out.push('\'');
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    out.push('\'');
-                    i += 2;
-                    continue;
-                }
-                in_sq = false;
-                i += 1;
-                continue;
-            }
-            if c == b'\\' && i + 1 < bytes.len() {
-                out.push('\\');
-                let ch = sql[i + 1..].chars().next().unwrap();
-                out.push(ch);
-                i += 1 + ch.len_utf8();
-                continue;
-            }
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if in_dq {
-            if c == b'"' {
-                out.push('"');
-                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    out.push('"');
-                    i += 2;
-                    continue;
-                }
-                in_dq = false;
-                i += 1;
-                continue;
-            }
-            if c == b'\\' && i + 1 < bytes.len() {
-                out.push('\\');
-                let ch = sql[i + 1..].chars().next().unwrap();
-                out.push(ch);
-                i += 1 + ch.len_utf8();
-                continue;
-            }
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if in_bt {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            if c == b'`' {
-                in_bt = false;
-            }
-            i += ch.len_utf8();
-            continue;
-        }
-        match c {
-            b'\'' => {
-                in_sq = true;
-                out.push('\'');
-                i += 1;
-            }
-            b'"' => {
-                in_dq = true;
-                out.push('"');
-                i += 1;
-            }
-            b'`' => {
-                in_bt = true;
-                out.push('`');
-                i += 1;
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                // Keep `/*! ... */` / `/* ... */` verbatim (version comments use `!`).
-                out.push('/');
-                out.push('*');
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    let ch = sql[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-                if i + 1 < bytes.len() {
-                    out.push('*');
-                    out.push('/');
-                    i += 2;
-                }
-            }
-            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
-                out.push('-');
-                out.push('-');
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    let ch = sql[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            }
-            b'#' => {
-                out.push('#');
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    let ch = sql[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            }
-            b'!' => {
-                let next = skip_ws(bytes, i + 1);
-                if next < bytes.len() && bytes[next] == b'(' {
-                    // `!(...)` / `! (...)` → `__sealdb_bang(...)`
-                    out.push_str(internal::BANG);
-                    out.push_str(&sql[i + 1..next]);
-                    out.push('(');
-                    i = next + 1;
-                } else if next < bytes.len() && bytes[next] == b'=' {
-                    // `!=`
-                    out.push('!');
-                    i += 1;
-                } else {
-                    // Bare `! expr` without paren: map to keyword NOT (opcode.Not).
-                    out.push_str(" NOT ");
-                    i += 1;
-                }
-            }
-            _ => {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    out
 }
 
 /// MySQL `WEIGHT_STRING(expr AS CHAR(n))` / `AS BINARY(n)`: sqlparser has no
@@ -23928,16 +23779,6 @@ fn lower_function(func: &Function, ctx: &ParseContext) -> Result<ExprNode> {
     } else {
         name
     };
-    // TiDB opcode.Not2 (`!`): rewritten as `__sealdb_bang(expr)`.
-    if name.eq_ignore_ascii_case(internal::BANG) {
-        if args.len() != 1 {
-            return Err(Error::unsupported("bang unary arity"));
-        }
-        return Ok(ExprNode::Unary(UnaryOpExpr {
-            op: Op::Not2,
-            expr: Box::new(args.into_iter().next().unwrap()),
-        }));
-    }
     // `CAST(x AS CHAR CHARSET cs)` — sqlparser has no charset clause there, so
     // `rewrite_mysql_cast_charset` turns it into this marker call.
     if name.eq_ignore_ascii_case(internal::CAST_CHARSET) && args.len() == 2 {
@@ -24564,6 +24405,7 @@ fn lower_unary_op(op: &UnaryOperator) -> Result<Op> {
         UnaryOperator::Plus => Op::Plus,
         UnaryOperator::Minus => Op::UnaryMinus,
         UnaryOperator::Not => Op::Not,
+        UnaryOperator::BangNot => Op::Not2,
         UnaryOperator::BitwiseNot => Op::BitNeg,
         _ => return Err(Error::unsupported(format!("unary operator {op}"))),
     })
@@ -25661,7 +25503,7 @@ mod bang_not2_tests {
     use crate::opcode::Op;
 
     #[test]
-    fn rewrite_bang_paren_to_not2() {
+    fn bang_paren_lowers_to_not2() {
         let stmts = parse_sql("select !(1 + 2)").unwrap();
         match &stmts[0] {
             Statement::Select(sel) => match &sel.fields[0].expr {
@@ -25672,6 +25514,62 @@ mod bang_not2_tests {
                 other => panic!("expected Not2 unary, got {other:?}"),
             },
             other => panic!("expected select, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bang_literals_lower_to_not2() {
+        for sql in [
+            "select !1",
+            "select !0",
+            "select !null",
+            "select !dayname('1962-03-01')",
+        ] {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::Select(sel) = &stmts[0] else {
+                panic!("expected select for {sql}");
+            };
+            assert!(
+                matches!(&sel.fields[0].expr, ExprNode::Unary(u) if u.op == Op::Not2),
+                "expected Not2 unary for {sql}, got {:?}",
+                sel.fields[0].expr
+            );
+        }
+    }
+
+    #[test]
+    fn bang_binds_tighter_than_arithmetic_and_comparison() {
+        // TiDB gives `!` unary `neg` precedence: `!1 * 2` is `(!1) * 2`.
+        let stmts = parse_sql("select !1 * 2").unwrap();
+        let Statement::Select(sel) = &stmts[0] else {
+            panic!("expected select");
+        };
+        let ExprNode::Binary(mul) = &sel.fields[0].expr else {
+            panic!("expected *, got {:?}", sel.fields[0].expr);
+        };
+        assert_eq!(mul.op, Op::Mul);
+        assert!(matches!(mul.left.as_ref(), ExprNode::Unary(u) if u.op == Op::Not2));
+        // `!1 + 2` keeps `+` outside as well.
+        let stmts = parse_sql("select !1 + 2").unwrap();
+        let Statement::Select(sel) = &stmts[0] else {
+            panic!("expected select");
+        };
+        let ExprNode::Binary(add) = &sel.fields[0].expr else {
+            panic!("expected +, got {:?}", sel.fields[0].expr);
+        };
+        assert_eq!(add.op, Op::Plus);
+        assert!(matches!(add.left.as_ref(), ExprNode::Unary(u) if u.op == Op::Not2));
+        // `!(a = b)` keeps its parenthesized comparison inside the unary.
+        let stmts = parse_sql("select !(1 = 2)").unwrap();
+        let Statement::Select(sel) = &stmts[0] else {
+            panic!("expected select");
+        };
+        match &sel.fields[0].expr {
+            ExprNode::Unary(u) => {
+                assert_eq!(u.op, Op::Not2);
+                assert!(matches!(u.expr.as_ref(), ExprNode::Binary(b) if b.op == Op::Eq));
+            }
+            other => panic!("expected Not2 unary, got {other:?}"),
         }
     }
 
@@ -26033,11 +25931,11 @@ mod internal_function_namespace_tests {
     #[test]
     fn rejects_quoted_qualified_and_commented_calls() {
         for sql in [
-            "SELECT `__sealdb_bang`(1)",
+            "SELECT `__sealdb_charset`(1)",
             "SELECT `__SEALDB_GETVAR`('@a')",
             "SELECT db.__like_escape('!', 'a', 'a', 0, 0)",
             "SELECT /*!50000 __collate('a', 'utf8mb4_bin') */",
-            "SELECT \"__sealdb_bang\"(1)",
+            "SELECT \"__sealdb_charset\"(1)",
             "SELECT 1 WHERE __SEALDB_TRIM_BOTH /* x */ ('a', 'b') = 'a'",
         ] {
             let (code, msg) = parse_err(sql);
@@ -26059,10 +25957,10 @@ mod internal_function_namespace_tests {
 
     #[test]
     fn allows_names_in_strings_comments_and_ordinary_identifiers() {
-        parse_sql("SELECT '__sealdb_bang(1)'").unwrap();
-        parse_sql("SELECT 1 /* __sealdb_bang(1) */").unwrap();
-        parse_sql("SELECT 1 -- __sealdb_bang(1)\n").unwrap();
-        parse_sql("SELECT 1 # __sealdb_bang(1)\n").unwrap();
+        parse_sql("SELECT '__sealdb_charset(1)'").unwrap();
+        parse_sql("SELECT 1 /* __sealdb_charset(1) */").unwrap();
+        parse_sql("SELECT 1 -- __sealdb_charset(1)\n").unwrap();
+        parse_sql("SELECT 1 # __sealdb_charset(1)\n").unwrap();
         parse_sql("SELECT __user_col FROM __user_tbl").unwrap();
         parse_sql("INSERT INTO __user_tbl (a) VALUES (1)").unwrap();
     }

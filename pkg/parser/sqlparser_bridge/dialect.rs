@@ -1,6 +1,6 @@
 use std::any::TypeId;
 
-use sqlparser::ast::{BinaryOperator, ColumnOption, Expr, Statement};
+use sqlparser::ast::{BinaryOperator, ColumnOption, Expr, Statement, UnaryOperator};
 use sqlparser::dialect::{Dialect, MySqlDialect, Precedence};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -18,7 +18,9 @@ use sqlparser::tokenizer::Token;
 ///   `AUTO_RANDOM[(shard[, range])]`, carried as structured
 ///   `ColumnOption::DialectSpecific` tokens instead of comment markers;
 /// - MySQL/TiDB `expr MOD expr` as the `%` `BinaryOperator::Modulo` infix
-///   operator (`MOD(a, b)` stays an ordinary function call).
+///   operator (`MOD(a, b)` stays an ordinary function call);
+/// - MySQL/TiDB unary `! expr` as `UnaryOperator::BangNot` with TiDB's unary
+///   precedence (same as unary `-`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
     mysql: MySqlDialect,
@@ -124,6 +126,21 @@ impl Dialect for TiDBDialect {
             }));
         }
         self.mysql.parse_infix(parser, expr, precedence)
+    }
+
+    fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+        // MySQL/TiDB `! expr` (opcode.Not2): sqlparser's built-in bang prefix
+        // uses NOT precedence, but TiDB gives `!` unary `neg` precedence
+        // (tighter than binary arithmetic, like unary `-`).
+        if matches!(parser.peek_token_ref().token, Token::ExclamationMark) {
+            parser.next_token();
+            let precedence = self.prec_value(Precedence::MulDivModOp);
+            return Some(parser.parse_subexpr(precedence).map(|expr| Expr::UnaryOp {
+                op: UnaryOperator::BangNot,
+                expr: Box::new(expr),
+            }));
+        }
+        self.mysql.parse_prefix(parser)
     }
 
     fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> {

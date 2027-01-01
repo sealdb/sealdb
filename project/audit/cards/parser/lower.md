@@ -138,3 +138,14 @@
   - 新增 parser 单测 `mod_operator_parse`，覆盖 `13 MOD 12`、小写/小数 `2.4 mod 1.30`、函数形式 `MOD(13, 12)`、`1 + 3 MOD 2` 优先级（低优先级加法左操作数下 `MOD` 先算）、`-13 MOD 2` 一元负号绑定、`CAST(1 AS UNSIGNED) MOD (5)` 括号右操作数。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。
+
+## 15. 修复记录（2027-01-01，AU-025 部分：`!` 一元运算符结构化解析）
+
+- **问题**：MySQL/TiDB 一元 `!`（TiDB `opcode.Not2`）不在 sqlparser MySQL 前缀文法内，桥接通过 `rewrite_mysql_bang` 全文逐字符扫描把 `!(...)` 改写成合成函数 `__sealdb_bang(...)`、把裸 `! expr` 改写成 `NOT`；前者残留合成函数协议，后者还使 `!` 的优先级降为 `NOT` 级别（`!1 * 2` / `!1 + 2` 与 TiDB `%prec neg` 不一致），且每条 SQL 多一次全文扫描与分配。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect` 覆盖 `parse_prefix`，遇到 `Token::ExclamationMark` 时消费 token，并以 `prec_value(Precedence::MulDivModOp)`（与 sqlparser 一元 `-` 相同的 `neg` 绑定强度）解析操作数，返回 `Expr::UnaryOp { op: UnaryOperator::BangNot }`；`!=` 仍由 tokenizer 识别为 `Token::Neq`，字符串/注释/MySQL 版本注释中的 `!` 由词法器自然区分。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_mysql_bang` 全文扫描改写器及 `parse_sql` 流水线调用；`lower_unary_op` 将 `UnaryOperator::BangNot` 映射为 `Op::Not2`；删除 `__sealdb_bang` 的 lowering 合成函数分支。
+  - `pkg/parser/ast/internal.rs`：删除 `BANG` 常量与 `REWRITER_FUNCTIONS` 中的 `__sealdb_bang` 注册。
+  - 新增/扩展 `bang_not2_tests`，覆盖 `!(1 + 2)` restore、`!1`/`!0`/`!null`/`!dayname(...)`、`!1 * 2` 与 `!1 + 2`（算术在 `!` 外层）、`!(1 = 2)` 括号复合子表达式及 `!=` 保持 `Op::Ne`；内部函数命名空间测试改用仍在使用的 `__sealdb_charset`。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。
