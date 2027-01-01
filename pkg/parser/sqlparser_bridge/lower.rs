@@ -709,7 +709,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_update_comma_join(&rewritten, ctx)?;
     let rewritten = rewrite_show_grants(&rewritten)?;
     let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
-    let (rewritten, explain_formats) = rewrite_explain_format(&rewritten);
     let (rewritten, prepares) = extract_prepare_from(&rewritten);
     let (rewritten, create_checks) = extract_create_table_checks(&rewritten)?;
     let (rewritten, create_placement) = extract_create_table_placement(&rewritten)?;
@@ -757,6 +756,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let stmts = parsed.statements;
     let group_by_order_seen = parsed.group_by_order_seen;
     let materialize_hints = parsed.cte_materialize_hints;
+    let explain_formats = parsed.explain_formats;
     ctx.pending_group_by_order.set(group_by_order_seen);
     let mut ttls = ttls.into_iter();
     let mut create_affinities = create_affinities.into_iter();
@@ -11457,112 +11457,6 @@ fn txn_chars(modes: &[TransactionMode]) -> Result<TxnChars> {
 /// Returns rewritten SQL plus per-EXPLAIN format overrides (`brief` → Brief).
 /// Also rewrites TiDB `DESC[RIBE] FORMAT=…` to `EXPLAIN FORMAT=…` (sqlparser
 /// otherwise treats DESC FORMAT as DESCRIBE TABLE with a fileformat).
-fn rewrite_explain_format(sql: &str) -> (String, Vec<Option<ExplainFormat>>) {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut formats = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        // Never rewrite inside quoted identifiers or string literals
-        // (`` `a-explain-b` `` must keep its lowercase `explain`). Comments
-        // are opaque too: an apostrophe in `supplier's` must not start a
-        // string literal that swallows the following EXPLAIN FORMAT clause.
-        if matches!(bytes[i], b'`' | b'\'' | b'"') {
-            let end = skip_quoted(bytes, i);
-            out.push_str(&sql[i..end]);
-            i = end;
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            let mut end = i + 2;
-            while end + 1 < bytes.len() && !(bytes[end] == b'*' && bytes[end + 1] == b'/') {
-                end += 1;
-            }
-            end = (end + 2).min(bytes.len());
-            out.push_str(&sql[i..end]);
-            i = end;
-            continue;
-        }
-        if bytes[i] == b'#'
-            || (bytes[i] == b'-'
-                && i + 1 < bytes.len()
-                && bytes[i + 1] == b'-'
-                && (i + 2 >= bytes.len()
-                    || bytes[i + 2].is_ascii_whitespace()
-                    || bytes[i + 2] == b'\n'))
-        {
-            let mut end = i;
-            while end < bytes.len() && bytes[end] != b'\n' {
-                end += 1;
-            }
-            out.push_str(&sql[i..end]);
-            i = end;
-            continue;
-        }
-        let explain_kw = if keyword_at(bytes, i, "EXPLAIN") {
-            Some("EXPLAIN")
-        } else if keyword_at(bytes, i, "DESCRIBE") {
-            Some("DESCRIBE")
-        } else if keyword_at(bytes, i, "DESC") {
-            Some("DESC")
-        } else {
-            None
-        };
-        if let Some(kw) = explain_kw {
-            let after_kw = skip_ws(bytes, i + kw.len());
-            let is_desc_alias = kw != "EXPLAIN";
-            // DESC[RIBE] without FORMAT stays table describe — do not rewrite.
-            if is_desc_alias && !keyword_at(bytes, after_kw, "FORMAT") {
-                out.push_str(&sql[i..i + kw.len()]);
-                i += kw.len();
-                continue;
-            }
-            // TiDB: DESC FORMAT=… SELECT → EXPLAIN FORMAT=…
-            out.push_str("EXPLAIN");
-            i += kw.len();
-            let after = skip_ws(bytes, i);
-            if keyword_at(bytes, after, "ANALYZE") {
-                out.push_str(&sql[i..after + "ANALYZE".len()]);
-                i = after + "ANALYZE".len();
-            }
-            let fmt = skip_ws(bytes, i);
-            if keyword_at(bytes, fmt, "FORMAT") {
-                let after_fmt = skip_ws(bytes, fmt + "FORMAT".len());
-                let value_at = if after_fmt < bytes.len() && bytes[after_fmt] == b'=' {
-                    skip_ws(bytes, after_fmt + 1)
-                } else {
-                    after_fmt
-                };
-                let (value, end) = take_explain_format(bytes, value_at);
-                out.push_str(&sql[i..fmt]);
-                match map_explain_format_kw(&value) {
-                    ExplainFormatRewrite::Strip(override_fmt) => {
-                        formats.push(override_fmt);
-                    }
-                    ExplainFormatRewrite::Keyword(kw) => {
-                        formats.push(None);
-                        out.push_str("FORMAT ");
-                        out.push_str(kw);
-                        out.push(' ');
-                    }
-                    ExplainFormatRewrite::Keep => {
-                        formats.push(None);
-                        out.push_str(&sql[fmt..end]);
-                    }
-                }
-                i = end;
-                continue;
-            }
-            formats.push(None);
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    (out, formats)
-}
-
 fn take_explain_format(bytes: &[u8], i: usize) -> (String, usize) {
     if i >= bytes.len() {
         return (String::new(), i);
@@ -11611,34 +11505,6 @@ fn take_explain_format(bytes: &[u8], i: usize) -> (String, usize) {
         j += 1;
     }
     (String::from_utf8_lossy(&bytes[i..j]).into_owned(), j)
-}
-
-enum ExplainFormatRewrite {
-    /// Drop FORMAT clause; optional SealDB format override (e.g. Brief).
-    Strip(Option<ExplainFormat>),
-    Keyword(&'static str),
-    Keep,
-}
-
-fn map_explain_format_kw(value: &str) -> ExplainFormatRewrite {
-    match value.to_ascii_lowercase().as_str() {
-        "brief" => ExplainFormatRewrite::Strip(Some(ExplainFormat::Brief)),
-        // TiDB renders plan_cache output as the row format and reports the
-        // cache decision through warnings / `@@last_plan_from_cache`.
-        "plan_cache" => ExplainFormatRewrite::Strip(Some(ExplainFormat::PlanCache)),
-        "hint" => ExplainFormatRewrite::Strip(Some(ExplainFormat::Hint)),
-        "verbose" => ExplainFormatRewrite::Strip(Some(ExplainFormat::Verbose)),
-        "binary" => ExplainFormatRewrite::Strip(Some(ExplainFormat::Binary)),
-        "tidb_json" => ExplainFormatRewrite::Strip(Some(ExplainFormat::TidbJson)),
-        "cost_trace" => ExplainFormatRewrite::Strip(Some(ExplainFormat::CostTrace)),
-        "true_card_cost" => ExplainFormatRewrite::Strip(Some(ExplainFormat::TrueCardCost)),
-        "row" | "traditional" | "text" | "tree" => {
-            ExplainFormatRewrite::Strip(Some(ExplainFormat::Row))
-        }
-        "json" => ExplainFormatRewrite::Keyword("JSON"),
-        "dot" | "graphviz" => ExplainFormatRewrite::Keyword("GRAPHVIZ"),
-        _ => ExplainFormatRewrite::Keep,
-    }
 }
 
 fn lower_explain_format(
@@ -23775,6 +23641,43 @@ mod token_normalization_tests {
             panic!("expected value");
         };
         assert_eq!(value.datum, Datum::Bytes(b"INTO OUTFILE 'x'".to_vec()));
+    }
+
+    #[test]
+    fn explain_format_normalizes_at_token_level() {
+        let stmts = parse_sql("EXPLAIN FORMAT='brief' SELECT 1").unwrap();
+        let Statement::Explain(explain) = &stmts[0] else {
+            panic!("expected EXPLAIN");
+        };
+        assert_eq!(explain.format, ExplainFormat::Brief);
+
+        let stmts = parse_sql("EXPLAIN FORMAT = 'json' SELECT 1").unwrap();
+        let Statement::Explain(explain) = &stmts[0] else {
+            panic!("expected EXPLAIN");
+        };
+        assert_eq!(explain.format, ExplainFormat::Json);
+
+        // TiDB `DESC FORMAT=… SELECT` is rewritten to EXPLAIN.
+        let stmts = parse_sql("DESC FORMAT='dot' SELECT 1").unwrap();
+        let Statement::Explain(explain) = &stmts[0] else {
+            panic!("expected EXPLAIN");
+        };
+        assert_eq!(explain.format, ExplainFormat::Dot);
+
+        // `DESC <table>` and `ORDER BY … DESC` stay table-describe/order.
+        let stmts = parse_sql("SELECT * FROM t ORDER BY a DESC").unwrap();
+        assert!(stmts[0].as_select().is_some());
+
+        // Quoted literals and comments containing EXPLAIN FORMAT are opaque.
+        let stmts = parse_sql("SELECT 'EXPLAIN FORMAT=''brief'' SELECT 1'").unwrap();
+        let select = stmts[0].as_select().unwrap();
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"EXPLAIN FORMAT='brief' SELECT 1".to_vec())
+        );
     }
 
     #[test]

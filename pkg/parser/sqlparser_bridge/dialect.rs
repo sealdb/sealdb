@@ -12,6 +12,7 @@ use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
 
+use crate::ast::ExplainFormat;
 use crate::ast::dml::CteMaterialize;
 use crate::ast::internal;
 
@@ -1693,6 +1694,139 @@ fn normalize_cte_materialized_tokens(
     (out, hints)
 }
 
+enum ExplainFormatRewrite {
+    /// Drop FORMAT clause; optional SealDB format override (e.g. Brief).
+    Strip(Option<ExplainFormat>),
+    Keyword(&'static str),
+    Keep,
+}
+
+fn map_explain_format_kw(value: &str) -> ExplainFormatRewrite {
+    match value.to_ascii_lowercase().as_str() {
+        "brief" => ExplainFormatRewrite::Strip(Some(ExplainFormat::Brief)),
+        // TiDB renders plan_cache output as the row format and reports the
+        // cache decision through warnings / `@@last_plan_from_cache`.
+        "plan_cache" => ExplainFormatRewrite::Strip(Some(ExplainFormat::PlanCache)),
+        "hint" => ExplainFormatRewrite::Strip(Some(ExplainFormat::Hint)),
+        "verbose" => ExplainFormatRewrite::Strip(Some(ExplainFormat::Verbose)),
+        "binary" => ExplainFormatRewrite::Strip(Some(ExplainFormat::Binary)),
+        "tidb_json" => ExplainFormatRewrite::Strip(Some(ExplainFormat::TidbJson)),
+        "cost_trace" => ExplainFormatRewrite::Strip(Some(ExplainFormat::CostTrace)),
+        "true_card_cost" => ExplainFormatRewrite::Strip(Some(ExplainFormat::TrueCardCost)),
+        "row" | "traditional" | "text" | "tree" => {
+            ExplainFormatRewrite::Strip(Some(ExplainFormat::Row))
+        }
+        "json" => ExplainFormatRewrite::Keyword("JSON"),
+        "dot" | "graphviz" => ExplainFormatRewrite::Keyword("GRAPHVIZ"),
+        _ => ExplainFormatRewrite::Keep,
+    }
+}
+
+/// Value of `FORMAT [=] <value>`: a string literal's decoded text or an
+/// unquoted word.
+fn explain_format_value(token: &Token) -> Option<String> {
+    match token {
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => Some(value.clone()),
+        Token::Word(word) if word.quote_style.is_none() => Some(word.value.clone()),
+        _ => None,
+    }
+}
+
+/// `EXPLAIN|DESCRIBE|DESC [ANALYZE] FORMAT [=] <value>`: sqlparser only knows
+/// row/text formats, so strip TiDB/MySQL formats it rejects (recording the
+/// SealDB override) and normalize `JSON`/`GRAPHVIZ` spellings to the
+/// keywords sqlparser parses. `DESC[RIBE]` without `FORMAT` stays a table
+/// describe and is left untouched.
+fn normalize_explain_format_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, Vec<Option<ExplainFormat>>) {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut formats = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        let explain_kw = if token_is_unquoted_word(&token.token, "EXPLAIN") {
+            Some(("EXPLAIN", false))
+        } else if token_is_unquoted_word(&token.token, "DESCRIBE") {
+            Some(("DESCRIBE", true))
+        } else if token_is_unquoted_word(&token.token, "DESC") {
+            Some(("DESC", true))
+        } else {
+            None
+        };
+        let Some((kw, is_desc_alias)) = explain_kw else {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        };
+        let after_kw = next_non_trivia_token(&tokens, i + 1);
+        // `DESC[RIBE]` without FORMAT stays table describe — do not rewrite.
+        if is_desc_alias
+            && !tokens
+                .get(after_kw)
+                .is_some_and(|t| token_is_unquoted_word(&t.token, "FORMAT"))
+        {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        // TiDB: DESC FORMAT=… SELECT → EXPLAIN FORMAT=…
+        if kw == "EXPLAIN" {
+            out.push(token.clone());
+        } else {
+            out.push(replacement_word("EXPLAIN", token));
+        }
+        let mut next = after_kw;
+        if tokens
+            .get(next)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "ANALYZE"))
+        {
+            next = next_non_trivia_token(&tokens, next + 1);
+        }
+        if !tokens
+            .get(next)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "FORMAT"))
+        {
+            formats.push(None);
+            i += 1;
+            continue;
+        }
+        let fmt = next;
+        let mut value = next_non_trivia_token(&tokens, fmt + 1);
+        if matches!(tokens.get(value).map(|t| &t.token), Some(Token::Eq)) {
+            value = next_non_trivia_token(&tokens, value + 1);
+        }
+        let value_text = tokens
+            .get(value)
+            .and_then(|t| explain_format_value(&t.token));
+        match value_text.as_deref().map(map_explain_format_kw) {
+            Some(ExplainFormatRewrite::Strip(override_fmt)) => {
+                formats.push(override_fmt);
+                // Drop everything between the keyword and the format value;
+                // the surrounding whitespace tokens are kept as-is.
+                out.extend_from_slice(&tokens[i + 1..fmt]);
+                i = value + 1;
+                continue;
+            }
+            Some(ExplainFormatRewrite::Keyword(keyword)) => {
+                formats.push(None);
+                out.extend_from_slice(&tokens[i + 1..fmt]);
+                out.push(tokens[fmt].clone());
+                out.push(space_token(tokens[value].span));
+                out.push(replacement_word(keyword, &tokens[value]));
+                i = value + 1;
+                continue;
+            }
+            _ => {
+                formats.push(None);
+                i += 1;
+                continue;
+            }
+        }
+    }
+    (out, formats)
+}
+
 /// MySQL `SELECT … INTO OUTFILE|DUMPFILE '<path>'`: sqlparser has no grammar
 /// for the clause, so drop `INTO OUTFILE <path>` from the token stream and
 /// report the flag for lowering. Only a statement starting with `SELECT` is
@@ -1983,6 +2117,7 @@ pub(crate) struct ParsedStatements {
     pub group_by_order_seen: bool,
     pub cte_materialize_hints: Vec<(String, CteMaterialize)>,
     pub into_outfile: bool,
+    pub explain_formats: Vec<Option<ExplainFormat>>,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -2007,6 +2142,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_table_statement_tokens(tokens);
     let (tokens, into_outfile) = normalize_into_outfile_tokens(tokens);
     let (tokens, cte_materialize_hints) = normalize_cte_materialized_tokens(tokens);
+    let (tokens, explain_formats) = normalize_explain_format_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;
@@ -2015,6 +2151,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         group_by_order_seen,
         cte_materialize_hints,
         into_outfile,
+        explain_formats,
     })
 }
 

@@ -406,3 +406,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `into_outfile_normalizes_at_token_level` 覆盖尾随子句、`INTO` 位于 `FROM` 之前并保留 `WHERE`、块注释内关键字不计入、字符串字面量不被改写。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（145 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_explain_format`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 42. 修复记录（2027-01-01，AU-025 部分：`EXPLAIN … FORMAT` token 级规范化）
+
+- **问题**：`rewrite_explain_format` 用手写字节扫描器（自带引号/注释状态机）在 SQL 文本中识别 `EXPLAIN|DESCRIBE|DESC [ANALYZE] FORMAT [=] <value>`，用另一套 `take_explain_format`/`map_explain_format_kw` 手工解析值，并拼接文本返回 `Vec<Option<ExplainFormat>>` 侧信道；与 tokenizer 语义重复。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_explain_format_tokens`，在 token 流上识别未加引号的 `EXPLAIN|DESCRIBE|DESC`，`DESC[RIBE]` 无 `FORMAT` 时保持表描述语义不改写；有 `FORMAT` 时将 `DESC[RIBE]` 规范化为 `EXPLAIN`，跳过可选 `ANALYZE` 后定位 `FORMAT [=] <string|word>`：`Strip(fmt)` 删除 `FORMAT … value` token 并记录覆盖格式，`Keyword(kw)` 改写为 `FORMAT <kw>`，其余保留原 token 并记录 `None`；迁移 `ExplainFormatRewrite`/`map_explain_format_kw`，新增 `explain_format_value`；`ParsedStatements` 增加 `explain_formats` 字段。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_explain_format`、流水线调用及重复的 `ExplainFormatRewrite`/`map_explain_format_kw`（保留仍被 `PREPARE` 路径复用的 `take_explain_format`），lowering 改用 `parsed.explain_formats`。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `explain_format_normalizes_at_token_level` 覆盖 `brief` 覆盖格式、`json` 关键字规范化、`DESC FORMAT=…` 改名为 `EXPLAIN`、`ORDER BY … DESC` 不受影响、字符串字面量内关键字不被改写。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（146 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options`、`rewrite_show_grants` 等）、会话态线程局部广播与 34k 行单体仍 open。
