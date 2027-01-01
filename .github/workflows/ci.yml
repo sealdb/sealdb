@@ -14,6 +14,9 @@ jobs:
       TZ: Asia/Shanghai
       # Show per-suite progress so the long integration gate is not silent.
       SEALDB_ITEST_PROGRESS: "1"
+      # Deep planner/parser recursion exceeds libtest's 2 MiB thread stack in
+      # debug builds; match the documented local workspace test invocation.
+      RUST_MIN_STACK: "16777216"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master

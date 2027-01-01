@@ -2,6 +2,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# Deep planner/parser recursion exceeds libtest's default 2 MiB thread stack
+# in debug builds; match the ci workflow and documented local test command.
+export RUST_MIN_STACK="${RUST_MIN_STACK:-16777216}"
 TIDB_ROOT="${TIDB_ROOT:-/home/wslu/work/github/db/pingcap/tidb}"
 PHASE="${1:-}"
 if [[ "${1:-}" == "--feature" ]]; then
